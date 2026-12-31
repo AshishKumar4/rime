@@ -3905,58 +3905,49 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
     // scores multiply while the tile before it still accumulates `dV` and `dK`, which hold its stage.
     let load_tile = |body: &mut Vec<String>, done: &str| {
         // Loads query tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
-        body.extend([
-            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
-            format!("@!%p_loads bra {done};"),
-            "elect.sync _|%p_loads, 0xffffffff;".into(),
-            format!("@!%p_loads bra {done};"),
-            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            format!("@!%p_loads bra {done};"),
-            format!("mad.lo.u32 %r_load_slot, %r_load_stage, {}, %r_q_slots;", ring.stage_stride),
-            format!("add.u32 %r_load_do, %r_load_slot, {q_slot};"),
-            "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
-            format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
-        ]);
-        emit_tile_tma(body, spec, "%r_load_tile", ["%r_load_slot", "%r_load_do"], "%r_load_bar", active_q_off, None);
-        body.extend([
-            "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
-            "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
-            format!("setp.eq.u32 %p_loads, %r_load_stage, {};", spec.stages),
-            "@%p_loads mov.u32 %r_load_stage, 0;".into(),
-            format!("{done}:"),
-        ]);
+        emit_warp0_elected(body, done, |body| {
+            body.extend([
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                format!("@!%p_loads bra {done};"),
+                format!("mad.lo.u32 %r_load_slot, %r_load_stage, {}, %r_q_slots;", ring.stage_stride),
+                format!("add.u32 %r_load_do, %r_load_slot, {q_slot};"),
+                "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
+                format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
+            ]);
+            emit_tile_tma(body, spec, "%r_load_tile", ["%r_load_slot", "%r_load_do"], "%r_load_bar", active_q_off, None);
+            body.extend([
+                "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
+                "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
+                format!("setp.eq.u32 %p_loads, %r_load_stage, {};", spec.stages),
+                "@%p_loads mov.u32 %r_load_stage, 0;".into(),
+            ]);
+        });
     };
     let load_q_asym = |body: &mut Vec<String>, done: &str| {
-        body.extend([
-            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
-            format!("@!%p_loads bra {done};"),
-            "elect.sync _|%p_loads, 0xffffffff;".into(),
-            format!("@!%p_loads bra {done};"),
-            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            format!("@!%p_loads bra {done};"),
-            format!("mad.lo.u32 %r_load_slot, %r_load_stage, {q_slot}, %r_q_slots;"),
-            "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
-            format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
-        ]);
-        emit_single_tile_tma(body, spec, "%r_load_tile", "%r_load_slot", "%r_load_bar", active_q_off, SingleTile::Q);
-        body.extend([
-            "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
-            "xor.b32 %r_load_stage, %r_load_stage, 1;".into(),
-            format!("{done}:"),
-        ]);
+        emit_warp0_elected(body, done, |body| {
+            body.extend([
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                format!("@!%p_loads bra {done};"),
+                format!("mad.lo.u32 %r_load_slot, %r_load_stage, {q_slot}, %r_q_slots;"),
+                "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
+                format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
+            ]);
+            emit_single_tile_tma(body, spec, "%r_load_tile", "%r_load_slot", "%r_load_bar", active_q_off, SingleTile::Q);
+            body.extend([
+                "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
+                "xor.b32 %r_load_stage, %r_load_stage, 1;".into(),
+            ]);
+        });
     };
     let load_do_asym = |body: &mut Vec<String>, tile_reg: &str, done: &str| {
-        body.extend([
-            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
-            format!("@!%p_loads bra {done};"),
-            "elect.sync _|%p_loads, 0xffffffff;".into(),
-            format!("@!%p_loads bra {done};"),
-            format!("setp.lt.u32 %p_loads, {tile_reg}, %r_tiles;"),
-            format!("@!%p_loads bra {done};"),
-            format!("add.u32 %r_load_bar, %r_smem32, {do_bars_off};"),
-        ]);
-        emit_single_tile_tma(body, spec, tile_reg, "%r_do_addr", "%r_load_bar", active_q_off, SingleTile::Do);
-        body.push(format!("{done}:"));
+        emit_warp0_elected(body, done, |body| {
+            body.extend([
+                format!("setp.lt.u32 %p_loads, {tile_reg}, %r_tiles;"),
+                format!("@!%p_loads bra {done};"),
+                format!("add.u32 %r_load_bar, %r_smem32, {do_bars_off};"),
+            ]);
+            emit_single_tile_tma(body, spec, tile_reg, "%r_do_addr", "%r_load_bar", active_q_off, SingleTile::Do);
+        });
     };
     let emit_spin = |body: &mut Vec<String>, bar: &str, parity: &str, label: &str| {
         body.extend([
@@ -5635,6 +5626,20 @@ fn emit_pair_tmem_grad_out(
         },
     );
     drained.unwrap_or(body.len())
+}
+
+/// Runs `emit` on warp 0's elected lane (`%p_loads`) with explicit full-warp reconvergence before
+/// `elect.sync` and after `done`, preventing sm_103a ITS lane drift across sequential prefill/refill calls.
+fn emit_warp0_elected(body: &mut Vec<String>, done: &str, emit: impl FnOnce(&mut Vec<String>)) {
+    body.extend([
+        "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
+        format!("@!%p_loads bra {done};"),
+        "bar.warp.sync 0xffffffff;".into(),
+        "elect.sync _|%p_loads, 0xffffffff;".into(),
+        format!("@!%p_loads bra {done};"),
+    ]);
+    emit(body);
+    body.extend([format!("{done}:"), "bar.warp.sync 0xffffffff;".into()]);
 }
 
 /// Shared `PtxKernel` wrapper for Blackwell `tcgen05` backward kernels (`1-CTA`, `Tcgen05KeysFirst`, `cta_group::2`).
@@ -8949,27 +8954,24 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
     ]);
     // Thread 0 loads tile `%r_load_tile`, if there is one, into stage `%r_load_stage`.
     let load_tile = |body: &mut Vec<String>, done: &str| {
-        body.extend([
-            "setp.lt.u32 %p_loads, %r_tid, 32;".into(),
-            format!("@!%p_loads bra {done};"),
-            "elect.sync _|%p_loads, 0xffffffff;".into(),
-            format!("@!%p_loads bra {done};"),
-            "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
-            format!("@!%p_loads bra {done};"),
-            format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stride}, %r_smem32;"),
-            format!("add.u32 %r_load_slot, %r_load_slot, {q_off};"),
-            format!("add.u32 %r_load_do, %r_load_slot, {ring_a};"),
-            "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
-            format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
-        ]);
-        emit_tile_tma(body, spec, "%r_load_tile", ["%r_load_slot", "%r_load_do"], "%r_load_bar", active, None);
-        body.extend([
-            "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
-            "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
-            format!("setp.eq.u32 %p_loads, %r_load_stage, {};", spec.stages),
-            "@%p_loads mov.u32 %r_load_stage, 0;".into(),
-            format!("{done}:"),
-        ]);
+        emit_warp0_elected(body, done, |body| {
+            body.extend([
+                "setp.lt.u32 %p_loads, %r_load_tile, %r_tiles;".into(),
+                format!("@!%p_loads bra {done};"),
+                format!("mad.lo.u32 %r_load_slot, %r_load_stage, {stride}, %r_smem32;"),
+                format!("add.u32 %r_load_slot, %r_load_slot, {q_off};"),
+                format!("add.u32 %r_load_do, %r_load_slot, {ring_a};"),
+                "mad.lo.u32 %r_load_bar, %r_load_stage, 8, %r_smem32;".into(),
+                format!("add.u32 %r_load_bar, %r_load_bar, {q_bars_off};"),
+            ]);
+            emit_tile_tma(body, spec, "%r_load_tile", ["%r_load_slot", "%r_load_do"], "%r_load_bar", active, None);
+            body.extend([
+                "add.u32 %r_load_tile, %r_load_tile, 1;".into(),
+                "add.u32 %r_load_stage, %r_load_stage, 1;".into(),
+                format!("setp.eq.u32 %p_loads, %r_load_stage, {};", spec.stages),
+                "@%p_loads mov.u32 %r_load_stage, 0;".into(),
+            ]);
+        });
     };
     // Thread 32 issues tile `%r_kidx`'s scores and `dP`, if there is one, once its stage (`%r_stage`) lands.
     let score_tile = |body: &mut Vec<String>, tag: &str| {
@@ -12625,7 +12627,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             }
         });
         if !skip_bits {
-            body.extend(["elect.sync _|%p_prod, 0xffffffff;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
+            body.extend([
+                "bar.warp.sync 0xffffffff;".into(),
+                "elect.sync _|%p_prod, 0xffffffff;".into(),
+                "@!%p_prod bra L_H_PROD_EXIT;".into(),
+            ]);
         }
         emit_tma_desc(&mut body, "%rd_tmap_k", "tmap_k");
         emit_tma_desc(&mut body, "%rd_tmap_v", "tmap_v");
@@ -12667,7 +12673,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             }
         });
         if !skip_bits {
-            body.extend(["elect.sync _|%p_prod, 0xffffffff;".into(), "@!%p_prod bra L_H_PROD_EXIT;".into()]);
+            body.extend([
+                "bar.warp.sync 0xffffffff;".into(),
+                "elect.sync _|%p_prod, 0xffffffff;".into(),
+                "@!%p_prod bra L_H_PROD_EXIT;".into(),
+            ]);
         }
         emit_tma_desc(&mut body, "%rd_tmap_q", "tmap_q");
         emit_tma_desc(&mut body, "%rd_tmap_do", "tmap_do");
@@ -12775,6 +12785,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             "vote.sync.ballot.b32 %r_bt_bal, %p_bt, 0xffffffff;".into(),
             "setp.ne.u32 %p_bt, %r_bt_bal, 0;".into(),
             "@!%p_bt bra L_H_PROD_SKIP;".into(),
+            "bar.warp.sync 0xffffffff;".into(),
             "elect.sync _|%p_done, 0xffffffff;".into(),
             "@!%p_done bra L_H_PROD_AFTER_TMA;".into(),
         ]);
@@ -12827,6 +12838,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     if skip_bits {
         body.extend([
             "L_H_PROD_SENTINEL:".into(),
+            "bar.warp.sync 0xffffffff;".into(),
             "elect.sync _|%p_done, 0xffffffff;".into(),
             format!("@!%p_done bra {};", if two_walk_wide { "L_H_PROD_SENT_DONE" } else { "L_H_PROD_EXIT" }),
             "shl.b32 %r_boff, %r_stage, 3;".into(),

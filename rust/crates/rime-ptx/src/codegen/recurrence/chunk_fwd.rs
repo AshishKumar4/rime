@@ -800,7 +800,7 @@ impl Carry {
             decay_state(body);
         }
         let access = if scaled { Access::Update } else { Access::Read };
-        let coalesce_tape = self.registers && packed && stage && self.values.is_multiple_of(8);
+        let coalesce_tape = self.coalesces_tape(spec);
         self.state(body, "STATE_TAPE", access, |body, values, first| {
             let n = values.len();
             // Padding publishes zero rows without replacing any live
@@ -860,6 +860,15 @@ impl Carry {
         });
     }
 
+    /// Whether this carry stages a 16-bit chunk state tape into SMEM and drains it via coalesced
+    /// 16B `st.global.v4.b32` stores in [`Self::store_tape_coalesced`] instead of per-element
+    /// global stores inside [`Self::publish`].
+    pub(super) const fn coalesces_tape(&self, spec: ChunkRecurrenceBwdSpec) -> bool {
+        let stage = spec.req.delta_rule || matches!(spec.req.kind, RecurrenceKernelKind::ChunkBwdDqDh);
+        let packed = !matches!(spec.tape_dtype(), ReductionIoDType::F32);
+        self.registers && packed && stage && self.values.is_multiple_of(8)
+    }
+
     /// Coalesced 16B `st.global.v4.b32` writeback of the 16-bit chunk state tape from `shared`
     /// (`h16`/`dh16`) after the publish barrier, replacing scattered 4B stores from register carry
     /// with zero extra barriers.
@@ -872,12 +881,10 @@ impl Carry {
         threads: u32,
         tag: &str,
     ) {
-        let req = spec.req;
-        let stage = req.delta_rule || matches!(req.kind, RecurrenceKernelKind::ChunkBwdDqDh);
-        let packed = spec.tape_dtype() != ReductionIoDType::F32;
-        if !(self.registers && packed && stage && self.values.is_multiple_of(8)) {
+        if !self.coalesces_tape(spec) {
             return;
         }
+        let req = spec.req;
         let matrix = self.core_matrix;
         let (dk, dv) = (req.key_dim, req.value_dim);
         emit_each_element(body, dk, self.values / 8, threads, tag, |body| {

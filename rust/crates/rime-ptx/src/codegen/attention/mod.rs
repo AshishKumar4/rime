@@ -7006,6 +7006,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             body.push(format!("bra L_LD_{tag}_DRAIN;"));
         };
         body.extend([
+            "bar.warp.sync 0xffffffff;".into(),
             "elect.sync _|%p_role, 0xffffffff;".into(),
             format!("@!%p_role bra {role_exit};"),
             "mov.u32 %r_stage, 0;".into(),
@@ -7145,6 +7146,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     let load_walk = if rounds { "%r_walk" } else { "%r_load_kv" };
     if !gathers && !skip_bits {
         body.extend([
+            "bar.warp.sync 0xffffffff;".into(),
             "elect.sync _|%p_role, 0xffffffff;".into(),
             format!("@!%p_role bra {role_exit};"),
         ]);
@@ -7343,6 +7345,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     } else {
     if skip_bits && !fwd_sparse_meta {
         body.extend([
+            "bar.warp.sync 0xffffffff;".into(),
             "elect.sync _|%p_role, 0xffffffff;".into(),
             "@!%p_role bra L_LOAD_AFTER_TMA;".into(),
         ]);
@@ -7491,7 +7494,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("add.u32 %r_bar, %r_bar, {kv_empty_off};"),
                 "xor.b32 %r_parity, %r_phase, 1;".into(),
             ]);
-            wait(&mut body, "%r_bar", "%r_parity", "LOAD_SENT_EMPTY", false);
+            wait(&mut body, "%r_bar", "%r_parity", "LOAD_SENT_EMPTY", true);
             body.push("L_LOAD_SENT_WR:".into());
         }
         body.extend([
@@ -7641,7 +7644,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 format!("@%p_first_kv bra L_CORR_KEPT_{g};"),
                 format!("add.u32 %r_bar, %r_smem32, {};", o_full_off + 8 * g),
             ]);
-            wait(&mut body, "%r_bar", "%r_opar", &format!("CORR_O_{g}"), false);
+            wait(&mut body, "%r_bar", "%r_opar", &format!("CORR_O_{g}"), true);
             body.extend([
                 "tcgen05.fence::after_thread_sync;".into(),
                 "setp.neu.f32 %p_rescale, %f_alpha, 0f3F800000;".into(),
@@ -7880,7 +7883,7 @@ fn build_blackwell_tcgen05_attn_kernel(
     body.push("L_SM_LOOP:".into());
     if skip_bits {
         body.push("mad.lo.u32 %r_bar, %r_b, 8, %r_sbar;".into());
-        wait(&mut body, "%r_bar", "%r_round", "SM_S", false);
+        wait(&mut body, "%r_bar", "%r_round", "SM_S", true);
         body.extend([
             format!("mad.lo.u32 %r_bt_t, %r_g, {lookahead}, %r_b;"),
             "shl.b32 %r_bt_t, %r_bt_t, 2;".into(),
@@ -7916,7 +7919,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             surface::emit_id_bits(&mut body, spec, "0", "%r_kv");
             surface::emit_key_terms_ahead(&mut body, spec, "%r_kv");
         }
-        wait(&mut body, "%r_bar", "%r_round", "SM_S", false);
+        wait(&mut body, "%r_bar", "%r_round", "SM_S", true);
     }
     if skip_dead_warps {
         body.push("@!%p_warp_active bra L_SM_WAIT_O;".into());
@@ -8331,7 +8334,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             // A single tile is every row's first: only the carry is in the output, which no product wrote.
             if several {
                 body.push(format!("@%p_first_kv bra {};", if carried { "L_SM_RESCALE" } else { "L_SM_KEPT" }));
-                wait(&mut body, "%r_obar", "%r_opar", "SM_O", false);
+                wait(&mut body, "%r_obar", "%r_opar", "SM_O", true);
                 // The data decides whether the output is rescaled, so the fence that orders it comes first, unconditionally.
                 body.push("tcgen05.fence::after_thread_sync;".into());
             }
@@ -8431,9 +8434,9 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mad.lo.u32 %r_bar, %r_g, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {o_final_off};"),
         ]);
-        wait(&mut body, "%r_bar", "0", "SM_LAST", false);
+        wait(&mut body, "%r_bar", "0", "SM_LAST", true);
     } else {
-        wait(&mut body, "%r_obar", "%r_opar", "SM_LAST", false);
+        wait(&mut body, "%r_obar", "%r_opar", "SM_LAST", true);
     }
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
@@ -9300,6 +9303,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
         emit_fwd_check_kv_tile_bits(&mut body, spec, "%r_q_row_base", "%r_kv", spec.tile_tokens(), "%p_bt_any", false);
         body.extend([
             "@!%p_bt_any bra L_H_PROD_SKIP;".into(),
+            "bar.warp.sync 0xffffffff;".into(),
             "elect.sync _|%p_prod, 0xffffffff;".into(),
             "@!%p_prod bra L_H_PROD_AFTER_TMA;".into(),
         ]);
