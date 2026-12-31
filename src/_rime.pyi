@@ -2583,6 +2583,32 @@ def schedule_lower_tpu_mlir(
     schedule: Mapping[str, object],
     target: str,
 ) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_flash_attention_bwd(
+    name: str,
+    seq_q: int,
+    seq_kv: int,
+    head_dim: int,
+    tile_q: int,
+    tile_kv: int,
+    dtype: str,
+    target: str,
+    scale: float,
+    has_mask: bool = False,
+    has_bias: bool = False,
+    causal_group_x: int = 0,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_row_norm(
+    name: str,
+    rows: int,
+    cols: int,
+    tile_rows: int,
+    dtype: str,
+    target: str,
+    eps: float = 1e-6,
+    has_weight: bool = True,
+    has_residual: bool = False,
+    emit_inv_rms: bool = False,
+) -> TpuLoweredScheduleDict: ...
 
 # Stage 4 (`rime-ptx::codegen`) bindings
 class GeneratedKernelDict(TypedDict):

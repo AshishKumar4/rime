@@ -1219,10 +1219,22 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 hb.check_read(&consumer_active, lv, role, epoch)?;
                 hb.check_read(&consumer_active, rv, role, epoch)?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
-                if lv.shape != [m64, k64] || rv.shape != [k64, n64] || av.shape != [m64, n64] {
+                let (tl, tr) = match attachments.get(&op_idx) {
+                    Some(crate::tile_graph::TileOpAttachment::Product {
+                        transpose_lhs,
+                        transpose_rhs,
+                    }) => (*transpose_lhs, *transpose_rhs),
+                    _ => (false, false),
+                };
+                let want_lhs = if tl { [k64, m64] } else { [m64, k64] };
+                let want_rhs = if tr { [n64, k64] } else { [k64, n64] };
+                if lv.shape != want_lhs || rv.shape != want_rhs || av.shape != [m64, n64] {
                     return Err(ScheduleContractError::ShapeMismatch {
                         op: "Product",
-                        detail: format!("MNK=({m},{n},{k}) vs lhs={:?} rhs={:?} acc={:?}", lv.shape, rv.shape, av.shape),
+                        detail: format!(
+                            "MNK=({m},{n},{k}) tl={tl} tr={tr} vs lhs={:?} rhs={:?} acc={:?}",
+                            lv.shape, rv.shape, av.shape
+                        ),
                     });
                 }
                 if av.space == MemorySpace::Tmem {
@@ -1277,65 +1289,204 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         op: "Reduce", detail: format!("axis {axis} out of range for rank {}", sv.shape.len()),
                     });
                 }
-                let expected = sv.elements() / sv.shape[ax].max(1);
-                if dv.elements() != expected {
-                    return Err(ScheduleContractError::ShapeMismatch {
-                        op: "Reduce", detail: format!("dst({}) elements {} != expected {expected}", dv.id, dv.elements()),
-                    });
+                let red_att = match attachments.get(&op_idx) {
+                    Some(crate::tile_graph::TileOpAttachment::Reduce(k)) => Some(*k),
+                    _ => None,
+                };
+                let preserves_shape = matches!(
+                    red_att,
+                    Some(
+                        crate::tile_graph::ReduceKind::SoftmaxBwdGrad { .. }
+                            | crate::tile_graph::ReduceKind::RmsNorm { .. }
+                    )
+                );
+                if preserves_shape {
+                    if dv.shape != sv.shape {
+                        return Err(ScheduleContractError::ShapeMismatch {
+                            op: "Reduce",
+                            detail: format!("dst({}) shape {:?} != src shape {:?}", dv.id, dv.shape, sv.shape),
+                        });
+                    }
+                } else {
+                    let expected = sv.elements() / sv.shape[ax].max(1);
+                    if dv.elements() != expected {
+                        return Err(ScheduleContractError::ShapeMismatch {
+                            op: "Reduce", detail: format!("dst({}) elements {} != expected {expected}", dv.id, dv.elements()),
+                        });
+                    }
+                }
+                // Check additional read operands before writes so aliasing/HB ordering stays exact.
+                match red_att {
+                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdAccumD {
+                        dp_view,
+                        lse_view,
+                        mask_view,
+                        bias_view,
+                        ..
+                    }) => {
+                        for r_id in [dp_view, lse_view]
+                            .into_iter()
+                            .chain(mask_view)
+                            .chain(bias_view)
+                        {
+                            if canonical_root(*dst) == canonical_root(r_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "SoftmaxBwdAccumD",
+                                    output: *dst,
+                                    input: r_id,
+                                });
+                            }
+                            let rv = find_view(r_id)?;
+                            check_readable(&initialized, &consumer_active, rv, "SoftmaxBwdAccumD input")?;
+                            hb.check_read(&consumer_active, rv, role, epoch)?;
+                        }
+                    }
+                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad {
+                        dp_view,
+                        lse_view,
+                        d_view,
+                        p_view,
+                        mask_view,
+                        bias_view,
+                        ..
+                    }) => {
+                        let pv = find_view(p_view)?;
+                        check_writable(pv, "SoftmaxBwdGrad p_view")?;
+                        if canonical_root(p_view) == canonical_root(*dst) {
+                            return Err(ScheduleContractError::AliasConflict {
+                                op: "SoftmaxBwdGrad",
+                                output: p_view,
+                                input: *dst,
+                            });
+                        }
+                        for r_id in [*src, dp_view, lse_view, d_view]
+                            .into_iter()
+                            .chain(mask_view)
+                            .chain(bias_view)
+                        {
+                            if canonical_root(*dst) == canonical_root(r_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "SoftmaxBwdGrad",
+                                    output: *dst,
+                                    input: r_id,
+                                });
+                            }
+                            if canonical_root(p_view) == canonical_root(r_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "SoftmaxBwdGrad",
+                                    output: p_view,
+                                    input: r_id,
+                                });
+                            }
+                            if r_id != *src {
+                                let rv = find_view(r_id)?;
+                                check_readable(&initialized, &consumer_active, rv, "SoftmaxBwdGrad input")?;
+                                hb.check_read(&consumer_active, rv, role, epoch)?;
+                            }
+                        }
+                    }
+                    Some(crate::tile_graph::ReduceKind::RmsNorm {
+                        weight_view,
+                        inv_view,
+                        ..
+                    }) => {
+                        if let Some(w_id) = weight_view {
+                            if canonical_root(*dst) == canonical_root(w_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "RmsNorm",
+                                    output: *dst,
+                                    input: w_id,
+                                });
+                            }
+                            let wv = find_view(w_id)?;
+                            check_readable(&initialized, &consumer_active, wv, "RmsNorm weight")?;
+                            hb.check_read(&consumer_active, wv, role, epoch)?;
+                        }
+                        if let Some(i_id) = inv_view {
+                            let iv = find_view(i_id)?;
+                            check_writable(iv, "RmsNorm inv_view")?;
+                            if canonical_root(i_id) == canonical_root(*dst)
+                                || canonical_root(i_id) == canonical_root(*src)
+                                || weight_view.is_some_and(|w| canonical_root(i_id) == canonical_root(w))
+                            {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "RmsNorm",
+                                    output: i_id,
+                                    input: *src,
+                                });
+                            }
+                        }
+                    }
+                    _ => {}
                 }
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 initialized.insert(*dst);
-                if let Some(crate::tile_graph::TileOpAttachment::Reduce(
-                    crate::tile_graph::ReduceKind::OnlineSoftmax {
+                match red_att {
+                    Some(crate::tile_graph::ReduceKind::OnlineSoftmax {
                         p_view,
                         sum_view,
                         acc_view,
                         ..
-                    },
-                )) = attachments.get(&op_idx)
-                {
-                    let pv = find_view(*p_view)?;
-                    let lv = find_view(*sum_view)?;
-                    check_writable(pv, "OnlineSoftmax p_view")?;
-                    check_writable(lv, "OnlineSoftmax sum_view")?;
-                    if canonical_root(*p_view) == canonical_root(*src) {
-                        return Err(ScheduleContractError::AliasConflict {
-                            op: "OnlineSoftmax",
-                            output: *p_view,
-                            input: *src,
-                        });
-                    }
-                    if canonical_root(*sum_view) == canonical_root(*src) {
-                        return Err(ScheduleContractError::AliasConflict {
-                            op: "OnlineSoftmax",
-                            output: *sum_view,
-                            input: *src,
-                        });
-                    }
-                    hb.check_write(pv, role, epoch, None)?;
-                    hb.check_write(lv, role, epoch, None)?;
-                    consumer_active.remove(p_view);
-                    consumer_active.remove(sum_view);
-                    initialized.insert(*p_view);
-                    initialized.insert(*sum_view);
-                    if let Some(av_id) = acc_view {
-                        let av = find_view(*av_id)?;
-                        check_writable(av, "OnlineSoftmax acc_view")?;
-                        if canonical_root(*av_id) == canonical_root(*src) {
+                    }) => {
+                        let pv = find_view(p_view)?;
+                        let lv = find_view(sum_view)?;
+                        check_writable(pv, "OnlineSoftmax p_view")?;
+                        check_writable(lv, "OnlineSoftmax sum_view")?;
+                        if canonical_root(p_view) == canonical_root(*src) {
                             return Err(ScheduleContractError::AliasConflict {
                                 op: "OnlineSoftmax",
-                                output: *av_id,
+                                output: p_view,
                                 input: *src,
                             });
                         }
-                        if initialized.contains(av_id) || consumer_active.contains_key(av_id) {
-                            hb.check_read(&consumer_active, av, role, epoch)?;
+                        if canonical_root(sum_view) == canonical_root(*src) {
+                            return Err(ScheduleContractError::AliasConflict {
+                                op: "OnlineSoftmax",
+                                output: sum_view,
+                                input: *src,
+                            });
                         }
-                        hb.check_write(av, role, epoch, None)?;
-                        consumer_active.remove(av_id);
-                        initialized.insert(*av_id);
+                        hb.check_write(pv, role, epoch, None)?;
+                        hb.check_write(lv, role, epoch, None)?;
+                        consumer_active.remove(&p_view);
+                        consumer_active.remove(&sum_view);
+                        initialized.insert(p_view);
+                        initialized.insert(sum_view);
+                        if let Some(av_id) = acc_view {
+                            let av = find_view(av_id)?;
+                            check_writable(av, "OnlineSoftmax acc_view")?;
+                            if canonical_root(av_id) == canonical_root(*src) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "OnlineSoftmax",
+                                    output: av_id,
+                                    input: *src,
+                                });
+                            }
+                            if initialized.contains(&av_id) || consumer_active.contains_key(&av_id) {
+                                hb.check_read(&consumer_active, av, role, epoch)?;
+                            }
+                            hb.check_write(av, role, epoch, None)?;
+                            consumer_active.remove(&av_id);
+                            initialized.insert(av_id);
+                        }
                     }
+                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad { p_view, .. }) => {
+                        let pv = find_view(p_view)?;
+                        hb.check_write(pv, role, epoch, None)?;
+                        consumer_active.remove(&p_view);
+                        initialized.insert(p_view);
+                    }
+                    Some(crate::tile_graph::ReduceKind::RmsNorm {
+                        inv_view: Some(i_id),
+                        ..
+                    }) => {
+                        let iv = find_view(i_id)?;
+                        hb.check_write(iv, role, epoch, None)?;
+                        consumer_active.remove(&i_id);
+                        initialized.insert(i_id);
+                    }
+                    _ => {}
                 }
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {

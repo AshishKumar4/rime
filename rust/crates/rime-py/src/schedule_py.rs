@@ -994,6 +994,46 @@ fn parse_op_attachments(
             "drain_store" => TileOpAttachment::Drain(DrainMode::Store),
             "drain_reduce_add" => TileOpAttachment::Drain(DrainMode::ReduceAdd),
             "drain_release_before_store" => TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore),
+            "product" => TileOpAttachment::Product {
+                transpose_lhs: opt_or(d, "transpose_lhs", false)?,
+                transpose_rhs: opt_or(d, "transpose_rhs", false)?,
+            },
+            "softmax_bwd_accum_d" => {
+                let scale: f32 = req(d, "scale")?.extract()?;
+                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
+                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
+                TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD {
+                    dp_view: req(d, "dp_view")?.extract()?,
+                    lse_view: req(d, "lse_view")?.extract()?,
+                    mask_view: opt_or(d, "mask_view", None)?,
+                    bias_view: opt_or(d, "bias_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                })
+            }
+            "softmax_bwd_grad" => {
+                let scale: f32 = req(d, "scale")?.extract()?;
+                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
+                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
+                TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
+                    dp_view: req(d, "dp_view")?.extract()?,
+                    lse_view: req(d, "lse_view")?.extract()?,
+                    d_view: req(d, "d_view")?.extract()?,
+                    p_view: req(d, "p_view")?.extract()?,
+                    mask_view: opt_or(d, "mask_view", None)?,
+                    bias_view: opt_or(d, "bias_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                })
+            }
+            "rms_norm" => {
+                let eps: f32 = opt_or(d, "eps", 1e-6f32)?;
+                TileOpAttachment::Reduce(ReduceKind::RmsNorm {
+                    weight_view: opt_or(d, "weight_view", None)?,
+                    inv_view: opt_or(d, "inv_view", None)?,
+                    eps_bits: eps.to_bits(),
+                })
+            }
             "hook" => TileOpAttachment::Hook {
                 program_canonical: req(d, "program")?.extract()?,
             },
@@ -1004,16 +1044,14 @@ fn parse_op_attachments(
     Ok(out)
 }
 
-#[pyfunction]
-fn schedule_lower_tpu_mlir<'py>(
+fn lower_tpu_program_dict<'py>(
     py: Python<'py>,
-    schedule: &Bound<'_, PyDict>,
+    prog: &TiledProgram,
     target: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let (prog, _) = parse_tiled_program(schedule)?;
     let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
     let lowered = MosaicTpuLowerer
-        .lower_tiled(&prog, &sm)
+        .lower_tiled(prog, &sm)
         .map_err(|e| val_err(e.to_string()))?;
     let out = PyDict::new(py);
     out.set_item("mlir_text", lowered.mlir_text)?;
@@ -1023,6 +1061,92 @@ fn schedule_lower_tpu_mlir<'py>(
     out.set_item("mxu_tile", lowered.block_spec.mxu_tile)?;
     out.set_item("vreg_tile", lowered.block_spec.vreg_tile)?;
     Ok(out)
+}
+
+#[pyfunction]
+fn schedule_lower_tpu_mlir<'py>(
+    py: Python<'py>,
+    schedule: &Bound<'_, PyDict>,
+    target: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (prog, _) = parse_tiled_program(schedule)?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
+fn schedule_lower_tpu_flash_attention_bwd<'py>(
+    py: Python<'py>,
+    name: &str,
+    seq_q: u64,
+    seq_kv: u64,
+    head_dim: u64,
+    tile_q: u32,
+    tile_kv: u32,
+    dtype: &str,
+    target: &str,
+    scale: f32,
+    has_mask: bool,
+    has_bias: bool,
+    causal_group_x: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let remap = if causal_group_x > 0 {
+        GridRemap::CausalBandPartition {
+            group_x: causal_group_x,
+            longest_first: true,
+        }
+    } else {
+        GridRemap::Identity
+    };
+    let prog = rime_schedule::tile_graph::build_tiled_flash_attention_bwd_program(
+        name,
+        (seq_q, seq_kv, head_dim),
+        (tile_q, tile_kv),
+        dt,
+        MemorySpace::Vmem,
+        1,
+        remap,
+        scale,
+        has_mask,
+        has_bias,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, rows, cols, tile_rows, dtype, target, eps=1e-6, has_weight=true, has_residual=false, emit_inv_rms=false))]
+fn schedule_lower_tpu_row_norm<'py>(
+    py: Python<'py>,
+    name: &str,
+    rows: u64,
+    cols: u64,
+    tile_rows: u32,
+    dtype: &str,
+    target: &str,
+    eps: f32,
+    has_weight: bool,
+    has_residual: bool,
+    emit_inv_rms: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let prog = rime_schedule::tile_graph::build_tiled_row_norm_program(
+        name,
+        (rows, cols),
+        tile_rows,
+        dt,
+        MemorySpace::Vmem,
+        1,
+        eps,
+        has_weight,
+        has_residual,
+        emit_inv_rms,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
 }
 
 #[pyfunction]
@@ -1080,6 +1204,8 @@ pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
         schedule_wavefronts,
         schedule_fragment_swizzle,
         schedule_lower_tpu_mlir,
+        schedule_lower_tpu_flash_attention_bwd,
+        schedule_lower_tpu_row_norm,
     );
     Ok(())
 }

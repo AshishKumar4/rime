@@ -211,20 +211,76 @@ pub fn verify_tiled_tpu_program(
             ScheduleOp::Reduce { src, dst, .. } => {
                 require_vmem(*src)?;
                 require_vmem(*dst)?;
-                if let Some(TileOpAttachment::Reduce(
-                    rime_schedule::tile_graph::ReduceKind::OnlineSoftmax {
-                        p_view,
-                        sum_view,
-                        acc_view,
-                        ..
-                    },
-                )) = prog.op_attachments.get(&op_idx)
-                {
-                    require_vmem(*p_view)?;
-                    require_vmem(*sum_view)?;
-                    if let Some(av) = acc_view {
-                        require_vmem(*av)?;
+                match prog.op_attachments.get(&op_idx) {
+                    Some(TileOpAttachment::Reduce(
+                        rime_schedule::tile_graph::ReduceKind::OnlineSoftmax {
+                            p_view,
+                            sum_view,
+                            acc_view,
+                            ..
+                        },
+                    )) => {
+                        require_vmem(*p_view)?;
+                        require_vmem(*sum_view)?;
+                        if let Some(av) = acc_view {
+                            require_vmem(*av)?;
+                        }
                     }
+                    Some(TileOpAttachment::Reduce(
+                        rime_schedule::tile_graph::ReduceKind::SoftmaxBwdAccumD {
+                            dp_view,
+                            lse_view,
+                            mask_view,
+                            bias_view,
+                            ..
+                        },
+                    )) => {
+                        require_vmem(*dp_view)?;
+                        require_vmem(*lse_view)?;
+                        if let Some(mv) = mask_view {
+                            require_vmem(*mv)?;
+                        }
+                        if let Some(bv) = bias_view {
+                            require_vmem(*bv)?;
+                        }
+                    }
+                    Some(TileOpAttachment::Reduce(
+                        rime_schedule::tile_graph::ReduceKind::SoftmaxBwdGrad {
+                            dp_view,
+                            lse_view,
+                            d_view,
+                            p_view,
+                            mask_view,
+                            bias_view,
+                            ..
+                        },
+                    )) => {
+                        require_vmem(*dp_view)?;
+                        require_vmem(*lse_view)?;
+                        require_vmem(*d_view)?;
+                        require_vmem(*p_view)?;
+                        if let Some(mv) = mask_view {
+                            require_vmem(*mv)?;
+                        }
+                        if let Some(bv) = bias_view {
+                            require_vmem(*bv)?;
+                        }
+                    }
+                    Some(TileOpAttachment::Reduce(
+                        rime_schedule::tile_graph::ReduceKind::RmsNorm {
+                            weight_view,
+                            inv_view,
+                            ..
+                        },
+                    )) => {
+                        if let Some(wv) = weight_view {
+                            require_vmem(*wv)?;
+                        }
+                        if let Some(iv) = inv_view {
+                            require_vmem(*iv)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {
@@ -283,14 +339,15 @@ pub fn verify_tiled_tpu_program(
         });
     }
     for &vid in &tiled_report.reduce_add_outputs {
-        if let Some(tm) = prog.tile_maps.iter().find(|tm| tm.view_id == vid)
-            && tm
-                .mappings
+        if let Some(dv) = sched.views.iter().find(|v| v.id == vid)
+            && let Some(gshape) = tiled_report.global_shapes.get(&vid)
+            && gshape
                 .iter()
-                .any(|m| matches!(m.source, rime_schedule::tile_graph::TileIndexSource::Loop(_)))
+                .zip(&dv.shape)
+                .any(|(&gd, &td)| td == 0 || !gd.is_multiple_of(td))
         {
             return Err(TpuVerifyError::UnsupportedOp {
-                op: "loop-indexed DrainMode::ReduceAdd output on TPU",
+                op: "DrainMode::ReduceAdd HBM output shape must be divisible by tile shape on TPU",
             });
         }
     }
