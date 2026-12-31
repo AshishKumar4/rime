@@ -630,6 +630,8 @@ pub struct RingCopyPlan {
     pub slot: u32,
     pub src_byte_offset: u64,
     pub dst_slot_byte_offset: u64,
+    pub dst_view_slot_base: u64,
+    pub dst_view_byte_offset: u64,
     pub bytes: u64,
 }
 
@@ -1168,12 +1170,19 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         });
                     }
                     fill.active_view = Some(*dst);
-                    fill.view_start.entry(*dst).or_insert(slot_off);
+                    let view_slot_base = *fill.view_start.entry(*dst).or_insert(slot_off);
                     fill.view_written.insert(*dst, next_dst);
                     fill.cursor = next_slot;
                     plan.ring_copies.insert(op_idx, RingCopyPlan {
-                        src: *src, dst: *dst, ring: *rid, slot: *slot,
-                        src_byte_offset: src_off, dst_slot_byte_offset: slot_off, bytes: *bytes,
+                        src: *src,
+                        dst: *dst,
+                        ring: *rid,
+                        slot: *slot,
+                        src_byte_offset: src_off,
+                        dst_slot_byte_offset: slot_off,
+                        dst_view_slot_base: view_slot_base,
+                        dst_view_byte_offset: slot_off - view_slot_base,
+                        bytes: *bytes,
                     });
                 } else {
                     if *bytes != dv.bytes() {

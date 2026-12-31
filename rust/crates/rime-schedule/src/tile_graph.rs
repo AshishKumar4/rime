@@ -619,6 +619,7 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
     // referenced depths, and record per-(view, depth) maximum observed trip counts.
     let mut loop_stack: Vec<u64> = Vec::new();
     let mut view_loop_trips: BTreeMap<(BufferId, u32), u64> = BTreeMap::new();
+    let mut read_gmem_views: BTreeSet<BufferId> = BTreeSet::new();
     for (op_idx, op) in sched.ops.iter().enumerate() {
         match op {
             ScheduleOp::LoopStart { trip_count_hint, .. } => {
@@ -632,12 +633,20 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
             _ => {}
         }
         let mut refs: Vec<BufferId> = Vec::new();
+        let mut reads: Vec<BufferId> = Vec::new();
         match op {
-            ScheduleOp::AsyncCopy { src, dst, .. } => refs.extend([*src, *dst]),
+            ScheduleOp::AsyncCopy { src, dst, .. } => {
+                refs.extend([*src, *dst]);
+                reads.push(*src);
+            }
             ScheduleOp::GenericStore { dst, .. } => refs.push(*dst),
-            ScheduleOp::Product { lhs, rhs, acc, .. } => refs.extend([*lhs, *rhs, *acc]),
+            ScheduleOp::Product { lhs, rhs, acc, .. } => {
+                refs.extend([*lhs, *rhs, *acc]);
+                reads.extend([*lhs, *rhs]);
+            }
             ScheduleOp::Reduce { src, dst, .. } => {
                 refs.extend([*src, *dst]);
+                reads.push(*src);
                 if let Some(TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
                     p_view,
                     sum_view,
@@ -647,20 +656,34 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                 })) = prog.op_attachments.get(&op_idx)
                 {
                     refs.extend([*p_view, *sum_view]);
+                    reads.extend([*dst, *sum_view]);
                     if let Some(av) = acc_view {
                         refs.push(*av);
+                        reads.push(*av);
                     }
                     if let Some((kv_vid, _)) = kv_bounds_from {
                         refs.push(*kv_vid);
                     }
                 }
             }
-            ScheduleOp::ScanStep { state, input, output, .. } => refs.extend([*state, *input, *output]),
+            ScheduleOp::ScanStep { state, input, output, .. } => {
+                refs.extend([*state, *input, *output]);
+                reads.extend([*state, *input]);
+            }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 refs.extend(inputs.iter().copied());
+                reads.extend(inputs.iter().copied());
                 refs.push(*output);
             }
             _ => {}
+        }
+        for vid in reads {
+            if view_by_id
+                .get(&vid)
+                .is_some_and(|v| v.space == MemorySpace::Gmem)
+            {
+                read_gmem_views.insert(vid);
+            }
         }
         for vid in refs {
             if let Some(tm) = map_by_view.get(&vid) {
@@ -746,7 +769,10 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
             .iter()
             .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
         {
-            if reduce_add_outputs.contains(&v.id) && !non_reduce_add_outputs.contains(&v.id) {
+            if reduce_add_outputs.contains(&v.id)
+                && !non_reduce_add_outputs.contains(&v.id)
+                && !read_gmem_views.contains(&v.id)
+            {
                 continue;
             }
             let Some(tm) = map_by_view.get(&v.id) else {
@@ -1475,5 +1501,51 @@ mod tests {
             Err(TiledProgramError::InvalidAlias { output: 1, input: 0, .. })
         ));
         validate_tiled_program(&make_aliased(true, false)).expect("disjoint in-place alias valid");
+
+        // Multi-CTA split-K ReduceAdd output C read by Elementwise(inputs=[C]) -> disjoint D[split]
+        // within the same launch must be rejected (cross-CTA partial-reduction read hazard).
+        let mut sk_read = build_tiled_gemm_program(
+            "splitk_read_hazard",
+            (8, 8, 16),
+            (4, 4, 8),
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            GridRemap::Identity,
+            2,
+        )
+        .expect("split-K base valid");
+        let d_id = sk_read.schedule.views.len() as BufferId;
+        sk_read.schedule.views.push(TensorView::row_major(
+            d_id,
+            ScalarDType::F32,
+            vec![4, 4],
+            &["m", "n"],
+            MemorySpace::Gmem,
+            true,
+        ));
+        sk_read.tile_maps.push(ViewTileMap {
+            view_id: d_id,
+            global_shape: vec![8, 8, 2],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: 4 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 4 },
+                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+            ],
+        });
+        sk_read.schedule.views.last_mut().unwrap().shape = vec![4, 4, 1];
+        sk_read.schedule.views.last_mut().unwrap().axis_names = vec!["m".into(), "n".into(), "s".into()];
+        sk_read.schedule.views.last_mut().unwrap().major_to_minor = vec![0, 1, 2];
+        sk_read.schedule.ops.push(ScheduleOp::Elementwise {
+            inputs: vec![2],
+            output: d_id,
+            role: 0,
+            accurate_subnormal_lift: false,
+            fast_flush_approx: false,
+        });
+        assert!(matches!(
+            validate_tiled_program(&sk_read),
+            Err(TiledProgramError::OverlappingOutputTiles { view: 2, grid_axis: GridAxis::Z })
+        ));
     }
 }

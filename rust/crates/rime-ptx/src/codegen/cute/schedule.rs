@@ -1624,21 +1624,24 @@ pub fn lower_tiled_schedule(
                     let src_eb = u32::from(scalar_elem_bytes(src_v.dtype));
                     let dst_eb = u32::from(scalar_elem_bytes(dst_v.dtype));
                     let src_ring = consumer_ring_view_off.get(src).map(|&(_, _, off)| off);
-                    let (src_byte_off, dst_ring_slot_off) = if let Some(rid) = ring {
+                    let (src_byte_off, dst_ring_view_base, dst_view_byte_off) = if let Some(rid) = ring {
                         let cp = access_plan.ring_copies[&op_idx];
                         let (base, bps, _, _) = ring_smem[rid];
                         let s_off = u32::try_from(cp.src_byte_offset).map_err(|_| {
                             ScheduleLowerError::UnsupportedFeature("ring src offset exceeds u32".into())
                         })?;
-                        let d_off = u32::try_from(cp.dst_slot_byte_offset).map_err(|_| {
-                            ScheduleLowerError::UnsupportedFeature("ring dst offset exceeds u32".into())
+                        let d_base = u32::try_from(cp.dst_view_slot_base).map_err(|_| {
+                            ScheduleLowerError::UnsupportedFeature("ring dst view base exceeds u32".into())
                         })?;
-                        (s_off, Some(base + slot * bps + d_off))
+                        let d_rel = u32::try_from(cp.dst_view_byte_offset).map_err(|_| {
+                            ScheduleLowerError::UnsupportedFeature("ring dst rel offset exceeds u32".into())
+                        })?;
+                        (s_off, Some(base + slot * bps + d_base), d_rel)
                     } else {
                         if matches!(dst_st, ViewStorage::Smem { .. }) {
                             consumer_ring_view_off.remove(dst);
                         }
-                        (0u32, None)
+                        (0u32, None, 0u32)
                     };
                     emit_role_local_tid(&mut body, span, "%r_i");
                     if drain_mode == DrainMode::ReduceAdd {
@@ -1707,35 +1710,34 @@ pub fn lower_tiled_schedule(
                         } else {
                             body.push(format!("ld.{s_space}.u8 %r_row, [{s_addr}];"));
                         }
-                        if let Some(d_slot_off) = dst_ring_slot_off {
-                            body.push(format!("add.u32 %r_saddr, %r_smem, {d_slot_off};"));
-                            body.push("add.u32 %r_saddr, %r_saddr, %r_i;".into());
-                            body.push("st.shared.u8 [%r_saddr], %r_row;".into());
+                        if dst_view_byte_off > 0 {
+                            body.push(format!("add.u32 %r_k, %r_i, {dst_view_byte_off};"));
                         } else {
-                            if dst_eb > 1 {
-                                body.push(format!("div.u32 %r_idx, %r_i, {dst_eb};"));
-                                body.push(format!("rem.u32 %r_col, %r_i, {dst_eb};"));
+                            body.push("mov.u32 %r_k, %r_i;".into());
+                        }
+                        if dst_eb > 1 {
+                            body.push(format!("div.u32 %r_idx, %r_k, {dst_eb};"));
+                            body.push(format!("rem.u32 %r_col, %r_k, {dst_eb};"));
+                        } else {
+                            body.push("mov.u32 %r_idx, %r_k;".into());
+                        }
+                        let (dg, dp) = emit_view_elem_addr(
+                            &mut body, dst_v, dst_st, dst_ring_view_base, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        if dst_eb > 1 {
+                            if dg {
+                                body.push("cvt.u64.u32 %rd_off, %r_col;".into());
+                                body.push("add.u64 %rd_a, %rd_a, %rd_off;".into());
                             } else {
-                                body.push("mov.u32 %r_idx, %r_i;".into());
+                                body.push("add.u32 %r_saddr, %r_saddr, %r_col;".into());
                             }
-                            let (dg, dp) = emit_view_elem_addr(
-                                &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
-                            )?;
-                            if dst_eb > 1 {
-                                if dg {
-                                    body.push("cvt.u64.u32 %rd_off, %r_col;".into());
-                                    body.push("add.u64 %rd_a, %rd_a, %rd_off;".into());
-                                } else {
-                                    body.push("add.u32 %r_saddr, %r_saddr, %r_col;".into());
-                                }
-                            }
-                            let d_space = if dg { "global" } else { "shared" };
-                            let d_addr = if dg { "%rd_a" } else { "%r_saddr" };
-                            if dp {
-                                body.push(format!("@%p_inb st.{d_space}.u8 [{d_addr}], %r_row;"));
-                            } else {
-                                body.push(format!("st.{d_space}.u8 [{d_addr}], %r_row;"));
-                            }
+                        }
+                        let d_space = if dg { "global" } else { "shared" };
+                        let d_addr = if dg { "%rd_a" } else { "%r_saddr" };
+                        if dp {
+                            body.push(format!("@%p_inb st.{d_space}.u8 [{d_addr}], %r_row;"));
+                        } else {
+                            body.push(format!("st.{d_space}.u8 [{d_addr}], %r_row;"));
                         }
                         body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                         body.push(format!("bra {l_cp};"));
@@ -4421,5 +4423,81 @@ mod tests {
         let got_full: Vec<u32> = out_smr.buffers[2].chunks_exact(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(got_pfx, [raw_bits[0], raw_bits[1], raw_bits[2], raw_bits[3], raw_bits[8], raw_bits[9], raw_bits[10], raw_bits[11]]);
         assert_eq!(got_full, raw_bits);
+
+        // 9. Mapped column-major `2x2` A (`major_to_minor = [1, 0]`) split into two 8-byte ring
+        //    copies into a column-major SMEM ring view, multiplied by I -> must produce A (not A^T).
+        let mut col_a_gmem = TensorView::row_major(0, ScalarDType::F32, vec![2, 2], &["m", "k"], MemorySpace::Gmem, false);
+        col_a_gmem.major_to_minor = vec![1, 0];
+        let mut col_a_smem = TensorView::row_major(1, ScalarDType::F32, vec![2, 2], &["m", "k"], MemorySpace::Smem, false);
+        col_a_smem.major_to_minor = vec![1, 0];
+        let col_ring_prog = TiledProgram {
+            schedule: KernelSchedule {
+                name: "sched_mapped_colmajor_split_ring".into(),
+                family: KernelFamily::Gemm,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                views: vec![
+                    col_a_gmem,
+                    col_a_smem,
+                    TensorView::row_major(2, ScalarDType::F32, vec![2, 2], &["k", "n"], MemorySpace::Gmem, false),
+                    TensorView::row_major(3, ScalarDType::F32, vec![2, 2], &["m", "n"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![
+                    BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 2, track_tx_bytes: true },
+                    BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                ],
+                rings: vec![RingSpec {
+                    id: 0,
+                    space: MemorySpace::Smem,
+                    stages: 1,
+                    bytes_per_stage: 16,
+                    full_barrier: 0,
+                    empty_barrier: 1,
+                    producer_role: 0,
+                    consumer_role: 0,
+                }],
+                ops: vec![
+                    ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                    ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                    ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 8, masked_drain: false },
+                    ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 8, role: 0, multicast_mask: 0 },
+                    ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 8, masked_drain: false },
+                    ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 8, role: 0, multicast_mask: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                    ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                    ScheduleOp::Product { lhs: 1, rhs: 2, acc: 3, m: 2, n: 2, k: 2, cta_group: 1, role: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![ViewTileMap { view_id: 0, global_shape: vec![2, 2], mappings: vec![] }],
+            op_attachments: BTreeMap::new(),
+        };
+        let l_col = NvidiaPtxLowerer
+            .lower_tiled(&col_ring_prog, &TargetSm::Sm103a)
+            .expect("lower col-major split ring");
+        // Col-major A = [[1, 2], [3, 4]] stored physically as [1, 3, 2, 4]; A @ I must equal [1, 2, 3, 4].
+        let a_col_phys = [1.0f32, 3.0, 2.0, 4.0];
+        let eye2 = [1.0f32, 0.0, 0.0, 1.0];
+        let out_col = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_col.kernel.body.stmts().expect("parse col-major split ring"),
+            Some("smem_sched"),
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_col.smem_bytes,
+            &[("p_arg_0", ParamVal::Buf(0)), ("p_arg_1", ParamVal::Buf(1)), ("p_ret_0", ParamVal::Buf(2))],
+            vec![to_f32_bytes(&a_col_phys), to_f32_bytes(&eye2), vec![0u8; 16]],
+        )
+        .expect("run col-major split ring");
+        assert_eq!(read_f32s(&out_col.buffers[2]), [1.0, 2.0, 3.0, 4.0]);
     }
 }
