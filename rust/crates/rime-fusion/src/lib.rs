@@ -870,36 +870,86 @@ fn run_single_round(
     let mut dead_views_by_anchor: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
     let mut winning_tile_loops: Vec<WinningTileLoop> = Vec::new();
 
-    // 1. When no external `TileLoop` candidates compete (Stage 5 fast path & virtual rounds),
-    //    structural recognition of high-level attention/norm composites runs first so competing
-    //    fusion passes observe canonical composites. When external `TileLoop` candidates are
-    //    supplied (Stage 6 unified MILP), structural templates instead enter Step 2's MILP pool
-    //    alongside all other templates and tile-loops so neither greedily pre-commits.
-    if run_recognize && options.recognize_patterns && extra_candidates.is_empty() {
-        let rec_admit = |rep: &Replacement| -> bool {
-            let mut state = contracted.borrow_mut();
-            let Some(check) = state.check_replacement(graph, index, rep) else {
-                return false;
+    // 1. Structural recognition of high-level attention/norm composites runs first so competing
+    //    fusion passes (`rms_split_fusion`, `product_fusion`, `row_hook_fusion`, `boundary_fusion`)
+    //    observe canonical composites in Round 0. Any recognized composite overlapped by a caller
+    //    `TileLoop` candidate is held back for Step 2's MILP pool so neither greedily pre-commits;
+    //    uncontested attention/norm composites commit immediately in Step 1.
+    let extra_covered_nodes: HashSet<NodeId> = extra_candidates
+        .iter()
+        .filter(|e| e.kind == partition_milp::RegionKind::TileLoop)
+        .flat_map(|e| e.nodes.iter().chain(&e.dead_views).copied())
+        .collect();
+    let mut contested_attention_norms: Vec<(Replacement, Vec<Option<ValueId>>)> = Vec::new();
+    if run_recognize && options.recognize_patterns {
+        if extra_covered_nodes.is_empty() {
+            let rec_admit = |rep: &Replacement| -> bool {
+                let mut state = contracted.borrow_mut();
+                let Some(check) = state.check_replacement(graph, index, rep) else {
+                    return false;
+                };
+                if !admit_single(rep) {
+                    return false;
+                }
+                state.commit_replacement(graph, rep, check);
+                true
             };
-            if !admit_single(rep) {
-                return false;
+            for rec in recognize::recognize_stage(
+                recognize::RecognizeStage::AttentionAndNorms,
+                graph,
+                index,
+                target,
+                options,
+                &rec_admit,
+                &mut claimed,
+            ) {
+                if !rec.aux_real_vals.is_empty() {
+                    aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
+                }
+                replacements.push(rec.rep);
             }
-            state.commit_replacement(graph, rep, check);
-            true
-        };
-        for rec in recognize::recognize_stage(
-            recognize::RecognizeStage::AttentionAndNorms,
-            graph,
-            index,
-            target,
-            options,
-            &rec_admit,
-            &mut claimed,
-        ) {
-            if !rec.aux_real_vals.is_empty() {
-                aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
+        } else {
+            let mut local_claimed = claimed.clone();
+            let local_dag = RefCell::new(contracted.borrow().clone());
+            let local_admit = |rep: &Replacement| -> bool {
+                let mut state = local_dag.borrow_mut();
+                let Some(check) = state.check_replacement(graph, index, rep) else {
+                    return false;
+                };
+                if !admit_single(rep) {
+                    return false;
+                }
+                state.commit_replacement(graph, rep, check);
+                true
+            };
+            for rec in recognize::recognize_stage(
+                recognize::RecognizeStage::AttentionAndNorms,
+                graph,
+                index,
+                target,
+                options,
+                &local_admit,
+                &mut local_claimed,
+            ) {
+                let overlaps_extra = rec
+                    .rep
+                    .replaced_nodes
+                    .iter()
+                    .any(|n| extra_covered_nodes.contains(n));
+                if !overlaps_extra {
+                    let mut state = contracted.borrow_mut();
+                    if let Some(check) = state.check_replacement(graph, index, &rec.rep) {
+                        state.commit_replacement(graph, &rec.rep, check);
+                        claimed.extend(rec.rep.replaced_nodes.iter().copied());
+                        if !rec.aux_real_vals.is_empty() {
+                            aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
+                        }
+                        replacements.push(rec.rep);
+                        continue;
+                    }
+                }
+                contested_attention_norms.push((rec.rep, rec.aux_real_vals));
             }
-            replacements.push(rec.rep);
         }
     }
 
@@ -1114,21 +1164,8 @@ fn run_single_round(
     };
     let no_aux = |reps: Vec<Replacement>| reps.into_iter().map(|r| (r, Vec::new())).collect();
 
-    if run_recognize && options.recognize_patterns && !extra_candidates.is_empty() {
-        collect_pass(&|a, lc| {
-            recognize::recognize_stage(
-                recognize::RecognizeStage::AttentionAndNorms,
-                graph,
-                index,
-                target,
-                options,
-                a,
-                lc,
-            )
-            .into_iter()
-            .map(|rec| (rec.rep, rec.aux_real_vals))
-            .collect()
-        });
+    for (rep, aux) in contested_attention_norms {
+        push_single(rep, aux, &mut seen_single_keys, &mut candidates, &mut payloads);
     }
     if options.fuse_products || options.fuse_row_hooks {
         collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_producer_boundaries(graph, index, target, a, lc)));
@@ -1151,15 +1188,46 @@ fn run_single_round(
                 .collect()
         });
     }
-    // Validate external `TileLoop` candidates before constructing synthetic supernodes, retaining
-    // all-or-none external `atomic_group` semantics and remapping external group IDs cleanly past
-    // internal template group IDs (`1..=proposed_groups.len()`) so caller groups never collide.
+    // Only admit external `TileLoop` candidates that actually compete with (overlap) at least one
+    // template candidate in this round (including full external atomic groups whenever any member
+    // overlaps a template). Non-overlapping `TileLoop`s have no template competition to arbitrate
+    // and must NOT lock unrelated ops out of downstream Round 1+ template fusion, simplification,
+    // or loop fusion.
+    let template_covered_nodes: HashSet<NodeId> = candidates
+        .iter()
+        .flat_map(|c| c.nodes.iter().chain(&c.dead_views).copied())
+        .collect();
+    let contested_ext_groups: HashSet<u32> = extra_candidates
+        .iter()
+        .filter_map(|e| {
+            let g = e.atomic_group?;
+            (e.kind == partition_milp::RegionKind::TileLoop
+                && e.nodes
+                    .iter()
+                    .chain(&e.dead_views)
+                    .any(|n| template_covered_nodes.contains(n)))
+            .then_some(g)
+        })
+        .collect();
     let mut prepared_extras: Vec<(&partition_milp::FusedRegionCandidate, Option<Replacement>)> =
-        Vec::with_capacity(extra_candidates.len());
+        Vec::new();
     let mut invalid_ext_groups: HashSet<u32> = HashSet::new();
     for extra in extra_candidates {
-        let valid_rep = if extra.kind == partition_milp::RegionKind::TileLoop
-            && !extra.nodes.iter().chain(&extra.dead_views).any(|n| claimed.contains(n))
+        if extra.kind != partition_milp::RegionKind::TileLoop {
+            continue;
+        }
+        let competes = extra
+            .atomic_group
+            .is_some_and(|g| contested_ext_groups.contains(&g))
+            || extra
+                .nodes
+                .iter()
+                .chain(&extra.dead_views)
+                .any(|n| template_covered_nodes.contains(n));
+        if !competes {
+            continue;
+        }
+        let valid_rep = if !extra.nodes.iter().chain(&extra.dead_views).any(|n| claimed.contains(n))
         {
             synthetic_tile_loop_rep(graph, index, extra)
         } else {
