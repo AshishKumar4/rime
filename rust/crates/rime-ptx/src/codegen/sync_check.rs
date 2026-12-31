@@ -1082,8 +1082,8 @@ fn synchronizes(inst: &PtxInst) -> bool {
         || matches!(
             inst,
             PtxInst::BarWarpSync { .. }
-                | PtxInst::ClusterArrive
-                | PtxInst::ClusterWait
+                | PtxInst::ClusterArrive { .. }
+                | PtxInst::ClusterWait { .. }
                 | PtxInst::MapaCluster { .. }
                 | PtxInst::WgmmaFence
                 | PtxInst::WgmmaCommit

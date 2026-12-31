@@ -511,7 +511,6 @@ struct WasAPrologueCfg<'a> {
 
 fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>) {
     let cta_group = cfg.cta_group;
-    let cta_mod = if cta_group == 2 { "cta_group::2" } else { "cta_group::1" };
     let ep_arrivals = 4 * cta_group;
     body.push(cfg.banner.to_string());
     if cfg.uses_pdl {
@@ -547,7 +546,7 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     }
 
     crate::codegen::gemm::ring::emit_tcgen05_tmem_alloc_and_mbar_start(
-        body, cta_mod, cfg.tmem_columns,
+        body, cta_group, "%r_taddr", cfg.tmem_columns,
     );
     for s in 0..cfg.stages {
         let f_off = cfg.full_bars_off + s * 8;

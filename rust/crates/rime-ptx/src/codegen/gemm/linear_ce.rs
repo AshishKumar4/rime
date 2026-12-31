@@ -35,7 +35,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, emit_mma_sync_quad, emit_pdl_consumer_exit,
     emit_stage_rowmajor_tile_to_smem,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
+    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
     tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;

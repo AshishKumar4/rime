@@ -1092,8 +1092,8 @@ pub enum PtxInst<R = Reg> {
     MbarInitFence,
     /// `mapa.shared::cluster.{u64,u32}`: this CTA's shared address as seen in cluster peer `cta`.
     MapaCluster { dst: R, addr: Operand<R>, cta: Operand<R>, bits64: bool },
-    ClusterArrive,
-    ClusterWait,
+    ClusterArrive { aligned: bool },
+    ClusterWait { aligned: bool },
     // --- asynchronous copies ------------------------------------------------------------------
     /// Tiled TMA load of the copy box at `coords` (innermost first) into the shared memory at `dst` and onto the
     /// barrier at `bar` of its own CTA, or of every CTA of its cluster that `peers` names (`.multicast::cluster`, a mask
@@ -1341,8 +1341,8 @@ impl<R> PtxInst<R> {
                 let (addr, cta) = (addr.map(f), cta.map(f));
                 PtxInst::MapaCluster { dst: f(Def, dst), addr, cta, bits64: *bits64 }
             }
-            Self::ClusterArrive => PtxInst::ClusterArrive,
-            Self::ClusterWait => PtxInst::ClusterWait,
+            Self::ClusterArrive { aligned } => PtxInst::ClusterArrive { aligned: *aligned },
+            Self::ClusterWait { aligned } => PtxInst::ClusterWait { aligned: *aligned },
             Self::TmaLoad { dst, map, coords, bar, peers, cta_group_2, gather4 } => PtxInst::TmaLoad {
                 dst: dst.map(f),
                 map: f(Use, map),
@@ -1530,8 +1530,8 @@ impl<R> PtxInst<R> {
             | Self::BarSync { .. }
             | Self::ProxyFence { .. }
             | Self::MbarInitFence
-            | Self::ClusterArrive
-            | Self::ClusterWait
+            | Self::ClusterArrive { .. }
+            | Self::ClusterWait { .. }
             | Self::CpAsyncCommit
             | Self::CpAsyncWait { .. }
             | Self::BulkCommit
@@ -1612,8 +1612,8 @@ impl<R> PtxInst<R> {
                 | Self::LdMatrix { .. }
                 | Self::StMatrix { .. }
                 | Self::MmaSync { .. }
-                | Self::ClusterArrive
-                | Self::ClusterWait
+                | Self::ClusterArrive { .. }
+                | Self::ClusterWait { .. }
                 | Self::WgmmaFence
                 | Self::WgmmaMma { .. }
                 | Self::WgmmaCommit
@@ -1705,8 +1705,10 @@ impl<R> PtxInst<R> {
             Self::MbarInitFence => "fence.mbarrier_init.release.cluster".into(),
             Self::MapaCluster { bits64: true, .. } => "mapa.shared::cluster.u64".into(),
             Self::MapaCluster { bits64: false, .. } => "mapa.shared::cluster.u32".into(),
-            Self::ClusterArrive => "barrier.cluster.arrive.release.aligned".into(),
-            Self::ClusterWait => "barrier.cluster.wait.acquire.aligned".into(),
+            Self::ClusterArrive { aligned: true } => "barrier.cluster.arrive.release.aligned".into(),
+            Self::ClusterArrive { aligned: false } => "barrier.cluster.arrive.release".into(),
+            Self::ClusterWait { aligned: true } => "barrier.cluster.wait.acquire.aligned".into(),
+            Self::ClusterWait { aligned: false } => "barrier.cluster.wait.acquire".into(),
             Self::TmaLoad { coords, peers, cta_group_2, gather4, .. } => {
                 let dim = if *gather4 { 2 } else { coords.len() };
                 let mcast = if peers.is_some() { ".multicast::cluster" } else { "" };
@@ -1938,8 +1940,8 @@ impl<R: Display> Display for PtxInst<R> {
             Self::Bra { target } => write!(f, " {target}"),
             Self::ProxyFence { .. }
             | Self::MbarInitFence
-            | Self::ClusterArrive
-            | Self::ClusterWait
+            | Self::ClusterArrive { .. }
+            | Self::ClusterWait { .. }
             | Self::CpAsyncCommit
             | Self::BulkCommit
             | Self::WgmmaFence
@@ -2523,8 +2525,10 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             cta: args.operand()?,
             bits64: false,
         }),
-        (_, "barrier.cluster.arrive.release.aligned") => Some(PtxInst::ClusterArrive),
-        (_, "barrier.cluster.wait.acquire.aligned") => Some(PtxInst::ClusterWait),
+        (_, "barrier.cluster.arrive.release.aligned") => Some(PtxInst::ClusterArrive { aligned: true }),
+        (_, "barrier.cluster.arrive.release") => Some(PtxInst::ClusterArrive { aligned: false }),
+        (_, "barrier.cluster.wait.acquire.aligned") => Some(PtxInst::ClusterWait { aligned: true }),
+        (_, "barrier.cluster.wait.acquire") => Some(PtxInst::ClusterWait { aligned: false }),
         (_, "cp.async.commit_group") => Some(PtxInst::CpAsyncCommit),
         (_, "cp.async.wait_group") => Some(PtxInst::CpAsyncWait { pending: args.count()? }),
         (_, "cp.async.mbarrier.arrive.shared::cta.b64") => {

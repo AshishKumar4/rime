@@ -270,7 +270,7 @@ pub(crate) fn emit_split_ring(
         body.push(format!("setp.lt.u32 %p_ring_skip, %r_kidx, {};", ring.stages));
         body.push("@%p_ring_skip bra L_STAGE_FREE;".into());
         let free_bar = emit_free_bar(body, staging, "%r_mma_bar");
-        let free_scope = if staging.waits_for_slots() { "cta" } else { scope };
+        let free_scope = if staging.waits_for_slots() { Scope::Cta } else { scope };
         emit_spin(body, "L_SPIN_FREE", free_bar, "%r_par", free_scope);
         body.push("L_STAGE_FREE:".into());
     }

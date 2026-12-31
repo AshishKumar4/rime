@@ -34,7 +34,7 @@ use crate::codegen::gemm::epilogue::{
     emit_epilogue_load_f32, emit_epilogue_store_f32, emit_mma_sync_quad, emit_pdl_consumer_exit,
     emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
     epilogue_side_elem_bytes, legalize_gemm_aux_request, legalize_gemm_isa_request,
-    smem_offset_expr, spec_ring_bar_offsets, tcgen05_tile_spec,
+    smem_offset_expr, tcgen05_tile_spec,
 };
 use crate::codegen::gemm::plan::{
     BatchedSplitPolicy, GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan,

@@ -1256,20 +1256,15 @@ pub(crate) fn emit_tcgen05_cta_group2_rank_mask(body: &mut Vec<String>) {
     body.push("cvt.u16.u32 %rh0, %r_mask;".into());
 }
 
-/// Allocates `tmem_columns` of Blackwell TMEM on Warp 0 (`cta_mod`) and opens the thread-0
-/// mbarrier initialization block (`L_AFTER_MBAR`).
+/// Allocate TMEM in warp zero before thread zero initializes the barriers.
 pub(crate) fn emit_tcgen05_tmem_alloc_and_mbar_start(
     body: &mut Vec<String>,
-    cta_mod: &str,
+    cta_group: u32,
+    slot: &str,
     tmem_columns: u32,
 ) {
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_taddr], {tmem_columns};"
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
+    cute::emit_tmem_alloc(body, cta_group, "%p_w0", "L_AFTER_ALLOC", slot, tmem_columns);
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
 }
@@ -3203,8 +3198,7 @@ fn emit_ring_post_init_sync_and_const_fp4(
     if cta_group == 2 {
         body.push("fence.mbarrier_init.release.cluster;".into());
         body.push("tcgen05.fence::before_thread_sync;".into());
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
+        cute::emit_cluster_barrier(body);
     } else {
         body.push("tcgen05.fence::before_thread_sync;".into());
         body.push("bar.sync 0;".into());
@@ -3642,6 +3636,21 @@ fn emit_next_turn(body: &mut Vec<String>, turns: u32) {
     }
 }
 
+/// Both roles reach the same barrier phase. A split register file
+/// requires separate exit blocks, so neither can promise a common PC.
+fn emit_ring_rejoin(body: &mut Vec<String>, cluster: bool, disjoint: bool) {
+    body.push("tcgen05.fence::before_thread_sync;".into());
+    match (cluster, disjoint) {
+        (true, true) => {
+            body.push("barrier.cluster.arrive.release;".into());
+            body.push("barrier.cluster.wait.acquire;".into());
+        }
+        (true, false) => cute::emit_cluster_barrier(body),
+        (false, true) => body.push("barrier.sync 0;".into()),
+        (false, false) => cute::emit_bar_sync(body, 0),
+    }
+}
+
 fn emit_ring_rejoin_dealloc(
     body: &mut Vec<String>,
     cluster_sync: bool,
@@ -3651,15 +3660,7 @@ fn emit_ring_rejoin_dealloc(
     taddr_off: u32,
 ) {
     body.push("L_REJOIN:".into());
-    body.push("tcgen05.fence::before_thread_sync;".into());
-    if cluster_sync {
-        body.push("barrier.cluster.arrive.release.aligned;".into());
-        body.push("barrier.cluster.wait.acquire.aligned;".into());
-    } else if disjoint_cta_bar {
-        body.push("barrier.sync 0;".into());
-    } else {
-        body.push("bar.sync 0;".into());
-    }
+    emit_ring_rejoin(body, cluster_sync, disjoint_cta_bar);
     body.push("mov.u32 %r_tmp, %tid.x;".into());
     body.push("setp.lt.u32 %p_w0, %r_tmp, 32;".into());
     body.push("@!%p_w0 bra L_EXIT;".into());
@@ -4056,16 +4057,9 @@ fn build_ws_tcgen05_kernel(
         emit_tcgen05_cta_group2_rank_mask(&mut body);
     }
 
-    // 1. Allocate TMEM once (warp 0 of each CTA) and initialize all ring mbarriers (thread 0).
-    body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
+    // The slot address dies immediately after allocation.
     body.push(format!("add.u32 %r_bar, %r_smem, {taddr_off};"));
-    body.push(format!(
-        "tcgen05.alloc.{cta_mod}.sync.aligned.shared::cta.b32 [%r_bar], {};",
-        plan.tmem_columns
-    ));
-    body.push(format!("tcgen05.relinquish_alloc_permit.{cta_mod}.sync.aligned;"));
-    body.push("L_AFTER_ALLOC:".into());
+    emit_tcgen05_tmem_alloc_and_mbar_start(&mut body, cta_group, "%r_bar", plan.tmem_columns);
 
     // Warps 6..7: a thread arrives once its own copies are there, and once for what it wrote itself. Where all they do
     // is write scales, a lane of each arrives for its warp.
@@ -4078,8 +4072,6 @@ fn build_ws_tcgen05_kernel(
         0
     };
     let full_arrivals = u32::from(has_tma_producer) + aux_arrivals;
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-    body.push("@!%p_t0 bra L_AFTER_MBAR;".into());
     staging.emit_bars(&mut body, "%r_smem", raw_bars_off);
     for s in 0..stages {
         let off = s * 8;
@@ -5629,13 +5621,7 @@ fn build_ws_tcgen05_kernel(
     body.push("ret;".into());
     if use_setmaxnreg {
         body.push("L_REJOIN_PROD:".into());
-        body.push("tcgen05.fence::before_thread_sync;".into());
-        if cta_group == 2 {
-            body.push("barrier.cluster.arrive.release.aligned;".into());
-            body.push("barrier.cluster.wait.acquire.aligned;".into());
-        } else {
-            body.push("barrier.sync 0;".into());
-        }
+        emit_ring_rejoin(&mut body, cta_group == 2, true);
         if req.uses_pdl {
             body.push("barrier.sync 0;".into());
             body.push("griddepcontrol.launch_dependents;".into());
@@ -6271,7 +6257,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     }
 
     // 1. Allocate TMEM & initialize mbarriers (`full_bars` arrived by warps 6 & 7: `full_arrivals`).
-    emit_tcgen05_tmem_alloc_and_mbar_start(&mut body, cta_mod, plan.tmem_columns);
+    emit_tcgen05_tmem_alloc_and_mbar_start(&mut body, cta_group, "%r_taddr", plan.tmem_columns);
     for s in 0..stages {
         let off = s * 8;
         body.push(format!("mbarrier.init.shared::cta.b64 [%r_full_bars + {off}], {full_arrivals};"));

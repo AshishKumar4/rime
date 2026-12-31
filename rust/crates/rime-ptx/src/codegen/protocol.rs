@@ -3245,7 +3245,7 @@ mod tests {
                 *peers = Some(Operand::Imm(Imm::Dec(mask)));
             }
         }
-        const IS_CLUSTER_WAIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ClusterWait);
+        const IS_CLUSTER_WAIT: fn(&PtxInst) -> bool = |i| matches!(i, PtxInst::ClusterWait { .. });
         rejects(
             TargetSm::Sm100a,
             2,
@@ -3268,7 +3268,19 @@ mod tests {
                     .expect("expected cluster full-stage wait before first tcgen05.mma");
                     s.drain(full_wait..full_wait + 2);
                 }),
-                ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
+                ("tensor memory is freed under the peer", |s| {
+                    // Register-specialized producers retire through a different
+                    // block. Remove the wait that orders the actual deallocation.
+                    let dealloc = all(s, |i| matches!(i, PtxInst::Tcgen05Dealloc { .. }))[0];
+                    let wait = all(&s[..dealloc], IS_CLUSTER_WAIT).pop().unwrap();
+                    s.remove(wait);
+                }),
+                ("only one role uses an aligned cluster exit", |s| {
+                    let at = all(s, IS_CLUSTER_WAIT).pop().unwrap();
+                    if let Some(PtxInst::ClusterWait { aligned }) = inst_mut(&mut s[at]) {
+                        *aligned = true;
+                    }
+                }),
                 ("the pair allocates before both its CTAs run", |s| drop_first(s, IS_CLUSTER_WAIT)),
             ],
         );

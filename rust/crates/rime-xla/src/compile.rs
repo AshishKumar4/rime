@@ -1163,8 +1163,10 @@ mod tests {
             Some(PlanDescription {
                 family: "gemm",
                 arithmetic: Some("f32"),
-                fused: Some(false),
-                parts: Vec::new(),
+                // The partial sum reads selected rows. Activation belongs
+                // to the merge, so only the gather is fused here.
+                fused: Some(true),
+                parts: vec!["gather_rows"],
             })
         );
         let mut bad_gemv = Stage4GemmPlan::decode(&vec_gemv).unwrap();

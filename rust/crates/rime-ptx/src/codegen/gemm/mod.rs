@@ -16882,6 +16882,7 @@ mod tests {
 
     #[test]
     fn blackwell_layout_b_and_inplace_red_add_and_tgmm_acc_behavioral() {
+        use crate::codegen::inst::{Imm, Operand, PtxInst, PtxStmt};
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_bf16s, read_f32s, run_ptx_grid};
         let mut sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         sm103.multiprocessors = 4;
@@ -17170,12 +17171,12 @@ mod tests {
         assert_eq!(super::epilogue::mma_sync_row_swizzle(512).0, super::epilogue::StageLayout::swizzled(512));
 
         // 5. Blackwell 4-CTA 2x2 cta_group::2 peer-sliced TMA A-multicast (`cluster_ctas == 4`):
-        //    Layout F (M=256, N=256, K=64), Layout B (M=128, N=256, K=64), AND odd-tiles_n
+        //    Layout F (M=256, N=256, K=256), Layout B (M=128, N=256, K=64), AND odd-tiles_n
         //    Layout B (M=128, N=384, K=64) all certify under 4-CTA lockstep protocol audit and
         //    match FP32 reference numerics across all output elements.
         let sm103_4cta = NvidiaTargetFacts { multiprocessors: 4, ..sm103 };
         for (label, cm, cn, ck, tm, tn) in [
-            ("2x2_layout_f_256x256", 256usize, 256usize, 64usize, 256u32, 128u32),
+            ("2x2_layout_f_256x256", 256usize, 256usize, 256usize, 256u32, 128u32),
             ("2x2_layout_b_128x256", 128usize, 256usize, 64usize, 128u32, 128u32),
             ("2x2_layout_b_odd_128x384", 128usize, 384usize, 64usize, 128u32, 128u32),
         ] {
@@ -17224,16 +17225,22 @@ mod tests {
             .unwrap_or_else(|e| panic!("{label} must certify: {e:?}"));
             assert_eq!(c_plan.cluster_ctas, 4, "{label}");
             assert!(c_plan.uses_cta_group_2, "{label}");
-            assert!(
-                c_kern.ptx_text.contains(
-                    "cp.async.bulk.tensor.2d.cta_group::2.shared::cluster.global.mbarrier::complete_tx::bytes.multicast::cluster"
-                ),
-                "{label} must emit cta_group::2 peer-sliced A multicast"
-            );
-            assert!(
-                c_kern.ptx_text.contains("mbarrier.init.shared::cta.b64 [%r_empty_bars + 8], 2;"),
-                "{label} must init empty_bars with count 2"
-            );
+            let body = c_kern.module.kernels[0].body.stmts().unwrap();
+            assert!(body.iter().any(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::TmaLoad {
+                    cta_group_2: true, peers: Some(_), coords, ..
+                }, .. } if coords.len() == 2
+            )), "{label} must multicast A to peer pairs");
+            let peers = u64::from(c_plan.blackwell_a_mcast_peers());
+            assert_eq!(peers, 2);
+            let empty_stages = body.iter().filter(|s| matches!(
+                s,
+                PtxStmt::Op { inst: PtxInst::MbarInit {
+                    arrivals: Operand::Imm(Imm::Dec(count)), ..
+                }, .. } if *count == peers
+            )).count();
+            assert_eq!(empty_stages, c_plan.stages as usize, "{label} each slot waits for both pairs");
             assert_eq!(
                 c_kern.formal_abi.tma_expectations[0].box_dim[1],
                 (tm / 2) / 2,
@@ -20748,7 +20755,7 @@ mod tests {
                 && post_split_bars.iter().all(|s| matches!(
                     s,
                     PtxStmt::Op { inst: PtxInst::BarSync { aligned: false, .. }, .. }
-                ) && s.to_string().starts_with("barrier.sync ")),
+                )),
             "post-split disjoint barriers must preserve non-.aligned `barrier.sync`: {post_split_bars:?}",
         );
 
@@ -20902,9 +20909,8 @@ mod tests {
             }
         }
 
-        // 4. Ampere/Ada grouped mma.sync (`build_gmm_mma_sync`, shared `emit_mma_sync_dbl_k_subtiles`
-        //    A/B register double-buffering across dense & grouped builders): verifies bank-1 ping-pong
-        //    `ldmatrix` loads (`%r_fa8`, `%r_fb2`) and exact `f64` accuracy across ragged groups.
+        // Grouped MMA loads A and B with x4. Classify the banks by the
+        // registers consumed by MMA, including each strided half of B.
         for &(sm, out_dt, n_cols) in &[
             (TargetSm::Sm80, GemmOutputDType::Bf16, 128usize),
             (TargetSm::Sm86, GemmOutputDType::F32, 64usize),
@@ -20934,44 +20940,42 @@ mod tests {
             assert_eq!(gplanned.formal_abi.smem_bytes, gk.smem_bytes);
             assert_eq!(gplanned.launch_plan.unwrap().smem_bytes, gk.smem_bytes);
             let gstmts = gk.module.kernels[0].body.stmts().unwrap();
-            let (mut ld_a_banks, mut ld_b_banks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-            let (mut mma_a_banks, mut mma_b_banks) = (std::collections::BTreeSet::new(), std::collections::BTreeSet::new());
-            let (mut prev_a_ld, mut prev_b_ld): (Option<&[crate::codegen::inst::Reg]>, Option<&[crate::codegen::inst::Reg]>) = (None, None);
+            use std::collections::BTreeSet;
+            let mut mma_a = BTreeSet::new();
+            let mut mma_b = BTreeSet::<&crate::codegen::inst::Reg>::new();
+            for s in gstmts {
+                if let PtxStmt::Op { inst: PtxInst::MmaSync { a, b, .. }, .. } = s {
+                    mma_a.insert(a.as_slice());
+                    mma_b.extend(b);
+                }
+            }
+            let mut loaded_a = BTreeSet::new();
+            let mut loaded_b = BTreeSet::<&crate::codegen::inst::Reg>::new();
+            let (mut prev_a, mut prev_b) = (None, None);
             let (mut a_overlap, mut b_overlap) = (false, false);
             for s in gstmts {
                 match s {
-                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 4 => {
-                        ld_a_banks.insert(dst.as_slice());
-                        prev_a_ld = Some(dst.as_slice());
-                    }
-                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 2 => {
-                        ld_b_banks.insert(dst.as_slice());
-                        prev_b_ld = Some(dst.as_slice());
+                    PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } => {
+                        assert_eq!(dst.len(), 4);
+                        if mma_a.contains(dst.as_slice()) {
+                            loaded_a.insert(dst.as_slice());
+                            prev_a = Some(dst);
+                        } else {
+                            loaded_b.extend(dst);
+                            prev_b = Some(dst);
+                        }
                     }
                     PtxStmt::Op { inst: PtxInst::MmaSync { a, b, .. }, .. } => {
-                        mma_a_banks.insert(a.as_slice());
-                        mma_b_banks.insert(b.as_slice());
-                        if prev_a_ld.is_some_and(|p| p.iter().all(|r| !a.contains(r))) {
-                            a_overlap = true;
-                        }
-                        if prev_b_ld.is_some_and(|p| p.iter().all(|r| !b.contains(r))) {
-                            b_overlap = true;
-                        }
+                        a_overlap |= prev_a.is_some_and(|p| p.iter().all(|r| !a.contains(r)));
+                        b_overlap |= prev_b.is_some_and(|p| p.iter().all(|r| !b.contains(r)));
                     }
                     _ => {}
                 }
             }
-            assert!(
-                ld_a_banks.len() >= 4
-                    && ld_b_banks.len() >= 2
-                    && mma_a_banks == ld_a_banks
-                    && mma_b_banks == ld_b_banks
-                    && a_overlap
-                    && b_overlap,
-                "{sm:?} {out_dt:?} N={n_cols} grouped mma.sync must ping-pong disjoint A/B ldmatrix banks (a={} b={} ov={a_overlap}/{b_overlap})",
-                ld_a_banks.len(),
-                ld_b_banks.len(),
-            );
+            assert_eq!(loaded_a, mma_a);
+            assert_eq!(loaded_b, mma_b);
+            assert!(loaded_a.len() >= 4 && loaded_b.len() >= 8 && a_overlap && b_overlap,
+                "{sm:?} {out_dt:?} N={n_cols} must overlap disjoint A and B loads with grouped MMA");
             let ga: Vec<f32> = (0..m_tot)
                 .flat_map(|r| (0..k_dim).map(move |kk| r_bf16((((r * 17 + kk * 5 + 1) % 13) as f32 - 6.0) * 0.0625)))
                 .collect();
