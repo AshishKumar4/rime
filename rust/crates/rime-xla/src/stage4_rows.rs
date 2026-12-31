@@ -26,29 +26,34 @@ use rime_ptx::codegen::rows::scan::{
 };
 use rime_ptx::codegen::rows::{
     BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, ChunkedPrefixScanSpec,
-    CollapsedHookOut, CollapsedHooks, GateActivation, GateForm, GatedReadHooks, GatedReadSpec,
-    GatherRowKind,
-    GatherRowSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions,
-    MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PlannedRowKernel,
-    PrefixScanOp, ResidualMode, RouterGroupScore, RouterOptions, RouterScore, RouterSpec,
-    RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
-    RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec,
-    RowSpecError, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec,
-    emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx_with_mode,
-    emit_gated_read_ptx_with_facts, emit_gather_row_ptx_with_facts,
+    CollapsedHookOut, CollapsedHooks, CrossPassBlendSpec, DepthReadSpec, ExpertOrderSpec,
+    GateActivation, GateForm, GatedReadHooks, GatedReadSpec, GatherRowKind, GatherRowSpec,
+    L2ClipSpec, MhcCollapsedNormSpec, MhcCollapsedOptions, MhcStreamMixOptions, MhcStreamMixSpec,
+    MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PagedKvWriteSpec, PairRmsNormSpec,
+    PlannedRowKernel, PrefixScanOp, ResidualMode, RouterGroupScore, RouterOptions, RouterScore,
+    RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowMapOut, RowMapSpec, RowNormEpilogue,
+    RowNormKind, RowNormOperands, RowNormPriceOpts, RowNormSpec, RowSpecError, SinkhornSpec,
+    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, cross_pass_blend_layout,
+    depth_read_layout, emit_block_quantize_ptx_with_options,
+    emit_chunked_prefix_scan_ptx_with_mode, emit_cross_pass_blend_ptx_with_facts,
+    emit_depth_read_ptx_with_facts, emit_expert_order_ptx_with_facts,
+    emit_gated_read_ptx_with_facts, emit_gather_row_ptx_with_facts, emit_l2_clip_ptx_with_facts,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
-    emit_mixed_sources_ptx_with_options, emit_router_ptx_with_options,
-    emit_row_chain_ptx_with_facts,
+    emit_mixed_sources_ptx_with_options, emit_paged_kv_write_ptx_with_facts,
+    emit_pair_rms_norm_ptx_with_facts, emit_router_ptx_with_options, emit_row_chain_ptx_with_facts,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_facts, emit_swiglu_ptx_with_facts,
-    emit_top_k_mask_ptx_with_facts, parse_row_chain_ops, plan_block_quantize_with_options,
-    plan_chunked_prefix_scan_with_mode, plan_gated_read_with_facts, plan_gather_row_with_facts,
-    plan_mhc_collapsed_norm_with_options, plan_mhc_stream_mix_with_options,
-    plan_mixed_sources_with_options, plan_router_with_options, plan_row_chain_with_facts,
-    plan_row_map_with_facts, plan_row_norm_bwd_with_operands, plan_row_norm_fwd_with_operands,
-    row_map_price_opts,
-    plan_sinkhorn_with_facts, plan_swiglu_with_facts, plan_top_k_mask_with_facts,
-    validate_row_chain_ops, validate_row_chain_spec,
+    emit_top_k_mask_ptx_with_facts, expert_order_layout, l2_clip_layout, paged_kv_write_layout,
+    pair_rms_norm_layout, parse_row_chain_ops, plan_block_quantize_with_options,
+    plan_chunked_prefix_scan_with_mode, plan_cross_pass_blend_with_facts,
+    plan_depth_read_with_facts, plan_expert_order_with_facts, plan_gated_read_with_facts,
+    plan_gather_row_with_facts, plan_l2_clip_with_facts, plan_mhc_collapsed_norm_with_options,
+    plan_mhc_stream_mix_with_options, plan_mixed_sources_with_options,
+    plan_paged_kv_write_with_facts, plan_pair_rms_norm_with_facts, plan_router_with_options,
+    plan_row_chain_with_facts, plan_row_map_with_facts, plan_row_norm_bwd_with_operands,
+    plan_row_norm_fwd_with_operands, plan_sinkhorn_with_facts, plan_swiglu_with_facts,
+    plan_top_k_mask_with_facts, row_map_price_opts, validate_row_chain_ops,
+    validate_row_chain_spec,
 };
 
 use crate::plan::{PlanOutcome, PlanResult};
@@ -66,11 +71,12 @@ use crate::XlaError;
 pub const MAGIC_STAGE4_ROWS_PLAN: &[u8; 4] = b"RXS4";
 
 pub use crate::schema::{
-    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_GATED_READ,
-    COMPOSITE_GATHER_ROW, COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX,
-    COMPOSITE_MIXED_SOURCES, COMPOSITE_ROUTER, COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_MAP,
-    COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD, COMPOSITE_SINKHORN, COMPOSITE_SWIGLU,
-    COMPOSITE_TOP_K_MASK,
+    COMPOSITE_BLOCK_QUANTIZE, COMPOSITE_CHUNKED_PREFIX_SCAN, COMPOSITE_CROSS_PASS_BLEND,
+    COMPOSITE_DEPTH_READ, COMPOSITE_EXPERT_ORDER, COMPOSITE_GATED_READ, COMPOSITE_GATHER_ROW,
+    COMPOSITE_L2_CLIP, COMPOSITE_MHC_COLLAPSED_NORM, COMPOSITE_MHC_STREAM_MIX,
+    COMPOSITE_MIXED_SOURCES, COMPOSITE_PAGED_KV_WRITE, COMPOSITE_PAIR_RMS_NORM, COMPOSITE_ROUTER,
+    COMPOSITE_ROW_CHAIN, COMPOSITE_ROW_MAP, COMPOSITE_ROW_NORM_BWD, COMPOSITE_ROW_NORM_FWD,
+    COMPOSITE_SINKHORN, COMPOSITE_SWIGLU, COMPOSITE_TOP_K_MASK,
 };
 
 /// Returns whether `composite_name` belongs to the Stage 4 `rows` XLA composite family.
@@ -285,6 +291,12 @@ const TAG_CHUNKED_PREFIX_SCAN: u8 = 11;
 const TAG_ROW_CHAIN: u8 = 12;
 const TAG_GATED_READ: u8 = 13;
 const TAG_ROW_MAP: u8 = 14;
+const TAG_EXPERT_ORDER: u8 = 15;
+const TAG_L2_CLIP: u8 = 16;
+const TAG_PAGED_KV_WRITE: u8 = 17;
+const TAG_DEPTH_READ: u8 = 18;
+const TAG_PAIR_RMS_NORM: u8 = 19;
+const TAG_CROSS_PASS_BLEND: u8 = 20;
 
 fn hook_dtype_to_io_dtype(dt: HookDtype) -> Option<ReductionIoDType> {
     match dt {
@@ -402,6 +414,29 @@ pub enum Stage4RowsPlan {
         spec: RouterSpec,
         opts: RouterOptions,
     },
+    ExpertOrder {
+        spec: ExpertOrderSpec,
+    },
+    L2Clip {
+        spec: L2ClipSpec,
+        threshold_bits: u32,
+        eps_bits: u32,
+    },
+    PagedKvWrite {
+        spec: PagedKvWriteSpec,
+    },
+    DepthRead {
+        spec: DepthReadSpec,
+        eps_bits: u32,
+    },
+    PairRmsNorm {
+        spec: PairRmsNormSpec,
+        eps_bits: u32,
+    },
+    CrossPassBlend {
+        spec: CrossPassBlendSpec,
+        eps_bits: u32,
+    },
     GatherRow {
         spec: GatherRowSpec,
     },
@@ -436,6 +471,12 @@ enum RowsDispatch<'a> {
     GatedRead(GatedReadSpec, GatedReadHooks<'a>),
     BlockQuantize(BlockQuantizeSpec, BlockQuantizeOptions<'a>),
     Router(RouterSpec, RouterOptions),
+    ExpertOrder(ExpertOrderSpec),
+    L2Clip(L2ClipSpec),
+    PagedKvWrite(PagedKvWriteSpec),
+    DepthRead(DepthReadSpec),
+    PairRmsNorm(PairRmsNormSpec),
+    CrossPassBlend(CrossPassBlendSpec),
     GatherRow(GatherRowSpec),
     TopKMask(TopKMaskSpec),
     ChannelScan(ChunkedPrefixScanSpec, ScanMode, ScanTerms),
@@ -457,6 +498,12 @@ impl Stage4RowsPlan {
             Self::GatedRead { .. } => COMPOSITE_GATED_READ,
             Self::BlockQuantize { .. } => COMPOSITE_BLOCK_QUANTIZE,
             Self::Router { .. } => COMPOSITE_ROUTER,
+            Self::ExpertOrder { .. } => COMPOSITE_EXPERT_ORDER,
+            Self::L2Clip { .. } => COMPOSITE_L2_CLIP,
+            Self::PagedKvWrite { .. } => COMPOSITE_PAGED_KV_WRITE,
+            Self::DepthRead { .. } => COMPOSITE_DEPTH_READ,
+            Self::PairRmsNorm { .. } => COMPOSITE_PAIR_RMS_NORM,
+            Self::CrossPassBlend { .. } => COMPOSITE_CROSS_PASS_BLEND,
             Self::GatherRow { .. } => COMPOSITE_GATHER_ROW,
             Self::TopKMask { .. } => COMPOSITE_TOP_K_MASK,
             Self::ChunkedPrefixScan { .. } => COMPOSITE_CHUNKED_PREFIX_SCAN,
@@ -476,6 +523,12 @@ impl Stage4RowsPlan {
             Self::GatedRead { spec, .. } => spec.target_sm,
             Self::BlockQuantize { spec, .. } => spec.target_sm,
             Self::Router { spec, .. } => spec.target_sm,
+            Self::ExpertOrder { spec } => spec.target_sm,
+            Self::L2Clip { spec, .. } => spec.target_sm,
+            Self::PagedKvWrite { spec } => spec.target_sm,
+            Self::DepthRead { spec, .. } => spec.target_sm,
+            Self::PairRmsNorm { spec, .. } => spec.target_sm,
+            Self::CrossPassBlend { spec, .. } => spec.target_sm,
             Self::GatherRow { spec } => spec.target_sm,
             Self::TopKMask { spec } => spec.target_sm,
             Self::ChunkedPrefixScan { spec, .. } => spec.target_sm,
@@ -495,6 +548,12 @@ impl Stage4RowsPlan {
             Self::GatedRead { spec, .. } => spec.uses_pdl,
             Self::BlockQuantize { spec, .. } => spec.uses_pdl,
             Self::Router { spec, .. } => spec.uses_pdl,
+            Self::ExpertOrder { spec } => spec.uses_pdl,
+            Self::L2Clip { spec, .. } => spec.uses_pdl,
+            Self::PagedKvWrite { spec } => spec.uses_pdl,
+            Self::DepthRead { spec, .. } => spec.uses_pdl,
+            Self::PairRmsNorm { spec, .. } => spec.uses_pdl,
+            Self::CrossPassBlend { spec, .. } => spec.uses_pdl,
             Self::GatherRow { spec } => spec.uses_pdl,
             Self::TopKMask { spec } => spec.uses_pdl,
             Self::ChunkedPrefixScan { spec, .. } => spec.uses_pdl,
@@ -503,7 +562,7 @@ impl Stage4RowsPlan {
         }
     }
 
-    pub const fn scalar_f32_bits(&self) -> Option<u32> {
+    pub fn scalar_f32_bits(&self) -> Vec<u32> {
         match self {
             Self::RowNorm {
                 backward: false,
@@ -516,11 +575,15 @@ impl Stage4RowsPlan {
                 ..
             }
             | Self::Sinkhorn { eps_bits, .. }
-            | Self::MixedSources { eps_bits, .. } => Some(*eps_bits),
+            | Self::MixedSources { eps_bits, .. }
+            | Self::DepthRead { eps_bits, .. }
+            | Self::PairRmsNorm { eps_bits, .. }
+            | Self::CrossPassBlend { eps_bits, .. } => vec![*eps_bits],
+            Self::L2Clip { threshold_bits, eps_bits, .. } => vec![*threshold_bits, *eps_bits],
             Self::BlockQuantize {
                 tensor_scale_bits, ..
-            } => *tensor_scale_bits,
-            _ => None,
+            } => tensor_scale_bits.into_iter().copied().collect(),
+            _ => Vec::new(),
         }
     }
 
@@ -568,6 +631,12 @@ impl Stage4RowsPlan {
             Self::GatedRead { spec, .. } => &mut spec.threads_per_block,
             Self::BlockQuantize { spec, .. } => &mut spec.threads_per_block,
             Self::Router { spec, .. } => &mut spec.threads_per_block,
+            Self::ExpertOrder { spec } => &mut spec.threads_per_block,
+            Self::L2Clip { spec, .. } => &mut spec.threads_per_block,
+            Self::PagedKvWrite { spec } => &mut spec.threads_per_block,
+            Self::DepthRead { spec, .. } => &mut spec.threads_per_block,
+            Self::PairRmsNorm { spec, .. } => &mut spec.threads_per_block,
+            Self::CrossPassBlend { spec, .. } => &mut spec.threads_per_block,
             Self::GatherRow { spec } => &mut spec.threads_per_block,
             Self::TopKMask { spec } => &mut spec.threads_per_block,
             Self::ChunkedPrefixScan { spec, .. } => &mut spec.threads_per_block,
@@ -698,6 +767,25 @@ impl Stage4RowsPlan {
             }
             Self::Router { spec, opts } => {
                 Some((RowPriceSpec::Router(*spec, *opts), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+            }
+            Self::ExpertOrder { spec } => {
+                Some((RowPriceSpec::ExpertOrder(*spec), spec.slots, spec.experts))
+            }
+            Self::L2Clip { spec, .. } => {
+                Some((RowPriceSpec::L2Clip(*spec), dim_u32(op0, 0)?, dim_u32(op0, 1)?))
+            }
+            Self::PagedKvWrite { spec } => {
+                let n = dim_u32(operands.get(2), 0)?;
+                Some((RowPriceSpec::PagedKvWrite(*spec), n, spec.head_dim.max(spec.value_dim)))
+            }
+            Self::DepthRead { spec, .. } => {
+                Some((RowPriceSpec::DepthRead(*spec), dim_u32(op0, 0)?, dim_u32(op0, 2)?))
+            }
+            Self::PairRmsNorm { spec, .. } => {
+                Some((RowPriceSpec::PairRmsNorm(*spec), dim_u32(op0, 1)?, dim_u32(op0, 2)?))
+            }
+            Self::CrossPassBlend { spec, .. } => {
+                Some((RowPriceSpec::CrossPassBlend(*spec), dim_u32(op0, 1)?, dim_u32(op0, 2)?))
             }
             Self::GatherRow { spec } => {
                 Some((RowPriceSpec::GatherRow(*spec), dim_u32(op1, 0)?, dim_u32(op0, 1)?))
@@ -831,6 +919,12 @@ impl Stage4RowsPlan {
                 plan_block_quantize_with_options(spec, opts, facts)
             }
             RowsDispatch::Router(spec, opts) => plan_router_with_options(spec, opts, facts),
+            RowsDispatch::ExpertOrder(spec) => plan_expert_order_with_facts(spec, facts),
+            RowsDispatch::L2Clip(spec) => plan_l2_clip_with_facts(spec, facts),
+            RowsDispatch::PagedKvWrite(spec) => plan_paged_kv_write_with_facts(spec, facts),
+            RowsDispatch::DepthRead(spec) => plan_depth_read_with_facts(spec, facts),
+            RowsDispatch::PairRmsNorm(spec) => plan_pair_rms_norm_with_facts(spec, facts),
+            RowsDispatch::CrossPassBlend(spec) => plan_cross_pass_blend_with_facts(spec, facts),
             RowsDispatch::GatherRow(spec) => plan_gather_row_with_facts(spec, facts),
             RowsDispatch::TopKMask(spec) => plan_top_k_mask_with_facts(spec, facts),
             RowsDispatch::ChannelScan(spec, mode, terms) => {
@@ -867,6 +961,12 @@ impl Stage4RowsPlan {
                 emit_block_quantize_ptx_with_options(spec, opts, facts)
             }
             RowsDispatch::Router(spec, opts) => emit_router_ptx_with_options(spec, opts, facts),
+            RowsDispatch::ExpertOrder(spec) => emit_expert_order_ptx_with_facts(spec, facts),
+            RowsDispatch::L2Clip(spec) => emit_l2_clip_ptx_with_facts(spec, facts),
+            RowsDispatch::PagedKvWrite(spec) => emit_paged_kv_write_ptx_with_facts(spec, facts),
+            RowsDispatch::DepthRead(spec) => emit_depth_read_ptx_with_facts(spec, facts),
+            RowsDispatch::PairRmsNorm(spec) => emit_pair_rms_norm_ptx_with_facts(spec, facts),
+            RowsDispatch::CrossPassBlend(spec) => emit_cross_pass_blend_ptx_with_facts(spec, facts),
             RowsDispatch::GatherRow(spec) => emit_gather_row_ptx_with_facts(spec, facts),
             RowsDispatch::TopKMask(spec) => emit_top_k_mask_ptx_with_facts(spec, facts),
             RowsDispatch::ChannelScan(spec, mode, terms) => {
@@ -930,6 +1030,12 @@ impl Stage4RowsPlan {
                 },
             ),
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
+            Self::ExpertOrder { spec } => RowsDispatch::ExpertOrder(*spec),
+            Self::L2Clip { spec, .. } => RowsDispatch::L2Clip(*spec),
+            Self::PagedKvWrite { spec } => RowsDispatch::PagedKvWrite(*spec),
+            Self::DepthRead { spec, .. } => RowsDispatch::DepthRead(*spec),
+            Self::PairRmsNorm { spec, .. } => RowsDispatch::PairRmsNorm(*spec),
+            Self::CrossPassBlend { spec, .. } => RowsDispatch::CrossPassBlend(*spec),
             Self::GatherRow { spec } => RowsDispatch::GatherRow(*spec),
             Self::TopKMask { spec } => RowsDispatch::TopKMask(*spec),
             Self::ChunkedPrefixScan { spec, mode, channels } => match *channels {
@@ -1097,6 +1203,52 @@ impl Stage4RowsPlan {
                     .map_err(|err| format!("RowChain spec validation failed: {err:?}"))?;
                 validate_row_chain_ops(pre_ops, post_ops, *spec)
                     .map_err(|err| format!("RowChain op validation failed: {err:?}"))?;
+            }
+            Self::ExpertOrder { spec } => {
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("ExpertOrder target unsupported: {err:?}"))?;
+                expert_order_layout(*spec, facts).map_err(|err| format!("ExpertOrder: {err:?}"))?;
+            }
+            Self::L2Clip { spec, threshold_bits, eps_bits } => {
+                let (thr, eps) = (f32::from_bits(*threshold_bits), f32::from_bits(*eps_bits));
+                if !thr.is_finite() || thr <= 0.0 || !eps.is_finite() || eps <= 0.0 {
+                    return Err("L2Clip threshold and eps must be finite positive floats".into());
+                }
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("L2Clip target unsupported: {err:?}"))?;
+                l2_clip_layout(*spec, facts).map_err(|err| format!("L2Clip: {err:?}"))?;
+            }
+            Self::PagedKvWrite { spec } => {
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("PagedKvWrite target unsupported: {err:?}"))?;
+                paged_kv_write_layout(*spec, facts).map_err(|err| format!("PagedKvWrite: {err:?}"))?;
+            }
+            Self::DepthRead { spec, eps_bits } => {
+                let eps = f32::from_bits(*eps_bits);
+                if !eps.is_finite() || eps <= 0.0 {
+                    return Err("DepthRead norm_eps must be finite positive float".into());
+                }
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("DepthRead target unsupported: {err:?}"))?;
+                depth_read_layout(*spec, facts).map_err(|err| format!("DepthRead: {err:?}"))?;
+            }
+            Self::PairRmsNorm { spec, eps_bits } => {
+                let eps = f32::from_bits(*eps_bits);
+                if !eps.is_finite() || eps <= 0.0 {
+                    return Err("PairRmsNorm eps must be finite positive float".into());
+                }
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("PairRmsNorm target unsupported: {err:?}"))?;
+                pair_rms_norm_layout(*spec, facts).map_err(|err| format!("PairRmsNorm: {err:?}"))?;
+            }
+            Self::CrossPassBlend { spec, eps_bits } => {
+                let eps = f32::from_bits(*eps_bits);
+                if !eps.is_finite() || eps <= 0.0 {
+                    return Err("CrossPassBlend norm_eps must be finite positive float".into());
+                }
+                let facts = NvidiaTargetFacts::for_sm(spec.target_sm)
+                    .map_err(|err| format!("CrossPassBlend target unsupported: {err:?}"))?;
+                cross_pass_blend_layout(*spec, facts).map_err(|err| format!("CrossPassBlend: {err:?}"))?;
             }
             Self::GatherRow { spec } => {
                 if matches!(spec.kind, GatherRowKind::GatherDot)
@@ -1352,6 +1504,101 @@ impl Stage4RowsPlan {
                     write_wire(&mut out, &opts.weight_sum_epsilon_bits)?;
                     write_wire(&mut out, &opts.weight_sum_min_bits)?;
                 }
+            }
+            Self::ExpertOrder { spec } => {
+                out.push(TAG_EXPERT_ORDER);
+                out.push(pack_flags_u8(&[spec.uses_pdl]));
+                write_wire(&mut out, &spec.experts)?;
+                write_wire(&mut out, &spec.slots)?;
+                write_wire(&mut out, &spec.threads_per_block)?;
+            }
+            Self::L2Clip { spec, threshold_bits, eps_bits } => {
+                out.push(TAG_L2_CLIP);
+                write_wire(&mut out, &spec.io_dtype)?;
+                write_wire(&mut out, &spec.scale_dtype)?;
+                out.push(pack_flags_u8(&[spec.has_scale, spec.uses_pdl]));
+                write_wire(&mut out, &spec.scale_period)?;
+                write_wire(&mut out, &spec.row_width_hint)?;
+                write_wire(&mut out, &spec.threads_per_block)?;
+                write_wire(&mut out, threshold_bits)?;
+                write_wire(&mut out, eps_bits)?;
+            }
+            Self::PagedKvWrite { spec } => {
+                out.push(TAG_PAGED_KV_WRITE);
+                write_wire(&mut out, &spec.io_dtype)?;
+                out.push(pack_flags_u8(&[spec.uses_pdl]));
+                write_wire(&mut out, &spec.layers)?;
+                write_wire(&mut out, &spec.num_kv_heads)?;
+                write_wire(&mut out, &spec.num_pages)?;
+                write_wire(&mut out, &spec.page_size)?;
+                write_wire(&mut out, &spec.head_dim)?;
+                write_wire(&mut out, &spec.value_dim)?;
+                write_wire(&mut out, &spec.table_rows)?;
+                write_wire(&mut out, &spec.max_pages)?;
+                write_wire(&mut out, &spec.threads_per_block)?;
+            }
+            Self::DepthRead { spec, eps_bits } => {
+                out.push(TAG_DEPTH_READ);
+                write_wire(&mut out, &spec.io_dtype)?;
+                write_wire(&mut out, &spec.query_dtype)?;
+                out.push(pack_flags_u8(&[
+                    spec.has_extra,
+                    spec.normalize_values,
+                    spec.scaled,
+                    spec.uses_pdl,
+                ]));
+                write_wire(&mut out, &spec.sources)?;
+                write_wire(&mut out, &spec.num_queries)?;
+                write_wire(&mut out, &spec.row_width_hint)?;
+                write_wire(&mut out, &spec.threads_per_block)?;
+                write_wire(&mut out, eps_bits)?;
+            }
+            Self::PairRmsNorm { spec, eps_bits } => {
+                out.push(TAG_PAIR_RMS_NORM);
+                write_wire(&mut out, &spec.u_dtype)?;
+                write_wire(&mut out, &spec.raw_dtype)?;
+                write_wire(&mut out, &spec.out_dtype)?;
+                out.push(pack_flags_u8(&[
+                    spec.shared_u,
+                    spec.raw_site_inner,
+                    spec.emit_sigma,
+                    spec.uses_pdl,
+                ]));
+                write_wire(&mut out, &spec.sites)?;
+                write_wire(&mut out, &spec.raw_total_sites)?;
+                write_wire(&mut out, &spec.raw_site_offset)?;
+                write_wire(&mut out, &spec.row_width_hint)?;
+                write_wire(&mut out, &spec.threads_per_block)?;
+                write_wire(&mut out, eps_bits)?;
+            }
+            Self::CrossPassBlend { spec, eps_bits } => {
+                out.push(TAG_CROSS_PASS_BLEND);
+                write_wire(&mut out, &spec.u_dtype)?;
+                write_wire(&mut out, &spec.raw_dtype)?;
+                write_wire(&mut out, &spec.gates_dtype)?;
+                write_wire(&mut out, &spec.norm_weight_dtype)?;
+                write_wire(&mut out, &spec.out_dtype)?;
+                write_wire(
+                    &mut out,
+                    &pack_flags_u16(&[
+                        spec.shared_u,
+                        spec.raw_site_inner,
+                        spec.additive,
+                        spec.has_sigma,
+                        spec.has_norm,
+                        spec.shared_norm_weight,
+                        spec.scale_offset,
+                        spec.scale_after_cast,
+                        spec.round_before_norm,
+                        spec.uses_pdl,
+                    ]),
+                )?;
+                write_wire(&mut out, &spec.sites)?;
+                write_wire(&mut out, &spec.raw_total_sites)?;
+                write_wire(&mut out, &spec.raw_site_offset)?;
+                write_wire(&mut out, &spec.row_width_hint)?;
+                write_wire(&mut out, &spec.threads_per_block)?;
+                write_wire(&mut out, eps_bits)?;
             }
             Self::GatherRow { spec } => {
                 out.push(TAG_GATHER_ROW);
@@ -1943,6 +2190,170 @@ impl Stage4RowsPlan {
                         threads_per_block,
                     },
                     opts,
+                }
+            }
+            TAG_EXPERT_ORDER => {
+                let flags = cur.read_flags_u8(1, "ExpertOrder")?;
+                let experts = cur.read_u32()?;
+                let slots = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                Self::ExpertOrder {
+                    spec: ExpertOrderSpec {
+                        target_sm,
+                        experts,
+                        slots,
+                        uses_pdl: (flags & 1) != 0,
+                        threads_per_block,
+                    },
+                }
+            }
+            TAG_L2_CLIP => {
+                let io_dtype: ReductionIoDType = cur.read_wire()?;
+                let scale_dtype: ReductionIoDType = cur.read_wire()?;
+                let flags = cur.read_flags_u8(2, "L2Clip")?;
+                let scale_period = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let threshold_bits = cur.read_u32()?;
+                let eps_bits = cur.read_u32()?;
+                Self::L2Clip {
+                    spec: L2ClipSpec {
+                        target_sm,
+                        io_dtype,
+                        has_scale: (flags & 1) != 0,
+                        scale_dtype,
+                        scale_period,
+                        row_width_hint,
+                        uses_pdl: (flags & 2) != 0,
+                        threads_per_block,
+                    },
+                    threshold_bits,
+                    eps_bits,
+                }
+            }
+            TAG_PAGED_KV_WRITE => {
+                let io_dtype: ReductionIoDType = cur.read_wire()?;
+                let flags = cur.read_flags_u8(1, "PagedKvWrite")?;
+                let layers = cur.read_u32()?;
+                let num_kv_heads = cur.read_u32()?;
+                let num_pages = cur.read_u32()?;
+                let page_size = cur.read_u32()?;
+                let head_dim = cur.read_u32()?;
+                let value_dim = cur.read_u32()?;
+                let table_rows = cur.read_u32()?;
+                let max_pages = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                Self::PagedKvWrite {
+                    spec: PagedKvWriteSpec {
+                        target_sm,
+                        io_dtype,
+                        layers,
+                        num_kv_heads,
+                        num_pages,
+                        page_size,
+                        head_dim,
+                        value_dim,
+                        table_rows,
+                        max_pages,
+                        uses_pdl: (flags & 1) != 0,
+                        threads_per_block,
+                    },
+                }
+            }
+            TAG_DEPTH_READ => {
+                let io_dtype: ReductionIoDType = cur.read_wire()?;
+                let query_dtype: ReductionIoDType = cur.read_wire()?;
+                let flags = cur.read_flags_u8(4, "DepthRead")?;
+                let sources = cur.read_u32()?;
+                let num_queries = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let eps_bits = cur.read_u32()?;
+                Self::DepthRead {
+                    spec: DepthReadSpec {
+                        target_sm,
+                        io_dtype,
+                        query_dtype,
+                        sources,
+                        num_queries,
+                        has_extra: (flags & 1) != 0,
+                        normalize_values: (flags & 2) != 0,
+                        scaled: (flags & 4) != 0,
+                        row_width_hint,
+                        uses_pdl: (flags & 8) != 0,
+                        threads_per_block,
+                    },
+                    eps_bits,
+                }
+            }
+            TAG_PAIR_RMS_NORM => {
+                let u_dtype: ReductionIoDType = cur.read_wire()?;
+                let raw_dtype: ReductionIoDType = cur.read_wire()?;
+                let out_dtype: ReductionIoDType = cur.read_wire()?;
+                let flags = cur.read_flags_u8(4, "PairRmsNorm")?;
+                let sites = cur.read_u32()?;
+                let raw_total_sites = cur.read_u32()?;
+                let raw_site_offset = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let eps_bits = cur.read_u32()?;
+                Self::PairRmsNorm {
+                    spec: PairRmsNormSpec {
+                        target_sm,
+                        u_dtype,
+                        raw_dtype,
+                        out_dtype,
+                        sites,
+                        raw_total_sites,
+                        raw_site_offset,
+                        shared_u: (flags & 1) != 0,
+                        raw_site_inner: (flags & 2) != 0,
+                        emit_sigma: (flags & 4) != 0,
+                        row_width_hint,
+                        uses_pdl: (flags & 8) != 0,
+                        threads_per_block,
+                    },
+                    eps_bits,
+                }
+            }
+            TAG_CROSS_PASS_BLEND => {
+                let u_dtype: ReductionIoDType = cur.read_wire()?;
+                let raw_dtype: ReductionIoDType = cur.read_wire()?;
+                let gates_dtype: ReductionIoDType = cur.read_wire()?;
+                let norm_weight_dtype: ReductionIoDType = cur.read_wire()?;
+                let out_dtype: ReductionIoDType = cur.read_wire()?;
+                let flags = cur.read_flags_u16(10, "CrossPassBlend")?;
+                let sites = cur.read_u32()?;
+                let raw_total_sites = cur.read_u32()?;
+                let raw_site_offset = cur.read_u32()?;
+                let row_width_hint = cur.read_u32()?;
+                let threads_per_block = cur.read_u32()?;
+                let eps_bits = cur.read_u32()?;
+                Self::CrossPassBlend {
+                    spec: CrossPassBlendSpec {
+                        target_sm,
+                        u_dtype,
+                        raw_dtype,
+                        gates_dtype,
+                        norm_weight_dtype,
+                        out_dtype,
+                        sites,
+                        raw_total_sites,
+                        raw_site_offset,
+                        shared_u: (flags & 1) != 0,
+                        raw_site_inner: (flags & 2) != 0,
+                        additive: (flags & 4) != 0,
+                        has_sigma: (flags & 8) != 0,
+                        has_norm: (flags & 16) != 0,
+                        shared_norm_weight: (flags & 32) != 0,
+                        scale_offset: (flags & 64) != 0,
+                        scale_after_cast: (flags & 128) != 0,
+                        round_before_norm: (flags & 256) != 0,
+                        row_width_hint,
+                        uses_pdl: (flags & 512) != 0,
+                        threads_per_block,
+                    },
+                    eps_bits,
                 }
             }
             TAG_GATHER_ROW => {
@@ -3377,6 +3788,344 @@ fn build_rows_plan(
                 },
             }
         }
+        COMPOSITE_EXPERT_ORDER => {
+            let Some(op0) = req.operands.first() else {
+                return Ok(Err("expert_order requires operand 0 (indices)".into()));
+            };
+            if op0.dtype != crate::wire::Dtype::S32 || op0.dims.len() != 1 {
+                return Ok(Err("expert_order requires 1D s32 indices".into()));
+            }
+            let Some(slots) = u32::try_from(op0.dims[0]).ok().filter(|&n| n > 0) else {
+                return Ok(Err("expert_order requires positive 1D slots extent".into()));
+            };
+            let experts = attrs.take_req_u32("experts")?;
+            if experts == 0 {
+                return Ok(Err("expert_order requires positive experts".into()));
+            }
+            Stage4RowsPlan::ExpertOrder {
+                spec: ExpertOrderSpec {
+                    target_sm,
+                    experts,
+                    slots,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+            }
+        }
+        COMPOSITE_L2_CLIP => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for l2_clip".into()));
+            };
+            let Some(op0) = req.operands.first().filter(|t| t.dims.len() == 2) else {
+                return Ok(Err("l2_clip requires 2D [R, C] operand 0".into()));
+            };
+            let Some(cols) = u32::try_from(op0.dims[1]).ok().filter(|&c| c > 0) else {
+                return Ok(Err("l2_clip requires positive cols extent".into()));
+            };
+            let thr = attrs.take_req_f64("threshold")? as f32;
+            let eps = attrs.take_opt_f64("eps")?.unwrap_or(1e-6) as f32;
+            if !thr.is_finite() || thr <= 0.0 || !eps.is_finite() || eps <= 0.0 {
+                return Ok(Err("l2_clip requires finite positive threshold and eps".into()));
+            }
+            let has_scale = attrs.take_bool("has_scale", false)?;
+            let (scale_dtype, scale_period) = if has_scale {
+                let Some(op1) = req.operands.get(1).filter(|t| t.dims.len() == 2) else {
+                    return Ok(Err("l2_clip with has_scale=true requires 2D [P, C] operand 1".into()));
+                };
+                let Some(s_dt) = wire_dtype_to_io_dtype(op1.dtype) else {
+                    return Ok(Err("unsupported scale dtype for l2_clip".into()));
+                };
+                let Some(period) = u32::try_from(op1.dims[0]).ok().filter(|&p| p > 0) else {
+                    return Ok(Err("l2_clip requires positive scale period".into()));
+                };
+                (s_dt, period)
+            } else {
+                (io_dtype, 1)
+            };
+            Stage4RowsPlan::L2Clip {
+                spec: L2ClipSpec {
+                    target_sm,
+                    io_dtype,
+                    has_scale,
+                    scale_dtype,
+                    scale_period,
+                    row_width_hint: cols,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+                threshold_bits: thr.to_bits(),
+                eps_bits: eps.to_bits(),
+            }
+        }
+        COMPOSITE_DEPTH_READ => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for depth_read".into()));
+            };
+            let Some(op0) = req.operands.first().filter(|t| t.dims.len() == 3) else {
+                return Ok(Err("depth_read requires 3D [R, N, D] operand 0".into()));
+            };
+            let Some(op1) = req.operands.get(1).filter(|t| t.dims.len() == 2) else {
+                return Ok(Err("depth_read requires 2D [Q, D] operand 1".into()));
+            };
+            let Some(query_dtype) = wire_dtype_to_io_dtype(op1.dtype) else {
+                return Ok(Err("unsupported query dtype for depth_read".into()));
+            };
+            let u32_pos = |v: u64| u32::try_from(v).ok().filter(|&x| x > 0);
+            let (Some(base_sources), Some(cols), Some(num_queries)) = (
+                u32_pos(op0.dims[1]),
+                u32_pos(op0.dims[2]),
+                u32_pos(op1.dims[0]),
+            ) else {
+                return Ok(Err("depth_read requires positive sources/queries/cols".into()));
+            };
+            let has_extra = attrs.take_bool("has_extra", false)?;
+            let normalize_values = attrs.take_bool("normalize_values", false)?;
+            let scaled = attrs.take_bool("scaled", false)?;
+            let eps = attrs.take_opt_f64("norm_eps")?.unwrap_or(1e-6) as f32;
+            if !eps.is_finite() || eps <= 0.0 {
+                return Ok(Err("depth_read requires finite positive norm_eps".into()));
+            }
+            Stage4RowsPlan::DepthRead {
+                spec: DepthReadSpec {
+                    target_sm,
+                    io_dtype,
+                    query_dtype,
+                    sources: base_sources.saturating_add(u32::from(has_extra)),
+                    num_queries,
+                    has_extra,
+                    normalize_values,
+                    scaled,
+                    row_width_hint: cols,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+                eps_bits: eps.to_bits(),
+            }
+        }
+        COMPOSITE_PAIR_RMS_NORM => {
+            let Some(u_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for pair_rms_norm".into()));
+            };
+            let Some(op0) = req.operands.first().filter(|t| t.dims.len() == 3) else {
+                return Ok(Err("pair_rms_norm requires 3D [S_u, R, D] operand 0".into()));
+            };
+            let Some(op1) = req.operands.get(1).filter(|t| t.dims.len() == 3) else {
+                return Ok(Err("pair_rms_norm requires 3D operand 1".into()));
+            };
+            let Some(raw_dtype) = wire_dtype_to_io_dtype(op1.dtype) else {
+                return Ok(Err("unsupported raw dtype for pair_rms_norm".into()));
+            };
+            let out_dtype = req
+                .results
+                .first()
+                .and_then(|r| wire_dtype_to_io_dtype(r.dtype))
+                .unwrap_or(u_dtype);
+            let raw_site_inner = attrs.take_bool("raw_site_inner", false)?;
+            let raw_site_offset = attrs.take_u32("raw_site_offset", 0)?;
+            let emit_sigma = attrs.take_bool("emit_sigma", false)?;
+            let eps = attrs.take_opt_f64("eps")?.unwrap_or(1e-6) as f32;
+            if !eps.is_finite() || eps <= 0.0 {
+                return Ok(Err("pair_rms_norm requires finite positive eps".into()));
+            }
+            let u32_pos = |v: u64| u32::try_from(v).ok().filter(|&x| x > 0);
+            let Some(u_sites) = u32_pos(op0.dims[0]) else {
+                return Ok(Err("pair_rms_norm requires positive u sites".into()));
+            };
+            let Some(cols) = u32_pos(op0.dims[2]) else {
+                return Ok(Err("pair_rms_norm requires positive cols".into()));
+            };
+            let sites = req
+                .results
+                .first()
+                .and_then(|r| r.dims.first().copied())
+                .and_then(u32_pos)
+                .unwrap_or_else(|| if raw_site_inner { u_sites } else { op1.dims[0] as u32 });
+            let raw_total_sites = if raw_site_inner {
+                let Some(rt) = u32_pos(op1.dims[1]) else {
+                    return Ok(Err("pair_rms_norm requires positive raw_total_sites".into()));
+                };
+                rt
+            } else {
+                sites
+            };
+            if u_sites != 1 && u_sites != sites {
+                return Ok(Err("pair_rms_norm u sites must be 1 or match output sites".into()));
+            }
+            Stage4RowsPlan::PairRmsNorm {
+                spec: PairRmsNormSpec {
+                    target_sm,
+                    u_dtype,
+                    raw_dtype,
+                    out_dtype,
+                    sites,
+                    raw_total_sites,
+                    raw_site_offset,
+                    shared_u: u_sites == 1,
+                    raw_site_inner,
+                    emit_sigma,
+                    row_width_hint: cols,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+                eps_bits: eps.to_bits(),
+            }
+        }
+        COMPOSITE_CROSS_PASS_BLEND => {
+            let Some(u_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for cross_pass_blend".into()));
+            };
+            let Some(op0) = req.operands.first().filter(|t| t.dims.len() == 3) else {
+                return Ok(Err("cross_pass_blend requires 3D [S_u, R, D] operand 0".into()));
+            };
+            let Some(op1) = req.operands.get(1).filter(|t| t.dims.len() == 3) else {
+                return Ok(Err("cross_pass_blend requires 3D operand 1".into()));
+            };
+            let Some(op2) = req.operands.get(2).filter(|t| t.dims.len() == 3) else {
+                return Ok(Err("cross_pass_blend requires 3D [S, R, G*D] gates operand 2".into()));
+            };
+            let (Some(raw_dtype), Some(gates_dtype)) = (
+                wire_dtype_to_io_dtype(op1.dtype),
+                wire_dtype_to_io_dtype(op2.dtype),
+            ) else {
+                return Ok(Err("unsupported raw or gates dtype for cross_pass_blend".into()));
+            };
+            let out_dtype = req
+                .results
+                .first()
+                .and_then(|r| wire_dtype_to_io_dtype(r.dtype))
+                .unwrap_or(u_dtype);
+            let raw_site_inner = attrs.take_bool("raw_site_inner", false)?;
+            let raw_site_offset = attrs.take_u32("raw_site_offset", 0)?;
+            let additive = attrs.take_bool("additive", false)?;
+            let has_sigma = attrs.take_bool("has_sigma", false)?;
+            let has_norm = attrs.take_bool("has_norm", false)?;
+            let scale_offset = attrs.take_bool("scale_offset", false)?;
+            let scale_after_cast = attrs.take_bool("scale_after_cast", false)?;
+            let round_before_norm = attrs.take_bool("round_before_norm", false)?;
+            let eps = attrs.take_opt_f64("norm_eps")?.unwrap_or(1e-6) as f32;
+            if !eps.is_finite() || eps <= 0.0 {
+                return Ok(Err("cross_pass_blend requires finite positive norm_eps".into()));
+            }
+            let u32_pos = |v: u64| u32::try_from(v).ok().filter(|&x| x > 0);
+            let (Some(u_sites), Some(cols), Some(sites)) = (
+                u32_pos(op0.dims[0]),
+                u32_pos(op0.dims[2]),
+                u32_pos(op2.dims[0]),
+            ) else {
+                return Ok(Err("cross_pass_blend requires positive u_sites, sites, cols".into()));
+            };
+            if u_sites != 1 && u_sites != sites {
+                return Ok(Err("cross_pass_blend u sites must be 1 or match gates sites".into()));
+            }
+            let raw_total_sites = if raw_site_inner {
+                let Some(rt) = u32_pos(op1.dims[1]) else {
+                    return Ok(Err("cross_pass_blend requires positive raw_total_sites".into()));
+                };
+                rt
+            } else {
+                sites
+            };
+            let (norm_weight_dtype, shared_norm_weight) = if has_norm {
+                let nw_idx = 3 + usize::from(has_sigma);
+                let Some(nw) = req.operands.get(nw_idx).filter(|t| t.dims.len() == 2) else {
+                    return Ok(Err("cross_pass_blend with has_norm=true requires 2D norm_weight".into()));
+                };
+                let Some(nw_dt) = wire_dtype_to_io_dtype(nw.dtype) else {
+                    return Ok(Err("unsupported norm_weight dtype for cross_pass_blend".into()));
+                };
+                let Some(nw_sites) = u32_pos(nw.dims[0]) else {
+                    return Ok(Err("cross_pass_blend requires positive norm_weight sites".into()));
+                };
+                if nw_sites != 1 && nw_sites != sites {
+                    return Ok(Err("cross_pass_blend norm_weight sites must be 1 or match sites".into()));
+                }
+                (nw_dt, nw_sites == 1)
+            } else {
+                (out_dtype, true)
+            };
+            Stage4RowsPlan::CrossPassBlend {
+                spec: CrossPassBlendSpec {
+                    target_sm,
+                    u_dtype,
+                    raw_dtype,
+                    gates_dtype,
+                    norm_weight_dtype,
+                    out_dtype,
+                    sites,
+                    raw_total_sites,
+                    raw_site_offset,
+                    shared_u: u_sites == 1,
+                    raw_site_inner,
+                    additive,
+                    has_sigma,
+                    has_norm,
+                    shared_norm_weight,
+                    scale_offset,
+                    scale_after_cast,
+                    round_before_norm,
+                    row_width_hint: cols,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+                eps_bits: eps.to_bits(),
+            }
+        }
+        COMPOSITE_PAGED_KV_WRITE => {
+            let Some(io_dtype) = first_io else {
+                return Ok(Err("unsupported operand 0 dtype for paged_kv_write".into()));
+            };
+            if req.operands.len() != 8 {
+                return Ok(Err("paged_kv_write requires 8 operands".into()));
+            }
+            let kp = &req.operands[0];
+            let vp = &req.operands[1];
+            let tbl = &req.operands[4];
+            if kp.dims.len() != 5 || vp.dims.len() != 5 || tbl.dims.len() != 2 {
+                return Ok(Err("paged_kv_write expects rank-5 pools and rank-2 page table".into()));
+            }
+            let u32_pos = |v: u64| u32::try_from(v).ok().filter(|&x| x > 0);
+            let (Some(layers), Some(num_kv_heads), Some(num_pages), Some(page_size), Some(head_dim)) = (
+                u32_pos(kp.dims[0]),
+                u32_pos(kp.dims[1]),
+                u32_pos(kp.dims[2]),
+                u32_pos(kp.dims[3]),
+                u32_pos(kp.dims[4]),
+            ) else {
+                return Ok(Err("paged_kv_write requires positive k_pool dims".into()));
+            };
+            let Some(value_dim) = u32_pos(vp.dims[4]) else {
+                return Ok(Err("paged_kv_write requires positive value_dim".into()));
+            };
+            let (Some(table_rows), Some(max_pages)) = (u32_pos(tbl.dims[0]), u32_pos(tbl.dims[1])) else {
+                return Ok(Err("paged_kv_write requires positive table dims".into()));
+            };
+            let plan = Stage4RowsPlan::PagedKvWrite {
+                spec: PagedKvWriteSpec {
+                    target_sm,
+                    io_dtype,
+                    layers,
+                    num_kv_heads,
+                    num_pages,
+                    page_size,
+                    head_dim,
+                    value_dim,
+                    table_rows,
+                    max_pages,
+                    uses_pdl,
+                    threads_per_block: threads,
+                },
+            };
+            if let Err(reason) = attrs.ensure_empty() {
+                return Ok(Err(reason));
+            }
+            return Ok(Ok((
+                plan,
+                vec![
+                    OutputAlias { result_index: 0, operand_index: 0 },
+                    OutputAlias { result_index: 1, operand_index: 1 },
+                ],
+            )));
+        }
         COMPOSITE_GATHER_ROW => {
             let Some(io_dtype) = first_io else {
                 return Ok(Err("unsupported operand 0 dtype for gather_row".into()));
@@ -3727,10 +4476,6 @@ pub(crate) fn plan_rows_composite_detailed(
         return Ok(PlanResult::declined(reason));
     }
     let f32_bits = plan.scalar_f32_bits();
-    let f32_slice: &[u32] = match f32_bits {
-        Some(ref bits) => std::slice::from_ref(bits),
-        None => &[],
-    };
     let seconds = plan.quote_seconds(&req.operands, &req.results, &facts, planned.formal_abi.required_block[0])?;
     let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     Ok(finalize_stage4_plan_abi(
@@ -3739,7 +4484,7 @@ pub(crate) fn plan_rows_composite_detailed(
         &planned.formal_abi,
         planned.isa_plan.ptx_version,
         output_aliases,
-        f32_slice,
+        &f32_bits,
         backend_config,
         b"rime.xla.plan.stage4_rows.v1",
         plan.composite_name(),
@@ -3774,15 +4519,11 @@ pub fn compile_rows_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel,
         .emit_kernel_with_facts(facts)
         .map_err(|err| emission_failure(plan.composite_name(), emit_reason(err)))?;
     let f32_bits = plan.scalar_f32_bits();
-    let f32_slice: &[u32] = match f32_bits {
-        Some(ref bits) => std::slice::from_ref(bits),
-        None => &[],
-    };
     finalize_stage4_compile(
         req,
         target_sm,
         emitted,
-        f32_slice,
+        &f32_bits,
         plan.uses_pdl(),
         plan.composite_name(),
     )

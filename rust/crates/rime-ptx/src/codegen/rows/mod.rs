@@ -16,19 +16,42 @@
 //! - `plan`: pure-safe Aeneas-extractable hardware planners and spec validators proved in Lean 4
 
 pub mod chain;
+pub mod depth_read;
+pub mod expert_order;
 pub mod gated_read;
 pub mod hooked;
 pub mod norm;
+pub mod paged_kv;
 pub mod plan;
 pub mod pointwise;
 pub mod primitives;
 pub mod quantize;
 pub mod row_map;
 pub mod scan;
+pub mod site_tiled;
 
 pub use chain::{
     RowChainOp, emit_row_chain_ptx, emit_row_chain_ptx_with_facts, parse_row_chain_ops,
     plan_row_chain_with_facts, validate_row_chain_ops,
+};
+pub use depth_read::{
+    DepthReadLayout, DepthReadSpec, depth_read_layout, emit_depth_read_ptx_with_facts,
+    plan_depth_read_with_facts,
+};
+pub use expert_order::{
+    ExpertOrderSpec, emit_expert_order_ptx, emit_expert_order_ptx_with_facts, expert_order_layout,
+    plan_expert_order_with_facts,
+};
+pub use paged_kv::{
+    PagedKvWriteLayout, PagedKvWriteSpec, emit_paged_kv_write_ptx_with_facts,
+    paged_kv_write_layout, plan_paged_kv_write_with_facts,
+};
+pub use site_tiled::{
+    CrossPassBlendLayout, CrossPassBlendSpec, L2ClipLayout, L2ClipSpec, PairRmsNormLayout,
+    PairRmsNormSpec, cross_pass_blend_layout, emit_cross_pass_blend_ptx_with_facts,
+    emit_l2_clip_ptx_with_facts, emit_pair_rms_norm_ptx_with_facts, l2_clip_layout,
+    pair_rms_norm_layout, plan_cross_pass_blend_with_facts, plan_l2_clip_with_facts,
+    plan_pair_rms_norm_with_facts,
 };
 pub use gated_read::{
     GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, emit_gated_read_ptx_with_facts,
@@ -11545,6 +11568,469 @@ mod tests {
             .enumerate()
         {
             assert!((a - b).abs() <= 1e-4, "streaming vs single-reg dw[{i}] {a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn harvested_row_composites_match_float64_truth_across_fast_and_streaming_paths() {
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+
+        // 1. `rime.expert_order`: stable multi-tile scatter, dropped sentinels, no static 256/8192 cap.
+        let big_eo = ExpertOrderSpec {
+            target_sm: TargetSm::Sm103a,
+            experts: 512,
+            slots: 16_384,
+            uses_pdl: false,
+            threads_per_block: 0,
+        };
+        assert!(expert_order_layout(big_eo, facts).is_ok(), "hardware-derived layout accepts >256 experts and >8192 slots");
+        let (experts, slots) = (7u32, 300usize);
+        let eo_spec = ExpertOrderSpec {
+            target_sm: TargetSm::Sm103a,
+            experts,
+            slots: slots as u32,
+            uses_pdl: false,
+            threads_per_block: 256,
+        };
+        let eo_k = emit_expert_order_ptx_with_facts(eo_spec, facts).unwrap();
+        let idx_in: Vec<i32> = (0..slots)
+            .map(|i| match i % 11 {
+                0 => -1,
+                1 => (experts + 3) as i32,
+                _ => ((i * 5 + 3) % (experts as usize)) as i32,
+            })
+            .collect();
+        let eo_res = run_ptx_grid(
+            &eo_k.ptx_text,
+            [1, 1],
+            eo_k.threads_per_block,
+            eo_k.smem_bytes,
+            &[
+                ("p_ids", ParamVal::Buf(0)),
+                ("p_slots", ParamVal::Buf(1)),
+                ("p_sorted_ids", ParamVal::Buf(2)),
+                ("p_bounds", ParamVal::Buf(3)),
+                ("p_inverse", ParamVal::Buf(4)),
+            ],
+            vec![
+                s32_bytes(&idx_in),
+                vec![0u8; slots * 4],
+                vec![0u8; slots * 4],
+                vec![0u8; (experts as usize + 1) * 4],
+                vec![0u8; slots * 4],
+            ],
+        );
+        let mut expected_buckets: Vec<Vec<usize>> = vec![Vec::new(); experts as usize + 1];
+        for (pos, &raw) in idx_in.iter().enumerate() {
+            let b = if raw >= 0 && (raw as u32) < experts { raw as usize } else { experts as usize };
+            expected_buckets[b].push(pos);
+        }
+        let mut exp_slots = Vec::with_capacity(slots);
+        let mut exp_ids = Vec::with_capacity(slots);
+        let mut exp_bounds = Vec::with_capacity(experts as usize + 1);
+        let mut exp_inv = vec![0u32; slots];
+        let mut cur = 0u32;
+        for (b, bucket) in expected_buckets.iter().enumerate() {
+            exp_bounds.push(cur);
+            for &pos in bucket {
+                exp_slots.push(pos as u32);
+                exp_ids.push(b as u32);
+                exp_inv[pos] = cur;
+                cur += 1;
+            }
+        }
+        assert_eq!(read_u32s(&eo_res.buffers[1]), exp_slots);
+        assert_eq!(read_u32s(&eo_res.buffers[2]), exp_ids);
+        assert_eq!(read_u32s(&eo_res.buffers[3]), exp_bounds);
+        assert_eq!(read_u32s(&eo_res.buffers[4]), exp_inv);
+
+        // 2. `rime.paged_kv_write`: overlapped K/V scatter with drop & OOB sentinel safety.
+        let pkv_spec = PagedKvWriteSpec {
+            target_sm: TargetSm::Sm103a,
+            io_dtype: ReductionIoDType::Bf16,
+            layers: 2,
+            num_kv_heads: 2,
+            num_pages: 4,
+            page_size: 4,
+            head_dim: 16,
+            value_dim: 8,
+            table_rows: 2,
+            max_pages: 2,
+            uses_pdl: false,
+            threads_per_block: 0,
+        };
+        let pkv_k = emit_paged_kv_write_ptx_with_facts(pkv_spec, facts).unwrap();
+        assert_no_cta_barriers(&pkv_k.ptx_text, "paged_kv_write uses zero CTA barriers");
+        let n_tok = 3usize;
+        let k_vals: Vec<f32> = (0..n_tok * 2 * 16).map(|i| (i as f32 + 1.0) * 0.25).collect();
+        let v_vals: Vec<f32> = (0..n_tok * 2 * 8).map(|i| -(i as f32 + 1.0) * 0.5).collect();
+        let table = vec![1i32, 3, 2, -1];
+        let tok_rows = vec![0i32, 1, 0];
+        let tok_pos = vec![5i32, 6, -1]; // tok0 -> table[0,1]=3 off=1; tok1 -> table[1,1]=-1 drop; tok2 -> pos<0 drop
+        let layer_idx = vec![1i32];
+        let k_pool_len = 2 * 2 * 4 * 4 * 16;
+        let v_pool_len = 2 * 2 * 4 * 4 * 8;
+        let pkv_res = run_ptx_grid(
+            &pkv_k.ptx_text,
+            [n_tok as u32, 1],
+            pkv_k.threads_per_block,
+            0,
+            &[
+                ("p_kpool", ParamVal::Buf(0)),
+                ("p_vpool", ParamVal::Buf(1)),
+                ("p_k", ParamVal::Buf(2)),
+                ("p_v", ParamVal::Buf(3)),
+                ("p_table", ParamVal::Buf(4)),
+                ("p_rows", ParamVal::Buf(5)),
+                ("p_pos", ParamVal::Buf(6)),
+                ("p_layer", ParamVal::Buf(7)),
+                ("p_tokens", ParamVal::U32(n_tok as u32)),
+            ],
+            vec![
+                vec![0u8; k_pool_len * 2],
+                vec![0u8; v_pool_len * 2],
+                bf16_bytes(&k_vals),
+                bf16_bytes(&v_vals),
+                s32_bytes(&table),
+                s32_bytes(&tok_rows),
+                s32_bytes(&tok_pos),
+                s32_bytes(&layer_idx),
+            ],
+        );
+        let kp_out = read_bf16s(&pkv_res.buffers[0]);
+        let vp_out = read_bf16s(&pkv_res.buffers[1]);
+        let k_ref = read_bf16s(&bf16_bytes(&k_vals));
+        let v_ref = read_bf16s(&bf16_bytes(&v_vals));
+        for h in 0..2usize {
+            let k_base = (((1 * 2 + h) * 4 + 3) * 4 + 1) * 16;
+            let v_base = (((1 * 2 + h) * 4 + 3) * 4 + 1) * 8;
+            assert_eq!(&kp_out[k_base..k_base + 16], &k_ref[h * 16..(h + 1) * 16]);
+            assert_eq!(&vp_out[v_base..v_base + 8], &v_ref[h * 8..(h + 1) * 8]);
+        }
+        assert_eq!(kp_out.iter().filter(|&&v| v != 0.0).count(), 32);
+        assert_eq!(vp_out.iter().filter(|&&v| v != 0.0).count(), 16);
+
+        // 3. `rime.depth_read`: verify 2-barrier fast_reg (256 cols) + streaming (19 cols) with extra & normalize_values.
+        for &(cols, fast_expect) in &[(256usize, true), (19usize, false)] {
+            let dr_spec = DepthReadSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                query_dtype: ReductionIoDType::F32,
+                sources: 3,
+                num_queries: 2,
+                has_extra: true,
+                normalize_values: true,
+                scaled: true,
+                row_width_hint: cols as u32,
+                uses_pdl: false,
+                threads_per_block: 0,
+            };
+            let layout = depth_read_layout(dr_spec, facts).unwrap();
+            assert_eq!(layout.fast_reg, fast_expect);
+            let dr_k = emit_depth_read_ptx_with_facts(dr_spec, facts).unwrap();
+            if fast_expect {
+                // Single-warp (`32t`) needs 0 CTA barriers; multi-warp (`256t`, e.g. cols=2048) uses 2.
+                let multi_k = emit_depth_read_ptx_with_facts(
+                    DepthReadSpec { row_width_hint: 512, ..dr_spec },
+                    facts,
+                )
+                .unwrap();
+                let bar_count = multi_k.ptx_text.lines().filter(|l| l.trim() == "bar.sync 0;").count();
+                assert_eq!(bar_count, 2, "multi-warp depth_read uses 2 CTA barriers, not 4");
+            }
+            let rows = 2usize;
+            let eps = 1e-5f32;
+            let vals: Vec<f32> = (0..rows * 2 * cols).map(|i| ((i * 7 + 3) % 19) as f32 * 0.1 - 0.9).collect();
+            let extra: Vec<f32> = (0..rows * cols).map(|i| ((i * 11 + 5) % 17) as f32 * 0.1 - 0.8).collect();
+            let queries: Vec<f32> = (0..2 * cols).map(|i| ((i * 3 + 1) % 13) as f32 * 0.1 - 0.6).collect();
+            let dr_res = run_ptx_grid(
+                &dr_k.ptx_text,
+                [rows as u32, 1],
+                dr_k.threads_per_block,
+                dr_k.smem_bytes,
+                &[
+                    ("p_vals", ParamVal::Buf(0)),
+                    ("p_q", ParamVal::Buf(1)),
+                    ("p_extra", ParamVal::Buf(2)),
+                    ("p_out", ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![
+                    bf16_bytes(&vals),
+                    f32_bytes(&queries),
+                    bf16_bytes(&extra),
+                    vec![0u8; rows * 2 * cols * 2],
+                ],
+            );
+            let got = read_bf16s(&dr_res.buffers[3]);
+            let v_q = read_bf16s(&bf16_bytes(&vals));
+            let e_q = read_bf16s(&bf16_bytes(&extra));
+            let scale = 1.0 / (cols as f64).sqrt();
+            for r in 0..rows {
+                let mut src = vec![vec![0.0f64; cols]; 3];
+                for s in 0..2 {
+                    for c in 0..cols { src[s][c] = f64::from(v_q[(r * 2 + s) * cols + c]); }
+                }
+                for c in 0..cols { src[2][c] = f64::from(e_q[r * cols + c]); }
+                let mut norm_src = vec![vec![0.0f64; cols]; 3];
+                for s in 0..3 {
+                    let msq: f64 = src[s].iter().map(|v| v * v).sum::<f64>() / (cols as f64);
+                    let inv = 1.0 / (msq + f64::from(eps)).sqrt();
+                    for c in 0..cols {
+                        norm_src[s][c] = f64::from(bf16_to_f32(f32_to_bf16((src[s][c] * inv) as f32)));
+                    }
+                }
+                for q in 0..2 {
+                    let mut logits = [0.0f64; 3];
+                    for s in 0..3 {
+                        let dot: f64 = (0..cols).map(|c| norm_src[s][c] * f64::from(queries[q * cols + c])).sum();
+                        logits[s] = dot * scale;
+                    }
+                    let mx = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = logits.iter().map(|&l| (l - mx).exp()).collect();
+                    let denom: f64 = exps.iter().sum();
+                    for c in 0..cols {
+                        let exp_v: f64 = (0..3).map(|s| (exps[s] / denom) * norm_src[s][c]).sum();
+                        let got_v = f64::from(got[(r * 2 + q) * cols + c]);
+                        assert!((got_v - exp_v).abs() <= 3e-2, "depth_read cols={cols} r={r} q={q} c={c}: {got_v} vs {exp_v}");
+                    }
+                }
+            }
+        }
+
+        // 4. `rime.l2_clip` (TiledProgram): zero-SMEM subwarp fast_vec (cols=64) + periodic scale + streaming (cols=19).
+        for &(cols, fast_expect) in &[(64usize, true), (19usize, false)] {
+            let spec = L2ClipSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                has_scale: true,
+                scale_dtype: ReductionIoDType::F32,
+                scale_period: 3,
+                row_width_hint: cols as u32,
+                uses_pdl: false,
+                threads_per_block: 128,
+            };
+            let layout = l2_clip_layout(spec, facts).unwrap();
+            assert_eq!(layout.fast_vec, fast_expect);
+            let k = emit_l2_clip_ptx_with_facts(spec, facts).unwrap();
+            assert_eq!(k.smem_bytes, 0);
+            assert_no_cta_barriers(&k.ptx_text, "l2_clip uses zero CTA barriers");
+            let rows = 5usize;
+            let thr = 1.5f32;
+            let eps = 1e-6f32;
+            let x: Vec<f32> = (0..rows * cols).map(|i| ((i * 5 + 1) % 23) as f32 * 0.15 - 1.5).collect();
+            let scale: Vec<f32> = (0..3 * cols).map(|i| 0.5 + ((i * 3) % 11) as f32 * 0.1).collect();
+            let p = &k.module.kernels[0].params;
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows.div_ceil(layout.rows_per_cta as usize) as u32, 1],
+                k.threads_per_block,
+                0,
+                &[
+                    (p[0].name.as_str(), ParamVal::Buf(0)),
+                    (p[1].name.as_str(), ParamVal::Buf(1)),
+                    (p[2].name.as_str(), ParamVal::Buf(2)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_thr", ParamVal::F32(thr)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![bf16_bytes(&x), f32_bytes(&scale), vec![0u8; rows * cols * 2]],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            let x_q = read_bf16s(&bf16_bytes(&x));
+            for r in 0..rows {
+                let sv: Vec<f64> = (0..cols)
+                    .map(|c| f64::from(x_q[r * cols + c]) * f64::from(scale[(r % 3) * cols + c]))
+                    .collect();
+                let ss: f64 = sv.iter().map(|v| v * v).sum();
+                let fac = (f64::from(thr) / (ss.sqrt() + f64::from(eps))).min(1.0);
+                for c in 0..cols {
+                    let exp = sv[c] * fac;
+                    let g = f64::from(got[r * cols + c]);
+                    assert!((g - exp).abs() <= 3e-2, "l2_clip cols={cols} r={r} c={c}: {g} vs {exp}");
+                }
+            }
+        }
+
+        // 5. `rime.pair_rms_norm` (TiledProgram): fast_reg (256 cols) + streaming (19 cols), shared_u + raw_site_inner + emit_sigma.
+        for &(cols, fast_expect) in &[(256usize, true), (19usize, false)] {
+            let sites = 2usize;
+            let raw_total = 4usize;
+            let raw_off = 1usize;
+            let rows = 3usize;
+            let eps = 1e-5f32;
+            let spec = PairRmsNormSpec {
+                target_sm: TargetSm::Sm103a,
+                u_dtype: ReductionIoDType::Bf16,
+                raw_dtype: ReductionIoDType::F32,
+                out_dtype: ReductionIoDType::Bf16,
+                sites: sites as u32,
+                raw_total_sites: raw_total as u32,
+                raw_site_offset: raw_off as u32,
+                shared_u: true,
+                raw_site_inner: true,
+                emit_sigma: true,
+                row_width_hint: cols as u32,
+                uses_pdl: false,
+                threads_per_block: 0,
+            };
+            let layout = pair_rms_norm_layout(spec, facts).unwrap();
+            assert_eq!(layout.fast_reg, fast_expect);
+            let k = emit_pair_rms_norm_ptx_with_facts(spec, facts).unwrap();
+            let u: Vec<f32> = (0..rows * cols).map(|i| ((i * 7 + 1) % 19) as f32 * 0.1 - 0.9).collect();
+            let raw: Vec<f32> = (0..rows * raw_total * cols).map(|i| ((i * 5 + 2) % 17) as f32 * 0.1 - 0.8).collect();
+            let p = &k.module.kernels[0].params;
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, sites as u32],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    (p[0].name.as_str(), ParamVal::Buf(0)),
+                    (p[1].name.as_str(), ParamVal::Buf(1)),
+                    (p[2].name.as_str(), ParamVal::Buf(2)),
+                    (p[3].name.as_str(), ParamVal::Buf(3)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ("p_eps", ParamVal::F32(eps)),
+                ],
+                vec![
+                    bf16_bytes(&u),
+                    f32_bytes(&raw),
+                    vec![0u8; sites * rows * 2 * cols * 2],
+                    vec![0u8; sites * rows * 4],
+                ],
+            );
+            let got = read_bf16s(&res.buffers[2]);
+            let sig = read_f32s(&res.buffers[3]);
+            let u_q = read_bf16s(&bf16_bytes(&u));
+            for s in 0..sites {
+                for r in 0..rows {
+                    let ssu: f64 = (0..cols).map(|c| f64::from(u_q[r * cols + c]).powi(2)).sum();
+                    let ssr: f64 = (0..cols)
+                        .map(|c| f64::from(raw[(r * raw_total + s + raw_off) * cols + c]).powi(2))
+                        .sum();
+                    let sig_u = (ssu / (cols as f64) + f64::from(eps)).sqrt();
+                    let sig_r = (ssr / (cols as f64) + f64::from(eps)).sqrt();
+                    assert!((f64::from(sig[s * rows + r]) - sig_u).abs() <= 1e-4);
+                    for c in 0..cols {
+                        let base = (s * rows + r) * 2 * cols;
+                        let exp_u = f64::from(u_q[r * cols + c]) / sig_u;
+                        let exp_r = f64::from(raw[(r * raw_total + s + raw_off) * cols + c]) / sig_r;
+                        assert!((f64::from(got[base + c]) - exp_u).abs() <= 3e-2);
+                        assert!((f64::from(got[base + cols + c]) - exp_r).abs() <= 3e-2);
+                    }
+                }
+            }
+        }
+
+        // 6. `rime.cross_pass_blend` (TiledProgram): both `!has_norm` (RowProgram) and `has_norm` (RowReduceProgram).
+        for &(has_norm, cols) in &[(false, 256usize), (true, 256usize), (true, 19usize)] {
+            let sites = 2usize;
+            let rows = 2usize;
+            let eps = 1e-5f32;
+            let spec = CrossPassBlendSpec {
+                target_sm: TargetSm::Sm103a,
+                u_dtype: ReductionIoDType::Bf16,
+                raw_dtype: ReductionIoDType::Bf16,
+                gates_dtype: ReductionIoDType::Bf16,
+                norm_weight_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                sites: sites as u32,
+                raw_total_sites: sites as u32,
+                raw_site_offset: 0,
+                shared_u: false,
+                raw_site_inner: false,
+                additive: true,
+                has_sigma: true,
+                has_norm,
+                shared_norm_weight: false,
+                scale_offset: true,
+                scale_after_cast: true,
+                round_before_norm: true,
+                row_width_hint: cols as u32,
+                uses_pdl: false,
+                threads_per_block: 0,
+            };
+            let k = emit_cross_pass_blend_ptx_with_facts(spec, facts).unwrap();
+            let u: Vec<f32> = (0..sites * rows * cols).map(|i| ((i * 5 + 1) % 17) as f32 * 0.1 - 0.8).collect();
+            let raw: Vec<f32> = (0..sites * rows * cols).map(|i| ((i * 7 + 2) % 19) as f32 * 0.1 - 0.9).collect();
+            let gates: Vec<f32> = (0..sites * rows * 3 * cols).map(|i| ((i * 3 + 1) % 13) as f32 * 0.1 - 0.6).collect();
+            let sigma: Vec<f32> = (0..sites * rows).map(|i| 0.5 + (i as f32) * 0.25).collect();
+            let nw: Vec<f32> = (0..sites * cols).map(|i| ((i * 11) % 15) as f32 * 0.05 - 0.3).collect();
+            let p = &k.module.kernels[0].params;
+            let mut bufs = vec![bf16_bytes(&u), bf16_bytes(&raw), bf16_bytes(&gates), f32_bytes(&sigma)];
+            let mut params = vec![
+                (p[0].name.as_str(), ParamVal::Buf(0)),
+                (p[1].name.as_str(), ParamVal::Buf(1)),
+                (p[2].name.as_str(), ParamVal::Buf(2)),
+                (p[3].name.as_str(), ParamVal::Buf(3)),
+            ];
+            let out_buf_idx = if has_norm {
+                bufs.push(bf16_bytes(&nw));
+                params.push((p[4].name.as_str(), ParamVal::Buf(4)));
+                bufs.push(vec![0u8; sites * rows * cols * 2]);
+                params.push((p[5].name.as_str(), ParamVal::Buf(5)));
+                5
+            } else {
+                bufs.push(vec![0u8; sites * rows * cols * 2]);
+                params.push((p[4].name.as_str(), ParamVal::Buf(4)));
+                4
+            };
+            params.push(("p_rows", ParamVal::U32(rows as u32)));
+            params.push(("p_cols", ParamVal::U32(cols as u32)));
+            params.push((p.last().unwrap().name.as_str(), ParamVal::F32(eps)));
+            let res = run_ptx_grid(
+                &k.ptx_text,
+                [rows as u32, sites as u32],
+                k.threads_per_block,
+                k.smem_bytes,
+                &params,
+                bufs,
+            );
+            let got = read_bf16s(&res.buffers[out_buf_idx]);
+            let u_q = read_bf16s(&bf16_bytes(&u));
+            let r_q = read_bf16s(&bf16_bytes(&raw));
+            let g_q = read_bf16s(&bf16_bytes(&gates));
+            let nw_q = read_bf16s(&bf16_bytes(&nw));
+            for s in 0..sites {
+                for r in 0..rows {
+                    let sr = s * rows + r;
+                    let mut xs = vec![0.0f64; cols];
+                    for c in 0..cols {
+                        let g0 = f64::from(g_q[sr * 3 * cols + c]).tanh();
+                        let f0 = f64::from(g_q[sr * 3 * cols + cols + c]).tanh();
+                        let a0 = f64::from(g_q[sr * 3 * cols + 2 * cols + c]).tanh();
+                        let x = (1.0 - f0) * f64::from(u_q[sr * cols + c])
+                            + f64::from(sigma[sr]) * (g0 * f64::from(r_q[sr * cols + c]) + a0);
+                        xs[c] = if has_norm {
+                            f64::from(bf16_to_f32(f32_to_bf16(x as f32)))
+                        } else {
+                            x
+                        };
+                    }
+                    let inv = if has_norm {
+                        let msq: f64 = xs.iter().map(|v| v * v).sum::<f64>() / (cols as f64);
+                        1.0 / (msq + f64::from(eps)).sqrt()
+                    } else {
+                        1.0
+                    };
+                    for c in 0..cols {
+                        let exp = if has_norm {
+                            let n = f64::from(bf16_to_f32(f32_to_bf16((xs[c] * inv) as f32)));
+                            let w = f64::from(bf16_to_f32(f32_to_bf16((f64::from(nw_q[s * cols + c]) + 1.0) as f32)));
+                            n * w
+                        } else {
+                            xs[c]
+                        };
+                        let g = f64::from(got[sr * cols + c]);
+                        assert!((g - exp).abs() <= 3e-2, "cp_blend norm={has_norm} cols={cols} s={s} r={r} c={c}: {g} vs {exp}");
+                    }
+                }
+            }
         }
     }
 }

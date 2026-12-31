@@ -23,6 +23,12 @@ pub const COMPOSITE_MIXED_SOURCES: &str = "rime.mixed_sources";
 pub const COMPOSITE_GATED_READ: &str = "rime.gated_read";
 pub const COMPOSITE_BLOCK_QUANTIZE: &str = "rime.block_quantize";
 pub const COMPOSITE_ROUTER: &str = "rime.router";
+pub const COMPOSITE_EXPERT_ORDER: &str = "rime.expert_order";
+pub const COMPOSITE_L2_CLIP: &str = "rime.l2_clip";
+pub const COMPOSITE_DEPTH_READ: &str = "rime.depth_read";
+pub const COMPOSITE_PAIR_RMS_NORM: &str = "rime.pair_rms_norm";
+pub const COMPOSITE_CROSS_PASS_BLEND: &str = "rime.cross_pass_blend";
+pub const COMPOSITE_PAGED_KV_WRITE: &str = "rime.paged_kv_write";
 pub const COMPOSITE_GATHER_ROW: &str = "rime.gather_row";
 pub const COMPOSITE_TOP_K_MASK: &str = "rime.top_k_mask";
 pub const COMPOSITE_CHUNKED_PREFIX_SCAN: &str = "rime.chunked_prefix_scan";
@@ -429,6 +435,57 @@ const ROUTER_ATTRS: &[AttrSpec] = &[
     opt_f64("weight_sum_epsilon", 0.0),
     opt_f64("weight_sum_min", 0.0),
     opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const EXPERT_ORDER_ATTRS: &[AttrSpec] = &[
+    req_u32("experts"),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const L2_CLIP_ATTRS: &[AttrSpec] = &[
+    req_f64("threshold"),
+    opt_f64("eps", 1e-6),
+    opt_bool("has_scale", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const DEPTH_READ_ATTRS: &[AttrSpec] = &[
+    opt_f64("norm_eps", 1e-6),
+    opt_bool("has_extra", false),
+    opt_bool("normalize_values", false),
+    opt_bool("scaled", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const PAIR_RMS_NORM_ATTRS: &[AttrSpec] = &[
+    opt_f64("eps", 1e-6),
+    opt_bool("raw_site_inner", false),
+    opt_u32("raw_site_offset", 0),
+    opt_bool("emit_sigma", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const CROSS_PASS_BLEND_ATTRS: &[AttrSpec] = &[
+    opt_f64("norm_eps", 1e-6),
+    opt_bool("raw_site_inner", false),
+    opt_u32("raw_site_offset", 0),
+    opt_bool("additive", false),
+    opt_bool("has_sigma", false),
+    opt_bool("has_norm", false),
+    opt_bool("scale_offset", false),
+    opt_bool("scale_after_cast", false),
+    opt_bool("round_before_norm", false),
+    opt_bool("uses_pdl", false),
+    opt_u32("threads_per_block", 0),
+];
+
+const PAGED_KV_WRITE_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
 ];
@@ -1221,6 +1278,78 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("scores"),
             opt_slot("counts", "emit_counts"),
         ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_EXPERT_ORDER,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: EXPERT_ORDER_ATTRS,
+        operands: &[req_slot("indices")],
+        results: &[
+            req_slot("slots"),
+            req_slot("sorted_ids"),
+            req_slot("bounds"),
+            req_slot("inverse"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_L2_CLIP,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: L2_CLIP_ATTRS,
+        operands: &[req_slot("x"), opt_slot("scale", "has_scale")],
+        results: &[req_slot("y")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_DEPTH_READ,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: DEPTH_READ_ATTRS,
+        operands: &[
+            req_slot("values"),
+            req_slot("queries"),
+            opt_slot("extra", "has_extra"),
+        ],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_PAIR_RMS_NORM,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: PAIR_RMS_NORM_ATTRS,
+        operands: &[req_slot("u"), req_slot("raw")],
+        results: &[req_slot("joined"), opt_slot("sigma", "emit_sigma")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_CROSS_PASS_BLEND,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: CROSS_PASS_BLEND_ATTRS,
+        operands: &[
+            req_slot("u"),
+            req_slot("raw"),
+            req_slot("gates"),
+            opt_slot("sigma", "has_sigma"),
+            opt_slot("norm_weight", "has_norm"),
+        ],
+        results: &[req_slot("out")],
+    },
+    CompositeSchema {
+        name: COMPOSITE_PAGED_KV_WRITE,
+        family: CompositeFamily::Rows,
+        version: COMPOSITE_VERSION,
+        attrs: PAGED_KV_WRITE_ATTRS,
+        operands: &[
+            req_slot("k_pool"),
+            req_slot("v_pool"),
+            req_slot("k"),
+            req_slot("v"),
+            req_slot("table"),
+            req_slot("rows"),
+            req_slot("positions"),
+            req_slot("layer"),
+        ],
+        results: &[req_slot("k_pool_out"), req_slot("v_pool_out")],
     },
     CompositeSchema {
         name: COMPOSITE_GATHER_ROW,

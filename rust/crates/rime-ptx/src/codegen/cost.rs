@@ -52,10 +52,17 @@ use crate::codegen::rows::gated_read::{
     GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
     gated_read_runtime_vec_elems, gated_read_target_regs,
 };
+use crate::codegen::rows::depth_read::{DepthReadSpec, depth_read_layout};
+use crate::codegen::rows::expert_order::{ExpertOrderSpec, expert_order_layout};
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
     ROW_NORM_BWD_STREAMING_TARGET_REGS, RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan,
     derive_row_norm_fwd_plan, row_norm_bwd_uses_streaming_reg_target, row_norm_fwd_warp_per_row,
+};
+use crate::codegen::rows::paged_kv::{PagedKvWriteSpec, paged_kv_write_layout};
+use crate::codegen::rows::site_tiled::{
+    CrossPassBlendSpec, L2ClipSpec, PairRmsNormSpec, cross_pass_blend_layout, l2_clip_layout,
+    pair_rms_norm_layout,
 };
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
@@ -8542,6 +8549,12 @@ pub enum RowPriceSpec {
         prologue: BlockQuantizePriceOpts,
     },
     Router(RouterSpec, RouterOptions),
+    ExpertOrder(ExpertOrderSpec),
+    L2Clip(L2ClipSpec),
+    DepthRead(DepthReadSpec),
+    PairRmsNorm(PairRmsNormSpec),
+    CrossPassBlend(CrossPassBlendSpec),
+    PagedKvWrite(PagedKvWriteSpec),
     GatherRow(GatherRowSpec),
     RowChain(RowChainSpec),
     RowMap {
@@ -8570,6 +8583,12 @@ impl RowPriceSpec {
             Self::GatedRead(spec, _) => spec.threads_per_block,
             Self::BlockQuantize { spec, .. } => spec.threads_per_block,
             Self::Router(spec, _) => spec.threads_per_block,
+            Self::ExpertOrder(spec) => spec.threads_per_block,
+            Self::L2Clip(spec) => spec.threads_per_block,
+            Self::DepthRead(spec) => spec.threads_per_block,
+            Self::PairRmsNorm(spec) => spec.threads_per_block,
+            Self::CrossPassBlend(spec) => spec.threads_per_block,
+            Self::PagedKvWrite(spec) => spec.threads_per_block,
             Self::GatherRow(spec) => spec.threads_per_block,
             Self::RowChain(spec) => spec.threads_per_block,
             Self::RowMap { spec, .. } => spec.threads_per_block,
@@ -8619,6 +8638,12 @@ impl RowPriceSpec {
             Self::Router(spec, opts) => {
                 Self::Router(RouterSpec { threads_per_block: threads, ..spec }, opts)
             }
+            Self::ExpertOrder(spec) => Self::ExpertOrder(ExpertOrderSpec { threads_per_block: threads, ..spec }),
+            Self::L2Clip(spec) => Self::L2Clip(L2ClipSpec { threads_per_block: threads, ..spec }),
+            Self::DepthRead(spec) => Self::DepthRead(DepthReadSpec { threads_per_block: threads, ..spec }),
+            Self::PairRmsNorm(spec) => Self::PairRmsNorm(PairRmsNormSpec { threads_per_block: threads, ..spec }),
+            Self::CrossPassBlend(spec) => Self::CrossPassBlend(CrossPassBlendSpec { threads_per_block: threads, ..spec }),
+            Self::PagedKvWrite(spec) => Self::PagedKvWrite(PagedKvWriteSpec { threads_per_block: threads, ..spec }),
             Self::GatherRow(spec) => Self::GatherRow(GatherRowSpec { threads_per_block: threads, ..spec }),
             Self::RowChain(spec) => Self::RowChain(RowChainSpec { threads_per_block: threads, ..spec }),
             Self::RowMap { spec, opts } => Self::RowMap {
@@ -9616,6 +9641,133 @@ fn row_launch_work(
             // dynamic SMEM traffic (`shared_bytes`) separate.
             Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
+        RowPriceSpec::ExpertOrder(spec) => {
+            let (threads, hist_stride, _swarp_off, total_smem) = expert_order_layout(spec, *facts)?;
+            let warps = f64::from(threads / 32);
+            let n = f64::from(spec.slots);
+            let bins = f64::from(spec.experts + 1);
+            let tiles = f64::from(spec.slots.div_ceil(32).div_ceil(threads / 32));
+            let device_bytes = n * 20.0 + bins * 4.0;
+            let shared_bytes = f64::from(hist_stride) * warps * 12.0 + warps * 8.0;
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes,
+                shared_bytes,
+                operations: tiles * f64::from(threads) * 24.0 + bins * warps * 4.0,
+                shuffles: f64::from(threads) * 5.0 + 32.0 * 4.0,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, 1, threads, total_smem, 32))
+        }
+        RowPriceSpec::L2Clip(spec) => {
+            let layout = l2_clip_layout(spec, *facts)?;
+            let io_b = f64::from(spec.io_dtype.element_bytes());
+            let s_b = f64::from(spec.scale_dtype.element_bytes());
+            let passes = if layout.fast_vec { 1.0 } else { 2.0 };
+            let scale_bytes = if spec.has_scale {
+                f64::from(spec.scale_period.min(rows)) * c * s_b
+            } else {
+                0.0
+            };
+            let device_bytes = elems * io_b * (passes + 1.0) + scale_bytes;
+            let l2_bytes = elems * io_b * (passes + 1.0)
+                + if spec.has_scale { elems * s_b * passes } else { 0.0 };
+            let ctas = rows.div_ceil(layout.rows_per_cta).min(layout.persist_ctas);
+            let shfl_steps = f64::from(layout.sub_lanes.trailing_zeros());
+            let work = Work {
+                device_bytes,
+                l2_bytes,
+                operations: elems * (3.0 + if spec.has_scale { 1.0 } else { 0.0 }) + r * 6.0,
+                shuffles: r * f64::from(layout.sub_lanes) * shfl_steps,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(ctas), layout.threads, 0, 32))
+        }
+        RowPriceSpec::DepthRead(spec) => {
+            let layout = depth_read_layout(spec, *facts)?;
+            let io_b = f64::from(spec.io_dtype.element_bytes());
+            let q_b = f64::from(spec.query_dtype.element_bytes());
+            let ns = f64::from(spec.sources);
+            let nq = f64::from(spec.num_queries);
+            let passes = if layout.fast_reg { 1.0 } else { 2.0 };
+            let device_bytes = elems * io_b * (ns * passes + nq) + nq * c * q_b;
+            let ctas = rows.min(layout.persist_ctas);
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes,
+                shared_bytes: r * f64::from(layout.smem_bytes),
+                operations: elems * (ns * (2.0 + nq * 2.0) + nq * ns * 2.0),
+                kernels: 1.0,
+                ..Work::default()
+            };
+            let regs = if layout.fast_reg {
+                24 + spec.sources * 4 + spec.num_queries * 8
+            } else {
+                48
+            };
+            Ok((work, i64::from(ctas), layout.threads, layout.smem_bytes, regs))
+        }
+        RowPriceSpec::PairRmsNorm(spec) => {
+            let layout = pair_rms_norm_layout(spec, *facts)?;
+            let s = f64::from(spec.sites);
+            let u_b = f64::from(spec.u_dtype.element_bytes());
+            let r_b = f64::from(spec.raw_dtype.element_bytes());
+            let o_b = f64::from(spec.out_dtype.element_bytes());
+            let passes = if layout.fast_reg { 1.0 } else { 2.0 };
+            let u_sites = if spec.shared_u { 1.0 } else { s };
+            let device_bytes = elems * (u_sites * u_b * passes + s * r_b * passes + s * 2.0 * o_b)
+                + if spec.emit_sigma { s * r * 4.0 } else { 0.0 };
+            let ctas = rows.min(layout.persist_ctas).saturating_mul(spec.sites);
+            let work = Work {
+                device_bytes,
+                l2_bytes: elems * s * ((u_b + r_b) * passes + 2.0 * o_b),
+                shared_bytes: s * r * f64::from(layout.smem_bytes),
+                operations: elems * s * 6.0,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(ctas), layout.threads, layout.smem_bytes, 32))
+        }
+        RowPriceSpec::CrossPassBlend(spec) => {
+            let layout = cross_pass_blend_layout(spec, *facts)?;
+            let s = f64::from(spec.sites);
+            let u_b = f64::from(spec.u_dtype.element_bytes());
+            let r_b = f64::from(spec.raw_dtype.element_bytes());
+            let g_b = f64::from(spec.gates_dtype.element_bytes()) * if spec.additive { 3.0 } else { 2.0 };
+            let o_b = f64::from(spec.out_dtype.element_bytes());
+            let passes = if layout.fast_reg || !spec.has_norm { 1.0 } else { 2.0 };
+            let u_sites = if spec.shared_u { 1.0 } else { s };
+            let device_bytes = elems * (u_sites * u_b * passes + s * (r_b + g_b) * passes + s * o_b);
+            let ctas = rows.min(layout.persist_ctas).saturating_mul(spec.sites);
+            let work = Work {
+                device_bytes,
+                l2_bytes: elems * s * ((u_b + r_b + g_b) * passes + o_b),
+                shared_bytes: if spec.has_norm { s * r * f64::from(layout.smem_bytes) } else { 0.0 },
+                operations: elems * s * (12.0 + if spec.has_norm { 4.0 } else { 0.0 }),
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(ctas), layout.threads, layout.smem_bytes, 40))
+        }
+        RowPriceSpec::PagedKvWrite(spec) => {
+            let layout = paged_kv_write_layout(spec, *facts)?;
+            let io_b = f64::from(spec.io_dtype.element_bytes());
+            let h = f64::from(spec.num_kv_heads);
+            let kv_bytes = r * h * f64::from(spec.head_dim + spec.value_dim) * io_b * 2.0;
+            let meta_bytes = r * 12.0;
+            let device_bytes = kv_bytes + meta_bytes;
+            let ctas = rows.min(layout.persist_ctas);
+            let work = Work {
+                device_bytes,
+                l2_bytes: device_bytes,
+                operations: r * h * 8.0,
+                kernels: 1.0,
+                ..Work::default()
+            };
+            Ok((work, i64::from(ctas), layout.threads, 0, 24))
+        }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
             let cfg = crate::codegen::rows::quantize::gather_row_launch_config(spec, plan, *facts);
@@ -10045,6 +10197,37 @@ fn row_candidate_warps(
                         && w <= active.div_ceil(32).max(1)
                 })
                 .collect()
+        }
+        RowPriceSpec::ExpertOrder(eo) => {
+            let w = expert_order_layout(ExpertOrderSpec { threads_per_block: 0, ..eo }, *facts)
+                .map(|(t, _, _, _)| (t / 32).clamp(1, max_warps))
+                .unwrap_or_else(|_| 8u32.min(max_warps).max(1));
+            vec![w]
+        }
+        RowPriceSpec::L2Clip(_) => [2u32, 4, 8].into_iter().filter(|&w| w <= max_warps).collect(),
+        RowPriceSpec::DepthRead(dr) => {
+            let w = depth_read_layout(DepthReadSpec { threads_per_block: 0, ..dr }, *facts)
+                .map(|l| (l.threads / 32).clamp(1, max_warps))
+                .unwrap_or_else(|_| 4u32.min(max_warps).max(1));
+            vec![w]
+        }
+        RowPriceSpec::PairRmsNorm(pr) => {
+            let w = pair_rms_norm_layout(PairRmsNormSpec { threads_per_block: 0, ..pr }, *facts)
+                .map(|l| (l.threads / 32).clamp(1, max_warps))
+                .unwrap_or_else(|_| 4u32.min(max_warps).max(1));
+            vec![w]
+        }
+        RowPriceSpec::CrossPassBlend(cb) => {
+            let w = cross_pass_blend_layout(CrossPassBlendSpec { threads_per_block: 0, ..cb }, *facts)
+                .map(|l| (l.threads / 32).clamp(1, max_warps))
+                .unwrap_or_else(|_| 4u32.min(max_warps).max(1));
+            vec![w]
+        }
+        RowPriceSpec::PagedKvWrite(pkv) => {
+            let w = paged_kv_write_layout(PagedKvWriteSpec { threads_per_block: 0, ..pkv }, *facts)
+                .map(|l| (l.threads / 32).clamp(1, max_warps))
+                .unwrap_or_else(|_| 4u32.min(max_warps).max(1));
+            vec![w]
         }
         RowPriceSpec::GatherRow(g) => {
             let vlen = 16 / g.io_dtype.element_bytes();

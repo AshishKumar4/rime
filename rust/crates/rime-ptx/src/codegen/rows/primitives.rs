@@ -129,7 +129,7 @@ pub fn emit_smem_scalar_store_from_f32(
     }
 }
 
-fn emit_unpack_b32s_to_f32s(
+pub(crate) fn emit_unpack_b32s_to_f32s(
     body: &mut Vec<String>,
     words: &[&str],
     dsts: &[&str],
