@@ -5504,19 +5504,8 @@ mod tests {
         let k_bw_gmm = emit_grouped_gmm_ptx(gmm_bw_spec).unwrap();
         assert!(k_bw_gmm.ptx_text.contains("tcgen05.mma.cta_group::1"));
         assert!(k_bw_gmm.ptx_text.contains("cp.async.bulk.tensor.3d."));
-        assert_eq!(k_bw_gmm.formal_abi.tma_expectations.len(), 2);
+        assert_eq!(k_bw_gmm.formal_abi.tma_expectations.len(), 1);
         let (_, tma_box_n) = derive_gemm_tma_box_mn(p_bw_gmm, gmm_gath_req.epilogue);
-        let tma_a_exp = k_bw_gmm.formal_abi.tma_expectations[0];
-        let tma_a = derive_tma_2d_plan_with_swizzle(
-            [300, 128],
-            true,
-            [tma_a_exp.box_dim[1], tma_a_exp.box_dim[0]],
-            crate::codegen::abi::mma_dtype_to_tma_dtype(MmaDType::Bf16),
-            TargetSm::Sm103a,
-            Some(crate::codegen::abi::swizzle_mode_to_tma_swizzle(p_bw_gmm.swizzle)),
-        )
-        .unwrap()
-        .spec;
         let tma_w = derive_tma_3d_plan_with_swizzle(
             [4, 256, 128],
             [tma_box_n, p_bw_gmm.tile_k],
@@ -5529,7 +5518,7 @@ mod tests {
         validate_stage4_launch_against_abi(
             &k_bw_gmm.formal_abi,
             &[
-                Kpb::TmaInput { arg_index: 0, spec: tma_a },
+                Kpb::DeviceArg(0),
                 Kpb::TmaInput { arg_index: 1, spec: tma_w },
                 Kpb::DeviceArg(2),
                 Kpb::DeviceArg(3),
@@ -16578,15 +16567,14 @@ mod tests {
             let lp = plan_grouped_gmm_with_facts(gspec, b300).unwrap().launch_plan.unwrap();
             assert!(plan::blackwell_gmm_uses_prefix(req, lp));
             let kern = emit_grouped_gmm_ptx_with_facts(gspec, b300).unwrap();
-            let a_exp = kern.formal_abi.tma_expectations[0];
-            let w_exp = kern.formal_abi.tma_expectations[1];
+            let w_exp = kern.formal_abi.tma_expectations[0];
             let a: Vec<f32> = (0..(m_src * k) as usize).map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 9) as f32 - 4.0) * 0.125))).collect();
             let w: Vec<f32> = (0..(g * n * k) as usize).map(|i| bf16_to_f32(f32_to_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.125))).collect();
             let acc_in: Vec<f32> = (0..(m_out * n) as usize).map(|i| ((i * 13 + 7) % 17) as f32 * 0.25 - 2.0).collect();
             let res = run_ptx_grid(
                 &kern.ptx_text, [lp.active_ctas, 1], kern.threads_per_block, kern.smem_bytes,
                 &[
-                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m_src, cols: k, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle)),
+                    ("p_a", ParamVal::Buf(0)),
                     ("tmap_w", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: g, rows: n, cols: k, box_rows: w_exp.box_dim[1], box_cols: w_exp.box_dim[0], elem_bytes: 2 }), w_exp.swizzle)),
                     ("p_offsets", ParamVal::Buf(2)),
                     ("p_gather", ParamVal::Buf(3)),
