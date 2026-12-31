@@ -1356,10 +1356,8 @@ fn work_of(
             };
             // Single launch work description: `(hw_macs_per_row, model_macs_per_row, bounded, on_tensor_cores)`.
             let (hw_work, model_work, bounded, tensor_cores) = match p.kind {
-                Recurrence::DepthwiseConv1dFwd
-                | Recurrence::DepthwiseConv1dBwd
-                | Recurrence::ShortConvRingStep => {
-                    let passes = if p.kind == Recurrence::DepthwiseConv1dBwd { 2.0 } else { 1.0 };
+                Recurrence::DepthwiseConv1dFwd | Recurrence::DepthwiseConv1dBwd => {
+                    let passes = if p.kind == Recurrence::DepthwiseConv1dFwd { 1.0 } else { 2.0 };
                     return Ok((0.0, passes * rows * v * f64::from(p.conv_width), KernelCost::default()));
                 }
                 Recurrence::RecurrentStep | Recurrence::RecurrentStepPool => {

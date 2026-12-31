@@ -255,6 +255,9 @@ pub enum ReduceKind {
         g_view: Option<BufferId>,
         scale_bits: u32,
         mode: ChunkDecayMode,
+        /// `false` = natural-log `exp(g)` (generic tiled recurrence), `true` = base-2 `2^g`
+        /// matching production `rime.recurrence_chunk_o` (`schema.rs`).
+        base2: bool,
     },
 }
 
@@ -1422,6 +1425,7 @@ pub fn validate_tiled_program_with_access_plan(
                     g_view,
                     scale_bits,
                     mode,
+                    base2: _,
                 } = *kind
                 {
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
@@ -2780,7 +2784,7 @@ fn push_decay(
 ) {
     attachments.insert(
         ops.len(),
-        TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view, scale_bits, mode }),
+        TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view, scale_bits, mode, base2: false }),
     );
     ops.push(ScheduleOp::Reduce { src, dst, axis: 1, role: 0 });
 }

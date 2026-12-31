@@ -126,10 +126,10 @@ enum ViewStorage {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RoleSpan {
-    start: u32,
-    end: u32,
-    threads: u32,
+pub(super) struct RoleSpan {
+    pub(super) start: u32,
+    pub(super) end: u32,
+    pub(super) threads: u32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -3534,11 +3534,6 @@ pub fn lower_tiled_schedule(
                     max_view, sum_view, lse_view, sinks_view, q_bounds_from,
                 } = red_kind
                 {
-                    if sinks_view.is_some() || q_bounds_from.is_some() {
-                        return Err(ScheduleLowerError::UnsupportedFeature(
-                            "FlashSoftmaxFinalize sinks/q_bounds not yet wired in NVIDIA cute::schedule lowerer".into(),
-                        ));
-                    }
                     used_softmax = true;
                     let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("FlashSoftmaxFinalize M exceeds u32".into())
@@ -3549,8 +3544,21 @@ pub fn lower_tiled_schedule(
                     let (m_v, m_st) = (view_by_id[&max_view], view_storage[&max_view]);
                     let (l_v, l_st) = (view_by_id[&sum_view], view_storage[&sum_view]);
                     let (lse_v, lse_st) = (view_by_id[&lse_view], view_storage[&lse_view]);
-                    let smem_reads = filter_mutable_views(&view_storage, &[*src, max_view, sum_view]);
+                    let mut r_ids = vec![*src, max_view, sum_view];
+                    if let Some(sv) = sinks_view {
+                        r_ids.push(sv);
+                    }
+                    let smem_reads = filter_mutable_views(&view_storage, &r_ids);
                     let smem_writes = filter_mutable_views(&view_storage, &[*dst, lse_view]);
+                    let q_tail_info: Option<(&ViewTileMap, usize, u64)> =
+                        if let Some((q_vid, q_axis)) = q_bounds_from
+                            && let Some(&q_tm) = tile_map_by_id.get(&q_vid)
+                            && tiled_report.views_needing_tail_bounds.contains(&q_vid)
+                        {
+                            Some((q_tm, q_axis, q_tm.global_shape[q_axis]))
+                        } else {
+                            None
+                        };
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     emit_role_local_tid(&mut body, span, "%r_row");
@@ -3561,6 +3569,7 @@ pub fn lower_tiled_schedule(
                         format!("L_FSF_CE_{op_idx}"),
                     );
                     let ln2_bits = std::f32::consts::LN_2.to_bits();
+                    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
                     body.push(format!("{l_r}:"));
                     body.push(format!("setp.ge.u32 %p_done, %r_row, {m_rows};"));
                     body.push(format!("@%p_done bra {l_re};"));
@@ -3575,7 +3584,41 @@ pub fn lower_tiled_schedule(
                     )?;
                     emit_load_elem_f32(&mut body, lg, lp, if lg { "%rd_a" } else { "%r_saddr" }, l_v.dtype, "%f_l")?;
                     body.push("setp.gt.f32 %p_vld, %f_l, 0f00000000;".into());
-                    body.push("div.rn.f32 %f_alpha, 0f3F800000, %f_l;".into());
+                    if let Some((q_tm, q_axis, q_gdim)) = q_tail_info {
+                        emit_kv_col_pred_inner(&mut body, q_tm, q_axis, q_gdim, "%r_row", false, tiled_ctx.active_loop_trips)?;
+                        body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                    }
+                    body.push("mov.f32 %f_a, 0f3F800000;".into());
+                    if let Some(sv_id) = sinks_view {
+                        let sv = view_by_id[&sv_id];
+                        let sst = view_storage[&sv_id];
+                        let sring = consumer_ring_view_off.get(&sv_id).map(|&(_, _, off)| off);
+                        let s_idx = if sv.shape[0] == 1 {
+                            body.push("mov.u32 %r_tmp, 0;".into());
+                            "%r_tmp"
+                        } else {
+                            "%r_row"
+                        };
+                        let (skg, skp) = emit_view_elem_addr(&mut body, sv, sst, sring, &tiled_ctx, s_idx, "%rd_a", "%r_saddr")?;
+                        emit_load_elem_f32(&mut body, skg, skp, if skg { "%rd_a" } else { "%r_saddr" }, sv.dtype, "%f_sc")?;
+                        body.push("setp.eq.f32 %p_tchk, %f_sc, %f_sc;".into());
+                        body.push("abs.f32 %f_vis, %f_sc;".into());
+                        body.push("setp.lt.f32 %p_qok, %f_vis, 0f7F800000;".into());
+                        body.push("and.pred %p_tchk, %p_tchk, %p_qok;".into());
+                        body.push("and.pred %p_tchk, %p_tchk, %p_vld;".into());
+                        body.push("max.f32 %f_vis, %f_m, %f_sc;".into());
+                        body.push("sub.f32 %f_alpha, %f_m, %f_vis;".into());
+                        body.push(format!("mul.f32 %f_alpha, %f_alpha, 0f{log2e_bits:08X};"));
+                        body.push("ex2.approx.f32 %f_alpha, %f_alpha;".into());
+                        body.push("sub.f32 %f_b, %f_sc, %f_vis;".into());
+                        body.push(format!("mul.f32 %f_b, %f_b, 0f{log2e_bits:08X};"));
+                        body.push("ex2.approx.f32 %f_b, %f_b;".into());
+                        body.push("fma.rn.f32 %f_b, %f_l, %f_alpha, %f_b;".into());
+                        body.push("selp.f32 %f_m, %f_vis, %f_m, %p_tchk;".into());
+                        body.push("selp.f32 %f_l, %f_b, %f_l, %p_tchk;".into());
+                        body.push("selp.f32 %f_a, %f_alpha, %f_a, %p_tchk;".into());
+                    }
+                    body.push("div.rn.f32 %f_alpha, %f_a, %f_l;".into());
                     body.push("@!%p_vld mov.f32 %f_alpha, 0f00000000;".into());
                     body.push("lg2.approx.f32 %f_b, %f_l;".into());
                     body.push(format!("fma.rn.f32 %f_b, %f_b, 0f{ln2_bits:08X}, %f_m;"));
@@ -3621,11 +3664,6 @@ pub fn lower_tiled_schedule(
                     p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg,
                 } = red_kind
                 {
-                    if !score_cfg.is_default() {
-                        return Err(ScheduleLowerError::UnsupportedFeature(
-                            "OnlineSoftmax extended score_cfg not yet wired in NVIDIA cute::schedule lowerer".into(),
-                        ));
-                    }
                     used_softmax = true;
                     let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("OnlineSoftmax M exceeds u32".into())
@@ -3633,25 +3671,61 @@ pub fn lower_tiled_schedule(
                     let n_cols = u32::try_from(src_v.shape[1]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("OnlineSoftmax N exceeds u32".into())
                     })?;
-                    let kv_tail_info: Option<(&ViewTileMap, usize, u64)> =
+                    let need_kv_pos = score_cfg.causal
+                        || score_cfg.window_left.is_some()
+                        || score_cfg.window_right.is_some();
+                    let kv_coord_info: Option<(&ViewTileMap, usize, u64, bool)> =
                         if let Some((kv_vid, kv_axis)) = kv_bounds_from
                             && let Some(&kv_tm) = tile_map_by_id.get(&kv_vid)
-                            && tiled_report.views_needing_tail_bounds.contains(&kv_vid)
                         {
-                            Some((kv_tm, kv_axis, kv_tm.global_shape[kv_axis]))
+                            let need_tail = tiled_report.views_needing_tail_bounds.contains(&kv_vid);
+                            if need_tail || need_kv_pos {
+                                Some((kv_tm, kv_axis, kv_tm.global_shape[kv_axis], need_tail))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         };
+                    let q_coord_info: Option<(&ViewTileMap, usize, u64, bool)> =
+                        if let Some((q_vid, q_axis)) = score_cfg.q_bounds_from
+                            && let Some(&q_tm) = tile_map_by_id.get(&q_vid)
+                        {
+                            let need_tail = tiled_report.views_needing_tail_bounds.contains(&q_vid);
+                            if need_tail || need_kv_pos {
+                                Some((q_tm, q_axis, q_tm.global_shape[q_axis], need_tail))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                    let softcap_pair: Option<(u32, u32)> = if score_cfg.softcap_bits != 0 {
+                        let cap = f32::from_bits(score_cfg.softcap_bits);
+                        if !cap.is_finite() || cap <= 0.0 {
+                            return Err(ScheduleLowerError::UnsupportedFeature(
+                                "OnlineSoftmax softcap must be finite positive".into(),
+                            ));
+                        }
+                        Some(((1.0f32 / cap).to_bits(), score_cfg.softcap_bits))
+                    } else {
+                        None
+                    };
                     let p_v = view_by_id[&p_view];
                     let p_st = view_storage[&p_view];
                     let l_v = view_by_id[&sum_view];
                     let l_st = view_storage[&sum_view];
                     let mut r_ids = vec![*src, *dst, sum_view];
-                    if let Some(mv) = mask_view {
-                        r_ids.push(mv);
-                    }
-                    if let Some(bv) = bias_view {
-                        r_ids.push(bv);
+                    for opt in [
+                        mask_view,
+                        bias_view,
+                        score_cfg.q_seg_view,
+                        score_cfg.kv_seg_view,
+                        score_cfg.q_start_view,
+                    ] {
+                        if let Some(id) = opt {
+                            r_ids.push(id);
+                        }
                     }
                     let mut w_ids = vec![*dst, p_view, sum_view];
                     if let Some(av) = acc_view {
@@ -3670,9 +3744,24 @@ pub fn lower_tiled_schedule(
                     let l_p = format!("L_SMP_{op_idx}");
                     let l_pe = format!("L_SMPE_{op_idx}");
                     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+                    let emit_load_u32 = |body: &mut Vec<String>, vid: BufferId, idx_reg: &str, dst_reg: &str| -> Result<(), ScheduleLowerError> {
+                        let v = view_by_id[&vid];
+                        let st = view_storage[&vid];
+                        let ring_off = consumer_ring_view_off.get(&vid).map(|&(_, _, off)| off);
+                        let (is_g, is_p) = emit_view_elem_addr(body, v, st, ring_off, &tiled_ctx, idx_reg, "%rd_a", "%r_saddr")?;
+                        let spc = if is_g { "global" } else { "shared" };
+                        let adr = if is_g { "%rd_a" } else { "%r_saddr" };
+                        if is_p {
+                            body.push(format!("mov.u32 {dst_reg}, 0;"));
+                            body.push(format!("@%p_inb ld.{spc}.u32 {dst_reg}, [{adr}];"));
+                        } else {
+                            body.push(format!("ld.{spc}.u32 {dst_reg}, [{adr}];"));
+                        }
+                        Ok(())
+                    };
                     let emit_softmax_logit = |body: &mut Vec<String>, aux_freg: &str| -> Result<(), ScheduleLowerError> {
                         body.push("add.u32 %r_idx, %r_off, %r_k;".into());
-                        body.push("setp.eq.u32 %p_vld, %r_tid, %r_tid;".into());
+                        body.push("mov.pred %p_vld, %p_qok;".into());
                         let (sg, sp) = emit_view_elem_addr(
                             body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
                         )?;
@@ -3681,6 +3770,11 @@ pub fn lower_tiled_schedule(
                         }
                         emit_load_elem_f32(body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
                         body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
+                        if let Some((inv_cap, cap_bits)) = softcap_pair {
+                            body.push(format!("mul.f32 %f_a, %f_a, 0f{inv_cap:08X};"));
+                            body.push("tanh.approx.f32 %f_a, %f_a;".into());
+                            body.push(format!("mul.f32 %f_a, %f_a, 0f{cap_bits:08X};"));
+                        }
                         if let Some(bv_id) = bias_view {
                             let bv = view_by_id[&bv_id];
                             let bst = view_storage[&bv_id];
@@ -3696,9 +3790,36 @@ pub fn lower_tiled_schedule(
                         }
                         body.push("setp.gt.f32 %p_tchk, %f_a, 0fFF800000;".into());
                         body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
-                        if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
-                            emit_kv_col_pred_inner(body, kv_tm, kv_axis, kv_gdim, "%r_k", false, tiled_ctx.active_loop_trips)?;
-                            body.push("and.pred %p_vld, %p_vld, %p_inb;".into());
+                        if let Some((kv_tm, kv_axis, kv_gdim, need_tail)) = kv_coord_info {
+                            body.push("cvt.u64.u32 %rd_lcoord, %r_k;".into());
+                            emit_tile_axis_terms(body, kv_tm, kv_axis, "%rd_lcoord", tiled_ctx.active_loop_trips)?;
+                            if need_tail {
+                                body.push(format!("setp.lt.u64 %p_tchk, %rd_lcoord, {kv_gdim};"));
+                                body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                            }
+                        } else if need_kv_pos {
+                            body.push("cvt.u64.u32 %rd_lcoord, %r_k;".into());
+                        }
+                        if need_kv_pos {
+                            if score_cfg.causal {
+                                body.push("setp.le.s64 %p_tchk, %rd_lcoord, %rd_qpos;".into());
+                                body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                            }
+                            if let Some(wl) = score_cfg.window_left {
+                                body.push("sub.u64 %rd_tmp, %rd_qpos, %rd_lcoord;".into());
+                                body.push(format!("setp.le.s64 %p_tchk, %rd_tmp, {wl};"));
+                                body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                            }
+                            if let Some(wr) = score_cfg.window_right {
+                                body.push("sub.u64 %rd_tmp, %rd_lcoord, %rd_qpos;".into());
+                                body.push(format!("setp.le.s64 %p_tchk, %rd_tmp, {wr};"));
+                                body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                            }
+                        }
+                        if let Some(kvseg_id) = score_cfg.kv_seg_view {
+                            emit_load_u32(body, kvseg_id, "%r_k", "%r_tmp")?;
+                            body.push("setp.eq.u32 %p_tchk, %r_tmp, %r_qseg;".into());
+                            body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
                         }
                         if let Some(mv_id) = mask_view {
                             let mv = view_by_id[&mv_id];
@@ -3721,6 +3842,28 @@ pub fn lower_tiled_schedule(
                     body.push(format!("setp.ge.u32 %p_done, %r_row, {m_rows};"));
                     body.push(format!("@%p_done bra {l_oe};"));
                     body.push(format!("mul.lo.u32 %r_off, %r_row, {n_cols};"));
+                    body.push("setp.eq.u32 %p_qok, %r_tid, %r_tid;".into());
+                    if let Some((q_tm, q_axis, q_gdim, need_tail)) = q_coord_info {
+                        body.push("cvt.u64.u32 %rd_qpos, %r_row;".into());
+                        emit_tile_axis_terms(&mut body, q_tm, q_axis, "%rd_qpos", tiled_ctx.active_loop_trips)?;
+                        if need_tail {
+                            body.push(format!("setp.lt.u64 %p_tchk, %rd_qpos, {q_gdim};"));
+                            body.push("and.pred %p_qok, %p_qok, %p_tchk;".into());
+                        }
+                    } else if need_kv_pos {
+                        body.push("cvt.u64.u32 %rd_qpos, %r_row;".into());
+                    }
+                    if let Some(qst_id) = score_cfg.q_start_view {
+                        body.push("mov.u32 %r_tmp, 0;".into());
+                        emit_load_u32(&mut body, qst_id, "%r_tmp", "%r_tmp")?;
+                        body.push("cvt.s64.s32 %rd_tmp, %r_tmp;".into());
+                        body.push("add.u64 %rd_qpos, %rd_qpos, %rd_tmp;".into());
+                    }
+                    if let Some(qseg_id) = score_cfg.q_seg_view {
+                        emit_load_u32(&mut body, qseg_id, "%r_row", "%r_qseg")?;
+                        body.push("setp.ne.u32 %p_tchk, %r_qseg, 0;".into());
+                        body.push("and.pred %p_qok, %p_qok, %p_tchk;".into());
+                    }
                     body.push("mov.f32 %f_m, 0fFF800000;".into());
                     body.push("mov.u32 %r_k, 0;".into());
                     body.push(format!("{l_m}:"));
@@ -4257,6 +4400,7 @@ pub fn lower_tiled_schedule(
                     g_view,
                     scale_bits,
                     mode,
+                    base2,
                 } = red_kind
                 {
                     used_softmax = true;
@@ -4277,6 +4421,14 @@ pub fn lower_tiled_schedule(
                     hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     consumer_ring_view_off.remove(dst);
                     let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+                    let emit_exp_reg = |body: &mut Vec<String>, dst_r: &str, src_r: &str| {
+                        if base2 {
+                            body.push(format!("ex2.approx.f32 {dst_r}, {src_r};"));
+                        } else {
+                            body.push(format!("mul.f32 {dst_r}, {src_r}, 0f{log2e_bits:08X};"));
+                            body.push(format!("ex2.approx.f32 {dst_r}, {dst_r};"));
+                        }
+                    };
                     body.push(format!("mov.f32 %f_sc, 0f{scale_bits:08X};"));
                     if matches!(mode, ChunkDecayMode::RowToTerminal | ChunkDecayMode::TileTerminal) {
                         if let Some(gv_id) = g_view {
@@ -4292,8 +4444,7 @@ pub fn lower_tiled_schedule(
                             )?;
                             emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_l")?;
                             if mode == ChunkDecayMode::TileTerminal {
-                                body.push(format!("mul.f32 %f_alpha, %f_l, 0f{log2e_bits:08X};"));
-                                body.push("ex2.approx.f32 %f_alpha, %f_alpha;".into());
+                                emit_exp_reg(&mut body, "%f_alpha", "%f_l");
                                 body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
                             }
                         } else if mode == ChunkDecayMode::TileTerminal {
@@ -4326,8 +4477,7 @@ pub fn lower_tiled_schedule(
                                 } else {
                                     "%f_m"
                                 };
-                                body.push(format!("mul.f32 %f_alpha, {exponent}, 0f{log2e_bits:08X};"));
-                                body.push("ex2.approx.f32 %f_alpha, %f_alpha;".into());
+                                emit_exp_reg(&mut body, "%f_alpha", exponent);
                                 body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
                             }
                         } else if mode != ChunkDecayMode::CausalIntra {
@@ -4359,8 +4509,7 @@ pub fn lower_tiled_schedule(
                             )?;
                             emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_b")?;
                             body.push("sub.f32 %f_b, %f_m, %f_b;".into());
-                            body.push(format!("mul.f32 %f_b, %f_b, 0f{log2e_bits:08X};"));
-                            body.push("ex2.approx.f32 %f_b, %f_b;".into());
+                            emit_exp_reg(&mut body, "%f_b", "%f_b");
                             body.push("mul.f32 %f_a, %f_a, %f_b;".into());
                         }
                         body.push(format!("{l_st}:"));
@@ -4944,19 +5093,35 @@ pub fn lower_tiled_schedule(
     let mut reg_decls = vec![
         PtxRegDecl::named(
             PtxType::Pred,
-            &["%p_r0", "%p_r1", "%p_wait", "%p_done", "%p_kdone", "%p_inb", "%p_tchk", "%p_first", "%p_vld"],
+            if used_softmax {
+                &["%p_r0", "%p_r1", "%p_wait", "%p_done", "%p_kdone", "%p_inb", "%p_tchk", "%p_first", "%p_vld", "%p_qok"]
+            } else {
+                &["%p_r0", "%p_r1", "%p_wait", "%p_done", "%p_kdone", "%p_inb", "%p_tchk", "%p_first", "%p_vld"]
+            },
         ),
         PtxRegDecl::named(
             PtxType::U32,
-            &[
-                "%r_tid", "%r_smem", "%r_bar", "%r_saddr", "%r_i", "%r_off", "%r_tmp", "%r_row",
-                "%r_col", "%r_k", "%r_idx", "%r_lrem", "%r_lcoord", "%r_pidx", "%r_bx", "%r_by",
-                "%r_bz",
-            ],
+            if used_softmax {
+                &[
+                    "%r_tid", "%r_smem", "%r_bar", "%r_saddr", "%r_i", "%r_off", "%r_tmp", "%r_row",
+                    "%r_col", "%r_k", "%r_idx", "%r_lrem", "%r_lcoord", "%r_pidx", "%r_bx", "%r_by",
+                    "%r_bz", "%r_qseg",
+                ]
+            } else {
+                &[
+                    "%r_tid", "%r_smem", "%r_bar", "%r_saddr", "%r_i", "%r_off", "%r_tmp", "%r_row",
+                    "%r_col", "%r_k", "%r_idx", "%r_lrem", "%r_lcoord", "%r_pidx", "%r_bx", "%r_by",
+                    "%r_bz",
+                ]
+            },
         ),
         PtxRegDecl::named(
             PtxType::U64,
-            &["%rd_smem", "%rd_off", "%rd_a", "%rd_gidx", "%rd_lcoord", "%rd_tmp"],
+            if used_softmax {
+                &["%rd_smem", "%rd_off", "%rd_a", "%rd_gidx", "%rd_lcoord", "%rd_tmp", "%rd_qpos"]
+            } else {
+                &["%rd_smem", "%rd_off", "%rd_a", "%rd_gidx", "%rd_lcoord", "%rd_tmp"]
+            },
         ),
         PtxRegDecl::named(
             PtxType::F32,
@@ -5101,7 +5266,7 @@ mod tests {
     use crate::codegen::legalize::NvidiaTargetFacts;
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_bytes as to_f32_bytes, f32_to_bf16, f32_to_f16,
-        read_f32s, run_ptx_grid,
+        read_bf16s, read_f32s, run_ptx_grid,
     };
     use crate::codegen::protocol::audit_protocol;
 
@@ -9190,8 +9355,8 @@ mod tests {
         use crate::codegen::tma::TmaSwizzle;
         use rime_schedule::fused_dag::{
             BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot,
-            FusedRecurrenceKind, FusedStage, FusedStageKind, FusedTensorSlot, FusedValueRef,
-            TILED_FUSED_DAG_VERSION, TiledFusedDag, build_tiled_fused_program,
+            FusedReadout, FusedRecurrenceKind, FusedStage, FusedStageKind, FusedTensorSlot,
+            FusedValueRef, TILED_FUSED_DAG_VERSION, TiledFusedDag, build_tiled_fused_program,
         };
         use rime_schedule::tile_graph::{RowReduceMode, build_tiled_pipelined_gemm_program};
 
@@ -9417,129 +9582,275 @@ mod tests {
                 assert!((rms_got[c] - want).abs() < 2e-2, "TiledFusedDag RmsNorm->Gemm col {c}: got {}, want {want}", rms_got[c]);
             }
 
-            // (c) `Attention -> Gemm`: exact normalized `softmax(Q K^T * scale) V @ W_o` (4 inputs -> 1 output)
-            let attn_dag = mk_dag(
-                vec![
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] }, // Q
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 64] }, // K^T
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] }, // V
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] }, // W_o
-                ],
-                vec![64, 32],
-                vec![
-                    FusedStage {
-                        kind: FusedStageKind::Attention {
-                            heads_q: 1, heads_kv: 1, head_dim: 32, value_dim: 32,
-                            scale_bits: 0.125f32.to_bits(), causal: false, softcap_bits: 0,
-                            window_left: None, window_right: None,
-                            has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd: false,
+            // (c) Production multi-head GQA causal + softcap `Attention -> Gemm` (BOTH BHSD & BSHD,
+            //     contracting `W_o [Hq*D, N]` across heads via `ReduceAdd` + exporting `LSE[B, Hq, Sq]`).
+            for bshd in [false, true] {
+                let (b, hq, hkv, sq, skv, d, n_out) = (2usize, 4usize, 2usize, 8usize, 8usize, 8usize, 8usize);
+                let q_sh = if bshd { vec![b as u64, sq as u64, hq as u64, d as u64] } else { vec![b as u64, hq as u64, sq as u64, d as u64] };
+                let kv_sh = if bshd { vec![b as u64, skv as u64, hkv as u64, d as u64] } else { vec![b as u64, hkv as u64, skv as u64, d as u64] };
+                let softcap = 30.0f32;
+                let scale = 0.25f32;
+                let attn_dag = TiledFusedDag {
+                    version: TILED_FUSED_DAG_VERSION,
+                    inputs: vec![
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: q_sh.clone() },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: kv_sh.clone() },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: kv_sh },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![(hq * d) as u64, n_out as u64] },
+                    ],
+                    outputs: vec![
+                        FusedOutputSlot {
+                            source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+                            dtype: ScalarDType::F32,
+                            shape: vec![(b * sq) as u64, n_out as u64],
+                            escapes: true,
                         },
-                        operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2)],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![64, 32]],
-                    },
-                    mk_gemm(64, 32, 32, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(3), ScalarDType::F32),
-                ],
-                BridgeSpace::Smem,
-            );
-            let ag_prog = build_tiled_fused_program("fused_attn_gemm", &attn_dag, &caps_h).unwrap();
-            let ag_low = NvidiaPtxLowerer.lower_tiled(&ag_prog, &TargetSm::Sm90a).unwrap();
-            audit_protocol(&ag_low.kernel, &ag_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
-            let q_in: Vec<f32> = (0..64 * 32).map(|i| ((i % 5) as f32 - 2.0) * 0.125).collect();
-            let kt_in: Vec<f32> = (0..32 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
-            let v_in: Vec<f32> = (0..64 * 32).map(|i| ((i % 9) as f32 - 4.0) * 0.125).collect();
-            let ag_run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                ag_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
-                ag_prog.schedule.grid, [1; 3], ag_prog.schedule.block[0],
-                ag_low.smem_bytes,
-                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
-                vec![bf16_bytes(&q_in), bf16_bytes(&kt_in), bf16_bytes(&v_in), bf16_bytes(&w2), vec![0u8; 64 * 32 * 4]],
-            ).unwrap();
-            let ag_got = read_f32s(&ag_run.buffers[4]);
-            for r in [0usize, 17, 63] {
-                let mut scores = [0.0f32; 64];
-                let mut m_max = f32::NEG_INFINITY;
-                for kv in 0..64 {
-                    let dot: f32 = (0..32).map(|d| q_in[r * 32 + d] * kt_in[d * 64 + kv]).sum();
-                    scores[kv] = dot * 0.125;
-                    m_max = m_max.max(scores[kv]);
-                }
-                let exps: Vec<f32> = scores.iter().map(|&s| (s - m_max).exp()).collect();
-                let l_sum: f32 = exps.iter().sum();
-                let o_row: Vec<f32> = (0..32)
-                    .map(|d| bf16_to_f32(f32_to_bf16((0..64).map(|kv| exps[kv] * v_in[kv * 32 + d]).sum::<f32>() / l_sum)))
-                    .collect();
-                for c in [0usize, 15, 31] {
-                    let want: f32 = (0..32).map(|d| o_row[d] * w2[d * 32 + c]).sum();
-                    assert!((ag_got[r * 32 + c] - want).abs() < 2e-2, "TiledFusedDag Attn->Gemm ({r},{c}): got {}, want {want}", ag_got[r * 32 + c]);
+                        FusedOutputSlot {
+                            source: FusedValueRef::StageOutput { stage: 0, output: 1 },
+                            dtype: ScalarDType::F32,
+                            shape: vec![b as u64, hq as u64, sq as u64],
+                            escapes: true,
+                        },
+                    ],
+                    stages: vec![
+                        FusedStage {
+                            kind: FusedStageKind::Attention {
+                                heads_q: hq as u32, heads_kv: hkv as u32,
+                                head_dim: d as u32, value_dim: d as u32,
+                                scale_bits: scale.to_bits(), causal: true,
+                                softcap_bits: softcap.to_bits(),
+                                window_left: Some(4), window_right: None,
+                                has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd,
+                            },
+                            operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2)],
+                            result_dtypes: vec![ScalarDType::Bf16, ScalarDType::F32],
+                            result_shapes: vec![q_sh, vec![b as u64, hq as u64, sq as u64]],
+                        },
+                        mk_gemm(
+                            (b * sq) as u64, n_out as u64, (hq * d) as u64,
+                            FusedValueRef::StageOutput { stage: 0, output: 0 },
+                            FusedValueRef::ExternalInput(3),
+                            ScalarDType::F32,
+                        ),
+                    ],
+                    bridges: vec![FusedBridge {
+                        producer_stage: 0, producer_output: 0,
+                        consumer_stage: 1, consumer_operand: 0,
+                        handoff_dtype: ScalarDType::Bf16,
+                        placement: BridgePlacement::ReduceAcrossGrid,
+                        space: BridgeSpace::Smem,
+                    }],
+                    accurate: false,
+                };
+                let ag_prog = build_tiled_fused_program("fused_gqa_attn_gemm", &attn_dag, &caps_h).unwrap();
+                let ag_low = NvidiaPtxLowerer.lower_tiled(&ag_prog, &TargetSm::Sm90a).unwrap();
+                assert_eq!(ag_low.abi.zeroed_ret_indices, vec![0]);
+                audit_protocol(&ag_low.kernel, &ag_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+                let q_in: Vec<f32> = (0..b * hq * sq * d).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
+                let k_in: Vec<f32> = (0..b * hkv * skv * d).map(|i| ((i % 5) as f32 - 2.0) * 0.125).collect();
+                let v_in: Vec<f32> = (0..b * hkv * skv * d).map(|i| ((i % 9) as f32 - 4.0) * 0.125).collect();
+                let wo_in: Vec<f32> = (0..hq * d * n_out).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+                let ag_run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    ag_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
+                    ag_prog.schedule.grid, [1; 3], ag_prog.schedule.block[0],
+                    ag_low.smem_bytes,
+                    &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0", "p_ret_1"]),
+                    vec![
+                        bf16_bytes(&q_in), bf16_bytes(&k_in), bf16_bytes(&v_in), bf16_bytes(&wo_in),
+                        vec![0u8; b * sq * n_out * 4], vec![0u8; b * hq * sq * 4],
+                    ],
+                ).unwrap();
+                let y_got = read_f32s(&ag_run.buffers[4]);
+                let lse_got = read_f32s(&ag_run.buffers[5]);
+                let idx_q = |bi: usize, hi: usize, qi: usize, di: usize| {
+                    if bshd { ((bi * sq + qi) * hq + hi) * d + di } else { ((bi * hq + hi) * sq + qi) * d + di }
+                };
+                let idx_kv = |bi: usize, hki: usize, ki: usize, di: usize| {
+                    if bshd { ((bi * skv + ki) * hkv + hki) * d + di } else { ((bi * hkv + hki) * skv + ki) * d + di }
+                };
+                for bi in 0..b {
+                    for qi in [0usize, 3, 7] {
+                        let mut y_want = vec![0.0f32; n_out];
+                        for hi in 0..hq {
+                            let hki = hi / (hq / hkv);
+                            let mut scs = Vec::new();
+                            let mut m_max = f32::NEG_INFINITY;
+                            for ki in 0..skv {
+                                if ki <= qi && qi - ki <= 4 {
+                                    let dot: f32 = (0..d).map(|di| q_in[idx_q(bi, hi, qi, di)] * k_in[idx_kv(bi, hki, ki, di)]).sum();
+                                    let s = softcap * (dot * scale / softcap).tanh();
+                                    m_max = m_max.max(s);
+                                    scs.push((ki, s));
+                                }
+                            }
+                            let l_sum: f32 = scs.iter().map(|&(_, s)| (s - m_max).exp()).sum();
+                            let lse_w = m_max + l_sum.ln();
+                            assert!((lse_got[(bi * hq + hi) * sq + qi] - lse_w).abs() < 2e-2, "bshd={bshd} LSE");
+                            let o_h: Vec<f32> = (0..d)
+                                .map(|di| bf16_to_f32(f32_to_bf16(
+                                    scs.iter().map(|&(ki, s)| (s - m_max).exp() * v_in[idx_kv(bi, hki, ki, di)]).sum::<f32>() / l_sum
+                                )))
+                                .collect();
+                            for c in 0..n_out {
+                                y_want[c] += (0..d).map(|di| o_h[di] * wo_in[(hi * d + di) * n_out + c]).sum::<f32>();
+                            }
+                        }
+                        for c in [0usize, 3, 7] {
+                            let g = y_got[(bi * sq + qi) * n_out + c];
+                            assert!((g - y_want[c]).abs() < 3e-2, "bshd={bshd} GQA Attn->Gemm ({bi},{qi},{c}): got {g}, want {}", y_want[c]);
+                        }
+                    }
                 }
             }
 
-            // (d) `Recurrence(ChunkO) -> Gemm`: multi-chunk causal linear recurrence with stationary `W_o`
-            let rec_dag = mk_dag(
-                vec![
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![16, 8] }, // Q (2 chunks x 8)
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![16, 8] }, // K
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![16, 8] }, // V
-                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![8, 8] },  // W_o
-                ],
-                vec![16, 8],
-                vec![
-                    FusedStage {
-                        kind: FusedStageKind::Recurrence {
-                            kind: FusedRecurrenceKind::ChunkO,
-                            chunk_size: 8,
-                            heads: 1,
-                            head_dim: 8,
-                            value_dim: 8,
-                            decay_kind: FusedDecayKind::None,
-                            delta_rule: false,
+            // (d) Production `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay, W_o] -> [Y, scores, qg]`)
+            //     multi-head GQA (`Hk=2, Hv=4`, `B=1, T=16, C=8, Dk=8, Dv=8, N=8`, base-2 `PerHead` decay).
+            {
+                let (b, t, c_sz, hk, hv, dk, dv, n_out) = (1usize, 16usize, 8usize, 2usize, 4usize, 8usize, 8usize, 8usize);
+                let nc = t / c_sz;
+                let rec_dag = TiledFusedDag {
+                    version: TILED_FUSED_DAG_VERSION,
+                    inputs: vec![
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![b as u64, t as u64, hk as u64, dk as u64] },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![b as u64, t as u64, hk as u64, dk as u64] },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![b as u64, t as u64, hv as u64, dv as u64] },
+                        FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![b as u64, hv as u64, nc as u64, dk as u64, dv as u64] },
+                        FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![b as u64, t as u64, hv as u64] },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![(hv * dv) as u64, n_out as u64] },
+                    ],
+                    outputs: vec![
+                        FusedOutputSlot {
+                            source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+                            dtype: ScalarDType::F32,
+                            shape: vec![(b * t) as u64, n_out as u64],
+                            escapes: true,
                         },
-                        operands: vec![
-                            FusedValueRef::ExternalInput(0),
-                            FusedValueRef::ExternalInput(1),
-                            FusedValueRef::ExternalInput(2),
-                        ],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![16, 8]],
-                    },
-                    mk_gemm(
-                        16, 8, 8,
-                        FusedValueRef::StageOutput { stage: 0, output: 0 },
-                        FusedValueRef::ExternalInput(3),
-                        ScalarDType::F32,
-                    ),
-                ],
-                BridgeSpace::Smem,
-            );
-            let rg_prog = build_tiled_fused_program("fused_rec_gemm", &rec_dag, &caps_h).unwrap();
-            let rg_low = NvidiaPtxLowerer.lower_tiled(&rg_prog, &TargetSm::Sm90a).unwrap();
-            audit_protocol(&rg_low.kernel, &rg_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
-            let qr: Vec<f32> = (0..16 * 8).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
-            let kr: Vec<f32> = (0..16 * 8).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
-            let vr: Vec<f32> = (0..16 * 8).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
-            let wr: Vec<f32> = (0..8 * 8).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
-            let rg_run = crate::codegen::machine::launch::try_run_ptx_stmts(
-                rg_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
-                rg_prog.schedule.grid, [1; 3], rg_prog.schedule.block[0],
-                rg_low.smem_bytes,
-                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
-                vec![bf16_bytes(&qr), bf16_bytes(&kr), bf16_bytes(&vr), bf16_bytes(&wr), vec![0u8; 16 * 8 * 4]],
-            ).unwrap();
-            let rg_got = read_f32s(&rg_run.buffers[4]);
-            let mut h_ref = [0.0f32; 64];
-            for t in 0..16usize {
-                for di in 0..8 {
-                    for dj in 0..8 {
-                        h_ref[di * 8 + dj] += kr[t * 8 + di] * vr[t * 8 + dj];
+                        FusedOutputSlot {
+                            source: FusedValueRef::StageOutput { stage: 0, output: 1 },
+                            dtype: ScalarDType::Bf16,
+                            shape: vec![b as u64, t as u64, hv as u64, c_sz as u64],
+                            escapes: true,
+                        },
+                        FusedOutputSlot {
+                            source: FusedValueRef::StageOutput { stage: 0, output: 2 },
+                            dtype: ScalarDType::Bf16,
+                            shape: vec![b as u64, t as u64, hv as u64, dk as u64],
+                            escapes: true,
+                        },
+                    ],
+                    stages: vec![
+                        FusedStage {
+                            kind: FusedStageKind::Recurrence {
+                                kind: FusedRecurrenceKind::ChunkO,
+                                chunk_size: c_sz as u32,
+                                heads_k: hk as u32,
+                                heads_v: hv as u32,
+                                head_dim: dk as u32,
+                                value_dim: dv as u32,
+                                decay: FusedDecayKind::PerHead,
+                                delta_rule: true,
+                                has_write_gate: false,
+                                has_chunks: false,
+                                has_own: false,
+                                score_tape: true,
+                                query_tape: true,
+                                readout: FusedReadout::After,
+                                ranks: 1,
+                                wide: false,
+                                whole: false,
+                                step_exponents: false,
+                            },
+                            operands: (0..5u32).map(FusedValueRef::ExternalInput).collect(),
+                            result_dtypes: vec![ScalarDType::Bf16, ScalarDType::Bf16, ScalarDType::Bf16],
+                            result_shapes: vec![
+                                vec![b as u64, t as u64, hv as u64, dv as u64],
+                                vec![b as u64, t as u64, hv as u64, c_sz as u64],
+                                vec![b as u64, t as u64, hv as u64, dk as u64],
+                            ],
+                        },
+                        mk_gemm(
+                            (b * t) as u64, n_out as u64, (hv * dv) as u64,
+                            FusedValueRef::StageOutput { stage: 0, output: 0 },
+                            FusedValueRef::ExternalInput(5),
+                            ScalarDType::F32,
+                        ),
+                    ],
+                    bridges: vec![FusedBridge {
+                        producer_stage: 0, producer_output: 0,
+                        consumer_stage: 1, consumer_operand: 0,
+                        handoff_dtype: ScalarDType::Bf16,
+                        placement: BridgePlacement::ReduceAcrossGrid,
+                        space: BridgeSpace::Smem,
+                    }],
+                    accurate: false,
+                };
+                let rec_bytes = rec_dag.encode();
+                assert_eq!(TiledFusedDag::decode(&rec_bytes).unwrap(), rec_dag);
+                let rg_prog = build_tiled_fused_program("fused_chunk_o_gemm", &rec_dag, &caps_h).unwrap();
+                let rg_low = NvidiaPtxLowerer.lower_tiled(&rg_prog, &TargetSm::Sm90a).unwrap();
+                assert_eq!(rg_low.abi.zeroed_ret_indices, vec![0]);
+                audit_protocol(&rg_low.kernel, &rg_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+                let qr: Vec<f32> = (0..b * t * hk * dk).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+                let kr: Vec<f32> = (0..b * t * hk * dk).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
+                let vr: Vec<f32> = (0..b * t * hv * dv).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
+                let hr: Vec<f32> = (0..b * hv * nc * dk * dv).map(|i| ((i % 5) as f32 - 2.0) * 0.125).collect();
+                let gr: Vec<f32> = (0..b * t * hv).map(|i| -0.05 * ((i % c_sz) as f32 + 1.0)).collect();
+                let wr: Vec<f32> = (0..hv * dv * n_out).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+                let rg_run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    rg_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
+                    rg_prog.schedule.grid, [1; 3], rg_prog.schedule.block[0],
+                    rg_low.smem_bytes,
+                    &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_arg_5", "p_ret_0", "p_ret_1", "p_ret_2"]),
+                    vec![
+                        bf16_bytes(&qr), bf16_bytes(&kr), bf16_bytes(&vr), to_f32_bytes(&hr),
+                        to_f32_bytes(&gr), bf16_bytes(&wr),
+                        vec![0u8; b * t * n_out * 4],
+                        vec![0u8; b * t * hv * c_sz * 2],
+                        vec![0u8; b * t * hv * dk * 2],
+                    ],
+                ).unwrap();
+                let y_got = read_f32s(&rg_run.buffers[6]);
+                let sc_got = read_bf16s(&rg_run.buffers[7]);
+                let qg_got = read_bf16s(&rg_run.buffers[8]);
+                for ci in 0..nc {
+                    for li in [0usize, 3, 7] {
+                        let ti = ci * c_sz + li;
+                        let mut y_want = vec![0.0f32; n_out];
+                        for hvi in 0..hv {
+                            let hki = hvi / (hv / hk);
+                            let gi = gr[ti * hv + hvi];
+                            let dec_i = 2.0f32.powf(gi);
+                            let qg_w = bf16_to_f32(f32_to_bf16(qr[(ti * hk + hki) * dk] * dec_i));
+                            assert!((qg_got[(ti * hv + hvi) * dk] - qg_w).abs() < 2e-2, "ChunkO qg tape");
+                            let mut s_row = vec![0.0f32; c_sz];
+                            for lj in 0..=li {
+                                let tj = ci * c_sz + lj;
+                                let gj = gr[tj * hv + hvi];
+                                let dot: f32 = (0..dk).map(|d| qr[(ti * hk + hki) * dk + d] * kr[(tj * hk + hki) * dk + d]).sum();
+                                s_row[lj] = bf16_to_f32(f32_to_bf16(dot * 2.0f32.powf(gi - gj)));
+                            }
+                            assert!((sc_got[(ti * hv + hvi) * c_sz + li] - s_row[li]).abs() < 2e-2, "ChunkO score tape");
+                            let o_h: Vec<f32> = (0..dv)
+                                .map(|dj| {
+                                    let inter: f32 = (0..dk)
+                                        .map(|di| qr[(ti * hk + hki) * dk + di] * bf16_to_f32(f32_to_bf16(hr[((hvi * nc + ci) * dk + di) * dv + dj])))
+                                        .sum::<f32>()
+                                        * dec_i;
+                                    let intra: f32 = (0..=li)
+                                        .map(|lj| s_row[lj] * vr[((ci * c_sz + lj) * hv + hvi) * dv + dj])
+                                        .sum();
+                                    bf16_to_f32(f32_to_bf16(inter + intra))
+                                })
+                                .collect();
+                            for c in 0..n_out {
+                                y_want[c] += (0..dv).map(|dj| o_h[dj] * wr[(hvi * dv + dj) * n_out + c]).sum::<f32>();
+                            }
+                        }
+                        for c in [0usize, 3, 7] {
+                            let g = y_got[ti * n_out + c];
+                            assert!((g - y_want[c]).abs() < 3e-2, "ChunkO->Gemm ({ti},{c}): got {g}, want {}", y_want[c]);
+                        }
                     }
-                }
-                let o_ref: Vec<f32> = (0..8)
-                    .map(|dj| bf16_to_f32(f32_to_bf16((0..8).map(|di| qr[t * 8 + di] * h_ref[di * 8 + dj]).sum())))
-                    .collect();
-                for c in [0usize, 3, 7] {
-                    let want: f32 = (0..8).map(|dj| o_ref[dj] * wr[dj * 8 + c]).sum();
-                    assert!((rg_got[t * 8 + c] - want).abs() < 3e-2, "TiledFusedDag Rec->Gemm ({t},{c}): got {}, want {want}", rg_got[t * 8 + c]);
                 }
             }
         }

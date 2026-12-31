@@ -16,9 +16,10 @@ use crate::ir::{
 };
 use crate::plan::checked_tmem_alloc_ncols;
 use crate::tile_graph::{
-    DrainMode, FlashAttentionConfig, GridAxis, GridRemap, ReduceKind, RowReduceMode, SinksKind,
-    TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram, TiledProgramError, ViewTileMap,
-    build_tiled_bhsd_flash_attention_fwd, rhs_tile_and_global_shape, validate_tiled_program,
+    ChunkDecayMode, DrainMode, FlashAttentionConfig, GridAxis, GridRemap, ReduceKind,
+    RowReduceMode, SinksKind, TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram,
+    TiledProgramError, ViewTileMap, build_tiled_bhsd_flash_attention_fwd,
+    rhs_tile_and_global_shape, validate_tiled_program,
 };
 
 /// Magic prefix for canonical [`TiledFusedDag`] wire payloads (`"RTFD"`).
@@ -66,6 +67,14 @@ pub enum FusedDecayKind {
     PerKeyDim,
 }
 
+/// Chunk readout mode inside [`FusedStageKind::Recurrence`] (matching `schema.rs` `READOUT_NAMES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FusedReadout {
+    After,
+    Before,
+    Apart,
+}
+
 /// Backend-agnostic, `BufferId`-free logical stage kind in a [`TiledFusedDag`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FusedStageKind {
@@ -88,11 +97,22 @@ pub enum FusedStageKind {
     Recurrence {
         kind: FusedRecurrenceKind,
         chunk_size: u32,
-        heads: u32,
+        heads_k: u32,
+        heads_v: u32,
         head_dim: u32,
         value_dim: u32,
-        decay_kind: FusedDecayKind,
+        decay: FusedDecayKind,
         delta_rule: bool,
+        has_write_gate: bool,
+        has_chunks: bool,
+        has_own: bool,
+        score_tape: bool,
+        query_tape: bool,
+        readout: FusedReadout,
+        ranks: u32,
+        wide: bool,
+        whole: bool,
+        step_exponents: bool,
     },
     Gemm {
         m: u64,
@@ -426,7 +446,9 @@ impl TiledFusedDag {
                     }
                 }
                 FusedStageKind::Recurrence {
-                    kind, chunk_size, heads, head_dim, value_dim, decay_kind, delta_rule,
+                    kind, chunk_size, heads_k, heads_v, head_dim, value_dim, decay, delta_rule,
+                    has_write_gate, has_chunks, has_own, score_tape, query_tape, readout, ranks,
+                    wide, whole, step_exponents,
                 } => {
                     out.push(1);
                     out.push(match kind {
@@ -435,15 +457,25 @@ impl TiledFusedDag {
                         FusedRecurrenceKind::StepStaged => 2,
                         FusedRecurrenceKind::ShortConv => 3,
                     });
-                    for v in [*chunk_size, *heads, *head_dim, *value_dim] {
+                    for v in [*chunk_size, *heads_k, *heads_v, *head_dim, *value_dim, *ranks] {
                         push_u32(&mut out, v);
                     }
-                    out.push(match decay_kind {
+                    out.push(match decay {
                         FusedDecayKind::None => 0,
                         FusedDecayKind::PerHead => 1,
                         FusedDecayKind::PerKeyDim => 2,
                     });
-                    out.push(u8::from(*delta_rule));
+                    out.push(match readout {
+                        FusedReadout::After => 0,
+                        FusedReadout::Before => 1,
+                        FusedReadout::Apart => 2,
+                    });
+                    for b in [
+                        *delta_rule, *has_write_gate, *has_chunks, *has_own,
+                        *score_tape, *query_tape, *wide, *whole, *step_exponents,
+                    ] {
+                        out.push(u8::from(b));
+                    }
                 }
                 FusedStageKind::Gemm {
                     m, n, k, batch, transpose_a, transpose_b, accum_dtype, cta_group,
@@ -564,16 +596,32 @@ impl TiledFusedDag {
                         t => return Err(format!("unknown FusedRecurrenceKind tag {t}")),
                     },
                     chunk_size: c.u32()?,
-                    heads: c.u32()?,
+                    heads_k: c.u32()?,
+                    heads_v: c.u32()?,
                     head_dim: c.u32()?,
                     value_dim: c.u32()?,
-                    decay_kind: match c.u8()? {
+                    ranks: c.u32()?,
+                    decay: match c.u8()? {
                         0 => FusedDecayKind::None,
                         1 => FusedDecayKind::PerHead,
                         2 => FusedDecayKind::PerKeyDim,
                         t => return Err(format!("unknown FusedDecayKind tag {t}")),
                     },
+                    readout: match c.u8()? {
+                        0 => FusedReadout::After,
+                        1 => FusedReadout::Before,
+                        2 => FusedReadout::Apart,
+                        t => return Err(format!("unknown FusedReadout tag {t}")),
+                    },
                     delta_rule: c.bool()?,
+                    has_write_gate: c.bool()?,
+                    has_chunks: c.bool()?,
+                    has_own: c.bool()?,
+                    score_tape: c.bool()?,
+                    query_tape: c.bool()?,
+                    wide: c.bool()?,
+                    whole: c.bool()?,
+                    step_exponents: c.bool()?,
                 },
                 2 => FusedStageKind::Gemm {
                     m: c.u64()?,
@@ -1171,92 +1219,306 @@ fn build_attention_post_program(
     Ok(prog)
 }
 
-/// Lowers `Attention(Q, K^T, V) -> Gemm(O_unnorm @ W_o)` keeping the attention output tile
-/// strictly on-chip in SMEM (`[tq, D]` -> cast to `handoff_dtype` -> `@ W_o[D, N_o] -> Y[tq, N_o]`),
-/// exporting normalized-free or direct `ReduceAdd` when `BridgePlacement::ReduceAcrossGrid`.
+/// Appends `W_o` projection loop (`n_tiles >= 1`) over `o_cast_s [m_tile, k_dim] @ W_o -> y_g`,
+/// contracting across heads via `DrainMode::ReduceAdd` when `reduce_heads` is set.
+#[allow(clippy::too_many_arguments)]
+fn push_head_proj_n_loop(
+    ops: &mut Vec<ScheduleOp>,
+    atts: &mut BTreeMap<usize, TileOpAttachment>,
+    (w_g, w_s, o_cast_s, y_s, y_g): (u32, u32, u32, u32, u32),
+    (m_tile, tn, k_dim): (u32, u32, u32),
+    n_tiles: u64,
+    w_bytes: u64,
+    transpose_b: bool,
+    reduce_heads: bool,
+) {
+    let placement = if reduce_heads {
+        BridgePlacement::ReduceAcrossGrid
+    } else {
+        BridgePlacement::OnChipOnly
+    };
+    if n_tiles > 1 {
+        ops.push(ScheduleOp::LoopStart { trip_count_hint: n_tiles, role: 0 });
+    }
+    ops.push(ScheduleOp::AsyncCopy {
+        src: w_g,
+        dst: w_s,
+        ring: None,
+        slot: 0,
+        bytes: w_bytes,
+        role: 0,
+        multicast_mask: 0,
+    });
+    push_proj_product_and_drain(ops, atts, (o_cast_s, w_s, y_s, y_g), (m_tile, tn, k_dim), transpose_b, placement);
+    if n_tiles > 1 {
+        ops.push(ScheduleOp::LoopEnd { role: 0 });
+    }
+}
+
+/// Builds tile-map & tensor shape for a flattened `[B*S, N]` or rank-3 `[B, S, N]` projection output.
+fn build_proj_output_view_and_map(
+    out_slot: &FusedOutputSlot,
+    view_id: u32,
+    (batch, seq_len, n): (u64, u64, u64),
+    (tile_s, tn): (u64, u64),
+    n_tiles: u64,
+) -> Result<(TensorView, ViewTileMap), TiledProgramError> {
+    let mut mappings = Vec::with_capacity(3);
+    if out_slot.shape.len() == 3 {
+        if out_slot.shape != [batch, seq_len, n] {
+            return Err(bad_dag("rank-3 projection output shape mismatch"));
+        }
+        if batch > 1 {
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 });
+        }
+        mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tile_s });
+        if n_tiles > 1 {
+            mappings.push(TileDimMap { axis: 2, source: TileIndexSource::Loop(0), step: tn });
+        }
+        Ok((
+            TensorView::row_major(view_id, out_slot.dtype, vec![1, tile_s, tn], &["b", "s", "n"], MemorySpace::Gmem, true),
+            ViewTileMap { view_id, global_shape: vec![batch, seq_len, n], mappings },
+        ))
+    } else if out_slot.shape.len() == 2 {
+        if out_slot.shape != [batch * seq_len, n] {
+            return Err(bad_dag("rank-2 projection output shape mismatch"));
+        }
+        if batch > 1 && !seq_len.is_multiple_of(tile_s) {
+            return Err(bad_dag("ragged multi-batch projection output requires rank-3 [B, S, N] shape"));
+        }
+        if batch > 1 {
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: seq_len });
+        }
+        mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tile_s });
+        if n_tiles > 1 {
+            mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tn });
+        }
+        Ok((
+            TensorView::row_major(view_id, out_slot.dtype, vec![tile_s, tn], &["bs", "n"], MemorySpace::Gmem, true),
+            ViewTileMap { view_id, global_shape: vec![batch * seq_len, n], mappings },
+        ))
+    } else {
+        Err(bad_dag("projection output must be rank 2 [B*S, N] or rank 3 [B, S, N]"))
+    }
+}
+
+/// Lowers production multi-head BHSD/BSHD `Attention -> Gemm(O @ W_o)` keeping normalized head
+/// outputs `O_h [tq, D]` strictly on-chip (GQA, causal, softcap, sliding window, bias, mask,
+/// sinks, segment IDs, optional escaping `LSE`), contracting multi-head `W_o [Hq*D, N]` via
+/// `DrainMode::ReduceAdd` across heads and reusing `O_h` across all `N` tiles.
+///
+/// GMEM input order: `[Q, K, V, bias?, mask?, sinks?, q_seg?, kv_seg?, W_o]`.
+/// GMEM output order: `[Y, LSE?]` (`Y` is `[B*Sq, N]` or `[B, Sq, N]`).
 fn build_attention_gemm_program(
     name: &str,
     dag: &TiledFusedDag,
     _caps: &TargetCapabilities,
 ) -> Result<TiledProgram, TiledProgramError> {
     let FusedStageKind::Attention {
-        heads_q: 1, heads_kv: 1, head_dim, value_dim, scale_bits,
-        causal: false, softcap_bits: 0, window_left: None, window_right: None,
-        has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd: false,
+        heads_q, heads_kv, head_dim, value_dim, scale_bits, causal, softcap_bits,
+        window_left, window_right, has_bias, has_mask, has_sinks, has_seg_ids, bshd,
     } = dag.stages[0].kind
     else {
-        return Err(bad_dag("Attention -> Gemm requires single-head plain Attention stage"));
+        unreachable!()
     };
     let FusedStageKind::Gemm { m, n, k, batch: 1, transpose_a: false, transpose_b: tb, .. } =
         dag.stages[1].kind
     else {
         return Err(bad_dag("Attention -> Gemm requires batch=1 non-transposed Gemm stage"));
     };
-    if head_dim != value_dim || u64::from(head_dim) != k {
-        return Err(bad_dag("Attention -> Gemm requires head_dim == value_dim == Gemm K"));
+    if heads_q == 0 || heads_kv == 0 || !heads_q.is_multiple_of(heads_kv) || head_dim != value_dim {
+        return Err(bad_dag("Attention -> Gemm requires valid GQA heads and head_dim == value_dim"));
+    }
+    let d64 = u64::from(head_dim);
+    if u64::from(heads_q) * d64 != k {
+        return Err(bad_dag("Attention -> Gemm requires Gemm K == heads_q * value_dim"));
+    }
+    let q_sh = &dag.inputs[0].shape;
+    let k_sh = &dag.inputs[1].shape;
+    if q_sh.len() != 4 || k_sh.len() != 4 {
+        return Err(bad_dag("Attention -> Gemm requires rank-4 Q/K/V ([B,H,S,D] or [B,S,H,D])"));
+    }
+    let (batch, seq_q, seq_kv) = if bshd {
+        if q_sh[2] != u64::from(heads_q) || k_sh[2] != u64::from(heads_kv) {
+            return Err(bad_dag("BSHD Q/K head axis mismatch"));
+        }
+        (q_sh[0], q_sh[1], k_sh[1])
+    } else {
+        if q_sh[1] != u64::from(heads_q) || k_sh[1] != u64::from(heads_kv) {
+            return Err(bad_dag("BHSD Q/K head axis mismatch"));
+        }
+        (q_sh[0], q_sh[2], k_sh[2])
+    };
+    if batch * seq_q != m {
+        return Err(bad_dag("Attention -> Gemm requires Gemm M == B * Sq"));
     }
     let bridge = &dag.bridges[0];
-    let q_sh = &dag.inputs[0].shape;
-    let kt_sh = &dag.inputs[1].shape;
-    if q_sh.len() != 2 || kt_sh.len() != 2 || q_sh[0] != m {
-        return Err(bad_dag("Attention -> Gemm expects 2D [Sq, D], [D, Skv], [Skv, D], W_o"));
-    }
-    let seq_q = q_sh[0];
-    let seq_kv = kt_sh[1];
-    let d64 = u64::from(head_dim);
+    let io_dt = dag.inputs[0].dtype;
+    let h_dt = bridge.handoff_dtype;
     let tq = seq_q.min(64) as u32;
     let tkv = seq_kv.min(64) as u32;
     let tn = n.min(64) as u32;
-    let io_dt = dag.inputs[0].dtype;
-    let h_dt = bridge.handoff_dtype;
-    let out_dt = dag.outputs[0].dtype;
-
-    let mut prog = crate::tile_graph::build_tiled_flash_attention_masked_program(
-        name, (seq_q, seq_kv, d64), (tq, tkv), io_dt, MemorySpace::Smem, 128,
-        GridRemap::Identity, f32::from_bits(scale_bits), false, false,
-    )?;
-    // Replace the trailing `O_unnorm -> GMEM(3)` / `m -> GMEM(4)` / `l -> GMEM(5)` copies with
-    // exact on-chip `FlashSoftmaxFinalize(acc_s / l_s) -> o_cast_s -> @ W_o -> Y_s -> GMEM(3)`,
-    // giving exact 4-input `[Q, K^T, V, W_o]`, 1-output `[Y]` ABI.
     let (tq64, tn64) = (u64::from(tq), u64::from(tn));
-    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, d64, tn64, d64, n);
-    let gy = u32::try_from(n.div_ceil(tn64)).map_err(|_| bad_dag("grid Y overflow"))?;
-    prog.schedule.grid[1] = gy;
-    if let Some(o_g) = prog.schedule.views.iter_mut().find(|v| v.id == 3) {
-        o_g.dtype = out_dt;
-        o_g.shape = vec![tq64, tn64];
+    let n_tiles = n.div_ceil(tn64);
+
+    // Resolve optional auxiliary input specs from `dag.inputs` in schema order.
+    let mut cur_in = 3usize;
+    let bias = if has_bias {
+        let s = dag.inputs.get(cur_in).ok_or_else(|| bad_dag("missing bias input"))?;
+        cur_in += 1;
+        if s.shape.len() != 4 {
+            return Err(bad_dag("Attention bias must be rank 4"));
+        }
+        Some((s.shape[0], s.shape[1], s.dtype))
+    } else {
+        None
+    };
+    let mask = if has_mask {
+        let s = dag.inputs.get(cur_in).ok_or_else(|| bad_dag("missing mask input"))?;
+        cur_in += 1;
+        if s.shape.len() != 4 {
+            return Err(bad_dag("Attention mask must be rank 4"));
+        }
+        Some((s.shape[0], s.shape[1], s.dtype))
+    } else {
+        None
+    };
+    let sinks = if has_sinks {
+        let s = dag.inputs.get(cur_in).ok_or_else(|| bad_dag("missing sinks input"))?;
+        cur_in += 1;
+        if s.shape.len() == 1 {
+            SinksKind::PerHead
+        } else {
+            SinksKind::PerQuery
+        }
+    } else {
+        SinksKind::None
+    };
+    if has_seg_ids {
+        cur_in += 2;
     }
-    if let Some(tm_o) = prog.tile_maps.iter_mut().find(|t| t.view_id == 3) {
-        tm_o.global_shape = vec![seq_q, n];
-        tm_o.mappings = vec![
-            TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 },
-            TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-        ];
+    if cur_in + 1 != dag.inputs.len() {
+        return Err(bad_dag("Attention -> Gemm trailing W_o operand count mismatch"));
     }
-    // Drop unexported GMEM `m_g` (4) and `l_g` (5) views, tile maps, and drain copies.
-    prog.schedule.views.retain(|v| v.id != 4 && v.id != 5);
-    prog.tile_maps.retain(|t| t.view_id != 4 && t.view_id != 5);
+
+    let cfg = FlashAttentionConfig {
+        batch,
+        num_q_heads: u64::from(heads_q),
+        num_kv_heads: u64::from(heads_kv),
+        seq_q,
+        seq_kv,
+        head_dim: d64,
+        tile_q: tq,
+        tile_kv: tkv,
+        io_dtype: io_dt,
+        out_dtype: h_dt,
+        scale_bits,
+        softcap_bits,
+        causal,
+        window_left: window_left.map(|w| w as i32),
+        window_right: window_right.map(|w| w as i32),
+        bias,
+        mask,
+        sinks,
+        has_segment_ids: has_seg_ids,
+        has_q_start: false,
+    };
+    let mut prog = build_tiled_bhsd_flash_attention_fwd(
+        name, cfg, MemorySpace::Smem, 128, GridRemap::Identity,
+    )?;
+
+    // For BSHD inputs, permute Q/K/V views & tile_maps axes `1 <-> 2` and update q/kv bound axes.
+    if bshd {
+        for vid in 0..3u32 {
+            if let Some(v) = prog.schedule.views.iter_mut().find(|v| v.id == vid) {
+                v.shape.swap(1, 2);
+                v.dim_names.swap(1, 2);
+            }
+            if let Some(tm) = prog.tile_maps.iter_mut().find(|t| t.view_id == vid) {
+                tm.global_shape.swap(1, 2);
+                for dm in &mut tm.mappings {
+                    if dm.axis == 1 {
+                        dm.axis = 2;
+                    } else if dm.axis == 2 {
+                        dm.axis = 1;
+                    }
+                }
+            }
+        }
+        for att in prog.op_attachments.values_mut() {
+            match att {
+                TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax { kv_bounds_from, score_cfg, .. }) => {
+                    if let Some((_, ax)) = kv_bounds_from {
+                        *ax = 1;
+                    }
+                    if let Some((_, ax)) = &mut score_cfg.q_bounds_from {
+                        *ax = 1;
+                    }
+                }
+                TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxFinalize { q_bounds_from, .. }) => {
+                    if let Some((_, ax)) = q_bounds_from {
+                        *ax = 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Locate `o_g` (first GMEM output) and `lse_g` (second GMEM output) + their staged sources.
+    let gmem_outs: Vec<u32> = prog
+        .schedule
+        .views
+        .iter()
+        .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
+        .map(|v| v.id)
+        .collect();
+    if gmem_outs.len() != 2 {
+        return Err(bad_dag("expected [O, LSE] outputs from build_tiled_bhsd_flash_attention_fwd"));
+    }
+    let (o_g, lse_g) = (gmem_outs[0], gmem_outs[1]);
+    let export_lse = dag.outputs.len() >= 2;
+
+    let (y_view, y_tm) = build_proj_output_view_and_map(
+        &dag.outputs[0], o_g, (batch, seq_q, n), (tq64, tn64), n_tiles,
+    )?;
+    if let Some(v) = prog.schedule.views.iter_mut().find(|v| v.id == o_g) {
+        *v = y_view;
+    }
+    if let Some(tm) = prog.tile_maps.iter_mut().find(|t| t.view_id == o_g) {
+        *tm = y_tm;
+    }
+    if !export_lse {
+        prog.schedule.views.retain(|v| v.id != lse_g);
+        prog.tile_maps.retain(|t| t.view_id != lse_g);
+    }
+
+    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, d64, tn64, k, n);
     let next_id = prog.schedule.views.iter().map(|v| v.id).max().unwrap_or(0) + 1;
-    let w_g = next_id;
-    let lse_s = next_id + 1;
-    let o_cast_s = next_id + 2;
-    let w_s = next_id + 3;
-    let y_s = next_id + 4;
-    prog.schedule.views.push(TensorView::row_major(w_g, h_dt, w_shape.clone(), &["d", "n"], MemorySpace::Gmem, false));
-    prog.tile_maps.push(ViewTileMap {
-        view_id: w_g,
-        global_shape: w_gshape,
-        mappings: vec![TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Grid(GridAxis::Y), step: tn64 }],
-    });
-    prog.schedule.views.push(TensorView::row_major(lse_s, ScalarDType::F32, vec![tq64], &["q"], MemorySpace::Smem, false));
-    prog.schedule.views.push(TensorView::row_major(o_cast_s, h_dt, vec![tq64, d64], &["q", "d"], MemorySpace::Smem, false));
-    prog.schedule.views.push(TensorView::row_major(w_s, h_dt, w_shape, &["d", "n"], MemorySpace::Smem, false));
+    let (w_g, w_s, y_s) = (next_id, next_id + 1, next_id + 2);
+    let mut w_maps = Vec::with_capacity(2);
+    if heads_q > 1 {
+        w_maps.push(TileDimMap { axis: usize::from(tb), source: TileIndexSource::Grid(GridAxis::Y), step: d64 });
+    }
+    if n_tiles > 1 {
+        w_maps.push(TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Loop(0), step: tn64 });
+    }
+    prog.schedule.views.push(TensorView::row_major(w_g, h_dt, w_shape.clone(), &["k", "n"], MemorySpace::Gmem, false));
+    prog.tile_maps.push(ViewTileMap { view_id: w_g, global_shape: w_gshape, mappings: w_maps });
+    prog.schedule.views.push(TensorView::row_major(w_s, h_dt, w_shape, &["k", "n"], MemorySpace::Smem, false));
     prog.schedule.views.push(TensorView::row_major(y_s, ScalarDType::F32, vec![tq64, tn64], &["q", "n"], MemorySpace::Smem, false));
 
     let old_ops = std::mem::take(&mut prog.schedule.ops);
     let old_atts = std::mem::take(&mut prog.op_attachments);
+    let mut o_s_id = None;
     for (idx, op) in old_ops.into_iter().enumerate() {
-        if matches!(op, ScheduleOp::AsyncCopy { dst: 3..=5, .. }) {
+        if let ScheduleOp::AsyncCopy { src, dst, .. } = op
+            && dst == o_g
+        {
+            o_s_id = Some(src);
+            continue;
+        }
+        if !export_lse && matches!(op, ScheduleOp::AsyncCopy { dst, .. } if dst == lse_g) {
             continue;
         }
         let new_idx = prog.schedule.ops.len();
@@ -1265,31 +1527,29 @@ fn build_attention_gemm_program(
             prog.op_attachments.insert(new_idx, att.clone());
         }
     }
-    let fin_idx = prog.schedule.ops.len();
-    prog.schedule.ops.push(ScheduleOp::Reduce { src: 13, dst: o_cast_s, axis: 1, role: 0 });
-    prog.op_attachments.insert(
-        fin_idx,
-        TileOpAttachment::Reduce(ReduceKind::FlashSoftmaxFinalize {
-            max_view: 14,
-            sum_view: 15,
-            lse_view: lse_s,
-            sinks_view: None,
-            q_bounds_from: None,
-        }),
-    );
+    let o_s = o_s_id.ok_or_else(|| bad_dag("missing FlashSoftmaxFinalize O drain copy"))?;
     prog.schedule.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: h_dt.byte_size_of(d64 * tn64), role: 0, multicast_mask: 0 });
-    push_proj_product_and_drain(
-        &mut prog.schedule.ops, &mut prog.op_attachments, (o_cast_s, w_s, y_s, 3), (tq, tn, head_dim), tb, bridge.placement,
+    push_head_proj_n_loop(
+        &mut prog.schedule.ops,
+        &mut prog.op_attachments,
+        (w_g, w_s, o_s, y_s, o_g),
+        (tq, tn, head_dim),
+        n_tiles,
+        h_dt.byte_size_of(d64 * tn64),
+        tb,
+        heads_q > 1 || bridge.placement == BridgePlacement::ReduceAcrossGrid,
     );
     Ok(prog)
 }
 
-/// Lowers `Recurrence(ChunkO) -> Gemm(O @ W_o)` keeping chunk outputs `O[C, Dv]` strictly
-/// on-chip and holding `W_o[Dv, tn]` stationary in SMEM across all recurrence chunks.
+/// Lowers production `rime.recurrence_chunk_o` (`schema.rs:855-879, 1759-1777`) -> `Gemm(O @ W_o)`
+/// in parallel across `(chunk, head_v, batch)` CTAs (`grid = [NC, Hv, B]`), reading entering
+/// `h_chunks [B, Hv, NC, Dk, Dv]`, computing `O_inter + O_intra` with exact base-2 `2^g` decay,
+/// optionally exporting `scores`/`qg` tapes, and contracting multi-head `W_o [Hv*Dv, N]` on-chip
+/// via `DrainMode::ReduceAdd`.
 ///
-/// GMEM input order: `[Q, K, V, g_cum?, W_o]`.
-/// GMEM output order: `[Y]` (or `[Y, H_final]` when a second output exports the final state).
+/// GMEM input order: `[q, k, v_new, h_chunks, decay?, W_o]`.
+/// GMEM output order: `[Y, scores?, qg?]`.
 fn build_recurrence_gemm_program(
     name: &str,
     dag: &TiledFusedDag,
@@ -1298,124 +1558,234 @@ fn build_recurrence_gemm_program(
     let FusedStageKind::Recurrence {
         kind: FusedRecurrenceKind::ChunkO,
         chunk_size,
-        heads: 1,
+        heads_k,
+        heads_v,
         head_dim,
         value_dim,
-        decay_kind,
-        delta_rule: false,
+        decay,
+        delta_rule: _,
+        has_write_gate,
+        has_chunks,
+        has_own,
+        score_tape,
+        query_tape,
+        readout,
+        ranks,
+        wide: _,
+        whole,
+        step_exponents,
     } = dag.stages[0].kind
     else {
+        return Err(bad_dag("Recurrence -> Gemm currently lowers FusedRecurrenceKind::ChunkO"));
+    };
+    if has_write_gate
+        || has_chunks
+        || has_own
+        || step_exponents
+        || readout != FusedReadout::After
+        || ranks > 1
+        || matches!(decay, FusedDecayKind::PerKeyDim)
+    {
         return Err(bad_dag(
-            "Recurrence -> Gemm currently lowers single-head non-delta ChunkO recurrence",
+            "Recurrence(ChunkO) -> Gemm currently expects After readout, ranks<=1, None/PerHead decay without chunks/own/write_gate",
         ));
-    };
-    let gated = match decay_kind {
-        FusedDecayKind::None => false,
-        FusedDecayKind::PerHead => true,
-        FusedDecayKind::PerKeyDim => {
-            return Err(bad_dag("Recurrence -> Gemm expects None or PerHead decay"));
-        }
-    };
+    }
     let FusedStageKind::Gemm { m, n, k, batch: 1, transpose_a: false, transpose_b: tb, .. } =
         dag.stages[1].kind
     else {
         return Err(bad_dag("Recurrence -> Gemm requires batch=1 non-transposed Gemm stage"));
     };
-    let (dk64, dv64, c64) = (u64::from(head_dim), u64::from(value_dim), u64::from(chunk_size));
-    if dv64 != k || dag.inputs.len() != 4 + usize::from(gated) {
-        return Err(bad_dag("Recurrence -> Gemm requires value_dim == Gemm K and [Q, K, V, g?, W_o]"));
+    if heads_k == 0 || heads_v == 0 || !heads_v.is_multiple_of(heads_k) || chunk_size == 0 {
+        return Err(bad_dag("Recurrence(ChunkO) -> Gemm requires valid GQA heads and chunk_size > 0"));
     }
+    let (dk64, dv64, c64) = (u64::from(head_dim), u64::from(value_dim), u64::from(chunk_size));
+    if u64::from(heads_v) * dv64 != k {
+        return Err(bad_dag("Recurrence(ChunkO) -> Gemm requires Gemm K == heads_v * value_dim"));
+    }
+    let gated = decay == FusedDecayKind::PerHead;
+    if dag.inputs.len() != 5 + usize::from(gated) {
+        return Err(bad_dag("Recurrence(ChunkO) -> Gemm expects [q, k, v_new, h_chunks, decay?, W_o]"));
+    }
+    let q_sh = &dag.inputs[0].shape;
+    if q_sh.len() != 4 || q_sh[2] != u64::from(heads_k) || q_sh[3] != dk64 {
+        return Err(bad_dag("Recurrence(ChunkO) q must be [B, T, Hk, Dk]"));
+    }
+    let (batch, seq_len) = (q_sh[0], q_sh[1]);
+    if batch * seq_len != m || !seq_len.is_multiple_of(c64) {
+        return Err(bad_dag("Recurrence(ChunkO) -> Gemm requires M == B * T and T % chunk_size == 0"));
+    }
+    let num_chunks = seq_len / c64;
+    let gqa_group = heads_v / heads_k;
     let bridge = &dag.bridges[0];
     let io_dt = dag.inputs[0].dtype;
+    let h_in_dt = dag.inputs[3].dtype;
     let h_dt = bridge.handoff_dtype;
-    let out_dt = dag.outputs[0].dtype;
     let tn = n.min(64) as u32;
     let tn64 = u64::from(tn);
-    let gy = u32::try_from(n.div_ceil(tn64)).map_err(|_| bad_dag("grid Y overflow"))?;
-    let export_h_final = dag.outputs.len() >= 2;
-    if export_h_final && gy > 1 {
-        return Err(bad_dag("Recurrence -> Gemm exporting H_final requires single N tile"));
-    }
+    let n_tiles = n.div_ceil(tn64);
 
-    let mut prog = crate::tile_graph::build_tiled_chunk_recurrence_fwd_program(
-        name, (m, dk64, dv64), chunk_size, io_dt, MemorySpace::Smem, 128, 1.0, gated,
-    )?;
-    prog.schedule.grid = [1, gy, 1];
-    let o_g_id = 3 + u32::from(gated);
-    let h_g_id = o_g_id + 1;
-    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, dv64, tn64, dv64, n);
-    if let Some(og) = prog.schedule.views.iter_mut().find(|v| v.id == o_g_id) {
-        og.dtype = out_dt;
-        og.shape = vec![c64, tn64];
-    }
-    if let Some(tm_o) = prog.tile_maps.iter_mut().find(|t| t.view_id == o_g_id) {
-        tm_o.global_shape = vec![m, n];
-        tm_o.mappings = vec![
-            TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: c64 },
-            TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-        ];
-    }
-    if !export_h_final {
-        prog.schedule.views.retain(|v| v.id != h_g_id);
-        prog.tile_maps.retain(|t| t.view_id != h_g_id);
-    }
+    let gx = u32::try_from(num_chunks).map_err(|_| bad_dag("chunk grid X overflow"))?;
+    let gz = u32::try_from(batch).map_err(|_| bad_dag("batch grid Z overflow"))?;
+    let mk_bthd_maps = |h_cnt: u32, div: u32| -> Vec<TileDimMap> {
+        let mut ms = Vec::with_capacity(3);
+        if batch > 1 {
+            ms.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 });
+        }
+        ms.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: c64 });
+        if h_cnt > 1 {
+            let src = if div > 1 {
+                TileIndexSource::GridDiv { axis: GridAxis::Y, div }
+            } else {
+                TileIndexSource::Grid(GridAxis::Y)
+            };
+            ms.push(TileDimMap { axis: 2, source: src, step: 1 });
+        }
+        ms
+    };
 
-    let next_id = prog.schedule.views.iter().map(|v| v.id).max().unwrap_or(0) + 1;
-    let (w_g, o_cast_s, w_s, y_s) = (next_id, next_id + 1, next_id + 2, next_id + 3);
-    prog.schedule.views.push(TensorView::row_major(w_g, h_dt, w_shape.clone(), &["dv", "n"], MemorySpace::Gmem, false));
-    prog.tile_maps.push(ViewTileMap {
-        view_id: w_g,
-        global_shape: w_gshape,
-        mappings: vec![TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Grid(GridAxis::Y), step: tn64 }],
+    let mut views = Vec::new();
+    let mut tile_maps = Vec::new();
+    let mut add_view = |dt, shape, names: &[&str], space, is_out| -> u32 {
+        let id = views.len() as u32;
+        views.push(TensorView::row_major(id, dt, shape, names, space, is_out));
+        id
+    };
+
+    // GMEM inputs in exact `schema.rs:1765-1774` order + trailing `W_o`.
+    let q_g = add_view(io_dt, vec![1, c64, 1, dk64], &["b", "c", "hk", "dk"], MemorySpace::Gmem, false);
+    let k_g = add_view(io_dt, vec![1, c64, 1, dk64], &["b", "c", "hk", "dk"], MemorySpace::Gmem, false);
+    let v_g = add_view(io_dt, vec![1, c64, 1, dv64], &["b", "c", "hv", "dv"], MemorySpace::Gmem, false);
+    let h_g = add_view(h_in_dt, vec![1, 1, 1, dk64, dv64], &["b", "hv", "nc", "dk", "dv"], MemorySpace::Gmem, false);
+    tile_maps.push(ViewTileMap { view_id: q_g, global_shape: vec![batch, seq_len, u64::from(heads_k), dk64], mappings: mk_bthd_maps(heads_k, gqa_group) });
+    tile_maps.push(ViewTileMap { view_id: k_g, global_shape: vec![batch, seq_len, u64::from(heads_k), dk64], mappings: mk_bthd_maps(heads_k, gqa_group) });
+    tile_maps.push(ViewTileMap { view_id: v_g, global_shape: vec![batch, seq_len, u64::from(heads_v), dv64], mappings: mk_bthd_maps(heads_v, 1) });
+    let mut h_maps = Vec::with_capacity(3);
+    if batch > 1 {
+        h_maps.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 });
+    }
+    if heads_v > 1 {
+        h_maps.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: 1 });
+    }
+    if num_chunks > 1 {
+        h_maps.push(TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::X), step: 1 });
+    }
+    tile_maps.push(ViewTileMap { view_id: h_g, global_shape: vec![batch, u64::from(heads_v), num_chunks, dk64, dv64], mappings: h_maps });
+
+    let g_g = gated.then(|| {
+        let id = add_view(ScalarDType::F32, vec![1, c64, 1], &["b", "c", "hv"], MemorySpace::Gmem, false);
+        tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![batch, seq_len, u64::from(heads_v)], mappings: mk_bthd_maps(heads_v, 1) });
+        id
     });
-    prog.schedule.views.push(TensorView::row_major(o_cast_s, h_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false));
-    prog.schedule.views.push(TensorView::row_major(w_s, h_dt, w_shape, &["dv", "n"], MemorySpace::Smem, false));
-    prog.schedule.views.push(TensorView::row_major(y_s, ScalarDType::F32, vec![c64, tn64], &["c", "n"], MemorySpace::Smem, false));
-
-    let old_ops = std::mem::take(&mut prog.schedule.ops);
-    let old_atts = std::mem::take(&mut prog.op_attachments);
-    for (idx, op) in old_ops.into_iter().enumerate() {
-        if !export_h_final && matches!(op, ScheduleOp::AsyncCopy { dst, .. } if dst == h_g_id) {
-            continue;
-        }
-        if matches!(op, ScheduleOp::LoopStart { .. }) {
-            // Stage `W_o` once into SMEM before the chunk loop so it stays stationary across chunks.
-            prog.schedule.ops.push(ScheduleOp::AsyncCopy {
-                src: w_g,
-                dst: w_s,
-                ring: None,
-                slot: 0,
-                bytes: h_dt.byte_size_of(dv64 * tn64),
-                role: 0,
-                multicast_mask: 0,
-            });
-        }
-        if let ScheduleOp::AsyncCopy { src: o_s_id, dst, .. } = op
-            && dst == o_g_id
-        {
-            prog.schedule.ops.push(ScheduleOp::elementwise(vec![o_s_id], o_cast_s, 0));
-            prog.schedule.ops.push(ScheduleOp::ProxyFence {
-                space: MemorySpace::Smem,
-                scope: Scope::Cta,
-                role: 0,
-            });
-            push_proj_product_and_drain(
-                &mut prog.schedule.ops,
-                &mut prog.op_attachments,
-                (o_cast_s, w_s, y_s, o_g_id),
-                (chunk_size, tn, value_dim),
-                tb,
-                bridge.placement,
-            );
-            continue;
-        }
-        let new_idx = prog.schedule.ops.len();
-        prog.schedule.ops.push(op);
-        if let Some(att) = old_atts.get(&idx) {
-            prog.op_attachments.insert(new_idx, att.clone());
-        }
+    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, dv64, tn64, k, n);
+    let w_g = add_view(h_dt, w_shape.clone(), &["dv", "n"], MemorySpace::Gmem, false);
+    let mut w_maps = Vec::with_capacity(2);
+    if heads_v > 1 {
+        w_maps.push(TileDimMap { axis: usize::from(tb), source: TileIndexSource::Grid(GridAxis::Y), step: dv64 });
     }
-    Ok(prog)
+    if n_tiles > 1 {
+        w_maps.push(TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Loop(0), step: tn64 });
+    }
+    tile_maps.push(ViewTileMap { view_id: w_g, global_shape: w_gshape, mappings: w_maps });
+
+    // GMEM outputs: `[Y, scores?, qg?]`.
+    let y_g = views.len() as u32;
+    let (y_view, y_tm) = build_proj_output_view_and_map(
+        &dag.outputs[0], y_g, (batch, seq_len, n), (c64, tn64), n_tiles,
+    )?;
+    views.push(y_view);
+    tile_maps.push(y_tm);
+    let scores_dt = if whole { ScalarDType::F32 } else { io_dt };
+    let scores_g = score_tape.then(|| {
+        let id = add_view(scores_dt, vec![1, c64, 1, c64], &["b", "c", "hv", "c2"], MemorySpace::Gmem, true);
+        tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![batch, seq_len, u64::from(heads_v), c64], mappings: mk_bthd_maps(heads_v, 1) });
+        id
+    });
+    let qg_g = query_tape.then(|| {
+        let id = add_view(io_dt, vec![1, c64, 1, dk64], &["b", "c", "hv", "dk"], MemorySpace::Gmem, true);
+        tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![batch, seq_len, u64::from(heads_v), dk64], mappings: mk_bthd_maps(heads_v, 1) });
+        id
+    });
+
+    // Staged SMEM tiles.
+    let q_s = add_view(io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false);
+    let k_s = add_view(io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false);
+    let v_s = add_view(io_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let h_raw_s = (h_in_dt != io_dt).then(|| add_view(h_in_dt, vec![dk64, dv64], &["dk", "dv"], MemorySpace::Smem, false));
+    let h_s = add_view(io_dt, vec![dk64, dv64], &["dk", "dv"], MemorySpace::Smem, false);
+    let g_s = gated.then(|| add_view(ScalarDType::F32, vec![c64], &["c"], MemorySpace::Smem, false));
+    let qg_s = query_tape.then(|| add_view(io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false));
+    let o_inter_raw_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let o_inter_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let s_raw_s = add_view(ScalarDType::F32, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false);
+    let s_dec_s = add_view(scores_dt, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false);
+    let s_mma_s = (scores_dt != io_dt).then(|| add_view(io_dt, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false));
+    let o_intra_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let o_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let o_cast_s = add_view(h_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let w_s = add_view(h_dt, w_shape, &["dv", "n"], MemorySpace::Smem, false);
+    let y_s = add_view(ScalarDType::F32, vec![c64, tn64], &["c", "n"], MemorySpace::Smem, false);
+
+    let one_bits = 1.0f32.to_bits();
+    let mut ops = vec![
+        ScheduleOp::AsyncCopy { src: q_g, dst: q_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(c64 * dk64), role: 0, multicast_mask: 0 },
+        ScheduleOp::AsyncCopy { src: k_g, dst: k_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(c64 * dk64), role: 0, multicast_mask: 0 },
+        ScheduleOp::AsyncCopy { src: v_g, dst: v_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(c64 * dv64), role: 0, multicast_mask: 0 },
+    ];
+    if let Some(hr) = h_raw_s {
+        ops.push(ScheduleOp::AsyncCopy { src: h_g, dst: hr, ring: None, slot: 0, bytes: h_in_dt.byte_size_of(dk64 * dv64), role: 0, multicast_mask: 0 });
+        ops.push(ScheduleOp::elementwise(vec![hr], h_s, 0));
+        ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+    } else {
+        ops.push(ScheduleOp::AsyncCopy { src: h_g, dst: h_s, ring: None, slot: 0, bytes: io_dt.byte_size_of(dk64 * dv64), role: 0, multicast_mask: 0 });
+    }
+    if let (Some(gg), Some(gs)) = (g_g, g_s) {
+        ops.push(ScheduleOp::AsyncCopy { src: gg, dst: gs, ring: None, slot: 0, bytes: ScalarDType::F32.byte_size_of(c64), role: 0, multicast_mask: 0 });
+    }
+    let mut atts = BTreeMap::new();
+    if let (Some(qgs), Some(qgg)) = (qg_s, qg_g) {
+        atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, scale_bits: one_bits, mode: ChunkDecayMode::RowForward, base2: true }));
+        ops.push(ScheduleOp::Reduce { src: q_s, dst: qgs, axis: 1, role: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: qgs, dst: qgg, ring: None, slot: 0, bytes: io_dt.byte_size_of(c64 * dk64), role: 0, multicast_mask: 0 });
+    }
+    ops.push(ScheduleOp::Product { lhs: q_s, rhs: h_s, acc: o_inter_raw_s, m: chunk_size, n: value_dim, k: head_dim, cta_group: 1, role: 0 });
+    atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, scale_bits: one_bits, mode: ChunkDecayMode::RowForward, base2: true }));
+    ops.push(ScheduleOp::Reduce { src: o_inter_raw_s, dst: o_inter_s, axis: 1, role: 0 });
+
+    let qk_idx = ops.len();
+    ops.push(ScheduleOp::Product { lhs: q_s, rhs: k_s, acc: s_raw_s, m: chunk_size, n: chunk_size, k: head_dim, cta_group: 1, role: 0 });
+    atts.insert(qk_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+    atts.insert(ops.len(), TileOpAttachment::Reduce(ReduceKind::ChunkDecay { g_view: g_s, scale_bits: one_bits, mode: ChunkDecayMode::CausalIntra, base2: true }));
+    ops.push(ScheduleOp::Reduce { src: s_raw_s, dst: s_dec_s, axis: 1, role: 0 });
+    if let Some(sg) = scores_g {
+        ops.push(ScheduleOp::AsyncCopy { src: s_dec_s, dst: sg, ring: None, slot: 0, bytes: scores_dt.byte_size_of(c64 * c64), role: 0, multicast_mask: 0 });
+    }
+    let s_lhs = if let Some(sm) = s_mma_s {
+        ops.push(ScheduleOp::elementwise(vec![s_dec_s], sm, 0));
+        sm
+    } else {
+        s_dec_s
+    };
+    ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+    ops.push(ScheduleOp::Product { lhs: s_lhs, rhs: v_s, acc: o_intra_s, m: chunk_size, n: value_dim, k: chunk_size, cta_group: 1, role: 0 });
+    ops.push(ScheduleOp::elementwise(vec![o_inter_s, o_intra_s], o_s, 0));
+    ops.push(ScheduleOp::elementwise(vec![o_s], o_cast_s, 0));
+    ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+
+    push_head_proj_n_loop(
+        &mut ops,
+        &mut atts,
+        (w_g, w_s, o_cast_s, y_s, y_g),
+        (chunk_size, tn, value_dim),
+        n_tiles,
+        h_dt.byte_size_of(dv64 * tn64),
+        tb,
+        heads_v > 1 || bridge.placement == BridgePlacement::ReduceAcrossGrid,
+    );
+
+    let sched = KernelSchedule::uniform_single_role(
+        name, KernelFamily::Recurrence, LaunchVariant::Main, [gx, heads_v, gz], 128, views, ops,
+    );
+    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts })
 }
 
 #[cfg(test)]
