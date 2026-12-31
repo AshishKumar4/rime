@@ -689,10 +689,12 @@ name = "rime-xla"
 version = "0.2.23-rc.18"
 dependencies = [
  "proc-macro2",
+ "rime-algebra",
  "rime-canon",
  "rime-facts",
  "rime-fs",
  "rime-fusion",
+ "rime-highs",
  "rime-ptx",
  "syn 2.0.119",
  "thiserror",

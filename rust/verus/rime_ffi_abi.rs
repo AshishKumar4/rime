@@ -1,3 +1,5 @@
+#![feature(proc_macro_hygiene)]
+
 //! Unbounded Verus SMT verification harness for `rime-ffi`'s production `unsafe` XLA FFI v0.5
 //! boundary (`rust/crates/rime-ffi/src/ffi_abi.rs` + shared `rust/crates/rime-ffi/src/abi_primitives.rs`).
 //!
@@ -320,6 +322,67 @@ fn verify_record_slots_and_extension_version_pin(
 
     let ver = check_extension_version(maj, min, exp_maj, exp_min);
     assert(ver.is_ok() <==> (maj == exp_maj && min == exp_min));
+}
+
+/// Proves negative-count rejection, non-null pointer & type-tag table bounds, `BUFFER` tag
+/// validation across `XLA_FFI_CallFrame`, and exact runtime `XLA_FFI_Buffer` rank/dim validation
+/// against `BufferContract`.
+fn verify_callframe_tables_tags_and_dims(
+    args_size: i64,
+    rets_size: i64,
+    expected_args: usize,
+    expected_rets: usize,
+    arg_contracts_len: usize,
+    ret_contracts_len: usize,
+    args_ptr_nonnull: bool,
+    args_types_nonnull: bool,
+    rets_ptr_nonnull: bool,
+    rets_types_nonnull: bool,
+    ptr_size: usize,
+    tag_size: usize,
+    tags: &[i32],
+    expected_tag: i32,
+    actual_rank: i64,
+    expected_rank: u8,
+    actual_dims: &[i64],
+    expected_dims: &[u64],
+) {
+    let cf = validate_ffi_callframe_arity_and_tables(
+        args_size,
+        rets_size,
+        expected_args,
+        expected_rets,
+        arg_contracts_len,
+        ret_contracts_len,
+        args_ptr_nonnull,
+        args_types_nonnull,
+        rets_ptr_nonnull,
+        rets_types_nonnull,
+        ptr_size,
+        tag_size,
+    );
+    if let Some((na, nr)) = cf {
+        assert(args_size >= 0 && rets_size >= 0);
+        assert(na == expected_args && nr == expected_rets);
+        assert(na == arg_contracts_len && nr == ret_contracts_len);
+        assert(na == 0 || (args_ptr_nonnull && args_types_nonnull));
+        assert(nr == 0 || (rets_ptr_nonnull && rets_types_nonnull));
+        assert((na as int) * (ptr_size as int) <= isize::MAX as int);
+        assert((nr as int) * (ptr_size as int) <= isize::MAX as int);
+        assert((na as int) * (tag_size as int) <= isize::MAX as int);
+        assert((nr as int) * (tag_size as int) <= isize::MAX as int);
+    }
+    // Concrete witnesses: negative args.size and null args.types for non-empty args are rejected.
+    let neg_args = validate_ffi_callframe_arity_and_tables(-1, 0, 0, 0, 0, 0, true, true, true, true, 8, 4);
+    assert(neg_args.is_none());
+    let null_types = validate_ffi_callframe_arity_and_tables(1, 1, 1, 1, 1, 1, true, false, true, true, 8, 4);
+    assert(null_types.is_none());
+
+    let tags_ok = validate_ffi_buffer_tags(tags, expected_tag);
+    assert(tags_ok <==> valid_ffi_buffer_tags_spec(tags@, expected_tag));
+
+    let dims_ok = validate_ffi_buffer_contract_dims(actual_rank, expected_rank, actual_dims, expected_dims);
+    assert(dims_ok <==> valid_ffi_buffer_dims_spec(actual_rank, expected_rank, actual_dims@, expected_dims@));
 }
 
 } // verus!

@@ -314,6 +314,7 @@ pub enum Plain {
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
 type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
+type AdmitCache = Cache<Vec<u8>, bool, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -335,6 +336,7 @@ pub struct Kernels {
     nodes: Arc<Cache<(Vec<u8>, FoldHint), Found, Error>>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
+    admitted: Arc<AdmitCache>,
 }
 
 impl Kernels {
@@ -348,6 +350,22 @@ impl Kernels {
     ) -> Result<Arc<Kernel>, Error> {
         let key = (device, sku, plain.clone());
         self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
+    }
+
+    /// Returns whether `request` is admitted by Stage 4 standalone planning with row-major outputs,
+    /// deduplicating identical `(device, composite, shapes, attrs)` checks across bodies and rounds.
+    pub(crate) fn admit_standalone(&self, request: &RegionPlanRequest) -> Result<bool, Error> {
+        let key = request
+            .encode()
+            .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+        self.admitted.get_or_build(key, || {
+            match rime_xla::plan::plan_region_standalone(request)
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?
+            {
+                PlanOutcome::Accepted(plan) => Ok(stored_by_rows(&plan)),
+                PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(false),
+            }
+        })
     }
 }
 

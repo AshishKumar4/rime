@@ -10,6 +10,10 @@ description = "PJRT plugin: StableHLO programs planned by Rime, for JAX and othe
 name = "rime_pjrt"
 doctest = false
 
+[features]
+default = []
+highs = ["rime-xla/highs"]
+
 [dependencies]
 libc = "0.2"
 rime-algebra = { path = "../rime-algebra" }
