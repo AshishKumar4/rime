@@ -122,6 +122,7 @@ std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinn
 thread_local bool refusing_graphs = false;
 thread_local bool refusing_node_updates = false;
 thread_local bool refusing_child_updates = false;
+thread_local bool refusing_child_updates_invalid = false;
 int primary_contexts[kDevices], host_context;
 thread_local CUcontext current = nullptr;
 
@@ -545,6 +546,7 @@ void stand_in_refuse_allocs(int mask) {
 void stand_in_refuse_graphs(int refuse) { refusing_graphs = refuse; }
 void stand_in_refuse_node_updates(int refuse) { refusing_node_updates = refuse; }
 void stand_in_refuse_child_updates(int refuse) { refusing_child_updates = refuse; }
+void stand_in_refuse_child_updates_invalid(int refuse) { refusing_child_updates_invalid = refuse; }
 void stand_in_hold(CUstream stream) {
     Guard guard(lock);
     of(stream)->held = true;
@@ -921,6 +923,19 @@ CUresult CUDAAPI cuLaunchKernel(CUfunction function, unsigned int gx, unsigned i
     CUresult result = launchable(function, {gx, gy, gz}, {1, 1, 1}, smem);
     if (result != CUDA_SUCCESS) return result;
     auto work = launch(function, {gx, gy, gz}, {bx, by, bz}, smem, id(stream), params);
+    Stream* target = of(stream);
+    if (target->capture) {
+        auto* node = new Node;
+        node->type = CU_GRAPH_NODE_TYPE_KERNEL;
+        node->function = function;
+        node->grid = {gx, gy, gz};
+        node->smem = smem;
+        node->waits = target->last;
+        node->run = [=] { work({1, 1, 1}); };
+        target->capture->nodes.push_back(node);
+        target->last = {node};
+        return CUDA_SUCCESS;
+    }
     return submit(stream, [=] { work({1, 1, 1}); });
 }
 CUresult CUDAAPI cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction function, void** params, void**) {
@@ -936,6 +951,20 @@ CUresult CUDAAPI cuLaunchKernelEx(const CUlaunchConfig* config, CUfunction funct
     if (result != CUDA_SUCCESS) return result;
     auto work = launch(function, grid, {config->blockDimX, config->blockDimY, config->blockDimZ},
                        config->sharedMemBytes, id(config->hStream), params);
+    Stream* target = of(config->hStream);
+    if (target->capture) {
+        auto* node = new Node;
+        node->type = CU_GRAPH_NODE_TYPE_KERNEL;
+        node->function = function;
+        node->grid = grid;
+        node->cluster = cluster;
+        node->smem = config->sharedMemBytes;
+        node->waits = target->last;
+        node->run = [=] { work(cluster); };
+        target->capture->nodes.push_back(node);
+        target->last = {node};
+        return CUDA_SUCCESS;
+    }
     return submit(config->hStream, [=] { work(cluster); });
 }
 
@@ -1109,6 +1138,7 @@ CUresult CUDAAPI cuGraphExecNodeSetParams(CUgraphExec exec, CUgraphNode handle, 
 CUresult CUDAAPI cuGraphExecChildGraphNodeSetParams(CUgraphExec exec, CUgraphNode handle, CUgraph childGraph) {
     Guard guard(lock);
     if (refusing_child_updates) return CUDA_ERROR_OUT_OF_MEMORY;
+    if (refusing_child_updates_invalid) return CUDA_ERROR_INVALID_VALUE;
     auto* node = reinterpret_cast<Node*>(handle);
     if (!has(reinterpret_cast<Graph*>(exec), node) || node->type != CU_GRAPH_NODE_TYPE_GRAPH || !node->child ||
         !childGraph)
@@ -1167,6 +1197,41 @@ CUresult CUDAAPI cuGraphNodeGetType(CUgraphNode node, CUgraphNodeType* type) {
 CUresult CUDAAPI cuGraphChildGraphNodeGetGraph(CUgraphNode node, CUgraph* graph) {
     *graph = reinterpret_cast<CUgraph>(reinterpret_cast<Node*>(node)->child);
     return *graph ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+CUresult CUDAAPI cuGraphGetEdges(CUgraph graph, CUgraphNode* from, CUgraphNode* to, CUgraphEdgeData* edges,
+                                 size_t* count) {
+    Guard guard(lock);
+    size_t total = 0;
+    for (Node* dst : of(graph)->nodes) total += dst->waits.size();
+    if (!from && !to) {
+        *count = total;
+        return CUDA_SUCCESS;
+    }
+    size_t cap = *count;
+    size_t out = 0;
+    for (Node* dst : of(graph)->nodes) {
+        for (Node* src : dst->waits) {
+            if (out >= cap) break;
+            if (from) from[out] = reinterpret_cast<CUgraphNode>(src);
+            if (to) to[out] = reinterpret_cast<CUgraphNode>(dst);
+            if (edges) edges[out] = {};
+            ++out;
+        }
+    }
+    *count = out;
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuGraphKernelNodeGetParams(CUgraphNode handle, CUDA_KERNEL_NODE_PARAMS* params) {
+    Guard guard(lock);
+    Node* node = reinterpret_cast<Node*>(handle);
+    if (!node || !params || node->type != CU_GRAPH_NODE_TYPE_KERNEL) return CUDA_ERROR_INVALID_VALUE;
+    *params = {};
+    params->func = node->function;
+    params->gridDimX = node->grid.x;
+    params->gridDimY = node->grid.y;
+    params->gridDimZ = node->grid.z;
+    params->sharedMemBytes = node->smem;
+    return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuStreamBeginCapture(CUstream stream, CUstreamCaptureMode mode) {

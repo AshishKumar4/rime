@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ptr::null_mut;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -106,6 +107,15 @@ unsafe fn capture(
     outcome.map(|()| captured)
 }
 
+/// Complete structural fingerprint of a captured child graph (including nested child graphs):
+/// ordered node `(depth, CUgraphNodeType, kernel CUfunction)` entries and canonical dependency
+/// edges `(depth, sub_graph_ordinal, from_idx, to_idx)`.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct ChildTopology {
+    nodes: Vec<(u32, sys::CUgraphNodeType, usize)>,
+    edges: Vec<(u32, usize, usize, usize)>,
+}
+
 /// A stream-captured child CUDA graph (NCCL collective or pure-GPU [`Step::captured_external_call`]),
 /// held until embedded into a step's monolithic graph.
 pub(crate) struct Captured {
@@ -117,9 +127,9 @@ pub(crate) struct Captured {
     /// NCCL's graph does where it reaches another machine.
     pub(crate) calls_host: bool,
     pub(crate) empty: bool,
-    /// Ordered `(depth, CUgraphNodeType)` fingerprint of all nodes in this capture (including
-    /// nested child graphs) for upfront topology-change detection before child-graph update.
-    pub(crate) topology: Vec<(u32, sys::CUgraphNodeType)>,
+    /// Exact topology fingerprint (node types, kernel functions, edges, nested child graphs) for
+    /// deterministic topology-change detection before `cuGraphExecChildGraphNodeSetParams`.
+    pub(crate) topology: ChildTopology,
     context: Arc<Context>,
 }
 
@@ -155,7 +165,7 @@ impl Captured {
             _among: among,
             calls_host: false,
             empty: false,
-            topology: Vec::new(),
+            topology: ChildTopology::default(),
             context: context.clone(),
         };
         started?;
@@ -166,7 +176,7 @@ impl Captured {
             return Err(DriverError(invalidated).into());
         }
         let (calls_host, topology) = Self::inspect(graph)?;
-        captured.empty = topology.is_empty();
+        captured.empty = topology.nodes.is_empty();
         captured.calls_host = calls_host;
         captured.topology = topology;
         Ok(captured)
@@ -207,40 +217,80 @@ impl Captured {
         Ok(nodes)
     }
 
-    pub(crate) fn is_live_graph(graph: sys::CUgraph) -> bool {
-        !graph.is_null() && Self::nodes(graph).is_ok()
+    fn edges(graph: sys::CUgraph) -> Result<Vec<(sys::CUgraphNode, sys::CUgraphNode)>, DriverError> {
+        let mut count = 0;
+        // SAFETY: `graph` is live; passing null buffers queries only the edge count.
+        unsafe { sys::cuGraphGetEdges_v2(graph, null_mut(), null_mut(), null_mut(), &mut count) }.result()?;
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let mut from = vec![null_mut(); count];
+        let mut to = vec![null_mut(); count];
+        // SAFETY: `from` and `to` each have capacity for `count` node handles.
+        unsafe { sys::cuGraphGetEdges_v2(graph, from.as_mut_ptr(), to.as_mut_ptr(), null_mut(), &mut count) }.result()?;
+        from.truncate(count);
+        to.truncate(count);
+        Ok(from.into_iter().zip(to).collect())
     }
 
     /// Walks `graph` (recursing into nested child graphs) to check CUDA's conditional-body
-    /// restrictions and record its ordered `(depth, CUgraphNodeType)` topology fingerprint.
-    fn inspect(graph: sys::CUgraph) -> Result<(bool, Vec<(u32, sys::CUgraphNodeType)>), DriverError> {
+    /// restrictions and record its complete [`ChildTopology`] (node types, kernel `CUfunction`s,
+    /// and dependency edges).
+    fn inspect(graph: sys::CUgraph) -> Result<(bool, ChildTopology), DriverError> {
         let mut calls_host = false;
-        let mut topology = Vec::new();
-        let mut stack: Vec<(u32, sys::CUgraphNode)> = Self::nodes(graph)?
-            .into_iter()
-            .rev()
-            .map(|node| (0, node))
-            .collect();
-        while let Some((depth, node)) = stack.pop() {
-            let mut kind = 0;
-            // SAFETY: the node is of a live graph.
-            unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
-            topology.push((depth, kind));
-            if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH {
-                let mut child = null_mut();
-                // SAFETY: this is a child graph node, still owned by the live capture.
-                unsafe { sys::cuGraphChildGraphNodeGetGraph(node, &mut child) }.result()?;
-                for child_node in Self::nodes(child)?.into_iter().rev() {
-                    stack.push((depth + 1, child_node));
+        let mut topology = ChildTopology::default();
+        let mut next_graph_ord = 0usize;
+        let mut graphs = vec![(0u32, graph)];
+        while let Some((depth, current)) = graphs.pop() {
+            let graph_ord = next_graph_ord;
+            next_graph_ord += 1;
+            let nodes = Self::nodes(current)?;
+            let mut index_of = HashMap::with_capacity(nodes.len());
+            for (idx, &node) in nodes.iter().enumerate() {
+                index_of.insert(node as usize, idx);
+            }
+            let mut graph_edges = Vec::new();
+            for (src, dst) in Self::edges(current)? {
+                let Some(&src_i) = index_of.get(&(src as usize)) else { continue };
+                let Some(&dst_i) = index_of.get(&(dst as usize)) else { continue };
+                graph_edges.push((src_i, dst_i));
+            }
+            graph_edges.sort_unstable();
+            for (src_i, dst_i) in graph_edges {
+                topology.edges.push((depth, graph_ord, src_i, dst_i));
+            }
+            let mut child_graphs = Vec::new();
+            for node in nodes {
+                let mut kind = 0;
+                // SAFETY: the node is of a live graph.
+                unsafe { sys::cuGraphNodeGetType(node, &mut kind) }.result()?;
+                let func_addr = if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL {
+                    // SAFETY: zero-initialized POD struct populated by `cuGraphKernelNodeGetParams_v2`.
+                    let mut params: sys::CUDA_KERNEL_NODE_PARAMS_v2 = unsafe { std::mem::zeroed() };
+                    // SAFETY: `node` is a live `CU_GRAPH_NODE_TYPE_KERNEL` node in `current`.
+                    unsafe { sys::cuGraphKernelNodeGetParams_v2(node, &mut params) }.result()?;
+                    params.func as usize
+                } else {
+                    0
+                };
+                topology.nodes.push((depth, kind, func_addr));
+                if kind == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH {
+                    let mut child = null_mut();
+                    // SAFETY: this is a child graph node, still owned by the live capture.
+                    unsafe { sys::cuGraphChildGraphNodeGetGraph(node, &mut child) }.result()?;
+                    child_graphs.push((depth + 1, child));
+                }
+                if matches!(
+                    kind,
+                    sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST
+                        | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EVENT_RECORD
+                        | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_WAIT_EVENT
+                ) {
+                    calls_host = true;
                 }
             }
-            if matches!(
-                kind,
-                sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_HOST
-                    | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EVENT_RECORD
-                    | sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_WAIT_EVENT
-            ) {
-                calls_host = true;
+            for child in child_graphs.into_iter().rev() {
+                graphs.push(child);
             }
         }
         Ok((calls_host, topology))

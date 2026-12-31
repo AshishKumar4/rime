@@ -11,7 +11,7 @@ use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule, Violation};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding, TmaTiledSpec};
 
-use crate::capture::{Capture, Captured, Uncaptured};
+use crate::capture::{Capture, Captured, ChildTopology, Uncaptured};
 use crate::communicator::{Network, Window};
 use crate::error::INVALID_CONTEXT;
 use crate::kernel::Buffer;
@@ -1378,6 +1378,16 @@ impl Graph {
                 prepared.capture = Some(Capture::ready(gpu, found)?);
             }
         }
+        // Collective graphs share `gpu.network()`; unguarded captured-external graphs take a
+        // private zero-allocation `Network` turn lock so concurrent launches from a second
+        // stream return `CUDA_ERROR_NOT_READY` instead of racing callback-owned scratch.
+        let network = if collective {
+            Some(gpu.network().clone())
+        } else if has_captured_externals && !buffers.iter().any(|(_, is_written)| *is_written) {
+            Some(Arc::default())
+        } else {
+            None
+        };
         let graph = Self {
             gpu: gpu.clone(),
             state: State::Unbuilt(Box::new(prepared)),
@@ -1390,16 +1400,7 @@ impl Graph {
             arguments,
             buffers,
             shared_workspace,
-            // Collective graphs share `gpu.network()`; unguarded captured-external graphs take a
-            // private zero-allocation `Network` turn lock so concurrent launches from a second
-            // stream return `CUDA_ERROR_NOT_READY` instead of racing callback-owned scratch.
-            network: if collective {
-                Some(gpu.network().clone())
-            } else if has_captured_externals && !buffers.iter().any(|(_, is_written)| *is_written) {
-                Some(Arc::default())
-            } else {
-                None
-            },
+            network,
             plan: Arc::new(plan),
         };
         Ok((graph, schedule))
@@ -1602,8 +1603,8 @@ enum Patch {
         call: ExternalCall,
         last_inputs: Vec<Option<u64>>,
         last_outputs: Vec<Option<u64>>,
-        /// Ordered `(depth, CUgraphNodeType)` fingerprint of the currently embedded child graph.
-        last_topology: Vec<(u32, sys::CUgraphNodeType)>,
+        /// Complete topology fingerprint (nodes, kernel functions, edges) of the embedded child graph.
+        last_topology: ChildTopology,
         /// Additional unrolled sibling child-graph nodes sharing this logical external call.
         extra_nodes: Vec<(usize, sys::CUgraphNode)>,
     },
@@ -1802,31 +1803,10 @@ fn rebind(
         }
         if let Some(err) = update_err {
             poison_externals(uses, &prepared_externals);
-            // CUDA 13 `cuGraphExecChildGraphNodeSetParams` returns `CUDA_ERROR_INVALID_VALUE` when
-            // two same-type child graphs differ in kernel `CUfunction` or edge wiring; rebuild only
-            // when that mismatch is possible and the captured graph is verified live, propagating
-            // all unrelated driver errors (`OOM`, `INVALID_CONTEXT`, single non-kernel failures).
-            let may_mismatch_same_types = prep.captured.topology.len() >= 2
-                || prep
-                    .captured
-                    .topology
-                    .iter()
-                    .any(|&(_, k)| k == sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL);
-            let is_topology_mismatch = match err.0 {
-                sys::cudaError_enum_CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE
-                | sys::cudaError_enum_CUDA_ERROR_NOT_SUPPORTED => true,
-                sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE => {
-                    may_mismatch_same_types && Captured::is_live_graph(prep.captured.graph)
-                }
-                _ => false,
-            };
-            if is_topology_mismatch {
-                let changed = prepared_externals
-                    .into_iter()
-                    .map(|p| (p.ext_idx, p.captured))
-                    .collect();
-                return Ok(RebindOutcome::TopologyChanged(changed));
-            }
+            // Complete topology (nodes, types, kernel `CUfunction`s, dependency edges, and nested
+            // child graphs) was verified equal above, so any driver error from
+            // `cuGraphExecChildGraphNodeSetParams` (including `CUDA_ERROR_INVALID_VALUE` or `OOM`)
+            // is an unrelated failure and must propagate directly rather than rebuilding.
             return Err(err.into());
         }
     }

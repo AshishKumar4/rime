@@ -66,6 +66,7 @@ impl Driver {
             b"stand_in_refuse_joining",
             b"stand_in_refuse_node_updates",
             b"stand_in_refuse_child_updates",
+            b"stand_in_refuse_child_updates_invalid",
         ] {
             driver.refuse(setting, false);
         }
@@ -3848,6 +3849,39 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     assert_eq!(copy_x.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
     assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x42u8; 16]);
 
+    // (c) Unchanged 2-node child topology receiving `CUDA_ERROR_INVALID_VALUE` for an unrelated
+    //     reason must NOT guess topology mismatch or rebuild — it must propagate directly.
+    let y3 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x43u8; 16]).unwrap();
+    let mut step_two = Step::new();
+    let v_in2 = step_two.argument(BufferDType::U8, &[16]).unwrap();
+    let v_out2 = step_two.tensor(&out_y);
+    step_two
+        .captured_external_call(
+            &[Some(v_in2)],
+            &[Some(v_out2)],
+            &[],
+            Arc::new(|ctx| {
+                let src = ctx.inputs[0].expect("in2");
+                let dst = ctx.outputs[0].expect("out2");
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                Ok(())
+            }),
+        )
+        .unwrap();
+    let mut graph_two = gpu.compile(&mut stream, step_two).unwrap();
+    stream.replay_with(&mut graph_two, &[&y2], None).unwrap();
+    stream.synchronize().unwrap();
+    driver.refuse(b"stand_in_refuse_child_updates_invalid", true);
+    let unrelated_invalid = stream.replay_with(&mut graph_two, &[&y3], None);
+    driver.refuse(b"stand_in_refuse_child_updates_invalid", false);
+    assert_driver_error(unrelated_invalid, sys::cudaError_enum_CUDA_ERROR_INVALID_VALUE);
+    stream.replay_with(&mut graph_two, &[&y3], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x43u8; 16]);
+    drop((graph_two, y3));
+
     // 3. Counted loop (`repeat(3, ...)`) unrolled via `CU_EVENT_RECORD_EXTERNAL` must share ONE
     //    callback capture per relocation across all 3 unrolled child-graph nodes.
     let loop_calls = Arc::new(AtomicUsize::new(0));
@@ -3904,29 +3938,37 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
         .count();
     assert_eq!(relocated_copies, 3, "all 3 unrolled child-graph nodes must execute with the relocated address");
 
-    // 4. Same node count & node type (`KERNEL` -> `KERNEL`) with different `CUfunction` triggers
-    //    real CUDA 13 `CUDA_ERROR_INVALID_VALUE` from `cuGraphExecChildGraphNodeSetParams` and
-    //    rebuilds cleanly to launch the new kernel function.
+    // 4. Same node count & node type (`KERNEL` -> `KERNEL`) with different `CUfunction` is
+    //    detected via `cuGraphKernelNodeGetParams_v2` in `ChildTopology` (with zero eager
+    //    launches during stream capture), rebuilds cleanly to launch `rime_test_fn_b`, and
+    //    launches `rime_test_fn_b` again on an unchanged third replay with zero recapture.
     const TWO_FUNCS_PTX: &str = "\
         .version 8.0\n\
         .target sm_80\n\
         .address_size 64\n\
         .visible .entry rime_test_fn_a(.param .u64 p) { ret; }\n\
         .visible .entry rime_test_fn_b(.param .u64 p) { ret; }\n";
-    #[derive(Clone, Copy)]
-    struct SendFn(sys::CUfunction);
-    // SAFETY: `CUfunction` handle stays valid while `two_mod` outlives `graph4`.
-    unsafe impl Send for SendFn {}
-    // SAFETY: `CUfunction` handle is immutable and read-only across threads while `two_mod` lives.
-    unsafe impl Sync for SendFn {}
-    let two_mod = gpu.context().load_module_from_ptx_src(TWO_FUNCS_PTX).unwrap();
-    let f_a = two_mod.load_function("rime_test_fn_a").unwrap();
-    let f_b = two_mod.load_function("rime_test_fn_b").unwrap();
-    // SAFETY: `f_a`, `f_b`, and `two_mod` outlive `graph4` and are dropped after it.
-    let fn_a = SendFn(unsafe { f_a.cu_function() });
-    // SAFETY: `f_a`, `f_b`, and `two_mod` outlive `graph4` and are dropped after it.
-    let fn_b = SendFn(unsafe { f_b.cu_function() });
+    struct OwnedFunc {
+        _module: Arc<cuda_core::Module>,
+        func: cuda_core::Function,
+    }
+    impl OwnedFunc {
+        fn raw(&self) -> sys::CUfunction {
+            // SAFETY: `_module` keeps the underlying `CUmodule` alive for `&self`.
+            unsafe { self.func.cu_function() }
+        }
+    }
+    // SAFETY: `CUmodule` and its immutable `CUfunction` handles are thread-safe to retain and
+    // launch under `Graph`'s serialized execution.
+    unsafe impl Send for OwnedFunc {}
+    // SAFETY: `OwnedFunc` exposes only read-only immutable `CUfunction` access.
+    unsafe impl Sync for OwnedFunc {}
+    let two_mod = Arc::new(gpu.context().load_module_from_ptx_src(TWO_FUNCS_PTX).unwrap());
+    let fn_a = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_a").unwrap() };
+    let fn_b = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_b").unwrap() };
     let x2_addr = address(&x2);
+    let k_calls = Arc::new(AtomicUsize::new(0));
+    let k_calls_cb = Arc::clone(&k_calls);
     let mut step4 = Step::new();
     let v_karg = step4.argument(BufferDType::U8, &[16]).unwrap();
     step4
@@ -3935,10 +3977,11 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
             &[],
             &[],
             Arc::new(move |ctx| {
+                k_calls_cb.fetch_add(1, Ordering::SeqCst);
                 let mut ptr = ctx.inputs[0].expect("karg");
                 let mut params: [*mut c_void; 1] = [(&raw mut ptr).cast()];
-                let func = if ptr == x2_addr { fn_b.0 } else { fn_a.0 };
-                // SAFETY: `func` is a live loaded function in `two_mod` and `ctx.stream` is capturing.
+                let func = if ptr == x2_addr { fn_b.raw() } else { fn_a.raw() };
+                // SAFETY: `func` is kept live by `OwnedFunc` inside this closure and `ctx.stream` is capturing.
                 unsafe {
                     sys::cuLaunchKernel(
                         func, 1, 1, 1, 1, 1, 1, 0, ctx.stream, params.as_mut_ptr(), std::ptr::null_mut(),
@@ -3950,16 +3993,28 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
         )
         .unwrap();
     let mut graph4 = gpu.compile(&mut stream, step4).unwrap();
+    let before_k1 = driver.launches().len();
     stream.replay_with(&mut graph4, &[&x1], None).unwrap();
     stream.synchronize().unwrap();
+    assert_eq!(k_calls.load(Ordering::SeqCst), 1);
+    let k1_syms: Vec<&str> = driver.launches()[before_k1..].iter().map(|l| l.symbol.as_str()).collect();
+    assert_eq!(k1_syms, vec!["rime_test_fn_a"], "first replay must capture and launch only rime_test_fn_a");
+
     let before_k2 = driver.launches().len();
     stream.replay_with(&mut graph4, &[&x2], None).unwrap();
     stream.synchronize().unwrap();
-    let k2_launches = &driver.launches()[before_k2..];
-    assert!(
-        k2_launches.iter().any(|l| l.symbol == "rime_test_fn_b"),
-        "same-type kernel CUfunction change must rebuild on CUDA_ERROR_INVALID_VALUE and launch rime_test_fn_b"
-    );
+    assert_eq!(k_calls.load(Ordering::SeqCst), 2);
+    let k2_syms: Vec<&str> = driver.launches()[before_k2..].iter().map(|l| l.symbol.as_str()).collect();
+    assert_eq!(k2_syms, vec!["rime_test_fn_b"], "CUfunction mismatch must rebuild and launch only rime_test_fn_b");
+
+    // Third replay with unchanged `&x2` must launch `rime_test_fn_b` from the rebuilt graph with
+    // zero callback re-invocation (proving capture recorded a real KERNEL node, not eager launch).
+    let before_k3 = driver.launches().len();
+    stream.replay_with(&mut graph4, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(k_calls.load(Ordering::SeqCst), 2, "unchanged third replay must not recapture");
+    let k3_syms: Vec<&str> = driver.launches()[before_k3..].iter().map(|l| l.symbol.as_str()).collect();
+    assert_eq!(k3_syms, vec!["rime_test_fn_b"], "unchanged third replay must launch rebuilt rime_test_fn_b");
 
     drop(graph4);
     drop((two_mod, graph3, loop_out, graph2, out_y, copy_x, out_x, y2, y1, x2, x1, graph, sink, a2, a1, other_stream, stream, gpu));

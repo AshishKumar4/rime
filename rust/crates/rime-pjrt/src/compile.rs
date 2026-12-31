@@ -2889,13 +2889,14 @@ mod tests {
     /// measured `10 GB/s` link (`~157 us > 10 us`) routes to NCCL `Action::Exchange`.
     #[test]
     fn direct_all_reduce_and_same_routes_honor_measured_program_links() {
+        use std::slice::from_ref;
         use super::{Action, Step, Target};
         use crate::exchange::{Exchange, Kind};
-        use crate::number::{Binary, Element};
+        use crate::number::Element;
         use crate::partition::Speeds;
-        use crate::program::Shape;
+        use crate::program::{Binary, Shape};
 
-        let target = Target::cuda_offline("b200:4").expect("offline 4xB200 target");
+        let target = Target::cuda_offline("b200:4", &[]).expect("offline 4xB200 target");
         let devices = [0i64, 1, 2, 3];
         let exchange = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![vec![0, 1, 2, 3]] };
         let shapes = vec![Shape { element: Element::F32, dims: vec![256 * 1024] }]; // 1 MiB
@@ -2915,9 +2916,9 @@ mod tests {
             action: Action::Exchange(exchange, shapes),
             reads: vec![], writes: vec![], definitions: vec![], assembling: vec![], recomputed: false,
         };
-        assert!(target.same_routes(&[peer_step.clone()], &devices, &[]));
-        assert!(!target.same_routes(&[peer_step], &devices, &slow_links));
-        assert!(target.same_routes(&[nccl_step.clone()], &devices, &slow_links));
-        assert!(!target.same_routes(&[nccl_step], &devices, &[]));
+        assert!(target.same_routes(from_ref(&peer_step), &devices, &[]));
+        assert!(!target.same_routes(from_ref(&peer_step), &devices, &slow_links));
+        assert!(target.same_routes(from_ref(&nccl_step), &devices, &slow_links));
+        assert!(!target.same_routes(from_ref(&nccl_step), &devices, &[]));
     }
 }
