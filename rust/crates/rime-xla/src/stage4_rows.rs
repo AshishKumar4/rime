@@ -582,7 +582,7 @@ impl Stage4RowsPlan {
             Self::L2Clip { threshold_bits, eps_bits, .. } => vec![*threshold_bits, *eps_bits],
             Self::BlockQuantize {
                 tensor_scale_bits, ..
-            } => tensor_scale_bits.into_iter().copied().collect(),
+            } => tensor_scale_bits.iter().copied().collect(),
             _ => Vec::new(),
         }
     }
@@ -2234,124 +2234,74 @@ impl Stage4RowsPlan {
             TAG_PAGED_KV_WRITE => {
                 let io_dtype: ReductionIoDType = cur.read_wire()?;
                 let flags = cur.read_flags_u8(1, "PagedKvWrite")?;
-                let layers = cur.read_u32()?;
-                let num_kv_heads = cur.read_u32()?;
-                let num_pages = cur.read_u32()?;
-                let page_size = cur.read_u32()?;
-                let head_dim = cur.read_u32()?;
-                let value_dim = cur.read_u32()?;
-                let table_rows = cur.read_u32()?;
-                let max_pages = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
+                let (layers, num_kv_heads, num_pages, page_size) =
+                    (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+                let (head_dim, value_dim, table_rows, max_pages, threads_per_block) = (
+                    cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?,
+                );
                 Self::PagedKvWrite {
                     spec: PagedKvWriteSpec {
-                        target_sm,
-                        io_dtype,
-                        layers,
-                        num_kv_heads,
-                        num_pages,
-                        page_size,
-                        head_dim,
-                        value_dim,
-                        table_rows,
-                        max_pages,
-                        uses_pdl: (flags & 1) != 0,
-                        threads_per_block,
+                        target_sm, io_dtype, layers, num_kv_heads, num_pages, page_size,
+                        head_dim, value_dim, table_rows, max_pages,
+                        uses_pdl: (flags & 1) != 0, threads_per_block,
                     },
                 }
             }
             TAG_DEPTH_READ => {
-                let io_dtype: ReductionIoDType = cur.read_wire()?;
-                let query_dtype: ReductionIoDType = cur.read_wire()?;
+                let (io_dtype, query_dtype): (ReductionIoDType, ReductionIoDType) =
+                    (cur.read_wire()?, cur.read_wire()?);
                 let flags = cur.read_flags_u8(4, "DepthRead")?;
-                let sources = cur.read_u32()?;
-                let num_queries = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
+                let (sources, num_queries, row_width_hint, threads_per_block, eps_bits) = (
+                    cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?, cur.read_u32()?,
+                );
                 Self::DepthRead {
                     spec: DepthReadSpec {
-                        target_sm,
-                        io_dtype,
-                        query_dtype,
-                        sources,
-                        num_queries,
-                        has_extra: (flags & 1) != 0,
-                        normalize_values: (flags & 2) != 0,
-                        scaled: (flags & 4) != 0,
-                        row_width_hint,
-                        uses_pdl: (flags & 8) != 0,
-                        threads_per_block,
+                        target_sm, io_dtype, query_dtype, sources, num_queries,
+                        has_extra: (flags & 1) != 0, normalize_values: (flags & 2) != 0,
+                        scaled: (flags & 4) != 0, row_width_hint,
+                        uses_pdl: (flags & 8) != 0, threads_per_block,
                     },
                     eps_bits,
                 }
             }
             TAG_PAIR_RMS_NORM => {
-                let u_dtype: ReductionIoDType = cur.read_wire()?;
-                let raw_dtype: ReductionIoDType = cur.read_wire()?;
-                let out_dtype: ReductionIoDType = cur.read_wire()?;
+                let (u_dtype, raw_dtype, out_dtype): (ReductionIoDType, ReductionIoDType, ReductionIoDType) =
+                    (cur.read_wire()?, cur.read_wire()?, cur.read_wire()?);
                 let flags = cur.read_flags_u8(4, "PairRmsNorm")?;
-                let sites = cur.read_u32()?;
-                let raw_total_sites = cur.read_u32()?;
-                let raw_site_offset = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
+                let (sites, raw_total_sites, raw_site_offset) =
+                    (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+                let (row_width_hint, threads_per_block, eps_bits) =
+                    (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
                 Self::PairRmsNorm {
                     spec: PairRmsNormSpec {
-                        target_sm,
-                        u_dtype,
-                        raw_dtype,
-                        out_dtype,
-                        sites,
-                        raw_total_sites,
-                        raw_site_offset,
-                        shared_u: (flags & 1) != 0,
-                        raw_site_inner: (flags & 2) != 0,
-                        emit_sigma: (flags & 4) != 0,
-                        row_width_hint,
-                        uses_pdl: (flags & 8) != 0,
-                        threads_per_block,
+                        target_sm, u_dtype, raw_dtype, out_dtype, sites, raw_total_sites, raw_site_offset,
+                        shared_u: (flags & 1) != 0, raw_site_inner: (flags & 2) != 0,
+                        emit_sigma: (flags & 4) != 0, row_width_hint,
+                        uses_pdl: (flags & 8) != 0, threads_per_block,
                     },
                     eps_bits,
                 }
             }
             TAG_CROSS_PASS_BLEND => {
-                let u_dtype: ReductionIoDType = cur.read_wire()?;
-                let raw_dtype: ReductionIoDType = cur.read_wire()?;
-                let gates_dtype: ReductionIoDType = cur.read_wire()?;
-                let norm_weight_dtype: ReductionIoDType = cur.read_wire()?;
-                let out_dtype: ReductionIoDType = cur.read_wire()?;
+                let (u_dtype, raw_dtype, gates_dtype): (ReductionIoDType, ReductionIoDType, ReductionIoDType) =
+                    (cur.read_wire()?, cur.read_wire()?, cur.read_wire()?);
+                let (norm_weight_dtype, out_dtype): (ReductionIoDType, ReductionIoDType) =
+                    (cur.read_wire()?, cur.read_wire()?);
                 let flags = cur.read_flags_u16(10, "CrossPassBlend")?;
-                let sites = cur.read_u32()?;
-                let raw_total_sites = cur.read_u32()?;
-                let raw_site_offset = cur.read_u32()?;
-                let row_width_hint = cur.read_u32()?;
-                let threads_per_block = cur.read_u32()?;
-                let eps_bits = cur.read_u32()?;
+                let (sites, raw_total_sites, raw_site_offset) =
+                    (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
+                let (row_width_hint, threads_per_block, eps_bits) =
+                    (cur.read_u32()?, cur.read_u32()?, cur.read_u32()?);
                 Self::CrossPassBlend {
                     spec: CrossPassBlendSpec {
-                        target_sm,
-                        u_dtype,
-                        raw_dtype,
-                        gates_dtype,
-                        norm_weight_dtype,
-                        out_dtype,
-                        sites,
-                        raw_total_sites,
-                        raw_site_offset,
-                        shared_u: (flags & 1) != 0,
-                        raw_site_inner: (flags & 2) != 0,
-                        additive: (flags & 4) != 0,
-                        has_sigma: (flags & 8) != 0,
-                        has_norm: (flags & 16) != 0,
-                        shared_norm_weight: (flags & 32) != 0,
-                        scale_offset: (flags & 64) != 0,
-                        scale_after_cast: (flags & 128) != 0,
-                        round_before_norm: (flags & 256) != 0,
-                        row_width_hint,
-                        uses_pdl: (flags & 512) != 0,
-                        threads_per_block,
+                        target_sm, u_dtype, raw_dtype, gates_dtype, norm_weight_dtype, out_dtype,
+                        sites, raw_total_sites, raw_site_offset,
+                        shared_u: (flags & 1) != 0, raw_site_inner: (flags & 2) != 0,
+                        additive: (flags & 4) != 0, has_sigma: (flags & 8) != 0,
+                        has_norm: (flags & 16) != 0, shared_norm_weight: (flags & 32) != 0,
+                        scale_offset: (flags & 64) != 0, scale_after_cast: (flags & 128) != 0,
+                        round_before_norm: (flags & 256) != 0, row_width_hint,
+                        uses_pdl: (flags & 512) != 0, threads_per_block,
                     },
                     eps_bits,
                 }

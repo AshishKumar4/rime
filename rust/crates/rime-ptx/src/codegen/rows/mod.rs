@@ -11622,7 +11622,7 @@ mod tests {
         );
         let mut expected_buckets: Vec<Vec<usize>> = vec![Vec::new(); experts as usize + 1];
         for (pos, &raw) in idx_in.iter().enumerate() {
-            let b = if raw >= 0 && (raw as u32) < experts { raw as usize } else { experts as usize };
+            let b = raw.clamp(0, experts as i32) as usize;
             expected_buckets[b].push(pos);
         }
         let mut exp_slots = Vec::with_capacity(slots);
@@ -11702,8 +11702,8 @@ mod tests {
         let k_ref = read_bf16s(&bf16_bytes(&k_vals));
         let v_ref = read_bf16s(&bf16_bytes(&v_vals));
         for h in 0..2usize {
-            let k_base = (((1 * 2 + h) * 4 + 3) * 4 + 1) * 16;
-            let v_base = (((1 * 2 + h) * 4 + 3) * 4 + 1) * 8;
+            let k_base = (((2 + h) * 4 + 3) * 4 + 1) * 16;
+            let v_base = (((2 + h) * 4 + 3) * 4 + 1) * 8;
             assert_eq!(&kp_out[k_base..k_base + 16], &k_ref[h * 16..(h + 1) * 16]);
             assert_eq!(&vp_out[v_base..v_base + 8], &v_ref[h * 8..(h + 1) * 8]);
         }

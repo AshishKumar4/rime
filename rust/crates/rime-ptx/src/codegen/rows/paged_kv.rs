@@ -112,19 +112,21 @@ fn plan_paged_kv_write_inner(
     let f = |v: u32| DimConstraint::Fixed(u64::from(v));
     let eq_n = DimConstraint::EqArgDim { arg: 2, dim: 0 };
 
+    let pool_spec = |dim: u32, same_as: Option<u8>| FormalBufferSpec {
+        dtype_mask: io_mask,
+        rank: Some(5),
+        dims: [f(spec.layers), f(spec.num_kv_heads), f(spec.num_pages), f(spec.page_size), f(dim)],
+        same_dtype_as_arg: same_as,
+    };
+    let s32_1d = |d0: DimConstraint| FormalBufferSpec {
+        dtype_mask: s32_mask,
+        rank: Some(1),
+        dims: [d0, d_any, d_any, d_any, d_any],
+        same_dtype_as_arg: None,
+    };
     let arg_specs = vec![
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(5),
-            dims: [f(spec.layers), f(spec.num_kv_heads), f(spec.num_pages), f(spec.page_size), f(spec.head_dim)],
-            same_dtype_as_arg: None,
-        },
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(5),
-            dims: [f(spec.layers), f(spec.num_kv_heads), f(spec.num_pages), f(spec.page_size), f(spec.value_dim)],
-            same_dtype_as_arg: Some(0),
-        },
+        pool_spec(spec.head_dim, None),
+        pool_spec(spec.value_dim, Some(0)),
         FormalBufferSpec {
             dtype_mask: io_mask,
             rank: Some(3),
@@ -143,39 +145,11 @@ fn plan_paged_kv_write_inner(
             dims: [f(spec.table_rows), f(spec.max_pages), d_any, d_any, d_any],
             same_dtype_as_arg: None,
         },
-        FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [eq_n, d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
-        FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [eq_n, d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
-        FormalBufferSpec {
-            dtype_mask: s32_mask,
-            rank: Some(1),
-            dims: [f(1), d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        },
+        s32_1d(eq_n),
+        s32_1d(eq_n),
+        s32_1d(f(1)),
     ];
-    let ret_specs = vec![
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(5),
-            dims: [f(spec.layers), f(spec.num_kv_heads), f(spec.num_pages), f(spec.page_size), f(spec.head_dim)],
-            same_dtype_as_arg: Some(0),
-        },
-        FormalBufferSpec {
-            dtype_mask: io_mask,
-            rank: Some(5),
-            dims: [f(spec.layers), f(spec.num_kv_heads), f(spec.num_pages), f(spec.page_size), f(spec.value_dim)],
-            same_dtype_as_arg: Some(1),
-        },
-    ];
+    let ret_specs = vec![pool_spec(spec.head_dim, Some(0)), pool_spec(spec.value_dim, Some(1))];
 
     let params = vec![
         PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },

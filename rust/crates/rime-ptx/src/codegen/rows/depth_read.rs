@@ -342,16 +342,16 @@ pub fn emit_depth_read_ptx_with_facts(
         }
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_coff"]));
         for q in 0..qn {
-            reg_decls.push(PtxRegDecl::bank(PtxType::F32, &format!("%f_q{q}_"), 8));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, format!("%f_q{q}_"), 8));
         }
         for s in 0..n {
-            reg_decls.push(PtxRegDecl::bank(PtxType::B32, &format!("%b_s{s}_"), 4));
+            reg_decls.push(PtxRegDecl::bank(PtxType::B32, format!("%b_s{s}_"), 4));
         }
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ss", n));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_ir", n));
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_lg", n));
         for q in 0..qn {
-            reg_decls.push(PtxRegDecl::bank(PtxType::F32, &format!("%f_dt{q}_"), n));
+            reg_decls.push(PtxRegDecl::bank(PtxType::F32, format!("%f_dt{q}_"), n));
         }
 
         // Cache all `Q` query rows into thread registers once per CTA.
@@ -442,8 +442,8 @@ pub fn emit_depth_read_ptx_with_facts(
             }
             for q in 0..qn {
                 body.push(format!("mul.f32 %f_dt{q}_{s}, {}, %f_q{q}_0;", x_regs[0]));
-                for i in 1..8 {
-                    body.push(format!("fma.rn.f32 %f_dt{q}_{s}, {}, %f_q{q}_{i}, %f_dt{q}_{s};", x_regs[i]));
+                for (i, &xr) in x_regs.iter().enumerate().skip(1) {
+                    body.push(format!("fma.rn.f32 %f_dt{q}_{s}, {xr}, %f_q{q}_{i}, %f_dt{q}_{s};"));
                 }
             }
         }

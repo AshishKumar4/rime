@@ -261,27 +261,59 @@ pub struct PairRmsNormLayout {
     pub vlen: u32,
 }
 
-pub fn pair_rms_norm_layout(
-    spec: PairRmsNormSpec,
+fn site_u_raw_layouts(
+    shared_u: bool,
+    raw_site_inner: bool,
+    raw_total_sites: u32,
+    raw_site_offset: u32,
+) -> (RowInputLayout, RowInputLayout) {
+    let u_layout = if shared_u { RowInputLayout::SharedSiteElement } else { RowInputLayout::Element };
+    let raw_layout = if raw_site_inner {
+        RowInputLayout::InnerSiteElement { total_sites: raw_total_sites, site_offset: raw_site_offset }
+    } else {
+        RowInputLayout::Element
+    };
+    (u_layout, raw_layout)
+}
+
+fn derive_site_layout_common(
+    target_sm: TargetSm,
+    out_dtype: ReductionIoDType,
+    sites: u32,
+    raw_total_sites: u32,
+    raw_site_offset: u32,
+    raw_site_inner: bool,
+    row_width_hint: u32,
+    uses_pdl: bool,
+    threads_per_block: u32,
+    smem_per_warp: u32,
     facts: NvidiaTargetFacts,
-) -> Result<PairRmsNormLayout, RowSpecError> {
-    check_row_facts(spec.target_sm, facts)?;
-    validate_site_spec(
-        spec.sites,
-        spec.raw_total_sites,
-        spec.raw_site_offset,
-        spec.raw_site_inner,
-        spec.uses_pdl,
-        facts,
-    )?;
+) -> Result<(u32, u32, u32, u32, bool, u32), RowSpecError> {
+    check_row_facts(target_sm, facts)?;
+    validate_site_spec(sites, raw_total_sites, raw_site_offset, raw_site_inner, uses_pdl, facts)?;
     let (threads, vlen, fast_reg) =
-        derive_site_fast_reg_threads(spec.out_dtype, spec.row_width_hint, spec.threads_per_block, facts)?;
+        derive_site_fast_reg_threads(out_dtype, row_width_hint, threads_per_block, facts)?;
     let warps = threads / 32;
-    let smem_bytes = if warps > 1 { align_up(warps * 8, 128) } else { 0 };
+    let smem_bytes = if smem_per_warp > 0 && warps > 1 {
+        align_up(warps * smem_per_warp, 128)
+    } else {
+        0
+    };
     if smem_bytes > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
     let persist_ctas = facts.multiprocessors.max(1).saturating_mul(8).min(65_535);
+    Ok((threads, warps, smem_bytes, persist_ctas, fast_reg, vlen))
+}
+
+pub fn pair_rms_norm_layout(
+    spec: PairRmsNormSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PairRmsNormLayout, RowSpecError> {
+    let (threads, warps, smem_bytes, persist_ctas, fast_reg, vlen) = derive_site_layout_common(
+        spec.target_sm, spec.out_dtype, spec.sites, spec.raw_total_sites, spec.raw_site_offset,
+        spec.raw_site_inner, spec.row_width_hint, spec.uses_pdl, spec.threads_per_block, 8, facts,
+    )?;
     Ok(PairRmsNormLayout { threads, warps, smem_bytes, persist_ctas, fast_reg, vlen })
 }
 
@@ -311,19 +343,12 @@ fn build_pair_rms_norm_tiled_program(
         b.finish().map_err(|_| RowSpecError::InvalidChainConfig)?
     };
 
-    let u_layout = if spec.shared_u {
-        RowInputLayout::SharedSiteElement
-    } else {
-        RowInputLayout::Element
-    };
-    let raw_layout = if spec.raw_site_inner {
-        RowInputLayout::InnerSiteElement {
-            total_sites: spec.raw_total_sites,
-            site_offset: spec.raw_site_offset,
-        }
-    } else {
-        RowInputLayout::Element
-    };
+    let (u_layout, raw_layout) = site_u_raw_layouts(
+        spec.shared_u,
+        spec.raw_site_inner,
+        spec.raw_total_sites,
+        spec.raw_site_offset,
+    );
     let mut outputs = vec![(hook_dtype_to_scalar(out_h), RowOutputKind::Parted { parts: 2 })];
     if spec.emit_sigma {
         outputs.push((rime_schedule::ir::ScalarDType::F32, RowOutputKind::RowStat));
@@ -437,27 +462,11 @@ pub fn cross_pass_blend_layout(
     spec: CrossPassBlendSpec,
     facts: NvidiaTargetFacts,
 ) -> Result<CrossPassBlendLayout, RowSpecError> {
-    check_row_facts(spec.target_sm, facts)?;
-    validate_site_spec(
-        spec.sites,
-        spec.raw_total_sites,
-        spec.raw_site_offset,
-        spec.raw_site_inner,
-        spec.uses_pdl,
-        facts,
+    let (threads, warps, smem_bytes, persist_ctas, fast_reg, vlen) = derive_site_layout_common(
+        spec.target_sm, spec.out_dtype, spec.sites, spec.raw_total_sites, spec.raw_site_offset,
+        spec.raw_site_inner, spec.row_width_hint, spec.uses_pdl, spec.threads_per_block,
+        if spec.has_norm { 4 } else { 0 }, facts,
     )?;
-    let (threads, vlen, fast_reg) =
-        derive_site_fast_reg_threads(spec.out_dtype, spec.row_width_hint, spec.threads_per_block, facts)?;
-    let warps = threads / 32;
-    let smem_bytes = if spec.has_norm && warps > 1 {
-        align_up(warps * 4, 128)
-    } else {
-        0
-    };
-    if smem_bytes > facts.max_smem_bytes {
-        return Err(RowSpecError::SmemBudgetInsufficient);
-    }
-    let persist_ctas = facts.multiprocessors.max(1).saturating_mul(8).min(65_535);
     Ok(CrossPassBlendLayout { threads, warps, smem_bytes, persist_ctas, fast_reg, vlen })
 }
 
@@ -506,19 +515,12 @@ fn build_cross_pass_blend_tiled_program(
         b.finish().map_err(|_| RowSpecError::InvalidChainConfig)?
     };
 
-    let u_layout = if spec.shared_u {
-        RowInputLayout::SharedSiteElement
-    } else {
-        RowInputLayout::Element
-    };
-    let raw_layout = if spec.raw_site_inner {
-        RowInputLayout::InnerSiteElement {
-            total_sites: spec.raw_total_sites,
-            site_offset: spec.raw_site_offset,
-        }
-    } else {
-        RowInputLayout::Element
-    };
+    let (u_layout, raw_layout) = site_u_raw_layouts(
+        spec.shared_u,
+        spec.raw_site_inner,
+        spec.raw_total_sites,
+        spec.raw_site_offset,
+    );
     let mut inputs = vec![
         (hook_dtype_to_scalar(u_h), u_layout),
         (hook_dtype_to_scalar(raw_h), raw_layout),

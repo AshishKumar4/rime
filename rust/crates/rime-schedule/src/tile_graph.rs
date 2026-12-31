@@ -4648,6 +4648,55 @@ pub fn build_tiled_row_program_ext(cfg: RowProgramExtConfig) -> Result<TiledProg
     assemble_row_program(cfg, true)
 }
 
+fn build_row_views_and_tiled(
+    name: String,
+    variant: LaunchVariant,
+    block_threads: u32,
+    row_width_hint: u32,
+    sites: Option<u32>,
+    inputs: &[(ScalarDType, RowInputLayout)],
+    outputs: &[(ScalarDType, RowOutputKind)],
+    smem_bytes: u32,
+    explicit_layouts: bool,
+    make_attachment: impl FnOnce(Vec<BufferId>, Vec<(BufferId, RowOutputKind)>, Vec<RowInputLayout>) -> Result<TileOpAttachment, TiledProgramError>,
+) -> Result<TiledProgram, TiledProgramError> {
+    let cols = u64::from(row_width_hint.max(1));
+    let mut views = TileViews::default();
+    let mut input_ids = Vec::with_capacity(inputs.len());
+    let mut input_layouts = Vec::with_capacity(if explicit_layouts { inputs.len() } else { 0 });
+    for &(dt, layout) in inputs {
+        let (shape, axes) = row_input_view_shape(layout, sites, cols);
+        input_ids.push(views.add(dt, shape, axes, MemorySpace::Gmem, false));
+        if explicit_layouts {
+            input_layouts.push(layout);
+        }
+    }
+    let mut out_bindings = Vec::with_capacity(outputs.len());
+    for &(dt, kind) in outputs {
+        let (shape, axes) = row_output_view_shape(kind, sites, cols);
+        out_bindings.push((views.add(dt, shape, axes, MemorySpace::Gmem, true), kind));
+    }
+    if smem_bytes > 0 {
+        let words = u64::from(smem_bytes.div_ceil(4));
+        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
+    }
+    let ops = vec![ScheduleOp::elementwise(input_ids.clone(), out_bindings[0].0, 0)];
+    let attachment = make_attachment(input_ids, out_bindings, input_layouts)?;
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(0, attachment);
+    tiled_program(
+        name,
+        (KernelFamily::Reduction, variant),
+        [1, 1, 1],
+        block_threads,
+        views.0,
+        ops,
+        GridRemap::Identity,
+        Vec::new(),
+        op_attachments,
+    )
+}
+
 fn assemble_row_program(
     cfg: RowProgramExtConfig,
     explicit_layouts: bool,
@@ -4662,53 +4711,29 @@ fn assemble_row_program(
             detail: "RowProgram requires non-empty inputs/outputs and positive threads/min_cta".into(),
         });
     }
-    let cols = u64::from(cfg.row_width_hint.max(1));
-    let mut views = TileViews::default();
-    let mut input_ids = Vec::with_capacity(cfg.inputs.len());
-    let mut input_layouts = Vec::with_capacity(if explicit_layouts { cfg.inputs.len() } else { 0 });
-    for &(dt, layout) in &cfg.inputs {
-        let (shape, axes) = row_input_view_shape(layout, cfg.grid_cfg.sites, cols);
-        input_ids.push(views.add(dt, shape, axes, MemorySpace::Gmem, false));
-        if explicit_layouts {
-            input_layouts.push(layout);
-        }
-    }
-    let mut out_bindings = Vec::with_capacity(cfg.outputs.len());
-    for &(dt, kind) in &cfg.outputs {
-        let (shape, axes) = row_output_view_shape(kind, cfg.grid_cfg.sites, cols);
-        let oid = views.add(dt, shape, axes, MemorySpace::Gmem, true);
-        out_bindings.push((oid, kind));
-    }
-    if cfg.smem_bytes > 0 {
-        let words = u64::from(cfg.smem_bytes.div_ceil(4));
-        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
-    }
-    let ops = vec![ScheduleOp::elementwise(input_ids, out_bindings[0].0, 0)];
-    let mut op_attachments = BTreeMap::new();
-    op_attachments.insert(
-        0,
-        TileOpAttachment::RowProgram {
-            program_canonical: cfg.program_canonical,
-            outputs: out_bindings,
-            accurate: cfg.accurate,
-            uses_pdl: cfg.uses_pdl,
-            min_cta_per_sm: cfg.min_cta_per_sm,
-            row_width_hint: cfg.row_width_hint,
-            grid_cfg: cfg.grid_cfg,
-            input_layouts,
-            extra_f32_scalars: cfg.extra_f32_scalars,
-        },
-    );
-    tiled_program(
+    build_row_views_and_tiled(
         cfg.name,
-        (KernelFamily::Reduction, cfg.variant),
-        [1, 1, 1],
+        cfg.variant,
         cfg.block_threads,
-        views.0,
-        ops,
-        GridRemap::Identity,
-        Vec::new(),
-        op_attachments,
+        cfg.row_width_hint,
+        cfg.grid_cfg.sites,
+        &cfg.inputs,
+        &cfg.outputs,
+        cfg.smem_bytes,
+        explicit_layouts,
+        |_, outputs, input_layouts| {
+            Ok(TileOpAttachment::RowProgram {
+                program_canonical: cfg.program_canonical,
+                outputs,
+                accurate: cfg.accurate,
+                uses_pdl: cfg.uses_pdl,
+                min_cta_per_sm: cfg.min_cta_per_sm,
+                row_width_hint: cfg.row_width_hint,
+                grid_cfg: cfg.grid_cfg,
+                input_layouts,
+                extra_f32_scalars: cfg.extra_f32_scalars,
+            })
+        },
     )
 }
 
@@ -4761,6 +4786,77 @@ pub struct RowReduceProgramExtConfig {
     pub smem_bytes: u32,
 }
 
+fn assemble_row_reduce_program(
+    cfg: RowReduceProgramExtConfig,
+    explicit_layouts: bool,
+) -> Result<TiledProgram, TiledProgramError> {
+    let stat_count = cfg
+        .outputs
+        .iter()
+        .filter(|&&(_, k)| matches!(k, RowOutputKind::RowStat))
+        .count();
+    if cfg.inputs.is_empty()
+        || cfg.outputs.is_empty()
+        || cfg.aux_sources.len() + 1 + stat_count != cfg.outputs.len()
+        || cfg.block_threads == 0
+        || cfg.min_cta_per_sm == 0
+    {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "RowReduceProgram requires non-empty inputs/outputs, matching aux_sources/stats, and positive threads/min_cta".into(),
+        });
+    }
+    build_row_views_and_tiled(
+        cfg.name,
+        cfg.variant,
+        cfg.block_threads,
+        cfg.row_width_hint,
+        cfg.grid_cfg.sites,
+        &cfg.inputs,
+        &cfg.outputs,
+        cfg.smem_bytes,
+        explicit_layouts,
+        |input_ids, out_bindings, input_layouts| {
+            let resolve = |indices: &[usize]| -> Result<Vec<BufferId>, TiledProgramError> {
+                indices
+                    .iter()
+                    .map(|&i| {
+                        input_ids.get(i).copied().ok_or_else(|| TiledProgramError::InvalidGlobalShape {
+                            view: 0,
+                            detail: format!("RowReduceProgram side index {i} out of range"),
+                        })
+                    })
+                    .collect()
+            };
+            let pre_side_views = resolve(&cfg.pre_side_indices)?;
+            let post_side_views = resolve(&cfg.post_side_indices)?;
+            let outputs: Vec<BufferId> = out_bindings.iter().map(|&(id, _)| id).collect();
+            let output_kinds: Vec<RowOutputKind> = if explicit_layouts {
+                out_bindings.into_iter().map(|(_, k)| k).collect()
+            } else {
+                Vec::new()
+            };
+            Ok(TileOpAttachment::RowReduceProgram {
+                pre_program: cfg.pre_program,
+                pre_side_views,
+                post_program: cfg.post_program,
+                post_side_views,
+                reduce: cfg.reduce,
+                aux_sources: cfg.aux_sources,
+                stage_cap_elems: cfg.stage_cap_elems,
+                outputs,
+                output_kinds,
+                input_layouts,
+                grid_cfg: cfg.grid_cfg,
+                accurate: cfg.accurate,
+                uses_pdl: cfg.uses_pdl,
+                min_cta_per_sm: cfg.min_cta_per_sm,
+                row_width_hint: cfg.row_width_hint,
+            })
+        },
+    )
+}
+
 /// Builds a device-agnostic multi-pass row-reduction [`TiledProgram`] (`pre_program` ->
 /// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`) lowered through `cute/schedule/rows.rs`.
 pub fn build_tiled_row_reduce_program(
@@ -4803,101 +4899,6 @@ pub fn build_tiled_row_reduce_program_ext(
     cfg: RowReduceProgramExtConfig,
 ) -> Result<TiledProgram, TiledProgramError> {
     assemble_row_reduce_program(cfg, true)
-}
-
-fn assemble_row_reduce_program(
-    cfg: RowReduceProgramExtConfig,
-    explicit_layouts: bool,
-) -> Result<TiledProgram, TiledProgramError> {
-    let stat_count = cfg
-        .outputs
-        .iter()
-        .filter(|&&(_, k)| matches!(k, RowOutputKind::RowStat))
-        .count();
-    if cfg.inputs.is_empty()
-        || cfg.outputs.is_empty()
-        || cfg.aux_sources.len() + 1 + stat_count != cfg.outputs.len()
-        || cfg.block_threads == 0
-        || cfg.min_cta_per_sm == 0
-    {
-        return Err(TiledProgramError::InvalidGlobalShape {
-            view: 0,
-            detail: "RowReduceProgram requires non-empty inputs/outputs, matching aux_sources/stats, and positive threads/min_cta".into(),
-        });
-    }
-    let cols = u64::from(cfg.row_width_hint.max(1));
-    let mut views = TileViews::default();
-    let mut input_ids = Vec::with_capacity(cfg.inputs.len());
-    let mut input_layouts = Vec::with_capacity(if explicit_layouts { cfg.inputs.len() } else { 0 });
-    for &(dt, layout) in &cfg.inputs {
-        let (shape, axes) = row_input_view_shape(layout, cfg.grid_cfg.sites, cols);
-        input_ids.push(views.add(dt, shape, axes, MemorySpace::Gmem, false));
-        if explicit_layouts {
-            input_layouts.push(layout);
-        }
-    }
-    let resolve_sides = |indices: &[usize]| -> Result<Vec<BufferId>, TiledProgramError> {
-        indices
-            .iter()
-            .map(|&idx| {
-                input_ids
-                    .get(idx)
-                    .copied()
-                    .ok_or_else(|| TiledProgramError::InvalidGlobalShape {
-                        view: 0,
-                        detail: format!("RowReduceProgram side index {idx} out of range"),
-                    })
-            })
-            .collect()
-    };
-    let pre_side_views = resolve_sides(&cfg.pre_side_indices)?;
-    let post_side_views = resolve_sides(&cfg.post_side_indices)?;
-    let mut out_ids = Vec::with_capacity(cfg.outputs.len());
-    let mut output_kinds = Vec::with_capacity(if explicit_layouts { cfg.outputs.len() } else { 0 });
-    for &(dt, kind) in &cfg.outputs {
-        let (shape, axes) = row_output_view_shape(kind, cfg.grid_cfg.sites, cols);
-        out_ids.push(views.add(dt, shape, axes, MemorySpace::Gmem, true));
-        if explicit_layouts {
-            output_kinds.push(kind);
-        }
-    }
-    if cfg.smem_bytes > 0 {
-        let words = u64::from(cfg.smem_bytes.div_ceil(4));
-        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
-    }
-    let ops = vec![ScheduleOp::elementwise(input_ids, out_ids[0], 0)];
-    let mut op_attachments = BTreeMap::new();
-    op_attachments.insert(
-        0,
-        TileOpAttachment::RowReduceProgram {
-            pre_program: cfg.pre_program,
-            pre_side_views,
-            post_program: cfg.post_program,
-            post_side_views,
-            reduce: cfg.reduce,
-            aux_sources: cfg.aux_sources,
-            stage_cap_elems: cfg.stage_cap_elems,
-            outputs: out_ids,
-            output_kinds,
-            input_layouts,
-            grid_cfg: cfg.grid_cfg,
-            accurate: cfg.accurate,
-            uses_pdl: cfg.uses_pdl,
-            min_cta_per_sm: cfg.min_cta_per_sm,
-            row_width_hint: cfg.row_width_hint,
-        },
-    );
-    tiled_program(
-        cfg.name,
-        (KernelFamily::Reduction, cfg.variant),
-        [1, 1, 1],
-        cfg.block_threads,
-        views.0,
-        ops,
-        GridRemap::Identity,
-        Vec::new(),
-        op_attachments,
-    )
 }
 
 /// Unified device-agnostic tiled pipeline lowering contract implemented by BOTH `rime-ptx`
