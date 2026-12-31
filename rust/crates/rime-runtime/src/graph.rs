@@ -1777,6 +1777,10 @@ fn rebind(
                 .collect();
             return Ok(RebindOutcome::TopologyChanged(changed));
         }
+        // Empty -> empty transition has no CUDA child-graph node to patch; commit in Phase 2c.
+        if node.is_null() {
+            continue;
+        }
         let launchable = run.executables[*nth].launchable();
         // SAFETY: `*node` and every `e_node` are `CU_GRAPH_NODE_TYPE_GRAPH` child nodes in
         // their respective `launchable`, `prep.captured.graph` is a live freshly captured
@@ -2600,39 +2604,38 @@ impl Builder<'_> {
                 },
                 Action::External { ref reads, ref writes, ref call, capture: true } => {
                     let ext_idx = self.at.external;
-                    match self.captured_external(graph, &waits, given)? {
-                        Some(added) => {
-                            if given {
-                                if let Some(&existing_use) = self.external_patch_idx.get(&ext_idx) {
-                                    if let Patch::CapturedExternal { extra_nodes, .. } =
-                                        &mut self.uses[existing_use].2
-                                    {
-                                        extra_nodes.push((self.current, added));
-                                    }
-                                } else {
-                                    let use_idx = self.uses.len();
-                                    let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
-                                    let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
-                                    let last_topology = self.captured_externals[ext_idx].topology.clone();
-                                    self.remember(
-                                        node,
-                                        added,
-                                        Patch::CapturedExternal {
-                                            ext_idx,
-                                            reads: reads.clone(),
-                                            writes: writes.clone(),
-                                            call: Arc::clone(call),
-                                            last_inputs,
-                                            last_outputs,
-                                            last_topology,
-                                            extra_nodes: Vec::new(),
-                                        },
-                                    );
-                                    self.external_patch_idx.insert(ext_idx, use_idx);
-                                }
+                    let added = self.captured_external(graph, &waits)?;
+                    if given {
+                        if let Some(&existing_use) = self.external_patch_idx.get(&ext_idx) {
+                            if let Some(child_node) = added
+                                && let Patch::CapturedExternal { extra_nodes, .. } = &mut self.uses[existing_use].2
+                            {
+                                extra_nodes.push((self.current, child_node));
                             }
-                            vec![added]
+                        } else {
+                            let use_idx = self.uses.len();
+                            let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                            let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
+                            let last_topology = self.captured_externals[ext_idx].topology.clone();
+                            self.remember(
+                                node,
+                                added.unwrap_or(null_mut()),
+                                Patch::CapturedExternal {
+                                    ext_idx,
+                                    reads: reads.clone(),
+                                    writes: writes.clone(),
+                                    call: Arc::clone(call),
+                                    last_inputs,
+                                    last_outputs,
+                                    last_topology,
+                                    extra_nodes: Vec::new(),
+                                },
+                            );
+                            self.external_patch_idx.insert(ext_idx, use_idx);
                         }
+                    }
+                    match added {
+                        Some(child_node) => vec![child_node],
                         None => passthrough(self, waits)?,
                     }
                 }
@@ -2895,23 +2898,20 @@ impl Builder<'_> {
     ) -> Result<Option<sys::CUgraphNode>, DriverError> {
         let idx = self.at.collective;
         self.at.collective += 1;
-        add_child_graph(self.writing_out || self.clone_children, false, graph, waits, &mut self.captured[idx])
+        add_child_graph(self.writing_out || self.clone_children, graph, waits, &mut self.captured[idx])
     }
 
-    /// Makes the next stream-captured external GPU call a child graph node of `graph`, retaining
-    /// an empty child graph when `keep_empty` (argument-bound) so subsequent relocations that
-    /// capture non-empty work still trigger rebind/rebuild.
+    /// Makes the next non-empty stream-captured external GPU call a child graph node of `graph`,
+    /// returning `None` when the callback captured zero CUDA operations.
     fn captured_external(
         &mut self,
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
-        keep_empty: bool,
     ) -> Result<Option<sys::CUgraphNode>, DriverError> {
         let idx = self.at.external;
         self.at.external += 1;
         add_child_graph(
             self.writing_out || self.clone_children,
-            keep_empty,
             graph,
             waits,
             &mut self.captured_externals[idx],
@@ -3304,16 +3304,15 @@ struct Cursor {
     table: usize,
 }
 
-/// Embeds a stream-captured child `CUgraph` into `graph` (`MOVE` on CUDA 12.9+ when uniquely
-/// owned and not cloning for unrolled loops or rebuildable graphs, `CLONE` otherwise).
+/// Embeds a non-empty stream-captured child `CUgraph` into `graph` (`MOVE` on CUDA 12.9+ when
+/// uniquely owned and not cloning for unrolled loops or rebuildable graphs, `CLONE` otherwise).
 fn add_child_graph(
     clone_only: bool,
-    keep_empty: bool,
     graph: sys::CUgraph,
     waits: &[sys::CUgraphNode],
     captured: &mut Arc<Captured>,
 ) -> Result<Option<sys::CUgraphNode>, DriverError> {
-    if !keep_empty && captured.empty {
+    if captured.empty {
         return Ok(None);
     }
     let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
