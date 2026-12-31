@@ -542,7 +542,7 @@ mod tests {
             threads_per_block: 32,
             row_width_hint: cols as u32,
         };
-        assert_eq!(row_map_vec_elems(&prog, &outs, 32, facts).0, 8);
+        assert_eq!(row_map_vec_width_and_regs(row_map_price_opts(&prog, &outs), 32, facts).0, 8);
         let k = emit_row_map_ptx_with_facts(spec, &prog, &outs, facts).unwrap();
         let g_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.17 - 0.3).sin()).collect();
         let u_v: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.23 + 0.1).cos()).collect();
@@ -607,7 +607,7 @@ mod tests {
             b.finish().unwrap()
         };
         let p_outs = [RowMapOut::Parted { parts: 2, dtype: Dtype::F32 }];
-        assert_eq!(row_map_vec_elems(&p_parted, &p_outs, 32, facts).0, 4);
+        assert_eq!(row_map_vec_width_and_regs(row_map_price_opts(&p_parted, &p_outs), 32, facts).0, 4);
         let kp = emit_row_map_ptx_with_facts(spec, &p_parted, &p_outs, facts).unwrap();
         for p_cols in [16usize, 10usize] {
             let inp: Vec<f32> = (0..2 * 2 * p_cols).map(|i| ((i as f32) * 0.25) - 3.0).collect();

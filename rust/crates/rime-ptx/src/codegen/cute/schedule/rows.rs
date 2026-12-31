@@ -156,7 +156,7 @@ fn decode_row_program(
     }
     let threads = prog.schedule.block[0];
     if threads == 0 || !threads.is_multiple_of(32) || threads > facts.max_threads_per_block {
-        return Err(RowSpecError::InvalidThreadCount);
+        return Err(RowSpecError::InvalidChainConfig);
     }
     let live_regs = ROW_CONTROL_REGISTERS + 16 + u32::try_from(total_rowsums).unwrap_or(255);
     if live_regs > facts.thread_registers {
@@ -841,17 +841,17 @@ pub(super) fn lower_tiled_row_program(
     report: VerifiedReport,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
     let facts = NvidiaTargetFacts::for_sm(target)
-        .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
-    let gen = emit_verified_row_program_kernel(prog, Emitter::RowMap, facts)
+        .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
+    let generated = emit_verified_row_program_kernel(prog, Emitter::RowMap, facts)
         .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
-    let kernel = gen.module.kernels[0].clone();
+    let kernel = generated.module.kernels[0].clone();
     Ok(LoweredSchedule {
         kernel,
-        module: gen.module,
-        ptx_text: gen.ptx_text,
-        abi: gen.formal_abi,
-        smem_bytes: gen.smem_bytes,
-        peak_tmem_columns: gen.tmem_columns,
+        module: generated.module,
+        ptx_text: generated.ptx_text,
+        abi: generated.formal_abi,
+        smem_bytes: generated.smem_bytes,
+        peak_tmem_columns: generated.tmem_columns,
         report,
     })
 }
