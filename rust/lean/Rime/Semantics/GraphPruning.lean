@@ -84,12 +84,10 @@ private theorem splice_backward_aux {n : Nat} {W : Nat → Nat → Prop} (hW : F
         · exact hbef.tail hs
       · exact (ih.1 hav hyv).tail ⟨hyv, hzv, Or.inl hyz⟩
     · intro hav hzv
-      subst hzv
       by_cases hyv : y = v
-      · subst hyv
-        have hlt := (hW y y hyz).1
+      · have hlt := (hW _ _ hyz).1
         omega
-      · exact ⟨y, hyv, Or.inr (ih.1 hav hyv), hyz⟩
+      · exact ⟨y, hyv, Or.inr (ih.1 hav hyv), hzv ▸ hyz⟩
 
 /-- **Wait-Frontier Splicing Theorem**: Under `Forward n W` (satisfied by every valid `rime-graph`
 plan via `Valid.forward`), splicing out any pruned node `v` by forwarding predecessors to
@@ -437,7 +435,8 @@ private theorem switch_eq_disjoint_flags_aux (selAddr : Nat) (arms : List (List 
   | cons arm rest ih =>
     by_cases heq : readU32 m selAddr = base
     · have hsub : readU32 m selAddr - base = 0 := by omega
-      simp only [hsub, List.getElem?_cons_zero, execSwitchGuarded, execGuarded, heq,
+      rw [hsub]
+      simp only [List.getElem?_cons_zero, execSwitchGuarded, execGuarded, heq,
         decide_true, ↓reduceIte]
       have hsel : readU32 (execGraph arm m) selAddr = base := by
         rw [readU32_congr (execGraph_preserves_range
@@ -445,7 +444,8 @@ private theorem switch_eq_disjoint_flags_aux (selAddr : Nat) (arms : List (List 
       exact (execSwitchGuarded_noop selAddr rest (base + 1) (execGraph arm m) (by omega)).symm
     · have hgt : base < readU32 m selAddr := by omega
       have hsub : readU32 m selAddr - base = (readU32 m selAddr - (base + 1)) + 1 := by omega
-      simp only [hsub, List.getElem?_cons_succ, execSwitchGuarded, execGuarded, heq,
+      rw [hsub]
+      simp only [List.getElem?_cons_succ, execSwitchGuarded, execGuarded, heq,
         decide_false, Bool.false_eq_true, ↓reduceIte]
       exact ih (base + 1)
         (fun a ha => hw a (List.mem_cons_of_mem arm ha))
