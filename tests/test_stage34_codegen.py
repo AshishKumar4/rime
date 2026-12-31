@@ -1967,6 +1967,20 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
         assert abi["vmem_bytes"] == 2 * 8 * 128 * 4
         assert [v["logical_dtype"] for v in abi["outputs"]] == ["uint32", "bool"]
         assert [v.dtype for v in as_kernel(abi, ctx)] == [jax.numpy.uint32, jax.numpy.int32]
+        for dtype in ("i32", "f32"):
+            counted = dict(
+                integer,
+                views=integer["views"] + [
+                    _view(6, dtype, [8], ["m"], "vmem"),
+                    _view(7, dtype, [8], ["m"], "gmem", True),
+                ],
+                ops=integer["ops"] + [
+                    {"op": "reduce", "src": 5, "dst": 6, "axis": 1, "role": 0},
+                    {"op": "async_copy", "src": 6, "dst": 7, "bytes": 32, "role": 0},
+                ],
+            )
+            result = rime.schedule_lower_tpu_mlir(counted, "v6e")
+            assert as_kernel(result, ctx)[-1].shape == (8,)
         integer["views"][0]["major_to_minor"] = [1, 0]
         with pytest.raises(ValueError):
             rime.schedule_lower_tpu_mlir(integer, "v6e")

@@ -317,6 +317,12 @@ fn numeric_zero_and_add(dt: ScalarDType, op_name: &str) -> Result<(&'static str,
     }
 }
 
+fn needs_cast(from: ScalarDType, to: ScalarDType) -> bool {
+    from != to && !matches!((from, to),
+        (ScalarDType::Bool | ScalarDType::I32 | ScalarDType::U32, ScalarDType::I32 | ScalarDType::U32)
+    )
+}
+
 fn scalar_cast_op(from: ScalarDType, to: ScalarDType) -> Result<&'static str, TpuLowerError> {
     match (from, to) {
         (a, b) if is_float_dtype(a) && is_float_dtype(b) => {
@@ -385,7 +391,7 @@ fn emit_load_shaped_and_cast(
     } else {
         ivty
     };
-    if view.dtype != target_dtype {
+    if needs_cast(view.dtype, target_dtype) {
         let dst_vty = format_mlir_vector(target_shape, target_dtype);
         let cvt_op = scalar_cast_op(view.dtype, target_dtype)?;
         let cast = next_ssa("v_cvt");
@@ -2241,7 +2247,13 @@ pub fn lower_tiled_tpu_schedule(
                     }
                     _ => {
                         let _ = writeln!(out, "{indent}{vz} = arith.constant dense<{zero_lit}> : {red_vty}");
-                        if src_v.dtype == ScalarDType::Bool { "or" } else { "add" }
+                        // Boolean storage holds 0/1 in i32. Numeric sums count
+                        // those values before any conversion to the result type.
+                        if dst_v.dtype == ScalarDType::Bool && src_v.dtype == ScalarDType::Bool {
+                            "or"
+                        } else {
+                            "add"
+                        }
                     }
                 };
                 let _ = writeln!(
@@ -2257,7 +2269,7 @@ pub fn lower_tiled_tpu_schedule(
                     cur_vty = shaped_vty;
                 }
                 let dst_vty = format_mlir_vector(&dst_v.shape, dst_v.dtype);
-                if src_v.dtype != dst_v.dtype {
+                if needs_cast(src_v.dtype, dst_v.dtype) {
                     let cvt = scalar_cast_op(src_v.dtype, dst_v.dtype)?;
                     let c = next_ssa("r_cvt");
                     let _ = writeln!(out, "{indent}{c} = {cvt} {vo} : {cur_vty} to {dst_vty}");
@@ -2301,7 +2313,7 @@ pub fn lower_tiled_tpu_schedule(
                     cur_vty = shaped;
                 }
                 let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
-                if st_v.dtype != out_v.dtype {
+                if needs_cast(st_v.dtype, out_v.dtype) {
                     let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
                     let c = next_ssa("st_cvt");
                     let _ = writeln!(out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
