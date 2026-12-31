@@ -1619,7 +1619,7 @@ fn emit_blackwell_tma_epilogue_store(
     emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BTMA_W_{tag}"), false, |body| {
         body.push(format!("cp.async.bulk.wait_group.read {};", ep.bufs - 1));
     });
-    body.push("bar.sync 1, 128;".into());
+    body.push("barrier.sync 1, 128;".into());
     if ep.bufs > 1 {
         body.push(format!("mad.lo.u32 %r_ep_src, %r_ep_buf, {}, %r_smem;", ep.sub_bytes));
         body.push(format!("add.u32 %r_ep_src, %r_ep_src, {};", ep.base_offset));
@@ -1635,7 +1635,7 @@ fn emit_blackwell_tma_epilogue_store(
         emit_blackwell_smem_epilogue_phase_a(body, ep.box_rows, "%r_lrow", regs, out_dtype, "%r_ep_src", tag);
     }
     body.push("fence.proxy.async.shared::cta;".into());
-    body.push("bar.sync 1, 128;".into());
+    body.push("barrier.sync 1, 128;".into());
     emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BTMA_S_{tag}"), false, |body| {
         let emit_store = |body: &mut Vec<String>, col_r: &str, src_r: &str, part: u32| {
             body.push(format!("setp.ge.u32 %p_col_ok, {col_r}, %r_ldo;"));
@@ -1810,7 +1810,7 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
             emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BSW_W_{ci}"), false, |b| {
                 b.push(format!("cp.async.bulk.wait_group.read {};", ep.bufs - 1));
             });
-            body.push("bar.sync 1, 128;".into());
+            body.push("barrier.sync 1, 128;".into());
             if ep.bufs > 1 {
                 body.push(format!("mad.lo.u32 %r_ep_src, %r_ep_buf, {}, %r_smem;", ep.sub_bytes));
                 body.push(format!("add.u32 %r_ep_src, %r_ep_src, {};", ep.base_offset));
@@ -1899,7 +1899,7 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
         // Phase B: 2D `TmaStore`/`TmaReduceAdd` or coalesced 16 B `v4` global drain + scalar tail.
         if let Some(ep) = tma_ep {
             body.push("fence.proxy.async.shared::cta;".into());
-            body.push("bar.sync 1, 128;".into());
+            body.push("barrier.sync 1, 128;".into());
             emit_elected_tma_issue(body, "%p_ep_ok", &format!("L_BSW_S_{ci}"), false, |b| {
                 if m_off == 0 {
                     b.push("mov.u32 %r_ep_r, %r_ep_rb;".into());
@@ -1935,7 +1935,7 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
                 body.push("xor.b32 %r_ep_buf, %r_ep_buf, 1;".into());
             }
         } else {
-            body.push("bar.sync 1, 128;".into());
+            body.push("barrier.sync 1, 128;".into());
             body.push("and.b32 %r_off, %r_tid, 7;".into());
             body.push("shr.u32 %r_ep_r, %r_tid, 3;".into());
             let passes = chunk_m.div_ceil(16);
@@ -2049,7 +2049,7 @@ fn emit_blackwell_swapped_ab_epilogue<FRelease: FnMut(&mut Vec<String>)>(
                 body.push(format!("bra L_BSW_FL_{ci}_{a};"));
                 body.push(format!("L_BSW_D_{ci}_{a}:"));
             }
-            body.push("bar.sync 1, 128;".into());
+            body.push("barrier.sync 1, 128;".into());
         }
     }
 }
@@ -3555,12 +3555,20 @@ fn emit_next_turn(body: &mut Vec<String>, turns: u32) {
     }
 }
 
-fn emit_ring_rejoin_dealloc(body: &mut Vec<String>, cluster_sync: bool, cta_mod: &str, tmem_columns: u32) {
+fn emit_ring_rejoin_dealloc(
+    body: &mut Vec<String>,
+    cluster_sync: bool,
+    disjoint_cta_bar: bool,
+    cta_mod: &str,
+    tmem_columns: u32,
+) {
     body.push("L_REJOIN:".into());
     body.push("tcgen05.fence::before_thread_sync;".into());
     if cluster_sync {
         body.push("barrier.cluster.arrive.release.aligned;".into());
         body.push("barrier.cluster.wait.acquire.aligned;".into());
+    } else if disjoint_cta_bar {
+        body.push("barrier.sync 0;".into());
     } else {
         body.push("bar.sync 0;".into());
     }
@@ -5377,14 +5385,14 @@ fn build_ws_tcgen05_kernel(
         emit_elected_tma_issue(&mut body, "%p_ep_ok", "L_BTMA_DR", false, |body| {
             body.push("cp.async.bulk.wait_group.read 0;".into());
         });
-        body.push("bar.sync 1, 128;".into());
+        body.push("barrier.sync 1, 128;".into());
         body.push("bra L_REJOIN;".into());
     }
 
     // ============================================================================================
     // REJOIN, DEALLOC, & OPTIONAL UNROUTED TAIL ZERO-FILL
     // ============================================================================================
-    emit_ring_rejoin_dealloc(&mut body, cta_group == 2, cta_mod, plan.tmem_columns);
+    emit_ring_rejoin_dealloc(&mut body, cta_group == 2, use_setmaxnreg, cta_mod, plan.tmem_columns);
 
     body.push("L_EXIT:".into());
     if is_gmm {
@@ -5410,7 +5418,7 @@ fn build_ws_tcgen05_kernel(
         );
     }
     if req.uses_pdl {
-        body.push("bar.sync 0;".into());
+        body.push(if use_setmaxnreg { "barrier.sync 0;" } else { "bar.sync 0;" }.into());
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
@@ -5421,10 +5429,10 @@ fn build_ws_tcgen05_kernel(
             body.push("barrier.cluster.arrive.release.aligned;".into());
             body.push("barrier.cluster.wait.acquire.aligned;".into());
         } else {
-            body.push("bar.sync 0;".into());
+            body.push("barrier.sync 0;".into());
         }
         if req.uses_pdl {
-            body.push("bar.sync 0;".into());
+            body.push("barrier.sync 0;".into());
             body.push("griddepcontrol.launch_dependents;".into());
         }
         body.push("ret;".into());
@@ -6399,7 +6407,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             emit_tgmm_rows_past_part(body, tile_k, loaded, aux_threads);
             body.push("fence.proxy.async.shared::cta;".into());
             if aux_threads == 64 {
-                body.push("bar.sync 2, 64;".into());
+                body.push("barrier.sync 2, 64;".into());
             } else {
                 body.push("bar.warp.sync 0xffffffff;".into());
             }
@@ -7112,7 +7120,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     // REJOIN & DEALLOC
     // ============================================================================================
-    emit_ring_rejoin_dealloc(&mut body, cta_group == 2, cta_mod, plan.tmem_columns);
+    emit_ring_rejoin_dealloc(&mut body, cta_group == 2, false, cta_mod, plan.tmem_columns);
     body.push("L_EXIT:".into());
     if req.uses_pdl {
         body.push("bar.sync 0;".into());

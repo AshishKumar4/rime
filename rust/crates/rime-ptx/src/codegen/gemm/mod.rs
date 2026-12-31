@@ -20606,7 +20606,7 @@ mod tests {
         let gmm_stmts = gmm.module.kernels[0].body.stmts().unwrap();
         let init_bar = gmm_stmts
             .iter()
-            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, .. }, .. }))
             .expect("init bar.sync 0 before role dispatch");
         assert!(
             !gmm_stmts[..init_bar].iter().any(|s| matches!(
@@ -20615,6 +20615,20 @@ mod tests {
                     if matches!(&addr.base, Operand::Symbol(sym) if matches!(sym.as_str(), "p_out" | "p_gather"))
             )),
             "epilogue/TMA pointers must be sunk past init bar.sync 0 / role dispatch",
+        );
+        // After role split (`setmaxnreg.dec`/`inc`), disjoint CTA exits must emit non-.aligned
+        // `barrier.sync 0` (never `.aligned` `bar.sync 0`) and preserve spelling through `inst.rs`.
+        let post_init_bars: Vec<_> = gmm_stmts[init_bar + 1..]
+            .iter()
+            .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { .. }, .. }))
+            .collect();
+        assert!(
+            post_init_bars.len() >= 2
+                && post_init_bars.iter().all(|s| matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::BarSync { aligned: false, .. }, .. }
+                ) && s.to_string().starts_with("barrier.sync ")),
+            "post-split disjoint barriers must preserve non-.aligned `barrier.sync`: {post_init_bars:?}",
         );
 
         let scale_a = {
@@ -20896,7 +20910,7 @@ mod tests {
         let tstmts = tgmm.module.kernels[0].body.stmts().unwrap();
         let tg_bar = tstmts
             .iter()
-            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, .. }, .. }))
             .expect("TGMM init bar.sync 0");
         assert!(
             !tstmts[..tg_bar].iter().any(|s| matches!(
