@@ -42311,15 +42311,15 @@ def codegen.recurrence.plan.carry_register_bytes
                  then ok 64#u32
                  else ok 128#u32
   let fixed ←
-    match decay with
-    | codegen.recurrence.DecayKind.None => ok 120#u32
-    | codegen.recurrence.DecayKind.PerHead =>
-      match nif with
-      | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync => ok 128#u32
-      | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 120#u32
-      | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 120#u32
-      | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 128#u32
-    | codegen.recurrence.DecayKind.PerKeyDim => ok 120#u32
+    match nif with
+    | codegen.legalize.NvidiaIsaFamily.AmpereAdaMmaSync =>
+      match decay with
+      | codegen.recurrence.DecayKind.None => ok 120#u32
+      | codegen.recurrence.DecayKind.PerHead => ok 128#u32
+      | codegen.recurrence.DecayKind.PerKeyDim => ok 120#u32
+    | codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma => ok 120#u32
+    | codegen.legalize.NvidiaIsaFamily.BlackwellTcgen05Tmem => ok 120#u32
+    | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma => ok 120#u32
   let i ← fixed + extra_fixed
   let i1 ← 2#u32 * owners
   let i2 ← bytes / i1

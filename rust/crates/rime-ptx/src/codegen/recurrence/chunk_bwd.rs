@@ -2781,12 +2781,7 @@ pub(super) fn derive_dq_dh_layout(
         layout.dh_f32_off -= 1024;
         layout.dh_16_off -= 1024;
         layout.total_bytes -= 1024;
-        let stage_span = layout.s_off - layout.g_off;
-        plan.smem_bytes = if plan.stages > 1 {
-            layout.total_bytes + stage_span
-        } else {
-            layout.total_bytes
-        };
+        plan.smem_bytes -= 1024 * plan.stages;
     }
     // Head-wide BF16 split query (`split_head_gate`): allocate dedicated `do_hi`/`do_lo` tiles once
     // outside the ring when `2 * bv <= C` and doing so does not increase CTA waves (preserving
@@ -4923,8 +4918,9 @@ fn emit_step_decay_intra(
         false, false,
     );
     if raw_f32 && dk < width {
+        let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
         let publish = |body: &mut Vec<String>| {
-            if core_matrix {
+            if async_mma {
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
@@ -5470,8 +5466,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
 
     // Operands turn over one at a time: dV and H, dO and H, dO and V,
     // V and dH. Keep V in place for the last two contractions.
+    let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     let publish = |body: &mut Vec<String>| {
-        if core_matrix {
+        if async_mma {
             body.push("fence.proxy.async.shared::cta;".into());
         }
         body.push("bar.sync 0;".into());

@@ -1062,7 +1062,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_fwd_wu_internal(spec, facts)?;
-    let ChunkFwdVars { req, family, dtype, core_matrix, c, dk, dv, hv, hk, .. } =
+    let ChunkFwdVars { req, family, dtype, core_matrix, async_mma, c, dk, dv, hv, hk, .. } =
         ChunkFwdVars::from(spec, &planned)?;
     let dk_pad = align_up(dk, 64);
     let ex2 = "ex2.approx.ftz.f32";
@@ -1452,7 +1452,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
             });
         }
     }
-    publish_tiles(&mut body, core_matrix);
+    publish_tiles(&mut body, async_mma);
 
     // 5. `W = T (beta K 2^g)` and `U = T (beta V)` stored as each product finishes.
     let mut slice_widths = Vec::new();
@@ -1743,6 +1743,7 @@ struct ChunkFwdVars {
     eb: u32,
     eb_shift: u32,
     core_matrix: bool,
+    async_mma: bool,
     c: u32,
     dk: u32,
     dv: u32,
@@ -1764,6 +1765,7 @@ impl ChunkFwdVars {
             eb,
             eb_shift,
             core_matrix,
+            async_mma: matches!(family, NvidiaIsaFamily::HopperWgmmaTma),
             c: CHUNK,
             dk: req.key_dim,
             dv: req.value_dim,
@@ -1789,7 +1791,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_fwd_h_internal(spec, facts)?;
-    let ChunkFwdVars { plan, req, family, dtype, eb, eb_shift, core_matrix, c, dk, dv, bv, hv, hk } =
+    let ChunkFwdVars { plan, req, family, dtype, eb, eb_shift, core_matrix, async_mma, c, dk, dv, bv, hv, hk } =
         ChunkFwdVars::from(spec, &planned)?;
     // The bytes between a value head's tokens' rows of `V_new`, every value head's between them.
     let io_eb = spec.io_dtype.element_bytes();
@@ -1810,7 +1812,6 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     body.push("// Stage 4 chunked forward state: H_c kept, V_new = U - W H_c, H_{c+1} = 2^g_last H_c + K_dec^T V_new".into());
     // The delta rule's `W` and `V_new`; the linear rule's update its values as they come (`V_new = U`).
     let delta = req.delta_rule;
-    let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     let uses_tma = uses_chunk_tma(family, spec);
     let by_key_h = matches!(req.decay, DecayKind::PerKeyDim);
     let terminal_g = spec.terminal_gate();
@@ -2731,7 +2732,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout, dk_tile) = plan_chunk_fwd_o_internal(spec, facts)?;
-    let ChunkFwdVars { plan: _, req, family, dtype, eb, eb_shift, core_matrix, c, dk, dv, bv, hv, hk } =
+    let ChunkFwdVars { plan: _, req, family, dtype, eb, eb_shift, core_matrix, async_mma, c, dk, dv, bv, hv, hk } =
         ChunkFwdVars::from(spec, &planned)?;
     let dk_pad = align_up(dk, 64);
     let streamed_dk = dk_tile < dk_pad;
@@ -3193,7 +3194,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             if uses_tma {
                 emit_mbar_wait(&mut body, "%r_fbar", "0", "L_O_TMA1W");
             }
-            publish_tiles(&mut body, core_matrix);
+            publish_tiles(&mut body, async_mma);
 
             // 4. `O = (Q 2^g) H_c + S V_new` a slice of values at a time, both products accumulating together.
             body.push(format!("mul.lo.u64 %rd_dst, %rd_row, {};", token_stride(hv, dv) * u64::from(out_bytes)));
@@ -3487,7 +3488,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RecurrencePlanError>> {
     let (planned, layout) = plan_chunk_wu_bwd_internal(spec, facts)?;
-    let ChunkFwdVars { req, family, dtype, core_matrix, c, dk, dv, hv, hk, .. } =
+    let ChunkFwdVars { req, family, dtype, core_matrix, async_mma, c, dk, dv, hv, hk, .. } =
         ChunkFwdVars::from(spec, &planned)?;
     let dk_pad = align_up(dk, 64);
     let ex2 = "ex2.approx.ftz.f32";
@@ -3747,7 +3748,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // and launch `V`/`dU` TMA immediately so their 32 KiB HBM transfer overlaps `dW (K 2^g)^T`.
     let overlap_vdu = uses_tma && by_key;
     if overlap_vdu {
-        publish_tiles(&mut body, core_matrix);
+        publish_tiles(&mut body, true);
         tma_phase(
             &mut body,
             1,
@@ -3759,9 +3760,9 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         for (src, dst, tag) in values {
             replace_tokens(&mut body, core_matrix, spec, (src, dst), dv, token_stride(hv, dv), tag);
         }
-        publish_tiles(&mut body, core_matrix);
+        publish_tiles(&mut body, async_mma);
     } else {
-        publish_tiles(&mut body, core_matrix);
+        publish_tiles(&mut body, async_mma);
     }
 
     // One warp owns 16 columns. Each lane folds eight rows of four
@@ -3893,7 +3894,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         stage_inverse(&mut body);
     }
     fold(&mut body, Columns::Write);
-    publish_tiles(&mut body, core_matrix);
+    publish_tiles(&mut body, async_mma);
     // `T`'s columns scaled by `beta_c 2^g_c` (`decayed`) or `beta_c`, in the tokens' dtype.
     let scaled_t = |body: &mut Vec<String>, decayed: bool, dst: &str, tag: &str| {
         // Each thread owns fixed 8 columns across all 4 row iterations (`THREADS % (c / 8) == 0`),
@@ -3928,7 +3929,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_tile_addr(body, core_matrix, dst, "%r_lr", "%r_lcb", c, c * 2);
             body.push("st.shared.v4.b32 [%r_saddr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
         });
-        publish_tiles(body, core_matrix);
+        publish_tiles(body, async_mma);
     };
     // The value adjoint uses the same scaled inverse as the key adjoint unless a head
     // decay enters the latter. With keywise decay, finish dV before storing exponents again.
@@ -3953,7 +3954,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // disjoint from the dT rows that ldmatrix reads across lanes.
     emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, dtype, false, c, c, "%r_d16_addr", 0, c, c * 2, false, "%r_t_addr", 0, c, c * 2, false, false, false);
     MatrixResult::Inverse.emit(&mut body, core_matrix, spec);
-    publish_tiles(&mut body, core_matrix);
+    publish_tiles(&mut body, async_mma);
 
     // 5. `F1 = T^T X` (`dM` its negated strict lower part) and `F2 = K K^T`, the keys' Gram matrix: a key
     //    dimension's decay each pair's own inside the keys' sum, `F2[i, j] = sum_d K[i, d] K[j, d] 2^(g[i, d] -
@@ -3975,7 +3976,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_K");
         } else {
             keys(&mut body);
-            publish_copies(&mut body, core_matrix);
+            publish_copies(&mut body, async_mma);
         }
     }
     if by_key {
@@ -4059,7 +4060,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     });
     // Head decay publishes dS with its scaled inverse. Keywise decay
     // reads dS on the lanes. Without decay, dS goes straight to MMA.
-    publish_tiles(&mut body, core_matrix && req.decay == DecayKind::None);
+    publish_tiles(&mut body, async_mma && req.decay == DecayKind::None);
     // 7. Finalize head-wide decay gradient (direct zero-cancellation step decay when `step_decay`,
     //    otherwise cumulative-exponent subtraction for callers that reverse-cumsum downstream).
     if by_head {
