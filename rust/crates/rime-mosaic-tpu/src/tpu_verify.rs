@@ -14,16 +14,144 @@
 //!    - verifies `Product` operand shapes and MXU alignment against `(caps.mxu_rows, caps.mxu_cols)`
 //!      and `vreg` lane geometry `(8, 128)`.
 
+use std::collections::BTreeMap;
+
 use rime_facts::TargetSm;
+use rime_schedule::hook_ir::{Dtype as HookDtype, Program as HookProgram};
 use rime_schedule::ir::{
-    KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleContractError,
+    BufferId, KernelSchedule, MemorySpace, ScalarDType, ScheduleAccessPlan, ScheduleContractError,
     ScheduleOp, TpuCapabilities,
 };
 use rime_schedule::tile_graph::{
-    TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport,
-    validate_tiled_program_with_access_plan,
+    TileIndexSource, TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport,
+    ViewTileMap, validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure};
+
+/// Exact per-axis ragged-tail descriptor for a mapped HBM view whose edge tile overhangs
+/// `global_shape[axis]`, derived once from the shared Tile-Graph access plan and consumed by
+/// `mlir.rs` to emit bounded HBM/VMEM DMA slices and inactive-lane zeroing (P0 21550).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TpuAxisTail {
+    pub axis: usize,
+    pub tile_dim: u64,
+    pub global_dim: u64,
+    pub max_origin: u64,
+    pub tail_len: u64,
+    /// True when `max_origin == 0` (`global_dim < tile_dim`): every access is strictly the tail
+    /// slice of length `tail_len = global_dim` (no `scf.if` full branch required).
+    pub always_tail: bool,
+}
+
+fn hook_dtype_matches_scalar(hd: HookDtype, sd: ScalarDType) -> bool {
+    matches!(
+        (hd, sd),
+        (HookDtype::F32, ScalarDType::F32)
+            | (HookDtype::Bf16, ScalarDType::Bf16)
+            | (HookDtype::F16, ScalarDType::F16)
+            | (HookDtype::F8E4M3, ScalarDType::F8E4M3)
+            | (HookDtype::F8E5M2, ScalarDType::F8E5M2)
+            | (HookDtype::U32, ScalarDType::U32 | ScalarDType::I32)
+            | (HookDtype::Pred, ScalarDType::Bool | ScalarDType::I8)
+            | (HookDtype::U8, ScalarDType::I8)
+    )
+}
+
+fn derive_view_tail_axes(
+    sched: &KernelSchedule,
+    tiled_report: &TiledProgramReport,
+    tm: Option<&ViewTileMap>,
+    vid: BufferId,
+    tile_shape: &[u64],
+) -> Result<Vec<TpuAxisTail>, TpuVerifyError> {
+    let gshape = tiled_report
+        .global_shapes
+        .get(&vid)
+        .map_or(tile_shape, Vec::as_slice);
+    let mut out = Vec::new();
+    for (axis, (&td, &gd)) in tile_shape.iter().zip(gshape).enumerate() {
+        let mut const_off = 0u64;
+        let mut max_origin = 0u64;
+        let mut min_step = u64::MAX;
+        if let Some(tm) = tm {
+            let mut grid_steps: BTreeMap<usize, u64> = BTreeMap::new();
+            let mut grid_div_steps: BTreeMap<(usize, u32), u64> = BTreeMap::new();
+            let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            for m in tm.mappings.iter().filter(|m| m.axis == axis) {
+                match m.source {
+                    TileIndexSource::Grid(ga) | TileIndexSource::GridDiv { axis: ga, div: 1 } => {
+                        *grid_steps.entry(ga.index()).or_insert(0) += m.step;
+                    }
+                    TileIndexSource::GridDiv { axis: ga, div } => {
+                        *grid_div_steps.entry((ga.index(), div)).or_insert(0) += m.step;
+                    }
+                    TileIndexSource::Loop(d) => {
+                        loop_steps.entry(d).or_insert((0, 0)).0 += m.step;
+                    }
+                    TileIndexSource::LoopReverse(d) => {
+                        loop_steps.entry(d).or_insert((0, 0)).1 += m.step;
+                    }
+                }
+            }
+            for (ga, step) in grid_steps {
+                let ext = u64::from(sched.grid[ga]);
+                if ext > 1 && step > 0 {
+                    max_origin = max_origin.saturating_add((ext - 1).saturating_mul(step));
+                    min_step = min_step.min(step);
+                }
+            }
+            for ((ga, div), step) in grid_div_steps {
+                let ext = u64::from(sched.grid[ga]);
+                let div_ext = ext.saturating_sub(1) / u64::from(div) + 1;
+                if div_ext > 1 && step > 0 {
+                    max_origin = max_origin.saturating_add((div_ext - 1).saturating_mul(step));
+                    min_step = min_step.min(step);
+                }
+            }
+            for (d, (fwd, rev)) in loop_steps {
+                let ext = tiled_report.loop_max_trips.get(d as usize).copied().unwrap_or(1);
+                let max_i = ext.saturating_sub(1);
+                const_off = const_off.saturating_add(max_i.saturating_mul(fwd.min(rev)));
+                let net = fwd.abs_diff(rev);
+                if ext > 1 && net > 0 {
+                    max_origin = max_origin.saturating_add(max_i.saturating_mul(net));
+                    min_step = min_step.min(net);
+                }
+            }
+            max_origin = max_origin.saturating_add(const_off);
+        }
+        if max_origin.saturating_add(td) <= gd {
+            continue;
+        }
+        let tail_len = gd.saturating_sub(max_origin);
+        if max_origin == 0 {
+            out.push(TpuAxisTail {
+                axis,
+                tile_dim: td,
+                global_dim: gd,
+                max_origin: 0,
+                tail_len: gd,
+                always_tail: true,
+            });
+        } else {
+            let overhang = max_origin.saturating_add(td).saturating_sub(gd);
+            if min_step < overhang {
+                return Err(TpuVerifyError::UnsupportedOp {
+                    op: "non-uniform multi-tail HBM slice (step < tail overhang) on TPU",
+                });
+            }
+            out.push(TpuAxisTail {
+                axis,
+                tile_dim: td,
+                global_dim: gd,
+                max_origin,
+                tail_len,
+                always_tail: false,
+            });
+        }
+    }
+    Ok(out)
+}
 
 /// Structured TPU hardware verification error.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -57,6 +185,7 @@ pub struct VerifiedTpuSchedule<'a> {
     pub report: VerifiedReport,
     pub access_plan: ScheduleAccessPlan,
     pub tiled_report: TiledProgramReport,
+    pub view_tails: BTreeMap<BufferId, Vec<TpuAxisTail>>,
     pub active: std::borrow::Cow<'a, TiledProgram>,
 }
 
@@ -79,6 +208,7 @@ pub fn verify_tpu_schedule(
         report: verified.report,
         access_plan: verified.access_plan,
         tiled_report: verified.tiled_report,
+        view_tails: verified.view_tails,
         active: std::borrow::Cow::Owned(verified.active.into_owned()),
     })
 }
@@ -122,6 +252,7 @@ pub fn verify_tiled_tpu_program(
             | ScalarDType::F32
             | ScalarDType::I32
             | ScalarDType::U32
+            | ScalarDType::I8
             | ScalarDType::Bool => true,
             ScalarDType::F16 => caps.supports_f16,
             ScalarDType::F8E4M3 | ScalarDType::F8E5M2 => caps.supports_fp8,
@@ -146,11 +277,6 @@ pub fn verify_tiled_tpu_program(
     }
 
     for (&op_idx, att) in &prog.op_attachments {
-        if matches!(att, TileOpAttachment::Hook { .. }) {
-            return Err(TpuVerifyError::UnsupportedOp {
-                op: "TileOpAttachment::Hook",
-            });
-        }
         if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReleaseBeforeStore) {
             return Err(TpuVerifyError::UnsupportedOp {
                 op: "DrainMode::ReleaseBeforeStore",
@@ -223,10 +349,12 @@ pub fn verify_tiled_tpu_program(
                 require_vmem(*output)?;
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
-                for &inp in inputs {
-                    require_vmem(inp)?;
+                if !matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::Hook { .. })) {
+                    for &inp in inputs {
+                        require_vmem(inp)?;
+                    }
+                    require_vmem(*output)?;
                 }
-                require_vmem(*output)?;
             }
             _ => {}
         }
@@ -269,22 +397,85 @@ pub fn verify_tiled_tpu_program(
         }
         let _ = vid;
     }
-    if !tiled_report.views_needing_tail_bounds.is_empty() {
-        return Err(TpuVerifyError::UnsupportedOp {
-            op: "tail-overhang HBM slice (global_shape must cover tile windows on TPU)",
-        });
+    let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
+        prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
+    let mut view_tails: BTreeMap<BufferId, Vec<TpuAxisTail>> = BTreeMap::new();
+    for v in sched.views.iter().filter(|v| v.space == MemorySpace::Gmem) {
+        let tails = derive_view_tail_axes(sched, &tiled_report, tile_map_by_id.get(&v.id).copied(), v.id, &v.shape)?;
+        if !tails.is_empty() {
+            view_tails.insert(v.id, tails);
+        }
     }
-    for &vid in &tiled_report.reduce_add_outputs {
-        if let Some(dv) = sched.views.iter().find(|v| v.id == vid)
-            && let Some(gshape) = tiled_report.global_shapes.get(&vid)
-            && gshape
-                .iter()
-                .zip(&dv.shape)
-                .any(|(&gd, &td)| td == 0 || !gd.is_multiple_of(td))
+    for op in &sched.ops {
+        if let ScheduleOp::AsyncCopy { src, dst, ring: Some(_), .. } = op
+            && (view_tails.contains_key(src) || view_tails.contains_key(dst))
         {
             return Err(TpuVerifyError::UnsupportedOp {
-                op: "DrainMode::ReduceAdd HBM output shape must be divisible by tile shape on TPU",
+                op: "tail-overhang HBM slice on multi-stage async ring copy on TPU",
             });
+        }
+    }
+    // Validate every attached canonical Hook op's arity, output/side dtypes, and expected shapes.
+    for (&op_idx, att) in &prog.op_attachments {
+        let TileOpAttachment::Hook { program_canonical } = att else {
+            continue;
+        };
+        let ScheduleOp::Elementwise { inputs, output, .. } = &sched.ops[op_idx] else {
+            continue;
+        };
+        let hprog = HookProgram::parse(program_canonical).map_err(|_| {
+            TpuVerifyError::UnsupportedOp { op: "invalid TileOpAttachment::Hook program" }
+        })?;
+        if hprog.lanes() != 1
+            || hprog.outputs().len() != 1
+            || hprog.outputs()[0].summed.is_some()
+            || inputs.len() != 1 + hprog.sides().len()
+        {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "TileOpAttachment::Hook requires 1 lane, 1 unsummarized output, and matching side count on TPU",
+            });
+        }
+        let out_v = sched.views.iter().find(|v| v.id == *output).expect("verified output view");
+        if !hook_dtype_matches_scalar(hprog.outputs()[0].dtype, out_v.dtype) {
+            return Err(TpuVerifyError::UnsupportedDtype {
+                view_id: out_v.id,
+                dtype: out_v.dtype,
+                target,
+            });
+        }
+        let gshape = tiled_report
+            .global_shapes
+            .get(output)
+            .map_or(out_v.shape.as_slice(), Vec::as_slice);
+        let (groups, global_rows, global_cols) = match *gshape {
+            [n] => (1u64, 1u64, n),
+            [m, n] => (1u64, m, n),
+            [g, m, n] => (g, m, n),
+            _ => {
+                return Err(TpuVerifyError::UnsupportedOp {
+                    op: "TileOpAttachment::Hook expects rank 1, 2, or 3 output on TPU",
+                });
+            }
+        };
+        for (&sv_id, side) in inputs[1..].iter().zip(hprog.sides()) {
+            let sv = sched.views.iter().find(|v| v.id == sv_id).expect("verified side view");
+            if !hook_dtype_matches_scalar(side.dtype, sv.dtype) {
+                return Err(TpuVerifyError::UnsupportedDtype {
+                    view_id: sv.id,
+                    dtype: sv.dtype,
+                    target,
+                });
+            }
+            let sv_shape = tiled_report
+                .global_shapes
+                .get(&sv_id)
+                .map_or(sv.shape.as_slice(), Vec::as_slice);
+            let want = side.index.expected_shape(groups, global_rows, global_cols);
+            if sv_shape != want.as_slice() {
+                return Err(TpuVerifyError::UnsupportedOp {
+                    op: "TileOpAttachment::Hook side shape mismatches declared index on TPU",
+                });
+            }
         }
     }
     Ok(VerifiedTpuSchedule {
@@ -292,6 +483,7 @@ pub fn verify_tiled_tpu_program(
         report,
         access_plan,
         tiled_report,
+        view_tails,
         active,
     })
 }

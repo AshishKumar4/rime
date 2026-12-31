@@ -289,8 +289,7 @@ fn plan_row_map_inner(
     let rows_ext = Extent::divided(r_arg, r_dim, r_div);
     let cols_ext = Extent::divided(c_arg, c_dim, c_div);
 
-    let mut side_specs = program
-        .side_specs(rows_ext, cols_ext, DimConstraint::AnyPos)
+    let mut side_specs = crate::codegen::hooks::side_specs(program, rows_ext, cols_ext, DimConstraint::AnyPos)
         .ok_or(RowSpecError::InvalidChainConfig)?;
     // Replace self-referential anchor constraints with their intrinsic divisibilities.
     side_specs[r_idx].dims[usize::from(r_dim)] = if r_div == 1 {
@@ -339,7 +338,7 @@ fn plan_row_map_inner(
             RowMapOut::RowSums { count, .. } => DimConstraint::Fixed(u64::from(count)),
         };
         let ret_spec = FormalBufferSpec {
-            dtype_mask: dtype_bit(out.dtype().buffer()),
+            dtype_mask: dtype_bit(crate::codegen::hooks::buffer_dtype(out.dtype())),
             rank: Some(2),
             dims,
             same_dtype_as_arg: None,

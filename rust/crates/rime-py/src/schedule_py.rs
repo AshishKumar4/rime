@@ -16,8 +16,9 @@ use rime_schedule::ir::{
     TargetCapabilities, TensorView,
 };
 use rime_schedule::tile_graph::{
-    DrainMode, GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
-    TiledProgram, TiledScheduleLowerer, ViewTileMap, validate_tiled_program_with_access_plan,
+    AttentionScoreConfig, DrainMode, FlashAttentionConfig, GridAxis, GridRemap, ReduceKind,
+    SinksKind, TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram, TiledScheduleLowerer,
+    ViewTileMap, validate_tiled_program_with_access_plan,
 };
 use rime_schedule::plan::{
     address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
@@ -70,6 +71,7 @@ const SCALAR_DTYPES: &[(ScalarDType, &str, &str)] = &[
     (ScalarDType::F4E2M1, "f4e2m1", "float4_e2m1fn"),
     (ScalarDType::I32, "i32", "int32"),
     (ScalarDType::U32, "u32", "uint32"),
+    (ScalarDType::I8, "i8", "int8"),
     (ScalarDType::Bool, "bool", "bool"),
 ];
 
@@ -945,6 +947,16 @@ fn parse_tile_maps(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ViewTileMap>> {
                 "grid_x" => TileIndexSource::Grid(GridAxis::X),
                 "grid_y" => TileIndexSource::Grid(GridAxis::Y),
                 "grid_z" => TileIndexSource::Grid(GridAxis::Z),
+                "grid_div" => {
+                    let axis_s: String = req(md, "grid_axis")?.extract()?;
+                    let axis = match axis_s.as_str() {
+                        "x" => GridAxis::X,
+                        "y" => GridAxis::Y,
+                        "z" => GridAxis::Z,
+                        other => return Err(val_err(format!("unknown grid_axis {other:?}"))),
+                    };
+                    TileIndexSource::GridDiv { axis, div: req(md, "div")?.extract()? }
+                }
                 "loop" => TileIndexSource::Loop(req(md, "depth")?.extract()?),
                 "loop_reverse" => TileIndexSource::LoopReverse(req(md, "depth")?.extract()?),
                 other => return Err(val_err(format!("unknown TileIndexSource {other:?}"))),
@@ -991,6 +1003,7 @@ fn parse_op_attachments(
                     bias_view: opt_or(d, "bias_view", None)?,
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                    score_cfg: AttentionScoreConfig::default(),
                 })
             }
             "drain_store" => TileOpAttachment::Drain(DrainMode::Store),
@@ -1012,6 +1025,7 @@ fn parse_op_attachments(
                     vis_view: opt_or(d, "vis_view", None)?,
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                    score_cfg: AttentionScoreConfig::default(),
                 })
             }
             "softmax_bwd_grad" => {
@@ -1027,8 +1041,10 @@ fn parse_op_attachments(
                     bias_view: opt_or(d, "bias_view", None)?,
                     vis_view: opt_or(d, "vis_view", None)?,
                     d_out_view: opt_or(d, "d_out_view", None)?,
+                    dbias_view: opt_or(d, "dbias_view", None)?,
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                    score_cfg: AttentionScoreConfig::default(),
                 })
             }
             "rms_norm" => {
@@ -1155,6 +1171,135 @@ macro_rules! tpu_attention_binding {
 
 tpu_attention_binding!(schedule_lower_tpu_flash_attention_fwd, build_tiled_flash_attention_masked_program);
 tpu_attention_binding!(schedule_lower_tpu_flash_attention_bwd, build_tiled_flash_attention_bwd_program);
+
+#[allow(clippy::too_many_arguments)]
+fn parse_bhsd_flash_config(
+    batch: u64,
+    num_q_heads: u64,
+    num_kv_heads: u64,
+    seq_q: u64,
+    seq_kv: u64,
+    head_dim: u64,
+    tile_q: u32,
+    tile_kv: u32,
+    dtype: &str,
+    out_dtype: Option<&str>,
+    scale: f32,
+    softcap: Option<f32>,
+    causal: bool,
+    window_left: Option<i32>,
+    window_right: Option<i32>,
+    bias: Option<(u64, u64, String)>,
+    mask: Option<(u64, u64, String)>,
+    sinks: &str,
+    has_segment_ids: bool,
+    has_q_start: bool,
+) -> PyResult<FlashAttentionConfig> {
+    let io_dtype = parse_dtype(dtype)?;
+    let out_dt = match out_dtype {
+        Some(s) => parse_dtype(s)?,
+        None => io_dtype,
+    };
+    let softcap_bits = match softcap {
+        Some(c) if c.is_finite() && c > 0.0 => c.to_bits(),
+        Some(c) => return Err(val_err(format!("softcap must be finite > 0, got {c}"))),
+        None => 0,
+    };
+    let bias_cfg = match bias {
+        Some((bb, bh, ref bdt)) => Some((bb, bh, parse_dtype(bdt)?)),
+        None => None,
+    };
+    let mask_cfg = match mask {
+        Some((mb, mh, ref mdt)) => Some((mb, mh, parse_dtype(mdt)?)),
+        None => None,
+    };
+    let sinks_kind = match sinks {
+        "none" | "" => SinksKind::None,
+        "per_head" => SinksKind::PerHead,
+        "per_query" => SinksKind::PerQuery,
+        other => return Err(val_err(format!("unknown sinks layout {other:?}"))),
+    };
+    Ok(FlashAttentionConfig {
+        batch,
+        num_q_heads,
+        num_kv_heads,
+        seq_q,
+        seq_kv,
+        head_dim,
+        tile_q,
+        tile_kv,
+        io_dtype,
+        out_dtype: out_dt,
+        scale_bits: scale.to_bits(),
+        softcap_bits,
+        causal,
+        window_left,
+        window_right,
+        bias: bias_cfg,
+        mask: mask_cfg,
+        sinks: sinks_kind,
+        has_segment_ids,
+        has_q_start,
+    })
+}
+
+macro_rules! tpu_bhsd_attention_binding {
+    ($binding:ident, $builder:ident) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (
+            name, batch, num_q_heads, num_kv_heads, seq_q, seq_kv, head_dim,
+            tile_q, tile_kv, dtype, target, scale,
+            out_dtype=None, softcap=None, causal=false, window_left=None, window_right=None,
+            bias=None, mask=None, sinks="none", has_segment_ids=false, has_q_start=false,
+            causal_group_x=0
+        ))]
+        fn $binding<'py>(
+            py: Python<'py>,
+            name: &str,
+            batch: u64,
+            num_q_heads: u64,
+            num_kv_heads: u64,
+            seq_q: u64,
+            seq_kv: u64,
+            head_dim: u64,
+            tile_q: u32,
+            tile_kv: u32,
+            dtype: &str,
+            target: &str,
+            scale: f32,
+            out_dtype: Option<&str>,
+            softcap: Option<f32>,
+            causal: bool,
+            window_left: Option<i32>,
+            window_right: Option<i32>,
+            bias: Option<(u64, u64, String)>,
+            mask: Option<(u64, u64, String)>,
+            sinks: &str,
+            has_segment_ids: bool,
+            has_q_start: bool,
+            causal_group_x: u32,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let cfg = parse_bhsd_flash_config(
+                batch, num_q_heads, num_kv_heads, seq_q, seq_kv, head_dim,
+                tile_q, tile_kv, dtype, out_dtype, scale, softcap, causal,
+                window_left, window_right, bias, mask, sinks, has_segment_ids, has_q_start,
+            )?;
+            let remap = if causal_group_x > 0 {
+                GridRemap::CausalBandPartition { group_x: causal_group_x, longest_first: true }
+            } else {
+                GridRemap::Identity
+            };
+            let prog = rime_schedule::tile_graph::$builder(
+                name, cfg, MemorySpace::Vmem, 1, remap,
+            ).map_err(|e| val_err(e.to_string()))?;
+            lower_tpu_program_dict(py, &prog, target)
+        }
+    };
+}
+
+tpu_bhsd_attention_binding!(schedule_lower_tpu_bhsd_flash_attention_fwd, build_tiled_bhsd_flash_attention_fwd);
+tpu_bhsd_attention_binding!(schedule_lower_tpu_bhsd_flash_attention_bwd, build_tiled_bhsd_flash_attention_bwd);
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
@@ -1346,6 +1491,8 @@ pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
         schedule_lower_tpu_mlir,
         schedule_lower_tpu_flash_attention_fwd,
         schedule_lower_tpu_flash_attention_bwd,
+        schedule_lower_tpu_bhsd_flash_attention_fwd,
+        schedule_lower_tpu_bhsd_flash_attention_bwd,
         schedule_lower_tpu_row_norm,
         schedule_lower_tpu_row_norm_bwd,
         schedule_lower_tpu_chunk_recurrence_fwd,

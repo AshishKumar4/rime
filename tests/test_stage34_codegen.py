@@ -1649,6 +1649,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
         assert all(ir.IntegerType(t).width == 32 for t in args[:grid_rank])
         hbm = ir.Attribute.parse("#tpu.memory_space<hbm>")
         types = {
+            "int8": ir.IntegerType.get_signless(8),
             "int32": ir.IntegerType.get_signless(32),
             "uint32": ir.IntegerType.get_signless(32),
             "float32": ir.F32Type.get(),
@@ -2013,6 +2014,33 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
             )
             assert res_rn["mxu_tile"] == want_mxu
             assert ir.Module.parse(res_rn["mlir_text"], context=ctx).operation.verify() is True
+            # P0 21550: BF16 RMSNorm 192 rows tiled in 128s lowers with bounded tail DMA.
+            res_rn192 = rime.schedule_lower_tpu_row_norm(
+                "tpu_rmsnorm_192", 192, 128, 128, "bf16", sku, 1e-6, True, False, True,
+            )
+            rn192_out = as_kernel(res_rn192, ctx)
+            assert [v.shape for v in rn192_out] == [(192, 128), (192,)]
+            # Full 12-point BHSD FlashAttention fwd + bwd verifies under OpenXLA Mosaic dialect.
+            res_bhsd_fwd = rime.schedule_lower_tpu_bhsd_flash_attention_fwd(
+                "tpu_bhsd_fa_12pt_fwd", 2, 4, 2, 192, 160, 128, 128, 128, "bf16", sku, 0.08838835,
+                out_dtype="bf16", softcap=30.0, causal=True, window_left=63, window_right=0,
+                bias=(1, 4, "bf16"), mask=(2, 1, "i8"), sinks="per_head",
+                has_segment_ids=True, has_q_start=True, causal_group_x=2,
+            )
+            bhsd_fwd_out = as_kernel(res_bhsd_fwd, ctx)
+            assert [v.shape for v in bhsd_fwd_out] == [(2, 4, 192, 128), (2, 4, 192)]
+            assert [v.dtype for v in bhsd_fwd_out] == [jax.numpy.bfloat16, jax.numpy.float32]
+            res_bhsd_bwd = rime.schedule_lower_tpu_bhsd_flash_attention_bwd(
+                "tpu_bhsd_fa_12pt_bwd", 2, 4, 2, 192, 160, 128, 128, 128, "bf16", sku, 0.08838835,
+                out_dtype="bf16", softcap=30.0, causal=True, window_left=63, window_right=0,
+                bias=(1, 4, "bf16"), mask=(2, 1, "i8"), sinks="per_query",
+                has_segment_ids=True, has_q_start=True,
+            )
+            bhsd_bwd_out = as_kernel(res_bhsd_bwd, ctx)
+            assert [v.shape for v in bhsd_bwd_out] == [
+                (2, 4, 192, 128), (2, 2, 160, 128), (2, 2, 160, 128), (1, 4, 192, 160), (2, 4, 192),
+            ]
+            assert all(v.dtype == jax.numpy.float32 for v in bhsd_bwd_out)
             res_rnb = rime.schedule_lower_tpu_row_norm_bwd(
                 "tpu_rmsnorm_bwd", 256, 128, 128, "bf16", sku, True,
             )
@@ -2034,6 +2062,48 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
             )
             assert res_gmm["mxu_tile"] == want_mxu
             assert ir.Module.parse(res_gmm["mlir_text"], context=ctx).operation.verify() is True
+
+        # P0 21575 (XAM-7): Canonical Tile-Graph Hook op lowers & verifies under OpenXLA Mosaic dialect.
+        hb = rime.HookBuilder(1)
+        x = hb.lane(0)
+        b = hb.side("f32", False, "-", "*")
+        y = hb.binary("add", hb.unary("silu", x), b)
+        hb.output(y, "f32")
+        hook_sched = dict(
+            tiled_gemm_splitk,
+            name="tpu_hook_silu_bias_192x128",
+            grid=[2, 1, 1],
+            views=[
+                _view(0, "bf16", [128, 128], ["m", "k"], "gmem"),
+                _view(1, "bf16", [128, 128], ["k", "n"], "gmem"),
+                _view(2, "f32", [128, 128], ["m", "n"], "gmem", True),
+                _view(3, "bf16", [128, 128], ["m", "k"], "vmem"),
+                _view(4, "bf16", [128, 128], ["k", "n"], "vmem"),
+                _view(5, "f32", [128, 128], ["m", "n"], "vmem"),
+                _view(6, "f32", [128, 128], ["m", "n"], "vmem"),
+                _view(7, "f32", [128, 128], ["m", "n"], "vmem"),
+                _view(8, "f32", [128], ["n"], "gmem"),
+            ],
+            ops=[
+                {"op": "generic_store", "dst": 6, "space": "vmem", "role": 0},
+                {"op": "loop_start", "trip_count_hint": 1, "role": 0},
+                {"op": "async_copy", "src": 0, "dst": 3, "bytes": 32768, "role": 0},
+                {"op": "async_copy", "src": 1, "dst": 4, "bytes": 32768, "role": 0},
+                {"op": "product", "lhs": 3, "rhs": 4, "acc": 5, "m": 128, "n": 128, "k": 128, "role": 0},
+                {"op": "scan_step", "state": 6, "input": 5, "output": 7, "role": 0},
+                {"op": "loop_end", "role": 0},
+                {"op": "elementwise", "inputs": [6, 8], "output": 2, "role": 0},
+            ],
+            grid_remap={"kind": "identity"},
+            tile_maps=[
+                {"view_id": 0, "global_shape": [192, 128], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+                {"view_id": 1, "global_shape": [128, 128], "mappings": []},
+                {"view_id": 2, "global_shape": [192, 128], "mappings": [{"axis": 0, "source": "grid_x", "step": 128}]},
+            ],
+            op_attachments={7: {"kind": "hook", "program": hb.finish()}},
+        )
+        hook_res = rime.schedule_lower_tpu_mlir(hook_sched, "v6e")
+        assert as_kernel(hook_res, ctx).shape == (192, 128)
 
     with pytest.raises(ValueError):
         rime.schedule_lower_tpu_mlir(ring_gemm, "sm_103a")

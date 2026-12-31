@@ -5,6 +5,8 @@
 
 #![forbid(unsafe_code)]
 
+mod attention_emit;
+mod hook_emit;
 pub mod layout;
 pub mod mlir;
 pub mod tpu_verify;

@@ -55,6 +55,7 @@ pub const fn scalar_dtype_to_mlir(dt: ScalarDType) -> &'static str {
         ScalarDType::F8E5M2 => "f8E5M2",
         ScalarDType::F4E2M1 => "f4E2M1FN",
         ScalarDType::I32 | ScalarDType::U32 => "i32",
+        ScalarDType::I8 => "i8",
         ScalarDType::Bool => "i1",
     }
 }
@@ -88,6 +89,12 @@ pub fn format_tpu_memref_shape(
         dims.push(d.to_string());
     }
     Ok(format!("memref<{}x{elem}, {space_attr}>", dims.join("x")))
+}
+
+/// Formats an MLIR `memref<...x{elem}, #tpu.memory_space<smem>>` scalar scratch memref type.
+pub fn format_tpu_smem_scalar(dtype: ScalarDType) -> String {
+    let elem = scalar_dtype_to_mlir(storage_dtype(dtype));
+    format!("memref<1x{elem}, #tpu.memory_space<smem>>")
 }
 
 /// Formats an MLIR `memref<...x{elem}, #tpu.memory_space<...>>` type string for `view`.

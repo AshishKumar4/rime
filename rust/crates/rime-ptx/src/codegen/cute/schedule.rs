@@ -248,6 +248,7 @@ const fn scalar_dtype_to_buffer(dt: ScalarDType) -> BufferDType {
         ScalarDType::F8E4M3 => BufferDType::F8E4M3Fn,
         ScalarDType::F8E5M2 => BufferDType::F8E5M2,
         ScalarDType::F4E2M1 => BufferDType::F4E2M1Fn,
+        ScalarDType::I8 => BufferDType::U8,
         ScalarDType::I32 => BufferDType::S32,
         ScalarDType::U32 => BufferDType::U32,
         ScalarDType::Bool => BufferDType::U8,
@@ -256,7 +257,7 @@ const fn scalar_dtype_to_buffer(dt: ScalarDType) -> BufferDType {
 
 const fn scalar_elem_bytes(dt: ScalarDType) -> u8 {
     match dt {
-        ScalarDType::F4E2M1 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2 | ScalarDType::Bool => 1,
+        ScalarDType::F4E2M1 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2 | ScalarDType::I8 | ScalarDType::Bool => 1,
         ScalarDType::Bf16 | ScalarDType::F16 => 2,
         ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 => 4,
         ScalarDType::F64 => 8,
@@ -500,6 +501,16 @@ fn emit_tile_axis_terms(
                     GridAxis::Z => "%r_bz",
                 };
                 body.push(format!("cvt.u64.u32 %rd_tmp, {breg};"));
+                body.push(format!("mad.lo.u64 {dst_coord}, %rd_tmp, {}, {dst_coord};", m.step));
+            }
+            TileIndexSource::GridDiv { axis, div } => {
+                let breg = match axis {
+                    GridAxis::X => "%r_bx",
+                    GridAxis::Y => "%r_by",
+                    GridAxis::Z => "%r_bz",
+                };
+                body.push(format!("div.u32 %r_tmp, {breg}, {div};"));
+                body.push("cvt.u64.u32 %rd_tmp, %r_tmp;".into());
                 body.push(format!("mad.lo.u64 {dst_coord}, %rd_tmp, {}, {dst_coord};", m.step));
             }
             TileIndexSource::Loop(depth) => {
@@ -2617,10 +2628,23 @@ pub fn lower_tiled_schedule(
                     Some(TileOpAttachment::Drain(m)) => *m,
                     _ => DrainMode::Store,
                 };
+                if matches!(
+                    red_kind,
+                    ReduceKind::FlashSoftmaxFinalize { .. } | ReduceKind::FlashSoftmaxSinkBwd { .. }
+                ) {
+                    return Err(ScheduleLowerError::UnsupportedFeature(
+                        "FlashSoftmaxFinalize/FlashSoftmaxSinkBwd not yet wired in NVIDIA cute::schedule lowerer".into(),
+                    ));
+                }
                 if let ReduceKind::OnlineSoftmax {
-                    p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from,
+                    p_view, sum_view, acc_view, mask_view, bias_view, scale_bits, kv_bounds_from, score_cfg,
                 } = red_kind
                 {
+                    if !score_cfg.is_default() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(
+                            "OnlineSoftmax extended score_cfg not yet wired in NVIDIA cute::schedule lowerer".into(),
+                        ));
+                    }
                     used_softmax = true;
                     let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("OnlineSoftmax M exceeds u32".into())
@@ -2831,8 +2855,13 @@ pub fn lower_tiled_schedule(
                     continue;
                 }
                 if let Some(rime_schedule::tile_graph::SoftmaxBackward {
-                    dp_view, lse_view, mask_view, bias_view, vis_view, scale_bits, kv_bounds_from,
+                    dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg,
                 }) = red_kind.softmax_backward() {
+                    if !score_cfg.is_default() || dbias_view.is_some() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(
+                            "SoftmaxBackward extended score_cfg/dbias not yet wired in NVIDIA cute::schedule lowerer".into(),
+                        ));
+                    }
                     used_softmax = true;
                     let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("SoftmaxBwd M exceeds u32".into())
@@ -3521,7 +3550,7 @@ pub fn lower_tiled_schedule(
                             hprog.sides().len()
                         )));
                     }
-                    if scalar_dtype_to_buffer(out_v.dtype) != hprog.outputs()[0].dtype.buffer() {
+                    if scalar_dtype_to_buffer(out_v.dtype) != crate::codegen::hooks::buffer_dtype(hprog.outputs()[0].dtype) {
                         return Err(ScheduleLowerError::UnsupportedFeature(format!(
                             "Hook output view {output} dtype {:?} mismatches hook output {:?}",
                             out_v.dtype, hprog.outputs()[0].dtype
@@ -3547,8 +3576,8 @@ pub fn lower_tiled_schedule(
                         rank: 2,
                         dims: [global_rows, global_cols, 1, 1, 1],
                     };
-                    let side_specs = hprog.side_specs(
-                        Extent::of(0, 0), Extent::of(0, 1), DimConstraint::Fixed(groups.unwrap_or(1)),
+                    let side_specs = crate::codegen::hooks::side_specs(
+                        &hprog, Extent::of(0, 0), Extent::of(0, 1), DimConstraint::Fixed(groups.unwrap_or(1)),
                     ).ok_or_else(|| ScheduleLowerError::UnsupportedFeature("unrepresentable hook side".into()))?;
                     let mut side_regs = Vec::with_capacity(side_specs.len());
                     for (&sv_id, spec) in inputs[1..].iter().zip(side_specs) {
@@ -5813,8 +5842,10 @@ mod tests {
                 bias_view: None,
                 vis_view: None,
                 d_out_view: None,
+                dbias_view: None,
                 scale_bits: 1.0f32.to_bits(),
                 kv_bounds_from: None,
+                score_cfg: Default::default(),
             }),
         );
         let dm_prog = TiledProgram {
