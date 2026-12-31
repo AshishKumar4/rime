@@ -1321,7 +1321,16 @@ pub fn lower_tiled_schedule(
                         "op {op_idx}: CTA-wide op cannot follow setmaxnreg role split"
                     )));
                 }
-                ScheduleOp::LoopStart { role, .. } => loop_role_stack.push(*role),
+                ScheduleOp::LoopStart { role, .. } => {
+                    if let Some(&lr) = loop_role_stack.last()
+                        && lr != *role
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: nested loop across distinct roles ({lr} -> {role}) unsupported with setmaxnreg"
+                        )));
+                    }
+                    loop_role_stack.push(*role);
+                }
                 ScheduleOp::LoopEnd { role, .. } => {
                     if loop_role_stack.pop() != Some(*role) {
                         return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -4032,6 +4041,91 @@ mod tests {
         singleton_reg.roles[0].threads = 128;
         singleton_reg.roles[0].reg_target = Some(64);
         assert!(matches!(NvidiaPtxLowerer.lower(&singleton_reg, &TargetSm::Sm103a), Err(ScheduleLowerError::UnsupportedFeature(_))));
+        // Nested loop-mapped store inside a `setmaxnreg` disjoint role (2x3=6 distinct writes via
+        // `Loop(0)*3 + Loop(1)*1`) executes numerically AND rejects cross-role nested LoopStart.
+        let nested_reg_prog = TiledProgram {
+            schedule: KernelSchedule {
+                name: "sched_ws_setmaxnreg_nested_loop".into(),
+                family: KernelFamily::Reduction,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [384, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![
+                    RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+                    RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 256, reg_target: Some(232) },
+                ],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![1], &["i"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![1], &["i"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![],
+                rings: vec![],
+                ops: vec![
+                    ScheduleOp::LoopStart { trip_count_hint: 2, role: 1 },
+                    ScheduleOp::LoopStart { trip_count_hint: 3, role: 1 },
+                    ScheduleOp::Elementwise {
+                        inputs: vec![0],
+                        output: 1,
+                        role: 1,
+                        accurate_subnormal_lift: false,
+                        fast_flush_approx: false,
+                    },
+                    ScheduleOp::LoopEnd { role: 1 },
+                    ScheduleOp::LoopEnd { role: 1 },
+                ],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![6],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 3 },
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(1), step: 1 },
+                    ],
+                },
+                ViewTileMap {
+                    view_id: 1,
+                    global_shape: vec![6],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 3 },
+                        TileDimMap { axis: 0, source: TileIndexSource::Loop(1), step: 1 },
+                    ],
+                },
+            ],
+            op_attachments: BTreeMap::new(),
+        };
+        let l_nreg = NvidiaPtxLowerer
+            .lower_tiled(&nested_reg_prog, &TargetSm::Sm103a)
+            .expect("nested loop-mapped store under setmaxnreg lowers cleanly");
+        let nreg_in = [10.0f32, 20.0, 30.0, 40.0, 50.0, 60.0];
+        let out_nreg = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_nreg.kernel.body.stmts().expect("parse nested setmaxnreg"),
+            None,
+            [1, 1, 1],
+            [1, 1, 1],
+            384,
+            l_nreg.smem_bytes,
+            &[("p_arg_0", ParamVal::Buf(0)), ("p_ret_0", ParamVal::Buf(1))],
+            vec![to_f32_bytes(&nreg_in), vec![0u8; 24]],
+        )
+        .expect("run nested loop-mapped store under setmaxnreg");
+        assert_eq!(read_f32s(&out_nreg.buffers[1]), nreg_in);
+        let mut cross_role_nest = nested_reg_prog;
+        if let ScheduleOp::LoopStart { role, .. } = &mut cross_role_nest.schedule.ops[0] {
+            *role = 0;
+        }
+        if let ScheduleOp::LoopEnd { role } = &mut cross_role_nest.schedule.ops[4] {
+            *role = 0;
+        }
+        assert!(matches!(
+            NvidiaPtxLowerer.lower_tiled(&cross_role_nest, &TargetSm::Sm103a),
+            Err(ScheduleLowerError::UnsupportedFeature(_))
+        ));
 
         // 6. Negative contract checks: overlapping outputs without ReduceAdd, unsupported
         //    DrainMode::ReleaseBeforeStore, mismatched Hook side/output dtype & non-row-major side.
