@@ -7,8 +7,8 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
 use rime_fusion::ir::{
-    AttrVal, BinaryOp, CompareOp, DotDims, Dtype, Graph, GraphIndex, NodeId, Op as Fused,
-    ReduceKind, Replacement, ScalarConst, Shape as Dims, UnaryOp, ValueId,
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype, GatherDims, Graph, GraphIndex, NodeId,
+    Op as Fused, ReduceKind, Replacement, ScalarConst, Shape as Dims, UnaryOp, ValueId,
 };
 use rime_fusion::partition_milp::{FusedRegionCandidate, RegionKind};
 use rime_fusion::{RewriteOptions, candidate_saved_seconds, tile_loop_replacement};
@@ -885,7 +885,42 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
         Op::DynamicUpdateSlice => Some(opaque("dynamic-update-slice")),
         Op::DynamicSlice => Some(opaque("dynamic-slice")),
         Op::Pad { .. } => Some(opaque("pad")),
-        Op::Gather(_) => Some(opaque("gather")),
+        Op::Gather(gather) => {
+            let mapped: Vec<usize> = gather.starts.iter().flatten().copied().collect();
+            if mapped.windows(2).any(|w| w[0] >= w[1]) {
+                return opaque("gather");
+            }
+            let mut offset_dims: Vec<usize> = gather.from.iter().filter_map(|a| a.at).collect();
+            offset_dims.sort_unstable();
+            let collapsed_slice_dims: Vec<usize> = gather
+                .from
+                .iter()
+                .enumerate()
+                .filter_map(|(d, a)| a.at.is_none().then_some(d))
+                .collect();
+            let mut starts_pairs: Vec<(usize, usize)> = gather
+                .from
+                .iter()
+                .enumerate()
+                .filter_map(|(d, a)| a.start.map(|k| (k, d)))
+                .collect();
+            starts_pairs.sort_unstable_by_key(|&(k, _)| k);
+            let start_index_map: Vec<usize> = starts_pairs.into_iter().map(|(_, d)| d).collect();
+            let index_vector_dim = gather
+                .starts
+                .iter()
+                .position(|s| s.is_none())
+                .unwrap_or(gather.starts.len());
+            let slice_sizes: Vec<u64> = gather.from.iter().map(|a| a.size).collect();
+            Some(Fused::Gather(GatherDims {
+                offset_dims,
+                collapsed_slice_dims,
+                start_index_map,
+                index_vector_dim,
+                slice_sizes,
+            }))
+        }
+        Op::Sort { .. } => Some(opaque("sort")),
         Op::Reverse { .. } => Some(opaque("reverse")),
         _ => None,
     };
@@ -1056,5 +1091,78 @@ mod tests {
         let compiled = compile(prog, &Options::default(), &target).expect("compile empty slices");
         assert_eq!(compiled.tensors[compiled.outputs[0]].shape.dims, vec![0, 128]);
         assert_eq!(compiled.tensors[compiled.outputs[1]].shape.dims, vec![0, 128]);
+    }
+
+    /// Stage 6 recognizes explicit two-sided bounds-guarded weighted `stablehlo.gather` +
+    /// `stablehlo.reduce(add)` directly into `rime.gather_row`, compiles it on B200, and matches
+    /// raw reference evaluation across negative, in-bounds, sentinel, and out-of-bounds indices.
+    #[test]
+    fn stage6_recognizes_and_runs_gather_row_with_exact_parity() {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<16x64xbf16>, tensor<4x8xi32>, tensor<4x8xf32>) -> tensor<4x64xbf16>}> ({
+          ^bb0(%rows: tensor<16x64xbf16>, %idx: tensor<4x8xi32>, %w: tensor<4x8xf32>):
+            %z_i = "stablehlo.constant"() <{value = dense<0> : tensor<4x8xi32>}> : () -> tensor<4x8xi32>
+            %n_i = "stablehlo.constant"() <{value = dense<16> : tensor<4x8xi32>}> : () -> tensor<4x8xi32>
+            %ge0 = "stablehlo.compare"(%idx, %z_i) <{comparison_direction = #stablehlo<comparison_direction GE>, compare_type = #stablehlo<comparison_type SIGNED>}> : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi1>
+            %lt16 = "stablehlo.compare"(%idx, %n_i) <{comparison_direction = #stablehlo<comparison_direction LT>, compare_type = #stablehlo<comparison_type SIGNED>}> : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi1>
+            %ok = "stablehlo.and"(%ge0, %lt16) : (tensor<4x8xi1>, tensor<4x8xi1>) -> tensor<4x8xi1>
+            %ok_b = "stablehlo.broadcast_in_dim"(%ok) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xi1>) -> tensor<4x8x64xi1>
+            %g = "stablehlo.gather"(%rows, %idx) <{
+              dimension_numbers = #stablehlo.gather<
+                offset_dims = [2],
+                collapsed_slice_dims = [0],
+                start_index_map = [0],
+                index_vector_dim = 2
+              >,
+              slice_sizes = array<i64: 1, 64>
+            }> : (tensor<16x64xbf16>, tensor<4x8xi32>) -> tensor<4x8x64xbf16>
+            %gf = "stablehlo.convert"(%g) : (tensor<4x8x64xbf16>) -> tensor<4x8x64xf32>
+            %z_f = "stablehlo.constant"() <{value = dense<0.0> : tensor<4x8x64xf32>}> : () -> tensor<4x8x64xf32>
+            %masked = "stablehlo.select"(%ok_b, %gf, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
+            %wb = "stablehlo.broadcast_in_dim"(%w) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
+            %prod = "stablehlo.multiply"(%masked, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
+            %init = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+            %sum = "stablehlo.reduce"(%prod, %init) ({
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+              "stablehlo.return"(%s) : (tensor<f32>) -> ()
+            }) <{dimensions = array<i64: 1>}> : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
+            %out = "stablehlo.convert"(%sum) : (tensor<4x64xf32>) -> tensor<4x64xbf16>
+            "func.return"(%out) : (tensor<4x64xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut prog = Program::read(mlir.as_bytes()).expect("read gather_row mlir");
+        super::recognize(&mut prog, &B200, false).expect("stage6 recognize gather_row");
+        let main = prog.main().body;
+        assert!(
+            prog.bodies[main].nodes.iter().any(|n| matches!(
+                &n.op,
+                Op::Composite(c) if c.name == "rime.gather_row"
+            )),
+            "Stage 6 must recognize bounds-guarded weighted gather into rime.gather_row: {:?}",
+            prog.bodies[main].nodes
+        );
+        let orig = Program::read(mlir.as_bytes()).expect("reread gather_row mlir");
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let compiled = compile(orig.clone(), &Options::default(), &target).expect("compile gather_row");
+        let defined = compile(orig, &Options::default(), &Target::default()).expect("compile reference");
+
+        // Dyadic BF16 rows & weights so FMA and mul+add agree bit-for-bit, with negative/sentinel/OOB indices.
+        let rows_bytes: Vec<u8> = (0..16 * 64usize)
+            .flat_map(|i| {
+                let f = (((i % 7) as i32) - 3) as f32 * 0.25;
+                ((f.to_bits() >> 16) as u16).to_le_bytes()
+            })
+            .collect();
+        let mut idx = vec![16i32; 4 * 8];
+        idx[0] = 3;
+        idx[1] = -2;
+        idx[8 + 4] = 15;
+        idx[16 + 2] = 0;
+        idx[24 + 7] = 99;
+        let idx_bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w_bytes: Vec<u8> = (0..32).flat_map(|i| ([0.25f32, 0.5, -0.5, 1.0][i % 4]).to_le_bytes()).collect();
+        let inputs = vec![vec![rows_bytes, idx_bytes, w_bytes]];
+        assert_eq!(run(&compiled, &inputs), run(&defined, &inputs));
     }
 }

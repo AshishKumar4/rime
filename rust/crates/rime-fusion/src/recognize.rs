@@ -20,8 +20,9 @@ use rime_ptx::codegen::attention::plan::{
 };
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::rows::{
-    GateActivation, GateForm, ResidualMode, RowNormEpilogue, RowNormKind, RowNormSpec, SwigluLayout,
-    SwigluSpec, plan_row_norm_fwd_with_facts, plan_swiglu_with_facts,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, ReductionIoDType, ResidualMode,
+    RowNormEpilogue, RowNormKind, RowNormSpec, SwigluLayout, SwigluSpec,
+    plan_gather_row_with_facts, plan_row_norm_fwd_with_facts, plan_swiglu_with_facts,
 };
 
 use crate::RewriteOptions;
@@ -95,6 +96,19 @@ pub(crate) fn recognize_stage(
                     claimed.extend(rec.rep.replaced_nodes.iter().copied());
                     out.push(rec);
                 }
+            }
+        }
+        // 1b. Routed indexed row sum (`rime.gather_row`, kind="gather_sum") anchored on `Reduce(Sum)`.
+        for node in &graph.nodes {
+            if claimed.contains(&node.id) {
+                continue;
+            }
+            if matches!(node.op, Op::Reduce { kind: ReduceKind::Sum, .. })
+                && let Some(rep) = try_recognize_gather_row(graph, index, target, options, claimed, node.id)
+                && admit(&rep)
+            {
+                claimed.extend(rep.replaced_nodes.iter().copied());
+                out.push(RecognizedRep::plain(rep));
             }
         }
     }
@@ -2202,4 +2216,688 @@ fn unwrap_gqa_head_repeat(
         return Some((bsrc, bh_kv, g, aux));
     }
     None
+}
+
+/// Proves that every element of an `S32` value is `>= 0` via bounded dataflow over `Iota`,
+/// non-negative constants, permutations (`sort`), selects, gathers, and clamping ops.
+fn is_nonneg_s32(graph: &Graph, index: &GraphIndex, val: ValueId, depth: usize) -> bool {
+    if depth == 0 || graph.value_shape(val).dtype != Dtype::S32 {
+        return false;
+    }
+    let Some((nid, slot)) = index.producer_of(val) else {
+        return false;
+    };
+    let node = graph.node(nid);
+    match &node.op {
+        Op::Constant(c) => c.as_i64().is_some_and(|v| v >= 0),
+        Op::Iota { dim } => graph
+            .value_shape(val)
+            .dims
+            .get(*dim)
+            .is_some_and(|&ext| ext <= (i32::MAX as u64) + 1),
+        Op::Reshape | Op::Broadcast { .. } | Op::Transpose { .. } | Op::Slice { .. } | Op::Bitcast => {
+            node.operands
+                .first()
+                .is_some_and(|&src| is_nonneg_s32(graph, index, src, depth - 1))
+        }
+        Op::Convert => node.operands.first().is_some_and(|&src| {
+            matches!(graph.value_shape(src).dtype, Dtype::Pred | Dtype::U8)
+                || is_nonneg_s32(graph, index, src, depth - 1)
+        }),
+        Op::Concatenate { .. } => node.operands.iter().all(|&op| {
+            graph.value_shape(op).num_elements() == Some(0) || is_nonneg_s32(graph, index, op, depth - 1)
+        }),
+        Op::Select => {
+            node.operands.len() == 3
+                && is_nonneg_s32(graph, index, node.operands[1], depth - 1)
+                && is_nonneg_s32(graph, index, node.operands[2], depth - 1)
+        }
+        Op::Gather(_) => node
+            .operands
+            .first()
+            .is_some_and(|&data| is_nonneg_s32(graph, index, data, depth - 1)),
+        Op::Binary(BinaryOp::Max | BinaryOp::And) => {
+            node.operands.len() == 2
+                && (is_nonneg_s32(graph, index, node.operands[0], depth - 1)
+                    || is_nonneg_s32(graph, index, node.operands[1], depth - 1))
+        }
+        Op::Binary(BinaryOp::Min | BinaryOp::Or | BinaryOp::Xor) => {
+            node.operands.len() == 2
+                && is_nonneg_s32(graph, index, node.operands[0], depth - 1)
+                && is_nonneg_s32(graph, index, node.operands[1], depth - 1)
+        }
+        Op::Clamp => node
+            .operands
+            .first()
+            .is_some_and(|&lo| is_nonneg_s32(graph, index, lo, depth - 1)),
+        // StableHLO/HLO `sort` permutes each operand independently into its matching result slot.
+        Op::Opaque { opcode } if opcode == "sort" => node
+            .operands
+            .get(slot)
+            .is_some_and(|&src| is_nonneg_s32(graph, index, src, depth - 1)),
+        _ => false,
+    }
+}
+
+fn canonical_index_root(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> ValueId {
+    for _ in 0..8 {
+        let Some((nid, _)) = index.producer_of(val) else {
+            break;
+        };
+        let node = graph.node(nid);
+        if matches!(node.op, Op::Reshape)
+            && node.operands.len() == 1
+            && graph.value_shape(node.operands[0]).num_elements() == graph.value_shape(val).num_elements()
+        {
+            val = node.operands[0];
+            continue;
+        }
+        break;
+    }
+    val
+}
+
+fn is_splat_zero(graph: &Graph, index: &GraphIndex, val: ValueId, aux: &mut Vec<NodeId>) -> bool {
+    let mut cur = val;
+    for _ in 0..6 {
+        let Some((nid, _)) = index.producer_of(cur) else {
+            return false;
+        };
+        let node = graph.node(nid);
+        match &node.op {
+            Op::Constant(c) => {
+                if c.as_f64() == Some(0.0) {
+                    aux.push(nid);
+                    return true;
+                }
+                return false;
+            }
+            Op::Broadcast { .. } | Op::Reshape | Op::Convert => {
+                if node.operands.len() != 1 {
+                    return false;
+                }
+                aux.push(nid);
+                cur = node.operands[0];
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Checks whether `val` is a `Compare` matching `idx` against `bound` (after unwrapping broadcasts),
+/// returning `(idx_val, normalized_op, bound_i64, helper_nodes)` where `normalized_op` is oriented
+/// as `idx <op> bound`.
+fn match_index_compare(
+    graph: &Graph,
+    index: &GraphIndex,
+    val: ValueId,
+) -> Option<(ValueId, CompareOp, i64, bool, Vec<NodeId>)> {
+    let (nid, _) = index.producer_of(val)?;
+    let Op::Compare(cmp) = graph.node(nid).op else {
+        return None;
+    };
+    let node = graph.node(nid);
+    let (lhs, rhs) = (node.operands[0], node.operands[1]);
+    let mut aux = vec![nid];
+    let read_const = |v: ValueId, aux: &mut Vec<NodeId>| -> Option<i64> {
+        let mut cur = v;
+        for _ in 0..4 {
+            let (cnid, _) = index.producer_of(cur)?;
+            match &graph.node(cnid).op {
+                Op::Constant(c) => {
+                    aux.push(cnid);
+                    return c.as_i64();
+                }
+                Op::Broadcast { .. } | Op::Reshape => {
+                    aux.push(cnid);
+                    cur = graph.node(cnid).operands[0];
+                }
+                _ => return None,
+            }
+        }
+        None
+    };
+    let unwrap_idx = |v: ValueId, aux: &mut Vec<NodeId>| -> (ValueId, bool) {
+        let mut cur = v;
+        let mut unsigned_bitcast = false;
+        for _ in 0..4 {
+            let Some((inid, _)) = index.producer_of(cur) else {
+                break;
+            };
+            match &graph.node(inid).op {
+                Op::Broadcast { .. } | Op::Reshape => {
+                    aux.push(inid);
+                    cur = graph.node(inid).operands[0];
+                }
+                Op::Bitcast
+                    if graph.value_shape(cur).dtype == Dtype::U32
+                        && graph.value_shape(graph.node(inid).operands[0]).dtype == Dtype::S32 =>
+                {
+                    aux.push(inid);
+                    cur = graph.node(inid).operands[0];
+                    unsigned_bitcast = true;
+                }
+                _ => break,
+            }
+        }
+        (cur, unsigned_bitcast)
+    };
+    if let Some(c) = read_const(rhs, &mut aux) {
+        let (idx_v, u_cast) = unwrap_idx(lhs, &mut aux);
+        return Some((idx_v, cmp, c, u_cast, aux));
+    }
+    if let Some(c) = read_const(lhs, &mut aux) {
+        let flipped = match cmp {
+            CompareOp::Lt => CompareOp::Gt,
+            CompareOp::Le => CompareOp::Ge,
+            CompareOp::Gt => CompareOp::Lt,
+            CompareOp::Ge => CompareOp::Le,
+            CompareOp::Eq => CompareOp::Eq,
+            CompareOp::Ne => CompareOp::Ne,
+        };
+        let (idx_v, u_cast) = unwrap_idx(rhs, &mut aux);
+        return Some((idx_v, flipped, c, u_cast, aux));
+    }
+    None
+}
+
+/// Matches a `Pred` mask equivalent to `0 <= idx < src_rows` (returning `inverted = false`) or
+/// `idx < 0 || idx >= src_rows` (returning `inverted = true`) on `gather_idx`, supporting
+/// explicit two-sided bounds, unsigned bitcast range checks, or one-sided `< src_rows` when
+/// `is_nonneg_s32` proves `idx >= 0`.
+fn match_gather_bounds_pred(
+    graph: &Graph,
+    index: &GraphIndex,
+    pred_val: ValueId,
+    src_rows: i64,
+    gather_idx: ValueId,
+    expected_elems: u64,
+) -> Option<(bool, Vec<NodeId>)> {
+    let mut cur = pred_val;
+    let mut aux = Vec::new();
+    let mut inverted = false;
+    for _ in 0..8 {
+        let Some((nid, _)) = index.producer_of(cur) else {
+            break;
+        };
+        match &graph.node(nid).op {
+            Op::Broadcast { .. } | Op::Reshape => {
+                aux.push(nid);
+                cur = graph.node(nid).operands[0];
+            }
+            Op::Unary(UnaryOp::Not) => {
+                aux.push(nid);
+                cur = graph.node(nid).operands[0];
+                inverted = !inverted;
+            }
+            _ => break,
+        }
+    }
+    if graph.value_shape(cur).dtype != Dtype::Pred {
+        return None;
+    }
+    let want_root = canonical_index_root(graph, index, gather_idx);
+    let is_same_idx = |v: ValueId| -> bool {
+        graph.value_shape(v).dtype == Dtype::S32
+            && graph.value_shape(v).num_elements() == Some(expected_elems)
+            && canonical_index_root(graph, index, v) == want_root
+    };
+    let is_ge_zero = |cmp: CompareOp, c: i64| -> bool {
+        (cmp == CompareOp::Ge && c == 0) || (cmp == CompareOp::Gt && c == -1)
+    };
+    let is_lt_rows = |cmp: CompareOp, c: i64| -> bool {
+        (cmp == CompareOp::Lt && c == src_rows) || (cmp == CompareOp::Le && c == src_rows - 1)
+    };
+    let is_lt_zero = |cmp: CompareOp, c: i64| -> bool {
+        (cmp == CompareOp::Lt && c == 0) || (cmp == CompareOp::Le && c == -1)
+    };
+    let is_ge_rows = |cmp: CompareOp, c: i64| -> bool {
+        (cmp == CompareOp::Ge && c == src_rows) || (cmp == CompareOp::Gt && c == src_rows - 1)
+    };
+
+    let (nid, _) = index.producer_of(cur)?;
+    match &graph.node(nid).op {
+        Op::Compare(_) => {
+            let (idx_v, cmp, c, u_cast, c_aux) = match_index_compare(graph, index, cur)?;
+            if !is_same_idx(idx_v) {
+                return None;
+            }
+            aux.extend(c_aux);
+            if u_cast {
+                if src_rows <= i64::from(i32::MAX) && is_lt_rows(cmp, c) {
+                    return Some((inverted, aux));
+                }
+                if src_rows <= i64::from(i32::MAX) && is_ge_rows(cmp, c) {
+                    return Some((!inverted, aux));
+                }
+                return None;
+            }
+            if is_nonneg_s32(graph, index, idx_v, 16) {
+                if is_lt_rows(cmp, c) {
+                    return Some((inverted, aux));
+                }
+                if is_ge_rows(cmp, c) {
+                    return Some((!inverted, aux));
+                }
+            }
+            None
+        }
+        Op::Binary(BinaryOp::And) => {
+            aux.push(nid);
+            let (a, b) = (graph.node(nid).operands[0], graph.node(nid).operands[1]);
+            let (ia, ca, ba, ua, aux_a) = match_index_compare(graph, index, a)?;
+            let (ib, cb, bb, ub, aux_b) = match_index_compare(graph, index, b)?;
+            if ua || ub || !is_same_idx(ia) || !is_same_idx(ib) {
+                return None;
+            }
+            if (is_ge_zero(ca, ba) && is_lt_rows(cb, bb)) || (is_lt_rows(ca, ba) && is_ge_zero(cb, bb)) {
+                aux.extend(aux_a);
+                aux.extend(aux_b);
+                return Some((inverted, aux));
+            }
+            None
+        }
+        Op::Binary(BinaryOp::Or) => {
+            aux.push(nid);
+            let (a, b) = (graph.node(nid).operands[0], graph.node(nid).operands[1]);
+            let (ia, ca, ba, ua, aux_a) = match_index_compare(graph, index, a)?;
+            let (ib, cb, bb, ub, aux_b) = match_index_compare(graph, index, b)?;
+            if ua || ub || !is_same_idx(ia) || !is_same_idx(ib) {
+                return None;
+            }
+            if (is_lt_zero(ca, ba) && is_ge_rows(cb, bb)) || (is_ge_rows(ca, ba) && is_lt_zero(cb, bb)) {
+                aux.extend(aux_a);
+                aux.extend(aux_b);
+                return Some((!inverted, aux));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Recognizes routed weighted/unweighted indexed row reductions into `rime.gather_row`
+/// (`kind="gather_sum"`), covering BOTH:
+/// - Form A (explicit bounds-masked gather, as emitted by Stage 6 `simplify.rs` or JAX `jnp.where`):
+///   `Reduce(Sum, Mul(Select(in_bounds, Gather(rows, table), 0), weights))`
+/// - Form B (sentinel zero-row concatenated gather, as emitted by Stage 5 XLA for MoE slot sums):
+///   `Reduce(Sum, Mul(Gather(Concatenate([rows, zeros]), table), weights))` with provably
+///   non-negative `table` (`is_nonneg_s32`).
+fn try_recognize_gather_row(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    claimed: &HashSet<NodeId>,
+    reduce_id: NodeId,
+) -> Option<Replacement> {
+    let reduce = graph.node(reduce_id);
+    let Op::Reduce { dims, kind: ReduceKind::Sum } = &reduce.op else {
+        return None;
+    };
+    if dims.len() != 1 || reduce.operands.len() != 1 || reduce.results.len() != 1 {
+        return None;
+    }
+    let reduce_in = reduce.operands[0];
+    let reduce_out = reduce.results[0];
+    let in_sh = graph.value_shape(reduce_in);
+    let out_sh = graph.value_shape(reduce_out);
+    if in_sh.dtype != Dtype::F32 || out_sh.dtype != Dtype::F32 || in_sh.rank() < 3 {
+        return None;
+    }
+    let reduce_dim = dims[0];
+    if reduce_dim + 2 != in_sh.rank() {
+        return None;
+    }
+    let cols = *in_sh.dims.last()?;
+    let routes = in_sh.dims[reduce_dim];
+    let tokens = in_sh.dims[..reduce_dim]
+        .iter()
+        .try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if cols == 0 || routes == 0 || tokens == 0 {
+        return None;
+    }
+    let routes_u32 = u32::try_from(routes).ok()?;
+    let cols_u32 = u32::try_from(cols).ok()?;
+    let tk_elems = tokens.checked_mul(routes)?;
+    let tkd_elems = tk_elems.checked_mul(cols)?;
+
+    let mut core_nodes: Vec<NodeId> = vec![reduce_id];
+    let mut optional_nodes: Vec<NodeId> = Vec::new();
+
+    // Optional sole-use trailing narrowing cast (`f32 -> bf16|f16`) when not feeding a residual
+    // `Add` (leaving `Add` for Round-1 `row_hook_fusion` to absorb `has_initial=true`).
+    let mut final_out = reduce_out;
+    let mut out_dtype = Dtype::F32;
+    if !index.graph_outputs.contains(&reduce_out) && index.users[reduce_out.0 as usize].len() == 1 {
+        let uid = index.users[reduce_out.0 as usize][0];
+        if !claimed.contains(&uid) && matches!(graph.node(uid).op, Op::Convert) {
+            let res = graph.node(uid).results[0];
+            let dt = graph.value_shape(res).dtype;
+            if matches!(dt, Dtype::Bf16 | Dtype::F16) {
+                core_nodes.push(uid);
+                final_out = res;
+                out_dtype = dt;
+            }
+        }
+    }
+
+    // Optional per-route F32 weight multiply: `Mul(term, Broadcast(weights[tokens, routes]))`.
+    let match_weight_bcast = |v: ValueId| -> Option<(ValueId, Vec<NodeId>)> {
+        let (nid, _) = index.producer_of(v)?;
+        let Op::Broadcast { dims: bdims } = &graph.node(nid).op else {
+            return None;
+        };
+        let mut aux = vec![nid];
+        let mut src = graph.node(nid).operands[0];
+        // Must broadcast strictly over the trailing feature axis `in_sh.rank() - 1` (all earlier
+        // `[prefix..., routes]` axes mapped in order).
+        let want_bdims: Vec<usize> = (0..in_sh.rank() - 1).collect();
+        if bdims.as_slice() != want_bdims.as_slice() {
+            // Also allow broadcast from `[prefix..., routes, 1]` with all dims mapped.
+            let all_bdims: Vec<usize> = (0..in_sh.rank()).collect();
+            if bdims.as_slice() != all_bdims.as_slice()
+                || graph.value_shape(src).dims.last().copied() != Some(1)
+            {
+                return None;
+            }
+            if let Some((rnid, _)) = index.producer_of(src)
+                && matches!(graph.node(rnid).op, Op::Reshape)
+            {
+                aux.push(rnid);
+                src = graph.node(rnid).operands[0];
+            }
+        }
+        let w_sh = graph.value_shape(src);
+        if w_sh.dtype != Dtype::F32 || w_sh.num_elements() != Some(tk_elems) {
+            return None;
+        }
+        Some((src, aux))
+    };
+
+    let (term_val, weights_val) = if let Some((mul_id, _)) = index.producer_of(reduce_in)
+        && !claimed.contains(&mul_id)
+        && matches!(graph.node(mul_id).op, Op::Binary(BinaryOp::Mul))
+    {
+        let mul = graph.node(mul_id);
+        let (a, b) = (mul.operands[0], mul.operands[1]);
+        if let Some((w, w_aux)) = match_weight_bcast(b) {
+            core_nodes.push(mul_id);
+            optional_nodes.extend(w_aux);
+            (a, Some(w))
+        } else if let Some((w, w_aux)) = match_weight_bcast(a) {
+            core_nodes.push(mul_id);
+            optional_nodes.extend(w_aux);
+            (b, Some(w))
+        } else {
+            (reduce_in, None)
+        }
+    } else {
+        (reduce_in, None)
+    };
+
+    // Weighted `rime.gather_row` uses `fma.rn.f32`; decline under `accurate=true` to preserve
+    // strict two-rounding `mul + add` semantics.
+    let has_weights = weights_val.is_some();
+    if has_weights && options.accurate {
+        return None;
+    }
+
+    // Unwrap optional widening `Convert(Bf16|F16 -> F32)` around `Select` or `Gather`.
+    let unwrap_widen = |mut v: ValueId, nodes: &mut Vec<NodeId>| -> ValueId {
+        if let Some((nid, _)) = index.producer_of(v)
+            && !claimed.contains(&nid)
+            && matches!(graph.node(nid).op, Op::Convert)
+        {
+            let src = graph.node(nid).operands[0];
+            let src_dt = graph.value_shape(src).dtype;
+            let dst_dt = graph.value_shape(v).dtype;
+            if dst_dt == Dtype::F32 && matches!(src_dt, Dtype::Bf16 | Dtype::F16) {
+                nodes.push(nid);
+                v = src;
+            }
+        }
+        v
+    };
+
+    // Matches a row-gather chain `(optional Convert) -> (optional Reshape) -> Gather(data, starts)`
+    // returning `(data_val, starts_val, io_dtype)`.
+    let match_gather_chain = |val: ValueId, core: &mut Vec<NodeId>| -> Option<(ValueId, ValueId, Dtype)> {
+        let mut cur = unwrap_widen(val, core);
+        if let Some((rnid, _)) = index.producer_of(cur)
+            && !claimed.contains(&rnid)
+            && matches!(graph.node(rnid).op, Op::Reshape)
+            && graph.value_shape(graph.node(rnid).operands[0]).num_elements() == Some(tkd_elems)
+        {
+            core.push(rnid);
+            cur = graph.node(rnid).operands[0];
+        }
+        cur = unwrap_widen(cur, core);
+        let (gnid, _) = index.producer_of(cur)?;
+        if claimed.contains(&gnid) {
+            return None;
+        }
+        let Op::Gather(g) = &graph.node(gnid).op else {
+            return None;
+        };
+        let data_val = graph.node(gnid).operands[0];
+        let starts_val = graph.node(gnid).operands[1];
+        let data_sh = graph.value_shape(data_val);
+        let starts_sh = graph.value_shape(starts_val);
+        let g_out_sh = graph.value_shape(cur);
+        if data_sh.rank() != 2
+            || data_sh.dims[1] != cols
+            || starts_sh.dtype != Dtype::S32
+            || starts_sh.num_elements() != Some(tk_elems)
+            || g_out_sh.num_elements() != Some(tkd_elems)
+            || g_out_sh.dims.last().copied() != Some(cols)
+        {
+            return None;
+        }
+        let iv_ok = g.index_vector_dim == starts_sh.rank()
+            || starts_sh.dims.get(g.index_vector_dim).copied() == Some(1);
+        if !iv_ok
+            || g.slice_sizes.as_slice() != [1, cols]
+            || g.collapsed_slice_dims.as_slice() != [0]
+            || g.start_index_map.as_slice() != [0]
+            || g.offset_dims.as_slice() != [g_out_sh.rank() - 1]
+        {
+            return None;
+        }
+        let io_dt = data_sh.dtype;
+        if !matches!(io_dt, Dtype::Bf16 | Dtype::F16 | Dtype::F32) {
+            return None;
+        }
+        core.push(gnid);
+        Some((data_val, starts_val, io_dt))
+    };
+
+    // Unwrap optional `Convert(F32, rows_bf16)` before Gather/Concat so `rime.gather_row` reads
+    // narrow `Bf16`/`F16` rows directly.
+    let unwrap_rows_widen = |rows_v: ValueId, opt: &mut Vec<NodeId>| -> (ValueId, Dtype) {
+        if let Some((cnid, _)) = index.producer_of(rows_v)
+            && matches!(graph.node(cnid).op, Op::Convert)
+            && graph.value_shape(rows_v).dtype == Dtype::F32
+        {
+            let inner = graph.node(cnid).operands[0];
+            let dt = graph.value_shape(inner).dtype;
+            if matches!(dt, Dtype::Bf16 | Dtype::F16) {
+                opt.push(cnid);
+                return (inner, dt);
+            }
+        }
+        (rows_v, graph.value_shape(rows_v).dtype)
+    };
+
+    // Form A (`Select(bounds, Gather(rows, table), 0)`) vs Form B (`Gather(Concat([rows, zeros]), table)`).
+    let term_unwrapped = unwrap_widen(term_val, &mut core_nodes);
+    let (rows_val, table_val, io_dtype) = if let Some((sel_id, _)) = index.producer_of(term_unwrapped)
+        && !claimed.contains(&sel_id)
+        && matches!(graph.node(sel_id).op, Op::Select)
+    {
+        let sel = graph.node(sel_id);
+        let (pred_v, yes_v, no_v) = (sel.operands[0], sel.operands[1], sel.operands[2]);
+        let mut z_aux = Vec::new();
+        let (g_branch, expect_inverted) = if is_splat_zero(graph, index, no_v, &mut z_aux) {
+            (yes_v, false)
+        } else {
+            z_aux.clear();
+            if is_splat_zero(graph, index, yes_v, &mut z_aux) {
+                (no_v, true)
+            } else {
+                return None;
+            }
+        };
+        core_nodes.push(sel_id);
+        optional_nodes.extend(z_aux);
+        let (raw_rows, starts_v, _) = match_gather_chain(g_branch, &mut core_nodes)?;
+        let (rows_v, io_dt) = unwrap_rows_widen(raw_rows, &mut optional_nodes);
+        let src_rows = i64::try_from(graph.value_shape(rows_v).dims[0]).ok().filter(|&n| n > 0)?;
+        let (is_inv, p_aux) = match_gather_bounds_pred(graph, index, pred_v, src_rows, starts_v, tk_elems)?;
+        if is_inv != expect_inverted {
+            return None;
+        }
+        optional_nodes.extend(p_aux);
+        (rows_v, starts_v, io_dt)
+    } else {
+        // Form B: `Gather(Concatenate { dim: 0 }([rows, zeros]), table)` with provably non-negative `table`.
+        let (concat_v, starts_v, _) = match_gather_chain(term_unwrapped, &mut core_nodes)?;
+        if !is_nonneg_s32(graph, index, starts_v, 16) {
+            return None;
+        }
+        let (cat_id, _) = index.producer_of(concat_v)?;
+        let Op::Concatenate { dim: 0 } = graph.node(cat_id).op else {
+            return None;
+        };
+        let cat = graph.node(cat_id);
+        if cat.operands.len() != 2 {
+            return None;
+        }
+        let (raw_rows, pad_v) = (cat.operands[0], cat.operands[1]);
+        if graph.value_shape(raw_rows).dims.first().copied().unwrap_or(0) == 0
+            || graph.value_shape(pad_v).dims.first().copied().unwrap_or(0) == 0
+        {
+            return None;
+        }
+        let mut z_aux = Vec::new();
+        if !is_splat_zero(graph, index, pad_v, &mut z_aux) {
+            return None;
+        }
+        optional_nodes.push(cat_id);
+        optional_nodes.extend(z_aux);
+        let (rows_v, io_dt) = unwrap_rows_widen(raw_rows, &mut optional_nodes);
+        (rows_v, starts_v, io_dt)
+    };
+
+    // Unwrap a private `Reshape` on `table_val` if its source already has shape `[tokens, routes]`.
+    let mut final_table = table_val;
+    if let Some((rnid, _)) = index.producer_of(table_val)
+        && matches!(graph.node(rnid).op, Op::Reshape)
+    {
+        let src = graph.node(rnid).operands[0];
+        let src_sh = graph.value_shape(src);
+        if src_sh.dtype == Dtype::S32 && src_sh.dims.as_slice() == [tokens, routes] {
+            optional_nodes.push(rnid);
+            final_table = src;
+        }
+    }
+
+    // Core nodes must be unclaimed and have zero escaping intermediates outside `final_out`.
+    let mut replaced_set: HashSet<NodeId> = core_nodes.iter().copied().collect();
+    if replaced_set.iter().any(|nid| claimed.contains(nid)) {
+        return None;
+    }
+    for &nid in &core_nodes {
+        for &rv in &graph.node(nid).results {
+            if rv == final_out {
+                continue;
+            }
+            if index.graph_outputs.contains(&rv)
+                || index.users[rv.0 as usize].iter().any(|u| !replaced_set.contains(u))
+            {
+                return None;
+            }
+        }
+    }
+
+    // Fixpoint-absorb private helper nodes (`Concat`, `Broadcast`, `Compare`, `Constant`, `Reshape`)
+    // whose outputs are consumed exclusively inside `replaced_set`.
+    optional_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    optional_nodes.dedup();
+    loop {
+        let mut added = false;
+        for &opt in optional_nodes.iter().rev() {
+            if replaced_set.contains(&opt) || claimed.contains(&opt) {
+                continue;
+            }
+            let private = graph.node(opt).results.iter().all(|&rv| {
+                !index.graph_outputs.contains(&rv)
+                    && index.users[rv.0 as usize].iter().all(|u| replaced_set.contains(u))
+            });
+            if private {
+                replaced_set.insert(opt);
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let mut replaced_nodes: Vec<NodeId> = replaced_set.into_iter().collect();
+    replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let io_row_dt = io_dtype.to_row_io_dtype()?;
+    let out_row_dt = out_dtype.to_row_io_dtype()?;
+    let spec = GatherRowSpec {
+        target_sm: target.target_sm,
+        io_dtype: io_row_dt,
+        out_dtype: out_row_dt,
+        kind: GatherRowKind::GatherSum,
+        routes: routes_u32,
+        has_weights,
+        has_initial: false,
+        uses_pdl: false,
+        threads_per_block: 0,
+        row_width_hint: cols_u32,
+    };
+    plan_gather_row_with_facts(spec, target).ok()?;
+
+    let out_dt_str = match out_row_dt {
+        ReductionIoDType::F32 => "f32",
+        ReductionIoDType::Bf16 => "bf16",
+        ReductionIoDType::F16 => "f16",
+    };
+    let attrs = vec![
+        ("kind".into(), AttrVal::Str("gather_sum".into())),
+        ("routes".into(), AttrVal::I64(i64::from(routes_u32))),
+        ("has_weights".into(), AttrVal::Bool(has_weights)),
+        ("has_initial".into(), AttrVal::Bool(false)),
+        ("output_dtype".into(), AttrVal::Str(out_dt_str.into())),
+    ];
+    let src_rows = graph.value_shape(rows_val).dims[0];
+    let mut operands = vec![
+        SlotShape::bound(rows_val, io_dtype, vec![src_rows, cols]),
+        SlotShape::bound(final_table, Dtype::S32, vec![tokens, routes]),
+    ];
+    if let Some(w_val) = weights_val {
+        operands.push(SlotShape::bound(w_val, Dtype::F32, vec![tokens, routes]));
+    }
+    let results = vec![SlotShape::bound(final_out, out_dtype, vec![tokens, cols])];
+    let mut rep = Replacement::new(
+        reduce_id,
+        replaced_nodes,
+        "rime.gather_row",
+        attrs,
+        operands,
+        results,
+        0.0,
+    );
+    let saved = crate::candidate_saved_seconds(graph, index, target, &[&rep], &[]);
+    if !saved.is_finite() || (options.use_cost_gate && saved <= 0.0) {
+        return None;
+    }
+    rep.estimated_saved_seconds = saved;
+    Some(rep)
 }

@@ -6,8 +6,8 @@
 
 use rime_fusion::RewriteOptions;
 use rime_fusion::ir::{
-    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, Graph, Node, NodeId, Op,
-    ReduceKind, Replacement, RewritePlan, ScalarConst, Shape, SlotShape, UnaryOp, ValueId,
+    AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, GatherDims, Graph, Node, NodeId,
+    Op, ReduceKind, Replacement, RewritePlan, ScalarConst, Shape, SlotShape, UnaryOp, ValueId,
 };
 
 use crate::XlaError;
@@ -676,6 +676,23 @@ fn encode_op(w: &mut WireWriter, op: &Op) -> Result<(), XlaError> {
             w.write_u8(19);
             w.write_u32(u32::try_from(*dim).map_err(|_| XlaError::Wire("iota dim overflow".into()))?);
         }
+        Op::Gather(g) => {
+            w.write_u8(20);
+            encode_usize_vec(w, &g.offset_dims)?;
+            encode_usize_vec(w, &g.collapsed_slice_dims)?;
+            encode_usize_vec(w, &g.start_index_map)?;
+            w.write_u32(
+                u32::try_from(g.index_vector_dim)
+                    .map_err(|_| XlaError::Wire("gather index_vector_dim overflow".into()))?,
+            );
+            w.write_u32(
+                u32::try_from(g.slice_sizes.len())
+                    .map_err(|_| XlaError::Wire("gather slice_sizes overflow".into()))?,
+            );
+            for &s in &g.slice_sizes {
+                w.write_u64(s);
+            }
+        }
     }
     Ok(())
 }
@@ -735,6 +752,24 @@ fn decode_op(r: &mut WireReader<'_>) -> Result<Op, XlaError> {
         }
         18 => Op::Opaque { opcode: r.read_str("opaque opcode")? },
         19 => Op::Iota { dim: r.read_u32()? as usize },
+        20 => {
+            let offset_dims = decode_usize_vec(r, "gather offset_dims")?;
+            let collapsed_slice_dims = decode_usize_vec(r, "gather collapsed_slice_dims")?;
+            let start_index_map = decode_usize_vec(r, "gather start_index_map")?;
+            let index_vector_dim = r.read_u32()? as usize;
+            let slice_rank = r.read_remaining_bounded_count(8, "gather slice_sizes")?;
+            let mut slice_sizes = Vec::with_capacity(slice_rank);
+            for _ in 0..slice_rank {
+                slice_sizes.push(r.read_u64()?);
+            }
+            Op::Gather(GatherDims {
+                offset_dims,
+                collapsed_slice_dims,
+                start_index_map,
+                index_vector_dim,
+                slice_sizes,
+            })
+        }
         tag => return Err(XlaError::Wire(format!("unknown Op tag {tag}"))),
     })
 }
@@ -5078,6 +5113,166 @@ mod tests {
                     .expect("use_cost_gate=true must admit profitable packed swiglu");
                 assert!(rep_good.estimated_saved_seconds > 0.0);
                 compile_rep(rep_good);
+            }
+
+            // 14. Typed `Op::Gather(GatherDims)` wire round-trip + Stage 5 `rime.gather_row`
+            //     recognition covering BOTH:
+            //     (a) Form B (`loop_reduce_fusion.35` MoE slot-sums pattern: `Concat([bf16, 0])`
+            //         gathered by flattened `s32[T*K]` proven non-negative via `Iota -> sort ->
+            //         Select`, reshaped `[T, K, D]`, widened, weighted, summed, narrowed to bf16),
+            //     (b) Form A (explicit two-sided `(idx >= 0) & (idx < N)` `Select`, composing in
+            //         Round 1 with `row_hook_fusion` `Add(initial) -> Convert(bf16)` into ONE
+            //         `rime.gather_row(has_initial=true, output_dtype="bf16")`), and
+            //     (c) negative controls: unconstrained `Parameter` indices in Form B (preserves
+            //         negative clamping) and `accurate=true` weighted gather (preserves mul+add).
+            {
+                let (rows, tokens, k, cols) = (1024u64, 512u64, 8u64, 256u64);
+                let tk = tokens * k;
+                let g1d = GatherDims {
+                    offset_dims: vec![1],
+                    collapsed_slice_dims: vec![0],
+                    start_index_map: vec![0],
+                    index_vector_dim: 1,
+                    slice_sizes: vec![1, cols],
+                };
+                // 14a. Form B (`Concat([rows, zeros])` + `Iota -> sort -> Select` non-neg `table`).
+                let mut gb = Graph::default();
+                let (_, x_rows) = gb.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                let (_, keys) = gb.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::S32, [tk])]);
+                let (_, keep) = gb.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Pred, [tk])]);
+                let (_, w_tk) = gb.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [tokens, k])]);
+                let (_, iota) = gb.push_node(Op::Iota { dim: 0 }, vec![], vec![Shape::new(FusionDtype::S32, [tk])]);
+                let (_, sorted) = gb.push_node(
+                    Op::Opaque { opcode: "sort".into() },
+                    vec![keys[0], iota[0]],
+                    vec![Shape::new(FusionDtype::S32, [tk]), Shape::new(FusionDtype::S32, [tk])],
+                );
+                let (_, sent_c) = gb.push_node(
+                    Op::Constant(ScalarConst::I64(rows as i64)),
+                    vec![],
+                    vec![Shape::new(FusionDtype::S32, [tk])],
+                );
+                let (_, tbl_1d) = gb.push_node(
+                    Op::Select,
+                    vec![keep[0], sorted[1], sent_c[0]],
+                    vec![Shape::new(FusionDtype::S32, [tk])],
+                );
+                let (_, z_pad) = gb.push_node(
+                    Op::Constant(ScalarConst::from_f32(0.0)),
+                    vec![],
+                    vec![Shape::new(FusionDtype::Bf16, [1, cols])],
+                );
+                let (cat_id, padded) = gb.push_node(
+                    Op::Concatenate { dim: 0 },
+                    vec![x_rows[0], z_pad[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [rows + 1, cols])],
+                );
+                let (_, g_flat) = gb.push_node(
+                    Op::Gather(g1d.clone()),
+                    vec![padded[0], tbl_1d[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [tk, cols])],
+                );
+                let (_, g_3d) = gb.push_node(Op::Reshape, vec![g_flat[0]], vec![Shape::new(FusionDtype::Bf16, [tokens, k, cols])]);
+                let (_, g_f32) = gb.push_node(Op::Convert, vec![g_3d[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, w_bcast) = gb.push_node(
+                    Op::Broadcast { dims: vec![0, 1] },
+                    vec![w_tk[0]],
+                    vec![Shape::new(FusionDtype::F32, [tokens, k, cols])],
+                );
+                let (_, prod) = gb.push_node(
+                    Op::Binary(BinaryOp::Mul),
+                    vec![g_f32[0], w_bcast[0]],
+                    vec![Shape::new(FusionDtype::F32, [tokens, k, cols])],
+                );
+                let (_, sum) = gb.push_node(
+                    Op::Reduce { dims: vec![1], kind: ReduceKind::Sum },
+                    vec![prod[0]],
+                    vec![Shape::new(FusionDtype::F32, [tokens, cols])],
+                );
+                let (_, out_bf) = gb.push_node(Op::Convert, vec![sum[0]], vec![Shape::new(FusionDtype::Bf16, [tokens, cols])]);
+                gb.outputs = vec![out_bf[0]];
+
+                // Verify RXGW wire round-trip of `Op::Gather(GatherDims)`.
+                let req_bytes = GraphRewriteRequest { target, options: opts.clone(), graph: gb.clone() }
+                    .encode()
+                    .expect("encode gather graph");
+                let req_rt = GraphRewriteRequest::decode(&req_bytes).expect("decode gather graph");
+                assert!(req_rt.graph.nodes.iter().any(|n| matches!(&n.op, Op::Gather(d) if d == &g1d)));
+
+                let plan_b = rewrite_graph_admitted(&req_rt.graph, target, &opts).unwrap();
+                assert_eq!(plan_b.replacements.len(), 1, "Form B must fold into 1 rime.gather_row: {plan_b:?}");
+                let rep_b = &plan_b.replacements[0];
+                assert_eq!(rep_b.composite_name, "rime.gather_row");
+                assert!(rep_b.replaced_nodes.contains(&cat_id), "private padded Concat must be absorbed");
+                assert!(rep_b.attrs.iter().any(|(k, v)| k == "routes" && *v == AttrVal::I64(8)));
+                assert!(rep_b.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+                let (_, _, compiled_b) = compile_rep(rep_b);
+                assert!(
+                    matches!(
+                        &compiled_b.launches[0].payload,
+                        crate::wire::CompiledKernelPayload::Ptx(ptx) if ptx.contains("ld.global.v4.b32")
+                    ),
+                    "compiled gather_row must emit predicated v4 PTX loads"
+                );
+
+                // Negative control: `accurate=true` must decline weighted FMA fusion.
+                let acc_opts = RewriteOptions { accurate: true, ..opts.clone() };
+                assert!(rewrite_graph_admitted(&gb, target, &acc_opts).unwrap().replacements.is_empty());
+
+                // Negative control: Form B with unconstrained Parameter index must NOT match.
+                let mut g_neg = Graph::default();
+                let (_, nr) = g_neg.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                let (_, ni) = g_neg.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::S32, [tk])]);
+                let (_, nz) = g_neg.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::Bf16, [1, cols])]);
+                let (_, np) = g_neg.push_node(Op::Concatenate { dim: 0 }, vec![nr[0], nz[0]], vec![Shape::new(FusionDtype::Bf16, [rows + 1, cols])]);
+                let (_, ng) = g_neg.push_node(Op::Gather(g1d), vec![np[0], ni[0]], vec![Shape::new(FusionDtype::Bf16, [tk, cols])]);
+                let (_, n3) = g_neg.push_node(Op::Reshape, vec![ng[0]], vec![Shape::new(FusionDtype::Bf16, [tokens, k, cols])]);
+                let (_, nf) = g_neg.push_node(Op::Convert, vec![n3[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, ns) = g_neg.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![nf[0]], vec![Shape::new(FusionDtype::F32, [tokens, cols])]);
+                g_neg.outputs = vec![ns[0]];
+                assert!(
+                    rewrite_graph_admitted(&g_neg, target, &opts).unwrap().replacements.is_empty(),
+                    "Form B must reject unconstrained S32 Parameter index to preserve negative clamping"
+                );
+
+                // 14b. Form A (two-sided `(idx >= 0) & (idx < rows)` `Select`) + residual `Add(init)`
+                //      -> `Convert(bf16)` composes across Round 0 + Round 1 into ONE `has_initial=true`.
+                let g2d = GatherDims {
+                    offset_dims: vec![2],
+                    collapsed_slice_dims: vec![0],
+                    start_index_map: vec![0],
+                    index_vector_dim: 2,
+                    slice_sizes: vec![1, cols],
+                };
+                let mut ga = Graph::default();
+                let (_, ar) = ga.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                let (_, ai) = ga.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                let (_, aw) = ga.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::F32, [tokens, k])]);
+                let (_, ainit) = ga.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::Bf16, [tokens, cols])]);
+                let (_, c0) = ga.push_node(Op::Constant(ScalarConst::I64(0)), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                let (_, cn) = ga.push_node(Op::Constant(ScalarConst::I64(rows as i64)), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                let (_, ge0) = ga.push_node(Op::Compare(CompareOp::Ge), vec![ai[0], c0[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k])]);
+                let (_, ltn) = ga.push_node(Op::Compare(CompareOp::Lt), vec![ai[0], cn[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k])]);
+                let (_, ok) = ga.push_node(Op::Binary(BinaryOp::And), vec![ge0[0], ltn[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k])]);
+                let (_, okb) = ga.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![ok[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k, cols])]);
+                let (_, ag) = ga.push_node(Op::Gather(g2d), vec![ar[0], ai[0]], vec![Shape::new(FusionDtype::Bf16, [tokens, k, cols])]);
+                let (_, agf) = ga.push_node(Op::Convert, vec![ag[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, zf) = ga.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, am) = ga.push_node(Op::Select, vec![okb[0], agf[0], zf[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, awb) = ga.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![aw[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, ap) = ga.push_node(Op::Binary(BinaryOp::Mul), vec![am[0], awb[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                let (_, asum) = ga.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![ap[0]], vec![Shape::new(FusionDtype::F32, [tokens, cols])]);
+                let (_, initf) = ga.push_node(Op::Convert, vec![ainit[0]], vec![Shape::new(FusionDtype::F32, [tokens, cols])]);
+                let (_, aadd) = ga.push_node(Op::Binary(BinaryOp::Add), vec![asum[0], initf[0]], vec![Shape::new(FusionDtype::F32, [tokens, cols])]);
+                let (_, aout) = ga.push_node(Op::Convert, vec![aadd[0]], vec![Shape::new(FusionDtype::Bf16, [tokens, cols])]);
+                ga.outputs = vec![aout[0]];
+                let plan_a = rewrite_graph_admitted(&ga, target, &opts).unwrap();
+                assert_eq!(plan_a.replacements.len(), 1, "Form A + residual must compose into 1 gather_row: {plan_a:?}");
+                let rep_a = &plan_a.replacements[0];
+                assert_eq!(rep_a.composite_name, "rime.gather_row");
+                assert!(rep_a.attrs.iter().any(|(k, v)| k == "has_initial" && *v == AttrVal::Bool(true)));
+                assert!(rep_a.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
+                compile_rep(rep_a);
             }
         }
     }

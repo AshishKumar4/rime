@@ -1122,6 +1122,7 @@ fn produces_fresh_writable_buffer(op: &Op) -> bool {
                 | Op::Dot(_)
                 | Op::Reduce { .. }
                 | Op::Iota { .. }
+                | Op::Gather(_)
         )
 }
 
