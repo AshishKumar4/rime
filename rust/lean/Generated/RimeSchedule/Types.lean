@@ -69,6 +69,7 @@ inductive ir.ScalarDType where
 | F8E4M3 : ir.ScalarDType
 | F8E5M2 : ir.ScalarDType
 | F4E2M1 : ir.ScalarDType
+| I8 : ir.ScalarDType
 | I32 : ir.ScalarDType
 | U32 : ir.ScalarDType
 | Bool : ir.ScalarDType
