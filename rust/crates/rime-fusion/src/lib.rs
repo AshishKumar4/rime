@@ -1677,31 +1677,33 @@ fn compose_templates_to_fixed_point(
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
     oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
+    seed_committed: Vec<CommittedRep>,
     locked_nodes: &HashSet<NodeId>,
     locked_tile_reps: &[Replacement],
     memo_admit: &dyn Fn(&Replacement) -> bool,
-) -> Vec<CommittedRep> {
+) -> Option<Vec<CommittedRep>> {
     let admit_group_r0 =
         |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
             memo_admit(prod) && deps.iter().all(memo_admit)
         };
-    let initial_dag = if locked_tile_reps.is_empty() {
+    let initial_dag = if seed_committed.is_empty() && locked_tile_reps.is_empty() {
         ContractedDag::new(graph)
     } else {
-        let locked_refs: Vec<&Replacement> = locked_tile_reps.iter().collect();
-        match ContractedDag::new(graph).try_commit_batch_detailed(graph, base_index, &locked_refs) {
-            Ok(dag) => dag,
-            Err(_) => return Vec::new(),
-        }
+        verify_composed_plan_with_extras(graph, base_index, &seed_committed, locked_tile_reps)?
     };
-    let (mut current_committed, _) = run_single_round(
+    let mut pre_claimed = locked_nodes.clone();
+    for cre in &seed_committed {
+        pre_claimed.extend(cre.rep.replaced_nodes.iter().copied());
+        pre_claimed.extend(cre.dead_views.iter().copied());
+    }
+    let (round0_new, _) = run_single_round(
         graph,
         base_index,
         target,
         options,
         oracle,
         true,
-        locked_nodes,
+        &pre_claimed,
         initial_dag,
         memo_admit,
         memo_admit,
@@ -1709,6 +1711,8 @@ fn compose_templates_to_fixed_point(
         &|_, _| {},
         memo_admit,
     );
+    let mut current_committed = seed_committed;
+    current_committed.extend(round0_new);
 
     type PendingGroupMeta = HashMap<RepStateKey, (Option<usize>, HashSet<ValueId>)>;
     if !current_committed.is_empty()
@@ -1942,7 +1946,7 @@ fn compose_templates_to_fixed_point(
             current_base_dag = next_dag;
         }
     }
-    current_committed
+    Some(current_committed)
 }
 
 /// Unified Stage 5 + Stage 6 entry point competing ALL template proposals (including structural
@@ -1979,10 +1983,12 @@ where
         target,
         options,
         oracle,
+        Vec::new(),
         &empty_claimed,
         &[],
         &memo_admit,
-    );
+    )
+    .unwrap_or_default();
 
     let (selected_tile_loops, selected_tile_reps, dropped_any) = compete_composed_with_tile_loops(
         graph,
@@ -1998,16 +2004,21 @@ where
             .iter()
             .flat_map(|r| r.replaced_nodes.iter().copied())
             .collect();
-        current_committed = compose_templates_to_fixed_point(
+        if let Some(recovered) = compose_templates_to_fixed_point(
             graph,
             &base_index,
             target,
             options,
             oracle,
+            current_committed.clone(),
             &locked_nodes,
             &selected_tile_reps,
             &memo_admit,
-        );
+        ) && verify_composed_plan_with_extras(graph, &base_index, &recovered, &selected_tile_reps)
+            .is_some()
+        {
+            current_committed = recovered;
+        }
     }
 
     let mut replacements: Vec<Replacement> =
@@ -5884,7 +5895,47 @@ mod tests {
         let vdag = verify_composed_plan_with_extras(&g, &idx, &committed, &[])
             .expect("verify_composed_plan_with_extras must accept {A, B, C}");
         assert!(vdag.super_ord[2] < vdag.super_ord[1] && vdag.super_ord[1] < vdag.super_ord[0]);
-        assert!(materialize_graph(&g, &committed, &vdag).is_some());
+        assert!(materialize_graph(&g, &committed, &[], &vdag).is_some());
+
+        // Recovery around locked cyclic TileLoops `{A, B}`:
+        // - Without surviving cycle-breaker `C`, `compose_templates_to_fixed_point` returns `None`
+        //   instead of an invalid empty plan.
+        // - Seeded with surviving cycle-breaker `C`, `{A, B, C}` remains verified acyclic and `C`
+        //   is preserved intact.
+        let locked_tiles = vec![committed[0].rep.clone(), committed[1].rep.clone()];
+        let locked_nodes: HashSet<NodeId> =
+            locked_tiles.iter().flat_map(|r| r.replaced_nodes.iter().copied()).collect();
+        let opts = RewriteOptions::default();
+        assert!(
+            compose_templates_to_fixed_point(
+                &g,
+                &idx,
+                sm103_facts(),
+                &opts,
+                None,
+                Vec::new(),
+                &locked_nodes,
+                &locked_tiles,
+                &|_| true,
+            )
+            .is_none(),
+            "cyclic locked tiles without surviving breaker must return None"
+        );
+        let recovered = compose_templates_to_fixed_point(
+            &g,
+            &idx,
+            sm103_facts(),
+            &opts,
+            None,
+            vec![committed[2].clone()],
+            &locked_nodes,
+            &locked_tiles,
+            &|_| true,
+        )
+        .expect("seeded cycle-breaker C must keep {A, B, C} valid");
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].rep.anchor, committed[2].rep.anchor);
+        assert!(verify_composed_plan_with_extras(&g, &idx, &recovered, &locked_tiles).is_some());
     }
 
     #[test]

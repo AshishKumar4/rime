@@ -12,8 +12,6 @@ use super::sort::SHARED;
 use super::write::{Body, WARP};
 use super::{BLOCK, Binary, CUDA_MAX_GRID_X, Loops, LoopsError, Node, Parallelism, Part, Ty};
 
-/// Register file size per SM in 32-bit registers across supported CUDA architectures (`sm_80..sm_121a`).
-const SM_REGISTERS: u64 = 65_536;
 /// Fixed per-thread 32-bit registers reserved for grid-stride loop counter, addresses, warp shuffle,
 /// and SMEM staging alongside the per-bin accumulators.
 const BASE_THREAD_REGS: u64 = 24;
@@ -74,21 +72,28 @@ pub(super) fn plan(
 
     let warps = BLOCK / WARP;
     let sms = u64::from(device.multiprocessors().max(1));
-    let resident_ctas_per_sm = (device.resident / BLOCK / sms).max(1);
+    let resident_ctas_per_sm = (device.resident / BLOCK / sms)
+        .min(u64::from(device.resident_blocks().max(1)))
+        .max(1);
     let min_ctas_per_sm = resident_ctas_per_sm.div_ceil(2);
 
-    // Derive register & SMEM occupancy from SM register file and shared-memory capacity.
-    let regs_per_thread = bins.checked_add(BASE_THREAD_REGS)?.checked_next_multiple_of(REG_GRANULARITY)?;
-    if regs_per_thread > 255 {
+    // Derive register & per-SM shared-memory occupancy directly from `NvidiaTargetFacts` threaded
+    // through `Parallelism` (`block_registers`, `thread_registers`, `smem_per_sm`,
+    // `reserved_smem_per_cta`, and per-CTA opt-in `max_smem_bytes`).
+    let regs_per_thread = bins
+        .checked_add(BASE_THREAD_REGS)?
+        .checked_next_multiple_of(REG_GRANULARITY)?;
+    if regs_per_thread > u64::from(device.thread_registers()) {
         return None;
     }
-    let reg_ctas = SM_REGISTERS / regs_per_thread.checked_mul(BLOCK)?;
+    let cta_regs = regs_per_thread.checked_mul(BLOCK)?;
+    let reg_ctas = u64::from(device.block_registers()) / cta_regs;
     let smem_bytes = warps.checked_mul(bins)?.checked_mul(4)?.checked_next_multiple_of(16)?;
-    let max_smem = u64::from(device.max_smem_bytes());
-    if smem_bytes == 0 || smem_bytes > max_smem {
+    if smem_bytes == 0 || smem_bytes > u64::from(device.max_smem_bytes()) {
         return None;
     }
-    let smem_ctas = max_smem / smem_bytes;
+    let smem_per_cta = smem_bytes.checked_add(u64::from(device.reserved_smem_per_cta()))?;
+    let smem_ctas = u64::from(device.smem_per_sm()) / smem_per_cta;
     let ctas_per_sm = resident_ctas_per_sm.min(reg_ctas).min(smem_ctas);
     if ctas_per_sm < min_ctas_per_sm {
         return None;
@@ -150,7 +155,7 @@ impl<'a> Body<'a> {
                 left = self.index_op("div", &[&left, &extent]);
             }
         }
-        self.push_known();
+        self.push_scope();
         let val = self.node(store.of, 0);
         let bin_wide = self.index_is_wide(&store.at);
         let bin = self.index_in(&store.at, 0, bin_wide);
@@ -164,7 +169,7 @@ impl<'a> Body<'a> {
             }
             self.out.put(format!("@{hit} add.u32 {acc}, {acc}, {val};"));
         }
-        self.pop_known();
+        self.pop_scope();
         self.out.put(format!("add.u{bits} {idx}, {idx}, {stride};"));
         self.out.put(format!("bra {again};"));
         self.out.put(format!("{done_loop}:"));

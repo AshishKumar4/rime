@@ -7393,22 +7393,38 @@ fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
     let out3 = numbers::launch(&k3, &hist_args, vec![to_bytes(&init3), to_bytes(&idx3), to_bytes(&upd3)])
         .expect("emulate multi-turn 3-bin histogram");
     assert_eq!(from_bytes(&out3.buffers[0]), want3);
-    // Verify multi-turn execution AND per-CTA commit reduction: `again` runs 8 CTA-iterations
-    // (3 active turns + 1 exit per CTA across 2 CTAs), while `commit` runs at most 2 times (once
-    // per CTA for bin 0) instead of hundreds of direct global atomics.
-    let hits: Vec<usize> = out3.label_hits.values().copied().collect();
+    // Verify multi-turn execution AND exact per-CTA commit reduction by inspecting the typed
+    // `PtxStmt::Label` immediately preceding `PtxInst::RedGlobal` (zero label-name guessing):
+    // `again` runs 8 CTA-iterations (3 active turns + 1 exit per CTA across 2 CTAs), while the
+    // actual `RedGlobal` commit block runs exactly 2 times (1 per CTA for bin 0) instead of
+    // hundreds of direct global atomics.
+    let commit_label = {
+        let mut cur_label: Option<String> = None;
+        let mut found: Option<String> = None;
+        for stmt in k3.module.kernels[0].body.stmts().expect("parse histogram PTX") {
+            match stmt {
+                PtxStmt::Label(lbl) => cur_label = Some(lbl.clone()),
+                PtxStmt::Op { inst: PtxInst::RedGlobal { .. }, .. } => {
+                    found = cur_label.clone();
+                    break;
+                }
+                _ => {}
+            }
+        }
+        found.expect("histogram must emit a labeled RedGlobal commit block")
+    };
     assert!(
-        hits.iter().any(|&h| h >= 8),
+        out3.label_hits.values().any(|&h| h >= 8),
         "odd count 1,357 > stride 512 must execute multi-turn grid-stride loop: {:?}",
         out3.label_hits
     );
-    let commit_hits = out3.label_hits.values().copied().min().unwrap_or(usize::MAX);
-    assert!(
-        commit_hits <= 2,
-        "CTA histogram must reduce bin-0 global commits to <= 2 (1 per CTA), got {:?}",
+    assert_eq!(
+        out3.label_hits.get(&commit_label).copied(),
+        Some(2),
+        "CTA histogram must commit bin 0 exactly once per CTA (2 commits for 2 CTAs), got {:?}",
         out3.label_hits
     );
-    // When bin 0 receives zero updates, `total != 0` skips bin 0's global atomic completely.
+    // When bin 0 receives zero updates, `total != 0` skips the `RedGlobal` commit block completely.
     let idx_no_b0: Vec<i32> = (0..n_odd as usize)
         .map(|i| if i % 5 == 0 { -2 } else { 1 + (i % 2) as i32 })
         .collect();
@@ -7422,11 +7438,10 @@ fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
         .expect("emulate untouched-bin-0 histogram");
     assert_eq!(from_bytes(&out_no_b0.buffers[0]), want_no_b0);
     assert_eq!(
-        out_no_b0.label_hits.values().copied().min(),
+        out_no_b0.label_hits.get(&commit_label).copied(),
         Some(0),
-        "untouched bin 0 must skip its per-CTA commit label entirely: {:?} vs {:?}",
-        out_no_b0.label_hits,
-        out3.label_hits
+        "untouched bin 0 must execute 0 RedGlobal commits at {commit_label}: {:?}",
+        out_no_b0.label_hits
     );
 
     // 2. Formerly excluded 12-bin histogram (`bins = 12`, odd `n = 4,117`) admitted by occupancy physics.

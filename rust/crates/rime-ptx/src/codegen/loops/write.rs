@@ -1529,14 +1529,6 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
-    pub(super) fn push_known(&mut self) {
-        self.known.push(HashMap::new());
-    }
-
-    pub(super) fn pop_known(&mut self) {
-        self.known.pop();
-    }
-
     /// Writes what thread number `step` of a part does, which goes on at `end`.
     fn part_code(
         &mut self,
