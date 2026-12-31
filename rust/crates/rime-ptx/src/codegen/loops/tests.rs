@@ -7485,15 +7485,19 @@ fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
 #[test]
 fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics() {
     use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
-    let places = [2i32, 0, 2, -1, 4, 5, 2, i32::MIN];
-    let starts: Vec<u8> = places.iter().flat_map(|p| p.to_le_bytes()).collect();
     for (ty, want_x2, want_s) in [
         (Ty::Bf16, RedOp::AddBf16x2, RedOp::AddBf16),
         (Ty::F16, RedOp::AddF16x2, RedOp::AddF16),
     ] {
-        // Test 16B (`v4.{bf16,f16}x2`), 8B (`v2`), 4B (`x2`), and odd scalar tail (`.bf16`/`.f16`).
-        for (width, expect_vec_len) in [(16u64, Some(4usize)), (4, Some(2)), (2, Some(1)), (3, None)] {
-            let loops = scattered(ty, (5, width), 8, Some(Binary::Add));
+        // Test 16B (`v4.{bf16,f16}x2`), 8B (`v2`), 4B (`x2`), and odd scalar tail (`.bf16`/`.f16`),
+        // with `count * width > BLOCK (256)` so non-folding vectorization engages cleanly.
+        for (width, count, expect_vec_len) in [
+            (16u64, 32u64, Some(4usize)),
+            (4, 128, Some(2)),
+            (2, 256, Some(1)),
+            (3, 128, None),
+        ] {
+            let loops = scattered(ty, (5, width), count, Some(Binary::Add));
             // Ampere lacks native BF16/F16 `red.global.add.noftz` and must reject before emission.
             assert!(emit(&loops, TargetSm::Sm86).is_err(), "{ty:?} w={width} must decline on sm_86");
             for sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
@@ -7509,11 +7513,22 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
                 };
                 assert!(has_expected, "{ty:?} w={width} {sm:?}: missing expected half RedGlobal in PTX");
                 if sm == TargetSm::Sm103a {
+                    let places: Vec<i32> = (0..count as usize)
+                        .map(|i| match i % 8 {
+                            0 | 2 | 6 => 2,
+                            1 => 0,
+                            3 => -1,
+                            4 => 4,
+                            5 => 5,
+                            _ => i32::MIN,
+                        })
+                        .collect();
+                    let starts: Vec<u8> = places.iter().flat_map(|p| p.to_le_bytes()).collect();
                     let encode = |v: f32| -> u16 {
                         if ty == Ty::Bf16 {
                             (v.to_bits() >> 16) as u16
                         } else {
-                            // Exact dyadic values (`0.25 * k`): convert via `reduced` from 0.
+                            // Exact dyadic values (`0.25 * k`).
                             let bits = v.to_bits();
                             let sign = ((bits >> 16) & 0x8000) as u16;
                             let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
@@ -7525,7 +7540,7 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
                         (0..n).flat_map(|i| encode((((i as i32 + off) % 7) - 3) as f32 * 0.25).to_le_bytes()).collect()
                     };
                     let into = mk(5 * width, 0);
-                    let updates = mk(8 * width, 3);
+                    let updates = mk(count * width, 3);
                     let mut want = into.clone();
                     for (nth, &place) in places.iter().enumerate() {
                         if !(0..5).contains(&place) {
@@ -7546,7 +7561,7 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
                         ("in2", Argument::Buffer { buffer: 2, first: 0 }),
                         ("out0", Argument::Buffer { buffer: 0, first: 0 }),
                     ];
-                    let out = numbers::launch(&kernel, &args, vec![into, starts.clone(), updates])
+                    let out = numbers::launch(&kernel, &args, vec![into, starts, updates])
                         .expect("emulate half RedGlobal");
                     assert_eq!(out.buffers[0], want, "{ty:?} w={width} numerical mismatch");
                 }
