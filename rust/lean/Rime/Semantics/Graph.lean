@@ -353,7 +353,7 @@ theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
         | cons _ _ => rfl
       have hinit_ne : init ≠ [] := by
         intro heq; subst heq; exact h0 rfl
-      have hprev_eq : (init ++ [last])[init.length - 1]'(by simp; omega) =
+      have hprev_eq : (init ++ [last])[init.length - 1]'(by simp) =
           init.getLast hinit_ne := by
         rw [List.getElem_append_left (by omega), List.getLast_eq_getElem]
       rw [hprev_eq]
