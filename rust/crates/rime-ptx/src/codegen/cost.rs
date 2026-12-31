@@ -39,6 +39,7 @@ use crate::codegen::gemm::plan::{
     RawOperand, gemm_stage_trailer_bytes, stages_rows,
     gemv_registers, gemv_resident, weight_only_codes, weight_only_warps, weight_only_cta_occupancy,
 };
+use crate::codegen::gemm::specialized::{BatchedGemmSpec, SyrkSpec};
 use crate::codegen::gemm::staging::{
     fragment_read_group_hoist, fragment_read_is_fixed, fragment_read_scaled_e2m1,
     settle_packed_items, settle_packed_plan, settle_threads_for, stage_atom_bytes,
@@ -3786,6 +3787,274 @@ impl GemmPlanRequest {
             ..self
         }
     }
+}
+
+/// Whether an architecture defers plain unhooked BF16 dense products to XLA's native reference
+/// library (`cuBLASLt`) when no fusion or specialized layout justifies Rime's kernel.
+pub const fn is_plain_bf16_dense_deferred_target(target_sm: rime_facts::TargetSm) -> bool {
+    matches!(
+        target_sm,
+        rime_facts::TargetSm::Sm80
+            | rime_facts::TargetSm::Sm86
+            | rime_facts::TargetSm::Sm90a
+            | rime_facts::TargetSm::Sm100a
+            | rime_facts::TargetSm::Sm103a
+    )
+}
+
+/// Whether an unhooked dense BF16 request defers to the native reference library on `facts`.
+/// On `sm_103a`, large compute-bound BF16-output training products (`M >= 2048, N >= 1024, K >= 1024`)
+/// stay on Rime's faster 2-CTA persistent schedule; on `sm_90a`, skinny (`M <= 128`) products stay on
+/// Rime while medium/large (`M > 128`) products defer to cuBLASLt until Hopper WGMMA reaches parity.
+pub const fn is_plain_bf16_dense_deferred_request(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    let sm103_large_bf16_on_rime = matches!(facts.target_sm, rime_facts::TargetSm::Sm103a)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.output_dtype, GemmOutputDType::Bf16)
+        && req.m >= 2048
+        && req.n >= 1024
+        && req.k >= 1024;
+    let sm90_skinny_bf16_on_rime = matches!(facts.target_sm, rime_facts::TargetSm::Sm90a)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && req.m <= 128;
+    is_plain_bf16_dense_deferred_target(facts.target_sm)
+        && !sm103_large_bf16_on_rime
+        && !sm90_skinny_bf16_on_rime
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.dtype, MmaDType::Bf16)
+        && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.accumulate
+        && req.persistent
+        && !req.uses_clc
+        && !req.uses_pdl
+        && req.requested_tile_m == 0
+        && req.requested_tile_n == 0
+        && req.requested_tile_k == 0
+        && req.requested_stages == 0
+        && req.requested_splits <= 1
+}
+
+/// Whether an unscaled Hopper (`sm_90a`) compute-bound (`M >= 2048, N >= 1024, K >= 1024`) BF16
+/// dense GEMM (plain, SwiGLU, or hooked) defers to cuBLASLt + elementwise decomposition instead of
+/// Hopper WGMMA. Decode/small/bandwidth-bound shapes, grouped MoE, block-scaled quantized products,
+/// accumulated/pinned/PDL/CLC launches, and Blackwell (`sm_103a`) stay on Rime.
+pub const fn defers_hopper_bf16_dense_compute(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    matches!(facts.target_sm, rime_facts::TargetSm::Sm90a)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.dtype, MmaDType::Bf16)
+        && matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.accumulate
+        && req.m >= 2048
+        && req.n >= 1024
+        && req.k >= 1024
+        && req.persistent
+        && !req.uses_clc
+        && !req.uses_pdl
+        && req.requested_tile_m == 0
+        && req.requested_tile_n == 0
+        && req.requested_tile_k == 0
+        && req.requested_stages == 0
+        && req.requested_splits <= 1
+}
+
+/// Whether Stage-5 fusion (`product_fusion`, `rms_split_fusion`, `boundary_fusion`) should leave
+/// this BF16 dense product on the native reference library (cuBLASLt) rather than capturing it into
+/// a hooked Rime BF16 dense GEMM.
+pub const fn defers_hooked_bf16_dense_fusion(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    is_plain_bf16_dense_deferred_request(req, facts) && defers_hopper_bf16_dense_compute(req, facts)
+}
+
+/// Whether a compute-bound plain/residual-add BF16 3D batched GEMM (`rime.batched_gemm`) on
+/// Hopper (`sm_90a`) should defer to XLA's native strided batched `cuBLASLt` instead of Hopper
+/// `rime_bgemm`, while small Hopper batched products (`M/N/K < 256`), non-linear epilogues, and
+/// Blackwell (`sm_103a`) stay on Rime.
+pub const fn defers_hopper_bf16_batched_gemm(
+    spec: &BatchedGemmSpec,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    matches!(facts.target_sm, rime_facts::TargetSm::Sm90a)
+        && matches!(spec.dtype, MmaDType::Bf16)
+        && matches!(spec.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+        && matches!(spec.epilogue, GemmEpilogue::Plain | GemmEpilogue::ResidualAdd)
+        && !spec.uses_pdl
+        && spec.m >= 256
+        && spec.n >= 256
+        && spec.k >= 256
+}
+
+/// Whether a compute-bound BF16 symmetric rank-k update (`rime.syrk`, `A @ A^T` / `A^T @ A`) on
+/// Hopper (`sm_90a`) should defer to XLA's native `cuBLASLt` strided batched GEMM instead of
+/// Hopper's 64x64 non-WGMMA `rime_syrk` kernel, while small Hopper products (`M/K < 256`) and
+/// Blackwell (`sm_103a`) stay on Rime.
+pub const fn defers_hopper_bf16_syrk(
+    spec: &SyrkSpec,
+    facts: &NvidiaTargetFacts,
+) -> bool {
+    matches!(facts.target_sm, rime_facts::TargetSm::Sm90a)
+        && matches!(spec.dtype, MmaDType::Bf16)
+        && matches!(spec.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
+        && !spec.uses_pdl
+        && spec.m >= 256
+        && spec.k >= 256
+}
+
+/// Hardware-derived reference runtime in seconds for a plain, unhooked BF16 dense product on a
+/// deferred architecture (`is_plain_bf16_dense_deferred_target`): prices compulsory DRAM traffic,
+/// `2 * M * N * K` 16-bit tensor-core FLOPs, and wave-saturated launch overhead from `rime-facts`
+/// so fusion gates compare hooked Rime kernels honestly against the unfused reference path.
+fn plain_bf16_dense_reference_seconds(
+    req: &GemmPlanRequest,
+    facts: &NvidiaTargetFacts,
+) -> Option<f64> {
+    if !is_plain_bf16_dense_deferred_request(req, facts) {
+        return None;
+    }
+    let m = f64::from(req.m);
+    let n = f64::from(req.n);
+    let k = f64::from(req.k);
+    let flops = 2.0 * m * n * k;
+    let out_eb = f64::from(req.output_dtype.element_bytes());
+    let base_bytes = 2.0 * (m * k + n * k) + out_eb * (m * n);
+    let mut work = products_of(MmaDType::Bf16, flops)?;
+    work.device_bytes = base_bytes;
+    work.l2_bytes = base_bytes;
+    work.kernels = 1.0;
+    let target = priced_target(facts).ok()?;
+    let sms = i64::from(facts.multiprocessors.max(1));
+    let drain_s = target.spec().product_latency().map_or(0.0, |(fixed, _)| fixed);
+    let mbarrier_s = sku_of(facts.target_sm)
+        .and_then(rime_facts::catalog::pinned_facts_for)
+        .and_then(|p| p.sync_mbarrier_latency)
+        .zip(target.spec().loaded_clock_hz().filter(|&c| c > 0.0))
+        .map_or(0.0, |(cyc, clk)| f64::from(cyc) / clk);
+    let k_steps = req.k.div_ceil(64).max(1);
+    let mut best_s = f64::INFINITY;
+    for &(tile_m, tile_n) in &[(64u32, 128u32), (128, 128), (128, 256), (256, 256)] {
+        if (tile_m < 128 && req.m > 64)
+            || (tile_m > 128 && req.m < 256)
+            || (tile_n > 128 && req.n < 256)
+        {
+            continue;
+        }
+        let tiles = i64::from(req.m.div_ceil(tile_m).saturating_mul(req.n.div_ceil(tile_n)).max(1));
+        let waves = ((tiles + sms - 1) / sms).max(1) as f64;
+        let ring_floor_s = drain_s + f64::from(k_steps) * mbarrier_s * waves;
+        let direct_s = launch_seconds(&work, tiles, &target, 1, 8.0, None) + ring_floor_s;
+        if direct_s.is_finite() {
+            best_s = best_s.min(direct_s);
+        }
+        if tiles < sms && req.k >= 512 {
+            let max_splits = i64::from(req.k / 256).max(1);
+            let splits = (sms / tiles).max(1).min(max_splits);
+            if splits > 1 {
+                // Split-K / Stream-K fills idle SMs; when the partial accumulator workspace fits
+                // well inside L2 on Blackwell, native cuBLASLt completes the reduction in-place in
+                // a single launch without an HBM partial round-trip.
+                let partial_bytes = (splits as f64) * m * n * 4.0;
+                let reduce_bytes = 2.0 * partial_bytes;
+                let l2_cap = target.spec().l2_bytes.unwrap_or(0) as f64;
+                let l2_resident_stream_k = matches!(
+                    facts.target_sm,
+                    rime_facts::TargetSm::Sm100a | rime_facts::TargetSm::Sm103a
+                ) && l2_cap > 0.0
+                    && partial_bytes <= l2_cap * 0.5;
+                let mut split_work = work.clone();
+                split_work.device_bytes = if l2_resident_stream_k {
+                    base_bytes
+                } else {
+                    base_bytes + reduce_bytes
+                };
+                split_work.l2_bytes = base_bytes + reduce_bytes;
+                split_work.kernels = if l2_resident_stream_k { 1.0 } else { 2.0 };
+                let split_steps = k_steps.div_ceil(u32::try_from(splits).unwrap_or(1));
+                let split_floor_s = drain_s + f64::from(split_steps) * mbarrier_s;
+                let split_s = launch_seconds(&split_work, tiles * splits, &target, 1, 8.0, None) + split_floor_s;
+                if split_s.is_finite() {
+                    best_s = best_s.min(split_s);
+                }
+            }
+        }
+    }
+    best_s.is_finite().then_some(best_s)
+}
+
+/// Effective unfused runtime in seconds for a bare product baseline: calls
+/// [`gemm_product_seconds_mode`] and, whenever the underlying unhooked dense matmul qualifies as a
+/// plain BF16 dense product deferred to the native reference library (including when an epilogue
+/// hook is already attached, e.g. dual-output cast before `rms_split_fusion`), bounds the baseline
+/// by `reference_roofline (+ unfused epilogue)` so fusion gates never capture a slower hooked Rime
+/// kernel by overpricing the unfused path.
+pub fn bare_dense_product_seconds_mode(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    epilogue_scales: crate::codegen::gemm::epilogue::GemmEpilogueScales,
+    mode: PairMode,
+) -> Result<Option<f64>, GemmPlanError> {
+    let rime_s = gemm_product_seconds_mode(
+        req,
+        plan,
+        facts,
+        b_kn,
+        hooks,
+        epilogue_scales,
+        mode,
+    )?;
+    if hooks.a.is_none()
+        && hooks.b.is_none()
+        && !epilogue_scales.any()
+    {
+        if hooks.epilogue.is_none() {
+            if let Some(ref_s) = plain_bf16_dense_reference_seconds(req, facts) {
+                return Ok(rime_s.map(|r| r.min(ref_s)).or(Some(ref_s)));
+            }
+        } else if let Some(ep_prog) = hooks.epilogue
+            && !req.output_dtype.is_block_quant()
+        {
+            let plain_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                ..*req
+            };
+            if let Some(ref_s) = plain_bf16_dense_reference_seconds(&plain_req, facts)
+                && let Ok(target) = priced_target(facts)
+                && let Some(rate) = target.spec().memory_rate().filter(|&r| r > 0.0)
+            {
+                let m = f64::from(req.m);
+                let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
+                let mut ep_bytes = m * f64::from(req.n) * 2.0
+                    + side_footprint_bytes(ep_prog, [req.m, out_n], 1) as f64;
+                for made in ep_prog.outputs() {
+                    let written = made.summed.map_or(out_n, |span| out_n.div_ceil(span.into()));
+                    ep_bytes += m * f64::from(written) * f64::from(made.dtype.bytes());
+                }
+                let pinned_gap = sku_of(facts.target_sm)
+                    .and_then(rime_facts::catalog::pinned_facts_for)
+                    .and_then(|p| p.launch_kernel_gap_ps)
+                    .map_or(0.0, |ps| (ps as f64) * 1e-12);
+                let launch = target
+                    .spec()
+                    .fixed_seconds()
+                    .or_else(|| target.spec().launch_seconds())
+                    .unwrap_or(pinned_gap);
+                let unfused_s = ref_s + launch + ep_bytes / rate;
+                return Ok(rime_s.map(|r| r.min(unfused_s)).or(Some(unfused_s)));
+            }
+        }
+    }
+    Ok(rime_s)
 }
 
 /// The product as launched. A split pair either clears its `[M, N]` FP32 scratch and atomically
@@ -16997,6 +17266,59 @@ mod tests {
             ..request(128, u32::MAX - 15, 128)
         };
         let _ = cheapest_gemm_request_for_layout(near_max_n, &b300, (false, 1), GemmReads::NONE, |_, _| Ok(()));
+
+        // 7b. Deferred plain BF16 dense baseline (`bare_dense_product_seconds_mode`) prices
+        //     B300 and Hopper `M > 128` (`512x2304x2304`) against the hardware/cuBLASLt reference
+        //     floor (<= Rime bare), while non-deferred skinny Hopper (`M <= 128`) stays on Rime bare.
+        {
+            let def_req = GemmPlanRequest {
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                ..request(512, 2304, 2304)
+            };
+            let def_plan = crate::codegen::gemm::plan::derive_gemm_plan(def_req, b300).unwrap();
+            let rime_bare = gemm_product_seconds_mode(
+                &def_req, &def_plan, &b300, false, Hooks::default(), Default::default(), PairMode::Whole,
+            )
+            .unwrap()
+            .unwrap();
+            let eff_bare = bare_dense_product_seconds_mode(
+                &def_req, &def_plan, &b300, false, Hooks::default(), Default::default(), PairMode::Whole,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                eff_bare <= rime_bare && eff_bare > 0.0 && eff_bare < 15e-6,
+                "got eff_bare={eff_bare:.3e} rime_bare={rime_bare:.3e}"
+            );
+            let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
+            let h100_plan = crate::codegen::gemm::plan::derive_gemm_plan(def_req, h100).unwrap();
+            let h100_rime = gemm_product_seconds_mode(
+                &def_req, &h100_plan, &h100, false, Hooks::default(), Default::default(), PairMode::Whole,
+            )
+            .unwrap()
+            .unwrap();
+            let h100_eff = bare_dense_product_seconds_mode(
+                &def_req, &h100_plan, &h100, false, Hooks::default(), Default::default(), PairMode::Whole,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(
+                h100_eff < h100_rime && h100_eff > 0.0,
+                "Hopper M>128 must price against cuBLASLt floor: eff={h100_eff:.3e} rime={h100_rime:.3e}"
+            );
+            let h100_skinny_req = GemmPlanRequest { m: 128, ..def_req };
+            let h100_skinny_plan = crate::codegen::gemm::plan::derive_gemm_plan(h100_skinny_req, h100).unwrap();
+            assert_eq!(
+                bare_dense_product_seconds_mode(
+                    &h100_skinny_req, &h100_skinny_plan, &h100, false, Hooks::default(), Default::default(), PairMode::Whole,
+                ).unwrap(),
+                gemm_product_seconds_mode(
+                    &h100_skinny_req, &h100_skinny_plan, &h100, false, Hooks::default(), Default::default(), PairMode::Whole,
+                ).unwrap(),
+            );
+        }
 
         // 8. Grouped bank tile selection on skinny M/G=4 (`128` experts, `512` gathered rows):
         //    - B300 BF16 KN (`gather4` + TMA W) keeps wide 3-wave `(64, 256, 64, s5)` over 6-wave

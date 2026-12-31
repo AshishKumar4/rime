@@ -353,41 +353,34 @@ impl Stage4GemmPlan {
     /// Table of deferred architectures (each entry retires once native measurements match or beat
     /// the reference):
     /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
-    /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes where wide 2-WG WGMMA tiles (`128×192`)
-    ///   can populate at least a quarter of the GPU's SMs (`ceil(M/128) * ceil(N/192) >= sms / 4`)
-    ///   yet the planned launch splits K (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N
-    ///   WGMMA (`lp.warpgroups < 2` or `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the
-    ///   final wave on the selected tile. Narrow-N shapes below that wide-grid floor stay on Rime's
-    ///   single-kernel narrow-N WGMMA (avoiding XLA's two-kernel split-K fallback).
+    /// - `Sm90a` (H100): medium/large (`M > 128`) BF16 dense GEMMs, single-group whole TGMMs, and
+    ///   compute-bound (`M >= 2048, N >= 1024, K >= 1024`) hooked/SwiGLU dense BF16 composites
+    ///   (skinny `M <= 128` stays on Rime; `explicit=true` overrides).
+    /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16 (except large
+    ///   BF16-output `M >= 2048, N >= 1024, K >= 1024` on B300).
     fn is_plain_bf16_dense_deferred_to_reference(
         &self,
-        launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+        _launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+        whole: bool,
     ) -> bool {
-        let arch_deferred = match self.target_sm {
-            TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
-            TargetSm::Sm90a => launch.is_some_and(|lp| {
-                let sms = u64::from(self.sm_count.max(1));
-                let m_tiles = u64::from(self.req.m.div_ceil(lp.tile_m));
-                let n_tiles = u64::from(self.req.n.div_ceil(lp.tile_n));
-                let out_tiles = m_tiles
-                    .saturating_mul(n_tiles)
-                    .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
-                let waves = out_tiles.div_ceil(sms).max(1);
-                let wide_ctas = u64::from(self.req.m.div_ceil(128))
-                    .saturating_mul(u64::from(self.req.n.div_ceil(192)));
-                self.req.m > 128
-                    && wide_ctas.saturating_mul(4) >= sms
-                    && (lp.splits > 1
-                        || lp.warpgroups < 2
-                        || lp.tile_n < 192
-                        || (m_tiles == 1 && lp.tile_n < 256)
-                        || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
-            }),
-            _ => false,
+        let Ok(facts) = device_facts(self.target_sm, self.max_smem_bytes, self.sm_count) else {
+            return false;
         };
-        arch_deferred
-            && matches!(self.req.kind, GemmKernelKind::Dense)
+        if !self.epilogue_scales.any()
+            && rime_ptx::codegen::cost::defers_hopper_bf16_dense_compute(&self.req, &facts)
+        {
+            return true;
+        }
+        if matches!(self.req.kind, GemmKernelKind::Dense) {
+            return !self.computes_more_than_its_product()
+                && self.b_parts == 1
+                && rime_ptx::codegen::cost::is_plain_bf16_dense_deferred_request(&self.req, &facts);
+        }
+        matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
+            && whole
+            && self.req.groups == 1
+            && matches!(self.req.gather_mode, GemmGatherMode::None)
+            && rime_ptx::codegen::cost::is_plain_bf16_dense_deferred_target(self.target_sm)
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
             && !self.computes_more_than_its_product()
@@ -1263,6 +1256,7 @@ fn parse_gemv_gather_mode(
 struct BuiltGemmPlan {
     plan: Stage4GemmPlan,
     explicit: bool,
+    whole: bool,
     inplace_side: Option<u32>,
 }
 
@@ -1302,8 +1296,13 @@ fn build_gemm_plan(
     }
 
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
-    let explicit = if matches!(kind, GemmKernelKind::Dense) {
+    let explicit = if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm) {
         attrs.take_bool("explicit", false)?
+    } else {
+        false
+    };
+    let whole = if matches!(kind, GemmKernelKind::GroupedTgmm) {
+        attrs.take_bool("whole", false)?
     } else {
         false
     };
@@ -2338,7 +2337,7 @@ fn build_gemm_plan(
     if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-    Ok(Ok(BuiltGemmPlan { plan, explicit, inplace_side }))
+    Ok(Ok(BuiltGemmPlan { plan, explicit, whole, inplace_side }))
 }
 
 /// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
@@ -2368,7 +2367,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let BuiltGemmPlan { plan, explicit, inplace_side } = match build_gemm_plan(req, target_sm, results_optional)? {
+    let BuiltGemmPlan { plan, explicit, whole, inplace_side } = match build_gemm_plan(req, target_sm, results_optional)? {
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
@@ -2378,7 +2377,7 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         && planned
             .gemm_price
             .as_deref()
-            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch));
+            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch, whole));
     // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
     if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
         return Ok(PlanResult::reference(format!(
@@ -3296,25 +3295,26 @@ mod tests {
         // standalone PJRT plans always stay on Rime.
         let a10 = target(8, 6, false, 101_376, 72, 1);
         let b200 = target(10, 0, true, 232_448, 148, 8);
-        for (label, dev, m, n, k, want_accept) in [
-            ("sm_80", a100, 256u64, 256u64, 512u64, false),
-            ("sm_86", a10, 256, 256, 512, false),
-            ("sm_100a", b200, 256, 256, 512, false),
-            ("sm_103a_small", b300, 256, 256, 512, false),
-            ("sm_103a_large", b300, 4096, 4096, 4096, false),
-            ("sm_90a_skinny", h100, 128, 4096, 512, true),
-            ("sm_90a_narrow_n_512", h100, 512, 512, 4096, true),
-            ("sm_90a_narrow_n_1024", h100, 1024, 512, 4096, true),
-            ("sm_90a_filled", h100, 4096, 4096, 4096, true),
-            ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288, false),
-            ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096, false),
-            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false),
-            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false),
+        for (label, dev, m, n, k, accept_bf16, accept_f32) in [
+            ("sm_80", a100, 256u64, 256u64, 512u64, false, false),
+            ("sm_86", a10, 256, 256, 512, false, false),
+            ("sm_100a", b200, 256, 256, 512, false, false),
+            ("sm_103a_small", b300, 256, 256, 512, false, false),
+            ("sm_103a_large", b300, 4096, 4096, 4096, true, false),
+            ("sm_90a_skinny", h100, 128, 4096, 512, true, true),
+            ("sm_90a_narrow_n_512", h100, 512, 512, 4096, false, false),
+            ("sm_90a_narrow_n_1024", h100, 1024, 512, 4096, false, false),
+            ("sm_90a_filled", h100, 4096, 4096, 4096, false, false),
+            ("sm_90a_12k_mlp", h100, 12288, 12288, 4096, false, false),
+            ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288, false, false),
+            ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096, false, false),
+            ("sm_90a_subwave_512", h100, 512, 4096, 4096, false, false),
+            ("sm_90a_subwave_24576", h100, 256, 24576, 4096, false, false),
         ] {
-            for (out_dt, out_tag, b_kn, splits) in [
-                (Dtype::Bf16, "bf16", false, 0i64),
-                (Dtype::Bf16, "bf16", true, 1),
-                (Dtype::F32, "f32", false, 0),
+            for (out_dt, out_tag, b_kn, splits, want_accept) in [
+                (Dtype::Bf16, "bf16", false, 0i64, accept_bf16),
+                (Dtype::Bf16, "bf16", true, 1, accept_bf16),
+                (Dtype::F32, "f32", false, 0, accept_f32),
             ] {
                 let mut attrs = vec![
                     ("output_dtype".into(), AttrValue::Str(out_tag.into())),
@@ -5348,5 +5348,138 @@ mod tests {
             ("routed_prologue_a".into(), AttrValue::Bool(true)),
         ];
         assert!(matches!(plan_region(&bad_no_pro).unwrap(), PlanOutcome::Declined(_)));
+    }
+
+    #[test]
+    fn hopper_compute_bound_hooked_swiglu_and_whole_tgmm_defer_to_reference() {
+        let h100 = target(9, 0, true, 232_448, 132, 6);
+        let b300 = target(10, 3, true, 232_448, 148, 8);
+
+        // 1. Directly emitted `b_parts=2` `epilogue="swiglu"` (`12288x2560x18432`): defers to
+        //    cuBLASLt reference on H100 unless `explicit=true`, while H100 decode (`M=128`) and
+        //    Blackwell B300 stay accepted on Rime.
+        let make_swiglu = |dev: DeviceTarget, m: u64, explicit: bool| RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.to_string(),
+            composite_version: 1,
+            target: dev,
+            operands: vec![
+                tensor(Dtype::Bf16, &[m, 2560], false),
+                tensor(Dtype::Bf16, &[9216, 2560], false),
+                tensor(Dtype::Bf16, &[9216, 2560], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[m, 9216], false)],
+            attrs: {
+                let mut a = vec![
+                    ("epilogue".into(), AttrValue::Str("swiglu".into())),
+                    ("b_parts".into(), AttrValue::I64(2)),
+                    ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ];
+                if explicit {
+                    a.push(("explicit".into(), AttrValue::Bool(true)));
+                }
+                a
+            },
+            has_inplace_accumulator: false,
+        };
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_swiglu(h100, 12288, false)).unwrap(), PlanOutcome::Reference(_)),
+            "H100 compute-bound b_parts=2 SwiGLU must defer to cuBLASLt reference"
+        );
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_swiglu(h100, 12288, true)).unwrap(), PlanOutcome::Accepted(_)),
+            "explicit=true must keep H100 b_parts=2 SwiGLU on Rime"
+        );
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_swiglu(h100, 128, false)).unwrap(), PlanOutcome::Accepted(_)),
+            "H100 decode M=128 b_parts=2 SwiGLU must stay on Rime"
+        );
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_swiglu(b300, 12288, false)).unwrap(), PlanOutcome::Accepted(_)),
+            "B300 compute-bound b_parts=2 SwiGLU must stay on Rime"
+        );
+
+        // 2. Directly emitted hooked dense BF16 (`12288x9216x2560` residual add): defers on H100
+        //    unless `explicit=true`, while B300 stays accepted.
+        let mut hb = rime_ptx::codegen::hooks::Builder::new(1);
+        let l0 = hb.lane(0).unwrap();
+        let r0 = hb.round(HookDtype::Bf16, l0).unwrap();
+        let s0 = hb.side(HookDtype::Bf16, rime_ptx::codegen::hooks::Index::ELEMENT).unwrap();
+        let sum = hb.binary(rime_ptx::codegen::hooks::Binary::Add, r0, s0).unwrap();
+        hb.output(sum, HookDtype::Bf16).unwrap();
+        let hook_str = hb.finish().unwrap().canonical();
+        let make_hooked = |dev: DeviceTarget, explicit: bool| RegionPlanRequest {
+            composite_name: COMPOSITE_STAGE4_GEMM.to_string(),
+            composite_version: 1,
+            target: dev,
+            operands: vec![
+                tensor(Dtype::Bf16, &[12288, 9216], false),
+                tensor(Dtype::Bf16, &[2560, 9216], false),
+                tensor(Dtype::Bf16, &[12288, 2560], false),
+            ],
+            results: vec![tensor(Dtype::Bf16, &[12288, 2560], false)],
+            attrs: {
+                let mut a = vec![
+                    ("hook".into(), AttrValue::Str(hook_str.clone())),
+                    ("output_dtype".into(), AttrValue::Str("bf16".into())),
+                ];
+                if explicit {
+                    a.push(("explicit".into(), AttrValue::Bool(true)));
+                }
+                a
+            },
+            has_inplace_accumulator: false,
+        };
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_hooked(h100, false)).unwrap(), PlanOutcome::Reference(_)),
+            "H100 compute-bound hooked dense BF16 must defer to cuBLASLt reference"
+        );
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_hooked(h100, true)).unwrap(), PlanOutcome::Accepted(_)),
+            "explicit=true must keep H100 hooked dense BF16 on Rime"
+        );
+        assert!(
+            matches!(plan_stage4_gemm_composite(&make_hooked(b300, false)).unwrap(), PlanOutcome::Accepted(_)),
+            "B300 compute-bound hooked dense BF16 must stay on Rime"
+        );
+
+        // 3. Single-group `whole=true` plain BF16 `rime.grouped_tgmm` defers on Hopper and
+        //    Blackwell unless `explicit=true` or non-whole / multi-group.
+        let dense_tgmm_req = |dev: DeviceTarget, whole: bool, explicit: bool, groups: u64| RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_TGMM.into(),
+            composite_version: 1,
+            target: dev,
+            operands: vec![
+                tensor(Dtype::Bf16, &[32_768, 2048], false),
+                tensor(Dtype::Bf16, &[32_768, 4096], false),
+                tensor(Dtype::S32, &[groups + 1], false),
+            ],
+            results: vec![tensor(Dtype::F32, &[groups, 2048, 4096], false)],
+            attrs: [
+                whole.then(|| ("whole".into(), AttrValue::Bool(true))),
+                explicit.then(|| ("explicit".into(), AttrValue::Bool(true))),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            has_inplace_accumulator: false,
+        };
+        for dev in [b300, h100] {
+            assert!(matches!(
+                plan_region(&dense_tgmm_req(dev, true, false, 1)).expect("whole G=1"),
+                PlanOutcome::Reference(_)
+            ));
+            assert!(matches!(
+                plan_region(&dense_tgmm_req(dev, true, true, 1)).expect("whole explicit G=1"),
+                PlanOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                plan_region(&dense_tgmm_req(dev, false, false, 1)).expect("non-whole G=1"),
+                PlanOutcome::Accepted(_)
+            ));
+            assert!(matches!(
+                plan_region(&dense_tgmm_req(dev, true, false, 4)).expect("whole G=4"),
+                PlanOutcome::Accepted(_)
+            ));
+        }
     }
 }

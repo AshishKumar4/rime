@@ -4359,6 +4359,29 @@ mod tests {
             assert_eq!(rep.results[0].composite_dims, vec![6, 64, 96]);
         }
 
+        // 2a. Compute-bound Hopper BF16 batched dot (`[4, 1024, 1024] @ [4, 2048, 1024]^T`) defers
+        //     to cuBLASLt under default cost gate, while ungated mode and Blackwell stay on Rime.
+        {
+            let mut g = Graph::default();
+            let (_, a) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4, 1024, 1024])]);
+            let (_, b) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [4, 2048, 1024])]);
+            let (_, dot) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![0], rhs_batch: vec![0], lhs_contract: vec![2], rhs_contract: vec![2] }),
+                vec![a[0], b[0]],
+                vec![Shape::new(Dtype::Bf16, [4, 1024, 2048])],
+            );
+            g.outputs = vec![dot[0]];
+            let gated = rewrite_graph(&g, facts, &RewriteOptions::default());
+            assert!(gated.replacements.is_empty(), "compute-bound Hopper batched BF16 dot must defer: {gated:?}");
+            let ungated = rewrite_graph(&g, facts, &RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() });
+            assert_eq!(ungated.replacements.len(), 1);
+            assert_eq!(ungated.replacements[0].composite_name, "rime.batched_gemm");
+            let b300_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let b300_plan = rewrite_graph(&g, b300_facts, &RewriteOptions::default());
+            assert_eq!(b300_plan.replacements.len(), 1);
+            assert_eq!(b300_plan.replacements[0].composite_name, "rime.batched_gemm");
+        }
+
         // 2b. Multi-dim K-major batched dot (`[2, 3, 128, 64]^T @ [2, 3, 128, 96]`) maps to
         //     `rime.batched_gemm(a_layout="km", b_layout="kn")` with zero transposes.
         {

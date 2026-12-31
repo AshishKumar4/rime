@@ -207,7 +207,9 @@ fn dispatch_plan_uncached(
         CompositeFamily::Gemm => {
             plan_stage4_gemm_composite_detailed(req, results_optional, defer_to_xla_reference)
         }
-        CompositeFamily::GemmExt => plan_stage4_gemm_ext_composite_detailed(req, results_optional),
+        CompositeFamily::GemmExt => {
+            plan_stage4_gemm_ext_composite_detailed(req, results_optional, defer_to_xla_reference)
+        }
         CompositeFamily::ChannelWalk => {
             crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
         }

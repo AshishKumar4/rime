@@ -664,7 +664,11 @@ const GEMM_DENSE_ATTRS: &[AttrSpec] = gemm_attrs!(
 
 const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_bool("routed_prologue_a", false));
 
-const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_u32("requested_splits", 0));
+const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(
+    opt_u32("requested_splits", 0),
+    opt_bool("whole", false),
+    opt_bool("explicit", false),
+);
 
 const SPLITK_GEMV_ATTRS: &[AttrSpec] = &[
     opt_str_none("prologue_b", &[]),
