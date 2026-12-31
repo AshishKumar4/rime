@@ -290,6 +290,14 @@ impl ScalarConst {
         }
     }
 
+    pub fn as_i64(self) -> Option<i64> {
+        match self {
+            Self::I64(v) => Some(v),
+            Self::U32(v) => Some(i64::from(v)),
+            Self::F32(_) | Self::F64(_) | Self::Bool(_) => None,
+        }
+    }
+
     pub fn as_f32_bits(self) -> Option<u32> {
         match self {
             Self::F32(b) => Some(b),
@@ -376,6 +384,17 @@ pub struct DotDims {
     pub rhs_contract: Vec<usize>,
 }
 
+/// StableHLO / HLO `gather` dimension numbers and slice sizes, shared across Stage 5
+/// (`HloGatherInstruction`) and Stage 6 (`rime-pjrt::Gather`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GatherDims {
+    pub offset_dims: Vec<usize>,
+    pub collapsed_slice_dims: Vec<usize>,
+    pub start_index_map: Vec<usize>,
+    pub index_vector_dim: usize,
+    pub slice_sizes: Vec<u64>,
+}
+
 /// Operation kind of a [`Node`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Op {
@@ -400,6 +419,8 @@ pub enum Op {
     Composite { name: String, version: u32, attrs: Vec<(String, AttrVal)> },
     /// Monotonic `0..dims[dim]` index tensor along `dim` (HLO/StableHLO `iota`).
     Iota { dim: usize },
+    /// Indexed slice gather `(operand, start_indices) -> out` (HLO/StableHLO `gather`).
+    Gather(GatherDims),
     /// Unrecognized / side-effectful / collective barrier. Never fused across.
     Opaque { opcode: String },
 }
@@ -576,6 +597,20 @@ fn validate_op_arity(graph: &Graph, idx: usize, node: &Node) -> Result<(), Strin
             let src_r = graph.value_shape(node.operands[0]).rank();
             if dims.iter().any(|&d| d >= src_r) {
                 return Err(format!("node {idx} Reduce dims {dims:?} out of range for rank {src_r}"));
+            }
+        }
+        Op::Gather(g) => {
+            expect(2, 1, "Gather")?;
+            let data_r = graph.value_shape(node.operands[0]).rank();
+            let starts_r = graph.value_shape(node.operands[1]).rank();
+            let out_r = graph.value_shape(node.results[0]).rank();
+            if g.slice_sizes.len() != data_r
+                || g.collapsed_slice_dims.iter().any(|&d| d >= data_r)
+                || g.start_index_map.iter().any(|&d| d >= data_r)
+                || g.offset_dims.iter().any(|&d| d >= out_r)
+                || g.index_vector_dim > starts_r
+            {
+                return Err(format!("node {idx} invalid Gather dims {g:?}"));
             }
         }
         Op::Composite { .. } | Op::Opaque { .. } => {}

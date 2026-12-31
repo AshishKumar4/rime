@@ -2090,12 +2090,19 @@ pub fn lower_tiled_tpu_schedule(
                 let (rhs_ssa, rhs_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *rhs);
                 let (acc_ssa, acc_ty) = &view_ssa[acc];
                 consumer_ring_slice.remove(acc);
-                let (transpose_lhs, transpose_rhs) = match prog.op_attachments.get(&op_idx) {
-                    Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
-                        (*transpose_lhs, *transpose_rhs)
-                    }
-                    _ => (false, false),
-                };
+                let (transpose_lhs, transpose_rhs, accumulate_after_first) =
+                    match prog.op_attachments.get(&op_idx) {
+                        Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
+                            (*transpose_lhs, *transpose_rhs, false)
+                        }
+                        Some(TileOpAttachment::ProductAccum {
+                            transpose_lhs,
+                            transpose_rhs,
+                            accumulate_after_first,
+                            ..
+                        }) => (*transpose_lhs, *transpose_rhs, *accumulate_after_first),
+                        _ => (false, false, false),
+                    };
                 let lhs_load_vty = format_mlir_vector(&lhs_v.shape, lhs_v.dtype);
                 let rhs_load_vty = format_mlir_vector(&rhs_v.shape, rhs_v.dtype);
                 let lhs_vty = format_mlir_vector(&[u64::from(*m), u64::from(*k)], lhs_v.dtype);
@@ -2130,7 +2137,22 @@ pub fn lower_tiled_tpu_schedule(
                     );
                     vr = vrt;
                 }
-                let _ = writeln!(out, "{indent}{vc} = arith.constant dense<{zero_lit}> : {acc_vty}");
+                if accumulate_after_first {
+                    let Some((iv, _)) = loop_ivs.last() else {
+                        return Err(TpuLowerError::Lower(format!(
+                            "op {op_idx}: ProductAccum accumulate_after_first requires an enclosing loop"
+                        )));
+                    };
+                    let vz = next_ssa("acc_z");
+                    let vp = next_ssa("acc_prev");
+                    let vfirst = next_ssa("acc_first");
+                    let _ = writeln!(out, "{indent}{vz} = arith.constant dense<{zero_lit}> : {acc_vty}");
+                    let _ = writeln!(out, "{indent}{vp} = vector.load {acc_ssa}[%c0, %c0] : {acc_ty}, {acc_vty}");
+                    let _ = writeln!(out, "{indent}{vfirst} = arith.cmpi eq, {iv}, %c0 : index");
+                    let _ = writeln!(out, "{indent}{vc} = arith.select {vfirst}, {vz}, {vp} : {acc_vty}");
+                } else {
+                    let _ = writeln!(out, "{indent}{vc} = arith.constant dense<{zero_lit}> : {acc_vty}");
+                }
                 let _ = writeln!(
                     out,
                     "{indent}{vo} = tpu.matmul {vl}, {vr}, {vc} <{{dimension_numbers = #tpu.dot_dimension_numbers<[1], [0], [0], [1], [0, 0, 1, 1], [], []>, transpose_lhs = false, transpose_lhs_hint = false, transpose_rhs = false}}> : {lhs_vty}, {rhs_vty}, {acc_vty} -> {acc_vty}"
