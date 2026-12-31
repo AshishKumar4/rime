@@ -262,21 +262,7 @@ impl Kernel {
 
 /// Whether `target` supports Hopper/Blackwell Programmatic Dependent Launch (`griddepcontrol`, sm_90+).
 const fn target_supports_pdl(target: TargetSm) -> bool {
-    matches!(
-        target,
-        TargetSm::Sm90
-            | TargetSm::Sm90a
-            | TargetSm::Sm100
-            | TargetSm::Sm100a
-            | TargetSm::Sm103
-            | TargetSm::Sm103a
-            | TargetSm::Sm110
-            | TargetSm::Sm110a
-            | TargetSm::Sm120
-            | TargetSm::Sm120a
-            | TargetSm::Sm121
-            | TargetSm::Sm121a
-    )
+    matches!(target.compute_capability(), Some((major, _)) if major >= 9)
 }
 
 /// Extracts `(pdl_producer, pdl_consumer)` strictly within the balanced `{ ... }` body of

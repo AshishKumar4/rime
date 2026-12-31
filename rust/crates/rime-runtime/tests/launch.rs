@@ -3087,12 +3087,12 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     drop((graph, s2, s1, s0, z, y, x, plain_k, pdl_k, stream, gpu));
     driver.assert_no_misuse();
 
-    // 2. On sm_80 (Ampere, capability < 9.0), no programmatic edge is emitted.
+    // 2. On sm_80 (Ampere, capability < 9.0), legal Sm80 kernels emit zero programmatic edges.
     driver.set_capability(8, 0);
-    driver.journal();
+    let sm80_start = driver.journal().len();
     let gpu80 = Gpu::open(0).unwrap();
     let mut stream80 = gpu80.stream().unwrap();
-    let k80 = load(&gpu80, &common::rmsnorm_with_pdl(TargetSm::Sm80, ReductionIoDType::F32, 64, true));
+    let k80 = load(&gpu80, &rmsnorm(TargetSm::Sm80, ReductionIoDType::F32, 64));
     let a = gpu80.zeros(&mut stream80, BufferDType::F32, &[2, 64]).unwrap();
     let b = gpu80.zeros(&mut stream80, BufferDType::F32, &[2, 64]).unwrap();
     let sa = gpu80.zeros(&mut stream80, BufferDType::F32, &[2]).unwrap();
@@ -3106,7 +3106,9 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     stream80.replay(&mut g80).unwrap();
     stream80.synchronize().unwrap();
     assert!(
-        !driver.journal().iter().any(|line| line.starts_with("pdl-edge ")),
+        !driver.journal()[sm80_start..]
+            .iter()
+            .any(|line| line.starts_with("pdl-edge ")),
         "sm_80 must not emit PDL programmatic graph edges"
     );
     drop((g80, sb, sa, b, a, k80, stream80, gpu80));
@@ -3140,12 +3142,12 @@ fn device_conditionals_if_else_switch_and_alternatives_avoid_while_retest() {
         stream.replay_with(&mut graph, &[&zero_u32], None).unwrap();
         stream.synchronize().unwrap();
         assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [0, 0]);
-        driver.journal();
+        let before_lines = driver.journal().len();
         let before = driver.launches().len();
         stream.replay_with(&mut graph, &[&one_u32], None).unwrap();
         stream.synchronize().unwrap();
         assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [11, 12]);
-        let lines = driver.journal().to_vec();
+        let lines = driver.journal()[before_lines..].to_vec();
         assert!(lines.iter().any(|l| l == "if-then"));
         assert!(!lines.iter().any(|l| l == "turn"));
         let tests_run = driver.launches()[before..]
@@ -3297,15 +3299,17 @@ fn post_placement_graph_pruning_eliminates_redundant_fills_identity_copies_and_d
     let memsets2 = driver.journal()[start2..].iter().filter(|l| l.starts_with("memset ")).count();
     assert_eq!(memsets2, 2, "intervening write must prevent pruning second zero");
 
-    // 5. Partial overlapping copy (`[0..48] -> [16..64]`) is NOT an identity copy and MUST still
-    //    be refused at compile/bind time.
+    // 5. Partial overlapping copy (`[0..2*ALIGN] -> [ALIGN..3*ALIGN]`) is NOT an identity copy
+    //    and MUST still be refused at compile/bind time.
+    let align = rime_graph::ALIGN;
+    let overlap_buf = gpu.zeros(&mut stream, BufferDType::U8, &[3 * align]).unwrap();
     let mut bad_overlap = Step::new();
-    let v_bad = bad_overlap.tensor(&dst);
-    let lo = bad_overlap.within(v_bad, 0, BufferDType::U8, &[48]).unwrap();
-    let hi = bad_overlap.within(v_bad, 16, BufferDType::U8, &[48]).unwrap();
+    let v_bad = bad_overlap.tensor(&overlap_buf);
+    let lo = bad_overlap.within(v_bad, 0, BufferDType::U8, &[2 * align]).unwrap();
+    let hi = bad_overlap.within(v_bad, align, BufferDType::U8, &[2 * align]).unwrap();
     bad_overlap.copy(lo, hi).unwrap();
     assert!(matches!(gpu.compile(&mut stream, bad_overlap), Err(RuntimeError::Buffers(_))));
 
-    drop((graph2, graph, zero_out, dst, src, stream, gpu));
+    drop((overlap_buf, graph2, graph, zero_out, dst, src, stream, gpu));
     driver.assert_no_misuse();
 }

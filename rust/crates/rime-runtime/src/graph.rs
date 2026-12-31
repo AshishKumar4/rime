@@ -1650,7 +1650,8 @@ impl Prepared {
             Some(sends) => (Some(sends.kernels), sends.tables.into_iter().map(|table| table.address).collect()),
             None => (None, Vec::new()),
         };
-        let pdl_capable = gpu.compute_capability().is_ok_and(|(major, _)| major >= 9);
+        let (major, _) = gpu.context().compute_capability()?;
+        let pdl_capable = major >= 9;
         let mut builder = Builder {
             gpu,
             layout,
