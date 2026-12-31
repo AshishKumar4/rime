@@ -2772,62 +2772,40 @@ pub(super) fn derive_dq_dh_layout(
             plan.smem_bytes = layout.total_bytes;
         }
     }
-    // TF32 never uses TMA, core-matrix swizzles, or mbarriers: drop the unused 1024 B header so
-    // `g` starts at byte 0 with zero idle prefix, and for standard 256 B `PerHead` `g` lay `Q`
-    // immediately after `g` at byte 256 (eliminating 768 B dead padding per stage while preserving
-    // 256 B alignment and 2-CTA/SM residency on tight `sm_89` shapes without an isolated async
-    // `g` ring).
-    if matches!(req.dtype, MmaDType::Tf32) && layout.g_off == 1024 {
-        layout.g_off -= 1024;
-        layout.q_off -= 1024;
-        layout.k_off -= 1024;
-        layout.do_off -= 1024;
-        layout.w_off -= 1024;
-        layout.s_off -= 1024;
-        layout.dh_f32_off -= 1024;
-        layout.dh_16_off -= 1024;
-        layout.total_bytes -= 1024;
-        plan.smem_bytes -= 1024;
-        if !terminal_g
-            && !striped
-            && matches!(req.decay, DecayKind::PerHead)
-            && spec.is_none_or(|s| !s.step_exponents)
-            && layout.do_off != layout.w_off
-            && layout.q_off == layout.g_off + 1024
-        {
-            layout.q_off -= 768;
-            layout.k_off -= 768;
-            layout.do_off -= 768;
-            layout.w_off -= 768;
-            layout.s_off -= 768;
-            layout.dh_f32_off -= 768;
-            layout.dh_16_off -= 768;
-            layout.total_bytes -= 768;
-            plan.smem_bytes -= 768 * plan.stages;
-        }
-    }
-    // Standard 16-bit `PerHead` `g` is only 256 B per stage (512 B across 2 stages), while the
-    // 1024 B header uses at most 24 B for mbarriers: pack stage `s`'s `g` at `[256 + 256*s ..]`
-    // inside the header so every 1024 B TMA tile stays aligned and 2-stage `bv=32` fits in
-    // `115,712 B` (`2 CTAs/SM` on B300/B200/H100).
-    let g_in_header = !terminal_g
+    // Compact unused header / per-head `g` padding once so TF32 starts at byte 0 (`Q` at byte 256
+    // for 256 B `PerHead` `g`, preserving 2 CTAs/SM on tight `sm_89` shapes with zero idle gap)
+    // and 16-bit packs 1–2 stages of `PerHead` `g` at `[256 + 256*s ..]` inside the 1024 B header
+    // (fitting 2-stage `bv=32` in `115,712 B` == 2 CTAs/SM on B300/B200/H100).
+    let compact_per_head_g = !terminal_g
         && !striped
-        && !matches!(req.dtype, MmaDType::Tf32)
         && matches!(req.decay, DecayKind::PerHead)
         && spec.is_none_or(|s| !s.step_exponents)
-        && plan.stages <= 2
         && layout.do_off != layout.w_off
         && layout.q_off == layout.g_off + 1024;
-    if g_in_header {
-        layout.q_off -= 1024;
-        layout.k_off -= 1024;
-        layout.do_off -= 1024;
-        layout.w_off -= 1024;
-        layout.s_off -= 1024;
-        layout.dh_f32_off -= 1024;
-        layout.dh_16_off -= 1024;
-        layout.total_bytes -= 1024;
-        plan.smem_bytes -= 1024 * plan.stages;
+    let is_tf32 = matches!(req.dtype, MmaDType::Tf32);
+    let header_drop = if is_tf32 && layout.g_off == 1024 { 1024 } else { 0 };
+    let g_in_header = !is_tf32 && compact_per_head_g && plan.stages <= 2;
+    let per_stage_drop = if g_in_header {
+        1024
+    } else if is_tf32 && header_drop > 0 && compact_per_head_g {
+        768
+    } else {
+        0
+    };
+    let tail_drop = header_drop + per_stage_drop;
+    if header_drop > 0 {
+        layout.g_off -= header_drop;
+    }
+    if tail_drop > 0 {
+        layout.q_off -= tail_drop;
+        layout.k_off -= tail_drop;
+        layout.do_off -= tail_drop;
+        layout.w_off -= tail_drop;
+        layout.s_off -= tail_drop;
+        layout.dh_f32_off -= tail_drop;
+        layout.dh_16_off -= tail_drop;
+        layout.total_bytes -= tail_drop;
+        plan.smem_bytes -= header_drop + per_stage_drop * plan.stages;
     }
     // Head-wide BF16 split query (`split_head_gate`): allocate dedicated `do_hi`/`do_lo` tiles once
     // outside the ring when `2 * bv <= C` and doing so does not increase CTA waves (preserving

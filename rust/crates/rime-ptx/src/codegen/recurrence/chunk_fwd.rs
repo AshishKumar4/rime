@@ -4867,7 +4867,9 @@ mod tests {
             whole_f16.io_dtype = ReductionIoDType::F16;
             whole_f16.req.dtype = MmaDType::Tf32;
             whole_f16.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+            whole_f16.req.delta_rule = false;
             whole_f16.req.has_state_in = false;
+            whole_f16.req.has_state_out = false;
             whole_f16.req.accurate = true;
             let k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(whole_f16, f).unwrap();
             assert!(k.smem_bytes <= f.max_smem_bytes);
