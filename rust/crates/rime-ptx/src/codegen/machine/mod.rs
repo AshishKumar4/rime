@@ -2866,9 +2866,10 @@ struct Cells {
 impl Cells {
     fn parts(&self) -> impl Iterator<Item = Part> {
         let warps = if self.repeat_per_warp { GROUP_WARPS } else { 1 };
-        (0..warps).flat_map(|w| {
-            self.bands.clone().map(move |band| band + w * (LANES / self.rows_per_band))
-        }).flat_map(|band| {
+        (0..warps).flat_map(move |warp| {
+            let offset = warp * (LANES / self.rows_per_band);
+            offset + self.bands.start..offset + self.bands.end
+        }).flat_map(move |band| {
             let first = band * TMEM_COLUMNS as usize;
             parts(first + self.columns.start..first + self.columns.end, WHOLE, MANY_LANES)
         })
