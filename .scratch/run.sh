@@ -70,7 +70,9 @@ run_stage4_cert() {
   echo "================ S4CERT $label (extra=$extra) ================"
   cp "$RUNNER_TEMP/stage4_ptx_cert.rs" rust/crates/rime-xla/tests/stage4_ptx_cert.rs
   local rc=0
-  STAGE4_EXTRA="$extra" sh tools/rust_toolchain.sh cargo test \
+  local spill_env=""
+  if [ "$label" = "parent_main" ]; then spill_env="STAGE4_ALLOW_AFF_SPILL=1"; fi
+  env STAGE4_EXTRA="$extra" $spill_env sh tools/rust_toolchain.sh cargo test \
     --manifest-path rust/crates/rime-xla/Cargo.toml --release --locked \
     --test stage4_ptx_cert -- --nocapture \
     > ".scratch/out/s4cert_${label}.txt" 2>&1 || rc=$?
@@ -79,7 +81,7 @@ run_stage4_cert() {
     tail -n 80 ".scratch/out/s4cert_${label}.txt"
     return "$rc"
   fi
-  grep -E "^S4CERT |FAILED|panicked" ".scratch/out/s4cert_${label}.txt" || true
+  grep -E "^S4CERT|FAILED|panicked" ".scratch/out/s4cert_${label}.txt" || true
   grep "^S4CERT canon_" ".scratch/out/s4cert_${label}.txt" | sort > ".scratch/out/canon_hashes_${label}.txt"
 }
 

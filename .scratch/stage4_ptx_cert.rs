@@ -68,16 +68,48 @@ fn cert_one(
         .zip(plan.result_layouts.iter())
         .map(|(t, l)| TensorDesc { dtype: t.dtype, dims: t.dims.clone(), minor_to_major: l.clone() })
         .collect();
-    let compiled = compile_kernel_with_abi(&CompileKernelRequest {
+    let allow_aff_spill = !label.starts_with("canon_") && std::env::var("STAGE4_ALLOW_AFF_SPILL").is_ok();
+    let compiled = match compile_kernel_with_abi(&CompileKernelRequest {
         target: tgt,
-        backend_config: plan.backend_config,
-        operands: fin_ops,
-        results: fin_rets,
-        output_aliases: plan.output_aliases,
+        backend_config: plan.backend_config.clone(),
+        operands: fin_ops.clone(),
+        results: fin_rets.clone(),
+        output_aliases: plan.output_aliases.clone(),
         ptxas_path: Some(ptxas.to_string_lossy().into_owned()),
         scratch_dir: Some(scratch.to_string_lossy().into_owned()),
-    })
-    .unwrap_or_else(|e| panic!("{label} ({gpu}): compile error: {e}"));
+    }) {
+        Ok(c) => c,
+        Err(e) if allow_aff_spill => {
+            eprintln!("S4CERT_ERR {label} {gpu} {e}");
+            let ptx_only = compile_kernel_with_abi(&CompileKernelRequest {
+                target: tgt,
+                backend_config: plan.backend_config,
+                operands: fin_ops,
+                results: fin_rets,
+                output_aliases: plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e2| panic!("{label} ({gpu}): ptx-only compile error: {e2}"));
+            for (idx, (em, launch)) in
+                ptx_only.emitted.iter().zip(ptx_only.response.launches.iter()).enumerate()
+            {
+                let digest = compute_ptx_blake3(&em.kernel.ptx_text);
+                eprintln!(
+                    "S4CERT {label} {gpu} L{idx} blake3={} regs=SPILL frame=SPILL smem={} tpb={} grid={}x{}x{} tma={}",
+                    hex64(&digest),
+                    launch.shared_memory_bytes,
+                    launch.block_dims[0],
+                    launch.grid_dims[0],
+                    launch.grid_dims[1],
+                    launch.grid_dims[2],
+                    launch.tma_descriptors.len(),
+                );
+            }
+            return;
+        }
+        Err(e) => panic!("{label} ({gpu}): compile error: {e}"),
+    };
 
     assert_eq!(compiled.emitted.len(), compiled.response.launches.len());
     for (idx, (em, launch)) in
