@@ -2933,11 +2933,6 @@ fn plan_chunk_bwd_dq_dh_internal(
     let smem_bytes = plan.smem_bytes;
     let DqDhExtra { staged_w, staged_s, split_tiles, g_in_header, v_fastest, striped } = extra;
 
-    let split_head_gate = !spec.terminal_gate()
-        && matches!(req.decay, DecayKind::PerHead)
-        && !spec.step_exponents
-        && chunk_elem_bytes(req.dtype) == 2
-        && !matches!(spec.readout, RecurrenceReadout::Before);
     let spec_key = format!(
         "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
@@ -2951,7 +2946,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         if layout.g_off == 0 { "_nh" } else { "" },
         if !g_in_header && layout.q_off == layout.g_off + 256 { "_cg" } else { "" },
         if g_in_header { "_gh" } else { "" },
-        if split_head_gate && !striped && 2 * bv <= c && split_tiles.is_none() { "_nst" } else { "" },
+        if spec.split_head_gate() && !striped && 2 * bv <= c && split_tiles.is_none() { "_nst" } else { "" },
         table_tag(spec),
         spec.readout.tag(),
         spec.tape_tag(),

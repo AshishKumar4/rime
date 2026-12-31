@@ -2397,13 +2397,13 @@ mod tests {
         // `rime.mhc_stream_mix` forward, backward dx-only, and backward with `emit_param_grads=true`
         // (5 operands `[dout, mix, rate, lanes, branch]`, 4 results `[dlanes, dbranch, dmix, drate]`).
         let mhc_attrs = |bwd: bool, pg: bool, tr: bool| {
-            let mut m = BTreeMap::new();
-            m.insert("kind".into(), AttrValue::Str("mhc_residual_mix".into()));
-            m.insert("streams".into(), AttrValue::I64(4));
-            m.insert("backward".into(), AttrValue::Bool(bwd));
-            m.insert("emit_param_grads".into(), AttrValue::Bool(pg));
-            m.insert("transpose_mix".into(), AttrValue::Bool(tr));
-            m
+            vec![
+                ("kind".into(), AttrValue::Str("mhc_residual_mix".into())),
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(bwd)),
+                ("emit_param_grads".into(), AttrValue::Bool(pg)),
+                ("transpose_mix".into(), AttrValue::Bool(tr)),
+            ]
         };
         check_admitted(
             COMPOSITE_MHC_STREAM_MIX,

@@ -9856,12 +9856,12 @@ mod tests {
             // (a3) `Gemm -> Elementwise(Silu)` and rank-4 BHSD `Attention -> Elementwise(Silu)`
             //      (without undeclared LSE, proving rank-4 Hook lowering & LSE stripping).
             let silu_hook = {
-                use crate::codegen::hooks::{Node, Output, OutputDType, Program, Unary};
-                let mut nodes = vec![Node::Lane(0)];
-                nodes.push(Node::Unary { op: Unary::Silu, x: 0 });
-                Program::new(1, vec![], nodes, vec![Output { node: 1, dtype: OutputDType::F32, summed: None }])
-                    .unwrap()
-                    .canonical()
+                use crate::codegen::hooks::{Builder, Dtype as HookDtype, Unary};
+                let mut b = Builder::new(1);
+                let acc = b.lane(0).unwrap();
+                let act = b.unary(Unary::Silu, acc).unwrap();
+                b.output(act, HookDtype::F32).unwrap();
+                b.finish().unwrap().canonical()
             };
             let gemm_ew_dag = mk_dag(
                 vec![
