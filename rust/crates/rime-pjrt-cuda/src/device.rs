@@ -3732,7 +3732,7 @@ mod tests {
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
-            let args_ref: Vec<&rime_pjrt::Buffer> = if with_pred { vec![&pred_buf, &x] } else { vec![&x] };
+            let args_ref = if with_pred { vec![&pred_buf, &x] } else { vec![&x] };
             let (_, done_n) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
             done_n.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");
