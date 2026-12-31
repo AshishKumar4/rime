@@ -2513,8 +2513,11 @@ impl Placer<'_> {
         speeds: &Speeds,
     ) -> Result<(Vec<Step>, Schedule), Error> {
         let first = steps.clone();
-        let workspace_budget = most.map(|limit| limit.saturating_sub(footprint(&self.tensors, &self.memory, 0)));
-        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, speeds, workspace_budget);
+        let budget = match most {
+            Some(limit) => ahead::OverlapBudget::Limit(limit.saturating_sub(footprint(&self.tensors, &self.memory, 0))),
+            None => ahead::OverlapBudget::Unbounded,
+        };
+        ahead::share(&mut steps, None, &mut self.tensors, &mut self.memory, speeds, budget);
         let schedule = self.plan(&steps)?;
         let workspace = schedule.workspace()?;
         let Some(most) = most.filter(|most| footprint(&self.tensors, &self.memory, workspace) > *most) else {
@@ -2532,7 +2535,14 @@ impl Placer<'_> {
             if !ahead::remake(&mut again, &mut placer.tensors, &mut placer.memory, &made, least) {
                 return Ok(None);
             }
-            ahead::share(&mut again, None, &mut placer.tensors, &mut placer.memory, speeds, Some(0));
+            ahead::share(
+                &mut again,
+                None,
+                &mut placer.tensors,
+                &mut placer.memory,
+                speeds,
+                ahead::OverlapBudget::PrefetchOnly,
+            );
             placer.repacked(known, again).map(Some)
         };
         let mut found = remade(self, cuts[0])?;

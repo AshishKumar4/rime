@@ -47,16 +47,131 @@ fn repeatable(action: &Action) -> bool {
     }
 }
 
+/// Policy bounding workspace peak growth during [`share`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlapBudget {
+    /// Unbounded memory: overlap independent compute with collectives and double-buffer prefetches.
+    Unbounded,
+    /// Hard workspace peak cap (`pre_times_peak.max(limit)`) enforced on final post-sharing lifetimes.
+    Limit(u64),
+    /// Memory-pressure rematerialization: skip speculative compute-overlap hoisting while retaining
+    /// baseline `Times::of` FSDP prefetching and buffer sharing.
+    PrefetchOnly,
+}
+
+/// Computes `tensor -> reused_root` buffer sharing renames for `order` under timeline `times`.
+fn share_names(
+    steps: &[Step],
+    is_own: &dyn Fn(&usize) -> bool,
+    uses: &Uses<'_>,
+    tensors: &[Tensor],
+    speeds: &Speeds,
+    order: &[usize],
+    times: &Times,
+) -> HashMap<usize, usize> {
+    let mut places = vec![0; order.len()];
+    order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
+    // The last access includes every write. In particular, the final
+    // write of a loop-carried value may outlive its last reader.
+    let over = |tensor: usize| {
+        let users = uses.read(tensor).iter().chain(uses.wrote(tensor));
+        users.fold((0.0f64, 0), |(end, last), &i| (end.max(times.ends[i]), last.max(places[i])))
+    };
+    // A whole workspace buffer needs one place from its first write
+    // through its final access. A later update does not prevent sharing
+    // before or after that interval.
+    let initializes = |tensor: usize, by: usize| {
+        is_own(&tensor)
+            && uses.wrote(tensor).first() == Some(&by)
+            && uses.read(tensor).iter().all(|&nth| places[nth] > places[by])
+    };
+    // The tensors so far, by their bytes, with when they are free.
+    let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
+    let mut names: HashMap<usize, usize> = HashMap::new();
+    for nth in order.iter().copied() {
+        let step = &steps[nth];
+        for (index, &tensor) in step.writes.iter().enumerate() {
+            let bytes = tensors[tensor].shape.bytes();
+            if bytes == 0 || !initializes(tensor, nth) {
+                continue;
+            }
+            // A split product needs its inputs at launch, but its
+            // independent clear can start as soon as the destination
+            // is free. Leave it time to finish beside earlier work.
+            let cleared = match &step.action {
+                Action::Launch(kernel) => kernel.cleared_bytes(index, step.writes.len(), bytes),
+                _ => 0,
+            };
+            let may_wait = cleared > 0 || times.early[nth] || matches!(step.action, Action::Zero | Action::Copy);
+            let available = times.begins[nth] - cleared as f64 / speeds.memory;
+            let all = held.entry(bytes).or_default();
+            // The one that has been free for the shortest time, so that others stay free for what starts sooner.
+            let is_free = |over: f64, last: usize| may_wait && over <= available && last < places[nth];
+            let free = all.iter_mut().filter(|(_, (over, last))| is_free(*over, *last));
+            match free.max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b)) {
+                Some((known, until)) => {
+                    names.insert(tensor, *known);
+                    *until = over(tensor);
+                }
+                None => all.push((tensor, over(tensor))),
+            }
+        }
+    }
+    names
+}
+
+/// Exact aligned workspace peak for `order` after applying `names` buffer-sharing renames.
+fn post_sharing_peak(
+    steps: &[Step],
+    is_own: &dyn Fn(&usize) -> bool,
+    uses: &Uses<'_>,
+    tensors: &[Tensor],
+    order: &[usize],
+    names: &HashMap<usize, usize>,
+) -> u64 {
+    let n = order.len();
+    let mut span: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (pos, &nth) in order.iter().enumerate() {
+        for &id in steps[nth].reads.iter().chain(&steps[nth].writes) {
+            let raw = Tensor::root(tensors, id);
+            let root = *names.get(&raw).unwrap_or(&raw);
+            if !is_own(&root) || uses.wrote(root).is_empty() || tensors[root].shape.bytes() == 0 {
+                continue;
+            }
+            span.entry(root)
+                .and_modify(|(lo, hi)| {
+                    *lo = (*lo).min(pos);
+                    *hi = (*hi).max(pos);
+                })
+                .or_insert((pos, pos));
+        }
+    }
+    let mut alloc = vec![0u64; n];
+    let mut freed = vec![0u64; n];
+    for (root, (lo, hi)) in span {
+        let bytes = (tensors[root].shape.bytes() as u64).next_multiple_of(rime_graph::ALIGN);
+        alloc[lo] = alloc[lo].saturating_add(bytes);
+        freed[hi] = freed[hi].saturating_add(bytes);
+    }
+    let (mut live, mut peak) = (0u64, 0u64);
+    for p in 0..n {
+        live = live.saturating_add(alloc[p]);
+        peak = peak.max(live);
+        live = live.saturating_sub(freed[p]);
+    }
+    peak
+}
+
 /// Has `steps` hold what they make ahead only as long as it takes. What they share is of the `memory` that the program
-/// alone sees, and where they are the turn of a loop, of its `own`. `workspace_budget` bounds peak workspace growth
-/// permitted while overlapping independent compute with collectives (`None` when memory is unbounded).
+/// alone sees, and where they are the turn of a loop, of its `own`. `budget` governs workspace peak bounds during
+/// collective overlap and timeline placement.
 pub(crate) fn share(
     steps: &mut Vec<Step>,
     own: Option<&mut Vec<usize>>,
     tensors: &mut Vec<Tensor>,
     memory: &mut Vec<Memory>,
     speeds: &Speeds,
-    workspace_budget: Option<u64>,
+    budget: OverlapBudget,
 ) {
     for step in steps.iter_mut() {
         match &mut step.action {
@@ -65,12 +180,12 @@ pub(crate) fn share(
                 // `abi/ffi.rs` walks custom calls in pre-order); schedule inside each arm body.
                 for arm in arms {
                     if let Action::Loop { own, steps, .. } = &mut arm.action {
-                        share(steps, Some(own), tensors, memory, speeds, workspace_budget);
+                        share(steps, Some(own), tensors, memory, speeds, budget);
                     }
                 }
             }
             Action::Loop { own, steps, .. } => {
-                share(steps, Some(own), tensors, memory, speeds, workspace_budget);
+                share(steps, Some(own), tensors, memory, speeds, budget);
             }
             _ => {}
         }
@@ -94,77 +209,49 @@ pub(crate) fn share(
     }
     uses.add_link_edges();
     let mut overlap_pinned = Vec::new();
-    if let Some((order, pinned)) =
-        overlap_compute_with_exchanges(steps, &is_own, &uses, &takes, workspace_budget)
+    let overlap_limit = match budget {
+        OverlapBudget::Unbounded => Some(None),
+        OverlapBudget::Limit(limit) => Some(Some(limit)),
+        OverlapBudget::PrefetchOnly => None,
+    };
+    if let Some(ws_limit) = overlap_limit
+        && let Some((order, pinned)) =
+            overlap_compute_with_exchanges(steps, &is_own, &uses, &takes, ws_limit)
     {
         apply_order(steps, &mut takes, &mut uses, &order);
         overlap_pinned = pinned;
     }
     let pre_ws = WorkspaceTracks::build(steps.len(), &is_own, &uses);
     let pre_times_peak = pre_ws.peak_live(0..steps.len(), &pre_ws.freed_static);
-    let allowed_final_peak = workspace_budget.map_or(u64::MAX, |limit| pre_times_peak.max(limit));
-    let fits_peak = |order: &[usize]| {
-        workspace_budget.is_none()
-            || peak_for_order(steps.len(), &is_own, &uses, order) <= allowed_final_peak
+    let hard_limit = match budget {
+        OverlapBudget::Limit(limit) => Some(pre_times_peak.max(limit)),
+        OverlapBudget::Unbounded | OverlapBudget::PrefetchOnly => None,
     };
-    let mut candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, false);
-    let mut candidate_order = candidate_times.order(&uses.waits);
-    if !fits_peak(&candidate_order) {
+    let try_timeline = |anchor_non_early: bool| {
+        let times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, anchor_non_early);
+        let order = times.order(&uses.waits);
+        let names = share_names(steps, &is_own, &uses, tensors, speeds, &order, &times);
+        (order, names)
+    };
+    let fits_limit = |order: &[usize], names: &HashMap<usize, usize>| {
+        hard_limit.is_none_or(|cap| post_sharing_peak(steps, &is_own, &uses, tensors, order, names) <= cap)
+    };
+    let (mut order, mut names) = try_timeline(false);
+    if !fits_limit(&order, &names) {
         // Anchor non-early exchanges at their budget-checked compute slot so `Times::of` cannot
-        // pull an exchange back ahead of a workspace-releasing step (whether or not overlap
-        // reordered compute), while preserving `early` buffer sharing for just-in-time prefetches.
-        candidate_times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned, true);
-        candidate_order = candidate_times.order(&uses.waits);
+        // pull an exchange back ahead of a workspace-releasing step, while still testing whether
+        // post-sharing lifetimes fit the bound.
+        (order, names) = try_timeline(true);
     }
-    let (mut order, times) = if fits_peak(&candidate_order) || candidate_times.early.iter().any(|&e| e) {
-        (candidate_order, candidate_times)
-    } else {
-        ((0..steps.len()).collect(), Times::in_order(steps, &uses, &takes))
-    };
-    let mut places = vec![0; order.len()];
-    order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
-    // The last access includes every write. In particular, the final
-    // write of a loop-carried value may outlive its last reader.
-    let over = |tensor: usize| {
-        let users = uses.read(tensor).iter().chain(uses.wrote(tensor));
-        users.fold((0.0f64, 0), |(end, last), &i| (end.max(times.ends[i]), last.max(places[i])))
-    };
-    // A whole workspace buffer needs one place from its first write
-    // through its final access. A later update does not prevent sharing
-    // before or after that interval.
-    let initializes = |tensor: usize, by: usize| {
-        is_own(&tensor) && uses.wrote(tensor).first() == Some(&by)
-            && uses.read(tensor).iter().all(|&nth| places[nth] > places[by])
-    };
-    // The tensors so far, by their bytes, with when they are free.
-    let mut held: HashMap<usize, Vec<(usize, End)>> = HashMap::new();
-    let mut names: HashMap<usize, usize> = HashMap::new();
-    for nth in order.iter().copied() {
-        let step = &steps[nth];
-        for (index, &tensor) in step.writes.iter().enumerate() {
-            let bytes = tensors[tensor].shape.bytes();
-            if bytes == 0 || !initializes(tensor, nth) { continue; }
-            // A split product needs its inputs at launch, but its
-            // independent clear can start as soon as the destination
-            // is free. Leave it time to finish beside earlier work.
-            let cleared = match &step.action {
-                Action::Launch(kernel) => kernel.cleared_bytes(index, step.writes.len(), bytes),
-                _ => 0,
-            };
-            let may_wait = cleared > 0 || times.early[nth] || matches!(step.action, Action::Zero | Action::Copy);
-            let available = times.begins[nth] - cleared as f64 / speeds.memory;
-            let all = held.entry(bytes).or_default();
-            // The one that has been free for the shortest time, so that others stay free for what starts sooner.
-            let is_free = |over: f64, last: usize| may_wait && over <= available && last < places[nth];
-            let free = all.iter_mut().filter(|(_, (over, last))| is_free(*over, *last));
-            match free.max_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b)) {
-                Some((known, until)) => {
-                    names.insert(tensor, *known);
-                    *until = over(tensor);
-                }
-                None => all.push((tensor, over(tensor))),
-            }
+    if !fits_limit(&order, &names) {
+        let identity: Vec<usize> = (0..steps.len()).collect();
+        let fallback_times = Times::in_order(steps, &uses, &takes);
+        let mut fallback_names = share_names(steps, &is_own, &uses, tensors, speeds, &identity, &fallback_times);
+        if !fits_limit(&identity, &fallback_names) {
+            fallback_names.clear();
         }
+        order = identity;
+        names = fallback_names;
     }
     let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
     steps.extend(order.drain(..).filter_map(|nth| old[nth].take()));
@@ -1003,23 +1090,6 @@ fn serial_exposed(waits: &[Vec<usize>], links: &[Vec<u32>], takes: &[f64], order
     (makespan - compute_total).max(0.0)
 }
 
-fn peak_for_order(
-    n: usize,
-    is_own: &dyn Fn(&usize) -> bool,
-    accesses: &Uses<'_>,
-    order: &[usize],
-) -> u64 {
-    let mut ws = WorkspaceTracks::build(n, is_own, accesses);
-    let (mut live, mut peak) = (0u64, 0u64);
-    for &nth in order {
-        live = live.saturating_add(ws.alloc[nth]);
-        peak = peak.max(live);
-        ws.advance(nth, |_| {});
-        live = live.saturating_sub(ws.freed[nth]);
-    }
-    peak
-}
-
 /// Overlaps independent compute steps with in-flight collectives inside a monolithic `CUgraphExec`
 /// under `Step::serial_compute()`:
 /// 1. Pulls ready collective producer chains ahead of unrelated compute so collectives launch early.
@@ -1636,7 +1706,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     let exp_before = serial_exposed(&uses_before.waits, &uses_before.links, &takes_before, &[0, 1, 2, 3]);
     assert!((exp_before - comm_s).abs() <= 1e-12);
 
-    share(&mut steps, None, &mut tensors, &mut memory, &speeds, Some(0));
+    share(&mut steps, None, &mut tensors, &mut memory, &speeds, OverlapBudget::Limit(0));
     let names: Vec<&str> = steps
         .iter()
         .map(|s| match &s.action {
@@ -1663,7 +1733,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_allreduce(1, 2),
         mk_launch("B", small_s, vec![2], vec![3]),
     ];
-    share(&mut steps2, None, &mut t2, &mut m2, &speeds, Some(0));
+    share(&mut steps2, None, &mut t2, &mut m2, &speeds, OverlapBudget::Limit(0));
     let names2: Vec<&str> = steps2
         .iter()
         .map(|s| match &s.action {
@@ -1714,7 +1784,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     };
     let mut s_tight = mk_ws_steps();
     let (mut tt, mut mt) = (ws_tensors.clone(), ws_memory.clone());
-    share(&mut s_tight, None, &mut tt, &mut mt, &speeds, Some(0));
+    share(&mut s_tight, None, &mut tt, &mut mt, &speeds, OverlapBudget::Limit(0));
     let names_tight: Vec<&str> = s_tight
         .iter()
         .map(|s| match &s.action {
@@ -1727,7 +1797,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
 
     let mut s_open = mk_ws_steps();
     let (mut to, mut mo) = (ws_tensors, ws_memory);
-    share(&mut s_open, None, &mut to, &mut mo, &speeds, None);
+    share(&mut s_open, None, &mut to, &mut mo, &speeds, OverlapBudget::Unbounded);
     let names_open: Vec<&str> = s_open
         .iter()
         .map(|s| match &s.action {
@@ -1804,7 +1874,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_launch("B", comm_s * 0.1, vec![3], vec![4]),
         mk_launch("D", comm_s * 0.4, vec![0], vec![5]),
     ];
-    share(&mut fsteps, None, &mut ft, &mut fm, &speeds, Some(0));
+    share(&mut fsteps, None, &mut ft, &mut fm, &speeds, OverlapBudget::Limit(0));
     let fnames: Vec<&str> = fsteps
         .iter()
         .map(|s| match &s.action {
@@ -1856,7 +1926,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
         mk_launch("D", comm_s * 0.4, vec![0], vec![7]),
     ];
-    share(&mut nsteps, None, &mut nt, &mut nm, &speeds, Some(0));
+    share(&mut nsteps, None, &mut nt, &mut nm, &speeds, OverlapBudget::Limit(0));
     let nnames: Vec<&str> = nsteps
         .iter()
         .map(|s| match &s.action {
@@ -1890,7 +1960,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_allreduce(2, 5),
         mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
     ];
-    share(&mut nsteps2, None, &mut nt2, &mut nm2, &speeds, Some(0));
+    share(&mut nsteps2, None, &mut nt2, &mut nm2, &speeds, OverlapBudget::Limit(0));
     let nnames2: Vec<&str> = nsteps2
         .iter()
         .map(|s| match &s.action {
@@ -1911,6 +1981,54 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         nws2.peak_live(0..nsteps2.len(), &nws2.freed_static),
         4096,
         "workspace peak without D must remain 4 KiB under workspace_budget = Some(0)"
+    );
+
+    // 6c. Early-flagged exchange with independent input under `OverlapBudget::Limit(0)`:
+    //     `[F(4), A(.2)->{W,X}, A2(.2)<-W, C(1)->W2, B(.1)<-W2]` (W/W2 4 KiB each).
+    //     `C` is `early` (slack 2.9 > 2.0) and both `Times::of` variants would hoist `C` to t=2.4
+    //     before `A`, doubling post-sharing peak from 4 KiB to 8 KiB; strict post-sharing peak
+    //     enforcement retains `[F, A, A2, C, B]` at 4 KiB.
+    let mut et = vec![
+        mk_sized(4096, false), // 0: external input
+        mk_sized(4096, false), // 1: F output
+        mk_sized(4096, true),  // 2: W (4 KiB workspace, A -> A2)
+        mk_sized(4096, false), // 3: X (fixed/external)
+        mk_sized(4096, false), // 4: A2 output
+        mk_sized(4096, true),  // 5: W2 (4 KiB workspace, C -> B)
+        mk_sized(4096, false), // 6: B output
+    ];
+    let mut em: Vec<Memory> = et
+        .iter()
+        .map(|t| if t.in_workspace { Memory::Workspace { bytes: 4096, least: 4096 } } else { Memory::Elsewhere })
+        .collect();
+    let mut esteps = vec![
+        mk_launch("F", comm_s * 4.0, vec![0], vec![1]),
+        mk_launch("A", comm_s * 0.2, vec![0], vec![2, 3]),
+        mk_launch("A2", comm_s * 0.2, vec![2], vec![4]),
+        mk_allreduce(0, 5),
+        mk_launch("B", comm_s * 0.1, vec![5], vec![6]),
+    ];
+    share(&mut esteps, None, &mut et, &mut em, &speeds, OverlapBudget::Limit(0));
+    let enames: Vec<&str> = esteps
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(
+        enames,
+        vec!["F", "A", "A2", "C", "B"],
+        "strict post-sharing peak bound must keep early C after A2 when hoisting doubles peak"
+    );
+    let euses = Uses::of(&esteps, &et);
+    let is_own_e = |t: &usize| matches!(em[*t], Memory::Workspace { .. });
+    let ews = WorkspaceTracks::build(esteps.len(), &is_own_e, &euses);
+    assert_eq!(
+        ews.peak_live(0..esteps.len(), &ews.freed_static),
+        4096,
+        "post-sharing peak must remain 4 KiB under OverlapBudget::Limit(0)"
     );
 
     // 7. Mixed FSDP registration-copy prefetch chain (`Copy_k -> AllGather_k -> L_k`, 2-rank
@@ -1976,7 +2094,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
             }
         })
         .collect();
-    share(&mut psteps, None, &mut pt, &mut pm, &speeds, None);
+    share(&mut psteps, None, &mut pt, &mut pm, &speeds, OverlapBudget::Unbounded);
     let ag_tensors: BTreeSet<usize> = psteps
         .iter()
         .filter(|s| matches!(&s.action, Action::Exchange(w, _) if matches!(w.kind, Kind::AllGather { .. })))
