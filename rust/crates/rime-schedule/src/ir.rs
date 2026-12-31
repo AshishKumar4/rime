@@ -1298,6 +1298,8 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     Some(
                         crate::tile_graph::ReduceKind::SoftmaxBwdGrad { .. }
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
+                            | crate::tile_graph::ReduceKind::RmsNormBwd { .. }
+                            | crate::tile_graph::ReduceKind::ChunkDecay { .. }
                     )
                 );
                 if preserves_shape {
@@ -1465,6 +1467,52 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             }
                         }
                     }
+                    Some(crate::tile_graph::ReduceKind::RmsNormBwd {
+                        x_view,
+                        inv_view,
+                        weight_view,
+                        dw_view,
+                    }) => {
+                        for r_id in [x_view, inv_view].into_iter().chain(weight_view) {
+                            if canonical_root(*dst) == canonical_root(r_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "RmsNormBwd",
+                                    output: *dst,
+                                    input: r_id,
+                                });
+                            }
+                            let rv = find_view(r_id)?;
+                            check_readable(&initialized, &consumer_active, rv, "RmsNormBwd input")?;
+                            hb.check_read(&consumer_active, rv, role, epoch)?;
+                        }
+                        if let Some(dw_id) = dw_view {
+                            let dwv = find_view(dw_id)?;
+                            check_writable(dwv, "RmsNormBwd dw_view")?;
+                            for other in [*dst, *src, x_view, inv_view].into_iter().chain(weight_view) {
+                                if canonical_root(dw_id) == canonical_root(other) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "RmsNormBwd",
+                                        output: dw_id,
+                                        input: other,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view, .. }) => {
+                        if let Some(g_id) = g_view {
+                            if canonical_root(*dst) == canonical_root(g_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "ChunkDecay",
+                                    output: *dst,
+                                    input: g_id,
+                                });
+                            }
+                            let gv = find_view(g_id)?;
+                            check_readable(&initialized, &consumer_active, gv, "ChunkDecay g_view")?;
+                            hb.check_read(&consumer_active, gv, role, epoch)?;
+                        }
+                    }
                     _ => {}
                 }
                 hb.check_write(dv, role, epoch, None)?;
@@ -1546,6 +1594,10 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     }
                     Some(crate::tile_graph::ReduceKind::RmsNorm {
                         inv_view: Some(i_id),
+                        ..
+                    })
+                    | Some(crate::tile_graph::ReduceKind::RmsNormBwd {
+                        dw_view: Some(i_id),
                         ..
                     }) => {
                         let iv = find_view(i_id)?;

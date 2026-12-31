@@ -24,8 +24,8 @@ use rime_schedule::ir::{
 };
 use rime_schedule::plan::checked_tmem_alloc_ncols;
 use rime_schedule::tile_graph::{
-    DrainMode, GridAxis, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
-    TiledProgramError, TiledScheduleLowerer, ViewTileMap, validate_tiled_program,
+    ChunkDecayMode, DrainMode, GridAxis, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment,
+    TiledProgram, TiledProgramError, TiledScheduleLowerer, ViewTileMap, validate_tiled_program,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
 
@@ -2814,6 +2814,329 @@ pub fn lower_tiled_schedule(
                     }
                     continue;
                 }
+                if let ReduceKind::RmsNormBwd {
+                    x_view,
+                    inv_view,
+                    weight_view,
+                    dw_view,
+                } = red_kind
+                {
+                    used_softmax = true;
+                    let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("RmsNormBwd M exceeds u32".into())
+                    })?;
+                    let k_cols = u32::try_from(src_v.shape[1]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("RmsNormBwd K exceeds u32".into())
+                    })?;
+                    let xv = view_by_id[&x_view];
+                    let xst = view_storage[&x_view];
+                    let xring = consumer_ring_view_off.get(&x_view).map(|&(_, _, off)| off);
+                    let iv = view_by_id[&inv_view];
+                    let ist = view_storage[&inv_view];
+                    let iring = consumer_ring_view_off.get(&inv_view).map(|&(_, _, off)| off);
+                    let mut r_ids = vec![*src, x_view, inv_view];
+                    if let Some(wv) = weight_view {
+                        r_ids.push(wv);
+                    }
+                    let mut w_ids = vec![*dst];
+                    if let Some(dwv) = dw_view {
+                        w_ids.push(dwv);
+                    }
+                    let smem_reads = filter_mutable_views(&view_storage, &r_ids);
+                    let smem_writes = filter_mutable_views(&view_storage, &w_ids);
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                    let inv_k_bits = (1.0f32 / (k_cols as f32)).to_bits();
+                    // Pass 1: per-row dX[r, c] = inv[r] * (dY[r, c]*W[c] - X[r, c]*inv[r]^2*mean_k(dY*W*X)).
+                    emit_role_local_tid(&mut body, span, "%r_row");
+                    let l_o = format!("L_RNB_{op_idx}");
+                    let l_oe = format!("L_RNBE_{op_idx}");
+                    let l_s = format!("L_RNBS_{op_idx}");
+                    let l_se = format!("L_RNBSE_{op_idx}");
+                    let l_w = format!("L_RNBW_{op_idx}");
+                    let l_we = format!("L_RNBWE_{op_idx}");
+                    body.push(format!("{l_o}:"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_row, {m_rows};"));
+                    body.push(format!("@%p_done bra {l_oe};"));
+                    body.push(format!("mul.lo.u32 %r_off, %r_row, {k_cols};"));
+                    let (ig, ip) = emit_view_elem_addr(
+                        &mut body, iv, ist, iring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, ig, ip, if ig { "%rd_a" } else { "%r_saddr" }, iv.dtype, "%f_m")?;
+                    body.push("mov.f32 %f_acc, 0f00000000;".into());
+                    body.push("mov.u32 %r_k, 0;".into());
+                    body.push(format!("{l_s}:"));
+                    body.push(format!("setp.ge.u32 %p_kdone, %r_k, {k_cols};"));
+                    body.push(format!("@%p_kdone bra {l_se};"));
+                    body.push("add.u32 %r_idx, %r_off, %r_k;".into());
+                    let (sg, sp) = emit_view_elem_addr(
+                        &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                    if let Some(wv_id) = weight_view {
+                        let wv = view_by_id[&wv_id];
+                        let wst = view_storage[&wv_id];
+                        let wring = consumer_ring_view_off.get(&wv_id).map(|&(_, _, off)| off);
+                        let (wg, wp) = emit_view_elem_addr(
+                            &mut body, wv, wst, wring, &tiled_ctx, "%r_k", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, wg, wp, if wg { "%rd_a" } else { "%r_saddr" }, wv.dtype, "%f_b")?;
+                        body.push("mul.f32 %f_a, %f_a, %f_b;".into());
+                    }
+                    let (xg, xp) = emit_view_elem_addr(
+                        &mut body, xv, xst, xring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, xg, xp, if xg { "%rd_a" } else { "%r_saddr" }, xv.dtype, "%f_b")?;
+                    body.push("fma.rn.f32 %f_acc, %f_a, %f_b, %f_acc;".into());
+                    body.push("add.u32 %r_k, %r_k, 1;".into());
+                    body.push(format!("bra {l_s};"));
+                    body.push(format!("{l_se}:"));
+                    body.push(format!("mul.f32 %f_acc, %f_acc, 0f{inv_k_bits:08X};"));
+                    body.push("mul.f32 %f_l, %f_m, %f_m;".into());
+                    body.push("mul.f32 %f_l, %f_l, %f_acc;".into());
+                    body.push("mov.u32 %r_k, 0;".into());
+                    body.push(format!("{l_w}:"));
+                    body.push(format!("setp.ge.u32 %p_kdone, %r_k, {k_cols};"));
+                    body.push(format!("@%p_kdone bra {l_we};"));
+                    body.push("add.u32 %r_idx, %r_off, %r_k;".into());
+                    let (sg2, sp2) = emit_view_elem_addr(
+                        &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, sg2, sp2, if sg2 { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                    if let Some(wv_id) = weight_view {
+                        let wv = view_by_id[&wv_id];
+                        let wst = view_storage[&wv_id];
+                        let wring = consumer_ring_view_off.get(&wv_id).map(|&(_, _, off)| off);
+                        let (wg, wp) = emit_view_elem_addr(
+                            &mut body, wv, wst, wring, &tiled_ctx, "%r_k", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, wg, wp, if wg { "%rd_a" } else { "%r_saddr" }, wv.dtype, "%f_b")?;
+                        body.push("mul.f32 %f_a, %f_a, %f_b;".into());
+                    }
+                    let (xg2, xp2) = emit_view_elem_addr(
+                        &mut body, xv, xst, xring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, xg2, xp2, if xg2 { "%rd_a" } else { "%r_saddr" }, xv.dtype, "%f_b")?;
+                    body.push("mul.f32 %f_b, %f_b, %f_l;".into());
+                    body.push("sub.f32 %f_a, %f_a, %f_b;".into());
+                    body.push("mul.f32 %f_a, %f_a, %f_m;".into());
+                    let (dg, dp) = emit_view_elem_addr(
+                        &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_store_elem_f32(&mut body, dg, dp, drain_mode, if dg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a")?;
+                    body.push("add.u32 %r_k, %r_k, 1;".into());
+                    body.push(format!("bra {l_w};"));
+                    body.push(format!("{l_we}:"));
+                    body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
+                    body.push(format!("bra {l_o};"));
+                    body.push(format!("{l_oe}:"));
+                    // Pass 2 (optional): per-column dW[c] = sum_r (dY[r, c] * X[r, c] * inv[r]).
+                    if let Some(dw_id) = dw_view {
+                        let dwv = view_by_id[&dw_id];
+                        let dwst = view_storage[&dw_id];
+                        emit_role_local_tid(&mut body, span, "%r_col");
+                        let l_c = format!("L_RNBC_{op_idx}");
+                        let l_ce = format!("L_RNBCE_{op_idx}");
+                        let l_r = format!("L_RNBR_{op_idx}");
+                        let l_re = format!("L_RNBRE_{op_idx}");
+                        body.push(format!("{l_c}:"));
+                        body.push(format!("setp.ge.u32 %p_done, %r_col, {k_cols};"));
+                        body.push(format!("@%p_done bra {l_ce};"));
+                        body.push("mov.f32 %f_acc, 0f00000000;".into());
+                        body.push("mov.u32 %r_row, 0;".into());
+                        body.push(format!("{l_r}:"));
+                        body.push(format!("setp.ge.u32 %p_kdone, %r_row, {m_rows};"));
+                        body.push(format!("@%p_kdone bra {l_re};"));
+                        body.push(format!("mul.lo.u32 %r_idx, %r_row, {k_cols};"));
+                        body.push("add.u32 %r_idx, %r_idx, %r_col;".into());
+                        let (sg3, sp3) = emit_view_elem_addr(
+                            &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, sg3, sp3, if sg3 { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                        let (xg3, xp3) = emit_view_elem_addr(
+                            &mut body, xv, xst, xring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, xg3, xp3, if xg3 { "%rd_a" } else { "%r_saddr" }, xv.dtype, "%f_b")?;
+                        body.push("mul.f32 %f_a, %f_a, %f_b;".into());
+                        let (ig3, ip3) = emit_view_elem_addr(
+                            &mut body, iv, ist, iring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, ig3, ip3, if ig3 { "%rd_a" } else { "%r_saddr" }, iv.dtype, "%f_b")?;
+                        body.push("fma.rn.f32 %f_acc, %f_a, %f_b, %f_acc;".into());
+                        body.push("add.u32 %r_row, %r_row, 1;".into());
+                        body.push(format!("bra {l_r};"));
+                        body.push(format!("{l_re}:"));
+                        let (dwg, dwp) = emit_view_elem_addr(
+                            &mut body, dwv, dwst, None, &tiled_ctx, "%r_col", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_store_elem_f32(&mut body, dwg, dwp, DrainMode::Store, if dwg { "%rd_a" } else { "%r_saddr" }, dwv.dtype, "%f_acc")?;
+                        body.push(format!("add.u32 %r_col, %r_col, {};", span.threads));
+                        body.push(format!("bra {l_c};"));
+                        body.push(format!("{l_ce}:"));
+                        consumer_ring_view_off.remove(&dw_id);
+                    }
+                    hazards.record(role, &smem_reads, &smem_writes);
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                    continue;
+                }
+                if let ReduceKind::ChunkDecay {
+                    g_view,
+                    scale_bits,
+                    mode,
+                } = red_kind
+                {
+                    used_softmax = true;
+                    let m_rows = u32::try_from(src_v.shape[0]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("ChunkDecay M exceeds u32".into())
+                    })?;
+                    let n_cols = u32::try_from(src_v.shape[1]).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("ChunkDecay N exceeds u32".into())
+                    })?;
+                    let mut r_ids = vec![*src];
+                    if let Some(gv) = g_view {
+                        r_ids.push(gv);
+                    }
+                    let w_ids = vec![*dst];
+                    let smem_reads = filter_mutable_views(&view_storage, &r_ids);
+                    let smem_writes = filter_mutable_views(&view_storage, &w_ids);
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    hazards.sync_if_needed(&mut body, role_ctx, &smem_reads, &smem_writes)?;
+                    let log2e_bits = std::f32::consts::LOG2_E.to_bits();
+                    body.push(format!("mov.f32 %f_sc, 0f{scale_bits:08X};"));
+                    if matches!(mode, ChunkDecayMode::RowToTerminal | ChunkDecayMode::TileTerminal) {
+                        if let Some(gv_id) = g_view {
+                            let gv = view_by_id[&gv_id];
+                            let gst = view_storage[&gv_id];
+                            let gring = consumer_ring_view_off.get(&gv_id).map(|&(_, _, off)| off);
+                            let c_last = u32::try_from(gv.shape[0] - 1).map_err(|_| {
+                                ScheduleLowerError::UnsupportedFeature("ChunkDecay g length exceeds u32".into())
+                            })?;
+                            body.push(format!("mov.u32 %r_tmp, {c_last};"));
+                            let (gg, gp) = emit_view_elem_addr(
+                                &mut body, gv, gst, gring, &tiled_ctx, "%r_tmp", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_l")?;
+                            if mode == ChunkDecayMode::TileTerminal {
+                                body.push(format!("mul.f32 %f_alpha, %f_l, 0f{log2e_bits:08X};"));
+                                body.push("ex2.approx.f32 %f_alpha, %f_alpha;".into());
+                                body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
+                            }
+                        } else if mode == ChunkDecayMode::TileTerminal {
+                            body.push("mov.f32 %f_alpha, %f_sc;".into());
+                        }
+                    }
+                    emit_role_local_tid(&mut body, span, "%r_row");
+                    let l_o = format!("L_CD_{op_idx}");
+                    let l_oe = format!("L_CDE_{op_idx}");
+                    let l_k = format!("L_CDK_{op_idx}");
+                    let l_ke = format!("L_CDKE_{op_idx}");
+                    let l_st = format!("L_CDST_{op_idx}");
+                    body.push(format!("{l_o}:"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_row, {m_rows};"));
+                    body.push(format!("@%p_done bra {l_oe};"));
+                    body.push(format!("mul.lo.u32 %r_off, %r_row, {n_cols};"));
+                    match mode {
+                        ChunkDecayMode::CausalIntra => {
+                            if let Some(gv_id) = g_view {
+                                let gv = view_by_id[&gv_id];
+                                let gst = view_storage[&gv_id];
+                                let gring = consumer_ring_view_off.get(&gv_id).map(|&(_, _, off)| off);
+                                let (gg, gp) = emit_view_elem_addr(
+                                    &mut body, gv, gst, gring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                                )?;
+                                emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_m")?;
+                            }
+                        }
+                        ChunkDecayMode::RowForward => {
+                            if let Some(gv_id) = g_view {
+                                let gv = view_by_id[&gv_id];
+                                let gst = view_storage[&gv_id];
+                                let gring = consumer_ring_view_off.get(&gv_id).map(|&(_, _, off)| off);
+                                let (gg, gp) = emit_view_elem_addr(
+                                    &mut body, gv, gst, gring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                                )?;
+                                emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_m")?;
+                                body.push(format!("mul.f32 %f_alpha, %f_m, 0f{log2e_bits:08X};"));
+                                body.push("ex2.approx.f32 %f_alpha, %f_alpha;".into());
+                                body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
+                            } else {
+                                body.push("mov.f32 %f_alpha, %f_sc;".into());
+                            }
+                        }
+                        ChunkDecayMode::RowToTerminal => {
+                            if let Some(gv_id) = g_view {
+                                let gv = view_by_id[&gv_id];
+                                let gst = view_storage[&gv_id];
+                                let gring = consumer_ring_view_off.get(&gv_id).map(|&(_, _, off)| off);
+                                let (gg, gp) = emit_view_elem_addr(
+                                    &mut body, gv, gst, gring, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
+                                )?;
+                                emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_m")?;
+                                body.push("sub.f32 %f_alpha, %f_l, %f_m;".into());
+                                body.push(format!("mul.f32 %f_alpha, %f_alpha, 0f{log2e_bits:08X};"));
+                                body.push("ex2.approx.f32 %f_alpha, %f_alpha;".into());
+                                body.push("mul.f32 %f_alpha, %f_alpha, %f_sc;".into());
+                            } else {
+                                body.push("mov.f32 %f_alpha, %f_sc;".into());
+                            }
+                        }
+                        ChunkDecayMode::TileTerminal => {}
+                    }
+                    body.push("mov.u32 %r_k, 0;".into());
+                    body.push(format!("{l_k}:"));
+                    body.push(format!("setp.ge.u32 %p_kdone, %r_k, {n_cols};"));
+                    body.push(format!("@%p_kdone bra {l_ke};"));
+                    body.push("add.u32 %r_idx, %r_off, %r_k;".into());
+                    if mode == ChunkDecayMode::CausalIntra {
+                        // Guard `j <= i` BEFORE evaluating `exp(g[i] - g[j])` so positive
+                        // upper-triangular differences can never overflow to +inf and yield NaN.
+                        body.push("setp.le.u32 %p_vld, %r_k, %r_row;".into());
+                        body.push("mov.f32 %f_a, 0f00000000;".into());
+                        body.push(format!("@!%p_vld bra {l_st};"));
+                        let (sg, sp) = emit_view_elem_addr(
+                            &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                        body.push("mul.f32 %f_a, %f_a, %f_sc;".into());
+                        if let Some(gv_id) = g_view {
+                            let gv = view_by_id[&gv_id];
+                            let gst = view_storage[&gv_id];
+                            let gring = consumer_ring_view_off.get(&gv_id).map(|&(_, _, off)| off);
+                            let (gg, gp) = emit_view_elem_addr(
+                                &mut body, gv, gst, gring, &tiled_ctx, "%r_k", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_load_elem_f32(&mut body, gg, gp, if gg { "%rd_a" } else { "%r_saddr" }, gv.dtype, "%f_b")?;
+                            body.push("sub.f32 %f_b, %f_m, %f_b;".into());
+                            body.push(format!("mul.f32 %f_b, %f_b, 0f{log2e_bits:08X};"));
+                            body.push("ex2.approx.f32 %f_b, %f_b;".into());
+                            body.push("mul.f32 %f_a, %f_a, %f_b;".into());
+                        }
+                        body.push(format!("{l_st}:"));
+                    } else {
+                        let (sg, sp) = emit_view_elem_addr(
+                            &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                        body.push("mul.f32 %f_a, %f_a, %f_alpha;".into());
+                    }
+                    let (dg, dp) = emit_view_elem_addr(
+                        &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_store_elem_f32(&mut body, dg, dp, drain_mode, if dg { "%rd_a" } else { "%r_saddr" }, dst_v.dtype, "%f_a")?;
+                    body.push("add.u32 %r_k, %r_k, 1;".into());
+                    body.push(format!("bra {l_k};"));
+                    body.push(format!("{l_ke}:"));
+                    body.push(format!("add.u32 %r_row, %r_row, {};", span.threads));
+                    body.push(format!("bra {l_o};"));
+                    body.push(format!("{l_oe}:"));
+                    hazards.record(role, &smem_reads, &smem_writes);
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                    continue;
+                }
                 let ax = *axis as usize;
                 let reduce_len = u32::try_from(src_v.shape[ax]).map_err(|_| {
                     ScheduleLowerError::UnsupportedFeature("Reduce axis length exceeds u32".into())
@@ -5264,6 +5587,179 @@ mod tests {
                 let want = f64::from(x_rn[r * 8 + c] + r_rn[r * 8 + c]) * inv * f64::from(w_rn[c]);
                 assert!((f64::from(got_ry[r * 8 + c]) - want).abs() < 1e-4, "rmsnorm Y[{r},{c}] mismatch");
             }
+        }
+
+        // 12. Device-agnostic tiled RMSNorm backward (`build_tiled_row_norm_bwd_program`, odd rows
+        //     7x8, tile_rows=4, grid [2, 1, 1], dX Store + dW ReduceAdd) vs exact f64 gradients.
+        let rnb_prog = rime_schedule::tile_graph::build_tiled_row_norm_bwd_program(
+            "sched_tiled_rmsnorm_bwd_7x8",
+            (7, 8),
+            4,
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            true,
+        )
+        .expect("build_tiled_row_norm_bwd_program valid");
+        let l_rnb = NvidiaPtxLowerer
+            .lower_tiled(&rnb_prog, &TargetSm::Sm103a)
+            .expect("lower_tiled RMSNorm backward");
+        audit_protocol(
+            &l_rnb.kernel,
+            &l_rnb.abi,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+            0,
+        )
+        .expect("audit_protocol tiled RMSNorm backward");
+        let dy_rn: Vec<f32> = (0..56).map(|i| ((i % 9) as f32 - 4.0) * 0.3 + 0.05).collect();
+        let inv_rn: Vec<f32> = (0..7)
+            .map(|r| {
+                let msq: f64 = (0..8).map(|c| { let v = f64::from(x_rn[r * 8 + c]); v * v }).sum::<f64>() / 8.0;
+                (msq + 1e-5f64).sqrt().recip() as f32
+            })
+            .collect();
+        let out_rnb = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_rnb.kernel.body.stmts().expect("parse tiled rmsnorm bwd"),
+            Some("smem_sched"),
+            [2, 1, 1],
+            [1, 1, 1],
+            32,
+            l_rnb.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_arg_2", ParamVal::Buf(2)),
+                ("p_arg_3", ParamVal::Buf(3)),
+                ("p_ret_0", ParamVal::Buf(4)),
+                ("p_ret_1", ParamVal::Buf(5)),
+            ],
+            vec![
+                to_f32_bytes(&x_rn),
+                to_f32_bytes(&dy_rn),
+                to_f32_bytes(&inv_rn),
+                to_f32_bytes(&w_rn),
+                vec![0u8; 56 * 4],
+                vec![0u8; 8 * 4],
+            ],
+        )
+        .expect("run 2x1x1 odd-row tiled RMSNorm backward");
+        let got_dx = read_f32s(&out_rnb.buffers[4]);
+        let got_dw = read_f32s(&out_rnb.buffers[5]);
+        let mut dw_ref = [0.0f64; 8];
+        for r in 0..7 {
+            let inv = f64::from(inv_rn[r]);
+            let dot: f64 = (0..8)
+                .map(|c| f64::from(dy_rn[r * 8 + c]) * f64::from(w_rn[c]) * f64::from(x_rn[r * 8 + c]))
+                .sum();
+            let coeff = (dot / 8.0) * inv * inv;
+            for c in 0..8 {
+                let want_dx = inv * (f64::from(dy_rn[r * 8 + c]) * f64::from(w_rn[c]) - f64::from(x_rn[r * 8 + c]) * coeff);
+                assert!((f64::from(got_dx[r * 8 + c]) - want_dx).abs() < 1e-4, "dX[{r},{c}] got={} want={want_dx}", got_dx[r * 8 + c]);
+                dw_ref[c] += f64::from(dy_rn[r * 8 + c]) * f64::from(x_rn[r * 8 + c]) * inv;
+            }
+        }
+        for c in 0..8 {
+            assert!((f64::from(got_dw[c]) - dw_ref[c]).abs() < 1e-4, "dW[{c}] got={} want={}", got_dw[c], dw_ref[c]);
+        }
+
+        // 13. Device-agnostic tiled gated chunked recurrence forward (`seq_len=8, chunk=4, dk=4, dv=4`,
+        //     2 sequential chunks, large negative per-token log-decays testing causal NaN-safety) vs
+        //     exact token-by-token f64 recurrence truth (`O` and final state `H`).
+        let rec_prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_program(
+            "sched_tiled_chunk_rec_fwd_8x4x4",
+            (8, 4, 4),
+            4,
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            0.5,
+            true,
+        )
+        .expect("build_tiled_chunk_recurrence_fwd_program valid");
+        let l_rec = NvidiaPtxLowerer
+            .lower_tiled(&rec_prog, &TargetSm::Sm103a)
+            .expect("lower_tiled chunk recurrence");
+        audit_protocol(
+            &l_rec.kernel,
+            &l_rec.abi,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+            0,
+        )
+        .expect("audit_protocol tiled chunk recurrence");
+        let q_rec: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.2 + 0.1).collect();
+        let k_rec: Vec<f32> = (0..32).map(|i| ((i % 5) as f32 - 2.0) * 0.25 + 0.05).collect();
+        let v_rec: Vec<f32> = (0..32).map(|i| ((i % 6) as f32 - 2.5) * 0.3).collect();
+        // Per-token negative log-decays (including -30.0 so upper-triangular g[i]-g[j] = +30..+90
+        // would overflow exp if causal masking were not applied before exp).
+        let a_tok = [-0.2f32, -0.5, -30.0, -0.3, -0.4, -0.1, -0.6, -0.25];
+        let mut g_cum = [0.0f32; 8];
+        for ch in 0..2 {
+            let mut acc = 0.0f64;
+            for i in 0..4 {
+                acc += f64::from(a_tok[ch * 4 + i]);
+                g_cum[ch * 4 + i] = acc as f32;
+            }
+        }
+        let out_rec = crate::codegen::machine::launch::try_run_ptx_stmts(
+            l_rec.kernel.body.stmts().expect("parse tiled chunk rec"),
+            Some("smem_sched"),
+            [1, 1, 1],
+            [1, 1, 1],
+            32,
+            l_rec.smem_bytes,
+            &[
+                ("p_arg_0", ParamVal::Buf(0)),
+                ("p_arg_1", ParamVal::Buf(1)),
+                ("p_arg_2", ParamVal::Buf(2)),
+                ("p_arg_3", ParamVal::Buf(3)),
+                ("p_ret_0", ParamVal::Buf(4)),
+                ("p_ret_1", ParamVal::Buf(5)),
+            ],
+            vec![
+                to_f32_bytes(&q_rec),
+                to_f32_bytes(&k_rec),
+                to_f32_bytes(&v_rec),
+                to_f32_bytes(&g_cum),
+                vec![0u8; 32 * 4],
+                vec![0u8; 16 * 4],
+            ],
+        )
+        .expect("run tiled gated chunk recurrence forward");
+        let got_ro = read_f32s(&out_rec.buffers[4]);
+        let got_rh = read_f32s(&out_rec.buffers[5]);
+        let mut h_ref = [0.0f64; 16];
+        let mut o_ref = [0.0f64; 32];
+        for t in 0..8 {
+            let dec = f64::from(a_tok[t]).exp();
+            for dk_i in 0..4 {
+                for dv_i in 0..4 {
+                    h_ref[dk_i * 4 + dv_i] =
+                        h_ref[dk_i * 4 + dv_i] * dec + f64::from(k_rec[t * 4 + dk_i]) * f64::from(v_rec[t * 4 + dv_i]);
+                }
+            }
+            for dv_i in 0..4 {
+                let mut acc = 0.0f64;
+                for dk_i in 0..4 {
+                    acc += f64::from(q_rec[t * 4 + dk_i]) * h_ref[dk_i * 4 + dv_i];
+                }
+                o_ref[t * 4 + dv_i] = 0.5 * acc;
+            }
+        }
+        for i in 0..32 {
+            assert!(
+                got_ro[i].is_finite() && (f64::from(got_ro[i]) - o_ref[i]).abs() < 1e-4,
+                "chunk_rec O[{i}] got={} want={}",
+                got_ro[i],
+                o_ref[i]
+            );
+        }
+        for i in 0..16 {
+            assert!(
+                got_rh[i].is_finite() && (f64::from(got_rh[i]) - h_ref[i]).abs() < 1e-4,
+                "chunk_rec H[{i}] got={} want={}",
+                got_rh[i],
+                h_ref[i]
+            );
         }
     }
 }

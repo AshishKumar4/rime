@@ -292,6 +292,30 @@ pub fn verify_tiled_tpu_program(
                             require_vmem(*iv)?;
                         }
                     }
+                    Some(TileOpAttachment::Reduce(
+                        rime_schedule::tile_graph::ReduceKind::RmsNormBwd {
+                            x_view,
+                            inv_view,
+                            weight_view,
+                            dw_view,
+                        },
+                    )) => {
+                        require_vmem(*x_view)?;
+                        require_vmem(*inv_view)?;
+                        if let Some(wv) = weight_view {
+                            require_vmem(*wv)?;
+                        }
+                        if let Some(dw) = dw_view {
+                            require_vmem(*dw)?;
+                        }
+                    }
+                    Some(TileOpAttachment::Reduce(
+                        rime_schedule::tile_graph::ReduceKind::ChunkDecay { g_view, .. },
+                    )) => {
+                        if let Some(gv) = g_view {
+                            require_vmem(*gv)?;
+                        }
+                    }
                     _ => {}
                 }
             }

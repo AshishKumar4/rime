@@ -14,8 +14,8 @@ use rime_schedule::ir::{
     TpuCapabilities, TensorView,
 };
 use rime_schedule::tile_graph::{
-    DrainMode, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
-    TiledScheduleLowerer, ViewTileMap,
+    ChunkDecayMode, DrainMode, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment,
+    TiledProgram, TiledScheduleLowerer, ViewTileMap,
 };
 use rime_schedule::verify::VerifiedReport;
 
@@ -960,6 +960,225 @@ fn emit_tpu_rms_norm(
     Ok(())
 }
 
+/// Emits device-agnostic row RMSNorm backward (`dX` + optional per-tile `dW`) in OpenXLA Mosaic TPU MLIR.
+#[allow(clippy::too_many_arguments)]
+fn emit_tpu_rms_norm_bwd(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut impl FnMut(&str) -> String,
+    src_v: &TensorView,
+    dst_v: &TensorView,
+    x_v: &TensorView,
+    inv_v: &TensorView,
+    weight_v: Option<(&TensorView, &(String, String))>,
+    dw_v: Option<(&TensorView, &(String, String))>,
+    src_loc: &(String, String),
+    dst_loc: &(String, String),
+    x_loc: &(String, String),
+    inv_loc: &(String, String),
+) -> Result<(), TpuLowerError> {
+    let (m, k) = (src_v.shape[0], src_v.shape[1]);
+    let x_vty = format_mlir_vector(&[m, k], ScalarDType::F32);
+    let m_vty = format_mlir_vector(&[m], ScalarDType::F32);
+    let m1_vty = format_mlir_vector(&[m, 1], ScalarDType::F32);
+    let k_vty = format_mlir_vector(&[k], ScalarDType::F32);
+
+    let dy_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, src_v, src_loc, "rnb_dy")?;
+    let x_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, x_v, x_loc, "rnb_x")?;
+    let inv_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, inv_v, inv_loc, "rnb_inv")?;
+
+    let dy_w = if let Some((wv, wloc)) = weight_v {
+        let w_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, wv, wloc, "rnb_w")?;
+        let w2d = next_ssa("rnb_w2d");
+        let prod = next_ssa("rnb_dyw");
+        let _ = writeln!(out, "{indent}{w2d} = vector.broadcast {w_f32} : {k_vty} to {x_vty}");
+        let _ = writeln!(out, "{indent}{prod} = arith.mulf {dy_f32}, {w2d} : {x_vty}");
+        prod
+    } else {
+        dy_f32.clone()
+    };
+
+    let dywx = next_ssa("rnb_dywx");
+    let z_m = next_ssa("rnb_zm");
+    let dot = next_ssa("rnb_dot");
+    let inv_k_bits = (1.0f32 / (k as f32)).to_bits();
+    let ik_s = next_ssa("rnb_iks");
+    let ik_v = next_ssa("rnb_ikv");
+    let mean = next_ssa("rnb_mean");
+    let inv2 = next_ssa("rnb_inv2");
+    let coeff = next_ssa("rnb_coeff");
+    let coeff1 = next_ssa("rnb_c1");
+    let coeff2d = next_ssa("rnb_c2d");
+    let inv1 = next_ssa("rnb_i1");
+    let inv2d = next_ssa("rnb_i2d");
+    let xc = next_ssa("rnb_xc");
+    let diff = next_ssa("rnb_diff");
+    let dx = next_ssa("rnb_dx");
+    let _ = writeln!(out, "{indent}{dywx} = arith.mulf {dy_w}, {x_f32} : {x_vty}");
+    let _ = writeln!(out, "{indent}{z_m} = arith.constant dense<0.0> : {m_vty}");
+    let _ = writeln!(out, "{indent}{dot} = vector.multi_reduction <add>, {dywx}, {z_m} [1] : {x_vty} to {m_vty}");
+    let _ = writeln!(out, "{indent}{ik_s} = arith.constant 0x{inv_k_bits:08X} : f32");
+    let _ = writeln!(out, "{indent}{ik_v} = vector.broadcast {ik_s} : f32 to {m_vty}");
+    let _ = writeln!(out, "{indent}{mean} = arith.mulf {dot}, {ik_v} : {m_vty}");
+    let _ = writeln!(out, "{indent}{inv2} = arith.mulf {inv_f32}, {inv_f32} : {m_vty}");
+    let _ = writeln!(out, "{indent}{coeff} = arith.mulf {mean}, {inv2} : {m_vty}");
+    let _ = writeln!(out, "{indent}{coeff1} = vector.shape_cast {coeff} : {m_vty} to {m1_vty}");
+    let _ = writeln!(out, "{indent}{coeff2d} = vector.broadcast {coeff1} : {m1_vty} to {x_vty}");
+    let _ = writeln!(out, "{indent}{inv1} = vector.shape_cast {inv_f32} : {m_vty} to {m1_vty}");
+    let _ = writeln!(out, "{indent}{inv2d} = vector.broadcast {inv1} : {m1_vty} to {x_vty}");
+    let _ = writeln!(out, "{indent}{xc} = arith.mulf {x_f32}, {coeff2d} : {x_vty}");
+    let _ = writeln!(out, "{indent}{diff} = arith.subf {dy_w}, {xc} : {x_vty}");
+    let _ = writeln!(out, "{indent}{dx} = arith.mulf {inv2d}, {diff} : {x_vty}");
+    emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, dx, "rnb_dxcvt")?;
+
+    if let Some((dwv, dwloc)) = dw_v {
+        let dyx = next_ssa("rnb_dyx");
+        let dyxi = next_ssa("rnb_dyxi");
+        let z_k = next_ssa("rnb_zk");
+        let dw = next_ssa("rnb_dw");
+        let _ = writeln!(out, "{indent}{dyx} = arith.mulf {dy_f32}, {x_f32} : {x_vty}");
+        let _ = writeln!(out, "{indent}{dyxi} = arith.mulf {dyx}, {inv2d} : {x_vty}");
+        let _ = writeln!(out, "{indent}{z_k} = arith.constant dense<0.0> : {k_vty}");
+        let _ = writeln!(out, "{indent}{dw} = vector.multi_reduction <add>, {dyxi}, {z_k} [0] : {x_vty} to {k_vty}");
+        emit_tpu_store_f32_vec(out, indent, next_ssa, dwv, dwloc, dw, "rnb_dwcvt")?;
+    }
+    Ok(())
+}
+
+/// Emits device-agnostic chunked linear / gated recurrence decay & causal masking
+/// (`ChunkDecayMode::{CausalIntra, RowForward, RowToTerminal, TileTerminal}`) in OpenXLA Mosaic TPU MLIR.
+#[allow(clippy::too_many_arguments)]
+fn emit_tpu_chunk_decay(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut impl FnMut(&str) -> String,
+    src_v: &TensorView,
+    dst_v: &TensorView,
+    g_v: Option<(&TensorView, &(String, String))>,
+    src_loc: &(String, String),
+    dst_loc: &(String, String),
+    scale_bits: u32,
+    mode: ChunkDecayMode,
+) -> Result<(), TpuLowerError> {
+    let (m, n) = (src_v.shape[0], src_v.shape[1]);
+    let s_vty = format_mlir_vector(&[m, n], ScalarDType::F32);
+    let m_vty = format_mlir_vector(&[m], ScalarDType::F32);
+    let m1_vty = format_mlir_vector(&[m, 1], ScalarDType::F32);
+
+    let s_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, src_v, src_loc, "cd_s")?;
+    let sc_s = next_ssa("cd_scs");
+    let sc_v = next_ssa("cd_scv");
+    let scaled = next_ssa("cd_scaled");
+    let _ = writeln!(out, "{indent}{sc_s} = arith.constant 0x{scale_bits:08X} : f32");
+    let _ = writeln!(out, "{indent}{sc_v} = vector.broadcast {sc_s} : f32 to {s_vty}");
+    let _ = writeln!(out, "{indent}{scaled} = arith.mulf {s_f32}, {sc_v} : {s_vty}");
+
+    let res = match mode {
+        ChunkDecayMode::CausalIntra => {
+            let idx_vty = format!("vector<{m}xindex>");
+            let row1_vty = format!("vector<{m}x1xindex>");
+            let idx2_vty = format!("vector<{m}x{m}xindex>");
+            let mask_vty = format!("vector<{m}x{m}xi1>");
+            let idx1 = next_ssa("cd_idx");
+            let row1 = next_ssa("cd_r1");
+            let row2 = next_ssa("cd_r2");
+            let col2 = next_ssa("cd_c2");
+            let cmask = next_ssa("cd_cmsk");
+            let z2d = next_ssa("cd_z2d");
+            let _ = writeln!(out, "{indent}{idx1} = vector.step : {idx_vty}");
+            let _ = writeln!(out, "{indent}{row1} = vector.shape_cast {idx1} : {idx_vty} to {row1_vty}");
+            let _ = writeln!(out, "{indent}{row2} = vector.broadcast {row1} : {row1_vty} to {idx2_vty}");
+            let _ = writeln!(out, "{indent}{col2} = vector.broadcast {idx1} : {idx_vty} to {idx2_vty}");
+            let _ = writeln!(out, "{indent}{cmask} = arith.cmpi ule, {col2}, {row2} : {idx2_vty}");
+            let _ = writeln!(out, "{indent}{z2d} = arith.constant dense<0.0> : {s_vty}");
+            if let Some((gv, gloc)) = g_v {
+                let g_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, gv, gloc, "cd_g")?;
+                let gi1 = next_ssa("cd_gi1");
+                let gi2 = next_ssa("cd_gi2");
+                let gj2 = next_ssa("cd_gj2");
+                let diff = next_ssa("cd_diff");
+                let sdiff = next_ssa("cd_sdiff");
+                let dec = next_ssa("cd_dec");
+                let prod = next_ssa("cd_prod");
+                let out_v = next_ssa("cd_out");
+                let _ = writeln!(out, "{indent}{gi1} = vector.shape_cast {g_f32} : {m_vty} to {m1_vty}");
+                let _ = writeln!(out, "{indent}{gi2} = vector.broadcast {gi1} : {m1_vty} to {s_vty}");
+                let _ = writeln!(out, "{indent}{gj2} = vector.broadcast {g_f32} : {m_vty} to {s_vty}");
+                let _ = writeln!(out, "{indent}{diff} = arith.subf {gi2}, {gj2} : {s_vty}");
+                let _ = writeln!(out, "{indent}{sdiff} = arith.select {cmask}, {diff}, {z2d} : {mask_vty}, {s_vty}");
+                let _ = writeln!(out, "{indent}{dec} = math.exp {sdiff} : {s_vty}");
+                let _ = writeln!(out, "{indent}{prod} = arith.mulf {scaled}, {dec} : {s_vty}");
+                let _ = writeln!(out, "{indent}{out_v} = arith.select {cmask}, {prod}, {z2d} : {mask_vty}, {s_vty}");
+                out_v
+            } else {
+                let out_v = next_ssa("cd_out");
+                let _ = writeln!(out, "{indent}{out_v} = arith.select {cmask}, {scaled}, {z2d} : {mask_vty}, {s_vty}");
+                out_v
+            }
+        }
+        ChunkDecayMode::RowForward => {
+            if let Some((gv, gloc)) = g_v {
+                let g_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, gv, gloc, "cd_g")?;
+                let eg = next_ssa("cd_eg");
+                let eg1 = next_ssa("cd_eg1");
+                let eg2 = next_ssa("cd_eg2");
+                let out_v = next_ssa("cd_out");
+                let _ = writeln!(out, "{indent}{eg} = math.exp {g_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{eg1} = vector.shape_cast {eg} : {m_vty} to {m1_vty}");
+                let _ = writeln!(out, "{indent}{eg2} = vector.broadcast {eg1} : {m1_vty} to {s_vty}");
+                let _ = writeln!(out, "{indent}{out_v} = arith.mulf {scaled}, {eg2} : {s_vty}");
+                out_v
+            } else {
+                scaled
+            }
+        }
+        ChunkDecayMode::RowToTerminal => {
+            if let Some((gv, gloc)) = g_v {
+                let c_last = gv.shape[0] - 1;
+                let g_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, gv, gloc, "cd_g")?;
+                let glast_s = next_ssa("cd_gls");
+                let glast_v = next_ssa("cd_glv");
+                let diff = next_ssa("cd_diff");
+                let eg = next_ssa("cd_eg");
+                let eg1 = next_ssa("cd_eg1");
+                let eg2 = next_ssa("cd_eg2");
+                let out_v = next_ssa("cd_out");
+                let _ = writeln!(out, "{indent}{glast_s} = vector.extract {g_f32}[{c_last}] : f32 from {m_vty}");
+                let _ = writeln!(out, "{indent}{glast_v} = vector.broadcast {glast_s} : f32 to {m_vty}");
+                let _ = writeln!(out, "{indent}{diff} = arith.subf {glast_v}, {g_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{eg} = math.exp {diff} : {m_vty}");
+                let _ = writeln!(out, "{indent}{eg1} = vector.shape_cast {eg} : {m_vty} to {m1_vty}");
+                let _ = writeln!(out, "{indent}{eg2} = vector.broadcast {eg1} : {m1_vty} to {s_vty}");
+                let _ = writeln!(out, "{indent}{out_v} = arith.mulf {scaled}, {eg2} : {s_vty}");
+                out_v
+            } else {
+                scaled
+            }
+        }
+        ChunkDecayMode::TileTerminal => {
+            if let Some((gv, gloc)) = g_v {
+                let c_len = gv.shape[0];
+                let c_last = c_len - 1;
+                let g_vty = format_mlir_vector(&[c_len], ScalarDType::F32);
+                let g_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, gv, gloc, "cd_g")?;
+                let glast_s = next_ssa("cd_gls");
+                let eg_s = next_ssa("cd_egs");
+                let eg2 = next_ssa("cd_eg2");
+                let out_v = next_ssa("cd_out");
+                let _ = writeln!(out, "{indent}{glast_s} = vector.extract {g_f32}[{c_last}] : f32 from {g_vty}");
+                let _ = writeln!(out, "{indent}{eg_s} = math.exp {glast_s} : f32");
+                let _ = writeln!(out, "{indent}{eg2} = vector.broadcast {eg_s} : f32 to {s_vty}");
+                let _ = writeln!(out, "{indent}{out_v} = arith.mulf {scaled}, {eg2} : {s_vty}");
+                out_v
+            } else {
+                scaled
+            }
+        }
+    };
+    emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, res, "cd_cvt")?;
+    Ok(())
+}
+
 /// Verifies single-tile `schedule` against `target`'s pinned TPU specs and lowers via the unified
 /// [`lower_tiled_tpu_schedule`] Mosaic TPU MLIR pipeline.
 pub fn lower_verified_tpu_schedule(
@@ -1773,6 +1992,80 @@ pub fn lower_tiled_tpu_schedule(
                     }
                     continue;
                 }
+                if let ReduceKind::RmsNormBwd {
+                    x_view,
+                    inv_view,
+                    weight_view,
+                    dw_view,
+                } = red_kind
+                {
+                    let x_v = view_by_id[&x_view];
+                    let inv_v = view_by_id[&inv_view];
+                    require_row_major_layout(x_v, "RmsNormBwd x_view")?;
+                    require_row_major_layout(inv_v, "RmsNormBwd inv_view")?;
+                    if let Some(wv_id) = weight_view {
+                        require_row_major_layout(view_by_id[&wv_id], "RmsNormBwd weight_view")?;
+                    }
+                    if let Some(dw_id) = dw_view {
+                        require_row_major_layout(view_by_id[&dw_id], "RmsNormBwd dw_view")?;
+                    }
+                    let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
+                    let dst_loc = view_ssa[dst].clone();
+                    let x_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, x_view);
+                    let inv_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, inv_view);
+                    let w_loc = weight_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let dw_loc = dw_view.map(|id| view_ssa[&id].clone());
+                    let w_arg = weight_view.zip(w_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
+                    let dw_arg = dw_view.zip(dw_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
+                    emit_tpu_rms_norm_bwd(
+                        &mut out,
+                        &indent,
+                        &mut next_ssa,
+                        src_v,
+                        dst_v,
+                        x_v,
+                        inv_v,
+                        w_arg,
+                        dw_arg,
+                        &src_loc,
+                        &dst_loc,
+                        &x_loc,
+                        &inv_loc,
+                    )?;
+                    consumer_ring_slice.remove(dst);
+                    if let Some(dw_id) = dw_view {
+                        consumer_ring_slice.remove(&dw_id);
+                    }
+                    continue;
+                }
+                if let ReduceKind::ChunkDecay {
+                    g_view,
+                    scale_bits,
+                    mode,
+                } = red_kind
+                {
+                    if let Some(gv_id) = g_view {
+                        require_row_major_layout(view_by_id[&gv_id], "ChunkDecay g_view")?;
+                    }
+                    let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
+                    let dst_loc = view_ssa[dst].clone();
+                    let g_loc = g_view.map(|id| resolve_view_ssa(&consumer_ring_slice, &view_ssa, id));
+                    let g_arg = g_view.zip(g_loc.as_ref()).map(|(id, loc)| (view_by_id[&id], loc));
+                    emit_tpu_chunk_decay(
+                        &mut out,
+                        &indent,
+                        &mut next_ssa,
+                        src_v,
+                        dst_v,
+                        g_arg,
+                        &src_loc,
+                        &dst_loc,
+                        scale_bits,
+                        mode,
+                    )?;
+                    consumer_ring_slice.remove(dst);
+                    continue;
+                }
                 let (zero_lit, _) = numeric_zero_and_add(src_v.dtype, "Reduce")?;
                 let (src_ssa, src_ty) = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
                 let (dst_ssa, dst_ty) = &view_ssa[dst];
@@ -2356,6 +2649,60 @@ mod tests {
                 .unwrap_or_else(|e| panic!("RMSNorm on {target} failed: {e}"));
             assert_eq!(rn_art.block_spec.grid, [2, 1, 1]);
             assert_eq!(rn_art.mlir_blake3, compute_mlir_blake3(&rn_art.mlir_text));
+        }
+
+        // 7. Device-agnostic tiled RMSNorm backward (`dX` + `ReduceAdd` `dW`) and chunked gated +
+        //    linear recurrence forward lower cleanly across `v5e`, `v5p`, `v6e`, `tpu7x`.
+        let rms_bwd = rime_schedule::tile_graph::build_tiled_row_norm_bwd_program(
+            "tpu_tiled_rmsnorm_bwd",
+            (256, 128),
+            128,
+            ScalarDType::Bf16,
+            MemorySpace::Vmem,
+            1,
+            true,
+        )
+        .expect("build_tiled_row_norm_bwd_program valid");
+        let rec_gated = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_program(
+            "tpu_tiled_chunk_rec_gated",
+            (256, 128, 128),
+            128,
+            ScalarDType::Bf16,
+            MemorySpace::Vmem,
+            1,
+            0.088_388_35,
+            true,
+        )
+        .expect("build_tiled_chunk_recurrence_fwd_program gated valid");
+        let rec_lin = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_program(
+            "tpu_tiled_chunk_rec_linear",
+            (256, 128, 128),
+            128,
+            ScalarDType::Bf16,
+            MemorySpace::Vmem,
+            1,
+            0.088_388_35,
+            false,
+        )
+        .expect("build_tiled_chunk_recurrence_fwd_program linear valid");
+        for target in [TargetSm::TpuV5e, TargetSm::TpuV5p, TargetSm::TpuV6e, TargetSm::Tpu7x] {
+            let rnb_art = MosaicTpuLowerer
+                .lower_tiled(&rms_bwd, &target)
+                .unwrap_or_else(|e| panic!("RMSNorm bwd on {target} failed: {e}"));
+            assert_eq!(rnb_art.block_spec.grid, [2, 1, 1]);
+            assert_eq!(rnb_art.mlir_blake3, compute_mlir_blake3(&rnb_art.mlir_text));
+
+            let rg_art = MosaicTpuLowerer
+                .lower_tiled(&rec_gated, &target)
+                .unwrap_or_else(|e| panic!("Gated chunk rec on {target} failed: {e}"));
+            assert_eq!(rg_art.block_spec.grid, [1, 1, 1]);
+            assert_eq!(rg_art.mlir_blake3, compute_mlir_blake3(&rg_art.mlir_text));
+
+            let rl_art = MosaicTpuLowerer
+                .lower_tiled(&rec_lin, &target)
+                .unwrap_or_else(|e| panic!("Linear chunk rec on {target} failed: {e}"));
+            assert_eq!(rl_art.block_spec.grid, [1, 1, 1]);
+            assert_eq!(rl_art.mlir_blake3, compute_mlir_blake3(&rl_art.mlir_text));
         }
     }
 }

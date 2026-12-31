@@ -1037,6 +1037,28 @@ fn parse_op_attachments(
                     eps_bits: eps.to_bits(),
                 })
             }
+            "rms_norm_bwd" => TileOpAttachment::Reduce(ReduceKind::RmsNormBwd {
+                x_view: req(d, "x_view")?.extract()?,
+                inv_view: req(d, "inv_view")?.extract()?,
+                weight_view: opt_or(d, "weight_view", None)?,
+                dw_view: opt_or(d, "dw_view", None)?,
+            }),
+            "chunk_decay" => {
+                let scale: f32 = opt_or(d, "scale", 1.0f32)?;
+                let mode_s: String = req(d, "mode")?.extract()?;
+                let mode = match mode_s.as_str() {
+                    "causal_intra" => rime_schedule::tile_graph::ChunkDecayMode::CausalIntra,
+                    "row_forward" => rime_schedule::tile_graph::ChunkDecayMode::RowForward,
+                    "row_to_terminal" => rime_schedule::tile_graph::ChunkDecayMode::RowToTerminal,
+                    "tile_terminal" => rime_schedule::tile_graph::ChunkDecayMode::TileTerminal,
+                    other => return Err(val_err(format!("unknown chunk_decay mode {other:?}"))),
+                };
+                TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
+                    g_view: opt_or(d, "g_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    mode,
+                })
+            }
             "hook" => TileOpAttachment::Hook {
                 program_canonical: req(d, "program")?.extract()?,
             },
@@ -1153,6 +1175,63 @@ fn schedule_lower_tpu_row_norm<'py>(
 }
 
 #[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, rows, cols, tile_rows, dtype, target, has_weight=true))]
+fn schedule_lower_tpu_row_norm_bwd<'py>(
+    py: Python<'py>,
+    name: &str,
+    rows: u64,
+    cols: u64,
+    tile_rows: u32,
+    dtype: &str,
+    target: &str,
+    has_weight: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let prog = rime_schedule::tile_graph::build_tiled_row_norm_bwd_program(
+        name,
+        (rows, cols),
+        tile_rows,
+        dt,
+        MemorySpace::Vmem,
+        1,
+        has_weight,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true))]
+fn schedule_lower_tpu_chunk_recurrence_fwd<'py>(
+    py: Python<'py>,
+    name: &str,
+    seq_len: u64,
+    dk: u64,
+    dv: u64,
+    chunk_size: u32,
+    dtype: &str,
+    target: &str,
+    scale: f32,
+    gated: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let prog = rime_schedule::tile_graph::build_tiled_chunk_recurrence_fwd_program(
+        name,
+        (seq_len, dk, dv),
+        chunk_size,
+        dt,
+        MemorySpace::Vmem,
+        1,
+        scale,
+        gated,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
 fn schedule_to_ranker_graph<'py>(
     py: Python<'py>,
     schedule: &Bound<'_, PyDict>,
@@ -1209,6 +1288,8 @@ pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
         schedule_lower_tpu_mlir,
         schedule_lower_tpu_flash_attention_bwd,
         schedule_lower_tpu_row_norm,
+        schedule_lower_tpu_row_norm_bwd,
+        schedule_lower_tpu_chunk_recurrence_fwd,
     );
     Ok(())
 }

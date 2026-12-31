@@ -2609,6 +2609,26 @@ def schedule_lower_tpu_row_norm(
     has_residual: bool = False,
     emit_inv_rms: bool = False,
 ) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_row_norm_bwd(
+    name: str,
+    rows: int,
+    cols: int,
+    tile_rows: int,
+    dtype: str,
+    target: str,
+    has_weight: bool = True,
+) -> TpuLoweredScheduleDict: ...
+def schedule_lower_tpu_chunk_recurrence_fwd(
+    name: str,
+    seq_len: int,
+    dk: int,
+    dv: int,
+    chunk_size: int,
+    dtype: str,
+    target: str,
+    scale: float = 1.0,
+    gated: bool = True,
+) -> TpuLoweredScheduleDict: ...
 
 # Stage 4 (`rime-ptx::codegen`) bindings
 class GeneratedKernelDict(TypedDict):
