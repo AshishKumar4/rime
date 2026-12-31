@@ -9086,13 +9086,15 @@ fn row_launch_work(
             let shared_bytes = if pg_in_smem {
                 let tiles = (f64::from(cols) / f64::from(launch.k_tile.max(1))).ceil();
                 let grad_count = s * (s + 1.0);
-                // Prologue mix+rate + staged tile writes + SMEM reads for dbr/din/dmix/drate +
-                // per-tile grad accum read-modify-writes + init/drain.
+                // Prologue mix+rate + staged tile writes `(2*S+1)` + SMEM reads across
+                // `dbranch` (`2*S`), `dlanes` (`S^2 * (2 + is_blend)` incl. per-(i,j,t) rate
+                // reload), `dmix` (`2*S^2`), and `drate` (`2*S + is_blend*2*S^2`), plus
+                // per-tile grad accum read-modify-writes and final drain.
+                let blend_s2 = if is_blend { 3.0 * s * s } else { 0.0 };
                 let stage_and_tile = r * f64::from(plan.stage_smem_bytes)
                     + elems * (2.0 * s + 1.0) * 4.0
-                    + elems * (3.0 * s * s + 3.0 * s + if is_blend { 2.0 * s * s } else { 0.0 }) * 4.0
-                    + elems * s * (s + 1.0) * 4.0;
-                stage_and_tile + r * (tiles + 1.0) * grad_count * 8.0
+                    + elems * (4.0 * s * s + 4.0 * s + blend_s2) * 4.0;
+                stage_and_tile + r * (tiles + 1.0) * grad_count * 8.0 + r * grad_count * 4.0
             } else {
                 r * f64::from(plan.stage_smem_bytes)
                     + elems * s * (s + 1.0) * 4.0
@@ -9102,18 +9104,26 @@ fn row_launch_work(
                         0.0
                     }
             };
-            let pg_ops = if opts.emit_param_grads {
-                elems * (2.0 * s * s + (extra + 1.0) * s)
+            let operations = if pg_in_smem {
+                // `dbranch`: 2*S; `dlanes`: (2 + 2*blend)*S^2; `dmix`: 2*S^2;
+                // `drate`: 2*S + blend*(2*S^2 + S).
+                let b = if is_blend { 1.0 } else { 0.0 };
+                elems * ((4.0 + 4.0 * b) * s * s + (4.0 + b) * s)
             } else {
-                0.0
+                let pg_ops = if opts.emit_param_grads {
+                    elems * (2.0 * s * s + (extra + 1.0) * s)
+                } else {
+                    0.0
+                };
+                elems
+                    * (2.0 * s * s + (extra + 2.0) * s + if opts.emit_squares { 2.0 * s } else { 0.0 })
+                    + pg_ops
             };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes,
                 shared_bytes,
-                operations: elems
-                    * (2.0 * s * s + (extra + 2.0) * s + if opts.emit_squares { 2.0 * s } else { 0.0 })
-                    + pg_ops,
+                operations,
                 conversions: (if elem < 4.0 {
                     elems * s * if opts.emit_param_grads { 3.0 } else { 2.0 }
                 } else {
@@ -11302,6 +11312,13 @@ mod tests {
         let s6_launch = plan_mhc_stream_mix_launch(mix_s6_pg, pg_opts, sm103).unwrap();
         assert_eq!((s6_t, s6_smem, s6_regs), (s6_launch.plan.threads_per_block, s6_launch.plan.total_smem_bytes, s6_launch.live_regs));
         assert!(s6_launch.k_tile >= 32);
+        assert_eq!(s6_launch.k_stride, s6_launch.k_tile | 1);
+        let blend_s6_pg = MhcStreamMixSpec { kind: StreamMixKind::MemoryBlend, ..mix_s6_pg };
+        let (blend_s6_work, ..) =
+            row_launch_work(RowPriceSpec::MhcStreamMix(blend_s6_pg, pg_opts), 64, 4096, &sm103)
+                .unwrap();
+        assert_eq!(blend_s6_work.operations, (64.0 * 4096.0) * 318.0);
+        assert!(blend_s6_work.shared_bytes > s6_work.shared_bytes);
         let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
         let mix_s80_sm89 = MhcStreamMixSpec {
             target_sm: TargetSm::Sm89,

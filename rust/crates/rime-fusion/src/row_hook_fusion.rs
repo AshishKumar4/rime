@@ -3328,18 +3328,50 @@ fn try_fuse_mhc_stream_mix(
                 };
                 if let Ok(fused_planned) = plan_mhc_stream_mix_with_options(spec, fused_opts, target)
                     && validate_abi_slots(&fused_planned.formal_abi, &cand_ops, &cand_rets, target)
+                    && let (Ok(rows_u32), Ok(cols_u32)) = (u32::try_from(rows), u32::try_from(cols))
                 {
-                    let dout_bytes = graph.value_shape(io_val).byte_size().unwrap_or(0);
-                    let bw = crate::dram_bytes_per_sec(target);
-                    // Eliminates 2 separate launches and 2 full `[R, S, D]` re-reads of `dout`.
-                    let pg_saved = 2.0 * crate::kernel_launch_seconds(target)
-                        + (dout_bytes.saturating_mul(2) as f64) / bw;
-                    if !options.use_cost_gate || pg_saved > 0.0 {
-                        replaced_nodes = cand_replaced;
-                        operands = cand_ops;
-                        results = cand_rets;
-                        new_emit_param_grads = true;
-                        saved_seconds += pg_saved;
+                    let bare_opts = MhcStreamMixOptions {
+                        emit_squares: false,
+                        transpose_mix: new_transpose_mix,
+                        emit_param_grads: false,
+                    };
+                    let bare_fused_delta = resolve_row_plan_seconds(
+                        RowPriceSpec::MhcStreamMix(spec, bare_opts),
+                        rows_u32,
+                        cols_u32,
+                        &target,
+                    )
+                    .ok()
+                    .zip(
+                        resolve_row_plan_seconds(
+                            RowPriceSpec::MhcStreamMix(spec, fused_opts),
+                            rows_u32,
+                            cols_u32,
+                            &target,
+                        )
+                        .ok(),
+                    );
+                    if let Some(((_, bare_s), (_, fused_s))) = bare_fused_delta {
+                        let dout_bytes = graph.value_shape(io_val).byte_size().unwrap_or(0);
+                        let lanes_bytes = graph.value_shape(dc.raw_input).byte_size().unwrap_or(0);
+                        let br_bytes = graph.value_shape(dp.raw_input).byte_size().unwrap_or(0);
+                        let bw = crate::dram_bytes_per_sec(target);
+                        // Eliminated sibling dot-general launches: 2 launches + 2× `dout` reads +
+                        // `lanes` and `fwd_br` reads (charged against the real bare→fused delta).
+                        let elim_s = 2.0 * crate::kernel_launch_seconds(target)
+                            + (dout_bytes
+                                .saturating_mul(2)
+                                .saturating_add(lanes_bytes)
+                                .saturating_add(br_bytes) as f64)
+                                / bw;
+                        let pg_saved = (bare_s + elim_s) - fused_s;
+                        if !options.use_cost_gate || pg_saved > 0.0 {
+                            replaced_nodes = cand_replaced;
+                            operands = cand_ops;
+                            results = cand_rets;
+                            new_emit_param_grads = true;
+                            saved_seconds += pg_saved;
+                        }
                     }
                 }
             }
