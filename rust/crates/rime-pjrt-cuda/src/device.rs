@@ -3733,14 +3733,15 @@ mod tests {
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
-            if with_pred {
-                let s = build_test_step(p.compiled(), &p.compiled().steps);
-                assert!(s.has_host_work() && !s.has_captured_externals(), "{label} must stay host-dispatched");
-            }
             let args_ref = if with_pred { vec![&pred_false, &x] } else { vec![&x] };
             let (_, done_n) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
             done_n.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");
+            if with_pred {
+                let (_, done_n2) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
+                done_n2.wait().unwrap();
+                assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "{label} must stay host-dispatched across replays");
+            }
         }
         assert_eq!(NOOP_PREP_CALLS.load(Ordering::Acquire), 1, "prepare_stage case must invoke prepare handler");
     }
