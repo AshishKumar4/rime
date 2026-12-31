@@ -4534,6 +4534,9 @@ fn build_ws_tcgen05_kernel(
     );
     let ep_inc_regs = if cta_occ_tier >= 2 { 192 } else { 232 };
     let min_ctas_per_sm = if use_setmaxnreg && cta_occ_tier >= 2 { 2 } else { 1 };
+    // Producer (`setmaxnreg.dec`) and consumer (`setmaxnreg.inc`) warpgroups must never rejoin on
+    // the same CFG block (`ir::check_setmaxnreg_disjoint`); route warps 4..7 to `L_REJOIN_PROD`.
+    let prod_rejoin = if use_setmaxnreg { "L_REJOIN_PROD" } else { "L_REJOIN" };
     body.push("setp.lt.u32 %p_role, %r_warp, 4;".into());
     body.push("@%p_role bra L_ROLE_EPILOGUE;".into());
     if use_setmaxnreg {
@@ -4549,7 +4552,7 @@ fn build_ws_tcgen05_kernel(
         body.push("setp.ge.u32 %p_role, %r_warp, 6;".into());
         body.push("@%p_role bra L_ROLE_AUX;".into());
     }
-    body.push("bra L_REJOIN;".into());
+    body.push(format!("bra {prod_rejoin};"));
 
     // ============================================================================================
     // ROLE 1: Loader (warp 4; global step counter carries across tiles/groups). Lane 0 issues the TMA loads, all lanes
@@ -4560,7 +4563,7 @@ fn build_ws_tcgen05_kernel(
         body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
         if !plan.uses_clc && staging.is_empty() && !a_gather4 {
             body.push("elect.sync _|%p_role, 0xffffffff;".into());
-            body.push("@!%p_role bra L_REJOIN;".into());
+            body.push(format!("@!%p_role bra {prod_rejoin};"));
         }
         if has_tma_producer {
             body.push(format!("add.u32 %r_full_bars, %r_smem, {full_bars_off};"));
@@ -4634,7 +4637,7 @@ fn build_ws_tcgen05_kernel(
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
-        emit_role_begin(&mut body, "TMA", "L_REJOIN", true, false, false);
+        emit_role_begin(&mut body, "TMA", prod_rejoin, true, false, false);
         if a_gather4 {
             emit_gather4_load_indices(
                 &mut body,
@@ -4788,7 +4791,7 @@ fn build_ws_tcgen05_kernel(
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push("bra L_TMA_K;".into());
-        emit_role_end(&mut body, "TMA", "L_REJOIN");
+        emit_role_end(&mut body, "TMA", prod_rejoin);
     }
 
     // ============================================================================================
@@ -4851,7 +4854,7 @@ fn build_ws_tcgen05_kernel(
         body.push("mov.u32 %r_stage, 0;".into());
         body.push("mov.u32 %r_par, 0;".into());
         emit_role_init(&mut body);
-        emit_role_begin(&mut body, "AUX", "L_REJOIN", true, false, is_block_scaled_in);
+        emit_role_begin(&mut body, "AUX", prod_rejoin, true, false, is_block_scaled_in);
         if a_copied {
             emit_cache_gathered_rows(
                 &mut body,
@@ -4994,7 +4997,7 @@ fn build_ws_tcgen05_kernel(
         body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
         body.push("add.u32 %r_kidx, %r_kidx, 1;".into());
         body.push("bra L_AUX_K;".into());
-        emit_role_end(&mut body, "AUX", "L_REJOIN");
+        emit_role_end(&mut body, "AUX", prod_rejoin);
     }
 
     // ============================================================================================
@@ -5003,9 +5006,9 @@ fn build_ws_tcgen05_kernel(
     body.push("L_ROLE_MMA:".into());
     body.push("setp.eq.u32 %p_l0, %r_lane, 0;".into());
     if !plan.uses_clc {
-        body.push("@!%p_l0 bra L_REJOIN;".into());
+        body.push(format!("@!%p_l0 bra {prod_rejoin};"));
         if direct_2cta_tma {
-            body.push("@!%p_leader bra L_REJOIN;".into());
+            body.push(format!("@!%p_leader bra {prod_rejoin};"));
         }
     }
     body.push(format!("ld.shared.u32 %r_tmem_base, [%r_smem + {taddr_off}];"));
@@ -5151,17 +5154,17 @@ fn build_ws_tcgen05_kernel(
 
     body.push("L_MMA_DRAIN:".into());
     if plan.uses_clc {
-        body.push("@!%p_l0 bra L_REJOIN;".into());
+        body.push(format!("@!%p_l0 bra {prod_rejoin};"));
     }
     if cta_group == 2 {
-        body.push("@!%p_leader bra L_REJOIN;".into());
+        body.push(format!("@!%p_leader bra {prod_rejoin};"));
     }
     body.push(format!("setp.gt.u32 %p_wait_t, %r_tcnt, {turns};"));
     body.push(format!("sub.u32 %r_di, %r_tcnt, {turns};"));
     body.push("selp.u32 %r_di, %r_di, 0, %p_wait_t;".into());
     body.push("L_MMA_DRAIN_LOOP:".into());
     body.push("setp.ge.u32 %p_kdone, %r_di, %r_tcnt;".into());
-    body.push("@%p_kdone bra L_REJOIN;".into());
+    body.push(format!("@%p_kdone bra {prod_rejoin};"));
     if turns == 2 {
         body.push("and.b32 %r_tmp, %r_di, 1;".into());
         body.push("shr.u32 %r_epar, %r_di, 1;".into());
@@ -5597,12 +5600,13 @@ fn build_ws_tcgen05_kernel(
         body.push("mov.u32 %r_tid, %tid.x;".into());
         let res_ptr = req.epilogue.has_residual().then_some("%rd_res");
         let acc_in_ptr = req.accumulate.then_some("%rd_acc_in");
+        let tail_threads = if use_setmaxnreg { 128 } else { plan.threads_per_block };
         emit_gmm_unrouted_tail_fill(
             &mut body,
             req,
             plan.active_ctas,
             0,
-            plan.threads_per_block,
+            tail_threads,
             res_ptr,
             acc_in_ptr,
             hooked.as_ref(),
@@ -5614,6 +5618,21 @@ fn build_ws_tcgen05_kernel(
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());
+    if use_setmaxnreg {
+        body.push("L_REJOIN_PROD:".into());
+        body.push("tcgen05.fence::before_thread_sync;".into());
+        if cta_group == 2 {
+            body.push("barrier.cluster.arrive.release.aligned;".into());
+            body.push("barrier.cluster.wait.acquire.aligned;".into());
+        } else {
+            body.push("bar.sync 0;".into());
+        }
+        if req.uses_pdl {
+            body.push("bar.sync 0;".into());
+            body.push("griddepcontrol.launch_dependents;".into());
+        }
+        body.push("ret;".into());
+    }
 
     let mut reg_decls = vec![
         PtxRegDecl::named(

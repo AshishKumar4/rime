@@ -3031,9 +3031,9 @@ fn build_stage4_mma_sync(
     }
 
     let cp_vec_stride = plan.threads_per_block.saturating_mul(16);
-    let cp_rows_per_vec = if row_bytes > 0 { cp_vec_stride / row_bytes } else { 0 };
-    let cp_n_vecs_a = if cp_vec_stride > 0 { a_bytes / cp_vec_stride } else { 0 };
-    let cp_n_vecs_b = if cp_vec_stride > 0 { b_bytes / cp_vec_stride } else { 0 };
+    let cp_rows_per_vec = cp_vec_stride.checked_div(row_bytes).unwrap_or(0);
+    let cp_n_vecs_a = a_bytes.checked_div(cp_vec_stride).unwrap_or(0);
+    let cp_n_vecs_b = b_bytes.checked_div(cp_vec_stride).unwrap_or(0);
     let cp_hoist_regs = 3u32.saturating_add(cp_n_vecs_a.saturating_add(cp_n_vecs_b).saturating_mul(2));
     let hoist_cp_async = !uses_tma
         && a_read.is_none()

@@ -341,12 +341,8 @@ impl<'a> Body<'a> {
                 let guard = pred.as_deref().map_or(String::new(), |p| format!("@{p} "));
                 let slot_off = (st.smem_offset + k as u64 * row_step_bytes) as i64;
                 if st.ty.bytes() == 8 {
-                    let lo = self.out.reg(Bank::B32);
-                    let hi64 = self.out.reg(Bank::B64);
-                    let hi = self.out.reg(Bank::B32);
-                    self.out.put(format!("{guard}cvt.u32.u64 {lo}, {reg};"));
-                    self.out.put(format!("{guard}shr.u64 {hi64}, {reg}, 32;"));
-                    self.out.put(format!("{guard}cvt.u32.u64 {hi}, {hi64};"));
+                    let (lo, hi) = (self.out.reg(Bank::B32), self.out.reg(Bank::B32));
+                    self.out.put(format!("{guard}mov.b64 {{{lo}, {hi}}}, {reg};"));
                     self.out.put(format!("{guard}st.shared.b32 {}, {lo};", place(&saddr_r, slot_off)));
                     self.out.put(format!(
                         "{guard}st.shared.b32 {}, {hi};",
@@ -405,10 +401,8 @@ impl<'a> Body<'a> {
                 if st.ty.bytes() == 8 {
                     let lo = self.out.op(Bank::B32, "ld.shared.b32", &[&place(&saddr_c, slot_off)]);
                     let hi = self.out.op(Bank::B32, "ld.shared.b32", &[&place(&saddr_c, slot_off + PLANE_BYTES as i64)]);
-                    let lo64 = self.out.op(Bank::B64, "cvt.u64.u32", &[&lo]);
-                    let hi64 = self.out.op(Bank::B64, "cvt.u64.u32", &[&hi]);
-                    let hi64 = self.out.op(Bank::B64, "shl.b64", &[&hi64, "32"]);
-                    let val = self.out.op(Bank::B64, "or.b64", &[&lo64, &hi64]);
+                    let val = self.out.reg(Bank::B64);
+                    self.out.put(format!("mov.b64 {val}, {{{lo}, {hi}}};"));
                     for &node in &st.nodes {
                         self.know_node(node, &val);
                     }

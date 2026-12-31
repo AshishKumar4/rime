@@ -4519,12 +4519,14 @@ fn emit_tgmm_made_element(body: &mut Vec<String>, made_as: Dtype, made: &str) {
         }
         // A TF32 product reads the FP32 value's leading bits, as it reads one TMA loads.
         Dtype::F32 => body.push(format!("mov.b32 %r_val, {made};")),
-        Dtype::F8E4M3 | Dtype::F8E5M2 => {
-            let to = if made_as == Dtype::F8E4M3 { "e4m3x2" } else { "e5m2x2" };
-            body.push(format!("cvt.rn.satfinite.{to}.f32 %hkh0, 0f00000000, {made};"));
+        Dtype::F8E4M3 => {
+            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %hkh0, 0f00000000, {made};"));
             body.push("mov.b16 %uh0, %hkh0;".into());
             body.push("cvt.u32.u16 %r_val, %uh0;".into());
             body.push("and.b32 %r_val, %r_val, 255;".into());
+        }
+        Dtype::F8E5M2 => {
+            crate::codegen::hooks::emit::emit_e5m2_nonsat_byte(body, made, "%r_val");
         }
         other => defect(body, &format!("a tgmm operand's program makes {other:?}, no product's element")),
     }

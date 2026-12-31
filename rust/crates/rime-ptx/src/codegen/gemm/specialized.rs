@@ -4884,29 +4884,18 @@ mod tests {
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         // Exercise vectorized v4 (F32, F16, Bf16) and unaligned scalar N=66 with partial M=65,
         // both under deterministic=true and deterministic=false (zero atomics, zero memset).
+        let mk_bf16_spec = |target_sm, output_dtype, batch, b_batch, m, n, k, deterministic| BatchedGemmSpec {
+            target_sm, dtype: MmaDType::Bf16, output_dtype, epilogue: GemmEpilogue::Plain,
+            batch: batch as u32, b_batch: b_batch as u32, m: m as u32, n: n as u32, k: k as u32,
+            a_km: false, b_kn: false, accumulate: false, uses_pdl: false, accurate: false, deterministic,
+        };
         for &(out_dt, out_buf_dt, batch, m, n, k, det) in &[
             (GemmOutputDType::Bf16, BufferDType::Bf16, 3usize, 64usize, 64usize, 512usize, true),
             (GemmOutputDType::F32, BufferDType::F32, 3, 64, 64, 512, true),
             (GemmOutputDType::F16, BufferDType::F16, 3, 64, 64, 512, false),
             (GemmOutputDType::Bf16, BufferDType::Bf16, 2, 65, 66, 512, true),
         ] {
-            let spec = BatchedGemmSpec {
-                target_sm: sm,
-                dtype: MmaDType::Bf16,
-                output_dtype: out_dt,
-                epilogue: GemmEpilogue::Plain,
-                batch: batch as u32,
-                b_batch: 0,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                a_km: false,
-                b_kn: false,
-                accumulate: false,
-                uses_pdl: false,
-                accurate: false,
-                deterministic: det,
-            };
+            let spec = mk_bf16_spec(sm, out_dt, batch, 0, m, n, k, det);
             let planned = plan_batched_gemm_pair_with_facts(spec, facts)
                 .unwrap()
                 .unwrap_or_else(|| panic!("expected planned ordered SplitPair for {out_dt:?} {batch}x{m}x{n}x{k}"));
@@ -4987,23 +4976,7 @@ mod tests {
             (TargetSm::Sm80, 6, 2, 64, 64, 64, false),
         ] {
             let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
-            let spec = BatchedGemmSpec {
-                target_sm,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::F32,
-                epilogue: GemmEpilogue::Plain,
-                batch: batch as u32,
-                b_batch: b_batch as u32,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                a_km: false,
-                b_kn: false,
-                accumulate: false,
-                uses_pdl: false,
-                accurate: false,
-                deterministic: true,
-            };
+            let spec = mk_bf16_spec(target_sm, GemmOutputDType::F32, batch, b_batch, m, n, k, true);
             let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
             let a: Vec<f32> = (0..batch * m * k).map(|i| r_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.0625)).collect();
             let b: Vec<f32> = (0..b_batch * n * k).map(|i| r_bf16((((i * 7 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();

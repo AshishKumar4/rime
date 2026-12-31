@@ -4143,11 +4143,13 @@ fn product_price_slices<E>(
             // Ordered partial-plane split-K: each split writes its disjoint `[M, N]` FP32 plane
             // with plain non-atomic stores (zero memset, zero atomic reductions), and the finish
             // launch reduces all `S` planes in fixed ascending order before running the epilogue.
-            // Planes fitting inside L2 (`updates <= l2_cap`) hand off from Sums to Finish through
-            // L2 rather than spilling to HBM.
+            // Partial planes stay L2-resident between Sums and Finish only to the extent L2
+            // capacity remains after streaming Sums' A/B operands through L2.
             let l2_cap = spec.l2_bytes.map_or(0.0, |b| b as f64);
-            let spill_frac = if l2_cap > 0.0 {
-                (1.0 - l2_cap / updates.max(1.0)).clamp(0.0, 1.0)
+            let operands = (work.device_bytes - scratch).max(0.0);
+            let avail_l2 = (l2_cap - operands).max(0.0);
+            let spill_frac = if avail_l2 > 0.0 {
+                (1.0 - avail_l2 / updates.max(1.0)).clamp(0.0, 1.0)
             } else {
                 1.0
             };
@@ -4971,7 +4973,9 @@ fn rank_dense_gemm_tiles_pass(
                     || (out_n >= 16 && plan.tile_n < 16)
                     || hopper_unaligned_ep_n
                     || gmm_narrow_n
-                    || (clean_dense_n64 && !plan.tile_n.is_multiple_of(64))))
+                    || (clean_dense_n64
+                        && !plan.tile_n.is_multiple_of(64)
+                        && !(out_n > 256 && plan.tile_n.saturating_mul(2) == out_n))))
             || plan.tile_n > n_fit_cap
             || plan.tile_k > k_fit_cap
         {
@@ -16645,20 +16649,28 @@ mod tests {
                 DrainMode::default(), DrainMode::default(), no_scales,
             ));
             let gmm_d_elem = DrainMode::from_epilogue(no_scales, elem_hooks, PairMode::Whole);
+            let gmm_res = GemmPlanRequest { epilogue: GemmEpilogue::ResidualAdd, ..gmm_base };
             assert!(matches!(
                 (
                     blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, DrainMode::default()),
                     blackwell_drain_kind(&gmm_base, &b300_bf16, b300.family, gmm_d_elem),
+                    blackwell_drain_kind(&gmm_res, &b300_bf16, b300.family, DrainMode::default()),
                 ),
                 (
-                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 128, stage_elem_bytes: 2, vec_bytes: 16 }),
                     Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 2, vec_bytes: 16 }),
+                    Some(BlackwellDrainKind::SmemCoalesced { sub_bytes: 64, stage_elem_bytes: 4, vec_bytes: 16 }),
                 )
             ));
-            assert!(!gemm_delta_shares_residual(
+            assert!(gemm_delta_shares_residual(
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
                 GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: elem_hooks, mode: PairMode::Whole },
                 DrainMode::default(), gmm_d_elem, no_scales,
+            ));
+            assert!(!gemm_delta_shares_residual(
+                GemmQuotedLaunch { req: &gmm_base, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
+                GemmQuotedLaunch { req: &gmm_res, plan: &b300_bf16, b_kn: true, hooks: Hooks::default(), mode: PairMode::Whole },
+                DrainMode::default(), DrainMode::default(), no_scales,
             ));
             let hop_bf16 = GemmPlanRequest {
                 output_dtype: GemmOutputDType::Bf16, persistent: true,
@@ -16668,11 +16680,35 @@ mod tests {
             let hop_f32 = GemmPlanRequest { output_dtype: GemmOutputDType::F32, ..hop_bf16 };
             let hop_lp = crate::codegen::gemm::plan::derive_gemm_plan(hop_bf16, h100).unwrap();
             assert_eq!(crate::codegen::gemm::plan::derive_gemm_plan(hop_f32, h100).unwrap(), hop_lp);
+            let hop_ep_f32 = crate::codegen::gemm::persistent::hopper_smem_epilogue(hop_f32, hop_lp, h100.family).unwrap();
+            let hop_ep_bf16 = crate::codegen::gemm::persistent::hopper_smem_epilogue(hop_bf16, hop_lp, h100.family).unwrap();
+            assert_eq!((hop_ep_f32.cols, hop_ep_f32.subtiles), (32, 4));
+            assert_eq!((hop_ep_bf16.cols, hop_ep_bf16.subtiles), (64, 2));
             assert!(!gemm_delta_shares_residual(
                 GemmQuotedLaunch { req: &hop_f32, plan: &hop_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
                 GemmQuotedLaunch { req: &hop_bf16, plan: &hop_lp, b_kn: false, hooks: Hooks::default(), mode: PairMode::Whole },
                 DrainMode::default(), DrainMode::default(), no_scales,
             ));
+            // B300 BF16 dW 8192x320x32768 (`A+B = 532 MiB >> 126 MiB` L2, exact half-N `160`):
+            // Ordered SplitPair must not falsely assume 0% L2 spill and beat single-launch
+            // TmaReduceAdd Whole (`tma_expectations.len() == 3`).
+            let dw_spec = crate::codegen::gemm::Stage4GemmSpec {
+                target_sm: TargetSm::Sm103a,
+                req: GemmPlanRequest {
+                    output_dtype: GemmOutputDType::F32, persistent: true,
+                    requested_tile_m: 256, ..request(8192, 320, 32768)
+                },
+                b_kn: false, b_parts: 1, epilogue_scales: no_scales,
+                input_tiled_scales: false, round_pre_act: false,
+            };
+            assert!(
+                crate::codegen::gemm::plan_stage4_gemm_pair_for(dw_spec, b300, Hooks::default(), false)
+                    .unwrap()
+                    .is_none(),
+                "B300 8192x320x32768 F32 dW must stay on single-launch Whole TmaReduceAdd"
+            );
+            let dw_whole = crate::codegen::gemm::plan_stage4_gemm_hooked(dw_spec, b300, Hooks::default()).unwrap();
+            assert_eq!(dw_whole.formal_abi.tma_expectations.len(), 3);
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm90a,
