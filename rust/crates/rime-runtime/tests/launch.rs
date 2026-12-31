@@ -1592,12 +1592,12 @@ fn local_ragged_sends_write_directly_into_relocating_arguments() {
         .unwrap();
     let big_launches = driver.launches();
     assert_eq!(big_launches.len(), 1);
-    let grid_token = big_launches[0].split_whitespace().nth(2).expect("launch grid token");
     assert_eq!(
-        grid_token, "2,8,1",
-        "128 KiB 2-update indexed ragged send must stripe across 8 CTAs/update along grid.y, got {}",
-        big_launches[0]
+        big_launches[0].grid, [2, 8, 1],
+        "128 KiB 2-update indexed ragged send must stripe across 8 CTAs/update along grid.y"
     );
+    stream.synchronize().unwrap();
+    drop((big_graph, b_rows_buf, b_idx_buf, b_dst_buf));
 
     // Separate `output` seed and `result` destination: zero workspace staging, 1 seed copy,
     // direct launch into `dst_b`, zero post-copy.
