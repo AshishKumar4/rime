@@ -5,8 +5,10 @@
 //! - `Gemm -> [Elementwise] -> Gemm` (Blackwell TS TMEM or Hopper/Ampere SMEM handoff, optional
 //!   intermediate materialization when escaping for backward)
 //! - `RowReduce(RmsNorm) -> Gemm` (keeping normalized rows strictly on-chip)
-//! - `Attention -> Gemm` (single-head FlashAttention -> O-projection on-chip via `FlashSoftmaxFinalize`)
-//! - `Recurrence -> Gemm` (canonical `"RTFD"` v1 descriptor; gated by `build_tiled_fused_program`)
+//! - `Attention -> Gemm` (production rank-4 BHSD/BSHD multi-head/GQA/causal/sliding-window
+//!   `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)` via `FlashSoftmaxFinalize`)
+//! - `Recurrence -> Gemm` (production `schema.rs` `rime.recurrence_chunk_o -> Reshape -> Gemm(W_o)`
+//!   on `[q, k, v_new, h_chunks, decay?, W_o] -> [Y, scores?, qg?]`)
 //!
 //! Every candidate is validated against `rime_schedule::fused_dag::build_tiled_fused_program`
 //! (one single hardware/schedule source of truth) before entering the unified global MILP.
@@ -18,7 +20,7 @@ use std::collections::{BTreeSet, HashSet};
 use rime_facts::catalog::target_for_sm;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_schedule::fused_dag::{
-    BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot,
+    BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot, FusedReadout,
     FusedRecurrenceKind, FusedStage, FusedStageKind, FusedTensorSlot, FusedValueRef,
     TILED_FUSED_DAG_VERSION, TiledFusedDag, build_tiled_fused_program,
 };
@@ -28,10 +30,7 @@ use rime_schedule::tile_graph::RowReduceMode;
 use crate::RewriteOptions;
 use crate::boundary_fusion::{attr_bool as opt_attr_bool, attr_str, find_attr};
 use crate::hook_build::{TileGrid, compile_hook_subgraph};
-use crate::ir::{
-    AttrVal, BinaryOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement, SlotShape,
-    UnaryOp, ValueId,
-};
+use crate::ir::{AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId};
 
 /// Canonical composite name for unified cross-template Tile-Graph fusions.
 pub const COMPOSITE_TILED_FUSED_NAME: &str = "rime.tiled_fused";
@@ -603,57 +602,41 @@ fn try_fuse_rmsnorm_gemm(
     finalize_tiled_fused_candidate(ctx, gemm.node_id, vec![norm_id, gemm.node_id], &operand_vals, &[gemm.out], dag)
 }
 
-/// Matches `Broadcast(Reduce { dims: [1], kind: want_kind }(want_src))` inside softmax.
-fn match_row_bcast_reduce(
+fn strip_opt_convert(
     graph: &Graph,
     index: &GraphIndex,
     claimed: &HashSet<NodeId>,
-    bcast_val: ValueId,
-    want_kind: ReduceKind,
-    want_src: ValueId,
+    val: ValueId,
     replaced: &mut Vec<NodeId>,
-) -> Option<()> {
-    let (b_id, _) = index.producer_of(bcast_val)?;
-    if claimed.contains(&b_id) || !matches!(graph.node(b_id).op, Op::Broadcast { .. }) {
-        return None;
+) -> ValueId {
+    if let Some((cnid, _)) = index.producer_of(val)
+        && !claimed.contains(&cnid)
+        && matches!(graph.node(cnid).op, Op::Convert)
+        && graph.node(cnid).operands.len() == 1
+    {
+        replaced.push(cnid);
+        return graph.node(cnid).operands[0];
     }
-    let (r_id, _) = index.producer_of(graph.node(b_id).operands[0])?;
-    if claimed.contains(&r_id) {
-        return None;
-    }
-    let Op::Reduce { dims, kind } = &graph.node(r_id).op else {
-        return None;
-    };
-    if *kind != want_kind || dims.as_slice() != [1] || graph.node(r_id).operands.as_slice() != [want_src] {
-        return None;
-    }
-    replaced.push(b_id);
-    replaced.push(r_id);
-    Some(())
+    val
 }
 
-/// Matches a real production `rime.attention` (`direction="forward"|"fwd"`, rank-4 BHSD or BSHD,
-/// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, optional escaping `lse`)
-/// feeding `[Transpose(0,2,1,3)?] -> Reshape([B*Sq, Hq*Dv]) -> [Convert?] -> Gemm(W_o)`.
-fn try_fuse_production_attention_gemm(
+fn value_escapes(index: &GraphIndex, val: ValueId, rep_set: &HashSet<NodeId>) -> bool {
+    index.graph_outputs.contains(&val)
+        || index.users[val.0 as usize].iter().any(|u| !rep_set.contains(u))
+}
+
+/// Pattern 3: production rank-4 BHSD or BSHD `rime.attention` (`direction="forward"|"fwd"`,
+/// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, non-escaping `lse`)
+/// feeding `[Convert?] -> [Transpose(0,2,1,3)?] -> Reshape([B*Sq, Hq*Dv]) -> [Convert?] -> Gemm(W_o)`.
+fn try_fuse_attention_gemm(
     ctx: &TiledFusedCtx<'_>,
     claimed: &HashSet<NodeId>,
     wo_gemm: &PlainGemm2d,
 ) -> Option<Replacement> {
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
-    let mut cur = wo_gemm.lhs;
-    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(cur).dtype)?;
-
-    // Optional narrowing cast before `W_o`.
-    if let Some((cnid, _)) = index.producer_of(cur)
-        && !claimed.contains(&cnid)
-        && matches!(graph.node(cnid).op, Op::Convert)
-        && graph.node(cnid).operands.len() == 1
-    {
-        replaced.push(cnid);
-        cur = graph.node(cnid).operands[0];
-    }
+    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(wo_gemm.lhs).dtype)?;
+    let cur = strip_opt_convert(graph, index, claimed, wo_gemm.lhs, &mut replaced);
 
     // Required `Reshape` flattening `[B, Sq, Hq, Dv]` (or `[B, Hq, Sq, Dv]` when `Hq == 1`) -> `[B*Sq, Hq*Dv]`.
     let (rsh_id, _) = index.producer_of(cur)?;
@@ -661,7 +644,7 @@ fn try_fuse_production_attention_gemm(
         return None;
     }
     replaced.push(rsh_id);
-    cur = graph.node(rsh_id).operands[0];
+    let mut cur = strip_opt_convert(graph, index, claimed, graph.node(rsh_id).operands[0], &mut replaced);
     let rsh_in_dims = graph.value_shape(cur).dims.clone();
     if rsh_in_dims.len() != 4 {
         return None;
@@ -674,7 +657,7 @@ fn try_fuse_production_attention_gemm(
         && matches!(&graph.node(tid).op, Op::Transpose { perm } if perm.as_slice() == [0, 2, 1, 3])
     {
         replaced.push(tid);
-        cur = graph.node(tid).operands[0];
+        cur = strip_opt_convert(graph, index, claimed, graph.node(tid).operands[0], &mut replaced);
         had_bhsd_transpose = true;
     }
 
@@ -760,6 +743,8 @@ fn try_fuse_production_attention_gemm(
         Some(AttrVal::F64(f)) if f.is_finite() && *f > 0.0 => *f as f32,
         _ => return None,
     };
+    // `rime.attention` (`attention/mod.rs`) masks `q_pos - kv_tok < window_size`, while
+    // `cute/schedule.rs` masks `q_pos - kv_tok <= window_left`, so `window_left = window_size - 1`.
     let (causal, window_left) = match attr_str(attrs, "mask") {
         Some("full") => (false, None),
         Some("causal") => (true, None),
@@ -768,7 +753,7 @@ fn try_fuse_production_attention_gemm(
                 Some(AttrVal::I64(w)) => u32::try_from(*w).ok().filter(|&w| w > 0)?,
                 _ => return None,
             };
-            (true, Some(win))
+            (true, Some(win - 1))
         }
         _ => return None,
     };
@@ -783,45 +768,10 @@ fn try_fuse_production_attention_gemm(
     replaced.push(att_id);
     let rep_set: HashSet<NodeId> = replaced.iter().copied().collect();
 
-    // Export escaping `lse` (result slot 1 of `rime.attention`) when live for backward.
-    let mut att_res_dtypes = vec![handoff_dtype];
-    let out_shape_4d = if bshd {
-        vec![batch, seq_q, heads_q, value_dim]
-    } else {
-        vec![batch, heads_q, seq_q, value_dim]
-    };
-    let mut att_res_shapes = vec![out_shape_4d];
-    let mut outputs = vec![FusedOutputSlot {
-        source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-        dtype: wo_gemm.out_dtype,
-        shape: vec![wo_gemm.m, wo_gemm.n],
-        escapes: true,
-    }];
-    let mut result_vals = vec![wo_gemm.out];
-    if let Some(&lse_val) = att.results.get(1) {
-        let lse_escapes = index.graph_outputs.contains(&lse_val)
-            || index.users[lse_val.0 as usize].iter().any(|u| !rep_set.contains(u));
-        if lse_escapes {
-            let lse_sh = graph.value_shape(lse_val);
-            let lse_dt = fusion_to_scalar_dtype(lse_sh.dtype)?;
-            att_res_dtypes.push(lse_dt);
-            att_res_shapes.push(lse_sh.dims.clone());
-            outputs.push(FusedOutputSlot {
-                source: FusedValueRef::StageOutput { stage: 0, output: 1 },
-                dtype: lse_dt,
-                shape: lse_sh.dims.clone(),
-                escapes: true,
-            });
-            result_vals.push(lse_val);
-        }
-    }
-    // Reject if a 3rd auxiliary result (e.g. `lse_tail`) escapes.
-    for &extra_res in att.results.iter().skip(2) {
-        if index.graph_outputs.contains(&extra_res)
-            || index.users[extra_res.0 as usize].iter().any(|u| !rep_set.contains(u))
-        {
-            return None;
-        }
+    // `rime.attention` exports base-2 `log2` LSE whereas `FlashSoftmaxFinalize` currently emits
+    // natural-log `ln` LSE; decline whenever `lse` (or any extra auxiliary result) escapes.
+    if att.results.iter().skip(1).any(|&res| value_escapes(index, res, &rep_set)) {
+        return None;
     }
 
     let operand_vals = [q_val, k_val, v_val, wo_gemm.rhs];
@@ -829,6 +779,11 @@ fn try_fuse_production_attention_gemm(
         .iter()
         .map(|&v| slot_from_value(graph, v))
         .collect::<Option<_>>()?;
+    let out_shape_4d = if bshd {
+        vec![batch, seq_q, heads_q, value_dim]
+    } else {
+        vec![batch, heads_q, seq_q, value_dim]
+    };
     let placement = if heads_q > 1 {
         BridgePlacement::ReduceAcrossGrid
     } else {
@@ -836,7 +791,12 @@ fn try_fuse_production_attention_gemm(
     };
     let dag = two_stage_dag(
         inputs,
-        outputs,
+        vec![FusedOutputSlot {
+            source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+            dtype: wo_gemm.out_dtype,
+            shape: vec![wo_gemm.m, wo_gemm.n],
+            escapes: true,
+        }],
         FusedStage {
             kind: FusedStageKind::Attention {
                 heads_q: u32::try_from(heads_q).ok()?,
@@ -859,8 +819,8 @@ fn try_fuse_production_attention_gemm(
                 FusedValueRef::ExternalInput(1),
                 FusedValueRef::ExternalInput(2),
             ],
-            result_dtypes: att_res_dtypes,
-            result_shapes: att_res_shapes,
+            result_dtypes: vec![handoff_dtype],
+            result_shapes: vec![out_shape_4d],
         },
         gemm_stage(
             wo_gemm,
@@ -873,310 +833,247 @@ fn try_fuse_production_attention_gemm(
         BridgeSpace::Smem,
         ctx.options.accurate,
     );
-    finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &result_vals, dag)
+    finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &[wo_gemm.out], dag)
 }
 
-/// Pattern 3: `Attention -> Gemm` matching EITHER real production multi-head/GQA/causal
-/// `rime.attention -> [Transpose?] -> Reshape -> Gemm(W_o)` OR raw 2D single-head
-/// `Q @ K^T -> softmax -> @ V -> @ W_o`.
-fn try_fuse_attention_gemm(
+/// Pattern 4: production `schema.rs` `rime.recurrence_chunk_o`
+/// (`[q, k, v_new, h_chunks, decay?] -> [out, scores?, qg?]`) feeding
+/// `[Convert?] -> Reshape([B, T, Hv, Dv] -> [B*T, Hv*Dv]) -> [Convert?] -> Gemm(W_o)`.
+fn try_fuse_recurrence_gemm(
     ctx: &TiledFusedCtx<'_>,
     claimed: &HashSet<NodeId>,
     wo_gemm: &PlainGemm2d,
 ) -> Option<Replacement> {
-    if let Some(rep) = try_fuse_production_attention_gemm(ctx, claimed, wo_gemm) {
-        return Some(rep);
-    }
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
-    let mut o_val = wo_gemm.lhs;
-    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(o_val).dtype)?;
+    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(wo_gemm.lhs).dtype)?;
+    let cur = strip_opt_convert(graph, index, claimed, wo_gemm.lhs, &mut replaced);
 
-    let strip_opt_convert = |v: ValueId, rep: &mut Vec<NodeId>| -> ValueId {
-        if let Some((cnid, _)) = index.producer_of(v)
-            && !claimed.contains(&cnid)
-            && matches!(graph.node(cnid).op, Op::Convert)
-            && graph.node(cnid).operands.len() == 1
-        {
-            rep.push(cnid);
-            return graph.node(cnid).operands[0];
-        }
-        v
+    let (rsh_id, _) = index.producer_of(cur)?;
+    if claimed.contains(&rsh_id) || !matches!(graph.node(rsh_id).op, Op::Reshape) {
+        return None;
+    }
+    replaced.push(rsh_id);
+    let cur = strip_opt_convert(graph, index, claimed, graph.node(rsh_id).operands[0], &mut replaced);
+
+    let (rec_id, rec_slot) = index.producer_of(cur)?;
+    if rec_slot != 0 || claimed.contains(&rec_id) {
+        return None;
+    }
+    let rec = graph.node(rec_id);
+    let Op::Composite { name, version: 1, attrs } = &rec.op else {
+        return None;
     };
-    o_val = strip_opt_convert(o_val, &mut replaced);
-
-    let (pv_id, _) = index.producer_of(o_val)?;
-    if claimed.contains(&pv_id) {
+    if name != "rime.recurrence_chunk_o" || attr_bool(attrs, "tapes_only", false) {
         return None;
     }
-    let pv = parse_plain_gemm_2d(graph, pv_id)?;
-    if pv.transpose_b || pv.m != wo_gemm.m || pv.n != wo_gemm.k {
-        return None;
-    }
-    replaced.push(pv_id);
-    let (v_val, seq_q, seq_kv, head_dim) = (pv.rhs, pv.m, pv.k, pv.n);
-    let head_dim_u32 = u32::try_from(head_dim).ok()?;
-
-    let prob_val = strip_opt_convert(pv.lhs, &mut replaced);
-    let (div_id, _) = index.producer_of(prob_val)?;
-    if claimed.contains(&div_id) || !matches!(graph.node(div_id).op, Op::Binary(BinaryOp::Div)) {
-        return None;
-    }
-    replaced.push(div_id);
-    let (exp_val, sum_bcast_val) = (graph.node(div_id).operands[0], graph.node(div_id).operands[1]);
-    match_row_bcast_reduce(graph, index, claimed, sum_bcast_val, ReduceKind::Sum, exp_val, &mut replaced)?;
-
-    let (exp_id, _) = index.producer_of(exp_val)?;
-    if claimed.contains(&exp_id) || !matches!(graph.node(exp_id).op, Op::Unary(UnaryOp::Exp)) {
-        return None;
-    }
-    replaced.push(exp_id);
-    let (sub_id, _) = index.producer_of(graph.node(exp_id).operands[0])?;
-    if claimed.contains(&sub_id) || !matches!(graph.node(sub_id).op, Op::Binary(BinaryOp::Sub)) {
-        return None;
-    }
-    replaced.push(sub_id);
-    let (scores_val, max_bcast_val) = (graph.node(sub_id).operands[0], graph.node(sub_id).operands[1]);
-    match_row_bcast_reduce(graph, index, claimed, max_bcast_val, ReduceKind::Max, scores_val, &mut replaced)?;
-
-    let mut qk_val = scores_val;
-    let mut scale_f32 = 1.0f32;
-    let mut optional_aux: Vec<NodeId> = Vec::new();
-    if let Some((mul_id, _)) = index.producer_of(qk_val)
-        && !claimed.contains(&mul_id)
-        && matches!(graph.node(mul_id).op, Op::Binary(BinaryOp::Mul))
-    {
-        let (a, b) = (graph.node(mul_id).operands[0], graph.node(mul_id).operands[1]);
-        let try_const = |cand: ValueId| -> Option<(f32, Vec<NodeId>)> {
-            let mut cur = cand;
-            let mut aux = Vec::new();
-            while let Some((nid, _)) = index.producer_of(cur) {
-                match &graph.node(nid).op {
-                    Op::Constant(c) => {
-                        aux.push(nid);
-                        return c.as_f64().map(|f| (f as f32, aux));
-                    }
-                    Op::Broadcast { .. } | Op::Reshape => {
-                        aux.push(nid);
-                        cur = graph.node(nid).operands[0];
-                    }
-                    _ => return None,
-                }
-            }
-            None
-        };
-        if let Some((s, aux)) = try_const(b) {
-            scale_f32 = s;
-            replaced.push(mul_id);
-            optional_aux.extend(aux);
-            qk_val = a;
-        } else if let Some((s, aux)) = try_const(a) {
-            scale_f32 = s;
-            replaced.push(mul_id);
-            optional_aux.extend(aux);
-            qk_val = b;
+    let decay = match attr_str(attrs, "decay")? {
+        "none" => FusedDecayKind::None,
+        "per_head" => FusedDecayKind::PerHead,
+        "per_key_dim" => FusedDecayKind::PerKeyDim,
+        _ => return None,
+    };
+    let readout = match attr_str(attrs, "readout") {
+        None | Some("after") => FusedReadout::After,
+        Some("before") => FusedReadout::Before,
+        Some("apart") => FusedReadout::Apart,
+        _ => return None,
+    };
+    let get_u32 = |k: &str, default: u32| -> Option<u32> {
+        match find_attr(attrs, k) {
+            None => Some(default),
+            Some(AttrVal::I64(n)) => u32::try_from(*n).ok(),
+            _ => None,
         }
-    }
+    };
+    let delta_rule = attr_bool(attrs, "delta_rule", true);
+    let has_write_gate = attr_bool(attrs, "has_write_gate", false);
+    let has_chunks = attr_bool(attrs, "has_chunks", false);
+    let has_own = attr_bool(attrs, "has_own", false);
+    let attr_score_tape = attr_bool(attrs, "score_tape", false);
+    let attr_query_tape = attr_bool(attrs, "query_tape", false);
+    let wide = attr_bool(attrs, "wide", false);
+    let whole = attr_bool(attrs, "whole", false);
+    let step_exponents = attr_bool(attrs, "step_exponents", false);
+    let ranks = get_u32("ranks", 1)?;
+    let req_chunk = get_u32("requested_chunk_size", 0)?;
 
-    let (qk_id, _) = index.producer_of(qk_val)?;
-    if claimed.contains(&qk_id) {
+    // Exact `schema.rs:1765-1774` operand layout: `[q, k, v_new, h_chunks, decay?]` when no
+    // beta/own/chunks auxiliary operands are present.
+    let gated = decay != FusedDecayKind::None;
+    if has_write_gate
+        || has_own
+        || has_chunks
+        || rec.operands.len() != 4 + usize::from(gated)
+        || rec.results.len() != 1 + usize::from(attr_score_tape) + usize::from(attr_query_tape)
+    {
         return None;
     }
-    let qk = parse_plain_gemm_2d(graph, qk_id)?;
-    if qk.transpose_b || qk.m != seq_q || qk.k != head_dim || qk.n != seq_kv {
+    let (q_val, k_val, v_val, h_val) = (rec.operands[0], rec.operands[1], rec.operands[2], rec.operands[3]);
+    let (q_sh, k_sh, v_sh, h_sh) = (
+        graph.value_shape(q_val),
+        graph.value_shape(k_val),
+        graph.value_shape(v_val),
+        graph.value_shape(h_val),
+    );
+    if q_sh.rank() != 4 || k_sh.rank() != 4 || v_sh.rank() != 4 || h_sh.rank() != 5 {
         return None;
     }
-    replaced.push(qk_id);
-    let (q_val, kt_val) = (qk.lhs, qk.rhs);
-    let q_dt = graph.value_shape(q_val).dtype;
-    if graph.value_shape(kt_val).dtype != q_dt
-        || graph.value_shape(v_val).dtype != q_dt
+    let io_dt = fusion_to_scalar_dtype(q_sh.dtype)?;
+    if k_sh.dtype != q_sh.dtype
+        || v_sh.dtype != q_sh.dtype
         || graph.value_shape(wo_gemm.rhs).dtype != graph.value_shape(wo_gemm.lhs).dtype
     {
         return None;
     }
-    let mut rep_set: HashSet<NodeId> = replaced.iter().copied().collect();
-    loop {
-        let mut added = false;
-        for &opt in &optional_aux {
-            if rep_set.contains(&opt) || claimed.contains(&opt) {
-                continue;
+    let (batch, seq_len, heads_k, head_dim) = (q_sh.dims[0], q_sh.dims[1], q_sh.dims[2], q_sh.dims[3]);
+    let (heads_v, value_dim) = (v_sh.dims[2], v_sh.dims[3]);
+    let num_chunks = h_sh.dims[2];
+    if k_sh.dims != q_sh.dims
+        || v_sh.dims[0] != batch
+        || v_sh.dims[1] != seq_len
+        || heads_k == 0
+        || !heads_v.is_multiple_of(heads_k)
+        || num_chunks == 0
+        || !seq_len.is_multiple_of(num_chunks)
+        || h_sh.dims != [batch, heads_v, num_chunks, head_dim, value_dim]
+        || batch.checked_mul(seq_len) != Some(wo_gemm.m)
+        || heads_v.checked_mul(value_dim) != Some(wo_gemm.k)
+    {
+        return None;
+    }
+    let chunk_size = u32::try_from(seq_len / num_chunks).ok()?;
+    if req_chunk != 0 && req_chunk != chunk_size {
+        return None;
+    }
+    if gated {
+        let g_sh = graph.value_shape(rec.operands[4]);
+        let expected_g = if decay == FusedDecayKind::PerHead {
+            vec![batch, seq_len, heads_v]
+        } else {
+            vec![batch, seq_len, heads_v, head_dim]
+        };
+        if g_sh.dtype != Dtype::F32 || g_sh.dims != expected_g {
+            return None;
+        }
+    }
+
+    replaced.push(rec_id);
+    let rep_set: HashSet<NodeId> = replaced.iter().copied().collect();
+
+    // Build outputs `[Y, scores?, qg?]`, eliding any dead tape writes whose results do not escape.
+    let mut rec_res_dtypes = vec![handoff_dtype];
+    let mut rec_res_shapes = vec![vec![batch, seq_len, heads_v, value_dim]];
+    let mut outputs = vec![FusedOutputSlot {
+        source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+        dtype: wo_gemm.out_dtype,
+        shape: vec![wo_gemm.m, wo_gemm.n],
+        escapes: true,
+    }];
+    let mut result_vals = vec![wo_gemm.out];
+    let mut res_cursor = 1usize;
+    let mut dag_score_tape = false;
+    if attr_score_tape {
+        let sc_val = rec.results[res_cursor];
+        res_cursor += 1;
+        if value_escapes(index, sc_val, &rep_set) {
+            let sc_sh = graph.value_shape(sc_val);
+            let sc_dt = fusion_to_scalar_dtype(sc_sh.dtype)?;
+            let want_sc_dt = if whole { ScalarDType::F32 } else { io_dt };
+            if sc_dt != want_sc_dt || sc_sh.dims != [batch, seq_len, heads_v, u64::from(chunk_size)] {
+                return None;
             }
-            let private = graph.node(opt).results.iter().all(|&rv| {
-                !index.graph_outputs.contains(&rv)
-                    && index.users[rv.0 as usize].iter().all(|u| rep_set.contains(u))
+            let out_idx = rec_res_dtypes.len() as u32;
+            rec_res_dtypes.push(sc_dt);
+            rec_res_shapes.push(sc_sh.dims.clone());
+            outputs.push(FusedOutputSlot {
+                source: FusedValueRef::StageOutput { stage: 0, output: out_idx },
+                dtype: sc_dt,
+                shape: sc_sh.dims.clone(),
+                escapes: true,
             });
-            if private {
-                rep_set.insert(opt);
-                replaced.push(opt);
-                added = true;
+            result_vals.push(sc_val);
+            dag_score_tape = true;
+        }
+    }
+    let mut dag_query_tape = false;
+    if attr_query_tape {
+        let qg_val = rec.results[res_cursor];
+        if value_escapes(index, qg_val, &rep_set) {
+            let qg_sh = graph.value_shape(qg_val);
+            let qg_dt = fusion_to_scalar_dtype(qg_sh.dtype)?;
+            if qg_dt != io_dt || qg_sh.dims != [batch, seq_len, heads_v, head_dim] {
+                return None;
             }
-        }
-        if !added {
-            break;
+            let out_idx = rec_res_dtypes.len() as u32;
+            rec_res_dtypes.push(qg_dt);
+            rec_res_shapes.push(qg_sh.dims.clone());
+            outputs.push(FusedOutputSlot {
+                source: FusedValueRef::StageOutput { stage: 0, output: out_idx },
+                dtype: qg_dt,
+                shape: qg_sh.dims.clone(),
+                escapes: true,
+            });
+            result_vals.push(qg_val);
+            dag_query_tape = true;
         }
     }
 
-    let operand_vals = [q_val, kt_val, v_val, wo_gemm.rhs];
-    let inputs: Vec<FusedTensorSlot> = operand_vals
-        .iter()
-        .map(|&v| slot_from_value(graph, v))
-        .collect::<Option<_>>()?;
-    let dag = two_stage_dag(
-        inputs,
-        vec![FusedOutputSlot {
-            source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-            dtype: wo_gemm.out_dtype,
-            shape: vec![seq_q, wo_gemm.n],
-            escapes: true,
-        }],
-        FusedStage {
-            kind: FusedStageKind::Attention {
-                heads_q: 1,
-                heads_kv: 1,
-                head_dim: head_dim_u32,
-                value_dim: head_dim_u32,
-                scale_bits: scale_f32.to_bits(),
-                causal: false,
-                softcap_bits: 0,
-                window_left: None,
-                window_right: None,
-                has_bias: false,
-                has_mask: false,
-                has_sinks: false,
-                has_seg_ids: false,
-                bshd: false,
-            },
-            operands: vec![
-                FusedValueRef::ExternalInput(0),
-                FusedValueRef::ExternalInput(1),
-                FusedValueRef::ExternalInput(2),
-            ],
-            result_dtypes: vec![handoff_dtype],
-            result_shapes: vec![vec![seq_q, head_dim]],
-        },
-        gemm_stage(
-            wo_gemm,
-            FusedValueRef::StageOutput { stage: 0, output: 0 },
-            FusedValueRef::ExternalInput(3),
-            wo_gemm.out_dtype,
-        ),
-        handoff_dtype,
-        BridgePlacement::OnChipOnly,
-        BridgeSpace::Smem,
-        ctx.options.accurate,
-    );
-    finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &[wo_gemm.out], dag)
-}
-
-/// Builds a canonical `"RTFD"` v1 `Recurrence -> Gemm` [`TiledFusedDag`] from a recognized
-/// Stage 4 recurrence producer (`rime.recurrence_chunk_o`, `rime.recurrence_chunk_h`,
-/// `rime.recurrence_step_staged`, or `rime.depthwise_conv1d_fwd`) feeding a 2D `Gemm`.
-pub fn build_recurrence_gemm_dag(
-    graph: &Graph,
-    rec_nid: NodeId,
-    gemm_nid: NodeId,
-    accurate: bool,
-) -> Option<(TiledFusedDag, Vec<ValueId>, Vec<ValueId>)> {
-    let rec = graph.node(rec_nid);
-    let Op::Composite { name, attrs, .. } = &rec.op else {
-        return None;
-    };
-    let kind = match name.as_str() {
-        "rime.recurrence_chunk_o" => FusedRecurrenceKind::ChunkO,
-        "rime.recurrence_chunk_h" => FusedRecurrenceKind::ChunkH,
-        "rime.recurrence_step_staged" => FusedRecurrenceKind::StepStaged,
-        "rime.depthwise_conv1d_fwd" => FusedRecurrenceKind::ShortConv,
-        _ => return None,
-    };
-    let gemm = parse_plain_gemm_2d(graph, gemm_nid)?;
-    let rec_out = rec.results.first().copied()?;
-    if rec_out != gemm.lhs {
-        return None;
-    }
-    let get_u32 = |k: &str| match find_attr(attrs, k) {
-        Some(AttrVal::I64(n)) => u32::try_from(*n).ok(),
-        _ => None,
-    };
-    let chunk_size = get_u32("chunk_size").unwrap_or(64);
-    let heads = get_u32("heads").or_else(|| get_u32("key_heads")).unwrap_or(1);
-    let head_dim = get_u32("head_dim").unwrap_or_else(|| {
-        rec.operands
-            .first()
-            .and_then(|&v| graph.value_shape(v).dims.last().copied())
-            .and_then(|d| u32::try_from(d).ok())
-            .unwrap_or_else(|| (gemm.k / u64::from(heads.max(1))) as u32)
-    });
-    let value_dim = get_u32("value_dim").unwrap_or_else(|| (gemm.k / u64::from(heads.max(1))) as u32);
-    let delta_rule = attr_bool(attrs, "delta_rule", false);
-    let decay_kind = match attr_str(attrs, "decay_kind") {
-        Some("per_head") => FusedDecayKind::PerHead,
-        Some("per_key_dim") => FusedDecayKind::PerKeyDim,
-        _ if rec.operands.len() == 4 => FusedDecayKind::PerHead,
-        _ => FusedDecayKind::None,
-    };
-    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(rec_out).dtype)?;
-    let mut operand_vals: Vec<ValueId> = rec.operands.clone();
+    let mut operand_vals = rec.operands.clone();
     let rec_op_refs: Vec<FusedValueRef> = (0..operand_vals.len() as u32)
         .map(FusedValueRef::ExternalInput)
         .collect();
     let w_idx = operand_vals.len() as u32;
-    operand_vals.push(gemm.rhs);
+    operand_vals.push(wo_gemm.rhs);
     let inputs: Vec<FusedTensorSlot> = operand_vals
         .iter()
         .map(|&v| slot_from_value(graph, v))
         .collect::<Option<_>>()?;
-    let mut rec_res_dtypes = vec![handoff_dtype];
-    let mut rec_res_shapes = vec![vec![gemm.m, gemm.k]];
-    let mut outputs = vec![FusedOutputSlot {
-        source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-        dtype: gemm.out_dtype,
-        shape: vec![gemm.m, gemm.n],
-        escapes: true,
-    }];
-    let mut out_vals = vec![gemm.out];
-    if let Some(&h_final) = rec.results.get(1) {
-        let h_sh = graph.value_shape(h_final);
-        let h_dt = fusion_to_scalar_dtype(h_sh.dtype)?;
-        rec_res_dtypes.push(h_dt);
-        rec_res_shapes.push(h_sh.dims.clone());
-        outputs.push(FusedOutputSlot {
-            source: FusedValueRef::StageOutput { stage: 0, output: 1 },
-            dtype: h_dt,
-            shape: h_sh.dims.clone(),
-            escapes: true,
-        });
-        out_vals.push(h_final);
-    }
+    let placement = if heads_v > 1 {
+        BridgePlacement::ReduceAcrossGrid
+    } else {
+        BridgePlacement::OnChipOnly
+    };
     let dag = two_stage_dag(
         inputs,
         outputs,
         FusedStage {
             kind: FusedStageKind::Recurrence {
-                kind,
+                kind: FusedRecurrenceKind::ChunkO,
                 chunk_size,
-                heads,
-                head_dim,
-                value_dim,
-                decay_kind,
+                heads_k: u32::try_from(heads_k).ok()?,
+                heads_v: u32::try_from(heads_v).ok()?,
+                head_dim: u32::try_from(head_dim).ok()?,
+                value_dim: u32::try_from(value_dim).ok()?,
+                decay,
                 delta_rule,
+                has_write_gate,
+                has_chunks,
+                has_own,
+                score_tape: dag_score_tape,
+                query_tape: dag_query_tape,
+                readout,
+                ranks,
+                wide,
+                whole,
+                step_exponents,
             },
             operands: rec_op_refs,
             result_dtypes: rec_res_dtypes,
             result_shapes: rec_res_shapes,
         },
         gemm_stage(
-            &gemm,
+            wo_gemm,
             FusedValueRef::StageOutput { stage: 0, output: 0 },
             FusedValueRef::ExternalInput(w_idx),
-            gemm.out_dtype,
+            wo_gemm.out_dtype,
         ),
         handoff_dtype,
-        BridgePlacement::OnChipOnly,
+        placement,
         BridgeSpace::Smem,
-        accurate,
+        ctx.options.accurate,
     );
-    Some((dag, operand_vals, out_vals))
+    finalize_tiled_fused_candidate(ctx, wo_gemm.node_id, replaced, &operand_vals, &result_vals, dag)
 }
 
 /// Proposes cross-template `rime.tiled_fused` candidates across `graph`, returning every
@@ -1202,17 +1099,9 @@ pub fn fuse_tiled_regions(
             continue;
         };
         let matched = try_fuse_attention_gemm(&ctx, claimed, &gemm)
+            .or_else(|| try_fuse_recurrence_gemm(&ctx, claimed, &gemm))
             .or_else(|| try_fuse_rmsnorm_gemm(&ctx, claimed, &gemm))
-            .or_else(|| try_fuse_gemm_chain(&ctx, claimed, &gemm))
-            .or_else(|| {
-                let (rec_nid, _) = index.producer_of(gemm.lhs)?;
-                if claimed.contains(&rec_nid) {
-                    return None;
-                }
-                let (dag, op_vals, out_vals) =
-                    build_recurrence_gemm_dag(graph, rec_nid, gemm.node_id, options.accurate)?;
-                finalize_tiled_fused_candidate(&ctx, gemm.node_id, vec![rec_nid, gemm.node_id], &op_vals, &out_vals, dag)
-            });
+            .or_else(|| try_fuse_gemm_chain(&ctx, claimed, &gemm));
         if let Some(rep) = matched {
             claimed.extend(rep.replaced_nodes.iter().copied());
             out.push(rep);
@@ -1227,7 +1116,7 @@ mod tests {
     use rime_facts::TargetSm;
     use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
-    use crate::ir::{DotDims, ScalarConst, Shape};
+    use crate::ir::{BinaryOp, DotDims, Shape, UnaryOp};
 
     fn b300_facts() -> NvidiaTargetFacts {
         NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap()
@@ -1263,73 +1152,127 @@ mod tests {
             assert_eq!(dag.bridges[1].placement, BridgePlacement::OnChipAndMaterialize);
         }
 
-        // 2. `Attention(Q, K^T, V) -> Gemm(O @ W_o)` on-chip single-head chain.
-        {
+        // 2. Real production multi-head GQA causal + sliding_window (`window_size=5 -> window_left=4`)
+        //    + softcap `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)` (BHSD & BSHD), plus
+        //    escaping-LSE rejection guard.
+        for (bshd, export_lse) in [(false, false), (true, false), (false, true)] {
             let mut g = Graph::default();
-            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let (_, kt) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let (_, wo) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let dot_kn = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
-            let (_, qk) = g.push_node(Op::Dot(dot_kn.clone()), vec![q[0], kt[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, sc) = g.push_node(Op::Constant(ScalarConst::from_f32(0.125)), vec![], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, scores) = g.push_node(Op::Binary(BinaryOp::Mul), vec![qk[0], sc[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, mx) = g.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Max }, vec![scores[0]], vec![Shape::new(Dtype::F32, [64])]);
-            let (_, mxb) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![mx[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, shifted) = g.push_node(Op::Binary(BinaryOp::Sub), vec![scores[0], mxb[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, ex) = g.push_node(Op::Unary(UnaryOp::Exp), vec![shifted[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, sm) = g.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![ex[0]], vec![Shape::new(Dtype::F32, [64])]);
-            let (_, smb) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![sm[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, p_f32) = g.push_node(Op::Binary(BinaryOp::Div), vec![ex[0], smb[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, p_bf16) = g.push_node(Op::Convert, vec![p_f32[0]], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let (_, o_f32) = g.push_node(Op::Dot(dot_kn.clone()), vec![p_bf16[0], v[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            let (_, o_bf16) = g.push_node(Op::Convert, vec![o_f32[0]], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let (_, y) = g.push_node(Op::Dot(dot_kn), vec![o_bf16[0], wo[0]], vec![Shape::new(Dtype::F32, [64, 64])]);
-            g.outputs = vec![y[0]];
-
+            let q_sh = if bshd { [2u64, 64, 4, 64] } else { [2, 4, 64, 64] };
+            let kv_sh = if bshd { [2u64, 64, 2, 64] } else { [2, 2, 64, 64] };
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, q_sh)]);
+            let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, kv_sh)]);
+            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, kv_sh)]);
+            let (_, wo) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [256, 64])]);
+            let (_, att_out) = g.push_node(
+                Op::Composite {
+                    name: "rime.attention".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("direction".into(), AttrVal::Str("forward".into())),
+                        ("layout".into(), AttrVal::Str(if bshd { "bshd" } else { "bhsd" }.into())),
+                        ("mask".into(), AttrVal::Str("sliding_window".into())),
+                        ("window_size".into(), AttrVal::I64(5)),
+                        ("scale".into(), AttrVal::F64(0.125)),
+                        ("softcap".into(), AttrVal::Bool(true)),
+                        ("softcap_val".into(), AttrVal::F64(30.0)),
+                    ],
+                },
+                vec![q[0], k[0], v[0]],
+                vec![Shape::new(Dtype::Bf16, q_sh), Shape::new(Dtype::F32, [2, 4, 64])],
+            );
+            let o_bshd = if bshd {
+                att_out[0]
+            } else {
+                g.push_node(
+                    Op::Transpose { perm: vec![0, 2, 1, 3] },
+                    vec![att_out[0]],
+                    vec![Shape::new(Dtype::Bf16, [2, 64, 4, 64])],
+                ).1[0]
+            };
+            let (_, o_2d) = g.push_node(Op::Reshape, vec![o_bshd], vec![Shape::new(Dtype::Bf16, [128, 256])]);
+            let (_, y) = g.push_node(
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))] },
+                vec![o_2d[0], wo[0]],
+                vec![Shape::new(Dtype::F32, [128, 64])],
+            );
+            g.outputs = if export_lse { vec![y[0], att_out[1]] } else { vec![y[0]] };
             let idx = GraphIndex::build(&g);
             let mut claimed = HashSet::new();
             let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &mut claimed);
-            assert_eq!(reps.len(), 1, "Attention->Gemm must fuse: {reps:?}");
-            let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
-            assert!(matches!(dag.stages[0].kind, FusedStageKind::Attention { head_dim: 64, .. }));
-            assert!(matches!(dag.stages[1].kind, FusedStageKind::Gemm { m: 64, n: 64, k: 64, .. }));
+            if export_lse {
+                assert!(reps.is_empty(), "escaping log2 LSE must decline cleanly");
+            } else {
+                assert_eq!(reps.len(), 1, "production Attention->Gemm (bshd={bshd}) must fuse: {reps:?}");
+                let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
+                assert!(matches!(
+                    dag.stages[0].kind,
+                    FusedStageKind::Attention {
+                        heads_q: 4, heads_kv: 2, head_dim: 64, causal: true,
+                        window_left: Some(4), bshd: got_bshd, ..
+                    } if got_bshd == bshd
+                ));
+                assert_eq!(dag.bridges[0].placement, BridgePlacement::ReduceAcrossGrid);
+            }
         }
 
-        // 3. `Recurrence(ChunkO) -> Gemm` live on-chip fusion (`[Q, K, V, g, W_o] -> Y`).
+        // 3. Real production `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`)
+        //    multi-head GQA -> `Reshape -> Gemm(W_o)` exporting `[Y, scores, qg]`.
         {
             let mut g = Graph::default();
-            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
-            let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
-            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
-            let (_, decay) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [128])]);
-            let (_, wo) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-            let (_, rec_o) = g.push_node(
+            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 128, 2, 64])]);
+            let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 128, 2, 64])]);
+            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 128, 4, 64])]);
+            let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 4, 2, 64, 64])]);
+            let (_, decay) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [1, 128, 4])]);
+            let (_, wo) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::Bf16, [256, 64])]);
+            let (_, rec_out) = g.push_node(
                 Op::Composite {
                     name: "rime.recurrence_chunk_o".into(),
                     version: 1,
                     attrs: vec![
-                        ("chunk_size".into(), AttrVal::I64(64)),
-                        ("heads".into(), AttrVal::I64(1)),
-                        ("decay_kind".into(), AttrVal::Str("per_head".into())),
+                        ("decay".into(), AttrVal::Str("per_head".into())),
+                        ("delta_rule".into(), AttrVal::Bool(true)),
+                        ("score_tape".into(), AttrVal::Bool(true)),
+                        ("query_tape".into(), AttrVal::Bool(true)),
                     ],
                 },
-                vec![q[0], k[0], v[0], decay[0]],
-                vec![Shape::new(Dtype::Bf16, [128, 64])],
+                vec![q[0], k[0], v[0], h[0], decay[0]],
+                vec![
+                    Shape::new(Dtype::Bf16, [1, 128, 4, 64]),
+                    Shape::new(Dtype::Bf16, [1, 128, 4, 64]),
+                    Shape::new(Dtype::Bf16, [1, 128, 4, 64]),
+                ],
             );
+            let (_, o_2d) = g.push_node(Op::Reshape, vec![rec_out[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             let (_, y) = g.push_node(
                 Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![("b_layout".into(), AttrVal::Str("kn".into()))] },
-                vec![rec_o[0], wo[0]],
+                vec![o_2d[0], wo[0]],
                 vec![Shape::new(Dtype::F32, [128, 64])],
             );
-            g.outputs = vec![y[0]];
+            g.outputs = vec![y[0], rec_out[1], rec_out[2]];
             let idx = GraphIndex::build(&g);
             let mut claimed = HashSet::new();
             let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &mut claimed);
-            assert_eq!(reps.len(), 1, "Recurrence(ChunkO)->Gemm must fuse: {reps:?}");
+            assert_eq!(reps.len(), 1, "production Recurrence(ChunkO)->Gemm must fuse: {reps:?}");
             let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
-            assert!(matches!(dag.stages[0].kind, FusedStageKind::Recurrence { kind: FusedRecurrenceKind::ChunkO, decay_kind: FusedDecayKind::PerHead, .. }));
-            assert_eq!(reps[0].operands.len(), 5);
+            assert!(matches!(
+                dag.stages[0].kind,
+                FusedStageKind::Recurrence {
+                    kind: FusedRecurrenceKind::ChunkO,
+                    chunk_size: 64,
+                    heads_k: 2,
+                    heads_v: 4,
+                    decay: FusedDecayKind::PerHead,
+                    delta_rule: true,
+                    score_tape: true,
+                    query_tape: true,
+                    readout: FusedReadout::After,
+                    ..
+                }
+            ));
+            assert_eq!(reps[0].operands.len(), 6);
+            assert_eq!(reps[0].results.len(), 3);
+            assert_eq!(dag.bridges[0].placement, BridgePlacement::ReduceAcrossGrid);
         }
     }
 }

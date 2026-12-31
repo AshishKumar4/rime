@@ -153,12 +153,17 @@ pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
                     std_flops += 2.0 * pairs * f64::from(*head_dim + *value_dim);
                 }
             }
-            FusedStageKind::Recurrence { heads, head_dim, value_dim, .. } => {
+            FusedStageKind::Recurrence { chunk_size, heads_v, head_dim, value_dim, .. } => {
                 if let Some(sh) = st.result_shapes.first() {
                     let elems: u64 = sh.iter().copied().product();
-                    let denom = u64::from(*heads).max(1).saturating_mul(u64::from(*value_dim).max(1));
+                    let denom = u64::from(*heads_v).max(1).saturating_mul(u64::from(*value_dim).max(1));
                     let tokens = elems / denom;
-                    std_flops += 4.0 * (tokens as f64) * f64::from(*heads) * f64::from(*head_dim) * f64::from(*value_dim);
+                    let hv = f64::from(*heads_v);
+                    let dk = f64::from(*head_dim);
+                    let dv = f64::from(*value_dim);
+                    let c = f64::from(*chunk_size);
+                    // ChunkO: `Q @ H` (`2*T*Hv*Dk*Dv`) + causal `Q @ K^T` + `S @ V` (`T*Hv*C*(Dk+Dv)`).
+                    std_flops += (tokens as f64) * hv * (2.0 * dk * dv + c * (dk + dv));
                 }
             }
             FusedStageKind::RowReduce { .. } | FusedStageKind::Elementwise { .. } => {}
@@ -174,6 +179,7 @@ fn estimate_tiled_fused_seconds(
     dag: &TiledFusedDag,
     prog: &TiledProgram,
     smem_bytes: u32,
+    zeroed_ret_indices: &[u8],
     facts: NvidiaTargetFacts,
 ) -> Option<f64> {
     let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
@@ -203,17 +209,18 @@ fn estimate_tiled_fused_seconds(
         )
         .fold(0u64, u64::saturating_add);
 
-    // When `grid[1] > 1` on a multi-stage producer -> Gemm chain, each `by` tile of the trailing
-    // Gemm recomputes the producer stages (`Gemm1` / `Attention` / `RowReduce`) from L2.
-    let gy = f64::from(grid[1].max(1));
+    // `Gemm -> [EW] -> Gemm` and `RowReduce -> Gemm` parallelize `N` across `grid[1]`, recomputing
+    // producer stages per `by` tile; `Attention -> Gemm` and `Recurrence -> Gemm` use `grid[1]`
+    // for heads and loop `N` tiles inside each CTA without recomputing the producer.
+    let replicates_producer = matches!(
+        dag.stages.first().map(|s| &s.kind),
+        Some(FusedStageKind::Gemm { .. } | FusedStageKind::RowReduce { .. })
+    ) && matches!(dag.stages.last().map(|s| &s.kind), Some(FusedStageKind::Gemm { .. }));
+    let gy = if replicates_producer { f64::from(grid[1].max(1)) } else { 1.0 };
     let (mut std_flops, mut fp8_flops, mut tf32_flops) = (0.0f64, 0.0f64, 0.0f64);
     let last_stage = dag.stages.len().saturating_sub(1);
     for (idx, st) in dag.stages.iter().enumerate() {
-        let rep = if idx < last_stage && matches!(dag.stages[last_stage].kind, FusedStageKind::Gemm { .. }) {
-            gy
-        } else {
-            1.0
-        };
+        let rep = if replicates_producer && idx < last_stage { gy } else { 1.0 };
         let sub = TiledFusedDag {
             version: dag.version,
             inputs: dag.inputs.clone(),
@@ -249,7 +256,7 @@ fn estimate_tiled_fused_seconds(
         kernels: 1.0,
         ..rime_facts::work::Work::default()
     };
-    let secs = rime_facts::work::launch_seconds(
+    let mut secs = rime_facts::work::launch_seconds(
         &work,
         programs,
         &priced,
@@ -257,6 +264,12 @@ fn estimate_tiled_fused_seconds(
         f64::from(threads) / 32.0,
         None,
     );
+    for &ret_idx in zeroed_ret_indices {
+        if let Some(slot) = dag.outputs.get(usize::from(ret_idx)) {
+            let clear_bytes = slot.dtype.byte_size_of(slot.shape.iter().copied().product::<u64>());
+            secs += rime_ptx::codegen::cost::zero_fill_seconds(clear_bytes, &facts, &priced);
+        }
+    }
     (secs.is_finite() && secs >= 0.0).then_some(secs)
 }
 
@@ -366,7 +379,13 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         uses_pdl,
         dag,
     };
-    let secs = estimate_tiled_fused_seconds(&plan.dag, &prog, lowered.smem_bytes, facts);
+    let secs = estimate_tiled_fused_seconds(
+        &plan.dag,
+        &prog,
+        lowered.smem_bytes,
+        &lowered.abi.zeroed_ret_indices,
+        facts,
+    );
     Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
@@ -445,7 +464,7 @@ mod tests {
     use super::*;
     use rime_fusion::tiled_fused::encode_dag_hex;
     use rime_schedule::fused_dag::{
-        BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot,
+        BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot, FusedReadout,
         FusedRecurrenceKind, FusedStage, FusedTensorSlot, FusedValueRef, TILED_FUSED_DAG_VERSION,
     };
     use rime_schedule::tile_graph::RowReduceMode;
@@ -614,99 +633,140 @@ mod tests {
             assert_eq!(compile_planned(&req, &plan).launches.len(), 1);
         }
 
-        // 3. `Attention -> Gemm` plan + certified compile.
-        {
-            let dag = fused_dag_2stage(
+        // 3. Production multi-head GQA causal + sliding-window + softcap `Attention -> Gemm`
+        //    (BOTH BHSD and BSHD, `ReduceAdd` across heads -> `zeroed_output_indices = [0]`).
+        for bshd in [false, true] {
+            let q_sh: [u64; 4] = if bshd { [2, 64, 4, 64] } else { [2, 4, 64, 64] };
+            let kv_sh: [u64; 4] = if bshd { [2, 64, 2, 64] } else { [2, 2, 64, 64] };
+            let mut dag = fused_dag_2stage(
                 vec![
-                    slot(ScalarDType::Bf16, &[64, 64]),
-                    slot(ScalarDType::Bf16, &[64, 64]),
-                    slot(ScalarDType::Bf16, &[64, 64]),
-                    slot(ScalarDType::Bf16, &[64, 64]),
+                    slot(ScalarDType::Bf16, &q_sh),
+                    slot(ScalarDType::Bf16, &kv_sh),
+                    slot(ScalarDType::Bf16, &kv_sh),
+                    slot(ScalarDType::Bf16, &[256, 64]),
                 ],
-                vec![64, 64],
+                vec![128, 64],
                 vec![
                     FusedStage {
                         kind: FusedStageKind::Attention {
-                            heads_q: 1, heads_kv: 1, head_dim: 64, value_dim: 64,
-                            scale_bits: 0.125f32.to_bits(), causal: false, softcap_bits: 0,
-                            window_left: None, window_right: None,
-                            has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd: false,
+                            heads_q: 4, heads_kv: 2, head_dim: 64, value_dim: 64,
+                            scale_bits: 0.125f32.to_bits(), causal: true,
+                            softcap_bits: 30.0f32.to_bits(),
+                            window_left: Some(31), window_right: None,
+                            has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd,
                         },
                         operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2)],
                         result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![64, 64]],
+                        result_shapes: vec![q_sh.to_vec()],
                     },
-                    gemm_stage_2d(64, 64, 64, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(3), ScalarDType::F32),
+                    gemm_stage_2d(128, 64, 256, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(3), ScalarDType::F32),
                 ],
                 BridgeSpace::Smem,
             );
+            dag.bridges[0].placement = BridgePlacement::ReduceAcrossGrid;
             let req = make_req(
                 b300,
                 &dag,
-                vec![td(Dtype::Bf16, &[64, 64]); 4],
-                vec![td(Dtype::F32, &[64, 64])],
+                vec![td(Dtype::Bf16, &q_sh), td(Dtype::Bf16, &kv_sh), td(Dtype::Bf16, &kv_sh), td(Dtype::Bf16, &[256, 64])],
+                vec![td(Dtype::F32, &[128, 64])],
             );
             let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
-                panic!("Attention->Gemm must admit");
+                panic!("production GQA Attention->Gemm (bshd={bshd}) must admit");
             };
             assert_eq!(describe_plan_bytes(&plan.backend_config).unwrap().family, "attention");
-            assert_eq!(compile_planned(&req, &plan).launches.len(), 1);
+            let comp = compile_planned(&req, &plan);
+            assert_eq!(comp.launches.len(), 1);
+            assert_eq!(comp.launches[0].zeroed_output_indices, vec![0], "multi-head Attention->Gemm must zero Y");
         }
 
-        // 4. `Recurrence(ChunkO) -> Gemm` plans, compiles to 1 certified launch, and unsupported delta_rule/malformed hex decline cleanly.
+        // 4. Production GQA `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay, W_o] -> [Y, scores, qg]`)
+        //    plans, compiles to 1 certified launch with `zeroed_output_indices = [0]`, and unsupported
+        //    `has_write_gate=true` / malformed hex decline cleanly.
         {
-            let rec_dag = fused_dag_2stage(
+            let mut rec_dag = fused_dag_2stage(
                 vec![
-                    slot(ScalarDType::Bf16, &[128, 64]),
-                    slot(ScalarDType::Bf16, &[128, 64]),
-                    slot(ScalarDType::Bf16, &[128, 64]),
-                    slot(ScalarDType::F32, &[128]),
-                    slot(ScalarDType::Bf16, &[64, 64]),
+                    slot(ScalarDType::Bf16, &[1, 128, 2, 64]),
+                    slot(ScalarDType::Bf16, &[1, 128, 2, 64]),
+                    slot(ScalarDType::Bf16, &[1, 128, 4, 64]),
+                    slot(ScalarDType::F32, &[1, 4, 2, 64, 64]),
+                    slot(ScalarDType::F32, &[1, 128, 4]),
+                    slot(ScalarDType::Bf16, &[256, 64]),
                 ],
                 vec![128, 64],
                 vec![
                     FusedStage {
                         kind: FusedStageKind::Recurrence {
-                            kind: FusedRecurrenceKind::ChunkO, chunk_size: 64, heads: 1,
-                            head_dim: 64, value_dim: 64, decay_kind: FusedDecayKind::PerHead, delta_rule: false,
+                            kind: FusedRecurrenceKind::ChunkO,
+                            chunk_size: 64,
+                            heads_k: 2,
+                            heads_v: 4,
+                            head_dim: 64,
+                            value_dim: 64,
+                            decay: FusedDecayKind::PerHead,
+                            delta_rule: true,
+                            has_write_gate: false,
+                            has_chunks: false,
+                            has_own: false,
+                            score_tape: true,
+                            query_tape: true,
+                            readout: FusedReadout::After,
+                            ranks: 1,
+                            wide: false,
+                            whole: false,
+                            step_exponents: false,
                         },
-                        operands: vec![
-                            FusedValueRef::ExternalInput(0),
-                            FusedValueRef::ExternalInput(1),
-                            FusedValueRef::ExternalInput(2),
-                            FusedValueRef::ExternalInput(3),
-                        ],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![128, 64]],
+                        operands: (0..5u32).map(FusedValueRef::ExternalInput).collect(),
+                        result_dtypes: vec![ScalarDType::Bf16, ScalarDType::Bf16, ScalarDType::Bf16],
+                        result_shapes: vec![vec![1, 128, 4, 64], vec![1, 128, 4, 64], vec![1, 128, 4, 64]],
                     },
-                    gemm_stage_2d(128, 64, 64, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(4), ScalarDType::F32),
+                    gemm_stage_2d(128, 64, 256, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(5), ScalarDType::F32),
                 ],
                 BridgeSpace::Smem,
             );
+            rec_dag.bridges[0].placement = BridgePlacement::ReduceAcrossGrid;
+            rec_dag.outputs.push(FusedOutputSlot {
+                source: FusedValueRef::StageOutput { stage: 0, output: 1 },
+                dtype: ScalarDType::Bf16,
+                shape: vec![1, 128, 4, 64],
+                escapes: true,
+            });
+            rec_dag.outputs.push(FusedOutputSlot {
+                source: FusedValueRef::StageOutput { stage: 0, output: 2 },
+                dtype: ScalarDType::Bf16,
+                shape: vec![1, 128, 4, 64],
+                escapes: true,
+            });
             let req = make_req(
                 b300,
                 &rec_dag,
                 vec![
-                    td(Dtype::Bf16, &[128, 64]),
-                    td(Dtype::Bf16, &[128, 64]),
-                    td(Dtype::Bf16, &[128, 64]),
-                    td(Dtype::F32, &[128]),
-                    td(Dtype::Bf16, &[64, 64]),
+                    td(Dtype::Bf16, &[1, 128, 2, 64]),
+                    td(Dtype::Bf16, &[1, 128, 2, 64]),
+                    td(Dtype::Bf16, &[1, 128, 4, 64]),
+                    td(Dtype::F32, &[1, 4, 2, 64, 64]),
+                    td(Dtype::F32, &[1, 128, 4]),
+                    td(Dtype::Bf16, &[256, 64]),
                 ],
-                vec![td(Dtype::F32, &[128, 64])],
+                vec![
+                    td(Dtype::F32, &[128, 64]),
+                    td(Dtype::Bf16, &[1, 128, 4, 64]),
+                    td(Dtype::Bf16, &[1, 128, 4, 64]),
+                ],
             );
             let PlanOutcome::Accepted(plan) = plan_region(&req).unwrap() else {
-                panic!("Recurrence(ChunkO)->Gemm must admit");
+                panic!("production GQA Recurrence(ChunkO)->Gemm must admit");
             };
             assert_eq!(describe_plan_bytes(&plan.backend_config).unwrap().family, "recurrence");
-            assert_eq!(compile_planned(&req, &plan).launches.len(), 1);
+            let comp = compile_planned(&req, &plan);
+            assert_eq!(comp.launches.len(), 1);
+            assert_eq!(comp.launches[0].zeroed_output_indices, vec![0], "multi-head ChunkO->Gemm must zero Y");
 
-            let mut delta_dag = rec_dag;
-            if let FusedStageKind::Recurrence { delta_rule, .. } = &mut delta_dag.stages[0].kind {
-                *delta_rule = true;
+            let mut gated_dag = rec_dag;
+            if let FusedStageKind::Recurrence { has_write_gate, .. } = &mut gated_dag.stages[0].kind {
+                *has_write_gate = true;
             }
-            let delta_req = make_req(b300, &delta_dag, req.operands.clone(), req.results.clone());
-            assert!(matches!(plan_region(&delta_req).unwrap(), PlanOutcome::Declined(_)));
+            let gated_req = make_req(b300, &gated_dag, req.operands.clone(), req.results.clone());
+            assert!(matches!(plan_region(&gated_req).unwrap(), PlanOutcome::Declined(_)));
 
             let bad_req = RegionPlanRequest {
                 attrs: vec![("dag_hex".into(), AttrValue::Str("zzzz".into()))],

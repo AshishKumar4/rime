@@ -1343,5 +1343,83 @@ mod tests {
         let w2_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3e00u16.to_le_bytes()).collect();
         let inputs = vec![vec![a_bytes, w1_bytes, w2_bytes]];
         assert_eq!(run(&compiled, &inputs), run(&defined, &inputs));
+
+        // 2. Production Stage 6 BHSD multi-head GQA causal + sliding_window + softcap
+        //    `rime.attention -> transpose([0, 2, 1, 3]) -> reshape -> dot_general(W_o)`.
+        let att_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2x4x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<256x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%q: tensor<2x4x64x64xbf16>, %k: tensor<2x2x64x64xbf16>, %v: tensor<2x2x64x64xbf16>, %wo: tensor<256x64xbf16>):
+            %o:2 = "stablehlo.composite"(%q, %k, %v) <{
+              composite_attributes = {direction = "forward", layout = "bhsd", mask = "sliding_window", window_size = 32 : i64, scale = 0.125 : f64, softcap = true, softcap_val = 30.0 : f64},
+              decomposition = @att_fallback, name = "rime.attention", version = 1 : i32
+            }> : (tensor<2x4x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<2x2x64x64xbf16>) -> (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>)
+            %ot = "stablehlo.transpose"(%o#0) <{permutation = array<i64: 0, 2, 1, 3>}> : (tensor<2x4x64x64xbf16>) -> tensor<2x64x4x64xbf16>
+            %o2 = "stablehlo.reshape"(%ot) : (tensor<2x64x4x64xbf16>) -> tensor<128x256xbf16>
+            %y = "stablehlo.dot_general"(%o2, %wo) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x256xbf16>, tensor<256x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "att_fallback", function_type = (tensor<2x4x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<2x2x64x64xbf16>) -> (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>), sym_visibility = "private"}> ({
+          ^bb0(%q: tensor<2x4x64x64xbf16>, %k: tensor<2x2x64x64xbf16>, %v: tensor<2x2x64x64xbf16>):
+            %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<2x4x64xf32>}> : () -> tensor<2x4x64xf32>
+            "func.return"(%q, %z) : (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut att_prog = Program::read(att_mlir.as_bytes()).expect("read production attention+gemm mlir");
+        super::recognize(&mut att_prog, &B200, false).expect("stage6 recognize attention+gemm");
+        assert!(
+            att_prog.bodies[att_prog.main().body].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "Stage 6 must recognize production rime.attention->Gemm into rime.tiled_fused"
+        );
+        let att_compiled = compile(Program::read(att_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+            .expect("compile stage6 production attention+gemm");
+        let att_launch = att_compiled.steps.iter().find_map(|s| match &s.action {
+            crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED => Some(&k.launches[0]),
+            _ => None,
+        }).expect("compiled attention+gemm must emit rime.tiled_fused launch");
+        assert_eq!(att_launch.code.abi.zeroed_ret_indices, vec![0], "multi-head Attention+Gemm must zero Y");
+
+        // 3. Production Stage 6 `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`)
+        //    GQA `Hk=2, Hv=4` -> `reshape -> dot_general(W_o)` exporting `(Y, scores, qg)`.
+        let rec_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x128x2x64xbf16>, tensor<1x128x2x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x4x2x64x64xf32>, tensor<1x128x4xf32>, tensor<256x64xbf16>) -> (tensor<128x64xf32>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>)}> ({
+          ^bb0(%q: tensor<1x128x2x64xbf16>, %k: tensor<1x128x2x64xbf16>, %v: tensor<1x128x4x64xbf16>, %h: tensor<1x4x2x64x64xf32>, %g: tensor<1x128x4xf32>, %wo: tensor<256x64xbf16>):
+            %r:3 = "stablehlo.composite"(%q, %k, %v, %h, %g) <{
+              composite_attributes = {decay = "per_head", delta_rule = true, score_tape = true, query_tape = true},
+              decomposition = @rec_fallback, name = "rime.recurrence_chunk_o", version = 1 : i32
+            }> : (tensor<1x128x2x64xbf16>, tensor<1x128x2x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x4x2x64x64xf32>, tensor<1x128x4xf32>) -> (tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>)
+            %o2 = "stablehlo.reshape"(%r#0) : (tensor<1x128x4x64xbf16>) -> tensor<128x256xbf16>
+            %y = "stablehlo.dot_general"(%o2, %wo) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x256xbf16>, tensor<256x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y, %r#1, %r#2) : (tensor<128x64xf32>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "rec_fallback", function_type = (tensor<1x128x2x64xbf16>, tensor<1x128x2x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x4x2x64x64xf32>, tensor<1x128x4xf32>) -> (tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>), sym_visibility = "private"}> ({
+          ^bb0(%q: tensor<1x128x2x64xbf16>, %k: tensor<1x128x2x64xbf16>, %v: tensor<1x128x4x64xbf16>, %h: tensor<1x4x2x64x64xf32>, %g: tensor<1x128x4xf32>):
+            "func.return"(%v, %v, %v) : (tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut rec_prog = Program::read(rec_mlir.as_bytes()).expect("read production chunk_o+gemm mlir");
+        super::recognize(&mut rec_prog, &B200, false).expect("stage6 recognize chunk_o+gemm");
+        assert!(
+            rec_prog.bodies[rec_prog.main().body].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "Stage 6 must recognize production rime.recurrence_chunk_o->Gemm into rime.tiled_fused"
+        );
+        let rec_compiled = compile(Program::read(rec_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+            .expect("compile stage6 production chunk_o+gemm");
+        let rec_launch = rec_compiled.steps.iter().find_map(|s| match &s.action {
+            crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED => Some(&k.launches[0]),
+            _ => None,
+        }).expect("compiled chunk_o+gemm must emit rime.tiled_fused launch");
+        assert_eq!(rec_launch.code.abi.zeroed_ret_indices, vec![0], "multi-head ChunkO+Gemm must zero Y");
     }
 }

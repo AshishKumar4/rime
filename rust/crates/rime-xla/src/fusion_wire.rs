@@ -5694,16 +5694,17 @@ mod tests {
     }
 
     /// Stage 5 end-to-end cross-template fusion (`rime.tiled_fused`): `rewrite_graph_admitted`
-    /// recognizes `Gemm1 -> Silu -> Gemm2` (with escaping intermediate), `Attention -> Gemm`,
-    /// and `Recurrence(ChunkO) -> Gemm`, admits each via `stage4_tiled_fused`
-    /// (`build_tiled_fused_program` + `lower_tiled_schedule`), and compiles each into one
-    /// certified zero-spill kernel launch.
+    /// recognizes `Gemm1 -> Silu -> Gemm2` (with escaping intermediate), real production multi-head
+    /// GQA causal/sliding-window/softcap `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)`
+    /// (BHSD & BSHD, refusing escaping `log2` LSE), and real production `schema.rs`
+    /// `rime.recurrence_chunk_o([q, k, v_new, h_chunks, decay]) -> Reshape -> Gemm(W_o)` (with
+    /// escaping `scores`/`qg` tapes), admitting and compiling each into one certified launch.
     #[test]
     fn stage5_rewrite_admits_and_compiles_tiled_fused_cross_template_chains() {
         let target = sm103_target();
         let dot = || DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
         let sh = |dt, r, c| vec![Shape::new(dt, [r, c])];
-        let verify = |label: &str, g: &Graph, want_rets: usize| {
+        let verify = |label: &str, g: &Graph, want_rets: usize, want_zeroed: &[u32]| {
             let plan = rewrite_graph_admitted(g, target, &RewriteOptions::default()).unwrap();
             let rep = plan
                 .replacements
@@ -5714,7 +5715,11 @@ mod tests {
             let admitted = plan_replacement(target, rep).unwrap().unwrap();
             assert_eq!(admitted.result_layouts.len(), want_rets, "{label}: layout count");
             #[cfg(not(miri))]
-            assert_eq!(compile_admitted(target, rep).2.launches.len(), 1, "{label}: single launch");
+            {
+                let comp = compile_admitted(target, rep).2;
+                assert_eq!(comp.launches.len(), 1, "{label}: single launch");
+                assert_eq!(comp.launches[0].zeroed_output_indices, want_zeroed, "{label}: zeroed outputs");
+            }
         };
 
         // 1. `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with materialized intermediate.
@@ -5728,53 +5733,89 @@ mod tests {
         let hb = mlp.push_node(Op::Convert, vec![m], sh(FusionDtype::Bf16, 128, 64)).1[0];
         let out = mlp.push_node(Op::Dot(dot()), vec![hb, w2], sh(FusionDtype::F32, 128, 64)).1[0];
         mlp.outputs = vec![out, hb];
-        verify("gemm_silu_gemm", &mlp, 2);
+        verify("gemm_silu_gemm", &mlp, 2, &[]);
 
-        // 2. `Attention(Q, K^T, V) -> Gemm(O @ W_o)` (`64x64`).
-        let mut att = Graph::default();
-        let [q, kt, v, wo]: [ValueId; 4] = std::array::from_fn(|i| {
-            att.push_node(Op::Parameter(i as u32), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0]
-        });
-        let qk = att.push_node(Op::Dot(dot()), vec![q, kt], sh(FusionDtype::F32, 64, 64)).1[0];
-        let sc = att.push_node(Op::Constant(ScalarConst::from_f32(0.125)), vec![], sh(FusionDtype::F32, 64, 64)).1[0];
-        let sc_qk = att.push_node(Op::Binary(BinaryOp::Mul), vec![qk, sc], sh(FusionDtype::F32, 64, 64)).1[0];
-        let rmax = att.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Max }, vec![sc_qk], vec![Shape::new(FusionDtype::F32, [64])]).1[0];
-        let bmax = att.push_node(Op::Broadcast { dims: vec![0] }, vec![rmax], sh(FusionDtype::F32, 64, 64)).1[0];
-        let diff = att.push_node(Op::Binary(BinaryOp::Sub), vec![sc_qk, bmax], sh(FusionDtype::F32, 64, 64)).1[0];
-        let expv = att.push_node(Op::Unary(UnaryOp::Exp), vec![diff], sh(FusionDtype::F32, 64, 64)).1[0];
-        let rsum = att.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![expv], vec![Shape::new(FusionDtype::F32, [64])]).1[0];
-        let bsum = att.push_node(Op::Broadcast { dims: vec![0] }, vec![rsum], sh(FusionDtype::F32, 64, 64)).1[0];
-        let prob = att.push_node(Op::Binary(BinaryOp::Div), vec![expv, bsum], sh(FusionDtype::F32, 64, 64)).1[0];
-        let pb = att.push_node(Op::Convert, vec![prob], sh(FusionDtype::Bf16, 64, 64)).1[0];
-        let pv = att.push_node(Op::Dot(dot()), vec![pb, v], sh(FusionDtype::F32, 64, 64)).1[0];
-        let ob = att.push_node(Op::Convert, vec![pv], sh(FusionDtype::Bf16, 64, 64)).1[0];
-        let ya = att.push_node(Op::Dot(dot()), vec![ob, wo], sh(FusionDtype::F32, 64, 64)).1[0];
-        att.outputs = vec![ya];
-        verify("attention_gemm", &att, 1);
+        // 2. Real production multi-head GQA causal + sliding_window + softcap `rime.attention -> Gemm(W_o)`
+        //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), plus negative escaping-LSE guard.
+        for (bshd, export_lse) in [(false, false), (true, false), (false, true)] {
+            let mut att = Graph::default();
+            let q_sh = if bshd { [2u64, 64, 4, 64] } else { [2, 4, 64, 64] };
+            let kv_sh = if bshd { [2u64, 64, 2, 64] } else { [2, 2, 64, 64] };
+            let q = att.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, q_sh)]).1[0];
+            let k = att.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, kv_sh)]).1[0];
+            let v = att.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, kv_sh)]).1[0];
+            let wo = att.push_node(Op::Parameter(3), vec![], sh(FusionDtype::Bf16, 256, 64)).1[0];
+            let att_res = att.push_node(
+                Op::Composite {
+                    name: "rime.attention".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("direction".into(), AttrVal::Str("forward".into())),
+                        ("layout".into(), AttrVal::Str(if bshd { "bshd" } else { "bhsd" }.into())),
+                        ("mask".into(), AttrVal::Str("sliding_window".into())),
+                        ("window_size".into(), AttrVal::I64(32)),
+                        ("scale".into(), AttrVal::F64(0.125)),
+                        ("softcap".into(), AttrVal::Bool(true)),
+                        ("softcap_val".into(), AttrVal::F64(30.0)),
+                    ],
+                },
+                vec![q, k, v],
+                vec![Shape::new(FusionDtype::Bf16, q_sh), Shape::new(FusionDtype::F32, [2, 4, 64])],
+            ).1;
+            let o_bshd = if bshd {
+                att_res[0]
+            } else {
+                att.push_node(
+                    Op::Transpose { perm: vec![0, 2, 1, 3] },
+                    vec![att_res[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [2, 64, 4, 64])],
+                ).1[0]
+            };
+            let o_2d = att.push_node(Op::Reshape, vec![o_bshd], sh(FusionDtype::Bf16, 128, 256)).1[0];
+            let ya = att.push_node(Op::Dot(dot()), vec![o_2d, wo], sh(FusionDtype::F32, 128, 64)).1[0];
+            att.outputs = if export_lse { vec![ya, att_res[1]] } else { vec![ya] };
+            if export_lse {
+                let plan = rewrite_graph_admitted(&att, target, &RewriteOptions::default()).unwrap();
+                assert!(
+                    !plan.replacements.iter().any(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED),
+                    "escaping log2 LSE must not fuse into natural-log FlashSoftmaxFinalize: {plan:?}"
+                );
+            } else {
+                verify(if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" }, &att, 1, &[0]);
+            }
+        }
 
-        // 3. `Recurrence(ChunkO) -> Gemm(O @ W_o)` (`128x64`, per-head decay, stationary SMEM W_o).
+        // 3. Real production `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`,
+        //    GQA `Hk=2, Hv=4`, `decay="per_head"`, `delta_rule=true`) -> `Reshape -> Dot(W_o)`.
         let mut rec = Graph::default();
-        let [rq, rk, rv]: [ValueId; 3] = std::array::from_fn(|i| {
-            rec.push_node(Op::Parameter(i as u32), vec![], sh(FusionDtype::Bf16, 128, 64)).1[0]
-        });
-        let rg = rec.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [128])]).1[0];
-        let rwo = rec.push_node(Op::Parameter(4), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
-        let ro = rec.push_node(
+        let rq = rec.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 2, 64])]).1[0];
+        let rk = rec.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 2, 64])]).1[0];
+        let rv = rec.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 4, 64])]).1[0];
+        let rh = rec.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [1, 4, 2, 64, 64])]).1[0];
+        let rg = rec.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [1, 128, 4])]).1[0];
+        let rwo = rec.push_node(Op::Parameter(5), vec![], sh(FusionDtype::Bf16, 256, 64)).1[0];
+        let r_res = rec.push_node(
             Op::Composite {
                 name: "rime.recurrence_chunk_o".into(),
                 version: 1,
                 attrs: vec![
-                    ("chunk_size".into(), AttrVal::I64(64)),
-                    ("heads".into(), AttrVal::I64(1)),
-                    ("decay_kind".into(), AttrVal::Str("per_head".into())),
+                    ("decay".into(), AttrVal::Str("per_head".into())),
+                    ("delta_rule".into(), AttrVal::Bool(true)),
+                    ("score_tape".into(), AttrVal::Bool(true)),
+                    ("query_tape".into(), AttrVal::Bool(true)),
                 ],
             },
-            vec![rq, rk, rv, rg],
-            sh(FusionDtype::Bf16, 128, 64),
-        ).1[0];
-        let ry = rec.push_node(Op::Dot(dot()), vec![ro, rwo], sh(FusionDtype::F32, 128, 64)).1[0];
-        rec.outputs = vec![ry];
-        verify("recurrence_chunk_o_gemm", &rec, 1);
+            vec![rq, rk, rv, rh, rg],
+            vec![
+                Shape::new(FusionDtype::Bf16, [1, 128, 4, 64]),
+                Shape::new(FusionDtype::Bf16, [1, 128, 4, 64]),
+                Shape::new(FusionDtype::Bf16, [1, 128, 4, 64]),
+            ],
+        ).1;
+        let ro_2d = rec.push_node(Op::Reshape, vec![r_res[0]], sh(FusionDtype::Bf16, 128, 256)).1[0];
+        let ry = rec.push_node(Op::Dot(dot()), vec![ro_2d, rwo], sh(FusionDtype::F32, 128, 64)).1[0];
+        rec.outputs = vec![ry, r_res[1], r_res[2]];
+        verify("production_recurrence_chunk_o_gemm", &rec, 3, &[0]);
     }
 
     /// Stage 5 `rewrite_graph_admitted` threads real Stage 4 `PlanResult::plan_seconds()` from
