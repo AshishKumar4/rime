@@ -882,73 +882,37 @@ fn run_single_round(
         .collect();
     let mut contested_attention_norms: Vec<(Replacement, Vec<Option<ValueId>>)> = Vec::new();
     if run_recognize && options.recognize_patterns {
-        if extra_covered_nodes.is_empty() {
-            let rec_admit = |rep: &Replacement| -> bool {
-                let mut state = contracted.borrow_mut();
-                let Some(check) = state.check_replacement(graph, index, rep) else {
-                    return false;
-                };
-                if !admit_single(rep) {
-                    return false;
-                }
-                state.commit_replacement(graph, rep, check);
-                true
+        let mut local_claimed = claimed.clone();
+        let rec_admit = |rep: &Replacement| -> bool {
+            let mut state = contracted.borrow_mut();
+            let Some(check) = state.check_replacement(graph, index, rep) else {
+                return false;
             };
-            for rec in recognize::recognize_stage(
-                recognize::RecognizeStage::AttentionAndNorms,
-                graph,
-                index,
-                target,
-                options,
-                &rec_admit,
-                &mut claimed,
-            ) {
+            if !admit_single(rep) {
+                return false;
+            }
+            if !rep.replaced_nodes.iter().any(|n| extra_covered_nodes.contains(n)) {
+                state.commit_replacement(graph, rep, check);
+            }
+            true
+        };
+        for rec in recognize::recognize_stage(
+            recognize::RecognizeStage::AttentionAndNorms,
+            graph,
+            index,
+            target,
+            options,
+            &rec_admit,
+            &mut local_claimed,
+        ) {
+            if rec.rep.replaced_nodes.iter().any(|n| extra_covered_nodes.contains(n)) {
+                contested_attention_norms.push((rec.rep, rec.aux_real_vals));
+            } else {
+                claimed.extend(rec.rep.replaced_nodes.iter().copied());
                 if !rec.aux_real_vals.is_empty() {
                     aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
                 }
                 replacements.push(rec.rep);
-            }
-        } else {
-            let mut local_claimed = claimed.clone();
-            let local_dag = RefCell::new(contracted.borrow().clone());
-            let local_admit = |rep: &Replacement| -> bool {
-                let mut state = local_dag.borrow_mut();
-                let Some(check) = state.check_replacement(graph, index, rep) else {
-                    return false;
-                };
-                if !admit_single(rep) {
-                    return false;
-                }
-                state.commit_replacement(graph, rep, check);
-                true
-            };
-            for rec in recognize::recognize_stage(
-                recognize::RecognizeStage::AttentionAndNorms,
-                graph,
-                index,
-                target,
-                options,
-                &local_admit,
-                &mut local_claimed,
-            ) {
-                let overlaps_extra = rec
-                    .rep
-                    .replaced_nodes
-                    .iter()
-                    .any(|n| extra_covered_nodes.contains(n));
-                if !overlaps_extra {
-                    let mut state = contracted.borrow_mut();
-                    if let Some(check) = state.check_replacement(graph, index, &rec.rep) {
-                        state.commit_replacement(graph, &rec.rep, check);
-                        claimed.extend(rec.rep.replaced_nodes.iter().copied());
-                        if !rec.aux_real_vals.is_empty() {
-                            aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
-                        }
-                        replacements.push(rec.rep);
-                        continue;
-                    }
-                }
-                contested_attention_norms.push((rec.rep, rec.aux_real_vals));
             }
         }
     }
@@ -1214,21 +1178,20 @@ fn run_single_round(
         Vec::new();
     let mut invalid_ext_groups: HashSet<u32> = HashSet::new();
     for extra in extra_candidates {
-        if extra.kind != partition_milp::RegionKind::TileLoop {
-            continue;
-        }
         let competes = extra
             .atomic_group
             .is_some_and(|g| contested_ext_groups.contains(&g))
-            || extra
-                .nodes
-                .iter()
-                .chain(&extra.dead_views)
-                .any(|n| template_covered_nodes.contains(n));
+            || (extra.kind == partition_milp::RegionKind::TileLoop
+                && extra
+                    .nodes
+                    .iter()
+                    .chain(&extra.dead_views)
+                    .any(|n| template_covered_nodes.contains(n)));
         if !competes {
             continue;
         }
-        let valid_rep = if !extra.nodes.iter().chain(&extra.dead_views).any(|n| claimed.contains(n))
+        let valid_rep = if extra.kind == partition_milp::RegionKind::TileLoop
+            && !extra.nodes.iter().chain(&extra.dead_views).any(|n| claimed.contains(n))
         {
             synthetic_tile_loop_rep(graph, index, extra)
         } else {
@@ -5826,5 +5789,94 @@ mod tests {
         let safe = rewrite_graph_with_tile_loops(&g, facts, &opts, None, &with_bad, |_| true);
         assert_eq!(safe.selected_tile_loops, vec![7]);
         assert!(safe.plan.replacements.iter().any(|r| r.composite_name == "rime.swiglu"));
+
+        // Composed filtering + external atomic-group semantics:
+        // 1. An uncontested ordinary loop (`#200`, zero template overlap) must remain unlocked
+        //    (excluded from `selected_tile_loops`).
+        // 2. A valid disjoint sibling (`#201`) sharing `atomic_group: Some(7)` with competing
+        //    `#7` must be kept and selected atomically together (`[7, 201]`).
+        // 3. A malformed external group (`atomic_group: Some(8)`) mixing a valid competing
+        //    `TileLoop` with an unsupported `RegionKind::Template` extra must reject the ENTIRE
+        //    group (letting `rime.row_norm_fwd` win cleanly).
+        let mut g_ext = g.clone();
+        let (n_ord1, ord1) = g_ext.push_node(Op::Unary(UnaryOp::Neg), vec![x[0]], vec![sh.clone()]);
+        let (n_ord2, ord2) = g_ext.push_node(Op::Unary(UnaryOp::Exp), vec![ord1[0]], vec![sh.clone()]);
+        let (n_sib1, sib1) = g_ext.push_node(Op::Unary(UnaryOp::Neg), vec![sc[0]], vec![sh.clone()]);
+        let (n_sib2, sib2) = g_ext.push_node(Op::Unary(UnaryOp::Exp), vec![sib1[0]], vec![sh.clone()]);
+        g_ext.outputs.extend([ord2[0], sib2[0]]);
+
+        let uncontested = partition_milp::FusedRegionCandidate {
+            id: 200,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: vec![n_ord1, n_ord2],
+            dead_views: vec![],
+            saved_seconds: 5.0e-6,
+            atomic_group: None,
+            external_operands: None,
+            replacement: None,
+        };
+        let valid_group_extras = vec![
+            uncontested.clone(),
+            partition_milp::FusedRegionCandidate {
+                id: 7,
+                kind: partition_milp::RegionKind::TileLoop,
+                nodes: tile_nodes.clone(),
+                dead_views: vec![],
+                saved_seconds: tile_saved,
+                atomic_group: Some(7),
+                external_operands: Some(vec![x[0], sc[0], bi[0]]),
+                replacement: Some(tile_rep.clone()),
+            },
+            partition_milp::FusedRegionCandidate {
+                id: 201,
+                kind: partition_milp::RegionKind::TileLoop,
+                nodes: vec![n_sib1, n_sib2],
+                dead_views: vec![],
+                saved_seconds: 5.0e-6,
+                atomic_group: Some(7),
+                external_operands: None,
+                replacement: None,
+            },
+        ];
+        let rep_vg = rewrite_graph_with_tile_loops(&g_ext, facts, &opts, None, &valid_group_extras, |_| true);
+        assert_eq!(
+            rep_vg.selected_tile_loops,
+            vec![7, 201],
+            "valid disjoint group sibling must win with #7 while uncontested #200 stays unlocked"
+        );
+        assert!(!rep_vg.plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"));
+
+        let bad_kind_group_extras = vec![
+            uncontested,
+            partition_milp::FusedRegionCandidate {
+                id: 7,
+                kind: partition_milp::RegionKind::TileLoop,
+                nodes: tile_nodes,
+                dead_views: vec![],
+                saved_seconds: tile_saved,
+                atomic_group: Some(8),
+                external_operands: Some(vec![x[0], sc[0], bi[0]]),
+                replacement: Some(tile_rep),
+            },
+            partition_milp::FusedRegionCandidate {
+                id: 202,
+                kind: partition_milp::RegionKind::Template { composite_name: "rime.row_map".into() },
+                nodes: vec![n_sib1, n_sib2],
+                dead_views: vec![],
+                saved_seconds: 5.0e-6,
+                atomic_group: Some(8),
+                external_operands: None,
+                replacement: None,
+            },
+        ];
+        let rep_bk = rewrite_graph_with_tile_loops(&g_ext, facts, &opts, None, &bad_kind_group_extras, |_| true);
+        assert!(
+            rep_bk.selected_tile_loops.is_empty(),
+            "unsupported RegionKind::Template member in external group 8 must invalidate the entire group"
+        );
+        assert!(
+            rep_bk.plan.replacements.iter().any(|r| r.composite_name == "rime.row_norm_fwd"),
+            "when invalid group 8 is rejected, rime.row_norm_fwd must win cleanly"
+        );
     }
 }
