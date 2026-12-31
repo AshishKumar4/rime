@@ -8,8 +8,10 @@ curl -fsSL --retry 3 -o "$RUNNER_TEMP/nvgpu-bundle.tar.gz" "$BUNDLE_URL"
 echo "$BUNDLE_SHA  $RUNNER_TEMP/nvgpu-bundle.tar.gz" | sha256sum -c -
 mkdir -p "$RUNNER_TEMP/nvgpu-extract"
 tar xzf "$RUNNER_TEMP/nvgpu-bundle.tar.gz" -C "$RUNNER_TEMP/nvgpu-extract"
-if [ -x "$RUNNER_TEMP/nvgpu-extract/nvgpu-lean/bin/nvgpu-lean-ptx-ops" ]; then
-  "$RUNNER_TEMP/nvgpu-extract/nvgpu-lean/bin/nvgpu-lean-ptx-ops" > .scratch/out/ptx_ops.json
+find "$RUNNER_TEMP/nvgpu-extract" -maxdepth 3 > .scratch/out/bundle_ls.txt
+ptx_ops_bin=$(find "$RUNNER_TEMP/nvgpu-extract" -type f -name '*ptx*ops*' | head -n1 || true)
+if [ -n "$ptx_ops_bin" ] && [ -x "$ptx_ops_bin" ]; then
+  "$ptx_ops_bin" > .scratch/out/ptx_ops.json
   wc -l .scratch/out/ptx_ops.json
 fi
 
@@ -24,11 +26,11 @@ export LIBCLANG_PATH="$site/clang/native"
 export NCCL_PATH="$site/nvidia/nccl"
 
 # 1. Verify the 3 cbwd_dqdh staged_s tests pass after g_in_header fix.
-sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib \
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib -- \
   a_chunks_readouts_pull_back_as_float64_on_every_family \
   step_exponents_eliminate_cumulative_subtraction_loss_across_all_stages \
   whole_fp32_intermediates_match_widened_f32_exactly \
-  -- --nocapture | tee .scratch/out/rec_fix_unit.txt
+  --nocapture | tee .scratch/out/rec_fix_unit.txt
 
 # 2. Time cfwd_h & cbwd_dqdh bv=64 vs bv=32 on emulated B300 tsim.
 export NVGPU_LEAN_GPU=b300
