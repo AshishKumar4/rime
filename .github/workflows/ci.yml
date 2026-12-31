@@ -387,6 +387,8 @@ jobs:
           name: test-seconds-${{ strategy.job-index }}
           path: ${{ runner.temp }}/test-seconds.json
           if-no-files-found: ignore
+          # A rerun of a failed share replaces what its earlier attempt showed, so the newest attempt's seconds are kept.
+          overwrite: true
           retention-days: 3
 
       - name: Run JAX on the PJRT plugin for the host
