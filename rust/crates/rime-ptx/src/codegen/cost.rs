@@ -55,7 +55,7 @@ use crate::codegen::rows::gated_read::{
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
     ROW_NORM_BWD_STREAMING_TARGET_REGS, RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan,
-    derive_row_norm_fwd_plan, row_norm_fwd_warp_per_row,
+    derive_row_norm_fwd_plan, row_norm_bwd_uses_streaming_reg_target, row_norm_fwd_warp_per_row,
 };
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
@@ -70,9 +70,8 @@ use crate::codegen::rows::plan::{
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
-    MHC_STREAM_MIX_TARGET_REGS, MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions,
-    mhc_collapsed_vec_elems, mhc_stream_mix_vec_elems, mixed_sources_est_regs,
-    validate_mixed_sources_plan_with_options,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
+    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
     BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
@@ -8800,8 +8799,16 @@ fn row_launch_work(
                     4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
                 } else if single_reg || bwd.single_reg_eligible {
                     4 * (16 / spec.io_dtype.element_bytes()) + 32
-                } else {
+                } else if row_norm_bwd_uses_streaming_reg_target(
+                    spec,
+                    opts,
+                    bwd.single_reg_eligible,
+                    bwd.warp_per_row,
+                    plan.threads_per_block,
+                ) {
                     ROW_NORM_BWD_STREAMING_TARGET_REGS
+                } else {
+                    56
                 };
                 Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
@@ -8953,7 +8960,7 @@ fn row_launch_work(
                 ..Work::default()
             };
             let live_regs = if spec.streams <= 4 {
-                (spec.streams * 4 + 36).min(MHC_STREAM_MIX_TARGET_REGS)
+                spec.streams * 4 + 36
             } else if spec.streams <= 8 {
                 spec.streams * 4 + 32
             } else {

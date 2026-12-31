@@ -33,10 +33,10 @@ use crate::codegen::rows::plan::{
     GateActivation, MAX_ABI_STREAM_DIVISOR, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_or_aligned_ptr, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
-    io_to_buffer_dtype, plain_row_abi, plan_row_kernel, row_legalize_dtype,
-    row_target_min_cta_per_sm,
+    PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_or_aligned_ptr, emit_pack_b32_pair,
+    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_unpack_b32_pair, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
+    plan_row_kernel, row_legalize_dtype, row_target_min_cta_per_sm,
 };
 
 /// Register target for unhooked vectorized `rime.gated_read` launches (50%+ occupancy at 256t).
@@ -708,42 +708,6 @@ pub fn emit_gated_read_ptx_with_facts(
                 }
             }
         };
-        let emit_unpack_pair = |body: &mut Vec<String>,
-                                r_pfx: &str,
-                                f0: &str,
-                                f1: &str,
-                                p: u32,
-                                dt: ReductionIoDType| {
-            match dt {
-                ReductionIoDType::F32 => {
-                    body.push(format!("mov.b32 {f0}, {r_pfx}{}; mov.b32 {f1}, {r_pfx}{};", 2 * p, 2 * p + 1));
-                }
-                ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                    let cvt = if matches!(dt, ReductionIoDType::Bf16) { "cvt.f32.bf16" } else { "cvt.f32.f16" };
-                    body.push(format!("mov.b32 {{%h0, %h1}}, {r_pfx}{p}; {cvt} {f0}, %h0; {cvt} {f1}, %h1;"));
-                }
-            }
-        };
-        let emit_pack_pair = |body: &mut Vec<String>,
-                              f0: &str,
-                              f1: &str,
-                              r_pfx: &str,
-                              p: u32,
-                              dt: ReductionIoDType| {
-            match dt {
-                ReductionIoDType::F32 => {
-                    body.push(format!("mov.b32 {r_pfx}{}, {f0}; mov.b32 {r_pfx}{}, {f1};", 2 * p, 2 * p + 1));
-                }
-                ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                    let pack = if matches!(dt, ReductionIoDType::Bf16) {
-                        "cvt.rn.bf16x2.f32"
-                    } else {
-                        "cvt.rn.f16x2.f32"
-                    };
-                    body.push(format!("{pack} {r_pfx}{p}, {f1}, {f0};"));
-                }
-            }
-        };
         let sp_vec_sides = hooks
             .streams_prologue
             .map_or_else(Vec::new, |p| col_vector_sides(p, vec_elems));
@@ -828,8 +792,8 @@ pub fn emit_gated_read_ptx_with_facts(
             }
             for p in 0..(vec_elems / 2) {
                 let (lane0, lane1) = (2 * p, 2 * p + 1);
-                emit_unpack_pair(body, cur_u, "%f_u0", "%f_u1", p, spec.up_dtype);
-                emit_unpack_pair(body, cur_s, "%f_s0", "%f_s1", p, spec.io_dtype);
+                emit_unpack_b32_pair(body, cur_u, "%f_u0", "%f_u1", p, spec.up_dtype);
+                emit_unpack_b32_pair(body, cur_s, "%f_s0", "%f_s1", p, spec.io_dtype);
                 emit_vec_streams_prologue_elem(body, s_imm, lane0, "%f_s0");
                 emit_vec_streams_prologue_elem(body, s_imm, lane1, "%f_s1");
                 if !spec.backward {
@@ -837,7 +801,7 @@ pub fn emit_gated_read_ptx_with_facts(
                     emit_vec_fwd_elem(body, "%f_u1", "%f_s1", &format!("%f_va{lane1}"));
                 } else {
                     if spec.has_other {
-                        emit_unpack_pair(body, "%r_vo", "%f_o0", "%f_o1", p, spec.io_dtype);
+                        emit_unpack_b32_pair(body, "%r_vo", "%f_o0", "%f_o1", p, spec.io_dtype);
                     }
                     emit_vec_bwd_elem(
                         body,
@@ -853,9 +817,9 @@ pub fn emit_gated_read_ptx_with_facts(
                         spec.has_other.then_some("%f_o1"),
                         &format!("%f_va{lane1}"),
                     );
-                    emit_pack_pair(body, "%f_u0", "%f_u1", cur_u, p, spec.up_dtype);
+                    emit_pack_b32_pair(body, "%f_u0", "%f_u1", cur_u, p, spec.up_dtype);
                     let ds_dst = cot_dst_pfx.unwrap_or(cur_s);
-                    emit_pack_pair(body, "%f_s0", "%f_s1", ds_dst, p, spec.io_dtype);
+                    emit_pack_b32_pair(body, "%f_s0", "%f_s1", ds_dst, p, spec.io_dtype);
                 }
             }
             if spec.backward {

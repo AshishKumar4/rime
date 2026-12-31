@@ -1205,6 +1205,64 @@ pub struct PlannedRowKernel {
     pub formal_abi: FormalKernelAbi,
 }
 
+/// Unpacks element pair `(2*p, 2*p+1)` from raw `.b32` register bank `r_pfx` into FP32 pair `(f0, f1)`.
+pub(crate) fn emit_unpack_b32_pair(
+    body: &mut Vec<String>,
+    r_pfx: &str,
+    f0: &str,
+    f1: &str,
+    p: u32,
+    dt: ReductionIoDType,
+) {
+    match dt {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "mov.b32 {f0}, {r_pfx}{}; mov.b32 {f1}, {r_pfx}{};",
+                2 * p,
+                2 * p + 1
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            let cvt = if matches!(dt, ReductionIoDType::Bf16) {
+                "cvt.f32.bf16"
+            } else {
+                "cvt.f32.f16"
+            };
+            body.push(format!(
+                "mov.b32 {{%h0, %h1}}, {r_pfx}{p}; {cvt} {f0}, %h0; {cvt} {f1}, %h1;"
+            ));
+        }
+    }
+}
+
+/// Packs FP32 element pair `(f0, f1)` into raw `.b32` register bank `r_pfx` at pair index `p`.
+pub(crate) fn emit_pack_b32_pair(
+    body: &mut Vec<String>,
+    f0: &str,
+    f1: &str,
+    r_pfx: &str,
+    p: u32,
+    dt: ReductionIoDType,
+) {
+    match dt {
+        ReductionIoDType::F32 => {
+            body.push(format!(
+                "mov.b32 {r_pfx}{}, {f0}; mov.b32 {r_pfx}{}, {f1};",
+                2 * p,
+                2 * p + 1
+            ));
+        }
+        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
+            let pack = if matches!(dt, ReductionIoDType::Bf16) {
+                "cvt.rn.bf16x2.f32"
+            } else {
+                "cvt.rn.f16x2.f32"
+            };
+            body.push(format!("{pack} {r_pfx}{p}, {f1}, {f0};"));
+        }
+    }
+}
+
 /// Hardware-derived `.minnctapersm` residency target for a `target_regs`-register row kernel with
 /// `threads` threads/CTA and `smem_bytes` dynamic SMEM, bounded by registers, resident threads,
 /// per-SM shared memory (including per-CTA reservation), and resident block slots.

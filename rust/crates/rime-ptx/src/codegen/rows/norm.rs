@@ -38,6 +38,24 @@ use crate::codegen::rows::primitives::{
 
 /// Register target for streaming RMSNorm backward launches (`!single_reg`, `!warp_per_row`).
 pub(crate) const ROW_NORM_BWD_STREAMING_TARGET_REGS: u32 = 64;
+
+/// Whether a backward row-norm plan targets the 64-reg streaming RMSNorm occupancy cap
+/// (shared between [`derive_row_norm_bwd_plan`] and `codegen::cost`).
+pub(crate) const fn row_norm_bwd_uses_streaming_reg_target(
+    spec: RowNormSpec,
+    opts: RowNormPriceOpts,
+    single_reg_eligible: bool,
+    warp_per_row: bool,
+    threads: u32,
+) -> bool {
+    !single_reg_eligible
+        && !warp_per_row
+        && !opts.has_cotangent_hook
+        && !opts.has_epilogue_hook
+        && !spec.gate_form.is_gated()
+        && matches!(spec.kind, RowNormKind::RmsNorm)
+        && threads <= 256
+}
 use crate::codegen::tma::BufferDType;
 
 /// Copyable operand-width and supplied-total modifiers for [`RowNormSpec`] used by cost pricing.
@@ -304,14 +322,13 @@ pub const fn derive_row_norm_bwd_plan(
     // by `minnctapersm = 2` at 512+ threads/CTA.
     if opts.has_cotangent_hook && opts.cotangent_vec_outs != 1 && launch.threads_per_block >= 512 {
         launch.min_cta_per_sm = 1;
-    } else if !single_reg_eligible
-        && !warp_per_row
-        && !opts.has_cotangent_hook
-        && !opts.has_epilogue_hook
-        && !spec.gate_form.is_gated()
-        && matches!(spec.kind, RowNormKind::RmsNorm)
-        && launch.threads_per_block <= 256
-    {
+    } else if row_norm_bwd_uses_streaming_reg_target(
+        spec,
+        opts,
+        single_reg_eligible,
+        warp_per_row,
+        launch.threads_per_block,
+    ) {
         // Streaming RMSNorm backward without the dead `single_reg` branch needs <= 64 regs/thread;
         // guide `ptxas` toward balanced 50%+ occupancy (e.g. 16 CTAs/SM at 64t on sm_80/90a/103a).
         launch.min_cta_per_sm = row_target_min_cta_per_sm(

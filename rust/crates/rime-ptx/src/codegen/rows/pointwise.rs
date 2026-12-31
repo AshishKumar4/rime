@@ -28,9 +28,9 @@ use crate::codegen::rows::plan::{
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_b32_global_store_from_f32,
     emit_block_reduce_f32, emit_block_reduce_f32_batch, emit_gate_act_f32, emit_or_aligned_ptr,
-    emit_results_store, emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32,
-    emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32,
-    emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
+    emit_pack_b32_pair, emit_results_store, emit_round_to_io_f32, emit_row_exit,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32,
+    emit_smem_scalar_store_from_f32, emit_unpack_b32_pair, emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
     emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32,
     emit_vec_global_load_matching, emit_vec_global_store_matching, finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
@@ -2827,40 +2827,6 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
             other => unreachable!("unsupported mhc_stream_mix vector word count: {other}"),
         };
-        let emit_unpack_pair =
-            |body: &mut Vec<String>, pfx: &str, f0: &str, f1: &str, p: u32, dt: ReductionIoDType| {
-                match dt {
-                    ReductionIoDType::F32 => {
-                        body.push(format!("mov.b32 {f0}, {pfx}{}; mov.b32 {f1}, {pfx}{};", 2 * p, 2 * p + 1));
-                    }
-                    ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                        let cvt = if matches!(dt, ReductionIoDType::Bf16) {
-                            "cvt.f32.bf16"
-                        } else {
-                            "cvt.f32.f16"
-                        };
-                        body.push(format!(
-                            "mov.b32 {{%h0, %h1}}, {pfx}{p}; {cvt} {f0}, %h0; {cvt} {f1}, %h1;"
-                        ));
-                    }
-                }
-            };
-        let emit_pack_pair =
-            |body: &mut Vec<String>, f0: &str, f1: &str, pfx: &str, p: u32, dt: ReductionIoDType| {
-                match dt {
-                    ReductionIoDType::F32 => {
-                        body.push(format!("mov.b32 {pfx}{}, {f0}; mov.b32 {pfx}{}, {f1};", 2 * p, 2 * p + 1));
-                    }
-                    ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                        let pack = if matches!(dt, ReductionIoDType::Bf16) {
-                            "cvt.rn.bf16x2.f32"
-                        } else {
-                            "cvt.rn.f16x2.f32"
-                        };
-                        body.push(format!("{pack} {pfx}{p}, {f1}, {f0};"));
-                    }
-                }
-            };
         let br_align = (vec_elems * br_elem_bytes).min(16);
         body.push("mov.u64 %rd_al, 0;".into());
         emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_in_row", io_align);
@@ -2888,7 +2854,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             emit_raw_ld(&mut body, "%b_vbr", "%rd_ptr", br_words);
             for p in 0..(vec_elems / 2) {
                 for s in 0..s_cnt {
-                    emit_unpack_pair(
+                    emit_unpack_b32_pair(
                         &mut body,
                         &format!("%b_vs{s}_"),
                         &format!("%f_s{s}_0"),
@@ -2897,7 +2863,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                         spec.io_dtype,
                     );
                 }
-                emit_unpack_pair(&mut body, "%b_vbr", "%f_br0", "%f_br1", p, spec.branch_dtype);
+                emit_unpack_b32_pair(&mut body, "%b_vbr", "%f_br0", "%f_br1", p, spec.branch_dtype);
                 for i in 0..s_cnt {
                     body.push("mov.f32 %f_o0, 0f00000000; mov.f32 %f_o1, 0f00000000;".into());
                     for j in 0..s_cnt {
@@ -2912,7 +2878,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                         body.push("mul.f32 %f_o0, %f_omr, %f_o0; mul.f32 %f_o1, %f_omr, %f_o1;".into());
                     }
                     body.push("fma.rn.f32 %f_o0, %f_r, %f_br0, %f_o0; fma.rn.f32 %f_o1, %f_r, %f_br1, %f_o1;".into());
-                    emit_pack_pair(&mut body, "%f_o0", "%f_o1", &format!("%b_vs{i}_"), p, spec.io_dtype);
+                    emit_pack_b32_pair(&mut body, "%f_o0", "%f_o1", &format!("%b_vs{i}_"), p, spec.io_dtype);
                 }
             }
             body.push("add.u64 %rd_ptr, %rd_out_row, %rd_coff;".into());
@@ -2923,7 +2889,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                 if opts.emit_squares {
                     // Preserve exact stream-outer / lane-inner FP32 sum order over rounded outputs.
                     for p in 0..(vec_elems / 2) {
-                        emit_unpack_pair(&mut body, &format!("%b_vs{i}_"), "%f_o0", "%f_o1", p, spec.io_dtype);
+                        emit_unpack_b32_pair(&mut body, &format!("%b_vs{i}_"), "%f_o0", "%f_o1", p, spec.io_dtype);
                         body.push("fma.rn.f32 %f_sq, %f_o0, %f_o0, %f_sq; fma.rn.f32 %f_sq, %f_o1, %f_o1, %f_sq;".into());
                     }
                 }
@@ -2933,7 +2899,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
             // Backward: dbranch = sum_i rate[i] * dout[i]; dlanes[j] = sum_i M[i,j] * (1-r[i] if blend) * dout[i].
             for p in 0..(vec_elems / 2) {
                 for i in 0..s_cnt {
-                    emit_unpack_pair(
+                    emit_unpack_b32_pair(
                         &mut body,
                         &format!("%b_vs{i}_"),
                         &format!("%f_s{i}_0"),
@@ -2952,7 +2918,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                         body.push(format!("mul.f32 %f_s{i}_0, %f_omr, %f_s{i}_0; mul.f32 %f_s{i}_1, %f_omr, %f_s{i}_1;"));
                     }
                 }
-                emit_pack_pair(&mut body, "%f_o0", "%f_o1", "%b_vbr", p, spec.branch_dtype);
+                emit_pack_b32_pair(&mut body, "%f_o0", "%f_o1", "%b_vbr", p, spec.branch_dtype);
                 for j in 0..s_cnt {
                     body.push("mov.f32 %f_o0, 0f00000000; mov.f32 %f_o1, 0f00000000;".into());
                     for i in 0..s_cnt {
@@ -2961,7 +2927,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                         body.push(format!("fma.rn.f32 %f_o0, %f_m, %f_s{i}_0, %f_o0;"));
                         body.push(format!("fma.rn.f32 %f_o1, %f_m, %f_s{i}_1, %f_o1;"));
                     }
-                    emit_pack_pair(&mut body, "%f_o0", "%f_o1", &format!("%b_vs{j}_"), p, spec.io_dtype);
+                    emit_pack_b32_pair(&mut body, "%f_o0", "%f_o1", &format!("%b_vs{j}_"), p, spec.io_dtype);
                 }
             }
             body.push("add.u64 %rd_ptr, %rd_br_row, %rd_br_coff;".into());
