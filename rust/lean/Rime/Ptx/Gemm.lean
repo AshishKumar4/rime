@@ -7551,38 +7551,32 @@ private theorem epilogue_min_ring_avail_spec
   | some stride =>
     by_cases hs0 : stride > 0#u32
     · simp only [hs0, ↓reduceIte, lift, bind_ok]
-      have hmr :
-          (match U32.checked_mul stride min_stages with
-           | none => ok max_smem_bytes
-           | some v =>
-             match U32.checked_add v 1024#u32 with
-             | none => ok max_smem_bytes
-             | some t => ok t) ⦃ mr => 1024 ≤ mr.val ∨ mr = max_smem_bytes ⦄ := by
-        cases hm1 : U32.checked_mul stride min_stages with
-        | none => dsimp only; rw [WP.spec_ok]; exact Or.inr rfl
-        | some v =>
-          dsimp only
-          cases hm2 : U32.checked_add v 1024#u32 with
-          | none => dsimp only; rw [WP.spec_ok]; exact Or.inr rfl
-          | some t =>
-            dsimp only; rw [WP.spec_ok]
-            have ht := u32_checked_add_some_gemm hm2
-            have h1024 : (1024#u32).val = 1024 := rfl
-            exact Or.inl (by omega)
-      apply WP.spec_bind hmr
-      intro min_ring hmr_lb
-      by_cases hgt : max_smem_bytes > min_ring
-      · rw [ite_eq_left hgt]
-        have hsub : min_ring.val ≤ max_smem_bytes.val := Nat.le_of_lt hgt
-        apply WP.spec_mono (U32.sub_spec hsub)
-        intro av hav
-        have hne : min_ring ≠ max_smem_bytes := by
-          intro heq; subst heq; exact Nat.lt_irrefl _ hgt
-        have h1024 : 1024 ≤ min_ring.val := hmr_lb.resolve_right hne
-        have hmax_u32 : max_smem_bytes.val ≤ U32.max := by scalar_tac
-        exact ⟨by omega, fun _ => by omega⟩
-      · rw [ite_eq_right hgt, WP.spec_ok]
-        exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
+      have hfinish (min_ring : Std.U32) (hmr_lb : 1024 ≤ min_ring.val ∨ min_ring = max_smem_bytes) :
+          (if max_smem_bytes > min_ring then max_smem_bytes - min_ring else ok 0#u32) ⦃ av =>
+            av.val ≤ max_smem_bytes.val ∧ (av.val > 0 → av.val + 1024 ≤ U32.max) ⦄ := by
+        by_cases hgt : max_smem_bytes > min_ring
+        · rw [ite_eq_left hgt]
+          have hsub : min_ring.val ≤ max_smem_bytes.val := by scalar_tac
+          apply WP.spec_mono (U32.sub_spec hsub)
+          intro av hav
+          have hne : min_ring ≠ max_smem_bytes := by
+            intro heq; subst heq; scalar_tac
+          have h1024 : 1024 ≤ min_ring.val := hmr_lb.resolve_right hne
+          have hmax_u32 : max_smem_bytes.val ≤ U32.max := by scalar_tac
+          exact ⟨by omega, fun _ => by omega⟩
+        · rw [ite_eq_right hgt, WP.spec_ok]
+          exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
+      cases hm1 : U32.checked_mul stride min_stages with
+      | none => simp only [bind_ok]; exact hfinish max_smem_bytes (Or.inr rfl)
+      | some v =>
+        dsimp only
+        cases hm2 : U32.checked_add v 1024#u32 with
+        | none => simp only [bind_ok]; exact hfinish max_smem_bytes (Or.inr rfl)
+        | some t =>
+          simp only [bind_ok]
+          have ht := u32_checked_add_some_gemm hm2
+          have h1024 : (1024#u32).val = 1024 := rfl
+          exact hfinish t (Or.inl (by omega))
     · simp only [hs0, ↓reduceIte, WP.spec_ok]
       exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
 
@@ -12554,6 +12548,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
       tmem_columns, tmem_turns, grid_block_n, pingpong := false, persistent := req.persistent,
       uses_clc := false, uses_tma := true, b_uses_tma := true, splits, swizzle, active_ctas } := by
     refine ⟨hd, hfam, ?_⟩
+    dsimp only
     have h128 : (128#u32 : U32).val = 128 := rfl
     rcases hcg_cases with ⟨h1, hm_c⟩ | ⟨h2, hm_c⟩
     · left; refine ⟨h1, ?_, by omega, hm_c⟩
@@ -12571,7 +12566,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
     apply Bool.eq_false_iff.mpr
     intro ht
     exact hnt (htake.mp ht)
-  refine ⟨?_, hswab, trivial, trivial⟩
+  refine ⟨?_, hswab⟩
   unfold GemmPlanOk; dsimp only
   exact ⟨rfl, by omega, (fun h => absurd hswab h.2.2.2.2), (fun h => absurd h.2 hnot_wo),
     htn_bounds.1, htk_s, hst1, (fun _ => hst32),
@@ -12769,11 +12764,9 @@ private theorem gemm_try_double_ctas_spec
       | Ok val =>
         obtain ⟨turns1, cols1⟩ := val
         simp only [try_branch_ok, bind_ok]
-        dsimp only
-        rw [WP.spec_ok]
         dsimp only at htm_r
         obtain ⟨ht1_12, hc1_max, hc1_512, hc1_32, h1_eq, _⟩ := htm_r
-        exact ⟨hdc1, hc1_max, hc1_512, ht1_12, hc1_32, fun _ => h1_eq rfl⟩
+        exact (WP.spec_ok _).mpr ⟨hdc1, hc1_max, hc1_512, ht1_12, hc1_32, fun _ => h1_eq⟩
     · simp only [hle, ↓reduceIte, WP.spec_ok]
       refine ⟨hdc1, hcmax, hc512, hturns, hc32, fun hnt => False.elim (hnt ?_)⟩
       right; right; right; refine ⟨rfl, ?_⟩
@@ -12784,15 +12777,12 @@ private theorem gemm_try_double_ctas_spec
       rw [hpeers1, hcd1]
       have hgt : (UScalar.cast .U64 i10).val < total.val := by scalar_tac
       have hi10_c : (UScalar.cast .U64 i10).val = double_ctas.val / cluster_ctas.val := by
-        have : (UScalar.cast .U64 i10).val = i10.val := by scalar_tac
-        omega
+        rw [U32.cast_U64_val_eq, hi10]
       have htm_c : (UScalar.cast .U64 tiles_m).val = (req.m.val - 1) / tile_m.val + 1 := by
-        have : (UScalar.cast .U64 tiles_m).val = tiles_m.val := by scalar_tac
-        omega
+        rw [U32.cast_U64_val_eq, htm_eq, hi3, hi2]
       have htn_c : (UScalar.cast .U64 tiles_n).val = (req.n.val - 1) / tile_n.val + 1 := by
-        have : (UScalar.cast .U64 tiles_n).val = tiles_n.val := by scalar_tac
-        omega
-      have hsp_c : (UScalar.cast .U64 splits).val = splits.val := by scalar_tac
+        rw [U32.cast_U64_val_eq, htn_eq, hi5, hi4]
+      have hsp_c : (UScalar.cast .U64 splits).val = splits.val := U32.cast_U64_val_eq _
       rw [htot, hi8, htm_c, htn_c, hsp_c, hi10_c] at hgt
       exact hgt
   cases amp
