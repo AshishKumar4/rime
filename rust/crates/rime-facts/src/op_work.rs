@@ -794,10 +794,6 @@ pub fn is_special_prim(name: &str) -> bool {
     SPECIAL_PRIMS.contains(&name)
 }
 
-pub fn is_elementwise_prim(name: &str) -> bool {
-    is_operation_prim(name) || is_special_prim(name) || EXTRA_ELEMENTWISE_PRIMS.contains(&name)
-}
-
 pub fn is_free_prim(name: &str) -> bool {
     FREE_PRIMS.contains(&name)
 }

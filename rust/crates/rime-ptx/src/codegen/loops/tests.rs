@@ -4148,6 +4148,13 @@ fn count_ptx_ops(k: &GeneratedKernel) -> usize {
     count_ptx_stmts(k, |s| matches!(s, crate::codegen::inst::PtxStmt::Op { .. }))
 }
 
+/// Whether `op` reads or makes a 64-bit float, as nvgpu-lean's checker types it.
+fn is_f64(op: crate::codegen::inst::ScalarOp) -> bool {
+    use crate::codegen::typing::{Basic, Ty};
+    let typing = op.typing();
+    typing.inputs.iter().chain([&typing.result]).any(|ty| *ty == Ty { bits: 64, basic: Basic::Float })
+}
+
 fn count_scalar_ops(k: &GeneratedKernel, pred: impl Fn(crate::codegen::inst::ScalarOp) -> bool) -> usize {
     use crate::codegen::inst::{PtxInst, PtxStmt};
     count_ptx_stmts(k, |s| matches!(s, PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if pred(*op)))
@@ -4675,7 +4682,6 @@ fn streaming_bitonic_topk_reduces_smem_and_barriers_with_exact_stability() {
 fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_subnormals() {
     use crate::codegen::inst::ScalarOp;
 
-    let is_f64_op = ScalarOp::is_f64;
     let is_div_or_rem = |op: ScalarOp| {
         matches!(
             op,
@@ -4728,7 +4734,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
             each(&[np], vec![load(0, Index::dim(0)), Node::Const(Ty::F32, u64::from(exp.to_bits())), Node::Binary(Binary::Power, 0, 1)]),
         );
         let k = emit(&l, TargetSm::Sm103a).expect("emit const pow f32");
-        assert_eq!(count_scalar_ops(&k, is_f64_op), 0, "F32 pow(_, {exp}) must emit 0 FP64 ops");
+        assert_eq!(count_scalar_ops(&k, is_f64), 0, "F32 pow(_, {exp}) must emit 0 FP64 ops");
         let got = read(&run(&l, &[floats(&pow_pts)], 0)[0]);
         for (&x, y) in pow_pts.iter().zip(got) {
             let want = f64::from(x).powf(f64::from(exp));
@@ -4746,7 +4752,7 @@ fn constant_rhs_binary_strength_reduces_div_rem_pow_and_f64_logistic_preserves_s
         each(&[nb], vec![load(0, Index::dim(0)), Node::Const(Ty::Bf16, u64::from(f32_to_bf16(3.0))), Node::Binary(Binary::Power, 0, 1)]),
     );
     let k_cube = emit(&l_cube, TargetSm::Sm103a).expect("emit bf16 cube");
-    assert_eq!(count_scalar_ops(&k_cube, is_f64_op), 0, "BF16 pow(_, 3.0) must emit 0 FP64 ops");
+    assert_eq!(count_scalar_ops(&k_cube, is_f64), 0, "BF16 pow(_, 3.0) must emit 0 FP64 ops");
     let bf16_bytes: Vec<u8> = bf16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
     let got_cube = halves(&run(&l_cube, &[bf16_bytes], 0)[0]);
     for (&raw, got) in bf16_vals.iter().zip(got_cube) {
@@ -5338,7 +5344,7 @@ fn pure_f32_math_and_bf16_f16_fma_emit_zero_f64_with_full_accuracy() {
         k.module.kernels[0].body.stmts().expect("parsed").iter().any(|s| {
             matches!(
                 s,
-                PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if op.is_f64()
+                PtxStmt::Op { inst: PtxInst::Scalar { op, .. }, .. } if is_f64(*op)
             ) || matches!(s, PtxStmt::Op { inst: PtxInst::RedGlobal { op: RedOp::AddF64, .. }, .. })
         })
     };
