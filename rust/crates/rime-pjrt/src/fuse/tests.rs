@@ -9304,8 +9304,8 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
                 .collect();
             let ins: Held = vec![vec![data]];
             let (got_d, got_h) = (run(&dev, &ins), run(&host, &ins));
-            for (c_d, c_h) in got_d[0][0].chunks_exact(4).zip(got_h[0][0].chunks_exact(4)) {
-                let (bd, bh) = (u32::from_le_bytes(c_d.try_into().unwrap()), u32::from_le_bytes(c_h.try_into().unwrap()));
+            for (c_d, c_h) in got_d[0][0].as_chunks::<4>().0.iter().zip(got_h[0][0].as_chunks::<4>().0.iter()) {
+                let (bd, bh) = (u32::from_le_bytes(*c_d), u32::from_le_bytes(*c_h));
                 if f32::from_bits(bh).is_nan() {
                     assert!(f32::from_bits(bd).is_nan(), "f32 {op} NaN propagation lost");
                 } else {

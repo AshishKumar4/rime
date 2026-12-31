@@ -2906,7 +2906,7 @@ mod tests {
         };
         let words_to_bytes = |ws: &[u32]| -> Vec<u8> { ws.iter().flat_map(|w| w.to_le_bytes()).collect() };
         let bytes_to_words = |bs: &[u8]| -> Vec<u32> {
-            bs.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+            bs.as_chunks::<4>().0.iter().map(|c| u32::from_le_bytes(*c)).collect()
         };
 
         // 2. 2-D row scans across all 10 new (op, dtype, ext) combinations: wrapping S32/U32
