@@ -1866,19 +1866,21 @@ ptxas: &Path, version: Version) -> Report {
                 // Blackwell forward of one softmax warpgroup (192t) and two (384t), alone and in pairs,
                 // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
                 // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
-                for (tag, dir, (bq, bkv, hd, st), pair, softcap, gqa_splits, want_t) in [
-                    ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 192u32),
-                    ("fwd_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 384),
-                    ("fwd_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 384),
-                    ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 192),
-                    ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 384),
-                    ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 384),
-                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
-                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
-                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
-                    ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
-                    ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
-                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, false, 0, 384),
+                for (tag, dir, (bq, bkv, hd, st), pair, separate_dq, softcap, gqa_splits, want_t) in [
+                    ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, false, 0u32, 192u32),
+                    ("fwd_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, false, 0, 384),
+                    ("fwd_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, false, 0, 384),
+                    ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, false, 0, 192),
+                    ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, false, 0, 384),
+                    ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, false, 0, 384),
+                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, false, 0, 512),
+                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, false, 0, 512),
+                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, true, 4, 512),
+                    ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, false, 0, 384),
+                    ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, false, 0, 384),
+                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, true, false, 0, 384),
+                    ("bwd_pk64_fused_d128_st3", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), true, false, false, 0, 512),
+                    ("bwd_pk64_fused_d128_st2", AttentionDirection::BackwardDkvDq, (64, 128, 128, 2), true, false, false, 0, 512),
                 ] {
                     let lbl = format!("attn_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {
@@ -1896,7 +1898,7 @@ ptxas: &Path, version: Version) -> Report {
                             layout: AttentionLayout::Bshd,
                             heads: 32,
                             narrow_output: dir == AttentionDirection::Forward,
-                            separate_dq: dir != AttentionDirection::Forward && pair && bq == 64,
+                            separate_dq,
                             output_only: dir != AttentionDirection::Forward,
                             gqa_splits,
                             ..AttentionSurface::default()
@@ -1906,6 +1908,92 @@ ptxas: &Path, version: Version) -> Report {
                     let emitted = emit_attention_ptx(&sp).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
                     assert_eq!(emitted.threads_per_block, want_t, "{lbl}: threads mismatch");
                     check_clean_cubin(&lbl, &emitted, sm, &sp.symbol, ptxas, &scratch, &mut report);
+                }
+                // Blackwell D=256 QSA sparse-bits + packed-head + RoPE / prologue 0-spill certs (`Tcgen05PairedKeys64` + `3K+2V` fwd).
+                let mk_pk64_sparse = |sym: &str, pk: u32, rope: Option<RopePullback>| AttentionCodegenSpec {
+                    symbol: sym.into(),
+                    direction: AttentionDirection::BackwardDkvDq,
+                    block_q: 64,
+                    block_kv: 128,
+                    head_dim: 256,
+                    value_dim: 256,
+                    stages: 2,
+                    cluster_ctas: 2,
+                    uses_cta_group_2: true,
+                    gqa_ratio: pk,
+                    packed_heads: pk,
+                    surface: AttentionSurface {
+                        layout: AttentionLayout::Bshd,
+                        heads: 16,
+                        separate_dq: true,
+                        spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                        rope_pullback: rope,
+                        ..AttentionSurface::default()
+                    },
+                    ..spec.clone()
+                };
+                for (qsa_tag, qsa_spec, want_t) in [
+                    (
+                        "bwd_pk64_d256_sparse_pk8_rope",
+                        mk_pk64_sparse(
+                            "rime_attn_bwd_pk64_d256_sparse_pk8_rope_sm100a",
+                            8,
+                            Some(RopePullback {
+                                rope: Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true },
+                                query: true,
+                                key: true,
+                            }),
+                        ),
+                        384u32,
+                    ),
+                    (
+                        "bwd_pk64_d256_sparse_pk1",
+                        mk_pk64_sparse("rime_attn_bwd_pk64_d256_sparse_pk1_sm100a", 1, None),
+                        384,
+                    ),
+                    (
+                        "fwd_d256_3k2v_prologue_sparse_pk8",
+                        AttentionCodegenSpec {
+                            symbol: "rime_attn_fwd_d256_3k2v_prologue_sparse_pk8_sm100a".into(),
+                            direction: AttentionDirection::Forward,
+                            block_q: 128,
+                            block_kv: 64,
+                            head_dim: 256,
+                            value_dim: 256,
+                            stages: 2,
+                            cluster_ctas: 1,
+                            uses_cta_group_2: false,
+                            gqa_ratio: 8,
+                            packed_heads: 8,
+                            surface: AttentionSurface {
+                                layout: AttentionLayout::Bshd,
+                                heads: 16,
+                                narrow_output: true,
+                                spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                                gate: Some(rime_ptx::codegen::attention::Gate {
+                                    act: rime_ptx::codegen::attention::GateAct::Sigmoid,
+                                    per_head: false,
+                                    scale: 1.0f32.to_bits(),
+                                    keeps_ungated: false,
+                                    dtype: rime_ptx::codegen::reduction::ReductionIoDType::Bf16,
+                                }),
+                                query_prologue: Some(rime_ptx::codegen::attention::QueryPrologue {
+                                    norm_eps: Some(1e-6f32.to_bits()),
+                                    rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+                                    rope_first: false,
+                                    keeps: false,
+                                }),
+                                ..AttentionSurface::default()
+                            },
+                            ..spec.clone()
+                        },
+                        192,
+                    ),
+                ] {
+                    let lbl = format!("attn_{qsa_tag}_sm100a");
+                    let emitted = emit_attention_ptx(&qsa_spec).unwrap_or_else(|e| panic!("emit {lbl}: {e}"));
+                    assert_eq!(emitted.threads_per_block, want_t, "{lbl}: threads mismatch");
+                    check_clean_cubin(&lbl, &emitted, sm, &qsa_spec.symbol, ptxas, &scratch, &mut report);
                 }
                 let generated = emit_attention_ptx(&spec).unwrap_or_else(|e| panic!("emit {label}: {e}"));
                 check_clean_cubin(label, &generated, sm, &spec.symbol, ptxas, &scratch, &mut report);
@@ -2036,7 +2124,10 @@ ptxas: &Path, version: Version) -> Report {
             ("fwd_d256_128x96_st1", TargetSm::Sm80, "sm_80", AttentionDirection::Forward, [128, 96, 256, 1], 256),
             ("bwd_d128_64x128_st2_outonly", TargetSm::Sm80, "sm_80", AttentionDirection::BackwardDkvDq, [64, 128, 128, 2], 256),
             ("fwd_d256_64x64_st1", TargetSm::Sm86, "sm_86", AttentionDirection::Forward, [64, 64, 256, 1], 128),
+            ("fwd_d128_64x64_st1", TargetSm::Sm86, "sm_86", AttentionDirection::Forward, [64, 64, 128, 1], 128),
             ("bwd_d128_64x64_st1_outonly", TargetSm::Sm86, "sm_86", AttentionDirection::BackwardDkvDq, [64, 64, 128, 1], 128),
+            ("bwd_d64_64x64_st2_outonly", TargetSm::Sm86, "sm_86", AttentionDirection::BackwardDkvDq, [64, 64, 64, 2], 128),
+            ("bwd_d64_64x128_st2_outonly", TargetSm::Sm86, "sm_86", AttentionDirection::BackwardDkvDq, [64, 128, 64, 2], 256),
         ];
         for &(tag, sm, sm_tag, dir, [bq, bkv, hd, st], want_t) in ampere_cases {
             if !ptxas_supports_target(version, sm) {
