@@ -10427,7 +10427,13 @@ mod tests {
             let mut xb = vec![0u8; shift];
             xb.extend_from_slice(&f32_bytes(vals));
             let px = if shift > 0 { ParamVal::BufFrom(0, shift) } else { ParamVal::Buf(0) };
-            let params = [("p_x", px), ("p_out", ParamVal::Buf(1)), ("p_rows", ParamVal::U32(1)), ("p_cols", ParamVal::U32(4))];
+            let kp = &k.module.kernels[0].params;
+            let params = [
+                (kp[0].name.as_str(), px),
+                (kp[1].name.as_str(), ParamVal::Buf(1)),
+                (kp[2].name.as_str(), ParamVal::U32(1)),
+                (kp[3].name.as_str(), ParamVal::U32(4)),
+            ];
             read_f32s(&run_ptx_grid(&k.ptx_text, [1, 1], k.threads_per_block, k.smem_bytes, &params, vec![xb, vec![0u8; 16]]).buffers[1])
         };
         let cancel_x = [64.0f32, 2.0f32.powi(-20), -64.0, 1.0];

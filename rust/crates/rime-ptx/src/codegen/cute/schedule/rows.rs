@@ -137,6 +137,14 @@ fn decode_single_elem_op(
     Ok((inputs.as_slice(), *output))
 }
 
+fn count_gmem_views(prog: &TiledProgram) -> usize {
+    prog.schedule
+        .views
+        .iter()
+        .filter(|v| v.space == rime_schedule::ir::MemorySpace::Gmem)
+        .count()
+}
+
 fn check_row_scratch_view(prog: &TiledProgram, want_smem: u32) -> Result<(), RowSpecError> {
     let non_gmem: Vec<_> = prog
         .schedule
@@ -185,16 +193,10 @@ fn decode_row_program(
     }
     let hooks_prog = Program::parse(program_canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
     validate_row_program(&hooks_prog, 0, facts)?;
-    let gmem_count = prog
-        .schedule
-        .views
-        .iter()
-        .filter(|v| v.space == rime_schedule::ir::MemorySpace::Gmem)
-        .count();
     if hooks_prog.sides().is_empty()
         || kind_bindings.is_empty()
         || op_inputs.len() != hooks_prog.sides().len()
-        || gmem_count != op_inputs.len() + kind_bindings.len()
+        || count_gmem_views(prog) != op_inputs.len() + kind_bindings.len()
         || kind_bindings[0].0 != op_output
     {
         return Err(RowSpecError::InvalidChainConfig);
@@ -561,14 +563,18 @@ fn push_pack_out_reg_decls(reg_decls: &mut Vec<PtxRegDecl>, slot_dts: &[Reductio
     }
 }
 
-fn emit_hoist_vec_side_ptrs(
-    body: &mut Vec<String>,
-    program: &Program,
-    side_refs: &[&str],
-    vec_entries: &[((u8, u16), u32)],
-    reg_prefix: &str,
+struct VecSideHoist<'a> {
+    program: &'a Program,
+    side_refs: &'a [&'a str],
+    vec_entries: &'a [((u8, u16), u32)],
+    reg_prefix: &'a str,
     vlen: u32,
     accurate: bool,
+}
+
+fn emit_hoist_vec_side_ptrs(
+    body: &mut Vec<String>,
+    cfg: VecSideHoist<'_>,
     uses_coff2: &mut bool,
     uses_coff4: &mut bool,
 ) {
@@ -579,20 +585,20 @@ fn emit_hoist_vec_side_ptrs(
         group: None,
         rows: "%r_rows",
         cols: "%r_cols",
-        sides: side_refs,
-        accurate,
+        sides: cfg.side_refs,
+        accurate: cfg.accurate,
     };
-    for (k, &(entry, _)) in vec_entries.iter().enumerate() {
-        let eb = program.sides()[usize::from(entry.0)].dtype.bytes();
+    for (k, &(entry, _)) in cfg.vec_entries.iter().enumerate() {
+        let eb = cfg.program.sides()[usize::from(entry.0)].dtype.bytes();
         if eb == 2 {
             *uses_coff2 = true;
         } else {
             *uses_coff4 = true;
         }
-        emit_side_addr(body, program, &site_col0, entry);
-        let reg = format!("{reg_prefix}{k}");
+        emit_side_addr(body, cfg.program, &site_col0, entry);
+        let reg = format!("{}{k}", cfg.reg_prefix);
         body.push(format!("mov.u64 {reg}, %hkd0;"));
-        emit_or_aligned_ptr(body, "%rd_al", &reg, (vlen * eb).min(16));
+        emit_or_aligned_ptr(body, "%rd_al", &reg, (cfg.vlen * eb).min(16));
     }
 }
 
@@ -695,12 +701,14 @@ fn emit_verified_row_program_kernel(
         let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
         emit_hoist_vec_side_ptrs(
             &mut body,
-            program,
-            &side_refs,
-            &vec_entries,
-            "%rd_hkvr",
-            vlen,
-            dec.accurate,
+            VecSideHoist {
+                program,
+                side_refs: &side_refs,
+                vec_entries: &vec_entries,
+                reg_prefix: "%rd_hkvr",
+                vlen,
+                accurate: dec.accurate,
+            },
             &mut uses_coff2,
             &mut uses_coff4,
         );
@@ -1038,19 +1046,13 @@ fn decode_row_reduce_program(
     validate_row_program(&pre_prog, 0, facts)?;
     let post_prog = Program::parse(post_program).map_err(|_| RowSpecError::InvalidChainConfig)?;
     validate_row_program(&post_prog, 3, facts)?;
-    let gmem_count = prog
-        .schedule
-        .views
-        .iter()
-        .filter(|v| v.space == rime_schedule::ir::MemorySpace::Gmem)
-        .count();
     if op_inputs.is_empty()
         || out_views.is_empty()
         || out_views[0] != op_output
         || aux_sources.len() + 1 != out_views.len()
         || pre_side_views.len() != pre_prog.sides().len()
         || post_side_views.len() != post_prog.sides().len()
-        || gmem_count != op_inputs.len() + out_views.len()
+        || count_gmem_views(prog) != op_inputs.len() + out_views.len()
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
@@ -1256,6 +1258,14 @@ pub(crate) fn plan_tiled_row_reduce_program(
     plan_decoded_row_reduce_program(&dec, facts)
 }
 
+#[derive(Clone, Copy)]
+struct RowChunkLoop {
+    threads: u32,
+    vlen: u32,
+    uses_coff2: bool,
+    uses_coff4: bool,
+}
+
 /// Walks `[0, cols)` in `vlen`-wide 128-bit chunks (`%rd_c < %rd_vlim`), then finishes
 /// `[%rd_vlim, cols)` in scalar mode: `chunked_scalar = true` keeps exact per-thread chunked
 /// reduction order across alignment (`P1`/`P1B`), while `chunked_scalar = false` uses
@@ -1263,13 +1273,11 @@ pub(crate) fn plan_tiled_row_reduce_program(
 fn emit_row_reduce_chunks(
     body: &mut Vec<String>,
     tag: &str,
-    threads: u32,
-    vlen: u32,
-    uses_coff2: bool,
-    uses_coff4: bool,
+    cfg: RowChunkLoop,
     chunked_scalar: bool,
     mut emit_body: impl FnMut(&mut Vec<String>, usize),
 ) {
+    let RowChunkLoop { threads, vlen, uses_coff2, uses_coff4 } = cfg;
     let chunk_step = u64::from(threads) * u64::from(vlen);
     body.push(format!("mul.wide.u32 %rd_c, %r_tid, {vlen};"));
     body.push(format!("L_{tag}_V:"));
@@ -1420,23 +1428,27 @@ fn emit_verified_row_reduce_program_kernel(
     body.push("mov.u64 %rd_al, 0;".into());
     emit_hoist_vec_side_ptrs(
         &mut body,
-        &dec.pre_prog,
-        &pre_side_refs,
-        &pre_vec_entries,
-        "%rd_pre_vr",
-        vlen,
-        dec.accurate,
+        VecSideHoist {
+            program: &dec.pre_prog,
+            side_refs: &pre_side_refs,
+            vec_entries: &pre_vec_entries,
+            reg_prefix: "%rd_pre_vr",
+            vlen,
+            accurate: dec.accurate,
+        },
         &mut uses_coff2,
         &mut uses_coff4,
     );
     emit_hoist_vec_side_ptrs(
         &mut body,
-        &dec.post_prog,
-        &post_side_refs,
-        &post_vec_entries,
-        "%rd_post_vr",
-        vlen,
-        dec.accurate,
+        VecSideHoist {
+            program: &dec.post_prog,
+            side_refs: &post_side_refs,
+            vec_entries: &post_vec_entries,
+            reg_prefix: "%rd_post_vr",
+            vlen,
+            accurate: dec.accurate,
+        },
         &mut uses_coff2,
         &mut uses_coff4,
     );
@@ -1519,6 +1531,21 @@ fn emit_verified_row_reduce_program_kernel(
         }
     };
 
+    let emit_store_scalar_outs = |body: &mut Vec<String>, targets: &[(usize, usize, ReductionIoDType)], outs: &[String]| {
+        for &(out_idx, p_idx, dt) in targets {
+            emit_store_row_output(
+                body,
+                out_idx,
+                &outs[p_idx],
+                io_to_hook_dtype(dt),
+                "%r_row",
+                "%r_col",
+                "%r_cols",
+            );
+        }
+    };
+    let chunk_cfg = RowChunkLoop { threads, vlen, uses_coff2, uses_coff4 };
+
     let emit_eval_pre = |body: &mut Vec<String>, lanes: usize, write_aux: bool, use_held: bool| {
         let wanted_held = |i: usize| !pre_held[i];
         let wanted_all = |_: usize| true;
@@ -1527,17 +1554,7 @@ fn emit_verified_row_reduce_program_kernel(
             let outs = run_prog(body, &dec.pre_prog, &pre_side_refs, &[], "%r_col", wanted, &[], 0);
             body.push(format!("mov.f32 %f_v0, {};", outs[0]));
             if write_aux {
-                for &(out_idx, p_idx, dt) in &pre_aux_outs {
-                    emit_store_row_output(
-                        body,
-                        out_idx,
-                        &outs[p_idx],
-                        io_to_hook_dtype(dt),
-                        "%r_row",
-                        "%r_col",
-                        "%r_cols",
-                    );
-                }
+                emit_store_scalar_outs(body, &pre_aux_outs, &outs);
             }
         } else {
             for e in 0..vlen {
@@ -1572,7 +1589,7 @@ fn emit_verified_row_reduce_program_kernel(
         _ => "0f00000000",
     };
     body.push(format!("mov.f32 %f_acc, {init_acc};"));
-    emit_row_reduce_chunks(&mut body, "P1", threads, vlen, uses_coff2, uses_coff4, true, |body, lanes| {
+    emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
         let ltag = if lanes == 1 { "S" } else { "V" };
         emit_eval_pre(body, lanes, true, true);
         if need_stage {
@@ -1629,7 +1646,7 @@ fn emit_verified_row_reduce_program_kernel(
         RowReduceMode::LayerNorm { eps_bits } => {
             body.push("mul.f32 %f_mean, %f_red0, %f_inv_cols;".into());
             body.push("mov.f32 %f_acc, 0f00000000;".into());
-            emit_row_reduce_chunks(&mut body, "P1B", threads, vlen, uses_coff2, uses_coff4, true, |body, lanes| {
+            emit_row_reduce_chunks(&mut body, "P1B", chunk_cfg, true, |body, lanes| {
                 emit_load_staged_or_reload(body, "P1B", lanes, true);
                 for e in 0..lanes {
                     body.push(format!("sub.f32 %f_nrm, %f_v{e}, %f_mean;"));
@@ -1641,7 +1658,7 @@ fn emit_verified_row_reduce_program_kernel(
         }
         RowReduceMode::Softmax => {
             body.push("mov.f32 %f_acc, 0f00000000;".into());
-            emit_row_reduce_chunks(&mut body, "P1B", threads, vlen, uses_coff2, uses_coff4, true, |body, lanes| {
+            emit_row_reduce_chunks(&mut body, "P1B", chunk_cfg, true, |body, lanes| {
                 emit_load_staged_or_reload(body, "P1B", lanes, true);
                 for e in 0..lanes {
                     body.push(format!("sub.f32 %f_nrm, %f_v{e}, %f_red0;"));
@@ -1679,7 +1696,7 @@ fn emit_verified_row_reduce_program_kernel(
             body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
         }
     };
-    emit_row_reduce_chunks(&mut body, "P2", threads, vlen, uses_coff2, uses_coff4, false, |body, lanes| {
+    emit_row_reduce_chunks(&mut body, "P2", chunk_cfg, false, |body, lanes| {
         if need_pre_in_p2 {
             emit_load_staged_or_reload(body, "P2", lanes, false);
         }
@@ -1696,17 +1713,7 @@ fn emit_verified_row_reduce_program_kernel(
                 &[],
                 0,
             );
-            for &(out_idx, p_idx, dt) in &post_outs {
-                emit_store_row_output(
-                    body,
-                    out_idx,
-                    &outs[p_idx],
-                    io_to_hook_dtype(dt),
-                    "%r_row",
-                    "%r_col",
-                    "%r_cols",
-                );
-            }
+            emit_store_scalar_outs(body, &post_outs, &outs);
         } else {
             for e in 0..vlen {
                 emit_col_elem_idx(body, e);

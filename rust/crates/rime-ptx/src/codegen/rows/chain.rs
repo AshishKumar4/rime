@@ -426,15 +426,24 @@ fn row_chain_kernel_name(
     )
 }
 
+fn validate_row_chain_checked(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<crate::codegen::rows::plan::RowLaunchPlan, RowSpecError> {
+    check_row_facts(spec.target_sm, facts)?;
+    validate_row_chain_ops(pre_ops, post_ops, spec)?;
+    validate_row_chain_spec(spec, facts)
+}
+
 fn build_row_chain_pointwise_tiled_program(
     spec: RowChainSpec,
     pre_ops: &[RowChainOp],
     post_ops: &[RowChainOp],
     facts: NvidiaTargetFacts,
 ) -> Result<TiledProgram, RowSpecError> {
-    check_row_facts(spec.target_sm, facts)?;
-    validate_row_chain_ops(pre_ops, post_ops, spec)?;
-    let plan = validate_row_chain_spec(spec, facts)?;
+    let plan = validate_row_chain_checked(spec, pre_ops, post_ops, facts)?;
     let program = build_row_chain_pointwise_program(spec, pre_ops, post_ops)
         .map_err(|_| RowSpecError::InvalidChainConfig)?;
     let kernel_name = row_chain_kernel_name(spec, pre_ops, post_ops, plan.threads_per_block, 0);
@@ -470,9 +479,7 @@ fn build_row_chain_reduce_tiled_program(
     post_ops: &[RowChainOp],
     facts: NvidiaTargetFacts,
 ) -> Result<TiledProgram, RowSpecError> {
-    check_row_facts(spec.target_sm, facts)?;
-    validate_row_chain_ops(pre_ops, post_ops, spec)?;
-    let plan = validate_row_chain_spec(spec, facts)?;
+    let plan = validate_row_chain_checked(spec, pre_ops, post_ops, facts)?;
     let stage_cap_elems = match plan.cache_tier {
         RowCacheTier::SmemStaged { stage_bytes } => stage_bytes / 4,
         RowCacheTier::Streaming => 0,
