@@ -286,8 +286,9 @@ fn steps(
             }
             Action::Loop { until: Until::Select(sel), steps: arms, .. } => {
                 let bytes: [u8; 4] = memory[*sel][..4].try_into().expect("u32 selector");
-                let idx = u32::from_le_bytes(bytes) as usize;
-                assert!(idx < arms.len(), "clamped selector {idx} out of range for {} arms", arms.len());
+                let raw = u32::from_le_bytes(bytes) as usize;
+                let idx = if arms.len() == 2 { usize::from(raw == 0) } else { raw };
+                assert!(idx < arms.len(), "selector {raw} mapped to {idx} out of range for {} arms", arms.len());
                 steps(compiled, std::slice::from_ref(&arms[idx]), memory, peer, transfers)?;
                 continue;
             }

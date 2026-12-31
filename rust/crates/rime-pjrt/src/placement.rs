@@ -732,16 +732,15 @@ impl Recording<'_> {
                     })?;
                 }
                 Action::Loop { until: Until::Select(selector), steps: arms, .. } => {
-                    // Match `Step::if_else` (`[arm_1, arm_0]` = `[when_nonzero, when_zero]`) for
-                    // 2 arms and `Step::switch_exhaustive` (`0..arms.len()`) for `>= 3` arms.
-                    let arm_order: Vec<usize> = if arms.len() == 2 { vec![1, 0] } else { (0..arms.len()).collect() };
+                    // Both `Step::if_else(sel, arm0, arm1)` (`len == 2`) and
+                    // `Step::switch_exhaustive(sel, arms)` (`len >= 3`) visit arms in `0..arms.len()`.
                     match (&mut self.mode, &mut *frame) {
                         (Mode::Plan(_), Frame::Plan(pf)) => {
                             let mut arm_plans = Vec::with_capacity(arms.len());
                             let mut accesses = Vec::new();
                             let mut definites = Vec::with_capacity(arms.len());
-                            for arm_idx in arm_order {
-                                let Action::Loop { own, steps: arm_steps, .. } = &arms[arm_idx].action else {
+                            for arm in arms {
+                                let Action::Loop { own, steps: arm_steps, .. } = &arm.action else {
                                     unreachable!("a select choice arm is a loop body");
                                 };
                                 let child_id = {
@@ -771,28 +770,15 @@ impl Recording<'_> {
                             push_plan(self.tensors, pf, accesses);
                         }
                         (Mode::Overlap { .. }, Frame::Overlap(parent_roles)) => {
-                            let base_id = match &self.mode {
-                                Mode::Overlap { step_id, .. } => *step_id,
-                                _ => unreachable!(),
-                            };
-                            let mut arm_starts = Vec::with_capacity(arms.len());
-                            let mut cursor = base_id;
-                            for arm in arms {
-                                arm_starts.push(cursor);
-                                cursor += count_steps(std::slice::from_ref(arm));
-                            }
-                            let after_id = cursor;
                             parent_roles.push(OpRole::Other);
                             let mut any_host_cut = false;
                             let mut any_host_net = false;
                             let mut any_launch = false;
-                            for arm_idx in arm_order {
-                                let Action::Loop { steps: arm_steps, .. } = &arms[arm_idx].action else {
+                            for arm in arms {
+                                let _ = self.next_step_id();
+                                let Action::Loop { steps: arm_steps, .. } = &arm.action else {
                                     unreachable!("a select choice arm is a loop body");
                                 };
-                                if let Mode::Overlap { step_id, .. } = &mut self.mode {
-                                    *step_id = arm_starts[arm_idx] + 1;
-                                }
                                 let mut child_frame = Frame::Overlap(Vec::new());
                                 self.add(&mut child_frame, arm_steps)?;
                                 let Frame::Overlap(child_roles) = child_frame else { unreachable!() };
@@ -804,9 +790,6 @@ impl Recording<'_> {
                                 any_host_cut |= summary.has_host_cut;
                                 any_host_net |= summary.has_host_capturable_network;
                                 any_launch |= summary.has_launch;
-                            }
-                            if let Mode::Overlap { step_id, .. } = &mut self.mode {
-                                *step_id = after_id;
                             }
                             let role = if any_host_cut || any_host_net {
                                 OpRole::HostCut

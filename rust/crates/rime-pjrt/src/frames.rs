@@ -987,21 +987,20 @@ impl Writer<'_> {
 
     /// A flag for each of `count` branches, of which the one that `index` names is 1 and the others 0, and the work
     /// that computes them.
-    /// Clamps StableHLO `Op::Case` `index` to a `U32` selector in `0..count`, sending `< 0` or
-    /// `>= count - 1` to the default last arm `count - 1`.
+    /// Produces the `U32[1]` selector for `Until::Select`:
+    /// - for `count == 2` (`Step::if_else(sel, arm0, arm1)`): `1` when `index == 0` (`arm0` runs
+    ///   as `when_nonzero`), `0` otherwise (`arm1` runs as `when_zero`), keeping `arm0`, `arm1`
+    ///   in strict pre-order matching `abi/ffi` custom calls and `plan::flatten`;
+    /// - for `count >= 3` (`Step::switch_exhaustive`): clamps `index` to `0..count`, sending `< 0`
+    ///   or `>= count - 1` to the default last arm `count - 1`.
     fn selector(&mut self, index: Value, count: usize) -> (Value, Vec<Work>) {
         let elem = self.program.values[index].element;
         if count == 2 {
-            if elem == Element::Pred {
-                let word = self.scalar(Op::Convert, &[index], Element::U32);
-                let sel = word.writes[0];
-                return (sel, vec![word]);
-            }
             let zero = self.constant(elem, 0);
-            let nz = self.scalar(Op::Compare(Compare::Ne), &[index, zero.writes[0]], Element::Pred);
-            let word = self.scalar(Op::Convert, &[nz.writes[0]], Element::U32);
+            let is_zero = self.scalar(Op::Compare(Compare::Eq), &[index, zero.writes[0]], Element::Pred);
+            let word = self.scalar(Op::Convert, &[is_zero.writes[0]], Element::U32);
             let sel = word.writes[0];
-            return (sel, vec![zero, nz, word]);
+            return (sel, vec![zero, is_zero, word]);
         }
         let wide = if matches!(elem, Element::S64 | Element::U64) { Element::S64 } else { Element::S32 };
         let mut work = Vec::new();

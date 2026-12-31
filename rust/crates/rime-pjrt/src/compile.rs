@@ -560,9 +560,10 @@ pub enum Until {
     /// A single pass through mutually exclusive arms, each a loop of zero
     /// or one turn. Together the arms define every result.
     Choice,
-    /// Single native device-side `CU_GRAPH_COND_TYPE_IF` (`steps.len() == 2`, arm 1 when nonzero,
-    /// arm 0 when zero) or `CU_GRAPH_COND_TYPE_SWITCH` (`steps.len() >= 3`, arm `selector`) driven
-    /// by a clamped `U32[1]` tensor in `0..steps.len()`, with zero per-arm flag clears.
+    /// Single native device-side `CU_GRAPH_COND_TYPE_IF` (`steps.len() == 2`, arm 0 when nonzero,
+    /// arm 1 when zero) or `CU_GRAPH_COND_TYPE_SWITCH` (`steps.len() >= 3`, arm `selector`) driven
+    /// by `selector` (`U32[1]`), visiting arms in strict `0..steps.len()` pre-order with zero
+    /// per-arm flag clears.
     Select(usize),
 }
 

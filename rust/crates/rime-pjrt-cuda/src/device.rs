@@ -1187,23 +1187,25 @@ impl Writer<'_> {
                         return Err(RuntimeError::OutOfScope);
                     };
                     let selector = step.view(sel_val, BufferDType::U32, &[1])?;
-                    let values_cell = std::cell::RefCell::new(&mut *values);
+                    // `Step::if_else` and `Step::switch_exhaustive` invoke arm closures strictly
+                    // sequentially in `0..arms.len()` order, matching `abi/ffi` custom-call order.
+                    let state = std::cell::RefCell::new((&mut *self, &mut *values));
                     let run_arm = |step: &mut Step, arm: &Operation| -> Result<(), RuntimeError> {
                         let Action::Loop { own, steps: arm_steps, .. } = &arm.action else {
                             return Err(RuntimeError::OutOfScope);
                         };
-                        let mut vals = values_cell.borrow_mut();
-                        for tensor in own.iter().filter(|tensor| self.bytes(**tensor) > 0) {
-                            vals[*tensor] = Some(step.workspace(BufferDType::U8, &[self.bytes(*tensor)])?);
+                        let (writer, vals) = &mut *state.borrow_mut();
+                        for tensor in own.iter().filter(|tensor| writer.bytes(**tensor) > 0) {
+                            vals[*tensor] = Some(step.workspace(BufferDType::U8, &[writer.bytes(*tensor)])?);
                         }
-                        self.add(step, arm_steps, &mut vals)
+                        writer.add(step, arm_steps, vals)
                     };
                     match arms.as_slice() {
                         [arm0, arm1] => {
                             step.if_else(
                                 selector,
-                                |step| run_arm(step, arm1),
                                 |step| run_arm(step, arm0),
+                                |step| run_arm(step, arm1),
                             )?;
                         }
                         _ => {
@@ -1218,8 +1220,7 @@ impl Writer<'_> {
                                 .iter_mut()
                                 .map(|f| f as rime_runtime::SwitchArm<'_>)
                                 .collect();
-                            // SAFETY: `frames::selector` clamps the `U32[1]` word in `selector` to
-                            // `0..arms.len()` (and multi-rank `AllReduce(Maximum)` preserves `< arms.len()`).
+                            // SAFETY: `frames::selector` clamps `selector` to `0..arms.len()`.
                             #[allow(unsafe_code)]
                             unsafe { step.switch_exhaustive(selector, &mut refs)?; }
                         }
@@ -3043,7 +3044,7 @@ mod tests {
         }
 
         // SAFETY: `GetPjrtApi` returns a static PJRT API table whose extension list holds valid structs.
-        unsafe {
+        let gpu_ext = unsafe {
             let hdr = &*crate::GetPjrtApi().cast::<ApiHdr>();
             let mut cur = hdr.ext;
             let mut gpu_ext: *const GpuExt = std::ptr::null();
@@ -3055,21 +3056,25 @@ mod tests {
                 cur = (*cur).next;
             }
             assert!(!gpu_ext.is_null() && (*gpu_ext).handles_traits && (*gpu_ext).handles_record);
-            let target = "rime_cuda_test_scratch_copy";
+            gpu_ext
+        };
+        let register_ffi = |name: &str, exec: *mut c_void| {
             let mut reg = GpuRegArgs {
                 struct_size: size_of::<GpuRegArgs>(),
-                name: target.as_ptr().cast(),
-                name_size: target.len(),
+                name: name.as_ptr().cast(),
+                name_size: name.len(),
                 api_version: 1,
                 inst: std::ptr::null_mut(),
                 prep: std::ptr::null_mut(),
                 init: std::ptr::null_mut(),
-                exec: gpu_scratch_copy as *mut c_void,
+                exec,
                 traits: 0,
                 rec: std::ptr::null_mut(),
             };
-            assert!((*gpu_ext).custom_call.unwrap()(&raw mut reg).is_null());
-        }
+            // SAFETY: `gpu_ext` is the static PJRT GPU extension table returned by `GetPjrtApi`.
+            assert!(unsafe { (*gpu_ext).custom_call.unwrap()(&raw mut reg) }.is_null());
+        };
+        register_ffi("rime_cuda_test_scratch_copy", gpu_scratch_copy as *mut c_void);
 
         let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
         let mlir = br#""builtin.module"() ({
@@ -3104,6 +3109,66 @@ mod tests {
         assert_eq!(words, vals.map(f32::to_bits));
         let uninit = client.uninitialized(0, Space::Device, Shape { element: Element::U8, dims: vec![32] }).unwrap();
         assert_eq!(uninit.shape().bytes(), 32);
+
+        // Distinct FFI custom calls on both arms of a 2-branch `stablehlo.case` (`Until::Select`
+        // -> `Step::if_else`): verify pre-order custom-call binding never swaps arm 0 and arm 1.
+        static ARM_A_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static ARM_B_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe fn write_arm_word(frame: *mut CallFrame, word: u32, counter: &AtomicUsize) -> *mut c_void {
+            // SAFETY: stand-in driver passes live host-backed device pointer for the 4-byte result.
+            unsafe {
+                let f = &*frame;
+                assert_eq!(f.rets.size, 1);
+                let dst = (&*(*f.rets.items).cast::<Buf>()).data.cast::<u32>();
+                *dst = word;
+            }
+            counter.fetch_add(1, Ordering::AcqRel);
+            std::ptr::null_mut()
+        }
+        unsafe extern "C" fn fill_arm_a(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
+            unsafe { write_arm_word(frame, 0x1111_1111, &ARM_A_CALLS) }
+        }
+        unsafe extern "C" fn fill_arm_b(frame: *mut CallFrame) -> *mut c_void {
+            // SAFETY: forwards valid XLA FFI `CallFrame` from PJRT dispatch.
+            unsafe { write_arm_word(frame, 0x2222_2222, &ARM_B_CALLS) }
+        }
+        register_ffi("rime_cuda_test_cond_arm_a", fill_arm_a as *mut c_void);
+        register_ffi("rime_cuda_test_cond_arm_b", fill_arm_b as *mut c_void);
+        let cond_case = |arm0: &str, arm1: &str| {
+            format!(
+                r#""builtin.module"() ({{
+                  "func.func"() <{{sym_name = "main", function_type = (tensor<i32>, tensor<1xui32>) -> tensor<1xui32>}}> ({{
+                  ^bb0(%k: tensor<i32>, %x: tensor<1xui32>):
+                    %r = "stablehlo.case"(%k) ({{
+                      %a = "stablehlo.custom_call"(%x) <{{api_version = 4 : i32, call_target_name = "{arm0}"}}> : (tensor<1xui32>) -> tensor<1xui32>
+                      "stablehlo.return"(%a) : (tensor<1xui32>) -> ()
+                    }}, {{
+                      %b = "stablehlo.custom_call"(%x) <{{api_version = 4 : i32, call_target_name = "{arm1}"}}> : (tensor<1xui32>) -> tensor<1xui32>
+                      "stablehlo.return"(%b) : (tensor<1xui32>) -> ()
+                    }}) : (tensor<i32>) -> tensor<1xui32>
+                    "func.return"(%r) : (tensor<1xui32>) -> ()
+                  }}) : () -> ()
+                }}) : () -> ()"#
+            )
+        };
+        let k_buf = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &1i32.to_le_bytes()).unwrap();
+        let x1 = client.buffer(0, Space::Device, Shape { element: Element::U32, dims: vec![1] }, &0u32.to_le_bytes()).unwrap();
+        // Stand-in driver leaves the scalar selector buffer zero, taking `when_zero` = arm 1.
+        // Running `(arm_a, arm_b)` then `(arm_b, arm_a)` proves arm 1 binds the second FFI handler
+        // in both cases rather than swapping with arm 0.
+        for (arm0, arm1, want_word, want_counts) in [
+            ("rime_cuda_test_cond_arm_a", "rime_cuda_test_cond_arm_b", 0x2222_2222u32, (0, 1)),
+            ("rime_cuda_test_cond_arm_b", "rime_cuda_test_cond_arm_a", 0x1111_1111u32, (1, 1)),
+        ] {
+            let p = client.compile(cond_case(arm0, arm1).as_bytes(), &[]).unwrap();
+            let (out, done) = p.execute(&[&k_buf, &x1], &[], &[]).unwrap().remove(0);
+            done.wait().unwrap();
+            let mut word = [0u8; 4];
+            out[0].read(0, &mut word).unwrap();
+            assert_eq!(u32::from_le_bytes(word), want_word);
+            assert_eq!((ARM_A_CALLS.load(Ordering::Acquire), ARM_B_CALLS.load(Ordering::Acquire)), want_counts);
+        }
     }
 
     #[test]
