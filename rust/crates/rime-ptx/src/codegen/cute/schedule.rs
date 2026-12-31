@@ -7700,8 +7700,8 @@ mod tests {
         use crate::codegen::inst::{Space, Tcgen05A};
         use rime_schedule::ir::{BarrierSpec, RingSpec, RoleKind, RoleSpec};
         use rime_schedule::tile_graph::{
-            FlashAttentionConfig, SinksKind, TileDimMap, build_tiled_bhsd_flash_attention_bwd,
-            build_tiled_bhsd_flash_attention_fwd, build_tiled_gemm_program,
+            TileDimMap, build_tiled_flash_attention_bwd_program,
+            build_tiled_flash_attention_masked_program, build_tiled_gemm_program,
         };
 
         let check_release_before_global_store = |stmts: &[PtxStmt], expect_cluster: bool, tag: &str| {
@@ -7764,7 +7764,7 @@ mod tests {
         //    DrainMode::ReleaseBeforeStore + negative split-B escape/multi-atom rejections.
         for tr_b in [false, true] {
             let b_tile = if tr_b { vec![32, 64] } else { vec![64, 32] };
-            let b_gshape = if tr_b { vec![64, 64] } else { vec![64, 64] };
+            let b_gshape = vec![64, 64];
             let b_axis = usize::from(!tr_b);
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Gmem, false),
@@ -7992,42 +7992,42 @@ mod tests {
             }
         }
 
-        // 5. Real multi-tile BHSD FlashAttention fwd + bwd: fused K-loop MUST NOT corrupt
-        //    OnlineSoftmax(acc_view=Some(acc_s)) or share scratch TMEM/WGMMA across QK & PV.
+        // 5. Real multi-tile FlashAttention fwd + bwd: fused K-loop MUST NOT corrupt
+        //    OnlineSoftmax(acc_view=Some(acc_s)) or share scratch TMEM/WGMMA across QK & PV
+        //    even when `acc_s` has an explicit pre-loop `GenericStore`.
         {
-            let cfg = FlashAttentionConfig {
-                batch: 1, num_q_heads: 1, num_kv_heads: 1, seq_q: 128, seq_kv: 128,
-                head_dim: 64, tile_q: 128, tile_kv: 64,
-                io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::F32,
-                scale_bits: (1.0f32 / 8.0).to_bits(), softcap_bits: 0,
-                causal: false, window_left: None, window_right: None,
-                bias: None, mask: None, sinks: SinksKind::None,
-                has_segment_ids: false, has_q_start: false,
-            };
-            let fwd = build_tiled_bhsd_flash_attention_fwd(
-                "bhsd_no_clobber", cfg.clone(), MemorySpace::Smem, 128, GridRemap::Identity,
+            let mut fwd = build_tiled_flash_attention_masked_program(
+                "fa_no_clobber", (128, 128, 64), (128, 64),
+                ScalarDType::Bf16, MemorySpace::Smem, 128, GridRemap::Identity, 1.0 / 8.0, false, false,
             ).unwrap();
+            fwd.schedule.ops.insert(0, ScheduleOp::GenericStore { dst: 13, space: MemorySpace::Smem, role: 0 });
+            fwd.schedule.ops.insert(1, ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+            fwd.op_attachments = fwd.op_attachments.into_iter().map(|(k, v)| (k + 2, v)).collect();
             let lowered = NvidiaPtxLowerer.lower_tiled(&fwd, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
             let q = vec![0.0f32; 128 * 64];
-            let k = vec![0.0f32; 128 * 64];
+            let kt = vec![0.0f32; 64 * 128];
             let v = vec![1.0f32; 128 * 64];
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
-                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_ret_1"]),
-                vec![bf16_bytes(&q), bf16_bytes(&k), bf16_bytes(&v), vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 4]],
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_ret_1", "p_ret_2"]),
+                vec![
+                    bf16_bytes(&q), bf16_bytes(&kt), bf16_bytes(&v),
+                    vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 4], vec![0u8; 128 * 4],
+                ],
             ).unwrap();
-            for (idx, &val) in read_f32s(&run.buffers[3]).iter().enumerate() {
-                assert!((val - 1.0).abs() < 1e-4, "BHSD fwd tile {idx}: got {val}, expected 1.0");
+            let got_o = read_f32s(&run.buffers[3]);
+            let got_l = read_f32s(&run.buffers[5]);
+            for (idx, &val) in got_o.iter().enumerate() {
+                let norm = val / got_l[idx / 64];
+                assert!((val - 128.0).abs() < 1e-3 && (norm - 1.0).abs() < 1e-4, "FA fwd tile {idx}: O={val}, L={}", got_l[idx / 64]);
             }
 
-            // Multi-tile BHSD backward at tile_q=128, tile_kv=32, seq_kv=64 (fits Sm103a SMEM
-            // and exercises tcgen05 on dQ=dS@K) with exact closed-form nonzero dQ, dK, and dV!
-            let bwd_cfg = FlashAttentionConfig {
-                seq_kv: 64, tile_kv: 32, ..cfg
-            };
-            let bwd = build_tiled_bhsd_flash_attention_bwd(
-                "bhsd_bwd_no_clobber", bwd_cfg, MemorySpace::Smem, 128, GridRemap::Identity,
+            // Multi-tile FlashAttention backward at tile_q=128, tile_kv=32, seq_kv=64 (fits Sm103a
+            // SMEM and exercises tcgen05 on dQ=dS@K) with exact closed-form nonzero dQ, dK, dV, D!
+            let bwd = build_tiled_flash_attention_bwd_program(
+                "fa_bwd_no_clobber", (128, 64, 64), (128, 32),
+                ScalarDType::Bf16, MemorySpace::Smem, 128, GridRemap::Identity, 1.0 / 8.0, false, false,
             ).unwrap();
             let lowered_bwd = NvidiaPtxLowerer.lower_tiled(&bwd, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered_bwd.kernel, &lowered_bwd.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -8059,23 +8059,25 @@ mod tests {
             let run_bwd = crate::codegen::machine::launch::try_run_ptx_stmts(
                 lowered_bwd.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
                 lowered_bwd.smem_bytes,
-                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_ret_0", "p_ret_1", "p_ret_2"]),
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_ret_0", "p_ret_1", "p_ret_2", "p_ret_3"]),
                 vec![
                     bf16_bytes(&qb), bf16_bytes(&kb), bf16_bytes(&vb), bf16_bytes(&dob), to_f32_bytes(&lse),
-                    vec![0u8; 128 * 64 * 4], vec![0u8; 64 * 64 * 4], vec![0u8; 64 * 64 * 4],
+                    vec![0u8; 128 * 64 * 4], vec![0u8; 64 * 64 * 4], vec![0u8; 64 * 64 * 4], vec![0u8; 128 * 4],
                 ],
             ).unwrap();
             let got_dq = read_f32s(&run_bwd.buffers[5]);
             let got_dk = read_f32s(&run_bwd.buffers[6]);
             let got_dv = read_f32s(&run_bwd.buffers[7]);
+            let got_d = read_f32s(&run_bwd.buffers[8]);
             for i in 0..128 {
-                assert!((got_dq[i * 64] - want_dq0).abs() < 2e-3, "BHSD bwd dQ[{i},0]: got {}, want {want_dq0}", got_dq[i * 64]);
+                assert!((got_dq[i * 64] - want_dq0).abs() < 2e-3, "FA bwd dQ[{i},0]: got {}, want {want_dq0}", got_dq[i * 64]);
+                assert!((got_d[i] - d_row).abs() < 2e-3, "FA bwd D[{i}]: got {}, want {d_row}", got_d[i]);
             }
             for j in 0..64 {
                 let wdk = if j < 32 { want_dk0 } else { want_dk1 };
                 let wdv = if j < 32 { want_dv0 } else { want_dv1 };
-                assert!((got_dk[j * 64] - wdk).abs() < 2e-3, "BHSD bwd dK[{j},0]: got {}, want {wdk}", got_dk[j * 64]);
-                assert!((got_dv[j * 64] - wdv).abs() < 2e-3, "BHSD bwd dV[{j},0]: got {}, want {wdv}", got_dv[j * 64]);
+                assert!((got_dk[j * 64] - wdk).abs() < 2e-3, "FA bwd dK[{j},0]: got {}, want {wdk}", got_dk[j * 64]);
+                assert!((got_dv[j * 64] - wdv).abs() < 2e-3, "FA bwd dV[{j},0]: got {}, want {wdv}", got_dv[j * 64]);
             }
         }
 
