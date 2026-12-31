@@ -1266,12 +1266,6 @@ def bandActualWidth (totalCopies cpk B b : ℕ) : ℕ :=
   let bandW := if b < rem then hiW else loW
   min (totalCopies - bandStart) bandW
 
-/-- Exact ceiling division for exact multiples (`cpk ∣ totalCopies`, production GQA). -/
-lemma tiles_mul_exact {cpk G : ℕ} (hcpk : 0 < cpk) : tiles (cpk * G) cpk = G := by
-  unfold tiles
-  have h1 : (cpk * G + cpk - 1) / cpk = (cpk * G + (cpk - 1)) / cpk := by omega
-  rw [h1, Nat.mul_add_div hcpk, Nat.div_eq_of_lt (by omega), Nat.add_zero]
-
 /-- When `cpk ∣ totalCopies` (every KV group owns `cpk` complete GQA query copies), no band
 is clipped below `q * cpk` (`bandActualWidth ≥ (tiles totalCopies cpk / B) * cpk`). -/
 theorem balanced_band_actual_width_unclipped (totalCopies cpk B b : ℕ)
@@ -1279,7 +1273,7 @@ theorem balanced_band_actual_width_unclipped (totalCopies cpk B b : ℕ)
     (tiles totalCopies cpk / B) * cpk ≤ bandActualWidth totalCopies cpk B b := by
   rcases hdiv with ⟨G, hG⟩
   unfold bandActualWidth
-  have htiles : tiles totalCopies cpk = G := by rw [hG]; exact tiles_mul_exact hcpk
+  have htiles : tiles totalCopies cpk = G := by rw [hG, Nat.mul_comm cpk G, tiles_mul_exact G cpk hcpk]
   dsimp only
   rw [htiles]
   set q := G / B
@@ -1316,7 +1310,7 @@ theorem balanced_band_actual_cta_wave_floor (seq maxRows cpk minBandCtas T total
       bandActualWidth totalCopies cpk
         (balancedBandCount seq maxRows cpk minBandCtas T totalCopies) b * T := by
   set B := balancedBandCount seq maxRows cpk minBandCtas T totalCopies
-  have hB : 0 < B := (balancedBandCount_bounds seq maxRows cpk minBandCtas T totalCopies).1
+  have hB : 0 < B := (balancedBandCount_bounds seq maxRows cpk minBandCtas T totalCopies hcpk htot).1
   have hnom := balanced_band_cta_wave_floor seq maxRows cpk minBandCtas T totalCopies hcpk hT hmin htot hle
   have hact := balanced_band_actual_width_unclipped totalCopies cpk B b hcpk hB hb hdiv
   have hmul : (tiles totalCopies cpk / B) * cpk * T ≤ bandActualWidth totalCopies cpk B b * T :=
