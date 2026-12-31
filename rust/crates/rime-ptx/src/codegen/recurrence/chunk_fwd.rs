@@ -4814,6 +4814,34 @@ mod tests {
         let current = crate::codegen::recurrence::derive_chunk_bwd_smem_layout(
             false, spec.req.decay, true, CHUNK, spec.req.key_dim, spec.req.requested_value_block,
         ).unwrap();
+        // On Blackwell (`Sm103a`, 148 SMs), register carry + header-packed per-head `g` +
+        // residency-safe `split_tiles` auto-select `bv=32` (256 CTAs, 2 CTAs/SM) on `B=2, Hv=32`
+        // for both `cfwd_h` (84,992 B) and `cbwd_dqdh` (115,712 B == 2-CTA cap), while `B=1`
+        // retains `split_tiles` (123,904 B, 1 wave).
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mut b300_h = h_spec(TargetSm::Sm103a, DecayKind::PerHead, 32768, 128, 128);
+        b300_h.req.batch = 2;
+        b300_h.req.num_heads = 32;
+        b300_h.requested_key_heads = 16;
+        let b300_h_k = emit_recurrence_chunk_fwd_h_ptx_with_facts(b300_h, sm103).unwrap();
+        let (h_stripes, _) = state_blocks_and_grid(&b300_h_k, 64);
+        assert_eq!((h_stripes, b300_h_k.smem_bytes), (4, 84_992));
+
+        let mut b300_bwd = b300_h;
+        b300_bwd.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+        b300_bwd.req.has_state_in = false;
+        let b300_bwd_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_bwd, sm103).unwrap();
+        let (bwd_stripes, _) = state_blocks_and_grid(&b300_bwd_k, 64);
+        assert_eq!((bwd_stripes, b300_bwd_k.smem_bytes), (4, 115_712));
+        assert!(
+            sm103.smem_per_sm / (b300_bwd_k.smem_bytes + sm103.reserved_smem_per_cta) >= 2,
+            "B=2 cbwd_dqdh must fit 2 CTAs/SM on B300"
+        );
+        let mut b300_b1 = b300_bwd;
+        b300_b1.req.batch = 1;
+        let b300_b1_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_b1, sm103).unwrap();
+        assert_eq!(b300_b1_k.smem_bytes, 123_904);
+
         // The reverse walk keeps the fp32 state in the registers of its products and packs
         // single-column per-head `g` inside the 1024 B header.
         assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off) - 1024);

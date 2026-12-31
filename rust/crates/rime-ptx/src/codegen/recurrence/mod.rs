@@ -116,15 +116,20 @@ fn state_grid(
     blocks: u64, dk: u32, bv: u32,
 ) -> Option<StateGrid> {
     let smem_slot = smem.checked_add(facts.reserved_smem_per_cta)?;
-    let mut resident = (facts.resident_threads / threads).min(facts.smem_per_sm / smem_slot);
+    let mut resident = (facts.resident_threads / threads)
+        .min(facts.smem_per_sm / smem_slot)
+        .min(facts.resident_blocks);
     if let Some(tiles) = facts.max_tmem_columns.checked_div(tmem) {
         resident = resident.min(tiles);
     }
     let sms = u64::from(facts.multiprocessors);
     let slots = std::num::NonZeroU64::new(sms * u64::from(resident))?;
     let waves = blocks.div_ceil(slots.get());
-    let width = u128::from(dk) + u128::from(bv);
-    let work = (u128::from(waves) * width).max((u128::from(blocks) * width).div_ceil(u128::from(sms)));
+    // Per-CTA MMA and state work scales with `bv` beside L2-cached key/barrier overhead (`dk / 3`);
+    // co-resident CTAs on the same SM overlap barrier/TMA/MMA stalls (`(2 + c)/3` per wave rather
+    // than serial `c`x).
+    let per_sm = blocks.div_ceil(sms * waves).min(u64::from(resident));
+    let work = u128::from(waves) * u128::from(2 + per_sm) * (u128::from(dk / 3) + u128::from(bv));
     let active = (blocks / sms).clamp(1, u64::from(resident));
     Some(StateGrid { waves, active, work })
 }
