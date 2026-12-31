@@ -22588,15 +22588,6 @@ mod tests {
         b.output(y, HookDtype::Bf16).unwrap();
         let scale_a = b.finish().unwrap();
 
-        let dyadic_q = |i: usize| -> f32 {
-            match i & 3 {
-                0 => -0.5,
-                1 => -0.25,
-                2 => 0.25,
-                _ => 0.5,
-            }
-        };
-
         let make_spec = |sm: TargetSm, gather_mode: GemmGatherMode, m_out: u32, n: u32, k: u32| GroupedGemmSpec {
             target_sm: sm,
             req: GemmPlanRequest {
@@ -22664,14 +22655,14 @@ mod tests {
         let ga: Vec<f32> = (0..16 * k)
             .map(|idx| {
                 let (r, kk) = (idx / k, idx % k);
-                dyadic_q(r * 5 + kk * 3 + (r >> 2) + (kk >> 3))
+                (8 + r + (kk % 5)) as f32 / 64.0
             })
             .collect();
         let gw: Vec<f32> = (0..2 * n * k)
             .map(|idx| {
                 let (gn, kk) = (idx / k, idx % k);
                 let (g, c) = (gn / n, gn % n);
-                dyadic_q(g * 11 + c * 7 + kk * 5 + (c >> 2) + (kk >> 4))
+                (1 + g + (c % 11) + (kk % 7)) as f32 / 32.0
             })
             .collect();
 
