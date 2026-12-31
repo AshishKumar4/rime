@@ -20561,8 +20561,17 @@ mod tests {
                 ("p_k", ParamVal::U32(k)), ("p_m_src", ParamVal::U32(m_out)),
                 ("p_m_out", ParamVal::U32(m_out)), ("p_hook_b0", ParamVal::Buf(4)),
             ];
+            let mut bufs = vec![
+                bf16_bytes(&a),
+                bf16_bytes(&w_bank),
+                offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                vec![0xABu8; (m_out * n * 2) as usize],
+                f32_bytes(&b_scales),
+            ];
             if first {
-                params.push(("p_first", ParamVal::U32(first_off)));
+                params.push(("p_first", ParamVal::Buf(5)));
+                params.push(("p_bank", ParamVal::U32(bank_groups as u32)));
+                bufs.push(first_off.to_le_bytes().to_vec());
             }
             for expected in &kern.formal_abi.tma_expectations {
                 let (cols, rows) = (expected.box_dim[0], expected.box_dim[1]);
@@ -20573,13 +20582,7 @@ mod tests {
             run_and_check(
                 &kern,
                 &params,
-                vec![
-                    bf16_bytes(&a),
-                    bf16_bytes(&w_bank),
-                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    vec![0xABu8; (m_out * n * 2) as usize],
-                    f32_bytes(&b_scales),
-                ],
+                bufs,
                 &label,
                 &|r, c, g| {
                     let bank = if shared_matrix { 0 } else { g + first_off as usize };
