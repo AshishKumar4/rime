@@ -3426,14 +3426,14 @@ fn build_stage4_mma_sync(
         emit_cp_slow_stage(body, k_step, psbase, itag);
         body.push(format!("L_CP_DONE_{itag}:"));
     };
-    let resolve_k_step = |body: &mut Vec<String>, pk: &'static str| -> &'static str {
-        if dense_split_k {
+    fn resolve_k_step<'a>(body: &mut Vec<String>, pk: &'a str, split: bool) -> &'a str {
+        if split {
             body.push(format!("add.u32 %r_kabs, %r_kstart, {pk};"));
             "%r_kabs"
         } else {
             pk
         }
-    };
+    }
     let emit_compute_stage = |body: &mut Vec<String>, kidx: &str, sbase: &str| {
         // 2×2 warp-grid `ldmatrix` + `mma.sync.aligned.m16n8` (with optional `StepScales1x128` 4-reg
         // partial promotion or SM120 block-scaled `mxf4nvf4` / `mxf4` / `mxf8f6f4` scale loads).
@@ -3822,12 +3822,12 @@ fn build_stage4_mma_sync(
             stage_stride,
             "%r_kt",
             "DM",
-            |body, _pk, psbase, itag| {
-                let k_step = resolve_k_step(body, "%r_pk");
+            |body, pk, psbase, itag| {
+                let k_step = resolve_k_step(body, pk, dense_split_k);
                 emit_cp_hoisted_stage(body, k_step, psbase, "%r_cp_da", itag);
             },
-            |body, _pk, psbase, itag| {
-                let k_step = resolve_k_step(body, "%r_pk");
+            |body, pk, psbase, itag| {
+                let k_step = resolve_k_step(body, pk, dense_split_k);
                 body.push("and.pred %p_cp_int, %p_pref, %p_cp_fast;".into());
                 body.push(format!("@!%p_pref bra L_CP_PREP_DONE_{itag};"));
                 body.push(format!("@!%p_cp_fast bra L_CP_SLOW_{itag};"));
@@ -3847,7 +3847,7 @@ fn build_stage4_mma_sync(
             ("%r_kt", ring_steps_opt),
             "DM",
             |body, pk, psbase, _pbar, itag| {
-                let k_step = resolve_k_step(body, pk);
+                let k_step = resolve_k_step(body, pk, dense_split_k);
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
                 if hoist_cp_async {
                     emit_cp_hoisted_stage(body, k_step, psbase, "%r_dst", itag);
