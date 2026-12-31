@@ -22600,7 +22600,11 @@ mod tests {
             .map(|i| r_bf16((((i * 5 + 2) % 7) as f32 - 3.0) * 0.125))
             .collect();
         let wu2: Vec<f32> = (0..g2 * out_n2 * k2)
-            .map(|i| r_bf16((((i * 7 + 4) % 7) as f32 - 3.0) * 0.125))
+            .map(|i| {
+                let (g, rem) = (i / (out_n2 * k2), i % (out_n2 * k2));
+                let (col, kk) = (rem / k2, rem % k2);
+                r_bf16((((g * 5 + col * 3 + kk * 2 + 4) % 7) as f32 - 3.0) * 0.125)
+            })
             .collect();
         let off2: Vec<u8> = bounds2.iter().flat_map(|v| v.to_le_bytes()).collect();
         let mut p2 = vec![
