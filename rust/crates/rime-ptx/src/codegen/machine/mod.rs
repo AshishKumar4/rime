@@ -2732,25 +2732,22 @@ impl Warp {
     /// The lanes of `group` synchronized via `bar.warp.sync`: joins their transitive per-lane
     /// visibility clocks and partial async clocks without exposing accesses to lanes outside
     /// `group`.
-    fn converge_group(&mut self, group: u32) {
+    fn converge_group(&mut self, by: u32, group: u32) {
         if group == ALL_LANES {
             self.converge();
             return;
         }
-        if self.touches.lanes & group != 0 && self.touches.last == self.now {
+        let at = self.now;
+        if (self.waits.lanes & group != 0 && self.waits.last == at)
+            || (self.touches.lanes & group != 0 && self.touches.last == at)
+        {
             self.close_time();
-            self.touches.lanes &= !group;
         }
-        let joined = self.observed(group);
-        self.observe(group, |clock| {
-            clock.acquire(&joined);
-            join(&mut clock.tmem, &joined.tmem);
-        });
         let seen = self
             .lane_seen
             .get_or_insert_with(|| Box::new([[0u32; LANES]; LANES]));
         for l in lanes(group) {
-            seen[l][l] = seen[l][l].max(self.now);
+            seen[l][l] = seen[l][l].max(at);
         }
         let mut merged = [0u32; LANES];
         for l in lanes(group) {
@@ -2761,6 +2758,17 @@ impl Warp {
         for l in lanes(group) {
             seen[l] = merged;
         }
+        let mut joined = self.observed(group);
+        joined.hear(&Word {
+            comp: by,
+            waited: merged,
+            fenced: [0; LANES],
+            cluster_fenced: [0; LANES],
+        });
+        self.observe(group, |clock| {
+            clock.acquire(&joined);
+            join(&mut clock.tmem, &joined.tmem);
+        });
     }
 
     /// Everything the lanes of `mask` have observed, together.
@@ -6040,10 +6048,11 @@ impl<'a> Machine<'a> {
             self.ctas[c].warps[w].park(on, Park::Warp);
             return Ok(Next::Wait(Park::Warp));
         }
+        let by = self.warp_comp(c, w);
         let warp = &mut self.ctas[c].warps[w];
         warp.park(on & !done, Park::Warp);
         for group in groups {
-            warp.converge_group(group);
+            warp.converge_group(by, group);
         }
         warp.advance(done);
         Ok(Next::Moved(done))
