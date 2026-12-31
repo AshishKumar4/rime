@@ -2575,6 +2575,7 @@ class TpuBufferDict(TypedDict):
     view_id: int
     shape: list[int]
     dtype: str
+    logical_dtype: str
 
 class TpuLoweredScheduleDict(TypedDict):
     kernel_name: str

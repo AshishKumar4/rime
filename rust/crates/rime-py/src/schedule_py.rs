@@ -1085,13 +1085,15 @@ fn lower_tpu_program_dict<'py>(
     for (key, buffers) in [("inputs", &lowered.inputs), ("outputs", &lowered.outputs)] {
         let entries = PyList::empty(py);
         for buffer in buffers {
-            let dtype = SCALAR_DTYPES.iter()
-                .find_map(|&(dt, _, name)| (dt == buffer.dtype).then_some(name))
-                .ok_or_else(|| val_err(format!("unknown TPU dtype {:?}", buffer.dtype)))?;
+            let name = |ty| SCALAR_DTYPES.iter()
+                .find_map(|&(dt, _, name)| (dt == ty).then_some(name))
+                .ok_or_else(|| val_err(format!("unknown TPU dtype {ty:?}")));
+            let physical = rime_mosaic_tpu::layout::storage_dtype(buffer.dtype);
             let entry = PyDict::new(py);
             entry.set_item("view_id", buffer.view_id)?;
             entry.set_item("shape", &buffer.shape)?;
-            entry.set_item("dtype", dtype)?;
+            entry.set_item("dtype", name(physical)?)?;
+            entry.set_item("logical_dtype", name(buffer.dtype)?)?;
             entries.append(entry)?;
         }
         out.set_item(key, entries)?;
