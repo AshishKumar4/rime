@@ -23,10 +23,10 @@ rime-facts = { path = "../rime-facts" }
 rime-ffi = { path = "../rime-ffi" }
 rime-highs = { path = "../rime-highs" }
 rime-mosaic-tpu = { path = "../rime-mosaic-tpu" }
-rime-pjrt = { path = "../rime-pjrt" }
+rime-pjrt = { path = "../rime-pjrt", features = ["highs"] }
 rime-ptx = { path = "../rime-ptx" }
 rime-schedule = { path = "../rime-schedule" }
-rime-xla = { path = "../rime-xla", default-features = false }
+rime-xla = { path = "../rime-xla", default-features = false, features = ["highs"] }
 pyo3.workspace = true
 
 [build-dependencies]

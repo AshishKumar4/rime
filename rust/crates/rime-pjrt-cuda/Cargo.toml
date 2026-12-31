@@ -10,9 +10,9 @@ description = "The PJRT plugin that runs programs on CUDA devices with Rime's ke
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-rime-pjrt = { path = "../rime-pjrt" }
+rime-pjrt = { path = "../rime-pjrt", features = ["highs"] }
 rime-runtime = { path = "../rime-runtime" }
-rime-xla = { path = "../rime-xla", default-features = false }
+rime-xla = { path = "../rime-xla", default-features = false, features = ["highs"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
