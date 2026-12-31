@@ -2939,7 +2939,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     //    dtype: a head's decay (or none) a factor of the tensor cores' product, a key dimension's by the threads; a
     //    pair of two of a packed chunk's documents none (`first`, the register holding the first row of `row`'s
     //    document, `emit_document_first_row`).
-    if !spec.tapes_only && streamed_dk {
+    if streamed_dk {
         for d0 in (0..dk_pad).step_by(dk_tile as usize) {
             let cols = (dk - d0).min(dk_tile);
             load_key_stripe(&mut body, "%rd_q", "%r_q_addr", d0, cols, &format!("QS_{d0}"));
@@ -7436,6 +7436,72 @@ mod tests {
             assert!(emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { score_tape: false, ..o_tapes_spec }).is_err());
             assert!(emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { wide: true, ..o_tapes_spec }).is_err());
             assert!(emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec { token_tape: true, ..o_tapes_spec }).is_err());
+            // Forced-striped `streamed_dk` (`Sm86` 99 KiB, TF32, `Dk=256`, `PerHead`): both full
+            // and `tapes_only=true` stream `dk_tile=64` and produce bit-exact `p_scores`.
+            if !packed && sm == TargetSm::Sm90a {
+                let s_req = RecurrencePlanRequest {
+                    kind: RecurrenceKernelKind::ChunkOutput,
+                    dtype: MmaDType::Tf32,
+                    decay: DecayKind::PerHead,
+                    delta_rule: true,
+                    batch: 1,
+                    seq_len: 64,
+                    num_heads: 1,
+                    key_dim: 256,
+                    value_dim: 64,
+                    conv_width: 0,
+                    has_skip: false,
+                    has_state_in: false,
+                    has_state_out: false,
+                    has_silu: false,
+                    has_bias: false,
+                    accurate: false,
+                    uses_pdl: false,
+                    requested_chunk_size: 64,
+                    requested_value_block: 0,
+                };
+                let s_full_spec = ChunkRecurrenceBwdSpec {
+                    score_tape: true,
+                    ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm86, ReductionIoDType::F32, s_req)
+                };
+                let s_tapes_spec = ChunkRecurrenceBwdSpec { tapes_only: true, ..s_full_spec };
+                let s_full_k = emit_recurrence_chunk_fwd_o_ptx(s_full_spec).unwrap();
+                let s_tapes_k = emit_recurrence_chunk_fwd_o_ptx(s_tapes_spec).unwrap();
+                assert!(s_tapes_k.ptx_text.contains("L_QS_64"), "Sm86 TF32 Dk=256 tapes_only must stream dk_tile=64");
+                let sq_f: Vec<f32> = (0..64 * 256).map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.0625).collect();
+                let sk_f: Vec<f32> = (0..64 * 256).map(|i| (((i * 7 + 5) % 13) as f32 - 6.0) * 0.0625).collect();
+                let sg_f: Vec<f32> = (0..64).map(|i| -(i as f32) * 0.05).collect();
+                let s_full_res = run_ptx_grid(
+                    &s_full_k.ptx_text,
+                    [1, 1],
+                    s_full_k.threads_per_block,
+                    s_full_k.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)), ("p_k", ParamVal::Buf(1)),
+                        ("p_v_new", ParamVal::Buf(2)), ("p_h_chunks", ParamVal::Buf(3)),
+                        ("p_g", ParamVal::Buf(4)), ("p_out", ParamVal::Buf(5)),
+                        ("p_scores", ParamVal::Buf(6)), ("p_batch", ParamVal::U32(1)), ("p_seq", ParamVal::U32(64)),
+                    ],
+                    vec![
+                        f32_bytes(&sq_f), f32_bytes(&sk_f),
+                        vec![0u8; 64 * 64 * 4], vec![0u8; 256 * 64 * 4],
+                        f32_bytes(&sg_f), vec![0u8; 64 * 64 * 4], vec![0u8; 64 * 64 * 4],
+                    ],
+                );
+                let s_tapes_res = run_ptx_grid(
+                    &s_tapes_k.ptx_text,
+                    [1, 1],
+                    s_tapes_k.threads_per_block,
+                    s_tapes_k.smem_bytes,
+                    &[
+                        ("p_q", ParamVal::Buf(0)), ("p_k", ParamVal::Buf(1)),
+                        ("p_g", ParamVal::Buf(2)), ("p_scores", ParamVal::Buf(3)),
+                        ("p_batch", ParamVal::U32(1)), ("p_seq", ParamVal::U32(64)),
+                    ],
+                    vec![f32_bytes(&sq_f), f32_bytes(&sk_f), f32_bytes(&sg_f), vec![0u8; 64 * 64 * 4]],
+                );
+                assert_eq!(s_tapes_res.buffers[3], s_full_res.buffers[6], "forced-striped Sm86 TF32 Dk=256 tapes_only p_scores mismatch");
+            }
             // `ChunkReadout::Before` + `query_tape=true` exercises `QD8` with `Before` shift and
             // packed-document masking; `Wu(reads=true, key_tape=true)` exercises standalone `v4` KS.
             let mut o_bef_spec = ChunkRecurrenceBwdSpec {
