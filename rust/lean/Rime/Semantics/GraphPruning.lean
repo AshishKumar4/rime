@@ -25,16 +25,18 @@ locality) mirroring `rime-runtime` + `rime-graph`, plus a compositional interfac
 5. **Compositional End-to-End Interface (`pruned_monolithic_graph_preserves_e2e`)**: composes
    any `RefinesPrunedGraph` refinement hypothesis over pinned `NV.Formal.Outcome` with
    `Rime.Semantics.end_to_end_pipeline_equivalence`.
-6. **Constructive Executable Pruner Soundness (`pruneTrivial_sound`, `pruneRedundantFills_sound`,
-   `pruneGraph_sound`, `pruneGraph_refines_outcome`)**: executable trivial-noop + forward
-   redundant-fill pruner `pruneGraph` proved sound on every byte with a constructive
-   `RefinesPrunedGraph` witness over `NV.Formal.Outcome`.
+6. **Constructive Sequential Pruner Soundness (`pruneTrivial_sound`, `pruneRedundantFills_sound`,
+   `pruneGraph_sound`, `pruneGraph_refines_outcome`)**: executable trivial-noop + conservative
+   forward redundant-fill pruner `pruneGraph` (clearing fill facts at opaque `.kernel` nodes;
+   dead private writes are proved separately in Section 3) proved sound on every byte, with a
+   `RefinesPrunedGraph` discharge for the deterministic sequential `atomicGraphOutcome` model.
 7. **Overlap Scheduling & Multi-Stream Race-Freedom (`execGraph_pull_front`,
    `valid_schedule_preserves_mem`, `concurrent_frontier_race_free`,
-   `wait_respecting_schedule_preserves_mem`, `captured_external_subgraph_equiv`)**: any
-   conflict-preserving schedule reordering or compute/NCCL multi-stream interleaving respecting a
-   wait-complete graph preserves exact `GlobalMem`, has zero concurrent read-write/write-write
-   races, and inline child-graph capture preserves exact semantics.
+   `wait_respecting_schedule_preserves_mem`, `captured_subgraph_wellBehaved`,
+   `captured_external_subgraph_equiv`)**: any conflict-preserving schedule reordering or
+   compute/NCCL multi-stream interleaving respecting a wait-complete graph preserves exact
+   `GlobalMem`, unordered well-behaved compute/NCCL ops are independent and commute bit-for-bit,
+   and captured multi-op subgraphs satisfy `WellBehaved` locality and exact inline equivalence.
 
 Zero `sorry`, zero custom axioms (mechanically checked at build time by the `run_cmd` audit).
 -/
@@ -622,8 +624,10 @@ def fillFactCovers (f : FillFact) (dst len : Nat) (val : UInt8) : Bool :=
 def fillFactDisjoint (f : FillFact) (dst len : Nat) : Bool :=
   !(rangesOverlap f.base f.len dst len)
 
-/-- Executable forward pass eliminating redundant same-byte fills (matching `compute_pruned_nodes`
-in `rime-runtime/src/graph.rs`). -/
+/-- Conservative executable forward pass eliminating redundant same-byte fills (models the
+forward fill-tracking subset of `compute_pruned_nodes` in `rime-runtime/src/graph.rs`, clearing
+fill facts at opaque `.kernel` nodes; disjoint kernel preservation and dead private-write pruning
+are proved separately in Section 3). -/
 def pruneRedundantFillsAux (known : List FillFact) : List AtomicOp → List AtomicOp
   | [] => []
   | op :: rest =>
@@ -720,12 +724,14 @@ theorem pruneGraph_sound (ops : List AtomicOp) (m : GlobalMem) :
   simp only [pruneGraph]
   rw [pruneRedundantFills_sound, pruneTrivial_sound]
 
-/-- Deterministic `NV.Formal.Outcome` denotation induced by executing an `AtomicOp` list. -/
+/-- Deterministic, total, fault-free sequential `NV.Formal.Outcome` denotation induced by
+executing an `AtomicOp` list (constrains only the global byte projection `⟨.global, 0, a⟩`). -/
 def atomicGraphOutcome (ops : List AtomicOp) (initG : GlobalMem) (o : NV.Formal.Outcome) : Prop :=
   ∃ m : NV.Loc → UInt8, o = .done m ∧ ∀ a, m ⟨.global, 0, a⟩ = execGraph ops initG a
 
-/-- **Constructive `RefinesPrunedGraph` Discharge**: `pruneGraph` unconditionally satisfies
-`RefinesPrunedGraph` over pinned `NV.Formal.Outcome` for every op list and every observable set. -/
+/-- **Sequential-Model `RefinesPrunedGraph` Discharge**: `pruneGraph` satisfies
+`RefinesPrunedGraph` for the deterministic sequential `atomicGraphOutcome` model (non-sequential
+SASS/runtime faults remain governed by the `RefinesPrunedGraph` obligation on actual outcomes). -/
 theorem pruneGraph_refines_outcome (ops : List AtomicOp) (Observable : Nat → Prop)
     (validInit : GlobalMem → Prop) :
     RefinesPrunedGraph Observable validInit
@@ -736,7 +742,7 @@ theorem pruneGraph_refines_outcome (ops : List AtomicOp) (Observable : Nat → P
       ⟨fun ⟨_, _, a⟩ => execGraph (pruneGraph ops) initG a, rfl, fun _ => rfl⟩⟩
   · intro initG m ⟨m0, hdone, hm0⟩
     injection hdone with hmeq
-    rw [hmeq] at hm0
+    rw [← hmeq] at hm0
     refine ⟨m, ⟨m, rfl, ?_⟩, fun _ _ => rfl⟩
     intro a
     rw [hm0 a, pruneGraph_sound ops initG]
@@ -982,20 +988,23 @@ pair `(a, b)` ordered in `ref` is ordered by `W`. -/
 def WaitComplete (W : Nat → Nat → Prop) (ref : List (Nat × AtomicOp)) : Prop :=
   ∀ a b, ListBefore ref a b → ¬ Indep a.2 b.2 → W a.1 b.1
 
-/-- **Concurrent Compute/NCCL Race-Freedom Theorem**: Under any wait-complete graph `W`,
-any two distinct operations `a, b ∈ ref` with neither `W a.1 b.1` nor `W b.1 a.1` (so they may
-execute concurrently on compute SMs and the NCCL/collective link inside a monolithic `CUgraphExec`)
-are strictly independent (`Indep a.2 b.2`) — zero read-write or write-write data races on any byte. -/
+/-- **Concurrent Compute/NCCL Race-Freedom & Commutation Theorem**: Under any wait-complete
+graph `W`, any two distinct well-behaved operations `a, b ∈ ref` with neither `W a.1 b.1` nor
+`W b.1 a.1` (so they may execute concurrently on compute SMs and the NCCL/collective link inside
+a monolithic `CUgraphExec`) have disjoint conflicting footprints (`Indep a.2 b.2`) AND commute
+bit-for-bit on EVERY `GlobalMem`. -/
 theorem concurrent_frontier_race_free {W : Nat → Nat → Prop} {ref : List (Nat × AtomicOp)}
-    (hcomp : WaitComplete W ref) {a b : Nat × AtomicOp}
+    (hcomp : WaitComplete W ref) (hw : ∀ e ∈ ref, e.2.WellBehaved) {a b : Nat × AtomicOp}
     (ha : a ∈ ref) (hb : b ∈ ref) (hne : a ≠ b)
     (hnab : ¬ W a.1 b.1) (hnba : ¬ W b.1 a.1) :
-    Indep a.2 b.2 := by
-  rcases list_total_order_of_mem_ne ha hb hne with hab | hba
-  · by_contra hconf
-    exact hnab (hcomp a b hab hconf)
-  · by_contra hconf
-    exact hnba (hcomp b a hba (fun hi => hconf hi.symm))
+    Indep a.2 b.2 ∧ ∀ m, execAtomic b.2 (execAtomic a.2 m) = execAtomic a.2 (execAtomic b.2 m) := by
+  have hind : Indep a.2 b.2 := by
+    rcases list_total_order_of_mem_ne ha hb hne with hab | hba
+    · by_contra hconf
+      exact hnab (hcomp a b hab hconf)
+    · by_contra hconf
+      exact hnba (hcomp b a hba (fun hi => hconf hi.symm))
+  exact ⟨hind, fun m => atomic_commute (hw a ha) (hw b hb) hind.1 hind.2.1 hind.2.2 m⟩
 
 /-- **Wait-Respecting Schedule & Multi-Stream Interleaving Equivalence**: ANY permutation `sched`
 of `ref` respecting a wait-complete graph `W` (including arbitrary compute/NCCL 2-stream
@@ -1023,14 +1032,82 @@ theorem wait_respecting_schedule_preserves_mem {W : Nat → Nat → Prop}
     exact List.mem_append_right _ List.mem_cons_self
   exact hresp a b ha hb (hcomp a b hab hconf)
 
-/-- **Captured External Child-Graph Equivalence**: Replacing a host-split pure-GPU external call
-whose semantics equal `execGraph subOps` with its inline captured child `CUgraph` node `subOps`
-inside a monolithic `CUgraphExec` preserves exact final `GlobalMem` on every byte. -/
+/-- Exact union write footprint of a multi-op captured child subgraph `subOps`. -/
+def subgraphWrites (subOps : List AtomicOp) (a : Nat) : Prop :=
+  ∃ op ∈ subOps, op.Writes a
+
+/-- Inductive read-locality bound for a captured child subgraph: each operation reads only bytes
+already in `Good` (declared external inputs `R` plus bytes written by earlier ops in the subgraph). -/
+def SubgraphReadsBound (Good : Nat → Prop) : List AtomicOp → Prop
+  | [] => True
+  | op :: rest =>
+    (∀ a, op.Reads a → Good a) ∧
+    SubgraphReadsBound (fun a => Good a ∨ op.Writes a) rest
+
+private theorem execGraph_congr_of_readsBound {ops : List AtomicOp} {Good : Nat → Prop}
+    (hw : ∀ op ∈ ops, op.WellBehaved)
+    (hrb : SubgraphReadsBound Good ops)
+    {m1 m2 : GlobalMem} (hag : ∀ a, Good a → m1 a = m2 a) :
+    ∀ a, (Good a ∨ subgraphWrites ops a) → execGraph ops m1 a = execGraph ops m2 a := by
+  induction ops generalizing Good m1 m2 with
+  | nil =>
+    intro a h
+    rcases h with hg | ⟨_, hmem, _⟩
+    · exact hag a hg
+    · cases hmem
+  | cons op rest ih =>
+    have hw_op : op.WellBehaved := hw op List.mem_cons_self
+    have hreads_op : ∀ x, op.Reads x → m1 x = m2 x := fun x hx => hag x (hrb.1 x hx)
+    have hag' : ∀ x, (Good x ∨ op.Writes x) → execAtomic op m1 x = execAtomic op m2 x := by
+      intro x hx
+      by_cases hwx : op.Writes x
+      · exact execAtomic_writes_congr hw_op hreads_op hwx
+      · rcases hx with hgx | hwx'
+        · rw [execAtomic_frame hw_op m1 hwx, execAtomic_frame hw_op m2 hwx, hag x hgx]
+        · exact absurd hwx' hwx
+    intro a ha
+    rw [execGraph_cons, execGraph_cons]
+    apply ih (fun o ho => hw o (List.mem_cons_of_mem op ho)) hrb.2 hag' a
+    rcases ha with hga | ⟨o, ho, hwo⟩
+    · exact Or.inl (Or.inl hga)
+    · rcases List.mem_cons.mp ho with hoeq | horest
+      · rw [← hoeq] at hwo
+        exact Or.inl (Or.inr hwo)
+      · exact Or.inr ⟨o, horest, hwo⟩
+
+private theorem execGraph_frame_of_not_subgraphWrites {ops : List AtomicOp}
+    (hw : ∀ op ∈ ops, op.WellBehaved) (m : GlobalMem) {a : Nat}
+    (hnw : ¬ subgraphWrites ops a) : execGraph ops m a = m a := by
+  induction ops generalizing m with
+  | nil => rfl
+  | cons op rest ih =>
+    have hnw_op : ¬ op.Writes a := fun h => hnw ⟨op, List.mem_cons_self, h⟩
+    have hnw_rest : ¬ subgraphWrites rest a := fun ⟨o, ho, h⟩ => hnw ⟨o, List.mem_cons_of_mem op ho, h⟩
+    rw [execGraph_cons, ih (fun o ho => hw o (List.mem_cons_of_mem op ho)) (execAtomic op m) hnw_rest]
+    exact execAtomic_frame (hw op List.mem_cons_self) m hnw_op
+
+/-- **Captured Subgraph Locality Theorem**: Any sequence `subOps` of `WellBehaved` device ops
+whose reads stay within `R` plus prior subgraph writes forms a `WellBehaved` composite kernel
+over `(R, subgraphWrites subOps)`, so surrounding graph passes may legally commute/schedule
+around the captured child graph. -/
+theorem captured_subgraph_wellBehaved (R : Nat → Prop) (subOps : List AtomicOp)
+    (hw : ∀ op ∈ subOps, op.WellBehaved)
+    (hrb : SubgraphReadsBound R subOps) :
+    (AtomicOp.kernel R (subgraphWrites subOps) (execGraph subOps)).WellBehaved := by
+  refine ⟨?_, ?_⟩
+  · intro m1 m2 hreads a hwrite
+    exact execGraph_congr_of_readsBound hw hrb hreads a (Or.inr hwrite)
+  · intro m a hnw
+    exact execGraph_frame_of_not_subgraphWrites hw m hnw
+
+/-- **Captured External Child-Graph Sequential Inlining**: Replacing any external op `ext` whose
+execution equals `execGraph subOps` with its inline captured child graph `subOps` preserves exact
+final `GlobalMem` on every byte. -/
 theorem captured_external_subgraph_equiv (pre subOps post : List AtomicOp)
-    (R W : Nat → Prop) (m : GlobalMem) :
-    execGraph (pre ++ [.kernel R W (execGraph subOps)] ++ post) m =
-      execGraph (pre ++ subOps ++ post) m := by
-  simp only [execGraph_append, execGraph, List.foldl_cons, List.foldl_nil, execAtomic]
+    (ext : AtomicOp) (hext : ∀ cur, execAtomic ext cur = execGraph subOps cur) (m : GlobalMem) :
+    execGraph (pre ++ [ext] ++ post) m = execGraph (pre ++ subOps ++ post) m := by
+  simp only [execGraph_append, execGraph, List.foldl_cons, List.foldl_nil]
+  rw [hext]
 
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
@@ -1058,6 +1135,7 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.valid_schedule_preserves_mem,
     ``Rime.Semantics.GraphPruning.concurrent_frontier_race_free,
     ``Rime.Semantics.GraphPruning.wait_respecting_schedule_preserves_mem,
+    ``Rime.Semantics.GraphPruning.captured_subgraph_wellBehaved,
     ``Rime.Semantics.GraphPruning.captured_external_subgraph_equiv ]
 
 private def allowedPruningAxioms : List Name :=
