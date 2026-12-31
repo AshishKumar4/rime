@@ -7338,7 +7338,10 @@ mod tests {
                  L_DONE:"
             ))
         };
-        assert!(loop_elect("").is_err(), "repeated loop elect.sync without bar.warp.sync must fail");
+        assert!(
+            loop_elect("").unwrap_err().contains("warp convergence"),
+            "repeated loop elect.sync without bar.warp.sync must fail on warp convergence"
+        );
         assert_eq!(loop_elect("bar.warp.sync 0xffffffff;"), Ok(()));
 
         let half_warp_join = |sync: &str| {
@@ -7356,7 +7359,10 @@ mod tests {
                  L_SKIP:"
             ))
         };
-        assert!(half_warp_join("").is_err(), "half-warp branch join before elect.sync without bar.warp.sync must fail");
+        assert!(
+            half_warp_join("").unwrap_err().contains("warp convergence"),
+            "half-warp branch join before elect.sync without bar.warp.sync must fail on warp convergence"
+        );
         assert_eq!(half_warp_join("bar.warp.sync 0xffffffff;"), Ok(()));
 
         let spin_elect = |sync: &str| {
@@ -7379,7 +7385,10 @@ mod tests {
                  L_SKIP:"
             ))
         };
-        assert!(spin_elect("").is_err(), "mbarrier.try_wait before elect.sync without bar.warp.sync must fail");
+        assert!(
+            spin_elect("").unwrap_err().contains("warp convergence"),
+            "mbarrier.try_wait before elect.sync without bar.warp.sync must fail on warp convergence"
+        );
         assert_eq!(spin_elect("bar.warp.sync 0xffffffff;"), Ok(()));
         // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
         // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
@@ -7461,49 +7470,32 @@ mod tests {
             }
         };
 
-        // 1. Dense `lm-hybrid 4x1024` GDN (`PerHead`, `delta=true`, `uses_pdl={false,true}`),
-        //    including `ChunkBwdDqDh` single-stage `score_tape=true` promotion + 4D TMA.
-        for pdl in [false, true] {
-            let wu = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+        // 1–2. Dense `lm-hybrid 4x1024` GDN (`PerHead`, `delta=true`, `uses_pdl={false,true}`),
+        //      both cumulative and `step_exponents=true`, including `ChunkBwdDqDh` single-stage
+        //      `score_tape=true` promotion + 4D TMA across all 5 TMA chunked kernels.
+        for (pdl, step_exponents) in [(false, false), (true, false), (true, true)] {
+            let mut wu = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            wu.step_exponents = step_exponents;
             assert!(!emit_recurrence_chunk_fwd_wu_ptx(wu).unwrap().formal_abi.tma_expectations.is_empty());
-            assert!(!emit_recurrence_chunk_wu_bwd_ptx(wu).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut wub = wu;
+            wub.step_decay = step_exponents;
+            assert!(!emit_recurrence_chunk_wu_bwd_ptx(wub).unwrap().formal_abi.tma_expectations.is_empty());
             let mut h = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
             h.req.has_state_in = true;
             h.req.has_state_out = true;
+            h.step_exponents = step_exponents;
             assert!(!emit_recurrence_chunk_fwd_h_ptx(h).unwrap().formal_abi.tma_expectations.is_empty());
             for score_tape in [false, true] {
                 let mut o = mk(RecurrenceKernelKind::ChunkOutput, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
                 o.score_tape = score_tape;
+                o.step_exponents = step_exponents;
                 assert!(!emit_recurrence_chunk_fwd_o_ptx(o).unwrap().formal_abi.tma_expectations.is_empty());
                 let mut dq = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
                 dq.req.has_state_out = true;
                 dq.score_tape = score_tape;
+                dq.step_exponents = step_exponents;
                 assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq).unwrap().formal_abi.tma_expectations.is_empty());
             }
-        }
-
-        // 2. Dense `Sm103a` 4D TMA + `step_exponents=true` across all 5 TMA chunked kernels.
-        let mut wu_se = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
-        wu_se.step_exponents = true;
-        assert!(!emit_recurrence_chunk_fwd_wu_ptx(wu_se).unwrap().formal_abi.tma_expectations.is_empty());
-        let mut wub_se = wu_se;
-        wub_se.step_decay = true;
-        assert!(!emit_recurrence_chunk_wu_bwd_ptx(wub_se).unwrap().formal_abi.tma_expectations.is_empty());
-        let mut h_se = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
-        h_se.req.has_state_in = true;
-        h_se.req.has_state_out = true;
-        h_se.step_exponents = true;
-        assert!(!emit_recurrence_chunk_fwd_h_ptx(h_se).unwrap().formal_abi.tma_expectations.is_empty());
-        for score_tape in [false, true] {
-            let mut o_se = mk(RecurrenceKernelKind::ChunkOutput, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
-            o_se.step_exponents = true;
-            o_se.score_tape = score_tape;
-            assert!(!emit_recurrence_chunk_fwd_o_ptx(o_se).unwrap().formal_abi.tma_expectations.is_empty());
-            let mut dq_se = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
-            dq_se.req.has_state_out = true;
-            dq_se.step_exponents = true;
-            dq_se.score_tape = score_tape;
-            assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq_se).unwrap().formal_abi.tma_expectations.is_empty());
         }
 
         // 3. Dense `Sm103a` `PerKeyDim` `terminal_g=true` at `Dk=64` (half-warp `dk/4=16` load before `elect.sync`) & `Dk=128`.
