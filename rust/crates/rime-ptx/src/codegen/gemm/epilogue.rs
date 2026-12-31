@@ -1010,6 +1010,14 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
 
     // Fast 16B-vectorized shift path when `t`, `gstart`, and `gend` are 16B-element aligned
     // (16 elements for FP8, 32 elements for FP4 — all standard MXFP8/NVFP4 block boundaries).
+    // When `atom_bytes == row_bytes` and B directly follows A (`a_bytes == local_m * row_bytes`),
+    // A and B form one contiguous `(local_m + local_n)`-row plane so one loop handles both.
+    let contiguous_ab = atom_bytes == row_bytes && a_bytes == local_m.saturating_mul(row_bytes);
+    let planes: &[(&str, u32, u32)] = if contiguous_ab {
+        &[("AB", local_m + local_n, 0u32)]
+    } else {
+        &[("A", local_m, 0u32), ("B", local_n, a_bytes)]
+    };
     let vec_ok = row_bytes >= 16
         && row_bytes.is_power_of_two()
         && atom_bytes >= 16
@@ -1025,10 +1033,11 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         let cpr_sh = cpr.trailing_zeros();
         let cpr_mk = cpr - 1;
         body.push("mov.u32 %r_val, 0;".into());
-        for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
+        for &(pfx, rows, base_off) in planes {
             let total_chunks = rows * cpr;
             body.push("mov.u32 %r_el, %r_tid;".into());
             body.push(format!("L_KMV_{tag}_{pfx}:"));
+            body.push(".pragma \"nounroll\";".into());
             body.push(format!("setp.ge.u32 %p_v, %r_el, {total_chunks};"));
             body.push(format!("@%p_v bra L_KMVE_{tag}_{pfx};"));
             body.push(format!("shr.u32 %r_lr, %r_el, {cpr_sh};"));
@@ -1055,10 +1064,11 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         body.push(format!("L_KM_SCALAR_{tag}:"));
     }
 
-    for (pfx, rows, base_off) in [("A", local_m, 0u32), ("B", local_n, a_bytes)] {
+    for &(pfx, rows, base_off) in planes {
         let total_bytes = rows * row_bytes;
         body.push("mov.u32 %r_el, %r_tid;".into());
         body.push(format!("L_KM_{tag}_{pfx}:"));
+        body.push(".pragma \"nounroll\";".into());
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
         body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
         body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));
