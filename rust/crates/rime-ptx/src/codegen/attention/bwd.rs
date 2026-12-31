@@ -7293,6 +7293,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
                         TmaCopy::PairedLoad("%r_bar"),
                     );
                     if is_col {
+                        emit_tma_desc(body, map, sym);
                         body.extend([
                             format!("add.u32 %r_q_hi, {row_reg}, {half_tokens};"),
                             format!("add.u32 %r_tma_row, {addr}, 4096;"),
@@ -7463,11 +7464,11 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         );
     });
     if pk_sparse_bits {
-        // Sparse-bits Warp 8: materialize key-bit pointers strictly inside Warp 8 (never live in
-        // other producer warps or prologue), scan all 4 key-pair bitmask words (`128` keys)
-        // intersected with `[span_start, span_end)` & `walk_mask` across `tile_tokens`, skip empty
-        // Q-tiles before TMA/MMA/softmax, and publish surviving `(kidx, local_2words)` via `act_full`.
-        surface::emit_span_bit_pointers(&mut body, spec);
+        // Sparse-bits Warp 8 (40-reg budget): materialize span-bound and key-bit pointers strictly
+        // inside their disjoint scan stages (never live across K/V or Q/dO TMA issue), scan all 4
+        // key-pair bitmask words (`128` keys) intersected with `[span_start, span_end)` & `walk_mask`
+        // across `tile_tokens`, skip empty Q-tiles before TMA/MMA/softmax, and publish surviving
+        // `(kidx, local_2words)` via `act_full`.
         let q_iters = tile_tokens.div_ceil(32);
         let q_bits_stage_bytes = tile_tokens * 8;
         body.extend([
@@ -7505,8 +7506,9 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
                     "and.pred %p_in_q, %p_in_q, %p_bt_ok;".into(),
                 ]);
             }
+            body.push(format!("@!%p_in_q bra L_PK64_SC_SK_{qi};"));
+            surface::emit_span_bound_pointers(&mut body, spec);
             body.extend([
-                format!("@!%p_in_q bra L_PK64_SC_SK_{qi};"),
                 "mul.wide.u32 %rd_sf, %r_q_tok, 4;".into(),
                 "add.u64 %rd_sf_ptr, %rd_sf_start, %rd_sf;".into(),
                 "ld.global.u32 %r_bt_lo, [%rd_sf_ptr];".into(),
@@ -7535,6 +7537,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
                     ]);
                 }
             }
+            surface::emit_span_bit_pointers(&mut body, spec);
             body.extend([
                 "mul.wide.u32 %rd_bt_ptr, %r_bt_w0, %r_seq_q;".into(),
                 "cvt.u64.u32 %rd_sf, %r_q_tok;".into(),
@@ -8133,9 +8136,8 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "mad.lo.u32 %r_p_st_base, %r_turn, 16384, %r_smem32;".into(),
         format!("add.u32 %r_p_st_base, %r_p_st_base, {p_t_off};"),
         "shl.b32 %r_tmem_row, %r_wq, 21;".into(),
-        "add.u32 %r_tmem_dk_row, %r_tmem_row, %r_tmem_dk;".into(),
-        format!("add.u32 %r_tmem_dv_row, %r_tmem_dk_row, {dv_tmem_off};"),
-        format!("add.u32 %r_tmem_s0, %r_tmem_dk_row, {s0_tmem_off};"),
+        "add.u32 %r_tmem_s0, %r_tmem_row, %r_tmem_dk;".into(),
+        format!("add.u32 %r_tmem_s0, %r_tmem_s0, {s0_tmem_off};"),
         "mad.lo.u32 %r_tmem_s_row, %r_turn, 64, %r_tmem_s0;".into(),
         "add.u32 %r_tmem_dp_row, %r_tmem_s_row, 32;".into(),
         "mov.u32 %r_kidx, %r_turn;".into(),
@@ -8373,6 +8375,15 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     body.extend([
         "tcgen05.fence::after_thread_sync;".into(),
         "L_PK64_NO_WAIT_DK:".into(),
+        // Reconstruct epilogue-only `%r_tid`, `%r_tmem_dk`, `%r_tmem_dk_row`, `%r_tmem_dv_row`
+        // after `L_PK64_COMP_LOOP` so none of those 4 registers stay live across the 232-reg loop.
+        "mov.u32 %r_tid, %tid.x;".into(),
+        "shr.u32 %r_warp, %r_tid, 5;".into(),
+        "and.b32 %r_wq, %r_warp, 3;".into(),
+        format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"),
+        "shl.b32 %r_tmem_row, %r_wq, 21;".into(),
+        "add.u32 %r_tmem_dk_row, %r_tmem_row, %r_tmem_dk;".into(),
+        format!("add.u32 %r_tmem_dv_row, %r_tmem_dk_row, {dv_tmem_off};"),
         if pk_sparse_bits {
             "setp.gt.u32 %p_acc_kv, %r_act_cnt, 0;".into()
         } else {
