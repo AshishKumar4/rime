@@ -8048,13 +8048,15 @@ mod tests {
             let p0 = 1.0 / z;
             let p1 = (0.5f32).exp() / z;
             let d_row = 32.0 * p0 * 1.0 + 32.0 * p1 * 2.0;
-            let ds0 = p0 * (1.0 - d_row);
-            let ds1 = p1 * (2.0 - d_row);
-            let want_dq0 = 0.125 * 32.0 * ds1 * 4.0;
-            let want_dk0 = 0.125 * 128.0 * ds0;
-            let want_dk1 = 0.125 * 128.0 * ds1;
-            let want_dv0 = 128.0 * p0;
-            let want_dv1 = 128.0 * p1;
+            let ds0_b = bf16_to_f32(f32_to_bf16(0.125 * p0 * (1.0 - d_row)));
+            let ds1_b = bf16_to_f32(f32_to_bf16(0.125 * p1 * (2.0 - d_row)));
+            let p0_b = bf16_to_f32(f32_to_bf16(p0));
+            let p1_b = bf16_to_f32(f32_to_bf16(p1));
+            let want_dq0 = 32.0 * ds1_b * 4.0;
+            let want_dk0 = 128.0 * ds0_b;
+            let want_dk1 = 128.0 * ds1_b;
+            let want_dv0 = 128.0 * p0_b;
+            let want_dv1 = 128.0 * p1_b;
             assert!(want_dq0.abs() > 1e-2 && want_dk0.abs() > 1e-2 && want_dv1.abs() > 1e-2);
             let run_bwd = crate::codegen::machine::launch::try_run_ptx_stmts(
                 lowered_bwd.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
