@@ -3185,7 +3185,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
                 body.push("mov.u64 %rd_col_base, 0;".into());
                 body.push("L_pg_col: setp.ge.u64 %p_done, %rd_col_base, %rd_cols; @%p_done bra L_col_end;".into());
                 body.push("sub.u64 %rd_tmp, %rd_cols, %rd_col_base;".into());
-                body.push(format!("setp.gt.u64 %p_in, %rd_tmp, {k_tile}; selp.u64 %rd_tmp, {k_tile}, %rd_tmp, %p_in;"));
+                body.push(format!("setp.gt.u64 %p_in, %rd_tmp, {k_tile}; @%p_in mov.u64 %rd_tmp, {k_tile};"));
                 body.push(format!("cvt.u32.u64 %r_tlen, %rd_tmp; min.u32 %r_tlen, %r_tlen, {k_tile};"));
 
                 // Phase 1: Cooperative single global load of `dout[S][tlen]`, `lanes[S][tlen]`, `fwd_br[tlen]`.
