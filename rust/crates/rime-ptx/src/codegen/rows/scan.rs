@@ -869,13 +869,16 @@ fn emit_top_k_mask_radix_ptx(
         }
 
         // Warp 0 parallel descending suffix scan across 32 lanes (64 or 32 bins/lane);
-        // predicate SMEM reads off when an earlier pass resolved `%p_exact`.
+        // `.pragma "nounroll"` prevents `sm_90a+` ptxas from hoisting 64 LDS loads into registers,
+        // and `j ^ lane` permutes each 32/64-bin segment across 32 distinct SMEM banks (0 conflicts).
         body.push(format!("@!%p_w0 bra L_S{p}_DONE;"));
         body.push(format!("mul.lo.u32 %r_seg_hi, %r_lane, {per_lane};"));
         body.push(format!("sub.u32 %r_seg_hi, {}, %r_seg_hi;", nbins - 1));
         body.push("mov.u32 %r_cnt, 0; mov.u32 %r_j, 0;".into());
-        body.push(format!("L_SC{p}: setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_SCE{p};"));
-        body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
+        body.push(format!("L_SC{p}:"));
+        body.push(".pragma \"nounroll\";".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_SCE{p};"));
+        body.push("xor.b32 %r_tmp, %r_j, %r_lane; sub.u32 %r_b, %r_seg_hi, %r_tmp; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
         if p > 0 {
             body.push("mov.u32 %r_hv, 0; @!%p_exact ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_cnt, %r_cnt, %r_hv;".into());
         } else {
@@ -901,7 +904,9 @@ fn emit_top_k_mask_radix_ptx(
         }
         body.push(format!("@!%p_win bra L_S{p}_DONE;"));
         body.push("mov.u32 %r_acc, %r_excl; mov.u32 %r_j, 0;".into());
-        body.push(format!("L_SW{p}: setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_S{p}_DONE;"));
+        body.push(format!("L_SW{p}:"));
+        body.push(".pragma \"nounroll\";".into());
+        body.push(format!("setp.ge.u32 %p_done, %r_j, {per_lane}; @%p_done bra L_S{p}_DONE;"));
         body.push("sub.u32 %r_b, %r_seg_hi, %r_j; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
         body.push("ld.shared.u32 %r_hv, [%r_saddr]; add.u32 %r_next_acc, %r_acc, %r_hv;".into());
         body.push(format!("setp.ge.u32 %p_hit, %r_next_acc, %r_rem_k; @!%p_hit bra L_SWN{p};"));
