@@ -33,8 +33,11 @@ use crate::codegen::rows::primitives::{
     emit_v4_global_load_to_f32, emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32,
     emit_v4_smem_store_from_f32, emit_vec_global_load_matching, emit_vec_global_store_matching,
     emit_warp_reduce_f32, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
-    plan_row_kernel, row_legalize_dtype,
+    plan_row_kernel, row_legalize_dtype, row_target_min_cta_per_sm,
 };
+
+/// Register target for streaming RMSNorm backward launches (`!single_reg`, `!warp_per_row`).
+pub(crate) const ROW_NORM_BWD_STREAMING_TARGET_REGS: u32 = 64;
 use crate::codegen::tma::BufferDType;
 
 /// Copyable operand-width and supplied-total modifiers for [`RowNormSpec`] used by cost pricing.
@@ -189,7 +192,10 @@ pub const fn derive_row_norm_fwd_plan(
     };
     let warp_per_row = row_norm_fwd_warp_per_row(spec, opts);
     let single_reg_col_align = norm_single_reg_col_align(spec);
+    let hint_fits_single = spec.row_width_hint == 0
+        || spec.row_width_hint <= launch.threads_per_block * launch.vec_elems;
     let single_reg_eligible = !warp_per_row
+        && hint_fits_single
         && !opts.has_total
         && !matches!(
             spec.epilogue,
@@ -285,14 +291,36 @@ pub const fn derive_row_norm_bwd_plan(
     };
     let warp_per_row = wpr_multi_elems.is_some()
         || (elems_opt.is_some() && launch.warps_per_block == 1);
+    let io_vlen = 16 / spec.io_dtype.element_bytes();
+    let hint_fits_single = warp_per_row
+        || spec.row_width_hint == 0
+        || spec.row_width_hint <= launch.threads_per_block * io_vlen;
     let single_reg_eligible = !matches!(spec.epilogue, RowNormEpilogue::StatsOnly)
         && !opts.has_epilogue_hook
-        && cot_vec_ok;
+        && cot_vec_ok
+        && hint_fits_single;
     // Multi-output cotangent hooks hold an extra vector output bank (`%f_hko`) alongside the
     // single-register/vectorized backward accumulators, exceeding the 64-reg/thread ceiling forced
     // by `minnctapersm = 2` at 512+ threads/CTA.
     if opts.has_cotangent_hook && opts.cotangent_vec_outs != 1 && launch.threads_per_block >= 512 {
         launch.min_cta_per_sm = 1;
+    } else if !single_reg_eligible
+        && !warp_per_row
+        && !opts.has_cotangent_hook
+        && !opts.has_epilogue_hook
+        && !spec.gate_form.is_gated()
+        && matches!(spec.kind, RowNormKind::RmsNorm)
+        && launch.threads_per_block <= 256
+    {
+        // Streaming RMSNorm backward without the dead `single_reg` branch needs <= 64 regs/thread;
+        // guide `ptxas` toward balanced 50%+ occupancy (e.g. 16 CTAs/SM at 64t on sm_80/90a/103a).
+        launch.min_cta_per_sm = row_target_min_cta_per_sm(
+            launch.threads_per_block,
+            launch.total_smem_bytes,
+            ROW_NORM_BWD_STREAMING_TARGET_REGS,
+            launch.min_cta_per_sm,
+            facts,
+        );
     }
     let single_reg_col_align = norm_single_reg_col_align(spec);
     Ok(RowNormBwdPlan {

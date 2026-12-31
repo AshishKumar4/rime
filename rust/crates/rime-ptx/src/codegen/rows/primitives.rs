@@ -1205,6 +1205,38 @@ pub struct PlannedRowKernel {
     pub formal_abi: FormalKernelAbi,
 }
 
+/// Hardware-derived `.minnctapersm` residency target for a `target_regs`-register row kernel with
+/// `threads` threads/CTA and `smem_bytes` dynamic SMEM, bounded by registers, resident threads,
+/// per-SM shared memory (including per-CTA reservation), and resident block slots.
+pub(crate) const fn row_target_min_cta_per_sm(
+    threads: u32,
+    smem_bytes: u32,
+    target_regs: u32,
+    base_min_cta: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    if threads == 0 || target_regs == 0 {
+        return base_min_cta;
+    }
+    let cta_regs = (threads as u64) * (target_regs as u64);
+    let by_regs = ((facts.block_registers as u64) / cta_regs) as u32;
+    let by_threads = facts.resident_threads / threads;
+    let cta_smem = (smem_bytes as u64) + (facts.reserved_smem_per_cta as u64);
+    let by_smem = if cta_smem > 0 {
+        ((facts.smem_per_sm as u64) / cta_smem) as u32
+    } else {
+        facts.resident_blocks
+    };
+    let mut target = if by_regs < by_threads { by_regs } else { by_threads };
+    if by_smem < target {
+        target = by_smem;
+    }
+    if facts.resident_blocks < target {
+        target = facts.resident_blocks;
+    }
+    if target > base_min_cta { target } else { base_min_cta }
+}
+
 /// Legalizes a Stage 4 `rows` ISA request against caller-supplied `facts` without emitting PTX.
 pub fn legalize_row_request(
     target_sm: TargetSm,

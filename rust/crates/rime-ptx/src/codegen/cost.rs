@@ -49,13 +49,13 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
-    gated_read_runtime_vec_elems,
+    GATED_READ_TARGET_REGS, GatedReadHooks, GatedReadPriceOpts, GatedReadSpec,
+    gated_read_launch_plan, gated_read_runtime_vec_elems,
 };
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
-    RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan,
-    row_norm_fwd_warp_per_row,
+    ROW_NORM_BWD_STREAMING_TARGET_REGS, RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan,
+    derive_row_norm_fwd_plan, row_norm_fwd_warp_per_row,
 };
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
@@ -70,8 +70,9 @@ use crate::codegen::rows::plan::{
     validate_swiglu_spec, validate_top_k_mask_spec,
 };
 use crate::codegen::rows::pointwise::{
-    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
+    MHC_STREAM_MIX_TARGET_REGS, MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions,
+    mhc_collapsed_vec_elems, mhc_stream_mix_vec_elems, mixed_sources_est_regs,
+    validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
     BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
@@ -8797,10 +8798,10 @@ fn row_launch_work(
                 };
                 let live_regs = if wpr_fast {
                     4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
-                } else if single_reg {
+                } else if single_reg || bwd.single_reg_eligible {
                     4 * (16 / spec.io_dtype.element_bytes()) + 32
                 } else {
-                    56
+                    ROW_NORM_BWD_STREAMING_TARGET_REGS
                 };
                 Ok((work, programs, plan.threads_per_block, plan.total_smem_bytes, live_regs))
             }
@@ -8952,7 +8953,7 @@ fn row_launch_work(
                 ..Work::default()
             };
             let live_regs = if spec.streams <= 4 {
-                spec.streams * (16 / spec.io_dtype.element_bytes()) + 32
+                (spec.streams * 4 + 36).min(MHC_STREAM_MIX_TARGET_REGS)
             } else if spec.streams <= 8 {
                 spec.streams * 4 + 32
             } else {
@@ -9180,6 +9181,8 @@ fn row_launch_work(
             };
             let live_regs = if cot_packed > 0 {
                 (48 + opts.cotangent_narrow_out_slots + cot_packed).min(facts.thread_registers)
+            } else if !opts.has_hooks {
+                (spec.ways * 4 + 32).min(GATED_READ_TARGET_REGS)
             } else {
                 (spec.ways * 4 + 32).min(128)
             };

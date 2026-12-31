@@ -11252,4 +11252,169 @@ mod tests {
             assert!((a - b).abs() <= 1e-5, "P>32 score[{idx}] {a} vs {b}");
         }
     }
+
+    #[test]
+    fn rows_occupancy_targets_for_gated_read_memblend_and_streaming_rmsnorm_bwd() {
+        use crate::codegen::rows::norm::{RowNormPriceOpts, derive_row_norm_bwd_plan};
+
+        let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+
+        // 1. GatedRead 256t unhooked targets 4 CTAs/SM (64-reg ceiling, 50% occ on sm103 / 66.7% on sm86).
+        for (sm, facts) in [(TargetSm::Sm103a, sm103), (TargetSm::Sm86, sm86)] {
+            for (backward, has_other) in [(false, false), (true, false), (true, true)] {
+                let k = emit_gated_read_ptx_with_facts(
+                    GatedReadSpec {
+                        target_sm: sm,
+                        io_dtype: ReductionIoDType::Bf16,
+                        up_dtype: ReductionIoDType::Bf16,
+                        out_dtype: ReductionIoDType::Bf16,
+                        ways: 4,
+                        run_cols: 0,
+                        backward,
+                        has_other,
+                        accurate: false,
+                        uses_pdl: false,
+                        threads_per_block: 256,
+                        row_width_hint: 2048,
+                    },
+                    GatedReadHooks::default(),
+                    facts,
+                )
+                .unwrap();
+                assert_eq!(k.module.kernels[0].directives.minnctapersm, Some(4));
+            }
+            // 2. MhcStreamMix (MemoryBlend S=4) 256t targets 4 CTAs/SM.
+            for backward in [false, true] {
+                let k = emit_mhc_stream_mix_ptx_with_options(
+                    MhcStreamMixSpec {
+                        target_sm: sm,
+                        io_dtype: ReductionIoDType::Bf16,
+                        branch_dtype: ReductionIoDType::Bf16,
+                        kind: StreamMixKind::MemoryBlend,
+                        streams: 4,
+                        backward,
+                        uses_pdl: false,
+                        threads_per_block: 256,
+                        row_width_hint: 2048,
+                    },
+                    MhcStreamMixOptions::default(),
+                    facts,
+                )
+                .unwrap();
+                assert_eq!(k.module.kernels[0].directives.minnctapersm, Some(4));
+            }
+        }
+
+        // 3. Streaming RMSNorm backward (`hint = 2048` at `64t`, `64 * 8 = 512 < 2048`) drops
+        //    dead `single_reg`, caps `minnctapersm` by SMEM/regs/blocks (`16` on sm103, `10` on
+        //    sm86), and matches `256t` `single_reg` bit-for-bit on a real injected-seam run.
+        let seam_base = RowNormSpec {
+            residual: ResidualMode::Injected,
+            weight_period: 4,
+            inject_group_size: 4,
+            has_stream_cotangent: true,
+            threads_per_block: 64,
+            row_width_hint: 2048,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
+        };
+        let bwd64_103 = derive_row_norm_bwd_plan(seam_base, RowNormPriceOpts::default(), sm103).unwrap();
+        assert!(!bwd64_103.single_reg_eligible);
+        assert_eq!(bwd64_103.launch.min_cta_per_sm, 16);
+        let bwd64_86 = derive_row_norm_bwd_plan(
+            RowNormSpec { target_sm: TargetSm::Sm86, ..seam_base },
+            RowNormPriceOpts::default(),
+            sm86,
+        )
+        .unwrap();
+        assert!(!bwd64_86.single_reg_eligible);
+        assert_eq!(bwd64_86.launch.min_cta_per_sm, 10);
+        let bwd256_103 = derive_row_norm_bwd_plan(
+            RowNormSpec { threads_per_block: 256, ..seam_base },
+            RowNormPriceOpts::default(),
+            sm103,
+        )
+        .unwrap();
+        assert!(bwd256_103.single_reg_eligible);
+        assert!(bwd256_103.single_reg_at_cols(RowNormSpec { threads_per_block: 256, ..seam_base }, 2048));
+
+        // Execution parity: `32t` (`hint=512`, `!single_reg_eligible`) vs `64t` (`hint=512`, `single_reg`).
+        let (rows, cols, ctas) = (8usize, 512usize, 4usize);
+        let k_stream = emit_row_norm_bwd_ptx(RowNormSpec {
+            threads_per_block: 32,
+            row_width_hint: cols as u32,
+            ..seam_base
+        })
+        .unwrap();
+        let k_sreg = emit_row_norm_bwd_ptx(RowNormSpec {
+            threads_per_block: 64,
+            row_width_hint: cols as u32,
+            ..seam_base
+        })
+        .unwrap();
+        let x: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.07 - 0.5).sin()).collect();
+        let dy: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.11 + 0.2).cos()).collect();
+        let ds: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.05).sin() * 0.3).collect();
+        let br: Vec<f32> = (0..(rows / 4) * cols).map(|i| ((i as f32) * 0.09).cos()).collect();
+        let w: Vec<f32> = (0..4 * cols).map(|i| 0.8 + ((i % 13) as f32) * 0.05).collect();
+        let msq: Vec<f32> = (0..rows).map(|r| 0.5 + (r as f32) * 0.1).collect();
+        let run_seam = |k: &crate::codegen::ir::GeneratedKernel| {
+            run_ptx_grid(
+                &k.ptx_text,
+                [ctas as u32, 1],
+                k.threads_per_block,
+                k.smem_bytes,
+                &[
+                    ("p_x", ParamVal::Buf(0)),
+                    ("p_dy", ParamVal::Buf(1)),
+                    ("p_stat0", ParamVal::Buf(2)),
+                    ("p_w", ParamVal::Buf(3)),
+                    ("p_ds", ParamVal::Buf(4)),
+                    ("p_branch", ParamVal::Buf(5)),
+                    ("p_dx", ParamVal::Buf(6)),
+                    ("p_dinject", ParamVal::Buf(7)),
+                    ("p_dw", ParamVal::Buf(8)),
+                    ("p_rows", ParamVal::U32(rows as u32)),
+                    ("p_cols", ParamVal::U32(cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x),
+                    bf16_bytes(&dy),
+                    f32_bytes(&msq),
+                    bf16_bytes(&w),
+                    bf16_bytes(&ds),
+                    bf16_bytes(&br),
+                    vec![0u8; rows * cols * 2],
+                    vec![0u8; rows * 4],
+                    vec![0u8; ctas * cols * 4],
+                ],
+            )
+        };
+        let out_st = run_seam(&k_stream);
+        let out_sr = run_seam(&k_sreg);
+        for (i, (a, b)) in read_bf16s(&out_st.buffers[6])
+            .into_iter()
+            .zip(read_bf16s(&out_sr.buffers[6]))
+            .enumerate()
+        {
+            assert!(
+                (a - b).abs() <= 2e-2 * b.abs().max(1.0),
+                "streaming vs single-reg dx[{i}] {a} vs {b}"
+            );
+        }
+        for (i, (&a, &b)) in read_f32s(&out_st.buffers[7])
+            .iter()
+            .zip(read_f32s(&out_sr.buffers[7]).iter())
+            .enumerate()
+        {
+            assert!((a - b).abs() <= 1e-4, "dinject[{i}] {a} vs {b}");
+        }
+        for (i, (&a, &b)) in read_f32s(&out_st.buffers[8])
+            .iter()
+            .zip(read_f32s(&out_sr.buffers[8]).iter())
+            .enumerate()
+        {
+            assert!((a - b).abs() <= 1e-4, "streaming vs single-reg dw[{i}] {a} vs {b}");
+        }
+    }
 }

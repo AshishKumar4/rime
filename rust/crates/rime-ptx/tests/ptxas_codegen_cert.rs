@@ -2659,19 +2659,74 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             ("rows_hooked_rmsnorm_bwd_wpr128", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_wpr128, hooked_bwd_1out, row_facts).unwrap()),
             ("rows_hooked_rmsnorm_bwd_sr2048", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr2048, hooked_bwd_1out, row_facts).unwrap()),
             ("rows_hooked_rmsnorm_bwd_sr4096_2out", emit_row_norm_bwd_ptx_with_operands(hooked_bwd_sr4096, hooked_bwd_2out, row_facts).unwrap()),
+            (
+                "rows_hc_norm_seam_bwd_bf16_64t",
+                emit_row_norm_bwd_ptx(RowNormSpec {
+                    target_sm: sm,
+                    kind: RowNormKind::RmsNorm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    residual: ResidualMode::Injected,
+                    gate_form: GateForm::None,
+                    gate_activation: GateActivation::Silu,
+                    epilogue: RowNormEpilogue::Plain,
+                    has_weight: true,
+                    has_bias: false,
+                    weight_offset: false,
+                    after_cast: false,
+                    inverse_rounded: false,
+                    weight_first: false,
+                    weight_period: 4,
+                    inject_group_size: 4,
+                    has_stream_cotangent: true,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 64,
+                    row_width_hint: 2048,
+                })
+                .unwrap(),
+            ),
+            (
+                "rows_hc_norm_seam_bwd_bf16_256t",
+                emit_row_norm_bwd_ptx(RowNormSpec {
+                    target_sm: sm,
+                    kind: RowNormKind::RmsNorm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    residual: ResidualMode::Injected,
+                    gate_form: GateForm::None,
+                    gate_activation: GateActivation::Silu,
+                    epilogue: RowNormEpilogue::Plain,
+                    has_weight: true,
+                    has_bias: false,
+                    weight_offset: false,
+                    after_cast: false,
+                    inverse_rounded: false,
+                    weight_first: false,
+                    weight_period: 4,
+                    inject_group_size: 4,
+                    has_stream_cotangent: true,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: 256,
+                    row_width_hint: 2048,
+                })
+                .unwrap(),
+            ),
         ] {
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
-        for (tag, backward, has_other, io_dt, up_dt, out_dt) in [
-            ("rows_gated_read_fwd_bf16", false, false, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_bf16", true, false, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_other_bf16", true, true, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
-            ("rows_gated_read_bwd_f16", true, false, ReductionIoDType::F16, ReductionIoDType::F16, ReductionIoDType::F16),
-            ("rows_gated_read_bwd_f32", true, true, ReductionIoDType::F32, ReductionIoDType::F32, ReductionIoDType::F32),
-            ("rows_gated_read_mixed_f32_bf16_fwd", false, false, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
-            ("rows_gated_read_mixed_f32_bf16_bwd", true, true, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
-            ("rows_gated_read_mixed_bf16_f16_bwd", true, false, ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::Bf16),
+        for (tag, backward, has_other, threads, io_dt, up_dt, out_dt) in [
+            ("rows_gated_read_fwd_bf16", false, false, 0u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_fwd_bf16_256t", false, false, 256u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_bf16", true, false, 0u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_bf16_256t", true, false, 256u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_other_bf16", true, true, 0u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_other_bf16_256t", true, true, 256u32, ReductionIoDType::Bf16, ReductionIoDType::Bf16, ReductionIoDType::Bf16),
+            ("rows_gated_read_bwd_f16", true, false, 0u32, ReductionIoDType::F16, ReductionIoDType::F16, ReductionIoDType::F16),
+            ("rows_gated_read_bwd_f32", true, true, 0u32, ReductionIoDType::F32, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_f32_bf16_fwd", false, false, 0u32, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_f32_bf16_bwd", true, true, 0u32, ReductionIoDType::Bf16, ReductionIoDType::F32, ReductionIoDType::F32),
+            ("rows_gated_read_mixed_bf16_f16_bwd", true, false, 0u32, ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::Bf16),
         ] {
             let g = emit_gated_read_ptx_with_facts(
                 GatedReadSpec {
@@ -2685,7 +2740,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     has_other,
                     accurate: false,
                     uses_pdl: pdl,
-                    threads_per_block: 0,
+                    threads_per_block: threads,
                     row_width_hint: 2048,
                 },
                 GatedReadHooks::default(),
@@ -2930,12 +2985,14 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        for (tag, kind, branch_dtype, backward, emit_squares) in [
-            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false),
-            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false),
-            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false),
-            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false),
-            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true),
+        for (tag, kind, branch_dtype, backward, emit_squares, threads) in [
+            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false, 0u32),
+            ("rows_memblend_fwd_256t", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false, 256u32),
+            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false, 0u32),
+            ("rows_memblend_bwd_256t", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false, 256u32),
+            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false, 0u32),
+            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false, 0u32),
+            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true, 0u32),
         ] {
             let g = emit_mhc_stream_mix_ptx_with_options(
                 MhcStreamMixSpec {
@@ -2946,7 +3003,7 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     streams: 4,
                     backward,
                     uses_pdl: pdl,
-                    threads_per_block: 0,
+                    threads_per_block: threads,
                     row_width_hint: 2560,
                 },
                 MhcStreamMixOptions { emit_squares },
