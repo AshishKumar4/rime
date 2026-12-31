@@ -3763,13 +3763,12 @@ private theorem blackwell_dc_max_tile_n_spec
     · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
     · simp only [↓reduceIte]
       split_ifs <;> simp only [WP.spec_ok] <;> decide
-  cases req.scale_mode <;> simp only [bind_ok]
-  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
+  apply WP.spec_bind (Pₘ := fun (_ : codegen.gemm.plan.GemmScaleMode × Bool) => True)
+  · cases req.scale_mode <;> simp only [WP.spec_ok]
+  rintro ⟨gsm, b⟩ _
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide gsm
   · simp only [↓reduceIte, WP.spec_ok]; decide
-  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
-  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
-  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
-  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide _
 
 @[step]
 private theorem blackwell_dc_tile_n_valid_spec
