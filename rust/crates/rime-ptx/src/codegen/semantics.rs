@@ -421,7 +421,32 @@ pub enum Comparison {
     Ge,
 }
 
-const fn holds(by: Comparison, a: i128, b: i128) -> bool {
+impl Comparison {
+    /// What holds of `b` and `a` where this does of `a` and `b`.
+    pub const fn flip(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            Self::Eq | Self::Ne => self,
+        }
+    }
+
+    /// What holds where this does not.
+    pub const fn negate(self) -> Self {
+        match self {
+            Self::Lt => Self::Ge,
+            Self::Le => Self::Gt,
+            Self::Gt => Self::Le,
+            Self::Ge => Self::Lt,
+            Self::Eq => Self::Ne,
+            Self::Ne => Self::Eq,
+        }
+    }
+}
+
+pub const fn holds(by: Comparison, a: i128, b: i128) -> bool {
     match by {
         Comparison::Eq => a == b,
         Comparison::Ne => a != b,

@@ -1350,12 +1350,13 @@ mod tests {
                 }
                 _ => {
                     let op = ScalarOp::ALL[rng.below(ScalarOp::ALL.len())];
-                    let srcs: Vec<u32> = (0..op.arity()).map(|_| rng.below(REGS) as u32).collect();
+                    let arity = op.typing().inputs.len();
+                    let srcs: Vec<u32> = (0..arity).map(|_| rng.below(REGS) as u32).collect();
                     let of = |i: usize, lane: usize| {
                         srcs.get(i).map_or(Val::known(0), |reg| model[*reg as usize][lane])
                     };
                     let want: Vec<(usize, Val)> = lanes(mask)
-                        .map(|l| (l, eval_val(op, [of(0, l), of(1, l), of(2, l)], op.arity(), step)))
+                        .map(|l| (l, eval_val(op, [of(0, l), of(1, l), of(2, l)], arity, step)))
                         .collect();
                     let out = regs.eval(op, &srcs, mask, step);
                     for (lane, val) in &want {
@@ -1370,6 +1371,34 @@ mod tests {
             }
             if let Some(val) = regs.same(dst as u32, mask) {
                 assert!(lanes(mask).all(|lane| model[dst][lane] == val));
+            }
+        }
+    }
+
+    /// What [`eval_scalar`] makes of operands that each hold no more bits than nvgpu-lean's checker types it with fits
+    /// the type it gives the result, and depends on none past the operands it counts.
+    #[test]
+    fn eval_scalar_is_held_to_nvgpu_leans_typing() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        let within = |bits: u32, raw: u64| if bits >= 64 { raw } else { raw & ((1 << bits) - 1) };
+        for &op in ScalarOp::ALL {
+            let typing = op.typing();
+            for _ in 0..4_000 {
+                let mut s = [0u64; 3];
+                for (operand, ty) in s.iter_mut().zip(&typing.inputs) {
+                    let raw = match rng.below(4) {
+                        0 => rng.next() % 3,
+                        1 => rng.next() % 200,
+                        2 => u64::MAX - rng.next() % 3,
+                        _ => rng.next(),
+                    };
+                    *operand = within(ty.bits, raw);
+                }
+                let Some(made) = eval_scalar(op, s) else { continue };
+                assert_eq!(made, within(typing.result.bits, made), "{op:?} of {s:x?} makes {made:#x}: {:?}", typing.result);
+                let mut past = s;
+                past[typing.inputs.len()..].iter_mut().for_each(|operand| *operand = rng.next());
+                assert_eq!(eval_scalar(op, past), Some(made), "{op:?} of {past:x?} reads past its {} operands", typing.inputs.len());
             }
         }
     }

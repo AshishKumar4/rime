@@ -20,12 +20,15 @@ use super::values::{LANES, Out, Regs, Val, lanes};
 use super::{Launch, Machine, Program, ScratchUse, loaded, reg_of};
 use crate::codegen::inst::{PtxInst, ScalarOp, Space};
 use crate::codegen::pipeline::Loop;
+use crate::codegen::semantics::{self, Comparison};
+use crate::codegen::typing::Ty;
 
 /// A statement of a loop, as a turn of it is computed, by the registers it names.
 enum Step {
-    /// It makes what decides in `dst`, of `bits` (1 for a truth); a comparison reads its operands as numbers of `compared`.
-    /// What it makes is row `made` of a turn's, and what a comparison compares row `compares`.
-    Decides { op: ScalarOp, dst: u32, srcs: Vec<u32>, bits: u32, compared: Option<(u32, bool)>, made: usize, compares: Option<usize> },
+    /// It makes what decides in `dst`, of `bits` (1 for a truth); a comparison asks for an order of its operands, which it
+    /// reads as numbers of a type (`compared`, [`crate::codegen::typing::Typing::int_order`]). What it makes is row
+    /// `made` of a turn's, and what a comparison compares row `compares`.
+    Decides { op: ScalarOp, dst: u32, srcs: Vec<u32>, bits: u32, compared: Option<(Comparison, Ty)>, made: usize, compares: Option<usize> },
     /// It makes data in `dst`, which is written where all it reads is.
     Data { dst: u32, srcs: Vec<u32> },
     /// It loads data from global memory, at the places of row `at` of a turn's.
@@ -207,7 +210,7 @@ fn width(op: ScalarOp, srcs: &[u32], stays: &dyn Fn(u32) -> bool) -> Option<u32>
     let one_moves = || srcs.iter().take(2).filter(|reg| !stays(**reg)).count() <= 1;
     match op {
         MovPred | AndPred | OrPred | NotPred | XorPred => Some(1),
-        _ if compared(op).is_some() => Some(1),
+        _ if op.typing().int_order().is_some() => Some(1),
         MovB32 | MovS32 | MovU32 | AddU32 | SubU32 | SelpB32 | SelpU32 | CvtU32U64 => Some(32),
         MovB64 | MovU64 | AddU64 | SubU64 | SelpB64 | CvtU64U32 | CvtaGlobalU64 => Some(64),
         MulLoU32 | MadLoU32 if one_moves() => Some(32),
@@ -215,31 +218,6 @@ fn width(op: ScalarOp, srcs: &[u32], stays: &dyn Fn(u32) -> bool) -> Option<u32>
         ShlB32 if stays(srcs[1]) => Some(32),
         ShlB64 if stays(srcs[1]) => Some(64),
         _ => None,
-    }
-}
-
-/// How a comparison reads its operands: their bits, and whether as signed numbers.
-fn compared(op: ScalarOp) -> Option<(u32, bool)> {
-    use ScalarOp::*;
-    match op {
-        SetpEqU32 | SetpGeU32 | SetpGtU32 | SetpLeU32 | SetpLtU32 | SetpNeU32 => Some((32, false)),
-        SetpEqS32 | SetpGeS32 | SetpGtS32 | SetpLeS32 | SetpLtS32 => Some((32, true)),
-        SetpEqU64 | SetpGeU64 | SetpGtU64 | SetpLeU64 | SetpLtU64 | SetpNeU64 => Some((64, false)),
-        SetpGeS64 | SetpGtS64 | SetpLeS64 | SetpLtS64 => Some((64, true)),
-        _ => None,
-    }
-}
-
-/// What a comparison `op` is of the difference of its operands.
-fn holds(op: ScalarOp) -> fn(i128) -> bool {
-    use ScalarOp::*;
-    match op {
-        SetpEqS32 | SetpEqU32 | SetpEqU64 => |d| d == 0,
-        SetpNeU32 | SetpNeU64 => |d| d != 0,
-        SetpLtS32 | SetpLtU32 | SetpLtS64 | SetpLtU64 => |d| d < 0,
-        SetpLeS32 | SetpLeU32 | SetpLeS64 | SetpLeU64 => |d| d <= 0,
-        SetpGtS32 | SetpGtU32 | SetpGtS64 | SetpGtU64 => |d| d > 0,
-        _ => |d| d >= 0,
     }
 }
 
@@ -286,8 +264,9 @@ fn of_loop(program: &Program<'_>, decides: &[bool], nth: usize, this: Loop) -> O
             PtxInst::Scalar { op: scalar, dst, .. } if op.plain && op.repeats.is_none() => {
                 if decides[*dst as usize] {
                     let bits = width(*scalar, &op.srcs, &|reg| !is_made(reg))?;
-                    let compares = compared(*scalar).map(|_| row(1));
-                    Step::Decides { op: *scalar, dst: *dst, srcs: op.srcs.clone(), bits, compared: compared(*scalar), made: row(0), compares }
+                    let compared = scalar.typing().int_order();
+                    let compares = compared.map(|_| row(1));
+                    Step::Decides { op: *scalar, dst: *dst, srcs: op.srcs.clone(), bits, compared, made: row(0), compares }
                 } else {
                     Step::Data { dst: *dst, srcs: op.srcs.clone() }
                 }
@@ -343,12 +322,6 @@ fn of_loop(program: &Program<'_>, decides: &[bool], nth: usize, this: Loop) -> O
     Some(Alike { nth, first, last, made, carried, data, stays, steps, rows })
 }
 
-/// What `val` is as a number of `bits`, as signed or not.
-fn number(val: u64, bits: u32, signed: bool) -> i128 {
-    let low = if bits == 64 { val } else { val & ((1 << bits) - 1) };
-    if signed && low >> (bits - 1) & 1 == 1 { i128::from(low) - (1i128 << bits) } else { i128::from(low) }
-}
-
 /// The first turn from 0 at which `from + turn * by` leaves `low..high`, if it does.
 fn leaves(from: i128, by: i128, (low, high): (i128, i128)) -> Option<u64> {
     let turns = match by.signum() {
@@ -359,12 +332,13 @@ fn leaves(from: i128, by: i128, (low, high): (i128, i128)) -> Option<u64> {
     u64::try_from(turns.max(0)).ok()
 }
 
-/// The first turn from 0 at which `holds` of `from + turn * by` comes out otherwise than at turn 0. The difference
+/// The first turn from 0 at which `order` of `from + turn * by` and 0 comes out otherwise than at turn 0. The difference
 /// passes 0 once and is 0 at most once, and at those places alone can a comparison of it with 0 turn.
-fn flips(from: i128, by: i128, holds: fn(i128) -> bool) -> Option<u64> {
+fn flips(from: i128, by: i128, order: Comparison) -> Option<u64> {
     if by == 0 {
         return None;
     }
+    let holds = |difference: i128| semantics::holds(order, difference, 0);
     let now = holds(from);
     let flipped = |turn: u64| (turn > 0 && holds(from + i128::from(turn) * by) != now).then_some(turn);
     let earlier = |a: Option<u64>, b: Option<u64>| match (a, b) {
@@ -621,7 +595,7 @@ impl Machine<'_> {
         let zero = [0u64; LANES];
         let mut most = u64::MAX;
         for (nth, (step, _)) in alike.steps.iter().enumerate() {
-            let Step::Decides { op, bits, compared, made, compares, .. } = step else { continue };
+            let Step::Decides { bits, compared, made, compares, .. } = step else { continue };
             let (Some(made0), Some(made1)) = (first.made[*made], second.made[*made]) else { continue };
             let made_by = by.and_then(|by| by.made[*made]);
             let compared_by = by.and_then(|by| compares.and_then(|row| by.compared[row]));
@@ -644,25 +618,26 @@ impl Machine<'_> {
                 seen = Some(key);
                 // Where what it makes passes its type's end.
                 if *bits > 1 {
-                    let (from, by) = (number(made.0, *bits, false), number(made.1, *bits, true));
+                    let (from, by) = (Ty::int(*bits, false).integer(made.0), Ty::int(*bits, true).integer(made.1));
                     if let Some(turn) = leaves(from, by, (0, 1i128 << bits)) {
                         most = most.min(turn);
                     }
                 }
                 // Where a comparison comes out otherwise, or an operand passes the end of the numbers it reads them as.
-                let (Some((bits, signed)), (Some((a0, b0)), Some((a_by, b_by)))) = (compared, (key.1, key.2)) else {
+                let (Some((order, ty)), (Some((a0, b0)), Some((a_by, b_by)))) = (compared, (key.1, key.2)) else {
                     continue;
                 };
-                let range = if *signed { (-(1i128 << (bits - 1)), 1i128 << (bits - 1)) } else { (0, 1i128 << bits) };
+                let (low, high) = ty.integers();
+                let range = (low, high + 1);
                 let mut moves = [(0i128, 0i128); 2];
                 for (moved, (from, by)) in moves.iter_mut().zip([(a0, a_by), (b0, b_by)]) {
-                    let (from, by) = (number(from, *bits, *signed), number(by, *bits, true));
+                    let (from, by) = (ty.integer(from), Ty::int(ty.bits, true).integer(by));
                     if let Some(turn) = leaves(from, by, range) {
                         most = most.min(turn);
                     }
                     *moved = (from, by);
                 }
-                if let Some(turn) = flips(moves[0].0 - moves[1].0, moves[0].1 - moves[1].1, holds(*op)) {
+                if let Some(turn) = flips(moves[0].0 - moves[1].0, moves[0].1 - moves[1].1, *order) {
                     most = most.min(turn);
                 }
             }
