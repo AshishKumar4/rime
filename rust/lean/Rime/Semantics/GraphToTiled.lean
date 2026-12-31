@@ -215,7 +215,7 @@ theorem lowerRmsNorm_correct {V : Type} (ops : ValueOps V) (name : String)
         (lx, ly, lz) outBuf idx :=
     ⟨(idx / cols) / tileM, 0, 0, div_lt_ceilDiv hr htm, Nat.zero_lt_one, Nat.zero_lt_one,
       Or.inl ⟨rfl, hidx, hrm.1, hrm.2⟩⟩
-  simp only [lowerRmsNormToTiled, hex, ↓reduceIte, ctaCompute, evalGraphOp]
+  simp only [lowerRmsNormToTiled, hex, ↓reduceIte, ctaCompute, evalGraphOp, eq_self]
 
 /-- **Theorem 4 (`lowerGemm_correct`)**: Multi-CTA tiled-K GEMM lowering equals `GraphOp.dot2d`
 on every element `idx < m * n`, for ALL `[M, N, K]` (including odd non-multiple `M`, `N`, `K`
@@ -240,7 +240,7 @@ theorem lowerGemm_correct {V : Type} {ops : ValueOps V} (hmon : AddMonoidOps ops
       div_lt_ceilDiv hr htm, div_lt_ceilDiv hc htn, Nat.zero_lt_one,
       ⟨rfl, hidx, hrm.1, hrm.2, hcn.1, hcn.2⟩⟩
   simp only [lowerGemmToTiled, hex, ↓reduceIte, ctaCompute, evalGraphOp, dot2dElem]
-  exact sumRange_tiled hmon
+  simpa only [ceilDiv] using sumRange_tiled hmon
     (fun kk => ops.binary .mul (mem aBuf (ravel2 k (idx / n) kk)) (mem bBuf (ravel2 n kk (idx % n))))
     k tileK (ceilDiv k tileK) (lt_ceilDiv_mul htk)
 

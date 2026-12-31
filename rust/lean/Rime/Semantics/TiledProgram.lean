@@ -219,20 +219,20 @@ theorem ctaOwnsB_eq_true_iff {V : Type} (op : TiledOp V) (cta : Nat × Nat × Na
     ctaOwnsB op cta buf idx = true ↔ ctaOwns op cta buf idx := by
   rcases cta with ⟨lx, ly, lz⟩
   cases op with
-  | elementwise2d p s o r c tm tn h d =>
+  | elementwise2d _ _ _ _ _ _ _ _ _ =>
     simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-  | rowReduce src o r c tm kind =>
+  | rowReduce _ _ _ _ _ kind =>
     cases kind with
     | sum => simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
     | max => simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-    | rmsNorm w inv e =>
+    | rmsNorm _ inv _ =>
       cases inv with
       | none => simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-      | some ib => simp [ctaOwnsB, ctaOwns, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, and_assoc]
+      | some _ => simp [ctaOwnsB, ctaOwns, Bool.or_eq_true, Bool.and_eq_true, beq_iff_eq, and_assoc]
     | onlineSoftmax => simp [ctaOwnsB, ctaOwns]
-  | gemm2d a b o m n k tm tn tk =>
+  | gemm2d _ _ _ _ _ _ _ _ _ =>
     simp [ctaOwnsB, ctaOwns, Bool.and_eq_true, beq_iff_eq, and_assoc]
-  | asyncCopy s d bs => simp [ctaOwnsB, ctaOwns]
+  | asyncCopy _ _ _ => simp [ctaOwnsB, ctaOwns]
   | barrier => simp [ctaOwnsB, ctaOwns]
 
 /-- Single-CTA memory update reading inputs from `initMem` and updating owned output entries. -/
@@ -295,7 +295,7 @@ private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (op : TiledOp 
           rcases List.mem_cons.mp hmem with rfl | htail
           · exact hc hown
           · exact hex ⟨cta, htail, hown⟩
-        rw [hcb, Bool.false_eq_true, if_neg (by decide), if_neg hex']
+        rw [if_neg (by simp [hcb]), if_neg hex']
 
 /-- Pointwise characterization of `denoteTiledProg`: `(buf, idx)` holds `ctaCompute` iff some
 logical CTA in `[0, gx) × [0, gy) × [0, gz)` owns it, regardless of `gridRemap`! -/
@@ -303,7 +303,7 @@ theorem denoteTiledProg_eval {V : Type} (ops : ValueOps V) (prog : TiledProg V)
     (initMem : TypedMem V) (buf : BufferId) (idx : Nat) :
     denoteTiledProg ops prog initMem buf idx =
       if ∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
-          ctaOwns op (lx, ly, lz) buf idx then
+          ctaOwns prog.op (lx, ly, lz) buf idx then
         ctaCompute ops prog.op initMem buf idx
       else
         initMem buf idx := by

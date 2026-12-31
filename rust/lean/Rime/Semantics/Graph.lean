@@ -244,21 +244,21 @@ theorem evalGraphOp_extensional_builtin {V : Type} (ops : ValueOps V) (op : Grap
     op.Extensional ops := by
   intro env1 env2 idx h
   cases op with
-  | const v => rfl
-  | unary u a => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
-  | binary b x y =>
+  | const _ => rfl
+  | unary _ a => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
+  | binary _ x y =>
     simp [evalGraphOp, h x (by simp [GraphOp.reads]), h y (by simp [GraphOp.reads])]
   | select p x y =>
     simp [evalGraphOp, h p (by simp [GraphOp.reads]), h x (by simp [GraphOp.reads]),
       h y (by simp [GraphOp.reads])]
-  | broadcastRow a c => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
-  | broadcastCol a c => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
+  | broadcastRow a _ => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
+  | broadcastCol a _ => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
   | broadcastScalar a => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
-  | transpose2d a r c => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
-  | reduceRow m a c => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
-  | dot2d a b n k =>
+  | transpose2d a _ _ => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
+  | reduceRow _ a _ => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
+  | dot2d a b _ _ =>
     simp [evalGraphOp, h a (by simp [GraphOp.reads]), h b (by simp [GraphOp.reads])]
-  | rmsNorm a w c e =>
+  | rmsNorm a w _ _ =>
     cases w with
     | none => simp [evalGraphOp, h a (by simp [GraphOp.reads])]
     | some wv =>

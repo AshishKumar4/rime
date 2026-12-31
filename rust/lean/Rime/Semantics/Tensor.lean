@@ -89,8 +89,8 @@ theorem unravel2_ravel2 {n r c : Nat} (hc : c < n) : unravel2 n (ravel2 n r c) =
   have hn : 0 < n := Nat.lt_of_le_of_lt (Nat.zero_le c) hc
   unfold unravel2 ravel2
   ext
-  · simp [Nat.mul_add_div hn, Nat.div_eq_of_lt hc]
-  · simp [Nat.mul_add_mod, Nat.mod_eq_of_lt hc]
+  · rw [Nat.mul_comm r n, Nat.mul_add_div hn, Nat.div_eq_of_lt hc, Nat.add_zero]
+  · rw [Nat.mul_comm r n, Nat.mul_add_mod, Nat.mod_eq_of_lt hc]
 
 theorem ravel2_unravel2 {n idx : Nat} :
     ravel2 n (unravel2 n idx).1 (unravel2 n idx).2 = idx := by
@@ -103,7 +103,7 @@ theorem ravel2_inj {n r1 c1 r2 c2 : Nat} (hc1 : c1 < n) (hc2 : c2 < n)
   have h2 := unravel2_ravel2 (r := r2) hc2
   rw [h] at h1
   rw [h1] at h2
-  exact Prod.mk.inj h2.symm
+  exact Prod.mk.inj h2
 
 /-- Arbitrary-rank row-major linearization. -/
 def ravel : List Nat → List Nat → Nat
@@ -166,7 +166,7 @@ theorem ravel_unravel {shape : List Nat} {idx : Nat} (hidx : idx < shapeSize sha
   induction shape generalizing idx with
   | nil =>
     simp only [shapeSize] at hidx
-    simp only [ravel, unravel]
+    simp only [ravel]
     omega
   | cons d ds ih =>
     simp only [shapeSize] at hidx
@@ -258,8 +258,7 @@ theorem swizzle2d_bounds {gx gy grp rx ry : Nat} (hrx : rx < gx) (hry : ry < gy)
   unfold swizzle2d
   split_ifs with h
   · exact ⟨hrx, hry⟩
-  · push_neg at h
-    rcases h with ⟨hgx, hgy, hgrp⟩
+  · have ⟨hgx, hgy, hgrp⟩ : 1 < gx ∧ 1 < gy ∧ 1 < grp := by omega
     have hlin : ry * gx + rx < gx * gy := by
       have := ravel2_lt hry hrx
       simpa [ravel2, Nat.mul_comm] using this
@@ -274,18 +273,20 @@ theorem swizzle2d_bounds {gx gy grp rx ry : Nat} (hrx : rx < gx) (hry : ry < gy)
       omega
     have hpw_le : panelW ≤ gx - panelX0 := Nat.min_le_left _ _
     have hrem_lt : rem < panelW * gy := rem_lt_panelW_mul_gy hlin (by omega) (by omega)
+    dsimp only
     constructor
     · have hmod : rem % panelW < panelW := Nat.mod_lt rem hpw_pos
+      show panelX0 + rem % panelW < gx
       omega
-    · exact (Nat.div_lt_iff_lt_mul hpw_pos).mpr (by simpa [Nat.mul_comm] using hrem_lt)
+    · show rem / panelW < gy
+      exact (Nat.div_lt_iff_lt_mul hpw_pos).mpr (by rw [Nat.mul_comm gy panelW]; exact hrem_lt)
 
 theorem unswizzle2d_bounds {gx gy grp lx ly : Nat} (hlx : lx < gx) (hly : ly < gy) :
     (unswizzle2d gx gy grp lx ly).1 < gx ∧ (unswizzle2d gx gy grp lx ly).2 < gy := by
   unfold unswizzle2d
   split_ifs with h
   · exact ⟨hlx, hly⟩
-  · push_neg at h
-    rcases h with ⟨hgx, hgy, hgrp⟩
+  · have ⟨hgx, hgy, hgrp⟩ : 1 < gx ∧ 1 < gy ∧ 1 < grp := by omega
     set panel := lx / grp
     set panelX0 := panel * grp
     set panelW := min (gx - panelX0) grp
@@ -310,17 +311,19 @@ theorem unswizzle2d_bounds {gx gy grp lx ly : Nat} (hlx : lx < gx) (hly : ly < g
         show panel * (grp * gy) = (panel * grp) * gy
         ring
       omega
+    dsimp only
     constructor
-    · exact Nat.mod_lt linear (by omega)
-    · exact (Nat.div_lt_iff_lt_mul (by omega)).mpr (by simpa [Nat.mul_comm] using hlin_lt)
+    · show linear % gx < gx
+      exact Nat.mod_lt linear (by omega)
+    · show linear / gx < gy
+      exact (Nat.div_lt_iff_lt_mul (by omega)).mpr (by rw [Nat.mul_comm gy gx]; exact hlin_lt)
 
 theorem unswizzle2d_swizzle2d {gx gy grp rx ry : Nat} (hrx : rx < gx) (hry : ry < gy) :
     unswizzle2d gx gy grp (swizzle2d gx gy grp rx ry).1 (swizzle2d gx gy grp rx ry).2 = (rx, ry) := by
   unfold swizzle2d unswizzle2d
   split_ifs with h
   · rfl
-  · push_neg at h
-    rcases h with ⟨hgx, hgy, hgrp⟩
+  · have ⟨hgx, hgy, hgrp⟩ : 1 < gx ∧ 1 < gy ∧ 1 < grp := by omega
     have hlin : ry * gx + rx < gx * gy := by
       have := ravel2_lt hry hrx
       simpa [ravel2, Nat.mul_comm] using this
@@ -360,8 +363,7 @@ theorem swizzle2d_unswizzle2d {gx gy grp lx ly : Nat} (hlx : lx < gx) (hly : ly 
   unfold swizzle2d unswizzle2d
   split_ifs with h
   · rfl
-  · push_neg at h
-    rcases h with ⟨hgx, hgy, hgrp⟩
+  · have ⟨hgx, hgy, hgrp⟩ : 1 < gx ∧ 1 < gy ∧ 1 < grp := by omega
     set panel := lx / grp
     set panelX0 := panel * grp
     set panelW := min (gx - panelX0) grp
