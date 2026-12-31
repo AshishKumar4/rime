@@ -133,6 +133,22 @@ impl Kernel {
     pub fn allows_alias(&self, write: usize, read: usize) -> bool {
         self.updates.contains(&(write, read)) || self.optional_updates.contains(&(write, read))
     }
+
+    /// Empty non-fence [`Kernel`] metadata record (used by dry-run tile-loop proposal boundaries
+    /// and activation-planner tests without compiling PTX).
+    pub(crate) fn empty(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            launches: Vec::new(),
+            scratch: Vec::new(),
+            products: 0.0,
+            turns: 0.0,
+            cost: KernelCost::default(),
+            updates: Vec::new(),
+            optional_updates: Vec::new(),
+            fill_inputs: Vec::new(),
+        }
+    }
 }
 
 /// A kernel's code as a device loads it: the PTX of one entry, which the driver compiles for the device it finds, and the
