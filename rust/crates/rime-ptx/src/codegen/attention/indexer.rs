@@ -2185,7 +2185,7 @@ fn build_blackwell_tcgen05_indexer_kernel(
     // Free TMEM cleanly after all 4 consumer warps have drained every chunk, then store scaled/masked output.
     body.extend([
         "tcgen05.fence::before_thread_sync;".into(),
-        "bar.sync 1, 128;".into(),
+        "barrier.sync 1, 128;".into(),
         "@!%p_alloc bra L_TMEM_FREED;".into(),
         format!("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %r_tmem, {};", lay.tmem_columns),
         "L_TMEM_FREED:".into(),
@@ -2242,7 +2242,7 @@ fn build_blackwell_tcgen05_indexer_kernel(
     }
     body.push("L_CONS_EXIT:".into());
     if spec.uses_pdl {
-        body.extend(["bar.sync 1, 128;".into(), "griddepcontrol.launch_dependents;".into()]);
+        body.extend(["barrier.sync 1, 128;".into(), "griddepcontrol.launch_dependents;".into()]);
     }
     body.push("ret;".into());
     if spec.live.is_some() {
@@ -2493,7 +2493,7 @@ fn build_hopper_wgmma_indexer_kernel(
         body.push(format!("L_HR_DONE_{r_half}:"));
     }
     if spec.uses_pdl {
-        body.extend([format!("bar.sync 1, {};", 128 * consumers), "griddepcontrol.launch_dependents;".into()]);
+        body.extend([format!("barrier.sync 1, {};", 128 * consumers), "griddepcontrol.launch_dependents;".into()]);
     }
     body.push("ret;".into());
     if spec.live.is_some() {

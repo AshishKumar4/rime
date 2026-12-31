@@ -278,6 +278,7 @@ spelled! {
         AbsS32 = "abs.s32",
         AbsS64 = "abs.s64",
         AddF32 = "add.f32",
+        AddF32x2 = "add.rn.f32x2",
         AddF64 = "add.f64",
         AddU32 = "add.u32",
         AddU64 = "add.u64",
@@ -350,6 +351,7 @@ spelled! {
         Ex2FtzF32 = "ex2.approx.ftz.f32",
         FmaBf16x2 = "fma.rn.bf16x2",
         FmaF32 = "fma.rn.f32",
+        FmaF32x2 = "fma.rn.f32x2",
         FmaF64 = "fma.rn.f64",
         Lg2F32 = "lg2.approx.f32",
         Lg2FtzF32 = "lg2.approx.ftz.f32",
@@ -383,6 +385,7 @@ spelled! {
         MulLoU32 = "mul.lo.u32",
         MulLoU64 = "mul.lo.u64",
         MulRnF32 = "mul.rn.f32",
+        MulRnF32x2 = "mul.rn.f32x2",
         MulWideU32 = "mul.wide.u32",
         NegF32 = "neg.f32",
         NegF64 = "neg.f64",
@@ -555,6 +558,7 @@ impl ScalarOp {
             | Self::TruncF64 => 1,
             Self::FmaBf16x2
             | Self::FmaF32
+            | Self::FmaF32x2
             | Self::FmaF64
             | Self::MadLoU32
             | Self::MadLoU64
@@ -755,6 +759,7 @@ impl ScalarOp {
             | Self::XorB32 => 32,
             Self::AbsF64
             | Self::AbsS64
+            | Self::AddF32x2
             | Self::AddF64
             | Self::AddU64
             | Self::AndB64
@@ -776,6 +781,7 @@ impl ScalarOp {
             | Self::DivS64
             | Self::DivU64
             | Self::FloorF64
+            | Self::FmaF32x2
             | Self::FmaF64
             | Self::MadLoU64
             | Self::MadWideU32
@@ -788,6 +794,7 @@ impl ScalarOp {
             | Self::MulF64
             | Self::MulHiU64
             | Self::MulLoU64
+            | Self::MulRnF32x2
             | Self::MulWideU32
             | Self::NegF64
             | Self::NegS64
