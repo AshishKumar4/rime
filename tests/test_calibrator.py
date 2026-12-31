@@ -121,6 +121,19 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     )
     assert nameless["total"] == pytest.approx(expected_0)
     assert nameless["launch_inputs"][0]["work"] is work
+    # A cluster can occupy fewer slots than the full set of resident CTAs.
+    # Replaying the result must preserve both the analytic price and the rank features.
+    clustered = rime.facts_quote_emitted(
+        [dict(nameless["launch_inputs"][0], wave_slots=132)], b200, family="gemm", by_kernel=False
+    )
+    assert clustered["total"] > nameless["total"]
+    replay = rime.facts_quote_emitted(clustered["launch_inputs"], b200, family="gemm", by_kernel=False)
+    assert replay["total"] == clustered["total"]
+    assert replay["calibrated"] == clustered["calibrated"]
+    launch = clustered["launch_inputs"]
+    floor, _ = rime.facts_extract_residual_features("b200", launch)
+    full, _ = rime.facts_extract_residual_features("b200", nameless["launch_inputs"])
+    assert floor > full
     assert "by_kernel" not in nameless and "per_kernel" not in nameless
     ordered = rime.facts_quote_emitted(launches, b200, by_kernel=False, per_kernel=True)
     assert "by_kernel" not in ordered

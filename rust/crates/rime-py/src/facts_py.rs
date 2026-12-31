@@ -2535,6 +2535,23 @@ impl PyResidualCalibrator {
     }
 }
 
+// Emitted launches and the fitted features must carry the same residency,
+// register and cluster constraints through a Python round trip.
+fn launch_geometry_fields(item: &Bound<'_, PyAny>) -> PyResult<(f64, Option<u64>, Option<u64>)> {
+    let live = read_optional_field(item, "live")?
+        .map(|v| v.extract::<Vec<i64>>())
+        .transpose()?
+        .and_then(|values| values.into_iter().max());
+    let regs = if let Some(count) = live {
+        count as f64
+    } else {
+        read_optional_field(item, "live_regs")?.map(|v| v.extract()).transpose()?.unwrap_or(0.0)
+    };
+    let shared = read_optional_field(item, "shared_bytes_cta")?.map(|v| v.extract()).transpose()?;
+    let slots = read_optional_field(item, "wave_slots")?.map(|v| v.extract()).transpose()?;
+    Ok((regs, shared, slots))
+}
+
 /// Launches as a planner states them (`LaunchFeatureDict`: work, programs, residency, warps, and optional live
 /// registers and shared bytes a CTA), each read into Rime's `LaunchFeatureInput`.
 fn launch_inputs(launches: &Bound<'_, PyAny>) -> PyResult<Vec<LaunchFeatureInput>> {
@@ -2545,40 +2562,15 @@ fn launch_inputs(launches: &Bound<'_, PyAny>) -> PyResult<Vec<LaunchFeatureInput
         let programs: u64 = read_named_field(&item, "programs")?;
         let resident: u64 = read_named_field(&item, "resident")?;
         let warps: f64 = read_named_field(&item, "warps")?;
-        let live_regs: f64 = if let Ok(d) = item.downcast::<PyDict>() {
-            match d.get_item("live_regs")? {
-                Some(v) if !v.is_none() => v.extract()?,
-                _ => 0.0,
-            }
-        } else {
-            item.getattr("live_regs")
-                .ok()
-                .filter(|v| !v.is_none())
-                .map(|v| v.extract())
-                .transpose()?
-                .unwrap_or(0.0)
-        };
-        let shared_bytes_cta: u64 = if let Ok(d) = item.downcast::<PyDict>() {
-            match d.get_item("shared_bytes_cta")? {
-                Some(v) if !v.is_none() => v.extract()?,
-                _ => 0,
-            }
-        } else {
-            item.getattr("shared_bytes_cta")
-                .ok()
-                .filter(|v| !v.is_none())
-                .map(|v| v.extract())
-                .transpose()?
-                .unwrap_or(0)
-        };
+        let (live_regs, shared_bytes_cta, wave_slots) = launch_geometry_fields(&item)?;
         parsed.push(LaunchFeatureInput {
             work: work.inner.clone(),
             programs,
             resident,
             warps,
             live_regs,
-            shared_bytes_cta,
-            wave_slots: None,
+            shared_bytes_cta: shared_bytes_cta.unwrap_or_default(),
+            wave_slots,
         });
     }
     Ok(parsed)
@@ -2695,6 +2687,7 @@ fn facts_quote_emitted<'py>(
         warps: f64,
         live_regs: f64,
         shared_bytes_cta: Option<u64>,
+        wave_slots: Option<u64>,
     }
     impl rime_facts::gbdt::LaunchFeatureView for ParsedEmitted {
         fn as_feature_ref(&self) -> rime_facts::gbdt::LaunchFeatureRef<'_> {
@@ -2705,7 +2698,7 @@ fn facts_quote_emitted<'py>(
                 warps: self.warps,
                 live_regs: self.live_regs,
                 shared_bytes_cta: self.shared_bytes_cta.unwrap_or(0),
-                wave_slots: None,
+                wave_slots: self.wave_slots,
             }
         }
     }
@@ -2726,19 +2719,7 @@ fn facts_quote_emitted<'py>(
         let programs: i64 = read_named_field(&item, "programs")?;
         let resident: i64 = read_named_field(&item, "resident")?;
         let warps: f64 = read_named_field(&item, "warps")?;
-        let live_regs: f64 = if let Some(live_obj) = read_optional_field(&item, "live")? {
-            let live: Vec<i64> = live_obj.extract()?;
-            live.into_iter().max().map(|m| m as f64).unwrap_or(0.0)
-        } else if let Some(lr_obj) = read_optional_field(&item, "live_regs")? {
-            lr_obj.extract()?
-        } else {
-            0.0
-        };
-        let shared_bytes_cta: Option<u64> =
-            match read_optional_field(&item, "shared_bytes_cta")? {
-                Some(v) => Some(v.extract()?),
-                None => None,
-            };
+        let (live_regs, shared_bytes_cta, wave_slots) = launch_geometry_fields(&item)?;
         parsed.push(ParsedEmitted {
             name,
             work_obj,
@@ -2747,6 +2728,7 @@ fn facts_quote_emitted<'py>(
             warps,
             live_regs,
             shared_bytes_cta,
+            wave_slots,
         });
     }
 
@@ -2769,6 +2751,9 @@ fn facts_quote_emitted<'py>(
         d.set_item("live_regs", entry.live_regs)?;
         if let Some(sb) = entry.shared_bytes_cta {
             d.set_item("shared_bytes_cta", sb)?;
+        }
+        if let Some(slots) = entry.wave_slots {
+            d.set_item("wave_slots", slots)?;
         }
         py_inputs.append(d)?;
     }

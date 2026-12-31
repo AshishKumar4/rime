@@ -16,14 +16,8 @@ import numpy as np
 
 import rime
 
-# Device kinds by the SKU the calibration names them, the more specific first.
-SKUS = (("GH200", "gh200"), ("H100", "h100"), ("B300", "b300"), ("B200", "b200"), ("A100-SXM4-80GB", "a100-80"),
-        ("A100", "a100-40"), ("RTX PRO 6000", "rtxpro6000"))
-
-
-# The within-group pairwise ranking loss's weight that is shipped; the others are fitted beside it
-# to show what it does.
-SHIPPED = {"gbdt_ranking_weight": 1.0}
+# Report the ranking loss beside its regression-only control on identical held-out groups.
+RANKED_OPTIONS = {"gbdt_ranking_weight": 1.0}
 
 # The kernel families the calibration and Rime's planners name, of those the receipts do.
 FAMILIES = {"gemm_tcgen05": "gemm", "gemm_wgmma": "gemm", "attention": "attention", "recurrence": "recurrence",
@@ -31,7 +25,10 @@ FAMILIES = {"gemm_tcgen05": "gemm", "gemm_wgmma": "gemm", "attention": "attentio
 
 
 def sku_of(kind):
-    return next(sku for name, sku in SKUS if name in kind)
+    sku = rime.facts_sku_of(kind, pinned_only=True)
+    if sku is None:
+        raise ValueError(f"No pinned hardware facts for {kind!r}")
+    return sku
 
 
 def analytic(row):
@@ -62,10 +59,11 @@ def observation(row):
         "programs": max(1, launch.get("programs") or 1),
         "resident": max(1, launch.get("resident") or 1),
         "warps": float(launch.get("warps") or 1),
-        "live_regs": 0.0,
+        "live_regs": launch.get("live_regs", 0.0),
+        "wave_slots": launch.get("wave_slots"),
         "shared_bytes_cta": int(launch.get("shared_bytes_cta") or 0),
     } for launch in row["launches"]]
-    physics, features = rime.facts_extract_residual_features(sku, launches, base, None)
+    physics, features = rime.facts_extract_residual_features(sku, launches, base, row.get("sm_clock_mhz"))
     return {"sku": sku, "family": family, "physics_seconds": base or physics,
             "observed_seconds": row["measured_us"] * 1e-6, "features": features, "base_is_rime": base is not None,
             "group_id": row["group"], "floor": physics}
@@ -131,22 +129,21 @@ def main(rows_path, out_path):
     print("model | groups | Spearman | top-1 regret | top-1 regret P95")
     groups, rho, regret, tail = ranking(priced, [obs["physics_seconds"] for obs in priced])
     print(f"analytic | {groups} | {rho:.3f} | {regret:.3f} | {tail:.3f}")
-    for weight in 0.0, 1.0, 4.0:
+    examples = [fields(obs) for obs in observations]
+    held_out = {}
+    for weight in dict.fromkeys((0.0, RANKED_OPTIONS["gbdt_ranking_weight"], 4.0)):
         options = {"gbdt_ranking_weight": weight}
-        report, estimates = rime.ResidualCalibrator.cross_validate([fields(obs) for obs in observations], None, **options)
+        report, estimates = rime.ResidualCalibrator.cross_validate(examples, None, **options)
         # As Rime quotes: never less than the physics bound.
         quoted = [max(estimate.mu_seconds, obs["floor"])
                   for obs, estimate in zip(observations, estimates, strict=True) if obs["base_is_rime"]]
+        held_out[weight] = quoted
         groups, rho, regret, tail = ranking(priced, quoted)
         print(f"calibrated, ranking weight {weight} | {groups} | {rho:.3f} | {regret:.3f} | {tail:.3f}"
               f" (MAPE {report.mape:.3f}, log RMSE {report.log_rmse:.3f})")
-    print(f"shipped: {SHIPPED}")
-    calibrator = rime.ResidualCalibrator.fit([fields(obs) for obs in observations], **SHIPPED)
-    # Per family, held out with the shipped options: where the learnt residual is active, and where only the
-    # family's and SKU's bias moves the analytic price.
-    report, estimates = rime.ResidualCalibrator.cross_validate([fields(obs) for obs in observations], None, **SHIPPED)
-    quoted = [max(estimate.mu_seconds, obs["floor"]) for obs, estimate in zip(observations, estimates, strict=True)
-              if obs["base_is_rime"]]
+    print(f"fitting: {RANKED_OPTIONS}")
+    calibrator = rime.ResidualCalibrator.fit(examples, **RANKED_OPTIONS)
+    quoted = held_out[RANKED_OPTIONS["gbdt_ranking_weight"]]
     print("family | SKUs with the learnt residual | groups | analytic Spearman / regret | quoted Spearman / regret")
     for family in sorted({obs["family"] for obs in priced}):
         skus = sorted({obs["sku"] for obs in priced if obs["family"] == family})

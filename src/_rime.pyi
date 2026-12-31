@@ -673,6 +673,7 @@ class LaunchFeatureDict(TypedDict):
     warps: float
     live_regs: NotRequired[float]
     shared_bytes_cta: NotRequired[int]
+    wave_slots: NotRequired[int]
 
 class QuoteEmittedBaseDict(TypedDict):
     total: float

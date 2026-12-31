@@ -2265,7 +2265,7 @@ fn gemm_work_slices(
         }
     };
     let bw_a_peers = i64::from(plan.blackwell_a_mcast_peers());
-    let (tiles_m, tiles_n, depth, operands, result) = match req.kind {
+    let (tiles_m, tiles_n, depth, [unique_a, unique_b], result) = match req.kind {
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm => {
             let groups = product_groups(req);
             let tm = i64::try_from(grouped_m_tiles(req, plan.tile_m)).ok()?;
@@ -2276,8 +2276,10 @@ fn gemm_work_slices(
                     .saturating_mul(plan.blackwell_a_mcast_peers()),
             );
             let d = tiles(req.k, plan.tile_k) * i64::from(plan.tile_k);
-            let ops = f64::from(req.m) * a_row(req.k)?
-                + f64::from(groups) * f64::from(req.n) * b_row(req.k)?;
+            let ops = [
+                f64::from(req.m) * a_row(req.k)?,
+                f64::from(groups) * f64::from(req.n) * b_row(req.k)?,
+            ];
             let out_n = if req.epilogue.is_gated_packed() { req.n / 2 } else { req.n };
             let res = f64::from(req.m) * output_row_bytes(req.output_dtype, out_n);
             (tm, tn, d, ops, res)
@@ -2289,9 +2291,9 @@ fn gemm_work_slices(
             let tn = tiles(req.k, plan.tile_n);
             let d = tiles(m_per_g, plan.tile_k) * i64::from(plan.tile_k);
             let ops = if bs_in {
-                (f64::from(req.n) + f64::from(req.k)) * block_scaled_row_bytes(req.dtype, req.m)
+                [req.n, req.k].map(|cols| f64::from(cols) * block_scaled_row_bytes(req.dtype, req.m))
             } else {
-                f64::from(req.m) * (row(reads.a, req.n)? + b_row(req.k)?)
+                [f64::from(req.m) * row(reads.a, req.n)?, f64::from(req.m) * b_row(req.k)?]
             };
             let res = f64::from(req.groups.max(1))
                 * f64::from(req.n)
@@ -2374,7 +2376,9 @@ fn gemm_work_slices(
             steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?,
         ),
     };
-    let operands = operands * slice_ops_mult;
+    let unique_a = unique_a * slice_ops_mult;
+    let unique_b = unique_b * slice_ops_mult;
+    let operands = unique_a + unique_b;
     let a_lying = a_lying * slice_ops_mult;
     let b_lying = b_lying * slice_ops_mult;
     let sf_smem = if bs_in && !tcgen05_wasa {
@@ -3066,13 +3070,24 @@ fn gemm_work_slices(
     {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
     }
+    let device_bytes = operands + result + aggregate_side_bytes as f64;
+    let l2_bytes = a_lying + b_lying + result + extra_l2_bytes;
+    // Hopper's L2 request coalescer can combine simultaneous reads of a TMA
+    // tile. The analytic traffic and ranker features still count all requests.
+    // Only the slice bandwidth floor uses the distinct operand volume.
+    let compulsory_l2_bytes = if family == NvidiaIsaFamily::HopperWgmmaTma
+        && (plan.uses_tma || plan.b_uses_tma)
+    {
+        let a_required = if plan.uses_tma { a_lying.min(unique_a) } else { a_lying };
+        let b_required = if plan.b_uses_tma { b_lying.min(unique_b) } else { b_lying };
+        a_required + b_required + result + extra_l2_bytes
+    } else {
+        0.0
+    };
     Some(Work {
-        device_bytes: operands + result + aggregate_side_bytes as f64,
-        l2_bytes: a_lying + b_lying + result + extra_l2_bytes,
-        // Concrete tiled GEMM launches physically fetch every CTA's tiles across L2 (multicast
-        // reuse is already divided out of `a_lying`/`b_lying`), so keep `compulsory_l2_bytes`
-        // unset (`0.0` -> `compulsory_l2() == l2_bytes`) uniformly for both `quote` and `rank_key`.
-        compulsory_l2_bytes: 0.0,
+        device_bytes,
+        l2_bytes,
+        compulsory_l2_bytes,
         // `mem.l1BytesPerCycle` (128 B/clk/SM) is the unidirectional LSU SMEM port rate
         // that the shipped GBDT and `staged` counts were calibrated against; raw-slot
         // settle (`moved`) pays two extra LSU transfers (`ld` + `st`), and direct
@@ -3817,6 +3832,7 @@ fn product_price_slices<E>(
             extra += f64::from(rows) * f64::from(written) * f64::from(groups) * f64::from(made.dtype.bytes());
         }
     }
+    let original_l2 = work.l2_bytes;
     let reduced = plan.splits > 1 && (req.kind.is_dense() || req.kind.is_tgmm());
     if req.accumulate && (pair || !reduced) {
         extra += output;
@@ -4053,6 +4069,10 @@ fn product_price_slices<E>(
         // narrow tiles that thrash L2/HBM never beat wider operand-reusing tiles on minor wave tails.
         let overflow_frac = (1.0 - l2_cap / work.device_bytes).clamp(0.0, 1.0);
         work.device_bytes += (work.l2_bytes - work.device_bytes) * overflow_frac;
+    }
+    // Split updates, drains and epilogue traffic are not paired operand reads.
+    if work.compulsory_l2_bytes != 0.0 {
+        work.compulsory_l2_bytes += work.l2_bytes - original_l2;
     }
     let wave_slots = blackwell_wave_ctas(plan, facts, geometry.1);
     let seconds = score_launches_with_slots(
@@ -16759,8 +16779,7 @@ mod tests {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
 
-        // 1. F2: GEMM, Attention (fwd + bwd), and multi-pass Rows all set `compulsory_l2_bytes`
-        //    strictly below repeated `l2_bytes` so one unified `quote` prices every family alike.
+        // Keep full request traffic separate from the unavoidable slice demand.
         let gemm_req = GemmPlanRequest {
             output_dtype: GemmOutputDType::Bf16,
             persistent: true,
@@ -16780,6 +16799,13 @@ mod tests {
             gemm_w.device_bytes,
             gemm_w.compulsory_l2()
         );
+
+        let (hopper, _) =
+            derive_gemm_plan_for_layout(gemm_req, h100, (false, 1), GemmReads::NONE).unwrap();
+        let (tma, _) = gemm_launch_geometry(&gemm_req, &hopper, &h100, GemmReads::NONE).unwrap();
+        assert!(hopper.uses_tma && hopper.b_uses_tma);
+        assert!(tma.l2_bytes > tma.device_bytes);
+        assert_eq!(tma.compulsory_l2(), tma.device_bytes);
 
         let attn_fwd_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillForward, dtype: MmaDType::Bf16,
