@@ -1232,7 +1232,7 @@ theorem balancedBandCount_bounds (seq maxRows cpk minBandCtas T totalCopies : �
   omega
 
 /-- Specializes `band_cta_wave_floor` to `balancedBandCount` for arbitrary `cpk > 0`:
-every band launches at least `minBandCtas` logical CTAs (`q * cpk * T`) whenever
+the nominal band width `q * cpk * T` meets `minBandCtas` whenever
 `tiles minBandCtas (cpk * T) ≤ tiles totalCopies cpk`. -/
 theorem balanced_band_cta_wave_floor (seq maxRows cpk minBandCtas T totalCopies : ℕ)
     (hcpk : 0 < cpk) (hT : 0 < T) (hmin : 0 < minBandCtas) (htot : 0 < totalCopies)
@@ -1253,6 +1253,76 @@ theorem balanced_band_cta_wave_floor (seq maxRows cpk minBandCtas T totalCopies 
     min_eq_left hle
   simp only [hcpk_eq, htot_eq, hG_eq, hT_eq, hmin, ↓reduceIte, hmin_eq, hmin_clamp]
   exact band_cta_wave_floor (tiles totalCopies cpk) minBandCtas (cpk * T) _ hcpkT_pos hmin_pos hle
+
+/-- Actual (clipped) copy width of band `b < B` matching `remapBandCpk`'s `actualW`. -/
+def bandActualWidth (totalCopies cpk B b : ℕ) : ℕ :=
+  let kvGroups := tiles totalCopies cpk
+  let q := kvGroups / B
+  let rem := kvGroups % B
+  let hiW := (q + 1) * cpk
+  let loW := q * cpk
+  let hiCopies := rem * hiW
+  let bandStart := if b < rem then b * hiW else hiCopies + (b - rem) * loW
+  let bandW := if b < rem then hiW else loW
+  min (totalCopies - bandStart) bandW
+
+/-- Exact ceiling division for exact multiples (`cpk ∣ totalCopies`, production GQA). -/
+lemma tiles_mul_exact {cpk G : ℕ} (hcpk : 0 < cpk) : tiles (cpk * G) cpk = G := by
+  unfold tiles
+  have h1 : (cpk * G + cpk - 1) / cpk = (cpk * G + (cpk - 1)) / cpk := by omega
+  rw [h1, Nat.mul_add_div hcpk, Nat.div_eq_of_lt (by omega), Nat.add_zero]
+
+/-- When `cpk ∣ totalCopies` (every KV group owns `cpk` complete GQA query copies), no band
+is clipped below `q * cpk` (`bandActualWidth ≥ (tiles totalCopies cpk / B) * cpk`). -/
+theorem balanced_band_actual_width_unclipped (totalCopies cpk B b : ℕ)
+    (hcpk : 0 < cpk) (hB : 0 < B) (hb : b < B) (hdiv : cpk ∣ totalCopies) :
+    (tiles totalCopies cpk / B) * cpk ≤ bandActualWidth totalCopies cpk B b := by
+  rcases hdiv with ⟨G, hG⟩
+  unfold bandActualWidth
+  have htiles : tiles totalCopies cpk = G := by rw [hG]; exact tiles_mul_exact hcpk
+  dsimp only
+  rw [htiles]
+  set q := G / B
+  set rem := G % B
+  set hiW := (q + 1) * cpk
+  set loW := q * cpk
+  set hiCopies := rem * hiW
+  have hsum := band_partition_exact_sum G B hB
+  have htot_eq : hiCopies + (B - rem) * loW = totalCopies := by
+    have h1 : (rem * (q + 1) + (B - rem) * q) * cpk = G * cpk := by rw [hsum]
+    have h2 : hiCopies + (B - rem) * loW = (rem * (q + 1) + (B - rem) * q) * cpk := by
+      dsimp only [hiCopies, hiW, loW]; ring
+    rw [h2, h1, hG, Nat.mul_comm]
+  by_cases hb_hi : b < rem
+  · simp only [hb_hi, ↓reduceIte]
+    have hlo_le_hi : loW ≤ hiW := Nat.mul_le_mul_right cpk (Nat.le_succ q)
+    have hfit : (b + 1) * hiW ≤ hiCopies := Nat.mul_le_mul_right hiW hb_hi
+    have hadd : b * hiW + hiW = (b + 1) * hiW := by ring
+    omega
+  · simp only [hb_hi, ↓reduceIte]
+    have hstep : b - rem + 1 ≤ B - rem := by omega
+    have hfit : (b - rem + 1) * loW ≤ (B - rem) * loW := Nat.mul_le_mul_right loW hstep
+    have hadd : hiCopies + (b - rem) * loW + loW = hiCopies + (b - rem + 1) * loW := by ring
+    omega
+
+/-- Actual per-band CTA wave floor for production GQA (`cpk ∣ totalCopies`): every band `b < B`
+launches at least `minBandCtas` actual CTAs (`bandActualWidth * T`). -/
+theorem balanced_band_actual_cta_wave_floor (seq maxRows cpk minBandCtas T totalCopies b : ℕ)
+    (hcpk : 0 < cpk) (hT : 0 < T) (hmin : 0 < minBandCtas) (htot : 0 < totalCopies)
+    (hdiv : cpk ∣ totalCopies)
+    (hle : tiles minBandCtas (cpk * T) ≤ tiles totalCopies cpk)
+    (hb : b < balancedBandCount seq maxRows cpk minBandCtas T totalCopies) :
+    minBandCtas ≤
+      bandActualWidth totalCopies cpk
+        (balancedBandCount seq maxRows cpk minBandCtas T totalCopies) b * T := by
+  set B := balancedBandCount seq maxRows cpk minBandCtas T totalCopies
+  have hB : 0 < B := (balancedBandCount_bounds seq maxRows cpk minBandCtas T totalCopies).1
+  have hnom := balanced_band_cta_wave_floor seq maxRows cpk minBandCtas T totalCopies hcpk hT hmin htot hle
+  have hact := balanced_band_actual_width_unclipped totalCopies cpk B b hcpk hB hb hdiv
+  have hmul : (tiles totalCopies cpk / B) * cpk * T ≤ bandActualWidth totalCopies cpk B b * T :=
+    Nat.mul_le_mul_right T hact
+  rw [Nat.mul_assoc] at hmul
+  exact le_trans hnom hmul
 
 /-- Unbanded causal tile-outer remap (`l2_band = None` in `surface.rs:1221-1226`), matching `B = 1`. -/
 def remapNoBand (T totalCopies : ℕ) (reverseX : Bool) (lin : ℕ) : ℕ × ℕ :=

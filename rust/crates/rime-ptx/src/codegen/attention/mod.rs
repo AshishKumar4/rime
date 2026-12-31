@@ -15391,29 +15391,32 @@ pub(crate) mod tests {
             // - 1-frag split K-then-V forward at `D=256` (`Sm80` `128x64 st=1` 256t & `Sm86` `64x64 st=1` 128t),
             // - `q_2frag` backward with `output_only: true` (`Sm80` `64x128 D=128 st=2` & `Sm86` `64x64 D=128 st=1`),
             //   verifying both FP64 gradient parity and exact-zero causal row-0 singleton gradients.
+            let causal_fwd_o_ref = |s: usize, hd: usize, sc: f64, q: &[f32], k: &[f32], v: &[f32]| -> Vec<f64> {
+                let mut out = vec![0.0f64; s * hd];
+                for qi in 0..s {
+                    let dots: Vec<f64> = (0..=qi)
+                        .map(|ki| {
+                            (0..hd).map(|c| f64::from(q[qi * hd + c]) * f64::from(k[ki * hd + c])).sum::<f64>() * sc
+                        })
+                        .collect();
+                    let mx = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = dots.iter().map(|&x| (x - mx).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f64>();
+                    for (ki, &e) in exps.iter().enumerate() {
+                        let w = e * inv;
+                        for c in 0..hd {
+                            out[qi * hd + c] += w * f64::from(v[ki * hd + c]);
+                        }
+                    }
+                }
+                out
+            };
             let (s_a, hd_a256) = (128usize, 256usize);
             let q_a256 = hash_bf16(701, s_a * hd_a256, 0.9);
             let k_a256 = hash_bf16(709, s_a * hd_a256, 0.9);
             let v_a256 = hash_bf16(719, s_a * hd_a256, 0.9);
             let sc_a256 = 1.0f64 / (hd_a256 as f64).sqrt();
-            let mut ref_o_a256 = vec![0.0f64; s_a * hd_a256];
-            for qi in 0..s_a {
-                let dots: Vec<f64> = (0..=qi)
-                    .map(|ki| {
-                        (0..hd_a256).map(|c| f64::from(q_a256[qi * hd_a256 + c]) * f64::from(k_a256[ki * hd_a256 + c])).sum::<f64>()
-                            * sc_a256
-                    })
-                    .collect();
-                let mx = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let exps: Vec<f64> = dots.iter().map(|&s| (s - mx).exp()).collect();
-                let inv = 1.0 / exps.iter().sum::<f64>();
-                for (ki, &e) in exps.iter().enumerate() {
-                    let w = e * inv;
-                    for c in 0..hd_a256 {
-                        ref_o_a256[qi * hd_a256 + c] += w * f64::from(v_a256[ki * hd_a256 + c]);
-                    }
-                }
-            }
+            let ref_o_a256 = causal_fwd_o_ref(s_a, hd_a256, sc_a256, &q_a256, &k_a256, &v_a256);
             for (tag, sm, bq, bkv, want_t) in [
                 ("sm80_d256_128x96", TargetSm::Sm80, 128u32, 96u32, 256u32),
                 ("sm86_d256_64x64", TargetSm::Sm86, 64, 64, 128),
@@ -15544,6 +15547,15 @@ pub(crate) mod tests {
                     vec![0xFFu8; s_ab * hd_ab * 2], nan_bytes(s_ab), vec![0u8; s_ab * 4],
                 ],
             );
+            let ref_o_ab = causal_fwd_o_ref(s_ab, hd_ab, sc_ab, &q_ab, &k_ab, &v_ab);
+            let got_o_f128 = read_bf16s(&res_f128.buffers[3]);
+            for i in 0..ref_o_ab.len() {
+                assert!(
+                    got_o_f128[i].is_finite() && (f64::from(got_o_f128[i]) - ref_o_ab[i]).abs() < 3.5e-2,
+                    "sm86_split_kv_64x64_d128 O[{i}] got={} ref={}",
+                    got_o_f128[i], ref_o_ab[i],
+                );
+            }
             let got_lse_f128 = read_f32s(&res_f128.buffers[4]);
             for i in 0..s_ab {
                 assert!(
@@ -15552,6 +15564,54 @@ pub(crate) mod tests {
                     got_lse_f128[i], ref_lse_ab[i],
                 );
             }
+
+            // Blackwell `Rounds` crossing witness: identical base-2 offsets `-1.25` in columns 0..4 with
+            // `peak = 0` and `Rounds::of(1.18915)` (`2^-1.25 * 1.18915 ≈ 0.499976 < 0.5`, whereas the cubic
+            // FMA approximation yields `0.500033 -> 1`). Rounded probabilities must preserve uniform `MUFU.EX2`
+            // across all 4 columns (`blackwell_fma_ex2_cols == 0`), keeping `O[0, 0..4] == 0.0` and `O[0, 4] > 0`.
+            let sp_rnd = mk_c7(
+                "rime_c7_sm103_rounds_ex2_crossing".into(),
+                AttentionDirection::Forward,
+                (128, 64, 64, 2),
+                false,
+                AttentionMask::Full,
+                false,
+                AttentionSurface { rounds: Some(Rounds::of(1.18915)), ..surf7 },
+            );
+            assert_eq!(surface::blackwell_fma_ex2_cols(&sp_rnd), 0, "Rounds must disable FMA cubic exp2");
+            let k_rnd = emit_attention_ptx(&sp_rnd).unwrap();
+            let mut q_rnd = vec![0.0f32; 128 * 64];
+            let mut k_buf_rnd = vec![0.0f32; 64 * 64];
+            let mut v_buf_rnd = vec![0.0f32; 64 * 64];
+            q_rnd[0] = 1.0;
+            for c in 0..4 {
+                k_buf_rnd[c * 64] = -1.25;
+                v_buf_rnd[c * 64 + c] = 1.0;
+            }
+            k_buf_rnd[4 * 64] = 0.0;
+            v_buf_rnd[4 * 64 + 4] = 1.0;
+            for c in 5..64 {
+                k_buf_rnd[c * 64] = -64.0;
+            }
+            let res_rnd = run_ptx_grid_3d(
+                &k_rnd.ptx_text,
+                [1, 1, 1],
+                k_rnd.threads_per_block,
+                k_rnd.smem_bytes,
+                &[
+                    ("tmap_q", ParamVal::Tma4d { buf: 0, batches: 1, rows: 128, heads: 1, cols: 64, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                    ("tmap_k", ParamVal::Tma4d { buf: 1, batches: 1, rows: 64, heads: 1, cols: 64, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                    ("tmap_v", ParamVal::Tma4d { buf: 2, batches: 1, rows: 64, heads: 1, cols: 64, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                    ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("seq_q", ParamVal::U32(128)), ("seq_kv", ParamVal::U32(64)), ("scale_log2e", ParamVal::F32(1.0)),
+                ],
+                vec![bf16_bytes(&q_rnd), bf16_bytes(&k_buf_rnd), bf16_bytes(&v_buf_rnd), nan_bytes(128 * 64), nan_bytes(128), nan_bytes(128)],
+            );
+            let got_o_rnd = read_f32s(&res_rnd.buffers[3]);
+            for c in 0..4 {
+                assert_eq!(got_o_rnd[c], 0.0, "Rounds crossing col {c} must round to 0 under uniform MUFU.EX2");
+            }
+            assert!(got_o_rnd[4] > 0.25, "Rounds crossing peak col 4 must stay nonzero, got {}", got_o_rnd[4]);
             let hd_a64 = 64usize;
             let (q_a64, k_a64, v_a64, do_a64) = (
                 hash_bf16(757, s_ab * hd_a64, 0.9), hash_bf16(761, s_ab * hd_a64, 0.9),

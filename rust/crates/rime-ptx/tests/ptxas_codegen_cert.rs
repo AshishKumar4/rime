@@ -1847,21 +1847,21 @@ ptxas: &Path, version: Version) -> Report {
                 // Blackwell forward of one softmax warpgroup (192t) and two (384t), alone and in pairs,
                 // 4-WG `Tcgen05KeysFirst` backward (`64x128` 512t `D=64/128`, `softcap`, `gqa_splits=4`), and
                 // 3-WG warp-specialized `pair_bwd` (`384t/CTA`, `D=256 st=1` & `D=128 st=2`).
-                for (tag, dir, (bq, bkv, hd, st), pair, softcap, gqa_splits, want_t) in [
-                    ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, 0u32, 192u32),
-                    ("fwd_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 384),
-                    ("fwd_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 384),
-                    ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 192),
-                    ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 384),
-                    ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 384),
-                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
-                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
-                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
-                    ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, 0, 384),
-                    ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, 0, 384),
-                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, false, 0, 384),
-                    ("bwd_pk64_fused_d128_st3", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), true, false, 0, 512),
-                    ("bwd_pk64_fused_d128_st2", AttentionDirection::BackwardDkvDq, (64, 128, 128, 2), true, false, 0, 512),
+                for (tag, dir, (bq, bkv, hd, st), pair, separate_dq, softcap, gqa_splits, want_t) in [
+                    ("fwd_128x128_d128", AttentionDirection::Forward, (128, 128, 128, 3), false, false, false, 0u32, 192u32),
+                    ("fwd_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, false, 0, 384),
+                    ("fwd_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, false, 0, 384),
+                    ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, false, 0, 192),
+                    ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, false, 0, 384),
+                    ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, false, 0, 384),
+                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, false, 0, 512),
+                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, false, 0, 512),
+                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, true, 4, 512),
+                    ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, false, 0, 384),
+                    ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, false, 0, 384),
+                    ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, true, false, 0, 384),
+                    ("bwd_pk64_fused_d128_st3", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), true, false, false, 0, 512),
+                    ("bwd_pk64_fused_d128_st2", AttentionDirection::BackwardDkvDq, (64, 128, 128, 2), true, false, false, 0, 512),
                 ] {
                     let lbl = format!("attn_{tag}_sm100a");
                     let sp = AttentionCodegenSpec {
@@ -1879,7 +1879,7 @@ ptxas: &Path, version: Version) -> Report {
                             layout: AttentionLayout::Bshd,
                             heads: 32,
                             narrow_output: dir == AttentionDirection::Forward,
-                            separate_dq: dir != AttentionDirection::Forward && pair && bq == 64 && !tag.contains("fused"),
+                            separate_dq,
                             output_only: dir != AttentionDirection::Forward,
                             gqa_splits,
                             ..AttentionSurface::default()

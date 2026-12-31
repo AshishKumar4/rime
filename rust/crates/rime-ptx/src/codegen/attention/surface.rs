@@ -3718,14 +3718,17 @@ pub(super) fn carried_alpha(spec: &AttentionCodegenSpec, slot: &str) -> Option<S
 
 /// Number of columns per 4-element group offloaded from `MUFU.EX2` onto the concurrent FP32 FMA pipe
 /// via zero-`F2I` magic-add range reduction + centered `[-0.5, 0.5]` minimax cubic (`max rel err 1.56e-4`,
-/// `2^0 = 1.0` exact, `<= -127 -> 0.0`). Active only on Blackwell fast defaults (`!accurate`, `Bf16|F16`).
+/// `2^0 = 1.0` exact, `<= -127 -> 0.0`). Active only on Blackwell fast defaults without integer probability
+/// rounding (`!accurate && !has_rounds`, `Bf16|F16`), preserving uniform `MUFU.EX2` rounding boundaries.
 pub(crate) const fn blackwell_fma_ex2_cols_cfg(
     target_sm: rime_facts::TargetSm,
     dtype: crate::codegen::ir::MmaDType,
     accurate: bool,
+    has_rounds: bool,
     max_dim: u32,
 ) -> u32 {
     if accurate
+        || has_rounds
         || !matches!(dtype, crate::codegen::ir::MmaDType::Bf16 | crate::codegen::ir::MmaDType::F16)
         || !matches!(target_sm, rime_facts::TargetSm::Sm100a | rime_facts::TargetSm::Sm103a)
     {
@@ -3745,6 +3748,7 @@ pub(super) fn blackwell_fma_ex2_cols(spec: &AttentionCodegenSpec) -> u32 {
         spec.target_sm,
         spec.dtype,
         spec.surface.accurate,
+        spec.surface.rounds.is_some(),
         spec.head_dim.max(spec.value_dim),
     )
 }

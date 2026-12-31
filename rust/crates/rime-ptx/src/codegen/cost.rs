@@ -6524,6 +6524,7 @@ fn attention_work_with_grid_waves(
         facts.target_sm,
         req.dtype,
         req.accurate,
+        surface.has_rounds,
         req.head_dim.max(req.value_dim),
     );
     let mufu_frac = f64::from(4 - fma_ex2) / 4.0;
@@ -7154,6 +7155,7 @@ fn backward_attention_work_with_grid_waves(
             target_sm,
             req.dtype,
             req.accurate,
+            false,
             req.head_dim.max(req.value_dim),
         )
     } else {
