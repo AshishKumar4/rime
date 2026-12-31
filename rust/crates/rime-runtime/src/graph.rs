@@ -536,10 +536,14 @@ pub(crate) struct Run {
     pieces: Vec<Piece>,
     bridge: Option<Bridge>,
     cancel: Option<Cancellation>,
-    /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after them as
-    /// what NCCL keeps for them may be theirs.
+    /// The graphs NCCL and stream-captured externals made that its own hold copies of, in loops
+    /// written out, gone after them as what NCCL keeps for them may be theirs.
     #[expect(dead_code, reason = "held, for its drop")]
     captured: Vec<Captured>,
+    /// Retained after `executables` and `captured` drop so device resources owned by any
+    /// stream-captured external callback closure outlive the built `CUgraphExec`.
+    #[expect(dead_code, reason = "held, for its drop")]
+    captured_callbacks: Vec<ExternalCall>,
     // Destroy both the executable and all of NCCL's captures first.
     _windows: Vec<Window>,
 }
@@ -1151,16 +1155,12 @@ impl Graph {
         Ok(())
     }
 
-    /// All of a step's graph that a rank can make by itself, and the collectives in it.
-    fn prepare(
-        gpu: &Gpu,
-        stream: &mut Stream,
-        step: Step,
-    ) -> Result<(Self, Schedule), RuntimeError> {
-        let mut step = step;
+    /// Step 1 of compilation: validates device, computes placement & collective schedule, checks
+    /// communicator health (so an already-failed communicator fails before the first SPMD exchange),
+    /// and inspects worst-case control without allocating workspace.
+    fn plan_step(gpu: &Gpu, mut step: Step) -> Result<PlannedStep, RuntimeError> {
         let mut placements = step.placement.take().map(Vec::into_iter);
         let (slots, network, frame) = step.finish()?;
-        let context = gpu.context();
         if !of_device(&frame, gpu) {
             return Err(INVALID_CONTEXT.into());
         }
@@ -1171,6 +1171,31 @@ impl Graph {
             return Err(Violation::Shape.into());
         }
         let schedule = schedule(&plan, &frame, &slots, network)?;
+        let communicators = if !schedule.events.is_empty() {
+            let mut raw = Vec::new();
+            collect_communicators(&frame, &mut raw);
+            let distinct = Communicator::distinct(raw.into_iter());
+            distinct.iter().try_for_each(Communicator::capture_status)?;
+            distinct
+        } else {
+            Vec::new()
+        };
+        let may_host = may_run_on_host(&frame);
+        Ok(PlannedStep { slots, frame, plan, schedule, communicators, may_host })
+    }
+
+    /// Step 2 of compilation: allocates ordinary/collective workspace (private whenever any rank
+    /// in the SPMD group may promote to `Control::Host`), binds non-argument kernels, and builds
+    /// the initial empty executable before any rank enters NCCL capture.
+    fn allocate(
+        gpu: &Gpu,
+        stream: &mut Stream,
+        planned: PlannedStep,
+        may_host: bool,
+    ) -> Result<(Self, Schedule), RuntimeError> {
+        let PlannedStep { slots, frame, plan, schedule, communicators, .. } = planned;
+        let collective = !schedule.events.is_empty();
+        let context = gpu.context();
 
         let mut buffers = Vec::new();
         let mut addresses = vec![0; slots.len()];
@@ -1207,10 +1232,12 @@ impl Graph {
             .collect();
         let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
         let shared = gpu.shared_workspace();
-        // A transfer or external call can synchronously enter another executable while
-        // its caller's intermediates are live. Such a graph owns its
-        // buffers independently of the ordinary serial workspace.
-        let private = frame.has_host_work();
+        // A transfer, non-captured external call, or a conditional/data-dependent loop containing
+        // a collective or captured external call (on this rank or any SPMD peer) can promote to
+        // `Control::Host` and run under `Stream::replay_hosted` (releasing the device submission
+        // queue between segments). Allocate exclusive private ordinary and collective workspace
+        // before capture so concurrent hosted invocations can never overwrite each other's buffers.
+        let private = may_host;
         let mut bases = (0, 0);
         let mut deferred_shared: Option<(Arc<crate::workspace::Workspace>, usize)> = None;
         if plan.plan.bytes > 0 {
@@ -1249,7 +1276,6 @@ impl Graph {
                 }
             }
         }
-        let collective = !schedule.events.is_empty();
         let conditions = match plan.loops.is_empty() && plan.branches.is_empty() {
             true => None,
             false => Some(ConditionKernels::load(context)?),
@@ -1279,20 +1305,20 @@ impl Graph {
             sends,
             capture: None,
             captured: Vec::new(),
+            captured_externals: Vec::new(),
+            captured_callbacks: Vec::new(),
             registrations: Vec::new(),
             windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
+            may_host,
             groups: Vec::new(),
             first: Executable::new(context)?,
         };
         prepared.bind(&layout, false)?;
-        let mut communicators = Vec::new();
         if collective {
             // No argument is among their tensors, so all their addresses are known.
             let mut found = Vec::new();
             collectives(&layout, &prepared.frame, &mut found);
-            communicators = Communicator::distinct(found.iter().map(|op| &op.among));
-            communicators.iter().try_for_each(Communicator::capture_status)?;
             if !found.is_empty() {
                 prepared.registrations = Registration::groups(&found, prepared.registered.as_ref())?;
                 prepared.capture = Some(Capture::ready(gpu, found)?);
@@ -1316,16 +1342,36 @@ impl Graph {
         Ok((graph, schedule))
     }
 
-    /// Has NCCL make its part, and CUDA all of the graph unless it has to wait for arguments.
+    /// Has NCCL and any captured external calls make their parts, and CUDA all of the graph
+    /// unless it has to wait for arguments. NCCL capture runs first so a rank-local workspace
+    /// mapping error or external capture failure can never strand peers inside NCCL.
     fn complete(&mut self) -> Result<(), RuntimeError> {
+        let mut _ws_lease = None;
+        let has_captured_externals = match &mut self.state {
+            State::Unbuilt(prepared) => {
+                prepared.capture_collectives()?;
+                prepared.frame.has_captured_externals()
+            }
+            State::Built { .. } => false,
+            State::Lost => return Err(RuntimeError::Unbuilt),
+        };
+        if has_captured_externals {
+            // Keep shared VMM workspace pages mapped while stream-capturing external GPU calls.
+            _ws_lease = self.lease_workspace()?;
+        }
         if let State::Unbuilt(prepared) = &mut self.state {
-            self.waits_for_host = prepared.capture_all()? == Control::Host;
+            if has_captured_externals {
+                prepared.capture_externals(&self.gpu, &self.layout)?;
+            }
+            self.waits_for_host = prepared.resolve_controls() == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
-            if prepared.frame.has_host_work() { return Ok(()); }
+            if prepared.may_host { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
-                let _ws_lease = self.lease_workspace()?;
+                if _ws_lease.is_none() {
+                    _ws_lease = self.lease_workspace()?;
+                }
                 self.build()
             }
             false => Ok(()),
@@ -1388,34 +1434,59 @@ impl Graph {
         step: Step,
         exchange: Option<Exchange>,
     ) -> Result<Self, RuntimeError> {
-        let prepared = Self::prepare(gpu, stream, step);
+        let planned = Self::plan_step(gpu, step);
         let Some(exchange) = exchange else {
-            let (mut graph, schedule) = prepared?;
-            if !schedule.events.is_empty() {
+            let planned = planned?;
+            if !planned.schedule.events.is_empty() {
                 return Err(RuntimeError::Alone);
             }
+            let may_host = planned.may_host;
+            let (mut graph, _) = Self::allocate(gpu, stream, planned, may_host)?;
             graph.complete()?;
             return Ok(graph);
         };
-        // NCCL may wait for the other ranks as soon as it is asked for a collective. So all that can fail on
-        // one rank by itself has by now, and none goes on unless all can.
-        let mine = (prepared.as_ref()).map_or(Vec::new(), |(_, schedule)| schedule.to_bytes());
-        let schedules = all_well(exchange, &mine);
-        let (mut graph, schedule) = prepared?;
-        let schedules: Vec<Schedule> = (schedules?.iter().enumerate())
-            .map(|(rank, bytes)| Schedule::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
+        // Pre-agree schedules AND whether any rank may promote to `Control::Host` (e.g. uneven
+        // SPMD groups where a singleton rank lowered a collective to a copy inside `repeat_while`)
+        // before allocating storage, so every rank agrees on private workspace and cut sync.
+        let mine = planned.as_ref().map_or_else(
+            |_| Vec::new(),
+            |p| {
+                let mut bytes = p.schedule.to_bytes();
+                bytes.push(u8::from(p.may_host));
+                bytes
+            },
+        );
+        let packets = all_well(exchange, &mine);
+        let planned = planned?;
+        let packets = packets?;
+        let mut agreed_may_host = planned.may_host;
+        let schedules: Vec<Schedule> = (packets.iter().enumerate())
+            .map(|(rank, bytes)| {
+                let (&host_flag, sched_bytes) = bytes.split_last().ok_or(RuntimeError::Peer { rank })?;
+                if host_flag > 1 {
+                    return Err(RuntimeError::Peer { rank });
+                }
+                agreed_may_host |= host_flag != 0;
+                Schedule::from_bytes(sched_bytes).ok_or(RuntimeError::Peer { rank })
+            })
             .collect::<Result<_, _>>()?;
         rime_graph::agree(&schedules)?;
+        // NCCL may wait for the other ranks as soon as it is asked for a collective. Complete all
+        // rank-local storage/kernel allocation and confirm every rank succeeded before capture.
+        let allocated = Self::allocate(gpu, stream, planned, agreed_may_host);
+        let ready = all_well(exchange, if allocated.is_ok() { b"ready" } else { b"" });
+        let (mut graph, schedule) = allocated?;
+        ready?;
         graph.find_peers(stream, exchange, &schedule, &schedules)?;
         let built = graph.complete();
         // The successful completion packet includes cuts required by
-        // the local NCCL capture. One exchange covers every process.
+        // the local capture. One exchange covers every process.
         const BUILT: &[u8] = b"built";
         let mut cuts = Vec::new();
         let mut slots = Vec::new();
         if built.is_ok() {
             cuts.extend_from_slice(BUILT);
-            if let State::Unbuilt(plan) = &graph.state && plan.frame.has_host_work() {
+            if let State::Unbuilt(plan) = &graph.state && plan.may_host {
                 loop_slots(&plan.frame, &mut slots);
                 cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
             }
@@ -1428,7 +1499,10 @@ impl Graph {
             }
             if let State::Unbuilt(plan) = &mut graph.state {
                 for (&slot, &host) in slots.iter().zip(&other[BUILT.len()..]) {
-                    if host != 0 { plan.control[slot] = Control::Host; }
+                    if host != 0 {
+                        plan.control[slot] = Control::Host;
+                        graph.waits_for_host = true;
+                    }
                 }
             }
         }
@@ -1585,6 +1659,32 @@ fn all_well(exchange: Exchange, mine: &[u8]) -> Result<Vec<Vec<u8>>, RuntimeErro
     }
 }
 
+/// Pre-allocation planning output produced by [`Graph::plan_step`] before SPMD pre-agreement.
+struct PlannedStep {
+    slots: Vec<Slot>,
+    frame: Frame,
+    plan: StepPlan,
+    schedule: Schedule,
+    communicators: Vec<Communicator>,
+    may_host: bool,
+}
+
+/// Collects every communicator referenced by `Action::Collective` in `frame` and nested bodies.
+fn collect_communicators<'a>(frame: &'a Frame, out: &mut Vec<&'a Communicator>) {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::Collective { among, .. } => out.push(among),
+            Action::Loop { body, .. } => collect_communicators(body, out),
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    collect_communicators(body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// The operations of a step, its kernels' parameters and an empty graph.
 struct Prepared {
     frame: Frame,
@@ -1598,10 +1698,16 @@ struct Prepared {
     capture: Option<Capture>,
     /// Its collectives, once they are.
     captured: Vec<Captured>,
+    /// Its stream-captured pure-GPU external calls, in execution order.
+    captured_externals: Vec<Captured>,
+    /// Retained closures for `captured_externals` so callback-owned device resources outlive the graph.
+    captured_callbacks: Vec<ExternalCall>,
     registrations: Vec<Registration>,
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
+    /// Pre-agreed across SPMD ranks: whether this rank (or any peer) may promote to `Control::Host`.
+    may_host: bool,
     groups: Boundaries,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.
@@ -1633,7 +1739,7 @@ fn contacts(plan: &Prepared) -> Vec<Vec<usize>> {
     fn visit(frame: &Frame, control: &[Control], groups: &mut Vec<Vec<usize>>) {
         for node in &frame.nodes {
             match &node.action {
-                Action::Transfer { .. } | Action::External { .. } => groups.push(Vec::new()),
+                Action::Transfer { .. } | Action::External { capture: false, .. } => groups.push(Vec::new()),
                 Action::Loop { condition, body, .. } => {
                     let cut = control[*condition] == Control::Host;
                     if cut { groups.push(Vec::new()); }
@@ -1741,15 +1847,40 @@ impl Prepared {
         bind_all(layout, &self.frame, true, &mut self.works, &mut cursor)
     }
 
-    /// Has NCCL make its part of the graph. Nothing that could fail comes before it, which would leave other ranks
-    /// waiting for this one in NCCL.
-    fn capture_all(&mut self) -> Result<Control, RuntimeError> {
+    /// Has NCCL make its part of the graph. Nothing that could fail rank-locally comes before it,
+    /// which would leave other ranks waiting for this one in NCCL.
+    fn capture_collectives(&mut self) -> Result<(), RuntimeError> {
         if let Some(capture) = self.capture.take() {
             // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` this is part of holds
             // them.
             self.captured = unsafe { capture.go() }?;
         }
-        Ok(controls(&self.frame, &mut self.captured.iter(), &mut self.control))
+        Ok(())
+    }
+
+    /// Stream-captures every pure-GPU external call in execution order and retains its callback
+    /// closure for the lifetime of the built graph.
+    fn capture_externals(&mut self, gpu: &Gpu, layout: &Layout) -> Result<(), RuntimeError> {
+        let mut capture_stream: Option<Stream> = None;
+        self.captured_externals.clear();
+        self.captured_callbacks.clear();
+        capture_externals(
+            gpu,
+            layout,
+            &self.frame,
+            &mut capture_stream,
+            &mut self.captured_externals,
+            &mut self.captured_callbacks,
+        )
+    }
+
+    fn resolve_controls(&mut self) -> Control {
+        controls(
+            &self.frame,
+            &mut self.captured.iter(),
+            &mut self.captured_externals.iter(),
+            &mut self.control,
+        )
     }
 
     fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan, cancel: Option<Cancellation>) -> Result<State, RuntimeError> {
@@ -1760,6 +1891,8 @@ impl Prepared {
             conditions,
             sends,
             captured,
+            captured_externals,
+            captured_callbacks,
             windows,
             control,
             groups,
@@ -1777,6 +1910,7 @@ impl Prepared {
             layout,
             works,
             captured,
+            captured_externals,
             conditions: vec![0; layout.slots.len()],
             condition_kernels: conditions,
             peer_kernels,
@@ -1801,15 +1935,25 @@ impl Prepared {
             mut executables,
             uses,
             users,
-            captured,
+            mut captured,
+            captured_externals,
             ..
         } = builder;
+        captured.extend(captured_externals);
         for executable in &mut executables {
             // SAFETY: the graph is complete, and no other thread has it.
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
         }
         Ok(State::Built {
-            executable: Arc::new(Run { executables, pieces, captured, bridge, cancel, _windows: windows }),
+            executable: Arc::new(Run {
+                executables,
+                pieces,
+                captured,
+                captured_callbacks,
+                bridge,
+                cancel,
+                _windows: windows,
+            }),
             uses,
             users,
             dirty: Vec::new(),
@@ -1972,6 +2116,7 @@ struct Builder<'a> {
     layout: &'a Layout,
     works: Vec<Option<Work>>,
     captured: Vec<Captured>,
+    captured_externals: Vec<Captured>,
     /// CUDA's handle for each slot that is a loop's condition.
     conditions: Vec<sys::CUgraphConditionalHandle>,
     condition_kernels: Option<ConditionKernels>,
@@ -2037,10 +2182,11 @@ impl Builder<'_> {
                     self.staging_bytes = self.staging_bytes.max(bytes.max(1));
                     Piece::Transfer { channel, slot, bytes, to_host }
                 }
-                Action::External { ref reads, ref writes, ref call } => {
+                Action::External { ref reads, ref writes, ref call, capture: false } => {
                     self.graph_before(&mut pieces, (frame, plan), start..nth)?;
                     Piece::External { reads: reads.clone(), writes: writes.clone(), call: Arc::clone(call) }
                 }
+                Action::External { capture: true, .. } => continue,
                 Action::Loop { condition, until, ref body, .. } => {
                     let (_, turn) = loops.next().expect("every loop has a plan");
                     if self.control[condition] != Control::Host {
@@ -2198,8 +2344,14 @@ impl Builder<'_> {
                     Some(added) => vec![added],
                     None => passthrough(self, waits)?,
                 },
+                Action::External { capture: true, .. } => match self.captured_external(graph, &waits)? {
+                    Some(added) => vec![added],
+                    None => passthrough(self, waits)?,
+                },
                 // The host's, between the graphs of a run (`pieces`), or a pure dependency fence.
-                Action::Transfer { .. } | Action::External { .. } | Action::Barrier => passthrough(self, waits)?,
+                Action::Transfer { .. } | Action::External { capture: false, .. } | Action::Barrier => {
+                    passthrough(self, waits)?
+                }
                 Action::Launch { ref kernel, ref certified, ref args, ref rets, ref scratch } => {
                     let work = self.works[self.at.work].clone().expect("every launch was bound");
                     self.at.work += 1;
@@ -2267,7 +2419,9 @@ impl Builder<'_> {
                     let (table0, skip) = match among {
                         Some(_) => {
                             let t = self.tables[self.at.table];
-                            (t, t + (table_words(ranks.into()) - 1) * 8)
+                            let skip_off = crate::runtime_abi::peer_table_skip_offset(u64::from(ranks))
+                                .expect("peer table skip offset fits u64");
+                            (t, t + skip_off)
                         }
                         None => (0, 0),
                     };
@@ -2379,7 +2533,9 @@ impl Builder<'_> {
                         // `CU_GRAPH_COND_TYPE_SWITCH = 2` (CUDA 12.8+).
                         ConditionalKind::Switch => 2 as sys::CUgraphConditionalNodeType,
                     };
-                    let size = u32::try_from(bodies.len()).expect("conditional arm count fits u32");
+                    let is_switch = matches!(kind, ConditionalKind::Switch);
+                    let size = crate::runtime_abi::validate_conditional_arm_count(is_switch, bodies.len())
+                        .expect("conditional arm count validated at Step construction");
                     let (added, graphs) = self.conditional_node(
                         graph,
                         &waits,
@@ -2446,46 +2602,21 @@ impl Builder<'_> {
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
     ) -> Result<Option<sys::CUgraphNode>, DriverError> {
-        let captured = &mut self.captured[self.at.collective];
+        let idx = self.at.collective;
         self.at.collective += 1;
-        if captured.empty {
-            return Ok(None);
-        }
-        let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
-        // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
-        // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
-        // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
-        // into `node.__bindgen_anon_1` compiles identically against CUDA 12.8 headers (where `graph`
-        // is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
-        #[repr(C)]
-        struct ChildGraphNodeParams {
-            graph: sys::CUgraph,
-            ownership: u32,
-            reserved: u32,
-        }
-        const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
-        const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
-        const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
-        let can_move = !self.writing_out && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
-        let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
-        assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
-        assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
-        // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
-        // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
-        // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
-        // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
-        unsafe {
-            (&raw mut node.__bindgen_anon_1)
-                .cast::<ChildGraphNodeParams>()
-                .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
-        }
-        // SAFETY: as in `launch`; the captured graph is no part of another.
-        let added = unsafe { add_node(graph, waits, &mut node) }?;
-        if can_move {
-            // It is `graph`'s now, and destroyed with it.
-            captured.graph = null_mut();
-        }
-        Ok(Some(added))
+        add_child_graph(self.writing_out, graph, waits, &mut self.captured[idx])
+    }
+
+    /// Makes the next stream-captured external GPU call a child graph node of `graph`, returning
+    /// `None` when the callback captured no operations.
+    fn captured_external(
+        &mut self,
+        graph: sys::CUgraph,
+        waits: &[sys::CUgraphNode],
+    ) -> Result<Option<sys::CUgraphNode>, DriverError> {
+        let idx = self.at.external;
+        self.at.external += 1;
+        add_child_graph(self.writing_out, graph, waits, &mut self.captured_externals[idx])
     }
 
     fn launch(
@@ -2515,7 +2646,11 @@ impl Builder<'_> {
             waits
                 .iter()
                 .map(|&w| {
-                    if pdl_producers.contains(&(w as usize)) {
+                    if crate::runtime_abi::should_emit_pdl_edge(
+                        self.pdl_capable,
+                        work.pdl_consumer,
+                        pdl_producers.contains(&(w as usize)),
+                    ) {
                         programmatic_edge()
                     } else {
                         default_edge()
@@ -2864,12 +2999,115 @@ fn one_thread(function: Arc<EntryPoint>, params: Vec<Param>) -> Work {
 /// The threads of a block of the ragged all-to-all's kernel, each moving sixteen bytes at a time where it can.
 const RAGGED_THREADS: u32 = 256;
 
-/// Where a [`Builder`] is in the launches, collectives and ragged all-to-alls of a step, in the order it comes to them.
+/// Where a [`Builder`] is in the launches, collectives, captured externals and ragged all-to-alls
+/// of a step, in the order it comes to them.
 #[derive(Clone, Copy, Default)]
 struct Cursor {
     work: usize,
     collective: usize,
+    external: usize,
     table: usize,
+}
+
+/// Embeds a non-empty stream-captured child `CUgraph` into `graph` (`MOVE` on CUDA 12.9+ when not
+/// unrolling loop turns, `CLONE` otherwise).
+fn add_child_graph(
+    writing_out: bool,
+    graph: sys::CUgraph,
+    waits: &[sys::CUgraphNode],
+    captured: &mut Captured,
+) -> Result<Option<sys::CUgraphNode>, DriverError> {
+    if captured.empty {
+        return Ok(None);
+    }
+    let mut node = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
+    // CUDA 12.9+ supports moving child graph ownership (`CU_GRAPH_CHILD_GRAPH_OWNERSHIP_MOVE = 1`);
+    // on CUDA 12.8 drivers and unrolled loop writes, clone the child graph (`ownership = 0`) so
+    // `Captured::drop` releases the original cleanly. Writing the shared `{ CUgraph, u32 }` layout
+    // into `node.__bindgen_anon_1` compiles identically against CUDA 12.8 headers (where `graph`
+    // is `CUgraph` followed by zeroed union bytes) and CUDA 12.9+/13.x headers (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+    #[repr(C)]
+    struct ChildGraphNodeParams {
+        graph: sys::CUgraph,
+        ownership: u32,
+        reserved: u32,
+    }
+    const { assert!(size_of::<ChildGraphNodeParams>() == 16) };
+    const CHILD_GRAPH_OWNERSHIP_CLONE: u32 = 0;
+    const CHILD_GRAPH_OWNERSHIP_MOVE: u32 = 1;
+    let can_move = !writing_out && crate::driver_version()? >= crate::CHILD_GRAPH_MOVE_CUDA_VERSION;
+    let ownership = if can_move { CHILD_GRAPH_OWNERSHIP_MOVE } else { CHILD_GRAPH_OWNERSHIP_CLONE };
+    assert!(size_of::<ChildGraphNodeParams>() <= size_of_val(&node.__bindgen_anon_1));
+    assert!(align_of::<ChildGraphNodeParams>() <= align_of_val(&node.__bindgen_anon_1));
+    // SAFETY: `node` is zero-initialized, `ChildGraphNodeParams` has no padding bytes
+    // (explicit zeroed `reserved` tail) and fits/aligns inside `node.__bindgen_anon_1`,
+    // matching both CUDA 12.8 (`CUgraph` at offset 0 with zeroed tail) and CUDA 12.9+
+    // (`CUDA_CHILD_GRAPH_NODE_PARAMS`).
+    unsafe {
+        (&raw mut node.__bindgen_anon_1)
+            .cast::<ChildGraphNodeParams>()
+            .write(ChildGraphNodeParams { graph: captured.graph, ownership, reserved: 0 });
+    }
+    // SAFETY: as in `launch`; the captured graph is no part of another.
+    let added = unsafe { add_node(graph, waits, &mut node) }?;
+    if can_move {
+        // It is `graph`'s now, and destroyed with it.
+        captured.graph = null_mut();
+    }
+    Ok(Some(added))
+}
+
+/// Stream-captures every `Action::External { capture: true, .. }` in `frame` in execution order
+/// and retains each callback `Arc` in `callbacks` so resources owned by the closure outlive the graph.
+fn capture_externals(
+    gpu: &Gpu,
+    layout: &Layout,
+    frame: &Frame,
+    stream: &mut Option<Stream>,
+    out: &mut Vec<Captured>,
+    callbacks: &mut Vec<ExternalCall>,
+) -> Result<(), RuntimeError> {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::External { reads, writes, call, capture: true } => {
+                let cap_stream = match stream {
+                    Some(s) => s,
+                    None => stream.insert(gpu.stream()?),
+                };
+                gpu.context().bind_to_thread()?;
+                let inputs: Vec<Option<u64>> = reads.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                let outputs: Vec<Option<u64>> = writes.iter().map(|s| s.map(|id| layout.addresses[id])).collect();
+                let device = gpu.context().cu_device();
+                let pool = gpu.pool().cu_pool();
+                // SAFETY: `cap_stream` is a private idle stream owned by this capture pass and
+                // `gpu.context()` was bound above; fixed/workspace slot addresses are valid for the
+                // lifetime of `Graph`.
+                let captured = unsafe {
+                    Captured::capture_on_stream(gpu.context(), cap_stream.raw().cu_stream(), None, |raw| {
+                        let ctx = ExternalContext {
+                            device,
+                            stream: raw,
+                            pool,
+                            inputs: &inputs,
+                            outputs: &outputs,
+                            user_context: None,
+                        };
+                        (call)(&ctx)
+                    })
+                }?;
+                out.push(captured);
+                callbacks.push(Arc::clone(call));
+            }
+            Action::Loop { body, .. } => capture_externals(gpu, layout, body, stream, out, callbacks)?,
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    capture_externals(gpu, layout, body, stream, out, callbacks)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// CUDA conditional bodies can include captured device work. Host and event nodes require an
@@ -2882,9 +3120,71 @@ enum Control {
     Host,
 }
 
+impl Control {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Device => 0,
+            Self::Written => 1,
+            Self::Host => 2,
+        }
+    }
+
+    const fn from_rank(r: u8) -> Self {
+        match r {
+            0 => Self::Device,
+            1 => Self::Written,
+            _ => Self::Host,
+        }
+    }
+
+    const fn join(self, other: Self) -> Self {
+        Self::from_rank(crate::runtime_abi::control_join(self.rank(), other.rank()))
+    }
+
+    const fn enclosing_loop(self, until: &Until) -> Self {
+        let dynamic = matches!(until, Until::Zero(_) | Until::OnceIf(_));
+        Self::from_rank(crate::runtime_abi::control_loop_mode(self.rank(), dynamic))
+    }
+
+    const fn enclosing_conditional(self) -> Self {
+        Self::from_rank(crate::runtime_abi::control_conditional_mode(self.rank()))
+    }
+}
+
+/// Worst-case [`Control`] before stream capture (assuming any collective or captured external
+/// call may capture a host or event node, i.e. `Control::Written`). Single source of truth for
+/// private workspace allocation, deferred graph build, and SPMD cut synchronization so every
+/// graph that can promote to `Control::Host` after capture already owns exclusive storage.
+fn max_possible_control(frame: &Frame) -> Control {
+    let mut needed = Control::Device;
+    for node in &frame.nodes {
+        let mode = match &node.action {
+            Action::Collective { .. } | Action::External { capture: true, .. } => Control::Written,
+            Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
+            Action::Loop { until, body, .. } => max_possible_control(body).enclosing_loop(until),
+            Action::Conditional { bodies, .. } => {
+                let within = bodies.iter().fold(Control::Device, |acc, b| acc.join(max_possible_control(b)));
+                within.enclosing_conditional()
+            }
+            _ => Control::Device,
+        };
+        needed = needed.join(mode);
+    }
+    needed
+}
+
+fn may_run_on_host(frame: &Frame) -> bool {
+    max_possible_control(frame) == Control::Host
+}
+
 /// Visit each capture once in execution order. The strongest constraint in a body also applies
 /// to the enclosing loop. Sibling loops retain their own choices.
-fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops: &mut [Control]) -> Control {
+fn controls(
+    frame: &Frame,
+    captured: &mut std::slice::Iter<'_, Captured>,
+    captured_externals: &mut std::slice::Iter<'_, Captured>,
+    loops: &mut [Control],
+) -> Control {
     let mut needed = Control::Device;
     for node in &frame.nodes {
         let mode = match &node.action {
@@ -2892,26 +3192,27 @@ fn controls(frame: &Frame, captured: &mut std::slice::Iter<'_, Captured>, loops:
                 let capture = captured.next().expect("each collective has a capture");
                 if capture.calls_host { Control::Written } else { Control::Device }
             }
-            Action::Transfer { .. } | Action::External { .. } => Control::Host,
+            Action::External { capture: true, .. } => {
+                let capture = captured_externals.next().expect("each captured external has a capture");
+                if capture.calls_host { Control::Written } else { Control::Device }
+            }
+            Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
             Action::Loop { condition, until, body, .. } => {
-                let within = controls(body, captured, loops);
-                loops[*condition] = match (within, until) {
-                    (Control::Written, Until::Zero(_) | Until::OnceIf(_)) => Control::Host,
-                    _ => within,
-                };
+                let within = controls(body, captured, captured_externals, loops);
+                loops[*condition] = within.enclosing_loop(until);
                 loops[*condition]
             }
             Action::Conditional { condition, bodies, .. } => {
                 let mut within = Control::Device;
                 for body in bodies {
-                    within = within.max(controls(body, captured, loops));
+                    within = within.join(controls(body, captured, captured_externals, loops));
                 }
-                loops[*condition] = if within == Control::Written { Control::Host } else { within };
+                loops[*condition] = within.enclosing_conditional();
                 loops[*condition]
             }
             _ => Control::Device,
         };
-        needed = needed.max(mode);
+        needed = needed.join(mode);
     }
     needed
 }
@@ -2922,11 +3223,20 @@ struct PeerKernels {
     send: Arc<EntryPoint>,
     barrier: Arc<EntryPoint>,
     maximum: Arc<EntryPoint>,
+    sms: u32,
 }
 
 impl PeerKernels {
-    /// One block per indexed update. A uniform transfer stripes each
-    /// peer's interval over all the blocks along X, one vector per lane.
+    /// Stripes `rime_ragged` CTAs across `target_ctas` (4 resident 256-thread CTAs per SM) so
+    /// every stripe executes at least one full 4x-unrolled 16B pass (`16 KiB`) while saturating
+    /// NVLink bandwidth instead of launching 1 CTA per update or thousands of 1-iteration blocks.
+    fn stripes(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> u32 {
+        const { assert!(4 * 16 * (RAGGED_THREADS as u64) == 16_384) };
+        crate::runtime_abi::peer_ragged_stripes(max_bytes, groups, sms, cap)
+    }
+
+    /// One or more `grid.y` stripes per indexed update; uniform transfers stripe across `grid.x`
+    /// with one row per destination, avoiding intermediate copies and excess system fences.
     fn send(
         &self,
         layout: &Layout,
@@ -2939,12 +3249,13 @@ impl PeerKernels {
         let (kinds, per_peer, row_bytes, rows, grid, source_stride) = match piece.route {
             Route::Indexed { offsets, kinds, updates, per_peer, row_bytes, rows, source_stride } => {
                 slots.extend(offsets);
-                (kinds, per_peer, row_bytes, rows, [updates, 1, 1], source_stride)
+                let max_bytes = row_bytes.saturating_mul(rows[0].min(rows[1]));
+                let stripes = Self::stripes(max_bytes, updates, self.sms, 65_535);
+                (kinds, per_peer, row_bytes, rows, [updates, stripes, 1], source_stride)
             }
             Route::Maximum { .. } => (0, 0, 4, [1, u64::from(ranks)], [1, ranks, 1], 0),
             Route::Uniform { kind, bytes } => {
-                let blocks = bytes.div_ceil(16 * u64::from(RAGGED_THREADS));
-                let blocks = blocks.min(i32::MAX as u64) as u32;
+                let blocks = Self::stripes(bytes, ranks, self.sms, i32::MAX as u32);
                 let source = if kind == rime_graph::Kind::AllGather { 1 } else { u64::from(ranks) };
                 (0, 0, bytes, [source, u64::from(ranks)], [blocks, ranks, 1], 0)
             }
@@ -2982,7 +3293,10 @@ impl PeerKernels {
 /// of its counts, then this rank's count of each, how many times it waited for them
 /// (`rime_ragged_barrier`), and the word that inhibits a send after cancellation.
 const fn table_words(ranks: u64) -> u64 {
-    3 * ranks + 2
+    match crate::runtime_abi::peer_table_words(ranks) {
+        Some(w) => w,
+        None => panic!("peer table word count overflow"),
+    }
 }
 
 /// One pinned upload initializes every rendezvous on a device. A table
@@ -3054,6 +3368,7 @@ impl PeerTables {
             send: function("rime_ragged")?,
             barrier: function("rime_ragged_barrier")?,
             maximum: function("rime_word_maximum")?,
+            sms: context.multiprocessor_count()?.max(1),
         };
         let memory = if words > 0 {
             let tensor = gpu.uninitialized(stream, BufferDType::U64, &[words as u64])?;

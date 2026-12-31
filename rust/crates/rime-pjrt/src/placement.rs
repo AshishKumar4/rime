@@ -723,7 +723,10 @@ impl Recording<'_> {
                     })?;
                 }
                 Action::CustomCall(call) => {
-                    self.push(frame, OpRole::HostCut, |tensors, _, _| {
+                    // Serialize on the zero-byte compute token so offline placement matches both
+                    // host-dispatched (`Piece::External`) and stream-captured (`captured_external_call`)
+                    // load-time FFI lowering.
+                    self.push_compute(frame, OpRole::HostCut, |tensors, _, _| {
                         let reads: Vec<Option<usize>> =
                             step.reads.iter().map(|&id| (tensors[id].shape.bytes() > 0).then_some(id)).collect();
                         let writes: Vec<Option<usize>> =

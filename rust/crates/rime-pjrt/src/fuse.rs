@@ -8,7 +8,7 @@
 //! operation that joins it asks for the elements of its operands that those come from. By the time an operation is
 //! looked at, everything that uses it has asked.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use rime_ptx::codegen::abi::CUDA_MAX_GRID_X;
@@ -2224,24 +2224,43 @@ pub(crate) fn propose_tile_loops(
         if raw_nodes.len() < 2 {
             continue;
         }
-        // Keep only nodes privately owned by this cluster (either a group root or all users lie
-        // inside `raw_nodes`) so cloned cheap constants/broadcasts shared across sibling loops
-        // never create artificial mutual exclusion in `partition_milp`.
-        let mut covered: BTreeSet<usize> = BTreeSet::new();
-        for &nth in &raw_nodes {
+        // Keep only nodes privately owned by this cluster at a strict fixed point: a non-root node
+        // stays in `covered` iff none of its results escape `body` AND every consumer of its
+        // results also stays in `covered`. Removing a shared intermediate (e.g. a cloned
+        // `Broadcast`, `Reshape`, or `Convert`) transitively removes its private ancestors (e.g.
+        // `Constant` or `Iota`) so sibling groups never collide on shared constants or form
+        // non-convex self-cycles `const -> shared_bcast (outside) -> root`.
+        let mut covered: BTreeSet<usize> = raw_nodes;
+        let mut prune_queue: VecDeque<usize> = VecDeque::new();
+        let mut queued: HashSet<usize> = HashSet::new();
+        for &nth in &covered {
             if root_nodes.contains(&nth) {
-                covered.insert(nth);
                 continue;
             }
             let node = &program.bodies[body].nodes[nth];
-            let all_private = node.results.iter().all(|v| {
+            let is_private = node.results.iter().all(|v| {
                 !body_results.contains(v)
                     && val_consumers
                         .get(v)
-                        .is_none_or(|users| users.iter().all(|u| raw_nodes.contains(u)))
+                        .is_none_or(|users| users.iter().all(|u| covered.contains(u)))
             });
-            if all_private {
-                covered.insert(nth);
+            if !is_private && queued.insert(nth) {
+                prune_queue.push_back(nth);
+            }
+        }
+        while let Some(nth) = prune_queue.pop_front() {
+            if !covered.remove(&nth) {
+                continue;
+            }
+            let node = &program.bodies[body].nodes[nth];
+            for &op_v in node.operands.iter().chain(&node.captures) {
+                if let Some(&pred_nth) = val_to_node.get(&op_v)
+                    && covered.contains(&pred_nth)
+                    && !root_nodes.contains(&pred_nth)
+                    && queued.insert(pred_nth)
+                {
+                    prune_queue.push_back(pred_nth);
+                }
             }
         }
         if covered.len() < 2 {

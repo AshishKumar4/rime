@@ -126,6 +126,9 @@ pub struct Kernel {
     /// Aliased inputs that provide storage without contributing data.
     /// A partial row store still needs this alias in the launch ABI.
     pub(crate) fill_inputs: Vec<usize>,
+    /// Compile-time predicted runtime in seconds from Rime's hardware cost model (`PlanResult::plan_seconds`,
+    /// incorporating CM02 / `nvgpu-lean` facts) for overlap scheduling in `ahead.rs`.
+    pub estimated_seconds: Option<f64>,
 }
 
 impl Kernel {
@@ -147,6 +150,7 @@ impl Kernel {
             updates: Vec::new(),
             optional_updates: Vec::new(),
             fill_inputs: Vec::new(),
+            estimated_seconds: None,
         }
     }
 }
@@ -310,6 +314,7 @@ pub enum Plain {
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
 type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
+type AdmitCache = Cache<Vec<u8>, bool, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -331,6 +336,7 @@ pub struct Kernels {
     nodes: Arc<Cache<(Vec<u8>, FoldHint), Found, Error>>,
     plains: Arc<PlainCache>,
     narrowed: Arc<NarrowCache>,
+    admitted: Arc<AdmitCache>,
 }
 
 impl Kernels {
@@ -344,6 +350,22 @@ impl Kernels {
     ) -> Result<Arc<Kernel>, Error> {
         let key = (device, sku, plain.clone());
         self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
+    }
+
+    /// Returns whether `request` is admitted by Stage 4 standalone planning with row-major outputs,
+    /// deduplicating identical `(device, composite, shapes, attrs)` checks across bodies and rounds.
+    pub(crate) fn admit_standalone(&self, request: &RegionPlanRequest) -> Result<bool, Error> {
+        let key = request
+            .encode()
+            .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+        self.admitted.get_or_build(key, || {
+            match rime_xla::plan::plan_region_standalone(request)
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?
+            {
+                PlanOutcome::Accepted(plan) => Ok(stored_by_rows(&plan)),
+                PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(false),
+            }
+        })
     }
 }
 
@@ -898,6 +920,7 @@ impl Kernel {
             updates,
             optional_updates: Vec::new(),
             fill_inputs,
+            estimated_seconds: None,
         })
     }
 
@@ -1119,6 +1142,10 @@ impl Kernel {
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_standalone_with_output_dims(&request)
             .map_err(|why| Error::invalid(why.to_string()))?;
+        let estimated_seconds = admitted
+            .plan_seconds()
+            .map_err(|why| Error::internal(format!("{name}: {why}")))?
+            .filter(|s| s.is_finite() && *s > 0.0);
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
@@ -1175,6 +1202,7 @@ impl Kernel {
             updates,
             optional_updates,
             fill_inputs: Vec::new(),
+            estimated_seconds,
         })))
     }
 }

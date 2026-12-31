@@ -213,6 +213,9 @@ pub struct Stage4GemmPlan {
     /// Whether a dense GEMM requires bit-exact deterministic accumulation (forbids unordered atomic
     /// split-K; routes split-K through ordered `[S, M, N]` partial-plane `SplitPair`).
     pub deterministic: bool,
+    /// Whether `GroupedGmm` with `gather_mode=gathered_rows` and `prologue_a` indexes `prologue_a`
+    /// side operands by routed slot `[0, M_out)` (`gather.dim[0]`) instead of source row `[0, M_src)`.
+    pub routed_prologue_a: bool,
 }
 
 impl Stage4GemmPlan {
@@ -244,6 +247,7 @@ impl Stage4GemmPlan {
             shared_matrix: false,
             scatter: false,
             deterministic: false,
+            routed_prologue_a: false,
         }
     }
 }
@@ -472,6 +476,16 @@ impl Stage4GemmPlan {
         }
         if self.scatter && !matches!(self.req.kind, GemmKernelKind::GroupedGmm) {
             return Err("rows are scattered by rime.grouped_gmm alone".into());
+        }
+        if self.routed_prologue_a
+            && (!matches!(self.req.kind, GemmKernelKind::GroupedGmm)
+                || !matches!(self.req.gather_mode, GemmGatherMode::GatheredRows)
+                || self.hooks.a.is_none())
+        {
+            return Err(
+                "routed_prologue_a=true requires rime.grouped_gmm with gather_mode=gathered_rows and prologue_a"
+                    .into(),
+            );
         }
         if !matches!(self.b_parts, 1 | 2) {
             return Err(format!("Stage4GemmPlan b_parts={} must be 1 or 2", self.b_parts));
@@ -785,6 +799,7 @@ impl Stage4GemmPlan {
                     scatter: self.scatter,
                     shared_matrix: self.shared_matrix,
                     b_tiled_scales: self.b_tiled_scales,
+                    routed_prologue_a: self.routed_prologue_a,
                 },
             ),
             GemmKernelKind::GroupedTgmm => Stage4GemmKernelSpec::GroupedTgmm(
@@ -974,7 +989,8 @@ impl Stage4GemmPlan {
             || self.scatter
             || self.b_parts != 1
             || self.deterministic
-            || self.b_tiled_scales;
+            || self.b_tiled_scales
+            || self.routed_prologue_a;
         if self.b_kn || self.epilogue_scales.any() || self.keep_oob_logsumexp || has_v016_ext {
             write_wire(&mut out, &self.b_kn)?;
             out.push(self.epilogue_scales.to_mask());
@@ -1002,11 +1018,13 @@ impl Stage4GemmPlan {
                     write_wire(&mut out, program)?;
                 }
                 // Trailing flags byte past the programs (bit 0: `deterministic`, bit 1: `b_parts == 2`,
-                // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`), omitted when all are default (`0`).
+                // bit 2: `shared_matrix`, bit 3: `b_tiled_scales`, bit 4: `routed_prologue_a`),
+                // omitted when all are default (`0`).
                 let tail_flags = u8::from(self.deterministic)
                     | if self.b_parts == 2 { 0x02 } else { 0 }
                     | if self.shared_matrix { 0x04 } else { 0 }
-                    | if self.b_tiled_scales { 0x08 } else { 0 };
+                    | if self.b_tiled_scales { 0x08 } else { 0 }
+                    | if self.routed_prologue_a { 0x10 } else { 0 };
                 if tail_flags != 0 {
                     out.push(tail_flags);
                 }
@@ -1068,6 +1086,7 @@ impl Stage4GemmPlan {
         let mut b_parts = 1;
         let mut deterministic = false;
         let mut b_tiled_scales = false;
+        let mut routed_prologue_a = false;
         let (b_kn, epilogue_scales, keep_oob_logsumexp, input_tiled_scales) = if cur.remaining() > 0 {
             let b_kn = cur.read_bool()?;
             let scale_mask = cur.read_u8()?;
@@ -1129,7 +1148,7 @@ impl Stage4GemmPlan {
                 }
                 if cur.remaining() > 0 {
                     let tail_flags = cur.read_u8()?;
-                    if tail_flags == 0 || (tail_flags & !0x0F) != 0 {
+                    if tail_flags == 0 || (tail_flags & !0x1F) != 0 {
                         return Err(XlaError::Wire(format!(
                             "non-canonical Stage4GemmPlan tail flags {tail_flags:#x}"
                         )));
@@ -1140,6 +1159,7 @@ impl Stage4GemmPlan {
                     }
                     shared_matrix = (tail_flags & 0x04) != 0;
                     b_tiled_scales = (tail_flags & 0x08) != 0;
+                    routed_prologue_a = (tail_flags & 0x10) != 0;
                 }
                 (flags & 0x01) != 0
             } else {
@@ -1199,6 +1219,7 @@ impl Stage4GemmPlan {
             first,
             shared_matrix,
             scatter,
+            routed_prologue_a,
         };
         plan.validate_kind_fields().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -1313,6 +1334,11 @@ fn build_gemm_plan(
             if scatter && !matches!(kind, GemmKernelKind::GroupedGmm) {
                 return Ok(Err("rows are scattered by rime.grouped_gmm alone".into()));
             }
+            let routed_prologue_a = if matches!(kind, GemmKernelKind::GroupedGmm) {
+                attrs.take_bool("routed_prologue_a", false)?
+            } else {
+                false
+            };
             let scale_mode = match attrs.take_str("scale_mode")? {
                 Some(s) => match GemmScaleMode::from_str_name(s) {
                     Ok(sm) => sm,
@@ -1815,6 +1841,7 @@ fn build_gemm_plan(
                 shared_matrix,
                 scatter,
                 deterministic,
+                routed_prologue_a,
             }
         }
         GemmKernelKind::SplitKGemv => {
@@ -5234,5 +5261,92 @@ mod tests {
         })
         .expect("skinny B300 dense split-K GEMM (6144 B scratch) must pass concrete scratch coverage");
         assert_eq!(skinny_comp.launches.len(), 2);
+
+        // `routed_prologue_a=true` on `rime.grouped_gmm` with `gather_mode=gathered_rows`:
+        // binds `prologue_a` side dim 0 to `gather.dim[0]` (`M_out = 64`), round-trips wire bit 0x10,
+        // compiles cleanly, and rejects both `routed_prologue_a=false` with `[64]` side and invalid
+        // `routed_prologue_a=true` without `gathered_rows` or `prologue_a`.
+        let mut rpro_b = rime_ptx::codegen::hooks::Builder::new(1);
+        let rpro_x = rpro_b.lane(0).unwrap();
+        let rpro_s = rpro_b
+            .side(
+                rime_ptx::codegen::hooks::Dtype::F32,
+                rime_ptx::codegen::hooks::Index::ROW,
+            )
+            .unwrap();
+        let rpro_y = rpro_b
+            .binary(rime_ptx::codegen::hooks::Binary::Mul, rpro_x, rpro_s)
+            .unwrap();
+        rpro_b
+            .output(rpro_y, rime_ptx::codegen::hooks::Dtype::Bf16)
+            .unwrap();
+        let rpro_prog = rpro_b.finish().unwrap().canonical();
+
+        let rpro_ops = vec![
+            tensor(Dtype::Bf16, &[32, 128], false),
+            tensor(Dtype::Bf16, &[4, 128, 128], false),
+            tensor(Dtype::S32, &[5], false),
+            tensor(Dtype::S32, &[64], false),
+            tensor(Dtype::F32, &[64], false),
+        ];
+        let rpro_req = RegionPlanRequest {
+            composite_name: COMPOSITE_GROUPED_GMM.to_string(),
+            composite_version: 1,
+            target: b300,
+            operands: rpro_ops.clone(),
+            results: vec![tensor(Dtype::Bf16, &[64, 128], false)],
+            attrs: vec![
+                ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+                ("prologue_a".into(), AttrValue::Str(rpro_prog.clone())),
+                ("routed_prologue_a".into(), AttrValue::Bool(true)),
+            ],
+            has_inplace_accumulator: false,
+        };
+        let PlanOutcome::Accepted(rpro_plan) = plan_region(&rpro_req).unwrap() else {
+            panic!("expected routed_prologue_a=true grouped_gmm accepted");
+        };
+        let rpro_dec = Stage4GemmPlan::decode(&rpro_plan.backend_config).unwrap();
+        assert!(rpro_dec.routed_prologue_a);
+        assert_eq!(rpro_dec.encode().unwrap(), rpro_plan.backend_config);
+        let rpro_comp = compile_kernel(&CompileKernelRequest {
+            backend_config: rpro_plan.backend_config,
+            target: b300,
+            operands: rpro_ops.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+            results: vec![tensor(Dtype::Bf16, &[64, 128], true)],
+            output_aliases: Vec::new(),
+            ptxas_path: None,
+            scratch_dir: None,
+        })
+        .expect("routed_prologue_a=true grouped_gmm must compile");
+        assert_eq!(rpro_comp.launches.len(), 1);
+
+        // Without `routed_prologue_a=true`, `[64]` side disagrees with `A.dim[0] == 32` and declines.
+        let mut unrouted_req = rpro_req.clone();
+        unrouted_req.attrs.pop();
+        assert!(
+            matches!(plan_region(&unrouted_req).unwrap(), PlanOutcome::Declined(_)),
+            "routed_prologue_a=false must decline [64] side when A.dim[0]==32"
+        );
+        // `routed_prologue_a=true` without `gather_mode=gathered_rows` or without `prologue_a` declines.
+        let mut bad_no_gather = rpro_req.clone();
+        bad_no_gather.operands = vec![
+            tensor(Dtype::Bf16, &[32, 128], false),
+            tensor(Dtype::Bf16, &[4, 128, 128], false),
+            tensor(Dtype::S32, &[5], false),
+            tensor(Dtype::F32, &[32], false),
+        ];
+        bad_no_gather.results = vec![tensor(Dtype::Bf16, &[32, 128], false)];
+        bad_no_gather.attrs = vec![
+            ("prologue_a".into(), AttrValue::Str(rpro_prog)),
+            ("routed_prologue_a".into(), AttrValue::Bool(true)),
+        ];
+        assert!(matches!(plan_region(&bad_no_gather).unwrap(), PlanOutcome::Declined(_)));
+        let mut bad_no_pro = rpro_req;
+        bad_no_pro.operands.pop();
+        bad_no_pro.attrs = vec![
+            ("gather_mode".into(), AttrValue::Str("gathered_rows".into())),
+            ("routed_prologue_a".into(), AttrValue::Bool(true)),
+        ];
+        assert!(matches!(plan_region(&bad_no_pro).unwrap(), PlanOutcome::Declined(_)));
     }
 }
