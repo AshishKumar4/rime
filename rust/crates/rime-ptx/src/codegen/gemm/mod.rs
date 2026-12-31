@@ -20452,7 +20452,7 @@ mod tests {
         let gmm_stmts = gmm.module.kernels[0].body.stmts().unwrap();
         let init_bar = gmm_stmts
             .iter()
-            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, .. }, .. }))
             .expect("init bar.sync 0 before role dispatch");
         assert!(
             !gmm_stmts[..init_bar].iter().any(|s| matches!(
@@ -20742,7 +20742,7 @@ mod tests {
         let tstmts = tgmm.module.kernels[0].body.stmts().unwrap();
         let tg_bar = tstmts
             .iter()
-            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None }, .. }))
+            .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, .. }, .. }))
             .expect("TGMM init bar.sync 0");
         assert!(
             !tstmts[..tg_bar].iter().any(|s| matches!(

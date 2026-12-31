@@ -806,7 +806,9 @@ fn emit_role_sync(body: &mut Vec<String>, ctx: RoleCtx) -> Result<(), ScheduleLo
             "multi-warp specialized roles exceed hardware named barriers 1..15".into(),
         ));
     }
-    body.push(format!("bar.sync {bar_id}, {};", ctx.span.threads));
+    // Divergent role-local named barrier: emit non-`.aligned` `barrier.sync` (PTX §9.7.14.2),
+    // because `bar.sync` aliases `barrier.sync.aligned` and requires CTA-uniform execution.
+    body.push(format!("barrier.sync {bar_id}, {};", ctx.span.threads));
     Ok(())
 }
 
