@@ -53,16 +53,17 @@ theorem combineU32_lo_hi (v : UInt64) : combineU32 (loU32 v) (hiU32 v) = v := by
   apply BitVec.eq_of_toNat_eq
   have hv : v.toNat < 2 ^ 64 := v.toNat_lt
   have hlo : (loU32 v).toNat = v.toNat % 2 ^ 32 := by
-    simp [loU32, UInt64.toUInt32]
+    rw [loU32, UInt64.toNat_toUInt32]
   have hhi : (hiU32 v).toNat = v.toNat / 2 ^ 32 := by
-    simp only [hiU32, UInt64.toUInt32, UInt32.toNat_ofNat, UInt64.toNat_shiftRight]
+    rw [hiU32, UInt64.toNat_toUInt32, UInt64.toNat_shiftRight]
+    simp only [Nat.shiftRight_eq_div_pow]
     have hdiv : v.toNat / 2 ^ 32 < 2 ^ 32 := by omega
-    simpa [Nat.shiftRight_eq_div_pow] using Nat.mod_eq_of_lt hdiv
-  simp only [combineU32, UInt64.toBitVec_ofNat, BitVec.toNat_ofNat, UInt64.toNat_toBitVec]
+    exact Nat.mod_eq_of_lt hdiv
+  simp only [combineU32, UInt64.toNat_toBitVec]
   rw [hlo, hhi]
   have hrec : v.toNat % 2 ^ 32 + 2 ^ 32 * (v.toNat / 2 ^ 32) = v.toNat := by
     rw [Nat.add_comm]; exact Nat.div_add_mod v.toNat (2 ^ 32)
-  rw [hrec, Nat.mod_eq_of_lt hv]
+  rw [hrec, UInt64.toNat_ofNat, Nat.mod_eq_of_lt hv]
 
 theorem readLeNat_add (mem : GlobalMem) (addr a b : Nat) :
     readLeNat mem addr (a + b) = readLeNat mem addr a + 256 ^ a * readLeNat mem (addr + a) b := by
@@ -75,10 +76,10 @@ theorem readLeNat_add (mem : GlobalMem) (addr a b : Nat) :
     ring
 
 theorem readLeNat_four_lt (mem : GlobalMem) (addr : Nat) : readLeNat mem addr 4 < 2 ^ 32 := by
-  have h0 := (mem addr).toNat_lt
-  have h1 := (mem (addr + 1)).toNat_lt
-  have h2 := (mem (addr + 2)).toNat_lt
-  have h3 := (mem (addr + 3)).toNat_lt
+  have h0 : (mem addr).toNat < 256 := (mem _).toNat_lt
+  have h1 : (mem (addr + 1)).toNat < 256 := (mem _).toNat_lt
+  have h2 : (mem (addr + 1 + 1)).toNat < 256 := (mem _).toNat_lt
+  have h3 : (mem (addr + 1 + 1 + 1)).toNat < 256 := (mem _).toNat_lt
   simp only [readLeNat]
   omega
 
@@ -92,24 +93,19 @@ theorem readLeNat_eq_leNat_initBytes (initG : GlobalMem) (addr k : Nat) :
   induction k generalizing addr with
   | zero => simp [NV.initBytes, NV.leNat, readLeNat]
   | succ k ih =>
-    have hrange : List.range (k + 1) = 0 :: (List.range k).map (· + 1) := by
-      rw [List.range_succ_eq_map]
-    simp only [NV.initBytes, initLocMem, hrange, List.map_cons, List.map_map, NV.leNat,
-      List.foldr_cons, Nat.add_zero, beq_self_eq_true, Bool.and_self, ↓reduceIte, readLeNat]
-    congr 1
-    have hmap :
-        (List.range k).map ((fun i =>
-          if ({ space := Space.global, owner := 0, addr := addr + i } : Loc).space == .global &&
-             ({ space := Space.global, owner := 0, addr := addr + i } : Loc).owner == 0
-          then initG (addr + i) else 0) ∘ (· + 1)) =
-        NV.initBytes (initLocMem initG) ({ space := .global, owner := 0, addr := addr + 1 }, k) := by
-      simp only [NV.initBytes, initLocMem, Function.comp_def, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+    have hstep :
+        NV.initBytes (initLocMem initG) ({ space := .global, owner := 0, addr := addr }, k + 1) =
+          initG addr :: NV.initBytes (initLocMem initG) ({ space := .global, owner := 0, addr := addr + 1 }, k) := by
+      simp only [NV.initBytes, initLocMem, List.range_succ_eq_map, List.map_cons, List.map_map,
+        Nat.add_zero, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+      congr 1
       apply List.map_congr_left
       intro i _
+      simp only [Function.comp_def, beq_self_eq_true, Bool.and_self, ↓reduceIte]
       congr 1
       omega
-    rw [hmap]
-    exact congrArg (256 * ·) (ih (addr + 1))
+    rw [hstep, NV.leNat, List.foldr_cons, readLeNat]
+    exact congrArg (fun x => (initG addr).toNat + 256 * x) (ih (addr + 1))
 
 theorem readLeNat_of_wordBytes {mem : GlobalMem} {addr : Nat} {w : UInt32}
     (hb : ∀ j < 4, mem (addr + j) = (NV.wordBytes w).getD j 0) :
@@ -145,7 +141,8 @@ theorem combineU32_from_initG (initG : GlobalMem) (addr : Nat) :
   have hhi := readLeNat_four_lt initG (addr + 4)
   have h8 : readLeNat initG addr 8 = readLeNat initG addr 4 + 2 ^ 32 * readLeNat initG (addr + 4) 4 := by
     simpa [show (256 ^ 4 : Nat) = 2 ^ 32 by decide] using readLeNat_add initG addr 4 4
-  simp only [combineU32, readU64, h8, UInt32.toNat_ofNat, Nat.mod_eq_of_lt hlo, Nat.mod_eq_of_lt hhi]
+  simp only [combineU32, readU64, h8]
+  rw [UInt32.toNat_ofNat, Nat.mod_eq_of_lt hlo, UInt32.toNat_ofNat, Nat.mod_eq_of_lt hhi]
 
 /-! ## 2. Concrete PTX 32-bit global load/store thread machine over `NV.Formal.Program` -/
 
@@ -160,15 +157,13 @@ def stWordReq (addr : Nat) (w : UInt32) : NV.Req :=
     addrs := #[some (UInt64.ofNat addr)], data := #[w] }
 
 theorem ldWordReq_pieces (addr : Nat) :
-    (ldWordReq addr).pieces = [{ write := false, off := 0, size := 4, rmwRead := false }] := by
-  decide
+    (ldWordReq addr).pieces = [{ write := false, off := 0, size := 4, rmwRead := false }] := rfl
 
 theorem stWordReq_pieces (addr : Nat) (w : UInt32) :
-    (stWordReq addr w).pieces = [{ write := true, off := 0, size := 4, rmwRead := false }] := by
-  decide
+    (stWordReq addr w).pieces = [{ write := true, off := 0, size := 4, rmwRead := false }] := rfl
 
-theorem ldWordReq_readLen (addr : Nat) : (ldWordReq addr).readLen = 4 := by decide
-theorem stWordReq_readLen (addr : Nat) (w : UInt32) : (stWordReq addr w).readLen = 0 := by decide
+theorem ldWordReq_readLen (addr : Nat) : (ldWordReq addr).readLen = 4 := rfl
+theorem stWordReq_readLen (addr : Nat) (w : UInt32) : (stWordReq addr w).readLen = 0 := rfl
 
 theorem ldWordReq_unsupported (addr : Nat) (rd : Nat → List UInt8) :
     (ldWordReq addr).unsupported rd = false := by
@@ -203,8 +198,11 @@ theorem stWordReq_written (addr : Nat) (w : UInt32) (rd : List UInt8) :
   have h1 : (stWordReq addr w).operands 0 = [w] := by
     simp [NV.Req.operands, stWordReq, NV.words]
   have h2 : (stWordReq addr w).storeBytes 0 = NV.wordBytes w := by
-    simp [NV.Req.storeBytes, h1, NV.toBytes, NV.wordBytes, stWordReq]
-  simp only [NV.Req.written, stWordReq, NV.Req.storeSlice_eq, h2]
+    rw [NV.Req.storeBytes, h1]
+    simp [NV.toBytes, NV.wordBytes, stWordReq]
+  have hwr : (stWordReq addr w).written 0 { write := true, off := 0, size := 4, rmwRead := false } rd =
+      some ((stWordReq addr w).storeSlice 0 0 4) := rfl
+  rw [hwr, NV.Req.storeSlice_eq, h2]
   have hlen : (NV.wordBytes w).length = 4 := by simp [NV.wordBytes]
   simp [List.extract, hlen]
 
@@ -266,103 +264,103 @@ structure TasksWellFormed (ctaTasks : List (List LoweredTask)) : Prop where
     ∀ tasks2 ∈ ctaTasks, ∀ t2 ∈ tasks2, a ≠ t2.writeAddr
   writes_nodup : (ctaTasks.flatMap (fun ts => ts.map LoweredTask.writeAddr)).Nodup
 
+private theorem ptxStep_ne_fault (s : PtxState) (msg : String) : ptxStep s ≠ .fault msg := by
+  rcases s with ⟨cur, rest⟩
+  cases cur with
+  | none => cases rest <;> simp [ptxStep]
+  | some p =>
+    rcases p with ⟨_, ph⟩
+    cases ph with
+    | loadLo rs _ => cases rs <;> simp [ptxStep]
+    | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
+
+private theorem ptxStep_ne_reg (s s' : PtxState) (wb : PtxState → PtxState) :
+    ptxStep s ≠ .reg s' wb := by
+  rcases s with ⟨cur, rest⟩
+  cases cur with
+  | none => cases rest <;> simp [ptxStep]
+  | some p =>
+    rcases p with ⟨_, ph⟩
+    cases ph with
+    | loadLo rs _ => cases rs <;> simp [ptxStep]
+    | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
+
+private theorem ptxStep_ne_sync (s s' : PtxState) (op : NV.SyncOp) : ptxStep s ≠ .sync op s' := by
+  rcases s with ⟨cur, rest⟩
+  cases cur with
+  | none => cases rest <;> simp [ptxStep]
+  | some p =>
+    rcases p with ⟨_, ph⟩
+    cases ph with
+    | loadLo rs _ => cases rs <;> simp [ptxStep]
+    | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
+
+private theorem ptxStep_ne_collect (s s' : PtxState) (op : NV.CollectOp) (m : Nat)
+    (c : Array UInt32) (wb : Array UInt32 → PtxState → PtxState) :
+    ptxStep s ≠ .collect op m c s' wb := by
+  rcases s with ⟨cur, rest⟩
+  cases cur with
+  | none => cases rest <;> simp [ptxStep]
+  | some p =>
+    rcases p with ⟨_, ph⟩
+    cases ph with
+    | loadLo rs _ => cases rs <;> simp [ptxStep]
+    | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
+
+private theorem ptxStep_ne_async (s s' : PtxState) (op : PtxState → NV.AsyncOp)
+    (wb : NV.AsyncRes → PtxState → PtxState) :
+    ptxStep s ≠ .async op s' wb := by
+  rcases s with ⟨cur, rest⟩
+  cases cur with
+  | none => cases rest <;> simp [ptxStep]
+  | some p =>
+    rcases p with ⟨_, ph⟩
+    cases ph with
+    | loadLo rs _ => cases rs <;> simp [ptxStep]
+    | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep]
+
+private theorem ptxStep_mem_supported {s s' : PtxState} {rf : PtxState → NV.Req}
+    {wb : Array UInt32 → PtxState → PtxState} (hs : ptxStep s = .mem rf s' wb)
+    (read : Nat → List UInt8) : (rf s').unsupported read = false := by
+  rcases s with ⟨cur, rest⟩
+  cases cur with
+  | none => cases rest <;> simp [ptxStep] at hs
+  | some p =>
+    rcases p with ⟨_, ph⟩
+    cases ph with
+    | loadLo rs _ =>
+      cases rs with
+      | nil => simp [ptxStep] at hs
+      | cons _ _ =>
+        simp only [ptxStep, Effect.mem.injEq] at hs
+        rcases hs with ⟨hrf, -, -⟩; subst hrf; exact ldWordReq_unsupported _ _
+    | loadHi _ _ _ _ =>
+      simp only [ptxStep, Effect.mem.injEq] at hs
+      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact ldWordReq_unsupported _ _
+    | storeLo _ =>
+      simp only [ptxStep, Effect.mem.injEq] at hs
+      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact stWordReq_unsupported _ _
+    | storeHi _ =>
+      simp only [ptxStep, Effect.mem.injEq] at hs
+      rcases hs with ⟨hrf, -, -⟩; subst hrf; exact stWordReq_unsupported _ _
+
 /-- Every `ptxStep` run never ends in `.fault` or `.unsupported`. -/
 theorem ptxStep_run_no_fault_or_unsupported {s : PtxState} {acts : List Act} {e : End}
     (h : Run ptxStep s acts e) : e = .exit ∨ e = .stop := by
   induction h with
   | exit _ => exact .inl rfl
-  | fault hf =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hf
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hf
-      | loadHi _ _ _ _ => simp [ptxStep] at hf
-      | storeLo _ => simp [ptxStep] at hf
-      | storeHi _ => simp [ptxStep] at hf
+  | fault hf => exact absurd hf (ptxStep_ne_fault _ _)
   | stop => exact .inr rfl
   | next _ _ ih => exact ih
   | reg _ _ ih => exact ih
   | mem _ _ _ _ ih => exact ih
   | memUnsupported hs _ hunsup =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ =>
-        cases rs with
-        | nil => simp [ptxStep] at hs
-        | cons _ _ =>
-          simp only [ptxStep, Effect.mem.injEq] at hs
-          rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [ldWordReq_unsupported] at hunsup
-      | loadHi _ _ _ _ =>
-        simp only [ptxStep, Effect.mem.injEq] at hs
-        rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [ldWordReq_unsupported] at hunsup
-      | storeLo _ =>
-        simp only [ptxStep, Effect.mem.injEq] at hs
-        rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [stWordReq_unsupported] at hunsup
-      | storeHi _ =>
-        simp only [ptxStep, Effect.mem.injEq] at hs
-        rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [stWordReq_unsupported] at hunsup
-  | sync hs _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | collect hs _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | collectFail hs =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | async hs _ _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | asyncFail hs _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
+    exact absurd hunsup (by rw [ptxStep_mem_supported hs]; decide)
+  | sync hs _ => exact absurd hs (ptxStep_ne_sync _ _ _)
+  | collect hs _ => exact absurd hs (ptxStep_ne_collect _ _ _ _ _ _)
+  | collectFail hs => exact absurd hs (ptxStep_ne_collect _ _ _ _ _ _)
+  | async hs _ _ => exact absurd hs (ptxStep_ne_async _ _ _ _)
+  | asyncFail hs _ => exact absurd hs (ptxStep_ne_async _ _ _ _)
 
 /-- Every action produced by `Run ptxStep` is a `.mem` action for either `ldWordReq` on a task's
 read address (`a` or `a + 4`) or `stWordReq` on a task's write address (`w` or `w + 4`). -/
@@ -383,19 +381,9 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
     ∀ act ∈ acts, ActFromTasks allTasks act := by
   induction h with
   | exit _ => intro _ hmem; cases hmem
-  | fault hf =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hf
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hf
-      | loadHi _ _ _ _ => simp [ptxStep] at hf
-      | storeLo _ => simp [ptxStep] at hf
-      | storeHi _ => simp [ptxStep] at hf
+  | fault hf => exact absurd hf (ptxStep_ne_fault _ _)
   | stop => intro _ hmem; cases hmem
-  | next hs _ ih =>
+  | @next s s' _ _ hs _ ih =>
     rcases s with ⟨cur, rest⟩
     cases cur with
     | none =>
@@ -422,21 +410,9 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
             rcases hq with ⟨rfl, rfl⟩
             exact ⟨(hcur t' (.loadLo [] acc) rfl).1, trivial⟩)
         | cons _ _ => simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | reg hs _ _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | mem hs hlen _ _ ih =>
+      | loadHi _ _ _ _ | storeLo _ | storeHi _ => simp [ptxStep] at hs
+  | reg hs _ _ => exact absurd hs (ptxStep_ne_reg _ _ _)
+  | @mem s s' rf wb read _ _ hs hlen _ _ ih =>
     rcases s with ⟨cur, rest⟩
     cases cur with
     | none => cases rest <;> simp [ptxStep] at hs
@@ -451,11 +427,11 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
           rcases hs with ⟨hrf, hs', hwb⟩
           subst hrf hs' hwb
           obtain ⟨ht, hrem⟩ := hcur t (.loadLo (a :: as) acc) rfl
-          have hlen0 : (_ 0).length = 4 := by
+          have hlen0 : (read 0).length = 4 := by
             simpa [ldWordReq_readLen] using hlen 0 (by decide)
           intro act hact
           rcases List.mem_cons.mp hact with rfl | htail
-          · exact .inl ⟨t, ht, a, hrem a (by simp), _, .inl rfl, hlen0⟩
+          · exact .inl ⟨t, ht, a, hrem a (by simp), read, .inl rfl, hlen0⟩
           · exact ih hrest (fun t' ph' hq => by
               simp only [Option.some.injEq, Prod.mk.injEq] at hq
               rcases hq with ⟨rfl, rfl⟩
@@ -465,11 +441,11 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
         rcases hs with ⟨hrf, hs', hwb⟩
         subst hrf hs' hwb
         obtain ⟨ht, ha, hrem⟩ := hcur t (.loadHi a as lo acc) rfl
-        have hlen0 : (_ 0).length = 4 := by
+        have hlen0 : (read 0).length = 4 := by
           simpa [ldWordReq_readLen] using hlen 0 (by decide)
         intro act hact
         rcases List.mem_cons.mp hact with rfl | htail
-        · exact .inl ⟨t, ht, a, ha, _, .inr rfl, hlen0⟩
+        · exact .inl ⟨t, ht, a, ha, read, .inr rfl, hlen0⟩
         · exact ih hrest (fun t' ph' hq => by
             simp only [Option.some.injEq, Prod.mk.injEq] at hq
             rcases hq with ⟨rfl, rfl⟩
@@ -481,7 +457,7 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
         obtain ⟨ht, _⟩ := hcur t (.storeLo v) rfl
         intro act hact
         rcases List.mem_cons.mp hact with rfl | htail
-        · exact .inr ⟨t, ht, loU32 v, _, .inl rfl⟩
+        · exact .inr ⟨t, ht, loU32 v, read, .inl rfl⟩
         · exact ih hrest (fun t' ph' hq => by
             simp only [Option.some.injEq, Prod.mk.injEq] at hq
             rcases hq with ⟨rfl, rfl⟩
@@ -493,85 +469,15 @@ private theorem ptxStep_run_acts_from_tasks {s : PtxState} {allTasks : List Lowe
         obtain ⟨ht, _⟩ := hcur t (.storeHi v) rfl
         intro act hact
         rcases List.mem_cons.mp hact with rfl | htail
-        · exact .inr ⟨t, ht, hiU32 v, _, .inr rfl⟩
+        · exact .inr ⟨t, ht, hiU32 v, read, .inr rfl⟩
         · exact ih hrest (fun _ _ hq => by cases hq) act htail
   | memUnsupported hs _ hunsup =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ =>
-        cases rs with
-        | nil => simp [ptxStep] at hs
-        | cons _ _ =>
-          simp only [ptxStep, Effect.mem.injEq] at hs
-          rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [ldWordReq_unsupported] at hunsup
-      | loadHi _ _ _ _ =>
-        simp only [ptxStep, Effect.mem.injEq] at hs
-        rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [ldWordReq_unsupported] at hunsup
-      | storeLo _ =>
-        simp only [ptxStep, Effect.mem.injEq] at hs
-        rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [stWordReq_unsupported] at hunsup
-      | storeHi _ =>
-        simp only [ptxStep, Effect.mem.injEq] at hs
-        rcases hs with ⟨hrf, -, -⟩; subst hrf; simp [stWordReq_unsupported] at hunsup
-  | sync hs _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | collect hs _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | collectFail hs =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | async hs _ _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
-  | asyncFail hs _ =>
-    rcases s with ⟨cur, rest⟩
-    cases cur with
-    | none => cases rest <;> simp [ptxStep] at hs
-    | some p =>
-      rcases p with ⟨_, ph⟩
-      cases ph with
-      | loadLo rs _ => cases rs <;> simp [ptxStep] at hs
-      | loadHi _ _ _ _ => simp [ptxStep] at hs
-      | storeLo _ => simp [ptxStep] at hs
-      | storeHi _ => simp [ptxStep] at hs
+    exact absurd hunsup (by rw [ptxStep_mem_supported hs]; decide)
+  | sync hs _ => exact absurd hs (ptxStep_ne_sync _ _ _)
+  | collect hs _ => exact absurd hs (ptxStep_ne_collect _ _ _ _ _ _)
+  | collectFail hs => exact absurd hs (ptxStep_ne_collect _ _ _ _ _ _)
+  | async hs _ _ => exact absurd hs (ptxStep_ne_async _ _ _ _)
+  | asyncFail hs _ => exact absurd hs (ptxStep_ne_async _ _ _ _)
 
 /-- Single global 4-byte `actEvents` helper valid for ANY CTA ID (global space always has owner 0). -/
 theorem actEvents_global_one {σ : Type} (P : Program σ) {ag : Agent σ} {r : Req}
