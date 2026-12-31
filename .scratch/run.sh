@@ -5,7 +5,7 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="2c430a6f8"
-HEAD_SHA="00115ccb2bc3264696f618610541322f0d69966d"
+HEAD_SHA="ca0bec1dd2562e5f50d67354880369efd2abbca1"
 CORES="${NVGPU_LEAN_WORKERS:-16}"
 WORKERS_PER_JOB=4
 MAX_JOBS=$(( CORES / WORKERS_PER_JOB ))
@@ -38,57 +38,21 @@ done
 export NVGPU_LEAN_TIMED=rime
 export NVGPU_LEAN_VERBOSE=1
 
-# Extract HEAD and PARENT trees cleanly via git archive (no .git/index.lock write needed!)
 git rev-parse --verify "${PARENT_SHA}^{commit}"
 git rev-parse --verify "${HEAD_SHA}^{commit}"
-SRC_HEAD="$RUNNER_TEMP/src_head"
-SRC_PARENT="$RUNNER_TEMP/src_parent"
-WORK="$RUNNER_TEMP/work"
-mkdir -p "$SRC_HEAD" "$SRC_PARENT" "$WORK"
-git archive "$HEAD_SHA" | tar -x -C "$SRC_HEAD"
-git archive "$PARENT_SHA" | tar -x -C "$SRC_PARENT"
 
-# Byte-exact incremental tree sync preserving mtimes of unchanged files for fast Cargo rebuilds
-sync_tree() {
-  local src="$1"
-  local dst="$2"
-  python3 - "$src" "$dst" <<'PY'
-import os, shutil, sys
-from pathlib import Path
-src, dst = Path(sys.argv[1]), Path(sys.argv[2])
-seen = set()
-copied = deleted = 0
-for root, dirs, files in os.walk(src):
-    rel_root = Path(root).relative_to(src)
-    (dst / rel_root).mkdir(parents=True, exist_ok=True)
-    for fn in files:
-        rel = rel_root / fn
-        seen.add(rel)
-        sp, dp = src / rel, dst / rel
-        if dp.exists() and dp.stat().st_size == sp.stat().st_size and dp.read_bytes() == sp.read_bytes():
-            continue
-        shutil.copyfile(sp, dp)
-        copied += 1
-for root, dirs, files in os.walk(dst, topdown=False):
-    rel_root = Path(root).relative_to(dst)
-    for fn in files:
-        rel = rel_root / fn
-        if rel not in seen:
-            (dst / rel).unlink()
-            deleted += 1
-    for dn in dirs:
-        dp = Path(root) / dn
-        try:
-            dp.rmdir()
-        except OSError:
-            pass
-print(f"sync_tree {src.name} -> work: updated={copied} deleted={deleted}")
-PY
+# Run HEAD in place in the owned incremental checkout (`trees/rustcore-4`, dew-ops 1e7b870ad)
+# so Cargo reuses every unchanged crate mtime, and use a linked worktree for PARENT.
+PARENT_WT="$RUNNER_TEMP/parent_wt"
+cleanup() {
+  git worktree remove --force "$PARENT_WT" 2>/dev/null || true
 }
+trap cleanup EXIT
 
 build_runtime_test_bin() {
-  local test_name="$1"
-  (cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml \
+  local workdir="$1"
+  local test_name="$2"
+  (cd "$workdir" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml \
     --release --locked --test "$test_name" --no-run --message-format=json) \
     | python3 -c 'import sys,json
 for line in sys.stdin:
@@ -99,18 +63,19 @@ for line in sys.stdin:
 }
 
 run_s4cert() {
-  local label="$1"
-  local extra="$2"
-  local allow_spill="$3"
-  cp "$RUNNER_TEMP/stage4_ptx_cert.rs" "$WORK/rust/crates/rime-xla/tests/stage4_ptx_cert.rs"
+  local workdir="$1"
+  local label="$2"
+  local extra="$3"
+  local allow_spill="$4"
+  cp "$RUNNER_TEMP/stage4_ptx_cert.rs" "$workdir/rust/crates/rime-xla/tests/stage4_ptx_cert.rs"
   local spill_env=""
   if [ "$allow_spill" = "1" ]; then spill_env="STAGE4_ALLOW_AFF_SPILL=1"; fi
   local rc=0
-  (cd "$WORK" && env STAGE4_EXTRA="$extra" $spill_env sh tools/rust_toolchain.sh cargo test \
+  (cd "$workdir" && env STAGE4_EXTRA="$extra" $spill_env sh tools/rust_toolchain.sh cargo test \
     --manifest-path rust/crates/rime-xla/Cargo.toml --release --locked \
     --test stage4_ptx_cert -- --nocapture) \
     > "$OUT_DIR/s4cert_${label}.txt" 2>&1 || rc=$?
-  rm -f "$WORK/rust/crates/rime-xla/tests/stage4_ptx_cert.rs"
+  rm -f "$workdir/rust/crates/rime-xla/tests/stage4_ptx_cert.rs"
   if [ "$rc" -ne 0 ]; then
     echo "S4CERT $label FAILED ($rc):"
     tail -n 60 "$OUT_DIR/s4cert_${label}.txt"
@@ -122,30 +87,32 @@ run_s4cert() {
 }
 
 dump_probe_hashes() {
-  local label="$1"
-  cp "$RUNNER_TEMP/tsim_probe_waterfall.rs" "$WORK/rust/crates/rime-runtime/tests/tsim_probe_waterfall.rs"
+  local workdir="$1"
+  local label="$2"
+  cp "$RUNNER_TEMP/tsim_probe_waterfall.rs" "$workdir/rust/crates/rime-runtime/tests/tsim_probe_waterfall.rs"
   local bin
-  bin=$(build_runtime_test_bin tsim_probe_waterfall)
+  bin=$(build_runtime_test_bin "$workdir" tsim_probe_waterfall)
   for gpu in b300 b200 h100; do
     env NVGPU_LEAN_GPU="$gpu" NVGPU_LEAN_WORKERS=1 TSIM_DUMP_HASHES_ONLY=1 \
       "$bin" --nocapture > "$OUT_DIR/hashraw_${label}_${gpu}.txt" 2>&1
     grep "^HASH " "$OUT_DIR/hashraw_${label}_${gpu}.txt" | sort > "$OUT_DIR/hashes_${label}_${gpu}.txt"
   done
-  rm -f "$WORK/rust/crates/rime-runtime/tests/tsim_probe_waterfall.rs"
+  rm -f "$workdir/rust/crates/rime-runtime/tests/tsim_probe_waterfall.rs"
 }
 
 run_case_pool() {
-  local label="$1"
-  local test_name="$2"
-  local list_file="$3"
-  local src_file="$4"
+  local workdir="$1"
+  local label="$2"
+  local test_name="$3"
+  local list_file="$4"
+  local src_file="$5"
   if [ ! -s "$list_file" ]; then
     echo "POOL $label ($test_name): 0 cases to simulate"
     return 0
   fi
-  cp "$RUNNER_TEMP/${src_file}" "$WORK/rust/crates/rime-runtime/tests/${test_name}.rs"
+  cp "$RUNNER_TEMP/${src_file}" "$workdir/rust/crates/rime-runtime/tests/${test_name}.rs"
   local bin
-  bin=$(build_runtime_test_bin "$test_name")
+  bin=$(build_runtime_test_bin "$workdir" "$test_name")
   local total
   total=$(wc -l < "$list_file")
   echo "POOL $label ($test_name): launching $total isolated (gpu, case) jobs (max_jobs=$MAX_JOBS, workers=$WORKERS_PER_JOB)"
@@ -165,43 +132,42 @@ run_case_pool() {
   for pid in "${pids[@]}"; do
     wait "$pid" || fail=1
   done
-  rm -f "$WORK/rust/crates/rime-runtime/tests/${test_name}.rs"
+  rm -f "$workdir/rust/crates/rime-runtime/tests/${test_name}.rs"
   return "$fail"
 }
 
-# --- Step 1: HEAD (s4cert + ptxas_codegen_cert + hash dump) ---
-sync_tree "$SRC_HEAD" "$WORK"
-run_s4cert "head" "head" "0"
-echo "=== ptxas_accepts_cute + fast schedule/chunk tests on HEAD ==="
-(cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
-  --release --locked --test ptxas_codegen_cert ptxas_accepts_cute -- --nocapture) \
-  > "$OUT_DIR/ptxas_accepts_cute_head.txt" 2>&1
-tail -n 30 "$OUT_DIR/ptxas_accepts_cute_head.txt"
-(cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
-  --release --locked --lib tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e -- --nocapture) \
+# --- Step 1: HEAD in place (fast incremental build!) ---
+echo "=== Fast schedule + chunk tests + ptxas_accepts_cute on HEAD ==="
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
+  --release --locked --lib tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e -- --nocapture \
   > "$OUT_DIR/sched_e2e_head.txt" 2>&1
 tail -n 15 "$OUT_DIR/sched_e2e_head.txt"
-(cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
-  --release --locked --lib the_state_grid_overlaps_heads_or_prefetches_the_next_chunk -- --nocapture) \
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
+  --release --locked --lib the_state_grid_overlaps_heads_or_prefetches_the_next_chunk -- --nocapture \
   > "$OUT_DIR/chunk_grid_head.txt" 2>&1
 tail -n 15 "$OUT_DIR/chunk_grid_head.txt"
-dump_probe_hashes "head"
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
+  --release --locked --test ptxas_codegen_cert ptxas_accepts_cute -- --nocapture \
+  > "$OUT_DIR/ptxas_accepts_cute_head.txt" 2>&1
+tail -n 25 "$OUT_DIR/ptxas_accepts_cute_head.txt"
 
-# Also dump mhc_ext case list on HEAD
-cp "$RUNNER_TEMP/tsim_probe_mhc_ext.rs" "$WORK/rust/crates/rime-runtime/tests/tsim_probe_mhc_ext.rs"
-mhc_ext_bin=$(build_runtime_test_bin tsim_probe_mhc_ext)
+run_s4cert "$REPO_PWD" "head" "head" "0"
+dump_probe_hashes "$REPO_PWD" "head"
+
+cp "$RUNNER_TEMP/tsim_probe_mhc_ext.rs" "$REPO_PWD/rust/crates/rime-runtime/tests/tsim_probe_mhc_ext.rs"
+mhc_ext_bin=$(build_runtime_test_bin "$REPO_PWD" tsim_probe_mhc_ext)
 : > "$OUT_DIR/mhc_ext_cases.txt"
 for gpu in b300 b200 h100; do
   env NVGPU_LEAN_GPU="$gpu" NVGPU_LEAN_WORKERS=1 TSIM_DUMP_HASHES_ONLY=1 \
     "$mhc_ext_bin" --nocapture > "$OUT_DIR/hashraw_mhc_ext_${gpu}.txt" 2>&1
   grep "^HASH " "$OUT_DIR/hashraw_mhc_ext_${gpu}.txt" | awk -v g="$gpu" '{print g, $2}' >> "$OUT_DIR/mhc_ext_cases.txt"
 done
-rm -f "$WORK/rust/crates/rime-runtime/tests/tsim_probe_mhc_ext.rs"
+rm -f "$REPO_PWD/rust/crates/rime-runtime/tests/tsim_probe_mhc_ext.rs"
 
-# --- Step 2: PARENT (incremental sync -> s4cert + hash dump) ---
-sync_tree "$SRC_PARENT" "$WORK"
-run_s4cert "parent" "parent" "1"
-dump_probe_hashes "parent"
+# --- Step 2: PARENT in linked worktree ---
+git worktree add --detach "$PARENT_WT" "$PARENT_SHA"
+run_s4cert "$PARENT_WT" "parent" "parent" "1"
+dump_probe_hashes "$PARENT_WT" "parent"
 
 # --- Step 3: Canonical Stage-4 hash diff ---
 if diff -u "$OUT_DIR/canon_hashes_parent.txt" "$OUT_DIR/canon_hashes_head.txt" > "$OUT_DIR/canon_diff.txt"; then
@@ -209,20 +175,18 @@ if diff -u "$OUT_DIR/canon_hashes_parent.txt" "$OUT_DIR/canon_hashes_head.txt" >
 else
   echo "CANON_PTX_BLAKE3_DIFF: CHANGED!"
   cat "$OUT_DIR/canon_diff.txt"
-  for pair in "parent:$SRC_PARENT" "head:$SRC_HEAD"; do
-    lbl="${pair%%:*}"; sdir="${pair##*:}"
-    sync_tree "$sdir" "$WORK"
-    cp "$RUNNER_TEMP/tsim_stage4_canon.rs" "$WORK/rust/crates/rime-pjrt-cuda/tests/tsim_stage4_canon.rs"
-    (cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --test tsim_stage4_canon --no-run)
+  for pair in "parent:$PARENT_WT" "head:$REPO_PWD"; do
+    lbl="${pair%%:*}"; wdir="${pair##*:}"
+    cp "$RUNNER_TEMP/tsim_stage4_canon.rs" "$wdir/rust/crates/rime-pjrt-cuda/tests/tsim_stage4_canon.rs"
+    (cd "$wdir" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --test tsim_stage4_canon --no-run)
     for gpu in b300 b200 h100; do
-      (cd "$WORK" && env NVGPU_LEAN_GPU="$gpu" NVGPU_LEAN_WORKERS="$WORKERS_PER_JOB" \
+      (cd "$wdir" && env NVGPU_LEAN_GPU="$gpu" NVGPU_LEAN_WORKERS="$WORKERS_PER_JOB" \
         sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-pjrt-cuda/Cargo.toml --release --locked --test tsim_stage4_canon -- --nocapture \
         > "$OUT_DIR/${lbl}_canon_${gpu}.txt" 2>&1) &
     done
     wait
-    rm -f "$WORK/rust/crates/rime-pjrt-cuda/tests/tsim_stage4_canon.rs"
+    rm -f "$wdir/rust/crates/rime-pjrt-cuda/tests/tsim_stage4_canon.rs"
   done
-  sync_tree "$SRC_PARENT" "$WORK"
 fi
 diff -u "$OUT_DIR/aff_hashes_parent.txt" "$OUT_DIR/aff_hashes_head.txt" > "$OUT_DIR/aff_diff.txt" || true
 
@@ -261,12 +225,11 @@ print(f"SAME_PTX={len(same_lines)} PARENT_JOBS={len(parent_jobs)} HEAD_JOBS={len
 PY
 
 # --- Step 5: Simulate changed cases (+ mHC anchors) on PARENT ---
-run_case_pool "parent" "tsim_probe_waterfall" "$OUT_DIR/jobs_parent.txt" "tsim_probe_waterfall.rs"
+run_case_pool "$PARENT_WT" "parent" "tsim_probe_waterfall" "$OUT_DIR/jobs_parent.txt" "tsim_probe_waterfall.rs"
 
 # --- Step 6: Simulate changed cases + mhc_ext on HEAD ---
-sync_tree "$SRC_HEAD" "$WORK"
-run_case_pool "head" "tsim_probe_waterfall" "$OUT_DIR/jobs_head.txt" "tsim_probe_waterfall.rs"
-run_case_pool "mhc_ext" "tsim_probe_mhc_ext" "$OUT_DIR/mhc_ext_cases.txt" "tsim_probe_mhc_ext.rs"
+run_case_pool "$REPO_PWD" "head" "tsim_probe_waterfall" "$OUT_DIR/jobs_head.txt" "tsim_probe_waterfall.rs"
+run_case_pool "$REPO_PWD" "mhc_ext" "tsim_probe_mhc_ext" "$OUT_DIR/mhc_ext_cases.txt" "tsim_probe_mhc_ext.rs"
 
 # --- Step 7: Build clean comparison summary ---
 python3 - "$OUT_DIR" <<'PY'
