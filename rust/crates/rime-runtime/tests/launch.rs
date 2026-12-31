@@ -3806,7 +3806,8 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
                 // SAFETY: live 16-byte device buffers on `ctx.stream`.
                 unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
                 if src == y2_addr {
-                    // Add a second copy node to trigger `CUDA_ERROR_GRAPH_EXEC_UPDATE_FAILURE`.
+                    // Add a second copy node to trigger topology rebuild.
+                    // SAFETY: live 16-byte device buffers on `ctx.stream`.
                     unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
                 }
                 Ok(())
@@ -3865,6 +3866,7 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
                 let dst = ctx.outputs[0].expect("out2");
                 // SAFETY: live 16-byte device buffers on `ctx.stream`.
                 unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                // SAFETY: live 16-byte device buffers on `ctx.stream`.
                 unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
                 Ok(())
             }),
