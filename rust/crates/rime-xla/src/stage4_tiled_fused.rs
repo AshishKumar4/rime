@@ -257,20 +257,39 @@ fn estimate_tiled_fused_seconds(
         kernels: 1.0,
         ..rime_facts::work::Work::default()
     };
-    let mut secs = rime_facts::work::launch_seconds(
-        &work,
-        programs,
-        &priced,
-        i64::from(resident),
-        f64::from(threads) / 32.0,
-        None,
-    );
-    for &ret_idx in zeroed_ret_indices {
-        if let Some(slot) = dag.outputs.get(usize::from(ret_idx)) {
-            let clear_bytes = slot.dtype.byte_size_of(slot.shape.iter().copied().product::<u64>());
-            secs += rime_ptx::codegen::cost::zero_fill_seconds(clear_bytes, &facts, &priced);
+    let family = if dag.stages.iter().any(|s| matches!(s.kind, FusedStageKind::Attention { .. })) {
+        "attention"
+    } else if dag.stages.iter().any(|s| matches!(s.kind, FusedStageKind::Recurrence { .. })) {
+        "recurrence"
+    } else {
+        "gemm"
+    };
+    let clear_bytes: Vec<u64> = zeroed_ret_indices
+        .iter()
+        .filter_map(|&ret_idx| dag.outputs.get(usize::from(ret_idx)))
+        .map(|slot| slot.dtype.byte_size_of(slot.shape.iter().copied().product::<u64>()))
+        .collect();
+    let secs = rime_ptx::codegen::cost::calibrated_launch_seconds(
+        &facts,
+        family,
+        work.clone(),
+        (programs, i64::from(resident), threads, smem_bytes),
+        &clear_bytes,
+    )
+    .unwrap_or_else(|_| {
+        let mut s = rime_facts::work::launch_seconds(
+            &work,
+            programs,
+            &priced,
+            i64::from(resident),
+            f64::from(threads) / 32.0,
+            None,
+        );
+        for &bytes in &clear_bytes {
+            s += rime_ptx::codegen::cost::zero_fill_seconds(bytes, &facts, &priced);
         }
-    }
+        s
+    });
     (secs.is_finite() && secs >= 0.0).then_some(secs)
 }
 

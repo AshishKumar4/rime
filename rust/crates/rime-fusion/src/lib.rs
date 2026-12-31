@@ -127,8 +127,9 @@ fn effective_operand_bytes(graph: &Graph, index: &GraphIndex, mut val: ValueId) 
 }
 
 /// Estimated standalone runtime (launch + DRAM reads/writes) of one raw non-view op in `graph`
-/// on the exact same `rime_facts::work::launch_seconds` hardware clock used by Stage 4 planners,
-/// falling back to `saved_kernel_dram_seconds` when catalog pricing is unavailable.
+/// on the exact same CM02 GBDT-calibrated `"rows"` clock (`raw_pointwise_seconds`) used by Stage 4
+/// planners (`row_plan_seconds`), falling back to `saved_kernel_dram_seconds` when catalog pricing
+/// is unavailable.
 fn raw_node_unfused_seconds(
     graph: &Graph,
     index: &GraphIndex,
@@ -147,34 +148,18 @@ fn raw_node_unfused_seconds(
         .map(|&v| graph.value_shape(v).byte_size().unwrap_or(0))
         .fold(0u64, u64::saturating_add);
     let io_bytes = read_bytes.saturating_add(write_bytes);
-    if let Ok(priced) = rime_ptx::codegen::cost::priced_target(&target) {
-        let elems: u64 = node
-            .results
-            .iter()
-            .filter_map(|&v| graph.value_shape(v).num_elements())
-            .max()
-            .unwrap_or(1)
-            .max(1);
-        let programs = i64::try_from(elems.div_ceil(256).max(1)).unwrap_or(i64::MAX);
-        let resident = target.resident_blocks.max(1);
-        let bytes_f = io_bytes as f64;
-        let work = rime_facts::work::Work {
-            device_bytes: bytes_f,
-            l2_bytes: bytes_f,
-            kernels: 1.0,
-            ..rime_facts::work::Work::default()
-        };
-        let secs = rime_facts::work::launch_seconds(
-            &work,
-            programs,
-            &priced,
-            i64::from(resident),
-            8.0,
-            None,
-        );
-        if secs.is_finite() && secs >= 0.0 {
-            return secs;
-        }
+    let elems: u64 = node
+        .results
+        .iter()
+        .filter_map(|&v| graph.value_shape(v).num_elements())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    if let Ok(secs) = rime_ptx::codegen::cost::raw_pointwise_seconds(io_bytes, elems, &target)
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return secs;
     }
     saved_kernel_dram_seconds(target, io_bytes, 1)
 }
@@ -268,14 +253,23 @@ fn region_saved_seconds(
         }
     }
 
-    if !base_reps.is_empty() && !unquotable_dot {
+    // Pure 1-to-1 same-node in-place aliasing upgrades (e.g. `reuse_add_operand` rewriting one
+    // hooked `rime.gemm` into `accumulate=true, inplace=true`) remove zero launches and save HBM
+    // buffer allocation rather than FLOPs; keep them on the non-negative fallback path rather than
+    // exposing them to GBDT leaf jitter between two equal-work single launches.
+    let is_single_node_upgrade =
+        base_reps.len() == 1 && raw_nodes.is_empty() && members.len() == 1;
+    if !base_reps.is_empty() && !unquotable_dot && !is_single_node_upgrade {
         let fused_s = members.iter().try_fold(0.0f64, |acc, rep| {
             quote_rep(rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
         });
-        let base_s = base_reps.iter().try_fold(0.0f64, |acc, base_rep| {
-            quote_baseline(base_rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
-        });
-        if let (Some(fused_s), Some(base_s)) = (fused_s, base_s) {
+        // Query `quote_baseline` lazily only when `members` actually carry `plan_seconds()`,
+        // avoiding redundant baseline calls when `admit` returns `bool`.
+        if let Some(fused_s) = fused_s
+            && let Some(base_s) = base_reps.iter().try_fold(0.0f64, |acc, base_rep| {
+                quote_baseline(base_rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
+            })
+        {
             let raw_s: f64 = raw_nodes
                 .iter()
                 .map(|&nid| raw_node_unfused_seconds(graph, index, target, nid))
@@ -289,17 +283,24 @@ fn region_saved_seconds(
     (None, dram_fallback)
 }
 
-/// Reconciles per-candidate `(exact_saved, fallback_saved)` scores component by component so
-/// every candidate in a connected conflict component is priced on ONE consistent clock:
-/// exact Stage 4 `plan_seconds()` delta when ALL candidates in the component carry exact quotes,
-/// otherwise uniform `candidate_saved_seconds` DRAM+launch savings. Drops candidates (and whole
-/// atomic groups) whose reconciled score is rejected by `score_for_milp`.
+#[derive(Clone, Copy)]
+struct CandidateScores {
+    exact: Option<f64>,
+    product: Option<f64>,
+    fallback: f64,
+    group_size: usize,
+}
+
+/// Reconciles per-candidate scores component by component so every candidate in a connected
+/// conflict component is priced on ONE consistent clock:
+/// 1. Exact Stage 4 `plan_seconds()` delta when ALL candidates in the component carry exact quotes.
+/// 2. Replay-aware `product_fusion` `gemm_product_delta_seconds` when ALL candidates in the
+///    component come from `product_fusion` (preserving `prologue_a` replay ranking in `rewrite_graph`).
+/// 3. Uniform `candidate_saved_seconds` DRAM + launch savings otherwise.
 fn reconcile_component_scores<P>(
     candidates: &mut Vec<partition_milp::FusedRegionCandidate>,
     payloads: &mut Vec<P>,
-    exact_scores: &[Option<f64>],
-    fallback_scores: &[f64],
-    group_sizes: &[usize],
+    scores: &[CandidateScores],
     use_cost_gate: bool,
 ) {
     let n = candidates.len();
@@ -338,25 +339,31 @@ fn reconcile_component_scores<P>(
             }
         }
     }
-    let mut comp_all_exact: HashMap<usize, bool> = HashMap::new();
-    for (ci, exact) in exact_scores.iter().enumerate() {
+    let mut comp_clocks: HashMap<usize, (bool, bool)> = HashMap::new();
+    for (ci, sc) in scores.iter().enumerate() {
         let r = find(&mut parent, ci);
-        let entry = comp_all_exact.entry(r).or_insert(true);
-        if exact.is_none() {
-            *entry = false;
+        let entry = comp_clocks.entry(r).or_insert((true, true));
+        if sc.exact.is_none() {
+            entry.0 = false;
+        }
+        if sc.product.is_none() {
+            entry.1 = false;
         }
     }
     let mut bad_groups: HashSet<u32> = HashSet::new();
     let mut keep = vec![false; n];
-    for ci in 0..n {
+    for (ci, sc) in scores.iter().enumerate() {
         let r = find(&mut parent, ci);
-        let raw = if comp_all_exact[&r] {
-            exact_scores[ci].unwrap_or(fallback_scores[ci])
+        let (all_exact, all_product) = comp_clocks[&r];
+        let raw = if all_exact {
+            sc.exact.unwrap_or(sc.fallback)
+        } else if all_product {
+            sc.product.unwrap_or(sc.fallback)
         } else {
-            fallback_scores[ci]
+            sc.fallback
         };
         if let Some(total) = score_for_milp(raw, use_cost_gate) {
-            let denom = group_sizes[ci].max(1) as f64;
+            let denom = sc.group_size.max(1) as f64;
             candidates[ci].saved_seconds = total / denom;
             keep[ci] = true;
         } else if let Some(gid) = candidates[ci].atomic_group {
@@ -1354,9 +1361,7 @@ fn run_single_round(
     let mut proposed_groups: Vec<ProposedGroup> = Vec::new();
     let mut candidates: Vec<partition_milp::FusedRegionCandidate> = Vec::new();
     let mut payloads: Vec<ProposalPayload> = Vec::new();
-    let mut exact_scores: Vec<Option<f64>> = Vec::new();
-    let mut fallback_scores: Vec<f64> = Vec::new();
-    let mut group_sizes: Vec<usize> = Vec::new();
+    let mut cand_scores: Vec<CandidateScores> = Vec::new();
     let mut seen_single_keys: HashSet<RepStateKey> = HashSet::new();
 
     let commit_split_group_in_dag = |dag: &mut ContractedDag,
@@ -1451,9 +1456,12 @@ fn run_single_round(
                 group_idx: g_idx,
                 is_producer: true,
             });
-            exact_scores.push(exact_s);
-            fallback_scores.push(fallback_s);
-            group_sizes.push(g_size);
+            cand_scores.push(CandidateScores {
+                exact: exact_s,
+                product: None,
+                fallback: fallback_s,
+                group_size: g_size,
+            });
             for dep in &grp.deps {
                 let did = candidates.len();
                 candidates.push(partition_milp::FusedRegionCandidate {
@@ -1472,9 +1480,12 @@ fn run_single_round(
                     group_idx: g_idx,
                     is_producer: false,
                 });
-                exact_scores.push(exact_s);
-                fallback_scores.push(fallback_s);
-                group_sizes.push(g_size);
+                cand_scores.push(CandidateScores {
+                    exact: exact_s,
+                    product: None,
+                    fallback: fallback_s,
+                    group_size: g_size,
+                });
             }
             proposed_groups.push(grp);
         }
@@ -1483,12 +1494,14 @@ fn run_single_round(
     // Evaluate every competing proposal against the read-only `base_dag_snapshot` without
     // committing locally inside a pass, so overlapping alternatives within the same pass (such as
     // `GEMM_1 -> E -> GEMM_2` epilogue vs prologue) all enter the single global MILP together.
-    let mut push_single = |rep: Replacement, aux_real_vals: Vec<Option<ValueId>>| {
+    let mut push_single = |rep: Replacement, aux_real_vals: Vec<Option<ValueId>>, from_product: bool| {
         if !seen_single_keys.insert(rep_state_key(&rep)) {
             return;
         }
         let (exact_s, fallback_s) =
             region_saved_seconds(graph, index, target, &[&rep], &[], quote_rep, quote_baseline);
+        let product_s = (from_product && rep.estimated_saved_seconds.is_finite())
+            .then_some(rep.estimated_saved_seconds);
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
@@ -1503,39 +1516,42 @@ fn run_single_round(
             replacement: None,
         });
         payloads.push(ProposalPayload::Single { rep, aux_real_vals });
-        exact_scores.push(exact_s);
-        fallback_scores.push(fallback_s);
-        group_sizes.push(1);
+        cand_scores.push(CandidateScores {
+            exact: exact_s,
+            product: product_s,
+            fallback: fallback_s,
+            group_size: 1,
+        });
     };
     type CollectPassFn<'a> =
         dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)> + 'a;
-    let mut collect_pass = |run: &CollectPassFn<'_>| {
+    let mut collect_pass = |from_product: bool, run: &CollectPassFn<'_>| {
         let mut local_claimed = claimed.clone();
         let local_admit = |rep: &Replacement| -> bool {
             base_dag_snapshot.check_replacement(graph, index, rep).is_some() && admit_single(rep)
         };
         for (rep, aux) in run(&local_admit, &mut local_claimed) {
-            push_single(rep, aux);
+            push_single(rep, aux, from_product);
         }
     };
     let no_aux = |reps: Vec<Replacement>| reps.into_iter().map(|r| (r, Vec::new())).collect();
 
     if options.fuse_products || options.fuse_row_hooks {
-        collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_producer_boundaries(graph, index, target, a, lc)));
+        collect_pass(false, &|a, lc| no_aux(boundary_fusion::fuse_producer_boundaries(graph, index, target, a, lc)));
     }
     if options.fuse_products {
-        collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_product_boundaries(graph, index, target, options, a, lc)));
-        collect_pass(&|a, lc| no_aux(product_fusion::fuse_products(graph, index, target, options, a, lc)));
-        collect_pass(&|a, lc| no_aux(tiled_fused::fuse_tiled_regions(graph, index, target, options, a, lc)));
+        collect_pass(false, &|a, lc| no_aux(boundary_fusion::fuse_product_boundaries(graph, index, target, options, a, lc)));
+        collect_pass(true, &|a, lc| no_aux(product_fusion::fuse_products(graph, index, target, options, a, lc)));
+        collect_pass(false, &|a, lc| no_aux(tiled_fused::fuse_tiled_regions(graph, index, target, options, a, lc)));
     }
     if options.fuse_row_hooks {
-        collect_pass(&|a, lc| no_aux(row_hook_fusion::fuse_row_hooks(graph, index, target, options, a, lc)));
+        collect_pass(false, &|a, lc| no_aux(row_hook_fusion::fuse_row_hooks(graph, index, target, options, a, lc)));
     }
     if options.fuse_products || options.fuse_row_hooks {
-        collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_post_boundaries(graph, index, target, options, a, lc)));
+        collect_pass(false, &|a, lc| no_aux(boundary_fusion::fuse_post_boundaries(graph, index, target, options, a, lc)));
     }
     if run_recognize && options.recognize_patterns {
-        collect_pass(&|a, lc| {
+        collect_pass(false, &|a, lc| {
             recognize::recognize_stage(recognize::RecognizeStage::Swiglu, graph, index, target, options, a, lc)
                 .into_iter()
                 .map(|rec| (rec.rep, rec.aux_real_vals))
@@ -1548,9 +1564,7 @@ fn run_single_round(
     reconcile_component_scores(
         &mut candidates,
         &mut payloads,
-        &exact_scores,
-        &fallback_scores,
-        &group_sizes,
+        &cand_scores,
         options.use_cost_gate,
     );
 
@@ -6751,8 +6765,14 @@ mod tests {
         g.outputs = vec![g2[0]];
 
         let opts = RewriteOptions::default();
-        let run_with_quotes = |epi_s: f64, pro_s: f64| {
+        let run_with_quotes = |epi_s: f64, pro_s: f64, tiled_s: Option<f64>| {
             rewrite_graph_with_admission(&g, facts, &opts, |rep| {
+                if rep.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME {
+                    return match tiled_s {
+                        Some(s) => AdmitOutcome::admitted(Some(s)),
+                        None => AdmitOutcome::Reject,
+                    };
+                }
                 let has_epi = rep.attrs.iter().any(|(k, _)| k == "hook");
                 let has_pro = rep.attrs.iter().any(|(k, _)| k == "prologue_a");
                 let secs = if has_epi {
@@ -6767,7 +6787,7 @@ mod tests {
         };
 
         // 1. Both hooked kernels quote slower than `bare (50 us) + T_raw(Silu)` -> MILP rejects both.
-        let both_slow = run_with_quotes(150e-6, 150e-6);
+        let both_slow = run_with_quotes(150e-6, 150e-6, None);
         assert!(
             both_slow.replacements.is_empty(),
             "slower plan_seconds() hooks must be rejected under use_cost_gate: {:?}",
@@ -6775,15 +6795,20 @@ mod tests {
         );
 
         // 2. GEMM_1 epilogue faster than GEMM_2 prologue_a -> GEMM_1 absorbs Silu.
-        let epi_wins = run_with_quotes(49e-6, 51e-6);
+        let epi_wins = run_with_quotes(49e-6, 51e-6, None);
         assert_eq!(epi_wins.replacements.len(), 1);
         assert_eq!(epi_wins.replacements[0].anchor, n_g1);
         assert!(epi_wins.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
 
         // 3. GEMM_2 prologue_a faster than GEMM_1 epilogue -> GEMM_2 absorbs Silu (no greedy theft!).
-        let pro_wins = run_with_quotes(51e-6, 49e-6);
+        let pro_wins = run_with_quotes(51e-6, 49e-6, None);
         assert_eq!(pro_wins.replacements.len(), 1);
         assert_eq!(pro_wins.replacements[0].anchor, n_g2);
         assert!(pro_wins.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_a"));
+
+        // 4. Cross-template `rime.tiled_fused` (85 us < 50 + 49 = 99 us) beats both single-GEMM hooks.
+        let tiled_wins = run_with_quotes(49e-6, 49e-6, Some(85e-6));
+        assert_eq!(tiled_wins.replacements.len(), 1);
+        assert_eq!(tiled_wins.replacements[0].composite_name, tiled_fused::COMPOSITE_TILED_FUSED_NAME);
     }
 }

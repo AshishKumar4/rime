@@ -250,6 +250,51 @@ pub fn zero_fill_seconds(size_bytes: u64, facts: &NvidiaTargetFacts, priced: &Pr
     launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
 }
 
+/// CM02 GBDT-calibrated runtime quote (seconds) for one launch on `family` (plus any leading
+/// zero-fill clears in `clear_bytes`), sharing [`score_launches`] and [`zero_fill_launch`] with
+/// [`row_plan_seconds`] so Stage 4/5/6 fusion comparisons live on one calibrated clock.
+pub fn calibrated_launch_seconds(
+    facts: &NvidiaTargetFacts,
+    family: &str,
+    work: Work,
+    geometry: (i64, i64, u32, u32),
+    clear_bytes: &[u64],
+) -> Result<f64, IsaLegalityError> {
+    let mut entries = Vec::with_capacity(1 + clear_bytes.len());
+    for &bytes in clear_bytes {
+        if bytes > 0 {
+            entries.push(zero_fill_launch(bytes as f64, facts));
+        }
+    }
+    entries.push((work, geometry, 0));
+    score_launches(facts, family, &entries, quote)
+}
+
+/// CM02 GBDT-calibrated standalone runtime quote (seconds) for one unfused pointwise/elementwise
+/// op moving `io_bytes` over `elements` on `facts`' device, priced on the exact same `"rows"`
+/// `quote` clock as [`row_plan_seconds`].
+pub fn raw_pointwise_seconds(
+    io_bytes: u64,
+    elements: u64,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, IsaLegalityError> {
+    let threads = 256u32.min(facts.max_threads_per_block).max(32);
+    let resident = i64::from(
+        attention_cta_resident(threads, 0, 0, facts)
+            .min(facts.resident_blocks)
+            .max(1),
+    );
+    let programs = i64::try_from(elements.max(1).div_ceil(u64::from(threads)).max(1)).unwrap_or(i64::MAX);
+    let bytes_f = io_bytes as f64;
+    let work = Work {
+        device_bytes: bytes_f,
+        l2_bytes: bytes_f,
+        kernels: 1.0,
+        ..Work::default()
+    };
+    calibrated_launch_seconds(facts, "rows", work, (programs, resident, threads, 0), &[])
+}
+
 fn score_launch<F, E>(
     facts: &NvidiaTargetFacts,
     family: &str,
