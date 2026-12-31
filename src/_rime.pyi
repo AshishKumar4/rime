@@ -225,6 +225,8 @@ class BundleEntryDict(TypedDict):
     reg_count: int
     frame_bytes: int
     uses_pdl: bool
+    pdl_producer: bool
+    pdl_consumer: bool
     required_features: int
     abi_spec: bytes
     param_signature: list[str]
@@ -1237,9 +1239,11 @@ def install_verified_image(
     smem_bytes: int,
     reg_count: int = 0,
     frame_bytes: int = 0,
-    uses_pdl: bool = False,
+    uses_pdl: bool | None = None,
     required_features: int = 0,
     abi_spec: bytes | None = None,
+    pdl_producer: bool | None = None,
+    pdl_consumer: bool | None = None,
 ) -> str: ...
 def encode_launch_descriptor(
     image_digest_hex: str,

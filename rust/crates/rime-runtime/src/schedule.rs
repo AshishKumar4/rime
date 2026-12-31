@@ -96,7 +96,10 @@ impl Writer<'_> {
                     let within = self.write(turn, body)?;
                     let turns = match *until {
                         Until::Turns(count) => Turns::Count(count),
-                        Until::Zero(flag) | Until::OnceIf(flag) => Turns::While {
+                        Until::OnceIf(flag) => {
+                            Turns::If(self.all_reduce(plan, frame, &firsts, op, flag)?)
+                        }
+                        Until::Zero(flag) => Turns::While {
                             first: self.all_reduce(plan, frame, &firsts, op, flag)?,
                             again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
                         },
@@ -183,7 +186,7 @@ impl Writer<'_> {
             Action::Send { pieces, among: Some(_), .. } => {
                 let pair = pieces.iter().position(|p| match p.route {
                     Route::Maximum { result, .. } => is_flag(result),
-                    Route::Reduce { kind: Kind::AllReduce(_), output, .. } => is_flag(output),
+                    Route::Reduce { desc, output, .. } if !desc.scatter => is_flag(output),
                     _ => false,
                 })?;
                 Some(firsts[op]? + pair)

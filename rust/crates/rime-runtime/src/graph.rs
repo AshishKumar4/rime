@@ -3591,27 +3591,10 @@ impl PeerKernels {
         skip: u64,
         [own, ranks]: [u32; 2],
     ) -> Option<(Work, Vec<usize>)> {
-        if let Route::Reduce { kind, dtype, count, slice_offset, output } = piece.route {
-            let dtype_code: u32 = match dtype {
-                BufferDType::F32 => 0,
-                BufferDType::Bf16 => 1,
-                BufferDType::F16 => 2,
-                BufferDType::S32 => 3,
-                BufferDType::U32 => 4,
-                _ => unreachable!("peer_reduce validated dtype"),
-            };
-            let op_code: u32 = match kind {
-                rime_graph::Kind::AllReduce(rime_graph::Reduction::Sum)
-                | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Sum) => 0,
-                rime_graph::Kind::AllReduce(rime_graph::Reduction::Max)
-                | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Max) => 1,
-                rime_graph::Kind::AllReduce(rime_graph::Reduction::Min)
-                | rime_graph::Kind::ReduceScatter(rime_graph::Reduction::Min) => 2,
-                _ => unreachable!("peer_reduce validated reduction kind"),
-            };
-            let out_bytes = count.saturating_mul(dtype.element_bytes());
+        if let Route::Reduce { desc, count, slice_offset, output } = piece.route {
+            let out_bytes = count.saturating_mul(desc.element_bytes());
             let blocks = Self::stripes(out_bytes, 1, self.sms, i32::MAX as u32);
-            let start_peer = if matches!(kind, rime_graph::Kind::ReduceScatter(_)) { own } else { 0 };
+            let start_peer = if desc.scatter { own } else { 0 };
             let params = vec![
                 Param::U64(layout.addresses[output]),
                 Param::U64(table.expect("peer_reduce requires a peer table")),
@@ -3620,7 +3603,7 @@ impl PeerKernels {
                 Param::U32(start_peer),
                 Param::U64(slice_offset),
                 Param::U64(count),
-                Param::U32((op_code << 3) | dtype_code),
+                Param::U32(desc.kernel_mode()),
             ];
             let work = Work {
                 function: self.reduce.clone(),

@@ -32,6 +32,8 @@ namespace Rime.Graph.Ranks
 inductive Turns
   /-- So many. -/
   | count (n : ℕ)
+  /-- At most one turn, entered if the word at `first` before it is not zero. -/
+  | if_ (first : ℕ)
   /-- As long as the word at an event is not zero: at `first` before the first turn, at `again` after each. -/
   | while_ (first again : ℕ)
 
@@ -60,6 +62,7 @@ def close {D : Type} : List (Event D) → ℕ → ℕ → ℕ
 /-- Whether a loop takes another turn after `k`. -/
 def takes (words : ℕ → ℕ) (k : ℕ) : Turns → Bool
   | .count n => decide (k < n)
+  | .if_ first => decide (k = 0) && (words first != 0)
   | .while_ first again => words (if k = 0 then first else again) != 0
 
 /-- What a rank does by itself: it goes into a loop or past it, or to the loop's next turn or out of it. -/
@@ -159,6 +162,9 @@ structure WellNested {D : Type} (agrees : D → Prop) (s : List (Event D)) (insi
   /-- The word a loop looks at first was left right before it, by a collective that agrees. -/
   word : ∀ b f g, s[b]? = some (.start (.while_ f g)) →
     f < b ∧ inside f = inside b ∧ ∃ d, s[f]? = some (Event.collective d) ∧ agrees d
+  /-- The word a one-shot conditional looks at was left right before it, by a collective that agrees. -/
+  if_word : ∀ b f, s[b]? = some (.start (.if_ f)) →
+    f < b ∧ inside f = inside b ∧ ∃ d, s[f]? = some (Event.collective d) ∧ agrees d
   /-- The word it looks at again was left right in it. -/
   again : ∀ e b f g, s[e]? = some .stop → inside e = some b → s[b]? = some (.start (.while_ f g)) →
     g < e ∧ inside g = some b ∧ ∃ d, s[g]? = some (Event.collective d) ∧ agrees d
@@ -166,6 +172,7 @@ structure WellNested {D : Type} (agrees : D → Prop) (s : List (Event D)) (insi
 /-- Loops of as many turns: of one count, or that look at words left at events of one number. -/
 def SameTurns (m m' : ℕ → ℕ) : Turns → Turns → Prop
   | .count k, .count k' => k = k'
+  | .if_ f, .if_ f' => m f = m' f'
   | .while_ f g, .while_ f' g' => m f = m' f' ∧ m g = m' g'
   | _, _ => False
 
@@ -490,6 +497,7 @@ variable (s inside) (W : List ℕ → ℕ) (m : ℕ → ℕ)
 collective leaves. -/
 def Takes (P : List ℕ) (b k : ℕ) : Turns → Prop
   | .count n => k < n
+  | .if_ f => k = 0 ∧ W (P ++ [m f]) ≠ 0
   | .while_ f g => W (P ++ [m f]) ≠ 0 ∧ ∀ j < k, W (P ++ [m b, j, m g]) ≠ 0
 
 /-- The rank gets to the turns `c`, from right in loop `p` in turns named `P`. -/
@@ -504,6 +512,7 @@ theorem Takes.of_le {P : List ℕ} {b j k : ℕ} {t : Turns} (h : Takes W m P b 
     Takes W m P b j t := by
   cases t with
   | count n => exact lt_of_le_of_lt hj h
+  | if_ f => exact ⟨Nat.le_zero.mp (h.1 ▸ hj), h.2⟩
   | while_ f g => exact ⟨h.1, fun i hi => h.2 i (lt_of_lt_of_le hi hj)⟩
 
 theorem runs_append {p : Option ℕ} {P : List ℕ} {c c' : Around} :
@@ -635,13 +644,18 @@ theorem Inv.next (hs : WellNested agrees s inside) (hm : Rises s m) {fired : Lis
   simp only at hruns hhere hlevel hwords hpassed
   -- the words of a loop's look are those `W` says
   have hlook : ∀ c b k t, s[b]? = some (.start t) → inside b = innermost none c →
+      (∀ f, t = .if_ f → k = 0 → words f = W (name m c ++ [m f])) →
       (∀ f g, t = .while_ f g → (k = 0 → words f = W (name m c ++ [m f])) ∧
         (k ≠ 0 → words g = W (name m c ++ [m b, k - 1, m g]) ∧
           W (name m c ++ [m f]) ≠ 0 ∧ ∀ j < k - 1, W (name m c ++ [m b, j, m g]) ≠ 0)) →
       (takes words k t = true ↔ Takes W m (name m c) b k t) := by
-    intro c b k t _ _ h1
+    intro c b k t _ _ hif h1
     cases t with
     | count n => exact decide_eq_true_iff
+    | if_ f =>
+      show ((decide (k = 0) && (words f != 0)) = true) ↔ (k = 0 ∧ W (name m c ++ [m f]) ≠ 0)
+      rw [Bool.and_eq_true, decide_eq_true_iff, bne_iff_ne]
+      exact ⟨fun ⟨hk, hw⟩ => ⟨hk, (hif f rfl hk) ▸ hw⟩, fun ⟨hk, hw⟩ => ⟨hk, (hif f rfl hk).symm ▸ hw⟩⟩
     | while_ f g =>
       obtain ⟨h2, h3⟩ := h1 f g rfl
       show ((words (if k = 0 then f else g) != 0) = true) ↔ _
@@ -666,11 +680,16 @@ theorem Inv.next (hs : WellNested agrees s inside) (hm : Rises s m) {fired : Lis
   · -- a loop's start
     rename_i t ht
     have hel := lt_length ht
-    have htakes := hlook loops.reverse e 0 t ht hlevel (fun f g h1 => ⟨fun _ => by
-      subst h1
-      obtain ⟨h2, h3, d, h4, h5⟩ := hs.word e f g ht
-      exact hwords loops.reverse [] (List.append_nil _).symm f d h4 h5 (h3.trans hlevel) h2,
-      fun h1 => absurd rfl h1⟩)
+    have htakes := hlook loops.reverse e 0 t ht hlevel
+      (fun f h1 _ => by
+        subst h1
+        obtain ⟨h2, h3, d, h4, h5⟩ := hs.if_word e f ht
+        exact hwords loops.reverse [] (List.append_nil _).symm f d h4 h5 (h3.trans hlevel) h2)
+      (fun f g h1 => ⟨fun _ => by
+        subst h1
+        obtain ⟨h2, h3, d, h4, h5⟩ := hs.word e f g ht
+        exact hwords loops.reverse [] (List.append_nil _).symm f d h4 h5 (h3.trans hlevel) h2,
+        fun h1 => absurd rfl h1⟩)
     split at hx
     · -- into it
       rename_i h1
@@ -806,14 +825,16 @@ theorem Inv.next (hs : WellNested agrees s inside) (hm : Rises s m) {fired : Lis
       rw [hin_b] at h1
       cases h1
       exact h2
-    have htakes := hlook rest.reverse b (k + 1) t hb hb_level (fun f g h1 => ⟨fun h2 => by omega,
-      fun _ => by
-        subst h1
-        obtain ⟨h2, h3, d, h4, h5⟩ := hs.again e b f g ht hin_b hb
-        have h6 := hwords (rest.reverse ++ [(b, k)]) [] (List.append_nil _).symm g d h4 h5
-          (by rw [innermost_append]; exact h3) h2
-        rw [name_append, List.append_assoc] at h6
-        exact ⟨h6, hk.1, hk.2⟩⟩)
+    have htakes := hlook rest.reverse b (k + 1) t hb hb_level
+      (fun _ _ h2 => by omega)
+      (fun f g h1 => ⟨fun h2 => by omega,
+        fun _ => by
+          subst h1
+          obtain ⟨h2, h3, d, h4, h5⟩ := hs.again e b f g ht hin_b hb
+          have h6 := hwords (rest.reverse ++ [(b, k)]) [] (List.append_nil _).symm g d h4 h5
+            (by rw [innermost_append]; exact h3) h2
+          rw [name_append, List.append_assoc] at h6
+          exact ⟨h6, hk.1, hk.2⟩⟩)
     -- what is right in this turn is before its stop
     have hturn : ∀ {c2 : Around} {f : ℕ} {d : D} {P : List ℕ}, Runs s inside W m (some b) P c2 →
         s[f]? = some (.collective d) → inside f = innermost (some b) c2 →
@@ -1135,10 +1156,18 @@ theorem Meetings.transfer (hM : Meetings ranks n S inside met)
         | count a' =>
           cases h13
           exact h6
+        | if_ _ => exact h13.elim
         | while_ f g => exact h13.elim
+      | if_ f =>
+        cases t' with
+        | count _ => exact h13.elim
+        | if_ f' =>
+          exact ⟨h6.1, by rw [← h13]; exact h6.2⟩
+        | while_ _ _ => exact h13.elim
       | while_ f g =>
         cases t' with
         | count a' => exact h13.elim
+        | if_ _ => exact h13.elim
         | while_ f' g' =>
           obtain ⟨h14, h15⟩ := h13
           refine ⟨by rw [← h14]; exact h6.1, fun j hj => ?_⟩

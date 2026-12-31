@@ -798,7 +798,14 @@ mod tests {
     #[cfg(not(miri))]
     use rime_facts::TargetSm;
     #[cfg(not(miri))]
+    use rime_ptx::codegen::abi::PdlRoles;
+    #[cfg(not(miri))]
     use std::sync::Barrier;
+
+    #[cfg(not(miri))]
+    fn make_entry(cubin: impl Into<std::sync::Arc<[u8]>>, key: u8, sym: &str, smem: u32, regs: u32) -> ImageEntry {
+        ImageEntry::new(cubin, [key; 32], TargetSm::Sm90a, sym.into(), smem, PdlRoles::NONE, 0, regs, 0)
+    }
 
     #[test]
     fn schedule_ref_roundtrips_and_detects_tamper() {
@@ -826,17 +833,7 @@ mod tests {
         set_persistent_cache_dir(Some(file_as_dir.clone()));
 
         let cubin = minimal_elf_cubin_for_symbol("rime_test_entry");
-        let entry = ImageEntry::new(
-            cubin,
-            [0xaa; 32],
-            TargetSm::Sm90a,
-            "rime_test_entry".into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        );
+        let entry = make_entry(cubin, 0xaa, "rime_test_entry", 0, 32);
         let res = install_entry(entry);
         activate(prev);
         let _ = std::fs::remove_file(&file_as_dir);
@@ -861,17 +858,7 @@ mod tests {
         clear();
         set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
         let cubin = minimal_elf_cubin_for_symbol("rime_switch_test");
-        let entry = ImageEntry::new(
-            cubin,
-            [0xbb; 32],
-            TargetSm::Sm90a,
-            "rime_switch_test".into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        );
+        let entry = make_entry(cubin, 0xbb, "rime_switch_test", 0, 32);
         let cubin_digest = entry.record.cubin_digest;
         let sched = [0x55u8; 32];
         let digest = install_entry(entry).unwrap();
@@ -923,17 +910,7 @@ mod tests {
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
         let cubin = minimal_elf_cubin_for_symbol("rime_repair_test");
-        let entry = ImageEntry::new(
-            cubin,
-            [0xcc; 32],
-            TargetSm::Sm90a,
-            "rime_repair_test".into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        );
+        let entry = make_entry(cubin, 0xcc, "rime_repair_test", 0, 32);
         let cubin_digest = entry.record.cubin_digest;
         let sched = [0x66u8; 32];
         let digest = install_entry(entry.clone()).unwrap();
@@ -1000,39 +977,9 @@ mod tests {
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
         let cubin = minimal_elf_cubin_with_funcs(&[("rime_kern_a", true), ("rime_kern_b", true)]);
-        let e_a1 = ImageEntry::new(
-            cubin.clone(),
-            [0x11; 32],
-            TargetSm::Sm90a,
-            "rime_kern_a".into(),
-            1024,
-            false,
-            0,
-            32,
-            0,
-        );
-        let e_b = ImageEntry::new(
-            cubin.clone(),
-            [0x22; 32],
-            TargetSm::Sm90a,
-            "rime_kern_b".into(),
-            2048,
-            false,
-            0,
-            40,
-            0,
-        );
-        let e_a2 = ImageEntry::new(
-            cubin,
-            [0x33; 32],
-            TargetSm::Sm90a,
-            "rime_kern_a".into(),
-            1024,
-            false,
-            0,
-            32,
-            0,
-        );
+        let e_a1 = make_entry(cubin.clone(), 0x11, "rime_kern_a", 1024, 32);
+        let e_b = make_entry(cubin.clone(), 0x22, "rime_kern_b", 2048, 40);
+        let e_a2 = make_entry(cubin, 0x33, "rime_kern_a", 1024, 32);
         assert_eq!(e_a1.record.cubin_digest, e_b.record.cubin_digest);
         assert_eq!(e_a1.record.cubin_digest, e_a2.record.cubin_digest);
         assert_ne!(e_a1.record.image_digest, e_b.record.image_digest);
@@ -1096,17 +1043,7 @@ mod tests {
         // Production-encoded frames: a one-kernel CUBIN carrying `rime_kern_a` and a record for
         // it that differs from `e_a1` only in the CUBIN it names. With `e_a1`'s record in its
         // place, the bundle names a CUBIN it lacks and is refused whole; as encoded, it installs.
-        let carried = ImageEntry::new(
-            minimal_elf_cubin_for_symbol("rime_kern_a"),
-            [0x11; 32],
-            TargetSm::Sm90a,
-            "rime_kern_a".into(),
-            1024,
-            false,
-            0,
-            32,
-            0,
-        );
+        let carried = make_entry(minimal_elf_cubin_for_symbol("rime_kern_a"), 0x11, "rime_kern_a", 1024, 32);
         assert_ne!(carried.record.cubin_digest, e_a1.record.cubin_digest);
         let mut carried_bundle = KernelBundle::new();
         carried_bundle.insert_verified(carried.clone()).unwrap();
@@ -1182,28 +1119,8 @@ mod tests {
         clear();
         set_persistent_cache_location(Some(dir.clone()), Some(PathBuf::from("rime_images")));
         let cubin = minimal_elf_cubin_with_funcs(&[("rime_w_a", true), ("rime_w_b", true)]);
-        let e_a = ImageEntry::new(
-            cubin.clone(),
-            [0x71; 32],
-            TargetSm::Sm90a,
-            "rime_w_a".into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        );
-        let e_b = ImageEntry::new(
-            cubin,
-            [0x72; 32],
-            TargetSm::Sm90a,
-            "rime_w_b".into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        );
+        let e_a = make_entry(cubin.clone(), 0x71, "rime_w_a", 0, 32);
+        let e_b = make_entry(cubin, 0x72, "rime_w_b", 0, 32);
         let sched_a = [0x81u8; 32];
         let sched_b = [0x82u8; 32];
         let barrier = Arc::new(Barrier::new(2));
@@ -1275,17 +1192,7 @@ mod tests {
 
         let cubin = minimal_elf_cubin_for_symbol("rime_symlink_test");
         let make_entry = || {
-            ImageEntry::new(
-                cubin.clone(),
-                [0xcc; 32],
-                TargetSm::Sm90a,
-                "rime_symlink_test".into(),
-                0,
-                false,
-                0,
-                32,
-                0,
-            )
+            make_entry(cubin.clone(), 0xcc, "rime_symlink_test", 0, 32)
         };
         let sched = [0x66u8; 32];
 
@@ -1331,17 +1238,7 @@ mod tests {
         clear();
         set_persistent_cache_location(Some(dir_a.clone()), Some(PathBuf::from("rime_images")));
         let cubin = minimal_elf_cubin_for_symbol("rime_ro_kern");
-        let entry = ImageEntry::new(
-            cubin,
-            [0x55; 32],
-            TargetSm::Sm90a,
-            "rime_ro_kern".into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        );
+        let entry = make_entry(cubin, 0x55, "rime_ro_kern", 0, 32);
         let id = install_entry(entry).unwrap();
         let sched = [0x99u8; 32];
         install_schedule_ref(&sched, &id).unwrap();
@@ -1418,17 +1315,7 @@ mod tests {
 
     #[cfg(not(miri))]
     fn image_of(cubin: &[u8], recipe: u8, symbol: &str) -> ImageEntry {
-        ImageEntry::new(
-            cubin.to_vec(),
-            [recipe; 32],
-            TargetSm::Sm90a,
-            symbol.into(),
-            0,
-            false,
-            0,
-            32,
-            0,
-        )
+        make_entry(cubin.to_vec(), recipe, symbol, 0, 32)
     }
 
     /// The image `sched` resolves to now.

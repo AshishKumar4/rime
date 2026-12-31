@@ -89,15 +89,13 @@ fn parse_ptx_version(text: &str) -> Result<(u16, u16), Error> {
 
 /// Whether a collective uses the 1-word scalar `rime_word_maximum` direct peer kernel.
 pub(crate) fn is_peer_word_maximum(what: &Exchange, shapes: &[Shape]) -> bool {
-    what.kind == Kind::AllReduce(Binary::Maximum)
-        && matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32))
+    matches!(what.peer_route(shapes), Some(crate::exchange::PeerRoute::WordMaximum(_)))
 }
 
 /// Whether a direct peer collective uses the pull-based `rime_peer_reduce` kernel
 /// (`ReduceScatter` or tensor `AllReduce`), requiring fixed disjoint peer-published source buffers.
 pub(crate) fn is_peer_reduce(what: &Exchange, shapes: &[Shape]) -> bool {
-    !is_peer_word_maximum(what, shapes)
-        && matches!(what.kind, Kind::ReduceScatter { .. } | Kind::AllReduce(_))
+    matches!(what.peer_route(shapes), Some(crate::exchange::PeerRoute::Reduce { .. }))
 }
 
 impl Target {
@@ -412,17 +410,21 @@ impl Target {
             matches!(e, Element::F32 | Element::Bf16 | Element::F16 | Element::S32 | Element::U32)
         };
         let peer_reduce_op = |by: Binary| matches!(by, Binary::Add | Binary::Maximum | Binary::Minimum);
-        match what.kind {
-            Kind::AllGather { .. } | Kind::AllToAll { .. } | Kind::Permute(_) => true,
-            _ if is_peer_word_maximum(what, shapes) => true,
-            Kind::ReduceScatter { by, .. } => {
+        match what.peer_route(shapes) {
+            Some(
+                crate::exchange::PeerRoute::AllGather
+                | crate::exchange::PeerRoute::AllToAll
+                | crate::exchange::PeerRoute::Permute
+                | crate::exchange::PeerRoute::WordMaximum(_),
+            ) => true,
+            Some(crate::exchange::PeerRoute::Reduce { by, scatter: true }) => {
                 // Direct pull-reduce reads `(R - 1)/R * B` bytes per rank — identical peer traffic
                 // to ring ReduceScatter with 1 parallel pull instead of `R - 1` sequential hops.
                 peer_reduce_op(by)
                     && !shapes.is_empty()
                     && shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
             }
-            Kind::AllReduce(by) => {
+            Some(crate::exchange::PeerRoute::Reduce { by, scatter: false }) => {
                 if !peer_reduce_op(by)
                     || shapes.is_empty()
                     || !shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
@@ -445,7 +447,7 @@ impl Target {
                 let extra_bytes = ((r - 1.0) * (r - 2.0) / r) * total_bytes;
                 extra_bytes / link <= speeds.start
             }
-            _ => false,
+            None => false,
         }
     }
 

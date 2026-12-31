@@ -3117,17 +3117,15 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
     let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
     let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
     let z = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
-    let s0 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-    let s1 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-    let s2 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let stats: [_; 4] = std::array::from_fn(|_| gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap());
     let mut step = Step::new();
     let (vx, vy, vz) = (step.tensor(&x), step.tensor(&y), step.tensor(&z));
-    let (vs0, vs1, vs2) = (step.tensor(&s0), step.tensor(&s1), step.tensor(&s2));
+    let vs = stats.each_ref().map(|s| step.tensor(s));
     let mid = step.workspace(BufferDType::F32, &[2, 64]).unwrap();
     step.zero(vx).unwrap();
-    step.launch(&pdl_k, &[vx], &[mid, vs0], &[EPS]).unwrap();
-    step.launch(&pdl_k, &[mid], &[vy, vs1], &[EPS]).unwrap();
-    step.launch(&plain_k, &[mid], &[vz, vs2], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[vx], &[mid, vs[0]], &[EPS]).unwrap();
+    step.launch(&pdl_k, &[mid], &[vy, vs[1]], &[EPS]).unwrap();
+    step.launch(&plain_k, &[mid], &[vz, vs[2]], &[EPS]).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     stream.replay(&mut graph).unwrap();
     stream.synchronize().unwrap();
@@ -3139,7 +3137,62 @@ fn pdl_programmatic_edges_emit_on_sm90_plus_and_stay_default_on_sm80_or_non_pdl(
         .map(String::as_str)
         .collect();
     assert_eq!(pdl_edges, vec![want_edge.as_str()]);
-    drop((graph, s2, s1, s0, z, y, x, plain_k, pdl_k, stream, gpu));
+
+    // 1b. Verified CUBIN `ImageEntry` (`Kernel::load`) preserves separate producer/consumer PDL
+    //     roles identically to `Kernel::load_ptx`, verified in isolated steps with independent
+    //     outputs so no WAW edges conflate direction:
+    //     - both-role -> both-role (+ plain branch) emits exactly 1 `pdl-edge`,
+    //     - producer-only -> consumer-only emits exactly 1 `pdl-edge`,
+    //     - consumer-only -> producer-only emits 0 `pdl-edge`s,
+    //     - producer-only -> producer-only emits 0 `pdl-edge`s.
+    let pdl_img = image(&pdl_gen);
+    let plain_img = image(&plain_gen);
+    assert_eq!(pdl_img.record.pdl_roles, rime_ptx::codegen::abi::PdlRoles::BOTH);
+    assert_eq!(plain_img.record.pdl_roles, rime_ptx::codegen::abi::PdlRoles::NONE);
+    let with_roles = |tag: u8, roles: rime_ptx::codegen::abi::PdlRoles| {
+        rime_ffi::bundle::ImageEntry::new_with_abi(
+            pdl_img.cubin.clone(),
+            [tag; 32],
+            pdl_img.record.target_sm,
+            pdl_img.record.entry_symbol.clone(),
+            pdl_img.record.smem_bytes,
+            roles,
+            0,
+            0,
+            0,
+            pdl_img.record.abi_spec.clone(),
+        )
+    };
+    let prod_only_img = with_roles(1, rime_ptx::codegen::abi::PdlRoles { producer: true, consumer: false });
+    let cons_only_img = with_roles(2, rime_ptx::codegen::abi::PdlRoles { producer: false, consumer: true });
+    // SAFETY: `pdl_img` and `plain_img` were compiled by `ptxas` from verified `rime-ptx` output.
+    let [pdl_kc, plain_kc, prod_kc, cons_kc] = [&pdl_img, &plain_img, &prod_only_img, &cons_only_img]
+        .map(|img| unsafe { Kernel::load(&gpu, img) }.unwrap());
+    let mut run_pair_pdl_edges = |first: &Kernel, second: &Kernel, extra_plain: Option<&Kernel>, driver: &mut Driver| {
+        let mark = driver.journal().len();
+        let mut s = Step::new();
+        let (ix, iy, iz) = (s.tensor(&x), s.tensor(&y), s.tensor(&z));
+        let is = stats.each_ref().map(|t| s.tensor(t));
+        let m = s.workspace(BufferDType::F32, &[2, 64]).unwrap();
+        s.launch(first, &[ix], &[m, is[0]], &[EPS]).unwrap();
+        s.launch(second, &[m], &[iy, is[1]], &[EPS]).unwrap();
+        if let Some(plain) = extra_plain {
+            s.launch(plain, &[m], &[iz, is[2]], &[EPS]).unwrap();
+        }
+        let mut g = gpu.compile(&mut stream, s).unwrap();
+        stream.replay(&mut g).unwrap();
+        stream.synchronize().unwrap();
+        driver.journal()[mark..]
+            .iter()
+            .filter(|line| line.starts_with("pdl-edge "))
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(run_pair_pdl_edges(&pdl_kc, &pdl_kc, Some(&plain_kc), &mut driver), vec![want_edge.clone()]);
+    assert_eq!(run_pair_pdl_edges(&prod_kc, &cons_kc, None, &mut driver), vec![want_edge]);
+    assert!(run_pair_pdl_edges(&cons_kc, &prod_kc, None, &mut driver).is_empty());
+    assert!(run_pair_pdl_edges(&prod_kc, &prod_kc, None, &mut driver).is_empty());
+    drop((graph, stats, z, y, x, cons_kc, prod_kc, plain_kc, pdl_kc, plain_k, pdl_k, stream, gpu));
     driver.assert_no_misuse();
 
     // 2. On sm_80 (Ampere, capability < 9.0), legal Sm80 kernels emit zero programmatic edges.

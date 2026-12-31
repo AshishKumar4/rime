@@ -1284,27 +1284,29 @@ impl Writer<'_> {
                         }
                         continue;
                     };
-                    match what.kind {
-                        Kind::AllGather { .. } => step.distribute(among, Collective::AllGather, reads.into_iter().zip(writes))?,
-                        Kind::AllToAll { .. } => step.distribute(among, Collective::AllToAll, reads.into_iter().zip(writes))?,
-                        Kind::Permute(_) => {
+                    match what.peer_route(shapes) {
+                        Some(rime_pjrt::exchange::PeerRoute::AllGather) => {
+                            step.distribute(among, Collective::AllGather, reads.into_iter().zip(writes))?
+                        }
+                        Some(rime_pjrt::exchange::PeerRoute::AllToAll) => {
+                            step.distribute(among, Collective::AllToAll, reads.into_iter().zip(writes))?
+                        }
+                        Some(rime_pjrt::exchange::PeerRoute::Permute) => {
                             let pairs: Vec<(Value, Value)> = reads.into_iter().zip(writes).collect();
                             step.peer_permute(among, &what.givers(group), &pairs)?;
                         }
-                        Kind::AllReduce(Binary::Maximum)
-                            if matches!(shapes.as_slice(), [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32)) =>
-                        {
-                            let ty = dtype(shapes[0].element)?;
+                        Some(rime_pjrt::exchange::PeerRoute::WordMaximum(el)) => {
+                            let ty = dtype(el)?;
                             let from = step.view(reads[0], ty, &[1])?;
                             let to = step.view(writes[0], ty, &[1])?;
                             step.word_maximum(among, from, to)?;
                         }
-                        Kind::AllReduce(by) | Kind::ReduceScatter { by, .. } => {
+                        Some(rime_pjrt::exchange::PeerRoute::Reduce { by, scatter }) => {
                             let red = reduction(by)?;
-                            let kind = if matches!(what.kind, Kind::AllReduce(_)) {
-                                Collective::AllReduce(red)
-                            } else {
+                            let kind = if scatter {
                                 Collective::ReduceScatter(red)
+                            } else {
+                                Collective::AllReduce(red)
                             };
                             let mut seen = Vec::with_capacity(shapes.len());
                             for (shape, (&from_t, &to_t)) in shapes.iter().zip(operation.reads.iter().zip(&operation.writes)) {
@@ -1324,7 +1326,7 @@ impl Writer<'_> {
                             }
                             step.peer_reduce(among, kind, seen)?;
                         }
-                        _ => return Err(RuntimeError::Collective(format!("no direct route for {:?}", what.kind))),
+                        None => return Err(RuntimeError::Collective(format!("no direct route for {:?}", what.kind))),
                     }
                 }
                 Action::Exchange(what, shapes) if what.kind == Kind::RaggedAllToAll => {

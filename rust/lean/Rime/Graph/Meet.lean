@@ -359,6 +359,7 @@ loop, or no word. -/
 inductive Sig
   | collective (d : What) (level : ℕ)
   | count (n level : ℕ)
+  | if_ (first level : ℕ)
   | while_ (first level : ℕ)
   | stop (again level : ℕ)
 
@@ -375,6 +376,7 @@ def sigOf (S : List rime_graph.ranks.Schedule) (N met : ℕ → ℕ → ℕ) (r 
   match S[r]!.events.val[e]? with
   | some (.Collective c) => some (.collective (whatOf S[r]! c) (levelOf N met r e))
   | some (.Begin (.Count n)) => some (.count n.val (levelOf N met r e))
+  | some (.Begin (.If first)) => some (.if_ (met r first.val) (levelOf N met r e))
   | some (.Begin (.While first _)) => some (.while_ (met r first.val) (levelOf N met r e))
   | some .End => some (.stop (againOf S N met r e) (levelOf N met r e))
   | none => none
@@ -640,15 +642,34 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     cases ta with
     | Count na =>
       cases tb with
+      | If _ => simp [WP.spec_ok]
       | While _ _ => simp [WP.spec_ok]
       | Count nb =>
         simp only [WP.spec_ok]
         intro h
         refine ⟨hbt', ?_⟩
         rw [decide_eq_true_iff.mp h, hlevel]
+    | If fa =>
+      cases tb with
+      | Count _ => simp [WP.spec_ok]
+      | While _ _ => simp [WP.spec_ok]
+      | If fb =>
+        simp only at hsa' hsb' ⊢
+        have h1 := hsa'.1
+        have h2 := hsb'.1
+        refine WP.spec_bind (succ_spec fa (by scalar_tac)) fun i hi => ?_
+        refine WP.spec_bind (succ_spec fb (by scalar_tac)) fun j hj => ?_
+        apply WP.spec_mono (same_meeting_spec a i b j (fun _ => hmet a _ ha (by omega))
+          (fun _ => hmet b _ hb (by omega)))
+        intro r hr hrt
+        have h3 := (hr hrt).2 (by omega)
+        rw [hi, hj, Nat.add_sub_cancel, Nat.add_sub_cancel] at h3
+        refine ⟨hbt', ?_⟩
+        rw [h3, hlevel]
     | While fa ga =>
       cases tb with
       | Count _ => simp [WP.spec_ok]
+      | If _ => simp [WP.spec_ok]
       | While fb gb =>
         simp only at hsa' hsb' ⊢
         have h1 := hsa'.1
@@ -700,7 +721,7 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     rw [← hNa, ← hNb, hwa', hwb'] at hagain
     unfold againOf
     rw [← hNa, ← hNb, hwa', hwb']
-    rcases wa with ca | (na | ⟨fa, ga⟩) | _ <;> rcases wb with cb | (nb | ⟨fb, gb⟩) | _ <;>
+    rcases wa with ca | (na | fa | ⟨fa, ga⟩) | _ <;> rcases wb with cb | (nb | fb | ⟨fb, gb⟩) | _ <;>
       simp only at hstart hagain ⊢
     case Begin.While.Begin.While =>
       obtain ⟨h5, -, -⟩ := h2 fa ga hwa'
