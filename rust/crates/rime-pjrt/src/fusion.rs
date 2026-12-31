@@ -1128,12 +1128,12 @@ mod tests {
               slice_sizes = array<i64: 1, 64>
             }> : (tensor<16x64xbf16>, tensor<4x8xi32>) -> tensor<4x8x64xbf16>
             %gf = "stablehlo.convert"(%g) : (tensor<4x8x64xbf16>) -> tensor<4x8x64xf32>
-            %z_f = "stablehlo.constant"() <{value = dense<0.0> : tensor<4x8x64xf32>}> : () -> tensor<4x8x64xf32>
-            %masked = "stablehlo.select"(%ok_b, %gf, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
             %wb = "stablehlo.broadcast_in_dim"(%w) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
-            %prod = "stablehlo.multiply"(%masked, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
+            %prod = "stablehlo.multiply"(%gf, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
+            %z_f = "stablehlo.constant"() <{value = dense<0.0> : tensor<4x8x64xf32>}> : () -> tensor<4x8x64xf32>
+            %masked = "stablehlo.select"(%ok_b, %prod, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
             %init = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-            %sum = "stablehlo.reduce"(%prod, %init) <{dimensions = array<i64: 1>}> ({
+            %sum = "stablehlo.reduce"(%masked, %init) <{dimensions = array<i64: 1>}> ({
             ^bb0(%a: tensor<f32>, %b: tensor<f32>):
               %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
               "stablehlo.return"(%s) : (tensor<f32>) -> ()
@@ -1158,7 +1158,8 @@ mod tests {
         let compiled = compile(orig.clone(), &Options::default(), &target).expect("compile gather_row");
         let defined = compile(orig, &Options::default(), &Target::default()).expect("compile reference");
 
-        // Dyadic BF16 rows & weights so FMA and mul+add agree bit-for-bit, with negative/sentinel/OOB indices.
+        // Dyadic BF16 rows & weights so FMA and mul+add agree bit-for-bit, with negative, sentinel,
+        // OOB indices AND both NaN and +/-Inf weights on invalid routes (outer Select keeps output finite).
         let rows_bytes: Vec<u8> = (0..16 * 64usize)
             .flat_map(|i| {
                 let f = (((i % 7) as i32) - 3) as f32 * 0.25;
@@ -1172,8 +1173,50 @@ mod tests {
         idx[16 + 2] = 0;
         idx[24 + 7] = 99;
         let idx_bytes: Vec<u8> = idx.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let w_bytes: Vec<u8> = (0..32).flat_map(|i| ([0.25f32, 0.5, -0.5, 1.0][i % 4]).to_le_bytes()).collect();
-        let inputs = vec![vec![rows_bytes, idx_bytes, w_bytes]];
+        let w_bytes: Vec<u8> = (0..32)
+            .flat_map(|i| {
+                let w = if idx[i] < 0 {
+                    f32::INFINITY
+                } else if idx[i] >= 16 {
+                    if i % 2 == 0 { f32::NAN } else { f32::NEG_INFINITY }
+                } else {
+                    [0.25f32, 0.5, -0.5, 1.0][i % 4]
+                };
+                w.to_le_bytes()
+            })
+            .collect();
+        let inputs = vec![vec![rows_bytes.clone(), idx_bytes.clone(), w_bytes.clone()]];
         assert_eq!(run(&compiled, &inputs), run(&defined, &inputs));
+
+        // Numerical negative control: unconstrained `w` multiplied OUTSIDE `Select(ok, gather, 0)`
+        // MUST NOT fuse into `rime.gather_row`, preserving exact IEEE `0.0 * NaN/Inf -> NaN` parity.
+        let inner_sel_mlir = mlir
+            .replace(
+                "%wb = \"stablehlo.broadcast_in_dim\"(%w) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>\n            %prod = \"stablehlo.multiply\"(%gf, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>\n            %z_f = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<4x8x64xf32>}> : () -> tensor<4x8x64xf32>\n            %masked = \"stablehlo.select\"(%ok_b, %prod, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>",
+                "%z_f = \"stablehlo.constant\"() <{value = dense<0.0> : tensor<4x8x64xf32>}> : () -> tensor<4x8x64xf32>\n            %sel = \"stablehlo.select\"(%ok_b, %gf, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>\n            %wb = \"stablehlo.broadcast_in_dim\"(%w) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>\n            %masked = \"stablehlo.multiply\"(%sel, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>",
+            );
+        assert_ne!(inner_sel_mlir, mlir);
+        let mut inner_prog = Program::read(inner_sel_mlir.as_bytes()).expect("read inner-select mlir");
+        super::recognize(&mut inner_prog, &B200, false).expect("recognize inner-select");
+        assert!(
+            !inner_prog.bodies[inner_prog.main().body].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == "rime.gather_row"
+            )),
+            "unconstrained weight multiplied outside Select must not fuse into rime.gather_row"
+        );
+        let inner_orig = Program::read(inner_sel_mlir.as_bytes()).expect("reread inner-select mlir");
+        let inner_c = compile(inner_orig.clone(), &Options::default(), &target).expect("compile inner-select");
+        let inner_ref = compile(inner_orig, &Options::default(), &Target::default()).expect("compile inner ref");
+        let got_inner = run(&inner_c, &inputs);
+        let want_inner = run(&inner_ref, &inputs);
+        // Every output row has an invalid route with NaN/Inf weight -> every BF16 output must be NaN.
+        let all_nan = |bytes: &[u8]| {
+            bytes.as_chunks::<2>().0.iter().all(|c| {
+                let b = u16::from_le_bytes(*c);
+                (b & 0x7f80) == 0x7f80 && (b & 0x007f) != 0
+            })
+        };
+        assert!(all_nan(&want_inner[0][0]) && all_nan(&got_inner[0][0]));
     }
 }

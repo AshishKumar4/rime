@@ -194,30 +194,34 @@ int main(int argc, char** argv) {
   assert(rw_resp.replacements[0].composite_name == "rime.gemm");
   assert(rw_resp.replacements[0].operands.size() == 3);
 
-  // Stage 5 C++ RXGW -> Rust rime.gather_row rewrite + plan + compile smoke (GraphOpTag::kGather = 20):
-  // Concat([rows: bf16[16,64], zeros: bf16[1,64]]) gathered by Iota->sort->Select indices,
-  // reshaped [4,8,64], widened, weighted, summed, narrowed to bf16[4,64].
+  // Stage 5 C++ RXGW -> Rust rime.gather_row rewrite smoke (GraphOpTag::kGather = 20):
+  // MoE slot-sums pattern (`Concat([rows, zeros])[table]` * `Concat([weights, 0])[table]`)
+  // with `Iota -> sort -> Select` non-negative indices and zero-padded weights on sentinels.
   rime::xla_wire::GraphRewriteRequest gr_req;
   gr_req.target = req.target;
   gr_req.values = {
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {16, 64}},   // 0: rows
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kS32), {32}},       // 1: keys
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kPred), {32}},      // 2: keep
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8}},     // 3: weights
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {16}},       // 3: slot weights
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kS32), {32}},       // 4: iota
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kS32), {32}},       // 5: sorted keys
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kS32), {32}},       // 6: sorted slots (nonneg)
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kS32), {32}},       // 7: sentinel 16
       {static_cast<uint8_t>(rime::xla_wire::Dtype::kS32), {32}},       // 8: table
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {1, 64}},   // 9: zero pad
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {17, 64}},  // 10: concat
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {32, 64}},  // 11: gathered
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {4, 8, 64}},// 12: reshaped
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8, 64}}, // 13: widened
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8, 64}}, // 14: w_bcast
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8, 64}}, // 15: prod
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 64}},    // 16: sum
-      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {4, 64}},   // 17: out
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {1, 64}},   // 9: zero pad rows
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {17, 64}},  // 10: concat rows
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {32, 64}},  // 11: gathered rows
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {4, 8, 64}},// 12: reshaped rows
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8, 64}}, // 13: widened rows
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {1}},        // 14: zero pad weight
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {17}},       // 15: concat weights
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {32}},       // 16: gathered weights
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8}},     // 17: reshaped weights
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8, 64}}, // 18: w_bcast
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 8, 64}}, // 19: prod
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kF32), {4, 64}},    // 20: sum
+      {static_cast<uint8_t>(rime::xla_wire::Dtype::kBf16), {4, 64}},   // 21: out
   };
   {
     using rime::xla_wire::GraphNode;
@@ -237,13 +241,19 @@ int main(int argc, char** argv) {
     g.gather_index_vector_dim = 1; g.gather_slice_sizes = {1, 64}; g.operands = {10, 8}; g.results = {11};
     GraphNode rsh; rsh.id = 11; rsh.tag = GraphOpTag::kReshape; rsh.operands = {11}; rsh.results = {12};
     GraphNode cvt; cvt.id = 12; cvt.tag = GraphOpTag::kConvert; cvt.operands = {12}; cvt.results = {13};
-    GraphNode wb; wb.id = 13; wb.tag = GraphOpTag::kBroadcast; wb.axes = {0, 1}; wb.operands = {3}; wb.results = {14};
-    GraphNode mul; mul.id = 14; mul.tag = GraphOpTag::kBinary; mul.sub_op = static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kMul); mul.operands = {13, 14}; mul.results = {15};
-    GraphNode red; red.id = 15; red.tag = GraphOpTag::kReduce; red.axes = {1}; red.sub_op = static_cast<uint8_t>(rime::xla_wire::GraphReduceKind::kSum); red.operands = {15}; red.results = {16};
-    GraphNode out; out.id = 16; out.tag = GraphOpTag::kConvert; out.operands = {16}; out.results = {17};
-    gr_req.nodes = {p0, p1, p2, p3, iota, srt, sc, sel, zp, cat, g, rsh, cvt, wb, mul, red, out};
+    GraphNode wz; wz.id = 13; wz.tag = GraphOpTag::kConstant; wz.sub_op = 1; wz.scalar_bits = 0; wz.results = {14};
+    GraphNode wcat; wcat.id = 14; wcat.tag = GraphOpTag::kConcatenate; wcat.param_or_dim = 0; wcat.operands = {3, 14}; wcat.results = {15};
+    GraphNode wg; wg.id = 15; wg.tag = GraphOpTag::kGather;
+    wg.gather_collapsed_slice_dims = {0}; wg.gather_start_index_map = {0};
+    wg.gather_index_vector_dim = 1; wg.gather_slice_sizes = {1}; wg.operands = {15, 8}; wg.results = {16};
+    GraphNode wrsh; wrsh.id = 16; wrsh.tag = GraphOpTag::kReshape; wrsh.operands = {16}; wrsh.results = {17};
+    GraphNode wb; wb.id = 17; wb.tag = GraphOpTag::kBroadcast; wb.axes = {0, 1}; wb.operands = {17}; wb.results = {18};
+    GraphNode mul; mul.id = 18; mul.tag = GraphOpTag::kBinary; mul.sub_op = static_cast<uint8_t>(rime::xla_wire::GraphBinaryOp::kMul); mul.operands = {13, 18}; mul.results = {19};
+    GraphNode red; red.id = 19; red.tag = GraphOpTag::kReduce; red.axes = {1}; red.sub_op = static_cast<uint8_t>(rime::xla_wire::GraphReduceKind::kSum); red.operands = {19}; red.results = {20};
+    GraphNode out; out.id = 20; out.tag = GraphOpTag::kConvert; out.operands = {20}; out.results = {21};
+    gr_req.nodes = {p0, p1, p2, p3, iota, srt, sc, sel, zp, cat, g, rsh, cvt, wz, wcat, wg, wrsh, wb, mul, red, out};
   }
-  gr_req.outputs = {17};
+  gr_req.outputs = {21};
   rime::xla_wire::GraphRewriteResponse gr_resp;
   assert(rime::xla_wire::RewriteComputation(api, gr_req, gr_resp, err) == RIME_XLA_STATUS_OK);
   assert(gr_resp.replacements.size() == 1);
