@@ -237,7 +237,7 @@ theorem lowerGemm_correct {V : Type} {ops : ValueOps V} (hmon : AddMonoidOps ops
   have hcn := mul_div_le_and_lt (x := idx % n) htn
   have hex : ∃ lx ly lz,
       lx < ceilDiv m tileM ∧ ly < ceilDiv n tileN ∧ lz < 1 ∧
-      ctaOwns (.gemm2d aBuf bBuf outBuf m n k tileM tileN tileK) (lx, ly, lz) outBuf idx :=
+      ctaOwns (.gemm2d aBuf bBuf outBuf m n k tileM tileN tileK : TiledOp V) (lx, ly, lz) outBuf idx :=
     ⟨(idx / n) / tileM, (idx % n) / tileN, 0,
       div_lt_ceilDiv hr htm, div_lt_ceilDiv hc htn, Nat.zero_lt_one,
       ⟨rfl, hidx, hrm.1, hrm.2, hcn.1, hcn.2⟩⟩
@@ -317,15 +317,15 @@ section AxiomAudit
 open Lean
 
 private def semanticsAuditTheorems : List Name :=
-  [ ``Rime.Semantics.gridRemap_bijective
-    ``Rime.Semantics.fusion_preserves_denotation
-    ``Rime.Semantics.partition_milp_contraction_sound
-    ``Rime.Semantics.denoteTiledProg_remap_invariant
-    ``Rime.Semantics.elementwise2d_disjoint_writes
-    ``Rime.Semantics.lowerElementwise_correct
-    ``Rime.Semantics.lowerRowReduce_correct
-    ``Rime.Semantics.lowerRmsNorm_correct
-    ``Rime.Semantics.lowerGemm_correct
+  [ ``Rime.Semantics.gridRemap_bijective,
+    ``Rime.Semantics.fusion_preserves_denotation,
+    ``Rime.Semantics.partition_milp_contraction_sound,
+    ``Rime.Semantics.denoteTiledProg_remap_invariant,
+    ``Rime.Semantics.elementwise2d_disjoint_writes,
+    ``Rime.Semantics.lowerElementwise_correct,
+    ``Rime.Semantics.lowerRowReduce_correct,
+    ``Rime.Semantics.lowerRmsNorm_correct,
+    ``Rime.Semantics.lowerGemm_correct,
     ``Rime.Semantics.end_to_end_pipeline_equivalence ]
 
 private def allowedLeanAxioms : List Name :=
