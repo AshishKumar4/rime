@@ -868,15 +868,8 @@ fn eval_build_expr(
             Some((v, v, false))
         }
         BuildExpr::Ctor { ctor, args } => {
-            let mut canon_vals = [0u64; MAX_ARITY];
-            let mut orig_vals = [0u64; MAX_ARITY];
             let mut changed = false;
-            for (i, a) in args.iter().enumerate() {
-                let (cv, ov, c) = eval_build_expr(egraph, a, env, extra_witnesses)?;
-                canon_vals[i] = cv;
-                orig_vals[i] = ov;
-                changed |= c;
-            }
+            let (canon_vals, orig_vals) = eval_build_args(egraph, args, env, extra_witnesses, &mut changed)?;
             let (cls, enode, added) =
                 egraph.add_ctor(*ctor, &canon_vals[..args.len()], &orig_vals[..args.len()]);
             Some((cls as Val, enode as Val, changed || added))
@@ -1005,6 +998,26 @@ fn eval_build_expr(
     }
 }
 
+/// [`eval_build_expr`] of each of `args` in order, into their canonical and concrete original values; `None` from the
+/// first that cannot be built. Whether building them added anything is or-ed into `changed` either way.
+fn eval_build_args(
+    egraph: &mut NativeEGraph,
+    args: &[BuildExpr],
+    env: &[Val],
+    extra_witnesses: &mut Vec<u32>,
+    changed: &mut bool,
+) -> Option<([Val; MAX_ARITY], [Val; MAX_ARITY])> {
+    let mut canon_vals = [0; MAX_ARITY];
+    let mut orig_vals = [0; MAX_ARITY];
+    for (i, a) in args.iter().enumerate() {
+        let (cv, ov, c) = eval_build_expr(egraph, a, env, extra_witnesses)?;
+        canon_vals[i] = cv;
+        orig_vals[i] = ov;
+        *changed |= c;
+    }
+    Some((canon_vals, orig_vals))
+}
+
 /// Applies all compiled actions for one matched substitution during the Apply phase,
 /// recording concrete proof edges and fact provenance witnesses (including apply-phase
 /// `FuncLookup` fact witnesses).
@@ -1099,25 +1112,11 @@ fn apply_rule_actions(
                 }
             }
             CompiledAction::Set { func, args, rhs } => {
-                let mut arg_vals = [0u64; MAX_ARITY];
-                let mut orig_vals = [0u64; MAX_ARITY];
-                let mut ok = true;
-                for (i, a) in args.iter().enumerate() {
-                    match eval_build_expr(egraph, a, env, &mut extra_witnesses) {
-                        Some((cv, oe, ac)) => {
-                            arg_vals[i] = cv;
-                            orig_vals[i] = oe;
-                            changed |= ac;
-                        }
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
+                let Some((arg_vals, orig_vals)) =
+                    eval_build_args(egraph, args, env, &mut extra_witnesses, &mut changed)
+                else {
                     continue;
-                }
+                };
                 let Some((rv, roe, rc)) = eval_build_expr(egraph, rhs, env, &mut extra_witnesses)
                 else {
                     continue;
@@ -1150,25 +1149,11 @@ fn apply_rule_actions(
                 }
             }
             CompiledAction::InsertRel { rel, args } => {
-                let mut arg_vals = [0u64; MAX_ARITY];
-                let mut orig_vals = [0u64; MAX_ARITY];
-                let mut ok = true;
-                for (i, a) in args.iter().enumerate() {
-                    match eval_build_expr(egraph, a, env, &mut extra_witnesses) {
-                        Some((cv, oe, ac)) => {
-                            arg_vals[i] = cv;
-                            orig_vals[i] = oe;
-                            changed |= ac;
-                        }
-                        None => {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                if !ok {
+                let Some((arg_vals, orig_vals)) =
+                    eval_build_args(egraph, args, env, &mut extra_witnesses, &mut changed)
+                else {
                     continue;
-                }
+                };
                 if egraph.has_rel(*rel, &arg_vals[..args.len()]) {
                     continue;
                 }

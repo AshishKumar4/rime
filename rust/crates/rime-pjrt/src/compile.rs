@@ -87,6 +87,19 @@ fn parse_ptx_version(text: &str) -> Result<(u16, u16), Error> {
     Ok((major, minor))
 }
 
+/// Whether a collective uses the 1-word scalar `rime_word_maximum` direct peer kernel.
+pub(crate) fn is_peer_word_maximum(what: &Exchange, shapes: &[Shape]) -> bool {
+    what.kind == Kind::AllReduce(Binary::Maximum)
+        && matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32))
+}
+
+/// Whether a direct peer collective uses the pull-based `rime_peer_reduce` kernel
+/// (`ReduceScatter` or tensor `AllReduce`), requiring fixed disjoint peer-published source buffers.
+pub(crate) fn is_peer_reduce(what: &Exchange, shapes: &[Shape]) -> bool {
+    !is_peer_word_maximum(what, shapes)
+        && matches!(what.kind, Kind::ReduceScatter { .. } | Kind::AllReduce(_))
+}
+
 impl Target {
     /// Builds an offline CUDA compiler target from a SKU, architecture, or mesh description
     /// (for example `"b300:8"`, `"h100:2x4"`, `"8xB200"`, `"sm_103a"`, or `"NVIDIA H100 80GB HBM3"`)
@@ -388,23 +401,67 @@ impl Target {
             .unwrap_or_else(|| self.model.clone()))
     }
 
-    /// All ranks of a group must be able to write each other's devices.
+    /// All ranks of a group must be able to access each other's devices directly over NVLink/P2P.
     /// Singleton groups only move their own data.
-    fn direct(&self, devices: &[i64], what: &Exchange, shapes: &[Shape]) -> bool {
-        let words = matches!(shapes, [s] if s.count() == 1 && matches!(s.element, Element::S32 | Element::U32));
-        let supported = matches!(what.kind, Kind::AllGather { .. } | Kind::AllToAll { .. })
-            || words && what.kind == Kind::AllReduce(Binary::Maximum);
-        self.device.is_some() && supported && self.connected(devices, what)
+    fn direct(&self, devices: &[i64], what: &Exchange, shapes: &[Shape], speeds: &Speeds) -> bool {
+        if self.device.is_none() || !self.connected(devices, what) {
+            return false;
+        }
+        let max_group = what.groups.iter().map(Vec::len).max().unwrap_or(0);
+        let peer_reduce_elem = |e: Element| {
+            matches!(e, Element::F32 | Element::Bf16 | Element::F16 | Element::S32 | Element::U32)
+        };
+        let peer_reduce_op = |by: Binary| matches!(by, Binary::Add | Binary::Maximum | Binary::Minimum);
+        match what.kind {
+            Kind::AllGather { .. } | Kind::AllToAll { .. } | Kind::Permute(_) => true,
+            _ if is_peer_word_maximum(what, shapes) => true,
+            Kind::ReduceScatter { by, .. } => {
+                // Direct pull-reduce reads `(R - 1)/R * B` bytes per rank — identical peer traffic
+                // to ring ReduceScatter with 1 parallel pull instead of `R - 1` sequential hops.
+                peer_reduce_op(by)
+                    && !shapes.is_empty()
+                    && shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
+            }
+            Kind::AllReduce(by) => {
+                if !peer_reduce_op(by)
+                    || shapes.is_empty()
+                    || !shapes.iter().all(|s| peer_reduce_elem(s.element) && s.count() > 0)
+                {
+                    return false;
+                }
+                // Direct pull-reduce reads `(R - 1) * B` bytes per rank vs ring's `2*(R - 1)/R * B`.
+                // For `R <= 2`, excess traffic is zero; for `R > 2`, direct pull wins when excess
+                // peer traffic `((R - 1)*(R - 2)/R) * B / link_rate` fits inside NCCL launch
+                // overhead (`speeds.start`), honoring caller-measured `rime.links` as well as SKU.
+                if max_group <= 2 {
+                    return true;
+                }
+                let link = speeds.link_rate(&what.groups);
+                if !link.is_finite() || link <= 0.0 {
+                    return false;
+                }
+                let total_bytes: f64 = shapes.iter().map(|s| s.bytes() as f64).sum();
+                let r = max_group as f64;
+                let extra_bytes = ((r - 1.0) * (r - 2.0) / r) * total_bytes;
+                extra_bytes / link <= speeds.start
+            }
+            _ => false,
+        }
     }
 
     /// Loading the same code onto a different topology can change which
     /// tensors need registered storage. Replan when a used route changes.
-    pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64]) -> bool {
+    pub(crate) fn same_routes(&self, steps: &[Step], devices: &[i64], links: &[(Vec<u32>, f64)]) -> bool {
+        let speeds = Speeds::of(self, links);
+        self.same_routes_with(steps, devices, &speeds)
+    }
+
+    fn same_routes_with(&self, steps: &[Step], devices: &[i64], speeds: &Speeds) -> bool {
         steps.iter().all(|step| match &step.action {
-            Action::Peer(what, shapes) => self.direct(devices, what, shapes),
+            Action::Peer(what, shapes) => self.direct(devices, what, shapes, speeds),
             Action::Exchange(what, _) if what.kind == Kind::RaggedAllToAll => self.connected(devices, what),
-            Action::Exchange(what, shapes) => !self.direct(devices, what, shapes),
-            Action::Loop { steps, .. } => self.same_routes(steps, devices),
+            Action::Exchange(what, shapes) => !self.direct(devices, what, shapes, speeds),
+            Action::Loop { steps, .. } => self.same_routes_with(steps, devices, speeds),
             _ => true,
         })
     }
@@ -1162,6 +1219,7 @@ struct Placer<'p> {
     program: &'p Program,
     device: Option<&'p LoopTarget>,
     target: &'p Target,
+    speeds: &'p Speeds,
     views: Views,
     /// Base values referenced by `views.within`, computed once per program.
     views_within_bases: HashSet<Value>,
@@ -2185,7 +2243,19 @@ impl Placer<'_> {
             Doing::Sort(sort) => Action::Launch(self.kernel(Plain::Sort(*sort))?),
             Doing::Exchange(what) | Doing::Agreed { what, .. } => {
                 let shapes: Vec<_> = reads.iter().map(|value| self.program.values[*value].clone()).collect();
-                if self.target.direct(&self.target.devices, &what, &shapes) {
+                if self.target.direct(&self.target.devices, &what, &shapes, self.speeds) {
+                    if is_peer_reduce(&what, &shapes) {
+                        self.registered(steps, &mut from);
+                        for nth in 0..from.len() {
+                            let froot = Tensor::root(&self.tensors, from[nth]);
+                            if to.iter().any(|&dst| Tensor::root(&self.tensors, dst) == froot) {
+                                let shape = self.tensors[from[nth]].shape.clone();
+                                let own = self.workspace(&shape);
+                                steps.push(Step::copy(from[nth], own));
+                                from[nth] = own;
+                            }
+                        }
+                    }
                     Action::Peer(what, shapes)
                 } else if what.kind == Kind::RaggedAllToAll && !self.target.connected(&self.target.devices, &what) {
                     self.remote_rows(steps, what, &shapes, &mut from)?
@@ -2643,6 +2713,7 @@ fn place(
         program: &program,
         device,
         target,
+        speeds: &speeds,
         views,
         views_within_bases,
         tensors: Vec::new(),
@@ -2811,5 +2882,44 @@ mod tests {
         // The turn and the second buffer can share the first six blocks.
         // The first and last buffers can share the other five.
         assert!(parent.local.bytes <= 11 * rime_graph::ALIGN);
+    }
+
+    /// Explicit `rime.links` link speeds override SKU catalog link rates in both `Target::direct`
+    /// and reload `Target::same_routes`: on 4×B200 with a 1 MiB `AllReduce(Sum)`, NVLink catalog
+    /// (`900 GB/s`, excess `~1.75 us <= 10 us`) selects direct `Action::Peer`, whereas a caller-
+    /// measured `10 GB/s` link (`~157 us > 10 us`) routes to NCCL `Action::Exchange`.
+    #[test]
+    fn direct_all_reduce_and_same_routes_honor_measured_program_links() {
+        use std::slice::from_ref;
+        use super::{Action, Step, Target};
+        use crate::exchange::{Exchange, Kind};
+        use crate::number::Element;
+        use crate::partition::Speeds;
+        use crate::program::{Binary, Shape};
+
+        let target = Target::cuda_offline("b200:4", &[]).expect("offline 4xB200 target");
+        let devices = [0i64, 1, 2, 3];
+        let exchange = Exchange { kind: Kind::AllReduce(Binary::Add), groups: vec![vec![0, 1, 2, 3]] };
+        let shapes = vec![Shape { element: Element::F32, dims: vec![256 * 1024] }]; // 1 MiB
+
+        let nvlink = Speeds::of(&target, &[]);
+        let slow_links = vec![(vec![0u32, 1, 2, 3], 10e9)];
+        let slow = Speeds::of(&target, &slow_links);
+
+        assert!(target.direct(&devices, &exchange, &shapes, &nvlink), "4xB200 NVLink 1 MiB AllReduce must use direct peer");
+        assert!(!target.direct(&devices, &exchange, &shapes, &slow), "4-rank 10 GB/s 1 MiB AllReduce must use NCCL");
+
+        let peer_step = Step {
+            action: Action::Peer(exchange.clone(), shapes.clone()),
+            reads: vec![], writes: vec![], definitions: vec![], assembling: vec![], recomputed: false,
+        };
+        let nccl_step = Step {
+            action: Action::Exchange(exchange, shapes),
+            reads: vec![], writes: vec![], definitions: vec![], assembling: vec![], recomputed: false,
+        };
+        assert!(target.same_routes(from_ref(&peer_step), &devices, &[]));
+        assert!(!target.same_routes(from_ref(&peer_step), &devices, &slow_links));
+        assert!(target.same_routes(from_ref(&nccl_step), &devices, &slow_links));
+        assert!(!target.same_routes(from_ref(&nccl_step), &devices, &[]));
     }
 }
