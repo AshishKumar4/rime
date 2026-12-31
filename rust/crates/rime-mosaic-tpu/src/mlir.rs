@@ -3244,6 +3244,80 @@ mod tests {
         assert_eq!(hook_art.outputs.len(), 1);
         assert!(hook_art.mlir_text.contains("math.exp") && hook_art.mlir_text.contains("memref<64x128xf32"));
 
+        // 1b. Hook side indexing witnesses:
+        //     - `Part(1/2)` on rows=192 tiled in 128s (`side_extent=384` divisible by 128): must
+        //       bound tail DMA by per-part logical extent `192` (`64`-row tail branch) rather than
+        //       the full `384`-row concatenation (which would read past `384` at `192 + 128`).
+        //     - Column `Slots(128)` with `Entry(3)` + matrix `[Block(1), Slots(4)]` (`Entry(2)`) +
+        //       matrix `[Slots(4), Block(1)]` (`Entry(1)`): each extracts its single slot rather
+        //       than returning all slots.
+        {
+            use rime_schedule::hook_ir::Axis;
+            let mut hb2 = Builder::new(1);
+            let x0 = hb2.lane(0).unwrap();
+            let s_part = hb2
+                .side(Dtype::F32, Index { group: false, row: Axis::Part { at: 1, count: 2 }, col: Axis::Block(1) })
+                .unwrap();
+            let s_cslots = hb2
+                .declare(Dtype::F32, Index { group: false, row: Axis::Broadcast, col: Axis::Slots(128) })
+                .unwrap();
+            let e_c3 = hb2.entry(s_cslots, 3).unwrap();
+            let s_rmat = hb2
+                .declare(Dtype::F32, Index { group: false, row: Axis::Block(1), col: Axis::Slots(4) })
+                .unwrap();
+            let e_r2 = hb2.entry(s_rmat, 2).unwrap();
+            let s_cmat = hb2
+                .declare(Dtype::F32, Index { group: false, row: Axis::Slots(4), col: Axis::Block(1) })
+                .unwrap();
+            let e_c1 = hb2.entry(s_cmat, 1).unwrap();
+            let t1 = hb2.binary(Binary::Add, x0, s_part).unwrap();
+            let t2 = hb2.binary(Binary::Add, t1, e_c3).unwrap();
+            let t3 = hb2.binary(Binary::Add, t2, e_r2).unwrap();
+            let t4 = hb2.binary(Binary::Add, t3, e_c1).unwrap();
+            hb2.output(t4, Dtype::F32).unwrap();
+            let hp2 = hb2.finish().unwrap();
+
+            let mut base2 = build_tiled_gemm_program(
+                "tpu_hook_part_and_slots",
+                (192, 128, 128),
+                (128, 128, 128),
+                ScalarDType::Bf16,
+                MemorySpace::Vmem,
+                1,
+                GridRemap::Identity,
+                1,
+            )
+            .unwrap();
+            let add_side = |p: &mut TiledProgram, shape: Vec<u64>| -> BufferId {
+                let id = p.schedule.views.len() as BufferId;
+                let dims = vec!["d"; shape.len()];
+                p.schedule.views.push(TensorView::row_major(
+                    id, ScalarDType::F32, shape, &dims, MemorySpace::Gmem, false,
+                ));
+                id
+            };
+            let id_part = add_side(&mut base2, vec![384, 128]);
+            let id_cslots = add_side(&mut base2, vec![128]);
+            let id_rmat = add_side(&mut base2, vec![192, 4]);
+            let id_cmat = add_side(&mut base2, vec![4, 128]);
+            let composed2 = base2
+                .with_output_hook(2, &[id_part, id_cslots, id_rmat, id_cmat], hp2.canonical())
+                .unwrap();
+            let art2 = MosaicTpuLowerer
+                .lower_tiled(&composed2, &TargetSm::TpuV6e)
+                .expect("Part(1/2) + col/matrix Slots hook lowers on TPU");
+            assert_eq!(art2.inputs.len(), 6);
+            // Part(1/2) on 192 rows must add part base 192 and emit a 64-row tail slice inside `384`.
+            assert!(art2.mlir_text.contains("arith.constant 192 : i32"));
+            assert!(art2.mlir_text.contains("memref<384x128xf32, #tpu.memory_space<hbm>> -> memref<64x128xf32, #tpu.memory_space<hbm>>"));
+            // Column Slots(128) Entry(3) slices 1 scalar element at offset 3 (never 128 elements).
+            assert!(art2.mlir_text.contains("arith.constant 3 : i32"));
+            assert!(art2.mlir_text.contains("memref<128xf32, #tpu.memory_space<hbm>> -> memref<1xf32, #tpu.memory_space<hbm>>"));
+            // Matrix [192, 4] Entry(2) slices & squeezes column 2 with 64-row tail; [4, 128] Entry(1) slices row 1.
+            assert!(art2.mlir_text.contains("memref<192x4xf32, #tpu.memory_space<hbm>> -> memref<64x1xf32, #tpu.memory_space<hbm>>"));
+            assert!(art2.mlir_text.contains("memref<4x128xf32, #tpu.memory_space<hbm>> -> memref<1x128xf32, #tpu.memory_space<hbm>>"));
+        }
+
         // 2. Full 12-point BHSD FlashAttention fwd + bwd across TPU SKUs (GQA 4:2, softcap,
         //    broadcast bias + dBias, PerHead & PerQuery sinks + dSinks, causal + q_start,
         //    sliding window, segment_ids doc-0, I8 dense mask, ragged Sq=192 Skv=160).

@@ -83,12 +83,8 @@ fn side_stage_shape(
                 dims.push(p64);
                 g_idx += 1;
             }
-            Axis::Slot { .. } => {
-                dims.push(1);
-                g_idx += 1;
-            }
-            Axis::Slots(count) => {
-                dims.push(u64::from(count));
+            Axis::Slot { .. } | Axis::Slots(_) => {
+                // Single-slot entry (squeezed on matrix sides; scalar `[1]` in SMEM when rank-0).
                 g_idx += 1;
             }
             Axis::Member { span, .. } => {
@@ -221,18 +217,28 @@ fn emit_stage_hook_side(
     tile_r: u64,
     tile_c: u64,
 ) -> Result<(), TpuLowerError> {
-    // Build per-HBM-axis `(offset_i32, full_tile_len, global_dim, is_squeezed_unit)`.
+    // Build per-HBM-axis `(phys_offset, logical_offset, full_tile_len, logical_gdim, is_squeezed)`.
+    // For `Axis::Part`, `logical_off_i32` and `logical_gdim` track the per-part coordinates
+    // `[0..global_ext)` while `off_i32` adds the physical part base `at * global_ext`, so tail
+    // bounds clamp within the active part rather than the whole concatenated side buffer.
     struct SideAxis {
         off_i32: String,
+        logical_off_i32: String,
         full_len: u64,
-        gdim: u64,
+        logical_gdim: u64,
         squeezed: bool,
     }
     let mut axes: Vec<SideAxis> = Vec::with_capacity(sv_gshape.len());
     let mut ax_i = 0usize;
     if index.group {
         let goff = g_off.unwrap_or("%c0_i32").to_string();
-        axes.push(SideAxis { off_i32: goff, full_len: 1, gdim: sv_gshape[ax_i], squeezed: true });
+        axes.push(SideAxis {
+            off_i32: goff.clone(),
+            logical_off_i32: goff,
+            full_len: 1,
+            logical_gdim: sv_gshape[ax_i],
+            squeezed: true,
+        });
         ax_i += 1;
     }
 
@@ -254,8 +260,9 @@ fn emit_stage_hook_side(
             Axis::Block(1) => {
                 axes.push(SideAxis {
                     off_i32: off.to_string(),
+                    logical_off_i32: off.to_string(),
                     full_len: tile_ext,
-                    gdim: sv_gshape[*ax_i],
+                    logical_gdim: sv_gshape[*ax_i],
                     squeezed: false,
                 });
                 *ax_i += 1;
@@ -266,9 +273,10 @@ fn emit_stage_hook_side(
                 let _ = writeln!(out, "{indent}{c_sp} = arith.constant {span} : i32");
                 let _ = writeln!(out, "{indent}{div} = arith.divui {off}, {c_sp} : i32");
                 axes.push(SideAxis {
-                    off_i32: div,
+                    off_i32: div.clone(),
+                    logical_off_i32: div,
                     full_len: tile_ext / u64::from(span),
-                    gdim: sv_gshape[*ax_i],
+                    logical_gdim: sv_gshape[*ax_i],
                     squeezed: false,
                 });
                 *ax_i += 1;
@@ -276,8 +284,9 @@ fn emit_stage_hook_side(
             Axis::Periodic(p) => {
                 axes.push(SideAxis {
                     off_i32: "%c0_i32".into(),
+                    logical_off_i32: "%c0_i32".into(),
                     full_len: u64::from(p),
-                    gdim: sv_gshape[*ax_i],
+                    logical_gdim: sv_gshape[*ax_i],
                     squeezed: false,
                 });
                 *ax_i += 1;
@@ -286,21 +295,18 @@ fn emit_stage_hook_side(
                 let c_at = next_ssa("hsat");
                 let _ = writeln!(out, "{indent}{c_at} = arith.constant {at} : i32");
                 axes.push(SideAxis {
-                    off_i32: c_at,
+                    off_i32: c_at.clone(),
+                    logical_off_i32: c_at,
                     full_len: 1,
-                    gdim: sv_gshape[*ax_i],
-                    squeezed: false,
+                    logical_gdim: sv_gshape[*ax_i],
+                    squeezed: true,
                 });
                 *ax_i += 1;
             }
-            Axis::Slots(count) => {
-                axes.push(SideAxis {
-                    off_i32: "%c0_i32".into(),
-                    full_len: u64::from(count),
-                    gdim: sv_gshape[*ax_i],
-                    squeezed: false,
-                });
-                *ax_i += 1;
+            Axis::Slots(_) => {
+                return Err(TpuLowerError::Lower(
+                    "hook Slots side requires Node::Entry indexing".into(),
+                ));
             }
             Axis::Part { at, .. } => {
                 let base = i32::try_from(u64::from(at).saturating_mul(global_ext))
@@ -311,8 +317,9 @@ fn emit_stage_hook_side(
                 let _ = writeln!(out, "{indent}{sum} = arith.addi {c_base}, {off} : i32");
                 axes.push(SideAxis {
                     off_i32: sum,
+                    logical_off_i32: off.to_string(),
                     full_len: tile_ext,
-                    gdim: sv_gshape[*ax_i],
+                    logical_gdim: global_ext,
                     squeezed: false,
                 });
                 *ax_i += 1;
@@ -325,16 +332,18 @@ fn emit_stage_hook_side(
                 let _ = writeln!(out, "{indent}{div} = arith.divui {off}, {c_sp} : i32");
                 let _ = writeln!(out, "{indent}{c_at} = arith.constant {at} : i32");
                 axes.push(SideAxis {
-                    off_i32: div,
+                    off_i32: div.clone(),
+                    logical_off_i32: div,
                     full_len: tile_ext / u64::from(span),
-                    gdim: sv_gshape[*ax_i],
+                    logical_gdim: sv_gshape[*ax_i],
                     squeezed: false,
                 });
                 *ax_i += 1;
                 axes.push(SideAxis {
-                    off_i32: c_at,
+                    off_i32: c_at.clone(),
+                    logical_off_i32: c_at,
                     full_len: 1,
-                    gdim: sv_gshape[*ax_i],
+                    logical_gdim: sv_gshape[*ax_i],
                     squeezed: true,
                 });
                 *ax_i += 1;
@@ -351,19 +360,25 @@ fn emit_stage_hook_side(
     push_coord_axis(out, next_ssa, &mut axes, &mut ax_i, index.row, r_off, global_rows, tile_r)?;
     push_coord_axis(out, next_ssa, &mut axes, &mut ax_i, index.col, c_off, global_cols, tile_c)?;
     if axes.is_empty() {
-        axes.push(SideAxis { off_i32: "%c0_i32".into(), full_len: 1, gdim: 1, squeezed: false });
+        axes.push(SideAxis {
+            off_i32: "%c0_i32".into(),
+            logical_off_i32: "%c0_i32".into(),
+            full_len: 1,
+            logical_gdim: 1,
+            squeezed: false,
+        });
     }
 
-    // Build tail descriptors for any side axis whose window can overhang `gdim`.
+    // Build tail descriptors for any side axis whose window can overhang its logical per-part `logical_gdim`.
     let mut tail_info: Vec<(usize, u64, u64, bool)> = Vec::new();
     for (i, ax) in axes.iter().enumerate() {
         if ax.squeezed || ax.full_len == 1 {
             continue;
         }
-        if ax.gdim < ax.full_len {
-            tail_info.push((i, ax.gdim, ax.gdim, true));
-        } else if !ax.gdim.is_multiple_of(ax.full_len) {
-            tail_info.push((i, ax.gdim % ax.full_len, ax.gdim - ax.full_len, false));
+        if ax.logical_gdim < ax.full_len {
+            tail_info.push((i, ax.logical_gdim, ax.logical_gdim, true));
+        } else if !ax.logical_gdim.is_multiple_of(ax.full_len) {
+            tail_info.push((i, ax.logical_gdim % ax.full_len, ax.logical_gdim - ax.full_len, false));
         }
     }
 
@@ -380,6 +395,7 @@ fn emit_stage_hook_side(
         dst_shape: &[u64],
         is_smem: bool,
         offs: &[String],
+        logical_offs: &[String],
         squeezed: &[bool],
         cur_dims: &mut [u64],
         tail_info: &[(usize, u64, u64, bool)],
@@ -388,20 +404,20 @@ fn emit_stage_hook_side(
             if always_tail {
                 let prev = cur_dims[ax_idx];
                 cur_dims[ax_idx] = tail_len;
-                emit_side_branch(out, indent, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem, offs, squeezed, cur_dims, rest)?;
+                emit_side_branch(out, indent, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem, offs, logical_offs, squeezed, cur_dims, rest)?;
                 cur_dims[ax_idx] = prev;
             } else {
                 let c_lim = next_ssa("hsl");
                 let is_full = next_ssa("hsf");
                 let _ = writeln!(out, "{indent}{c_lim} = arith.constant {full_lim} : i32");
-                let _ = writeln!(out, "{indent}{is_full} = arith.cmpi ule, {}, {c_lim} : i32", offs[ax_idx]);
+                let _ = writeln!(out, "{indent}{is_full} = arith.cmpi ule, {}, {c_lim} : i32", logical_offs[ax_idx]);
                 let _ = writeln!(out, "{indent}scf.if {is_full} {{");
                 let sub = format!("{indent}  ");
-                emit_side_branch(out, &sub, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem, offs, squeezed, cur_dims, rest)?;
+                emit_side_branch(out, &sub, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem, offs, logical_offs, squeezed, cur_dims, rest)?;
                 let _ = writeln!(out, "{indent}}} else {{");
                 let prev = cur_dims[ax_idx];
                 cur_dims[ax_idx] = tail_len;
-                emit_side_branch(out, &sub, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem, offs, squeezed, cur_dims, rest)?;
+                emit_side_branch(out, &sub, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem, offs, logical_offs, squeezed, cur_dims, rest)?;
                 cur_dims[ax_idx] = prev;
                 let _ = writeln!(out, "{indent}}}");
             }
@@ -462,11 +478,12 @@ fn emit_stage_hook_side(
     }
 
     let offs: Vec<String> = axes.iter().map(|a| a.off_i32.clone()).collect();
+    let logical_offs: Vec<String> = axes.iter().map(|a| a.logical_off_i32.clone()).collect();
     let squeezed: Vec<bool> = axes.iter().map(|a| a.squeezed).collect();
     let mut cur_dims: Vec<u64> = axes.iter().map(|a| a.full_len).collect();
     emit_side_branch(
         out, indent, next_ssa, sv, sv_base, dst_ssa, dst_ty, dst_shape, is_smem,
-        &offs, &squeezed, &mut cur_dims, &tail_info,
+        &offs, &logical_offs, &squeezed, &mut cur_dims, &tail_info,
     )
 }
 
@@ -589,15 +606,62 @@ fn emit_load_and_broadcast_side(
         }
     };
 
-    // Extract single entry from `Slots(count)` if needed.
-    if let Some(e) = entry {
-        if matches!(index.row, Axis::Slots(_)) && cur_shape.len() == 1 {
-            let s = next_ssa("hks_es");
-            let b = next_ssa("hks_eb");
+    // Extract single entry from an un-staged (VMEM-resident) `Slots(count)` or `Slot { at }` side
+    // across either row or col axis (rank-1 vector or rank-2 matrix). HBM sides are already
+    // single-slot sliced by `emit_stage_hook_side` and arrive here with `src_shape` squeezed.
+    let slot_index = |axis: Axis| -> Option<u16> {
+        match (axis, entry) {
+            (Axis::Slots(_), Some(e)) => Some(e),
+            (Axis::Slot { at, .. }, _) => Some(at),
+            _ => None,
+        }
+    };
+    let row_slot = slot_index(index.row);
+    let col_slot = slot_index(index.col);
+    let is_unit_after_slot = |a: Axis| matches!(a, Axis::Broadcast | Axis::Slot { .. } | Axis::Slots(_));
+    // Determine whether the staged VMEM vector still retains a slot axis (`!is_smem` and rank
+    // matches raw `index` including slot axes rather than post-DMA squeezed shape).
+    let expected_squeezed_rank =
+        usize::from(!is_unit_after_slot(index.row)) + usize::from(!is_unit_after_slot(index.col));
+    if cur_shape.len() > expected_squeezed_rank {
+        if let Some(e) = row_slot {
+            if cur_shape.len() == 1 {
+                let s = next_ssa("hks_es");
+                let b = next_ssa("hks_eb");
+                let vty = cur_vty_of(&cur_shape, cur_elem);
+                let _ = writeln!(out, "{indent}{s} = vector.extract {val}[{e}] : {cur_elem} from {vty}");
+                let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : {cur_elem} to {target_vty}");
+                return Ok(b);
+            }
             let vty = cur_vty_of(&cur_shape, cur_elem);
-            let _ = writeln!(out, "{indent}{s} = vector.extract {val}[{e}] : {cur_elem} from {vty}");
-            let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : {cur_elem} to {target_vty}");
-            return Ok(b);
+            let sub_ty = cur_vty_of(&cur_shape[1..], cur_elem);
+            let ext = next_ssa("hks_er");
+            let _ = writeln!(out, "{indent}{ext} = vector.extract {val}[{e}] : {sub_ty} from {vty}");
+            val = ext;
+            cur_shape.remove(0);
+        }
+        if let Some(e) = col_slot {
+            if cur_shape.len() == 1 {
+                let s = next_ssa("hks_es");
+                let b = next_ssa("hks_eb");
+                let vty = cur_vty_of(&cur_shape, cur_elem);
+                let _ = writeln!(out, "{indent}{s} = vector.extract {val}[{e}] : {cur_elem} from {vty}");
+                let _ = writeln!(out, "{indent}{b} = vector.broadcast {s} : {cur_elem} to {target_vty}");
+                return Ok(b);
+            }
+            let rows = cur_shape[0];
+            let vty = cur_vty_of(&cur_shape, cur_elem);
+            let slice_ty = cur_vty_of(&[rows, 1], cur_elem);
+            let flat_ty = cur_vty_of(&[rows], cur_elem);
+            let ex = next_ssa("hks_ec");
+            let sc = next_ssa("hks_ecs");
+            let _ = writeln!(
+                out,
+                "{indent}{ex} = vector.extract_strided_slice {val} {{offsets = [0, {e}], sizes = [{rows}, 1], strides = [1, 1]}} : {vty} to {slice_ty}"
+            );
+            let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {ex} : {slice_ty} to {flat_ty}");
+            val = sc;
+            cur_shape = vec![rows];
         }
     }
 
@@ -613,7 +677,7 @@ fn emit_load_and_broadcast_side(
 
     // Helper expanding 1D vector along Block(span)/Periodic(p) when it has rank 1.
     if cur_shape.len() == 1 {
-        let (eff, tdim) = if !matches!(row_eff, Axis::Broadcast) && matches!(col_eff, Axis::Broadcast) {
+        let (eff, tdim) = if !is_unit_after_slot(row_eff) && is_unit_after_slot(col_eff) {
             (row_eff, tile_r)
         } else {
             (col_eff, tile_c)
@@ -657,7 +721,7 @@ fn emit_load_and_broadcast_side(
     }
     if target_shape.len() == 2 && cur_shape.len() == 1 {
         let from_ty = cur_vty_of(&cur_shape, cur_elem);
-        if !matches!(row_eff, Axis::Broadcast) && matches!(col_eff, Axis::Broadcast) {
+        if !is_unit_after_slot(row_eff) && is_unit_after_slot(col_eff) {
             let col1_ty = cur_vty_of(&[tile_r, 1], cur_elem);
             let sc = next_ssa("hk_rc");
             let bc = next_ssa("hk_rbc");
@@ -791,13 +855,16 @@ pub(crate) fn emit_tpu_hook_op(
         v
     };
 
-    // 2. Pre-stage all non-Parts GMEM sides once; Parts sides stage per `Node::Entry`.
+    // 2. Pre-stage all non-entry-indexed GMEM sides once; `Parts`/`Slots` sides stage per `Node::Entry`.
+    let is_entry_indexed_side = |idx: HookIndex| {
+        matches!(idx.row, Axis::Parts(_) | Axis::Slots(_))
+            || matches!(idx.col, Axis::Parts(_) | Axis::Slots(_))
+    };
     let mut staged_sides: Vec<(String, String, Vec<u64>, bool)> = Vec::with_capacity(hprog.sides().len());
     for (si, (&sv_id, side)) in inputs[1..].iter().zip(hprog.sides()).enumerate() {
         let sv = view_by_id[&sv_id];
-        let is_parts = matches!(side.index.row, Axis::Parts(_)) || matches!(side.index.col, Axis::Parts(_));
         if let Some((ref ssa, ref ty, ref sh, is_smem)) = scratch.side_scratches[si] {
-            if !is_parts {
+            if !is_entry_indexed_side(side.index) {
                 let sg = tiled_report.global_shapes.get(&sv_id).map_or(sv.shape.as_slice(), Vec::as_slice);
                 emit_stage_hook_side(
                     out, indent, next_ssa, sv, &view_ssa[&sv_id], sg,
@@ -895,8 +962,7 @@ pub(crate) fn emit_tpu_hook_op(
                 let sv_id = inputs[1 + si];
                 let sv = view_by_id[&sv_id];
                 let (ref s_ssa, ref s_ty, ref s_sh, is_smem) = staged_sides[si];
-                let is_parts = matches!(side.index.row, Axis::Parts(_)) || matches!(side.index.col, Axis::Parts(_));
-                if is_parts && sv.space == MemorySpace::Gmem {
+                if is_entry_indexed_side(side.index) && sv.space == MemorySpace::Gmem {
                     let sg = tiled_report.global_shapes.get(&sv_id).map_or(sv.shape.as_slice(), Vec::as_slice);
                     emit_stage_hook_side(
                         out, indent, next_ssa, sv, &view_ssa[&sv_id], sg,
