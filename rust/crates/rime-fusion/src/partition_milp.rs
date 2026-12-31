@@ -659,10 +659,15 @@ fn build_effective_vars(
                 continue;
             }
         }
+        let external_operands = if member_vars.len() == 1 {
+            member_vars[0].external_operands.clone()
+        } else {
+            None
+        };
         vars.push(EffectiveVar {
             candidate_indices: members,
             covered_nodes: combined_nodes.into_iter().map(NodeId).collect(),
-            external_operands: None,
+            external_operands,
             exact_weight: total_exact,
             saved_seconds: total_saved,
         });
@@ -710,10 +715,11 @@ fn check_selected_candidates_acyclic(
     for &v_idx in chosen_vars {
         if vars[v_idx].candidate_indices.len() == 1 {
             let ev = &vars[v_idx];
+            let c_idx = ev.candidate_indices[0];
             expanded.push(EffectiveVar {
                 candidate_indices: ev.candidate_indices.clone(),
                 covered_nodes: ev.covered_nodes.clone(),
-                external_operands: ev.external_operands.clone(),
+                external_operands: candidates[c_idx].external_operands.clone(),
                 exact_weight: ev.exact_weight,
                 saved_seconds: ev.saved_seconds,
             });
@@ -2262,6 +2268,18 @@ mod tests {
         assert_eq!(rep_br_bb.cycle_cuts_added, 1, "exact B&B must settle signed cut x_A - x_B <= 0 in 1 cut");
         assert!((rep_br_hi.total_saved_seconds - 11.0).abs() < 1e-12);
         assert!((rep_br_bb.total_saved_seconds - 11.0).abs() < 1e-12);
+
+        // Singleton `atomic_group` carrying `external_operands` must preserve its explicit bypass
+        // edges identically to an ungrouped candidate.
+        let mut grouped_breaker = breaker_cands;
+        grouped_breaker[1].atomic_group = Some(7);
+        let rep_gb_hi =
+            select_unified_fusion_regions(&g4, &grouped_breaker, Some(HighsOracle::global()), &[]);
+        let rep_gb_bb = select_unified_fusion_regions(&g4, &grouped_breaker, None, &[]);
+        assert_eq!(rep_gb_hi.selected, vec![0, 1], "singleton atomic_group breaker must stay acyclic (HiGHS)");
+        assert_eq!(rep_gb_bb.selected, vec![0, 1], "singleton atomic_group breaker must stay acyclic (B&B)");
+        assert_eq!(rep_gb_hi.cycle_cuts_added, 1);
+        assert_eq!(rep_gb_bb.cycle_cuts_added, 1);
     }
 
     #[test]
