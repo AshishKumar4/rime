@@ -5266,8 +5266,8 @@ fn build_ws_tcgen05_kernel(
                         "mad.lo.u32 %r_bcol, %r_peer, {b_peer_stride}, %r_dcol;"
                     ));
                     if wide_n_2sub {
-                        body.push("add.u32 %r_bcol_u, %r_dcol, 256;".into());
-                        body.push(format!("mad.lo.u32 %r_bcol_u, %r_peer, {local_n1}, %r_bcol_u;"));
+                        body.push("add.u32 %r_bcol1, %r_dcol, 256;".into());
+                        body.push(format!("mad.lo.u32 %r_bcol1, %r_peer, {local_n1}, %r_bcol1;"));
                     }
                 } else {
                     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {local_m};"));
@@ -5688,7 +5688,7 @@ fn build_ws_tcgen05_kernel(
                 body.push(format!("add.u32 %r_bbase, %r_sbase, {};", a_bytes + b0_bytes));
                 emit_tma_kn_b_atoms(
                     &mut body, req.dtype, b_swz, plan.tile_k, local_n1, "%rd_tmap_b", "%r_bbase",
-                    "%r_bcol_u", b_k_reg, None, ("%rd_tmap_b", "%r_ldo"), "%r_bar", false, b_cluster,
+                    "%r_bcol1", b_k_reg, None, ("%rd_tmap_b", "%r_ldo"), "%r_bar", false, b_cluster,
                 );
             } else {
                 let b_mode = TmaCopyMode::Load { bar: "%r_bar", cluster: b_cluster.to_cute() };
@@ -5712,7 +5712,7 @@ fn build_ws_tcgen05_kernel(
                         cute::emit_tma_copy(&mut body, 2, b_mode, &b0_hi, "%rd_tmap_b", &[b_k_reg, "%r_tmp"]);
                     }
                     let b1_dst = format!("%r_bbase + {}", b0_bytes + atom * local_n1 * atom_bytes);
-                    cute::emit_tma_copy(&mut body, 2, b_mode, &b1_dst, "%rd_tmap_b", &[b_k_reg, "%r_bcol_u"]);
+                    cute::emit_tma_copy(&mut body, 2, b_mode, &b1_dst, "%rd_tmap_b", &[b_k_reg, "%r_bcol1"]);
                 }
             }
         } else if has_tma_producer {
@@ -6711,6 +6711,7 @@ fn build_ws_tcgen05_kernel(
     }
     if wide_n_2sub {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%r_tmem_sub1", "%r_idesc1"]));
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_bcol1"]));
         reg_decls.push(PtxRegDecl::named(PtxType::B64, &["%rd_db1"]));
     }
     finish_ws_tcgen05_kernel(kernel_name, params, plan, reg_decls, body, a_gather4, min_ctas_per_sm)
