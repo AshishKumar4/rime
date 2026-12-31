@@ -716,18 +716,30 @@ fn hook_side_load_index(global_dims: &[u64], side_idx: HookIndex, side_shape: &[
     Some(Index::ravel(&coords, side_shape))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DenseTileSignature {
+    global_shape: Vec<u64>,
+    local_shape: Vec<u64>,
+    axes: Vec<Option<GridAxis>>,
+}
+
 /// Verifies that `view` (with optional `ViewTileMap`) densely partitions its global tensor across
 /// `sched.grid` using distinct grid axes with exact `step == view.shape[axis]` and no loop terms,
-/// returning `(global_shape, per_axis_grid_axis)`. Returns `None` for transposed/non-dense/aliased
-/// tile maps so callers delegate those to `lower_tiled_schedule`.
+/// returning `(global_shape, local_shape, per_axis_grid_axis)`. Including `local_shape` guarantees
+/// callers never confuse mismatched tile shapes (e.g. `[3, 4]` vs `[4, 3]` over `[5, 5]` on a
+/// `2×2` grid) that have different flat local element layouts in `cute::schedule`.
 fn dense_tile_signature(
     sched: &KernelSchedule,
     view: &TensorView,
     tm: Option<&ViewTileMap>,
-) -> Option<(Vec<u64>, Vec<Option<GridAxis>>)> {
+) -> Option<DenseTileSignature> {
     let rank = view.shape.len();
     let Some(tm) = tm else {
-        return (sched.grid == [1, 1, 1]).then(|| (view.shape.clone(), vec![None; rank]));
+        return (sched.grid == [1, 1, 1]).then(|| DenseTileSignature {
+            global_shape: view.shape.clone(),
+            local_shape: view.shape.clone(),
+            axes: vec![None; rank],
+        });
     };
     if tm.global_shape.len() != rank {
         return None;
@@ -761,7 +773,11 @@ fn dense_tile_signature(
             return None;
         }
     }
-    Some((tm.global_shape.clone(), axes))
+    Some(DenseTileSignature {
+        global_shape: tm.global_shape.clone(),
+        local_shape: view.shape.clone(),
+        axes,
+    })
 }
 
 fn lower_hook_program_to_loops(
@@ -780,7 +796,7 @@ fn lower_hook_program_to_loops(
         return None;
     }
     let rank = global_dims.len();
-    if !(1..=3).contains(&rank) {
+    if !(1..=3).contains(&rank) || global_dims.iter().any(|&d| d > u64::from(u32::MAX)) {
         return None;
     }
     let out_elems: u64 = global_dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
@@ -833,12 +849,15 @@ fn lower_hook_program_to_loops(
                 } else {
                     let side = hprog.sides().get(usize::from(s))?;
                     let inp_idx = 1 + usize::from(s);
+                    if hook_dtype_to_ty(side.dtype) != Some(in_tys[inp_idx]) {
+                        return None;
+                    }
                     let at = hook_side_load_index(global_dims, side.index, &in_shapes[inp_idx])?;
                     let ld = push(Node::Load { input: inp_idx, at });
-                    let val_id = match (side.dtype.kind(), in_tys[inp_idx]) {
-                        (HookKind::F32, Ty::F32) | (HookKind::Pred, Ty::Pred) | (HookKind::U32, Ty::U32) => ld,
-                        (HookKind::F32, Ty::Bf16 | Ty::F16) => push(Node::Convert(Ty::F32, ld)),
-                        (HookKind::U32, Ty::U8) => push(Node::Convert(Ty::U32, ld)),
+                    let val_id = match in_tys[inp_idx] {
+                        Ty::F32 | Ty::Pred | Ty::U32 => ld,
+                        Ty::Bf16 | Ty::F16 => push(Node::Convert(Ty::F32, ld)),
+                        Ty::U8 => push(Node::Convert(Ty::U32, ld)),
                         _ => return None,
                     };
                     side_nodes.insert(s, val_id);
@@ -1016,17 +1035,17 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
             if inputs.is_empty() || *inputs != expected_inputs || expected_outputs != [*output] {
                 return Ok(None);
             }
-            let Some((out_shape, out_axes)) =
+            let Some(out_sig) =
                 dense_tile_signature(sched, view_map[output], tile_map_by_id.get(output).copied())
             else {
                 return Ok(None);
             };
-            let Some((prim_shape, prim_axes)) =
+            let Some(prim_sig) =
                 dense_tile_signature(sched, view_map[&inputs[0]], tile_map_by_id.get(&inputs[0]).copied())
             else {
                 return Ok(None);
             };
-            if prim_shape != out_shape || prim_axes != out_axes {
+            if prim_sig != out_sig {
                 return Ok(None);
             }
             let Some(out_ty) = scalar_dtype_to_ty(view_map[output].dtype) else {
@@ -1048,28 +1067,29 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                     return Ok(None);
                 };
                 let mut in_shapes = Vec::with_capacity(inputs.len());
-                in_shapes.push(prim_shape);
+                in_shapes.push(prim_sig.global_shape);
                 for id in &inputs[1..] {
                     in_shapes.push(view_map[id].shape.clone());
                 }
-                return Ok(lower_hook_program_to_loops(&hprog, &out_shape, &in_tys, &in_shapes, out_ty));
+                return Ok(lower_hook_program_to_loops(&hprog, &out_sig.global_shape, &in_tys, &in_shapes, out_ty));
             }
             if program.op_attachments.contains_key(&0) {
                 return Ok(None);
             }
             // Plain Elementwise without Hook attachment sums all inputs sharing the exact same
-            // dense placement signature (`(out_shape, out_axes)`).
+            // dense placement signature (global shape, local tile shape/steps, and grid axes).
             for id in &inputs[1..] {
                 let Some(sig) = dense_tile_signature(sched, view_map[id], tile_map_by_id.get(id).copied()) else {
                     return Ok(None);
                 };
-                if sig != (out_shape.clone(), out_axes.clone()) {
+                if sig != out_sig {
                     return Ok(None);
                 }
             }
             if !is_tiled_float(out_ty) || !in_tys.iter().all(|&t| is_tiled_float(t)) {
                 return Ok(None);
             }
+            let out_shape = out_sig.global_shape;
             let Some(out_elems) = out_shape.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d)) else {
                 return Ok(None);
             };
@@ -1119,20 +1139,25 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                 None => ReduceKind::Sum,
                 _ => return Ok(None),
             };
-            let Some((src_shape, src_axes)) =
+            let Some(src_sig) =
                 dense_tile_signature(sched, view_map[src], tile_map_by_id.get(src).copied())
             else {
                 return Ok(None);
             };
-            if src_shape.len() != 2 || src_axes[1].is_some() {
+            if src_sig.global_shape.len() != 2 || src_sig.axes[1].is_some() {
                 return Ok(None);
             }
-            let Some((dst_shape, dst_axes)) =
+            let Some(dst_sig) =
                 dense_tile_signature(sched, view_map[dst], tile_map_by_id.get(dst).copied())
             else {
                 return Ok(None);
             };
-            let (rows, cols) = (src_shape[0], src_shape[1]);
+            let (rows, cols) = (src_sig.global_shape[0], src_sig.global_shape[1]);
+            let row_out_sig = DenseTileSignature {
+                global_shape: vec![rows],
+                local_shape: vec![src_sig.local_shape[0]],
+                axes: vec![src_sig.axes[0]],
+            };
             let (Some(in_ty), Some(out_ty)) = (
                 scalar_dtype_to_ty(view_map[src].dtype),
                 scalar_dtype_to_ty(view_map[dst].dtype),
@@ -1144,11 +1169,7 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
             }
             match red_kind {
                 ReduceKind::Sum | ReduceKind::Max => {
-                    if expected_inputs != [*src]
-                        || expected_outputs != [*dst]
-                        || dst_shape != [rows]
-                        || dst_axes != [src_axes[0]]
-                    {
+                    if expected_inputs != [*src] || expected_outputs != [*dst] || dst_sig != row_out_sig {
                         return Ok(None);
                     }
                     let (init_bits, bin_op) = match red_kind {
@@ -1179,26 +1200,17 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                         nodes.push(Node::Convert(out_ty, 1));
                         nodes.len() - 1
                     };
-                    let part = Part {
-                        dims: vec![rows],
+                    Ok(Some(single_part_fold_loops(
+                        rows,
+                        cols,
                         nodes,
-                        fold: Some(Fold {
-                            dims: vec![cols],
-                            inits: vec![0],
-                            next: vec![next],
-                            joined: vec![joined],
-                            then: Vec::new(),
-                            stages: Vec::new(),
-                        }),
-                        stores: vec![Store::new(0, Index::dim(0), stored)],
-                    };
-                    Ok(Some(Loops {
-                        inputs: vec![Buffer { ty: in_ty, count: rows * cols }],
-                        outputs: vec![Buffer { ty: out_ty, count: rows }],
-                        parts: vec![part],
-                        in_place: Vec::new(),
-                        scalars: Vec::new(),
-                    }))
+                        next,
+                        joined,
+                        Vec::new(),
+                        vec![Store::new(0, Index::dim(0), stored)],
+                        vec![Buffer { ty: in_ty, count: rows * cols }],
+                        vec![Buffer { ty: out_ty, count: rows }],
+                    )))
                 }
                 ReduceKind::RmsNorm { weight_view, inv_view, eps_bits } => {
                     let mut want_in = vec![*src];
@@ -1209,11 +1221,7 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                     if let Some(inv) = inv_view {
                         want_out.push(inv);
                     }
-                    if expected_inputs != want_in
-                        || expected_outputs != want_out
-                        || dst_shape != src_shape
-                        || dst_axes != src_axes
-                    {
+                    if expected_inputs != want_in || expected_outputs != want_out || dst_sig != src_sig {
                         return Ok(None);
                     }
                     if let Some(w) = weight_view
@@ -1222,8 +1230,8 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                         return Ok(None);
                     }
                     if let Some(inv) = inv_view
-                        && dense_tile_signature(sched, view_map[&inv], tile_map_by_id.get(&inv).copied())
-                            != Some((vec![rows], vec![src_axes[0]]))
+                        && dense_tile_signature(sched, view_map[&inv], tile_map_by_id.get(&inv).copied()).as_ref()
+                            != Some(&row_out_sig)
                     {
                         return Ok(None);
                     }
@@ -1321,31 +1329,51 @@ pub fn tiled_program_to_loops(program: &TiledProgram) -> Result<Option<Loops>, T
                     if let Some(it) = inv_ty {
                         outputs.push(Buffer { ty: it, count: rows });
                     }
-                    let part = Part {
-                        dims: vec![rows],
+                    Ok(Some(single_part_fold_loops(
+                        rows,
+                        cols,
                         nodes,
-                        fold: Some(Fold {
-                            dims: vec![cols],
-                            inits: vec![0],
-                            next: vec![next],
-                            joined: vec![joined],
-                            then: vec![cols],
-                            stages: Vec::new(),
-                        }),
+                        next,
+                        joined,
+                        vec![cols],
                         stores,
-                    };
-                    Ok(Some(Loops {
                         inputs,
                         outputs,
-                        parts: vec![part],
-                        in_place: Vec::new(),
-                        scalars: Vec::new(),
-                    }))
+                    )))
                 }
                 _ => Ok(None),
             }
         }
         _ => Ok(None),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn single_part_fold_loops(
+    rows: u64,
+    cols: u64,
+    nodes: Vec<Node>,
+    next: usize,
+    joined: usize,
+    then: Vec<u64>,
+    stores: Vec<Store>,
+    inputs: Vec<Buffer>,
+    outputs: Vec<Buffer>,
+) -> Loops {
+    let fold = Fold {
+        dims: vec![cols],
+        inits: vec![0],
+        next: vec![next],
+        joined: vec![joined],
+        then,
+        stages: Vec::new(),
+    };
+    Loops {
+        inputs,
+        outputs,
+        parts: vec![Part { dims: vec![rows], nodes, fold: Some(fold), stores }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
     }
 }
 
@@ -1390,15 +1418,11 @@ impl LoopsTiledLowerer {
 }
 
 impl TiledScheduleLowerer for LoopsTiledLowerer {
-    type Target = TargetSm;
     type Artifact = LoweredSchedule;
     type Error = ScheduleLowerError;
+    type Target = TargetSm;
 
-    fn lower_tiled(
-        &self,
-        program: &TiledProgram,
-        target: &Self::Target,
-    ) -> Result<Self::Artifact, Self::Error> {
+    fn lower_tiled(&self, program: &TiledProgram, target: &TargetSm) -> Result<LoweredSchedule, ScheduleLowerError> {
         let spec = rime_facts::catalog::target_for_sm(*target)
             .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
         let caps = TargetCapabilities::from_target_spec(&spec);
@@ -1537,32 +1561,24 @@ mod tests {
         let (r_rows, r_cols) = (35u64, 64u64);
         let at_red = Index::ravel(&[Index::dim(0), Index::dim(1)], &[r_rows, r_cols]);
         for (bin, init) in [(Binary::Add, 0.0f32), (Binary::Maximum, f32::NEG_INFINITY)] {
-            let red_loops = Loops {
-                inputs: vec![Buffer { ty: Ty::F32, count: r_rows * r_cols }],
-                outputs: vec![Buffer { ty: Ty::F32, count: r_rows }],
-                parts: vec![Part {
-                    dims: vec![r_rows],
-                    nodes: vec![
-                        Node::Const(Ty::F32, init.to_bits() as u64),
-                        Node::Held(0),
-                        Node::Load { input: 0, at: at_red.clone() },
-                        Node::Binary(bin, 1, 2),
-                        Node::Beside(0),
-                        Node::Binary(bin, 1, 4),
-                    ],
-                    fold: Some(Fold {
-                        dims: vec![r_cols],
-                        inits: vec![0],
-                        next: vec![3],
-                        joined: vec![5],
-                        then: Vec::new(),
-                        stages: Vec::new(),
-                    }),
-                    stores: vec![Store::new(0, Index::dim(0), 1)],
-                }],
-                in_place: Vec::new(),
-                scalars: Vec::new(),
-            };
+            let red_loops = single_part_fold_loops(
+                r_rows,
+                r_cols,
+                vec![
+                    Node::Const(Ty::F32, init.to_bits() as u64),
+                    Node::Held(0),
+                    Node::Load { input: 0, at: at_red.clone() },
+                    Node::Binary(bin, 1, 2),
+                    Node::Beside(0),
+                    Node::Binary(bin, 1, 4),
+                ],
+                3,
+                5,
+                Vec::new(),
+                vec![Store::new(0, Index::dim(0), 1)],
+                vec![Buffer { ty: Ty::F32, count: r_rows * r_cols }],
+                vec![Buffer { ty: Ty::F32, count: r_rows }],
+            );
             let tp_red = loops_to_tiled_program(&red_loops, &facts)
                 .expect("lift row reduce")
                 .expect("eligible row reduce TiledProgram");
@@ -1649,32 +1665,24 @@ mod tests {
         malformed_loops.parts[0].stores[0].of = 999;
         assert!(loops_to_tiled_program(&malformed_loops, &facts).expect("malformed check").is_none());
 
-        let bad_join_loops = Loops {
-            inputs: vec![Buffer { ty: Ty::F32, count: r_rows * r_cols }],
-            outputs: vec![Buffer { ty: Ty::F32, count: r_rows }],
-            parts: vec![Part {
-                dims: vec![r_rows],
-                nodes: vec![
-                    Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
-                    Node::Held(0),
-                    Node::Load { input: 0, at: at_red },
-                    Node::Binary(Binary::Add, 1, 2),
-                    Node::Beside(0),
-                    Node::Binary(Binary::Maximum, 1, 4),
-                ],
-                fold: Some(Fold {
-                    dims: vec![r_cols],
-                    inits: vec![0],
-                    next: vec![3],
-                    joined: vec![5],
-                    then: Vec::new(),
-                    stages: Vec::new(),
-                }),
-                stores: vec![Store::new(0, Index::dim(0), 1)],
-            }],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        };
+        let bad_join_loops = single_part_fold_loops(
+            r_rows,
+            r_cols,
+            vec![
+                Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
+                Node::Held(0),
+                Node::Load { input: 0, at: at_red },
+                Node::Binary(Binary::Add, 1, 2),
+                Node::Beside(0),
+                Node::Binary(Binary::Maximum, 1, 4),
+            ],
+            3,
+            5,
+            Vec::new(),
+            vec![Store::new(0, Index::dim(0), 1)],
+            vec![Buffer { ty: Ty::F32, count: r_rows * r_cols }],
+            vec![Buffer { ty: Ty::F32, count: r_rows }],
+        );
         assert!(
             loops_to_tiled_program(&bad_join_loops, &facts).expect("mismatched join").is_none(),
             "Add fold joined by Maximum must decline TiledProgram lifting"
@@ -1711,43 +1719,57 @@ mod tests {
         assert_eq!(got_sl[0].to_bits(), want_sub.to_bits(), "subnormal 0x0003 must equal exact 3*2^-24");
         assert_eq!(got_sl, got_sc);
 
+        let make_elem_tiled = |name: &str,
+                               grid: [u32; 3],
+                               views: Vec<TensorView>,
+                               inputs: Vec<u32>,
+                               output: u32,
+                               tile_maps: Vec<ViewTileMap>,
+                               op_attachments: BTreeMap<usize, TileOpAttachment>| {
+            TiledProgram {
+                schedule: KernelSchedule::uniform_single_role(
+                    name,
+                    KernelFamily::Reduction,
+                    LaunchVariant::Main,
+                    grid,
+                    32,
+                    views,
+                    vec![ScheduleOp::elementwise(inputs, output, 0)],
+                ),
+                grid_remap: GridRemap::Identity,
+                tile_maps,
+                op_attachments,
+            }
+        };
+        let make_2d_map = |view_id: u32, global_shape: Vec<u64>, a0: GridAxis, s0: u64, a1: GridAxis, s1: u64| {
+            ViewTileMap {
+                view_id,
+                global_shape,
+                mappings: vec![
+                    TileDimMap { axis: 0, source: TileIndexSource::Grid(a0), step: s0 },
+                    TileDimMap { axis: 1, source: TileIndexSource::Grid(a1), step: s1 },
+                ],
+            }
+        };
+
         // 6. Asymmetric transposed `ViewTileMap`s (`input` driven `(Y, X)` vs `output` `(X, Y)` on
         //    2×2 grid, 1×1 tile, 2×2 global): `tiled_program_to_loops` declines and `LoopsTiledLowerer`
         //    delegates cleanly to `NvidiaPtxLowerer`, producing exact transpose `[[1,3],[2,4]]`.
-        let transpose_prog = TiledProgram {
-            schedule: KernelSchedule::uniform_single_role(
-                "tiled_transposed_2x2",
-                KernelFamily::Reduction,
-                LaunchVariant::Main,
-                [2, 2, 1],
-                32,
-                vec![
-                    TensorView::row_major(0, ScalarDType::F32, vec![1, 1], &["r", "c"], MemorySpace::Gmem, false),
-                    TensorView::row_major(1, ScalarDType::F32, vec![1, 1], &["r", "c"], MemorySpace::Gmem, true),
-                ],
-                vec![ScheduleOp::elementwise(vec![0], 1, 0)],
-            ),
-            grid_remap: GridRemap::Identity,
-            tile_maps: vec![
-                ViewTileMap {
-                    view_id: 0,
-                    global_shape: vec![2, 2],
-                    mappings: vec![
-                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: 1 },
-                        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 1 },
-                    ],
-                },
-                ViewTileMap {
-                    view_id: 1,
-                    global_shape: vec![2, 2],
-                    mappings: vec![
-                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 1 },
-                        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: 1 },
-                    ],
-                },
+        let transpose_prog = make_elem_tiled(
+            "tiled_transposed_2x2",
+            [2, 2, 1],
+            vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![1, 1], &["r", "c"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![1, 1], &["r", "c"], MemorySpace::Gmem, true),
             ],
-            op_attachments: BTreeMap::new(),
-        };
+            vec![0],
+            1,
+            vec![
+                make_2d_map(0, vec![2, 2], GridAxis::Y, 1, GridAxis::X, 1),
+                make_2d_map(1, vec![2, 2], GridAxis::X, 1, GridAxis::Y, 1),
+            ],
+            BTreeMap::new(),
+        );
         assert!(
             tiled_program_to_loops(&transpose_prog).expect("transpose check").is_none(),
             "transposed ViewTileMaps must not take the identity loops fast path"
@@ -1757,5 +1779,60 @@ mod tests {
             &run_lowered(&tr_l, vec![to_f32_bytes(&[1.0, 2.0, 3.0, 4.0]), vec![0u8; 16]])[1],
         );
         assert_eq!(tr_out, vec![1.0, 3.0, 2.0, 4.0]);
+
+        // 7. Mismatched local tile shapes (`[3, 4]` input vs `[4, 3]` output over `[5, 5]` global
+        //    on `[2, 2, 1]` grid, both axes `(X, Y)`): `tiled_program_to_loops` must decline and
+        //    delegate so CTA 0 local flat 3 stores `input[0, 3]` into `out[1, 0]` matching CuTe.
+        let rect_prog = make_elem_tiled(
+            "tiled_rect_5x5",
+            [2, 2, 1],
+            vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![3, 4], &["r", "c"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![4, 3], &["r", "c"], MemorySpace::Gmem, true),
+            ],
+            vec![0],
+            1,
+            vec![
+                make_2d_map(0, vec![5, 5], GridAxis::X, 3, GridAxis::Y, 4),
+                make_2d_map(1, vec![5, 5], GridAxis::X, 4, GridAxis::Y, 3),
+            ],
+            BTreeMap::new(),
+        );
+        assert!(
+            tiled_program_to_loops(&rect_prog).expect("rect check").is_none(),
+            "mismatched local tile shapes [3,4] vs [4,3] must decline Loops fast path"
+        );
+        let rect_in: Vec<f32> = (0..25).map(|i| i as f32).collect();
+        let rect_l = LoopsTiledLowerer.lower_tiled(&rect_prog, &sm).expect("delegate rect");
+        let rect_c = NvidiaPtxLowerer.lower_tiled(&rect_prog, &sm).expect("cute rect");
+        let rect_ol = from_f32_bytes(&run_lowered(&rect_l, vec![to_f32_bytes(&rect_in), vec![0u8; 100]])[1]);
+        let rect_oc = from_f32_bytes(&run_lowered(&rect_c, vec![to_f32_bytes(&rect_in), vec![0u8; 100]])[1]);
+        assert_eq!(rect_ol, rect_oc);
+        assert_eq!(rect_ol[5], rect_in[3], "CTA 0 flat 3 must store input[0,3] into out[1,0]");
+
+        // 8. Hook side exact dtype contract: an F16 side buffer for a BF16 hook side must decline
+        //    the Loops fast path and fail in `LoopsTiledLowerer` just like `NvidiaPtxLowerer`.
+        let mut hb = HookBuilder::new(1);
+        let hl = hb.lane(0);
+        let hs = hb.side(HookDtype::Bf16, HookIndex::Element);
+        let ha = hb.binary(HookBinary::Add, hl, hs);
+        let hp = hb.finish_single(ha, HookDtype::F32);
+        let mut bad_att = BTreeMap::new();
+        bad_att.insert(0, TileOpAttachment::Hook { program_canonical: hp.canonical() });
+        let bad_side_prog = make_elem_tiled(
+            "tiled_bad_side_dtype",
+            [1, 1, 1],
+            vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![4, 4], &["r", "c"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F16, vec![4, 4], &["r", "c"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![4, 4], &["r", "c"], MemorySpace::Gmem, true),
+            ],
+            vec![0, 1],
+            2,
+            Vec::new(),
+            bad_att,
+        );
+        assert!(tiled_program_to_loops(&bad_side_prog).expect("bad side check").is_none());
+        assert!(LoopsTiledLowerer.lower_tiled(&bad_side_prog, &sm).is_err());
     }
 }

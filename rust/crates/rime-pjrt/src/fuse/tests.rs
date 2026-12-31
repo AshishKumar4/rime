@@ -14802,8 +14802,8 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         let fa_bytes: Vec<u8> = [f16_256, f16_neg256].iter().flat_map(|v| v.to_le_bytes()).collect();
         let fb_bytes: Vec<u8> = [f16_256, f16_256].iter().flat_map(|v| v.to_le_bytes()).collect();
         let c_f16 = compile(fprog, &Options::default(), &b200_target).expect("compile F16 batch dot");
-        let got_f16 = run(&c_f16, &[fa_bytes, fb_bytes]);
-        let got_bits = u16::from_le_bytes([got_f16[0][0], got_f16[0][1]]);
+        let got_f16 = run(&c_f16, &vec![vec![fa_bytes, fb_bytes]]);
+        let got_bits = u16::from_le_bytes([got_f16[0][0][0], got_f16[0][0][1]]);
         assert_eq!(got_bits & 0x7c00, 0x7c00, "F16 [+inf, -inf] batch sum must overflow to NaN, got {got_bits:#06x}");
         assert_ne!(got_bits & 0x03ff, 0, "F16 [+inf, -inf] batch sum must be NaN (not inf), got {got_bits:#06x}");
     }
@@ -14831,5 +14831,52 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         assert_eq!(launch_names(&c_red), vec!["loops"]);
         assert_eq!(c_red.workspace, 0);
         near(&got_red, &want_red, &c_red);
+    }
+
+    // 5. Mixed winning batch through unified MILP, Round 1+ `materialize_graph`, `for_kernels`,
+    //    `simplify_preserving`, `Fuser`, and final `Compiled` launches:
+    //    - Branch A (`x * scale + bias -> LayerNorm -> tanh`) wins as a wider Stage 6 `TileLoop`
+    //      over `rime.row_norm_fwd` and materializes as `loops`, while
+    //    - Branch B (`silu(g) * u` + `[128, 128] × [128, 128]` BF16 Dot) wins as templates
+    //      (`rime.swiglu` + `rime.gemm`) in the exact same body, executing with full parity.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let mut mm = Maker::new(207513);
+        let x = mm.param(Element::F32, &[rows, cols]);
+        let sc = mm.param(Element::F32, &[rows, cols]);
+        let bi = mm.param(Element::F32, &[rows, cols]);
+        let g_in = mm.param(Element::F32, &[rows, cols]);
+        let u_in = mm.param(Element::F32, &[rows, cols]);
+        let a_mat = mm.param(Element::Bf16, &[128, 128]);
+        let b_mat = mm.param(Element::Bf16, &[128, 128]);
+        let scaled = mm.op(0, Op::Binary(Binary::Multiply), &[x, sc], (Element::F32, &[rows, cols]));
+        let pre = mm.op(0, Op::Binary(Binary::Add), &[scaled, bi], (Element::F32, &[rows, cols]));
+        let norm = build_layernorm_tail(&mut mm, pre, rows, cols);
+        let out_tile = mm.op(0, Op::Unary(Unary::Tanh), &[norm], (Element::F32, &[rows, cols]));
+        let sig = mm.op(0, Op::Unary(Unary::Logistic), &[g_in], (Element::F32, &[rows, cols]));
+        let silu = mm.op(0, Op::Binary(Binary::Multiply), &[g_in, sig], (Element::F32, &[rows, cols]));
+        let out_swiglu = mm.op(0, Op::Binary(Binary::Multiply), &[silu, u_in], (Element::F32, &[rows, cols]));
+        let dot = Dot { batch: vec![], contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let out_gemm = mm.op(0, Op::Dot(dot), &[a_mat, b_mat], (Element::Bf16, &[128, 128]));
+        let prog_mix = mm.returns(&[out_tile, out_swiglu, out_gemm]);
+        let (c_mix, got_mix, want_mix) = both_on(&prog_mix, &mut Random(207514), B200);
+        let names = launch_names(&c_mix);
+        assert!(
+            names.iter().any(|n| *n == "loops"),
+            "mixed batch must materialize winning TileLoop launch: {names:?}"
+        );
+        assert!(
+            !names.iter().any(|n| *n == "rime.row_norm_fwd"),
+            "mixed batch must not pre-commit rime.row_norm_fwd over wider TileLoop: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| *n == "rime.swiglu"),
+            "mixed batch must preserve independent rime.swiglu template: {names:?}"
+        );
+        assert!(
+            names.iter().any(|n| *n == "rime.gemm"),
+            "mixed batch must preserve independent rime.gemm template: {names:?}"
+        );
+        near(&got_mix, &want_mix, &c_mix);
     }
 }

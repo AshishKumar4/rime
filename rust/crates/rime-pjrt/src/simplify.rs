@@ -1215,6 +1215,10 @@ fn collect_full_coverage_bank(
 
 /// Folds and joins what `program`, which is as `flat` has it, computes.
 pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
+    simplify_preserving(program, &HashSet::new())
+}
+
+pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Value>) -> Result<(), Error> {
     let mut hosted = crate::spaces::pinned(program);
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
@@ -2472,7 +2476,9 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
                     known.insert(v, literal.clone());
                 }
                 record_nonneg(program, &node, &known, &mut nonneg);
-                if let Some(key) = key(program, &node, &mut bodies, &mut transfers_cache) {
+                if let Some(key) = key(program, &node, &mut bodies, &mut transfers_cache)
+                    && !node.results.iter().any(|v| protected.contains(v))
+                {
                     if let Some(first) = seen.get(&key) {
                         for (&from, &to) in node.results.iter().zip(first.iter()) {
                             record_same(from, to, &mut same, &mut order_dependent);

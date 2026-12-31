@@ -1910,7 +1910,7 @@ pub(crate) fn propose_tile_loops(
     let results = program.bodies[body].results.clone();
     let constants = crate::flat::constants(program);
     let mut splats: HashMap<Value, Vec<u8>> = HashMap::new();
-    let opaque = Arc::new(Kernel::opaque_boundary());
+    let opaque = Arc::new(Kernel::empty(""));
     let mut work = Vec::with_capacity(body_nodes_len);
 
     // Precompute value -> producing body node index and total consumers inside `body`.

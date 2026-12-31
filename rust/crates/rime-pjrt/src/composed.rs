@@ -2369,7 +2369,12 @@ pub(crate) fn prepare_dots_for_fusion(
     Ok(swapped_any)
 }
 
-pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
+pub(crate) fn for_kernels(
+    program: &mut Program,
+    device: &DeviceTarget,
+    deterministic: bool,
+    protected: &HashSet<Value>,
+) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
     if program.values.iter().any(|shape| shape.element.class() == Class::Complex) {
         let has_complex_reduce = |body: &Body, values: &[Shape]| {
@@ -2428,7 +2433,8 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
         sole_transpose_consumers,
         |maker, sole_transpose, origins, node| {
-            if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
+            let is_protected = node.results.iter().any(|v| protected.contains(v));
+            if is_protected || !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
                 maker.nodes.push(node);
             }
             Ok(())
@@ -2437,7 +2443,7 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
     // Rewrite sparse `Add(x, Scatter_Add(0, idx, upd))` (e.g. tied-embedding gradients) using
     // compact O(T*D + V) bucketed reduction + unique replace into `x + 0`, preserving bit-exact
     // semantics (including colliding updates, -0.0, and deterministic `orderly` lowering).
-    compact_zero_scatter_adds(program);
+    compact_zero_scatter_adds(program, protected);
     if deterministic {
         try_rewrite_if(
             program,
@@ -2608,7 +2614,7 @@ fn compact_row_geometry(
 /// Rewrites single-use zero-seeded `Add(x, Scatter_Add(0, starts, updates))` in each barrier region
 /// so sparse scatters (such as tied-embedding gradients) never materialize a full `[V, D]` zero
 /// buffer or add pass, while preserving exact IEEE-754 semantics and `deterministic` ordering.
-fn compact_zero_scatter_adds(program: &mut Program) {
+fn compact_zero_scatter_adds(program: &mut Program, protected: &HashSet<Value>) {
     if !program
         .bodies
         .iter()
@@ -2659,6 +2665,7 @@ fn compact_zero_scatter_adds(program: &mut Program) {
                     && scatter.by == Some(Binary::Add)
                     && uses.get(s) == Some(&1)
                     && zero_splats.contains(into)
+                    && !protected.contains(s)
                     && !hosted.contains(s)
                     && !hosted.contains(into)
                     && !hosted.contains(starts)
@@ -2673,6 +2680,7 @@ fn compact_zero_scatter_adds(program: &mut Program) {
                     continue;
                 }
                 if let (Op::Binary(Binary::Add), [a, b], [y]) = (&node.op, &node.operands[..], &node.results[..])
+                    && !protected.contains(y)
                     && !hosted.contains(y)
                 {
                     let hit = scatters

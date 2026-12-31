@@ -705,7 +705,7 @@ pub(crate) fn finish(
         let main_body = &local.program.bodies[local.program.main().body];
         let pre_aliases = main_aliases_of(&local.program, &main_body.args, &main_body.results);
         let pre_stacks = stacks::analyze(&local.program);
-        let _winning_tile_values = crate::fusion::partition_unified(
+        let winning_tile_values = crate::fusion::partition_unified(
             &mut local.program,
             device,
             loop_target.parallelism(),
@@ -714,8 +714,8 @@ pub(crate) fn finish(
             &pre_stacks.fresh,
             deterministic,
         )?;
-        for_kernels(&mut local.program, device, deterministic)?;
-        crate::simplify::simplify(&mut local.program)?;
+        for_kernels(&mut local.program, device, deterministic, &winning_tile_values)?;
+        crate::simplify::simplify_preserving(&mut local.program, &winning_tile_values)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;

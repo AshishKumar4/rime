@@ -134,11 +134,11 @@ impl Kernel {
         self.updates.contains(&(write, read)) || self.optional_updates.contains(&(write, read))
     }
 
-    /// Lightweight non-fence opaque boundary placeholder used by `fuse::propose_tile_loops` so
-    /// dry-run tile-loop clustering respects tensor-core/composite boundaries without compiling.
-    pub(crate) fn opaque_boundary() -> Self {
+    /// Empty non-fence [`Kernel`] metadata record (used by dry-run tile-loop proposal boundaries
+    /// and activation-planner tests without compiling PTX).
+    pub(crate) fn empty(name: impl Into<String>) -> Self {
         Self {
-            name: String::new(),
+            name: name.into(),
             launches: Vec::new(),
             scratch: Vec::new(),
             products: 0.0,
