@@ -1081,6 +1081,10 @@ def guarantees : List Guarantee := [
     domain := "every warpgroup warp < 4, lane < 32 and accumulator slot < 128: NV.Async.Wgmma.accPos" },
   { entry := `rime_ptx.codegen.semantics.fragment_place, proof := `Rime.Ptx.Semantics.fragment_place_refines
     domain := "every warpgroup warp < 4, lane < 32 and 32-bit word < 4: NV.Async.Wgmma.aPos .tf32" },
+  { entry := `rime_ptx.codegen.semantics.transfer_first, proof := `Rime.Ptx.Semantics.transfer_first_refines
+    domain := "every warp and TMEM address row, warp-relative or absolute per NV.Async.Tcgen05.moveReq" },
+  { entry := `rime_ptx.codegen.semantics.transfer_offset, proof := `Rime.Ptx.Semantics.transfer_offset_refines
+    domain := "every 32x32b and 16x256b transfer, lane < 32 and register < 128 per NV.Async.Tcgen05.Shape.pos" },
   { entry := `rime_ptx.codegen.semantics.product_lane, proof := `Rime.Ptx.Semantics.product_lane_refines
     domain := "every tcgen05 product of 64 or 128 rows: NV.Async.Tcgen05.rowLane" },
   { entry := `rime_ptx.codegen.semantics.tmem_lane, proof := `Rime.Ptx.Semantics.tmem_lane_refines
