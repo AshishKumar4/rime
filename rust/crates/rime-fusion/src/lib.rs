@@ -1624,12 +1624,40 @@ impl ContractedDag {
         let Some(v) = slot.value else {
             return true;
         };
-        let sh = graph.value_shape(v);
+        let Some(sh) = graph.values.get(v.0 as usize) else {
+            return false;
+        };
         let slot_elems = slot
             .composite_dims
             .iter()
             .try_fold(1u64, |acc, &d| acc.checked_mul(d));
         sh.dtype == slot.dtype && slot_elems.is_some() && slot_elems == sh.num_elements()
+    }
+
+    fn checked_bound_results(
+        &self,
+        graph: &Graph,
+        index: &GraphIndex,
+        rep: &Replacement,
+        owns_node: impl Fn(NodeId) -> bool,
+    ) -> Option<HashSet<ValueId>> {
+        let mut bound = HashSet::with_capacity(rep.results.len());
+        for slot in &rep.results {
+            if !Self::slot_matches_graph(graph, slot) {
+                return None;
+            }
+            if let Some(v) = slot.value {
+                if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
+                    return None;
+                }
+                let (prod_id, _) = index.producer_of(v)?;
+                if !owns_node(prod_id) {
+                    return None;
+                }
+                bound.insert(v);
+            }
+        }
+        Some(bound)
     }
 
     /// Validates and commits an entire batch of replacements simultaneously over their final bound
@@ -1664,19 +1692,12 @@ impl ContractedDag {
                 }
                 new_node_to_rep[idx] = Some(super_id);
             }
-            let mut bres = HashSet::with_capacity(rep.results.len());
-            for slot in &rep.results {
-                if !Self::slot_matches_graph(graph, slot) {
-                    return None;
-                }
-                if let Some(v) = slot.value {
-                    if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
-                        return None;
-                    }
-                    bres.insert(v);
-                }
-            }
-            bound_results.push(bres);
+            bound_results.push(self.checked_bound_results(
+                graph,
+                index,
+                rep,
+                |pid| new_node_to_rep[pid.0 as usize] == Some(super_id),
+            )?);
         }
 
         let mut new_erased = self.erased_values.clone();
@@ -1844,17 +1865,8 @@ impl ContractedDag {
             min_rep_ord = min_rep_ord.min(self.single_ord[idx]);
         }
 
-        for slot in &rep.results {
-            if !Self::slot_matches_graph(graph, slot) {
-                return None;
-            }
-            if let Some(v) = slot.value {
-                if self.erased_values.get(v.0 as usize).copied().unwrap_or(true) {
-                    return None;
-                }
-                bound_results.insert(v);
-            }
-        }
+        let bound_results =
+            self.checked_bound_results(graph, index, rep, |pid| replaced_set.contains(&pid))?;
 
         let mut prod_vertices: HashSet<DagVertex> = HashSet::with_capacity(rep.operands.len());
         let mut max_prod_ord: Option<usize> = None;
@@ -5178,8 +5190,11 @@ mod tests {
         let rep_b = mk_rep(b2_nid, vec![b_nid, b2_nid], vec![p[0], u[0]], vec![b[0], b2[0]]);
         let rep_c = mk_rep(u_nid, vec![u_nid], vec![p[0]], vec![u[0]]);
 
-        // Confirm prefix `{A, B}` genuinely cycles on its own.
+        // Confirm prefix `{A, B}` genuinely cycles on its own and foreign-output results are rejected.
         assert!(ContractedDag::new(&g).try_commit_batch(&g, &idx, &[&rep_a, &rep_b]).is_none());
+        let bad_foreign = mk_rep(u_nid, vec![u_nid], vec![p[0]], vec![b[0]]);
+        assert!(ContractedDag::new(&g).check_replacement(&g, &idx, &bad_foreign).is_none());
+        assert!(ContractedDag::new(&g).try_commit_batch(&g, &idx, &[&bad_foreign]).is_none());
 
         // Whole batch `{A, B, C}` must succeed cleanly via both `try_commit_batch` & `verify_composed_plan`.
         let dag = ContractedDag::new(&g)
@@ -5189,9 +5204,9 @@ mod tests {
         assert!(dag.super_ord[1] < dag.super_ord[0], "B must precede A");
 
         let committed = vec![
-            CommittedRep { rep: rep_a, aux_real_vals: HashMap::new(), dead_views: vec![] },
-            CommittedRep { rep: rep_b, aux_real_vals: HashMap::new(), dead_views: vec![] },
-            CommittedRep { rep: rep_c, aux_real_vals: HashMap::new(), dead_views: vec![] },
+            CommittedRep { rep: rep_a, aux_real_vals: Vec::new(), dead_views: vec![] },
+            CommittedRep { rep: rep_b, aux_real_vals: Vec::new(), dead_views: vec![] },
+            CommittedRep { rep: rep_c, aux_real_vals: Vec::new(), dead_views: vec![] },
         ];
         let vdag = verify_composed_plan(&g, &idx, &committed).expect("verify_composed_plan must accept {A, B, C}");
         assert!(vdag.super_ord[2] < vdag.super_ord[1] && vdag.super_ord[1] < vdag.super_ord[0]);

@@ -165,12 +165,10 @@ fn candidate_node_cover(
     if let Some(ext_ops) = &cand.external_operands {
         for &val in ext_ops {
             let idx = val.0 as usize;
-            if idx >= graph.values.len() {
+            let Some(prod) = ge.val_producer.get(idx).copied().flatten() else {
                 return None;
-            }
-            if let Some(Some(prod)) = ge.val_producer.get(idx)
-                && set.contains(&(*prod as u32))
-            {
+            };
+            if set.contains(&(prod as u32)) {
                 return None;
             }
         }
