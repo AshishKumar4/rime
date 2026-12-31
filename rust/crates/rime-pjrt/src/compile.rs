@@ -694,6 +694,7 @@ pub(crate) fn finish(
     let viewable = viewable(&local.program);
     let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
         .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    let mut winning_tile_groups = HashMap::new();
     if let (Some(device), Some(loop_target)) = (&target.device, &loops) {
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
@@ -705,7 +706,7 @@ pub(crate) fn finish(
         let main_body = &local.program.bodies[local.program.main().body];
         let pre_aliases = main_aliases_of(&local.program, &main_body.args, &main_body.results);
         let pre_stacks = stacks::analyze(&local.program);
-        let winning_tile_values = crate::fusion::partition_unified(
+        winning_tile_groups = crate::fusion::partition_unified(
             &mut local.program,
             device,
             loop_target.parallelism(),
@@ -714,6 +715,7 @@ pub(crate) fn finish(
             &pre_stacks.fresh,
             deterministic,
         )?;
+        let winning_tile_values: HashSet<Value> = winning_tile_groups.keys().copied().collect();
         for_kernels(&mut local.program, device, deterministic, &winning_tile_values)?;
         crate::simplify::simplify_preserving(&mut local.program, &winning_tile_values)?;
     }
@@ -754,7 +756,16 @@ pub(crate) fn finish(
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
         let mut fuser = Fuser {
-            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &mut stacks.fresh,
+            program,
+            parallel,
+            views,
+            constants,
+            viewable,
+            updated,
+            refused,
+            hosted,
+            fresh: &mut stacks.fresh,
+            winning_group_of: &winning_tile_groups,
         };
         main = fuser.frame(main, &main_aliases);
         if !fuser.refused.is_empty() {

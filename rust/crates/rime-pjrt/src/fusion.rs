@@ -19,7 +19,7 @@ use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
 
 use crate::Error;
 use crate::flat::value as fresh;
-use crate::fuse::{ProposedTileLoop, propose_tile_loops};
+use crate::fuse::{ProposedTileLoop, loop_aliases_of, propose_tile_loops};
 use crate::kernel::{on_tensor_cores, stored_by_rows};
 use crate::number::{Element, Number};
 use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Origin, Param, Program, Setting, Shape, Space, Unary, Value};
@@ -116,8 +116,9 @@ fn build_tile_loop_candidates(
 /// `program`: BOTH Stage 4/5 hardware templates (`rime-fusion`, including `AttentionAndNorms`) AND
 /// Stage 6 tile-loop clusters (`fuse::propose_tile_loops`) submit priced regions on the shared CM02
 /// `candidate_saved_seconds` scale into ONE `rime_fusion::rewrite_graph_with_tile_loops` MILP +
-/// `ContractedDag::try_commit_batch` solve BEFORE either is committed. Returns the set of body
-/// values produced by winning `TileLoop` clusters so subsequent lowering preserves them intact.
+/// `ContractedDag::try_commit_batch` solve BEFORE either is committed. Returns a `value -> group_id`
+/// map for every winning `TileLoop` cluster so downstream `for_kernels`, `simplify_preserving`, and
+/// `Fuser` preserve each selected partition intact without foreign stealing or splitting.
 pub(crate) fn partition_unified(
     program: &mut Program,
     device: &DeviceTarget,
@@ -126,22 +127,32 @@ pub(crate) fn partition_unified(
     main_aliases: &[(Value, Value)],
     fresh_stacks: &HashMap<Value, Value>,
     deterministic: bool,
-) -> Result<HashSet<Value>, Error> {
+) -> Result<HashMap<Value, usize>, Error> {
     let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
     let hosted = crate::spaces::hosted(program)?;
     let facts = rime_xla::loops::facts(device).ok();
     let main_body = program.main().body;
-    let bodies = running(program);
+    let (bodies, while_bodies) = running(program);
     let reads: Vec<Read> = bodies.iter().map(|&body| Read::of(program, body)).collect();
 
-    // Propose Stage 6 TileLoop candidates on each raw body BEFORE any template commits.
+    // Propose Stage 6 TileLoop candidates on each raw body BEFORE any template commits,
+    // sharing the exact `main_aliases` and `Op::While` `loop_aliases_of` with `Fuser::frame_in`.
     let tile_loop_sets: Vec<Vec<(FusedRegionCandidate, Vec<usize>)>> = reads
         .iter()
         .map(|read| {
             let Some(facts) = facts else {
                 return Vec::new();
             };
-            let body_aliases = if read.body == main_body { main_aliases } else { &[] };
+            let owned_aliases;
+            let body_aliases: &[(Value, Value)] = if read.body == main_body {
+                main_aliases
+            } else if while_bodies.contains(&read.body) {
+                let b = &program.bodies[read.body];
+                owned_aliases = loop_aliases_of(program, &b.args, &b.results);
+                &owned_aliases
+            } else {
+                &[]
+            };
             let proposals = propose_tile_loops(
                 program,
                 read.body,
@@ -185,14 +196,19 @@ pub(crate) fn partition_unified(
             },
         )?
     };
-    let mut winning_tile_values: HashSet<Value> = HashSet::new();
+    let mut winning_tile_groups: HashMap<Value, usize> = HashMap::new();
+    let mut next_group_id = 0usize;
     for ((read, tile_set), unified) in reads.into_iter().zip(tile_loop_sets).zip(unified_plans) {
         let body = read.body;
         for sel_id in unified.selected_tile_loops {
             if let Some((_, body_nodes)) = tile_set.get(sel_id) {
+                let gid = next_group_id;
+                next_group_id += 1;
                 for &nth in body_nodes {
                     if let Some(node) = program.bodies[body].nodes.get(nth) {
-                        winning_tile_values.extend(node.results.iter().copied());
+                        for &res in &node.results {
+                            winning_tile_groups.insert(res, gid);
+                        }
                     }
                 }
             }
@@ -229,19 +245,22 @@ pub(crate) fn partition_unified(
         nodes.reverse();
         program.bodies[body].nodes = nodes;
     }
-    Ok(winning_tile_values)
+    Ok(winning_tile_groups)
 }
 
 /// The bodies a device runs as code, from the main one: those of loops, branches, calls and of what devices do by
 /// themselves; not a composite's definition, nor the bodies an operation applies (a reduction's, a sort's).
-fn running(program: &Program) -> Vec<usize> {
+/// Also returns the set of `Op::While` loop bodies so unified proposal shares `loop_aliases_of` with `Fuser::frame_in`.
+fn running(program: &Program) -> (Vec<usize>, HashSet<usize>) {
     let mut found = vec![program.main().body];
     let mut seen = HashSet::from([program.main().body]);
+    let mut while_bodies = HashSet::new();
     let mut next = 0;
     while next < found.len() {
         for node in &program.bodies[found[next]].nodes {
             match &node.op {
                 Op::While { condition, body } => {
+                    while_bodies.insert(*body);
                     for b in [*condition, *body] {
                         if seen.insert(b) {
                             found.push(b);
@@ -271,7 +290,7 @@ fn running(program: &Program) -> Vec<usize> {
         }
         next += 1;
     }
-    found
+    (found, while_bodies)
 }
 
 /// A body as recognition reads it: its graph, and the value and node of the body each of the graph's is.

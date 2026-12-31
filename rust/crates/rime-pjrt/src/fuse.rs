@@ -78,6 +78,19 @@ pub(crate) struct Fuser<'p> {
     pub(crate) hosted: &'p HashSet<Value>,
     /// Scan results whose stores replace every row before the first read.
     pub(crate) fresh: &'p mut HashMap<Value, Value>,
+    /// Winning `TileLoop` partition map (`value -> winning_group_id`) from `fusion::partition_unified`
+    /// so `Pass` and `fuse_fold_into_consumers` never let foreign consumers steal or split a winning cluster.
+    pub(crate) winning_group_of: &'p HashMap<Value, usize>,
+}
+
+/// Shared donation-alias derivation for `Op::While` loop bodies, used identically by
+/// `fusion::partition_unified` (proposal) and `Fuser::frame_in` (lowering).
+pub(crate) fn loop_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<(Value, Value)> {
+    args.iter()
+        .zip(results)
+        .filter(|&(&arg, &res)| program.values[arg].bytes() == program.values[res].bytes())
+        .map(|(&arg, &res)| (res, arg))
+        .collect()
 }
 
 /// An element of a value, by its index.
@@ -1481,13 +1494,7 @@ impl Fuser<'_> {
                         Turns::While(condition) => Turns::While(self.frame_in(condition, &[], splats, splat_consts)),
                         count @ Turns::Count(_) => count,
                     };
-                    let loop_aliases: Vec<(Value, Value)> = body
-                        .args
-                        .iter()
-                        .zip(&body.results)
-                        .filter(|&(&arg, &res)| self.shape(arg).bytes() == self.shape(res).bytes())
-                        .map(|(&arg, &res)| (res, arg))
-                        .collect();
+                    let loop_aliases = loop_aliases_of(self.program, &body.args, &body.results);
                     Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats, splat_consts) }
                 }
                 Doing::Choose { flags, frames } => {
@@ -1637,6 +1644,7 @@ impl Fuser<'_> {
             earliest_update_rev: HashMap::new(),
             asked: HashMap::new(),
             groups: Vec::new(),
+            group_winning_id: Vec::new(),
             group_rev_pos: Vec::new(),
             group_fence_epoch: Vec::new(),
             group_emitted_epoch: Vec::new(),
@@ -1984,6 +1992,7 @@ pub(crate) fn propose_tile_loops(
         work.push(Work::new(reads, writes, doing));
     }
 
+    let empty_winners = HashMap::new();
     let mut fresh = fresh_stacks.clone();
     let mut fuser = Fuser {
         program,
@@ -1995,6 +2004,7 @@ pub(crate) fn propose_tile_loops(
         refused: BTreeSet::new(),
         hosted,
         fresh: &mut fresh,
+        winning_group_of: &empty_winners,
     };
     let mut frame = Frame { args, work, results };
     fuser.initial_zeros(&mut frame);
@@ -2221,6 +2231,11 @@ impl Fuser<'_> {
                             continue;
                         }
                         // First consumer of `fold_grp`'s results: either fuse here or stop.
+                        let fold_win = fold_grp.results.iter().find_map(|v| self.winning_group_of.get(v).copied());
+                        let use_win = use_grp.results.iter().find_map(|v| self.winning_group_of.get(v).copied());
+                        if (fold_win.is_some() || use_win.is_some()) && fold_win != use_win {
+                            break;
+                        }
                         if use_grp.parts.len() != 1 {
                             break;
                         }
@@ -3883,6 +3898,8 @@ struct Pass<'f, 'p> {
     /// The elements of each value that loops ask for, each with the group and part that does.
     asked: HashMap<Value, Vec<(usize, usize, Vec<Index>)>>,
     groups: Vec<Group>,
+    /// Winning `TileLoop` partition ID from `fusion::partition_unified` for each rooted group.
+    group_winning_id: Vec<Option<usize>>,
     /// Reverse work index at which each group was rooted (smaller = later in forward order).
     group_rev_pos: Vec<usize>,
     /// Count of fences seen later in forward order when each group was rooted; matching
@@ -4088,17 +4105,32 @@ impl Pass<'_, '_> {
         if results.iter().all(|shape| shape.count() == 0) {
             return;
         }
-        let needed = node.results.iter().any(|value| self.needed.contains(value));
+        let mut needed = node.results.iter().any(|value| self.needed.contains(value));
         if !needed && !node.results.iter().any(|value| self.asked.contains_key(value)) {
             return;
         }
         if self.within(node) {
             return;
         }
-        let asked = match node.results[..] {
+        let node_win = node.results.iter().find_map(|v| self.fuser.winning_group_of.get(v).copied());
+        let mut asked = match node.results[..] {
             [result] if !self.roots(node) => self.asked.remove(&result).unwrap_or_default(),
             _ => Vec::new(),
         };
+        if !asked.is_empty() && !self.fuser.winning_group_of.is_empty() {
+            let before = asked.len();
+            asked.retain(|&(group, _, _)| {
+                let gwin = self.group_winning_id[group];
+                match (node_win, gwin) {
+                    (Some(nw), Some(gw)) => nw == gw,
+                    (Some(_), None) => false,
+                    (None, _) => true,
+                }
+            });
+            if asked.len() < before {
+                needed = true;
+            }
+        }
         let joins = !asked.is_empty() && self.can_join(node, &asked, &results[0], needed);
         // Multi-output fusion: when `result` actually has a second reader (`needed` or `asked.len()
         // > 1`) and would otherwise materialize a standalone root launch, compute and store it
@@ -5082,6 +5114,8 @@ impl Pass<'_, '_> {
             asks: BTreeSet::new(),
             folded: KernelCost::default(),
         });
+        let win_id = results.iter().find_map(|v| self.fuser.winning_group_of.get(v).copied());
+        self.group_winning_id.push(win_id);
         self.group_rev_pos.push(self.rev_pos);
         self.group_fence_epoch.push(self.fences_seen);
         self.group_emitted_epoch.push(self.emitted_work);

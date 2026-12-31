@@ -718,10 +718,11 @@ fn verify_composed_plan_with_extras(
     ContractedDag::new(base_graph).try_commit_batch(base_graph, base_index, &batch)
 }
 
-/// Builds a synthetic [`Replacement`] representing an external [`partition_milp::RegionKind::TileLoop`]
-/// candidate so [`ContractedDag::try_commit_batch`] enforces exact quotient-DAG acyclicity and
-/// value-erasure across ALL selected templates AND tile-loops simultaneously. Validates every
-/// node/value ID against `graph` first so malformed caller extras never panic.
+/// Builds a canonical synthetic [`Replacement`] representing an external
+/// [`partition_milp::RegionKind::TileLoop`] candidate so BOTH `partition_milp` AND
+/// `ContractedDag::try_commit_batch` / `materialize_graph` share ONE exact node cover, ONE exact
+/// external-operand set, and ONE exact escaping-result set. Rejects any out-of-range ID,
+/// self-dependent operand, or mismatched caller `external_operands` / `replacement` payload.
 fn synthetic_tile_loop_rep(
     graph: &Graph,
     index: &GraphIndex,
@@ -744,7 +745,20 @@ fn synthetic_tile_loop_rep(
     covered.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
     covered.dedup();
     let covered_set: HashSet<NodeId> = covered.iter().copied().collect();
+    let mut derived_ops = Vec::new();
+    let mut seen_ops = HashSet::new();
+    for &nid in &covered {
+        for &ov in &graph.node(nid).operands {
+            if index.producer_of(ov).is_none_or(|(p, _)| !covered_set.contains(&p))
+                && seen_ops.insert(ov)
+            {
+                derived_ops.push(ov);
+            }
+        }
+    }
+    derived_ops.sort_by_key(|v| v.0);
     if let Some(ext) = &cand.external_operands {
+        let mut ext_sorted = Vec::with_capacity(ext.len());
         for &val in ext {
             if (val.0 as usize) >= n_vals {
                 return None;
@@ -753,60 +767,61 @@ fn synthetic_tile_loop_rep(
             if covered_set.contains(&prod) {
                 return None;
             }
+            ext_sorted.push(val);
+        }
+        ext_sorted.sort_by_key(|v| v.0);
+        ext_sorted.dedup();
+        if ext_sorted != derived_ops {
+            return None;
         }
     }
-    if let Some(rep) = &cand.replacement {
-        let valid_rep = (rep.anchor.0 as usize) < n_nodes
-            && !rep.replaced_nodes.is_empty()
-            && !rep.results.is_empty()
-            && rep.replaced_nodes.iter().all(|nid| (nid.0 as usize) < n_nodes)
-            && rep
-                .operands
-                .iter()
-                .chain(&rep.results)
-                .all(|s| s.value.is_none_or(|v| (v.0 as usize) < n_vals));
-        return valid_rep.then(|| rep.clone());
-    }
-    let anchor = *cand.nodes.first()?;
-    let mut operand_vals: Vec<ValueId> = if let Some(ext) = &cand.external_operands {
-        ext.clone()
-    } else {
-        let mut seen = HashSet::new();
-        let mut ops = Vec::new();
-        for &nid in &covered {
-            for &ov in &graph.node(nid).operands {
-                if index.producer_of(ov).is_none_or(|(p, _)| !covered_set.contains(&p))
-                    && seen.insert(ov)
-                {
-                    ops.push(ov);
-                }
+    let mut derived_res = Vec::new();
+    for &nid in &covered {
+        for &rv in &graph.node(nid).results {
+            let escapes = index.graph_outputs.contains(&rv)
+                || index.users[rv.0 as usize].iter().any(|u| !covered_set.contains(u));
+            if escapes {
+                derived_res.push(rv);
             }
         }
-        ops
-    };
-    operand_vals.sort_by_key(|v| v.0);
-    operand_vals.dedup();
-    let operands = operand_vals
+    }
+    derived_res.sort_by_key(|v| v.0);
+    derived_res.dedup();
+    if derived_res.is_empty() {
+        return None;
+    }
+    if let Some(rep) = &cand.replacement {
+        let mut rep_nodes = rep.replaced_nodes.clone();
+        rep_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+        rep_nodes.dedup();
+        let rep_ops: Option<Vec<ValueId>> = rep.operands.iter().map(|s| s.value).collect();
+        let rep_res: Option<Vec<ValueId>> = rep.results.iter().map(|s| s.value).collect();
+        let (Some(mut rep_ops), Some(mut rep_res)) = (rep_ops, rep_res) else {
+            return None;
+        };
+        rep_ops.sort_by_key(|v| v.0);
+        rep_ops.dedup();
+        rep_res.sort_by_key(|v| v.0);
+        rep_res.dedup();
+        if rep_nodes != covered || rep_ops != derived_ops || rep_res != derived_res {
+            return None;
+        }
+    }
+    let anchor = *covered.first()?;
+    let operands = derived_ops
         .into_iter()
         .map(|v| {
             let sh = graph.value_shape(v);
             crate::ir::SlotShape::bound(v, sh.dtype, sh.dims.clone())
         })
         .collect();
-    let mut results = Vec::new();
-    for &nid in &covered {
-        for &rv in &graph.node(nid).results {
-            let escapes = index.graph_outputs.contains(&rv)
-                || index.users[rv.0 as usize].iter().any(|u| !covered_set.contains(u));
-            if escapes {
-                let sh = graph.value_shape(rv);
-                results.push(crate::ir::SlotShape::bound(rv, sh.dtype, sh.dims.clone()));
-            }
-        }
-    }
-    if results.is_empty() {
-        return None;
-    }
+    let results = derived_res
+        .into_iter()
+        .map(|rv| {
+            let sh = graph.value_shape(rv);
+            crate::ir::SlotShape::bound(rv, sh.dtype, sh.dims.clone())
+        })
+        .collect();
     Some(Replacement::new(anchor, covered, "loops", Vec::new(), operands, results, cand.saved_seconds))
 }
 
@@ -1160,17 +1175,17 @@ fn run_single_round(
             })
         });
         let covered_nodes = synthetic_rep.replaced_nodes.clone();
+        let canonical_ops: Vec<ValueId> =
+            synthetic_rep.operands.iter().filter_map(|s| s.value).collect();
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
             kind: partition_milp::RegionKind::TileLoop,
-            nodes: extra.nodes.clone(),
-            dead_views: extra.dead_views.clone(),
+            nodes: covered_nodes.clone(),
+            dead_views: Vec::new(),
             saved_seconds: extra.saved_seconds,
             atomic_group: remapped_group,
-            external_operands: extra.external_operands.clone().or_else(|| {
-                Some(synthetic_rep.operands.iter().filter_map(|s| s.value).collect())
-            }),
+            external_operands: Some(canonical_ops),
             replacement: None,
         });
         payloads.push(ProposalPayload::TileLoop {
@@ -5543,8 +5558,8 @@ mod tests {
         let (n_rstd_b, rstd_b) = g.push_node(Op::Broadcast { dims: vec![0] }, vec![rstd[0]], vec![sh.clone()]);
         let (n_y, y) = g.push_node(Op::Binary(BinaryOp::Mul), vec![pre[0], rstd_b[0]], vec![sh.clone()]);
         // Independent branch: SwiGLU (`silu(g_in) * u_in`) must still be recognized as `rime.swiglu`.
-        let (_, sig) = g.push_node(Op::Unary(UnaryOp::Silu), vec![g_in[0]], vec![sh.clone()]);
-        let (_, sw) = g.push_node(Op::Binary(BinaryOp::Mul), vec![sig[0], u_in[0]], vec![sh.clone()]);
+        let (n_sig, sig) = g.push_node(Op::Unary(UnaryOp::Silu), vec![g_in[0]], vec![sh.clone()]);
+        let (n_sw, sw) = g.push_node(Op::Binary(BinaryOp::Mul), vec![sig[0], u_in[0]], vec![sh.clone()]);
         g.outputs = vec![y[0], sw[0]];
 
         let idx = GraphIndex::build(&g);
@@ -5617,7 +5632,29 @@ mod tests {
             external_operands: None,
             replacement: None,
         });
+        // Mismatched replacement payload (`nodes = [n_mul]`, `replacement.replaced_nodes = [n_sig, n_sw]`
+        // on a disjoint output) must be rejected so MILP and `try_commit_batch` never disagree.
+        let bad_rep = Replacement::new(
+            n_sig,
+            vec![n_sig, n_sw],
+            "loops",
+            vec![],
+            vec![g.bound_slot(g_in[0]), g.bound_slot(u_in[0])],
+            vec![g.bound_slot(sw[0])],
+            1.0,
+        );
+        with_bad.push(partition_milp::FusedRegionCandidate {
+            id: 101,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: vec![n_mul],
+            dead_views: vec![],
+            saved_seconds: 10.0,
+            atomic_group: None,
+            external_operands: Some(vec![x[0], sc[0]]),
+            replacement: Some(bad_rep),
+        });
         let safe = rewrite_graph_with_tile_loops(&g, facts, &opts, None, &with_bad, |_| true);
         assert_eq!(safe.selected_tile_loops, vec![7]);
+        assert!(safe.plan.replacements.iter().any(|r| r.composite_name == "rime.swiglu"));
     }
 }
