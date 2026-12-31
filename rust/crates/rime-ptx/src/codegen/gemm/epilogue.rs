@@ -1029,6 +1029,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
             let total_chunks = rows * cpr;
             body.push("mov.u32 %r_el, %r_tid;".into());
             body.push(format!("L_KMV_{tag}_{pfx}:"));
+            body.push(".pragma \"nounroll\";".into());
             body.push(format!("setp.ge.u32 %p_v, %r_el, {total_chunks};"));
             body.push(format!("@%p_v bra L_KMVE_{tag}_{pfx};"));
             body.push(format!("shr.u32 %r_lr, %r_el, {cpr_sh};"));
@@ -1059,6 +1060,7 @@ pub(crate) fn emit_tgmm_smem_mask_k_bounds(
         let total_bytes = rows * row_bytes;
         body.push("mov.u32 %r_el, %r_tid;".into());
         body.push(format!("L_KM_{tag}_{pfx}:"));
+        body.push(".pragma \"nounroll\";".into());
         body.push(format!("setp.ge.u32 %p_v, %r_el, {total_bytes};"));
         body.push(format!("@%p_v bra L_KME_{tag}_{pfx};"));
         body.push(format!("div.u32 %r_lr, %r_el, {row_bytes};"));

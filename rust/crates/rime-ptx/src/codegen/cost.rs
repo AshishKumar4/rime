@@ -181,13 +181,20 @@ where
         let warps = f64::from(*threads) / 32.0;
         analytic += launch_seconds_with_slots(work, *programs, &target, *resident, warps * *issue_ilp, *serial, *wave_slots);
         let (programs, resident) = (feature_programs.unsigned_abs(), resident.unsigned_abs());
+        let shared_cta = if *shared > 0 && matches!(facts.target_sm.compute_capability(), Some((9, 0))) {
+            let res = resident.max(1);
+            let used = u64::from(*shared).saturating_mul(res);
+            sm_allocated_smem_bytes(facts.target_sm, used, u64::from(facts.smem_per_sm)) / res
+        } else {
+            u64::from(*shared)
+        };
         launches.push(LaunchFeatureInput {
             work: work.clone(),
             programs,
             resident,
             warps,
             live_regs: f64::from(*live_regs),
-            shared_bytes_cta: (*shared).into(),
+            shared_bytes_cta: shared_cta,
             wave_slots: wave_slots.filter(|&s| s > 0).map(i64::unsigned_abs),
         });
     }
@@ -783,18 +790,23 @@ fn gemm_chains_with_decode(
                 } else {
                     let subtiles = f64::from(ep.subtiles.max(1));
                     if req.kind.is_dense() {
-                        // Each emitted Hopper dense TMA epilogue batch (`HopperTmaEpilogue::batch_count`)
-                        // executes one PRE/POST WG barrier pair and one `fence.proxy.async`,
-                        // amortized by ping-pong.
+                        // Wide double-buffered swizzled Hopper TMA epilogues (`atom >= 64 B` and
+                        // `bufs >= 2`) overlap across subtiles, leaving one exposed drain amortized
+                        // by ping-pong; narrow unswizzled boxes (`atom < 64 B`) and single-buffered
+                        // multi-subtile epilogues (`bufs == 1 && subtiles > 1`) serialize per batch.
                         let drain_share = hopper_pingpong_drain_share(req, plan)?;
-                        let batches = f64::from(ep.batch_count());
-                        (
-                            0.0,
-                            0.0,
-                            drain_share * batches,
-                            out_bytes * drain_share,
-                            2.0 * drain_share * batches,
-                        )
+                        if ep.atom_bytes < 64 || (ep.bufs == 1 && ep.subtiles > 1) {
+                            let batches = f64::from(ep.batch_count());
+                            (
+                                0.0,
+                                0.0,
+                                drain_share * batches,
+                                out_bytes * drain_share,
+                                2.0 * drain_share * batches,
+                            )
+                        } else {
+                            (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
+                        }
                     } else {
                         // Grouped SMEM-coalesced epilogue (`grouped.rs:967,1028,1066`): POST + NEXT
                         // WG barriers and 16 B vectorized global LSU stores per subtile (no proxy fence).
@@ -1862,17 +1874,11 @@ const fn sm_unified_sram_bytes(target: rime_facts::TargetSm) -> Option<u64> {
 
 /// Remaining SM L1 SRAM capacity in bytes after reserving dynamic + hardware-reserved SMEM for
 /// all `resident` CTAs on the SM, derived from sourced unified SRAM capacity and `facts`.
-fn remaining_sm_l1_bytes(
-    facts: &NvidiaTargetFacts,
-    plan: &GemmLaunchPlan,
-    resident: i64,
-) -> Option<u64> {
-    let unified_sram = sm_unified_sram_bytes(facts.target_sm)?;
-    let per_cta = u64::from(plan.smem_bytes).checked_add(u64::from(facts.reserved_smem_per_cta))?;
-    let used_smem = u64::try_from(resident.max(1)).ok()?.checked_mul(per_cta)?;
-    // NVIDIA Hopper Tuning Guide §1.4.2.4: `sm_90` quantizes SMEM carveout to fixed steps
-    // (0..=228 KiB), leaving at most 28 KiB L1 once used SMEM exceeds 196 KiB.
-    let allocated_smem = if matches!(facts.target_sm.compute_capability(), Some((9, 0))) {
+/// Hardware-allocated shared-memory carveout per SM (`NVIDIA Hopper Tuning Guide §1.4.2.4`:
+/// `sm_90` quantizes SMEM carveout to discrete steps up to `228 KiB`, so any launch exceeding
+/// `196 KiB` occupies the identical `228 KiB` carveout and `28 KiB` L1 budget).
+fn sm_allocated_smem_bytes(sm: TargetSm, used_smem: u64, unified_sram: u64) -> u64 {
+    if matches!(sm.compute_capability(), Some((9, 0))) {
         const HOPPER_CARVEOUTS_KIB: [u64; 10] = [0, 8, 16, 32, 64, 100, 132, 164, 196, 228];
         HOPPER_CARVEOUTS_KIB
             .iter()
@@ -1881,7 +1887,18 @@ fn remaining_sm_l1_bytes(
             .unwrap_or(unified_sram)
     } else {
         used_smem
-    };
+    }
+}
+
+fn remaining_sm_l1_bytes(
+    facts: &NvidiaTargetFacts,
+    plan: &GemmLaunchPlan,
+    resident: i64,
+) -> Option<u64> {
+    let unified_sram = sm_unified_sram_bytes(facts.target_sm)?;
+    let per_cta = u64::from(plan.smem_bytes).checked_add(u64::from(facts.reserved_smem_per_cta))?;
+    let used_smem = u64::try_from(resident.max(1)).ok()?.checked_mul(per_cta)?;
+    let allocated_smem = sm_allocated_smem_bytes(facts.target_sm, used_smem, unified_sram);
     Some(unified_sram.saturating_sub(allocated_smem))
 }
 
@@ -6033,88 +6050,41 @@ fn rank_dense_gemm_tiles_pass(
                                 && cand_plan.splits <= 1
                                 && cand_plan.exec_family() == NvidiaIsaFamily::HopperWgmmaTma
                             {
-                                let push_ep_variants =
-                                    |derived: &mut Vec<(GemmLaunchPlan, Option<TileChoice>)>,
-                                     ep_req: GemmPlanRequest,
-                                     ep_plan: GemmLaunchPlan,
-                                     stages_choice: u32,
-                                     max_batches: u32|
-                                     -> u32 {
-                                        let base_smem = ep_plan
-                                            .stage_stride_bytes
-                                            .saturating_mul(ep_plan.stages)
-                                            .saturating_add(gemm_stage_trailer_bytes(ep_plan.stages));
-                                        let free_slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
-                                            *facts,
-                                            base_smem,
-                                            ep_plan.threads_per_block,
-                                            0,
-                                        );
-                                        let mut best_b = max_batches;
-                                        for (atom, _bufs, ep_bytes) in
-                                            crate::codegen::gemm::persistent::hopper_epilogue_tma_box_candidates(
-                                                ep_req,
-                                                ep_plan,
-                                                NvidiaIsaFamily::HopperWgmmaTma,
-                                                free_slack,
-                                            )
-                                        {
-                                            if atom == 0 {
-                                                continue;
-                                            }
-                                            let cand_smem = base_smem.saturating_add(ep_bytes);
-                                            let cand = GemmLaunchPlan { smem_bytes: cand_smem, ..ep_plan };
-                                            let batches = crate::codegen::gemm::persistent::hopper_smem_epilogue(
-                                                ep_req,
-                                                cand,
-                                                NvidiaIsaFamily::HopperWgmmaTma,
-                                            )
-                                            .map_or(u32::MAX, |e| e.batch_count());
-                                            let should_push = if stages_choice == 0 {
-                                                best_b = best_b.min(batches);
-                                                cand_smem < ep_plan.smem_bytes
-                                            } else if batches < best_b {
-                                                best_b = batches;
-                                                true
-                                            } else {
-                                                false
-                                            };
-                                            if should_push {
-                                                derived.push((
-                                                    cand,
-                                                    Some((
-                                                        tile_m,
-                                                        tile_n,
-                                                        tile_k,
-                                                        cl,
-                                                        splits_choice,
-                                                        stages_choice,
-                                                        Some(cand_smem),
-                                                    )),
-                                                ));
-                                            }
-                                        }
-                                        best_b
-                                    };
-                                let mut best_batches = push_ep_variants(derived, cand_req, cand_plan, 0, u32::MAX);
-                                // Jointly compete shallower pipelined stage depths (`3 <= st < stages`)
-                                // whenever freeing a stage unlocks strictly fewer Hopper TMA epilogue
-                                // batches (e.g. `256x256x64 c2` `st=3` + 4 buffers -> 1 single-shot batch).
-                                if req.requested_stages == 0 && cand_plan.stages >= 4 && best_batches > 1 {
-                                    for st in (3..cand_plan.stages).rev() {
-                                        let st_req = GemmPlanRequest { requested_stages: st, ..cand_req };
-                                        let Ok((st_plan, _, _)) = derive(st_req, cl) else {
-                                            continue;
-                                        };
-                                        if st_plan.stages != st
-                                            || st_plan.exec_family() != NvidiaIsaFamily::HopperWgmmaTma
-                                        {
-                                            continue;
-                                        }
-                                        best_batches = push_ep_variants(derived, st_req, st_plan, st, best_batches);
-                                        if best_batches <= 1 {
-                                            break;
-                                        }
+                                let base_smem = cand_plan
+                                    .stage_stride_bytes
+                                    .saturating_mul(cand_plan.stages)
+                                    .saturating_add(gemm_stage_trailer_bytes(cand_plan.stages));
+                                let free_slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
+                                    *facts,
+                                    base_smem,
+                                    cand_plan.threads_per_block,
+                                    0,
+                                );
+                                for (atom, _bufs, ep_bytes) in
+                                    crate::codegen::gemm::persistent::hopper_epilogue_tma_box_candidates(
+                                        cand_req,
+                                        cand_plan,
+                                        NvidiaIsaFamily::HopperWgmmaTma,
+                                        free_slack,
+                                    )
+                                {
+                                    if atom == 0 {
+                                        continue;
+                                    }
+                                    let cand_smem = base_smem.saturating_add(ep_bytes);
+                                    if cand_smem < cand_plan.smem_bytes {
+                                        derived.push((
+                                            GemmLaunchPlan { smem_bytes: cand_smem, ..cand_plan },
+                                            Some((
+                                                tile_m,
+                                                tile_n,
+                                                tile_k,
+                                                cl,
+                                                splits_choice,
+                                                0,
+                                                Some(cand_smem),
+                                            )),
+                                        ));
                                     }
                                 }
                             }
@@ -18938,6 +18908,11 @@ mod tests {
                     chosen_plan.tile_n,
                     chosen_plan.tile_k,
                     chosen_plan.smem_bytes,
+                );
+                assert_eq!(
+                    (chosen_plan.tile_m, chosen_plan.tile_n, chosen_plan.stages),
+                    (256, 256, 4),
+                    "H100 4096^3 kn must keep full 4-stage 256x256 ring (no smem carveout cliff or st=3 downgrade): {chosen_plan:?}",
                 );
             }
         }
