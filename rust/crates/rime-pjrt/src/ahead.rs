@@ -1673,6 +1673,18 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     let comm_s = speeds.start + 4096.0 / speeds.link_rate(&[vec![0, 1]]);
     let small_s = comm_s * 0.2;
     let shadow_s = comm_s * 0.8;
+    let mk_memory = |ts: &[Tensor]| -> Vec<Memory> {
+        ts.iter()
+            .map(|t| {
+                if t.in_workspace {
+                    let bytes = t.shape.bytes() as u64;
+                    Memory::Workspace { bytes, least: bytes }
+                } else {
+                    Memory::Elsewhere
+                }
+            })
+            .collect()
+    };
 
     // 1. Post-collective stall shadow: `[A, C, B, D]` where `A -> C -> B` and independent `D`
     //    (e.g., backward `dW` / MoE shared expert writing a non-workspace result) must reorder to
@@ -1684,16 +1696,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_tensor(false), // 3: B output
         mk_tensor(false), // 4: D output (zero extra workspace)
     ];
-    let mut memory: Vec<Memory> = tensors
-        .iter()
-        .map(|t| {
-            if t.in_workspace {
-                Memory::Workspace { bytes: 4096, least: 4096 }
-            } else {
-                Memory::Elsewhere
-            }
-        })
-        .collect();
+    let mut memory = mk_memory(&tensors);
     let mut steps = vec![
         mk_launch("A", small_s, vec![0], vec![1]),
         mk_allreduce(1, 2),
@@ -1763,17 +1766,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_sized(8192, true),  // 4: D_ws workspace (8 KiB, consumed by E after B)
         mk_sized(4096, false), // 5: E output
     ];
-    let ws_memory: Vec<Memory> = ws_tensors
-        .iter()
-        .map(|t| {
-            if t.in_workspace {
-                let bytes = t.shape.bytes() as u64;
-                Memory::Workspace { bytes, least: bytes }
-            } else {
-                Memory::Elsewhere
-            }
-        })
-        .collect();
+    let ws_memory = mk_memory(&ws_tensors);
     let mk_ws_steps = || {
         vec![
             mk_launch("A", small_s, vec![0], vec![1]),
@@ -1856,10 +1849,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_sized(4096, false), // 4: B output
         mk_sized(4096, false), // 5: D output
     ];
-    let mut fm: Vec<Memory> = ft
-        .iter()
-        .map(|t| if t.in_workspace { Memory::Workspace { bytes: 4096, least: 4096 } } else { Memory::Elsewhere })
-        .collect();
+    let mut fm = mk_memory(&ft);
     let mut fsteps = vec![
         mk_launch("A", comm_s * 0.4, vec![0], vec![1]),
         mk_launch("A2", comm_s * 0.1, vec![1], vec![2]),
@@ -1915,10 +1905,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_sized(4096, false), // 6: B out
         mk_sized(4096, false), // 7: D out
     ];
-    let mut nm: Vec<Memory> = nt
-        .iter()
-        .map(|t| if t.in_workspace { Memory::Workspace { bytes: 4096, least: 4096 } } else { Memory::Elsewhere })
-        .collect();
+    let mut nm = mk_memory(&nt);
     let mut nsteps = vec![
         mk_launch("A", comm_s * 0.2, vec![0], vec![1, 2]),
         mk_launch("A2", comm_s * 0.2, vec![1], vec![3]),
@@ -1998,10 +1985,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         mk_sized(4096, true),  // 5: W2 (4 KiB workspace, C -> B)
         mk_sized(4096, false), // 6: B output
     ];
-    let mut em: Vec<Memory> = et
-        .iter()
-        .map(|t| if t.in_workspace { Memory::Workspace { bytes: 4096, least: 4096 } } else { Memory::Elsewhere })
-        .collect();
+    let mut em = mk_memory(&et);
     let mut esteps = vec![
         mk_launch("F", comm_s * 4.0, vec![0], vec![1]),
         mk_launch("A", comm_s * 0.2, vec![0], vec![2, 3]),
@@ -2084,17 +2068,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
     psteps.push(mk_allreduce(g_ws, ar_ws));
     psteps.push(mk_launch("Out", small_s, vec![ar_ws], vec![out_ext]));
     psteps.push(mk_launch("dW", shadow_s, vec![cur_x], vec![dw_ext]));
-    let mut pm: Vec<Memory> = pt
-        .iter()
-        .map(|t| {
-            if t.in_workspace {
-                let bytes = t.shape.bytes() as u64;
-                Memory::Workspace { bytes, least: bytes }
-            } else {
-                Memory::Elsewhere
-            }
-        })
-        .collect();
+    let mut pm = mk_memory(&pt);
     share(&mut psteps, None, &mut pt, &mut pm, &speeds, OverlapBudget::Unbounded);
     let ag_tensors: BTreeSet<usize> = psteps
         .iter()
