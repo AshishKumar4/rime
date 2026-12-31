@@ -1762,7 +1762,7 @@ fn plan_chunk_fwd_h_internal(
             } else {
                 0
             };
-            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, dk, bv, min_stacked)?;
+            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, (dk, bv, min_stacked))?;
             let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
             Some((bv, stages, layout, slices, grid))
         })

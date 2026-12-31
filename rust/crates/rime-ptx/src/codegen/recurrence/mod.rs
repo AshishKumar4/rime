@@ -114,7 +114,7 @@ struct StateGrid {
 
 fn state_grid(
     facts: NvidiaTargetFacts, threads: u32, smem: u32, tmem: u32,
-    blocks: u64, dk: u32, bv: u32, min_stacked_bv: u32,
+    blocks: u64, (dk, bv, min_stacked_bv): (u32, u32, u32),
 ) -> Option<StateGrid> {
     let smem_slot = smem.checked_add(facts.reserved_smem_per_cta)?;
     let mut resident = (facts.resident_threads / threads)
