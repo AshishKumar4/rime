@@ -177,44 +177,6 @@ pub fn emit_proxy_fence(
     }
 }
 
-/// Both CTAs must be running before the first paired allocation exchanges addresses.
-/// Meet before branching to the allocating warp. A loop keeps the permit until exit.
-pub fn emit_tmem_alloc_region(
-    body: &mut Vec<String>,
-    cta_group: u8,
-    warp: &str,
-    done: &str,
-    slot: &str,
-    columns: u32,
-    relinquish: bool,
-) {
-    debug_assert!(matches!(cta_group, 1 | 2));
-    if cta_group == 2 {
-        emit_cluster_barrier(body);
-    }
-    body.push(format!("@!{warp} bra {done};"));
-    body.push(format!(
-        "tcgen05.alloc.cta_group::{cta_group}.sync.aligned.shared::cta.b32 [{slot}], {columns};"
-    ));
-    if relinquish {
-        emit_tmem_relinquish_alloc_permit(body, cta_group, None);
-    }
-    body.push(format!("{done}:"));
-}
-
-/// Emits Blackwell `tcgen05.relinquish_alloc_permit.cta_group::{1,2}.sync.aligned;`.
-pub fn emit_tmem_relinquish_alloc_permit(
-    body: &mut Vec<String>,
-    cta_group: u8,
-    pred: Option<&str>,
-) {
-    debug_assert!(matches!(cta_group, 1 | 2));
-    let prefix = pred.map_or_else(String::new, |p| format!("@{p} "));
-    body.push(format!(
-        "{prefix}tcgen05.relinquish_alloc_permit.cta_group::{cta_group}.sync.aligned;"
-    ));
-}
-
 /// Emits Blackwell `tcgen05.dealloc.cta_group::{1,2}.sync.aligned.b32`.
 pub fn emit_tmem_dealloc(
     body: &mut Vec<String>,

@@ -1562,17 +1562,6 @@ fn tiled_program(
 struct TileViews(Vec<TensorView>);
 
 impl TileViews {
-    fn chunk_inputs(
-        &mut self,
-        dtype: ScalarDType,
-        chunk: u64,
-        dk: u64,
-        dv: u64,
-    ) -> [BufferId; 3] {
-        let key = |views: &mut Self| views.add(dtype, vec![chunk, dk], &["c", "dk"], MemorySpace::Gmem, false);
-        [key(self), key(self), self.add(dtype, vec![chunk, dv], &["c", "dv"], MemorySpace::Gmem, false)]
-    }
-
     fn add(
         &mut self,
         dtype: ScalarDType,
@@ -1595,6 +1584,9 @@ fn row_grid(rows: u64, tile_rows: u64) -> Result<u32, TiledProgramError> {
 }
 
 struct ChunkGrid {
+    c64: u64,
+    views: TileViews,
+    inputs: [BufferId; 3],
     dk32: u32,
     dv32: u32,
     num_chunks: u64,
@@ -1602,7 +1594,13 @@ struct ChunkGrid {
 }
 
 impl ChunkGrid {
-    fn new(seq_len: u64, dk: u64, dv: u64, chunk: u64, scale: f32) -> Result<Self, TiledProgramError> {
+    fn new(
+        (seq_len, dk, dv): (u64, u64, u64),
+        chunk_size: u32,
+        dtype: ScalarDType,
+        scale: f32,
+    ) -> Result<Self, TiledProgramError> {
+        let chunk = u64::from(chunk_size);
         let invalid = |detail: &str| TiledProgramError::InvalidGlobalShape {
             view: 0,
             detail: detail.into(),
@@ -1613,7 +1611,13 @@ impl ChunkGrid {
             return Err(invalid("chunk recurrence requires positive dimensions, whole chunks and finite scale"));
         }
         let num_chunks = seq_len / chunk;
+        let mut views = TileViews::default();
+        let mut input = |width, axis| views.add(dtype, vec![chunk, width], &["c", axis], MemorySpace::Gmem, false);
+        let inputs = [input(dk, "dk"), input(dk, "dk"), input(dv, "dv")];
         Ok(Self {
+            c64: chunk,
+            views,
+            inputs,
             dk32: u32::try_from(dk).map_err(|_| invalid("dk overflows u32"))?,
             dv32: u32::try_from(dv).map_err(|_| invalid("dv overflows u32"))?,
             num_chunks,
@@ -2374,13 +2378,10 @@ pub fn build_tiled_chunk_recurrence_fwd_with_options(
     has_initial_state: bool,
     emit_chunk_states: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
-    let c64 = u64::from(chunk_size);
-    let ChunkGrid { dk32, dv32, num_chunks, h_chunks_rows } =
-        ChunkGrid::new(seq_len, dk, dv, c64, scale)?;
-    let mut views = TileViews::default();
+    let ChunkGrid {
+        c64, dk32, dv32, num_chunks, h_chunks_rows, mut views, inputs: [q_g, k_g, v_g],
+    } = ChunkGrid::new((seq_len, dk, dv), chunk_size, dtype, scale)?;
     let mut tile_maps = Vec::new();
-
-    let [q_g, k_g, v_g] = views.chunk_inputs(dtype, c64, dk, dv);
     let g_g = gated.then(|| views.add(ScalarDType::F32, vec![c64], &["c"], MemorySpace::Gmem, false));
     let h0_g = has_initial_state.then(|| views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], MemorySpace::Gmem, false));
     let o_g = views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], MemorySpace::Gmem, true);
@@ -2515,14 +2516,10 @@ pub fn build_tiled_chunk_recurrence_bwd_program(
     gated: bool,
 ) -> Result<TiledProgram, TiledProgramError> {
     let (seq_len, dk, dv) = dims;
-    let c64 = u64::from(chunk_size);
-    let ChunkGrid { dk32, dv32, num_chunks, h_chunks_rows } =
-        ChunkGrid::new(seq_len, dk, dv, c64, scale)?;
-    let mut views = TileViews::default();
+    let ChunkGrid {
+        c64, dk32, dv32, num_chunks, h_chunks_rows, mut views, inputs: [q_g, k_g, v_g],
+    } = ChunkGrid::new((seq_len, dk, dv), chunk_size, dtype, scale)?;
     let mut tile_maps = Vec::new();
-
-    // GMEM operands
-    let [q_g, k_g, v_g] = views.chunk_inputs(dtype, c64, dk, dv);
     let do_g = views.add(dtype, vec![c64, dv], &["c", "dv"], MemorySpace::Gmem, false);
     let hc_g = views.add(dtype, vec![dk, dv], &["dk", "dv"], MemorySpace::Gmem, false);
     let dhf_g = views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], MemorySpace::Gmem, false);

@@ -19,7 +19,7 @@ use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
-    ScheduleLowerer, ScheduleOp, Scope, TargetCapabilities, TensorView,
+    ScheduleAccessPlan, ScheduleLowerer, ScheduleOp, Scope, TargetCapabilities, TensorView,
     validate_schedule_op_contracts_with_attachments,
 };
 use rime_schedule::plan::checked_tmem_alloc_ncols;
@@ -46,8 +46,8 @@ use super::copy::{
 };
 use super::sync::{
     emit_bar_sync, emit_cluster_barrier, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
-    emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_alloc_region, emit_tmem_dealloc,
-    emit_tmem_relinquish_alloc_permit, emit_tmem_sync_barrier, emit_warp_sync,
+    emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_dealloc,
+    emit_tmem_sync_barrier, emit_warp_sync,
 };
 
 /// Structured error returned by [`lower_verified_schedule`].
@@ -770,21 +770,89 @@ fn emit_role_local_tid(body: &mut Vec<String>, span: RoleSpan, dst: &str) {
     }
 }
 
-fn emit_tmem_warp_pred(body: &mut Vec<String>, span: RoleSpan) {
-    body.push(format!("setp.ge.u32 %p_r0, %r_tid, {};", span.start));
-    body.push(format!(
-        "setp.lt.u32 %p_r1, %r_tid, {};",
-        span.start.saturating_add(32)
-    ));
-    body.push("and.pred %p_r0, %p_r0, %p_r1;".into());
+// Reserve the verified peak once. Logical intervals can end in any order and can
+// repeat across a loop backedge. Assign the lowest available physical columns
+// to each interval, recording discontinuities only for a fragmented slice.
+#[derive(Default)]
+struct TmemPlan {
+    columns: u32,
+    group: u8,
+    slices: BTreeMap<usize, TmemSlice>,
 }
 
-fn emit_tmem_col_base(body: &mut Vec<String>, tmem_slot: usize, col_off: u32) {
-    body.push("shr.u32 %r_row, %r_tid, 5;".into());
-    body.push("shl.b32 %r_off, %r_row, 21;".into());
-    body.push(format!("or.b32 %r_off, %r_off, %r_tmem{tmem_slot};"));
-    if col_off > 0 {
-        body.push(format!("add.u32 %r_off, %r_off, {col_off};"));
+struct TmemSlice {
+    start: u32,
+    gaps: Vec<(u32, u32)>,
+}
+
+impl TmemPlan {
+    fn new(
+        schedule: &KernelSchedule,
+        access: &ScheduleAccessPlan,
+        peak: u32,
+        max_columns: u32,
+        threads: u32,
+    ) -> Result<Self, ScheduleLowerError> {
+        let columns = checked_tmem_alloc_ncols(peak)
+            .map_err(|e| ScheduleLowerError::UnsupportedFeature(e.into()))?;
+        if columns == 0 {
+            return Ok(Self::default());
+        }
+        if threads < 32 || columns > max_columns {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "TMEM requires a full allocating warp and {columns} columns, got {threads} threads and {max_columns} columns"
+            )));
+        }
+        let mut free: BTreeSet<u32> = (0..columns).collect();
+        let mut live = BTreeMap::new();
+        let mut slices = BTreeMap::new();
+        for (idx, op) in schedule.ops.iter().enumerate() {
+            match *op {
+                ScheduleOp::TmemAlloc { alloc_id, columns: count, cta_group, .. } => {
+                    if cta_group != schedule.cta_group {
+                        return Err(ScheduleLowerError::OpContract(ScheduleContractError::TmemLifetimeError {
+                            detail: format!("allocation {alloc_id} and kernel disagree on CTA group"),
+                        }));
+                    }
+                    let slots: Vec<u32> = (0..count)
+                        .map(|_| free.pop_first().expect("verified peak covers live columns"))
+                        .collect();
+                    live.insert(alloc_id, slots);
+                }
+                ScheduleOp::TmemDealloc { alloc_id, .. } => {
+                    free.extend(live.remove(&alloc_id).expect("verified live allocation"));
+                }
+                _ => {}
+            }
+            if let Some(binding) = access.tmem_bindings.get(&idx) {
+                let cols = &live[&binding.alloc_id][binding.col_offset as usize..][..binding.cols as usize];
+                let gaps = cols.windows(2).enumerate().filter_map(|(i, pair)| {
+                    let gap = pair[1] - pair[0] - 1;
+                    (gap != 0).then_some((i as u32 + 1, gap))
+                }).collect();
+                slices.insert(idx, TmemSlice { start: cols[0], gaps });
+            }
+        }
+        Ok(Self { columns, group: schedule.cta_group, slices })
+    }
+}
+
+impl TmemSlice {
+    fn emit_base(&self, body: &mut Vec<String>) {
+        body.push("shr.u32 %r_row, %r_tid, 5;".into());
+        body.push("shl.b32 %r_off, %r_row, 21;".into());
+        body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+        if self.start != 0 {
+            body.push(format!("add.u32 %r_off, %r_off, {};", self.start));
+        }
+    }
+
+    fn emit_address(&self, body: &mut Vec<String>) {
+        body.push("add.u32 %r_idx, %r_off, %r_col;".into());
+        for (boundary, skip) in &self.gaps {
+            body.push(format!("setp.ge.u32 %p_tchk, %r_col, {boundary};"));
+            body.push(format!("@%p_tchk add.u32 %r_idx, %r_idx, {skip};"));
+        }
     }
 }
 
@@ -1296,38 +1364,22 @@ pub fn lower_tiled_schedule(
         }
     }
 
-    let mut tmem_cells: BTreeMap<u32, (usize, u32)> = BTreeMap::new();
-    let mut tmem_ids = Vec::new();
-    for op in &schedule.ops {
-        if let ScheduleOp::TmemAlloc { alloc_id, .. } = *op
-            && !tmem_ids.contains(&alloc_id)
-        {
-            tmem_ids.push(alloc_id);
-        }
-    }
-    if !tmem_ids.is_empty() {
+    let tmem = TmemPlan::new(
+        schedule, &access_plan, report.peak_tmem_columns, caps.max_tmem_columns, total_threads,
+    )?;
+    let tmem_cell = if tmem.columns == 0 {
+        None
+    } else {
         if !supports_tmem_ops(target) {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "TMEM ops require Blackwell tcgen05 target, got {target}"
             )));
         }
-        let cell_base = smem
-            .tile(tmem_ids.len() as u32, 4, 1)
-            .map_err(|_| ScheduleLowerError::SmemOverflow {
-                needed: u64::from(smem.bytes()) + (tmem_ids.len() as u64) * 4,
-                limit: caps.max_smem_bytes,
-            })?;
-        for (idx, &alloc_id) in tmem_ids.iter().enumerate() {
-            tmem_cells.insert(alloc_id, (idx, cell_base + (idx as u32) * 4));
-        }
-    }
-    // PTX ISA §9.7.18.7.1 prohibits any `tcgen05.alloc` after `tcgen05.relinquish_alloc_permit`:
-    // relinquish strictly once after the final dynamic TMEM allocation (and outside any loop).
-    let last_tmem_alloc_idx = schedule
-        .ops
-        .iter()
-        .rposition(|op| matches!(op, ScheduleOp::TmemAlloc { .. }));
-    let mut pending_tmem_relinquish: Option<(u8, RoleSpan)> = None;
+        Some(smem.tile(1, 4, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+            needed: u64::from(smem.bytes()) + 4,
+            limit: caps.max_smem_bytes,
+        })?)
+    };
 
     let smem_bytes = smem.bytes();
     if u64::from(smem_bytes) > caps.max_smem_bytes {
@@ -1372,6 +1424,15 @@ pub fn lower_tiled_schedule(
     if smem_bytes > 0 {
         body.push("mov.u64 %rd_smem, smem_sched;".into());
         body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
+    }
+    if let Some(cell) = tmem_cell {
+        body.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
+        body.push(format!("add.u32 %r_saddr, %r_smem, {cell};"));
+        super::mma::emit_tmem_alloc(
+            &mut body, u32::from(tmem.group), "%p_r0", "L_TMEM_READY", "%r_saddr", tmem.columns,
+        );
+        emit_bar_sync(&mut body, 0);
+        body.push("ld.shared.u32 %r_tmem, [%r_saddr];".into());
     }
     let uses_grid_coords = schedule.grid != [1, 1, 1]
         || prog.grid_remap != GridRemap::Identity
@@ -1724,38 +1785,13 @@ pub fn lower_tiled_schedule(
                     consumer_ring_view_off.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
                 }
             }
-            ScheduleOp::TmemAlloc { alloc_id, columns, cta_group, .. } => {
-                let ncols = checked_tmem_alloc_ncols(*columns).map_err(|e| {
-                    ScheduleLowerError::UnsupportedFeature(format!("invalid TMEM cols: {e}"))
-                })?;
-                let (slot, cell_off) = tmem_cells[alloc_id];
-                emit_tmem_warp_pred(&mut body, span);
-                body.push(format!("add.u32 %r_saddr, %r_smem, {cell_off};"));
-                let last = Some(op_idx) == last_tmem_alloc_idx;
-                emit_tmem_alloc_region(
-                    &mut body, *cta_group, "%p_r0", &skip, "%r_saddr", ncols,
-                    last && active_loops.is_empty(),
-                );
-                if last && !active_loops.is_empty() {
-                    pending_tmem_relinquish = Some((*cta_group, span));
-                }
+            ScheduleOp::TmemAlloc { .. } => {
                 emit_bar_sync(&mut body, 0);
                 hazards.clear_all();
-                body.push(format!("ld.shared.u32 %r_tmem{slot}, [%r_saddr];"));
             }
-            ScheduleOp::ClusterPeerRelease { .. } => {
-                emit_tmem_sync_barrier(&mut body, schedule.cta_group);
-            }
-            ScheduleOp::TmemDealloc { alloc_id, columns, cta_group, .. } => {
-                let ncols = checked_tmem_alloc_ncols(*columns).map_err(|e| {
-                    ScheduleLowerError::UnsupportedFeature(format!("invalid TMEM cols: {e}"))
-                })?;
-                let (slot, _) = tmem_cells[alloc_id];
-                emit_tmem_sync_barrier(&mut body, *cta_group);
-                emit_tmem_warp_pred(&mut body, span);
-                body.push(format!("@!%p_r0 bra {skip};"));
-                emit_tmem_dealloc(&mut body, *cta_group, &format!("%r_tmem{slot}"), ncols, None);
-                body.push(format!("{skip}:"));
+            ScheduleOp::ClusterPeerRelease { .. } | ScheduleOp::TmemDealloc { .. } => {
+                emit_tmem_sync_barrier(&mut body, tmem.group);
+                hazards.clear_all();
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let copy_bytes = u32::try_from(*bytes).map_err(|_| {
@@ -2005,15 +2041,15 @@ pub fn lower_tiled_schedule(
                             None
                         };
                         let binding = access_plan.tmem_bindings[&op_idx];
-                        let (tmem_slot, _) = tmem_cells[&binding.alloc_id];
+                        let slice = &tmem.slices[&op_idx];
                         let n_cols = binding.cols;
                         let dst_col_major = is_col_major_2d(dst_v);
-                        emit_tmem_col_base(&mut body, tmem_slot, binding.col_offset);
+                        slice.emit_base(&mut body);
                         body.push("mov.u32 %r_col, 0;".into());
                         body.push(format!("{l_cp}:"));
                         body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
                         body.push(format!("@%p_done bra {l_cpe};"));
-                        body.push("add.u32 %r_idx, %r_off, %r_col;".into());
+                        slice.emit_address(&mut body);
                         emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &["%f_acc"], "%r_idx");
                         emit_tcgen05_wait_ld(&mut body);
                         if dst_mapped || drain_mode == DrainMode::ReduceAdd {
@@ -2470,17 +2506,16 @@ pub fn lower_tiled_schedule(
                             "TMEM Product requires Blackwell uniform 128-thread M=128 F32 accumulator".into(),
                         ));
                     }
-                    let binding = access_plan.tmem_bindings[&op_idx];
-                    let (tmem_slot, _) = tmem_cells[&binding.alloc_id];
+                    let slice = &tmem.slices[&op_idx];
                     let l_col = format!("L_TC_{op_idx}");
                     let l_cole = format!("L_TCE_{op_idx}");
-                    emit_tmem_col_base(&mut body, tmem_slot, binding.col_offset);
+                    slice.emit_base(&mut body);
                     body.push("mov.u32 %r_col, 0;".into());
                     body.push(format!("{l_col}:"));
                     body.push(format!("setp.ge.u32 %p_done, %r_col, {n};"));
                     body.push(format!("@%p_done bra {l_cole};"));
                     emit_k_dot(&mut body, "%r_tid", &format!("L_TK_{op_idx}"), &format!("L_TKE_{op_idx}"))?;
-                    body.push("add.u32 %r_idx, %r_off, %r_col;".into());
+                    slice.emit_address(&mut body);
                     emit_tcgen05_st(&mut body, Tcgen05LdShape::S32x32b, "%r_idx", &["%f_acc"]);
                     emit_tcgen05_wait_st(&mut body);
                     body.push("add.u32 %r_col, %r_col, 1;".into());
@@ -3635,17 +3670,6 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u64 %rd_lp{depth}, %rd_lp{depth}, 1;"));
                     body.push(format!("bra L_LP_{id};"));
                     body.push(format!("L_LPE_{id}:"));
-                    if active_loops.is_empty()
-                        && let Some((cta_group, rel_span)) = pending_tmem_relinquish.take()
-                    {
-                        let l_rel = format!("L_TMEM_REL_{id}");
-                        emit_tmem_warp_pred(&mut body, rel_span);
-                        body.push(format!("@!%p_r0 bra {l_rel};"));
-                        emit_tmem_relinquish_alloc_permit(&mut body, cta_group, None);
-                        body.push(format!("{l_rel}:"));
-                        emit_bar_sync(&mut body, 0);
-                        hazards.clear_all();
-                    }
                 }
             }
             ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => unreachable!(),
@@ -3656,6 +3680,13 @@ pub fn lower_tiled_schedule(
         }
     }
     if !emits_setmaxnreg {
+        if tmem.columns != 0 {
+            emit_tmem_sync_barrier(&mut body, tmem.group);
+            body.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
+            body.push("@!%p_r0 bra L_TMEM_FREED;".into());
+            emit_tmem_dealloc(&mut body, tmem.group, "%r_tmem", tmem.columns, None);
+            body.push("L_TMEM_FREED:".into());
+        }
         body.push("ret;".into());
     }
 
@@ -3716,12 +3747,8 @@ pub fn lower_tiled_schedule(
             barrier_parity_reg.len() as u32,
         ));
     }
-    if !tmem_ids.is_empty() {
-        reg_decls.push(PtxRegDecl::bank(
-            PtxType::U32,
-            "%r_tmem",
-            tmem_ids.len() as u32,
-        ));
+    if tmem.columns != 0 {
+        reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_tmem"]));
     }
     if max_loop_depth > 0 {
         reg_decls.push(PtxRegDecl::bank(
@@ -3813,10 +3840,10 @@ mod tests {
         read_f32s, run_ptx_grid,
     };
     use crate::codegen::protocol::audit_protocol;
+
     fn buffer_params<const N: usize>(names: [&'static str; N]) -> [(&'static str, ParamVal); N] {
         std::array::from_fn(|i| (names[i], ParamVal::Buf(i)))
     }
-
 
     fn gemm_smem_schedule() -> KernelSchedule {
         KernelSchedule {
@@ -4447,7 +4474,7 @@ mod tests {
 
         // 5. Blackwell TMEM 128x8 @ 8x4 with two DISTINCT RHS matrices into two disjoint column
         //    slices (proving zero slice overlap), equal-bytes/wrong-shape drain rejection, and
-        //    dual-TmemAlloc single-relinquish + per-alloc dealloc contract witnesses.
+        //    overlapping logical allocations with a paired physical allocation.
         let tmem_sched = uniform_sched(
             "sched_blackwell_tmem_128x4",
             KernelFamily::Gemm,
@@ -4506,29 +4533,17 @@ mod tests {
         let b_tm0: Vec<f32> = (0..32).map(|i| ((i / 4) as f32) * 0.5 - ((i % 4) as f32) * 0.25 + 1.0).collect();
         let b_tm1: Vec<f32> = (0..32).map(|i| -((i / 4) as f32) * 0.25 + ((i % 4) as f32) * 0.75 - 0.5).collect();
         let stmts = lowered_tmem.kernel.body.stmts().expect("parse tmem ptx");
-        let out_tm = crate::codegen::machine::launch::try_run_ptx_stmts(
-            stmts,
-            Some("smem_sched"),
-            [1, 1, 1],
-            [1, 1, 1],
-            128,
-            lowered_tmem.smem_bytes,
-            &[
-                ("p_arg_0", ParamVal::Buf(0)),
-                ("p_arg_1", ParamVal::Buf(1)),
-                ("p_arg_2", ParamVal::Buf(2)),
-                ("p_ret_0", ParamVal::Buf(3)),
-                ("p_ret_1", ParamVal::Buf(4)),
-            ],
-            vec![
-                to_f32_bytes(&a_tm),
-                to_f32_bytes(&b_tm0),
-                to_f32_bytes(&b_tm1),
-                vec![0u8; 2048],
-                vec![0u8; 2048],
-            ],
-        )
-        .expect("Blackwell two-slice distinct TMEM matmuls execute cleanly");
+        let run_tmem = |stmts: &[PtxStmt], ctas: u32, smem| {
+            crate::codegen::machine::launch::try_run_ptx_stmts(
+                stmts, Some("smem_sched"), [ctas, 1, 1], [ctas, 1, 1], 128, smem,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_ret_1"]),
+                vec![
+                    to_f32_bytes(&a_tm), to_f32_bytes(&b_tm0), to_f32_bytes(&b_tm1),
+                    vec![0u8; 2048 * ctas as usize], vec![0u8; 2048 * ctas as usize],
+                ],
+            )
+        };
+        let out_tm = run_tmem(stmts, 1, lowered_tmem.smem_bytes).unwrap();
         let got_tm0 = read_f32s(&out_tm.buffers[3]);
         let got_tm1 = read_f32s(&out_tm.buffers[4]);
         for r in 0..128 {
@@ -4540,31 +4555,59 @@ mod tests {
             }
         }
 
-        // Dual TmemAlloc: verifies parsed IR emits strictly ONE relinquish after final alloc,
-        // writes both declared GMEM outputs, and rejects unwritten outputs or post-dealloc drain.
+        // Two overlapping logical lifetimes of increasing sizes must share one physical
+        // allocation, even when two CTAs participate and the first lifetime ends first.
         let mut dual_tmem = tmem_sched.clone();
-        dual_tmem.ops.insert(8, ScheduleOp::TmemAlloc { alloc_id: 1, columns: 32, cta_group: 1, role: 0 });
+        dual_tmem.ops.insert(8, ScheduleOp::TmemAlloc { alloc_id: 1, columns: 64, cta_group: 1, role: 0 });
         dual_tmem.ops.insert(11, ScheduleOp::TmemDealloc { alloc_id: 0, columns: 32, cta_group: 1, role: 0 });
         dual_tmem.ops.pop();
-        dual_tmem.ops.push(ScheduleOp::TmemDealloc { alloc_id: 1, columns: 32, cta_group: 1, role: 0 });
-        let lowered_dual = NvidiaPtxLowerer
-            .lower(&dual_tmem, &TargetSm::Sm103a)
-            .expect("dual tmem alloc lowers with single relinquish");
-        assert_eq!(lowered_dual.peak_tmem_columns, 64);
-        let dual_stmts = lowered_dual.kernel.body.stmts().expect("parse dual tmem");
-        let alloc_indices: Vec<usize> = dual_stmts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Alloc { .. }, .. }).then_some(i))
-            .collect();
-        let rel_indices: Vec<usize> = dual_stmts
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Relinquish { .. }, .. }).then_some(i))
-            .collect();
-        assert_eq!(alloc_indices.len(), 2);
-        assert_eq!(rel_indices.len(), 1);
-        assert!(rel_indices[0] > alloc_indices[1]);
+        dual_tmem.ops.push(ScheduleOp::TmemDealloc { alloc_id: 1, columns: 64, cta_group: 1, role: 0 });
+        let mut pair = TiledProgram::single_tile(dual_tmem.clone());
+        pair.schedule.cluster = [2, 1, 1];
+        pair.schedule.grid = pair.schedule.cluster;
+        pair.schedule.cta_group = 2;
+        for id in [2, 7] {
+            pair.tile_maps.push(ViewTileMap {
+                view_id: id,
+                global_shape: vec![256, 4],
+                mappings: vec![rime_schedule::tile_graph::TileDimMap {
+                    axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128,
+                }],
+            });
+        }
+        let mut paired_ops = Vec::new();
+        for mut op in pair.schedule.ops {
+            if let ScheduleOp::TmemDealloc { alloc_id, .. } = op {
+                paired_ops.push(ScheduleOp::ClusterPeerRelease { alloc_id, scope: Scope::Cluster, role: 0 });
+            }
+            match &mut op {
+                ScheduleOp::TmemAlloc { cta_group, .. }
+                | ScheduleOp::TmemDealloc { cta_group, .. }
+                | ScheduleOp::Product { cta_group, .. } => *cta_group = 2,
+                _ => {}
+            }
+            paired_ops.push(op);
+        }
+        pair.schedule.ops = paired_ops;
+        let lowered_pair = NvidiaPtxLowerer.lower_tiled(&pair, &TargetSm::Sm103a).unwrap();
+        assert_eq!(lowered_pair.peak_tmem_columns, 96);
+        let paired = lowered_pair.kernel.body.stmts().unwrap();
+        let result = run_tmem(paired, 2, lowered_pair.smem_bytes).unwrap();
+        for slot in [3, 4] {
+            assert_eq!(result.buffers[slot], out_tm.buffers[slot].repeat(2));
+        }
+        // Drop only the startup meeting. Post-allocation barriers cannot protect the pair.
+        let mut started = false;
+        let mut missing = paired.to_vec();
+        missing.retain(|s| match s {
+            PtxStmt::Op { inst: PtxInst::Tcgen05Alloc { .. }, .. } => {
+                started = true;
+                true
+            }
+            PtxStmt::Op { inst: PtxInst::ClusterArrive | PtxInst::ClusterWait, .. } => started,
+            _ => true,
+        });
+        assert!(run_tmem(&missing, 2, lowered_pair.smem_bytes).is_err());
 
         let mut unwritten_out = dual_tmem.clone();
         unwritten_out.ops.remove(10); // drops write to declared GMEM output view 2
