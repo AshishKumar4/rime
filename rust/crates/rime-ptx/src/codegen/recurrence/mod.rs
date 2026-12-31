@@ -115,7 +115,8 @@ fn state_grid(
     facts: NvidiaTargetFacts, threads: u32, smem: u32, tmem: u32,
     blocks: u64, dk: u32, bv: u32,
 ) -> Option<StateGrid> {
-    let mut resident = (facts.resident_threads / threads).min(facts.max_smem_bytes / smem);
+    let smem_slot = smem.checked_add(facts.reserved_smem_per_cta)?;
+    let mut resident = (facts.resident_threads / threads).min(facts.smem_per_sm / smem_slot);
     if let Some(tiles) = facts.max_tmem_columns.checked_div(tmem) {
         resident = resident.min(tiles);
     }

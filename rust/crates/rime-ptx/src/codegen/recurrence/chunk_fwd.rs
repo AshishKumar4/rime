@@ -1810,6 +1810,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     body.push("// Stage 4 chunked forward state: H_c kept, V_new = U - W H_c, H_{c+1} = 2^g_last H_c + K_dec^T V_new".into());
     // The delta rule's `W` and `V_new`; the linear rule's update its values as they come (`V_new = U`).
     let delta = req.delta_rule;
+    let async_mma = matches!(family, NvidiaIsaFamily::HopperWgmmaTma);
     let uses_tma = uses_chunk_tma(family, spec);
     let by_key_h = matches!(req.decay, DecayKind::PerKeyDim);
     let terminal_g = spec.terminal_gate();
@@ -2144,7 +2145,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         let by_key = matches!(req.decay, DecayKind::PerKeyDim);
         super::chunk_bwd::emit_prepare_step_exponents(body, spec, false, true);
         carry.publish(body, spec);
-        publish_tiles(body, core_matrix && delta);
+        publish_tiles(body, async_mma && delta);
         carry.store_tape_coalesced(body, spec, "%rd_hc_c", "%r_h16_addr", THREADS, "H_V4");
         if spec.requested_chunks > 0 {
             body.push("@%p_oob bra L_CHUNK_SKIP;".into());
@@ -2242,7 +2243,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     }
                 }
                 let final_u_write = off + n == bv && (!coalesced_vn || !on_values || dual_vn);
-                publish_tiles(body, core_matrix && final_u_write);
+                publish_tiles(body, async_mma && final_u_write);
                 if coalesced_vn {
                     // Coalesced 16B `st.global.v4.b32` writeback of unscaled `V_new` from `%r_w_addr`
                     // (`dual_vn`) or `%r_u_addr` (followed when `on_values && !dual_vn` by scaling
@@ -2283,7 +2284,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                                 body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
                             }
                         }
-                        publish_tiles(body, core_matrix && off + n == bv);
+                        publish_tiles(body, async_mma && off + n == bv);
                     }
                 }
                 off += n;
@@ -2404,7 +2405,7 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                     }
                 });
             }
-            publish_tiles(body, core_matrix);
+            publish_tiles(body, async_mma);
         }
 
         // 4. The state and its adjoint have the same fragment layout. Nothing in the step rewrites the keys or
@@ -4812,9 +4813,9 @@ mod tests {
         let current = crate::codegen::recurrence::derive_chunk_bwd_smem_layout(
             false, spec.req.decay, true, CHUNK, spec.req.key_dim, spec.req.requested_value_block,
         ).unwrap();
-        // The reverse walk keeps the fp32 state in the registers
-        // of its products. Only its narrow tensor operand uses shared memory.
-        assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off));
+        // The reverse walk keeps the fp32 state in the registers of its products and packs
+        // single-column per-head `g` inside the 1024 B header.
+        assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off) - 1024);
     }
 
     /// The delta rule's state launch on every family against float64 over the WY launch's own `W` and `U`: two heads

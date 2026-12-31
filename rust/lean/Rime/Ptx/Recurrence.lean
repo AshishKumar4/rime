@@ -257,7 +257,7 @@ def carryRegisterBytes (facts : codegen.legalize.NvidiaTargetFacts) (decay : cod
     | .BlackwellTcgen05Tmem => 64
     | _ => 128
   let fixed : Nat := match facts.family, decay with
-    | .AmpereAdaMmaSync, .PerHead | .BlackwellConsumerMmaTma, .PerHead => 128
+    | .AmpereAdaMmaSync, .PerHead => 128
     | _, _ => 120
   let count := fixed + extra_fixed + bytes / (2 * owners)
   if count ≤ facts.thread_registers.val ∧ count ≤ facts.block_registers.val / 128 then bytes else 0
