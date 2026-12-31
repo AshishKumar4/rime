@@ -1114,7 +1114,7 @@ theorem captured_external_subgraph_equiv (pre subOps post : List AtomicOp)
 `0 ≤ idx < count - 1` selects `idx.toNat`, while negative or `≥ count - 1` selects the last arm
 `count - 1` (matching `rime-pjrt/src/frames.rs:996-1026`). -/
 def stage6CaseIndex (count : Nat) (idx : Int) : Nat :=
-  if 0 ≤ idx ∧ idx < Int.ofNat (count - 1) then idx.toNat else count - 1
+  if 0 ≤ idx ∧ idx < ((count - 1 : Nat) : Int) then idx.toNat else count - 1
 
 /-- Exact 2-arm `frames::selector` flag encoding (`index == 0 -> 1`, else `0`) passed to
 `Step::if_else(selector, arm0, arm1)` (`rime-pjrt/src/frames.rs:998-1003`,
@@ -1126,7 +1126,10 @@ theorem stage6CaseIndex_lt {count : Nat} (hc : 0 < count) (idx : Int) :
     stage6CaseIndex count idx < count := by
   unfold stage6CaseIndex
   split_ifs with h
-  · have hlt : idx.toNat < count - 1 := by omega
+  · rcases h with ⟨h0, hlt⟩
+    have hto : idx.toNat < count - 1 := by
+      have : (idx.toNat : Int) = idx := Int.toNat_of_nonneg h0
+      omega
     omega
   · omega
 
@@ -1144,7 +1147,10 @@ theorem stage6_case_if_else_sound (flagAddr : Nat) (arm0 arm1 : List AtomicOp)
   by_cases h0 : idx = 0
   · subst h0
     simp
-  · have hnot : ¬ (0 ≤ idx ∧ idx < Int.ofNat (2 - 1)) := by omega
+  · have hnot : ¬ (0 ≤ idx ∧ idx < ((2 - 1 : Nat) : Int)) := by
+      intro ⟨hge, hlt⟩
+      have : idx < 1 := by simpa using hlt
+      omega
     simp [h0, hnot]
 
 /-- **Stage 6 Multi-Arm `Op::Case` -> `Step::switch_exhaustive` Equivalence**: lowering an
@@ -1203,7 +1209,7 @@ structure CapturedExternalContract (R W Scratch : Nat → Prop) where
 
 /-- Atomic kernel node representing a `Step::captured_external_call` child graph with exact
 captured write footprint `subgraphWrites c.subOps` (bounded inside `W ∪ Scratch`). -/
-def CapturedExternalContract.asKernel {R W Scratch : Nat → Prop}
+noncomputable def CapturedExternalContract.asKernel {R W Scratch : Nat → Prop}
     (c : CapturedExternalContract R W Scratch) : AtomicOp :=
   AtomicOp.kernel R (subgraphWrites c.subOps) (execGraph c.subOps)
 
