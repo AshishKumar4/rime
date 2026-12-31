@@ -6,7 +6,9 @@ import json
 import os
 import subprocess
 import sys
+import time
 import zipfile
+from datetime import UTC, datetime
 from pathlib import Path
 
 TOOL = Path(__file__).resolve().parents[1] / "tools/ci/kept.py"
@@ -33,8 +35,9 @@ def test_a_job_finds_what_any_branchs_runs_of_it_kept_and_hands_on_what_it_used(
         subprocess.run([sys.executable, str(TOOL), *words], check=True, env=env)
         return dict(line.split("=", 1) for line in outputs.read_text().splitlines())
 
-    def run(name: str, *made: str, fork: bool = False, stale: str | None = None) -> dict[str, str]:
-        """A run's job, which makes the files `made` beside those it finds and leaves `stale` unused for a week."""
+    def run(name: str, *made: str, fork: bool = False, stale: str | None = None, ago: float = 0) -> dict[str, str]:
+        """A run's job, `ago` seconds since, which makes the files `made` beside those it finds and leaves `stale` unused
+        for a week."""
         directory = tmp_path / name
         (kept / "listed").write_text(json.dumps({"artifacts": listed}))
         found = ran("gather", "tests 1/8", str(directory), "cubins/a")
@@ -44,20 +47,29 @@ def test_a_job_finds_what_any_branchs_runs_of_it_kept_and_hands_on_what_it_used(
             (directory / each).write_text(name)
         if stale is not None:
             os.utime(directory / stale, (0, 0))
-        packed = ran("keep", str(directory), str(tmp_path / "kept.tar.gz"))
-        with zipfile.ZipFile(kept / str(len(listed)), "w") as artifact:
-            artifact.write(tmp_path / "kept.tar.gz", "kept.tar.gz")
-        listed.append({"id": len(listed), "expired": False, "created_at": f"2026-12-31T00:00:{len(listed):02}Z",
-                       "workflow_run": {"repository_id": 1, "head_repository_id": 2 if fork else 1}})
+        archive = tmp_path / "kept.tar.gz"
+        archive.unlink(missing_ok=True)
+        packed = ran("keep", str(directory), str(archive))
+        assert archive.exists() == (packed["packed"] != "0")
+        if archive.exists():
+            with zipfile.ZipFile(kept / str(len(made_at)), "w") as artifact:
+                artifact.write(archive, "kept.tar.gz")
+            made_at.append(datetime.fromtimestamp(time.time() - ago + len(made_at) / 100, UTC).isoformat())
+            listed.append({"id": len(made_at) - 1, "expired": False, "created_at": made_at[-1],
+                           "workflow_run": {"repository_id": 1, "head_repository_id": 2 if fork else 1}})
         return found | packed
 
     held: dict[str, dict[str, str]] = {}
-    assert run("first", "cubins/a/1", "cubins/a/2") == {"name": "kept-tests-1-8", "gathered": "0", "added": "2"}
+    made_at: list[str] = []
+    day = 86400
+    assert run("first", "cubins/a/1", "cubins/a/2", ago=2 * day) == {"name": "kept-tests-1-8", "gathered": "0", "packed": "2"}
     # What another job is of is neither found nor handed on; a fork's is no one's.
-    assert run("second", "cubins/a/3", "cubins/b/1")["added"] == "2"
+    assert run("second", "cubins/a/3", "cubins/b/1", ago=1.5 * day)["packed"] == "4"
     run("fork", "cubins/a/4", fork=True)
-    assert run("third", stale="cubins/a/1")["added"] == "0"
+    # A run that adds nothing hands on what it used, before the artifacts it found it in expire, and once.
+    assert run("third", stale="cubins/a/1")["packed"] == "2"
     assert held["third"] == {"cubins/a/1": "first", "cubins/a/2": "first", "cubins/a/3": "second"}
+    assert run("fourth")["packed"] == "0"
     del listed[:3]
     run("last")
     assert held["last"].keys() == {"cubins/a/2", "cubins/a/3"}

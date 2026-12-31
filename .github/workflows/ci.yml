@@ -394,7 +394,7 @@ jobs:
         run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
       - name: Show it to every run
-        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        if: ${{ !cancelled() && steps.keep.outputs.packed > 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.kept.outputs.name }}
@@ -917,7 +917,7 @@ jobs:
         run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
       - name: Show it to every run
-        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        if: ${{ !cancelled() && steps.keep.outputs.packed > 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.kept.outputs.name }}
@@ -997,6 +997,7 @@ jobs:
             digest=$(python3 tools/rust_inputs.py crate-digest "$crate" tools/kani.sh tools/ci/kani_share.py | tr -d '\n')
             pass="$passed/$crate-$digest-${features#--features }${SHARE:+-${SHARE/\//of}}"
             if [ -e "$pass" ]; then
+              touch "$pass"  # Used, and so kept (tools/ci/kept.py).
               echo "$crate: its harnesses passed on this build already"
             else
               moved+=(-p "$crate") kept+=("$pass")
@@ -1019,7 +1020,7 @@ jobs:
         run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
       - name: Show it to every run
-        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        if: ${{ !cancelled() && steps.keep.outputs.packed > 0 }}
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.kept.outputs.name }}
