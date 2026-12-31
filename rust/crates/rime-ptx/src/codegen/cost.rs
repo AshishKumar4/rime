@@ -50,12 +50,12 @@ use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFa
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
     GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
-    gated_read_runtime_vec_elems,
+    gated_read_runtime_vec_elems, gated_read_target_regs,
 };
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
-    RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan, derive_row_norm_fwd_plan,
-    row_norm_fwd_warp_per_row,
+    ROW_NORM_BWD_STREAMING_TARGET_REGS, RowNormOperands, RowNormPriceOpts, derive_row_norm_bwd_plan,
+    derive_row_norm_fwd_plan, row_norm_bwd_uses_streaming_reg_target, row_norm_fwd_warp_per_row,
 };
 use crate::codegen::rows::plan::{
     BLOCK_QUANT_DUAL_SMEM_BYTES, BlockQuantFormat, BlockQuantizeSpec, ChunkedPrefixScanSpec, GatherRowKind,
@@ -71,7 +71,8 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
+    mhc_stream_mix_target_regs, mhc_stream_mix_vec_elems, mixed_sources_est_regs,
+    validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
     BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
@@ -8542,8 +8543,9 @@ fn rows_resident(
     let by_memory = u64::from(facts.smem_per_sm)
         .checked_div(cta_smem)
         .map_or(i64::MAX, |v| v as i64);
-    let by_regs = if live_regs > 0 {
-        i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
+    let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(live_regs);
+    let by_regs = if alloc_regs > 0 {
+        i64::from(facts.block_registers / threads.max(1).saturating_mul(alloc_regs).max(1))
     } else {
         i64::MAX
     };
@@ -8829,8 +8831,16 @@ fn row_launch_work(
                 };
                 let live_regs = if wpr_fast {
                     4 * (spec.row_width_hint / 32) + if is_gated { 64 } else { 48 }
-                } else if single_reg {
+                } else if single_reg || bwd.single_reg_eligible {
                     4 * (16 / spec.io_dtype.element_bytes()) + 32
+                } else if row_norm_bwd_uses_streaming_reg_target(
+                    spec,
+                    opts,
+                    bwd.single_reg_eligible,
+                    bwd.warp_per_row,
+                    plan.threads_per_block,
+                ) {
+                    ROW_NORM_BWD_STREAMING_TARGET_REGS
                 } else {
                     56
                 };
@@ -8983,8 +8993,13 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.streams <= 4 {
-                spec.streams * (16 / spec.io_dtype.element_bytes()) + 32
+            let live_regs = if spec.streams <= 4
+                && mhc_stream_mix_vec_elems(spec) > 1
+                && plan.threads_per_block <= 512
+            {
+                mhc_stream_mix_target_regs(spec, *facts)
+            } else if spec.streams <= 4 {
+                spec.streams * 4 + 36
             } else if spec.streams <= 8 {
                 spec.streams * 4 + 32
             } else {
@@ -9212,6 +9227,8 @@ fn row_launch_work(
             };
             let live_regs = if cot_packed > 0 {
                 (48 + opts.cotangent_narrow_out_slots + cot_packed).min(facts.thread_registers)
+            } else if !opts.has_hooks && plan.threads_per_block <= 512 {
+                gated_read_target_regs(spec, *facts)
             } else {
                 (spec.ways * 4 + 32).min(128)
             };
@@ -9493,26 +9510,41 @@ fn row_launch_work(
         }
         RowPriceSpec::GatherRow(spec) => {
             let plan = validate_gather_row_spec(spec, *facts)?;
+            let cfg = crate::codegen::rows::quantize::gather_row_launch_config(spec, plan, *facts);
             let elem = f64::from(spec.io_dtype.element_bytes());
             let out_elem = f64::from(spec.out_dtype.element_bytes());
             let routes = f64::from(spec.routes);
             let table_bytes = r * routes * if spec.has_weights { 8.0 } else { 4.0 };
-            let (device_bytes, passes) = match spec.kind {
-                GatherRowKind::GatherSum => (
-                    elems * elem * routes
+            let (device_bytes, l2_bytes, shared_bytes, passes) = match spec.kind {
+                GatherRowKind::GatherSum => {
+                    let dev = elems * elem * routes
                         + elems * out_elem * if spec.has_initial { 2.0 } else { 1.0 }
-                        + table_bytes,
-                    0.0,
-                ),
-                GatherRowKind::GatherDot => (
-                    elems * elem * (routes + 1.0) + r * routes * out_elem + table_bytes,
-                    routes,
-                ),
+                        + table_bytes;
+                    let smem = if cfg.direct_routes { 0.0 } else { table_bytes * 2.0 };
+                    (dev, dev, smem, 0.0)
+                }
+                GatherRowKind::GatherDot => {
+                    let dev = elems * elem * (routes + 1.0) + r * routes * out_elem + table_bytes;
+                    if cfg.fused_dot {
+                        let smem = if plan.warps_per_block > 1 {
+                            r * routes * f64::from(plan.warps_per_block) * 8.0
+                        } else {
+                            0.0
+                        };
+                        (dev, dev, smem, routes)
+                    } else {
+                        let l2 = dev + elems * elem * (routes - 1.0).max(0.0);
+                        let smem = table_bytes * 2.0
+                            + warp_reduce_smem(r, plan.warps_per_block, routes)
+                            + r * routes * 8.0;
+                        (dev, l2, smem, routes)
+                    }
+                }
             };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes,
-                shared_bytes: table_bytes * 2.0 + warp_reduce_smem(r, plan.warps_per_block, passes),
+                l2_bytes,
+                shared_bytes,
                 operations: elems * 2.0 * routes,
                 conversions: if elem < 4.0 { elems * (routes + 1.0) } else { 0.0 },
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
@@ -9520,7 +9552,8 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, 40))
+            let programs = i64::from(rows.min(cfg.max_grid));
+            Ok((work, programs, plan.threads_per_block, cfg.smem_bytes, cfg.live_regs))
         }
         RowPriceSpec::RowChain(spec) => {
             let plan = validate_row_chain_spec(spec, *facts)?;
@@ -9901,9 +9934,13 @@ fn row_candidate_warps(
                 })
                 .collect()
         }
+        RowPriceSpec::GatherRow(g) => {
+            let vlen = 16 / g.io_dtype.element_bytes();
+            let active = if cols.is_multiple_of(vlen) { cols / vlen } else { cols };
+            pow2(active.div_ceil(32).max(1))
+        }
         RowPriceSpec::MixedSources(..)
         | RowPriceSpec::Router(..)
-        | RowPriceSpec::GatherRow(_)
         | RowPriceSpec::RowChain(_)
         | RowPriceSpec::TopKMask(_) => pow2(cols.div_ceil(32)),
     }
@@ -11589,6 +11626,33 @@ mod tests {
         let (_, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
         assert_eq!(tk_regs, TOPK_RADIX_REGISTERS);
         assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 3);
+        let mk_gdot = |routes: u32, tpb: u32| {
+            RowPriceSpec::GatherRow(GatherRowSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::F32,
+                kind: GatherRowKind::GatherDot,
+                routes,
+                has_weights: false,
+                has_initial: false,
+                uses_pdl: false,
+                threads_per_block: tpb,
+                row_width_hint: 2048,
+            })
+        };
+        let (gd_1w, _, _, gd_1w_smem, _) = row_launch_work(mk_gdot(8, 32), 10, 2048, &sm103).unwrap();
+        assert_eq!(gd_1w_smem, 0);
+        assert_eq!(gd_1w.shared_bytes, 0.0, "1-warp fused GatherDot uses zero SMEM");
+        assert_eq!(gd_1w.l2_bytes, gd_1w.device_bytes);
+        let (gd_2w, _, _, _, _) = row_launch_work(mk_gdot(8, 64), 10, 2048, &sm103).unwrap();
+        assert_eq!(gd_2w.shared_bytes, 10.0 * 8.0 * 2.0 * 8.0, "2-warp fused GatherDot stores/reads 1 f32 per warp per route");
+        assert_eq!(gd_2w.l2_bytes, gd_2w.device_bytes);
+        let (gd_unfused, _, _, _, _) = row_launch_work(mk_gdot(20, 64), 10, 2048, &sm103).unwrap();
+        assert_eq!(
+            gd_unfused.l2_bytes - gd_unfused.device_bytes,
+            10.0 * 2048.0 * 2.0 * 19.0,
+            "non-fused GatherDot reloads p_against on every route"
+        );
         let bwd_fixed = RowPriceSpec::RowNorm {
             spec: rms_norm_spec(TargetSm::Sm103a, 4096),
             backward: true,

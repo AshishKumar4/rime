@@ -560,6 +560,14 @@ pub enum Until {
     /// A single pass through mutually exclusive arms, each a loop of zero
     /// or one turn. Together the arms define every result.
     Choice,
+    /// Single native device-side `CU_GRAPH_COND_TYPE_IF` (`steps.len() == 2`, arm 0 when nonzero,
+    /// arm 1 when zero) or `CU_GRAPH_COND_TYPE_SWITCH` (`steps.len() >= 3`, arm `selector`) driven
+    /// by `selector` (`U32[1]`), visiting arms in strict `0..steps.len()` pre-order with zero
+    /// per-arm flag clears.
+    Select(usize),
+    /// One mutually exclusive arm body inside an [`Until::Select`] conditional node, executing
+    /// zero or one time according to the enclosing selector.
+    Arm,
 }
 
 /// Compiles `program` for `target`.
@@ -2210,23 +2218,36 @@ impl Placer<'_> {
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
             Doing::CustomCall(call) => Action::CustomCall(call),
             Doing::Zero => Action::Zero,
-            Doing::Choose { flags, frames } => {
+            Doing::Choose { kind, frames } => {
                 let mut arms = Vec::with_capacity(frames.len());
                 let mut goals: Vec<_> = to.iter().map(|&tensor| {
                     let prior = from.iter().position(|&id| Tensor::root(&self.tensors, id) == tensor);
                     let old = prior.map(|nth| self.views.viewed(reads[nth]).0);
                     Goal { tensor, old }
                 }).collect();
-                for (flag, frame) in flags.iter().zip(frames) {
-                    let flag = self.tensor(*flag);
-                    let first = self.tensors.len();
-                    goals.push(Goal { tensor: flag, old: None });
-                    let turn = self.frame(frame, &goals)?;
-                    goals.pop();
-                    arms.push(self.turn(first, Until::Zero(flag), turn));
-                    to.push(flag);
+                match kind {
+                    crate::frames::ChooseKind::Select(sel) => {
+                        let selector = self.tensor(sel);
+                        for frame in frames {
+                            let first = self.tensors.len();
+                            let turn = self.frame(frame, &goals)?;
+                            arms.push(self.turn(first, Until::Arm, turn));
+                        }
+                        Action::Loop { until: Until::Select(selector), own: Vec::new(), steps: arms, stacks: Vec::new() }
+                    }
+                    crate::frames::ChooseKind::Flags(flags) => {
+                        for (flag, frame) in flags.iter().zip(frames) {
+                            let flag = self.tensor(*flag);
+                            let first = self.tensors.len();
+                            goals.push(Goal { tensor: flag, old: None });
+                            let turn = self.frame(frame, &goals)?;
+                            goals.pop();
+                            arms.push(self.turn(first, Until::Zero(flag), turn));
+                            to.push(flag);
+                        }
+                        Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
+                    }
                 }
-                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
             }
         };
         assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
@@ -2391,7 +2412,7 @@ impl Placer<'_> {
     fn accesses(&self, step: &Step) -> Vec<Access> {
         // A loop may take no turns, or leave some of what it writes as it was.
         let (own, whole) = match &step.action {
-            Action::Loop { until, own, .. } => (&own[..], matches!(until, Until::Choice)),
+            Action::Loop { until, own, .. } => (&own[..], matches!(until, Until::Choice | Until::Select(_))),
             _ => (&[][..], true),
         };
         let of = |tensor: &usize| Tensor::root(&self.tensors, *tensor);

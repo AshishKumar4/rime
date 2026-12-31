@@ -122,8 +122,12 @@ impl Alike<'_> {
                     vec![own]
                 }
                 Doing::Loop { turns, body } => self.turns(turns, body, &reads[..writes.len()], last),
-                Doing::Choose { flags, frames } => {
-                    let mut found = vec![self.of(flags); writes.len()];
+                Doing::Choose { kind, frames } => {
+                    let cond = match kind {
+                        crate::frames::ChooseKind::Select(sel) => self.of(&[*sel]),
+                        crate::frames::ChooseKind::Flags(flags) => self.of(flags),
+                    };
+                    let mut found = vec![cond; writes.len()];
                     for frame in frames {
                         let results = self.frame(frame, Vec::new(), last);
                         found = found.into_iter().zip(&results).map(|(all, own)| both(all, own)).collect();
