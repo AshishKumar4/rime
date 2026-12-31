@@ -14712,7 +14712,8 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             (grid_x, abi.required_block, abi.smem_bytes)
         };
 
-        // (a) [4, 4096] BF16 LayerNorm on H100 (132 SMs): 1 launch, 0 workspace, 1x HBM read.
+        // (a) [4, 4096] BF16 training LayerNorm (returning y, mean, var so Stage 4 row_norm_fwd
+        //     does not intercept it) on H100 (132 SMs): 1 launch, 0 workspace, 1x HBM read.
         let (ln_r, ln_c) = (4u64, 4096u64);
         let mut m_wln = Maker::new(207375);
         let wx = m_wln.param(Element::Bf16, &[ln_r, ln_c]);
@@ -14733,7 +14734,7 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         let wrstd_b = m_wln.op(0, Op::Broadcast { dims: vec![0] }, &[wrstd], (Element::F32, &[ln_r, ln_c]));
         let wyf = m_wln.op(0, Op::Binary(Binary::Multiply), &[wdiff, wrstd_b], (Element::F32, &[ln_r, ln_c]));
         let wy = m_wln.op(0, Op::Convert, &[wyf], (Element::Bf16, &[ln_r, ln_c]));
-        let wln_prog = m_wln.returns(&[wy]);
+        let wln_prog = m_wln.returns(&[wy, wmean, wvar]);
         let (c_wln, f_wln, w_wln) = both_on(&wln_prog, &mut Random(207376), h100);
         assert_eq!(launch_names(&c_wln), vec!["loops"]);
         assert_eq!(c_wln.workspace, 0);

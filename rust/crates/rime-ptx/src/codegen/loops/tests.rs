@@ -6838,7 +6838,7 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
         );
         for shift in [0u64, 2] {
             let got_bytes = &run_shifted(&sm, std::slice::from_ref(&xb), &[shift, shift])[0];
-            let got_u16: Vec<u16> = got_bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            let got_u16: Vec<u16> = got_bytes.as_chunks::<2>().0.iter().map(|&c| u16::from_le_bytes(c)).collect();
             for r in 0..rows as usize {
                 let row: Vec<f64> = raw_bf16[r * cols as usize..(r + 1) * cols as usize]
                     .iter()
@@ -6939,7 +6939,7 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
         x[cols as usize + 647] = 0.25;
         let got = run(&tuple_fold, &[floats(&x)], 0);
         assert_eq!(read(&got[0]), vec![3.25, 0.25]);
-        let got_idx: Vec<i64> = got[1].chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect();
+        let got_idx: Vec<i64> = got[1].as_chunks::<8>().0.iter().map(|&c| i64::from_le_bytes(c)).collect();
         assert_eq!(got_idx, vec![391, 647]);
         assert_eq!(got[2], vec![1, 0]);
     }
