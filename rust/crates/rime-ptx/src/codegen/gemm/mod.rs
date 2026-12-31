@@ -22516,11 +22516,12 @@ mod tests {
         ];
         for exp in &k1_gen.formal_abi.tma_expectations {
             let (cols, rows) = (exp.box_dim[0], exp.box_dim[1]);
-            p1.push(if exp.rank == 2 {
+            let (name, raw) = if exp.rank == 2 {
                 ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m1 as u32, cols: k1 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 })
             } else {
                 ("tmap_w", ParamVal::Tma3d { buf: 1, batches: g1 as u32, rows: k1 as u32, cols: n1 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 })
-            });
+            };
+            p1.push((name, ParamVal::Swizzled(Box::new(raw), exp.swizzle)));
         }
         let res1 = run_ptx_grid(
             &k1_gen.ptx_text,
@@ -22621,12 +22622,13 @@ mod tests {
         for exp in &k2_gen.formal_abi.tma_expectations {
             let (cols, rows) = (exp.box_dim[0], exp.box_dim[1]);
             let name = k2_gen.module.kernels[0].params[usize::from(exp.param_index)].name.as_str();
-            p2.push(match name {
-                "tmap_a" => ("tmap_a", ParamVal::Tma2d { buf: 0, rows: m2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 }),
-                "tmap_w" => ("tmap_w", ParamVal::Tma3d { buf: 1, batches: g2 as u32, rows: out_n2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 }),
-                "tmap_w1" => ("tmap_w1", ParamVal::Tma3d { buf: 2, batches: g2 as u32, rows: out_n2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 }),
+            let raw = match name {
+                "tmap_a" => ParamVal::Tma2d { buf: 0, rows: m2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 },
+                "tmap_w" => ParamVal::Tma3d { buf: 1, batches: g2 as u32, rows: out_n2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 },
+                "tmap_w1" => ParamVal::Tma3d { buf: 2, batches: g2 as u32, rows: out_n2 as u32, cols: k2 as u32, box_rows: rows, box_cols: cols, elem_bytes: 2 },
                 other => panic!("unexpected TMA param {other}"),
-            });
+            };
+            p2.push((name, ParamVal::Swizzled(Box::new(raw), exp.swizzle)));
         }
         let res2 = run_ptx_grid(
             &k2_gen.ptx_text,
