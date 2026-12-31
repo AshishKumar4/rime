@@ -173,10 +173,11 @@ private theorem mma_tiles_invalid_spec
                     intro hbf
                     refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
                     have hle : ¬ (req.tile_n > 256#u32) := by simpa using hbf
-                    simp only [Bool.false_and, ↓reduceIte]
+                    simp only [Bool.false_and]
                     scalar_tac
-                · by_cases hm256 : req.tile_m = 256#u32
-                  · simp only [hm256, ↓reduceIte]
+                · split
+                  · rename_i hm256
+                    simp only [bind_ok]
                     split
                     · simp [WP.spec_ok]
                     · rename_i hgt
@@ -184,9 +185,10 @@ private theorem mma_tiles_invalid_spec
                       intro hbf
                       refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
                       have hle : ¬ (req.tile_n > 512#u32) := by simpa using hbf
-                      simp only [Bool.true_and, beq_self_eq_true, ↓reduceIte]
+                      simp only [hm256, Bool.true_and, beq_self_eq_true, ↓reduceIte]
                       scalar_tac
-                  · simp only [hm256, ↓reduceIte]
+                  · rename_i hm256
+                    simp only [bind_ok]
                     split
                     · simp [WP.spec_ok]
                     · rename_i hgt

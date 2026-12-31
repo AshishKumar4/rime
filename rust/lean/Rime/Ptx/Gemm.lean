@@ -3745,14 +3745,14 @@ private theorem blackwell_dc_max_tile_n_spec
     (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
     codegen.gemm.plan.blackwell_dc_max_tile_n req facts ⦃ mt => mt.val ≤ 512 ⦄ := by
   unfold codegen.gemm.plan.blackwell_dc_max_tile_n
-  cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  all_goals
-    try decide
-    step as ⟨b, _⟩
-    cases b
-    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
-    · simp only [↓reduceIte]
-      split_ifs <;> simp only [WP.spec_ok] <;> decide
+  cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;>
+    first
+    | decide
+    | (step as ⟨b, _⟩
+       cases b
+       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
+       · simp only [↓reduceIte]
+         split_ifs <;> simp only [WP.spec_ok] <;> decide)
 
 @[step]
 private theorem blackwell_dc_tile_n_valid_spec
