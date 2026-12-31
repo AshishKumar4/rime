@@ -2673,17 +2673,23 @@ fn short_conv_ring_step_planned(
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRecurrenceKernel, u32, u32), RecurrencePlanError> {
     let (threads, vec, blocks) = short_conv_ring_step_layout(spec, facts)?;
-    let io_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
-    let own_mask = dtype_bit(io_to_buffer_dtype(spec.own_dtype));
-    let s32_mask = dtype_bit(BufferDType::S32);
-    let d_any = DimConstraint::AnyPos;
-    let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_s = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let eq_l = DimConstraint::EqArgDim { arg: 1, dim: 0 };
-    let fixed_d = DimConstraint::Fixed(spec.channels.into());
-    let fixed_k = DimConstraint::Fixed(spec.kernel_size.into());
-    let fixed_slots = DimConstraint::Fixed(spec.slots.into());
+    let (io_mask, taps_mask, own_mask, s32_mask) = (
+        dtype_bit(io_to_buffer_dtype(spec.io_dtype)),
+        dtype_bit(io_to_buffer_dtype(spec.taps_dtype)),
+        dtype_bit(io_to_buffer_dtype(spec.own_dtype)),
+        dtype_bit(BufferDType::S32),
+    );
+    let (d_any, eq_b, eq_s, eq_l) = (
+        DimConstraint::AnyPos,
+        DimConstraint::EqArgDim { arg: 0, dim: 0 },
+        DimConstraint::EqArgDim { arg: 0, dim: 1 },
+        DimConstraint::EqArgDim { arg: 1, dim: 0 },
+    );
+    let (fixed_d, fixed_k, fixed_slots) = (
+        DimConstraint::Fixed(spec.channels.into()),
+        DimConstraint::Fixed(spec.kernel_size.into()),
+        DimConstraint::Fixed(spec.slots.into()),
+    );
 
     let mut abi = super::lanes::LaneAbiBuilder::default();
     abi.arg("p_x", FormalBufferSpec { dtype_mask: io_mask, rank: Some(3), dims: [d_any, d_any, fixed_d, d_any, d_any], same_dtype_as_arg: None });
