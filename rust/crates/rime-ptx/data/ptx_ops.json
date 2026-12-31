@@ -20,6 +20,12 @@
   [{"type": "f32", "bits": 32, "basic": "float"},
    {"type": "f32", "bits": 32, "basic": "float"}],
   "compare": null},
+ {"result": {"type": "f32x2", "bits": 64, "basic": "format"},
+  "opcode": "add.rn.f32x2",
+  "inputs":
+  [{"type": "f32x2", "bits": 64, "basic": "format"},
+   {"type": "f32x2", "bits": 64, "basic": "format"}],
+  "compare": null},
  {"result": {"type": "f64", "bits": 64, "basic": "float"},
   "opcode": "add.f64",
   "inputs":
@@ -352,6 +358,13 @@
    {"type": "f32", "bits": 32, "basic": "float"},
    {"type": "f32", "bits": 32, "basic": "float"}],
   "compare": null},
+ {"result": {"type": "f32x2", "bits": 64, "basic": "format"},
+  "opcode": "fma.rn.f32x2",
+  "inputs":
+  [{"type": "f32x2", "bits": 64, "basic": "format"},
+   {"type": "f32x2", "bits": 64, "basic": "format"},
+   {"type": "f32x2", "bits": 64, "basic": "format"}],
+  "compare": null},
  {"result": {"type": "f64", "bits": 64, "basic": "float"},
   "opcode": "fma.rn.f64",
   "inputs":
@@ -531,6 +544,12 @@
   "inputs":
   [{"type": "f32", "bits": 32, "basic": "float"},
    {"type": "f32", "bits": 32, "basic": "float"}],
+  "compare": null},
+ {"result": {"type": "f32x2", "bits": 64, "basic": "format"},
+  "opcode": "mul.rn.f32x2",
+  "inputs":
+  [{"type": "f32x2", "bits": 64, "basic": "format"},
+   {"type": "f32x2", "bits": 64, "basic": "format"}],
   "compare": null},
  {"result": {"type": "u64", "bits": 64, "basic": "unsigned"},
   "opcode": "mul.wide.u32",
