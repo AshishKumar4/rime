@@ -5689,9 +5689,10 @@ mod tests {
         let q_rec: Vec<f32> = (0..32).map(|i| ((i % 7) as f32 - 3.0) * 0.2 + 0.1).collect();
         let k_rec: Vec<f32> = (0..32).map(|i| ((i % 5) as f32 - 2.0) * 0.25 + 0.05).collect();
         let v_rec: Vec<f32> = (0..32).map(|i| ((i % 6) as f32 - 2.5) * 0.3).collect();
-        // Per-token negative log-decays (including -30.0 so upper-triangular g[i]-g[j] = +30..+90
-        // would overflow exp if causal masking were not applied before exp).
-        let a_tok = [-0.2f32, -0.5, -30.0, -0.3, -0.4, -0.1, -0.6, -0.25];
+        // Per-token negative log-decays (including -100.0 so upper-triangular g[i]-g[j] >= 100.0
+        // exceeds ln(FLT_MAX) ≈ 88.72 and overflows expf to +inf if causal masking were not applied
+        // before exp).
+        let a_tok = [-0.2f32, -0.5, -100.0, -0.3, -0.4, -0.1, -0.6, -0.25];
         let mut g_cum = [0.0f32; 8];
         for ch in 0..2 {
             let mut acc = 0.0f64;
