@@ -1629,12 +1629,7 @@ fn plan_chunk_fwd_h_internal(
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
             let blocks = heads * u64::from(dv / bv);
-            let min_stacked = if super::chunk_bwd::chunk_uses_async_mma(facts.family, spec) {
-                SLICE_COLUMNS
-            } else {
-                0
-            };
-            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, (dk, bv, min_stacked))?;
+            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, (dk, bv, SLICE_COLUMNS))?;
             let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
             Some((bv, stages, layout, slices, grid))
         })

@@ -2784,7 +2784,18 @@ pub(super) fn derive_dq_dh_layout(
         && layout.q_off == layout.g_off + 1024;
     let is_tf32 = matches!(req.dtype, MmaDType::Tf32);
     let header_drop = if is_tf32 && layout.g_off == 1024 { 1024 } else { 0 };
-    let g_in_header = !is_tf32 && compact_per_head_g && plan.stages <= 2;
+    let g_in_header = !is_tf32
+        && compact_per_head_g
+        && plan.stages <= 2
+        && {
+            let saved = 1024 * plan.stages;
+            let new_smem = plan.smem_bytes.saturating_sub(saved);
+            let old_res = facts.smem_per_sm
+                / plan.smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+            let new_res = facts.smem_per_sm
+                / new_smem.saturating_add(facts.reserved_smem_per_cta).max(1);
+            plan.smem_bytes > facts.max_smem_bytes || new_res > old_res
+        };
     let per_stage_drop = if g_in_header {
         1024
     } else if is_tf32 && header_drop > 0 && compact_per_head_g {
