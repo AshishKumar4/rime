@@ -8521,8 +8521,9 @@ fn rows_resident(
     let by_memory = u64::from(facts.smem_per_sm)
         .checked_div(cta_smem)
         .map_or(i64::MAX, |v| v as i64);
-    let by_regs = if live_regs > 0 {
-        i64::from(facts.block_registers / threads.max(1).saturating_mul(live_regs).max(1))
+    let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(live_regs);
+    let by_regs = if alloc_regs > 0 {
+        i64::from(facts.block_registers / threads.max(1).saturating_mul(alloc_regs).max(1))
     } else {
         i64::MAX
     };

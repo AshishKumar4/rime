@@ -4299,6 +4299,16 @@ pub(crate) struct GatherLaunchConfig {
     pub live_regs: u32,
 }
 
+/// Hardware 256-register/warp (8-register/thread) register allocation granularity shared between
+/// row launch occupancy planning and `cost.rs::rows_resident`.
+pub(crate) const fn row_alloc_regs_per_thread(live_regs: u32) -> u32 {
+    if live_regs == 0 {
+        0
+    } else {
+        live_regs.div_ceil(8) * 8
+    }
+}
+
 pub(crate) fn gather_row_launch_config(
     spec: GatherRowSpec,
     plan: RowLaunchPlan,
@@ -4366,7 +4376,7 @@ pub(crate) fn gather_row_launch_config(
         + route_regs
         + (batch_routes as u32) * 4)
         .min(facts.thread_registers);
-    let reg_stride = (live_regs.div_ceil(8) * 8).max(8);
+    let reg_stride = row_alloc_regs_per_thread(live_regs).max(8);
     let by_regs = (facts.block_registers
         / plan.threads_per_block.saturating_mul(reg_stride).max(1))
         .max(1);
