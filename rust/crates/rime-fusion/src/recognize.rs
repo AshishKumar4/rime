@@ -30,7 +30,7 @@ use crate::RewriteOptions;
 use crate::hook_build::TileGrid;
 use crate::ir::{
     AttrVal, BinaryOp, CompareOp, Dtype, Graph, GraphIndex, NodeId, Op, ReduceKind, Replacement,
-    SlotShape, UnaryOp, ValueId,
+    ScalarConst, SlotShape, UnaryOp, ValueId,
 };
 
 /// Which recognition stage to run in `rewrite_graph_with_admission`: attention and norms must
@@ -2483,18 +2483,11 @@ fn weight_finite_on_invalid(
     gather_idx: ValueId,
     tk_elems: u64,
 ) -> bool {
-    let is_finite_splat = |mut cur: ValueId| -> bool {
-        while let Some((nid, _)) = index.producer_of(cur) {
-            let node = graph.node(nid);
-            match &node.op {
-                Op::Constant(c) => return c.as_f64().is_some_and(f64::is_finite),
-                Op::Broadcast { .. } | Op::Reshape | Op::Convert if node.operands.len() == 1 => {
-                    cur = node.operands[0];
-                }
-                _ => return false,
-            }
-        }
-        false
+    let is_finite_splat = |v: ValueId| -> bool {
+        index
+            .scalar_const(graph, v)
+            .and_then(ScalarConst::as_f64)
+            .is_some_and(f64::is_finite)
     };
     if is_finite_splat(w_val) {
         return true;
@@ -2562,9 +2555,18 @@ fn weight_finite_on_invalid(
                 return false;
             };
             let cat = graph.node(cat_id);
+            let Ok(src_rows_u64) = u64::try_from(src_rows) else {
+                return false;
+            };
             cat.operands.len() == 2
-                && i64::try_from(graph.value_shape(cat.operands[0]).dims[0]).ok() == Some(src_rows)
-                && graph.value_shape(cat.operands[1]).dims[0] > 0
+                && graph.value_shape(cat.operands[0]).dims.as_slice() == [src_rows_u64]
+                && graph
+                    .value_shape(cat.operands[1])
+                    .dims
+                    .as_slice()
+                    .first()
+                    .is_some_and(|&n| n > 0)
+                && graph.value_shape(cat.operands[1]).rank() == 1
                 && is_finite_splat(cat.operands[1])
         }
         _ => false,
