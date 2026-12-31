@@ -1891,7 +1891,7 @@ impl Fuser<'_> {
 fn is_static_aligned_full_slice_dus(
     program: &Program,
     node: &Node,
-    constants: &HashMap<Value, Literal>,
+    constants: &HashMap<Value, i128>,
     hosted: &HashSet<Value>,
 ) -> bool {
     let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [res]) =
@@ -1912,13 +1912,18 @@ fn is_static_aligned_full_slice_dus(
     if upd_bytes == 0 || upd_bytes > bank_bytes {
         return false;
     }
-    let Some(fixed) = crate::simplify::clamped_starts(program, *old, &upd_shape.dims, starts, constants)
-    else {
-        return false;
-    };
     let mut seen_wide = false;
     let mut linear_off = 0u64;
-    for ((&b, &u), &s) in bank_shape.dims.iter().zip(&upd_shape.dims).zip(&fixed) {
+    for ((&b, &u), start) in bank_shape.dims.iter().zip(&upd_shape.dims).zip(starts) {
+        if u > b {
+            return false;
+        }
+        let Some(&at) = constants.get(start) else {
+            return false;
+        };
+        let Ok(s) = u64::try_from(at.clamp(0, i128::from(b - u))) else {
+            return false;
+        };
         if seen_wide {
             if u != b || s != 0 {
                 return false;

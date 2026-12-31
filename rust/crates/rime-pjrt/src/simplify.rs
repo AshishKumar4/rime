@@ -3242,7 +3242,7 @@ fn folded(program: &Program, node: &Node, known: &HashMap<Value, Literal>) -> Re
 }
 
 /// Clamped constant starts for a `DynamicSlice` or `DynamicUpdateSlice` of `to` within `of`.
-pub(crate) fn clamped_starts(
+fn clamped_starts(
     program: &Program,
     of: Value,
     to: &[u64],
