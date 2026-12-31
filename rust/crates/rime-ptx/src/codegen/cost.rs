@@ -4122,6 +4122,11 @@ fn product_price_slices<E>(
         let launch = spec.launch_seconds().unwrap_or(pinned_gap);
         let fixed = spec.fixed_seconds().unwrap_or(launch);
         let handoff = spec.handoff_seconds().unwrap_or_default();
+        let step_launch = spec
+            .fixed_seconds()
+            .and_then(|_| spec.step_seconds())
+            .unwrap_or(fixed)
+            .max(launch);
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
         let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
@@ -4198,7 +4203,7 @@ fn product_price_slices<E>(
                 }
                 _ => updates / rate,
             };
-            auxiliary += fixed.max(launch) + handoff + finish_read + (output + extra) / rate;
+            auxiliary += step_launch + handoff + finish_read + (output + extra) / rate;
         } else {
             let bw_drain = blackwell_drain_kind(&product, plan, family, drain);
             let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
@@ -4327,15 +4332,10 @@ fn product_price_slices<E>(
                 chain.fence_bytes += extra_fence_bytes * drain_share;
             }
             if !product.accumulate {
-                let zero = spec
-                    .fixed_seconds()
-                    .and_then(|_| spec.step_seconds())
-                    .unwrap_or(fixed)
-                    .max(launch);
-                auxiliary += zero + handoff + scratch / rate;
+                auxiliary += step_launch + handoff + scratch / rate;
             }
             if pair {
-                auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
+                auxiliary += step_launch + handoff + (scratch + output + extra) / rate;
             }
         }
     }
@@ -17021,6 +17021,37 @@ mod tests {
             );
             let dw_whole = crate::codegen::gemm::plan_stage4_gemm_hooked(dw_spec, b300, Hooks::default()).unwrap();
             assert_eq!(dw_whole.formal_abi.tma_expectations.len(), 3);
+            // H100 BF16 dense shapes where Ordered SplitPair only led by < 3 us before billing the
+            // finish launch at `step_seconds` (`4.93 us`, matching atomic zero-fill) instead of `fixed`
+            // (`1.87 us`) must stay on single-launch Whole WGMMA.
+            for (m, n, k) in [(64, 4096, 6144), (128, 4096, 4096), (256, 4096, 6144)] {
+                let spec = crate::codegen::gemm::Stage4GemmSpec {
+                    target_sm: TargetSm::Sm90a,
+                    req: GemmPlanRequest {
+                        output_dtype: GemmOutputDType::Bf16,
+                        persistent: true,
+                        ..request(m, n, k)
+                    },
+                    b_kn: true,
+                    b_parts: 1,
+                    epilogue_scales: no_scales,
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                };
+                let whole = crate::codegen::gemm::plan_stage4_gemm_hooked(spec, h100, Hooks::default())
+                    .unwrap();
+                assert_eq!(
+                    whole.launch_plan.unwrap().exec_family(),
+                    NvidiaIsaFamily::HopperWgmmaTma,
+                    "H100 {m}x{n}x{k} BF16 kn must plan on Hopper WGMMA"
+                );
+                assert!(
+                    crate::codegen::gemm::plan_stage4_gemm_pair_for(spec, h100, Hooks::default(), false)
+                        .unwrap()
+                        .is_none(),
+                    "H100 {m}x{n}x{k} BF16 kn must stay on single-launch Whole WGMMA under step_launch Ordered billing"
+                );
+            }
             let h100_mx = plan_grouped_gmm_called(
                 GroupedGemmSpec {
                     target_sm: TargetSm::Sm90a,
