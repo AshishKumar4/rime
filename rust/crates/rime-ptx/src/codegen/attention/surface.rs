@@ -4103,10 +4103,151 @@ fn emit_keep_prologued_row(
     ]);
 }
 
+/// Emits the SMEM address of the partner column `col_a + pairs` for half-split RoPE, reusing
+/// `addr_a` via a single `add`/`xor` whenever the layout permits and falling back to `emit_query_element`.
+#[allow(clippy::too_many_arguments)]
+fn emit_half_rope_partner_addr(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (tile, layout): (&str, QueryTile),
+    (addr_a, addr_b, col_b): (&str, &str, &str),
+    (elem, pairs, first): (u32, u32, u32),
+) {
+    let half_bytes = elem * pairs;
+    match layout {
+        QueryTile::Atoms { pitch, swizzle } => {
+            let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
+            if half_bytes.is_multiple_of(atom) {
+                body.push(format!("add.u32 {addr_b}, {addr_a}, {};", (half_bytes / atom) * pitch * atom));
+                return;
+            }
+            if half_bytes < atom
+                && half_bytes.is_power_of_two()
+                && atom.is_multiple_of(2 * half_bytes)
+                && (first * elem).is_multiple_of(2 * half_bytes)
+                && 1024u32.is_multiple_of(2 * half_bytes)
+            {
+                body.push(format!("xor.b32 {addr_b}, {addr_a}, {half_bytes};"));
+                return;
+            }
+        }
+        QueryTile::Rows => {
+            let row_bytes = elem * spec.head_cols();
+            let swz = crate::codegen::tma::row_bank_swizzle(row_bytes);
+            if half_bytes.is_power_of_two()
+                && (first * elem).is_multiple_of(2 * half_bytes)
+                && row_bytes.is_multiple_of(2 * half_bytes)
+                && 1024u32.is_multiple_of(2 * half_bytes)
+                && (swz.bits() == 0 || half_bytes < (1u32 << (swz.base() + swz.shift())))
+            {
+                body.push(format!("xor.b32 {addr_b}, {addr_a}, {half_bytes};"));
+                return;
+            }
+        }
+    }
+    emit_query_element(body, spec, (tile, layout), ("%r_pl_r", col_b), addr_b);
+}
+
+/// Emits the 5-step warp-butterfly RMSNorm reduction of `%f_pl_ss` into `%f_pl_r = rsqrt(mean(x^2) + eps)`.
+fn emit_rmsnorm_warp_rsqrt(body: &mut Vec<String>, d: u32, eps: u32) {
+    for delta in [16u32, 8, 4, 2, 1] {
+        body.extend([
+            "mov.b32 %b_pl_in, %f_pl_ss;".into(),
+            format!("shfl.sync.bfly.b32 %b_pl_out, %b_pl_in, {delta}, 31, 0xffffffff;"),
+            "mov.b32 %f_pl_w, %b_pl_out;".into(),
+            "add.f32 %f_pl_ss, %f_pl_ss, %f_pl_w;".into(),
+        ]);
+    }
+    body.extend([
+        format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
+        format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
+        "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
+    ]);
+}
+
+/// Emits one 2D rotary turn `(xa, xb) * (c, s) -> (ya, yb)` (safe when `dst` aliases `src`).
+fn emit_rope_turn(body: &mut Vec<String>, (xa, xb): (&str, &str), (c, s): (&str, &str), (ya, yb): (&str, &str)) {
+    body.extend([
+        format!("mul.f32 %f_pl_ya, {xb}, {s};"),
+        "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
+        format!("fma.rn.f32 %f_pl_ya, {xa}, {c}, %f_pl_ya;"),
+        format!("mul.f32 %f_pl_yb, {xa}, {s};"),
+        format!("fma.rn.f32 {yb}, {xb}, {c}, %f_pl_yb;"),
+    ]);
+    if ya != "%f_pl_ya" {
+        body.push(format!("mov.f32 {ya}, %f_pl_ya;"));
+    }
+}
+
+/// Emits the outer prologue loop over rows `0..num_rows`, grouping `packed_heads` heads per token
+/// so `on_token` (`cos`/`sin` setup or loads) executes once per token instead of once per head.
+#[allow(clippy::too_many_arguments)]
+fn emit_prologue_row_loop(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
+    tag: &str,
+    keeps: bool,
+    on_token: &dyn Fn(&mut Vec<String>, &QueryRow),
+    on_row: &dyn Fn(&mut Vec<String>, &QueryRow),
+) {
+    let p = spec.packed_heads;
+    let tok_grouped = p > 1
+        && spec.valid_q_rows() == spec.block_q
+        && num_rows.is_multiple_of(p)
+        && num_rows >= p * num_warps;
+    let (iter_reg, limit, skip_lbl, step) = if tok_grouped {
+        ("%r_pl_t", num_rows / p, format!("L_PL_TOK_NEXT_{tag}"), num_warps)
+    } else {
+        ("%r_pl_r", num_rows, format!("L_PL_NEXT_{tag}"), num_warps)
+    };
+    body.extend([
+        format!("mov.u32 {iter_reg}, {warp_id};"),
+        format!("L_PL_ROW_{tag}:"),
+        format!("setp.ge.u32 %p_pl_in, {iter_reg}, {limit};"),
+        format!("@%p_pl_in bra L_PL_DONE_{tag};"),
+    ]);
+    if tok_grouped {
+        body.push(format!("mul.lo.u32 %r_pl_r, %r_pl_t, {p};"));
+    }
+    body.push(match logical_base {
+        Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
+        None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
+    });
+    let row = emit_query_row(body, spec, "p", "%r_pl_local");
+    body.extend([
+        format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
+        format!("@!%p_pl_in bra {skip_lbl};"),
+    ]);
+    on_token(body, &row);
+    if tok_grouped {
+        body.extend(["mov.u32 %r_pl_w, 0;".into(), format!("L_PL_HEAD_{tag}:")]);
+        on_row(body, &row);
+        body.extend(["add.u32 %r_pl_r, %r_pl_r, 1;".into(), "add.u32 %r_pl_w, %r_pl_w, 1;".into()]);
+        if keeps {
+            body.extend([
+                format!("add.u32 {}, {}, 1;", row.bh, row.bh),
+                format!("add.u32 {}, {}, 1;", row.head, row.head),
+            ]);
+        }
+        body.extend([
+            format!("setp.lt.u32 %p_pl_loop, %r_pl_w, {p};"),
+            format!("@%p_pl_loop bra L_PL_HEAD_{tag};"),
+        ]);
+    } else {
+        on_row(body, &row);
+    }
+    body.extend([
+        format!("{skip_lbl}:"),
+        format!("add.u32 {iter_reg}, {iter_reg}, {step};"),
+        format!("bra L_PL_ROW_{tag};"),
+        format!("L_PL_DONE_{tag}:"),
+    ]);
+}
+
 /// Derived fast-path geometry `(chunks_64, rot_groups_64, interleaved, first_col)` for single-pass
 /// hoisted-weight `emit_query_prologue`: 16-bit `D ∈ {64, 128, 192, 256}` with `query_norm` and
-/// optional 64-col-aligned `half` or `interleaved` RoPE (`<= 8` floats/lane, all weights hoisted
-/// once before the row loop and `cos`/`sin` shared across `packed_heads`).
+/// optional 64-col-aligned `half` or `interleaved` RoPE (`<= 8` floats/lane).
 fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<(u32, u32, bool, u32)> {
     let prologue = spec.surface.query_prologue?;
     prologue.norm_eps?;
@@ -4128,75 +4269,52 @@ fn fast_query_prologue_cfg(spec: &AttentionCodegenSpec) -> Option<(u32, u32, boo
     Some((d / 64, rot_groups, interleaved, first))
 }
 
-/// Fast single-pass hoisted-weight query prologue (RMSNorm + optional half/interleaved RoPE):
-/// loads all `d / 32 <= 8` norm weights once before the row loop, groups `packed_heads` heads per
-/// token to reuse `cos`/`sin`, and performs one SMEM read + one SMEM write per row with zero
-/// intra-row barrier.
 #[allow(clippy::too_many_arguments)]
 fn emit_query_prologue_fast(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
-    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
+    loop_cfg: (u32, Option<&str>, &str, u32),
     tag: &str,
     (chunks, rot_groups, interleaved, first): (u32, u32, bool, u32),
 ) {
     let prologue = spec.surface.query_prologue.expect("fast prologue requires query_prologue");
     let eps = prologue.norm_eps.expect("fast prologue requires norm_eps");
     let d = spec.head_dim;
-    let elem = 2u32;
     let rot_start_blk = first / 64;
     let rot_end_blk = rot_start_blk + rot_groups;
     let pairs = rot_groups * 32;
     let rope_first = prologue.rope.is_some() && prologue.rope_first;
     let half_rope = prologue.rope.is_some() && !interleaved;
-    // Build the exact lane-owned column pairs `(col_a, col_b, is_adjacent, rot_group_idx)`:
-    // - Non-RoPE 64-col blocks and interleaved RoPE blocks pair adjacent columns `(64*b + 2*l, +1)`.
-    // - Half-split RoPE pairs `(first + 32*g + l, first + 32*g + l + pairs)` directly in one lane.
-    struct LanePair {
-        base_a: u32,
-        base_b: u32,
-        adjacent: bool,
-        rot_g: Option<u32>,
-    }
-    let mut lane_pairs: Vec<LanePair> = Vec::with_capacity(chunks as usize);
-    for b in 0..chunks {
-        if half_rope && b >= rot_start_blk && b < rot_end_blk {
-            let g = b - rot_start_blk;
-            lane_pairs.push(LanePair {
-                base_a: first + g * 32,
-                base_b: first + g * 32 + pairs,
-                adjacent: false,
-                rot_g: Some(g),
-            });
-        } else {
-            let rot_g = if interleaved && b >= rot_start_blk && b < rot_end_blk {
-                Some(b - rot_start_blk)
+    let lane_pairs: Vec<(u32, u32, bool, Option<u32>)> = (0..chunks)
+        .map(|b| {
+            let in_rot = b >= rot_start_blk && b < rot_end_blk;
+            if half_rope && in_rot {
+                let g = b - rot_start_blk;
+                (first + g * 32, first + g * 32 + pairs, false, Some(g))
             } else {
-                None
-            };
-            lane_pairs.push(LanePair { base_a: b * 64, base_b: b * 64 + 1, adjacent: true, rot_g });
-        }
-    }
+                (b * 64, b * 64 + 1, true, (interleaved && in_rot).then(|| b - rot_start_blk))
+            }
+        })
+        .collect();
 
     emit_prologue_params(body, prologue);
-    // Hoist all `2 * chunks <= 8` norm weights once into registers before entering the row loop.
-    for (idx, lp) in lane_pairs.iter().enumerate() {
+    for (idx, &(base_a, base_b, adjacent, _)) in lane_pairs.iter().enumerate() {
         let (wa, wb) = (format!("%f_pl_w{}", 2 * idx), format!("%f_pl_w{}", 2 * idx + 1));
-        if lp.adjacent {
+        if adjacent {
             body.extend([
-                format!("mad.lo.u32 %r_pl_c, %r_pl_l, 2, {};", lp.base_a),
+                format!("mad.lo.u32 %r_pl_c, %r_pl_l, 2, {base_a};"),
                 "mul.wide.u32 %rd_pl_ptr, %r_pl_c, 4;".into(),
                 "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_w;".into(),
                 format!("ld.global.v2.f32 {{{wa}, {wb}}}, [%rd_pl_ptr];"),
             ]);
         } else {
             body.extend([
-                format!("add.u32 %r_pl_c, %r_pl_l, {};", lp.base_a),
+                format!("add.u32 %r_pl_c, %r_pl_l, {base_a};"),
                 "mul.wide.u32 %rd_pl_ptr, %r_pl_c, 4;".into(),
                 "add.u64 %rd_pl_ptr, %rd_pl_ptr, %rd_pl_w;".into(),
                 format!("ld.global.f32 {wa}, [%rd_pl_ptr];"),
-                format!("ld.global.f32 {wb}, [%rd_pl_ptr + {}];", (lp.base_b - lp.base_a) * 4),
+                format!("ld.global.f32 {wb}, [%rd_pl_ptr + {}];", (base_b - base_a) * 4),
             ]);
         }
     }
@@ -4205,101 +4323,54 @@ fn emit_query_prologue_fast(
         if let Some(rope) = prologue.rope {
             emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
             body.extend([
+                "mul.wide.u32 %rd_pl_row, %r_pl_l, 4;".into(),
+                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_row;".into(),
                 "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_cos_base;".into(),
                 "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
-                "mul.wide.u32 %rd_pl_row, %r_pl_l, 4;".into(),
-                "add.u64 %rd_pl_cos, %rd_pl_cos, %rd_pl_row;".into(),
-                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_row;".into(),
             ]);
             for g in 0..rot_groups {
-                let off = g * 32 * 4;
-                if off == 0 {
-                    body.extend([
-                        format!("ld.global.f32 %f_pl_c{g}, [%rd_pl_cos];"),
-                        format!("ld.global.f32 %f_pl_s{g}, [%rd_pl_cs];"),
-                    ]);
-                } else {
-                    body.extend([
-                        format!("ld.global.f32 %f_pl_c{g}, [%rd_pl_cos + {off}];"),
-                        format!("ld.global.f32 %f_pl_s{g}, [%rd_pl_cs + {off}];"),
-                    ]);
-                }
+                let off = if g == 0 { String::new() } else { format!(" + {}", g * 128) };
+                body.extend([
+                    format!("ld.global.f32 %f_pl_c{g}, [%rd_pl_cos{off}];"),
+                    format!("ld.global.f32 %f_pl_s{g}, [%rd_pl_cs{off}];"),
+                ]);
             }
         }
     };
 
-    let emit_row_body = |body: &mut Vec<String>, row: &QueryRow| {
-        // 1. Single SMEM read pass into `%f_pl_x0..`, saving SMEM addresses in `%r_pl_a0..`.
-        for (idx, lp) in lane_pairs.iter().enumerate() {
+    emit_prologue_row_loop(body, spec, loop_cfg, tag, prologue.keeps, &load_cos_sin, &|body, row| {
+        for (idx, &(base_a, base_b, adjacent, _)) in lane_pairs.iter().enumerate() {
             let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
             let (aa, ab) = (format!("%r_pl_a{}", 2 * idx), format!("%r_pl_a{}", 2 * idx + 1));
-            if lp.adjacent {
-                body.push(format!("mad.lo.u32 %r_pl_ca, %r_pl_l, 2, {};", lp.base_a));
+            if adjacent {
+                body.push(format!("mad.lo.u32 %r_pl_ca, %r_pl_l, 2, {base_a};"));
                 emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_ca"), &aa);
                 emit_load_query_pair(body, spec, &aa, (&xa, &xb));
             } else {
-                body.push(format!("add.u32 %r_pl_ca, %r_pl_l, {};", lp.base_a));
+                body.extend([format!("add.u32 %r_pl_ca, %r_pl_l, {base_a};"), format!("add.u32 %r_pl_cb, %r_pl_l, {base_b};")]);
                 emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_ca"), &aa);
-                let half_bytes = elem * pairs;
-                let mut fast_b = false;
-                if let QueryTile::Atoms { pitch, swizzle } = layout {
-                    let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
-                    if half_bytes.is_multiple_of(atom) {
-                        body.push(format!("add.u32 {ab}, {aa}, {};", (half_bytes / atom) * pitch * atom));
-                        fast_b = true;
-                    } else if half_bytes < atom
-                        && half_bytes.is_power_of_two()
-                        && atom.is_multiple_of(2 * half_bytes)
-                        && (first * elem).is_multiple_of(2 * half_bytes)
-                        && 1024u32.is_multiple_of(2 * half_bytes)
-                    {
-                        body.push(format!("xor.b32 {ab}, {aa}, {half_bytes};"));
-                        fast_b = true;
-                    }
-                }
-                if !fast_b {
-                    body.push(format!("add.u32 %r_pl_cb, %r_pl_l, {};", lp.base_b));
-                    emit_query_element(body, spec, (tile, layout), ("%r_pl_r", "%r_pl_cb"), &ab);
-                }
+                emit_half_rope_partner_addr(body, spec, (tile, layout), (&aa, &ab, "%r_pl_cb"), (2, pairs, first));
                 emit_load_query_element(body, spec, &aa, &xa);
                 emit_load_query_element(body, spec, &ab, &xb);
             }
         }
-        let apply_rope_in_regs = |body: &mut Vec<String>| {
-            for (idx, lp) in lane_pairs.iter().enumerate() {
-                let Some(g) = lp.rot_g else { continue };
-                let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
-                body.extend([
-                    format!("mul.f32 %f_pl_ya, {xb}, %f_pl_s{g};"),
-                    "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
-                    format!("fma.rn.f32 %f_pl_ya, {xa}, %f_pl_c{g}, %f_pl_ya;"),
-                    format!("mul.f32 %f_pl_yb, {xa}, %f_pl_s{g};"),
-                    format!("fma.rn.f32 {xb}, {xb}, %f_pl_c{g}, %f_pl_yb;"),
-                    format!("mov.f32 {xa}, %f_pl_ya;"),
-                ]);
+        let apply_rope = |body: &mut Vec<String>| {
+            for (idx, &(_, _, _, rot_g)) in lane_pairs.iter().enumerate() {
+                if let Some(g) = rot_g {
+                    let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
+                    let (cg, sg) = (format!("%f_pl_c{g}"), format!("%f_pl_s{g}"));
+                    emit_rope_turn(body, (&xa, &xb), (&cg, &sg), (&xa, &xb));
+                }
             }
         };
         if rope_first {
-            apply_rope_in_regs(body);
+            apply_rope(body);
         }
-        // 2. Register RMSNorm reduction (zero extra SMEM reads).
         body.push("mov.f32 %f_pl_ss, 0f00000000;".into());
         for i in 0..(2 * chunks) {
             body.push(format!("fma.rn.f32 %f_pl_ss, %f_pl_x{i}, %f_pl_x{i}, %f_pl_ss;"));
         }
-        for delta in [16u32, 8, 4, 2, 1] {
-            body.extend([
-                "mov.b32 %b_pl_in, %f_pl_ss;".into(),
-                format!("shfl.sync.bfly.b32 %b_pl_out, %b_pl_in, {delta}, 31, 0xffffffff;"),
-                "mov.b32 %f_pl_w, %b_pl_out;".into(),
-                "add.f32 %f_pl_ss, %f_pl_ss, %f_pl_w;".into(),
-            ]);
-        }
-        body.extend([
-            format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
-            format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
-            "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
-        ]);
+        emit_rmsnorm_warp_rsqrt(body, d, eps);
         for i in 0..(2 * chunks) {
             body.extend([
                 format!("mul.f32 %f_pl_x{i}, %f_pl_x{i}, %f_pl_r;"),
@@ -4307,13 +4378,12 @@ fn emit_query_prologue_fast(
             ]);
         }
         if !rope_first && prologue.rope.is_some() {
-            apply_rope_in_regs(body);
+            apply_rope(body);
         }
-        // 3. Single SMEM write pass using saved addresses.
-        for (idx, lp) in lane_pairs.iter().enumerate() {
+        for (idx, &(_, _, adjacent, _)) in lane_pairs.iter().enumerate() {
             let (xa, xb) = (format!("%f_pl_x{}", 2 * idx), format!("%f_pl_x{}", 2 * idx + 1));
             let (aa, ab) = (format!("%r_pl_a{}", 2 * idx), format!("%r_pl_a{}", 2 * idx + 1));
-            if lp.adjacent {
+            if adjacent {
                 emit_store_query_pair(body, spec, &aa, (&xa, &xb));
             } else {
                 emit_store_query_element(body, spec, &aa, &xa);
@@ -4321,94 +4391,21 @@ fn emit_query_prologue_fast(
             }
         }
         if prologue.keeps {
-            emit_keep_prologued_row(body, spec, (tile, layout), row, elem, tag);
+            emit_keep_prologued_row(body, spec, (tile, layout), row, 2, tag);
         }
-    };
-
-    let p = spec.packed_heads;
-    let tok_grouped = p > 1
-        && spec.valid_q_rows() == spec.block_q
-        && num_rows.is_multiple_of(p)
-        && num_rows >= p * num_warps;
-    if tok_grouped {
-        let n_toks = num_rows / p;
-        body.extend([
-            format!("mov.u32 %r_pl_t, {warp_id};"),
-            format!("L_PL_TOK_{tag}:"),
-            format!("setp.ge.u32 %p_pl_in, %r_pl_t, {n_toks};"),
-            format!("@%p_pl_in bra L_PL_DONE_{tag};"),
-            format!("mul.lo.u32 %r_pl_r, %r_pl_t, {p};"),
-            match logical_base {
-                Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
-                None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
-            },
-        ]);
-        let row = emit_query_row(body, spec, "p", "%r_pl_local");
-        body.extend([
-            format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
-            format!("@!%p_pl_in bra L_PL_TOK_NEXT_{tag};"),
-        ]);
-        load_cos_sin(body, &row);
-        body.extend([
-            "mov.u32 %r_pl_p, 0;".into(),
-            format!("L_PL_HEAD_{tag}:"),
-        ]);
-        emit_row_body(body, &row);
-        body.extend([
-            "add.u32 %r_pl_r, %r_pl_r, 1;".into(),
-            "add.u32 %r_pl_p, %r_pl_p, 1;".into(),
-        ]);
-        if prologue.keeps {
-            body.extend([
-                format!("add.u32 {}, {}, 1;", row.bh, row.bh),
-                format!("add.u32 {}, {}, 1;", row.head, row.head),
-            ]);
-        }
-        body.extend([
-            format!("setp.lt.u32 %p_pl_loop, %r_pl_p, {p};"),
-            format!("@%p_pl_loop bra L_PL_HEAD_{tag};"),
-            format!("L_PL_TOK_NEXT_{tag}:"),
-            format!("add.u32 %r_pl_t, %r_pl_t, {num_warps};"),
-            format!("bra L_PL_TOK_{tag};"),
-            format!("L_PL_DONE_{tag}:"),
-        ]);
-    } else {
-        body.extend([
-            format!("mov.u32 %r_pl_r, {warp_id};"),
-            format!("L_PL_ROW_{tag}:"),
-            format!("setp.ge.u32 %p_pl_in, %r_pl_r, {num_rows};"),
-            format!("@%p_pl_in bra L_PL_DONE_{tag};"),
-            match logical_base {
-                Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
-                None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
-            },
-        ]);
-        let row = emit_query_row(body, spec, "p", "%r_pl_local");
-        body.extend([
-            format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
-            format!("@!%p_pl_in bra L_PL_NEXT_{tag};"),
-        ]);
-        load_cos_sin(body, &row);
-        emit_row_body(body, &row);
-        body.extend([
-            format!("L_PL_NEXT_{tag}:"),
-            format!("add.u32 %r_pl_r, %r_pl_r, {num_warps};"),
-            format!("bra L_PL_ROW_{tag};"),
-            format!("L_PL_DONE_{tag}:"),
-        ]);
-    }
+    });
 }
 
 pub(super) fn emit_query_prologue(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     (tile, layout): (&str, QueryTile),
-    (num_rows, logical_base, warp_id, num_warps): (u32, Option<&str>, &str, u32),
+    loop_cfg: (u32, Option<&str>, &str, u32),
     tag: &str,
 ) {
     let Some(prologue) = spec.surface.query_prologue else { return };
     if let Some(cfg) = fast_query_prologue_cfg(spec) {
-        emit_query_prologue_fast(body, spec, (tile, layout), (num_rows, logical_base, warp_id, num_warps), tag, cfg);
+        emit_query_prologue_fast(body, spec, (tile, layout), loop_cfg, tag, cfg);
         return;
     }
     let d = spec.head_dim;
@@ -4423,29 +4420,7 @@ pub(super) fn emit_query_prologue(
     };
     let rope_first = prologue.rope.is_some() && prologue.rope_first;
     emit_prologue_params(body, prologue);
-    body.extend([
-        format!("mov.u32 %r_pl_r, {warp_id};"),
-        format!("L_PL_ROW_{tag}:"),
-        format!("setp.ge.u32 %p_pl_in, %r_pl_r, {num_rows};"),
-        format!("@%p_pl_in bra L_PL_DONE_{tag};"),
-        match logical_base {
-            Some(base) => format!("add.u32 %r_pl_local, {base}, %r_pl_r;"),
-            None => "mov.u32 %r_pl_local, %r_pl_r;".into(),
-        },
-    ]);
-    let row = emit_query_row(body, spec, "p", "%r_pl_local");
-    body.extend([
-        format!("setp.lt.u32 %p_pl_in, {}, %r_seq_q;", row.tok),
-        format!("@!%p_pl_in bra L_PL_NEXT_{tag};"),
-    ]);
     let element = |body: &mut Vec<String>, col: &str, dst: &str| emit_query_element(body, spec, (tile, layout), ("%r_pl_r", col), dst);
-    if let Some(rope) = prologue.rope {
-        emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
-        body.extend([
-            "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_cos_base;".into(),
-            "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
-        ]);
-    }
     let interleaved_vec = prologue.rope.is_some_and(|rope| rope.interleaved) && elem == 2 && first.is_multiple_of(2);
     let pair = |body: &mut Vec<String>| {
         let Some(rope) = prologue.rope else { return };
@@ -4462,38 +4437,7 @@ pub(super) fn emit_query_prologue(
         } else {
             body.extend([format!("add.u32 %r_pl_ca, %r_pl_p, {first};"), format!("add.u32 %r_pl_cb, %r_pl_ca, {pairs};")]);
             element(body, "%r_pl_ca", "%r_pl_a");
-            let half_bytes = elem * pairs;
-            match layout {
-                QueryTile::Atoms { pitch, swizzle } => {
-                    let atom = crate::codegen::tma::tma_atom_bytes(spec.dtype, swizzle, spec.head_cols());
-                    if half_bytes.is_multiple_of(atom) {
-                        body.push(format!("add.u32 %r_pl_bb, %r_pl_a, {};", (half_bytes / atom) * pitch * atom));
-                    } else if half_bytes < atom
-                        && half_bytes.is_power_of_two()
-                        && atom.is_multiple_of(2 * half_bytes)
-                        && (first * elem).is_multiple_of(2 * half_bytes)
-                        && 1024u32.is_multiple_of(2 * half_bytes)
-                    {
-                        body.push(format!("xor.b32 %r_pl_bb, %r_pl_a, {half_bytes};"));
-                    } else {
-                        element(body, "%r_pl_cb", "%r_pl_bb");
-                    }
-                }
-                QueryTile::Rows => {
-                    let row_bytes = elem * spec.head_cols();
-                    let swz = crate::codegen::tma::row_bank_swizzle(row_bytes);
-                    let safe_xor = half_bytes.is_power_of_two()
-                        && (first * elem).is_multiple_of(2 * half_bytes)
-                        && row_bytes.is_multiple_of(2 * half_bytes)
-                        && 1024u32.is_multiple_of(2 * half_bytes)
-                        && (swz.bits() == 0 || half_bytes < (1u32 << (swz.base() + swz.shift())));
-                    if safe_xor {
-                        body.push(format!("xor.b32 %r_pl_bb, %r_pl_a, {half_bytes};"));
-                    } else {
-                        element(body, "%r_pl_cb", "%r_pl_bb");
-                    }
-                }
-            }
+            emit_half_rope_partner_addr(body, spec, (tile, layout), ("%r_pl_a", "%r_pl_bb", "%r_pl_cb"), (elem, pairs, first));
         }
         emit_load_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
         emit_load_query_element(body, spec, "%r_pl_bb", "%f_pl_xb");
@@ -4505,12 +4449,8 @@ pub(super) fn emit_query_prologue(
             "ld.global.f32 %f_pl_c, [%rd_pl_ptr];".into(),
             "add.u64 %rd_pl_ptr, %rd_pl_row, %rd_pl_cs;".into(),
             "ld.global.f32 %f_pl_s, [%rd_pl_ptr];".into(),
-            "mul.f32 %f_pl_ya, %f_pl_xb, %f_pl_s;".into(),
-            "neg.f32 %f_pl_ya, %f_pl_ya;".into(),
-            "fma.rn.f32 %f_pl_ya, %f_pl_xa, %f_pl_c, %f_pl_ya;".into(),
-            "mul.f32 %f_pl_yb, %f_pl_xa, %f_pl_s;".into(),
-            "fma.rn.f32 %f_pl_yb, %f_pl_xb, %f_pl_c, %f_pl_yb;".into(),
         ]);
+        emit_rope_turn(body, ("%f_pl_xa", "%f_pl_xb"), ("%f_pl_c", "%f_pl_s"), ("%f_pl_ya", "%f_pl_yb"));
     };
     // Columns `0..d` striped across the 32 lanes of the warp, skipping `[skip_from, skip_to)`.
     // Vectorizes adjacent 16-bit elements (`ld.shared.b32`) whenever bounds are even.
@@ -4550,7 +4490,6 @@ pub(super) fn emit_query_prologue(
             format!("L_PL_{label}_END_{tag}:"),
         ]);
     };
-    // Pairs `0..pairs` striped across the 32 lanes of the warp.
     let each_pair = |body: &mut Vec<String>, label: &str, each: &dyn Fn(&mut Vec<String>)| {
         body.extend([
             "mov.u32 %r_pl_p, %r_pl_l;".into(),
@@ -4566,48 +4505,6 @@ pub(super) fn emit_query_prologue(
             format!("L_PL_{label}_END_{tag}:"),
         ]);
     };
-    if let Some(eps) = prologue.norm_eps {
-        body.push("mov.f32 %f_pl_ss, 0f00000000;".into());
-        if rope_first {
-            each_pair(body, "SUMPAIR", &|body: &mut Vec<String>| {
-                turn(body);
-                body.extend([
-                    "fma.rn.f32 %f_pl_ss, %f_pl_ya, %f_pl_ya, %f_pl_ss;".into(),
-                    "fma.rn.f32 %f_pl_ss, %f_pl_yb, %f_pl_yb, %f_pl_ss;".into(),
-                ]);
-            });
-        }
-        let skip = if rope_first { (first, last) } else { (0, 0) };
-        if skip.1 - skip.0 < d {
-            columns(
-                body,
-                skip,
-                "SUM",
-                &|body: &mut Vec<String>| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()),
-                &|body: &mut Vec<String>| {
-                    body.extend([
-                        "fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into(),
-                        "fma.rn.f32 %f_pl_ss, %f_pl_xb, %f_pl_xb, %f_pl_ss;".into(),
-                    ]);
-                },
-            );
-        }
-        for delta in [16u32, 8, 4, 2, 1] {
-            body.extend([
-                "mov.b32 %b_pl_in, %f_pl_ss;".into(),
-                format!("shfl.sync.bfly.b32 %b_pl_out, %b_pl_in, {delta}, 31, 0xffffffff;"),
-                "mov.b32 %f_pl_w, %b_pl_out;".into(),
-                "add.f32 %f_pl_ss, %f_pl_ss, %f_pl_w;".into(),
-            ]);
-        }
-        body.extend([
-            format!("mul.f32 %f_pl_ss, %f_pl_ss, 0f{:08X};", (1.0f32 / d as f32).to_bits()),
-            format!("add.f32 %f_pl_ss, %f_pl_ss, 0f{eps:08X};"),
-            "rsqrt.approx.f32 %f_pl_r, %f_pl_ss;".into(),
-            // Order all lanes' SMEM reads in SUM/SUMPAIR before PAIR/REST writes different columns of the same row.
-            "bar.warp.sync 0xffffffff;".into(),
-        ]);
-    }
     let normed = |body: &mut Vec<String>, x: &str, col: &str| {
         if prologue.norm_eps.is_some() {
             body.extend([
@@ -4633,57 +4530,92 @@ pub(super) fn emit_query_prologue(
             ]);
         }
     };
-    if prologue.rope.is_some() {
-        each_pair(body, "PAIR", &|body: &mut Vec<String>| {
-            if !rope_first {
-                if interleaved_vec {
-                    normed_adj(body, ("%f_pl_xa", "%f_pl_xb"), "%r_pl_ca");
-                } else {
-                    normed(body, "%f_pl_xa", "%r_pl_ca");
-                    normed(body, "%f_pl_xb", "%r_pl_cb");
-                }
-            }
-            turn(body);
+    let on_token = |body: &mut Vec<String>, row: &QueryRow| {
+        if let Some(rope) = prologue.rope {
+            emit_rope_row_byte_offset(body, spec, rope, Side::Query, (&row.tok, &row.bh), ("%rd_pl_cs", "%rd_pl_ptr", "%r_pl_b"));
+            body.extend([
+                "add.u64 %rd_pl_cos, %rd_pl_cs, %rd_pl_cos_base;".into(),
+                "add.u64 %rd_pl_cs, %rd_pl_cs, %rd_pl_sin_base;".into(),
+            ]);
+        }
+    };
+    emit_prologue_row_loop(body, spec, loop_cfg, tag, prologue.keeps, &on_token, &|body, row| {
+        if let Some(eps) = prologue.norm_eps {
+            body.push("mov.f32 %f_pl_ss, 0f00000000;".into());
             if rope_first {
-                if interleaved_vec {
-                    normed_adj(body, ("%f_pl_ya", "%f_pl_yb"), "%r_pl_ca");
-                } else {
-                    normed(body, "%f_pl_ya", "%r_pl_ca");
-                    normed(body, "%f_pl_yb", "%r_pl_cb");
+                each_pair(body, "SUMPAIR", &|body| {
+                    turn(body);
+                    body.extend([
+                        "fma.rn.f32 %f_pl_ss, %f_pl_ya, %f_pl_ya, %f_pl_ss;".into(),
+                        "fma.rn.f32 %f_pl_ss, %f_pl_yb, %f_pl_yb, %f_pl_ss;".into(),
+                    ]);
+                });
+            }
+            let skip = if rope_first { (first, last) } else { (0, 0) };
+            if skip.1 - skip.0 < d {
+                columns(
+                    body,
+                    skip,
+                    "SUM",
+                    &|body| body.push("fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into()),
+                    &|body| {
+                        body.extend([
+                            "fma.rn.f32 %f_pl_ss, %f_pl_xa, %f_pl_xa, %f_pl_ss;".into(),
+                            "fma.rn.f32 %f_pl_ss, %f_pl_xb, %f_pl_xb, %f_pl_ss;".into(),
+                        ]);
+                    },
+                );
+            }
+            emit_rmsnorm_warp_rsqrt(body, d, eps);
+            // Order all lanes' SMEM reads in SUM/SUMPAIR before PAIR/REST writes different columns of the same row.
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
+        if prologue.rope.is_some() {
+            each_pair(body, "PAIR", &|body| {
+                if !rope_first {
+                    if interleaved_vec {
+                        normed_adj(body, ("%f_pl_xa", "%f_pl_xb"), "%r_pl_ca");
+                    } else {
+                        normed(body, "%f_pl_xa", "%r_pl_ca");
+                        normed(body, "%f_pl_xb", "%r_pl_cb");
+                    }
                 }
-            }
-            if interleaved_vec {
-                emit_store_query_pair(body, spec, "%r_pl_a", ("%f_pl_ya", "%f_pl_yb"));
-            } else {
-                emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
-                emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
-            }
-        });
-    }
-    if prologue.norm_eps.is_some() && last - first < d {
-        columns(
-            body,
-            (first, last),
-            "REST",
-            &|body: &mut Vec<String>| {
-                normed(body, "%f_pl_xa", "%r_pl_c");
-                emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
-            },
-            &|body: &mut Vec<String>| {
-                normed_adj(body, ("%f_pl_xa", "%f_pl_xb"), "%r_pl_c");
-                emit_store_query_pair(body, spec, "%r_pl_a", ("%f_pl_xa", "%f_pl_xb"));
-            },
-        );
-    }
-    if prologue.keeps {
-        emit_keep_prologued_row(body, spec, (tile, layout), &row, elem, tag);
-    }
-    body.extend([
-        format!("L_PL_NEXT_{tag}:"),
-        format!("add.u32 %r_pl_r, %r_pl_r, {num_warps};"),
-        format!("bra L_PL_ROW_{tag};"),
-        format!("L_PL_DONE_{tag}:"),
-    ]);
+                turn(body);
+                if rope_first {
+                    if interleaved_vec {
+                        normed_adj(body, ("%f_pl_ya", "%f_pl_yb"), "%r_pl_ca");
+                    } else {
+                        normed(body, "%f_pl_ya", "%r_pl_ca");
+                        normed(body, "%f_pl_yb", "%r_pl_cb");
+                    }
+                }
+                if interleaved_vec {
+                    emit_store_query_pair(body, spec, "%r_pl_a", ("%f_pl_ya", "%f_pl_yb"));
+                } else {
+                    emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_ya");
+                    emit_store_query_element(body, spec, "%r_pl_bb", "%f_pl_yb");
+                }
+            });
+        }
+        if prologue.norm_eps.is_some() && last - first < d {
+            columns(
+                body,
+                (first, last),
+                "REST",
+                &|body| {
+                    normed(body, "%f_pl_xa", "%r_pl_c");
+                    emit_store_query_element(body, spec, "%r_pl_a", "%f_pl_xa");
+                },
+                &|body| {
+                    normed_adj(body, ("%f_pl_xa", "%f_pl_xb"), "%r_pl_c");
+                    emit_store_query_pair(body, spec, "%r_pl_a", ("%f_pl_xa", "%f_pl_xb"));
+                },
+            );
+        }
+        if prologue.keeps {
+            emit_keep_prologued_row(body, spec, (tile, layout), row, elem, tag);
+        }
+    });
 }
 
 /// The registers of `emit_query_prologue`.
