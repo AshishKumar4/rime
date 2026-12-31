@@ -8216,7 +8216,7 @@ L_WAIT:
 }
 "#;
         let parsed_cross = parse_ptx_kernel_body(cross_ptx).unwrap();
-        let err = try_run_ptx_stmts(
+        let Err(err) = try_run_ptx_stmts(
             &parsed_cross.stmts,
             parsed_cross.shared,
             [2, 1, 1],
@@ -8225,8 +8225,9 @@ L_WAIT:
             128,
             &[("p_src", ParamVal::Buf(0))],
             vec![src_bytes],
-        )
-        .expect_err("cross-CTA dst != bar on 1D cp.async.bulk must be rejected");
+        ) else {
+            panic!("cross-CTA dst != bar on 1D cp.async.bulk must be rejected");
+        };
         assert!(err.contains("9.7.8.24.5"), "unexpected error: {err}");
     }
 }

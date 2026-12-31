@@ -23415,37 +23415,41 @@ mod tests {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
         };
+        use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
         let sm = TargetSm::Sm103a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
+        let mk_kp_spec = |dtype: MmaDType, m: u32, n: u32, k: u32, groups: u32, tile_k: u32| {
+            GroupedGemmSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::GroupedGmm,
+                    dtype,
+                    output_dtype: GemmOutputDType::F32,
+                    m,
+                    n,
+                    k,
+                    groups,
+                    persistent: true,
+                    uses_pdl: false,
+                    requested_tile_m: 128,
+                    requested_tile_n: 128,
+                    requested_tile_k: tile_k,
+                    requested_stages: 2,
+                    requested_splits: 1,
+                    ..base_stage4_req()
+                },
+                b_kn: false,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales::default(),
+                input_tiled_scales: false,
+                round_pre_act: false,
+            }
+        };
         let (m, n, k_half, g) = (160u32, 128u32, 128u32, 4u32);
         let bank_g = 6u32;
         let first_off = 2u32;
         let k = 2 * k_half;
-        let spec = GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::GroupedGmm,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::F32,
-                m,
-                n,
-                k,
-                groups: g,
-                persistent: true,
-                uses_pdl: false,
-                requested_tile_m: 128,
-                requested_tile_n: 128,
-                requested_tile_k: 64,
-                requested_stages: 2,
-                requested_splits: 1,
-                ..base_stage4_req()
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+        let spec = mk_kp_spec(MmaDType::Bf16, m, n, k, g, 64);
         let call = GroupedCall { first: true, k_parted: true, ..GroupedCall::default() };
         let kernel = emit_grouped_gmm_ptx_called(spec, facts, call).expect("k_parted GMM emits cleanly");
         assert_eq!(kernel.formal_abi.tma_expectations.len(), 4);
@@ -23650,31 +23654,7 @@ mod tests {
         // matches exact FP4 dual product including the upper halves.
         let (fm, fn_, fk_half) = (128usize, 128usize, 512usize);
         let fk_total = 2 * fk_half;
-        let fp4_spec = GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
-                kind: GemmKernelKind::GroupedGmm,
-                dtype: MmaDType::NvFp4,
-                output_dtype: GemmOutputDType::F32,
-                m: fm as u32,
-                n: fn_ as u32,
-                k: fk_total as u32,
-                groups: 1,
-                persistent: true,
-                uses_pdl: false,
-                requested_tile_m: 128,
-                requested_tile_n: 128,
-                requested_tile_k: 128,
-                requested_stages: 2,
-                requested_splits: 1,
-                ..base_stage4_req()
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+        let fp4_spec = mk_kp_spec(MmaDType::NvFp4, fm as u32, fn_ as u32, fk_total as u32, 1, 128);
         let fp4_kern = emit_grouped_gmm_ptx_called(
             fp4_spec,
             facts,
@@ -23696,7 +23676,7 @@ mod tests {
             assert!(
                 launch
                     .bindings()
-                    .contains(&crate::codegen::abi::KernelParamBinding::ScalarU32(fk_total as u32)),
+                    .contains(&KernelParamBinding::ScalarU32(fk_total as u32)),
                 "{in_dt:?}: ABI must bind logical p_k={fk_total}"
             );
         }
