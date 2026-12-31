@@ -28,7 +28,7 @@ use crate::codegen::hooks::emit::{
     Run, Site, col_vector_entries, defect, emit_load_col_entry_vec_aligned, emit_side_addr,
     emit_where_preloaded_entries, held_over,
 };
-use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Kind, Program};
+use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Kind, Program, buffer_dtype, side_specs};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
@@ -312,8 +312,7 @@ fn plan_decoded_row_program(
     let rows_ext = Extent::divided(r_arg, r_dim, r_div);
     let cols_ext = Extent::divided(c_arg, c_dim, c_div);
 
-    let mut side_specs = program
-        .side_specs(rows_ext, cols_ext, DimConstraint::AnyPos)
+    let mut side_specs = side_specs(program, rows_ext, cols_ext, DimConstraint::AnyPos)
         .ok_or(RowSpecError::InvalidChainConfig)?;
     side_specs[r_idx].dims[usize::from(r_dim)] = if r_div == 1 {
         DimConstraint::AnyPos
@@ -361,7 +360,7 @@ fn plan_decoded_row_program(
             RowMapOut::RowSums { count, .. } => DimConstraint::Fixed(u64::from(count)),
         };
         let ret_spec = FormalBufferSpec {
-            dtype_mask: dtype_bit(out.dtype().buffer()),
+            dtype_mask: dtype_bit(buffer_dtype(out.dtype())),
             rank: Some(2),
             dims,
             same_dtype_as_arg: None,

@@ -1054,10 +1054,10 @@ impl CausalBandPartition {
 }
 
 /// Exact balanced head-band partition matching [`emit_causal_tile_outer_remap_banded`]:
-/// caps `num_bands <= floor(kv_groups / min_k)` when `min_band_ctas > 0` and divides `kv_groups`
-/// across `num_bands` into `rem = kv_groups % num_bands` bands of `(q + 1) * cpk` copies and
-/// `num_bands - rem` bands of `q * cpk` copies (`q = kv_groups / num_bands >= min_k`), so every
-/// band satisfies the wave floor without an undersized trailing band.
+/// caps `num_bands <= floor(kv_groups / min_k)` when `min_band_ctas > 0` (`min_k = ceil(min_band_ctas / (cpk * T))`)
+/// and divides `kv_groups` across `num_bands` into `rem = kv_groups % num_bands` bands of `(q + 1) * cpk` copies and
+/// `num_bands - rem` bands of `q * cpk` copies (`q = kv_groups / num_bands >= min_k`), so every band satisfies the
+/// wave floor without an undersized trailing band.
 pub(crate) fn balanced_l2_band_partition(
     params: Option<(u32, u32, u32)>,
     seq: u32,
@@ -1072,7 +1072,9 @@ pub(crate) fn balanced_l2_band_partition(
     let kv_groups = total.div_ceil(cpk).max(1);
     let l2_k = u64::from((max_rows / seq.max(1)).max(1));
     let min_k = if min_band_ctas > 0 {
-        u64::from(min_band_ctas).div_ceil(total_tiles.max(1)).clamp(1, kv_groups)
+        u64::from(min_band_ctas)
+            .div_ceil(cpk.saturating_mul(total_tiles.max(1)))
+            .clamp(1, kv_groups)
     } else {
         1
     };
@@ -1165,10 +1167,19 @@ pub(super) fn emit_causal_tile_outer_remap_banded(
             "max.u32 %r_cg_t2, %r_cg_t2, 1;".into(),
         ]);
         if min_band_ctas > 0 {
-            debug_assert_eq!(cpk, 1, "min_band_ctas expects per-copy banding (cpk == 1)");
+            if cpk == 1 {
+                body.extend([
+                    format!("add.u32 %r_cg_t4, %r_cg_t0, {};", min_band_ctas - 1),
+                    "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t0;".into(),
+                ]);
+            } else {
+                body.extend([
+                    format!("mul.lo.u32 %r_cg_t3, %r_cg_t0, {cpk};"),
+                    format!("add.u32 %r_cg_t4, %r_cg_t3, {};", min_band_ctas - 1),
+                    "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t3;".into(),
+                ]);
+            }
             body.extend([
-                format!("add.u32 %r_cg_t4, %r_cg_t0, {};", min_band_ctas - 1),
-                "div.u32 %r_cg_t4, %r_cg_t4, %r_cg_t0;".into(),
                 "min.u32 %r_cg_t4, %r_cg_t4, %r_cg_y;".into(),
                 "max.u32 %r_cg_t2, %r_cg_t2, %r_cg_t4;".into(),
             ]);
@@ -2040,10 +2051,10 @@ pub(super) fn emit_drop(body: &mut Vec<String>, spec: &AttentionCodegenSpec, slo
     ]);
 }
 
-/// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
-/// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
-/// row, and `%r_sf_kv_last`, the last key.
-pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+/// Materializes only `[span_start, span_end)` (and optional doc-id) row pointers, without key-bit
+/// pointers, so warp-specialized prologues that compute tile counts before role dispatch do not
+/// keep `%rd_sf_bits` / `%r_sf_words` live in non-bitmask warps.
+pub(super) fn emit_span_bound_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     let Some(spans) = spec.surface.spans else {
         return;
     };
@@ -2062,20 +2073,34 @@ pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegen
         at_row(body, "%rd_sf_qids", "ptr_query_ids", "%r_seq_q", 1);
         emit_key_ids_pointer(body, spec);
     }
-    if spans.bits {
-        // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
-        // pass 2^32 at long sequences: the offset is worked in 64 bits.
-        body.push("ld.param.u32 %r_sf_words, [key_words];".into());
-        body.extend([
-            "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
-            "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),
-            "mul.wide.u32 %rd_sf, %r_sf_words, %r_seq_q;".into(),
-            "cvt.u64.u32 %rd_sf_ptr, %r_batch;".into(),
-            "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
-            "shl.b64 %rd_sf, %rd_sf, 2;".into(),
-            "add.u64 %rd_sf_bits, %rd_sf_bits, %rd_sf;".into(),
-        ]);
+}
+
+/// Materializes `%r_sf_words` and `%rd_sf_bits` for `spans.bits` (the key-bitmask word count and
+/// batch-row base pointer).
+pub(super) fn emit_span_bit_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    if !spec.surface.spans.is_some_and(|s| s.bits) {
+        return;
     }
+    // A row's words (`key_words`: `bits.shape[1]`). A batch row's, `words * Sq`,
+    // pass 2^32 at long sequences: the offset is worked in 64 bits.
+    body.push("ld.param.u32 %r_sf_words, [key_words];".into());
+    body.extend([
+        "ld.param.u64 %rd_sf_bits, [ptr_key_bits];".into(),
+        "cvta.to.global.u64 %rd_sf_bits, %rd_sf_bits;".into(),
+        "mul.wide.u32 %rd_sf, %r_sf_words, %r_seq_q;".into(),
+        "cvt.u64.u32 %rd_sf_ptr, %r_batch;".into(),
+        "mul.lo.u64 %rd_sf, %rd_sf, %rd_sf_ptr;".into(),
+        "shl.b64 %rd_sf, %rd_sf, 2;".into(),
+        "add.u64 %rd_sf_bits, %rd_sf_bits, %rd_sf;".into(),
+    ]);
+}
+
+/// Emits the pointers that the spans read, at batch row `%r_batch`: `%rd_sf_start` and `%rd_sf_end` at its first query,
+/// `%rd_sf_qids` and `%rd_sf_kids` at its first query and key, `%rd_sf_bits` at its first word; `%r_sf_words` words a
+/// row, and `%r_sf_kv_last`, the last key.
+pub(super) fn emit_span_pointers(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    emit_span_bound_pointers(body, spec);
+    emit_span_bit_pointers(body, spec);
 }
 
 /// Materializes `%rd_sf_kids` (batch row's `ptr_key_ids`) and `%r_sf_kv_last` (`%r_seq_kv - 1`),
