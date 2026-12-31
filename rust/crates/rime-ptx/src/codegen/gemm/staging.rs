@@ -2982,6 +2982,7 @@ mod tests {
                         rows: "%r_M",
                         group: None,
                         accurate: false,
+                        routed_rows: false,
                     };
                     staging.add_k_minor("%rd_op", source, rows, at, swizzle, "A", Some(read));
                     let got = stage(&staging, step, 0, size, &bytes, &gathered);
@@ -3100,6 +3101,7 @@ mod tests {
                     rows: "%r_M",
                     group: None,
                     accurate: false,
+                    routed_rows: false,
                 };
                 staging.add_k_minor("%rd_op", direct, rows, at, swizzle, "B", Some(read));
                 if packing == window && tile_k == 128 && rows == 64 && step == 0 {
@@ -3165,6 +3167,7 @@ mod tests {
                 rows: "%r_M",
                 group: None,
                 accurate: false,
+                routed_rows: false,
             };
             let held = read.hooked.held(Run { along: Coordinate::Col, length: 8 });
             let scaled = scaled_e2m1(&prog, interleaved, &held, true).expect("interleaved scaled e2m1");

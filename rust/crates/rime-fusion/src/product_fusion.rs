@@ -4209,11 +4209,6 @@ fn try_fuse_grouped_tgmm(
     let bare_out_dtype = validate_explicit_output_dtype(common.explicit_output_dtype, out_sh.dtype)?;
     let (read_a_owned, read_b_owned, mma_dtype) =
         resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
-    if launch_opts.routed_prologue_a
-        && (gather_mode != GemmGatherMode::GatheredRows || read_a_owned.is_none())
-    {
-        return None;
-    }
 
     let is_bs_in = matches!(
         scale_mode,
