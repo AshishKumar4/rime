@@ -6891,16 +6891,8 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     let pk_stages = spec.stages;
     let PairedKeys64SmemLayout {
         hdr: KfHeaderLayout {
-            q_full_off,
-            q_empty_off,
-            q_col_full_off,
-            q_col_empty_off,
-            stats_full_off,
-            stats_empty_off,
-            tmem_slot_off,
-            slots_off,
-            stats_off,
-            ..
+            q_full_off, q_empty_off, q_col_full_off, q_col_empty_off,
+            stats_full_off, stats_empty_off, tmem_slot_off, slots_off, stats_off, ..
         },
         k_off, v_off, p_t_off, q_slots_off, q_col_slots_off, q_row_bytes, half_stage_bytes, ..
     } = paired_keys64_smem_layout(head_cols, value_cols, pk_stages, max_smem_bytes)
