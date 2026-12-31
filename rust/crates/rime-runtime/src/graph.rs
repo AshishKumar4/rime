@@ -1155,13 +1155,10 @@ impl Graph {
         Ok(())
     }
 
-    /// Step 1 of compilation: validates device, computes placement & collective schedule, and
-    /// inspects worst-case control without allocating workspace (so SPMD ranks can pre-agree
-    /// whether any rank may require private hosted workspace before storage allocation).
-    fn plan_step(
-        gpu: &Gpu,
-        mut step: Step,
-    ) -> Result<(Vec<Slot>, Frame, StepPlan, Schedule, bool), RuntimeError> {
+    /// Step 1 of compilation: validates device, computes placement & collective schedule, checks
+    /// communicator health (so an already-failed communicator fails before the first SPMD exchange),
+    /// and inspects worst-case control without allocating workspace.
+    fn plan_step(gpu: &Gpu, mut step: Step) -> Result<PlannedStep, RuntimeError> {
         let mut placements = step.placement.take().map(Vec::into_iter);
         let (slots, network, frame) = step.finish()?;
         if !of_device(&frame, gpu) {
@@ -1174,8 +1171,17 @@ impl Graph {
             return Err(Violation::Shape.into());
         }
         let schedule = schedule(&plan, &frame, &slots, network)?;
+        let communicators = if !schedule.events.is_empty() {
+            let mut raw = Vec::new();
+            collect_communicators(&frame, &mut raw);
+            let distinct = Communicator::distinct(raw);
+            distinct.iter().try_for_each(Communicator::capture_status)?;
+            distinct
+        } else {
+            Vec::new()
+        };
         let may_host = may_run_on_host(&frame);
-        Ok((slots, frame, plan, schedule, may_host))
+        Ok(PlannedStep { slots, frame, plan, schedule, communicators, may_host })
     }
 
     /// Step 2 of compilation: allocates ordinary/collective workspace (private whenever any rank
@@ -1184,9 +1190,11 @@ impl Graph {
     fn allocate(
         gpu: &Gpu,
         stream: &mut Stream,
-        (slots, frame, plan, collective): (Vec<Slot>, Frame, StepPlan, bool),
+        planned: PlannedStep,
         may_host: bool,
-    ) -> Result<Self, RuntimeError> {
+    ) -> Result<(Self, Schedule), RuntimeError> {
+        let PlannedStep { slots, frame, plan, schedule, communicators, .. } = planned;
+        let collective = !schedule.events.is_empty();
         let context = gpu.context();
 
         let mut buffers = Vec::new();
@@ -1307,13 +1315,10 @@ impl Graph {
             first: Executable::new(context)?,
         };
         prepared.bind(&layout, false)?;
-        let mut communicators = Vec::new();
         if collective {
             // No argument is among their tensors, so all their addresses are known.
             let mut found = Vec::new();
             collectives(&layout, &prepared.frame, &mut found);
-            communicators = Communicator::distinct(found.iter().map(|op| &op.among));
-            communicators.iter().try_for_each(Communicator::capture_status)?;
             if !found.is_empty() {
                 prepared.registrations = Registration::groups(&found, prepared.registered.as_ref())?;
                 prepared.capture = Some(Capture::ready(gpu, found)?);
@@ -1334,7 +1339,7 @@ impl Graph {
             network: collective.then(|| gpu.network().clone()),
             plan: Arc::new(plan),
         };
-        Ok(graph)
+        Ok((graph, schedule))
     }
 
     /// Has NCCL and any captured external calls make their parts, and CUDA all of the graph
@@ -1431,11 +1436,12 @@ impl Graph {
     ) -> Result<Self, RuntimeError> {
         let planned = Self::plan_step(gpu, step);
         let Some(exchange) = exchange else {
-            let (slots, frame, plan, schedule, may_host) = planned?;
-            if !schedule.events.is_empty() {
+            let planned = planned?;
+            if !planned.schedule.events.is_empty() {
                 return Err(RuntimeError::Alone);
             }
-            let mut graph = Self::allocate(gpu, stream, (slots, frame, plan, false), may_host)?;
+            let may_host = planned.may_host;
+            let (mut graph, _) = Self::allocate(gpu, stream, planned, may_host)?;
             graph.complete()?;
             return Ok(graph);
         };
@@ -1444,16 +1450,16 @@ impl Graph {
         // before allocating storage, so every rank agrees on private workspace and cut sync.
         let mine = planned.as_ref().map_or_else(
             |_| Vec::new(),
-            |(_, _, _, schedule, may_host)| {
-                let mut bytes = schedule.to_bytes();
-                bytes.push(u8::from(*may_host));
+            |p| {
+                let mut bytes = p.schedule.to_bytes();
+                bytes.push(u8::from(p.may_host));
                 bytes
             },
         );
         let packets = all_well(exchange, &mine);
-        let (slots, frame, plan, schedule, local_may_host) = planned?;
+        let planned = planned?;
         let packets = packets?;
-        let mut agreed_may_host = local_may_host;
+        let mut agreed_may_host = planned.may_host;
         let schedules: Vec<Schedule> = (packets.iter().enumerate())
             .map(|(rank, bytes)| {
                 let (&host_flag, sched_bytes) = bytes.split_last().ok_or(RuntimeError::Peer { rank })?;
@@ -1467,10 +1473,9 @@ impl Graph {
         rime_graph::agree(&schedules)?;
         // NCCL may wait for the other ranks as soon as it is asked for a collective. Complete all
         // rank-local storage/kernel allocation and confirm every rank succeeded before capture.
-        let collective = !schedule.events.is_empty();
-        let allocated = Self::allocate(gpu, stream, (slots, frame, plan, collective), agreed_may_host);
+        let allocated = Self::allocate(gpu, stream, planned, agreed_may_host);
         let ready = all_well(exchange, if allocated.is_ok() { b"ready" } else { b"" });
-        let mut graph = allocated?;
+        let (mut graph, schedule) = allocated?;
         ready?;
         graph.find_peers(stream, exchange, &schedule, &schedules)?;
         let built = graph.complete();
@@ -1651,6 +1656,32 @@ fn all_well(exchange: Exchange, mine: &[u8]) -> Result<Vec<Vec<u8>>, RuntimeErro
     match theirs.iter().position(Vec::is_empty) {
         Some(rank) => Err(RuntimeError::Peer { rank }),
         None => Ok(theirs),
+    }
+}
+
+/// Pre-allocation planning output produced by [`Graph::plan_step`] before SPMD pre-agreement.
+struct PlannedStep {
+    slots: Vec<Slot>,
+    frame: Frame,
+    plan: StepPlan,
+    schedule: Schedule,
+    communicators: Vec<Communicator>,
+    may_host: bool,
+}
+
+/// Collects every communicator referenced by `Action::Collective` in `frame` and nested bodies.
+fn collect_communicators<'a>(frame: &'a Frame, out: &mut Vec<&'a Communicator>) {
+    for node in &frame.nodes {
+        match &node.action {
+            Action::Collective { among, .. } => out.push(among),
+            Action::Loop { body, .. } => collect_communicators(body, out),
+            Action::Conditional { bodies, .. } => {
+                for body in bodies {
+                    collect_communicators(body, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
 

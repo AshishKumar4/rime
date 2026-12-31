@@ -3557,6 +3557,8 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
             let in_ptr = ctx.inputs[0].expect("ws in ptr");
             let out_ptr = ctx.outputs[0].expect("ws out ptr");
             ws_addr.store(in_ptr, Ordering::SeqCst);
+            // SAFETY: `ev` is a live CUDA event retained inside this closure through graph drop,
+            // and `ctx.stream` is the active capture stream with `CU_EVENT_RECORD_EXTERNAL`.
             let err = unsafe {
                 sys::cuEventRecordWithFlags(
                     ev.cu_event(),
@@ -3565,6 +3567,7 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
                 )
             };
             assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+            // SAFETY: `in_ptr` and `out_ptr` are valid 16-byte device workspace pointers for `ctx.stream`.
             let err = unsafe { sys::cuMemcpyDtoDAsync_v2(out_ptr, in_ptr, 16, ctx.stream) };
             assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
             Ok(())
@@ -3598,6 +3601,8 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     stream.synchronize().unwrap();
     std::thread::scope(|scope| {
         let ha = scope.spawn(|| {
+            // SAFETY: `hosted_a`, `in_a`, and `out_a` are exclusively owned by this thread and
+            // `flag_one` is read-only across both concurrent replays.
             let mut s = unsafe {
                 rime_runtime::Stream::replay_hosted(&queue_a, &mut hosted_a, &[&flag_one, &in_a, &out_a], None, None)
                     .unwrap()
@@ -3605,6 +3610,8 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
             s.synchronize().unwrap();
         });
         let hb = scope.spawn(|| {
+            // SAFETY: `hosted_b`, `in_b`, and `out_b` are exclusively owned by this thread and
+            // `flag_one` is read-only across both concurrent replays.
             let mut s = unsafe {
                 rime_runtime::Stream::replay_hosted(&queue_b, &mut hosted_b, &[&flag_one, &in_b, &out_b], None, None)
                     .unwrap()
