@@ -681,6 +681,10 @@ pub fn build_tiled_fused_program(
             FusedStage { kind: FusedStageKind::Attention { .. }, .. },
             FusedStage { kind: FusedStageKind::Elementwise { hook_program }, .. },
         ] => build_attention_post_program(&name, dag, hook_program, caps)?,
+        [
+            FusedStage { kind: FusedStageKind::Attention { .. }, .. },
+            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
+        ] => build_attention_gemm_program(&name, dag, caps)?,
         _ => {
             return Err(bad_dag(format!(
                 "unsupported TiledFusedDag stage topology ({} stages)",
@@ -688,7 +692,7 @@ pub fn build_tiled_fused_program(
             )));
         }
     };
-    validate_tiled_program(&prog, caps)?;
+    validate_tiled_program(&prog)?;
     Ok(prog)
 }
 
@@ -728,7 +732,7 @@ fn build_gemm_chain_program(
     let out_slot = &dag.outputs[0];
     let out_dt = out_slot.dtype;
 
-    let tm: u64 = if caps.has_tmem && m >= 128 && m.is_multiple_of(128) {
+    let tm: u64 = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) {
         128
     } else if m >= 64 && m.is_multiple_of(64) {
         64
@@ -746,7 +750,7 @@ fn build_gemm_chain_program(
     let threads = 128u32;
 
     let use_tmem_ts = mid_hook.is_none()
-        && caps.has_tmem
+        && caps.max_tmem_columns > 0
         && tm == 128
         && !tb1
         && !tb2
@@ -946,7 +950,7 @@ fn build_row_reduce_gemm_program(
     let bridge = &dag.bridges[0];
     let norm_dt = bridge.handoff_dtype;
     let out_dt = dag.outputs[0].dtype;
-    let tm = if caps.has_tmem && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) };
+    let tm = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) };
     let tn = n.min(64);
     let gx = u32::try_from(m.div_ceil(tm)).map_err(|_| bad_dag("grid X overflow"))?;
     let gy = u32::try_from(n.div_ceil(tn)).map_err(|_| bad_dag("grid Y overflow"))?;
@@ -992,7 +996,6 @@ fn build_row_reduce_gemm_program(
         eps_bits,
         weight_view: gamma_s,
         inv_view: None,
-        weight_offset: false,
     }));
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: norm_dt.byte_size_of(k * tn), role: 0, multicast_mask: 0 });
@@ -1039,7 +1042,7 @@ fn build_gemm_epilogue_program(
     };
     let a_dt = dag.inputs[0].dtype;
     let out_dt = dag.outputs[0].dtype;
-    let tm = if caps.has_tmem && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) } as u32;
+    let tm = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) } as u32;
     let tn = n.min(64) as u32;
     let tk = k.min(64) as u32;
     let mut prog = crate::tile_graph::build_tiled_gemm_program(
@@ -1104,7 +1107,7 @@ fn build_attention_post_program(
         num_kv_heads: u64::from(heads_kv),
         seq_q: q_sh[2],
         seq_kv: k_sh[2],
-        head_dim,
+        head_dim: u64::from(head_dim),
         tile_q: (q_sh[2].min(64)) as u32,
         tile_kv: (k_sh[2].min(64)) as u32,
         io_dtype: dag.inputs[0].dtype,
@@ -1112,8 +1115,8 @@ fn build_attention_post_program(
         scale_bits,
         softcap_bits,
         causal,
-        window_left,
-        window_right,
+        window_left: window_left.map(|w| w as i32),
+        window_right: window_right.map(|w| w as i32),
         bias: None,
         mask: None,
         sinks: SinksKind::None,
@@ -1145,9 +1148,123 @@ fn build_attention_post_program(
     Ok(prog)
 }
 
+/// Lowers `Attention(Q, K^T, V) -> Gemm(O_unnorm @ W_o)` keeping the attention output tile
+/// strictly on-chip in SMEM (`[tq, D]` -> cast to `handoff_dtype` -> `@ W_o[D, N_o] -> Y[tq, N_o]`),
+/// exporting normalized-free or direct `ReduceAdd` when `BridgePlacement::ReduceAcrossGrid`.
+fn build_attention_gemm_program(
+    name: &str,
+    dag: &TiledFusedDag,
+    _caps: &TargetCapabilities,
+) -> Result<TiledProgram, TiledProgramError> {
+    let FusedStageKind::Attention {
+        heads_q: 1, heads_kv: 1, head_dim, value_dim, scale_bits,
+        causal: false, softcap_bits: 0, window_left: None, window_right: None,
+        has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd: false,
+    } = dag.stages[0].kind
+    else {
+        return Err(bad_dag("Attention -> Gemm requires single-head plain Attention stage"));
+    };
+    let FusedStageKind::Gemm { m, n, k, batch: 1, transpose_a: false, transpose_b: tb, .. } =
+        dag.stages[1].kind
+    else {
+        return Err(bad_dag("Attention -> Gemm requires batch=1 non-transposed Gemm stage"));
+    };
+    if head_dim != value_dim || u64::from(head_dim) != k {
+        return Err(bad_dag("Attention -> Gemm requires head_dim == value_dim == Gemm K"));
+    }
+    let bridge = &dag.bridges[0];
+    let q_sh = &dag.inputs[0].shape;
+    let kt_sh = &dag.inputs[1].shape;
+    if q_sh.len() != 2 || kt_sh.len() != 2 || q_sh[0] != m {
+        return Err(bad_dag("Attention -> Gemm expects 2D [Sq, D], [D, Skv], [Skv, D], W_o"));
+    }
+    let seq_q = q_sh[0];
+    let seq_kv = kt_sh[1];
+    let d64 = u64::from(head_dim);
+    let tq = seq_q.min(64) as u32;
+    let tkv = seq_kv.min(64) as u32;
+    let tn = n.min(64) as u32;
+    let io_dt = dag.inputs[0].dtype;
+    let h_dt = bridge.handoff_dtype;
+    let out_dt = dag.outputs[0].dtype;
+
+    let mut prog = crate::tile_graph::build_tiled_flash_attention_masked_program(
+        name, (seq_q, seq_kv, d64), (tq, tkv), io_dt, MemorySpace::Smem, 128,
+        GridRemap::Identity, f32::from_bits(scale_bits), false, false,
+    )?;
+    // Replace the trailing `O_unnorm -> GMEM(3)` copy with on-chip cast -> `O @ W_o -> Y`,
+    // reusing view 3 as `Y[tq, tn]` (`out_dt`) and appending `W_o` GMEM/SMEM + `O_cast`/`Y_s`.
+    let (tq64, tn64) = (u64::from(tq), u64::from(tn));
+    let w_shape = if tb { vec![tn64, d64] } else { vec![d64, tn64] };
+    let w_gshape = if tb { vec![n, d64] } else { vec![d64, n] };
+    let gy = u32::try_from(n.div_ceil(tn64)).map_err(|_| bad_dag("grid Y overflow"))?;
+    prog.schedule.grid[1] = gy;
+    if let Some(o_g) = prog.schedule.views.iter_mut().find(|v| v.id == 3) {
+        o_g.dtype = out_dt;
+        o_g.shape = vec![tq64, tn64];
+    }
+    if let Some(tm_o) = prog.tile_maps.iter_mut().find(|t| t.view_id == 3) {
+        tm_o.global_shape = vec![seq_q, n];
+        tm_o.mappings = vec![
+            TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tq64 },
+            TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+        ];
+    }
+    let w_g = prog.schedule.views.len() as u32;
+    prog.schedule.views.push(TensorView::row_major(w_g, h_dt, w_shape.clone(), &["d", "n"], MemorySpace::Gmem, false));
+    prog.tile_maps.push(ViewTileMap {
+        view_id: w_g,
+        global_shape: w_gshape,
+        mappings: vec![TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Grid(GridAxis::Y), step: tn64 }],
+    });
+    let o_cast_s = prog.schedule.views.len() as u32;
+    prog.schedule.views.push(TensorView::row_major(o_cast_s, h_dt, vec![tq64, d64], &["q", "d"], MemorySpace::Smem, false));
+    let w_s = prog.schedule.views.len() as u32;
+    prog.schedule.views.push(TensorView::row_major(w_s, h_dt, w_shape, &["d", "n"], MemorySpace::Smem, false));
+    let y_s = prog.schedule.views.len() as u32;
+    prog.schedule.views.push(TensorView::row_major(y_s, ScalarDType::F32, vec![tq64, tn64], &["q", "n"], MemorySpace::Smem, false));
+
+    // Remove the last 3 copies (`acc_s -> 3`, `m_s -> 4`, `l_s -> 5`), keep `m_s -> 4` & `l_s -> 5`
+    // only if exported, otherwise keep all 3 slots matching `build_tiled_flash_attention_masked_program`.
+    let copy_o_idx = prog.schedule.ops.iter().position(|o| matches!(o, ScheduleOp::AsyncCopy { src: 13, dst: 3, .. }))
+        .ok_or_else(|| bad_dag("missing attention O drain op"))?;
+    prog.schedule.ops.remove(copy_o_idx);
+    prog.op_attachments = prog.op_attachments.into_iter()
+        .map(|(k, v)| (if k > copy_o_idx { k - 1 } else { k }, v))
+        .collect();
+    prog.schedule.ops.push(ScheduleOp::elementwise(vec![13], o_cast_s, 0));
+    prog.schedule.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+    prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: h_dt.byte_size_of(d64 * tn64), role: 0, multicast_mask: 0 });
+    let p_idx = prog.schedule.ops.len();
+    prog.schedule.ops.push(ScheduleOp::Product { lhs: o_cast_s, rhs: w_s, acc: y_s, m: tq, n: tn, k: head_dim, cta_group: 1, role: 0 });
+    if tb {
+        prog.op_attachments.insert(p_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+    }
+    let y_copy = prog.schedule.ops.len();
+    prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: y_s, dst: 3, ring: None, slot: 0, bytes: ScalarDType::F32.byte_size_of(tq64 * tn64), role: 0, multicast_mask: 0 });
+    if bridge.placement == BridgePlacement::ReduceAcrossGrid {
+        prog.op_attachments.insert(y_copy, TileOpAttachment::Drain(DrainMode::ReduceAdd));
+    }
+    Ok(prog)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_caps(has_tmem: bool) -> TargetCapabilities {
+        TargetCapabilities {
+            max_smem_bytes: 232_448,
+            max_tmem_columns: if has_tmem { 512 } else { 0 },
+            max_cluster_ctas: 2,
+            max_threads_per_block: 1024,
+            max_regs_per_thread: 255,
+            max_sm_registers: 65_536,
+            register_step: 8,
+            supports_tma: true,
+            supports_cta_group_2: has_tmem,
+        }
+    }
 
     #[test]
     fn tiled_fused_dag_codec_and_builders_roundtrip_and_certify() {
@@ -1205,11 +1322,11 @@ mod tests {
         assert_eq!(dag, decoded);
         assert_eq!(bytes, decoded.encode());
 
-        let b300 = TargetCapabilities::nvidia_blackwell_b200();
+        let b300 = test_caps(true);
         let prog_bw = build_tiled_fused_program("fused_mlp_bw", &dag, &b300).unwrap();
         assert!(prog_bw.schedule.views.iter().any(|v| v.space == MemorySpace::Tmem));
 
-        let h100 = TargetCapabilities::nvidia_hopper_h100();
+        let h100 = test_caps(false);
         let prog_hp = build_tiled_fused_program("fused_mlp_hp", &dag, &h100).unwrap();
         assert!(prog_hp.schedule.views.iter().all(|v| v.space != MemorySpace::Tmem));
     }

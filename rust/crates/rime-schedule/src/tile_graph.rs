@@ -451,6 +451,14 @@ pub enum TileOpAttachment {
     /// driven by enclosing loop depth `loop_depth` onto a `RingAcquire`/`RingRelease`/`AsyncCopy`/
     /// `BarrierArrive`/`BarrierWait` op without unrolling the loop.
     RingCycle { loop_depth: u8 },
+    /// Requests native hardware TMA (`cp.async.bulk.tensor.{2d,3d,4d}`) on `ScheduleOp::AsyncCopy`,
+    /// binding the GMEM operand as a `FormalParamRole::TmaInput`/`TmaOutput` descriptor with
+    /// derived `FormalTmaExpectation` swizzle matching its SMEM consumer, optionally cycling across
+    /// ring stages via `ring_cycle_depth` (`Some(depth)`).
+    TmaTransfer {
+        ring_cycle_depth: Option<u8>,
+        drain: DrainMode,
+    },
     /// Override drain semantics on `AsyncCopy`, `Product`, `Reduce`, `ScanStep`, or `Elementwise`.
     Drain(DrainMode),
     /// Attach a canonical `rime_ptx::codegen::hooks::Program` expression to `ScheduleOp::Elementwise`.
@@ -516,7 +524,7 @@ impl TiledProgram {
     fn visit_writes(&self, idx: usize, mut write: impl FnMut(BufferId, DrainMode)) {
         let attachment = self.op_attachments.get(&idx);
         let mode = match attachment {
-            Some(TileOpAttachment::Drain(mode)) => *mode,
+            Some(TileOpAttachment::Drain(mode)) | Some(TileOpAttachment::TmaTransfer { drain: mode, .. }) => *mode,
             _ => DrainMode::Store,
         };
         match self.schedule.ops[idx] {
@@ -901,9 +909,11 @@ pub fn validate_tiled_program_with_access_plan(
     // Collect maximum loop depth and maximum trip count at each nesting depth.
     let mut loop_max_trips: Vec<u64> = Vec::new();
     let mut cur_depth = 0usize;
+    let mut op_loop_depth = Vec::with_capacity(sched.ops.len());
     for op in &sched.ops {
         match op {
             ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                op_loop_depth.push(cur_depth);
                 if cur_depth == loop_max_trips.len() {
                     loop_max_trips.push(*trip_count_hint);
                 } else {
@@ -913,8 +923,11 @@ pub fn validate_tiled_program_with_access_plan(
             }
             ScheduleOp::LoopEnd { .. } => {
                 cur_depth = cur_depth.saturating_sub(1);
+                op_loop_depth.push(cur_depth);
             }
-            _ => {}
+            _ => {
+                op_loop_depth.push(cur_depth);
+            }
         }
     }
     let max_loop_depth = loop_max_trips.len();
@@ -1432,6 +1445,106 @@ pub fn validate_tiled_program_with_access_plan(
                         op_idx: *op_idx,
                         detail: "Product attachment requires ScheduleOp::Product".into(),
                     });
+                }
+            }
+            TileOpAttachment::RingCycle { loop_depth } => {
+                let valid_op = matches!(
+                    op,
+                    ScheduleOp::RingAcquire { .. }
+                        | ScheduleOp::RingRelease { .. }
+                        | ScheduleOp::AsyncCopy { ring: Some(_), .. }
+                        | ScheduleOp::BarrierArrive { .. }
+                        | ScheduleOp::BarrierWait { .. }
+                );
+                if !valid_op {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RingCycle attachment requires RingAcquire/RingRelease/ring AsyncCopy/Barrier op".into(),
+                    });
+                }
+                if usize::from(*loop_depth) >= op_loop_depth[*op_idx] {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "RingCycle loop_depth {loop_depth} requires enclosing loop depth > {loop_depth} (got {})",
+                            op_loop_depth[*op_idx]
+                        ),
+                    });
+                }
+            }
+            TileOpAttachment::TmaTransfer { ring_cycle_depth, drain } => {
+                let ScheduleOp::AsyncCopy { src, dst, ring, .. } = *op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "TmaTransfer attachment requires ScheduleOp::AsyncCopy".into(),
+                    });
+                };
+                if let Some(d) = *ring_cycle_depth {
+                    if ring.is_none() || usize::from(d) >= op_loop_depth[*op_idx] {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!(
+                                "TmaTransfer ring_cycle_depth {d} requires ring copy inside enclosing loop depth > {d}"
+                            ),
+                        });
+                    }
+                }
+                let (Some(sv), Some(dv)) = (
+                    sched.views.iter().find(|v| v.id == src),
+                    sched.views.iter().find(|v| v.id == dst),
+                ) else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "TmaTransfer references unknown view".into(),
+                    });
+                };
+                match (sv.space, dv.space) {
+                    (MemorySpace::Gmem, MemorySpace::Smem) => {
+                        if *drain != DrainMode::Store {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "TmaTransfer GMEM->SMEM load requires DrainMode::Store".into(),
+                            });
+                        }
+                        let Some(rid) = ring else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "TmaTransfer GMEM->SMEM load requires a ring with track_tx_bytes barrier".into(),
+                            });
+                        };
+                        let ok_bar = sched.rings.iter().find(|r| r.id == rid).is_some_and(|r| {
+                            sched.barriers.iter().any(|b| b.id == r.full_barrier && b.track_tx_bytes)
+                        });
+                        if !ok_bar {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TmaTransfer ring {rid} full_barrier must have track_tx_bytes=true"),
+                            });
+                        }
+                    }
+                    (MemorySpace::Smem, MemorySpace::Gmem) => {
+                        if ring.is_some() || *drain == DrainMode::ReleaseBeforeStore {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "TmaTransfer SMEM->GMEM store requires ring=None and Store|ReduceAdd".into(),
+                            });
+                        }
+                        if *drain == DrainMode::ReduceAdd {
+                            if !dv.is_output || dv.dtype != crate::ir::ScalarDType::F32 {
+                                return Err(TiledProgramError::InvalidAttachment {
+                                    op_idx: *op_idx,
+                                    detail: format!("TmaTransfer ReduceAdd requires GMEM F32 output view {dst}"),
+                                });
+                            }
+                            reduce_add_outputs.insert(dst);
+                        }
+                    }
+                    _ => {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "TmaTransfer requires GMEM<->SMEM copy".into(),
+                        });
+                    }
                 }
             }
             TileOpAttachment::Drain(mode) => {
@@ -3584,6 +3697,160 @@ fn push_bhsd_kv_copies(
             push_copy(ops, views, g, s);
         }
     }
+}
+
+/// Builds a warp-specialized, multi-stage rolling TMA + `RingCycle` + `ProductAccum(defer_wait)`
+/// GEMM [`TiledProgram`] (`C[M,N] = A[M,K] @ B[K,N]`):
+/// - Role 0 (`128t`, `setmaxnreg.dec 40`): TMA producer cycling `stages` SMEM slots via `RingCycle`
+///   with `TmaTransfer` loads (`FormalParamRole::TmaInput` + derived `FormalTmaExpectation` swizzle).
+/// - Role 1 (`128t`, `setmaxnreg.inc 232`): Tensor-core consumer cycling the same `stages` ring,
+///   accumulating in-place across all K tiles in Blackwell TMEM (`use_tmem=true`, drained via
+///   `ReleaseBeforeStore`) or Hopper WGMMA registers (`use_tmem=false`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_tiled_pipelined_gemm_program(
+    name: impl Into<String>,
+    (m, n, k): (u64, u64, u64),
+    (tile_m, tile_n, tile_k): (u32, u32, u32),
+    io_dtype: crate::ir::ScalarDType,
+    stages: u32,
+    use_tmem: bool,
+    transpose_b: bool,
+    grid_remap: GridRemap,
+) -> Result<TiledProgram, TiledProgramError> {
+    let (tm64, tn64, tk64) = (u64::from(tile_m), u64::from(tile_n), u64::from(tile_k));
+    if m == 0 || n == 0 || k == 0 || tm64 == 0 || tn64 == 0 || tk64 == 0 || stages == 0 {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "pipelined GEMM dimensions, tiles, and stages must be positive".into(),
+        });
+    }
+    let gx = row_grid(m, tm64)?;
+    let gy = row_grid(n, tn64)?;
+    let k_tiles = k.div_ceil(tk64);
+    let a_bytes = io_dtype.byte_size_of(tm64 * tk64);
+    let b_bytes = io_dtype.byte_size_of(tk64 * tn64);
+    let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
+    let c_bytes = ScalarDType::F32.byte_size_of(tm64 * tn64);
+    let b_shape = if transpose_b { vec![tn64, tk64] } else { vec![tk64, tn64] };
+    let b_gshape = if transpose_b { vec![n, k] } else { vec![k, n] };
+
+    let mut views = vec![
+        TensorView::row_major(0, io_dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Gmem, false),
+        TensorView::row_major(1, io_dtype, b_shape.clone(), &["k", "n"], MemorySpace::Gmem, false),
+        TensorView::row_major(2, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(3, io_dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Smem, false),
+        TensorView::row_major(4, io_dtype, b_shape, &["k", "n"], MemorySpace::Smem, false),
+    ];
+    let acc_space = if use_tmem { MemorySpace::Tmem } else { MemorySpace::Smem };
+    let acc_id = 5u32;
+    views.push(TensorView::row_major(acc_id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], acc_space, false));
+
+    let mut ops = vec![
+        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+    ];
+    if use_tmem {
+        let tmem_cols = crate::plan::checked_tmem_alloc_ncols(tile_n)
+            .map_err(|e| TiledProgramError::InvalidGridRemap(e.into()))?;
+        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
+    }
+    let mut atts = BTreeMap::new();
+    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
+    let mut push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
+        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
+        ops.push(op);
+    };
+    push_cycled(&mut ops, &mut atts, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut atts, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
+    atts.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    atts.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
+    push_cycled(&mut ops, &mut atts, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
+
+    push_cycled(&mut ops, &mut atts, ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
+    push_cycled(&mut ops, &mut atts, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 });
+    atts.insert(ops.len(), TileOpAttachment::ProductAccum {
+        transpose_lhs: false,
+        transpose_rhs: transpose_b,
+        accumulate_after_first: true,
+        defer_wait: true,
+    });
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: acc_id, m: tile_m, n: tile_n, k: tile_k, cta_group: 1, role: 1 });
+    push_cycled(&mut ops, &mut atts, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
+    push_cycled(&mut ops, &mut atts, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    push_cycled(&mut ops, &mut atts, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
+
+    if use_tmem {
+        atts.insert(ops.len(), TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+    }
+    ops.push(ScheduleOp::AsyncCopy { src: acc_id, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
+    if use_tmem {
+        let tmem_cols = crate::plan::checked_tmem_alloc_ncols(tile_n)
+            .map_err(|e| TiledProgramError::InvalidGridRemap(e.into()))?;
+        ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
+    }
+
+    let sched = KernelSchedule {
+        name: name.into(),
+        family: KernelFamily::Gemm,
+        variant: LaunchVariant::Main,
+        precision: crate::ir::PrecisionMode::FastDefault,
+        grid: [gx, gy, 1],
+        block: [256, 1, 1],
+        cluster: [1, 1, 1],
+        cta_group: 1,
+        roles: vec![
+            crate::ir::RoleSpec { id: 0, kind: crate::ir::RoleKind::Producer, threads: 128, reg_target: Some(40) },
+            crate::ir::RoleSpec { id: 1, kind: crate::ir::RoleKind::Consumer, threads: 128, reg_target: Some(232) },
+        ],
+        views,
+        barriers: vec![
+            crate::ir::BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+            crate::ir::BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+        ],
+        rings: vec![crate::ir::RingSpec {
+            id: 0,
+            space: MemorySpace::Smem,
+            stages,
+            bytes_per_stage: stage_bytes,
+            full_barrier: 0,
+            empty_barrier: 1,
+            producer_role: 0,
+            consumer_role: 1,
+        }],
+        ops,
+    };
+    let tile_maps = vec![
+        ViewTileMap {
+            view_id: 0,
+            global_shape: vec![m, k],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+            ],
+        },
+        ViewTileMap {
+            view_id: 1,
+            global_shape: b_gshape,
+            mappings: vec![
+                TileDimMap { axis: usize::from(transpose_b), source: TileIndexSource::Loop(0), step: tk64 },
+                TileDimMap { axis: usize::from(!transpose_b), source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+            ],
+        },
+        ViewTileMap {
+            view_id: 2,
+            global_shape: vec![m, n],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+            ],
+        },
+    ];
+    let prog = TiledProgram { schedule: sched, grid_remap, tile_maps, op_attachments: atts };
+    validate_tiled_program(&prog)?;
+    Ok(prog)
 }
 
 /// Builds a full 12-point BHSD FlashAttention forward [`TiledProgram`] (`[B, Hq, Sq, D]` `Q`,

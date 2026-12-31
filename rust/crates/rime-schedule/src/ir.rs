@@ -978,6 +978,10 @@ pub fn validate_schedule_op_contracts_with_attachments(
         if matches!(
             att,
             crate::tile_graph::TileOpAttachment::Drain(crate::tile_graph::DrainMode::ReduceAdd)
+                | crate::tile_graph::TileOpAttachment::TmaTransfer {
+                    drain: crate::tile_graph::DrainMode::ReduceAdd,
+                    ..
+                }
         ) && let Some(op) = schedule.ops.get(op_idx)
         {
             match *op {
