@@ -1109,16 +1109,31 @@ mod tests {
     /// raw reference evaluation across negative, in-bounds, sentinel, and out-of-bounds indices.
     #[test]
     fn stage6_recognizes_and_runs_gather_row_with_exact_parity() {
-        let mlir = r#""builtin.module"() ({
-          "func.func"() <{sym_name = "main", function_type = (tensor<16x64xbf16>, tensor<4x8xi32>, tensor<4x8xf32>) -> tensor<4x64xbf16>}> ({
+        let reduce_tail = |src_var: &str| {
+            format!(
+                r#"%init = "stablehlo.constant"() <{{value = dense<0.0> : tensor<f32>}}> : () -> tensor<f32>
+            %sum = "stablehlo.reduce"({src_var}, %init) <{{dimensions = array<i64: 1>}}> ({{
+            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+              %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+              "stablehlo.return"(%s) : (tensor<f32>) -> ()
+            }}) : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
+            %out = "stablehlo.convert"(%sum) : (tensor<4x64xf32>) -> tensor<4x64xbf16>
+            "func.return"(%out) : (tensor<4x64xbf16>) -> ()
+          }}) : () -> ()
+        }}) : () -> ()"#
+            )
+        };
+        let mlir = format!(
+            r#""builtin.module"() ({{
+          "func.func"() <{{sym_name = "main", function_type = (tensor<16x64xbf16>, tensor<4x8xi32>, tensor<4x8xf32>) -> tensor<4x64xbf16>}}> ({{
           ^bb0(%rows: tensor<16x64xbf16>, %idx: tensor<4x8xi32>, %w: tensor<4x8xf32>):
-            %z_i = "stablehlo.constant"() <{value = dense<0> : tensor<4x8xi32>}> : () -> tensor<4x8xi32>
-            %n_i = "stablehlo.constant"() <{value = dense<16> : tensor<4x8xi32>}> : () -> tensor<4x8xi32>
-            %ge0 = "stablehlo.compare"(%idx, %z_i) <{comparison_direction = #stablehlo<comparison_direction GE>, compare_type = #stablehlo<comparison_type SIGNED>}> : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi1>
-            %lt16 = "stablehlo.compare"(%idx, %n_i) <{comparison_direction = #stablehlo<comparison_direction LT>, compare_type = #stablehlo<comparison_type SIGNED>}> : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi1>
+            %z_i = "stablehlo.constant"() <{{value = dense<0> : tensor<4x8xi32>}}> : () -> tensor<4x8xi32>
+            %n_i = "stablehlo.constant"() <{{value = dense<16> : tensor<4x8xi32>}}> : () -> tensor<4x8xi32>
+            %ge0 = "stablehlo.compare"(%idx, %z_i) <{{comparison_direction = #stablehlo<comparison_direction GE>, compare_type = #stablehlo<comparison_type SIGNED>}}> : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi1>
+            %lt16 = "stablehlo.compare"(%idx, %n_i) <{{comparison_direction = #stablehlo<comparison_direction LT>, compare_type = #stablehlo<comparison_type SIGNED>}}> : (tensor<4x8xi32>, tensor<4x8xi32>) -> tensor<4x8xi1>
             %ok = "stablehlo.and"(%ge0, %lt16) : (tensor<4x8xi1>, tensor<4x8xi1>) -> tensor<4x8xi1>
-            %ok_b = "stablehlo.broadcast_in_dim"(%ok) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xi1>) -> tensor<4x8x64xi1>
-            %g = "stablehlo.gather"(%rows, %idx) <{
+            %ok_b = "stablehlo.broadcast_in_dim"(%ok) <{{broadcast_dimensions = array<i64: 0, 1>}}> : (tensor<4x8xi1>) -> tensor<4x8x64xi1>
+            %g = "stablehlo.gather"(%rows, %idx) <{{
               dimension_numbers = #stablehlo.gather<
                 offset_dims = [2],
                 collapsed_slice_dims = [0],
@@ -1126,22 +1141,15 @@ mod tests {
                 index_vector_dim = 2
               >,
               slice_sizes = array<i64: 1, 64>
-            }> : (tensor<16x64xbf16>, tensor<4x8xi32>) -> tensor<4x8x64xbf16>
+            }}> : (tensor<16x64xbf16>, tensor<4x8xi32>) -> tensor<4x8x64xbf16>
             %gf = "stablehlo.convert"(%g) : (tensor<4x8x64xbf16>) -> tensor<4x8x64xf32>
-            %wb = "stablehlo.broadcast_in_dim"(%w) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
+            %wb = "stablehlo.broadcast_in_dim"(%w) <{{broadcast_dimensions = array<i64: 0, 1>}}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
             %prod = "stablehlo.multiply"(%gf, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
-            %z_f = "stablehlo.constant"() <{value = dense<0.0> : tensor<4x8x64xf32>}> : () -> tensor<4x8x64xf32>
+            %z_f = "stablehlo.constant"() <{{value = dense<0.0> : tensor<4x8x64xf32>}}> : () -> tensor<4x8x64xf32>
             %masked = "stablehlo.select"(%ok_b, %prod, %z_f) : (tensor<4x8x64xi1>, tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
-            %init = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-            %sum = "stablehlo.reduce"(%masked, %init) <{dimensions = array<i64: 1>}> ({
-            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-              %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-              "stablehlo.return"(%s) : (tensor<f32>) -> ()
-            }) : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
-            %out = "stablehlo.convert"(%sum) : (tensor<4x64xf32>) -> tensor<4x64xbf16>
-            "func.return"(%out) : (tensor<4x64xbf16>) -> ()
-          }) : () -> ()
-        }) : () -> ()"#;
+            {}"#,
+            reduce_tail("%masked")
+        );
         let mut prog = Program::read(mlir.as_bytes()).expect("read gather_row mlir");
         super::recognize(&mut prog, &B200, false).expect("stage6 recognize gather_row");
         let main = prog.main().body;
@@ -1225,15 +1233,16 @@ mod tests {
         // `Select(table < 16, Gather, 0)` before `recognize` runs — `recognize` must look through
         // the row-preserving `[32, 64] -> [4, 8, 64]` `Reshape` around `Select` and still emit
         // `rime.gather_row` with exact bit-for-bit parity.
-        let form_b_mlir = r#"module @moe_form_b_composed {
-          "func.func"() <{function_type = (tensor<16x64xbf16>, tensor<32xi32>, tensor<16xf32>) -> tensor<4x64xbf16>, sym_name = "main"}> ({
+        let form_b_mlir = format!(
+            r#""builtin.module"() ({{
+          "func.func"() <{{sym_name = "main", function_type = (tensor<16x64xbf16>, tensor<32xi32>, tensor<16xf32>) -> tensor<4x64xbf16>}}> ({{
           ^bb0(%rows: tensor<16x64xbf16>, %raw_idx: tensor<32xi32>, %w_src: tensor<16xf32>):
-            %c0 = "stablehlo.constant"() <{value = dense<0> : tensor<32xi32>}> : () -> tensor<32xi32>
-            %c16 = "stablehlo.constant"() <{value = dense<16> : tensor<32xi32>}> : () -> tensor<32xi32>
+            %c0 = "stablehlo.constant"() <{{value = dense<0> : tensor<32xi32>}}> : () -> tensor<32xi32>
+            %c16 = "stablehlo.constant"() <{{value = dense<16> : tensor<32xi32>}}> : () -> tensor<32xi32>
             %table = "stablehlo.clamp"(%c0, %raw_idx, %c16) : (tensor<32xi32>, tensor<32xi32>, tensor<32xi32>) -> tensor<32xi32>
-            %z_row = "stablehlo.constant"() <{value = dense<0.0> : tensor<1x64xbf16>}> : () -> tensor<1x64xbf16>
-            %rows_pad = "stablehlo.concatenate"(%rows, %z_row) <{dimension = 0 : i64}> : (tensor<16x64xbf16>, tensor<1x64xbf16>) -> tensor<17x64xbf16>
-            %g_flat = "stablehlo.gather"(%rows_pad, %table) <{
+            %z_row = "stablehlo.constant"() <{{value = dense<0.0> : tensor<1x64xbf16>}}> : () -> tensor<1x64xbf16>
+            %rows_pad = "stablehlo.concatenate"(%rows, %z_row) <{{dimension = 0 : i64}}> : (tensor<16x64xbf16>, tensor<1x64xbf16>) -> tensor<17x64xbf16>
+            %g_flat = "stablehlo.gather"(%rows_pad, %table) <{{
               dimension_numbers = #stablehlo.gather<
                 offset_dims = [1],
                 collapsed_slice_dims = [0],
@@ -1241,12 +1250,12 @@ mod tests {
                 index_vector_dim = 1
               >,
               slice_sizes = array<i64: 1, 64>
-            }> : (tensor<17x64xbf16>, tensor<32xi32>) -> tensor<32x64xbf16>
+            }}> : (tensor<17x64xbf16>, tensor<32xi32>) -> tensor<32x64xbf16>
             %g_3d = "stablehlo.reshape"(%g_flat) : (tensor<32x64xbf16>) -> tensor<4x8x64xbf16>
             %gf = "stablehlo.convert"(%g_3d) : (tensor<4x8x64xbf16>) -> tensor<4x8x64xf32>
-            %z_w = "stablehlo.constant"() <{value = dense<0.0> : tensor<1xf32>}> : () -> tensor<1xf32>
-            %w_pad = "stablehlo.concatenate"(%w_src, %z_w) <{dimension = 0 : i64}> : (tensor<16xf32>, tensor<1xf32>) -> tensor<17xf32>
-            %w_flat = "stablehlo.gather"(%w_pad, %table) <{
+            %z_w = "stablehlo.constant"() <{{value = dense<0.0> : tensor<1xf32>}}> : () -> tensor<1xf32>
+            %w_pad = "stablehlo.concatenate"(%w_src, %z_w) <{{dimension = 0 : i64}}> : (tensor<16xf32>, tensor<1xf32>) -> tensor<17xf32>
+            %w_flat = "stablehlo.gather"(%w_pad, %table) <{{
               dimension_numbers = #stablehlo.gather<
                 offset_dims = [],
                 collapsed_slice_dims = [0],
@@ -1254,20 +1263,13 @@ mod tests {
                 index_vector_dim = 1
               >,
               slice_sizes = array<i64: 1>
-            }> : (tensor<17xf32>, tensor<32xi32>) -> tensor<32xf32>
+            }}> : (tensor<17xf32>, tensor<32xi32>) -> tensor<32xf32>
             %w_2d = "stablehlo.reshape"(%w_flat) : (tensor<32xf32>) -> tensor<4x8xf32>
-            %wb = "stablehlo.broadcast_in_dim"(%w_2d) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
+            %wb = "stablehlo.broadcast_in_dim"(%w_2d) <{{broadcast_dimensions = array<i64: 0, 1>}}> : (tensor<4x8xf32>) -> tensor<4x8x64xf32>
             %prod = "stablehlo.multiply"(%gf, %wb) : (tensor<4x8x64xf32>, tensor<4x8x64xf32>) -> tensor<4x8x64xf32>
-            %init = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-            %sum = "stablehlo.reduce"(%prod, %init) <{dimensions = array<i64: 1>}> ({
-            ^bb0(%a: tensor<f32>, %b: tensor<f32>):
-              %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-              "stablehlo.return"(%s) : (tensor<f32>) -> ()
-            }) : (tensor<4x8x64xf32>, tensor<f32>) -> tensor<4x64xf32>
-            %out = "stablehlo.convert"(%sum) : (tensor<4x64xf32>) -> tensor<4x64xbf16>
-            "func.return"(%out) : (tensor<4x64xbf16>) -> ()
-          }) : () -> ()
-        }) : () -> ()"#;
+            {}"#,
+            reduce_tail("%prod")
+        );
         let mut fb_prog = Program::read(form_b_mlir.as_bytes()).expect("read form B mlir");
         crate::simplify::simplify(&mut fb_prog).expect("simplify form B before recognize");
         assert!(

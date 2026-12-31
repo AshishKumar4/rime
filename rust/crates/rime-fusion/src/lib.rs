@@ -326,6 +326,7 @@ enum VirtNodeOrigin {
     Original(NodeId),
     Replacement(usize),
     VirtualAdapter,
+    LockedTile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -349,6 +350,7 @@ struct MaterializedGraph {
 fn materialize_graph(
     base_graph: &Graph,
     committed: &[CommittedRep],
+    locked_tile_reps: &[Replacement],
     base_dag: &ContractedDag,
 ) -> Option<MaterializedGraph> {
     let mut graph = Graph::default();
@@ -377,6 +379,34 @@ fn materialize_graph(
                 }
             }
             DagVertex::Super(rep_idx) => {
+                if rep_idx >= committed.len() {
+                    let tile_rep = locked_tile_reps.get(rep_idx - committed.len())?;
+                    let mut operands = Vec::with_capacity(tile_rep.operands.len());
+                    for slot in &tile_rep.operands {
+                        let orig_v = slot.value?;
+                        operands.push(base_to_virt[orig_v.0 as usize]?);
+                    }
+                    let res_shapes: Vec<crate::ir::Shape> = tile_rep
+                        .results
+                        .iter()
+                        .map(|s| crate::ir::Shape::new(s.dtype, s.composite_dims.clone()))
+                        .collect();
+                    let (_, vres) = graph.push_node(
+                        crate::ir::Op::Opaque { opcode: "rime.locked_tile_loop".into() },
+                        operands,
+                        res_shapes,
+                    );
+                    node_origins.push(VirtNodeOrigin::LockedTile);
+                    for (slot, virt_r) in tile_rep.results.iter().zip(vres) {
+                        if let Some(orig_v) = slot.value {
+                            set_val_origin(&mut val_origins, virt_r, VirtValOrigin::Base(orig_v));
+                            base_to_virt[orig_v.0 as usize] = Some(virt_r);
+                        } else {
+                            set_val_origin(&mut val_origins, virt_r, VirtValOrigin::Synthetic);
+                        }
+                    }
+                    continue;
+                }
                 let cre = &committed[rep_idx];
                 let mut operands = Vec::with_capacity(cre.rep.operands.len());
                 for slot in &cre.rep.operands {
@@ -509,6 +539,7 @@ fn lift_replacement_to_base(
                 }
             }
             VirtNodeOrigin::VirtualAdapter => {}
+            VirtNodeOrigin::LockedTile => return None,
         }
     }
     if base_replaced.is_empty() {
@@ -1692,9 +1723,11 @@ fn compose_templates_to_fixed_point(
         let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
         seen_states.insert(plan_state_key(&current_committed));
         let empty_claimed: HashSet<NodeId> = HashSet::new();
-        while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
+        while let Some(mat) =
+            materialize_graph(graph, &current_committed, locked_tile_reps, &current_base_dag)
+        {
             let virt_index = GraphIndex::build(&mat.graph);
-            let virt_locked: HashSet<NodeId> = if locked_nodes.is_empty() {
+            let virt_locked: HashSet<NodeId> = if locked_nodes.is_empty() && locked_tile_reps.is_empty() {
                 empty_claimed.clone()
             } else {
                 mat.node_origins
@@ -1704,6 +1737,7 @@ fn compose_templates_to_fixed_point(
                         VirtNodeOrigin::Original(orig_nid) if locked_nodes.contains(orig_nid) => {
                             Some(NodeId(vi as u32))
                         }
+                        VirtNodeOrigin::LockedTile => Some(NodeId(vi as u32)),
                         _ => None,
                     })
                     .collect()

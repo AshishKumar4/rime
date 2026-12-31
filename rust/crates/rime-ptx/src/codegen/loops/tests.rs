@@ -7421,8 +7421,9 @@ fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
     let out_no_b0 = numbers::launch(&k3, &hist_args, vec![to_bytes(&init3), to_bytes(&idx_no_b0), to_bytes(&upd3)])
         .expect("emulate untouched-bin-0 histogram");
     assert_eq!(from_bytes(&out_no_b0.buffers[0]), want_no_b0);
-    assert!(
-        out_no_b0.label_hits.len() < out3.label_hits.len(),
+    assert_eq!(
+        out_no_b0.label_hits.values().copied().min(),
+        Some(0),
         "untouched bin 0 must skip its per-CTA commit label entirely: {:?} vs {:?}",
         out_no_b0.label_hits,
         out3.label_hits
