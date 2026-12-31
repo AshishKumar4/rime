@@ -9189,9 +9189,9 @@ mod tests {
     fn tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e() {
         use crate::codegen::tma::TmaSwizzle;
         use rime_schedule::fused_dag::{
-            BridgePlacement, BridgeSpace, FusedBridge, FusedOutputSlot, FusedStage, FusedStageKind,
-            FusedTensorSlot, FusedValueRef, TILED_FUSED_DAG_VERSION, TiledFusedDag,
-            build_tiled_fused_program,
+            BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot,
+            FusedRecurrenceKind, FusedStage, FusedStageKind, FusedTensorSlot, FusedValueRef,
+            TILED_FUSED_DAG_VERSION, TiledFusedDag, build_tiled_fused_program,
         };
         use rime_schedule::tile_graph::{RowReduceMode, build_tiled_pipelined_gemm_program};
 
@@ -9472,6 +9472,74 @@ mod tests {
                 for c in [0usize, 15, 31] {
                     let want: f32 = (0..32).map(|d| o_row[d] * w2[d * 32 + c]).sum();
                     assert!((ag_got[r * 32 + c] - want).abs() < 2e-2, "TiledFusedDag Attn->Gemm ({r},{c}): got {}, want {want}", ag_got[r * 32 + c]);
+                }
+            }
+
+            // (d) `Recurrence(ChunkO) -> Gemm`: multi-chunk causal linear recurrence with stationary `W_o`
+            let rec_dag = mk_dag(
+                vec![
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![16, 8] }, // Q (2 chunks x 8)
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![16, 8] }, // K
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![16, 8] }, // V
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![8, 8] },  // W_o
+                ],
+                vec![16, 8],
+                vec![
+                    FusedStage {
+                        kind: FusedStageKind::Recurrence {
+                            kind: FusedRecurrenceKind::ChunkO,
+                            chunk_size: 8,
+                            heads: 1,
+                            head_dim: 8,
+                            value_dim: 8,
+                            decay_kind: FusedDecayKind::None,
+                            delta_rule: false,
+                        },
+                        operands: vec![
+                            FusedValueRef::ExternalInput(0),
+                            FusedValueRef::ExternalInput(1),
+                            FusedValueRef::ExternalInput(2),
+                        ],
+                        result_dtypes: vec![ScalarDType::Bf16],
+                        result_shapes: vec![vec![16, 8]],
+                    },
+                    mk_gemm(
+                        16, 8, 8,
+                        FusedValueRef::StageOutput { stage: 0, output: 0 },
+                        FusedValueRef::ExternalInput(3),
+                        ScalarDType::F32,
+                    ),
+                ],
+                BridgeSpace::Smem,
+            );
+            let rg_prog = build_tiled_fused_program("fused_rec_gemm", &rec_dag, &caps_h).unwrap();
+            let rg_low = NvidiaPtxLowerer.lower_tiled(&rg_prog, &TargetSm::Sm90a).unwrap();
+            audit_protocol(&rg_low.kernel, &rg_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
+            let qr: Vec<f32> = (0..16 * 8).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+            let kr: Vec<f32> = (0..16 * 8).map(|i| ((i % 7) as f32 - 3.0) * 0.125).collect();
+            let vr: Vec<f32> = (0..16 * 8).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
+            let wr: Vec<f32> = (0..8 * 8).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+            let rg_run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                rg_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
+                rg_prog.schedule.grid, [1; 3], rg_prog.schedule.block[0],
+                rg_low.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
+                vec![bf16_bytes(&qr), bf16_bytes(&kr), bf16_bytes(&vr), bf16_bytes(&wr), vec![0u8; 16 * 8 * 4]],
+            ).unwrap();
+            let rg_got = read_f32s(&rg_run.buffers[4]);
+            let mut h_ref = [0.0f32; 64];
+            for t in 0..16usize {
+                for di in 0..8 {
+                    for dj in 0..8 {
+                        h_ref[di * 8 + dj] += kr[t * 8 + di] * vr[t * 8 + dj];
+                    }
+                }
+                let o_ref: Vec<f32> = (0..8)
+                    .map(|dj| bf16_to_f32(f32_to_bf16((0..8).map(|di| qr[t * 8 + di] * h_ref[di * 8 + dj]).sum())))
+                    .collect();
+                for c in [0usize, 3, 7] {
+                    let want: f32 = (0..8).map(|dj| o_ref[dj] * wr[dj * 8 + c]).sum();
+                    assert!((rg_got[t * 8 + c] - want).abs() < 3e-2, "TiledFusedDag Rec->Gemm ({t},{c}): got {}, want {want}", rg_got[t * 8 + c]);
                 }
             }
         }

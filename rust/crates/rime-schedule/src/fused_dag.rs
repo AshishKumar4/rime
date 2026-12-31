@@ -685,6 +685,10 @@ pub fn build_tiled_fused_program(
             FusedStage { kind: FusedStageKind::Attention { .. }, .. },
             FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
         ] => build_attention_gemm_program(&name, dag, caps)?,
+        [
+            FusedStage { kind: FusedStageKind::Recurrence { .. }, .. },
+            FusedStage { kind: FusedStageKind::Gemm { .. }, .. },
+        ] => build_recurrence_gemm_program(&name, dag, caps)?,
         _ => {
             return Err(bad_dag(format!(
                 "unsupported TiledFusedDag stage topology ({} stages)",
@@ -929,6 +933,34 @@ fn build_gemm_chain_program(
     Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts })
 }
 
+fn push_proj_product_and_drain(
+    ops: &mut Vec<ScheduleOp>,
+    atts: &mut BTreeMap<usize, TileOpAttachment>,
+    (lhs, rhs, acc, out_g): (u32, u32, u32, u32),
+    (m, n, k): (u32, u32, u32),
+    transpose_b: bool,
+    placement: BridgePlacement,
+) {
+    let p_idx = ops.len();
+    ops.push(ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group: 1, role: 0 });
+    if transpose_b {
+        atts.insert(p_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+    }
+    let y_copy = ops.len();
+    ops.push(ScheduleOp::AsyncCopy {
+        src: acc,
+        dst: out_g,
+        ring: None,
+        slot: 0,
+        bytes: ScalarDType::F32.byte_size_of(u64::from(m) * u64::from(n)),
+        role: 0,
+        multicast_mask: 0,
+    });
+    if placement == BridgePlacement::ReduceAcrossGrid {
+        atts.insert(y_copy, TileOpAttachment::Drain(DrainMode::ReduceAdd));
+    }
+}
+
 /// Lowers `RowReduce(RmsNorm) -> Gemm(X_norm[M,K] @ W[K,N])` keeping `X_norm` strictly on-chip.
 fn build_row_reduce_gemm_program(
     name: &str,
@@ -997,16 +1029,9 @@ fn build_row_reduce_gemm_program(
     }));
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: norm_dt.byte_size_of(k * tn), role: 0, multicast_mask: 0 });
-    let prod_op = ops.len();
-    ops.push(ScheduleOp::Product { lhs: xn_s, rhs: w_s, acc: o_s, m: tm as u32, n: tn as u32, k: k as u32, cta_group: 1, role: 0 });
-    if tb {
-        atts.insert(prod_op, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
-    }
-    let drain_op = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: o_s, dst: out_g, ring: None, slot: 0, bytes: ScalarDType::F32.byte_size_of(tm * tn), role: 0, multicast_mask: 0 });
-    if bridge.placement == BridgePlacement::ReduceAcrossGrid {
-        atts.insert(drain_op, TileOpAttachment::Drain(DrainMode::ReduceAdd));
-    }
+    push_proj_product_and_drain(
+        &mut ops, &mut atts, (xn_s, w_s, o_s, out_g), (tm as u32, tn as u32, k as u32), tb, bridge.placement,
+    );
 
     let tile_maps = vec![
         ViewTileMap { view_id: 0, global_shape: vec![m, k], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm }] },
@@ -1254,15 +1279,141 @@ fn build_attention_gemm_program(
     );
     prog.schedule.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: w_g, dst: w_s, ring: None, slot: 0, bytes: h_dt.byte_size_of(d64 * tn64), role: 0, multicast_mask: 0 });
-    let p_idx = prog.schedule.ops.len();
-    prog.schedule.ops.push(ScheduleOp::Product { lhs: o_cast_s, rhs: w_s, acc: y_s, m: tq, n: tn, k: head_dim, cta_group: 1, role: 0 });
-    if tb {
-        prog.op_attachments.insert(p_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+    push_proj_product_and_drain(
+        &mut prog.schedule.ops, &mut prog.op_attachments, (o_cast_s, w_s, y_s, 3), (tq, tn, head_dim), tb, bridge.placement,
+    );
+    Ok(prog)
+}
+
+/// Lowers `Recurrence(ChunkO) -> Gemm(O @ W_o)` keeping chunk outputs `O[C, Dv]` strictly
+/// on-chip and holding `W_o[Dv, tn]` stationary in SMEM across all recurrence chunks.
+///
+/// GMEM input order: `[Q, K, V, g_cum?, W_o]`.
+/// GMEM output order: `[Y]` (or `[Y, H_final]` when a second output exports the final state).
+fn build_recurrence_gemm_program(
+    name: &str,
+    dag: &TiledFusedDag,
+    _caps: &TargetCapabilities,
+) -> Result<TiledProgram, TiledProgramError> {
+    let FusedStageKind::Recurrence {
+        kind: FusedRecurrenceKind::ChunkO,
+        chunk_size,
+        heads: 1,
+        head_dim,
+        value_dim,
+        decay_kind,
+        delta_rule: false,
+    } = dag.stages[0].kind
+    else {
+        return Err(bad_dag(
+            "Recurrence -> Gemm currently lowers single-head non-delta ChunkO recurrence",
+        ));
+    };
+    let gated = match decay_kind {
+        FusedDecayKind::None => false,
+        FusedDecayKind::PerHead => true,
+        FusedDecayKind::PerKeyDim => {
+            return Err(bad_dag("Recurrence -> Gemm expects None or PerHead decay"));
+        }
+    };
+    let FusedStageKind::Gemm { m, n, k, batch: 1, transpose_a: false, transpose_b: tb, .. } =
+        dag.stages[1].kind
+    else {
+        return Err(bad_dag("Recurrence -> Gemm requires batch=1 non-transposed Gemm stage"));
+    };
+    let (dk64, dv64, c64) = (u64::from(head_dim), u64::from(value_dim), u64::from(chunk_size));
+    if dv64 != k || dag.inputs.len() != 4 + usize::from(gated) {
+        return Err(bad_dag("Recurrence -> Gemm requires value_dim == Gemm K and [Q, K, V, g?, W_o]"));
     }
-    let y_copy = prog.schedule.ops.len();
-    prog.schedule.ops.push(ScheduleOp::AsyncCopy { src: y_s, dst: 3, ring: None, slot: 0, bytes: ScalarDType::F32.byte_size_of(tq64 * tn64), role: 0, multicast_mask: 0 });
-    if bridge.placement == BridgePlacement::ReduceAcrossGrid {
-        prog.op_attachments.insert(y_copy, TileOpAttachment::Drain(DrainMode::ReduceAdd));
+    let bridge = &dag.bridges[0];
+    let io_dt = dag.inputs[0].dtype;
+    let h_dt = bridge.handoff_dtype;
+    let out_dt = dag.outputs[0].dtype;
+    let tn = n.min(64) as u32;
+    let tn64 = u64::from(tn);
+    let gy = u32::try_from(n.div_ceil(tn64)).map_err(|_| bad_dag("grid Y overflow"))?;
+    let export_h_final = dag.outputs.len() >= 2;
+    if export_h_final && gy > 1 {
+        return Err(bad_dag("Recurrence -> Gemm exporting H_final requires single N tile"));
+    }
+
+    let mut prog = crate::tile_graph::build_tiled_chunk_recurrence_fwd_program(
+        name, (m, dk64, dv64), chunk_size, io_dt, MemorySpace::Smem, 128, 1.0, gated,
+    )?;
+    prog.schedule.grid = [1, gy, 1];
+    let o_g_id = 3 + u32::from(gated);
+    let h_g_id = o_g_id + 1;
+    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, dv64, tn64, dv64, n);
+    if let Some(og) = prog.schedule.views.iter_mut().find(|v| v.id == o_g_id) {
+        og.dtype = out_dt;
+        og.shape = vec![c64, tn64];
+    }
+    if let Some(tm_o) = prog.tile_maps.iter_mut().find(|t| t.view_id == o_g_id) {
+        tm_o.global_shape = vec![m, n];
+        tm_o.mappings = vec![
+            TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: c64 },
+            TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+        ];
+    }
+    if !export_h_final {
+        prog.schedule.views.retain(|v| v.id != h_g_id);
+        prog.tile_maps.retain(|t| t.view_id != h_g_id);
+    }
+
+    let next_id = prog.schedule.views.iter().map(|v| v.id).max().unwrap_or(0) + 1;
+    let (w_g, o_cast_s, w_s, y_s) = (next_id, next_id + 1, next_id + 2, next_id + 3);
+    prog.schedule.views.push(TensorView::row_major(w_g, h_dt, w_shape.clone(), &["dv", "n"], MemorySpace::Gmem, false));
+    prog.tile_maps.push(ViewTileMap {
+        view_id: w_g,
+        global_shape: w_gshape,
+        mappings: vec![TileDimMap { axis: usize::from(!tb), source: TileIndexSource::Grid(GridAxis::Y), step: tn64 }],
+    });
+    prog.schedule.views.push(TensorView::row_major(o_cast_s, h_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false));
+    prog.schedule.views.push(TensorView::row_major(w_s, h_dt, w_shape, &["dv", "n"], MemorySpace::Smem, false));
+    prog.schedule.views.push(TensorView::row_major(y_s, ScalarDType::F32, vec![c64, tn64], &["c", "n"], MemorySpace::Smem, false));
+
+    let old_ops = std::mem::take(&mut prog.schedule.ops);
+    let old_atts = std::mem::take(&mut prog.op_attachments);
+    for (idx, op) in old_ops.into_iter().enumerate() {
+        if !export_h_final && matches!(op, ScheduleOp::AsyncCopy { dst, .. } if dst == h_g_id) {
+            continue;
+        }
+        if matches!(op, ScheduleOp::LoopStart { .. }) {
+            // Stage `W_o` once into SMEM before the chunk loop so it stays stationary across chunks.
+            prog.schedule.ops.push(ScheduleOp::AsyncCopy {
+                src: w_g,
+                dst: w_s,
+                ring: None,
+                slot: 0,
+                bytes: h_dt.byte_size_of(dv64 * tn64),
+                role: 0,
+                multicast_mask: 0,
+            });
+        }
+        if let ScheduleOp::AsyncCopy { src: o_s_id, dst, .. } = op
+            && dst == o_g_id
+        {
+            prog.schedule.ops.push(ScheduleOp::elementwise(vec![o_s_id], o_cast_s, 0));
+            prog.schedule.ops.push(ScheduleOp::ProxyFence {
+                space: MemorySpace::Smem,
+                scope: Scope::Cta,
+                role: 0,
+            });
+            push_proj_product_and_drain(
+                &mut prog.schedule.ops,
+                &mut prog.op_attachments,
+                (o_cast_s, w_s, y_s, o_g_id),
+                (chunk_size, tn, value_dim),
+                tb,
+                bridge.placement,
+            );
+            continue;
+        }
+        let new_idx = prog.schedule.ops.len();
+        prog.schedule.ops.push(op);
+        if let Some(att) = old_atts.get(&idx) {
+            prog.op_attachments.insert(new_idx, att.clone());
+        }
     }
     Ok(prog)
 }
