@@ -7528,7 +7528,10 @@ mod tests {
             assert!(lowered.ptx_text.contains("tcgen05.ld.sync.aligned.32x32b.x64.b32"));
             let ld_pos = lowered.ptx_text.find("tcgen05.ld.sync.aligned.32x32b.x64.b32").unwrap();
             let st_pos = lowered.ptx_text.find("st.global.v4.f32").unwrap();
-            assert!(lowered.ptx_text[ld_pos..st_pos].contains("bar.sync 0;"), "ReleaseBeforeStore must release TMEM before GMEM stores");
+            assert!(
+                lowered.ptx_text[ld_pos..st_pos].contains("barrier.cluster.wait.acquire.aligned;"),
+                "ReleaseBeforeStore must release 2-CTA TMEM before GMEM stores"
+            );
             let a: Vec<f32> = (0..256 * 64).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
             let b: Vec<f32> = (0..64 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(

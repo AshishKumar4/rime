@@ -368,7 +368,7 @@ impl Products {
                 && cta_group == schedule.cta_group
             {
                 let paired = cta_group == 2;
-                let rhs_n_axis = usize::from(tr);
+                let rhs_n_axis = usize::from(!tr);
                 let rhs_split_ok = !paired
                     || (n.is_multiple_of(16) && b.shape[rhs_n_axis] == u64::from(n / 2));
                 if !rhs_split_ok {
