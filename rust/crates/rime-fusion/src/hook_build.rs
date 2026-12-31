@@ -650,9 +650,58 @@ fn direct_shape_to_index(shape: &Shape, grid: &TileGrid) -> Option<(Index, Vec<u
     None
 }
 
+/// Maximum finite magnitude for OCP `E4M3Fn`.
+const F8E4M3_MAX_FINITE: f64 = 448.0;
+/// Exact round-to-nearest-even overflow cutoff for OCP `E4M3Fn`: `448 = 1.75 * 2^8` has an even
+/// significand (`110_2`), so `|x| <= 464.0` rounds to finite `<= 448.0` and `|x| > 464.0` (or
+/// `±Inf`) overflows to `NaN` (`0x7f`/`0xff`), never saturating to `±448.0`.
+const F8E4M3_NON_SAT_CUTOFF: f32 = 464.0;
+
+/// Emits exact non-saturating StableHLO/IEEE `f32 -> f8_e4m3fn` rounding inside a `hooks::Program`:
+/// finite `|a| <= 464.0` rounds identically under hardware `cvt.rn.satfinite.e4m3x2.f32`, while
+/// `|a| > 464.0` and `±Inf` become quiet `NaN` (`0x7fc00000`, which `cvt.rn.satfinite` encodes as
+/// `0x7f` `NaN`) instead of saturating to `±448.0`.
+pub(crate) fn emit_non_saturating_e4m3_round(builder: &mut Builder, a: HookVal) -> Option<HookVal> {
+    let abs_a = builder.unary(Unary::Abs, a).ok()?;
+    let limit = builder.constant(F8E4M3_NON_SAT_CUTOFF).ok()?;
+    let oob = builder.compare(Compare::Gt, abs_a, limit).ok()?;
+    let qnan = builder.constant_bits(f32::NAN.to_bits()).ok()?;
+    let guarded = builder.select(oob, qnan, a).ok()?;
+    builder.round(HookDtype::F8E4M3, guarded).ok()
+}
+
+/// Returns true iff `v` (after unwrapping pure dtype-preserving views) is produced by an explicit
+/// `Op::Clamp(lo, x, hi)` with finite scalar bounds inside `[-max_abs, +max_abs]`, proving
+/// hardware `cvt.rn.satfinite` is bit-identical to non-saturating FP8 conversion on all inputs.
+fn is_clamped_within(graph: &Graph, index: &GraphIndex, mut v: ValueId, max_abs: f64) -> bool {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(v) {
+        let Some((pid, _)) = index.producer_of(v) else {
+            return false;
+        };
+        let pnode = graph.node(pid);
+        if is_pure_view_node(graph, pid) && pnode.operands.len() == 1 {
+            v = pnode.operands[0];
+            continue;
+        }
+        if matches!(pnode.op, Op::Clamp) && pnode.operands.len() == 3 {
+            let lo = index.scalar_const(graph, pnode.operands[0]).and_then(|c| c.as_f64());
+            let hi = index.scalar_const(graph, pnode.operands[2]).and_then(|c| c.as_f64());
+            return matches!(
+                (lo, hi),
+                (Some(l), Some(h))
+                    if l.is_finite() && h.is_finite() && l <= h && l >= -max_abs && h <= max_abs
+            );
+        }
+        return false;
+    }
+    false
+}
+
 fn emit_elementwise_op(
     builder: &mut Builder,
     graph: &Graph,
+    index: &GraphIndex,
     node: &crate::ir::Node,
     res_dtype: Dtype,
     resolve: &mut impl FnMut(&mut Builder, ValueId) -> Option<HookVal>,
@@ -664,11 +713,23 @@ fn emit_elementwise_op(
             if res_dtype == src_dt || res_dtype == Dtype::F32 {
                 Some(a)
             } else {
-                let hdt = res_dtype.to_hook_dtype()?;
-                if matches!(hdt, HookDtype::Bf16 | HookDtype::F16 | HookDtype::F8E4M3 | HookDtype::F8E5M2) {
-                    builder.round(hdt, a).ok()
-                } else {
-                    None
+                match res_dtype {
+                    Dtype::Bf16 => builder.round(HookDtype::Bf16, a).ok(),
+                    Dtype::F16 => builder.round(HookDtype::F16, a).ok(),
+                    Dtype::F8E4M3Fn => {
+                        if is_clamped_within(graph, index, node.operands[0], F8E4M3_MAX_FINITE) {
+                            builder.round(HookDtype::F8E4M3, a).ok()
+                        } else {
+                            emit_non_saturating_e4m3_round(builder, a)
+                        }
+                    }
+                    Dtype::F8E5M2 => {
+                        // `hooks/emit.rs` + `staging.rs` + `grouped.rs` encode `F8E5M2` with exact
+                        // non-saturating overflow (`|x| >= 61440 -> ±Inf`), so both unclamped
+                        // converts and clamped saturating quantize lower directly to `F8E5M2`.
+                        builder.round(HookDtype::F8E5M2, a).ok()
+                    }
+                    _ => None,
                 }
             }
         }
@@ -707,7 +768,12 @@ fn emit_elementwise_op(
             let hi = resolve(builder, node.operands[2])?;
             let above = builder.binary(Binary::Max, x, lo).ok()?;
             let clamped = builder.binary(Binary::Min, above, hi).ok()?;
-            maybe_round_io(builder, clamped, res_dtype)
+            match res_dtype {
+                Dtype::F8E4M3Fn if is_clamped_within(graph, index, node.results[0], F8E4M3_MAX_FINITE) => {
+                    builder.round(HookDtype::F8E4M3, clamped).ok()
+                }
+                _ => maybe_round_io(builder, clamped, res_dtype),
+            }
         }
         _ => None,
     }
@@ -945,7 +1011,7 @@ fn emit_hook_node_list(
                 if !grid_matches(res_shape) {
                     return None;
                 }
-                emit_elementwise_op(state.builder, graph, node, res_shape.dtype, &mut |b, op_v| {
+                emit_elementwise_op(state.builder, graph, index, node, res_shape.dtype, &mut |b, op_v| {
                     resolve_with(b, op_v, state.env, &resolve_side)
                 })?
             }
@@ -1133,9 +1199,8 @@ pub fn compile_hook_subgraph(
 fn maybe_round_io(builder: &mut Builder, val: HookVal, dtype: Dtype) -> Option<HookVal> {
     match dtype {
         Dtype::F32 | Dtype::Pred => Some(val),
-        Dtype::Bf16 | Dtype::F16 | Dtype::F8E4M3Fn | Dtype::F8E5M2 => {
-            builder.round(dtype.to_hook_dtype()?, val).ok()
-        }
+        Dtype::Bf16 | Dtype::F16 | Dtype::F8E5M2 => builder.round(dtype.to_hook_dtype()?, val).ok(),
+        Dtype::F8E4M3Fn => emit_non_saturating_e4m3_round(builder, val),
         _ => None,
     }
 }

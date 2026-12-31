@@ -219,12 +219,39 @@ pub struct Fold {
     /// Dimensions each step goes over once its fold is over, whose counters follow the fold's: a store that names them
     /// stores at each of their steps, as the threads that share the fold share those. None of the fold's turns does.
     pub then: Vec<u64>,
+    /// Cumulative accumulator end indices partitioning `0..inits.len()` into sequential reduction
+    /// stages over `dims` (empty = single stage `0..inits.len()`, e.g. `[1, 2]` for 2-pass Softmax
+    /// `max -> sum_exp` or LayerNorm `mean -> var`). Stage `s` updates accumulators `start..end`
+    /// and may read completed `Node::Held(h)` from strictly earlier stages `h < start`.
+    pub stages: Vec<usize>,
 }
 
 impl Fold {
     /// One that a thread folds all of by itself.
     pub const fn alone(dims: Vec<u64>, inits: Vec<usize>, next: Vec<usize>) -> Self {
-        Self { dims, inits, next, joined: Vec::new(), then: Vec::new() }
+        Self { dims, inits, next, joined: Vec::new(), then: Vec::new(), stages: Vec::new() }
+    }
+
+    pub(super) fn stage_count(&self) -> usize {
+        if self.stages.is_empty() { 1 } else { self.stages.len() }
+    }
+
+    pub(super) fn stage_ranges(&self) -> Result<Vec<std::ops::Range<usize>>, LoopsError> {
+        let total = self.inits.len();
+        let ends = if self.stages.is_empty() { std::slice::from_ref(&total) } else { &self.stages };
+        let mut ranges = Vec::with_capacity(ends.len());
+        let mut start = 0usize;
+        for &end in ends {
+            if end <= start || end > total {
+                return malformed("a fold has malformed stage boundaries");
+            }
+            ranges.push(start..end);
+            start = end;
+        }
+        if start != total {
+            return malformed("a fold's stages do not cover all of its accumulators");
+        }
+        Ok(ranges)
     }
 }
 
@@ -362,29 +389,55 @@ enum Zone {
 
 impl Part {
     /// Evaluate equal pointwise or fold reads once, before any store, when several results
-    /// share a grid and fold contract (including multi-accumulator reductions via `Held`/`Beside`
-    /// offset remapping). Node indices, including starts embedded in addresses, belong to the
-    /// part that originally computed them.
+    /// share a grid and fold contract (including multi-stage multi-accumulator reductions via
+    /// stage-interleaved `Held`/`Beside` remapping). Node indices, including starts embedded in
+    /// addresses, belong to the part that originally computed them.
     fn together(parts: &[&Self]) -> Self {
         let first_fold_warp = parts[0].fold.as_ref().map(|f| f.joined.is_empty());
-        let fold = parts[0].fold.as_ref().map(|first| Fold {
-            dims: first.dims.clone(),
-            inits: Vec::new(),
-            next: Vec::new(),
-            joined: Vec::new(),
-            then: first.then.clone(),
+        let mut held_maps: Vec<Vec<usize>> = parts
+            .iter()
+            .map(|p| vec![0; p.fold.as_ref().map_or(0, |f| f.inits.len())])
+            .collect();
+        let fold = parts[0].fold.as_ref().map(|first| {
+            let num_stages = first.stage_count();
+            let all_ranges: Vec<Vec<std::ops::Range<usize>>> = parts
+                .iter()
+                .map(|p| p.fold.as_ref().expect("matching fold").stage_ranges().expect("valid stages"))
+                .collect();
+            let mut merged_stages = Vec::with_capacity(num_stages);
+            let mut total = 0usize;
+            for s in 0..num_stages {
+                for (p, ranges) in all_ranges.iter().enumerate() {
+                    for h in ranges[s].clone() {
+                        held_maps[p][h] = total;
+                        total += 1;
+                    }
+                }
+                merged_stages.push(total);
+            }
+            if num_stages <= 1 {
+                merged_stages.clear();
+            }
+            Fold {
+                dims: first.dims.clone(),
+                inits: vec![0; total],
+                next: vec![0; total],
+                joined: if first.joined.is_empty() { Vec::new() } else { vec![0; total] },
+                then: first.then.clone(),
+                stages: merged_stages,
+            }
         });
         let mut joined = Self { dims: parts[0].dims.clone(), fold, ..Self::default() };
         let mut known = std::collections::HashMap::new();
-        for part in parts {
-            let held_offset = joined.fold.as_ref().map_or(0, |f| f.inits.len());
+        for (p, part) in parts.iter().enumerate() {
+            let held_map = &held_maps[p];
             let mut ids = Vec::with_capacity(part.nodes.len());
             for node in &part.nodes {
                 let mut next = node.clone();
                 let id = |i: usize| ids[i];
                 match &mut next {
                     Node::Const(..) | Node::Param(_) => {}
-                    Node::Held(h) | Node::Beside(h) => *h += held_offset,
+                    Node::Held(h) | Node::Beside(h) => *h = held_map[*h],
                     Node::Count(at) | Node::Load { at, .. } => *at = at.with_starts(&id),
                     Node::Start { of: a, .. } | Node::Unary(_, a) | Node::Convert(_, a) | Node::Bitcast(_, a) => *a = id(*a),
                     Node::Binary(_, a, b) | Node::Compare(_, a, b) => (*a, *b) = (id(*a), id(*b)),
@@ -401,9 +454,17 @@ impl Part {
                 debug_assert_eq!(dst_fold.dims, src_fold.dims);
                 debug_assert_eq!(dst_fold.then, src_fold.then);
                 debug_assert_eq!(first_fold_warp, Some(src_fold.joined.is_empty()));
-                dst_fold.inits.extend(src_fold.inits.iter().map(|&i| id(i)));
-                dst_fold.next.extend(src_fold.next.iter().map(|&i| id(i)));
-                dst_fold.joined.extend(src_fold.joined.iter().map(|&i| id(i)));
+                debug_assert_eq!(src_fold.next.len(), src_fold.inits.len());
+                debug_assert!(src_fold.joined.is_empty() || src_fold.joined.len() == src_fold.inits.len());
+                for (h, &i) in src_fold.inits.iter().enumerate() {
+                    dst_fold.inits[held_map[h]] = id(i);
+                }
+                for (h, &i) in src_fold.next.iter().enumerate() {
+                    dst_fold.next[held_map[h]] = id(i);
+                }
+                for (h, &i) in src_fold.joined.iter().enumerate() {
+                    dst_fold.joined[held_map[h]] = id(i);
+                }
             }
             joined.stores.extend(part.stores.iter().map(|store| Store {
                 at: store.at.with_starts(&id), of: id(store.of), when: store.when.map(id), ..store.clone()
@@ -518,7 +579,8 @@ impl Part {
         let is_start = |node: &usize| matches!(self.nodes.get(*node), Some(Node::Start { .. }));
         let ends = |store: &Store| store.at.starts().into_iter().chain([store.of]).chain(store.when).collect::<Vec<_>>();
         let mut used: Vec<usize> = self.stores.iter().flat_map(ends).collect();
-        if let Some(Fold { inits, next, joined, .. }) = &self.fold {
+        if let Some(fold) = &self.fold {
+            let Fold { inits, next, joined, .. } = fold;
             used.extend(inits.iter().chain(next));
             if inits.iter().chain(next).any(is_start) {
                 return malformed("a fold takes a start for a number");
@@ -530,14 +592,58 @@ impl Part {
             if !joined.is_empty() && of(joined) != of(inits) {
                 return malformed("two threads' shares of a fold join to other types than it starts from");
             }
+            let stages = fold.stage_ranges()?;
             let joining = self.reached(joined);
             let alone = |nth: usize| matches!(self.nodes[nth], Node::Load { .. } | Node::Count(_) | Node::Start { .. });
             if (0..self.nodes.len()).any(|nth| joining[nth] && alone(nth)) {
                 return malformed("two threads' shares of a fold join through what only one of them can find");
             }
             let needs = write::needs(self, None);
-            if inits.iter().any(|init| needs[*init].fold) {
-                return malformed("a fold starts from what it works out itself");
+            let fold_counter_dep = self.turned_by(&|dim| self.zone(dim) == Zone::Fold);
+            let mut max_held: Vec<Option<usize>> = Vec::with_capacity(self.nodes.len());
+            let mut beside_span: Vec<Option<(usize, usize)>> = Vec::with_capacity(self.nodes.len());
+            for node in &self.nodes {
+                let mut mh = match *node {
+                    Node::Held(h) => Some(h),
+                    _ => None,
+                };
+                let mut bs = match *node {
+                    Node::Beside(h) => Some((h, h)),
+                    _ => None,
+                };
+                for op in write::operands(node) {
+                    if let Some(h) = max_held[op] {
+                        mh = Some(mh.map_or(h, |cur| cur.max(h)));
+                    }
+                    if let Some((lo, hi)) = beside_span[op] {
+                        bs = Some(bs.map_or((lo, hi), |(c_lo, c_hi)| (c_lo.min(lo), c_hi.max(hi))));
+                    }
+                }
+                max_held.push(mh);
+                beside_span.push(bs);
+            }
+            for stage in &stages {
+                if inits[stage.clone()]
+                    .iter()
+                    .any(|&init| fold_counter_dep[init] || max_held[init].is_some_and(|h| h >= stage.start))
+                {
+                    return malformed("a fold starts from what it works out itself");
+                }
+                if next[stage.clone()]
+                    .iter()
+                    .any(|&n| max_held[n].is_some_and(|h| h >= stage.end))
+                {
+                    return malformed("a fold stage reads a later stage accumulator");
+                }
+                if !joined.is_empty()
+                    && joined[stage.clone()].iter().any(|&j| {
+                        fold_counter_dep[j]
+                            || max_held[j].is_some_and(|h| h >= stage.end)
+                            || beside_span[j].is_some_and(|(lo, hi)| lo < stage.start || hi >= stage.end)
+                    })
+                {
+                    return malformed("a fold stage joins accumulators outside its stage");
+                }
             }
             if inits.iter().chain(next).chain(joined).any(|node| needs[*node].then) {
                 return malformed("a fold turns with what comes after it");
@@ -735,7 +841,12 @@ impl Loops {
         match (&a.fold, &b.fold) {
             (None, None) => true,
             (Some(fa), Some(fb)) => {
-                fa.dims == fb.dims && fa.then == fb.then && fa.joined.is_empty() == fb.joined.is_empty()
+                fa.dims == fb.dims
+                    && fa.then == fb.then
+                    && fa.joined.is_empty() == fb.joined.is_empty()
+                    && fa.stage_count() == fb.stage_count()
+                    && fa.stage_ranges().is_ok()
+                    && fb.stage_ranges().is_ok()
             }
             _ => false,
         }
@@ -794,6 +905,8 @@ impl Loops {
                 if Self::parts_compatible(&self.parts[i], &self.parts[j])
                     && self.part_shareable(&self.parts[j])
                     && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
+                    && self.parts[i].check(self).is_ok()
+                    && self.parts[j].check(self).is_ok()
                 {
                     let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
                     let pa = self.simplified_vector_profile(&self.parts[i]);
@@ -1166,7 +1279,9 @@ impl Loops {
     pub fn turns(&self) -> f64 {
         let product = |dims: &[u64]| dims.iter().map(|dim| *dim as f64).product::<f64>();
         let each = self.parts.iter().map(|part| {
-            let fold = part.fold.as_ref().map_or(1.0, |fold| product(&fold.dims) + product(&fold.then));
+            let fold = part.fold.as_ref().map_or(1.0, |fold| {
+                (fold.stage_count() as f64) * product(&fold.dims) + product(&fold.then)
+            });
             product(&part.dims) * fold
         });
         each.sum()
