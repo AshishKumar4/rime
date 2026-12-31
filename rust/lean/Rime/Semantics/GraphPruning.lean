@@ -1151,7 +1151,7 @@ theorem stage6_case_if_else_sound (flagAddr : Nat) (arm0 arm1 : List AtomicOp)
       intro ⟨hge, hlt⟩
       have : idx < 1 := by simpa using hlt
       omega
-    rw [if_neg h0, if_neg hnot]
+    simp only [h0, hnot, ↓reduceIte]
     rfl
 
 /-- **Stage 6 Multi-Arm `Op::Case` -> `Step::switch_exhaustive` Equivalence**: lowering an
