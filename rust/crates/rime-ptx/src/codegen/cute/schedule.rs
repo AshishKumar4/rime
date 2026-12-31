@@ -25,7 +25,8 @@ use rime_schedule::ir::{
 use rime_schedule::plan::checked_tmem_alloc_ncols;
 use rime_schedule::tile_graph::{
     ChunkDecayMode, DrainMode, GridAxis, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment,
-    TiledProgram, TiledProgramError, TiledScheduleLowerer, ViewTileMap, validate_tiled_program,
+    TiledProgram, TiledProgramError, TiledScheduleLowerer, ViewTileMap,
+    validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
 
@@ -881,7 +882,7 @@ pub fn lower_tiled_schedule(
     let report = verify_schedule(schedule, caps).map_err(ScheduleLowerError::Verify)?;
     let access_plan = validate_schedule_op_contracts_with_attachments(schedule, &prog.op_attachments)
         .map_err(ScheduleLowerError::OpContract)?;
-    let tiled_report = validate_tiled_program(prog)?;
+    let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
     let tiled_ctx = TiledAddrCtx {
@@ -5762,5 +5763,99 @@ mod tests {
                 h_ref[i]
             );
         }
+
+        // 14. Legal 2-slot ring provenance witness lowered end-to-end through `NvidiaPtxLowerer`:
+        //     slot 0 stages full 8-wide GMEM into SMEM view 2 for RmsNorm while slot 1 stages short
+        //     7-wide GMEM into view 2 for Elementwise before either is consumed.
+        let mut ring_att = BTreeMap::new();
+        ring_att.insert(
+            12,
+            TileOpAttachment::Reduce(ReduceKind::RmsNorm {
+                weight_view: None,
+                inv_view: None,
+                eps_bits: 1e-5f32.to_bits(),
+            }),
+        );
+        let ring_rms_prog = TiledProgram {
+            schedule: KernelSchedule {
+                name: "sched_2slot_ring_rms_and_tail_ew".into(),
+                family: KernelFamily::Reduction,
+                variant: LaunchVariant::Main,
+                precision: PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [32, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: 32, reg_target: None }],
+                views: vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, false),
+                    TensorView::row_major(2, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Smem, false),
+                    TensorView::row_major(3, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
+                    TensorView::row_major(4, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
+                ],
+                barriers: vec![
+                    BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                    BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                ],
+                rings: vec![RingSpec {
+                    id: 0,
+                    space: MemorySpace::Smem,
+                    stages: 2,
+                    bytes_per_stage: 4 * 8 * 4,
+                    full_barrier: 0,
+                    empty_barrier: 1,
+                    producer_role: 0,
+                    consumer_role: 0,
+                }],
+                ops: vec![
+                    ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                    ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                    ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 4 * 8 * 4, masked_drain: false },
+                    ScheduleOp::AsyncCopy { src: 0, dst: 2, ring: Some(0), slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },
+                    ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 4 * 8 * 4, masked_drain: false },
+                    ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: Some(0), slot: 1, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },
+                    ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                    ScheduleOp::Reduce { src: 2, dst: 3, axis: 1, role: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                    ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                    ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 0 },
+                    ScheduleOp::Elementwise {
+                        inputs: vec![2],
+                        output: 4,
+                        role: 0,
+                        accurate_subnormal_lift: false,
+                        fast_flush_approx: false,
+                    },
+                    ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 },
+                    ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 0, masked_drain: false },
+                ],
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap { view_id: 0, global_shape: vec![4, 8], mappings: vec![] },
+                ViewTileMap { view_id: 1, global_shape: vec![4, 7], mappings: vec![] },
+                ViewTileMap { view_id: 3, global_shape: vec![4, 8], mappings: vec![] },
+                ViewTileMap { view_id: 4, global_shape: vec![4, 8], mappings: vec![] },
+            ],
+            op_attachments: ring_att,
+        };
+        let l_ring_rms = NvidiaPtxLowerer
+            .lower_tiled(&ring_rms_prog, &TargetSm::Sm103a)
+            .expect("lower 2-slot ring RmsNorm + tail Elementwise");
+        audit_protocol(
+            &l_ring_rms.kernel,
+            &l_ring_rms.abi,
+            NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+            0,
+        )
+        .expect("audit_protocol 2-slot ring RmsNorm + tail Elementwise");
     }
 }

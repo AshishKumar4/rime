@@ -379,6 +379,15 @@ pub struct TiledProgramReport {
 /// ownership, role `reg_target` legality, and per-op attachments on `prog`. Shared by BOTH NVIDIA
 /// (`rime-ptx`) and TPU (`rime-mosaic-tpu`) lowerers.
 pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport, TiledProgramError> {
+    validate_tiled_program_with_access_plan(prog, None)
+}
+
+/// Validates `prog` reusing `access_plan`'s verified `consumer_ring_bindings` directly when
+/// available so ring-slot provenance shares one single source of truth with `ir.rs`.
+pub fn validate_tiled_program_with_access_plan(
+    prog: &TiledProgram,
+    access_plan: Option<&crate::ir::ScheduleAccessPlan>,
+) -> Result<TiledProgramReport, TiledProgramError> {
     let sched = &prog.schedule;
     match prog.grid_remap {
         GridRemap::Identity => {}
@@ -1178,416 +1187,12 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
         }
     }
 
-    // Flow-sensitive, ring-slot-aware reaching-GMEM dataflow analysis using bottom-up distributive
-    // block summaries (`loc -> (gen, flow)`):
-    // - Skipped in O(1) when no `RmsNorm`, `RmsNormBwd`, or gated `ChunkDecay` is present.
-    // - Every op is visited at most twice (1x bottom-up summary, 1x top-down check), eliminating
-    //   exponential `2^depth` blowup on nested loops.
-    // - Honors exact `trip_count_hint` (`0` skips, `1` has NO backedge, `>=2` joins exact header
-    //   `⋃_{j=0}^{k-1} S^j(entry)` and advances exit via exact `S^k(entry)`).
-    // - Models `(ring, slot, view)` separately from base storage, binding on consumer `RingAcquire`
-    //   and restoring on `RingRelease`, with strong updates on full writes and preserved GMEM IDs.
-    let has_provenance_checked_reduce = prog.op_attachments.values().any(|att| {
-        matches!(
-            att,
-            TileOpAttachment::Reduce(
-                ReduceKind::RmsNorm { .. }
-                    | ReduceKind::RmsNormBwd { .. }
-                    | ReduceKind::ChunkDecay { g_view: Some(_), .. }
-            )
-        )
-    });
-    if has_provenance_checked_reduce {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-        enum ProvLoc {
-            Base(BufferId),
-            RingSlot(u32, u32, BufferId),
-            Consumer(BufferId),
-        }
-        #[derive(Debug, Clone, Default, PartialEq, Eq)]
-        struct BlockSummary {
-            // Missing key means identity `(∅, {loc})`.
-            entries: BTreeMap<ProvLoc, (BTreeSet<BufferId>, BTreeSet<ProvLoc>)>,
-        }
-        impl BlockSummary {
-            fn eval_loc(&self, loc: ProvLoc) -> (BTreeSet<BufferId>, BTreeSet<ProvLoc>) {
-                if let Some((g, f)) = self.entries.get(&loc) {
-                    (g.clone(), f.clone())
-                } else {
-                    let mut f = BTreeSet::new();
-                    f.insert(loc);
-                    (BTreeSet::new(), f)
-                }
-            }
-            fn set_strong(&mut self, loc: ProvLoc, mut gen: BTreeSet<BufferId>, flow: BTreeSet<ProvLoc>, gmem_self: Option<BufferId>) {
-                if let Some(gid) = gmem_self {
-                    gen.insert(gid);
-                }
-                self.entries.insert(loc, (gen, flow));
-            }
-            fn union_write(&mut self, loc: ProvLoc, gen: BTreeSet<BufferId>, flow: BTreeSet<ProvLoc>, gmem_self: Option<BufferId>) {
-                let (mut cur_g, mut cur_f) = self.eval_loc(loc);
-                cur_g.extend(gen);
-                cur_f.extend(flow);
-                if let Some(gid) = gmem_self {
-                    cur_g.insert(gid);
-                }
-                self.entries.insert(loc, (cur_g, cur_f));
-            }
-            fn compose(after: &Self, before: &Self) -> Self {
-                let mut out = before.entries.clone();
-                for (&loc, (gen_a, flow_a)) in &after.entries {
-                    let mut gen = gen_a.clone();
-                    let mut flow = BTreeSet::new();
-                    for &f in flow_a {
-                        let (gb, fb) = before.eval_loc(f);
-                        gen.extend(gb);
-                        flow.extend(fb);
-                    }
-                    out.insert(loc, (gen, flow));
-                }
-                Self { entries: out }
-            }
-            fn pow(&self, mut exp: u64) -> Self {
-                if exp == 0 {
-                    return Self::default();
-                }
-                let mut res = Self::default();
-                let mut base = self.clone();
-                while exp > 0 {
-                    if exp & 1 == 1 {
-                        let next = Self::compose(&base, &res);
-                        res = next;
-                    }
-                    exp >>= 1;
-                    if exp > 0 {
-                        let sq = Self::compose(&base, &base);
-                        if sq == base {
-                            res = Self::compose(&base, &res);
-                            break;
-                        }
-                        base = sq;
-                    }
-                }
-                res
-            }
-            fn apply(&self, state: &BTreeMap<ProvLoc, BTreeSet<BufferId>>) -> BTreeMap<ProvLoc, BTreeSet<BufferId>> {
-                let mut out = state.clone();
-                for (&loc, (gen, flow)) in &self.entries {
-                    let mut vals = gen.clone();
-                    for f in flow {
-                        if let Some(s) = state.get(f) {
-                            vals.extend(s.iter().copied());
-                        }
-                    }
-                    out.insert(loc, vals);
-                }
-                out
-            }
-        }
-
-        let gmem_views: BTreeSet<BufferId> = sched
-            .views
-            .iter()
-            .filter(|v| v.space == MemorySpace::Gmem)
-            .map(|v| v.id)
-            .collect();
-        let view_bytes_by_id: BTreeMap<BufferId, u64> =
-            sched.views.iter().map(|v| (v.id, v.bytes())).collect();
-        let mut ring_slot_views: BTreeMap<(u32, u32), BTreeSet<BufferId>> = BTreeMap::new();
-        let mut loop_end_for: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut lp_open: Vec<usize> = Vec::new();
-        for (idx, op) in sched.ops.iter().enumerate() {
-            match op {
-                ScheduleOp::LoopStart { .. } => lp_open.push(idx),
-                ScheduleOp::LoopEnd { .. } => {
-                    if let Some(s) = lp_open.pop() {
-                        loop_end_for.insert(s, idx);
-                    }
-                }
-                ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, .. } => {
-                    ring_slot_views.entry((*rid, *slot)).or_default().insert(*dst);
-                }
-                _ => {}
-            }
-        }
-
-        let read_loc = |active_cons: &BTreeMap<BufferId, (u32, u32)>, vid: BufferId| -> ProvLoc {
-            if active_cons.contains_key(&vid) {
-                ProvLoc::Consumer(vid)
-            } else {
-                ProvLoc::Base(vid)
-            }
-        };
-
-        let apply_op_to_summary = |op_idx: usize,
-                                   sum: &mut BlockSummary,
-                                   active_cons: &mut BTreeMap<BufferId, (u32, u32)>| {
-            let gself = |vid: BufferId| gmem_views.contains(&vid).then_some(vid);
-            match &sched.ops[op_idx] {
-                ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
-                    if *for_producer {
-                        if let Some(vids) = ring_slot_views.get(&(*ring, *slot)) {
-                            for &vid in vids {
-                                sum.set_strong(
-                                    ProvLoc::RingSlot(*ring, *slot, vid),
-                                    BTreeSet::new(),
-                                    BTreeSet::new(),
-                                    None,
-                                );
-                            }
-                        }
-                    } else if let Some(vids) = ring_slot_views.get(&(*ring, *slot)) {
-                        for &vid in vids {
-                            let (g, f) = sum.eval_loc(ProvLoc::RingSlot(*ring, *slot, vid));
-                            sum.set_strong(ProvLoc::Consumer(vid), g, f, None);
-                            active_cons.insert(vid, (*ring, *slot));
-                        }
-                    }
-                }
-                ScheduleOp::RingRelease { ring, slot, for_producer, .. } => {
-                    if !*for_producer {
-                        active_cons.retain(|_, &mut (r, s)| !(r == *ring && s == *slot));
-                    }
-                }
-                ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
-                    let (g, f) = sum.eval_loc(read_loc(active_cons, *src));
-                    if let Some(rid) = ring {
-                        sum.union_write(ProvLoc::RingSlot(*rid, *slot, *dst), g, f, None);
-                    } else {
-                        active_cons.remove(dst);
-                        let full = view_bytes_by_id.get(dst).copied() == Some(*bytes);
-                        if full {
-                            sum.set_strong(ProvLoc::Base(*dst), g, f, gself(*dst));
-                        } else {
-                            sum.union_write(ProvLoc::Base(*dst), g, f, gself(*dst));
-                        }
-                    }
-                }
-                ScheduleOp::Elementwise { inputs, output, .. } => {
-                    let mut g = BTreeSet::new();
-                    let mut f = BTreeSet::new();
-                    for &inp in inputs {
-                        let (gi, fi) = sum.eval_loc(read_loc(active_cons, inp));
-                        g.extend(gi);
-                        f.extend(fi);
-                    }
-                    active_cons.remove(output);
-                    sum.set_strong(ProvLoc::Base(*output), g, f, gself(*output));
-                }
-                ScheduleOp::ScanStep { state: st_id, input, output, .. } => {
-                    let (mut g, mut f) = sum.eval_loc(read_loc(active_cons, *st_id));
-                    let (gi, fi) = sum.eval_loc(read_loc(active_cons, *input));
-                    g.extend(gi);
-                    f.extend(fi);
-                    active_cons.remove(st_id);
-                    active_cons.remove(output);
-                    sum.set_strong(ProvLoc::Base(*st_id), g.clone(), f.clone(), gself(*st_id));
-                    sum.set_strong(ProvLoc::Base(*output), g, f, gself(*output));
-                }
-                ScheduleOp::GenericStore { dst, .. } => {
-                    active_cons.remove(dst);
-                    sum.set_strong(ProvLoc::Base(*dst), BTreeSet::new(), BTreeSet::new(), gself(*dst));
-                }
-                ScheduleOp::Product { acc, .. } => {
-                    active_cons.remove(acc);
-                    sum.set_strong(ProvLoc::Base(*acc), BTreeSet::new(), BTreeSet::new(), gself(*acc));
-                }
-                ScheduleOp::Reduce { dst, .. } => {
-                    active_cons.remove(dst);
-                    sum.set_strong(ProvLoc::Base(*dst), BTreeSet::new(), BTreeSet::new(), gself(*dst));
-                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&op_idx) {
-                        match *kind {
-                            ReduceKind::OnlineSoftmax { p_view, sum_view, .. } => {
-                                active_cons.remove(&p_view);
-                                active_cons.remove(&sum_view);
-                                sum.set_strong(ProvLoc::Base(p_view), BTreeSet::new(), BTreeSet::new(), gself(p_view));
-                                sum.set_strong(ProvLoc::Base(sum_view), BTreeSet::new(), BTreeSet::new(), gself(sum_view));
-                            }
-                            ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } => {
-                                active_cons.remove(&vv);
-                                sum.set_strong(ProvLoc::Base(vv), BTreeSet::new(), BTreeSet::new(), gself(vv));
-                            }
-                            ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, .. } => {
-                                active_cons.remove(&p_view);
-                                sum.set_strong(ProvLoc::Base(p_view), BTreeSet::new(), BTreeSet::new(), gself(p_view));
-                                if let Some(dov) = d_out_view {
-                                    active_cons.remove(&dov);
-                                    sum.set_strong(ProvLoc::Base(dov), BTreeSet::new(), BTreeSet::new(), gself(dov));
-                                }
-                            }
-                            ReduceKind::RmsNorm { inv_view: Some(iv), .. }
-                            | ReduceKind::RmsNormBwd { dw_view: Some(iv), .. } => {
-                                active_cons.remove(&iv);
-                                sum.set_strong(ProvLoc::Base(iv), BTreeSet::new(), BTreeSet::new(), gself(iv));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        };
-
-        // Pass 1 (bottom-up, O(ops)): build each loop's body summary & exact `trips`-power summary.
-        let mut loop_body_sum: BTreeMap<usize, BlockSummary> = BTreeMap::new();
-        let mut loop_exit_sum: BTreeMap<usize, BlockSummary> = BTreeMap::new();
-        let mut stack_sum: Vec<(Option<(usize, u64, BTreeMap<BufferId, (u32, u32)>)>, BlockSummary)> =
-            vec![(None, BlockSummary::default())];
-        let mut active_cons_pass1: BTreeMap<BufferId, (u32, u32)> = BTreeMap::new();
-        for (idx, op) in sched.ops.iter().enumerate() {
-            match op {
-                ScheduleOp::LoopStart { trip_count_hint, .. } => {
-                    stack_sum.push((
-                        Some((idx, *trip_count_hint, active_cons_pass1.clone())),
-                        BlockSummary::default(),
-                    ));
-                }
-                ScheduleOp::LoopEnd { .. } => {
-                    if let Some((Some((start_idx, trips, saved_cons)), body_s)) = stack_sum.pop() {
-                        if trips == 0 {
-                            active_cons_pass1 = saved_cons;
-                        }
-                        let exit_s = body_s.pow(trips);
-                        loop_body_sum.insert(start_idx, body_s);
-                        if let Some((_, parent_s)) = stack_sum.last_mut() {
-                            *parent_s = BlockSummary::compose(&exit_s, parent_s);
-                        }
-                        loop_exit_sum.insert(start_idx, exit_s);
-                    }
-                }
-                _ => {
-                    if let Some((_, cur_s)) = stack_sum.last_mut() {
-                        apply_op_to_summary(idx, cur_s, &mut active_cons_pass1);
-                    }
-                }
-            }
-        }
-
-        let check_full_axis1 = |op_idx: usize,
-                                vid: BufferId,
-                                label: &str,
-                                active_cons: &BTreeMap<BufferId, (u32, u32)>,
-                                state: &BTreeMap<ProvLoc, BTreeSet<BufferId>>|
-         -> Result<(), TiledProgramError> {
-            let Some(vv) = sched.views.iter().find(|v| v.id == vid) else {
-                return Ok(());
-            };
-            let Some(g_ids) = state.get(&read_loc(active_cons, vid)) else {
-                return Ok(());
-            };
-            for &g_id in g_ids {
-                if let Some(tm) = map_by_view.get(&g_id) {
-                    let bad = if tm.global_shape.len() == 2 {
-                        tm.global_shape[1] != vv.shape[1] || tm.mappings.iter().any(|m| m.axis == 1)
-                    } else {
-                        views_needing_tail_bounds.contains(&g_id)
-                    };
-                    if bad {
-                        return Err(TiledProgramError::InvalidAttachment {
-                            op_idx,
-                            detail: format!(
-                                "{label} view {vid} (backed by GMEM {g_id}) requires full unsplit reduction axis 1"
-                            ),
-                        });
-                    }
-                }
-            }
-            Ok(())
-        };
-
-        // Pass 2 (top-down, O(ops)): check every reduction against its exact reaching state.
-        let mut state: BTreeMap<ProvLoc, BTreeSet<BufferId>> = BTreeMap::new();
-        for &gid in &gmem_views {
-            state.entry(ProvLoc::Base(gid)).or_default().insert(gid);
-        }
-        let mut active_cons: BTreeMap<BufferId, (u32, u32)> = BTreeMap::new();
-        let mut exit_state_stack: Vec<BTreeMap<ProvLoc, BTreeSet<BufferId>>> = Vec::new();
-        let mut idx = 0usize;
-        while idx < sched.ops.len() {
-            match &sched.ops[idx] {
-                ScheduleOp::LoopStart { trip_count_hint, .. } => {
-                    let Some(&close_idx) = loop_end_for.get(&idx) else {
-                        idx += 1;
-                        continue;
-                    };
-                    if *trip_count_hint == 0 {
-                        idx = close_idx + 1;
-                        continue;
-                    }
-                    let exit_st = loop_exit_sum
-                        .get(&idx)
-                        .map(|s| s.apply(&state))
-                        .unwrap_or_else(|| state.clone());
-                    exit_state_stack.push(exit_st);
-                    if *trip_count_hint >= 2
-                        && let Some(body_s) = loop_body_sum.get(&idx)
-                    {
-                        // Exact header state `⋃_{j=0}^{trips-1} S^j(entry)` by distributivity.
-                        for _ in 1..*trip_count_hint {
-                            let next = body_s.apply(&state);
-                            let mut grew = false;
-                            for (k, vs) in next {
-                                let e = state.entry(k).or_default();
-                                let prev = e.len();
-                                e.extend(vs);
-                                if e.len() != prev {
-                                    grew = true;
-                                }
-                            }
-                            if !grew {
-                                break;
-                            }
-                        }
-                    }
-                    idx += 1;
-                }
-                ScheduleOp::LoopEnd { .. } => {
-                    if let Some(exit_st) = exit_state_stack.pop() {
-                        state = exit_st;
-                    }
-                    idx += 1;
-                }
-                _ => {
-                    if let ScheduleOp::Reduce { src, .. } = sched.ops[idx]
-                        && let Some(att) = prog.op_attachments.get(&idx)
-                    {
-                        match att {
-                            TileOpAttachment::Reduce(ReduceKind::RmsNorm { .. }) => {
-                                check_full_axis1(idx, src, "RmsNorm", &active_cons, &state)?;
-                            }
-                            TileOpAttachment::Reduce(ReduceKind::RmsNormBwd { x_view, .. }) => {
-                                check_full_axis1(idx, src, "RmsNormBwd", &active_cons, &state)?;
-                                check_full_axis1(idx, *x_view, "RmsNormBwd", &active_cons, &state)?;
-                            }
-                            TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
-                                g_view: Some(gv_id),
-                                ..
-                            }) => {
-                                if let Some(g_ids) = state.get(&read_loc(&active_cons, *gv_id)) {
-                                    for &g_id in g_ids {
-                                        if views_needing_tail_bounds.contains(&g_id) {
-                                            return Err(TiledProgramError::InvalidAttachment {
-                                                op_idx: idx,
-                                                detail: format!(
-                                                    "ChunkDecay g_view {gv_id} (backed by GMEM {g_id}) cannot have tail overhang"
-                                                ),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let mut single = BlockSummary::default();
-                    apply_op_to_summary(idx, &mut single, &mut active_cons);
-                    state = single.apply(&state);
-                    idx += 1;
-                }
-            }
-        }
-    }
+    provenance::validate_reduction_gmem_provenance(
+        prog,
+        &map_by_view,
+        &views_needing_tail_bounds,
+        access_plan.map(|p| &p.consumer_ring_bindings),
+    )?;
 
     // Prove multi-CTA / multi-program output write disjointness: every GMEM output written via
     // normal `DrainMode::Store` MUST partition across EVERY grid axis with `grid[ga] > 1` with
@@ -2784,6 +2389,473 @@ pub trait TiledScheduleLowerer {
     ) -> Result<Self::Artifact, Self::Error>;
 }
 
+/// Flow-sensitive, ring-slot-aware reaching-GMEM provenance validator for whole-row reductions
+/// (`RmsNorm`, `RmsNormBwd`) and gated `ChunkDecay` (`g[C-1]`).
+mod provenance {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{ReduceKind, TileOpAttachment, TiledProgram, TiledProgramError, ViewTileMap};
+    use crate::ir::{BufferId, MemorySpace, ScheduleOp};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum ProvLoc {
+        Base(BufferId),
+        RingSlot(u32, u32, BufferId),
+        Consumer(BufferId),
+    }
+
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    struct BlockSummary {
+        entries: BTreeMap<ProvLoc, (BTreeSet<BufferId>, BTreeSet<ProvLoc>)>,
+    }
+
+    impl BlockSummary {
+        fn eval_loc(&self, loc: ProvLoc) -> (BTreeSet<BufferId>, BTreeSet<ProvLoc>) {
+            if let Some((g, f)) = self.entries.get(&loc) {
+                (g.clone(), f.clone())
+            } else {
+                let mut f = BTreeSet::new();
+                f.insert(loc);
+                (BTreeSet::new(), f)
+            }
+        }
+
+        fn set_strong(
+            &mut self,
+            loc: ProvLoc,
+            mut fresh: BTreeSet<BufferId>,
+            flow: BTreeSet<ProvLoc>,
+            gmem_self: Option<BufferId>,
+        ) {
+            if let Some(gid) = gmem_self {
+                fresh.insert(gid);
+            }
+            self.entries.insert(loc, (fresh, flow));
+        }
+
+        fn union_write(
+            &mut self,
+            loc: ProvLoc,
+            fresh: BTreeSet<BufferId>,
+            flow: BTreeSet<ProvLoc>,
+            gmem_self: Option<BufferId>,
+        ) {
+            let (mut cur_g, mut cur_f) = self.eval_loc(loc);
+            cur_g.extend(fresh);
+            cur_f.extend(flow);
+            if let Some(gid) = gmem_self {
+                cur_g.insert(gid);
+            }
+            self.entries.insert(loc, (cur_g, cur_f));
+        }
+
+        fn compose(after: &Self, before: &Self) -> Self {
+            let mut out = before.entries.clone();
+            for (&loc, (fresh_a, flow_a)) in &after.entries {
+                let mut fresh = fresh_a.clone();
+                let mut flow = BTreeSet::new();
+                for &f in flow_a {
+                    let (gb, fb) = before.eval_loc(f);
+                    fresh.extend(gb);
+                    flow.extend(fb);
+                }
+                out.insert(loc, (fresh, flow));
+            }
+            Self { entries: out }
+        }
+
+        fn pow(&self, mut exp: u64) -> Self {
+            if exp == 0 {
+                return Self::default();
+            }
+            let mut res = Self::default();
+            let mut base = self.clone();
+            while exp > 0 {
+                if exp & 1 == 1 {
+                    res = Self::compose(&base, &res);
+                }
+                exp >>= 1;
+                if exp > 0 {
+                    let sq = Self::compose(&base, &base);
+                    if sq == base {
+                        res = Self::compose(&base, &res);
+                        break;
+                    }
+                    base = sq;
+                }
+            }
+            res
+        }
+
+        fn apply(
+            &self,
+            state: &BTreeMap<ProvLoc, BTreeSet<BufferId>>,
+        ) -> BTreeMap<ProvLoc, BTreeSet<BufferId>> {
+            let mut out = state.clone();
+            for (&loc, (fresh, flow)) in &self.entries {
+                let mut vals = fresh.clone();
+                for f in flow {
+                    if let Some(s) = state.get(f) {
+                        vals.extend(s.iter().copied());
+                    }
+                }
+                out.insert(loc, vals);
+            }
+            out
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct RingTracker {
+        active_cons: BTreeMap<BufferId, (u32, u32)>,
+        ring_fills: BTreeMap<(u32, u32), BTreeSet<BufferId>>,
+        ready_slots: BTreeMap<(u32, u32), BTreeSet<BufferId>>,
+    }
+
+    impl RingTracker {
+        fn read_loc(&self, vid: BufferId) -> ProvLoc {
+            if self.active_cons.contains_key(&vid) {
+                ProvLoc::Consumer(vid)
+            } else {
+                ProvLoc::Base(vid)
+            }
+        }
+    }
+
+    pub(super) fn validate_reduction_gmem_provenance(
+        prog: &TiledProgram,
+        map_by_view: &BTreeMap<BufferId, &ViewTileMap>,
+        views_needing_tail_bounds: &BTreeSet<BufferId>,
+        consumer_ring_bindings: Option<&BTreeMap<usize, BTreeMap<BufferId, u64>>>,
+    ) -> Result<(), TiledProgramError> {
+        let has_checked = prog.op_attachments.values().any(|att| {
+            matches!(
+                att,
+                TileOpAttachment::Reduce(
+                    ReduceKind::RmsNorm { .. }
+                        | ReduceKind::RmsNormBwd { .. }
+                        | ReduceKind::ChunkDecay { g_view: Some(_), .. }
+                )
+            )
+        });
+        if !has_checked {
+            return Ok(());
+        }
+
+        let sched = &prog.schedule;
+        let gmem_views: BTreeSet<BufferId> = sched
+            .views
+            .iter()
+            .filter(|v| v.space == MemorySpace::Gmem)
+            .map(|v| v.id)
+            .collect();
+        let view_bytes_by_id: BTreeMap<BufferId, u64> =
+            sched.views.iter().map(|v| (v.id, v.bytes())).collect();
+        let mut all_ring_slot_views: BTreeMap<(u32, u32), BTreeSet<BufferId>> = BTreeMap::new();
+        let mut loop_end_for: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut lp_open: Vec<usize> = Vec::new();
+        for (idx, op) in sched.ops.iter().enumerate() {
+            match op {
+                ScheduleOp::LoopStart { .. } => lp_open.push(idx),
+                ScheduleOp::LoopEnd { .. } => {
+                    if let Some(s) = lp_open.pop() {
+                        loop_end_for.insert(s, idx);
+                    }
+                }
+                ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, .. } => {
+                    all_ring_slot_views.entry((*rid, *slot)).or_default().insert(*dst);
+                }
+                _ => {}
+            }
+        }
+
+        let apply_op = |op_idx: usize, sum: &mut BlockSummary, rt: &mut RingTracker| {
+            let gself = |vid: BufferId| gmem_views.contains(&vid).then_some(vid);
+            match &sched.ops[op_idx] {
+                ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
+                    if *for_producer {
+                        rt.ready_slots.remove(&(*ring, *slot));
+                        rt.ring_fills.insert((*ring, *slot), BTreeSet::new());
+                        if let Some(vids) = all_ring_slot_views.get(&(*ring, *slot)) {
+                            for &vid in vids {
+                                sum.set_strong(
+                                    ProvLoc::RingSlot(*ring, *slot, vid),
+                                    BTreeSet::new(),
+                                    BTreeSet::new(),
+                                    None,
+                                );
+                            }
+                        }
+                    } else {
+                        let bound_vids: Vec<BufferId> = if let Some(plan_binds) = consumer_ring_bindings {
+                            plan_binds
+                                .get(&op_idx)
+                                .map(|m| m.keys().copied().collect())
+                                .unwrap_or_default()
+                        } else {
+                            rt.ready_slots
+                                .get(&(*ring, *slot))
+                                .map(|s| s.iter().copied().collect())
+                                .unwrap_or_default()
+                        };
+                        for vid in bound_vids {
+                            let (g, f) = sum.eval_loc(ProvLoc::RingSlot(*ring, *slot, vid));
+                            sum.set_strong(ProvLoc::Consumer(vid), g, f, None);
+                            rt.active_cons.insert(vid, (*ring, *slot));
+                        }
+                    }
+                }
+                ScheduleOp::RingRelease { ring, slot, for_producer, .. } => {
+                    if *for_producer {
+                        if let Some(filled) = rt.ring_fills.remove(&(*ring, *slot))
+                            && !filled.is_empty()
+                        {
+                            rt.ready_slots.insert((*ring, *slot), filled);
+                        }
+                    } else {
+                        rt.active_cons.retain(|_, &mut (r, s)| !(r == *ring && s == *slot));
+                    }
+                }
+                ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
+                    let (g, f) = sum.eval_loc(rt.read_loc(*src));
+                    if let Some(rid) = ring {
+                        rt.ring_fills.entry((*rid, *slot)).or_default().insert(*dst);
+                        sum.union_write(ProvLoc::RingSlot(*rid, *slot, *dst), g, f, None);
+                    } else {
+                        rt.active_cons.remove(dst);
+                        if view_bytes_by_id.get(dst).copied() == Some(*bytes) {
+                            sum.set_strong(ProvLoc::Base(*dst), g, f, gself(*dst));
+                        } else {
+                            sum.union_write(ProvLoc::Base(*dst), g, f, gself(*dst));
+                        }
+                    }
+                }
+                ScheduleOp::Elementwise { inputs, output, .. } => {
+                    let mut g = BTreeSet::new();
+                    let mut f = BTreeSet::new();
+                    for &inp in inputs {
+                        let (gi, fi) = sum.eval_loc(rt.read_loc(inp));
+                        g.extend(gi);
+                        f.extend(fi);
+                    }
+                    rt.active_cons.remove(output);
+                    sum.set_strong(ProvLoc::Base(*output), g, f, gself(*output));
+                }
+                ScheduleOp::ScanStep { state: st_id, input, output, .. } => {
+                    let st_loc = rt.read_loc(*st_id);
+                    let (mut g, mut f) = sum.eval_loc(st_loc);
+                    let (gi, fi) = sum.eval_loc(rt.read_loc(*input));
+                    g.extend(gi);
+                    f.extend(fi);
+                    let st_self = matches!(st_loc, ProvLoc::Base(_))
+                        .then(|| gself(*st_id))
+                        .flatten();
+                    sum.set_strong(st_loc, g.clone(), f.clone(), st_self);
+                    rt.active_cons.remove(output);
+                    sum.set_strong(ProvLoc::Base(*output), g, f, gself(*output));
+                }
+                ScheduleOp::GenericStore { dst, .. } => {
+                    rt.active_cons.remove(dst);
+                    sum.set_strong(ProvLoc::Base(*dst), BTreeSet::new(), BTreeSet::new(), gself(*dst));
+                }
+                ScheduleOp::Product { acc, .. } => {
+                    rt.active_cons.remove(acc);
+                    sum.set_strong(ProvLoc::Base(*acc), BTreeSet::new(), BTreeSet::new(), gself(*acc));
+                }
+                ScheduleOp::Reduce { dst, .. } => {
+                    rt.active_cons.remove(dst);
+                    sum.set_strong(ProvLoc::Base(*dst), BTreeSet::new(), BTreeSet::new(), gself(*dst));
+                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&op_idx) {
+                        match *kind {
+                            ReduceKind::OnlineSoftmax { p_view, sum_view, .. } => {
+                                rt.active_cons.remove(&p_view);
+                                rt.active_cons.remove(&sum_view);
+                                sum.set_strong(ProvLoc::Base(p_view), BTreeSet::new(), BTreeSet::new(), gself(p_view));
+                                sum.set_strong(ProvLoc::Base(sum_view), BTreeSet::new(), BTreeSet::new(), gself(sum_view));
+                            }
+                            ReduceKind::SoftmaxBwdAccumD { vis_view: Some(vv), .. } => {
+                                rt.active_cons.remove(&vv);
+                                sum.set_strong(ProvLoc::Base(vv), BTreeSet::new(), BTreeSet::new(), gself(vv));
+                            }
+                            ReduceKind::SoftmaxBwdGrad { p_view, d_out_view, .. } => {
+                                rt.active_cons.remove(&p_view);
+                                sum.set_strong(ProvLoc::Base(p_view), BTreeSet::new(), BTreeSet::new(), gself(p_view));
+                                if let Some(dov) = d_out_view {
+                                    rt.active_cons.remove(&dov);
+                                    sum.set_strong(ProvLoc::Base(dov), BTreeSet::new(), BTreeSet::new(), gself(dov));
+                                }
+                            }
+                            ReduceKind::RmsNorm { inv_view: Some(iv), .. }
+                            | ReduceKind::RmsNormBwd { dw_view: Some(iv), .. } => {
+                                rt.active_cons.remove(&iv);
+                                sum.set_strong(ProvLoc::Base(iv), BTreeSet::new(), BTreeSet::new(), gself(iv));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        };
+
+        // Pass 1 (bottom-up, O(ops)): build loop body & exact `trips`-power summaries.
+        let mut loop_body_sum: BTreeMap<usize, BlockSummary> = BTreeMap::new();
+        let mut loop_exit_sum: BTreeMap<usize, BlockSummary> = BTreeMap::new();
+        let mut stack_sum: Vec<(Option<(usize, u64, RingTracker)>, BlockSummary)> =
+            vec![(None, BlockSummary::default())];
+        let mut rt_pass1 = RingTracker::default();
+        for (idx, op) in sched.ops.iter().enumerate() {
+            match op {
+                ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                    stack_sum.push((Some((idx, *trip_count_hint, rt_pass1.clone())), BlockSummary::default()));
+                }
+                ScheduleOp::LoopEnd { .. } => {
+                    if let Some((Some((start_idx, trips, saved_rt)), body_s)) = stack_sum.pop() {
+                        if trips == 0 {
+                            rt_pass1 = saved_rt;
+                        }
+                        let exit_s = body_s.pow(trips);
+                        loop_body_sum.insert(start_idx, body_s);
+                        if let Some((_, parent_s)) = stack_sum.last_mut() {
+                            *parent_s = BlockSummary::compose(&exit_s, parent_s);
+                        }
+                        loop_exit_sum.insert(start_idx, exit_s);
+                    }
+                }
+                _ => {
+                    if let Some((_, cur_s)) = stack_sum.last_mut() {
+                        apply_op(idx, cur_s, &mut rt_pass1);
+                    }
+                }
+            }
+        }
+
+        let check_full_axis1 = |op_idx: usize,
+                                vid: BufferId,
+                                label: &str,
+                                rt: &RingTracker,
+                                state: &BTreeMap<ProvLoc, BTreeSet<BufferId>>|
+         -> Result<(), TiledProgramError> {
+            let Some(vv) = sched.views.iter().find(|v| v.id == vid) else {
+                return Ok(());
+            };
+            let Some(g_ids) = state.get(&rt.read_loc(vid)) else {
+                return Ok(());
+            };
+            for &g_id in g_ids {
+                if let Some(tm) = map_by_view.get(&g_id) {
+                    let bad = if tm.global_shape.len() == 2 {
+                        tm.global_shape[1] != vv.shape[1] || tm.mappings.iter().any(|m| m.axis == 1)
+                    } else {
+                        views_needing_tail_bounds.contains(&g_id)
+                    };
+                    if bad {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx,
+                            detail: format!(
+                                "{label} view {vid} (backed by GMEM {g_id}) requires full unsplit reduction axis 1"
+                            ),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        // Pass 2 (top-down, O(ops)): check each reduction against its exact reaching state.
+        let mut state: BTreeMap<ProvLoc, BTreeSet<BufferId>> = BTreeMap::new();
+        for &gid in &gmem_views {
+            state.entry(ProvLoc::Base(gid)).or_default().insert(gid);
+        }
+        let mut rt = RingTracker::default();
+        let mut exit_state_stack: Vec<BTreeMap<ProvLoc, BTreeSet<BufferId>>> = Vec::new();
+        let mut idx = 0usize;
+        while idx < sched.ops.len() {
+            match &sched.ops[idx] {
+                ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                    let Some(&close_idx) = loop_end_for.get(&idx) else {
+                        idx += 1;
+                        continue;
+                    };
+                    if *trip_count_hint == 0 {
+                        idx = close_idx + 1;
+                        continue;
+                    }
+                    let exit_st = loop_exit_sum
+                        .get(&idx)
+                        .map(|s| s.apply(&state))
+                        .unwrap_or_else(|| state.clone());
+                    exit_state_stack.push(exit_st);
+                    if *trip_count_hint >= 2
+                        && let Some(body_s) = loop_body_sum.get(&idx)
+                    {
+                        for _ in 1..*trip_count_hint {
+                            let next = body_s.apply(&state);
+                            let mut grew = false;
+                            for (k, vs) in next {
+                                let e = state.entry(k).or_default();
+                                let prev = e.len();
+                                e.extend(vs);
+                                if e.len() != prev {
+                                    grew = true;
+                                }
+                            }
+                            if !grew {
+                                break;
+                            }
+                        }
+                    }
+                    idx += 1;
+                }
+                ScheduleOp::LoopEnd { .. } => {
+                    if let Some(exit_st) = exit_state_stack.pop() {
+                        state = exit_st;
+                    }
+                    idx += 1;
+                }
+                _ => {
+                    if let ScheduleOp::Reduce { src, .. } = sched.ops[idx]
+                        && let Some(att) = prog.op_attachments.get(&idx)
+                    {
+                        match att {
+                            TileOpAttachment::Reduce(ReduceKind::RmsNorm { .. }) => {
+                                check_full_axis1(idx, src, "RmsNorm", &rt, &state)?;
+                            }
+                            TileOpAttachment::Reduce(ReduceKind::RmsNormBwd { x_view, .. }) => {
+                                check_full_axis1(idx, src, "RmsNormBwd", &rt, &state)?;
+                                check_full_axis1(idx, *x_view, "RmsNormBwd", &rt, &state)?;
+                            }
+                            TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
+                                g_view: Some(gv_id),
+                                ..
+                            }) => {
+                                if let Some(g_ids) = state.get(&rt.read_loc(*gv_id)) {
+                                    for &g_id in g_ids {
+                                        if views_needing_tail_bounds.contains(&g_id) {
+                                            return Err(TiledProgramError::InvalidAttachment {
+                                                op_idx: idx,
+                                                detail: format!(
+                                                    "ChunkDecay g_view {gv_id} (backed by GMEM {g_id}) cannot have tail overhang"
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let mut single = BlockSummary::default();
+                    apply_op(idx, &mut single, &mut rt);
+                    state = single.apply(&state);
+                    idx += 1;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3308,20 +3380,24 @@ mod tests {
             Err(TiledProgramError::InvalidAttachment { .. })
         ));
 
-        // Ring-slot-scoped provenance witness: stage BOTH slots of ring 0 into view 2 BEFORE
-        // consuming slot 0 (slot 0 = full 8-wide GMEM for RmsNorm, slot 1 = short 7-wide GMEM for
-        // Elementwise). Consuming slot 0 in RmsNorm must PASS; consuming slot 1 in RmsNorm must FAIL.
+        // Legal 2-slot ring provenance witness (with full BarrierArrive/BarrierWait protocol):
+        // stage BOTH slots into view 2 before consuming slot 0 (slot 0 = full 8-wide for RmsNorm,
+        // slot 1 = short 7-wide for Elementwise). Verified through verify_schedule +
+        // validate_schedule_op_contracts_with_attachments + validate_tiled_program_with_access_plan.
         let make_ring_prov = |rms_on_slot1: bool| {
             let mut att = BTreeMap::new();
             let mut ops = vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 4 * 8 * 4, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 2, ring: Some(0), slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 4 * 8 * 4, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: Some(0), slot: 1, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
             ];
             if !rms_on_slot1 {
@@ -3344,6 +3420,8 @@ mod tests {
                 });
             }
             ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 });
+            ops.push(ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+            ops.push(ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 });
             ops.push(ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 0 });
             if rms_on_slot1 {
                 att.insert(
@@ -3365,6 +3443,7 @@ mod tests {
                 });
             }
             ops.push(ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: false, role: 0 });
+            ops.push(ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 0, masked_drain: false });
             TiledProgram {
                 schedule: KernelSchedule {
                     name: "ring_slot_provenance".into(),
@@ -3384,7 +3463,7 @@ mod tests {
                         TensorView::row_major(4, ScalarDType::F32, vec![4, 8], &["r", "c"], MemorySpace::Gmem, true),
                     ],
                     barriers: vec![
-                        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
                         BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
                     ],
                     rings: vec![crate::ir::RingSpec {
@@ -3410,10 +3489,69 @@ mod tests {
                 op_attachments: att,
             }
         };
-        validate_tiled_program(&make_ring_prov(false)).expect("slot 0 full 8-wide RmsNorm must pass despite slot 1 short tail");
+        let caps_test = crate::ir::TargetCapabilities::from_target_spec(
+            &rime_facts::catalog::target_for_sm(rime_facts::TargetSm::Sm103a).expect("sm103a spec"),
+        );
+        let ring_ok = make_ring_prov(false);
+        crate::verify::verify_schedule(&ring_ok.schedule, caps_test).expect("legal ring passes verify_schedule");
+        let ap_ok = crate::ir::validate_schedule_op_contracts_with_attachments(
+            &ring_ok.schedule,
+            &ring_ok.op_attachments,
+        )
+        .expect("legal ring passes op contracts");
+        validate_tiled_program_with_access_plan(&ring_ok, Some(&ap_ok))
+            .expect("slot 0 full 8-wide RmsNorm must pass despite slot 1 short tail");
+        let ring_bad = make_ring_prov(true);
+        crate::verify::verify_schedule(&ring_bad.schedule, caps_test).expect("bad-slot ring is protocol-legal");
+        let ap_bad = crate::ir::validate_schedule_op_contracts_with_attachments(
+            &ring_bad.schedule,
+            &ring_bad.op_attachments,
+        )
+        .expect("bad-slot ring passes op contracts");
         assert!(matches!(
-            validate_tiled_program(&make_ring_prov(true)),
+            validate_tiled_program_with_access_plan(&ring_bad, Some(&ap_bad)),
             Err(TiledProgramError::InvalidAttachment { .. })
+        ));
+
+        // Legal ring ScanStep witness: short 7-wide Base(view 2) followed by a full 8-wide ring
+        // ScanStep on ring-bound view 2, then RingRelease restoring short Base(view 2) -> RmsNorm
+        // on view 2 MUST still detect the short Base(view 2) and fail!
+        let mut scan_ring_prog = make_ring_prov(false);
+        scan_ring_prog.op_attachments.clear();
+        let mut sr_ops = vec![
+            ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+            ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+            ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: None, slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
+            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+            ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 4 * 8 * 4, masked_drain: false },
+            ScheduleOp::AsyncCopy { src: 0, dst: 2, ring: Some(0), slot: 0, bytes: 4 * 8 * 4, role: 0, multicast_mask: 0 },
+            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+            ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+            ScheduleOp::ScanStep { state: 2, input: 0, output: 3, role: 0 },
+            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+            ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+        ];
+        let sr_rms_idx = sr_ops.len();
+        sr_ops.push(ScheduleOp::Reduce { src: 2, dst: 4, axis: 1, role: 0 });
+        scan_ring_prog.schedule.ops = sr_ops;
+        scan_ring_prog.op_attachments.insert(
+            sr_rms_idx,
+            TileOpAttachment::Reduce(ReduceKind::RmsNorm {
+                weight_view: None,
+                inv_view: None,
+                eps_bits: 1e-5f32.to_bits(),
+            }),
+        );
+        crate::verify::verify_schedule(&scan_ring_prog.schedule, caps_test).expect("ring scan schedule legal");
+        let ap_sr = crate::ir::validate_schedule_op_contracts_with_attachments(
+            &scan_ring_prog.schedule,
+            &scan_ring_prog.op_attachments,
+        )
+        .expect("ring scan passes op contracts");
+        assert!(matches!(
+            validate_tiled_program_with_access_plan(&scan_ring_prog, Some(&ap_sr)),
+            Err(TiledProgramError::InvalidAttachment { op_idx, .. }) if op_idx == sr_rms_idx
         ));
     }
 }

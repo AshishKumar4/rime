@@ -17,7 +17,7 @@ use rime_schedule::ir::{
 };
 use rime_schedule::tile_graph::{
     DrainMode, GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
-    TiledProgram, TiledScheduleLowerer, ViewTileMap, validate_tiled_program,
+    TiledProgram, TiledScheduleLowerer, ViewTileMap, validate_tiled_program_with_access_plan,
 };
 use rime_schedule::plan::{
     address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
@@ -427,9 +427,9 @@ fn schedule_verify_and_plan<'py>(
         .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?;
     let dims = sched.derive_dims();
     let global_shapes = if has_tiled_meta {
-        validate_schedule_op_contracts_with_attachments(sched, &active.op_attachments)
+        let access_plan = validate_schedule_op_contracts_with_attachments(sched, &active.op_attachments)
             .map_err(|e| val_err(format!("schedule op contract invalid: {e}")))?;
-        let trep = validate_tiled_program(active.as_ref())
+        let trep = validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
             .map_err(|e| val_err(format!("tiled program invalid: {e}")))?;
         Some(trep.global_shapes)
     } else {

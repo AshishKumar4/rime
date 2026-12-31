@@ -20,7 +20,8 @@ use rime_schedule::ir::{
     ScheduleOp, TpuCapabilities, validate_schedule_op_contracts_with_attachments,
 };
 use rime_schedule::tile_graph::{
-    TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport, validate_tiled_program,
+    TileOpAttachment, TiledProgram, TiledProgramError, TiledProgramReport,
+    validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::{VerifiedReport, VerifyFailure, verify_schedule};
 
@@ -353,7 +354,7 @@ pub fn verify_tiled_tpu_program(
         .map_err(TpuVerifyError::ScheduleVerify)?;
     let access_plan = validate_schedule_op_contracts_with_attachments(sched, &prog.op_attachments)
         .map_err(TpuVerifyError::OpContract)?;
-    let tiled_report = validate_tiled_program(prog)?;
+    let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
     if sched.grid.iter().any(|&g| i32::try_from(g).is_err()) {
         return Err(TpuVerifyError::InvalidTpuGeometry {
             grid: sched.grid,
