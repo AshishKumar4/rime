@@ -4273,8 +4273,9 @@ mod tests {
         f32_to_bf16, f32_to_f16, read_bf16s, read_f32s, run_ptx_grid, run_ptx_grid_3d,
     };
     use crate::codegen::recurrence::chunk_bwd::{
-        emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
-        plan_recurrence_chunk_bwd_dq_dh_with_facts, plan_recurrence_chunk_bwd_wy_key_with_facts,
+        emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts,
+        emit_recurrence_chunk_bwd_wy_key_ptx, plan_recurrence_chunk_bwd_dq_dh_with_facts,
+        plan_recurrence_chunk_bwd_wy_key_with_facts,
     };
     use crate::codegen::reduction::ReductionIoDType;
 
@@ -4830,7 +4831,7 @@ mod tests {
         let mut b300_bwd = b300_h;
         b300_bwd.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
         b300_bwd.req.has_state_in = false;
-        let b300_bwd_k = super::chunk_bwd::emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_bwd, sm103).unwrap();
+        let b300_bwd_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_bwd, sm103).unwrap();
         let (bwd_stripes, _) = state_blocks_and_grid(&b300_bwd_k, 64);
         assert_eq!((bwd_stripes, b300_bwd_k.smem_bytes), (4, 115_712));
         assert!(
@@ -4839,7 +4840,7 @@ mod tests {
         );
         let mut b300_b1 = b300_bwd;
         b300_b1.req.batch = 1;
-        let b300_b1_k = super::chunk_bwd::emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_b1, sm103).unwrap();
+        let b300_b1_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_b1, sm103).unwrap();
         assert_eq!(b300_b1_k.smem_bytes, 123_904);
 
         // The reverse walk keeps the fp32 state in the registers of its products and packs
