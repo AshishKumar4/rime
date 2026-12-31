@@ -24,7 +24,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use crate::Error;
 use crate::ahead;
-use crate::composed::{for_kernels, narrow_exact_dots};
+use crate::composed::{compact_zero_scatter_adds, fold_batch_summed_dots, for_kernels, narrow_exact_dots};
 use crate::eval::literal;
 use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
@@ -560,6 +560,14 @@ pub enum Until {
     /// A single pass through mutually exclusive arms, each a loop of zero
     /// or one turn. Together the arms define every result.
     Choice,
+    /// Single native device-side `CU_GRAPH_COND_TYPE_IF` (`steps.len() == 2`, arm 0 when nonzero,
+    /// arm 1 when zero) or `CU_GRAPH_COND_TYPE_SWITCH` (`steps.len() >= 3`, arm `selector`) driven
+    /// by `selector` (`U32[1]`), visiting arms in strict `0..steps.len()` pre-order with zero
+    /// per-arm flag clears.
+    Select(usize),
+    /// One mutually exclusive arm body inside an [`Until::Select`] conditional node, executing
+    /// zero or one time according to the enclosing selector.
+    Arm,
 }
 
 /// Compiles `program` for `target`.
@@ -665,6 +673,23 @@ fn viewable(program: &Program) -> HashSet<Value> {
     args.zip(&program.main().params).filter(on_device).map(|(arg, _)| *arg).collect()
 }
 
+fn main_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<(Value, Value)> {
+    program
+        .main()
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(param_idx, param)| {
+            let res_idx = param.alias?;
+            let arg = args[param_idx];
+            let res = results[res_idx];
+            (program.values[arg].bytes() == program.values[res].bytes()
+                && param.space == program.main().spaces[res_idx])
+                .then_some((res, arg))
+        })
+        .collect()
+}
+
 /// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
 /// to the bit (`deterministic`).
 pub(crate) fn finish(
@@ -675,22 +700,37 @@ pub(crate) fn finish(
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
-    if let Some(device) = &target.device {
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    let mut winning_tile_groups = HashMap::new();
+    if let (Some(device), Some(loop_target)) = (&target.device, &loops) {
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
+        fold_batch_summed_dots(&mut local.program, deterministic);
+        compact_zero_scatter_adds(&mut local.program);
         crate::simplify::simplify(&mut local.program)?;
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;
         }
-        crate::fusion::recognize(&mut local.program, device, deterministic)?;
-        for_kernels(&mut local.program, device, deterministic)?;
-        crate::simplify::simplify(&mut local.program)?;
+        let main_body = &local.program.bodies[local.program.main().body];
+        let pre_aliases = main_aliases_of(&local.program, &main_body.args, &main_body.results);
+        let pre_stacks = stacks::analyze(&local.program);
+        winning_tile_groups = crate::fusion::partition_unified(
+            &mut local.program,
+            device,
+            loop_target.parallelism(),
+            &viewable,
+            &pre_aliases,
+            &pre_stacks.fresh,
+            deterministic,
+        )?;
+        let winning_tile_values: HashSet<Value> = winning_tile_groups.keys().copied().collect();
+        for_kernels(&mut local.program, device, deterministic, &winning_tile_values)?;
+        crate::simplify::simplify_preserving(&mut local.program, &winning_tile_values)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let mut stacks = stacks::analyze(&local.program);
-    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
-        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
     let mut main = frames(
         &mut local,
         &hosted,
@@ -721,25 +761,20 @@ pub(crate) fn finish(
         let parallel = device.parallelism();
         let viewable = &viewable;
         let updated = HashMap::new();
-        let main_aliases: Vec<(Value, Value)> = local
-            .program
-            .main()
-            .params
-            .iter()
-            .enumerate()
-            .filter_map(|(param_idx, param)| {
-                let res_idx = param.alias?;
-                let arg = main.args[param_idx];
-                let res = main.results[res_idx];
-                (local.program.values[arg].bytes() == local.program.values[res].bytes()
-                    && param.space == local.program.main().spaces[res_idx])
-                    .then_some((res, arg))
-            })
-            .collect();
+        let main_aliases = main_aliases_of(&local.program, &main.args, &main.results);
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
         let mut fuser = Fuser {
-            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &mut stacks.fresh,
+            program,
+            parallel,
+            views,
+            constants,
+            viewable,
+            updated,
+            refused,
+            hosted,
+            fresh: &mut stacks.fresh,
+            winning_group_of: &winning_tile_groups,
         };
         main = fuser.frame(main, &main_aliases);
         if !fuser.refused.is_empty() {
@@ -2183,23 +2218,36 @@ impl Placer<'_> {
             Doing::Transfer { channel, to_host } => Action::Transfer { channel, to_host },
             Doing::CustomCall(call) => Action::CustomCall(call),
             Doing::Zero => Action::Zero,
-            Doing::Choose { flags, frames } => {
+            Doing::Choose { kind, frames } => {
                 let mut arms = Vec::with_capacity(frames.len());
                 let mut goals: Vec<_> = to.iter().map(|&tensor| {
                     let prior = from.iter().position(|&id| Tensor::root(&self.tensors, id) == tensor);
                     let old = prior.map(|nth| self.views.viewed(reads[nth]).0);
                     Goal { tensor, old }
                 }).collect();
-                for (flag, frame) in flags.iter().zip(frames) {
-                    let flag = self.tensor(*flag);
-                    let first = self.tensors.len();
-                    goals.push(Goal { tensor: flag, old: None });
-                    let turn = self.frame(frame, &goals)?;
-                    goals.pop();
-                    arms.push(self.turn(first, Until::Zero(flag), turn));
-                    to.push(flag);
+                match kind {
+                    crate::frames::ChooseKind::Select(sel) => {
+                        let selector = self.tensor(sel);
+                        for frame in frames {
+                            let first = self.tensors.len();
+                            let turn = self.frame(frame, &goals)?;
+                            arms.push(self.turn(first, Until::Arm, turn));
+                        }
+                        Action::Loop { until: Until::Select(selector), own: Vec::new(), steps: arms, stacks: Vec::new() }
+                    }
+                    crate::frames::ChooseKind::Flags(flags) => {
+                        for (flag, frame) in flags.iter().zip(frames) {
+                            let flag = self.tensor(*flag);
+                            let first = self.tensors.len();
+                            goals.push(Goal { tensor: flag, old: None });
+                            let turn = self.frame(frame, &goals)?;
+                            goals.pop();
+                            arms.push(self.turn(first, Until::Zero(flag), turn));
+                            to.push(flag);
+                        }
+                        Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
+                    }
                 }
-                Action::Loop { until: Until::Choice, own: Vec::new(), steps: arms, stacks: Vec::new() }
             }
         };
         assembly.begin(&self.stacks.fresh, &writes, &to, steps.len());
@@ -2364,7 +2412,7 @@ impl Placer<'_> {
     fn accesses(&self, step: &Step) -> Vec<Access> {
         // A loop may take no turns, or leave some of what it writes as it was.
         let (own, whole) = match &step.action {
-            Action::Loop { until, own, .. } => (&own[..], matches!(until, Until::Choice)),
+            Action::Loop { until, own, .. } => (&own[..], matches!(until, Until::Choice | Until::Select(_))),
             _ => (&[][..], true),
         };
         let of = |tensor: &usize| Tensor::root(&self.tensors, *tensor);

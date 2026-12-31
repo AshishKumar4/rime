@@ -284,13 +284,22 @@ fn steps(
             Action::Launch(kernel) => {
                 let _ = launch_kernel(kernel, reads, writes, memory);
             }
+            Action::Loop { until: Until::Select(sel), steps: arms, .. } => {
+                let bytes: [u8; 4] = memory[*sel][..4].try_into().expect("u32 selector");
+                let raw = u32::from_le_bytes(bytes) as usize;
+                let idx = if arms.len() == 2 { usize::from(raw == 0) } else { raw };
+                assert!(idx < arms.len(), "selector {raw} mapped to {idx} out of range for {} arms", arms.len());
+                steps(compiled, std::slice::from_ref(&arms[idx]), memory, peer, transfers)?;
+                continue;
+            }
             Action::Loop { until, own, steps: turn, .. } => {
                 let mut taken = 0;
                 loop {
                     let goes_on = match until {
                         Until::Count(count) => taken < *count,
                         Until::Zero(flag) => memory[*flag].iter().any(|byte| *byte != 0),
-                        Until::Choice => taken == 0,
+                        Until::Choice | Until::Arm => taken == 0,
+                        Until::Select(_) => unreachable!(),
                     };
                     if !goes_on {
                         break;
@@ -12616,6 +12625,7 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
         .iter()
         .map(|&(res_i, arg_i)| (main.results[res_i], main.args[arg_i]))
         .collect();
+    let empty_winners = HashMap::new();
     let mut fuser = Fuser {
         program: &mut local.program,
         parallel: loop_target.parallelism(),
@@ -12626,6 +12636,7 @@ fn fuse_main_frame(program: &Program, target: &Target, donated: &[(usize, usize)
         refused: BTreeSet::new(),
         hosted: &hosted,
         fresh: &mut fresh,
+        winning_group_of: &empty_winners,
     };
     fuser.frame(main, &aliases)
 }
@@ -15041,5 +15052,400 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             assert_eq!(launch_names(&c_at), vec!["loops"]);
             assert_eq!(single_launch_abi(&c_at), (l4_sms as u32, [256, 1, 1], 80));
         }
+    }
+}
+
+/// Stage 6 `Op::Case` (2-branch `cond`, 3-branch `switch`, and nested `Case`) lowers directly
+/// to `Until::Select` (single native `CU_GRAPH_COND_TYPE_IF`/`SWITCH` node with zero per-arm
+/// flag clears and one shared arm workspace envelope), preserves StableHLO clamping for
+/// negative, out-of-range, and 64-bit selectors, and roundtrips cleanly through `serial`.
+#[test]
+fn stage6_native_if_else_and_switch_cond_lowering() {
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let x_data: Vec<f32> = (0..16).map(|i| i as f32 * 0.5 - 3.0).collect();
+
+        // 1. 2-branch `Op::Case` on `Pred` and `S32` (incl. negative/OOB -> arm 1) + serial roundtrip.
+        for elem in [Element::Pred, Element::S32] {
+            let mut m = Maker::new(215780);
+            let idx = m.param(elem, &[]);
+            let x = m.param(Element::F32, &[16]);
+            let b0 = m.body(&[]);
+            let c2 = m.splat(b0, Element::F32, &[16], 2);
+            let r0 = m.op(b0, Op::Binary(Binary::Add), &[x, c2], (Element::F32, &[16]));
+            m.program.bodies[b0].results = vec![r0];
+            let b1 = m.body(&[]);
+            let c3 = m.splat(b1, Element::F32, &[16], 3);
+            let r1 = m.op(b1, Op::Binary(Binary::Multiply), &[x, c3], (Element::F32, &[16]));
+            m.program.bodies[b1].results = vec![r1];
+            let out = m.op(0, Op::Case { bodies: vec![b0, b1] }, &[idx], (Element::F32, &[16]));
+            let prog = m.returns(&[out]);
+
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host 2-arm");
+            let dev = compile(prog, &Options::default(), &target).expect("dev 2-arm");
+            let select_steps: Vec<_> = dev
+                .steps
+                .iter()
+                .filter(|s| matches!(s.action, Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == 2))
+                .collect();
+            assert_eq!(select_steps.len(), 1, "2-arm Case ({elem:?}) must lower to one Until::Select");
+            assert!(
+                dev.steps.iter().all(|s| !matches!(s.action, Action::Loop { until: Until::Choice, .. })),
+                "2-arm device-local Case must not emit Until::Choice flag loops"
+            );
+            let raw = crate::serial::write(&dev, (&[], &[]), &[0], Some(&B200)).expect("serialize select");
+            let rt = crate::serial::read(&raw, Some(&B200)).expect("deserialize select").0;
+            let test_inputs: Vec<Vec<u8>> = if elem == Element::Pred {
+                vec![vec![0u8], vec![1u8]]
+            } else {
+                [-1i32, 0, 1, 99].into_iter().map(|v| v.to_le_bytes().to_vec()).collect()
+            };
+            for idx_bytes in test_inputs {
+                let given = vec![vec![idx_bytes, f32_bytes(&x_data)]];
+                let want = run(&host, &given);
+                assert_eq!(run(&dev, &given), want, "2-arm Case ({elem:?}) diverged from Host");
+                assert_eq!(run(&rt, &given), want, "2-arm Case ({elem:?}) roundtrip diverged");
+            }
+        }
+
+        // 2. 3-branch `Op::Case` on `S32` (-5, 0, 1, 2, 9) and `U64` (0, 1, 2, 1<<32 -> arm 2),
+        //    plus nested 2-branch `Op::Case` inside arm 2.
+        for elem in [Element::S32, Element::U64] {
+            let mut m = Maker::new(215781);
+            let idx = m.param(elem, &[]);
+            let inner_flag = m.param(Element::Pred, &[]);
+            let x = m.param(Element::F32, &[16]);
+            let b0 = m.body(&[]);
+            let c1 = m.splat(b0, Element::F32, &[16], 1);
+            let r0 = m.op(b0, Op::Binary(Binary::Add), &[x, c1], (Element::F32, &[16]));
+            m.program.bodies[b0].results = vec![r0];
+
+            let b1 = m.body(&[]);
+            let c2 = m.splat(b1, Element::F32, &[16], 2);
+            let r1 = m.op(b1, Op::Binary(Binary::Subtract), &[x, c2], (Element::F32, &[16]));
+            m.program.bodies[b1].results = vec![r1];
+
+            let b2 = m.body(&[]);
+            let nb0 = m.body(&[]);
+            let nr0 = m.op(nb0, Op::Unary(Unary::Negate), &[x], (Element::F32, &[16]));
+            m.program.bodies[nb0].results = vec![nr0];
+            let nb1 = m.body(&[]);
+            let c4 = m.splat(nb1, Element::F32, &[16], 4);
+            let nr1 = m.op(nb1, Op::Binary(Binary::Multiply), &[x, c4], (Element::F32, &[16]));
+            m.program.bodies[nb1].results = vec![nr1];
+            let r2 = m.op(b2, Op::Case { bodies: vec![nb0, nb1] }, &[inner_flag], (Element::F32, &[16]));
+            m.program.bodies[b2].results = vec![r2];
+
+            let out = m.op(0, Op::Case { bodies: vec![b0, b1, b2] }, &[idx], (Element::F32, &[16]));
+            let prog = m.returns(&[out]);
+            let host = compile(prog.clone(), &Options::default(), &Target::default()).expect("host 3-arm");
+            let dev = compile(prog, &Options::default(), &target).expect("dev 3-arm");
+            assert!(
+                dev.steps.iter().any(|s| matches!(s.action, Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == 3)),
+                "3-arm Case ({elem:?}) must lower to one 3-arm Until::Select"
+            );
+            let vals: Vec<Vec<u8>> = if elem == Element::S32 {
+                [-5i32, 0, 1, 2, 9].into_iter().map(|v| v.to_le_bytes().to_vec()).collect()
+            } else {
+                [0u64, 1, 2, 1u64 << 32, u64::MAX].into_iter().map(|v| v.to_le_bytes().to_vec()).collect()
+            };
+            for idx_bytes in vals {
+                for flag in [0u8, 1u8] {
+                    let given = vec![vec![idx_bytes.clone(), vec![flag], f32_bytes(&x_data)]];
+                    assert_eq!(
+                        run(&dev, &given),
+                        run(&host, &given),
+                        "3-arm nested Case ({elem:?}, flag={flag}) diverged from Host"
+                    );
+                }
+            }
+    }
+}
+
+#[test]
+fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
+    let f32_const = |m: &mut Maker, body: usize, v: f32| -> Value {
+        m.op(
+            body,
+            Op::Constant(Literal { bytes: v.to_le_bytes().to_vec(), splat: true }),
+            &[],
+            (Element::F32, &[]),
+        )
+    };
+    let build_layernorm_tail = |m: &mut Maker, body: usize, inp: Value, r: u64, c: u64| -> Value {
+        let rc = [r, c];
+        let s_rc = (Element::F32, &rc[..]);
+        let s_r = (Element::F32, &[r][..]);
+        let c_inv = f32_const(m, body, 1.0 / c as f32);
+        let inv = m.op(body, Op::Broadcast { dims: Vec::new() }, &[c_inv], s_r);
+        let s0 = m.reduce(body, inp, &[1], Binary::Add, 0);
+        let mu = m.op(body, Op::Binary(Binary::Multiply), &[s0, inv], s_r);
+        let mu_b = m.op(body, Op::Broadcast { dims: vec![0] }, &[mu], s_rc);
+        let cen = m.op(body, Op::Binary(Binary::Subtract), &[inp, mu_b], s_rc);
+        let cen2 = m.op(body, Op::Binary(Binary::Multiply), &[cen, cen], s_rc);
+        let s1 = m.reduce(body, cen2, &[1], Binary::Add, 0);
+        let v0 = m.op(body, Op::Binary(Binary::Multiply), &[s1, inv], s_r);
+        let c_ep = f32_const(m, body, 1e-5);
+        let ep = m.op(body, Op::Broadcast { dims: Vec::new() }, &[c_ep], s_r);
+        let v_ep = m.op(body, Op::Binary(Binary::Add), &[v0, ep], s_r);
+        let den = m.op(body, Op::Unary(Unary::Rsqrt), &[v_ep], s_r);
+        let den_b = m.op(body, Op::Broadcast { dims: vec![0] }, &[den], s_rc);
+        m.op(body, Op::Binary(Binary::Multiply), &[cen, den_b], s_rc)
+    };
+
+    // 1. Unified MILP: wider Stage 6 `TileLoop` (`x * scale + bias -> LayerNorm -> tanh`) beats
+    //    greedy `rime.row_norm_fwd` pre-commit, collapsing to 1 single `loops` launch with 0 ws.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let mut m = Maker::new(207501);
+        let x = m.param(Element::F32, &[rows, cols]);
+        let scale = m.param(Element::F32, &[rows, cols]);
+        let bias = m.param(Element::F32, &[rows, cols]);
+        let scaled = m.op(0, Op::Binary(Binary::Multiply), &[x, scale], (Element::F32, &[rows, cols]));
+        let pre = m.op(0, Op::Binary(Binary::Add), &[scaled, bias], (Element::F32, &[rows, cols]));
+        let norm = build_layernorm_tail(&mut m, 0, pre, rows, cols);
+        let out = m.op(0, Op::Unary(Unary::Tanh), &[norm], (Element::F32, &[rows, cols]));
+        let prog = m.returns(&[out]);
+        let (compiled, got, want) = both_on(&prog, &mut Random(207502), B200);
+        assert_eq!(
+            launch_names(&compiled),
+            vec!["loops"],
+            "unified MILP must let wider Stage 6 TileLoop beat greedy rime.row_norm_fwd"
+        );
+        assert_eq!(compiled.workspace, 0);
+        near(&got, &want, &compiled);
+    }
+
+    // 2. Unified MILP tie-break: plain standalone LayerNorm with no surrounding fusible ops still
+    //    routes to specialized Stage 4 `rime.row_norm_fwd` template.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let mut m = Maker::new(207503);
+        let x = m.param(Element::F32, &[rows, cols]);
+        let norm = build_layernorm_tail(&mut m, 0, x, rows, cols);
+        let prog = m.returns(&[norm]);
+        let (compiled, got, want) = both_on(&prog, &mut Random(207504), B200);
+        assert_eq!(
+            launch_names(&compiled),
+            vec!["rime.row_norm_fwd"],
+            "plain standalone LayerNorm must still select specialized rime.row_norm_fwd on exact tie"
+        );
+        near(&got, &want, &compiled);
+    }
+
+    // 3. Harvested `xla_dots._batch_summed` (`fold_batch_summed_dots`): `sum_b (A[b, K, M]^T @ B[b, K, N])`
+    //    folds batch axis 0 directly into contracting dims on fast default (`deterministic = false`),
+    //    compiling to 1 tensor-core launch with 0 workspace, while `deterministic = true` preserves
+    //    the explicit batched reduction.
+    {
+        let (b, k, m_dim, n_dim) = (4u64, 32u64, 64u64, 64u64);
+        let make_batch_sum_dot = |seed: u64| -> Program {
+            let mut m = Maker::new(seed);
+            let a = m.param(Element::Bf16, &[b, k, m_dim]);
+            let rhs = m.param(Element::Bf16, &[b, k, n_dim]);
+            let dot = Dot {
+                batch: vec![(0, 0)],
+                contract: vec![(1, 1)],
+                accumulator: Some(Element::F32),
+                tf32: false,
+            };
+            let prod = m.op(0, Op::Dot(dot), &[a, rhs], (Element::F32, &[b, m_dim, n_dim]));
+            let summed = m.reduce(0, prod, &[0], Binary::Add, 0);
+            m.returns(&[summed])
+        };
+        let prog_fast = make_batch_sum_dot(207505);
+        let (c_fast, got_fast, want_fast) = both_on(&prog_fast, &mut Random(207506), B200);
+        assert_eq!(
+            launch_names(&c_fast).len(),
+            1,
+            "batch-summed Dot must fold batch axis into contracting dims (1 launch, no reduce): {:?}",
+            launch_names(&c_fast)
+        );
+        assert_eq!(c_fast.workspace, 0);
+        near(&got_fast, &want_fast, &c_fast);
+
+        let prog_det = make_batch_sum_dot(207507);
+        let det_opts = Options { deterministic: true, ..Options::default() };
+        let b200_target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let c_det = compile(prog_det, &det_opts, &b200_target).expect("compile deterministic batch dot");
+        assert!(
+            launch_names(&c_det).len() >= 2,
+            "deterministic mode must not reorder floating batch sum into Dot contraction: {:?}",
+            launch_names(&c_det)
+        );
+
+        // Negative witness: F16 batch-summed Dot (`[256, -256] × [256, 256]`, K=1, 2 batches) has
+        // an intermediate F16 overflow rounding boundary (`[+inf, -inf] -> NaN`) and must NOT fold
+        // into an FP32-accumulating contraction that would produce `0.0`.
+        let mut mf16 = Maker::new(207512);
+        let fa = mf16.param(Element::F16, &[2, 1, 1]);
+        let fb = mf16.param(Element::F16, &[2, 1, 1]);
+        let fdot = Dot {
+            batch: vec![(0, 0)],
+            contract: vec![(1, 1)],
+            accumulator: None,
+            tf32: false,
+        };
+        let fprod = mf16.op(0, Op::Dot(fdot), &[fa, fb], (Element::F16, &[2, 1, 1]));
+        let fsum = mf16.reduce(0, fprod, &[0], Binary::Add, 0);
+        let fprog = mf16.returns(&[fsum]);
+        let f16_256 = rime_ptx::codegen::semantics::convert(
+            rime_ptx::codegen::semantics::F32,
+            rime_ptx::codegen::semantics::F16,
+            rime_ptx::codegen::semantics::Rounding::Nearest,
+            false,
+            256.0f32.to_bits() as u64,
+        ) as u16;
+        let f16_neg256 = f16_256 ^ 0x8000;
+        let fa_bytes: Vec<u8> = [f16_256, f16_neg256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fb_bytes: Vec<u8> = [f16_256, f16_256].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let c_f16 = compile(fprog, &Options::default(), &b200_target).expect("compile F16 batch dot");
+        let got_f16 = run(&c_f16, &vec![vec![fa_bytes, fb_bytes]]);
+        let got_bits = u16::from_le_bytes([got_f16[0][0][0], got_f16[0][0][1]]);
+        assert_eq!(got_bits & 0x7c00, 0x7c00, "F16 [+inf, -inf] batch sum must overflow to NaN, got {got_bits:#06x}");
+        assert_ne!(got_bits & 0x03ff, 0, "F16 [+inf, -inf] batch sum must be NaN (not inf), got {got_bits:#06x}");
+    }
+
+    // 4. End-to-end Stage 6 `TiledProgram` lowering via `LoopTarget::loops` -> `LoopsTiledLowerer`:
+    //    hooked elementwise (`silu(x) + bias`) and cooperative row reduction (`sum(x)`) execute
+    //    with 0 workspace and parity.
+    {
+        let mut m = Maker::new(207508);
+        let x = m.param(Element::F32, &[16, 64]);
+        let bias = m.param(Element::F32, &[64]);
+        let bias_b = m.op(0, Op::Broadcast { dims: vec![1] }, &[bias], (Element::F32, &[16, 64]));
+        let sig = m.op(0, Op::Unary(Unary::Logistic), &[x], (Element::F32, &[16, 64]));
+        let silu = m.op(0, Op::Binary(Binary::Multiply), &[x, sig], (Element::F32, &[16, 64]));
+        let y = m.op(0, Op::Binary(Binary::Add), &[silu, bias_b], (Element::F32, &[16, 64]));
+        let (c_ew, got_ew, want_ew) = both_on(&m.returns(&[y]), &mut Random(207509), B200);
+        assert_eq!(launch_names(&c_ew), vec!["loops"]);
+        assert_eq!(c_ew.workspace, 0);
+        near(&got_ew, &want_ew, &c_ew);
+
+        let mut mr = Maker::new(207510);
+        let rx = mr.param(Element::F32, &[4, 64]);
+        let rs = mr.reduce(0, rx, &[1], Binary::Add, 0);
+        let (c_red, got_red, want_red) = both_on(&mr.returns(&[rs]), &mut Random(207511), B200);
+        assert_eq!(launch_names(&c_red), vec!["loops"]);
+        assert_eq!(c_red.workspace, 0);
+        near(&got_red, &want_red, &c_red);
+    }
+
+    // 5. Mixed winning batch through unified MILP, Round 1+ `materialize_graph`, `for_kernels`,
+    //    `simplify_preserving`, `Fuser`, and final `Compiled` launches:
+    //    - Branch A (`x * scale + bias -> LayerNorm -> tanh`) wins as a wider Stage 6 `TileLoop`
+    //      over `rime.row_norm_fwd` and materializes as `loops`, while
+    //    - Branch B (`silu(g) * u` + `[128, 128] × [128, 128]` BF16 Dot) wins as templates
+    //      (`rime.swiglu` + `rime.gemm`) in the exact same body, executing with full parity.
+    {
+        let (rows, cols) = (4u64, 256u64);
+        let mut mm = Maker::new(207513);
+        let x = mm.param(Element::F32, &[rows, cols]);
+        let sc = mm.param(Element::F32, &[rows, cols]);
+        let bi = mm.param(Element::F32, &[rows, cols]);
+        let g_in = mm.param(Element::F32, &[rows, cols]);
+        let u_in = mm.param(Element::F32, &[rows, cols]);
+        let a_mat = mm.param(Element::Bf16, &[128, 128]);
+        let b_mat = mm.param(Element::Bf16, &[128, 128]);
+        let scaled = mm.op(0, Op::Binary(Binary::Multiply), &[x, sc], (Element::F32, &[rows, cols]));
+        let pre = mm.op(0, Op::Binary(Binary::Add), &[scaled, bi], (Element::F32, &[rows, cols]));
+        let norm = build_layernorm_tail(&mut mm, 0, pre, rows, cols);
+        let out_tile = mm.op(0, Op::Unary(Unary::Tanh), &[norm], (Element::F32, &[rows, cols]));
+        let sig = mm.op(0, Op::Unary(Unary::Logistic), &[g_in], (Element::F32, &[rows, cols]));
+        let silu = mm.op(0, Op::Binary(Binary::Multiply), &[g_in, sig], (Element::F32, &[rows, cols]));
+        let out_swiglu = mm.op(0, Op::Binary(Binary::Multiply), &[silu, u_in], (Element::F32, &[rows, cols]));
+        let dot = Dot { batch: vec![], contract: vec![(1, 0)], accumulator: Some(Element::F32), tf32: false };
+        let out_gemm = mm.op(0, Op::Dot(dot), &[a_mat, b_mat], (Element::Bf16, &[128, 128]));
+        let prog_mix = mm.returns(&[out_tile, out_swiglu, out_gemm]);
+        let (c_mix, got_mix, want_mix) = both_on(&prog_mix, &mut Random(207514), B200);
+        let names = launch_names(&c_mix);
+        assert_eq!(
+            names.iter().filter(|n| **n == "loops").count(),
+            1,
+            "mixed batch must materialize Branch A as ONE single loops launch (not split): {names:?}"
+        );
+        assert!(
+            !names.contains(&"rime.row_norm_fwd"),
+            "mixed batch must not pre-commit rime.row_norm_fwd over wider TileLoop: {names:?}"
+        );
+        assert!(
+            names.contains(&"rime.swiglu"),
+            "mixed batch must preserve independent rime.swiglu template: {names:?}"
+        );
+        assert!(
+            names.contains(&"rime.gemm"),
+            "mixed batch must preserve independent rime.gemm template: {names:?}"
+        );
+        let tile_step = c_mix
+            .steps
+            .iter()
+            .find(|s| matches!(&s.action, Action::Launch(k) if k.name == "loops"))
+            .expect("single winning TileLoop launch step");
+        assert!(
+            tile_step.writes.contains(&c_mix.outputs[0]),
+            "winning TileLoop launch must write out_tile directly: writes={:?}, out={}",
+            tile_step.writes,
+            c_mix.outputs[0]
+        );
+        for (inp_idx, input) in c_mix.inputs.iter().enumerate().take(3) {
+            assert!(
+                tile_step.reads.contains(input),
+                "winning TileLoop launch must read Branch A input {inp_idx} directly: reads={:?}",
+                tile_step.reads
+            );
+        }
+        near(&got_mix, &want_mix, &c_mix);
+    }
+
+    // 6. Alias-sensitive `Op::While` loop body: `partition_unified` shares `loop_aliases_of` with
+    //    `Fuser::frame_in`, letting a wider Stage 6 `TileLoop` inside a 3-turn carried-state loop
+    //    beat `rime.row_norm_fwd` and materialize cleanly as a single fused `loops` launch per turn.
+    {
+        fn collect_launch_names<'a>(steps: &'a [Step], out: &mut Vec<&'a str>) {
+            for s in steps {
+                match &s.action {
+                    Action::Launch(k) => out.extend(std::iter::repeat_n(k.name.as_str(), k.launches.len())),
+                    Action::Loop { steps: inner, .. } => collect_launch_names(inner, out),
+                    _ => {}
+                }
+            }
+        }
+        let (rows, cols) = (4u64, 256u64);
+        let mut mw = Maker::new(207515);
+        let x0 = mw.param(Element::F32, &[rows, cols]);
+        let sc = mw.param(Element::F32, &[rows, cols]);
+        let bi = mw.param(Element::F32, &[rows, cols]);
+        let zero_i = mw.splat(0, Element::S32, &[], 0);
+        let cond_b = mw.body(&[zero_i, x0]);
+        let c_i = mw.program.bodies[cond_b].args[0];
+        let lim = mw.splat(cond_b, Element::S32, &[], 3);
+        let keep = mw.op(cond_b, Op::Compare(Compare::Lt), &[c_i, lim], (Element::Pred, &[]));
+        mw.program.bodies[cond_b].results = vec![keep];
+        let loop_b = mw.body(&[zero_i, x0]);
+        let (l_i, l_x) = (mw.program.bodies[loop_b].args[0], mw.program.bodies[loop_b].args[1]);
+        let one = mw.splat(loop_b, Element::S32, &[], 1);
+        let next_i = mw.op(loop_b, Op::Binary(Binary::Add), &[l_i, one], (Element::S32, &[]));
+        let scaled = mw.op(loop_b, Op::Binary(Binary::Multiply), &[l_x, sc], (Element::F32, &[rows, cols]));
+        let pre = mw.op(loop_b, Op::Binary(Binary::Add), &[scaled, bi], (Element::F32, &[rows, cols]));
+        let norm = build_layernorm_tail(&mut mw, loop_b, pre, rows, cols);
+        let next_x = mw.op(loop_b, Op::Unary(Unary::Tanh), &[norm], (Element::F32, &[rows, cols]));
+        mw.program.bodies[loop_b].results = vec![next_i, next_x];
+        let r_i = mw.value(Element::S32, &[]);
+        let r_x = mw.value(Element::F32, &[rows, cols]);
+        mw.node(0, Op::While { condition: cond_b, body: loop_b }, &[zero_i, x0], vec![r_i, r_x]);
+        mw.program.bodies[0].nodes.last_mut().unwrap().captures.extend([sc, bi]);
+        let prog_w = mw.returns(&[r_x]);
+        let (c_w, got_w, want_w) = both_on(&prog_w, &mut Random(207516), B200);
+        let mut w_names = Vec::new();
+        collect_launch_names(&c_w.steps, &mut w_names);
+        assert!(
+            !w_names.contains(&"rime.row_norm_fwd"),
+            "While body TileLoop must beat rime.row_norm_fwd recursively: {w_names:?}"
+        );
+        assert!(
+            w_names.contains(&"loops"),
+            "While body must materialize fused loops launch recursively: {w_names:?}"
+        );
+        near(&got_w, &want_w, &c_w);
     }
 }

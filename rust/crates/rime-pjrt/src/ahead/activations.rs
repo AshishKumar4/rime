@@ -1414,7 +1414,7 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::kernel::{Kernel, KernelCost};
+    use crate::kernel::Kernel;
     use crate::number::Element;
     use crate::program::{Shape, Space};
 
@@ -1433,17 +1433,7 @@ mod tests {
 
     fn launch_step(name: &str, reads: Vec<usize>, writes: Vec<usize>) -> Step {
         Step {
-            action: Action::Launch(Arc::new(Kernel {
-                name: name.into(),
-                launches: Vec::new(),
-                scratch: Vec::new(),
-                products: 0.0,
-                turns: 0.0,
-                cost: KernelCost::default(),
-                updates: Vec::new(),
-                optional_updates: Vec::new(),
-                fill_inputs: Vec::new(),
-            })),
+            action: Action::Launch(Arc::new(Kernel::empty(name))),
             reads,
             writes,
             definitions: Vec::new(),

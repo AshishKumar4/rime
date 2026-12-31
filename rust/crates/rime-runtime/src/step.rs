@@ -1271,12 +1271,11 @@ impl Step {
         Ok(())
     }
 
-    /// Dispatches `arms[index]` on device inside a single `CU_GRAPH_COND_TYPE_SWITCH` node
-    /// (`index` is a `U32[1]`; out-of-range values `>= arms.len()` execute no arm).
-    pub fn switch(
+    fn add_switch(
         &mut self,
         index: Value,
         arms: &mut [SwitchArm<'_>],
+        exhaustive: bool,
     ) -> Result<(), RuntimeError> {
         if arms.is_empty() || u32::try_from(arms.len()).is_err() {
             return Err(RuntimeError::OutOfScope);
@@ -1284,10 +1283,17 @@ impl Step {
         let selector = self.flag_slot(index)?;
         let mut bodies = Vec::with_capacity(arms.len());
         let mut accesses = Vec::new();
+        let mut definite = Vec::with_capacity(if exhaustive { arms.len() } else { 0 });
         for arm in arms {
             let body = self.capture_frame(|step| arm(step))?;
             accesses.extend(outside(&body, &self.slots, false));
+            if exhaustive {
+                definite.push(outside(&body, &self.slots, true));
+            }
             bodies.push(body);
+        }
+        if exhaustive {
+            rime_graph::placement::alternatives(&definite, &mut accesses);
         }
         let condition = self.place(0);
         accesses.push(read(condition));
@@ -1305,6 +1311,31 @@ impl Step {
             },
         );
         Ok(())
+    }
+
+    /// Dispatches `arms[index]` on device inside a single `CU_GRAPH_COND_TYPE_SWITCH` node
+    /// (`index` is a `U32[1]`; out-of-range values `>= arms.len()` execute no arm).
+    pub fn switch(
+        &mut self,
+        index: Value,
+        arms: &mut [SwitchArm<'_>],
+    ) -> Result<(), RuntimeError> {
+        self.add_switch(index, arms, false)
+    }
+
+    /// Dispatches `arms[index]` on device inside a single `CU_GRAPH_COND_TYPE_SWITCH` node where
+    /// the caller proves `index < arms.len()` on every run so a slot definitely written in every
+    /// arm is treated as initialized after the node completes.
+    ///
+    /// # Safety
+    ///
+    /// On every run, the `U32[1]` word in `index` must be strictly less than `arms.len()`.
+    pub unsafe fn switch_exhaustive(
+        &mut self,
+        index: Value,
+        arms: &mut [SwitchArm<'_>],
+    ) -> Result<(), RuntimeError> {
+        self.add_switch(index, arms, true)
     }
 
     /// Adds what `start` adds, then a loop of what `body` and `decide` add. `start` and `decide` set

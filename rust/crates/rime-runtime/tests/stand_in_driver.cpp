@@ -488,6 +488,7 @@ CUresult become(Node* node, CUgraphNodeParams* params) {
 
 // Tells the communicators of a graph, and of its loops, that it is gone.
 void forget(Graph* graph);
+bool graph_blocks_launch(const Graph* graph);
 Graph* copied(const Graph* graph);
 
 }  // namespace
@@ -1081,14 +1082,23 @@ CUresult CUDAAPI cuGraphInstantiate(CUgraphExec* exec, CUgraph graph, unsigned l
     return complete(of(graph));
 }
 CUresult CUDAAPI cuGraphLaunch(CUgraphExec exec, CUstream stream) {
-    Guard guard(lock);
-    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
-    auto* graph = reinterpret_cast<Graph*>(exec);
-    return submit(stream, [=, run = Run{graph, works(graph), {}, {}, {}}, started = false]() mutable {
-        if (!started) start(graph);
-        started = true;
-        return advance(run);
-    });
+    uint64_t target = 0;
+    bool block = false;
+    {
+        Guard guard(lock);
+        if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+        auto* graph = reinterpret_cast<Graph*>(exec);
+        CUresult res = submit(stream, [=, run = Run{graph, works(graph), {}, {}, {}}, started = false]() mutable {
+            if (!started) start(graph);
+            started = true;
+            return advance(run);
+        });
+        if (res != CUDA_SUCCESS) return res;
+        target = of(stream)->submitted;
+        block = graph_blocks_launch(graph);
+    }
+    if (block) return wait(of(stream), target);
+    return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuGraphGetNodes(CUgraph graph, CUgraphNode* out, size_t* count) {
     Guard guard(lock);

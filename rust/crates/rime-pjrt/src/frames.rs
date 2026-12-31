@@ -39,6 +39,15 @@ pub(crate) struct Work {
 }
 
 #[derive(Clone, Debug)]
+pub(crate) enum ChooseKind {
+    /// One `U32[1]` selector clamped to `0..frames.len()` (lowered to a single native
+    /// `Step::if_else` for 2 arms or `Step::switch_exhaustive` for `>= 3` arms).
+    Select(Value),
+    /// Per-arm 1-hot `U32[1]` flags for non-shared multi-rank per-arm-collective `Op::Case`.
+    Flags(Vec<Value>),
+}
+
+#[derive(Clone, Debug)]
 pub(crate) enum Doing {
     /// One operation. It reads its operands, then what its bodies know as its captures.
     Node(Node),
@@ -59,9 +68,9 @@ pub(crate) enum Doing {
     /// Turns that each make of the state, which is what it writes, the next. It reads what the state starts as, then
     /// what its frames use of the values around them.
     Loop { turns: Turns, body: Frame },
-    /// The frame of each flag that is not zero, which are among what it reads, as is what the frames use of the values
-    /// around them. Each has the results, then what its flag is to be after it.
-    Choose { flags: Vec<Value>, frames: Vec<Frame> },
+    /// Mutually exclusive branches selected either by a single clamped `U32[1]` selector
+    /// (`ChooseKind::Select`) or per-arm 1-hot flags (`ChooseKind::Flags`).
+    Choose { kind: ChooseKind, frames: Vec<Frame> },
     /// Sends the first of what it reads to the host on `channel`, or receives from there the first of what it writes
     /// where it is not `to_host`. The token it reads orders it after what made that, and the token it writes, what
     /// takes that after it. It is done whether or not anything needs what it writes.
@@ -897,34 +906,51 @@ impl Writer<'_> {
                 Op::Case { bodies } if self.device.is_some() => {
                     let among: Vec<Vec<Vec<u32>>> = bodies.iter().map(|body| self.partners(&[*body])).collect();
                     let shared = bodies.first().is_some_and(|body| self.shared.contains(body));
-                    // A shared decision must be agreed as a single index.
-                    // Independent maxima of one-hot flags can enable two arms
-                    // when floating reductions on peers round differently.
+                    let multi_rank = among.iter().flatten().any(|group| group.len() > 1);
                     let mut index = node.operands[0];
-                    if shared && among.iter().flatten().any(|group| group.len() > 1) {
-                        let connected = together(self.program.devices(), among.iter().flatten().map(Vec::as_slice));
-                        let word = self.scalar(Op::Convert, &[index], Element::U32);
-                        index = word.writes[0];
-                        work.push(word);
-                        index = self.agreed(index, &connected, true, &mut work);
+                    // Device-local branches lower to one native `CU_GRAPH_COND_TYPE_IF` (`len == 2`)
+                    // or `CU_GRAPH_COND_TYPE_SWITCH` (`len >= 3`) node with zero per-arm flag clears;
+                    // multi-rank collective branches keep `ChooseKind::Flags` for `schedule::events`.
+                    if bodies.len() >= 2 && !multi_rank {
+                        let (sel, mut decide) = self.selector(index, bodies.len());
+                        work.append(&mut decide);
+                        let mut frames = Vec::with_capacity(bodies.len());
+                        for body in bodies {
+                            frames.push(self.frame(body)?);
+                        }
+                        let mut reads = Vec::with_capacity(1 + captured.len());
+                        reads.push(sel);
+                        reads.extend(captured);
+                        work.push(Work::new(reads, node.results, Doing::Choose { kind: ChooseKind::Select(sel), frames }));
+                    } else {
+                        // A shared decision must be agreed as a single index.
+                        // Independent maxima of one-hot flags can enable two arms
+                        // when floating reductions on peers round differently.
+                        if shared && multi_rank {
+                            let connected = together(self.program.devices(), among.iter().flatten().map(Vec::as_slice));
+                            let word = self.scalar(Op::Convert, &[index], Element::U32);
+                            index = word.writes[0];
+                            work.push(word);
+                            index = self.agreed(index, &connected, true, &mut work);
+                        }
+                        let (mut flags, mut decide) = self.flags(index, bodies.len());
+                        for (flag, among) in flags.iter_mut().zip(&among) {
+                            *flag = self.agreed(*flag, among, shared, &mut decide);
+                        }
+                        work.append(&mut decide);
+                        let mut frames = Vec::with_capacity(bodies.len());
+                        for (body, among) in bodies.into_iter().zip(&among) {
+                            let mut frame = self.frame(body)?;
+                            let over = self.constant(Element::U32, 0);
+                            let flag = over.writes[0];
+                            frame.work.push(over);
+                            let flag = self.agreed(flag, among, shared, &mut frame.work);
+                            frame.results.push(flag);
+                            frames.push(frame);
+                        }
+                        let reads = [flags.clone(), captured].concat();
+                        work.push(Work::new(reads, node.results, Doing::Choose { kind: ChooseKind::Flags(flags), frames }));
                     }
-                    let (mut flags, mut decide) = self.flags(index, bodies.len());
-                    for (flag, among) in flags.iter_mut().zip(&among) {
-                        *flag = self.agreed(*flag, among, shared, &mut decide);
-                    }
-                    work.append(&mut decide);
-                    let mut frames = Vec::with_capacity(bodies.len());
-                    for (body, among) in bodies.into_iter().zip(&among) {
-                        let mut frame = self.frame(body)?;
-                        let over = self.constant(Element::U32, 0);
-                        let flag = over.writes[0];
-                        frame.work.push(over);
-                        let flag = self.agreed(flag, among, shared, &mut frame.work);
-                        frame.results.push(flag);
-                        frames.push(frame);
-                    }
-                    let reads = [flags.clone(), captured].concat();
-                    work.push(Work::new(reads, node.results, Doing::Choose { flags, frames }));
                 }
                 Op::Send { channel } | Op::Recv { channel } => {
                     let doing = Doing::Transfer { channel, to_host: matches!(node.op, Op::Send { .. }) };
@@ -961,6 +987,44 @@ impl Writer<'_> {
 
     /// A flag for each of `count` branches, of which the one that `index` names is 1 and the others 0, and the work
     /// that computes them.
+    /// Produces the `U32[1]` selector for `Until::Select`:
+    /// - for `count == 2` (`Step::if_else(sel, arm0, arm1)`): `1` when `index == 0` (`arm0` runs
+    ///   as `when_nonzero`), `0` otherwise (`arm1` runs as `when_zero`), keeping `arm0`, `arm1`
+    ///   in strict pre-order matching `abi/ffi` custom calls and `plan::flatten`;
+    /// - for `count >= 3` (`Step::switch_exhaustive`): clamps `index` to `0..count`, sending `< 0`
+    ///   or `>= count - 1` to the default last arm `count - 1`.
+    fn selector(&mut self, index: Value, count: usize) -> (Value, Vec<Work>) {
+        let elem = self.program.values[index].element;
+        if count == 2 {
+            let zero = self.constant(elem, 0);
+            let is_zero = self.scalar(Op::Compare(Compare::Eq), &[index, zero.writes[0]], Element::Pred);
+            let word = self.scalar(Op::Convert, &[is_zero.writes[0]], Element::U32);
+            let sel = word.writes[0];
+            return (sel, vec![zero, is_zero, word]);
+        }
+        let wide = if matches!(elem, Element::S64 | Element::U64) { Element::S64 } else { Element::S32 };
+        let mut work = Vec::new();
+        let idx = if elem == wide {
+            index
+        } else {
+            let cast = self.scalar(Op::Convert, &[index], wide);
+            let v = cast.writes[0];
+            work.push(cast);
+            v
+        };
+        let last = (count - 1) as i64;
+        let zero = self.constant(wide, 0);
+        let last_c = self.constant(wide, last);
+        let ge0 = self.scalar(Op::Compare(Compare::Ge), &[idx, zero.writes[0]], Element::Pred);
+        let lt_last = self.scalar(Op::Compare(Compare::Lt), &[idx, last_c.writes[0]], Element::Pred);
+        let in_range = self.scalar(Op::Binary(Binary::And), &[ge0.writes[0], lt_last.writes[0]], Element::Pred);
+        let clamped = self.scalar(Op::Select, &[in_range.writes[0], idx, last_c.writes[0]], wide);
+        let word = self.scalar(Op::Convert, &[clamped.writes[0]], Element::U32);
+        let sel = word.writes[0];
+        work.extend([zero, last_c, ge0, lt_last, in_range, clamped, word]);
+        (sel, work)
+    }
+
     fn flags(&mut self, index: Value, count: usize) -> (Vec<Value>, Vec<Work>) {
         let mut work = vec![self.scalar(Op::Convert, &[index], Element::S32)];
         let index = work[0].writes[0];
