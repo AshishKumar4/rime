@@ -1777,6 +1777,21 @@ mod tests {
             MosaicTpuLowerer.lower_tiled(&odd_gemm, &TargetSm::TpuV6e),
             Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedOp { .. }))
         ));
+        let single_oh_gemm = build_tiled_gemm_program(
+            "tpu_single_overhang_gemm",
+            (64, 128, 128),
+            (128, 128, 128),
+            ScalarDType::Bf16,
+            MemorySpace::Vmem,
+            1,
+            GridRemap::Identity,
+            1,
+        )
+        .expect("single-tile overhang gemm builds");
+        assert!(matches!(
+            MosaicTpuLowerer.lower_tiled(&single_oh_gemm, &TargetSm::TpuV6e),
+            Err(TpuLowerError::Verify(TpuVerifyError::UnsupportedOp { .. }))
+        ));
 
         // 4. Multi-program `CausalBandPartition` + 2-tile FlashAttention `OnlineSoftmax` loop via
         //    the exact same device-agnostic builder used by NVIDIA PTX tests.
