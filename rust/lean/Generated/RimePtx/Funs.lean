@@ -8080,7 +8080,7 @@ def codegen.attention.plan.blackwell_rows_hold
     if uses_cta_group_2
     then if is_bwd
          then ok (rows = 64#u32)
-         else ok false
+         else ok (rows = 256#u32)
     else
       if rows = 64#u32
       then ok true
@@ -40521,25 +40521,46 @@ def codegen.recurrence.plan.resident_backward_tiles_mode
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_smem_bytes]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
 def codegen.recurrence.plan.chunk_bwd_smem_bytes
-  (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32) :
+  (layout : codegen.recurrence.plan.ChunkBwdSmemLayout) (stages : Std.U32)
+  (is_wy_key : Bool) :
   Result (core.result.Result Std.U32
     codegen.recurrence.plan.RecurrencePlanError)
   := do
   if stages <= 1#u32
   then ok (core.result.Result.Ok layout.total_bytes)
   else
-    let o ← lift (U32.checked_sub layout.s_off layout.g_off)
-    match o with
-    | none =>
-      ok (core.result.Result.Err
-        codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-    | some v =>
-      let o1 ← lift (U32.checked_add layout.total_bytes v)
-      match o1 with
+    if is_wy_key
+    then
+      let o ← lift (U32.checked_sub layout.do_off layout.q_off)
+      match o with
       | none =>
         ok (core.result.Result.Err
           codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
-      | some v1 => ok (core.result.Result.Ok v1)
+      | some v =>
+        if v = 0#u32
+        then
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+        else
+          let o1 ← lift (U32.checked_add layout.total_bytes v)
+          match o1 with
+          | none =>
+            ok (core.result.Result.Err
+              codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+          | some v1 => ok (core.result.Result.Ok v1)
+    else
+      let o ← lift (U32.checked_sub layout.s_off layout.g_off)
+      match o with
+      | none =>
+        ok (core.result.Result.Err
+          codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+      | some v =>
+        let o1 ← lift (U32.checked_add layout.total_bytes v)
+        match o1 with
+        | none =>
+          ok (core.result.Result.Err
+            codegen.recurrence.plan.RecurrencePlanError.SmemBudgetExceeded)
+        | some v1 => ok (core.result.Result.Ok v1)
 
 /-- [rime_ptx::codegen::recurrence::plan::chunk_bwd_tmem_cols]:
     Source: 'crates/rime-ptx/src/codegen/recurrence/plan.rs' -/
@@ -40605,7 +40626,8 @@ def codegen.recurrence.plan.try_chunk_bwd_vb
           let cf ← core.result.Result.Insts.CoreOpsTry.branch r
           match cf with
           | core.ops.control_flow.ControlFlow.Continue val =>
-            let r1 ← codegen.recurrence.plan.chunk_bwd_smem_bytes val stages
+            let r1 ←
+              codegen.recurrence.plan.chunk_bwd_smem_bytes val stages is_wy_key
             let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
             match cf1 with
             | core.ops.control_flow.ControlFlow.Continue val1 =>
@@ -40721,18 +40743,24 @@ def codegen.recurrence.plan.pick_chunk_bwd_stages
   match cf with
   | core.ops.control_flow.ControlFlow.Continue val =>
     let (vb, smem, tmem) := val
-    if is_wy_key
-    then ok (core.result.Result.Ok (1#u32, vb, smem, tmem))
-    else
+    let (req1, try_two) ←
+      if is_wy_key
+      then if striped
+           then ok (req, vb = req.value_dim)
+           else ok (req, false)
+      else ok (req, true)
+    if try_two
+    then
       let r1 ←
-        codegen.recurrence.plan.try_chunk_bwd_vb req facts is_wy_key chunk_size
-          vb 2#u32 striped
+        codegen.recurrence.plan.try_chunk_bwd_vb req1 facts is_wy_key
+          chunk_size vb 2#u32 striped
       match r1 with
       | core.result.Result.Ok t =>
         let (vb1, smem1, tmem1) := t
         ok (core.result.Result.Ok (2#u32, vb1, smem1, tmem1))
       | core.result.Result.Err _ =>
         ok (core.result.Result.Ok (1#u32, vb, smem, tmem))
+    else ok (core.result.Result.Ok (1#u32, vb, smem, tmem))
   | core.ops.control_flow.ControlFlow.Break residual =>
     core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
       (Std.U32 × Std.U32 × Std.U32 × Std.U32) (core.convert.FromSame

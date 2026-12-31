@@ -1751,6 +1751,8 @@ ptxas: &Path, version: Version) -> Report {
                     ("fwd_corr_256x128_d128_3k2v", AttentionDirection::Forward, (256, 128, 128, 2), false, false, 0, 512),
                     ("fwd_corr_256x128_d64", AttentionDirection::Forward, (256, 128, 64, 4), false, false, 0, 512),
                     ("fwd_corr_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, 0, 384),
+                    ("fwd_corr_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, 0, 512),
+                    ("fwd_corr_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, 0, 512),
                     ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, 0, 512),
                     ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, 0, 512),
                     ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, true, 4, 512),
@@ -3421,6 +3423,41 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+
+        if matches!(sm, TargetSm::Sm90a) {
+            for (label, b_kn) in [
+                ("gemm_s4_hopper_mcast_2x1_nk", false),
+                ("gemm_s4_hopper_mcast_2x1_kn", true),
+            ] {
+                let mcast = emit_stage4_gemm_ptx(Stage4GemmSpec {
+                    target_sm: sm,
+                    req: GemmPlanRequest {
+                        m: 2048,
+                        n: 4096,
+                        k: 4096,
+                        epilogue: GemmEpilogue::Plain,
+                        requested_tile_m: 256,
+                        requested_tile_n: 256,
+                        ..base_req
+                    },
+                    b_kn,
+                    b_parts: 1,
+                    epilogue_scales: GemmEpilogueScales::default(),
+                    input_tiled_scales: false,
+                    round_pre_act: false,
+                })
+                .unwrap();
+                check_clean_cubin(
+                    label,
+                    &mcast,
+                    sm,
+                    &mcast.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
+        }
 
         if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             let clc = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,

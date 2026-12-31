@@ -508,8 +508,11 @@ impl WsRing<'_> {
             };
             body.push(format!("@{remote_pred} cvt.u64.u32 %rd_pbar, %r_fbar;"));
             body.push(format!("@{remote_pred} mapa.shared::cluster.u64 %rd_pbar, %rd_pbar, {peer};"));
+            // Relaxed cluster arrive: WGMMA only read SMEM through the async proxy (already ordered
+            // by `wgmma.wait_group`); `.release.cluster` compiles to `MEMBAR.ALL.GPU` and drains
+            // the producer warp's in-flight bulk TMA copies every K-step.
             body.push(format!(
-                "@{remote_pred} mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_pbar];"
+                "@{remote_pred} mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_pbar];"
             ));
         }
     }

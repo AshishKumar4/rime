@@ -9,6 +9,7 @@
 //! program with anything else is refused when it is compiled, with all it would need by name. Its devices are those
 //! the process sees, which have to be alike: `CUDA_VISIBLE_DEVICES` chooses among others.
 
+mod cuda_abi;
 mod device;
 
 use rime_pjrt::{Api, Backend, Error, Plugin, Target, TopologyInfo, Value};

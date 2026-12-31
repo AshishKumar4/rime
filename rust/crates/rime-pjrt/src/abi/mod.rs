@@ -325,10 +325,21 @@ macro_rules! functions {
 // What the handles are
 // ------------------------------------------------------------------------------------------------
 
+struct SyncAttrs(Vec<PJRT_NamedValue>);
+
+// SAFETY: every string pointer inside `SyncAttrs` targets immutable `String` fields owned by the
+// enclosing pinned `TopologyHandle` (initialized lazily via `OnceLock` after boxing) or `'static`
+// attribute-name slices, and `TopologyHandle` is never mutated after construction.
+unsafe impl Send for SyncAttrs {}
+// SAFETY: see above; read-only shared access after `OnceLock` publication is data-race free.
+unsafe impl Sync for SyncAttrs {}
+
 struct TopologyHandle {
     name: String,
     version: String,
     target: Target,
+    capability: String,
+    attributes: OnceLock<SyncAttrs>,
     descriptions: Vec<*mut PJRT_DeviceDescription>,
     /// True for standalone offline topologies (`TopologyDescription_Create` / `Deserialize`),
     /// false when borrowed from a `ClientHandle` (whose `devices` own the `DeviceHandle`s).
@@ -349,14 +360,34 @@ impl Drop for TopologyHandle {
 }
 
 impl TopologyHandle {
+    fn new_borrowed(name: String, version: String, target: Target) -> Self {
+        let capability = target
+            .device
+            .as_ref()
+            .map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
+        Self {
+            name,
+            version,
+            target,
+            capability,
+            attributes: OnceLock::new(),
+            descriptions: vec![],
+            owned_descriptions: false,
+        }
+    }
+
     fn standalone(name: String, version: String, target: Target) -> Result<Self, Error> {
+        let capability = target
+            .device
+            .as_ref()
+            .map_or_else(String::new, |t| format!("{}.{}", t.sm_major, t.sm_minor));
         let mut descriptions = Vec::with_capacity(target.devices.len());
         for &id in &target.devices {
             let location = target
                 .topology
                 .location(id)
                 .ok_or_else(|| Error::invalid(format!("no device {id}")))?;
-            let (capability, attrs) = device_attributes_for(&target, id, location);
+            let (dev_cap, attrs) = device_attributes_for(&target, id, location);
             let device = DeviceHandle {
                 client: None,
                 id,
@@ -365,11 +396,54 @@ impl TopologyHandle {
                 text: format!("{name}:{id}"),
                 memories: [null_mut(); 2],
                 attributes: attrs,
-                _capability: capability,
+                _capability: dev_cap,
             };
             descriptions.push(Box::into_raw(Box::new(device)).cast());
         }
-        Ok(Self { name, version, target, descriptions, owned_descriptions: true })
+        Ok(Self {
+            name,
+            version,
+            target,
+            capability,
+            attributes: OnceLock::new(),
+            descriptions,
+            owned_descriptions: true,
+        })
+    }
+
+    fn attributes(&self) -> &[PJRT_NamedValue] {
+        &self
+            .attributes
+            .get_or_init(|| {
+                let mut attrs = Vec::with_capacity(5);
+                if let Ok(n) = i64::try_from(self.target.devices.len()) {
+                    attrs.push(named_attr(
+                        "device_count",
+                        PJRT_NamedValue_kInt64,
+                        PJRT_NamedValue_Value { int64_value: n },
+                        1,
+                    ));
+                }
+                if !self.target.model.is_empty() {
+                    attrs.push(named_attr(
+                        "device_kind",
+                        PJRT_NamedValue_kString,
+                        PJRT_NamedValue_Value { string_value: self.target.model.as_ptr().cast() },
+                        self.target.model.len(),
+                    ));
+                }
+                attrs.extend(attributes(self.target.device.as_ref(), &self.capability));
+                if let Some(bytes) = self.target.memory.filter(|&b| b > 0).and_then(|b| i64::try_from(b).ok()) {
+                    attrs.push(named_attr(
+                        "memory_bytes",
+                        PJRT_NamedValue_kInt64,
+                        PJRT_NamedValue_Value { int64_value: bytes },
+                        1,
+                    ));
+                }
+                SyncAttrs(attrs)
+            })
+            .0
     }
 }
 
@@ -635,13 +709,7 @@ impl ClientHandle {
         let mut handle = Self {
             devices: vec![],
             memories: vec![],
-            topology: TopologyHandle {
-                name,
-                version,
-                target,
-                descriptions: vec![],
-                owned_descriptions: false,
-            },
+            topology: TopologyHandle::new_borrowed(name, version, target),
             client: Arc::new(client),
             local: 0..0,
         };
@@ -1987,7 +2055,9 @@ functions! {
     }
 
     fn topology_attributes(args: PJRT_TopologyDescription_Attributes_Args) {
-        ((*args).attributes, (*args).num_attributes) = (null(), 0);
+        let topology: &TopologyHandle = behind((*args).topology)?;
+        let attrs = topology.attributes();
+        ((*args).attributes, (*args).num_attributes) = (attrs.as_ptr(), attrs.len());
     }
 
     fn topology_memory_space_kind_ids(args: PJRT_TopologyDescription_GetMemorySpaceKindIds_Args) {
