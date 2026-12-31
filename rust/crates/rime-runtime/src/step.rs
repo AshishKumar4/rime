@@ -260,9 +260,9 @@ pub(crate) enum Action {
     Send {
         pieces: Vec<Piece>,
         among: Option<Communicator>,
-        /// Permutation source map for `Route::Permute`, interned into `Schedule::permutations`
-        /// identically to `Action::Collective { kind: Kind::Permute(_), .. }`.
-        from: Vec<Option<usize>>,
+        /// Permutation source map (`from[rank].unwrap_or(ranks)`) for `Route::Permute`, interned
+        /// into `Schedule::permutations` identically to `Action::Collective::from`.
+        from: Vec<usize>,
     },
 }
 
@@ -920,7 +920,8 @@ impl Step {
             let pairs_slots = pieces.iter().map(|p| (p.operand, p.received));
             accesses = rime_graph::placement::distribution(pairs_slots, self.network());
         }
-        self.push(accesses, Action::Send { pieces, among: Some(among.clone()), from: from.to_vec() });
+        let places: Vec<usize> = from.iter().map(|giver| giver.unwrap_or(ranks)).collect();
+        self.push(accesses, Action::Send { pieces, among: Some(among.clone()), from: places });
         for (src, dst) in copies {
             self.deliver(src, dst);
         }

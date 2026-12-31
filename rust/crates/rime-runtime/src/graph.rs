@@ -1112,6 +1112,7 @@ impl Graph {
         }
         self.bindings.validate(&self.layout, &self.arguments, arguments, self.gpu.context())?;
         let lease = self.lease_workspace()?;
+        let cancel = self.cancellation();
         match &mut self.state {
             State::Unbuilt(prepared) => {
                 self.bindings.commit(&mut self.layout, &self.arguments);
@@ -1170,7 +1171,7 @@ impl Graph {
                                     &self.gpu,
                                     &self.layout,
                                     &self.plan,
-                                    self.cancellation(),
+                                    cancel.clone(),
                                 )
                             });
                             match rebuilt {
