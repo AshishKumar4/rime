@@ -2592,8 +2592,8 @@ mod tests {
     use super::*;
     use rime_schedule::tile_graph::GridAxis;
     use rime_schedule::ir::{
-        BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RingSpec, RoleKind, RoleSpec,
-        Scope,
+        BarrierSpec, DrainMode, KernelFamily, LaunchVariant, PrecisionMode, RingSpec, RoleKind,
+        RoleSpec, Scope,
     };
 
     fn tpu_2slot_gemm_schedule(dtype: ScalarDType) -> KernelSchedule {
@@ -3369,54 +3369,74 @@ mod tests {
             let art_bits = MosaicTpuLowerer
                 .lower_tiled(&comp_bits, &TargetSm::TpuV6e)
                 .expect("guarded shift + saturating ToU32 lowers on TPU");
-            // Verify def-use SSA operand flow: `fptoui` consumes the range-clamped `select` SSA,
-            // and `shrui` consumes the `andi`-masked shift amount whose result is selected by `cmpi ult`.
-            let def_of = |needle: &str| -> String {
-                art_bits
-                    .mlir_text
-                    .lines()
-                    .find(|l| l.contains(needle))
-                    .and_then(|l| l.trim().split(" = ").next())
-                    .unwrap_or_else(|| panic!("missing SSA def matching `{needle}`"))
-                    .to_string()
+            // Follow SSA def-use edges back from `arith.fptoui` and `arith.shrui` without pinning
+            // SSA names, verifying every guard bound (`0.0`, `2^32`, `u32::MAX`, `31`, `32`, `0`).
+            let defs: std::collections::BTreeMap<&str, &str> = art_bits
+                .mlir_text
+                .lines()
+                .filter_map(|l| {
+                    let (lhs, rhs) = l.trim().split_once(" = ")?;
+                    Some((lhs.trim(), rhs.trim()))
+                })
+                .collect();
+            let rhs_operands = |rhs: &str, op: &str| -> Vec<&str> {
+                let rest = rhs
+                    .strip_prefix(op)
+                    .unwrap_or_else(|| panic!("expected `{op}` in `{rhs}`"))
+                    .split(" : ")
+                    .next()
+                    .unwrap_or("");
+                rest.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
             };
-            let fptoui_line = art_bits
-                .mlir_text
-                .lines()
-                .find(|l| l.contains("= arith.fptoui "))
+            // 1. Saturating `ToU32`: `fptoui` reads clamped select, post-select saturates `>= 2^32`.
+            let (&raw_ssa, &fptoui_rhs) = defs
+                .iter()
+                .find(|(_, rhs)| rhs.starts_with("arith.fptoui "))
                 .expect("fptoui emitted");
-            let clamp_ssa = def_of("= arith.select %hk_uok");
-            assert!(
-                fptoui_line.contains(&format!("arith.fptoui {clamp_ssa} :")),
-                "fptoui must consume range-clamped SSA {clamp_ssa}, got `{fptoui_line}`"
-            );
-            let umax_ssa = def_of("= arith.constant dense<-1> :");
-            let raw_ssa = def_of("= arith.fptoui ");
-            let sat_line = art_bits
-                .mlir_text
-                .lines()
-                .find(|l| l.contains(&format!("{umax_ssa}, {raw_ssa}")))
-                .expect("saturating select consumes umax and raw fptoui result");
-            assert!(sat_line.contains("= arith.select %hk_uge"));
-            let mask_ssa = def_of("= arith.andi %hk_iv");
-            let shrui_line = art_bits
-                .mlir_text
-                .lines()
-                .find(|l| l.contains("= arith.shrui "))
+            let clamp_ssa = rhs_operands(fptoui_rhs, "arith.fptoui ")[0];
+            let clamp_ops = rhs_operands(defs[clamp_ssa], "arith.select ");
+            let (in_rng_u, x_ssa, zero_f_ssa) = (clamp_ops[0], clamp_ops[1], clamp_ops[2]);
+            assert!(defs[zero_f_ssa].starts_with("arith.constant dense<0.000000e+00>"));
+            let range_ops = rhs_operands(defs[in_rng_u], "arith.andi ");
+            let pos_ops = rhs_operands(defs[range_ops[0]], "arith.cmpf ogt, ");
+            assert_eq!((pos_ops[0], pos_ops[1]), (x_ssa, zero_f_ssa));
+            let lt_ops = rhs_operands(defs[range_ops[1]], "arith.cmpf olt, ");
+            let lim_ssa = lt_ops[1];
+            assert_eq!(lt_ops[0], x_ssa);
+            assert!(defs[lim_ssa].starts_with("arith.constant dense<4.294967296e+09>"));
+            let (&_sat_ssa, &sat_rhs) = defs
+                .iter()
+                .find(|(_, rhs)| {
+                    rhs.starts_with("arith.select ")
+                        && rhs_operands(rhs, "arith.select ").get(2) == Some(&raw_ssa)
+                })
+                .expect("saturating select consumes fptoui output");
+            let sat_ops = rhs_operands(sat_rhs, "arith.select ");
+            let ge_ops = rhs_operands(defs[sat_ops[0]], "arith.cmpf oge, ");
+            assert_eq!((ge_ops[0], ge_ops[1]), (x_ssa, lim_ssa));
+            assert!(defs[sat_ops[1]].starts_with("arith.constant dense<-1>"));
+
+            // 2. Guarded `Shr`: `shrui` masks shift by `31` and outer `select` zeroes shifts `>= 32`.
+            let (&shifted_ssa, &shrui_rhs) = defs
+                .iter()
+                .find(|(_, rhs)| rhs.starts_with("arith.shrui "))
                 .expect("shrui emitted");
-            assert!(
-                shrui_line.contains(&format!(", {mask_ssa} :")),
-                "shrui must consume masked shift SSA {mask_ssa}, got `{shrui_line}`"
-            );
-            let shifted_ssa = def_of("= arith.shrui ");
-            let in_rng_ssa = def_of("= arith.cmpi ult,");
-            assert!(
-                art_bits
-                    .mlir_text
-                    .lines()
-                    .any(|l| l.contains(&format!("= arith.select {in_rng_ssa}, {shifted_ssa},"))),
-                "shift guard select must consume `{in_rng_ssa}` and `{shifted_ssa}`"
-            );
+            let shrui_ops = rhs_operands(shrui_rhs, "arith.shrui ");
+            let mask_ops = rhs_operands(defs[shrui_ops[1]], "arith.andi ");
+            let (sh_in_ssa, c31_ssa) = (mask_ops[0], mask_ops[1]);
+            assert!(defs[c31_ssa].starts_with("arith.constant dense<31>"));
+            let (&_sh_sel_ssa, &sh_sel_rhs) = defs
+                .iter()
+                .find(|(_, rhs)| {
+                    rhs.starts_with("arith.select ")
+                        && rhs_operands(rhs, "arith.select ").get(1) == Some(&shifted_ssa)
+                })
+                .expect("shift guard select consumes shrui output");
+            let sh_sel_ops = rhs_operands(sh_sel_rhs, "arith.select ");
+            let ult_ops = rhs_operands(defs[sh_sel_ops[0]], "arith.cmpi ult, ");
+            assert_eq!(ult_ops[0], sh_in_ssa);
+            assert!(defs[ult_ops[1]].starts_with("arith.constant dense<32>"));
+            assert!(defs[sh_sel_ops[2]].starts_with("arith.constant dense<0>"));
 
             // Primary input dtype mismatch: F32 input feeding a U32-kind lane must be refused.
             let mut hb_u32 = Builder::with_lanes(&[rime_schedule::hook_ir::Kind::U32]).unwrap();

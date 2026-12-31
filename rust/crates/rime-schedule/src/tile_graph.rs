@@ -1869,6 +1869,79 @@ pub fn validate_tiled_program_with_access_plan(
         Grid(GridAxis),
         Loop(u32),
     }
+    let collapse_axis_factors = |terms: &[(NormIndexSource, u64, u64)],
+                                 include_loops: bool|
+     -> Vec<(u64, u64)> {
+        let mut by_grid: BTreeMap<GridAxis, Vec<(u64, u64)>> = BTreeMap::new();
+        let mut factors: Vec<(u64, u64)> = Vec::new();
+        for &(src, ext, step) in terms {
+            match src {
+                NormIndexSource::Grid(ga) => by_grid.entry(ga).or_default().push((1, step)),
+                NormIndexSource::GridDiv(ga, div) => {
+                    by_grid.entry(ga).or_default().push((u64::from(div), step));
+                }
+                NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => {
+                    if include_loops {
+                        factors.push((step, ext.saturating_sub(1).saturating_mul(step)));
+                    }
+                }
+            }
+        }
+        let gcd = |mut a: u64, mut b: u64| {
+            while b != 0 {
+                let r = a % b;
+                a = b;
+                b = r;
+            }
+            a
+        };
+        for (ga, entries) in by_grid {
+            let gext = u64::from(sched.grid[ga.index()]);
+            let max_idx = gext.saturating_sub(1);
+            let max_val = entries.iter().fold(0u64, |acc, &(div, step)| {
+                acc.saturating_add((max_idx / div).saturating_mul(step))
+            });
+            // All terms sharing one `GridAxis` move in lockstep with `x in 0..gext`: the jump at
+            // `x -> x + 1` sums every term whose divisor divides `x + 1`.
+            let max_jump = if entries.len() == 1 {
+                entries[0].1
+            } else if entries.len() <= 8 {
+                let mut best = 0u64;
+                for mask in 1..(1usize << entries.len()) {
+                    let mut lcm = 1u64;
+                    let mut sum = 0u64;
+                    let mut ok = true;
+                    for (bit, &(div, step)) in entries.iter().enumerate() {
+                        if (mask & (1 << bit)) != 0 {
+                            let g = gcd(lcm, div);
+                            match (lcm / g).checked_mul(div) {
+                                Some(next) if next < gext => {
+                                    lcm = next;
+                                    sum = sum.saturating_add(step);
+                                }
+                                _ => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if ok {
+                        best = best.max(sum);
+                    }
+                }
+                best
+            } else {
+                entries
+                    .iter()
+                    .filter(|&&(div, _)| div < gext)
+                    .fold(0u64, |acc, &(_, step)| acc.saturating_add(step))
+            };
+            factors.push((max_jump, max_val));
+        }
+        factors.sort_by_key(|&(max_jump, _)| max_jump);
+        factors
+    };
     let check_axis_single_tuple_coverage = |view_id: BufferId,
                                             axis: usize,
                                             tile_w: u64,
@@ -1882,18 +1955,16 @@ pub fn validate_tiled_program_with_access_plan(
                 detail: format!("leading region [0..{const_off}) unwritten"),
             });
         }
-        let mut sorted = terms.clone();
-        sorted.sort_by_key(|&(_, _, step)| step);
         let mut span = tile_w;
-        for (_, extent, step) in sorted {
-            if step > span {
+        for (max_jump, max_val) in collapse_axis_factors(terms, true) {
+            if max_jump > span {
                 return Err(TiledProgramError::IncompleteOutputCoverage {
                     view: view_id,
                     axis,
-                    detail: format!("gap [{span}..{step}) unwritten (stride {step} > span {span})"),
+                    detail: format!("gap [{span}..{max_jump}) unwritten (stride {max_jump} > span {span})"),
                 });
             }
-            span = (extent - 1).saturating_mul(step).saturating_add(span);
+            span = span.saturating_add(max_val);
         }
         if span < gdim {
             return Err(TiledProgramError::IncompleteOutputCoverage {
@@ -2192,19 +2263,9 @@ pub fn validate_tiled_program_with_access_plan(
                 }
                 // Multiple sibling-loop write tuples varying on at most this one axis: compute
                 // exact per-tuple CTA-local interval `[lo_t, hi_t)`, merge to one contiguous
-                // `[0, cta_hi)`, then apply the shared grid terms with zero stride gap.
+                // `[0, cta_hi)`, then apply the shared correlated grid factors with zero gap.
                 let first_tuple = uncond_write_tuples.iter().next().expect("non-empty write tuples");
-                let mut grid_terms: Vec<(u64, u64)> = first_tuple[tensor_axis]
-                    .1
-                    .iter()
-                    .filter_map(|&(src, ext, step)| match src {
-                        NormIndexSource::Grid(_) | NormIndexSource::GridDiv(_, _) => {
-                            Some((ext, step))
-                        }
-                        NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => None,
-                    })
-                    .collect();
-                grid_terms.sort_by_key(|&(_, step)| step);
+                let grid_factors = collapse_axis_factors(&first_tuple[tensor_axis].1, false);
                 let mut local_intervals: Vec<(u64, u64)> = Vec::with_capacity(uncond_write_tuples.len());
                 for t in &uncond_write_tuples {
                     let lo = t[tensor_axis].0;
@@ -2253,15 +2314,15 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
                 let mut span = merged[0].1;
-                for (ext, step) in grid_terms {
-                    if step > span {
+                for (max_jump, max_val) in grid_factors {
+                    if max_jump > span {
                         return Err(TiledProgramError::IncompleteOutputCoverage {
                             view: v.id,
                             axis: tensor_axis,
-                            detail: format!("gap [{span}..{step}) unwritten (grid stride {step} > span {span})"),
+                            detail: format!("gap [{span}..{max_jump}) unwritten (grid stride {max_jump} > span {span})"),
                         });
                     }
-                    span = (ext - 1).saturating_mul(step).saturating_add(span);
+                    span = span.saturating_add(max_val);
                 }
                 if span < gdim {
                     return Err(TiledProgramError::IncompleteOutputCoverage {
@@ -5788,6 +5849,71 @@ mod tests {
         assert!(matches!(
             validate_tiled_program(&coupled_full_tile),
             Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 1, .. })
+        ));
+
+        // Correlated `Grid(X)` + `GridDiv(X, 2)` on ONE axis (`tile=[1]`, `global=[8]`, `grid X=4`,
+        // steps 1 and 4 -> writes only `{0, 1, 6, 7}`, leaving `{2..=5}` unwritten) MUST fail
+        // coverage in both the single-write and sibling-write paths.
+        let correlated_grid_div = |sibling: bool| TiledProgram {
+            schedule: KernelSchedule::uniform_single_role(
+                if sibling { "correlated_grid_div_sibling" } else { "correlated_grid_div_single" },
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [4, 1, 1],
+                32,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![1], &["r"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![1], &["r"], MemorySpace::Gmem, true),
+                ],
+                if sibling {
+                    vec![
+                        ScheduleOp::LoopStart { trip_count_hint: 1, role: 0 },
+                        ScheduleOp::elementwise(vec![0], 1, 0),
+                        ScheduleOp::LoopEnd { role: 0 },
+                        ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                        ScheduleOp::elementwise(vec![0], 1, 0),
+                        ScheduleOp::LoopEnd { role: 0 },
+                    ]
+                } else {
+                    vec![ScheduleOp::elementwise(vec![0], 1, 0)]
+                },
+            ),
+            grid_remap: GridRemap::Identity,
+            tile_maps: vec![
+                ViewTileMap {
+                    view_id: 0,
+                    global_shape: vec![if sibling { 16 } else { 8 }],
+                    mappings: vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: if sibling { 2 } else { 1 } },
+                        TileDimMap { axis: 0, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 2 }, step: if sibling { 8 } else { 4 } },
+                    ],
+                },
+                ViewTileMap {
+                    view_id: 1,
+                    global_shape: vec![if sibling { 16 } else { 8 }],
+                    mappings: if sibling {
+                        vec![
+                            TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 2 },
+                            TileDimMap { axis: 0, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 2 }, step: 8 },
+                            TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 1 },
+                        ]
+                    } else {
+                        vec![
+                            TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 1 },
+                            TileDimMap { axis: 0, source: TileIndexSource::GridDiv { axis: GridAxis::X, div: 2 }, step: 4 },
+                        ]
+                    },
+                },
+            ],
+            op_attachments: BTreeMap::new(),
+        };
+        assert!(matches!(
+            validate_tiled_program(&correlated_grid_div(false)),
+            Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
+        ));
+        assert!(matches!(
+            validate_tiled_program(&correlated_grid_div(true)),
+            Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
         ));
     }
 }
