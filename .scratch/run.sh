@@ -5,7 +5,7 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="2c430a6f8"
-HEAD_SHA="9ce270811b2e03881cb11f244b2352be360f0014"
+HEAD_SHA="f573401130320ccb91e1845552201be49df37f2e"
 CORES="${NVGPU_LEAN_WORKERS:-16}"
 WORKERS_PER_JOB=4
 MAX_JOBS=$(( CORES / WORKERS_PER_JOB ))
@@ -172,11 +172,19 @@ run_case_pool() {
 # --- Step 1: HEAD (s4cert + ptxas_codegen_cert + hash dump) ---
 sync_tree "$SRC_HEAD" "$WORK"
 run_s4cert "head" "head" "0"
-echo "=== ptxas_accepts_cute on HEAD ==="
+echo "=== ptxas_accepts_cute + fast schedule/chunk tests on HEAD ==="
 (cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
   --release --locked --test ptxas_codegen_cert ptxas_accepts_cute -- --nocapture) \
   > "$OUT_DIR/ptxas_accepts_cute_head.txt" 2>&1
 tail -n 30 "$OUT_DIR/ptxas_accepts_cute_head.txt"
+(cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
+  --release --locked --lib tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e -- --nocapture) \
+  > "$OUT_DIR/sched_e2e_head.txt" 2>&1
+tail -n 15 "$OUT_DIR/sched_e2e_head.txt"
+(cd "$WORK" && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-ptx/Cargo.toml \
+  --release --locked --lib the_state_grid_overlaps_heads_or_prefetches_the_next_chunk -- --nocapture) \
+  > "$OUT_DIR/chunk_grid_head.txt" 2>&1
+tail -n 15 "$OUT_DIR/chunk_grid_head.txt"
 dump_probe_hashes "head"
 
 # Also dump mhc_ext case list on HEAD
