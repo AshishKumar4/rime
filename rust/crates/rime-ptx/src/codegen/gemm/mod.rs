@@ -20701,15 +20701,15 @@ mod tests {
                 );
             }
             if tn == 256 && (!b_kn || n.is_multiple_of(8)) && lp.stages >= 3 {
-                let loop_at = stmts
+                let wait_at = stmts
                     .iter()
-                    .position(|s| matches!(s, PtxStmt::Label(l) if l == "L_K_LOOP_DM"))
-                    .expect("K loop label");
-                let warm_at = stmts
+                    .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsyncWait { .. }, .. }))
+                    .expect("steady-state cp.async.wait_group");
+                let commit_rel = stmts[wait_at..]
                     .iter()
-                    .position(|s| matches!(s, PtxStmt::Label(l) if l == "L_WARM_DM"))
-                    .expect("interleaved ring L_WARM_DM label");
-                let steady = &stmts[loop_at..warm_at];
+                    .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsyncCommit, .. }))
+                    .expect("steady-state cp.async.commit_group");
+                let steady = &stmts[wait_at..wait_at + commit_rel];
                 let first_mma = steady
                     .iter()
                     .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MmaSync { .. }, .. }))
@@ -20722,7 +20722,7 @@ mod tests {
                     steady[first_mma..last_mma]
                         .iter()
                         .any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::CpAsync { .. }, .. })),
-                    "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk} st={st}: cp.async.cg must interleave between mma.sync ops",
+                    "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk} st={st}: cp.async.cg must interleave between mma.sync ops inside wait/commit region",
                 );
             }
             assert!(
