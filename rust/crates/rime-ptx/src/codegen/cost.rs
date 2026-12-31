@@ -1877,7 +1877,7 @@ const fn sm_unified_sram_bytes(target: rime_facts::TargetSm) -> Option<u64> {
 /// Hardware-allocated shared-memory carveout per SM (`NVIDIA Hopper Tuning Guide §1.4.2.4`:
 /// `sm_90` quantizes SMEM carveout to discrete steps up to `228 KiB`, so any launch exceeding
 /// `196 KiB` occupies the identical `228 KiB` carveout and `28 KiB` L1 budget).
-fn sm_allocated_smem_bytes(sm: TargetSm, used_smem: u64, unified_sram: u64) -> u64 {
+fn sm_allocated_smem_bytes(sm: rime_facts::TargetSm, used_smem: u64, unified_sram: u64) -> u64 {
     if matches!(sm.compute_capability(), Some((9, 0))) {
         const HOPPER_CARVEOUTS_KIB: [u64; 10] = [0, 8, 16, 32, 64, 100, 132, 164, 196, 228];
         HOPPER_CARVEOUTS_KIB
