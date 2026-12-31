@@ -4355,17 +4355,31 @@ pub(crate) fn gather_row_launch_config(
     } else {
         plan.total_smem_bytes
     };
+    let route_regs = if hoisted_routes {
+        routes.saturating_mul(hoist_per_route_regs)
+    } else {
+        0
+    };
+    let live_regs = (32
+        + vlen
+        + 2 * u32::from(!is_dot && spec.has_initial)
+        + route_regs
+        + (batch_routes as u32) * 4)
+        .min(facts.thread_registers);
+    let reg_stride = (live_regs.div_ceil(8) * 8).max(8);
+    let by_regs = (facts.block_registers
+        / plan.threads_per_block.saturating_mul(reg_stride).max(1))
+        .max(1);
     let by_smem = facts
         .max_smem_bytes
         .checked_div(smem_bytes)
         .map_or(by_threads, |v| v.max(1));
-    let min_cta_per_sm = by_threads.min(by_smem).clamp(1, 8);
+    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).clamp(1, 8);
     let max_grid = facts
         .multiprocessors
         .saturating_mul(min_cta_per_sm)
         .saturating_mul(4)
         .clamp(256, 65_535);
-    let live_regs = (20 + vlen + (batch_routes as u32) * 4).min(hoist_reg_budget.max(32));
 
     GatherLaunchConfig {
         hoisted_routes,
