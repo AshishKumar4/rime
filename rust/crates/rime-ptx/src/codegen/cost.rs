@@ -7064,6 +7064,7 @@ fn backward_attention_work_with_grid_waves(
         && makes.query_grads
         && makes.adds_query_grads
         && (bw_keys_first
+            || bw_pair_keys64
             || crate::codegen::attention::hopper_reduces_dq(
                 plan.family,
                 req.dtype,
@@ -7419,9 +7420,10 @@ fn backward_attention_work_with_grid_waves(
         )
     } else if bw_pair_keys64 {
         let pk_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, 0, gqa, 2).0;
+        let dqa = if makes.adds_query_grads { 1.0 } else { 0.0 };
         (
-            (2.0 * pk_turns + 2.0) * split_mult,
-            pk_turns * (2.0 * block_q) + chain_key_widths,
+            (2.0 * pk_turns + 2.0 + dqa) * split_mult,
+            pk_turns * ((2.0 + dqa) * block_q) + chain_key_widths,
             pk_turns * chain_walks,
         )
     } else {
@@ -7775,6 +7777,7 @@ fn attention_launch_entries_with_grid_and_balance(
                             plan.head_dim,
                             plan.value_dim,
                             plan.stages,
+                            bw_cfg.adds_query_grads,
                             facts.max_smem_bytes,
                         )
                     })
@@ -7790,7 +7793,8 @@ fn attention_launch_entries_with_grid_and_balance(
                 let (final_tmem, final_smem, eff_threads, asym_flag) = if let Some(kf_smem) = bw_kf_smem {
                     (512, kf_smem, 512, false)
                 } else if let Some(pk64_smem) = bw_pk64_smem {
-                    (base_tmem, pk64_smem, 384, false)
+                    let (pk_tmem, pk_threads) = if bw_cfg.adds_query_grads { (512, 512) } else { (base_tmem, 384) };
+                    (pk_tmem, pk64_smem, pk_threads, false)
                 } else if bw_pair_3wg {
                     (base_tmem, plan.smem_bytes, 384, false)
                 } else {

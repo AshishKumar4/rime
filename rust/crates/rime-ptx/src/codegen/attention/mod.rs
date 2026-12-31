@@ -486,12 +486,14 @@ impl AttentionCodegenSpec {
     }
 
     /// Whether `self` uses the Blackwell `cta_group::2` Layout B (`M=128`) 64×128 keys-first
-    /// two-pass `dK+dV` backward kernel (`Tcgen05PairedKeys64`, `384t/CTA`, `TURNS = 2`, `stages >= 2`).
+    /// backward kernel (`Tcgen05PairedKeys64`, `TURNS = 2`, `stages >= 2`): 3-WG (`384t/CTA`)
+    /// two-pass `dK+dV` for `D, Dv ∈ {128, 256}` or 4-WG (`512t/CTA`) fused single-pass `dK+dV+dQ`
+    /// for `D = Dv = 128`.
     pub fn supports_blackwell_paired_keys64(&self) -> bool {
         self.blackwell_pair_bwd_common()
             && self.block_q == 64
-            && self.surface.separate_dq
             && self.stages >= 2
+            && (self.surface.separate_dq || (self.head_dim == 128 && self.value_dim == 128))
     }
 
     /// Whether `self` uses a Blackwell `cta_group::2` Layout B (`M=128`) backward kernel
@@ -843,7 +845,12 @@ impl AttentionCodegenSpec {
         if is_bwd && is_blackwell_dc && self.uses_cta_group_2 {
             if let Some(pk64_smem) = bwd::blackwell_bwd_paired_keys64_for(self, facts.max_smem_bytes) {
                 res.smem_bytes = pk64_smem;
-                res.threads_per_block = 384;
+                if bwd::walk_adds_dq(self) {
+                    res.threads_per_block = 512;
+                    res.tmem_columns = 512;
+                } else {
+                    res.threads_per_block = 384;
+                }
                 is_pk64 = true;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
                 res.threads_per_block = 384;
@@ -14245,6 +14252,8 @@ pub(crate) mod tests {
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);
                 assert_eq!(k_pb2.threads_per_block, 384, "pair bwd st=2 must use 384t 3-WG warp specialization");
+                let k_pk64_fused = run_bwd6("Sm103a d128 pk64 fused 4wg st3 bwd", &mk6("rime_c6_bw_d128_pk64_fused", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 3), true, bshd_out_only), 32, 64, 4, true);
+                assert_eq!((k_pk64_fused.threads_per_block, k_pk64_fused.tmem_columns), (512, 512), "fused Tcgen05PairedKeys64 D=128 st=3 must use 512t 512 TMEM");
                 run_bwd6("Sm90a d128 RS dQ bwd", &mk6("rime_c6_h_d128_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
                 let dq_spec = mk6("rime_c6_bw_d128_dq", TargetSm::Sm103a, AttentionDirection::BackwardDq, (128, 64, 2), false, AttentionSurface { separate_dq: true, ..bshd_out_only });
                 let k_dq = emit_attention_ptx(&dq_spec).unwrap();
