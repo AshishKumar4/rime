@@ -761,7 +761,7 @@ def unmapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile copy : ℕ)
     hiCopies * T + band * (loW * T) + rawTile * actualW + localCopy
 
 private theorem hi_copies_lt_total {totalCopies cpk B : ℕ}
-    (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk) (htot : 0 < totalCopies) :
+    (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk) :
     tiles totalCopies cpk % B * ((tiles totalCopies cpk / B + 1) * cpk) < totalCopies := by
   set G := tiles totalCopies cpk
   set q := G / B
@@ -782,7 +782,9 @@ private theorem rev_lt {T raw : ℕ} (reverseX : Bool) (h : raw < T) :
 
 private theorem rev_invol {T x : ℕ} (reverseX : Bool) (h : x < T) :
     (if reverseX then T - 1 - (if reverseX then T - 1 - x else x) else (if reverseX then T - 1 - x else x)) = x := by
-  cases reverseX <;> simp <;> omega
+  cases reverseX
+  · simp
+  · simp; omega
 
 /-- Every CTA index `lin < totalCopies * T` maps into valid `(tile < T, copy < totalCopies)`. -/
 theorem remapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin : ℕ)
@@ -790,11 +792,6 @@ theorem remapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin :
     (hlin : lin < totalCopies * T) :
     (remapBandCpk T totalCopies cpk B reverseX lin).1 < T ∧
       (remapBandCpk T totalCopies cpk B reverseX lin).2 < totalCopies := by
-  have htot : 0 < totalCopies := by
-    by_contra h0
-    have : totalCopies = 0 := by omega
-    subst this
-    simp at hlin
   unfold remapBandCpk
   dsimp only
   set G := tiles totalCopies cpk
@@ -805,9 +802,9 @@ theorem remapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin :
   have hq : 0 < q := Nat.div_pos hB_le hB
   have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
   have hloW : 0 < loW := Nat.mul_pos hq hcpk
-  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
-  split_ifs with hlt
-  · dsimp only
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le
+  by_cases hlt : lin < rem * hiW * T
+  · simp only [hlt, ↓reduceIte]
     have hhiT : 0 < hiW * T := Nat.mul_pos hhiW hT
     have hband : lin / (hiW * T) < rem :=
       div_lt_of_lt_mul_right (by simpa [Nat.mul_assoc] using hlt)
@@ -822,7 +819,7 @@ theorem remapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin :
       div_lt_of_lt_mul_right (by rw [Nat.mul_comm T]; exact hremIn)
     have hloc : lin % (hiW * T) % hiW < hiW := Nat.mod_lt _ hhiW
     exact ⟨rev_lt reverseX hraw, by omega⟩
-  · dsimp only
+  · simp only [hlt, ↓reduceIte]
     have hloT : 0 < loW * T := Nat.mul_pos hloW hT
     set adj := lin - rem * hiW * T
     set band := adj / (loW * T)
@@ -864,7 +861,6 @@ theorem unmapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile 
     (hT : 0 < T) (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
     (htile : tile < T) (hcopy : copy < totalCopies) :
     unmapBandCpk T totalCopies cpk B reverseX tile copy < totalCopies * T := by
-  have htot : 0 < totalCopies := Nat.zero_lt_of_lt hcopy
   unfold unmapBandCpk
   dsimp only
   set G := tiles totalCopies cpk
@@ -877,7 +873,7 @@ theorem unmapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile 
   have hq : 0 < q := Nat.div_pos hB_le hB
   have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
   have hloW : 0 < loW := Nat.mul_pos hq hcpk
-  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le
   split_ifs with hlt
   · have hband : copy / hiW < rem := div_lt_of_lt_mul_right hlt
     have hloc : copy % hiW < hiW := Nat.mod_lt copy hhiW
@@ -927,11 +923,6 @@ theorem unmapBandCpk_remapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) 
     unmapBandCpk T totalCopies cpk B reverseX
       (remapBandCpk T totalCopies cpk B reverseX lin).1
       (remapBandCpk T totalCopies cpk B reverseX lin).2 = lin := by
-  have htot : 0 < totalCopies := by
-    by_contra h0
-    have : totalCopies = 0 := by omega
-    subst this
-    simp at hlin
   unfold remapBandCpk
   dsimp only
   set G := tiles totalCopies cpk
@@ -942,9 +933,9 @@ theorem unmapBandCpk_remapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) 
   have hq : 0 < q := Nat.div_pos hB_le hB
   have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
   have hloW : 0 < loW := Nat.mul_pos hq hcpk
-  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
-  split_ifs with hlt
-  · dsimp only
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le
+  by_cases hlt : lin < rem * hiW * T
+  · simp only [hlt, ↓reduceIte]
     unfold unmapBandCpk
     dsimp only
     simp only [show tiles totalCopies cpk = G from rfl, show G / B = q from rfl, show G % B = rem from rfl,
@@ -968,7 +959,7 @@ theorem unmapBandCpk_remapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) 
     have h1 := Nat.div_add_mod' (lin % (hiW * T)) hiW
     have h2 := Nat.div_add_mod' lin (hiW * T)
     omega
-  · dsimp only
+  · simp only [hlt, ↓reduceIte]
     unfold unmapBandCpk
     dsimp only
     simp only [show tiles totalCopies cpk = G from rfl, show G / B = q from rfl, show G % B = rem from rfl,
@@ -1023,10 +1014,9 @@ theorem unmapBandCpk_remapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) 
 
 /-- Right inverse: `remapBandCpk (unmapBandCpk tile copy) = (tile, copy)` (zero dropped `(tile, copy)` pairs). -/
 theorem remapBandCpk_unmapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile copy : ℕ)
-    (hT : 0 < T) (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
+    (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
     (htile : tile < T) (hcopy : copy < totalCopies) :
     remapBandCpk T totalCopies cpk B reverseX (unmapBandCpk T totalCopies cpk B reverseX tile copy) = (tile, copy) := by
-  have htot : 0 < totalCopies := Nat.zero_lt_of_lt hcopy
   unfold unmapBandCpk
   dsimp only
   set G := tiles totalCopies cpk
@@ -1039,7 +1029,7 @@ theorem remapBandCpk_unmapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) 
   have hq : 0 < q := Nat.div_pos hB_le hB
   have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
   have hloW : 0 < loW := Nat.mul_pos hq hcpk
-  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le
   split_ifs with hlt
   · unfold remapBandCpk
     dsimp only
