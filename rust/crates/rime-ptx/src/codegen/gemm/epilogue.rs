@@ -1615,6 +1615,54 @@ pub fn legalize_gemm_isa_request(
     Ok(isa_plan)
 }
 
+/// Maximum resident CTAs per SM for a Blackwell `tcgen05` specialized/LinearCe kernel based on
+/// SMEM, TMEM, thread, and register-file hardware budgets (`>= 1`).
+pub(super) fn blackwell_min_cta_per_sm(plan: GemmLaunchPlan, facts: NvidiaTargetFacts) -> u32 {
+    let cta_smem = plan.smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+    let by_smem = facts.smem_per_sm / cta_smem;
+    let by_tmem = if plan.tmem_columns > 0 && facts.max_tmem_columns > 0 {
+        facts.max_tmem_columns / plan.tmem_columns
+    } else {
+        facts.resident_blocks.max(1)
+    };
+    let by_thr = facts.resident_threads / plan.threads_per_block.max(1);
+    let by_regs = facts.block_registers
+        / plan.threads_per_block.saturating_mul(facts.thread_registers).max(1);
+    by_smem
+        .min(by_tmem)
+        .min(by_thr)
+        .min(by_regs)
+        .min(facts.resident_blocks.max(1))
+        .max(1)
+}
+
+/// Returns a half-SMEM stage count (`2..plan.stages`) that unlocks `2 CTAs/SM` on multi-wave
+/// Blackwell `tcgen05` kernels (`LinearCe`, `SYRK`, `BatchedGemm`) so peer CTAs overlap epilogue
+/// and TMA latency instead of occupying the full SM with a single 4-warp CTA.
+pub(super) fn blackwell_half_smem_stages(
+    plan: GemmLaunchPlan,
+    out_tiles: u64,
+    facts: NvidiaTargetFacts,
+) -> Option<u32> {
+    if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || plan.stages <= 2
+        || out_tiles < u64::from(facts.multiprocessors)
+        || plan.tmem_columns.saturating_mul(2) > facts.max_tmem_columns
+        || plan.threads_per_block.saturating_mul(2) > facts.resident_threads
+    {
+        return None;
+    }
+    let half_room = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
+    if plan.smem_bytes <= half_room {
+        return None;
+    }
+    (2..plan.stages).rev().find(|&s| {
+        s.saturating_mul(plan.stage_stride_bytes)
+            .saturating_add(super::plan::gemm_stage_trailer_bytes(s))
+            <= half_room
+    })
+}
+
 /// Single-source-of-truth PTX ISA version resolution for Stage 4 dense and grouped GEMM kernels
 /// (`sm_89` FP8 `mma.sync` / `cvt.rn.satfinite.e4m3x2` / `cvt.rn.f16x2.e4m3x2` requires PTX ISA >= 8.4).
 pub const fn resolve_gemm_ptx_version(
