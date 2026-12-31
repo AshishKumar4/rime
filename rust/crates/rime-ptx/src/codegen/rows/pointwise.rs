@@ -58,7 +58,9 @@ pub(crate) fn mhc_stream_mix_target_regs(
     facts: NvidiaTargetFacts,
 ) -> u32 {
     if opts.emit_param_grads {
-        if matches!(spec.kind, StreamMixKind::MemoryBlend)
+        if matches!(spec.kind, StreamMixKind::MemoryBlend) && spec.streams >= 4 {
+            144
+        } else if matches!(spec.kind, StreamMixKind::MemoryBlend)
             || spec.branch_dtype == ReductionIoDType::F32
         {
             128
@@ -2287,6 +2289,9 @@ fn plan_mhc_stream_mix_inner(
     if opts.emit_squares || opts.emit_param_grads {
         plan.total_smem_bytes = smem_bytes;
     }
+    let target_regs = mhc_stream_mix_target_regs(spec, opts, facts);
+    let reg_ctas = (facts.block_registers / (plan.threads_per_block * target_regs).max(1)).max(1);
+    plan.min_cta_per_sm = plan.min_cta_per_sm.min(reg_ctas);
     if mhc_stream_mix_vec_elems_with_options(spec, opts) > 1
         && s_cnt <= 4
         && plan.threads_per_block <= 512
@@ -2294,7 +2299,7 @@ fn plan_mhc_stream_mix_inner(
         plan.min_cta_per_sm = row_target_min_cta_per_sm(
             plan.threads_per_block,
             smem_bytes,
-            mhc_stream_mix_target_regs(spec, opts, facts),
+            target_regs,
             plan.min_cta_per_sm,
             facts,
         );
