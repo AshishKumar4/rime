@@ -22571,18 +22571,10 @@ mod tests {
         use super::hooked::{Hooks, Read as HookRead, Stored as HookStored};
         use crate::codegen::abi::{DimConstraint, GridDimRule};
         use crate::codegen::hooks::{Binary, Builder, Dtype as HookDtype, Index as HookIndex};
-        use crate::codegen::machine::launch::{ParamVal, run_ptx_grid};
-        use crate::codegen::types::GemmEpilogueScales;
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, run_ptx_grid,
+        };
 
-        let bf16_bytes = |vals: &[f32]| -> Vec<u8> {
-            vals.iter().flat_map(|&v| f32_to_bf16(v).to_le_bytes()).collect()
-        };
-        let read_bf16s = |bytes: &[u8]| -> Vec<f32> {
-            bytes
-                .chunks_exact(2)
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
-                .collect()
-        };
         let r_bf16 = |v: f32| bf16_to_f32(f32_to_bf16(v));
         let grid_x_of = |kern: &GeneratedKernel| match kern.formal_abi.grid_rules[0] {
             GridDimRule::Fixed(count) => count,
@@ -22669,107 +22661,25 @@ mod tests {
         //    `routed_prologue_a=false` reads `scale[gather[slot]]` and `routed_prologue_a=true`
         //    reads `scale[slot]` with exact full-matrix outputs and distinct results.
         let (n, k) = (64usize, 64usize);
-        let ga: Vec<f32> = (0..16 * k).map(|i| dyadic_q(i * 3 + 1)).collect();
-        let gw: Vec<f32> = (0..2 * n * k).map(|i| dyadic_q(i * 5 + 2)).collect();
+        let ga: Vec<f32> = (0..16 * k)
+            .map(|idx| {
+                let (r, kk) = (idx / k, idx % k);
+                dyadic_q(r * 5 + kk * 3 + (r >> 2) + (kk >> 3))
+            })
+            .collect();
+        let gw: Vec<f32> = (0..2 * n * k)
+            .map(|idx| {
+                let (gn, kk) = (idx / k, idx % k);
+                let (g, c) = (gn / n, gn % n);
+                dyadic_q(g * 11 + c * 7 + kk * 5 + (c >> 2) + (kk >> 4))
+            })
+            .collect();
 
         for (tag, sm) in [("Sm103a", TargetSm::Sm103a), ("Sm90a", TargetSm::Sm90a), ("Sm80", TargetSm::Sm80)] {
             let facts = NvidiaTargetFacts { multiprocessors: 1, ..NvidiaTargetFacts::for_sm(sm).unwrap() };
-
-            // Case 1: top_k > 1 (`M_src=16, M_out=32`, active `[0..29)`, unrouted tail `[29..32)`).
-            let (m_src, m_out) = (16usize, 32usize);
-            let offsets: [u32; 3] = [0, 11, 29];
-            let gather: Vec<i32> = (0..m_out).map(|r| ((r * 7 + 5) % m_src) as i32).collect();
-            let scales_routed: Vec<f32> = (0..m_out).map(|r| 0.5 + (r % 16) as f32 * 0.125 + if r >= 16 { 0.25 } else { 0.0 }).collect();
-            let kern = emit_grouped_gmm_ptx_called(
-                make_spec(sm, GemmGatherMode::GatheredRows, m_out as u32, n as u32, k as u32),
-                facts,
-                GroupedCall {
-                    hooks: Hooks {
-                        a: Some(HookRead { program: &scale_a, stored: HookStored::Elements(MmaDType::Bf16) }),
-                        ..Hooks::default()
-                    },
-                    routed_prologue_a: true,
-                    ..GroupedCall::default()
-                },
-            )
-            .unwrap();
-            assert_eq!(
-                kern.formal_abi.arg_specs[4].dims[0],
-                DimConstraint::EqArgDim { arg: 3, dim: 0 },
-                "{tag} routed_prologue_a side dim 0 must bind to gather arg 3"
-            );
-            let w_param = if let Some(&tw) = kern.formal_abi.tma_expectations.first() {
-                (
-                    "tmap_w",
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma3d {
-                            buf: 1,
-                            batches: 2,
-                            rows: n as u32,
-                            cols: k as u32,
-                            box_rows: tw.box_dim[1],
-                            box_cols: tw.box_dim[0],
-                            elem_bytes: 2,
-                        }),
-                        tw.swizzle,
-                    ),
-                )
-            } else {
-                ("p_w", ParamVal::Buf(1))
-            };
-            let params = [
-                ("p_a", ParamVal::Buf(0)),
-                w_param,
-                ("p_offsets", ParamVal::Buf(2)),
-                ("p_gather", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
-                ("p_groups", ParamVal::U32(2)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
-                ("p_m_src", ParamVal::U32(m_src as u32)),
-                ("p_m_out", ParamVal::U32(m_out as u32)),
-                ("p_hook_a0", ParamVal::Buf(5)),
-            ];
-            let res = run_ptx_grid(
-                &kern.ptx_text,
-                [grid_x_of(&kern), 1],
-                kern.threads_per_block,
-                kern.smem_bytes,
-                &params,
-                vec![
-                    bf16_bytes(&ga),
-                    bf16_bytes(&gw),
-                    offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    gather.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                    vec![0u8; m_out * n * 2],
-                    scales_routed.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                ],
-            );
-            let got = read_bf16s(&res.buffers[4]);
-            for r in 0..29usize {
-                let grp = usize::from(r >= 11);
-                let sr = gather[r] as usize;
-                for c in 0..n {
-                    let dot: f64 = (0..k)
-                        .map(|kk| f64::from(r_bf16(ga[sr * k + kk] * scales_routed[r])) * f64::from(gw[(grp * n + c) * k + kk]))
-                        .sum();
-                    let exp = r_bf16(dot as f32);
-                    assert_eq!(
-                        got[r * n + c], exp,
-                        "{tag} top_k>1 routed_prologue_a mismatch at ({r},{c})"
-                    );
-                }
-            }
-
-            // Case 2: top_k == 1 (`M_src=16, M_out=16`, non-identity permutation) contrasting
-            // `routed_prologue_a=false` vs `routed_prologue_a=true` on the same buffers.
-            let perm: Vec<i32> = (0..16usize).map(|r| ((r * 5 + 3) % 16) as i32).collect();
-            let off1: [u32; 3] = [0, 7, 16];
-            let scales_16: Vec<f32> = (0..16usize).map(|i| 0.5 + i as f32 * 0.125).collect();
-            let mut outputs = Vec::new();
-            for routed in [false, true] {
-                let k1 = emit_grouped_gmm_ptx_called(
-                    make_spec(sm, GemmGatherMode::GatheredRows, 16, n as u32, k as u32),
+            let eval_case = |m_out: usize, offsets: [u32; 3], gather: &[i32], scales: &[f32], routed: bool| -> Vec<f32> {
+                let kern = emit_grouped_gmm_ptx_called(
+                    make_spec(sm, GemmGatherMode::GatheredRows, m_out as u32, n as u32, k as u32),
                     facts,
                     GroupedCall {
                         hooks: Hooks {
@@ -22783,11 +22693,11 @@ mod tests {
                 .unwrap();
                 let exp_arg = if routed { 3 } else { 0 };
                 assert_eq!(
-                    k1.formal_abi.arg_specs[4].dims[0],
+                    kern.formal_abi.arg_specs[4].dims[0],
                     DimConstraint::EqArgDim { arg: exp_arg, dim: 0 },
                     "{tag} routed={routed} side dim 0 binding"
                 );
-                let w1_param = if let Some(&tw) = k1.formal_abi.tma_expectations.first() {
+                let w_param = if let Some(&tw) = kern.formal_abi.tma_expectations.first() {
                     (
                         "tmap_w",
                         ParamVal::Swizzled(
@@ -22806,9 +22716,9 @@ mod tests {
                 } else {
                     ("p_w", ParamVal::Buf(1))
                 };
-                let p1 = [
+                let params = [
                     ("p_a", ParamVal::Buf(0)),
-                    w1_param,
+                    w_param,
                     ("p_offsets", ParamVal::Buf(2)),
                     ("p_gather", ParamVal::Buf(3)),
                     ("p_out", ParamVal::Buf(4)),
@@ -22816,43 +22726,61 @@ mod tests {
                     ("p_n", ParamVal::U32(n as u32)),
                     ("p_k", ParamVal::U32(k as u32)),
                     ("p_m_src", ParamVal::U32(16)),
-                    ("p_m_out", ParamVal::U32(16)),
+                    ("p_m_out", ParamVal::U32(m_out as u32)),
                     ("p_hook_a0", ParamVal::Buf(5)),
                 ];
-                let r1 = run_ptx_grid(
-                    &k1.ptx_text,
-                    [grid_x_of(&k1), 1],
-                    k1.threads_per_block,
-                    k1.smem_bytes,
-                    &p1,
+                let res = run_ptx_grid(
+                    &kern.ptx_text,
+                    [grid_x_of(&kern), 1],
+                    kern.threads_per_block,
+                    kern.smem_bytes,
+                    &params,
                     vec![
                         bf16_bytes(&ga),
                         bf16_bytes(&gw),
-                        off1.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        perm.iter().flat_map(|v| v.to_le_bytes()).collect(),
-                        vec![0u8; 16 * n * 2],
-                        scales_16.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        offsets.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        gather.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                        vec![0x3cu8; m_out * n * 2],
+                        scales.iter().flat_map(|v| v.to_le_bytes()).collect(),
                     ],
                 );
-                let got1 = read_bf16s(&r1.buffers[4]);
-                for r in 0..16usize {
-                    let grp = usize::from(r >= 7);
-                    let sr = perm[r] as usize;
-                    let sc = if routed { scales_16[r] } else { scales_16[sr] };
+                let got = read_bf16s(&res.buffers[4]);
+                for r in 0..m_out {
                     for c in 0..n {
-                        let dot: f64 = (0..k)
-                            .map(|kk| f64::from(r_bf16(ga[sr * k + kk] * sc)) * f64::from(gw[(grp * n + c) * k + kk]))
-                            .sum();
-                        let exp = r_bf16(dot as f32);
+                        let exp = if r < offsets[2] as usize {
+                            let grp = usize::from(r >= offsets[1] as usize);
+                            let sr = gather[r] as usize;
+                            let sc = if routed { scales[r] } else { scales[sr] };
+                            let dot: f64 = (0..k)
+                                .map(|kk| f64::from(r_bf16(ga[sr * k + kk] * sc)) * f64::from(gw[(grp * n + c) * k + kk]))
+                                .sum();
+                            r_bf16(dot as f32)
+                        } else {
+                            0.0
+                        };
                         assert_eq!(
-                            got1[r * n + c], exp,
-                            "{tag} top_k==1 routed={routed} mismatch at ({r},{c})"
+                            got[r * n + c], exp,
+                            "{tag} m_out={m_out} routed={routed} mismatch at ({r},{c})"
                         );
                     }
                 }
-                outputs.push(got1);
-            }
-            assert_ne!(outputs[0], outputs[1], "{tag} top_k==1 routed vs source indexing must differ");
+                got
+            };
+
+            // Case 1: top_k > 1 (`M_src=16, M_out=32`, active `[0..29)`, unrouted tail `[29..32)`).
+            let gather: Vec<i32> = (0..32usize).map(|r| ((r * 7 + 5) % 16) as i32).collect();
+            let scales_routed: Vec<f32> = (0..32usize)
+                .map(|r| 0.5 + (r % 16) as f32 * 0.125 + if r >= 16 { 0.25 } else { 0.0 })
+                .collect();
+            eval_case(32, [0, 11, 29], &gather, &scales_routed, true);
+
+            // Case 2: top_k == 1 (`M_src=16, M_out=16`, non-identity permutation) contrasting
+            // `routed_prologue_a=false` vs `routed_prologue_a=true` on the same buffers.
+            let perm: Vec<i32> = (0..16usize).map(|r| ((r * 5 + 3) % 16) as i32).collect();
+            let scales_16: Vec<f32> = (0..16usize).map(|i| 0.5 + i as f32 * 0.125).collect();
+            let src_out = eval_case(16, [0, 7, 16], &perm, &scales_16, false);
+            let rtd_out = eval_case(16, [0, 7, 16], &perm, &scales_16, true);
+            assert_ne!(src_out, rtd_out, "{tag} top_k==1 routed vs source indexing must differ");
         }
     }
 }
