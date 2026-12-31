@@ -1734,7 +1734,7 @@ fn plan_chunk_fwd_h_internal(
             // When at most one CTA maps to each SM (`blocks <= multiprocessors`), residency is
             // capped at 1 CTA/SM regardless of SMEM, so spend spare SMEM on a 4-stage prefetch
             // ring instead of leaving it idle; keep 2 stages on multi-wave grids so 2 CTAs/SM fit.
-            let buffers = if blocks <= u64::from(facts.multiprocessors) {
+            let buffers = if blocks <= u64::from(facts.multiprocessors) && !documents_within(spec) {
                 spec.stages(4)
             } else {
                 spec.stages(2)
@@ -1757,7 +1757,12 @@ fn plan_chunk_fwd_h_internal(
                 }
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
-            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, dk, bv)?;
+            let min_stacked = if super::chunk_bwd::chunk_uses_async_mma(facts.family, spec) {
+                SLICE_COLUMNS
+            } else {
+                0
+            };
+            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, dk, bv, min_stacked)?;
             let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
             Some((bv, stages, layout, slices, grid))
         })
