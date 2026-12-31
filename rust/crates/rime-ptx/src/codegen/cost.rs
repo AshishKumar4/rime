@@ -746,23 +746,23 @@ fn gemm_chains_with_decode(
                 } else {
                     let subtiles = f64::from(ep.subtiles.max(1));
                     if req.kind.is_dense() {
-                        // Wide double-buffered swizzled Hopper TMA epilogues (`atom >= 64 B` and
-                        // `bufs >= 2`) overlap across subtiles, leaving one exposed drain amortized
-                        // by ping-pong; narrow unswizzled boxes (`atom < 64 B`, e.g. `tile_n = 72`)
-                        // and single-buffered multi-subtile epilogues (`bufs == 1 && subtiles > 1`,
-                        // `persistent.rs:2278-2296` `wait_group.read 0` + PRE/POST) serialize per subtile.
+                        // Each emitted Hopper dense TMA epilogue batch (`persistent.rs:2484-2583`)
+                        // executes one PRE/POST WG barrier pair and one `fence.proxy.async` across
+                        // `n_batches = ceil(subtiles / batch_sz)`, amortized by ping-pong.
                         let drain_share = hopper_pingpong_drain_share(req, plan)?;
-                        if ep.atom_bytes < 64 || (ep.bufs == 1 && ep.subtiles > 1) {
-                            (
-                                0.0,
-                                0.0,
-                                drain_share * subtiles,
-                                out_bytes * drain_share,
-                                2.0 * drain_share * subtiles,
-                            )
+                        let (batch_sz, _) = ep.batch_plan();
+                        let batches = if ep.atom_bytes < 64 {
+                            subtiles
                         } else {
-                            (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
-                        }
+                            f64::from(ep.subtiles.div_ceil(batch_sz.max(1)))
+                        };
+                        (
+                            0.0,
+                            0.0,
+                            drain_share * batches,
+                            out_bytes * drain_share,
+                            2.0 * drain_share * batches,
+                        )
                     } else {
                         // Grouped SMEM-coalesced epilogue (`grouped.rs:967,1028,1066`): POST + NEXT
                         // WG barriers and 16 B vectorized global LSU stores per subtile (no proxy fence).
@@ -4230,10 +4230,12 @@ fn product_price_slices<E>(
             let (reduced_stores, extra_barriers, extra_fences, extra_fence_bytes) =
                 if let Some(ep) = hopper.filter(|_| !pair && req.kind.is_dense()) {
                     let subtiles = f64::from(ep.subtiles * consumers);
+                    let (batch_sz, _) = ep.batch_plan();
+                    let batches = f64::from(ep.subtiles.div_ceil(batch_sz.max(1)) * consumers);
                     work.bulk_reductions += updates;
                     work.shared_bytes += 2.0 * updates;
                     work.l2_bytes += 2.0 * updates - scratch;
-                    (subtiles, if has_store_reduce { 2.0 * subtiles } else { 0.0 }, 0.0, 0.0)
+                    (subtiles, if has_store_reduce { 2.0 * batches } else { 0.0 }, 0.0, 0.0)
                 } else if let Some(BlackwellDrainKind::TmaStore(ep)) =
                     bw_drain.filter(|_| !pair && req.kind.is_dense())
                 {
@@ -4417,7 +4419,7 @@ type DenseGemmCacheKey = (
     DrainMode,
 );
 type TileTriple = (u32, u32, u32);
-type TileChoice = (u32, u32, u32, u32, u32);
+type TileChoice = (u32, u32, u32, u32, u32, Option<u32>);
 
 /// How a tile's plan walks its K steps at a tie of rank keys: pipelined rings ahead of ring-starved
 /// rings, then saturated / fewer tiles for software-staged operands (avoiding 2x gather/epilogue
@@ -5458,7 +5460,61 @@ fn rank_dense_gemm_tiles_pass(
                         }
                         continue;
                     }
-                    derived.push((plan, Some((tile_m, tile_n, tile_k, cl, chosen_splits))));
+                    let push_with_hopper_ep =
+                        |derived: &mut Vec<(GemmLaunchPlan, Option<TileChoice>)>,
+                         cand_req: GemmPlanRequest,
+                         cand_plan: GemmLaunchPlan,
+                         splits_choice: u32| {
+                            derived.push((
+                                cand_plan,
+                                Some((tile_m, tile_n, tile_k, cl, splits_choice, None)),
+                            ));
+                            if req.kind.is_dense()
+                                && finish.is_none()
+                                && !drain.is_pair()
+                                && cand_plan.splits <= 1
+                                && cand_plan.exec_family() == NvidiaIsaFamily::HopperWgmmaTma
+                            {
+                                let base_smem = cand_plan
+                                    .stage_stride_bytes
+                                    .saturating_mul(cand_plan.stages)
+                                    .saturating_add(
+                                        crate::codegen::gemm::persistent::gemm_stage_trailer_bytes(
+                                            cand_plan.stages,
+                                        ),
+                                    );
+                                let free_slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
+                                    *facts,
+                                    base_smem,
+                                    cand_plan.threads_per_block,
+                                    0,
+                                );
+                                for (atom, _bufs, ep_bytes) in
+                                    crate::codegen::gemm::persistent::hopper_epilogue_tma_box_candidates(
+                                        cand_req,
+                                        cand_plan,
+                                        NvidiaIsaFamily::HopperWgmmaTma,
+                                        free_slack,
+                                    )
+                                {
+                                    let cand_smem = base_smem.saturating_add(ep_bytes);
+                                    if atom > 0 && cand_smem < cand_plan.smem_bytes {
+                                        derived.push((
+                                            GemmLaunchPlan { smem_bytes: cand_smem, ..cand_plan },
+                                            Some((
+                                                tile_m,
+                                                tile_n,
+                                                tile_k,
+                                                cl,
+                                                splits_choice,
+                                                Some(cand_smem),
+                                            )),
+                                        ));
+                                    }
+                                }
+                            }
+                        };
+                    push_with_hopper_ep(&mut derived, asked, plan, chosen_splits);
                     // When dense Split-K activates automatically (`splits > 1`), also compete the
                     // unsplit (`requested_splits = 1`) variant on the same tile so CM02 weighs
                     // zeroing-launch + atomic reduction overhead directly against wave savings.
@@ -5473,7 +5529,7 @@ fn rank_dense_gemm_tiles_pass(
                             && (!own_tma.1 || unsplit.b_uses_tma)
                             && part_rows(&unsplit, b_swz_u) == part_rows_only
                         {
-                            derived.push((unsplit, Some((tile_m, tile_n, tile_k, cl, 1))));
+                            push_with_hopper_ep(&mut derived, unsplit_asked, unsplit, 1);
                         }
                     }
                 }
@@ -5634,9 +5690,9 @@ pub(crate) fn cheapest_gemm_launch(
     let mut own_admit_err: Option<GemmPlanError> = None;
     let mut try_tiles = |tiles: &[Option<TileChoice>]| {
         for &tile in tiles {
-            let (asked, cl) = match tile {
-                None => (req, 0),
-                Some((tm, tn, tk, cl, sp)) => (
+            let (asked, cl, smem_override) = match tile {
+                None => (req, 0, None),
+                Some((tm, tn, tk, cl, sp, smem)) => (
                     GemmPlanRequest {
                         requested_tile_m: tm,
                         requested_tile_n: tn,
@@ -5645,13 +5701,17 @@ pub(crate) fn cheapest_gemm_launch(
                         ..req
                     },
                     cl,
+                    smem,
                 ),
             };
-            let Ok((eff, plan, swz)) =
+            let Ok((eff, mut plan, swz)) =
                 derive_gemm_tile_for_mode(asked, facts, b_layout, reads, drain, cl)
             else {
                 continue;
             };
+            if let Some(smem) = smem_override {
+                plan.smem_bytes = smem;
+            }
             match admit(&plan, swz) {
                 Ok(()) => return Some((eff, plan, swz)),
                 Err(err) if tile.is_none() => own_admit_err = Some(err),
@@ -18009,6 +18069,44 @@ mod tests {
                     chosen_plan.cluster_ctas,
                 );
             }
+            if (m, n, k) == (4096, 4096, 4096) {
+                assert!(
+                    chosen_plan.tile_n >= 224,
+                    "H100 4096^3 kn must not regress onto narrow tile_n={} (got {}x{}x{} smem={} qt={qt:.6e}s)",
+                    chosen_plan.tile_n,
+                    chosen_plan.tile_m,
+                    chosen_plan.tile_n,
+                    chosen_plan.tile_k,
+                    chosen_plan.smem_bytes,
+                );
+            }
+        }
+        // Nondominated Hopper dense TMA epilogue candidates: every returned buffer count strictly
+        // reduces batch/wait count, `256x224` exposes `[2, 4, 6]` (7/4/3 batches), and `256x192`
+        // exposes `[2, 3]` (3/1 batches).
+        let req_4k = GemmPlanRequest { persistent: true, ..request(4096, 4096, 4096) };
+        for (tn, want_bufs) in [(224u32, &[2u32, 4, 6][..]), (192, &[2u32, 3][..])] {
+            let (p, _) = derive_gemm_plan_for_destination(
+                GemmPlanRequest { requested_tile_m: 256, requested_tile_n: tn, requested_tile_k: 64, ..req_4k },
+                h100,
+                (true, 1),
+                GemmReads::NONE,
+                DenseDestination::WHOLE,
+                2,
+            )
+            .unwrap();
+            let base_smem = p.stage_stride_bytes * p.stages
+                + crate::codegen::gemm::persistent::gemm_stage_trailer_bytes(p.stages);
+            let slack = crate::codegen::gemm::plan::hopper_epilogue_slack_smem(
+                h100, base_smem, p.threads_per_block, 0,
+            );
+            let bufs: Vec<u32> = crate::codegen::gemm::persistent::hopper_epilogue_tma_box_candidates(
+                req_4k, p, NvidiaIsaFamily::HopperWgmmaTma, slack,
+            )
+            .into_iter()
+            .map(|(_, b, _)| b)
+            .collect();
+            assert_eq!(bufs, want_bufs, "H100 256x{tn} nondominated epilogue buffers mismatch");
         }
     }
 }

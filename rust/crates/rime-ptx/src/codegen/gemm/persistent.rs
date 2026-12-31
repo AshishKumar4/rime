@@ -88,41 +88,66 @@ impl HopperTmaEpilogue {
     }
 }
 
-/// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving
-/// `slack_smem` (single-shot all `subtiles` or largest even double-buffered batch `2 * batch`)
-/// without altering `plan.rs` stage reservation or resident CTA occupancy.
-pub(crate) fn hopper_epilogue_tma_box_expanded(
+/// Enumerates all nondominated Hopper dense TMA epilogue staging choices `(atom_bytes, bufs, bytes)`
+/// fitting inside occupancy-preserving `slack_smem`: each double-buffered `bufs = 2 * batch` that
+/// strictly reduces epilogue batch count `ceil(subtiles / batch)`, followed by single-shot
+/// `bufs = subtiles` (`1` batch, `0` waits) when `max_fit >= subtiles > 1`.
+pub(crate) fn hopper_epilogue_tma_box_candidates(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
     exec_family: NvidiaIsaFamily,
     slack_smem: u32,
-) -> (u32, u32, u32) {
+) -> Vec<(u32, u32, u32)> {
     let uses_tma = plan.uses_tma || plan.b_uses_tma;
     let (atom, base_bufs, base_bytes) = hopper_epilogue_tma_box(
         req, exec_family, plan.warpgroups, plan.tile_n, slack_smem, uses_tma, plan.persistent,
     );
     if atom == 0 || base_bufs == 0 || !req.kind.is_dense() || !uses_tma {
-        return (atom, base_bufs, base_bytes);
+        return vec![(atom, base_bufs, base_bytes)];
     }
     let one = plan.warpgroups.saturating_mul(64 * atom);
     let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
     let out_elem = req.output_dtype.element_bytes();
     let subtiles = ((u64::from(out_tile_n) * u64::from(out_elem)) / u64::from(atom)).max(1) as u32;
     let max_fit = slack_smem / one.max(1);
-    if subtiles > 1 {
-        if max_fit >= subtiles {
-            return (atom, subtiles, one.saturating_mul(subtiles));
+    if subtiles <= 1 || max_fit < 2 {
+        return vec![(atom, base_bufs, base_bytes)];
+    }
+    let mut out = Vec::new();
+    let mut best_batches = u32::MAX;
+    for batch in 1..=(max_fit / 2) {
+        let bufs = batch * 2;
+        if bufs >= subtiles {
+            break;
         }
-        if max_fit >= 2 {
-            // Pick the smallest even double-buffered `bufs` (`2 * batch`) achieving the minimum
-            // epilogue batch/wait count `ceil(subtiles / batch)` inside `max_fit`.
-            let min_batches = subtiles.div_ceil(max_fit / 2);
-            let min_batch = subtiles.div_ceil(min_batches);
-            let bufs = min_batch * 2;
-            return (atom, bufs, one.saturating_mul(bufs));
+        let batches = subtiles.div_ceil(batch);
+        if batches < best_batches {
+            best_batches = batches;
+            out.push((atom, bufs, one.saturating_mul(bufs)));
         }
     }
-    (atom, base_bufs, base_bytes)
+    if max_fit >= subtiles {
+        out.push((atom, subtiles, one.saturating_mul(subtiles)));
+    }
+    if out.is_empty() {
+        out.push((atom, base_bufs, base_bytes));
+    }
+    out
+}
+
+/// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving
+/// `slack_smem` (selecting the minimum-batch, smallest-SMEM choice from
+/// [`hopper_epilogue_tma_box_candidates`]) without altering `plan.rs` stage reservation or occupancy.
+pub(crate) fn hopper_epilogue_tma_box_expanded(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    slack_smem: u32,
+) -> (u32, u32, u32) {
+    hopper_epilogue_tma_box_candidates(req, plan, exec_family, slack_smem)
+        .last()
+        .copied()
+        .unwrap_or((0, 0, 0))
 }
 
 pub(crate) fn hopper_smem_epilogue(
@@ -4609,8 +4634,10 @@ fn plan_dense(
             }
         }
     };
+    let ep_tag = hopper_tma_epilogue(spec.req, plan, exec_family, launch)
+        .map_or_else(String::new, |ep| format!("_ep{}", ep.bufs));
     let geom_tag = format!(
-        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}",
+        "_{}x{}x{}_st{}_cta{}_gbn{}_cg{}_t{}{}{}{}{}",
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
@@ -4622,6 +4649,7 @@ fn plan_dense(
         if plan.uses_tma { "_ta" } else { "" },
         if plan.b_uses_tma { "_tb" } else { "" },
         if super::plan::is_blackwell_dense_swapped_ab(spec.req, plan) { "_swab" } else { "" },
+        ep_tag,
     );
     let spec_key = format!(
         "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
