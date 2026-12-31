@@ -5758,8 +5758,6 @@ pub struct AttentionCostSurface {
     pub has_rounds: bool,
     /// Forward carries a fill tail (`surface.fill`).
     pub has_fill: bool,
-    /// Forward starts from carried value sums (`surface.starts_with_values()`).
-    pub has_carried: bool,
     /// Backward carries key-side RoPE pullback (`surface.rope_pullback.is_some_and(|b| b.key)`),
     /// enabling Hopper `two_walk_wide` SMEM-staged `dK` (`red.global.add.v4.f32`).
     pub has_key_rope: bool,
@@ -5794,7 +5792,6 @@ impl AttentionCostSurface {
             has_query_prologue: surface.query_prologue.is_some(),
             has_rounds: surface.rounds.is_some(),
             has_fill: surface.fill,
-            has_carried: surface.starts_with_values(),
             has_key_rope: surface.rope_pullback.is_some_and(|b| b.key),
             has_mma_sync_surface_extras: !crate::codegen::attention::mma_sync_fwd_surface_ok(surface),
             has_mma_sync_bwd_q2f_extras: !crate::codegen::attention::bwd::mma_sync_bwd_q2f_surface_ok(surface),
@@ -5937,7 +5934,6 @@ fn blackwell_fwd_reg_resident_cap(
     facts: &NvidiaTargetFacts,
     plan: &AttentionLaunchPlan,
     persistent: bool,
-    corr_wg: bool,
     consumers: u32,
     threads: u32,
     smem_bytes: u32,
@@ -5945,10 +5941,9 @@ fn blackwell_fwd_reg_resident_cap(
     if !matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
         return u32::MAX;
     }
-    // 2-CTA pairs (`uses_cta_group_2`), dedicated correction-WG CTAs (`corr_wg`), and unpromoted
-    // 192-thread CTAs emit `.minnctapersm 1` (1 CTA/SM). Only `setmaxnreg`-budgeted 256-thread CTAs
+    // 2-CTA pairs (`uses_cta_group_2`) and unpromoted 192-thread CTAs emit `.minnctapersm 1` (1 CTA/SM). Only `setmaxnreg`-budgeted 256-thread CTAs
     // (`(40, 208)`) sustain 2 CTAs/SM.
-    if plan.uses_cta_group_2 || corr_wg {
+    if plan.uses_cta_group_2 {
         return 1;
     }
     let two_cta = crate::codegen::attention::blackwell_fwd_two_cta_resident(
@@ -6232,14 +6227,12 @@ fn blackwell_fwd_choice_for_plan(
         stages: plan.stages,
         cta_div: if plan.uses_cta_group_2 { 2 } else { 1 },
         threads_per_block: if persistent { 256 } else { plan.threads_per_block },
-        tmem_columns: plan.tmem_columns,
         multi_tile: forward_most_tiles(req, plan) > 1,
         shares,
         gathers,
         persistent,
         has_prologue: surface.has_query_prologue,
         has_rounds: surface.has_rounds,
-        has_carried: surface.has_carried,
         has_codes: req.staged_key_bytes > 0,
         has_fill: surface.has_fill,
         has_key_bits: surface.has_key_bits,
@@ -6284,7 +6277,7 @@ pub fn persistent_decode_batch_ctas(
     if p_choice.smem_bytes > facts.max_smem_bytes {
         return 0;
     }
-    let reg_cap = blackwell_fwd_reg_resident_cap(facts, plan, true, false, 1, 256, p_choice.smem_bytes);
+    let reg_cap = blackwell_fwd_reg_resident_cap(facts, plan, true, 1, 256, p_choice.smem_bytes);
     let resident = attention_cta_resident(256, p_choice.smem_bytes, plan.tmem_columns, facts)
         .min(reg_cap)
         .max(1);
@@ -6507,7 +6500,6 @@ fn attention_work_with_grid_waves(
     let bw_choice = blackwell_fwd_choice_for_plan(req, plan, persistent_batch_ctas > 0, shares, surface, facts);
     let blackwell_split_3k2v = bw_choice.is_some_and(|c| c.split_kv_3k2v);
     let sparse_meta = bw_choice.is_some_and(|c| c.fwd_sparse_meta);
-    let bw_corr_wg = bw_choice.is_some_and(|c| c.corr_wg);
     let emitted_smem_override = bw_choice.map(|c| c.smem_bytes);
     // Blackwell `fwd_sparse_meta` (`128×64`, `spans.bits`) publishes bitmasks and optional key IDs once in SMEM
     // and evaluates a 64-bit visibility mask; non-meta tiles reload bitmask words (`has_key_bits`) and/or
@@ -6527,8 +6519,7 @@ fn attention_work_with_grid_waves(
     let not_in_regs_ops = if blackwell_not_in_regs { scores } else { 0.0 };
     let not_in_regs_tmem_bytes = if blackwell_not_in_regs { 8.0 * scores } else { 0.0 };
     work.exponentials = scores + part_ctas * walked * block_q * heads;
-    // Per-tile softmax + causal masking + `O` accumulator rescale (overlapped onto Correction WG when `bw_corr_wg`,
-    // which still executes the hardware multiplies and adds an 8 B/row/tile `factors` SMEM write+read handoff).
+    // Per-tile softmax + causal masking + `O` accumulator rescale.
     work.operations = 4.0 * scores
         + 3.0 * eff_cut * block_q * block_kv * heads
         + parts * walked * block_q * part * heads
@@ -6566,14 +6557,12 @@ fn attention_work_with_grid_waves(
     work.compulsory_l2_bytes = work.l2_bytes.min(work.device_bytes);
     // Each warpgroup's products read its queries, the keys and the values of a tile, and the probabilities each tile
     // hands over are written once and read by each other part.
-    let corr_factors_bytes = if bw_corr_wg { 8.0 * part_ctas * walked * block_q * heads } else { 0.0 };
     work.shared_bytes = staged
         + walked * (part_ctas * (block_q * head_cols + consumers * block_kv * head_cols) + parts * consumers * pv_k * part)
             * element
             * heads
         + if handed > 0.0 { (1.0 + handed) * walked * block_q * block_kv * element * heads } else { 0.0 }
-        + not_in_regs_tmem_bytes
-        + corr_factors_bytes;
+        + not_in_regs_tmem_bytes;
     work.kernels = 1.0;
     // Consumer warpgroups run in parallel (ping-ponging on the same SM), so each consumer's critical-path chain
     // executes `longest` iterations. On Hopper's overlapped pipeline (`stages >= 3` or `values_ring` at `stages >= 2`),
@@ -7580,7 +7569,6 @@ fn attention_launch_entries_with_grid_and_balance(
                     surface,
                     *facts,
                 );
-                let bw_corr_wg = bw_choice.is_some_and(|c| c.corr_wg);
                 let final_smem = bw_choice.map(|c| c.smem_bytes).unwrap_or(eff_plan.smem_bytes);
                 let bw_lookahead = if blackwell {
                     let k_stages = if bw_choice.is_some_and(|c| c.split_kv_3k2v) { 3 } else { eff_plan.stages };
@@ -7610,8 +7598,6 @@ fn attention_launch_entries_with_grid_and_balance(
                 };
                 let threads = if p_ctas > 0 {
                     256
-                } else if let Some(choice) = bw_choice.filter(|c| c.corr_wg) {
-                    choice.threads_per_block
                 } else {
                     crate::codegen::attention::plan::blackwell_fwd_promote_2cta_threads(
                         *facts,
@@ -7627,7 +7613,6 @@ fn attention_launch_entries_with_grid_and_balance(
                     facts,
                     &eff_plan,
                     p_ctas > 0,
-                    bw_corr_wg,
                     consumers,
                     threads,
                     final_smem,
@@ -15858,7 +15843,7 @@ mod tests {
                     ..pair256_spec.clone()
                 };
                 let pair512_plan = plan_attention_with_facts(&pair512_spec, sm103).expect("Q512xKV128 pair fwd must plan").to_launch_plan();
-                assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 512));
+                assert_eq!((pair512_plan.block_q, pair512_plan.block_kv, pair512_plan.threads_per_block), (512, 128, 384));
                 let pair512_req = AttentionPlanRequest {
                     num_q_heads: 32,
                     num_kv_heads: 8,
