@@ -7327,10 +7327,7 @@ impl<'a> Machine<'a> {
                 // Coordinates are signed: a box may start before a dimension's first element.
                 at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
             }
-            let target_ctas = (0..self.ctas.len())
-                .filter(|t| (targets >> t) & 1 == 1)
-                .count()
-                .max(1) as u32;
+            let target_ctas = targets.count_ones();
             if let Some(tally) = self.tally.as_deref_mut() {
                 if gather4 {
                     for &y in &at_coords[1..5] {
@@ -7560,7 +7557,8 @@ impl<'a> Machine<'a> {
             at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
         }
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), 1, Global::Atomic)?;
+            // `NV.Bounds.Ptx` counts TMA `.red` as write-only, matching `NV.Async.storeCopy`.
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), 1, Global::Store)?;
         }
         let at = self.shared_addr(place, src)?;
         self.check_aligned(at, 128)?;
@@ -7693,7 +7691,8 @@ impl<'a> Machine<'a> {
         self.note_product(place, &causes)
     }
 
-    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns (both CTAs on `cta_group::2`).
+    /// `tcgen05.cp` of one 32x128b block of scales: deduplicates 16-byte shared-memory chunks
+    /// through the decoded matrix descriptor (`NV.Async.Tcgen05.Cp.op` + `NV.Async.Wgmma.chunks`).
     fn copy_scales(
         &mut self,
         place: (usize, usize, usize),
@@ -7705,16 +7704,38 @@ impl<'a> Machine<'a> {
         let desc = self.known(self.ctas[c].warps[w].regs.get(src, lane), "a matrix descriptor")?;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
-        let from = decode_smem_matrix_desc(desc).start;
+        let d = decode_smem_matrix_desc(desc);
+        let span = d.swizzle.span();
+        let shift = 128u32 * ((8 - u32::from(d.base_offset % 8)) % 8);
+        let mut seen = BTreeSet::new();
+        let mut chunks: Vec<(u32, u32)> = Vec::with_capacity(32);
+        for r in 0..32u32 {
+            let off = if span == 0 {
+                (r % 8) * 16 + (r / 8) * d.sbo
+            } else {
+                (r % 8) * span + (r / 8) * d.sbo
+            };
+            let addr = d.swizzle.apply(d.start.wrapping_add(off).wrapping_add(shift)).wrapping_sub(shift);
+            let chunk = addr & !15;
+            if seen.insert(chunk) {
+                chunks.push((chunk, 16));
+            }
+        }
+        let bytes_per_cta = (chunks.len() as u64) * 16;
         let to = self.shared_addr(place, dst)?;
         let ctas = self.product_ctas(c, group)?;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.record_shared(SharedRequest::Tcgen05ScaleCopy { ctas: ctas.len() as u32 });
+            tally.record_shared(SharedRequest::Tcgen05ScaleCopy {
+                bytes_per_cta,
+                ctas: ctas.len() as u32,
+            });
         }
         let mut causes = Vec::new();
         for cta in ctas {
-            self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;
-            self.shared_read(cta, by, from, 512, access)?;
+            self.shared_causes(&mut causes, cta, &chunks, false)?;
+            for &(at, bytes) in &chunks {
+                self.shared_read(cta, by, at, bytes, access)?;
+            }
             let cells = self.product_cells(cta, to, 4, false)?;
             self.tmem_causes(&mut causes, cta, &cells, true, queue);
             self.tmem_write(cta, by, &cells, access)?;

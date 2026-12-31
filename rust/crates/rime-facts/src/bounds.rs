@@ -311,6 +311,9 @@ impl Bound {
     }
 }
 
+/// Canonical `BoundTerm.resource` name for L1 / shared-memory traffic in `SkuBounds::roofline_bound`.
+pub const L1_SHARED_RESOURCE: &str = "L1/shared data";
+
 /// Workload counts fed into `SkuBounds::roofline_bound`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct WorkloadDemands {
@@ -444,7 +447,7 @@ impl SkuBounds {
         };
 
         let l1 = positive_i64_u128(facts.l1_bytes_per_cycle).map(|bpc| RatedResource {
-            name: "L1/shared data".into(),
+            name: L1_SHARED_RESOURCE.into(),
             unit: "bytes".into(),
             capacity: Capacity {
                 instances: sms_u,

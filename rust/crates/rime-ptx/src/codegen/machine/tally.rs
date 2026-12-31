@@ -51,7 +51,7 @@ pub(crate) enum SharedRequest {
     Lanes { bytes_per_lane: u32, active_lanes: u32 },
     Matrix8x8 { matrices: u32 },
     TensorOperands { span_bytes: u64, ctas: u32 },
-    Tcgen05ScaleCopy { ctas: u32 },
+    Tcgen05ScaleCopy { bytes_per_cta: u64, ctas: u32 },
     BulkCopy { bytes: u64, ctas: u32 },
 }
 
@@ -64,7 +64,7 @@ impl SharedRequest {
             }
             Self::Matrix8x8 { matrices } => 128 * (matrices as u64),
             Self::TensorOperands { span_bytes, ctas } => span_bytes * (ctas as u64),
-            Self::Tcgen05ScaleCopy { ctas } => 512 * (ctas as u64),
+            Self::Tcgen05ScaleCopy { bytes_per_cta, ctas } => bytes_per_cta * (ctas as u64),
             Self::BulkCopy { bytes, ctas } => bytes * (ctas as u64),
         }
     }
@@ -247,7 +247,11 @@ impl Tally {
         target_ctas: u32,
         how: Global,
     ) -> Result<(), String> {
-        self.record_shared(SharedRequest::BulkCopy { bytes: box_bytes, ctas: target_ctas });
+        // Loads zero-fill OOB pieces into shared memory across every target CTA (`NV.Async.loadCopy`);
+        // stores and reductions filter OOB pieces before reading shared memory (`NV.Async.storeCopy`).
+        if matches!(how, Global::Copy) {
+            self.record_shared(SharedRequest::BulkCopy { bytes: box_bytes, ctas: target_ctas });
+        }
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
         let map = *map;
         // The row's elements within the innermost dimension.
@@ -262,6 +266,7 @@ impl Tally {
             .map(|dim| (u64::from(map.boxes[dim]), coords[dim], map.strides[dim - 1], map.dims[dim]))
             .collect();
         let rows: u64 = outer.iter().map(|(size, ..)| size).product();
+        let mut in_bounds_bytes = 0u64;
         for nth in 0..rows {
             let (mut place, mut left, mut inside) = (0, nth, true);
             for &(size, start, stride, extent) in &outer {
@@ -273,9 +278,14 @@ impl Tally {
                 }
             }
             if inside {
-                self.work.tma_bytes += row.end - row.start;
+                let n = row.end - row.start;
+                in_bounds_bytes += n;
+                self.work.tma_bytes += n;
                 self.span(map.buffer, place + row.start..place + row.end, how);
             }
+        }
+        if !matches!(how, Global::Copy) && in_bounds_bytes > 0 {
+            self.record_shared(SharedRequest::BulkCopy { bytes: in_bounds_bytes, ctas: 1 });
         }
         Ok(())
     }

@@ -6407,15 +6407,18 @@ mod tests {
         }
     }
 
-    /// `tcgen05.cp` scale-factor copies move 512 bytes of shared memory per CTA (`512` for
-    /// `cta_group::1`, `1024` for `cta_group::2`), matching `NV.Async.Tcgen05.Cp.op` and
-    /// `NV.Bounds.Count.add` in both `emitted_work` and `emitted_floor`'s L1 demand term.
+    /// `tcgen05.cp` scale-factor copies deduplicate 16-byte chunks through the decoded matrix
+    /// descriptor (`512` B/CTA for SBO=128, `128` B/CTA for aliased SBO=0, × `cta_group`),
+    /// TMA stores/reductions charge ONLY clipped in-bounds shared bytes (and `.red` is write-only),
+    /// and multicast TMA loads charge `box_bytes * targets.count_ones()` even on OOB tiles,
+    /// matching `NV.Async.{Tcgen05.Cp.op, Tma.{loadCopy, storeCopy}}` and `NV.Bounds.Count.add`.
     #[test]
     fn tcgen05_scale_copy_counts_512b_per_cta_in_work_and_floor() {
         use crate::codegen::floor::{LaunchShape, emitted_floor};
-        use rime_facts::bounds::Demand;
+        use rime_cute::{SwizzleMode, encode_tcgen05_smem_desc};
+        use rime_facts::bounds::{Demand, L1_SHARED_RESOURCE};
 
-        let run_scale_copy = |group: u32, copies: usize| -> (EmittedWork, u128) {
+        let run_scale_copy = |group: u32, copies: usize, sbo: u32| -> (EmittedWork, u128) {
             let mut abi = row_of_floats(group);
             abi.required_cluster = [group, 1, 1];
             abi.grid_rules[0] = GridDimRule::Fixed(group);
@@ -6429,6 +6432,7 @@ mod tests {
             } else {
                 ""
             };
+            let desc = encode_tcgen05_smem_desc(1024, 128, sbo, 0, SwizzleMode::None);
             let cp_lines = format!(
                 "@%p0 tcgen05.cp.cta_group::{group}.32x128b.warpx4 [%r4], %rd2;\n"
             )
@@ -6457,7 +6461,7 @@ mod tests {
                  tcgen05.relinquish_alloc_permit.cta_group::{group}.sync.aligned;
                  L_ALLOC_DONE: fence.proxy.async.shared::cta; tcgen05.fence::before_thread_sync;
                  bar.sync 0; tcgen05.fence::after_thread_sync; {cluster_sync}
-                 ld.shared.u32 %r4, [%r2]; mov.u64 %rd2, 64; {rank_check}
+                 ld.shared.u32 %r4, [%r2]; mov.u64 %rd2, {desc}; {rank_check}
                  @!%p2 bra L_AFTER_CP;
                  {cp_lines}
                  {commit_and_wait}
@@ -6469,7 +6473,7 @@ mod tests {
                  mul.wide.u32 %rd1, %r7, 4; add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0; ret;"
             );
             let kernel = PtxKernel {
-                name: format!("tcgen05_cp_g{group}_n{copies}"),
+                name: format!("tcgen05_cp_g{group}_n{copies}_sbo{sbo}"),
                 params: vec![
                     PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
                     PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
@@ -6485,14 +6489,14 @@ mod tests {
                 dims: [u64::from(128 * group), 1, 1, 1, 1],
             };
             let work = emitted_work((&kernel, 0), &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[])
-                .unwrap_or_else(|e| panic!("group={group} copies={copies}: {e}"));
+                .unwrap_or_else(|e| panic!("group={group} copies={copies} sbo={sbo}: {e}"));
             let shape = LaunchShape { ctas: u64::from(group), threads: 128, smem_bytes: 8192 };
             let bound = emitted_floor(TargetSm::Sm100a, &work, shape).unwrap();
             let l1_demand = bound
                 .terms
                 .iter()
                 .find_map(|t| match t.demand {
-                    Demand::Rate(_, bytes) if t.resource.contains("L1") => Some(bytes),
+                    Demand::Rate(_, bytes) if t.resource == L1_SHARED_RESOURCE => Some(bytes),
                     _ => None,
                 })
                 .expect("emitted_floor L1/shared demand term");
@@ -6501,16 +6505,126 @@ mod tests {
         };
 
         for group in [1u32, 2u32] {
-            let (base, base_l1) = run_scale_copy(group, 0);
-            let (with2, with2_l1) = run_scale_copy(group, 2);
-            let expected_delta = 2 * 512 * u64::from(group);
-            assert_eq!(
-                with2.shared_bytes - base.shared_bytes,
-                expected_delta,
-                "cta_group::{group}: 2 x tcgen05.cp must add {expected_delta} shared bytes"
-            );
-            assert_eq!(with2_l1 - base_l1, u128::from(expected_delta));
+            let (base, base_l1) = run_scale_copy(group, 0, 128);
+            for (sbo, per_cta) in [(128u32, 512u64), (0u32, 128u64)] {
+                let (with2, with2_l1) = run_scale_copy(group, 2, sbo);
+                let expected_delta = 2 * per_cta * u64::from(group);
+                assert_eq!(
+                    with2.shared_bytes - base.shared_bytes,
+                    expected_delta,
+                    "cta_group::{group} sbo={sbo}: 2 x tcgen05.cp must add {expected_delta} shared bytes"
+                );
+                assert_eq!(with2_l1 - base_l1, u128::from(expected_delta));
+            }
         }
+
+        // Partial & fully-OOB TMA store and write-only TMA reduce (`NV.Async.storeCopy` + `NV.Bounds.Ptx`).
+        let run_tma_store_or_reduce = |is_reduce: bool, coord_y: i32| -> EmittedWork {
+            let mut abi = FormalKernelAbi {
+                arg_specs: Vec::new(),
+                param_roles: vec![FormalParamRole::TmaOutput(0), FormalParamRole::DeviceRet(0)],
+                tma_expectations: vec![
+                    crate::codegen::abi::derive_expected_tma_spec_with_dtype(
+                        0, 2, 16, 16, crate::codegen::tma::TmaDataType::F32, SwizzleMode::None,
+                    )
+                    .unwrap(),
+                ],
+                ..row_of_floats(1)
+            };
+            abi.ret_specs[0] = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::F32),
+                rank: Some(2),
+                dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            };
+            let op = if is_reduce {
+                "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group"
+            } else {
+                "cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group"
+            };
+            let kernel = tma_test_kernel(
+                if is_reduce { "tma_reduce_clip" } else { "tma_store_clip" },
+                format!(
+                    "mov.u64 %rd_map, tmap; cvta.param.u64 %rd_map, %rd_map;
+                     mov.u32 %r0, %tid.x; mov.u32 %r_x, 0; mov.u32 %r_y, {coord_y};
+                     mov.u32 %r_src, 128; shl.b32 %r_off, %r0, 3; add.u32 %r_at, %r_src, %r_off;
+                     mov.f32 %f0, 0f00000000;
+                     st.shared.f32 [%r_at], %f0; st.shared.f32 [%r_at + 4], %f0;
+                     bar.sync 0; fence.proxy.async.shared::cta;
+                     setp.eq.u32 %p0, %r0, 0; @!%p0 bra L_END;
+                     {op} [%rd_map, {{%r_x, %r_y}}], [%r_src];
+                     cp.async.bulk.commit_group; cp.async.bulk.wait_group.read 0;
+                     L_END: bar.sync 0; ret;"
+                ),
+            );
+            let mat = BufferContract { dtype: BufferDType::F32, rank: 2, dims: [16, 16, 1, 1, 1] };
+            emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[], &[mat]), &[])
+                .unwrap_or_else(|e| panic!("is_reduce={is_reduce} coord_y={coord_y}: {e}"))
+        };
+        // Full 16x16 f32 box = 1024 B; coord_y=8 clips to 8x16 = 512 B; coord_y=16 is fully OOB = 0 B.
+        for is_reduce in [false, true] {
+            let full = run_tma_store_or_reduce(is_reduce, 0);
+            let half = run_tma_store_or_reduce(is_reduce, 8);
+            let oob = run_tma_store_or_reduce(is_reduce, 16);
+            assert_eq!(full.read_bytes, 0, "TMA store/reduce must be write-only");
+            assert_eq!(full.write_bytes, 1024);
+            assert_eq!(half.write_bytes, 512);
+            assert_eq!(oob.write_bytes, 0);
+            assert_eq!(full.shared_bytes - oob.shared_bytes, 1024);
+            assert_eq!(half.shared_bytes - oob.shared_bytes, 512);
+        }
+
+        // 2-CTA multicast TMA load charges full `2 * box_bytes` even when OOB (`NV.Async.loadCopy`).
+        let run_mcast_load = |coord_y: i32| -> EmittedWork {
+            let mut abi = FormalKernelAbi {
+                required_cluster: [2, 1, 1],
+                param_roles: vec![FormalParamRole::TmaInput(0), FormalParamRole::DeviceRet(0)],
+                tma_expectations: vec![
+                    crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
+                        .unwrap(),
+                ],
+                ..row_of_floats(2)
+            };
+            abi.arg_specs[0] = FormalBufferSpec {
+                dtype_mask: dtype_bit(BufferDType::Bf16),
+                rank: Some(2),
+                dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
+                same_dtype_as_arg: None,
+            };
+            let kernel = tma_test_kernel(
+                "tma_mcast_load_oob",
+                format!(
+                    "ld.param.u64 %rd0, [out]; mov.u64 %rd_map, tmap; cvta.param.u64 %rd_map, %rd_map;
+                     mov.u32 %r0, %tid.x; mov.u32 %r_cta, %ctaid.x; mov.u32 %r_bar, 0;
+                     mov.u32 %r_dst, 128; mov.u32 %r_x, 0; mov.u32 %r_y, {coord_y};
+                     mov.f32 %f0, 0f00000000; setp.eq.u32 %p0, %r0, 0;
+                     @!%p0 bra L_INIT;
+                     mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                     fence.proxy.async.shared::cta; fence.mbarrier_init.release.cluster;
+                     L_INIT: barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;
+                     @!%p0 bra L_WAIT;
+                     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 512;
+                     setp.eq.u32 %p_ldr, %r_cta, 0; @!%p_ldr bra L_WAIT;
+                     mov.u16 %rh_mask, 3;
+                     cp.async.bulk.tensor.2d.shared::cluster.global.tile.mbarrier::complete_tx::bytes.multicast::cluster [%r_dst], [%rd_map, {{%r_x, %r_y}}], [%r_bar], %rh_mask;
+                     L_WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+                     @!%p1 bra L_WAIT;
+                     barrier.cluster.arrive.release.aligned; barrier.cluster.wait.acquire.aligned;
+                     mad.lo.u32 %r_idx, %r_cta, 128, %r0; mul.wide.u32 %rd1, %r_idx, 4;
+                     add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0; ret;"
+                ),
+            );
+            let mat = BufferContract { dtype: BufferDType::Bf16, rank: 2, dims: [16, 16, 1, 1, 1] };
+            let out = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [256, 1, 1, 1, 1] };
+            emitted_work((&kernel, 0), &abi, TargetSm::Sm90a, (&[mat], &[out]), &[])
+                .unwrap_or_else(|e| panic!("mcast coord_y={coord_y}: {e}"))
+        };
+        let mcast_full = run_mcast_load(0);
+        let mcast_oob = run_mcast_load(16);
+        assert_eq!(mcast_full.read_bytes, 512);
+        assert_eq!(mcast_oob.read_bytes, 0);
+        assert_eq!(mcast_full.shared_bytes, mcast_oob.shared_bytes, "OOB multicast TMA load still zero-fills both CTAs");
+        assert!(mcast_full.shared_bytes >= 1024, "2-CTA multicast of 512 B box must charge >= 1024 shared bytes");
     }
 
     /// A commit arrives once the products that its own thread issued are done, and says nothing of another lane's.
