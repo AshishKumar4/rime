@@ -3773,8 +3773,8 @@ private theorem blackwell_dc_max_tile_n_spec
 
 @[step]
 private theorem blackwell_dc_tile_n_valid_spec
-    (tm tn raw_cg max_tn : Std.U32) :
-    codegen.gemm.plan.blackwell_dc_tile_n_valid tm tn raw_cg max_tn ⦃ b =>
+    (tm tn raw_cg max_tn : Std.U32) (dtype : codegen.ir.MmaDType) :
+    codegen.gemm.plan.blackwell_dc_tile_n_valid tm tn raw_cg max_tn dtype ⦃ b =>
       b = true → tn.val > 0 ∧ tn.val ≤ max_tn.val ⦄ := by
   unfold codegen.gemm.plan.blackwell_dc_tile_n_valid
   by_cases h0 : tn = 0#u32
@@ -3784,7 +3784,11 @@ private theorem blackwell_dc_tile_n_valid_spec
   · simp only [hgt, ↓reduceIte, WP.spec_ok]; intro h; cases h
   simp only [hgt, ↓reduceIte]
   have hok : tn.val > 0 ∧ tn.val ≤ max_tn.val := by scalar_tac
-  split_ifs <;> simp only [WP.spec_ok] <;> intro _ <;> exact hok
+  by_cases hle : tn <= 256#u32
+  · simp only [hle, ↓reduceIte, WP.spec_ok]; intro _; exact hok
+  · simp only [hle, ↓reduceIte]
+    step as ⟨b, _⟩
+    intro _; exact hok
 
 set_option maxHeartbeats 800000 in
 @[step]

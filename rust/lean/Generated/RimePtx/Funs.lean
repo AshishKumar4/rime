@@ -19404,10 +19404,48 @@ def codegen.gemm.plan.blackwell_dc_max_tile_n
         else ok 256#u32
     else ok 256#u32
 
+/-- [rime_ptx::codegen::legalize::blackwell_wide_n_tile_valid]:
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs'
+    Visibility: public -/
+def codegen.legalize.blackwell_wide_n_tile_valid
+  (uses_cta_group_2 : Bool) (tile_m : Std.U32) (tile_n : Std.U32)
+  (dtype : codegen.ir.MmaDType) :
+  Result Bool
+  := do
+  if uses_cta_group_2
+  then
+    if tile_m = 256#u32
+    then
+      if tile_n = 384#u32
+      then
+        match dtype with
+        | codegen.ir.MmaDType.Bf16 => ok true
+        | codegen.ir.MmaDType.F16 => ok true
+        | codegen.ir.MmaDType.Tf32 => ok false
+        | codegen.ir.MmaDType.F8E4M3 => ok true
+        | codegen.ir.MmaDType.F8E5M2 => ok true
+        | codegen.ir.MmaDType.NvFp4 => ok false
+        | codegen.ir.MmaDType.MxFp4 => ok false
+      else
+        if tile_n = 512#u32
+        then
+          match dtype with
+          | codegen.ir.MmaDType.Bf16 => ok true
+          | codegen.ir.MmaDType.F16 => ok true
+          | codegen.ir.MmaDType.Tf32 => ok false
+          | codegen.ir.MmaDType.F8E4M3 => ok true
+          | codegen.ir.MmaDType.F8E5M2 => ok true
+          | codegen.ir.MmaDType.NvFp4 => ok false
+          | codegen.ir.MmaDType.MxFp4 => ok false
+        else ok false
+    else ok false
+  else ok false
+
 /-- [rime_ptx::codegen::gemm::plan::blackwell_dc_tile_n_valid]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_dc_tile_n_valid
-  (tm : Std.U32) (tn : Std.U32) (raw_cg : Std.U32) (max_tn : Std.U32) :
+  (tm : Std.U32) (tn : Std.U32) (raw_cg : Std.U32) (max_tn : Std.U32)
+  (dtype : codegen.ir.MmaDType) :
   Result Bool
   := do
   if tn = 0#u32
@@ -19419,14 +19457,8 @@ def codegen.gemm.plan.blackwell_dc_tile_n_valid
       if tn <= 256#u32
       then ok true
       else
-        if tm = 256#u32
-        then
-          if raw_cg = 2#u32
-          then if tn = 384#u32
-               then ok true
-               else ok (tn = 512#u32)
-          else ok false
-        else ok false
+        codegen.legalize.blackwell_wide_n_tile_valid (raw_cg = 2#u32) tm tn
+          dtype
 
 /-- [rime_ptx::codegen::gemm::plan::derive_blackwell_dc_tile_cluster]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
@@ -19460,7 +19492,8 @@ def codegen.gemm.plan.derive_blackwell_dc_tile_cluster
   let (tm, tn, raw_cg) ←
     codegen.gemm.plan.blackwell_select_raw_tile { req with scale_mode := gsm }
       facts
-  let b1 ← codegen.gemm.plan.blackwell_dc_tile_n_valid tm tn raw_cg max_tn
+  let b1 ←
+    codegen.gemm.plan.blackwell_dc_tile_n_valid tm tn raw_cg max_tn req.dtype
   if b1
   then
     let min_2cta_tn ←
@@ -34155,15 +34188,15 @@ def codegen.legalize.mma_tiles_invalid
                   if req.uses_cta_group_2
                   then ok 256#u32
                   else ok 128#u32
-                let max_n ←
-                  if req.uses_cta_group_2
-                  then if req.tile_m = 256#u32
-                       then ok 512#u32
-                       else ok 256#u32
-                  else ok 256#u32
+                let valid_n ←
+                  if req.tile_n <= 256#u32
+                  then ok true
+                  else
+                    codegen.legalize.blackwell_wide_n_tile_valid
+                      req.uses_cta_group_2 req.tile_m req.tile_n req.mma_dtype
                 if req.tile_m > max_m
                 then ok true
-                else ok (req.tile_n > max_n)
+                else ok (¬ valid_n)
               | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
                 ok false
             else ok true

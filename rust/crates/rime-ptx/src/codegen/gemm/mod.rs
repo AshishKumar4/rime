@@ -23509,15 +23509,15 @@ mod tests {
                     &[
                         ("tmap_a", tma_in_bound(&lk, 0, 0, m as u32, k as u32, 2)),
                         ("tmap_b", tma_in_bound(&lk, 1, 1, n as u32, k as u32, 2)),
-                        ("p_out", ParamVal::Buf(2)),
-                        ("p_ktiles", ParamVal::U32(1)),
-                        ("p_ldo", ParamVal::U32(n as u32)),
+                        ("out_ptr", ParamVal::Buf(2)),
+                        ("k_tiles", ParamVal::U32(1)),
+                        ("ld_out", ParamVal::U32(n as u32)),
                     ],
                     vec![bf16_bytes(&a), bf16_bytes(&b), vec![0x55u8; m * n * 4]],
                 );
                 let got_f32 = crate::codegen::machine::launch::read_f32s(&res.buffers[2]);
-                for r in (0..m).step_by(17) {
-                    for c in (0..n).step_by(19) {
+                for r in 0..m {
+                    for c in 0..n {
                         let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum();
                         assert_eq!(got_f32[r * n + c], want, "legacy 256x384 mismatch at ({r},{c})");
                     }
