@@ -3766,7 +3766,7 @@ private theorem blackwell_dc_max_tile_n_spec
   apply WP.spec_bind (Pₘ := fun (_ : codegen.gemm.plan.GemmScaleMode × Bool) => True)
   · cases req.scale_mode <;> simp only [WP.spec_ok]
   rintro ⟨gsm, b⟩ _
-  dsimp only
+  show (if b = true then _ else _) ⦃ _ ⦄
   cases b
   · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide gsm
   · simp only [↓reduceIte, WP.spec_ok]; decide
