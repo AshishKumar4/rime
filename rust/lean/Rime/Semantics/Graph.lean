@@ -347,23 +347,26 @@ theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
     by_cases h0 : init.length = 0
     · simp only [h0, ↓reduceDIte]
     · simp only [h0, ↓reduceDIte]
-      have hne : ¬ init.isEmpty = true := by
+      have hne : init.isEmpty = false := by
         cases init with
         | nil => simp at h0
-        | cons _ _ => simp
+        | cons _ _ => rfl
+      have hinit_ne : init ≠ [] := by
+        intro heq; subst heq; exact h0 rfl
       have hprev_eq : (init ++ [last])[init.length - 1]'(by simp; omega) =
-          init.getLast (by cases init <;> simp_all) := by
-        rw [List.getElem_append_left (by omega)]
-        rw [List.getLast_eq_getElem]
+          init.getLast hinit_ne := by
+        rw [List.getElem_append_left (by omega), List.getLast_eq_getElem]
       rw [hprev_eq]
       have hih := ih (fun i hi => by
         have hc := hchain i (by simp; omega)
         rw [List.getElem_append_left hi] at hc
-        split_ifs at hc with hi0
-        · exact hc
-        · rw [List.getElem_append_left (by omega)] at hc
+        by_cases hi0 : i = 0
+        · simp only [hi0, ↓reduceDIte] at hc ⊢
+          exact hc
+        · simp only [hi0, ↓reduceDIte] at hc ⊢
+          rw [List.getElem_append_left (by omega)] at hc
           exact hc) env
-      simp only [hne, ↓reduceDIte] at hih
+      simp only [hne, Bool.false_eq_true, ↓reduceDIte] at hih
       exact hih
 
 end Rime.Semantics
