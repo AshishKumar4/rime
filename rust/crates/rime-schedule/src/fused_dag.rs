@@ -1645,17 +1645,24 @@ fn build_recurrence_gemm_program(
 
     let mut views = Vec::new();
     let mut tile_maps = Vec::new();
-    let mut add_view = |dt, shape, names: &[&str], space, is_out| -> u32 {
+    fn push_view(
+        views: &mut Vec<TensorView>,
+        dt: ScalarDType,
+        shape: Vec<u64>,
+        names: &[&str],
+        space: MemorySpace,
+        is_out: bool,
+    ) -> u32 {
         let id = views.len() as u32;
         views.push(TensorView::row_major(id, dt, shape, names, space, is_out));
         id
-    };
+    }
 
     // GMEM inputs in exact `schema.rs:1765-1774` order + trailing `W_o`.
-    let q_g = add_view(io_dt, vec![1, c64, 1, dk64], &["b", "c", "hk", "dk"], MemorySpace::Gmem, false);
-    let k_g = add_view(io_dt, vec![1, c64, 1, dk64], &["b", "c", "hk", "dk"], MemorySpace::Gmem, false);
-    let v_g = add_view(io_dt, vec![1, c64, 1, dv64], &["b", "c", "hv", "dv"], MemorySpace::Gmem, false);
-    let h_g = add_view(h_in_dt, vec![1, 1, 1, dk64, dv64], &["b", "hv", "nc", "dk", "dv"], MemorySpace::Gmem, false);
+    let q_g = push_view(&mut views, io_dt, vec![1, c64, 1, dk64], &["b", "c", "hk", "dk"], MemorySpace::Gmem, false);
+    let k_g = push_view(&mut views, io_dt, vec![1, c64, 1, dk64], &["b", "c", "hk", "dk"], MemorySpace::Gmem, false);
+    let v_g = push_view(&mut views, io_dt, vec![1, c64, 1, dv64], &["b", "c", "hv", "dv"], MemorySpace::Gmem, false);
+    let h_g = push_view(&mut views, h_in_dt, vec![1, 1, 1, dk64, dv64], &["b", "hv", "nc", "dk", "dv"], MemorySpace::Gmem, false);
     tile_maps.push(ViewTileMap { view_id: q_g, global_shape: vec![batch, seq_len, u64::from(heads_k), dk64], mappings: mk_bthd_maps(heads_k, gqa_group) });
     tile_maps.push(ViewTileMap { view_id: k_g, global_shape: vec![batch, seq_len, u64::from(heads_k), dk64], mappings: mk_bthd_maps(heads_k, gqa_group) });
     tile_maps.push(ViewTileMap { view_id: v_g, global_shape: vec![batch, seq_len, u64::from(heads_v), dv64], mappings: mk_bthd_maps(heads_v, 1) });
@@ -1672,12 +1679,12 @@ fn build_recurrence_gemm_program(
     tile_maps.push(ViewTileMap { view_id: h_g, global_shape: vec![batch, u64::from(heads_v), num_chunks, dk64, dv64], mappings: h_maps });
 
     let g_g = gated.then(|| {
-        let id = add_view(ScalarDType::F32, vec![1, c64, 1], &["b", "c", "hv"], MemorySpace::Gmem, false);
+        let id = push_view(&mut views, ScalarDType::F32, vec![1, c64, 1], &["b", "c", "hv"], MemorySpace::Gmem, false);
         tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![batch, seq_len, u64::from(heads_v)], mappings: mk_bthd_maps(heads_v, 1) });
         id
     });
     let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, dv64, tn64, k, n);
-    let w_g = add_view(h_dt, w_shape.clone(), &["dv", "n"], MemorySpace::Gmem, false);
+    let w_g = push_view(&mut views, h_dt, w_shape.clone(), &["dv", "n"], MemorySpace::Gmem, false);
     let mut w_maps = Vec::with_capacity(2);
     if heads_v > 1 {
         w_maps.push(TileDimMap { axis: usize::from(tb), source: TileIndexSource::Grid(GridAxis::Y), step: dv64 });
@@ -1696,34 +1703,34 @@ fn build_recurrence_gemm_program(
     tile_maps.push(y_tm);
     let scores_dt = if whole { ScalarDType::F32 } else { io_dt };
     let scores_g = score_tape.then(|| {
-        let id = add_view(scores_dt, vec![1, c64, 1, c64], &["b", "c", "hv", "c2"], MemorySpace::Gmem, true);
+        let id = push_view(&mut views, scores_dt, vec![1, c64, 1, c64], &["b", "c", "hv", "c2"], MemorySpace::Gmem, true);
         tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![batch, seq_len, u64::from(heads_v), c64], mappings: mk_bthd_maps(heads_v, 1) });
         id
     });
     let qg_g = query_tape.then(|| {
-        let id = add_view(io_dt, vec![1, c64, 1, dk64], &["b", "c", "hv", "dk"], MemorySpace::Gmem, true);
+        let id = push_view(&mut views, io_dt, vec![1, c64, 1, dk64], &["b", "c", "hv", "dk"], MemorySpace::Gmem, true);
         tile_maps.push(ViewTileMap { view_id: id, global_shape: vec![batch, seq_len, u64::from(heads_v), dk64], mappings: mk_bthd_maps(heads_v, 1) });
         id
     });
 
     // Staged SMEM tiles.
-    let q_s = add_view(io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false);
-    let k_s = add_view(io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false);
-    let v_s = add_view(io_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
-    let h_raw_s = (h_in_dt != io_dt).then(|| add_view(h_in_dt, vec![dk64, dv64], &["dk", "dv"], MemorySpace::Smem, false));
-    let h_s = add_view(io_dt, vec![dk64, dv64], &["dk", "dv"], MemorySpace::Smem, false);
-    let g_s = gated.then(|| add_view(ScalarDType::F32, vec![c64], &["c"], MemorySpace::Smem, false));
-    let qg_s = query_tape.then(|| add_view(io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false));
-    let o_inter_raw_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
-    let o_inter_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
-    let s_raw_s = add_view(ScalarDType::F32, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false);
-    let s_dec_s = add_view(scores_dt, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false);
-    let s_mma_s = (scores_dt != io_dt).then(|| add_view(io_dt, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false));
-    let o_intra_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
-    let o_s = add_view(ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
-    let o_cast_s = add_view(h_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
-    let w_s = add_view(h_dt, w_shape, &["dv", "n"], MemorySpace::Smem, false);
-    let y_s = add_view(ScalarDType::F32, vec![c64, tn64], &["c", "n"], MemorySpace::Smem, false);
+    let q_s = push_view(&mut views, io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false);
+    let k_s = push_view(&mut views, io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false);
+    let v_s = push_view(&mut views, io_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let h_raw_s = (h_in_dt != io_dt).then(|| push_view(&mut views, h_in_dt, vec![dk64, dv64], &["dk", "dv"], MemorySpace::Smem, false));
+    let h_s = push_view(&mut views, io_dt, vec![dk64, dv64], &["dk", "dv"], MemorySpace::Smem, false);
+    let g_s = gated.then(|| push_view(&mut views, ScalarDType::F32, vec![c64], &["c"], MemorySpace::Smem, false));
+    let qg_s = query_tape.then(|| push_view(&mut views, io_dt, vec![c64, dk64], &["c", "dk"], MemorySpace::Smem, false));
+    let o_inter_raw_s = push_view(&mut views, ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let o_inter_s = push_view(&mut views, ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let s_raw_s = push_view(&mut views, ScalarDType::F32, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false);
+    let s_dec_s = push_view(&mut views, scores_dt, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false);
+    let s_mma_s = (scores_dt != io_dt).then(|| push_view(&mut views, io_dt, vec![c64, c64], &["c", "c2"], MemorySpace::Smem, false));
+    let o_intra_s = push_view(&mut views, ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let o_s = push_view(&mut views, ScalarDType::F32, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let o_cast_s = push_view(&mut views, h_dt, vec![c64, dv64], &["c", "dv"], MemorySpace::Smem, false);
+    let w_s = push_view(&mut views, h_dt, w_shape, &["dv", "n"], MemorySpace::Smem, false);
+    let y_s = push_view(&mut views, ScalarDType::F32, vec![c64, tn64], &["c", "n"], MemorySpace::Smem, false);
 
     let one_bits = 1.0f32.to_bits();
     let mut ops = vec![
