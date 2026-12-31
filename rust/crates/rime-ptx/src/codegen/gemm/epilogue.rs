@@ -1216,12 +1216,14 @@ pub(crate) fn emit_tma_gather4_atoms(
     }
     body.push("mov.u32 %r_g4_q, 0;".into());
     body.push(format!("L_G4_Q_{tag}:"));
+    body.push(".pragma \"nounroll\";".into());
     body.push("ld.shared.v4.u32 {%r_g4_y0, %r_g4_y1, %r_g4_y2, %r_g4_y3}, [%r_g4_ptr];".into());
     if num_atoms > 1 {
         body.push("mov.u32 %r_g4_r, 0;".into());
         body.push("mov.u32 %r_g4_t, %r_g4_dst;".into());
         body.push(format!("mov.u32 %r_g4_col, {col_reg};"));
         body.push(format!("L_G4_A_{tag}:"));
+        body.push(".pragma \"nounroll\";".into());
         cute::emit_tma_copy(
             body,
             2,

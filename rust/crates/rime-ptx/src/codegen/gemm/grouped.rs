@@ -384,6 +384,7 @@ pub(crate) fn emit_gmm_tma_atoms(
             body.push(format!("mov.u32 %r_dst, {a_base_reg};"));
         }
         body.push(format!("L_GMMA_{tag}:"));
+        body.push(".pragma \"nounroll\";".into());
         emit_atom_loads(body, "%r_dst", b_base_reg);
         body.push(format!("add.u32 {k_reg}, {k_reg}, {atom_elems};"));
         if load_a {

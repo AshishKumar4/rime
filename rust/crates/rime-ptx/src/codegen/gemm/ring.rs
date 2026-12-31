@@ -2750,6 +2750,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         if dynamic {
             body.push("mov.u32 %r_ch_off, 0;".into());
             body.push("L_EP_CH:".into());
+            body.push(".pragma \"nounroll\";".into());
         }
         let gate_regs: Vec<String> = (0..w).map(|i| format!("%f{i}")).collect();
         let up_regs: Vec<String> = (0..w).map(|i| format!("%f{}", w + i)).collect();
@@ -2990,6 +2991,7 @@ fn emit_ws_tcgen05_epilogue<FRelease>(
         if n_chunks > 1 {
             body.push("mov.u32 %r_ch_off, 0;".into());
             body.push("L_EP_CH:".into());
+            body.push(".pragma \"nounroll\";".into());
         }
         let regs: Vec<String> = (0..chunk).map(|i| format!("%f{i}")).collect();
         emit_tcgen05_ld_regs(body, &regs, |body, c| emit_tcol_chunk_addr(body, n_chunks > 1, c));
