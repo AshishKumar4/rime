@@ -6703,21 +6703,22 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             );
         }
 
-        for (tag, top_k, emit_iv, has_keep, mask_output) in [
-            ("rows_s4_top_k_mask_k100", 100u32, true, false, false),
-            ("rows_s4_topk_radix_masked_bf16", 128u32, false, true, false),
-            ("rows_s4_topk_radix_mask_u8", 128u32, false, true, true),
+        for (tag, io_dt, top_k, emit_iv, has_keep, mask_output, tpb) in [
+            ("rows_s4_top_k_mask_k100", ReductionIoDType::Bf16, 100u32, true, false, false, 0u32),
+            ("rows_s4_topk_radix_masked_bf16", ReductionIoDType::Bf16, 128u32, false, true, false, 0u32),
+            ("rows_s4_topk_radix_mask_u8", ReductionIoDType::Bf16, 128u32, false, true, true, 0u32),
+            ("rows_s4_topk_radix_f32_512t", ReductionIoDType::F32, 2048u32, false, false, true, 512u32),
         ] {
             let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
                 target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
+                io_dtype: io_dt,
                 top_k,
                 emit_indices: emit_iv,
                 emit_values: emit_iv,
                 has_keep,
                 mask_output,
                 uses_pdl: pdl,
-                threads_per_block: 0,
+                threads_per_block: tpb,
             })
             .unwrap();
             check_clean_cubin(
