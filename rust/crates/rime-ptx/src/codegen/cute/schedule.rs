@@ -46,7 +46,7 @@ use super::copy::{
 };
 use super::sync::{
     emit_bar_sync, emit_cluster_barrier, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
-    emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_alloc, emit_tmem_dealloc,
+    emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_alloc_region, emit_tmem_dealloc,
     emit_tmem_relinquish_alloc_permit, emit_tmem_sync_barrier, emit_warp_sync,
 };
 
@@ -1731,16 +1731,14 @@ pub fn lower_tiled_schedule(
                 let (slot, cell_off) = tmem_cells[alloc_id];
                 emit_tmem_warp_pred(&mut body, span);
                 body.push(format!("add.u32 %r_saddr, %r_smem, {cell_off};"));
-                body.push(format!("@!%p_r0 bra {skip};"));
-                emit_tmem_alloc(&mut body, *cta_group, "%r_saddr", ncols, None);
-                if Some(op_idx) == last_tmem_alloc_idx {
-                    if active_loops.is_empty() {
-                        emit_tmem_relinquish_alloc_permit(&mut body, *cta_group, None);
-                    } else {
-                        pending_tmem_relinquish = Some((*cta_group, span));
-                    }
+                let last = Some(op_idx) == last_tmem_alloc_idx;
+                emit_tmem_alloc_region(
+                    &mut body, *cta_group, "%p_r0", &skip, "%r_saddr", ncols,
+                    last && active_loops.is_empty(),
+                );
+                if last && !active_loops.is_empty() {
+                    pending_tmem_relinquish = Some((*cta_group, span));
                 }
-                body.push(format!("{skip}:"));
                 emit_bar_sync(&mut body, 0);
                 hazards.clear_all();
                 body.push(format!("ld.shared.u32 %r_tmem{slot}, [%r_saddr];"));
