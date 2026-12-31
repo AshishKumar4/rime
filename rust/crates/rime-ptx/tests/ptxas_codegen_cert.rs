@@ -5232,14 +5232,25 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 requested_tile_k: 64,
                 ..base_req
             };
-            for (tag, epilogue, n, b_kn, b_parts, hook) in [
-                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None),
-                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep)),
+            for (tag, epilogue, n, b_kn, b_parts, hook, k_parted, gather, req_tk) in [
+                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None, false, GemmGatherMode::None, 64u32),
+                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep), false, GemmGatherMode::None, 64),
+                ("gmm_k_parted_bf16", GemmEpilogue::Plain, 2048u32, false, 1u8, None, true, GemmGatherMode::None, 64),
+                ("gmm_gath_gather4_tk64", GemmEpilogue::Plain, 2048u32, true, 1u8, None, false, GemmGatherMode::GatheredRows, 64),
+                ("gmm_gath_b128_tk256", GemmEpilogue::Plain, 128u32, true, 1u8, None, false, GemmGatherMode::GatheredRows, 256),
             ] {
                 let gmm_k = emit_grouped_gmm_ptx_called(
                     GroupedGemmSpec {
                         target_sm: sm,
-                        req: GemmPlanRequest { epilogue, n, ..gmm_256_req },
+                        req: GemmPlanRequest {
+                            epilogue,
+                            n,
+                            gather_mode: gather,
+                            requested_tile_m: if req_tk == 256 { 128 } else { 256 },
+                            requested_tile_n: if req_tk == 256 { 128 } else { 256 },
+                            requested_tile_k: req_tk,
+                            ..gmm_256_req
+                        },
                         b_kn,
                         b_parts,
                         epilogue_scales: GemmEpilogueScales::default(),
@@ -5249,6 +5260,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                     facts,
                     GroupedCall {
                         hooks: Hooks { epilogue: hook, ..Hooks::default() },
+                        k_parted,
                         ..GroupedCall::default()
                     },
                 )
@@ -5325,10 +5337,14 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             );
             // v0.1.6: rank-4/5 tiled input scales + block-scaled MXFP8/NVFP4 GroupedGmm & GroupedTgmm.
             if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a | TargetSm::Sm120a) {
-                for (tag, dt, scale_mode, tiled_in) in [
-                    ("dense_mxfp8_tiled_in", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true),
-                    ("dense_nvfp4_tiled_in", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true),
+                for (tag, dt, scale_mode, tiled_in, req_tm, req_tn, req_tk) in [
+                    ("dense_mxfp8_tiled_in", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true, 0u32, 0u32, 0u32),
+                    ("dense_mxfp8_256x256x128_direct_tma", MmaDType::F8E4M3, GemmScaleMode::BlockScaledMxFp8, true, 256, 256, 128),
+                    ("dense_nvfp4_tiled_in", MmaDType::NvFp4, GemmScaleMode::BlockScaledNvFp4, true, 0, 0, 0),
                 ] {
+                    if req_tm == 256 && !matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                        continue;
+                    }
                     let k_dt = emit_stage4_gemm_ptx(Stage4GemmSpec { target_sm: sm,
                     req: GemmPlanRequest {
                         dtype: dt,
@@ -5337,6 +5353,9 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                         m: 256,
                         n: 256,
                         k: 256,
+                        requested_tile_m: req_tm,
+                        requested_tile_n: req_tn,
+                        requested_tile_k: req_tk,
                         ..base_req
                     },
                     b_kn: false,

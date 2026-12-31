@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode,
+    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode_tiled,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
@@ -3580,7 +3580,7 @@ fn quote_existing_gemm(
     hooks: Hooks<'_>,
     mode: PairMode,
 ) -> Option<f64> {
-    gemm_product_seconds_mode(
+    gemm_product_seconds_mode_tiled(
         req,
         planned.launch_plan.as_ref()?,
         target,
@@ -3588,6 +3588,7 @@ fn quote_existing_gemm(
         hooks,
         opts.epilogue_scales,
         mode,
+        (opts.input_tiled_scales, opts.input_tiled_scales),
     )
     .ok()?
 }
@@ -4637,6 +4638,7 @@ fn plan_gemm_launch_full(
                     shared_matrix: opts.shared_matrix,
                     b_tiled_scales: false,
                     routed_prologue_a: opts.routed_prologue_a,
+                    k_parted: false,
                 },
             )
             .ok()
