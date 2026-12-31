@@ -2241,9 +2241,8 @@ impl PyResidualCalibrator {
     #[getter]
     fn pair_cells(&self) -> BTreeMap<(String, String), (f64, f64, u64)> {
         self.inner
-            .pair_cells()
-            .iter()
-            .map(|(k, c)| (k.clone(), (c.bias, c.variance, c.count)))
+            .pair_cells_iter()
+            .map(|((s, f), c)| ((s.to_owned(), f.to_owned()), (c.bias, c.variance, c.count)))
             .collect()
     }
 
@@ -2374,9 +2373,8 @@ impl PyResidualCalibrator {
             .collect();
         let pairs: Vec<(String, String, f64, f64, u64)> = self
             .inner
-            .pair_cells()
-            .iter()
-            .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
+            .pair_cells_iter()
+            .map(|((s, f), c)| (s.to_owned(), f.to_owned(), c.bias, c.variance, c.count))
             .collect();
         let fcounts: Vec<(String, String, u64)> = self
             .inner
@@ -2504,9 +2502,8 @@ impl PyResidualCalibrator {
             .collect();
         let pairs: Vec<(String, String, f64, f64, u64)> = self
             .inner
-            .pair_cells()
-            .iter()
-            .map(|((s, f), c)| (s.clone(), f.clone(), c.bias, c.variance, c.count))
+            .pair_cells_iter()
+            .map(|((s, f), c)| (s.to_owned(), f.to_owned(), c.bias, c.variance, c.count))
             .collect();
         let fcounts: Vec<(String, String, u64)> = self
             .inner

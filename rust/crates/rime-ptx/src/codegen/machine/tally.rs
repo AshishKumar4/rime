@@ -2,10 +2,10 @@
 //!
 //! What nvgpu-lean counts of a launch on its interpreter (`NV.Bounds.Work`, which `NV.Bounds.launchBound` charges the
 //! part's capacities for): the distinct global bytes it reads and writes, those it reads before writing them (what may
-//! come from DRAM), the shared-memory bytes the threads and the asynchronous agents move, the bytes tensor copies read,
-//! and the tensor cores' multiply-adds by the width of their inputs. The work is the program's own: padded tiles'
-//! products and every byte it moves count. Each count is of what the machine sees move, so it is at most what
-//! nvgpu-lean counts: the shared bytes `tcgen05.cp` moves into tensor memory are not counted.
+//! come from DRAM), the shared-memory bytes the threads and the asynchronous agents move (including `tcgen05.cp`
+//! scale-factor copies at 512 B/CTA matching `NV.Async.Tcgen05.Cp.op` and `NV.Bounds.Count.add`), the bytes tensor
+//! copies read, and the tensor cores' multiply-adds by the width of their inputs. The work is the program's own: padded
+//! tiles' products and every byte it moves count.
 //!
 //! Beside it, what Little's law asks of the plain global loads (`ld.global`): each 32-byte sector one of them is the
 //! first of the launch to read leaves an L2 slice for its SM, and its warp holds the load in flight until it reads what
@@ -41,6 +41,33 @@ pub struct EmittedWork {
     /// from rows `cp.async` can copy: bytes registers hold a lane's few of at a time, where an asynchronous copy (TMA
     /// from Hopper on) keeps many in flight and leaves the registers to the products (row 20063).
     pub staged_bytes: u64,
+}
+
+/// Single shared-memory request-accounting model matching `NV.Bounds.Count.add` (`space == 1`)
+/// in `nvgpu-lean` across thread loads/stores/atomics, `ldmatrix`/`stmatrix`, `wgmma`/`tcgen05.mma`,
+/// `tcgen05.cp` (`32x128b.warpx4` 512 B/CTA), and TMA bulk/tensor copies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SharedRequest {
+    Lanes { bytes_per_lane: u32, active_lanes: u32 },
+    Matrix8x8 { matrices: u32 },
+    TensorOperands { span_bytes: u64, ctas: u32 },
+    Tcgen05ScaleCopy { ctas: u32 },
+    BulkCopy { bytes: u64, ctas: u32 },
+}
+
+impl SharedRequest {
+    /// Shared-memory bytes moved by one execution of this request across its participating lanes/CTAs.
+    pub(crate) const fn bytes(self) -> u64 {
+        match self {
+            Self::Lanes { bytes_per_lane, active_lanes } => {
+                (bytes_per_lane as u64) * (active_lanes as u64)
+            }
+            Self::Matrix8x8 { matrices } => 128 * (matrices as u64),
+            Self::TensorOperands { span_bytes, ctas } => span_bytes * (ctas as u64),
+            Self::Tcgen05ScaleCopy { ctas } => 512 * (ctas as u64),
+            Self::BulkCopy { bytes, ctas } => bytes * (ctas as u64),
+        }
+    }
 }
 
 /// How a request touches global memory (`NV.Bounds.Count.add`): an atomic reads what it changes; a reduction, like a
@@ -194,8 +221,8 @@ impl Tally {
         }
     }
 
-    pub(crate) fn shared(&mut self, bytes: u64) {
-        self.work.shared_bytes += bytes;
+    pub(crate) fn record_shared(&mut self, request: SharedRequest) {
+        self.work.shared_bytes += request.bytes();
     }
 
     pub(crate) fn staged(&mut self, bytes: u64) {
@@ -209,10 +236,18 @@ impl Tally {
         }
     }
 
-    /// A TMA box of the map of parameter `param` at `coords`: loaded (`Global::Copy`), stored
-    /// (`Global::Store`), or added into (`Global::Atomic`).
-    pub(crate) fn tensor_copy(&mut self, param: usize, coords: &[i64], box_bytes: u64, how: Global) -> Result<(), String> {
-        self.work.shared_bytes += box_bytes;
+    /// A TMA box of the map of parameter `param` at `coords`: loaded (`Global::Copy`, replicated
+    /// into `target_ctas` destination CTAs on multicast), stored (`Global::Store`), or added into
+    /// (`Global::Atomic`).
+    pub(crate) fn tensor_copy(
+        &mut self,
+        param: usize,
+        coords: &[i64],
+        box_bytes: u64,
+        target_ctas: u32,
+        how: Global,
+    ) -> Result<(), String> {
+        self.record_shared(SharedRequest::BulkCopy { bytes: box_bytes, ctas: target_ctas });
         let map = self.maps.get(&param).ok_or_else(|| format!("parameter {param} is no tensor map the launch knows"))?;
         let map = *map;
         // The row's elements within the innermost dimension.

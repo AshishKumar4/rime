@@ -6407,6 +6407,111 @@ mod tests {
         }
     }
 
+    /// `tcgen05.cp` scale-factor copies move 512 bytes of shared memory per CTA (`512` for
+    /// `cta_group::1`, `1024` for `cta_group::2`), matching `NV.Async.Tcgen05.Cp.op` and
+    /// `NV.Bounds.Count.add` in both `emitted_work` and `emitted_floor`'s L1 demand term.
+    #[test]
+    fn tcgen05_scale_copy_counts_512b_per_cta_in_work_and_floor() {
+        use crate::codegen::floor::{LaunchShape, emitted_floor};
+        use rime_facts::bounds::Demand;
+
+        let run_scale_copy = |group: u32, copies: usize| -> (EmittedWork, u128) {
+            let mut abi = row_of_floats(group);
+            abi.required_cluster = [group, 1, 1];
+            abi.grid_rules[0] = GridDimRule::Fixed(group);
+            let cluster_sync = if group == 2 {
+                "barrier.cluster.arrive.relaxed.aligned; barrier.cluster.wait.acquire.aligned;"
+            } else {
+                ""
+            };
+            let rank_check = if group == 2 {
+                "mov.u32 %r6, %cluster_ctarank; setp.eq.u32 %p4, %r6, 0; and.pred %p0, %p0, %p4;"
+            } else {
+                ""
+            };
+            let cp_lines = format!(
+                "@%p0 tcgen05.cp.cta_group::{group}.32x128b.warpx4 [%r4], %rd2;\n"
+            )
+            .repeat(copies);
+            let commit_and_wait = if copies > 0 {
+                format!(
+                    "@%p0 tcgen05.commit.cta_group::{group}.mbarrier::arrive::one.shared::cluster.b64 [%r1];
+                     @!%p0 bra L_AFTER_WAIT;
+                     L_POLL: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p3, [%r1], 0;
+                     @!%p3 bra L_POLL;
+                     L_AFTER_WAIT:"
+                )
+            } else {
+                String::new()
+            };
+            let body = format!(
+                "ld.param.u64 %rd0, [out]; mov.u32 %r0, %tid.x; mov.u32 %r1, 0; mov.u32 %r2, 8;
+                 mov.u32 %r5, 0xffffffff; mov.f32 %f0, 0f00000000;
+                 setp.eq.u32 %p0, %r0, 0; setp.lt.u32 %p2, %r0, 32;
+                 shl.b32 %r3, %r0, 2; st.shared.u32 [%r3 + 1024], %r0;
+                 @%p0 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 {cluster_sync}
+                 @!%p2 bra L_ALLOC_DONE;
+                 tcgen05.alloc.cta_group::{group}.sync.aligned.shared::cta.b32 [%r2], 32;
+                 tcgen05.relinquish_alloc_permit.cta_group::{group}.sync.aligned;
+                 L_ALLOC_DONE: fence.proxy.async.shared::cta; tcgen05.fence::before_thread_sync;
+                 bar.sync 0; tcgen05.fence::after_thread_sync; {cluster_sync}
+                 ld.shared.u32 %r4, [%r2]; mov.u64 %rd2, 64; {rank_check}
+                 @!%p2 bra L_AFTER_CP;
+                 {cp_lines}
+                 {commit_and_wait}
+                 L_AFTER_CP: {cluster_sync}
+                 @!%p2 bra L_OUT;
+                 tcgen05.fence::before_thread_sync; bar.warp.sync %r5; tcgen05.fence::after_thread_sync;
+                 tcgen05.dealloc.cta_group::{group}.sync.aligned.b32 %r4, 32;
+                 L_OUT: mov.u32 %r7, %ctaid.x; mad.lo.u32 %r7, %r7, 128, %r0;
+                 mul.wide.u32 %rd1, %r7, 4; add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0; ret;"
+            );
+            let kernel = PtxKernel {
+                name: format!("tcgen05_cp_g{group}_n{copies}"),
+                params: vec![
+                    PtxParam { name: "in".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                    PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+                ],
+                directives: KernelDirectives::default(),
+                extern_shared_sym: None,
+                reg_decls: Vec::new(),
+                body: vec![body].into(),
+            };
+            let floats = BufferContract {
+                dtype: BufferDType::F32,
+                rank: 1,
+                dims: [u64::from(128 * group), 1, 1, 1, 1],
+            };
+            let work = emitted_work((&kernel, 0), &abi, TargetSm::Sm100a, (&[floats], &[floats]), &[])
+                .unwrap_or_else(|e| panic!("group={group} copies={copies}: {e}"));
+            let shape = LaunchShape { ctas: u64::from(group), threads: 128, smem_bytes: 8192 };
+            let bound = emitted_floor(TargetSm::Sm100a, &work, shape).unwrap();
+            let l1_demand = bound
+                .terms
+                .iter()
+                .find_map(|t| match t.demand {
+                    Demand::Rate(_, bytes) if t.resource.contains("L1") => Some(bytes),
+                    _ => None,
+                })
+                .expect("emitted_floor L1/shared demand term");
+            assert_eq!(l1_demand, u128::from(work.shared_bytes));
+            (work, l1_demand)
+        };
+
+        for group in [1u32, 2u32] {
+            let (base, base_l1) = run_scale_copy(group, 0);
+            let (with2, with2_l1) = run_scale_copy(group, 2);
+            let expected_delta = 2 * 512 * u64::from(group);
+            assert_eq!(
+                with2.shared_bytes - base.shared_bytes,
+                expected_delta,
+                "cta_group::{group}: 2 x tcgen05.cp must add {expected_delta} shared bytes"
+            );
+            assert_eq!(with2_l1 - base_l1, u128::from(expected_delta));
+        }
+    }
+
     /// A commit arrives once the products that its own thread issued are done, and says nothing of another lane's.
     #[test]
     fn a_commit_is_for_the_products_of_its_own_lane() {
