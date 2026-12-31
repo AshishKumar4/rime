@@ -4362,7 +4362,7 @@ pub(crate) fn gather_row_launch_config(
     };
     let min_cta_per_sm = by_threads.min(by_smem).clamp(1, 8);
     let max_grid = facts
-        .sm_count
+        .multiprocessors
         .saturating_mul(min_cta_per_sm)
         .saturating_mul(4)
         .clamp(256, 65_535);
@@ -4951,6 +4951,8 @@ pub fn emit_gather_row_ptx_with_facts(
     if smem_bytes > 0 {
         body.push("bar.sync 0;".into());
     }
+    // Check `remaining <= gstride` before advancing so `%r_t` can never wrap past `u32::MAX`.
+    body.push("sub.u32 %r_idx, %r_T, %r_t; setp.le.u32 %p_oob, %r_idx, %r_gstride; @%p_oob bra L_exit;".into());
     body.push("add.u32 %r_t, %r_t, %r_gstride; bra L_row_loop;".into());
 
     emit_row_exit(&mut body, spec.uses_pdl);
