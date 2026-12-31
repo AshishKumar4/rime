@@ -7301,8 +7301,10 @@ mod tests {
                 vec![to_i32_bytes(&raw_i32), to_i32_bytes(&mask_i32), vec![0u8; 64]],
             ).unwrap();
             let got_i32: Vec<i32> = run.buffers[2]
-                .chunks_exact(4)
-                .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|b| i32::from_le_bytes(*b))
                 .collect();
             assert_eq!(got_i32, vec![
                 0x1234_5678, -0x7654_3210, 1, 2,
@@ -7348,8 +7350,10 @@ mod tests {
                 vec![raw_bytes, to_i32_bytes(&[1, 0, 2, 0]), vec![0u8; 64]],
             ).unwrap();
             let got_bits: Vec<u64> = run.buffers[2]
-                .chunks_exact(8)
-                .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|b| u64::from_le_bytes(*b))
                 .collect();
             assert_eq!(got_bits, vec![
                 raw_f64[0].to_bits(), raw_f64[1].to_bits(),

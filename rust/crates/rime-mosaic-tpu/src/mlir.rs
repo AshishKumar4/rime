@@ -3766,12 +3766,12 @@ mod tests {
                             }
                         }
                     }
-                } else if line.starts_with("tpu.enqueue_dma ") && line.contains("target(%vmem_") {
-                    if let Some(after) = line.split("target(").nth(1)
-                        && let Some((mem, _)) = after.split_once(' ')
-                    {
-                        sanitized_vmem.remove(mem.trim());
-                    }
+                } else if line.starts_with("tpu.enqueue_dma ")
+                    && line.contains("target(%vmem_")
+                    && let Some(after) = line.split("target(").nth(1)
+                    && let Some((mem, _)) = after.split_once(' ')
+                {
+                    sanitized_vmem.remove(mem.trim());
                 }
             }
             let expected_keys: BTreeSet<String> = want_mask_by_mem.keys().cloned().collect();
