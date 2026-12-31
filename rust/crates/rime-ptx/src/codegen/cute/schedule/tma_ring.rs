@@ -36,11 +36,16 @@ pub(super) struct TmaViewPlan {
     pub(super) atom_bytes: u32,
     pub(super) num_atoms: u32,
     pub(super) atom_elems: u32,
+    /// True when an unswizzled row-major SMEM view exceeds one TMA box width (`num_atoms > 1`),
+    /// so the descriptor and issue loop emit row-wise `[1, atom_elems]` transfers preserving exact
+    /// row-major SMEM row strides instead of atom-major layout.
+    pub(super) row_wise: bool,
 }
 
 impl TmaViewPlan {
     /// Derives the exact `FormalTmaExpectation` matching this descriptor's PTX issue box & swizzle.
     pub(super) fn expectation(&self, param_index: u8) -> Result<FormalTmaExpectation, ScheduleLowerError> {
+        let box_rows = if self.row_wise { 1 } else { self.outer_rows };
         if self.rank == 4 {
             let mma_dt = match self.data_type {
                 TmaDataType::BFloat16 => MmaDType::Bf16,
@@ -52,13 +57,13 @@ impl TmaViewPlan {
                     )));
                 }
             };
-            derive_expected_head_tma_spec(param_index, self.outer_rows, self.inner_elems, mma_dt, self.swizzle)
+            derive_expected_head_tma_spec(param_index, box_rows, self.inner_elems, mma_dt, self.swizzle)
                 .map_err(ScheduleLowerError::UnsupportedFeature)
         } else {
             derive_expected_tma_spec_with_dtype(
                 param_index,
                 self.rank,
-                self.outer_rows,
+                box_rows,
                 self.inner_elems,
                 self.data_type,
                 self.swizzle,
@@ -146,10 +151,48 @@ impl TmaSchedulePlan {
                     "TmaTransfer requires ScheduleOp::AsyncCopy".into(),
                 ));
             };
-            if sched.cta_group == 2 && multicast_mask != 0 {
-                return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "op {op_idx}: TmaTransfer does not combine cta_group=2 with non-zero multicast_mask ({multicast_mask:#x})"
-                )));
+            if multicast_mask != 0 {
+                let cluster_ctas = sched.cluster[0]
+                    .saturating_mul(sched.cluster[1])
+                    .saturating_mul(sched.cluster[2]);
+                if sched.cta_group == 2 {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: TmaTransfer does not combine cta_group=2 with non-zero multicast_mask ({multicast_mask:#x})"
+                    )));
+                }
+                let full_mask = (1u32.checked_shl(cluster_ctas).unwrap_or(0)).saturating_sub(1);
+                if cluster_ctas <= 1 || u32::from(multicast_mask) != full_mask {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: multicast_mask ({multicast_mask:#x}) must cover full cluster ({full_mask:#x}, cluster_ctas={cluster_ctas})"
+                    )));
+                }
+                // All cluster CTAs receiving a multicast tile must share the same global origin.
+                if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src) {
+                    let varies_across_cluster = tm.mappings.iter().any(|m| match m.source {
+                        TileIndexSource::Grid(ga) => {
+                            let cdim = match ga {
+                                GridAxis::X => sched.cluster[0],
+                                GridAxis::Y => sched.cluster[1],
+                                GridAxis::Z => sched.cluster[2],
+                            };
+                            cdim > 1
+                        }
+                        TileIndexSource::GridDiv { axis: ga, div } => {
+                            let cdim = match ga {
+                                GridAxis::X => sched.cluster[0],
+                                GridAxis::Y => sched.cluster[1],
+                                GridAxis::Z => sched.cluster[2],
+                            };
+                            cdim > 1 && div < cdim
+                        }
+                        _ => false,
+                    });
+                    if varies_across_cluster {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
+                        )));
+                    }
+                }
             }
             let sv = view_by_id[&src];
             let dv = view_by_id[&dst];
@@ -264,6 +307,7 @@ impl TmaSchedulePlan {
             let atom_bytes = atom_elems.checked_mul(elem_bytes).ok_or_else(|| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer atom bytes overflow".into())
             })?;
+            let row_wise = swizzle == SwizzleMode::None && num_atoms > 1;
             let vp = TmaViewPlan {
                 rank: rank as u8,
                 inner_elems,
@@ -273,6 +317,7 @@ impl TmaSchedulePlan {
                 atom_bytes,
                 num_atoms,
                 atom_elems,
+                row_wise,
             };
             // Validate descriptor contract eagerly so unsupported ranks/boxes fail cleanly.
             let _ = vp.expectation(0)?;
@@ -471,7 +516,7 @@ impl TmaSchedulePlan {
         if self.uses_ring_cycle {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_rslot", "%r_rpar", "%r_rstage", "%r_rb_a", "%r_rb_b", "%r_rb_diff"],
+                &["%r_rcur", "%r_rslot", "%r_rpar", "%r_rstage", "%r_rb_a", "%r_rb_b", "%r_rb_diff"],
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_rskip"]));
         }
@@ -497,20 +542,22 @@ pub(super) fn emit_ring_cursor(
     phase_xor: u32,
     sub_lap: u32,
 ) {
-    body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{loop_depth};"));
+    // Use dedicated `%r_rcur` scratch so callers passing `%r_tmp` (e.g. `c_last` in `ChunkDecay`)
+    // into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
+    body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{loop_depth};"));
     if offset != 0 {
-        body.push(format!("add.u32 %r_tmp, %r_tmp, {offset};"));
+        body.push(format!("add.u32 %r_rcur, %r_rcur, {offset};"));
     }
     if stages == 1 {
         body.push("mov.u32 %r_rslot, 0;".into());
-        body.push("mov.u32 %r_rpar, %r_tmp;".into());
+        body.push("mov.u32 %r_rpar, %r_rcur;".into());
     } else if stages.is_power_of_two() {
         let shift = stages.trailing_zeros();
-        body.push(format!("and.b32 %r_rslot, %r_tmp, {};", stages - 1));
-        body.push(format!("shr.u32 %r_rpar, %r_tmp, {shift};"));
+        body.push(format!("and.b32 %r_rslot, %r_rcur, {};", stages - 1));
+        body.push(format!("shr.u32 %r_rpar, %r_rcur, {shift};"));
     } else {
-        body.push(format!("rem.u32 %r_rslot, %r_tmp, {stages};"));
-        body.push(format!("div.u32 %r_rpar, %r_tmp, {stages};"));
+        body.push(format!("rem.u32 %r_rslot, %r_rcur, {stages};"));
+        body.push(format!("div.u32 %r_rpar, %r_rcur, {stages};"));
     }
     if sub_lap != 0 {
         body.push(format!("sub.u32 %r_rpar, %r_rpar, {sub_lap};"));
@@ -634,12 +681,47 @@ fn emit_tma_coords(
 }
 
 /// Emits TMA descriptor atoms via the shared [`emit_tma_copy`] owner across 2D/3D/4D transfers.
+/// For swizzled core-matrix tiles (`!vp.row_wise`), SMEM is atom-major (`outer_rows * atom_bytes`);
+/// for wide unswizzled row-major views (`vp.row_wise`, `inner_elems > TMA_MAX_BOX_DIM`), emits
+/// row-wise `[1, atom_elems]` boxes stepping `row * row_bytes + atom * atom_bytes` so SMEM rows
+/// never alias across atoms.
 fn emit_tma_atoms(
     b: &mut Vec<String>,
     vp: &TmaViewPlan,
     mode: TmaCopyMode<'_>,
     tma_reg: &str,
 ) {
+    if vp.row_wise {
+        let row_bytes = vp.num_atoms * vp.atom_bytes;
+        let row_coord_idx = if vp.rank == 4 { 2usize } else { 1usize };
+        let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
+        for row in 0..vp.outer_rows {
+            let r_expr = if row == 0 {
+                row_reg.to_owned()
+            } else {
+                b.push(format!("add.u32 %r_row, {row_reg}, {row};"));
+                "%r_row".to_owned()
+            };
+            for atom in 0..vp.num_atoms {
+                let smem_off = row * row_bytes + atom * vp.atom_bytes;
+                let smem_expr = if smem_off == 0 {
+                    "%r_tma_dst".to_owned()
+                } else {
+                    format!("%r_tma_dst + {smem_off}")
+                };
+                let c0_expr = if atom == 0 {
+                    "%r_tmac0".to_owned()
+                } else {
+                    b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
+                    "%r_tmp".to_owned()
+                };
+                let mut coords: [&str; 4] = [c0_expr.as_str(), "%r_tmac1", "%r_tmac2", "%r_tmac3"];
+                coords[row_coord_idx] = r_expr.as_str();
+                emit_tma_copy(b, vp.rank, mode, &smem_expr, tma_reg, &coords[..usize::from(vp.rank)]);
+            }
+        }
+        return;
+    }
     let atom_tile_bytes = vp.outer_rows * vp.atom_bytes;
     for atom in 0..vp.num_atoms {
         let smem_off = atom * atom_tile_bytes;
@@ -752,6 +834,12 @@ pub(super) fn emit_tma_ring_load(
     emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
         if paired {
             b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+        } else if multicast_mask != 0 {
+            // Elect strictly ONE CTA per multicast recipient set so `complete_tx` is never duplicated.
+            let issuer_rank = multicast_mask.trailing_zeros();
+            b.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+            b.push(format!("setp.ne.u32 %p_tma, %r_tmp, {issuer_rank};"));
+            b.push(format!("@%p_tma bra {done};"));
         }
         emit_tma_atoms(b, vp, TmaCopyMode::Load { bar: "%r_bar", cluster }, tma_reg);
     });

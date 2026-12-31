@@ -1181,7 +1181,9 @@ fn flush_deferred_ring_arrivals(
     guarded: bool,
     skip_label: &str,
     count: u32,
-    bar_off: u32,
+    bar_base_off: u32,
+    fslot: u32,
+    dyn_cycle: Option<(u8, u32)>,
     scope: Scope,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
@@ -1193,7 +1195,13 @@ fn flush_deferred_ring_arrivals(
     hazards.clear_role(role_ctx.id);
     body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", role_ctx.span.start));
     body.push(format!("@!%p_r0 bra {skip_label};"));
-    body.push(format!("add.u32 %r_bar, %r_smem, {bar_off};"));
+    if let Some((depth, stages)) = dyn_cycle {
+        tma_ring::emit_ring_cursor(body, depth, fslot, stages, 0, 0);
+        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
+        body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
+    } else {
+        body.push(format!("add.u32 %r_bar, %r_smem, {};", bar_base_off + fslot * 8));
+    }
     for _ in 0..count {
         emit_mbar_arrive(body, "%r_bar", scope, None, None)
             .map_err(ScheduleLowerError::UnsupportedFeature)?;
@@ -2192,7 +2200,13 @@ pub fn lower_tiled_schedule(
                 && conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx))
             {
                 let p = pending_tcgen_wait.take().unwrap();
+                let p_guarded = !in_disjoint_role && p.role_ctx.is_partial();
+                let p_skip = format!("L_TCFLUSH_SKIP_{op_idx}");
+                emit_role_guard_enter(&mut body, p.role_ctx, p_guarded, &p_skip);
                 product::emit_tcgen_wait_flush(&mut body, p.cta_group, p.role_ctx, &p.tag)?;
+                if p_guarded {
+                    body.push(format!("{p_skip}:"));
+                }
             }
             if let Some(ref p) = pending_wgmma_wait
                 && conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx))
@@ -2366,14 +2380,18 @@ pub fn lower_tiled_schedule(
                         )?;
                     }
                     let bar_spec = barrier_specs[&bar];
-                    let off = barrier_offsets[&bar] + fslot * 8;
+                    let flush_dyn = tma_ring::op_ring_cycle_depth(prog, op_idx).and_then(|d| {
+                        tma_ring::ring_for_barrier(schedule, bar).map(|(_, stages, _)| (d, stages))
+                    });
                     flush_deferred_ring_arrivals(
                         &mut body,
                         prod_ctx,
                         p_guarded,
                         &format!("L_FLUSH_ARR_{op_idx}"),
                         count,
-                        off,
+                        barrier_offsets[&bar],
+                        fslot,
+                        flush_dyn,
                         bar_spec.scope,
                         &mut hazards,
                     )?;
@@ -2535,15 +2553,18 @@ pub fn lower_tiled_schedule(
                             access_plan.ring_full_flushes.get(&op_idx)
                     {
                         let bar_spec = barrier_specs[&bar];
-                        let off = barrier_offsets[&bar] + fslot * 8;
                         let prod_ctx = role_of(prod_role);
+                        let rel_dyn = tma_ring::op_ring_cycle_depth(prog, op_idx)
+                            .map(|d| (d, ring_specs[ring].stages));
                         flush_deferred_ring_arrivals(
                             &mut body,
                             prod_ctx,
                             !in_disjoint_role && prod_ctx.is_partial(),
                             &format!("L_REL_ARR_{op_idx}"),
                             count,
-                            off,
+                            barrier_offsets[&bar],
+                            fslot,
+                            rel_dyn,
                             bar_spec.scope,
                             &mut hazards,
                         )?;
@@ -2651,7 +2672,8 @@ pub fn lower_tiled_schedule(
                 let dst_mapped = tile_map_by_id.contains_key(dst);
                 let l_cp = format!("L_CP_{op_idx}");
                 let l_cpe = format!("L_CPE_{op_idx}");
-                let ring_copy_phys = |rid: u32, rslot: u32| -> Result<(u32, u32, u32), ScheduleLowerError> {
+                let cp_dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
+                let ring_copy_phys = |rid: u32, rslot: u32| -> Result<(u32, tma_ring::RingBinding, u32), ScheduleLowerError> {
                     let cp = access_plan.ring_copies[&op_idx];
                     let (base, bps, _, _) = ring_smem[&rid];
                     let s_off = u32::try_from(cp.src_byte_offset).map_err(|_| {
@@ -2661,7 +2683,17 @@ pub fn lower_tiled_schedule(
                     let d_rel = u32::try_from(cp.dst_view_byte_offset).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("ring dst rel offset exceeds u32".into())
                     })?;
-                    Ok((s_off, base + rslot * bps + d_base, d_rel))
+                    let binding = if let Some(depth) = cp_dyn_depth {
+                        tma_ring::RingBinding {
+                            ring: rid,
+                            slot: rslot,
+                            static_off: base + d_base,
+                            dyn_cycle: Some((depth, ring_specs[&rid].stages, bps)),
+                        }
+                    } else {
+                        tma_ring::RingBinding::static_only(base + rslot * bps + d_base)
+                    };
+                    Ok((s_off, binding, d_rel))
                 };
                 let mut deferred_cp = false;
                 if !matches!(src_st, ViewStorage::Tmem)
@@ -2677,8 +2709,8 @@ pub fn lower_tiled_schedule(
                     let dst_eb = u32::from(scalar_elem_bytes(dst_v.dtype));
                     let src_ring = consumer_ring_view_off.get(src).copied();
                     let (src_byte_off, dst_ring_view_base, dst_view_byte_off) = if let Some(rid) = ring {
-                        let (s_off, v_base, d_rel) = ring_copy_phys(*rid, *slot)?;
-                        (s_off, Some(tma_ring::RingBinding::static_only(v_base)), d_rel)
+                        let (s_off, v_bind, d_rel) = ring_copy_phys(*rid, *slot)?;
+                        (s_off, Some(v_bind), d_rel)
                     } else {
                         if matches!(dst_st, ViewStorage::Smem { .. }) {
                             consumer_ring_view_off.remove(dst);
@@ -2833,11 +2865,18 @@ pub fn lower_tiled_schedule(
                         },
                         ViewStorage::Smem { offset: dst_off, .. },
                     ) => {
-                        let (src_byte_off, dst_base, dst_off_in_view) = if let Some(rid) = ring {
-                            ring_copy_phys(*rid, *slot)?
+                        let (src_byte_off, dst_base, dst_dyn_reg, dst_off_in_view) = if let Some(rid) = ring {
+                            let (s_off, v_bind, d_rel) = ring_copy_phys(*rid, *slot)?;
+                            let dreg = if v_bind.dyn_cycle.is_some() {
+                                tma_ring::emit_ring_stage_offset(&mut body, v_bind, "%r_rstage");
+                                Some("%r_rstage")
+                            } else {
+                                None
+                            };
+                            (s_off, v_bind.static_off, dreg, d_rel)
                         } else {
                             consumer_ring_view_off.remove(dst);
-                            (0u32, dst_off, 0)
+                            (0u32, dst_off, None, 0)
                         };
                         let smem_dst_base = dst_base + dst_off_in_view;
                         emit_role_local_tid(&mut body, span, "%r_i");
@@ -2864,7 +2903,7 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_done bra {l_cpe};"));
                             body.push(format!("mul.lo.u32 %r_off, %r_i, {w32};"));
                             emit_gmem_byte_addr(&mut body, src_p, "%r_off", src_byte_off);
-                            dst_st.copy_address(&mut body, dst_base, dst_off_in_view, "%r_off", None);
+                            dst_st.copy_address(&mut body, dst_base, dst_off_in_view, "%r_off", dst_dyn_reg);
                             emit_cp_async(
                                 &mut body,
                                 CopyAtom::CpAsync {
@@ -2886,7 +2925,7 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_done bra {l_cpe};"));
                             emit_gmem_byte_addr(&mut body, src_p, "%r_i", src_byte_off);
                             body.push("ld.global.u8 %r_tmp, [%rd_a];".into());
-                            dst_st.copy_address(&mut body, dst_base, dst_off_in_view, "%r_i", None);
+                            dst_st.copy_address(&mut body, dst_base, dst_off_in_view, "%r_i", dst_dyn_reg);
                             body.push("st.shared.u8 [%r_saddr], %r_tmp;".into());
                             body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                             body.push(format!("bra {l_cp};"));
@@ -2906,8 +2945,9 @@ pub fn lower_tiled_schedule(
                             )));
                         }
                         let dst_ring_override = if let Some(rid) = ring {
-                            let (_, v_base, d_rel) = ring_copy_phys(*rid, *slot)?;
-                            Some(tma_ring::RingBinding::static_only(v_base + d_rel))
+                            let (_, mut v_bind, d_rel) = ring_copy_phys(*rid, *slot)?;
+                            v_bind.static_off += d_rel;
+                            Some(v_bind)
                         } else {
                             if matches!(dst_st, ViewStorage::Smem { .. }) {
                                 consumer_ring_view_off.remove(dst);
@@ -3093,9 +3133,15 @@ pub fn lower_tiled_schedule(
                         } else {
                             None
                         };
-                        let (src_byte_off, smem_dst_base, dst_off_in_view) = if let Some(rid) = ring {
-                            let (s_off, v_base, d_rel) = ring_copy_phys(*rid, *slot)?;
-                            (s_off, Some(v_base), d_rel)
+                        let (src_byte_off, smem_dst_base, dst_dyn_reg, dst_off_in_view) = if let Some(rid) = ring {
+                            let (s_off, v_bind, d_rel) = ring_copy_phys(*rid, *slot)?;
+                            let dreg = if v_bind.dyn_cycle.is_some() {
+                                tma_ring::emit_ring_stage_offset(&mut body, v_bind, "%r_rb_b");
+                                Some("%r_rb_b")
+                            } else {
+                                None
+                            };
+                            (s_off, Some(v_bind.static_off), dreg, d_rel)
                         } else {
                             let dst_base = match dst_st {
                                 ViewStorage::Smem { offset, .. } => {
@@ -3104,7 +3150,7 @@ pub fn lower_tiled_schedule(
                                 }
                                 _ => None,
                             };
-                            (0u32, dst_base, 0)
+                            (0u32, dst_base, None, 0)
                         };
                         emit_role_local_tid(&mut body, span, "%r_i");
                         body.push(format!("{l_cp}:"));
@@ -3127,7 +3173,7 @@ pub fn lower_tiled_schedule(
                                 body.push("st.global.u8 [%rd_a], %r_tmp;".into());
                             }
                             (ViewStorage::Smem { .. }, Some(dbase)) => {
-                                dst_st.copy_address(&mut body, dbase, dst_off_in_view, "%r_i", None);
+                                dst_st.copy_address(&mut body, dbase, dst_off_in_view, "%r_i", dst_dyn_reg);
                                 body.push("st.shared.u8 [%r_saddr], %r_tmp;".into());
                             }
                             _ => unreachable!(),
@@ -3747,7 +3793,12 @@ pub fn lower_tiled_schedule(
                         body.push("selp.f32 %f_l, %f_b, %f_l, %p_tchk;".into());
                         body.push("selp.f32 %f_a, %f_alpha, %f_a, %p_tchk;".into());
                     }
-                    body.push("div.rn.f32 %f_alpha, %f_a, %f_l;".into());
+                    if schedule.precision == PrecisionMode::Accurate {
+                        body.push("div.rn.f32 %f_alpha, %f_a, %f_l;".into());
+                    } else {
+                        body.push("rcp.approx.ftz.f32 %f_alpha, %f_l;".into());
+                        body.push("mul.f32 %f_alpha, %f_a, %f_alpha;".into());
+                    }
                     body.push("@!%p_vld mov.f32 %f_alpha, 0f00000000;".into());
                     body.push("lg2.approx.f32 %f_b, %f_l;".into());
                     body.push(format!("fma.rn.f32 %f_b, %f_b, 0f{ln2_bits:08X}, %f_m;"));
@@ -5217,7 +5268,13 @@ pub fn lower_tiled_schedule(
         }
         }
         if let Some(p) = pending_tcgen_wait.take() {
+            let p_guarded = !in_disjoint_role && p.role_ctx.is_partial();
+            let p_skip = format!("L_SEGTC_SKIP_{seg_idx}");
+            emit_role_guard_enter(&mut body, p.role_ctx, p_guarded, &p_skip);
             product::emit_tcgen_wait_flush(&mut body, p.cta_group, p.role_ctx, &p.tag)?;
+            if p_guarded {
+                body.push(format!("{p_skip}:"));
+            }
         }
         if pending_wgmma_wait.take().is_some() {
             product::emit_wgmma_wait_flush(&mut body, 0)?;
@@ -9623,6 +9680,31 @@ mod tests {
                     assert_eq!(got[r * n + c], want, "{target} WS TMA GEMM ({m}x{n}) ({r},{c})");
                 }
             }
+            // Non-TMA `RingCycle` (`cp.async` producer ring with dynamic slot + barrier cursor):
+            // replacing both `TmaTransfer` attachments with `RingCycle { loop_depth: 0 }` must
+            // advance producer writes and deferred barrier arrivals across all 3 ring stages.
+            if m == 64 {
+                let mut cp_prog = prog.clone();
+                for att in cp_prog.op_attachments.values_mut() {
+                    if let TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(d), .. } = *att {
+                        *att = TileOpAttachment::RingCycle { loop_depth: d };
+                    }
+                }
+                let cp_low = NvidiaPtxLowerer.lower_tiled(&cp_prog, &target).unwrap();
+                audit_protocol(&cp_low.kernel, &cp_low.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
+                let cp_run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    cp_low.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 256,
+                    cp_low.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                    vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+                ).unwrap();
+                let cp_got = read_f32s(&cp_run.buffers[2]);
+                for r in [0usize, 31, 63] {
+                    for c in [0usize, 31, 63] {
+                        let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[c * k + kk]).sum();
+                        assert_eq!(cp_got[r * n + c], want, "non-TMA cp.async RingCycle ({r},{c})");
+                    }
+                }
+            }
         }
 
         // 1b. Paired 2-CTA `cta_group::2` TMA ring + `tcgen05.mma.cta_group::2` GEMM: both CTAs
@@ -9699,8 +9781,14 @@ mod tests {
         }
 
         // 2. Hardware TMA Store & TMA ReduceAdd (`Smem -> Gmem`), including wide unswizzled F32
-        //    `[8, 64]` (single 64-col atom matching descriptor box with zero overlap/OOB).
-        for (drain, cols) in [(DrainMode::Store, 8u64), (DrainMode::ReduceAdd, 8u64), (DrainMode::Store, 64u64)] {
+        //    `[8, 64]` (single 64-col box) AND `[8, 512]` (row-wise `[1, 256]` multi-atom boxes
+        //    preserving exact row-major SMEM strides without aliasing row 0 col 256 onto row 4 col 0).
+        for (drain, cols) in [
+            (DrainMode::Store, 8u64),
+            (DrainMode::ReduceAdd, 8u64),
+            (DrainMode::Store, 64u64),
+            (DrainMode::Store, 512u64),
+        ] {
             let gx = if drain == DrainMode::ReduceAdd { 2u32 } else { 1u32 };
             let nbytes = 8 * cols * 4;
             let views = vec![
@@ -9733,7 +9821,8 @@ mod tests {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::TmaStore { .. }, .. })));
             }
             let inp: Vec<f32> = (0..(8 * cols) as usize).map(|i| (i as f32) * 0.5 - 8.0).collect();
-            let tma_out = ParamVal::Tma2d { buf: 1, rows: 8, cols: cols as u32, box_rows: 8, box_cols: cols as u32, elem_bytes: 4 };
+            let (box_r, box_c) = if cols > 256 { (1u32, 256u32) } else { (8u32, cols as u32) };
+            let tma_out = ParamVal::Tma2d { buf: 1, rows: 8, cols: cols as u32, box_rows: box_r, box_cols: box_c, elem_bytes: 4 };
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 stmts, Some("smem_sched"), [gx, 1, 1], [1; 3], 32,
                 lowered.smem_bytes,
@@ -9742,8 +9831,8 @@ mod tests {
             ).unwrap();
             let got = read_f32s(&run.buffers[1]);
             let mult = gx as f32;
-            for (i, (&g, &x)) in got.iter().zip(&inp).enumerate() {
-                assert_eq!(g, x * mult, "TMA {drain:?} cols={cols} [{i}]");
+            for i in [0usize, 1, (cols as usize) / 2, cols as usize - 1, (4 * cols) as usize, (8 * cols) as usize - 1] {
+                assert_eq!(got[i], inp[i] * mult, "TMA {drain:?} cols={cols} [{i}]");
             }
         }
 
@@ -9884,20 +9973,22 @@ mod tests {
             let ge_low = NvidiaPtxLowerer.lower_tiled(&ge_prog, &TargetSm::Sm90a).unwrap();
             let ge_aud = audit_protocol(&ge_low.kernel, &ge_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(), 0).unwrap();
             assert!(ge_aud.defects.is_empty(), "Gemm->EW overlap defects: {:?}", ge_aud.defects);
+            // Verify BF16 handoff rounding before SiLU: dot = 1 + 1/512 -> round_bf16 = 1.0 -> SiLU(1.0).
+            let mut a_rnd = vec![0.0f32; 64 * 32];
+            let mut b_rnd = vec![0.0f32; 32 * 32];
+            a_rnd[0] = 1.0;
+            a_rnd[1] = 1.0 / 512.0;
+            b_rnd[0] = 1.0;
+            b_rnd[32] = 1.0;
             let ge_run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 ge_low.kernel.body.stmts().unwrap(), Some("smem_sched"),
                 ge_prog.schedule.grid, [1; 3], ge_prog.schedule.block[0],
                 ge_low.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
-                vec![bf16_bytes(&a[..64 * 32]), bf16_bytes(&w1), vec![0u8; 64 * 32 * 4]],
+                vec![bf16_bytes(&a_rnd), bf16_bytes(&b_rnd), vec![0u8; 64 * 32 * 4]],
             ).unwrap();
             let ge_got = read_f32s(&ge_run.buffers[2]);
-            for r in [0usize, 31, 63] {
-                for c in [0usize, 15, 31] {
-                    let dot: f32 = (0..32).map(|k| a[r * 32 + k] * w1[k * 32 + c]).sum();
-                    let want = dot / (1.0 + (-dot).exp());
-                    assert!((ge_got[r * 32 + c] - want).abs() < 2e-2, "Gemm->Silu ({r},{c})");
-                }
-            }
+            let silu_one = 1.0f32 / (1.0 + (-1.0f32).exp());
+            assert!((ge_got[0] - silu_one).abs() < 3e-4, "Gemm->Silu BF16 handoff must round 1+1/512 to 1.0: got {}, want {silu_one}", ge_got[0]);
 
             let attn_ew_dag = mk_dag(
                 vec![

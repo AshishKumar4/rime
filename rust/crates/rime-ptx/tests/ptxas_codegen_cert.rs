@@ -7597,23 +7597,20 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 MemorySpace::Smem, 128, 0.25, true,
             ).expect("cert tiled rec bwd"),
         ];
+        let mut cert_tiled_on = |prog: &rime_schedule::tile_graph::TiledProgram, sm: TargetSm| {
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(prog, &sm)
+                .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
+            check_clean_cubin_ptx(
+                &prog.schedule.name, &lowered.ptx_text, sm, &prog.schedule.name, ptxas, &scratch, &mut report,
+            );
+        };
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
             for prog in &tiled_progs {
-                let lowered = NvidiaPtxLowerer
-                    .lower_tiled(prog, &sm)
-                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
-                check_clean_cubin_ptx(
-                    &prog.schedule.name,
-                    &lowered.ptx_text,
-                    sm,
-                    &prog.schedule.name,
-                    ptxas,
-                    &scratch,
-                    &mut report,
-                );
+                cert_tiled_on(prog, sm);
             }
         }
 
@@ -7653,10 +7650,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
                 FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
             ],
-            outputs: vec![FusedOutputSlot {
-                source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-                dtype: ScalarDType::F32, shape: vec![128, 32], escapes: true,
-            }],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![128, 32], escapes: true }],
             stages: vec![
                 mk_g(128, 32, 32, vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)], ScalarDType::Bf16),
                 mk_g(128, 32, 32, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2)], ScalarDType::F32),
@@ -7670,20 +7664,9 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] },
                 FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
             ],
-            outputs: vec![FusedOutputSlot {
-                source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-                dtype: ScalarDType::F32, shape: vec![64, 32], escapes: true,
-            }],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![64, 32], escapes: true }],
             stages: vec![
-                FusedStage {
-                    kind: FusedStageKind::RowReduce {
-                        mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() },
-                        has_weight: false,
-                    },
-                    operands: vec![FusedValueRef::ExternalInput(0)],
-                    result_dtypes: vec![ScalarDType::Bf16],
-                    result_shapes: vec![vec![64, 32]],
-                },
+                FusedStage { kind: FusedStageKind::RowReduce { mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() }, has_weight: false }, operands: vec![FusedValueRef::ExternalInput(0)], result_dtypes: vec![ScalarDType::Bf16], result_shapes: vec![vec![64, 32]] },
                 mk_g(64, 32, 32, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(1)], ScalarDType::F32),
             ],
             bridges: mk_br(BridgePlacement::OnChipOnly, BridgeSpace::Smem),
@@ -7699,10 +7682,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![1, 16, 4] },
                 FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 16] },
             ],
-            outputs: vec![FusedOutputSlot {
-                source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-                dtype: ScalarDType::F32, shape: vec![16, 16], escapes: true,
-            }],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![16, 16], escapes: true }],
             stages: vec![
                 FusedStage {
                     kind: FusedStageKind::Recurrence {
@@ -7732,24 +7712,9 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 build_tiled_fused_program("cert_fused_rms_gemm", &fused_rms_dag, &caps).expect("fused rms"),
                 build_tiled_fused_program("cert_fused_chunk_o_gemm", &fused_chunk_dag, &caps).expect("fused chunk_o"),
             ];
-            if sm == TargetSm::Sm90a {
-                sm_progs.push(ws_hopper.clone());
-            } else {
-                sm_progs.push(ws_blackwell.clone());
-            }
+            sm_progs.push(if sm == TargetSm::Sm90a { ws_hopper.clone() } else { ws_blackwell.clone() });
             for prog in &sm_progs {
-                let lowered = NvidiaPtxLowerer
-                    .lower_tiled(prog, &sm)
-                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
-                check_clean_cubin_ptx(
-                    &prog.schedule.name,
-                    &lowered.ptx_text,
-                    sm,
-                    &prog.schedule.name,
-                    ptxas,
-                    &scratch,
-                    &mut report,
-                );
+                cert_tiled_on(prog, sm);
             }
         }
     }
