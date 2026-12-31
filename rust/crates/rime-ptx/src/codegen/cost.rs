@@ -4335,7 +4335,7 @@ fn product_price_slices<E>(
                 auxiliary += step_launch + handoff + scratch / rate;
             }
             if pair {
-                auxiliary += fixed.max(launch) + handoff + (scratch + output + extra) / rate;
+                auxiliary += step_launch + handoff + (scratch + output + extra) / rate;
             }
         }
     }
@@ -16990,6 +16990,13 @@ mod tests {
                     input_tiled_scales: false,
                     round_pre_act: false,
                 };
+                let whole = crate::codegen::gemm::plan_stage4_gemm_hooked(spec, h100, Hooks::default())
+                    .unwrap();
+                assert_eq!(
+                    whole.launch_plan.unwrap().exec_family(),
+                    NvidiaIsaFamily::HopperWgmmaTma,
+                    "H100 {m}x{n}x{k} BF16 kn must plan on Hopper WGMMA"
+                );
                 assert!(
                     crate::codegen::gemm::plan_stage4_gemm_pair_for(spec, h100, Hooks::default(), false)
                         .unwrap()
