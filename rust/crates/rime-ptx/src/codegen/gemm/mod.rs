@@ -20686,12 +20686,15 @@ mod tests {
                 assert_eq!(kern.ptx_text, aligned_kern.ptx_text);
             }
             let stmts = kern.module.kernels[0].body.stmts().unwrap();
-            if tn >= 64 {
+            let lp = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
+            let (_, warps_n) = plan::mma_sync_warp_grid(lp.tile_m, lp.tile_n, lp.warpgroups);
+            let n_atoms = (lp.tile_n / warps_n) / 8;
+            if n_atoms >= 2 && n_atoms.is_multiple_of(2) {
                 assert!(
                     !stmts.iter().any(|s| matches!(
                         s, PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 2
                     )),
-                    "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk}: even-n_atoms Ampere tile must use ldmatrix.x4 for B (zero x2)",
+                    "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk}: even-n_atoms ({n_atoms}) Ampere tile must use ldmatrix.x4 for B (zero x2)",
                 );
             }
             assert!(
