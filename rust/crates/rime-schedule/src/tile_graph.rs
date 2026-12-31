@@ -797,11 +797,11 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
                 ),
             });
         }
-        for (a, (&gd, &td)) in tm.global_shape.iter().zip(&v.shape).enumerate() {
-            if gd == 0 || gd < td {
+        for (a, &gd) in tm.global_shape.iter().enumerate() {
+            if gd == 0 {
                 return Err(TiledProgramError::InvalidGlobalShape {
                     view: tm.view_id,
-                    detail: format!("axis {a}: global {gd} < tile {td}"),
+                    detail: format!("axis {a}: global extent must be positive"),
                 });
             }
         }
@@ -2192,6 +2192,38 @@ mod tests {
         assert!(matches!(
             validate_tiled_program(&sk_read),
             Err(TiledProgramError::OverlappingOutputTiles { view: 2, grid_axis: GridAxis::Z })
+        ));
+
+        // Positive single-tile overhang (`0 < gd < td`, `max_origin == 0`) is valid and marks
+        // `views_needing_tail_bounds`; zero global extent and multi-CTA `max_origin >= gd` fail.
+        let single_overhang = build_tiled_gemm_program(
+            "single_tile_overhang",
+            (3, 4, 4),
+            (4, 4, 4),
+            ScalarDType::F32,
+            MemorySpace::Smem,
+            32,
+            GridRemap::Identity,
+            1,
+        )
+        .expect("single-tile positive overhang valid");
+        let rep_oh = validate_tiled_program(&single_overhang).expect("validate single overhang");
+        assert!(rep_oh.views_needing_tail_bounds.contains(&0));
+        assert!(rep_oh.views_needing_tail_bounds.contains(&2));
+        assert!(!rep_oh.views_needing_tail_bounds.contains(&1));
+
+        let mut bad_zero_gdim = single_overhang.clone();
+        bad_zero_gdim.tile_maps[0].global_shape[0] = 0;
+        assert!(matches!(
+            validate_tiled_program(&bad_zero_gdim),
+            Err(TiledProgramError::InvalidGlobalShape { view: 0, .. })
+        ));
+
+        let mut bad_oob_origin = single_overhang;
+        bad_oob_origin.schedule.grid[1] = 2;
+        assert!(matches!(
+            validate_tiled_program(&bad_oob_origin),
+            Err(TiledProgramError::OutOfBoundsTileOrigin { view: 0, axis: 0, max_origin: 4, global_dim: 3 })
         ));
     }
 }
