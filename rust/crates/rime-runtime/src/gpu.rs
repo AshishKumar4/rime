@@ -196,6 +196,27 @@ impl Gpu {
         Ok(u64::from(bytes.unsigned_abs()))
     }
 
+    /// The device's compute capability `(major, minor)`.
+    pub(crate) fn compute_capability(&self) -> Result<(i32, i32), DriverError> {
+        let (mut major, mut minor) = (0, 0);
+        // SAFETY: the driver writes one integer per attribute for the context's device.
+        unsafe {
+            sys::cuDeviceGetAttribute(
+                &mut major,
+                sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+                self.context.cu_device(),
+            )
+            .result()?;
+            sys::cuDeviceGetAttribute(
+                &mut minor,
+                sys::CUdevice_attribute_enum_CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+                self.context.cu_device(),
+            )
+            .result()?;
+        }
+        Ok((major, minor))
+    }
+
     /// The pool behind [`zeros`](Self::zeros) and [`from_host`](Self::from_host). It keeps what is
     /// freed; lower its release threshold to share the device with another allocator.
     pub fn pool(&self) -> &MemPool {

@@ -21,6 +21,8 @@ pub struct Kernel {
     function: Arc<EntryPoint>,
     abi: Arc<FormalKernelAbi>,
     target: TargetSm,
+    pdl_producer: bool,
+    pdl_consumer: bool,
 }
 
 /// A value for a kernel parameter the ABI leaves to the caller, such as a norm's epsilon.
@@ -65,7 +67,7 @@ impl Kernel {
         // SAFETY: the caller promises a whole cubin, and `verify` matched these bytes to its digest.
         let module = unsafe { gpu.context().load_module_from_bytes(&image.cubin) }?;
         let module = Owned::new(gpu.context().clone(), module);
-        Self::from_module(&module, &record.entry_symbol, abi, record.target_sm)
+        Self::from_module(&module, &record.entry_symbol, abi, record.target_sm, (false, false))
     }
 
     /// Loads entry `symbol` of `ptx`, PTX for `target` that `rime-ptx` emitted with `abi`, which the driver compiles
@@ -84,7 +86,12 @@ impl Kernel {
         require_target(gpu, target, Code::Ptx)?;
         let module = gpu.context().load_module_from_ptx_src(ptx)?;
         let module = Owned::new(gpu.context().clone(), module);
-        Self::from_module(&module, symbol, abi.clone(), target)
+        let pdl = if target_supports_pdl(target) {
+            ptx_entry_pdl_flags(ptx, symbol)
+        } else {
+            (false, false)
+        };
+        Self::from_module(&module, symbol, abi.clone(), target, pdl)
     }
 
     fn from_module(
@@ -92,6 +99,7 @@ impl Kernel {
         symbol: &str,
         abi: FormalKernelAbi,
         target: TargetSm,
+        (pdl_producer, pdl_consumer): (bool, bool),
     ) -> Result<Self, RuntimeError> {
         let function = module.load_function(symbol)?;
         let function = EntryPoint::new(function.context().clone(), function);
@@ -101,6 +109,8 @@ impl Kernel {
             function: Arc::new(function),
             abi: Arc::new(abi),
             target,
+            pdl_producer,
+            pdl_consumer,
         })
     }
 
@@ -236,6 +246,8 @@ impl Kernel {
             cluster: self.abi.required_cluster,
             smem_bytes: self.abi.smem_bytes,
             params: params.collect::<Result<_, RuntimeError>>()?,
+            pdl_producer: self.pdl_producer,
+            pdl_consumer: self.pdl_consumer,
         })
     }
 
@@ -246,6 +258,81 @@ impl Kernel {
         let map = unsafe { encode_tma_tiled(spec, self.target, address) }?;
         Ok(Param::TensorMap(Box::new(map)))
     }
+}
+
+/// Whether `target` supports Hopper/Blackwell Programmatic Dependent Launch (`griddepcontrol`, sm_90+).
+const fn target_supports_pdl(target: TargetSm) -> bool {
+    matches!(
+        target,
+        TargetSm::Sm90
+            | TargetSm::Sm90a
+            | TargetSm::Sm100
+            | TargetSm::Sm100a
+            | TargetSm::Sm103
+            | TargetSm::Sm103a
+            | TargetSm::Sm110
+            | TargetSm::Sm110a
+            | TargetSm::Sm120
+            | TargetSm::Sm120a
+            | TargetSm::Sm121
+            | TargetSm::Sm121a
+    )
+}
+
+/// Extracts `(pdl_producer, pdl_consumer)` strictly within the balanced `{ ... }` body of
+/// `.entry <symbol>` (ignoring comments and sibling entries in multi-entry PTX modules).
+fn ptx_entry_pdl_flags(ptx: &str, symbol: &str) -> (bool, bool) {
+    let mut rest = ptx;
+    while let Some(pos) = rest.find(".entry") {
+        let after = &rest[pos + 6..];
+        let trimmed = after.trim_start();
+        let name_end = trimmed
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(trimmed.len());
+        if &trimmed[..name_end] == symbol
+            && let Some(open) = trimmed[name_end..].find('{')
+        {
+            let body_start = name_end + open;
+            let bytes = trimmed.as_bytes();
+            let mut depth = 0usize;
+            let mut end = bytes.len();
+            let mut i = body_start;
+            while i < bytes.len() {
+                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+                match bytes[i] {
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = i + 1;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            let mut producer = false;
+            let mut consumer = false;
+            for raw_line in trimmed[body_start..end].lines() {
+                let code = raw_line.split("//").next().unwrap_or("");
+                if code.contains("griddepcontrol.launch_dependents") {
+                    producer = true;
+                }
+                if code.contains("griddepcontrol.wait") {
+                    consumer = true;
+                }
+            }
+            return (producer, consumer);
+        }
+        rest = after;
+    }
+    (false, false)
 }
 
 /// Device memory of a known type and shape.
