@@ -1108,6 +1108,189 @@ theorem captured_external_subgraph_equiv (pre subOps post : List AtomicOp)
     execGraph (pre ++ [ext] ++ post) m = execGraph (pre ++ subOps ++ post) m := by
   simp only [execGraph_append, execGraph_cons, execGraph_nil, hext]
 
+/-! ## 9. Stage 6 Clamped `IF`/`SWITCH` & `captured_external_call` End-to-End Contracts -/
+
+/-- Exact StableHLO `Op::Case` / Stage 6 `frames::selector` index clamping: in-range
+`0 ≤ idx < count - 1` selects `idx.toNat`, while negative or `≥ count - 1` selects the last arm
+`count - 1` (matching `rime-pjrt/src/frames.rs:996-1026`). -/
+def stage6CaseIndex (count : Nat) (idx : Int) : Nat :=
+  if 0 ≤ idx ∧ idx < Int.ofNat (count - 1) then idx.toNat else count - 1
+
+/-- Exact 2-arm `frames::selector` flag encoding (`index == 0 -> 1`, else `0`) passed to
+`Step::if_else(selector, arm0, arm1)` (`rime-pjrt/src/frames.rs:998-1003`,
+`rime-pjrt-cuda/src/device.rs:1299-1305`). -/
+def stage6CaseIfSel (idx : Int) : Nat :=
+  if idx = 0 then 1 else 0
+
+theorem stage6CaseIndex_lt {count : Nat} (hc : 0 < count) (idx : Int) :
+    stage6CaseIndex count idx < count := by
+  unfold stage6CaseIndex
+  split_ifs with h
+  · have hlt : idx.toNat < count - 1 := by omega
+    omega
+  · omega
+
+/-- **Stage 6 2-Arm `Op::Case` -> `Step::if_else` Equivalence**: lowering a 2-arm `Op::Case`
+with `frames::selector` (`idx == 0 -> 1`, else `0`) onto a single `CU_GRAPH_COND_TYPE_IF`
+(`size = 2`) node matches StableHLO `Op::Case` clamped arm selection for ALL signed `idx : Int`. -/
+theorem stage6_case_if_else_sound (flagAddr : Nat) (arm0 arm1 : List AtomicOp)
+    (idx : Int) (m : GlobalMem) (hflag : readU32 m flagAddr = stage6CaseIfSel idx) :
+    execCondIf flagAddr arm0 arm1 m =
+      match [arm0, arm1][stage6CaseIndex 2 idx]? with
+      | some arm => execGraph arm m
+      | none => m := by
+  unfold execCondIf stage6CaseIfSel stage6CaseIndex at *
+  rw [hflag]
+  by_cases h0 : idx = 0
+  · subst h0
+    simp
+  · have hnot : ¬ (0 ≤ idx ∧ idx < Int.ofNat (2 - 1)) := by omega
+    simp [h0, hnot]
+
+/-- **Stage 6 Multi-Arm `Op::Case` -> `Step::switch_exhaustive` Equivalence**: lowering an
+`N`-arm `Op::Case` (`N > 0`) with clamped `frames::selector` onto `CU_GRAPH_COND_TYPE_SWITCH`
+always hits a valid arm `< N` (never the out-of-range fallback) and matches both the active arm
+and sequential disjoint flag-guarded execution for ALL signed `idx : Int`. -/
+theorem stage6_case_switch_exhaustive_sound (selAddr : Nat) (arms : List (List AtomicOp))
+    (hne : 0 < arms.length) (idx : Int)
+    (hw : ∀ arm ∈ arms, ∀ op ∈ arm, op.WellBehaved)
+    (hpres : ∀ arm ∈ arms, ∀ op ∈ arm, ∀ a, inRange selAddr 4 a → ¬ op.Writes a)
+    (m : GlobalMem) (hsel : readU32 m selAddr = stage6CaseIndex arms.length idx) :
+    let k := stage6CaseIndex arms.length idx
+    execCondSwitch selAddr arms m = execGraph (arms[k]'(stage6CaseIndex_lt hne idx)) m ∧
+    execCondSwitch selAddr arms m = execSwitchGuarded selAddr arms 0 m := by
+  have hk : stage6CaseIndex arms.length idx < arms.length := stage6CaseIndex_lt hne idx
+  refine ⟨?_, switch_eq_disjoint_flags selAddr arms hw hpres m⟩
+  simp only [execCondSwitch, hsel, List.getElem?_eq_getElem hk]
+
+/-- **Shared Arm Workspace Envelope Soundness**: when all arms of a Stage 6 `IF`/`SWITCH` share
+one private arm workspace `ArmPriv` disjoint from `Observable` and unread by `post`, replacing
+any arm with a functionally equivalent arm agreeing outside `ArmPriv` (e.g. sharing/pruning
+arm-local scratch) preserves final `GlobalMem` on EVERY `Observable` byte. -/
+theorem stage6_switch_shared_arm_workspace_sound (selAddr : Nat)
+    (arms1 arms2 : List (List AtomicOp)) (post : List AtomicOp)
+    (ArmPriv Observable : Nat → Prop)
+    (hlen : arms1.length = arms2.length)
+    (hdisj : ∀ a, Observable a → ¬ ArmPriv a)
+    (hw_post : ∀ op ∈ post, op.WellBehaved)
+    (hnoRead_post : ∀ op ∈ post, ∀ a, ArmPriv a → ¬ op.Reads a)
+    (harms : ∀ i (h1 : i < arms1.length) (h2 : i < arms2.length) (m : GlobalMem) (a : Nat),
+      ¬ ArmPriv a → execGraph (arms1[i]'h1) m a = execGraph (arms2[i]'h2) m a)
+    (m : GlobalMem) :
+    ∀ a, Observable a →
+      execGraph post (execCondSwitch selAddr arms1 m) a =
+        execGraph post (execCondSwitch selAddr arms2 m) a := by
+  intro a hobs
+  apply execGraph_agrees_outside hw_post hnoRead_post _ a (hdisj a hobs)
+  intro x hnx
+  simp only [execCondSwitch]
+  set s := readU32 m selAddr
+  by_cases hs : s < arms1.length
+  · have hs2 : s < arms2.length := hlen ▸ hs
+    rw [List.getElem?_eq_getElem hs, List.getElem?_eq_getElem hs2]
+    exact harms s hs hs2 m x hnx
+  · have hs2 : ¬ s < arms2.length := hlen ▸ hs
+    rw [List.getElem?_eq_none (Nat.le_of_not_lt hs), List.getElem?_eq_none (Nat.le_of_not_lt hs2)]
+
+/-- Contract for a Stage 6 `Step::captured_external_call` (`COMMAND_BUFFER_COMPATIBLE` GPU FFI
+captured into a monolithic child graph with private `CapturedScratch` disjoint from observable
+memory). -/
+structure CapturedExternalContract (R W Scratch : Nat → Prop) where
+  subOps : List AtomicOp
+  wellBehaved : ∀ op ∈ subOps, op.WellBehaved
+  readsBound : SubgraphReadsBound R subOps
+  writesBound : ∀ op ∈ subOps, ∀ a, op.Writes a → W a ∨ Scratch a
+
+/-- Atomic kernel node representing a `Step::captured_external_call` child graph with exact
+captured write footprint `subgraphWrites c.subOps` (bounded inside `W ∪ Scratch`). -/
+def CapturedExternalContract.asKernel {R W Scratch : Nat → Prop}
+    (c : CapturedExternalContract R W Scratch) : AtomicOp :=
+  AtomicOp.kernel R (subgraphWrites c.subOps) (execGraph c.subOps)
+
+/-- **Captured External Call Locality Theorem**: every `Step::captured_external_call` satisfying
+`CapturedExternalContract` is `WellBehaved` over `(R, subgraphWrites c.subOps)`. -/
+theorem captured_external_call_wellBehaved {R W Scratch : Nat → Prop}
+    (c : CapturedExternalContract R W Scratch) :
+    c.asKernel.WellBehaved :=
+  captured_subgraph_wellBehaved R c.subOps c.wellBehaved c.readsBound
+
+/-- Every byte written by `c.asKernel` lies inside its declared `W ∪ Scratch` envelope. -/
+theorem captured_external_call_writes_subset {R W Scratch : Nat → Prop}
+    (c : CapturedExternalContract R W Scratch) {a : Nat}
+    (hw : c.asKernel.Writes a) : W a ∨ Scratch a := by
+  rcases hw with ⟨op, hop, hwa⟩
+  exact c.writesBound op hop a hwa
+
+/-- **Captured External Call Overlap Commutation**: ANY `WellBehaved` compute or NCCL operation
+`other` whose footprints are disjoint from the captured external call's declared `(R, W ∪ Scratch)`
+contract commutes bit-for-bit with `c.asKernel` on EVERY `GlobalMem`. -/
+theorem captured_external_call_commutes_indep {R W Scratch : Nat → Prop}
+    (c : CapturedExternalContract R W Scratch) {other : AtomicOp} (hw_other : other.WellBehaved)
+    (hwr : ∀ a, W a ∨ Scratch a → ¬ other.Reads a)
+    (hrw : ∀ a, other.Writes a → ¬ R a)
+    (hww : ∀ a, W a ∨ Scratch a → ¬ other.Writes a)
+    (m : GlobalMem) :
+    execAtomic other (execAtomic c.asKernel m) = execAtomic c.asKernel (execAtomic other m) :=
+  atomic_commute (captured_external_call_wellBehaved c) hw_other
+    (fun a hw => hwr a (captured_external_call_writes_subset c hw))
+    hrw
+    (fun a hw => hww a (captured_external_call_writes_subset c hw))
+    m
+
+/-- **Captured External `CapturedScratch` Unobservability**: if two `CapturedExternalContract`
+implementations agree on every byte outside `Scratch` (e.g. differing private `CapturedScratch`
+layouts or dead scratch writes) and `post` never reads `Scratch`, then executing `post` after
+either yields the EXACT SAME `GlobalMem` on EVERY `Observable` byte. -/
+theorem captured_external_call_scratch_sound {R W Scratch Observable : Nat → Prop}
+    (c1 c2 : CapturedExternalContract R W Scratch) (post : List AtomicOp)
+    (hdisj : ∀ a, Observable a → ¬ Scratch a)
+    (hw_post : ∀ op ∈ post, op.WellBehaved)
+    (hnoRead_post : ∀ op ∈ post, ∀ a, Scratch a → ¬ op.Reads a)
+    (heq_non_scratch : ∀ m a, ¬ Scratch a → execGraph c1.subOps m a = execGraph c2.subOps m a)
+    (m : GlobalMem) :
+    ∀ a, Observable a →
+      execGraph (c1.asKernel :: post) m a = execGraph (c2.asKernel :: post) m a := by
+  intro a hobs
+  rw [execGraph_cons, execGraph_cons]
+  exact execGraph_agrees_outside hw_post hnoRead_post (heq_non_scratch m) a (hdisj a hobs)
+
+/-- **End-to-End Captured External + Pruned + Overlap-Scheduled Graph Refinement**:
+Inlining a `CapturedExternalContract` child graph, applying `pruneGraph`, and executing under ANY
+conflict-preserving overlap schedule `sched` satisfies `RefinesPrunedGraph` against the uncaptured
+graph `pre ++ [ext] ++ post` over `atomicGraphOutcome` (composing directly into
+`pruned_monolithic_graph_preserves_e2e`). -/
+theorem stage6_captured_pruned_scheduled_refines_outcome
+    {R W Scratch : Nat → Prop}
+    (c : CapturedExternalContract R W Scratch)
+    (pre post : List AtomicOp) (ext : AtomicOp)
+    (hext : ∀ cur, execAtomic ext cur = execGraph c.subOps cur)
+    (ref sched : List (Nat × AtomicOp))
+    (href : ref.map Prod.snd = pruneGraph (pre ++ c.subOps ++ post))
+    (hval : ValidSchedule ref sched)
+    (hw_ref : ∀ e ∈ ref, e.2.WellBehaved)
+    (Observable : Nat → Prop) (validInit : GlobalMem → Prop) :
+    RefinesPrunedGraph Observable validInit
+      (atomicGraphOutcome (pre ++ [ext] ++ post))
+      (atomicGraphOutcome (sched.map Prod.snd)) := by
+  have heq : ∀ m, execGraph (sched.map Prod.snd) m = execGraph (pre ++ [ext] ++ post) m := by
+    intro m
+    rw [valid_schedule_preserves_mem hval hw_ref m, href, pruneGraph_sound,
+      ← captured_external_subgraph_equiv pre c.subOps post ext hext m]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro initG _
+    exact ⟨fun ⟨_, _, a⟩ => execGraph (sched.map Prod.snd) initG a,
+      ⟨fun ⟨_, _, a⟩ => execGraph (sched.map Prod.snd) initG a, rfl, fun _ => rfl⟩⟩
+  · intro initG m ⟨m0, hdone, hm0⟩
+    injection hdone with hmeq
+    rw [← hmeq] at hm0
+    refine ⟨m, ⟨m, rfl, ?_⟩, fun _ _ => rfl⟩
+    intro a
+    rw [hm0 a, heq initG]
+  · intro _ _ ⟨_, hdone, _⟩
+    cases hdone
+  · intro _ _ ⟨_, hdone, _⟩
+    cases hdone
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -1135,7 +1318,16 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.concurrent_frontier_race_free,
     ``Rime.Semantics.GraphPruning.wait_respecting_schedule_preserves_mem,
     ``Rime.Semantics.GraphPruning.captured_subgraph_wellBehaved,
-    ``Rime.Semantics.GraphPruning.captured_external_subgraph_equiv ]
+    ``Rime.Semantics.GraphPruning.captured_external_subgraph_equiv,
+    ``Rime.Semantics.GraphPruning.stage6CaseIndex_lt,
+    ``Rime.Semantics.GraphPruning.stage6_case_if_else_sound,
+    ``Rime.Semantics.GraphPruning.stage6_case_switch_exhaustive_sound,
+    ``Rime.Semantics.GraphPruning.stage6_switch_shared_arm_workspace_sound,
+    ``Rime.Semantics.GraphPruning.captured_external_call_wellBehaved,
+    ``Rime.Semantics.GraphPruning.captured_external_call_writes_subset,
+    ``Rime.Semantics.GraphPruning.captured_external_call_commutes_indep,
+    ``Rime.Semantics.GraphPruning.captured_external_call_scratch_sound,
+    ``Rime.Semantics.GraphPruning.stage6_captured_pruned_scheduled_refines_outcome ]
 
 private def allowedPruningAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]
