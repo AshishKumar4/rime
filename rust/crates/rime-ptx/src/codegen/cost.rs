@@ -5898,6 +5898,8 @@ pub struct AttentionCostSurface {
     pub has_pk64_disallowed: bool,
     /// Backward requests deterministic accumulation (`surface.deterministic`), disabling causal CTA grid remap.
     pub has_deterministic: bool,
+    /// Query heads packed into each `block_q` tile on prefill (`0` or `1` = unpacked; `> 1` divides `gqa_ratio`).
+    pub packed_heads: u32,
 }
 
 impl AttentionCostSurface {
@@ -5927,7 +5929,13 @@ impl AttentionCostSurface {
                 gqa_splits.max(1),
             ),
             has_deterministic: surface.deterministic,
+            packed_heads: 0,
         }
+    }
+
+    /// Sets prefill packed query heads, normalizing `<= 1` to `0` so unpacked surfaces share one rank-cache key.
+    pub const fn with_packed_heads(self, packed_heads: u32) -> Self {
+        Self { packed_heads: if packed_heads > 1 { packed_heads } else { 0 }, ..self }
     }
 }
 
@@ -6501,7 +6509,7 @@ fn attention_work_with_grid_waves(
     let packed = plan.gqa_group_tile.max(1);
     let tile_tokens = (plan.block_q / packed).max(1);
     let kv_splits = if is_decode { plan.kv_splits.max(1) } else { 1 };
-    let groups = if packed > 1 { (plan.gqa_ratio / packed).max(1) } else { 1 };
+    let groups = if packed > 1 { (effective_gqa(req, grid_z) / packed).max(1) } else { 1 };
     let (tiles, walked, max_tiles_u64) = if is_decode {
         let total = decode_key_tiles(req, tile_tokens, plan.block_kv);
         let walked = total.iter().sum::<u64>() as f64;
@@ -7061,7 +7069,7 @@ fn backward_attention_work_with_grid_waves(
     let q_heads = f64::from(req.batch) * f64::from(req.num_q_heads) * f64::from(grid_z.0.max(1));
     let active_heads = if walks_keys {
         if packed > 1 {
-            kv_heads * f64::from((plan.gqa_ratio / packed).max(1))
+            kv_heads * f64::from((effective_gqa(req, grid_z) / packed).max(1))
         } else {
             q_heads
         }
@@ -7641,7 +7649,7 @@ fn attention_launch_entries_with_grid_and_balance(
                 let is_decode = matches!(req.kind, AttentionScheduleKind::DecodeDirect | AttentionScheduleKind::DecodeSplitKv);
                 let packed = eff_plan.gqa_group_tile.max(1);
                 let tile_tokens = (eff_plan.block_q / packed).max(1);
-                let groups = if packed > 1 { (eff_plan.gqa_ratio / packed).max(1) } else { 1 };
+                let groups = if packed > 1 { (effective_gqa(req, grid_z) / packed).max(1) } else { 1 };
                 let head_programs = if packed > 1 {
                     i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from(groups)
                 } else {
@@ -7942,7 +7950,9 @@ fn attention_launch_entries_with_grid_and_balance(
                 };
                 let (tile_axis_n, programs) = if walks_keys {
                     let head_programs = if packed > 1 {
-                        i64::from(req.num_kv_heads) * i64::from(grid_z.1.max(1)) * i64::from((plan.gqa_ratio / packed).max(1))
+                        i64::from(req.num_kv_heads)
+                            * i64::from(grid_z.1.max(1))
+                            * i64::from((effective_gqa(req, grid_z) / packed).max(1))
                     } else {
                         i64::from(req.num_q_heads) * i64::from(grid_z.0.max(1))
                     };
@@ -8214,33 +8224,45 @@ fn effective_attention_plan(
     let mut norm_req = req;
     let gqa_raw = effective_gqa(&req, grid_z);
     let forward = matches!(req.kind, AttentionScheduleKind::PrefillForward);
+    let is_prefill = matches!(
+        req.kind,
+        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
+    );
     let walks_keys = forward || crate::codegen::attention::plan::backward_walks_keys(true, req.makes);
+    let packed = if is_prefill { surface.packed_heads.max(1) } else { 1 };
+    if packed > 1 && !gqa_raw.is_multiple_of(packed) {
+        return Err(AttentionPlanError::TileUnsupportedOnFamily);
+    }
+    let gqa_after_pack = (gqa_raw / packed).max(1);
     let gqa_splits = if walks_keys {
         1
     } else {
-        validated_gqa_splits(gqa_raw, surface).ok_or(AttentionPlanError::TileUnsupportedOnFamily)?
+        validated_gqa_splits(gqa_after_pack, surface).ok_or(AttentionPlanError::TileUnsupportedOnFamily)?
     };
-    let gqa = (gqa_raw / gqa_splits).max(1);
-    if matches!(
-        req.kind,
-        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
-    ) && req.requested_block_q > 0
+    let gqa = (gqa_after_pack / gqa_splits).max(1);
+    if is_prefill
+        && req.requested_block_q > 0
         && req.requested_block_kv > 0
         && req.requested_stages > 0
         && req.num_kv_heads > 0
         && req.num_q_heads.is_multiple_of(req.num_kv_heads)
     {
-        let cap = max_walked_tiles_for_mask(walks_keys, req.mask, req.requested_block_q, req.requested_block_kv, gqa);
+        if packed > 1 && req.requested_block_q < packed {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        let tile_tokens = (req.requested_block_q / packed).max(1);
+        let cap = max_walked_tiles_for_mask(walks_keys, req.mask, tile_tokens, req.requested_block_kv, gqa);
         if norm_req.requested_stages > cap {
             norm_req.requested_stages = cap;
         }
     }
     let mut plan = derive_attention_plan(norm_req, facts)?;
-    if matches!(
-        req.kind,
-        AttentionScheduleKind::PrefillForward | AttentionScheduleKind::PrefillBackward
-    ) {
-        let cap = max_walked_tiles_for_mask(walks_keys, req.mask, plan.block_q, plan.block_kv, gqa);
+    if is_prefill {
+        if packed > 1 && plan.block_q < packed {
+            return Err(AttentionPlanError::TileUnsupportedOnFamily);
+        }
+        let tile_tokens = (plan.block_q / packed).max(1);
+        let cap = max_walked_tiles_for_mask(walks_keys, req.mask, tile_tokens, plan.block_kv, gqa);
         if plan.stages > cap {
             plan = derive_attention_plan(
                 AttentionPlanRequest {
@@ -8251,6 +8273,10 @@ fn effective_attention_plan(
                 },
                 facts,
             )?;
+        }
+        if packed > 1 {
+            plan.gqa_packed_q = true;
+            plan.gqa_group_tile = packed;
         }
         let cta_div = if plan.uses_cta_group_2 && forward { 2 } else { 1 };
         plan.swizzle = normalize_prefill_swizzle(
@@ -18193,5 +18219,54 @@ mod tests {
                 );
             }
         }
+
+        // 4. Prefill `AttentionCostSurface::with_packed_heads` carries `gqa_group_tile` into
+        //    candidate admission and BSHD `effective_gqa` group accounting before ranking.
+        let bshd_dq_req = AttentionPlanRequest {
+            kind: AttentionScheduleKind::PrefillBackward,
+            mask: AttentionMask::Full,
+            batch: 2,
+            num_q_heads: 1,
+            num_kv_heads: 1,
+            seq_q: 32_768,
+            seq_kv: 32_768,
+            head_dim: 256,
+            value_dim: 256,
+            makes: crate::codegen::attention::plan::BackwardMakes {
+                key_grads: false,
+                query_grads: true,
+                bias_grads: false,
+                delta_of_output: false,
+                adds_query_grads: false,
+                ordered_band: false,
+            },
+            ..attn_fwd_req
+        };
+        let dq_packed_surf = AttentionCostSurface { has_spans: true, has_key_bits: true, ..AttentionCostSurface::default() }
+            .with_packed_heads(8);
+        let mut saw_packed_admit = false;
+        let (_, dq_plan) = cheapest_attention_request_with_surface_admit(
+            bshd_dq_req,
+            (16, 2),
+            dq_packed_surf,
+            &b300,
+            |plan| {
+                assert!(plan.gqa_packed_q && plan.gqa_group_tile == 8);
+                saw_packed_admit = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(saw_packed_admit && dq_plan.gqa_packed_q && dq_plan.gqa_group_tile == 8);
+        // Partial packing (`packed = 4` on BSHD `gqa = 8` -> `groups = 2`) must count `2 * Hkv` head programs.
+        let partial_surf = dq_packed_surf.with_packed_heads(4);
+        let partial_plan = effective_attention_plan(bshd_dq_req, (16, 2), partial_surf, b300).unwrap();
+        let partial_entries =
+            attention_launch_entries_with_grid(&bshd_dq_req, &partial_plan, (16, 2), partial_surf, &b300)
+                .unwrap()
+                .unwrap();
+        let expected_partial_ctas =
+            i64::from(32_768u32.div_ceil(partial_plan.block_q / 4)) * 2 * 2 * 2;
+        assert_eq!(partial_entries[0].1.0, expected_partial_ctas);
     }
 }
