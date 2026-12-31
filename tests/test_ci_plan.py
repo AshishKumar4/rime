@@ -231,7 +231,8 @@ class CiMatrixDerivationTests(TestCase):
         self.assertFalse(plan["run_clippy"])
         self.assertTrue(plan["run_rust_build"])
         last = f"{RUST_SHARD_COUNT}/{RUST_SHARD_COUNT}"
-        self.assertEqual(plan["rust_tests_matrix"], [{"part": f"tests {last}", "share": last}])
+        seconds = f"test-seconds-{RUST_SHARD_COUNT}"
+        self.assertEqual(plan["rust_tests_matrix"], [{"part": f"tests {last}", "share": last, "seconds": seconds}])
         self.assertFalse(plan["run_packages"])
         self.assertFalse(plan["run_verus"])
         self.assertFalse(plan["run_miri"])
