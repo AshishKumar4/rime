@@ -44,7 +44,7 @@ use crate::codegen::tma::BufferDType;
 
 use super::copy::{
     CopyAtom, Tcgen05LdShape, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
-    emit_tcgen05_ld, emit_tcgen05_st, emit_tcgen05_wait_ld, emit_tcgen05_wait_st,
+    emit_tcgen05_st, emit_tcgen05_wait_st,
 };
 use super::sync::{
     emit_bar_sync, emit_cluster_barrier, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
@@ -896,22 +896,26 @@ impl TmemSlice {
     }
 }
 
+struct QuadStoreDst<'a> {
+    view: &'a TensorView,
+    storage: ViewStorage,
+    ring_override: Option<u32>,
+    mapped: bool,
+    row_reg: &'a str,
+    n_cols: u32,
+}
+
 fn emit_store_quad_f32(
     body: &mut Vec<String>,
-    dst_v: &TensorView,
-    dst_st: ViewStorage,
-    dst_ring_override: Option<u32>,
-    dst_mapped: bool,
+    dst: QuadStoreDst<'_>,
     tiled_ctx: &TiledAddrCtx<'_>,
-    row_reg: &str,
-    n_cols: u32,
     regs: [&str; 4],
 ) -> Result<(), ScheduleLowerError> {
-    body.push(format!("mad.lo.u32 %r_idx, {row_reg}, {n_cols}, %r_col;"));
-    let (dg, dp) = if dst_mapped {
-        emit_view_elem_addr(body, dst_v, dst_st, dst_ring_override, tiled_ctx, "%r_idx", "%rd_a", "%r_saddr")?
+    body.push(format!("mad.lo.u32 %r_idx, {}, {}, %r_col;", dst.row_reg, dst.n_cols));
+    let (dg, dp) = if dst.mapped {
+        emit_view_elem_addr(body, dst.view, dst.storage, dst.ring_override, tiled_ctx, "%r_idx", "%rd_a", "%r_saddr")?
     } else {
-        let g = emit_phys_elem_addr(body, dst_v, dst_st, dst_ring_override, "%r_idx", "%rd_a", "%r_saddr")?;
+        let g = emit_phys_elem_addr(body, dst.view, dst.storage, dst.ring_override, "%r_idx", "%rd_a", "%r_saddr")?;
         (g, false)
     };
     let pfx = if dp { "@%p_inb " } else { "" };
@@ -921,6 +925,31 @@ fn emit_store_quad_f32(
         "{pfx}st.{space}.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
         regs[0], regs[1], regs[2], regs[3]
     ));
+    Ok(())
+}
+
+fn finish_cp_async_loop(
+    body: &mut Vec<String>,
+    step_threads: u32,
+    l_cp: &str,
+    l_cpe: &str,
+    ring_slot: Option<(u32, u32)>,
+    dirty: &mut BTreeSet<(u32, u32)>,
+    target: TargetSm,
+) -> Result<(), ScheduleLowerError> {
+    body.push(format!("add.u32 %r_i, %r_i, {step_threads};"));
+    body.push(format!("bra {l_cp};"));
+    body.push(format!("{l_cpe}:"));
+    if let Some(rs) = ring_slot {
+        dirty.insert(rs);
+    } else {
+        emit_cp_async_commit(body);
+        emit_cp_async_wait(body, 0);
+        if supports_mbarrier_parity(target) {
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        }
+    }
     Ok(())
 }
 
@@ -1614,6 +1643,20 @@ pub fn lower_tiled_schedule(
         emit_grid_remap_prologue(&mut body, schedule.grid, prog.grid_remap);
     }
 
+    for (&op_idx, att) in &prog.op_attachments {
+        if matches!(att, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)) {
+            let is_tmem_drain = matches!(
+                schedule.ops.get(op_idx),
+                Some(ScheduleOp::AsyncCopy { src, .. }) if view_by_id[src].space == MemorySpace::Tmem
+            );
+            if !is_tmem_drain {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "op {op_idx}: DrainMode::ReleaseBeforeStore requires a TMEM AsyncCopy drain"
+                )));
+            }
+        }
+    }
+
     // Validate Hopper/Blackwell warpgroup `setmaxnreg.{dec,inc}` budgets (PTX §9.7.21.5):
     // bind explicit `.minnctapersm 1`, account for all CTA warpgroups (zero unassigned warps),
     // verify balanced dec >= inc > 0 against the entry register budget, and dispatch permanently
@@ -1954,6 +1997,10 @@ pub fn lower_tiled_schedule(
                         let newer = (unawaited_cp_commits.len() - 1 - pos) as u32;
                         emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                         emit_cp_async_wait(&mut body, newer);
+                        if supports_mbarrier_parity(target) {
+                            emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                        }
                         emit_role_sync(&mut body, role_ctx)?;
                         hazards.clear_role(role);
                         if guarded {
@@ -1982,6 +2029,10 @@ pub fn lower_tiled_schedule(
                         emit_cp_async_commit(&mut body);
                         if rs.producer_role != rs.consumer_role || !supports_mbarrier_parity(target) {
                             emit_cp_async_wait(&mut body, 0);
+                            if supports_mbarrier_parity(target) {
+                                emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                            }
                             unawaited_cp_commits.clear();
                         } else {
                             unawaited_cp_commits.push((*ring, *slot));
@@ -2013,13 +2064,7 @@ pub fn lower_tiled_schedule(
                         product::emit_tcgen_wait_flush(&mut body, cg, &tag)?;
                     }
                     if pending_wgmma_wait {
-                        let rs = ring_specs[ring];
-                        let keep = if rs.stages >= 2 && rs.producer_role == rs.consumer_role {
-                            0
-                        } else {
-                            0
-                        };
-                        product::emit_wgmma_wait_flush(&mut body, keep)?;
+                        product::emit_wgmma_wait_flush(&mut body, 0)?;
                         pending_wgmma_wait = false;
                     }
                     consumer_ring_view_off.retain(|_, &mut (r, s, _)| !(r == *ring && s == *slot));
@@ -2122,15 +2167,10 @@ pub fn lower_tiled_schedule(
                             &mut body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
                             "%r_saddr", "%rd_a", pred.then_some("%r_tmp"),
                         );
-                        body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
-                        body.push(format!("bra {l_cp};"));
-                        body.push(format!("{l_cpe}:"));
-                        if let Some(rid) = ring {
-                            dirty_cp_async_slots.insert((*rid, *slot));
-                        } else {
-                            emit_cp_async_commit(&mut body);
-                            emit_cp_async_wait(&mut body, 0);
-                        }
+                        finish_cp_async_loop(
+                            &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (r, *slot)),
+                            &mut dirty_cp_async_slots, target,
+                        )?;
                     } else if drain_mode == DrainMode::ReduceAdd {
                         if !copy_bytes.is_multiple_of(4) || !src_byte_off.is_multiple_of(src_eb) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -2282,15 +2322,10 @@ pub fn lower_tiled_schedule(
                                 "%rd_a",
                                 None,
                             );
-                            body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
-                            body.push(format!("bra {l_cp};"));
-                            body.push(format!("{l_cpe}:"));
-                            if let Some(rid) = ring {
-                                dirty_cp_async_slots.insert((*rid, *slot));
-                            } else {
-                                emit_cp_async_commit(&mut body);
-                                emit_cp_async_wait(&mut body, 0);
-                            }
+                            finish_cp_async_loop(
+                                &mut body, span.threads, &l_cp, &l_cpe, ring.map(|r| (r, *slot)),
+                                &mut dirty_cp_async_slots, target,
+                            )?;
                         } else {
                             body.push(format!("{l_cp}:"));
                             body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
@@ -2370,7 +2405,17 @@ pub fn lower_tiled_schedule(
                         };
                         let store_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
                             emit_store_quad_f32(
-                                b, dst_v, dst_st, dst_ring_override, dst_mapped, &tiled_ctx, "%r_tid", n_cols, regs,
+                                b,
+                                QuadStoreDst {
+                                    view: dst_v,
+                                    storage: dst_st,
+                                    ring_override: dst_ring_override,
+                                    mapped: dst_mapped,
+                                    row_reg: "%r_tid",
+                                    n_cols,
+                                },
+                                &tiled_ctx,
+                                regs,
                             )
                         };
                         product::emit_tmem_drain_vec(
@@ -2706,7 +2751,19 @@ pub fn lower_tiled_schedule(
                         *cur = (*cur).max(16);
                     }
                     let acc_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
-                        emit_store_quad_f32(b, acc_v, acc_st, None, acc_mapped, &tiled_ctx, "%r_row", *n, regs)
+                        emit_store_quad_f32(
+                            b,
+                            QuadStoreDst {
+                                view: acc_v,
+                                storage: acc_st,
+                                ring_override: None,
+                                mapped: acc_mapped,
+                                row_reg: "%r_row",
+                                n_cols: *n,
+                            },
+                            &tiled_ctx,
+                            regs,
+                        )
                     };
                     product.emit(
                         &mut body,
@@ -4094,7 +4151,17 @@ pub fn lower_tiled_schedule(
                         };
                         let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
                             emit_store_quad_f32(
-                                b, dst_v, dst_st, None, dst_mapped, &post_tiled_ctx, "%r_row", n, regs,
+                                b,
+                                QuadStoreDst {
+                                    view: dst_v,
+                                    storage: dst_st,
+                                    ring_override: None,
+                                    mapped: dst_mapped,
+                                    row_reg: "%r_row",
+                                    n_cols: n,
+                                },
+                                &post_tiled_ctx,
+                                regs,
                             )
                         };
                         prod.emit_fused_drain(
