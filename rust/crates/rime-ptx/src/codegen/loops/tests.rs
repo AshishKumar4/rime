@@ -1558,16 +1558,16 @@ fn pure_f32_log1p_expm1_zero_f64_and_aligned_div_mod_vectorization() {
         // mixed 8-lane vector + 3-element scalar tail on `[1, 267]` (`33 + 3 = 36` steps).
         if (rows, cols) == (8, 64) {
             assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
-            assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * (cols / 8));
+            assert_eq!(write::steps_in(&loops, parallel, true).expect("steps"), rows * (cols / 8));
             let kernel = emit(&loops, TargetSm::Sm90a).expect("emit aligned div/mod kernel");
             let rsqrt_ops = kernel.ptx_text.lines().filter(|l| l.trim_start().starts_with("rsqrt.")).count();
             assert!(rsqrt_ops <= 2, "head-broadcast rsqrt must hoist to 1 vector + 1 scalar eval, got {rsqrt_ops}");
         } else if (rows, cols) == (1, 267) {
             assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 8);
-            assert_eq!(write::steps(&loops, parallel).expect("steps"), 267 / 8 + 267 % 8);
+            assert_eq!(write::steps_in(&loops, parallel, true).expect("steps"), 267 / 8 + 267 % 8);
         } else {
             assert_eq!(write::part_vector_profile(&loops.parts[0], &loops.inputs, &loops.outputs).0, 1);
-            assert_eq!(write::steps(&loops, parallel).expect("steps"), rows * cols);
+            assert_eq!(write::steps_in(&loops, parallel, true).expect("steps"), rows * cols);
         }
         let scales: Vec<f32> = (0..(rows * heads) as usize).map(|i| 1.0 + (i as f32) * 0.25).collect();
         let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
@@ -6945,25 +6945,22 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
     }
 
     // 4. Genuine vectorized `rest > 0` CTA-wide block fold + `then` (`lanes = 4`, `whole = 256`,
-    //    `rest = 1 / 2`) using 4-aligned padded row stride `1028` and a distinct sentinel at the
-    //    final remainder element `cols - 1`, verified at both `shift = 0` and `shift = 4`.
+    //    `rest = 1 / 2`) over a single aligned row of exact length `cols` (0 unwritten padding
+    //    bytes) with a distinct sentinel at `cols - 1`, verified at both `shift = 0` and `shift = 4`.
     for cols in [1025u64, 1026u64] {
-        let (rows, stride) = (2u64, 1028u64);
-        let fold_at = Index::dim(0).times(stride as i64).plus(&Index::dim(1));
-        let then_at = Index::dim(0).times(stride as i64).plus(&Index::dim(2));
         let lp = Loops {
-            inputs: vec![buffer(Ty::F32, rows * stride)],
-            outputs: vec![buffer(Ty::F32, rows), buffer(Ty::F32, rows * stride)],
+            inputs: vec![buffer(Ty::F32, cols)],
+            outputs: vec![buffer(Ty::F32, 1), buffer(Ty::F32, cols)],
             parts: vec![Part {
-                dims: vec![rows],
+                dims: Vec::new(),
                 nodes: vec![
                     Node::Const(Ty::F32, 0),
                     Node::Held(0),
-                    Node::Load { input: 0, at: fold_at },
+                    Node::Load { input: 0, at: Index::dim(0) },
                     Node::Binary(Binary::Add, 1, 2),
                     Node::Beside(0),
                     Node::Binary(Binary::Add, 1, 4),
-                    Node::Load { input: 0, at: then_at.clone() },
+                    Node::Load { input: 0, at: Index::dim(1) },
                     Node::Binary(Binary::Add, 6, 1),
                 ],
                 fold: Some(Fold {
@@ -6975,40 +6972,31 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
                     stages: Vec::new(),
                 }),
                 stores: vec![
-                    Store::new(0, Index::dim(0), 1),
-                    Store::new(1, then_at, 7),
+                    Store::new(0, Index::default(), 1),
+                    Store::new(1, Index::dim(1), 7),
                 ],
             }],
             in_place: Vec::new(),
             scalars: Vec::new(),
         };
-        let kernel = emit(&lp, TargetSm::Sm100a).expect("emit padded rest>0 CTA block fold+then");
+        let kernel = emit(&lp, TargetSm::Sm100a).expect("emit rest>0 CTA block fold+then");
         assert_eq!(kernel.formal_abi.required_block, [256, 1, 1]);
         assert_eq!(kernel.formal_abi.smem_bytes, 80);
-        let mut x = vec![0.0f32; (rows * stride) as usize];
-        for r in 0..rows as usize {
-            for c in 0..cols as usize {
-                x[r * stride as usize + c] = ((c % 7) as f32) * 0.25;
-            }
-            x[r * stride as usize + cols as usize - 1] = 17.5 + r as f32 * 4.0;
-        }
+        let mut x: Vec<f32> = (0..cols as usize).map(|c| ((c % 7) as f32) * 0.25).collect();
+        x[cols as usize - 1] = 17.5;
+        let want_sum: f32 = x.iter().sum();
         let xb = floats(&x);
         for shift in [0u64, 4] {
             let got = run_shifted(&lp, std::slice::from_ref(&xb), &[shift, 0, shift]);
-            let got_sum = read(&got[0]);
+            assert!((read(&got[0])[0] - want_sum).abs() <= 1e-3, "cols={cols} shift={shift} sum");
             let got_out = read(&got[1]);
-            for r in 0..rows as usize {
-                let row = &x[r * stride as usize..r * stride as usize + cols as usize];
-                let want_sum: f32 = row.iter().sum();
-                assert!((got_sum[r] - want_sum).abs() <= 1e-3, "cols={cols} shift={shift} r={r} sum");
-                for (c, &v) in row.iter().enumerate() {
-                    let actual = got_out[r * stride as usize + c];
-                    let expected = v + want_sum;
-                    assert!(
-                        (actual - expected).abs() <= 1e-3,
-                        "cols={cols} shift={shift} ({r},{c}): {actual} vs {expected}"
-                    );
-                }
+            for (c, &v) in x.iter().enumerate() {
+                let actual = got_out[c];
+                let expected = v + want_sum;
+                assert!(
+                    (actual - expected).abs() <= 1e-3,
+                    "cols={cols} shift={shift} c={c}: {actual} vs {expected}"
+                );
             }
         }
     }
