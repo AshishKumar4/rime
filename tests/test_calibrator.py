@@ -121,6 +121,22 @@ def test_stage2_native_pricing_quote_emitted_and_region_facts():
     )
     assert nameless["total"] == pytest.approx(expected_0)
     assert nameless["launch_inputs"][0]["work"] is work
+    from tools.fit_calibrator import observation
+
+    receipt = {
+        "device_kind": "NVIDIA H100 80GB HBM3", "family": "gemm_wgmma", "group": "same-problem",
+        "measured_us": 200.0, "family_seconds": 0.0003, "sm_clock_mhz": 1575.0,
+        "launches": [{
+            "work": {"device_bytes": 2e8, "flops": 2e12, "kernels": 1.0},
+            "programs": 148, "resident": 2, "warps": 8.0, "live": [96, 128], "wave_slots": 124,
+        }],
+    }
+    sample = observation(receipt)
+    replayed = dict(nameless["launch_inputs"][0], wave_slots=124)
+    del replayed["shared_bytes_cta"]
+    floor, features = rime.facts_extract_residual_features("h100", [replayed], receipt["family_seconds"])
+    assert (sample["floor"], sample["features"]) == (floor, features)
+
     # A cluster can occupy fewer slots than the full set of resident CTAs.
     # Replaying the result must preserve both the analytic price and the rank features.
     clustered = rime.facts_quote_emitted(

@@ -55,15 +55,15 @@ def observation(row):
                 "observed_seconds": row["measured_us"] * 1e-6, "features": None, "base_is_rime": False,
                 "group_id": row.get("group"), "floor": base}
     launches = [{
+        **launch,
         "work": rime.Work(**launch["work"]),
         "programs": max(1, launch.get("programs") or 1),
         "resident": max(1, launch.get("resident") or 1),
         "warps": float(launch.get("warps") or 1),
-        "live_regs": launch.get("live_regs", 0.0),
-        "wave_slots": launch.get("wave_slots"),
-        "shared_bytes_cta": int(launch.get("shared_bytes_cta") or 0),
     } for launch in row["launches"]]
-    physics, features = rime.facts_extract_residual_features(sku, launches, base, row.get("sm_clock_mhz"))
+    # The device clock is known only after running the candidate. Use the same
+    # catalog clock as the selector and preserve the emitted launch geometry.
+    physics, features = rime.facts_extract_residual_features(sku, launches, base, None)
     return {"sku": sku, "family": family, "physics_seconds": base or physics,
             "observed_seconds": row["measured_us"] * 1e-6, "features": features, "base_is_rime": base is not None,
             "group_id": row["group"], "floor": physics}
