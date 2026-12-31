@@ -2818,8 +2818,8 @@ pub(super) fn derive_dq_dh_layout(
         let waves_ok = new_smem <= facts.max_smem_bytes
             && matches!(
                 (
-                    super::state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv),
-                    super::state_grid(facts, plan.threads_per_block, new_smem, plan.tmem_columns, blocks, req.key_dim, bv),
+                    super::state_grid(facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv, 32),
+                    super::state_grid(facts, plan.threads_per_block, new_smem, plan.tmem_columns, blocks, req.key_dim, bv, 32),
                 ),
                 (Some(old_grid), Some(new_grid)) if new_grid.waves <= old_grid.waves
             );
@@ -2865,7 +2865,7 @@ pub(super) fn select_dq_dh_tile(
                 let bv = plan.value_block;
                 let blocks = heads * u64::from(req.value_dim / bv);
                 let grid = super::state_grid(
-                    facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv,
+                    facts, plan.threads_per_block, plan.smem_bytes, plan.tmem_columns, blocks, req.key_dim, bv, 32,
                 )?;
                 Some((grid.work, plan, layout, extra))
             })
