@@ -970,18 +970,13 @@ pub fn lower_tiled_schedule(
     // 2. Pack SMEM views, SMEM rings, barriers, and TMEM cells into one 128B-aligned `SmemStorage`.
     let mut smem = SmemStorage::new(128)
         .map_err(|e| ScheduleLowerError::Emit(format!("SmemStorage init failed: {e:?}")))?;
-    let mut view_storage: BTreeMap<BufferId, ViewStorage> = BTreeMap::new();
-    let mut view_by_id: BTreeMap<BufferId, &TensorView> = BTreeMap::new();
-
-    let mut params = Vec::new();
-    let mut param_roles = Vec::new();
-    let mut scalar_rules = Vec::new();
-    let mut arg_specs = Vec::new();
-    let mut ret_specs = Vec::new();
-    let mut arg_starts = Vec::new();
-    let mut ret_starts = Vec::new();
-    let mut arg_id_to_slot: BTreeMap<BufferId, u8> = BTreeMap::new();
-    let mut ret_alias_pairs: Vec<(BufferId, u8)> = Vec::new();
+    let (mut view_storage, mut view_by_id): (BTreeMap<BufferId, ViewStorage>, BTreeMap<BufferId, &TensorView>) =
+        Default::default();
+    let (mut params, mut param_roles, mut scalar_rules) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut arg_specs, mut ret_specs, mut arg_starts, mut ret_starts) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut arg_id_to_slot, mut ret_alias_pairs): (BTreeMap<BufferId, u8>, Vec<(BufferId, u8)>) =
+        Default::default();
     let mut zeroed_ret_indices: Vec<u8> = Vec::new();
 
     let mut gmem_param_count = 0usize;
@@ -1604,14 +1599,16 @@ pub fn lower_tiled_schedule(
                 let (slot, cell_off) = tmem_cells[alloc_id];
                 emit_tmem_warp_pred(&mut body, span);
                 body.push(format!("add.u32 %r_saddr, %r_smem, {cell_off};"));
-                emit_tmem_alloc(&mut body, *cta_group, "%r_saddr", ncols, Some("%p_r0"));
+                body.push(format!("@!%p_r0 bra {skip};"));
+                emit_tmem_alloc(&mut body, *cta_group, "%r_saddr", ncols, None);
                 if Some(op_idx) == last_tmem_alloc_idx {
                     if active_loops.is_empty() {
-                        emit_tmem_relinquish_alloc_permit(&mut body, *cta_group, Some("%p_r0"));
+                        emit_tmem_relinquish_alloc_permit(&mut body, *cta_group, None);
                     } else {
                         pending_tmem_relinquish = Some((*cta_group, span));
                     }
                 }
+                body.push(format!("{skip}:"));
                 emit_bar_sync(&mut body, 0);
                 hazards.clear_all();
                 body.push(format!("ld.shared.u32 %r_tmem{slot}, [%r_saddr];"));
@@ -1626,7 +1623,9 @@ pub fn lower_tiled_schedule(
                 let (slot, _) = tmem_cells[alloc_id];
                 emit_tmem_sync_barrier(&mut body, *cta_group);
                 emit_tmem_warp_pred(&mut body, span);
-                emit_tmem_dealloc(&mut body, *cta_group, &format!("%r_tmem{slot}"), ncols, Some("%p_r0"));
+                body.push(format!("@!%p_r0 bra {skip};"));
+                emit_tmem_dealloc(&mut body, *cta_group, &format!("%r_tmem{slot}"), ncols, None);
+                body.push(format!("{skip}:"));
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let copy_bytes = u32::try_from(*bytes).map_err(|_| {
@@ -2793,8 +2792,11 @@ pub fn lower_tiled_schedule(
                     if active_loops.is_empty()
                         && let Some((cta_group, rel_span)) = pending_tmem_relinquish.take()
                     {
+                        let l_rel = format!("L_TMEM_REL_{id}");
                         emit_tmem_warp_pred(&mut body, rel_span);
-                        emit_tmem_relinquish_alloc_permit(&mut body, cta_group, Some("%p_r0"));
+                        body.push(format!("@!%p_r0 bra {l_rel};"));
+                        emit_tmem_relinquish_alloc_permit(&mut body, cta_group, None);
+                        body.push(format!("{l_rel}:"));
                         emit_bar_sync(&mut body, 0);
                         hazards.clear_all();
                     }
