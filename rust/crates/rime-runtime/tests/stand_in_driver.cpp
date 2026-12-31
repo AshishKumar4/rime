@@ -116,7 +116,7 @@ uint64_t moves = 0;  // Counts all that was done, to see whether anything was.
 std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
-bool refusing_launches = false, refusing_events = false;
+bool refusing_launches = false, refusing_events = false, blocking_graph_launch = false;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
 int primary_contexts[kDevices], host_context;
@@ -484,6 +484,10 @@ void stand_in_refuse_launches(int refuse) {
 void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
+}
+void stand_in_blocking_graph_launch(int block) {
+    Guard guard(lock);
+    blocking_graph_launch = block;
 }
 void stand_in_refuse_allocs(int mask) {
     refusing_allocs.store(mask, std::memory_order_release);
@@ -991,14 +995,23 @@ CUresult CUDAAPI cuGraphInstantiate(CUgraphExec* exec, CUgraph graph, unsigned l
     return complete(of(graph));
 }
 CUresult CUDAAPI cuGraphLaunch(CUgraphExec exec, CUstream stream) {
-    Guard guard(lock);
-    if (!current) return CUDA_ERROR_INVALID_CONTEXT;
-    auto* graph = reinterpret_cast<Graph*>(exec);
-    return submit(stream, [=, run = Run{graph, works(graph), {}, {}, {}}, started = false]() mutable {
-        if (!started) start(graph);
-        started = true;
-        return advance(run);
-    });
+    uint64_t target = 0;
+    bool block = false;
+    {
+        Guard guard(lock);
+        if (!current) return CUDA_ERROR_INVALID_CONTEXT;
+        auto* graph = reinterpret_cast<Graph*>(exec);
+        CUresult res = submit(stream, [=, run = Run{graph, works(graph), {}, {}, {}}, started = false]() mutable {
+            if (!started) start(graph);
+            started = true;
+            return advance(run);
+        });
+        if (res != CUDA_SUCCESS) return res;
+        target = of(stream)->submitted;
+        block = blocking_graph_launch;
+    }
+    if (block) return wait(of(stream), target);
+    return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuGraphGetNodes(CUgraph graph, CUgraphNode* out, size_t* count) {
     Guard guard(lock);

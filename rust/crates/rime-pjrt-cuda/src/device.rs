@@ -1653,8 +1653,10 @@ impl CudaProgram {
                 .map(|g| g.get_mut().unwrap_or_else(PoisonError::into_inner)).collect();
             Graph::coordinate(&mut graphs).map_err(failed)?;
         }
-        let concurrent = hosted && distributed || parts.len() > 1 && parts.iter().filter_map(|part| part.graph.as_ref())
-            .any(|graph| lock(graph).waits_for_host());
+        // Always launch multi-device local programs on per-rank worker threads so no single thread
+        // serializes `cuGraphLaunch` across GPUs (preventing GPFIFO backpressure deadlocks when an
+        // early rank stalls in an in-graph peer barrier or collective before later ranks launch).
+        let concurrent = parts.len() > 1 || (hosted && distributed);
         let workers = if concurrent {
             // A nested mesh must never wait for its own caller's workers.
             let team = if hosted { Arc::default() } else { order.ranks.clone() };
@@ -1861,6 +1863,104 @@ mod tests {
                     assert_eq!(received, [4]);
                 }
             }
+        }
+    }
+
+    /// Non-hosted monolithic multi-GPU programs MUST launch every local rank concurrently on
+    /// separate `Launcher` threads so GPFIFO backpressure during `cuGraphLaunch` on GPU 0 (waiting
+    /// inside an in-graph peer barrier or collective) never prevents GPU 1's `cuGraphLaunch`.
+    #[test]
+    #[ignore = "uses two devices and the stand-in driver"]
+    #[allow(unsafe_code)]
+    fn monolithic_multi_gpu_program_launches_ranks_concurrently() {
+        use std::ffi::{c_char, c_int, c_void};
+        const RTLD_NOW: c_int = 2;
+        const RTLD_NOLOAD: c_int = 4;
+        unsafe extern "C" {
+            fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+            fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            fn dlclose(handle: *mut c_void) -> c_int;
+        }
+        struct BlockingGuard {
+            handle: *mut c_void,
+            setter: unsafe extern "C" fn(c_int),
+        }
+        impl Drop for BlockingGuard {
+            fn drop(&mut self) {
+                // SAFETY: `setter` is resolved from the loaded stand-in driver (`libcuda.so.1`)
+                // and `handle` stays alive until `dlclose` below.
+                unsafe {
+                    (self.setter)(0);
+                    dlclose(self.handle);
+                }
+            }
+        }
+        let cuda = Arc::new(Cuda::open().unwrap());
+        // SAFETY: `Cuda::open` loaded the stand-in `libcuda.so.1`, which exports
+        // `extern "C" fn stand_in_blocking_graph_launch(int)`.
+        let guard = unsafe {
+            let handle = dlopen(c"libcuda.so.1".as_ptr(), RTLD_NOW | RTLD_NOLOAD);
+            assert!(!handle.is_null(), "libcuda.so.1 must already be loaded");
+            let sym = dlsym(handle, c"stand_in_blocking_graph_launch".as_ptr());
+            assert!(!sym.is_null(), "stand-in driver must export stand_in_blocking_graph_launch");
+            let setter: unsafe extern "C" fn(c_int) = std::mem::transmute(sym);
+            BlockingGuard { handle, setter }
+        };
+        let id = CommunicatorId::new().unwrap();
+        let devices = cuda.devices[..2].to_vec();
+        let built = rime_pjrt::exchange::Room::run(devices, |peer, device| {
+            let gpu = &device.gpu;
+            let mut stream = lock(&device.work);
+            let world = gpu.join(&id, &[0, 1], peer.own() as usize).map_err(failed)?;
+            let src = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[peer.own() as u32 + 1, 5]).map_err(failed)?;
+            let dst = gpu.zeros(&mut stream, BufferDType::U32, &[2]).map_err(failed)?;
+            let mut step = Step::new();
+            let (vs, vd) = (step.tensor(&src), step.tensor(&dst));
+            step.collective(&world, Collective::AllReduce(Reduction::Sum), &[(vs, vd)])
+                .map_err(failed)?;
+            let exchange = |mine: &[u8]| {
+                let replies = peer.gather(&[0, 1], mine.to_vec()).map_err(std::io::Error::other)?;
+                Ok(replies.iter().map(|bytes| bytes.to_vec()).collect())
+            };
+            let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
+            stream.synchronize().map_err(failed)?;
+            let part = Part {
+                device,
+                hosted: false,
+                watch: None,
+                cancel: graph.cancellation(),
+                graph: Some(Mutex::new(graph)),
+                joined: vec![world],
+                given: Vec::new(),
+                code_bytes: 0,
+            };
+            Ok((part, dst))
+        })
+        .unwrap();
+        let (parts, dsts): (Vec<_>, Vec<_>) = built.into_iter().unzip();
+        let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
+        assert!(program.workers.is_some(), "multi-GPU non-hosted program must allocate concurrent launchers");
+        // SAFETY: toggles the stand-in driver's blocking `cuGraphLaunch` simulation on; `guard`
+        // unconditionally resets it to 0 on drop.
+        unsafe { (guard.setter)(1) };
+        let runs: Vec<_> = (0..2)
+            .map(|_| Run {
+                inputs: vec![],
+                outputs: vec![],
+                after: vec![],
+                transfers: None,
+                context: None,
+                run_id: 0,
+            })
+            .collect();
+        let events = program.run(runs, Invocation::default());
+        drop(guard);
+        for end in events.unwrap() {
+            end.wait().unwrap();
+        }
+        for (part, dst) in program.parts.iter().zip(dsts) {
+            let got: Vec<u32> = dst.to_host(&mut lock(&part.device.work)).unwrap();
+            assert_eq!(got, [3, 10]);
         }
     }
 

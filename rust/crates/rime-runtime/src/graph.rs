@@ -556,21 +556,41 @@ pub struct Rendezvous {
     order: Arc<Mutex<()>>,
     queues: Vec<Arc<Mutex<Stream>>>,
     abort: Box<dyn Fn() + Send + Sync>,
-    arrivals: Mutex<Arrivals>,
+    arrivals: Mutex<RendezvousState>,
     distributed: Option<Box<Admit>>,
     changed: Condvar,
 }
 
 type Admit = dyn Fn(usize, &[usize], usize) -> Result<Box<dyn Send>, RuntimeError> + Send + Sync;
 
-type Arrivals = Option<Vec<Option<(Arc<Run>, usize)>>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RendezvousPhase {
+    Waiting,
+    Admitting,
+    Launching,
+    Done,
+}
+
+struct Arrival {
+    run: Arc<Run>,
+    nth: usize,
+    phase: RendezvousPhase,
+}
+
+struct RendezvousState {
+    arrivals: Vec<Option<Arrival>>,
+    stopped: bool,
+}
 
 impl Rendezvous {
     pub fn new(
         order: Arc<Mutex<()>>, queues: Vec<Arc<Mutex<Stream>>>, abort: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let arrivals = Mutex::new(Some(vec![None; queues.len()]));
-        Self { order, queues, abort: Box::new(abort), arrivals, changed: Condvar::new(), distributed: None }
+        let state = RendezvousState {
+            arrivals: (0..queues.len()).map(|_| None).collect(),
+            stopped: false,
+        };
+        Self { order, queues, abort: Box::new(abort), arrivals: Mutex::new(state), changed: Condvar::new(), distributed: None }
     }
 
     /// The returned grant keeps this queue's place in the global
@@ -582,7 +602,8 @@ impl Rendezvous {
 
     /// Release all arrivals when any participant fails to submit.
     pub fn stop(&self) {
-        *self.arrivals.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopped = true;
         self.changed.notify_all();
     }
 
@@ -595,43 +616,128 @@ impl Rendezvous {
         unsafe { sys::cuGraphLaunch(exec.launchable, queue.raw_for_enqueue().cu_stream()) }.result()
     }
 
+    fn run_enqueue<'a>(
+        &'a self,
+        rank: usize,
+        run: &Run,
+        nth: usize,
+    ) -> (std::sync::MutexGuard<'a, RendezvousState>, Result<(), DriverError>) {
+        let own_res = self.enqueue(rank, run, nth);
+        if own_res.is_err() {
+            {
+                let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+                state.stopped = true;
+                self.changed.notify_all();
+            }
+            // A peer may already be spinning in this collective; cancel before waiting for peers.
+            (self.abort)();
+        }
+        let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = state.arrivals[rank].as_mut() {
+            slot.phase = RendezvousPhase::Done;
+        }
+        self.changed.notify_all();
+        (state, own_res)
+    }
+
     fn submit(&self, rank: usize, run: &Arc<Run>, nth: usize, members: &Participants) -> Result<(), RuntimeError> {
         let boundary = run.executables[nth].boundary;
-        // All local arrivals retain their grants until the last one
-        // has enqueued the complete local batch under the same lock
-        // used by programs that never leave this process.
+        // All local arrivals retain their grants until every local rank in `group` has finished
+        // enqueueing concurrently under the shared global submission order lock.
         let _grant = self.distributed.as_ref().map(|admit| admit(rank, &members.global, boundary)).transpose()?;
         let group = &members.local;
         let stopped = || RuntimeError::Peer { rank };
-        let mut pending = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
-        let arrivals = pending.as_mut().ok_or_else(stopped)?;
-        arrivals[rank] = Some((run.clone(), nth));
+        let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+        if state.stopped {
+            return Err(stopped());
+        }
+        state.arrivals[rank] = Some(Arrival { run: run.clone(), nth, phase: RendezvousPhase::Waiting });
         // A participant may still be waiting in an earlier, overlapping
         // group. The logical boundary is independent of per-rank
         // executable numbering and CUDA graph object identity.
-        let here = |&r: &usize| arrivals[r].as_ref().is_some_and(|(run, nth)| {
-            let other = &run.executables[*nth];
-            other.boundary == boundary && other.participants.as_ref().is_some_and(|p| p.global == members.global)
-        });
-        if group.iter().all(here) {
-            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
-            for &r in group.iter() {
-                let (run, graph) = arrivals[r].as_ref().expect("all ranks present");
-                if let Err(why) = self.enqueue(r, run, *graph) {
-                    // A prior rank may be waiting in this collective.
-                    // Cancel before touching any of its queues again.
-                    (self.abort)();
-                    return Err(why.into());
+        let here = |&r: &usize| {
+            state.arrivals[r].as_ref().is_some_and(|a| {
+                a.phase == RendezvousPhase::Waiting && {
+                    let other = &a.run.executables[a.nth];
+                    other.boundary == boundary
+                        && other.participants.as_ref().is_some_and(|p| p.global == members.global)
                 }
+            })
+        };
+        let is_leader = group.iter().all(here);
+        if is_leader {
+            for &r in group.iter() {
+                state.arrivals[r].as_mut().expect("all ranks present").phase = RendezvousPhase::Admitting;
             }
-            for &r in group.iter() { arrivals[r] = None; }
+            drop(state);
+            let _order = self.order.lock().unwrap_or_else(PoisonError::into_inner);
+            {
+                let mut state = self.arrivals.lock().unwrap_or_else(PoisonError::into_inner);
+                if state.stopped {
+                    for &r in group.iter() {
+                        state.arrivals[r] = None;
+                    }
+                    self.changed.notify_all();
+                    return Err(stopped());
+                }
+                for &r in group.iter() {
+                    state.arrivals[r].as_mut().expect("all ranks present").phase = RendezvousPhase::Launching;
+                }
+                self.changed.notify_all();
+            }
+            // Every rank in `group` calls `cuGraphLaunch` concurrently on its own OS thread so
+            // GPFIFO backpressure on one GPU waiting in a peer barrier never blocks sibling GPUs.
+            let (mut state, own_res) = self.run_enqueue(rank, run, nth);
+            // Hold `_order` until every local peer in `group` has exited `enqueue` (or exited early on stop).
+            state = self
+                .changed
+                .wait_while(state, |s| {
+                    group.iter().any(|&r| {
+                        s.arrivals[r].as_ref().is_some_and(|a| a.phase != RendezvousPhase::Done)
+                    })
+                })
+                .unwrap_or_else(PoisonError::into_inner);
+            let aborted = state.stopped;
+            for &r in group.iter() {
+                state.arrivals[r] = None;
+            }
             self.changed.notify_all();
-        } else {
-            let waiting = |arrivals: &mut Arrivals| {
-                arrivals.as_ref().is_some_and(|a| a[rank].is_some())
-            };
-            pending = self.changed.wait_while(pending, waiting).unwrap_or_else(PoisonError::into_inner);
-            if pending.is_none() { return Err(stopped()); }
+            drop(state);
+            drop(_order);
+            own_res?;
+            if aborted {
+                return Err(stopped());
+            }
+            return Ok(());
+        }
+
+        // Follower: wait for the leader to acquire `self.order` and release the group to launch.
+        state = self
+            .changed
+            .wait_while(state, |s| {
+                !s.stopped
+                    && s.arrivals[rank]
+                        .as_ref()
+                        .is_some_and(|a| matches!(a.phase, RendezvousPhase::Waiting | RendezvousPhase::Admitting))
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        if state.stopped {
+            state.arrivals[rank] = None;
+            self.changed.notify_all();
+            return Err(stopped());
+        }
+        drop(state);
+        let (mut state, own_res) = self.run_enqueue(rank, run, nth);
+        // Wait until the leader clears our slot (holding `_order` until all peers finish enqueue).
+        state = self
+            .changed
+            .wait_while(state, |s| s.arrivals[rank].is_some())
+            .unwrap_or_else(PoisonError::into_inner);
+        let aborted = state.stopped;
+        drop(state);
+        own_res?;
+        if aborted {
+            return Err(stopped());
         }
         Ok(())
     }

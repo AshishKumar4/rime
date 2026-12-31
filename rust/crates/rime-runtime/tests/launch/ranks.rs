@@ -1297,3 +1297,99 @@ fn collectives_that_make_no_sense_are_refused() {
     });
     drop(driver);
 }
+
+/// When `cuGraphLaunch` blocks on GPFIFO backpressure until an in-graph collective/barrier meets
+/// its peer GPU (modeled by `stand_in_blocking_graph_launch`), `Rendezvous::submit` must enqueue
+/// every local rank concurrently on its own thread instead of serializing `cuGraphLaunch`.
+#[test]
+fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
+    let mut driver = Driver::take();
+    driver.refuse(b"stand_in_blocking_graph_launch", true);
+    let order = Arc::new(Mutex::new(()));
+    let mut gpus = Vec::new();
+    let mut streams = Vec::new();
+    for dev in 0..2 {
+        let gpu = Gpu::open(dev).unwrap();
+        let stream = Arc::new(Mutex::new(gpu.stream().unwrap()));
+        gpus.push(gpu);
+        streams.push(stream);
+    }
+    let id = CommunicatorId::new().unwrap();
+    let comms: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = gpus
+            .iter()
+            .enumerate()
+            .map(|(r, gpu)| s.spawn(move || gpu.join(&id, &[0, 1], r).unwrap()))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for (r, (gpu, stream)) in gpus.iter().zip(&streams).enumerate() {
+        let mut guard = stream.lock().unwrap();
+        inputs.push(gpu.from_host(&mut guard, BufferDType::U32, &[2], &[r as u32 + 1, 10]).unwrap());
+        outputs.push(gpu.zeros(&mut guard, BufferDType::U32, &[2]).unwrap());
+    }
+    let mut graphs: Vec<Graph> = {
+        let (tx0, rx0) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx1, rx1) = std::sync::mpsc::channel::<Vec<u8>>();
+        let channels = [(tx0, rx1), (tx1, rx0)];
+        std::thread::scope(|s| {
+            let handles: Vec<_> = channels
+                .into_iter()
+                .enumerate()
+                .map(|(r, (tx, rx))| {
+                    let gpu = &gpus[r];
+                    let comm = &comms[r];
+                    let inp = &inputs[r];
+                    let out = &outputs[r];
+                    let stream = &streams[r];
+                    s.spawn(move || {
+                        let mut step = Step::new();
+                        let (vi, vo) = (step.tensor(inp), step.tensor(out));
+                        step.collective(comm, SUM, &[(vi, vo)]).unwrap();
+                        let mut st = stream.lock().unwrap();
+                        gpu.compile_among(&mut st, step, |mine| {
+                            tx.send(mine.to_vec()).unwrap();
+                            let other = rx.recv().unwrap();
+                            Ok(if r == 0 { vec![mine.to_vec(), other] } else { vec![other, mine.to_vec()] })
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+    {
+        let mut refs: Vec<&mut Graph> = graphs.iter_mut().collect();
+        Graph::coordinate(&mut refs).unwrap();
+    }
+    let rendezvous = Arc::new(rime_runtime::Rendezvous::new(order, streams.clone(), || {}));
+    std::thread::scope(|s| {
+        let mut g_iter = graphs.iter_mut();
+        let g0 = g_iter.next().unwrap();
+        let g1 = g_iter.next().unwrap();
+        let r0 = Arc::clone(&rendezvous);
+        let r1 = Arc::clone(&rendezvous);
+        let s0 = Arc::clone(&streams[0]);
+        let s1 = Arc::clone(&streams[1]);
+        let h0 = s.spawn(move || {
+            // SAFETY: exclusive graph & stream access for this test replay.
+            unsafe { Stream::replay_hosted(&s0, g0, &[], None, Some((&r0, 0))) }.unwrap();
+        });
+        let h1 = s.spawn(move || {
+            // SAFETY: exclusive graph & stream access for this test replay.
+            unsafe { Stream::replay_hosted(&s1, g1, &[], None, Some((&r1, 1))) }.unwrap();
+        });
+        h0.join().unwrap();
+        h1.join().unwrap();
+    });
+    for (r, (out, stream)) in outputs.iter().zip(&streams).enumerate() {
+        let mut guard = stream.lock().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut guard).unwrap(), [3, 20], "rank {r}");
+    }
+    driver.refuse(b"stand_in_blocking_graph_launch", false);
+    drop((rendezvous, graphs, outputs, inputs, comms, streams, gpus));
+    assert_sound(&mut driver);
+}

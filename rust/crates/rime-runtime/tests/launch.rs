@@ -62,8 +62,9 @@ impl Driver {
         driver.set(b"stand_in_refuse_allocs", 0);
         for setting in [
             &b"stand_in_reach_out"[..],
-            b"stand_in_delay",
-            b"stand_in_refuse_joining",
+            &b"stand_in_delay"[..],
+            &b"stand_in_refuse_joining"[..],
+            &b"stand_in_blocking_graph_launch"[..],
         ] {
             driver.refuse(setting, false);
         }
