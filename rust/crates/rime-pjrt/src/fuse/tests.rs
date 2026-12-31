@@ -15458,7 +15458,7 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         let (rows, cols) = (4u64, 128u64);
         let mut ms = Maker::new(207517);
         let x = ms.param(Element::F32, &[rows, cols]);
-        let scalar_c = ms.splat(0, Element::F32, &[], 0x3fc0_0000); // 1.5f32
+        let scalar_c = ms.splat(0, Element::F32, &[], 2);
         let shared_bcast = ms.op(
             0,
             Op::Broadcast { dims: vec![] },
@@ -15466,8 +15466,8 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
             (Element::F32, &[rows, cols]),
         );
         let mut outs = Vec::new();
-        for branch in 0..8u32 {
-            let b_scale = ms.splat(0, Element::F32, &[], (1.0f32 + 0.125 * branch as f32).to_bits() as u128);
+        for branch in 0..8i64 {
+            let b_scale = ms.splat(0, Element::F32, &[], branch + 3);
             let b_bcast = ms.op(0, Op::Broadcast { dims: vec![] }, &[b_scale], (Element::F32, &[rows, cols]));
             let a = ms.op(0, Op::Binary(Binary::Multiply), &[x, b_bcast], (Element::F32, &[rows, cols]));
             let b = ms.op(0, Op::Binary(Binary::Add), &[a, shared_bcast], (Element::F32, &[rows, cols]));
@@ -15475,7 +15475,7 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
             outs.push(out);
         }
         let mut prog_s = ms.returns(&outs);
-        let parallel = LoopTarget::new(&B200, None).unwrap().parallelism();
+        let parallel = rime_xla::loops::LoopTarget::new(&B200, None).unwrap().parallelism();
         let proposals = propose_tile_loops(
             &mut prog_s,
             0,

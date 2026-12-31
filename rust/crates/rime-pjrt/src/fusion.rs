@@ -153,7 +153,6 @@ pub(crate) fn partition_unified(
         .collect();
     let unified_plans = {
         let program_ref: &Program = program;
-        let oracle = default_milp_oracle();
         rime_xla::try_map_lpt(
             &work_items,
             workers,
@@ -163,7 +162,7 @@ pub(crate) fn partition_unified(
                     &read.graph,
                     *device,
                     &options,
-                    oracle,
+                    default_milp_oracle(),
                     extra_cands,
                     |found| read.can_splice(program_ref, found),
                     |found| match replacement_request(*device, found) {

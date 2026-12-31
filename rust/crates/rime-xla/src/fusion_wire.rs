@@ -869,7 +869,7 @@ mod tests {
         rep: &rime_fusion::ir::Replacement,
     ) -> (RegionPlanRequest, crate::wire::RegionPlanResponse, crate::wire::CompileKernelResponse) {
         let plan_req = replacement_request(dev, rep).unwrap();
-        let planned = plan_replacement_for(dev, rep, false).unwrap().unwrap();
+        let planned = plan_replacement_for(dev, rep, FusionMode::Xla).unwrap().unwrap();
         let compiled = compile_kernel(&CompileKernelRequest {
             target: dev,
             backend_config: planned.backend_config.clone(),
@@ -3242,7 +3242,7 @@ mod tests {
                     "{label} accurate={accurate}: unexpected inplace_side: {:?}",
                     r.attrs
                 );
-                let planned_bf16 = plan_replacement_for(dev, r, false).unwrap().unwrap();
+                let planned_bf16 = plan_replacement_for(dev, r, FusionMode::Xla).unwrap().unwrap();
                 let want_aliases = if expect_alias {
                     vec![crate::wire::OutputAlias { result_index: 0, operand_index: 2 }]
                 } else {
@@ -3722,7 +3722,8 @@ mod tests {
         let target = sm103_target();
         let opts = RewriteOptions::default();
         let compile_rep_mode = |rep: &rime_fusion::ir::Replacement, standalone: bool| {
-            let plan = plan_replacement_for(target, rep, standalone)
+            let mode = if standalone { FusionMode::Standalone } else { FusionMode::Xla };
+            let plan = plan_replacement_for(target, rep, mode)
                 .expect("Stage 4 plan_replacement must not error")
                 .expect("Stage 4 must admit replacement");
             let compiled = compile_kernel(&CompileKernelRequest {
