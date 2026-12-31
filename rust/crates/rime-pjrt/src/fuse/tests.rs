@@ -9044,9 +9044,11 @@ fn chlo_scan_allocate_buffer_and_row_support_free_scalars() {
             let ins: Held = vec![vec![mul_bytes.clone()]];
             near(&run(&dev, &ins), &run(&host, &ins), &dev);
         }
-        // Multi-tile 2-D (`N = 2051`, 3 tiles -> 2 launches) and 2-level (`N = 8229`, 9 tiles -> 3 launches).
+        // Multi-tile 2-D (`N = 1539`, 2 tiles -> 2 launches; `N = 2051`, 3 tiles -> 3 launches;
+        // `N = 8229`, 9 tiles -> 3 launches).
         for (n, want_launches) in [
-            (2051u64, vec!["rime.chunked_prefix_scan", "loops"]),
+            (1539u64, vec!["rime.chunked_prefix_scan", "loops"]),
+            (2051u64, vec!["rime.chunked_prefix_scan", "rime.chunked_prefix_scan", "loops"]),
             (8229u64, vec!["rime.chunked_prefix_scan", "rime.chunked_prefix_scan", "loops"]),
         ] {
             for reverse in [false, true] {

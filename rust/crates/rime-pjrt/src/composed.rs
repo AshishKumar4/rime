@@ -1619,7 +1619,8 @@ impl Maker<'_> {
 
     /// Hierarchical `O(log_{1024} N)` prefix/suffix scan for 2-D `[rows, len]` or 3-D
     /// `[rows, len, channels]` F32 `Add`/`Multiply` tensors: 1 `rime.chunked_prefix_scan` launch
-    /// for `len <= 1024`, 2 launches for `len <= 7168`, and 3 launches for `len <= 1,048,576`.
+    /// for `len <= 1024`, 2 launches for `len <= 2048` (2-tile exclusive carry is a pure shifted
+    /// pad that fuses into the add-carries loop), and 3 launches for `len <= 1,048,576`.
     fn scan_hierarchical(
         &mut self,
         functions: &mut Vec<Function>,
@@ -1630,7 +1631,11 @@ impl Maker<'_> {
     ) -> Value {
         let dims = self.shape(input).dims;
         let len = dims[1];
-        if len < CHUNK_SCAN_MIN_LEN {
+        // A 2-element exclusive scan is a single shifted pad (0 binary ops, fusible into the
+        // broadcast add-carries loop); 3..=7 elements cannot fuse into the 1024x broadcast and
+        // take 1..=3 doubling launches, so route them directly to 1 `chunked_prefix_scan` launch.
+        let min_len = if exclusive { 3 } else { CHUNK_SCAN_MIN_LEN };
+        if len < min_len {
             return if exclusive {
                 self.scan_exclusive_doubling(input, 1, up, by, init)
             } else {
