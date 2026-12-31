@@ -1091,9 +1091,6 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     if spec.key_tape {
         emit_load_global_ptr(&mut body, "%rd_kg", "p_kg");
     }
-    if spec.gated {
-        emit_load_global_ptr(&mut body, "%rd_beta", "p_beta");
-    }
     if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_key) {
         emit_load_global_ptr(&mut body, "%rd_g", "p_g");
     }
@@ -9602,6 +9599,195 @@ mod tests {
                 err_gated <= 5e-4 && err_gated * 5.0 < err_preround,
                 "gated whole={whole} sm={sm:?}: err_gated={err_gated:e} must be <=5e-4 and >5x better than preround={err_preround:e}"
             );
+        }
+
+        // 5. Varying per-token/per-head `beta[b, t, h]` across grouped heads (`Hk=2, Hv=4`),
+        //    `BATCH=2`, tail length (`T=70`, 2 chunks), nonzero `h0` & `dh_final`, comparing `O`,
+        //    `dQ`, `dK`, and (for `PerHead`) cumulative `dG` against an independent FP64 reference
+        //    for BOTH `DecayKind::None` and ordinary `DecayKind::PerHead` (`step_decay=false`,
+        //    `step_exponents=false`), catching `beta[i]` vs `beta[j]`, head-stride, and non-step bugs.
+        for decay in [DecayKind::None, DecayKind::PerHead] {
+            let (dk, dv, t) = (32usize, 32usize, 70usize);
+            let nc = t.div_ceil(c);
+            let q_k = unit_keys(&mut draw, t, dk);
+            let k_k = unit_keys(&mut draw, t, dk);
+            let q_h = value_rows(&q_k, t, dk);
+            let k_h = value_rows(&k_k, t, dk);
+            let v: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16(draw() * 2.0 - 1.0) as f32).collect();
+            let dout: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16(draw() * 2.0 - 1.0) as f32).collect();
+            // Distinct non-constant per-row, per-token write gates (`0.2..3.5`) so swapping `beta[i]`
+            // and `beta[j]` or mixing heads fails immediately.
+            let beta: Vec<f32> = (0..ROWS * t)
+                .map(|idx| (0.2 + 3.3 * draw() + 0.37 * ((idx / t) as f64)) as f32)
+                .collect();
+            let h0: Vec<f32> = (0..ROWS * dk * dv).map(|_| ((draw() - 0.5) * 0.4) as f32).collect();
+            let dhf: Vec<f32> = (0..ROWS * dk * dv).map(|_| ((draw() - 0.5) * 0.4) as f32).collect();
+            let mut g_cum = vec![0.0f32; ROWS * t];
+            if decay == DecayKind::PerHead {
+                for row in 0..ROWS {
+                    let mut acc = 0.0f32;
+                    for step in 0..t {
+                        if step % c == 0 {
+                            acc = 0.0;
+                        }
+                        acc -= (0.05 + 0.15 * draw()) as f32;
+                        g_cum[row * t + step] = acc;
+                    }
+                }
+            }
+            let mk_v = |kind: RecurrenceKernelKind, gated: bool| {
+                let mut s = wu_spec(TargetSm::Sm90a, decay, t as u32, dk as u32, dv as u32);
+                s.req.kind = kind;
+                s.req.delta_rule = false;
+                s.req.has_state_in = matches!(kind, RecurrenceKernelKind::ChunkState);
+                s.req.has_state_out = matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh);
+                s.gated = gated;
+                s
+            };
+            let laid_q = bf16_bytes(&tokens(&q_k, KEY_HEADS, t, dk));
+            let laid_k = bf16_bytes(&tokens(&k_k, KEY_HEADS, t, dk));
+            let laid_v = bf16_bytes(&tokens(&v, HEADS, t, dv));
+            let laid_do = bf16_bytes(&tokens(&dout, HEADS, t, dv));
+            let laid_beta = f32_bytes(&tokens(&beta, HEADS, t, 1));
+            let laid_g = f32_bytes(&tokens(&g_cum, HEADS, t, 1));
+
+            let hk = emit_recurrence_chunk_fwd_h_ptx(mk_v(RecurrenceKernelKind::ChunkState, true)).unwrap();
+            let (_, [hx, hy]) = state_blocks_and_grid(&hk, ROWS as u32);
+            let mut h_n = vec!["p_k", "p_u", "p_beta"];
+            let mut h_b = vec![laid_k.clone(), laid_v.clone(), laid_beta.clone()];
+            if decay == DecayKind::PerHead { h_n.push("p_g"); h_b.push(laid_g.clone()); }
+            let h_at = h_n.len() + 1;
+            h_n.extend(["p_h0", "p_h_chunks", "p_h_final"]);
+            h_b.extend([f32_bytes(&h0), vec![0u8; ROWS * nc * dk * dv * 4], vec![0u8; ROWS * dk * dv * 4]]);
+            let h_out = run_chunk_test_kernel(&hk, [hx, hy, 1], BATCH as u32, t, &h_n, h_b);
+            let hc_b = h_out[h_at].clone();
+
+            let mut o_spec = mk_v(RecurrenceKernelKind::ChunkOutput, true);
+            o_spec.wide = true;
+            let ok = emit_recurrence_chunk_fwd_o_ptx(o_spec).unwrap();
+            let GridDimRule::Fixed(v_blocks_o) = ok.formal_abi.grid_rules[2] else { panic!("fixed O blocks") };
+            let mut o_n = vec!["p_q", "p_k", "p_v_new", "p_h_chunks", "p_beta"];
+            let mut o_b = vec![laid_q.clone(), laid_k.clone(), laid_v.clone(), hc_b.clone(), laid_beta.clone()];
+            if decay == DecayKind::PerHead { o_n.push("p_g"); o_b.push(laid_g.clone()); }
+            o_n.push("p_out");
+            o_b.push(vec![0u8; ROWS * t * dv * 4]);
+            let o_out = run_chunk_test_kernel(&ok, [nc as u32, ROWS as u32, v_blocks_o], BATCH as u32, t, &o_n, o_b);
+            let got_o = head_rows(&read_f32s(o_out.last().unwrap()), HEADS, t, dv);
+
+            let dqk = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_v(RecurrenceKernelKind::ChunkBwdDqDh, false)).unwrap();
+            let (_, [dx, dy]) = state_blocks_and_grid(&dqk, ROWS as u32);
+            let mut dq_n = vec!["p_q", "p_k", "p_do"];
+            let mut dq_b = vec![laid_q.clone(), laid_k.clone(), laid_do.clone()];
+            if decay == DecayKind::PerHead { dq_n.push("p_g"); dq_b.push(laid_g.clone()); }
+            let dq_at = dq_n.len() + 1;
+            dq_n.extend(["p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"]);
+            dq_b.extend([f32_bytes(&dhf), vec![0u8; ROWS * nc * dk * dv * 4], vec![0u8; ROWS * dk * dv * 4], vec![0u8; ROWS * t * dv * 2]]);
+            let dq_out = run_chunk_test_kernel(&dqk, [dx, dy, 1], BATCH as u32, t, &dq_n, dq_b);
+            let dhc_b = dq_out[dq_at].clone();
+
+            let wyk = emit_recurrence_chunk_bwd_wy_key_ptx(mk_v(RecurrenceKernelKind::ChunkBwdWyKey, true)).unwrap();
+            let mut wy_n = vec!["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_beta"];
+            let mut wy_b = vec![laid_q, laid_k, laid_v, laid_do, hc_b, dhc_b, laid_beta];
+            if decay == DecayKind::PerHead { wy_n.push("p_g"); wy_b.push(laid_g); }
+            let wy_at = wy_n.len();
+            wy_n.extend(["p_dq", "p_dk"]);
+            wy_b.extend([vec![0u8; ROWS * t * dk * 2], vec![0u8; ROWS * t * dk * 2]]);
+            if decay == DecayKind::PerHead { wy_n.push("p_dg"); wy_b.push(vec![0u8; ROWS * t * 4]); }
+            let wy_out = run_chunk_test_kernel(&wyk, [nc as u32, ROWS as u32, 1], BATCH as u32, t, &wy_n, wy_b);
+            let got_dq = head_rows(&read_bf16s(&wy_out[wy_at]), HEADS, t, dk);
+            let got_dk = head_rows(&read_bf16s(&wy_out[wy_at + 1]), HEADS, t, dk);
+            let got_dg = (decay == DecayKind::PerHead).then(|| head_rows(&read_f32s(&wy_out[wy_at + 2]), HEADS, t, 1));
+
+            let ln2 = std::f64::consts::LN_2;
+            for row in 0..ROWS {
+                let mut h_seq = vec![vec![0.0f64; dk * dv]; t + 1];
+                for i in 0..dk * dv { h_seq[0][i] = f64::from(h0[row * dk * dv + i]); }
+                let mut want_o = vec![0.0f64; t * dv];
+                let mut step_dec = vec![1.0f64; t];
+                for step in 0..t {
+                    let dec = if decay == DecayKind::PerHead {
+                        let g_prev = if step % c == 0 { 0.0 } else { f64::from(g_cum[row * t + step - 1]) };
+                        (f64::from(g_cum[row * t + step]) - g_prev).exp2()
+                    } else {
+                        1.0
+                    };
+                    step_dec[step] = dec;
+                    let b = f64::from(beta[row * t + step]);
+                    for d in 0..dk {
+                        let kd = f64::from(k_h[(row * t + step) * dk + d]) * b;
+                        for e in 0..dv {
+                            h_seq[step + 1][d * dv + e] = dec * h_seq[step][d * dv + e]
+                                + kd * f64::from(v[(row * t + step) * dv + e]);
+                        }
+                    }
+                    for e in 0..dv {
+                        let mut acc = 0.0f64;
+                        for d in 0..dk {
+                            acc += f64::from(q_h[(row * t + step) * dk + d]) * h_seq[step + 1][d * dv + e];
+                        }
+                        want_o[step * dv + e] = acc;
+                    }
+                }
+                let mut dh = vec![0.0f64; dk * dv];
+                for i in 0..dk * dv { dh[i] = f64::from(dhf[row * dk * dv + i]); }
+                let mut want_dq = vec![0.0f64; t * dk];
+                let mut want_dk = vec![0.0f64; t * dk];
+                let mut step_dg = vec![0.0f64; t];
+                for step in (0..t).rev() {
+                    for d in 0..dk {
+                        let mut qg = 0.0f64;
+                        let qd = f64::from(q_h[(row * t + step) * dk + d]);
+                        for e in 0..dv {
+                            let doe = f64::from(dout[(row * t + step) * dv + e]);
+                            qg += h_seq[step + 1][d * dv + e] * doe;
+                            dh[d * dv + e] += qd * doe;
+                        }
+                        want_dq[step * dk + d] = qg;
+                    }
+                    let b = f64::from(beta[row * t + step]);
+                    for d in 0..dk {
+                        let mut kg = 0.0f64;
+                        for e in 0..dv {
+                            kg += dh[d * dv + e] * f64::from(v[(row * t + step) * dv + e]);
+                        }
+                        want_dk[step * dk + d] = kg * b;
+                    }
+                    let mut dg_s = 0.0f64;
+                    let dec = step_dec[step];
+                    for i in 0..dk * dv {
+                        dg_s += dh[i] * dec * h_seq[step][i];
+                        dh[i] *= dec;
+                    }
+                    step_dg[step] = dg_s * ln2;
+                }
+                let check = |tag: &str, got: &[f32], want: &[f64]| {
+                    let scale = want.iter().fold(0.0f64, |m, x| m.max(x.abs())).max(1e-30);
+                    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                        assert!(
+                            g.is_finite() && (f64::from(g) - w).abs() <= 3e-2 * scale,
+                            "gated varying {decay:?} row={row} {tag}[{i}] got={g:e} want={w:e} scale={scale:e}"
+                        );
+                    }
+                };
+                check("O", &got_o[row * t * dv..(row + 1) * t * dv], &want_o);
+                check("dQ", &got_dq[row * t * dk..(row + 1) * t * dk], &want_dq);
+                check("dK", &got_dk[row * t * dk..(row + 1) * t * dk], &want_dk);
+                if let Some(ref dg_all) = got_dg {
+                    // Cumulative `dG` satisfies `rev_cumsum(dG)[step] == step_dg[step]` within each chunk.
+                    let dg_row = &dg_all[row * t..(row + 1) * t];
+                    let mut got_step = vec![0.0f32; t];
+                    for ch in 0..nc {
+                        let start = ch * c;
+                        let end = (start + c).min(t);
+                        let mut run = 0.0f64;
+                        for step in (start..end).rev() {
+                            run += f64::from(dg_row[step]);
+                            got_step[step] = run as f32;
+                        }
+                    }
+                    check("dG_step", &got_step, &step_dg);
+                }
+            }
         }
 
         // Negative checks: non-PerHead and `step_exponents=true` without `step_decay=true` on
