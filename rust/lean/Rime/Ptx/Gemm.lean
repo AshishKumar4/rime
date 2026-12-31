@@ -3788,7 +3788,7 @@ private theorem blackwell_dc_tile_n_valid_spec
   · simp only [hle, ↓reduceIte, WP.spec_ok]; intro _; exact hok
   · simp only [hle, ↓reduceIte]
     step as ⟨b, _⟩
-    intro _; exact hok
+    exact hok
 
 set_option maxHeartbeats 800000 in
 @[step]
