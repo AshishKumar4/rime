@@ -297,12 +297,13 @@ pub(crate) unsafe fn add_node_with_edges(
     edges: Option<&[sys::CUgraphEdgeData]>,
     node: &mut sys::CUgraphNodeParams,
 ) -> Result<sys::CUgraphNode, DriverError> {
+    assert!(crate::runtime_abi::validate_pdl_edge_slice(
+        waits.len(),
+        edges.map(<[_]>::len),
+    ));
     let mut added = null_mut();
     let edge_ptr = match edges {
-        Some(slice) => {
-            assert_eq!(slice.len(), waits.len());
-            slice.as_ptr()
-        }
+        Some(slice) => slice.as_ptr(),
         None => null(),
     };
     // SAFETY: the caller's promises.
