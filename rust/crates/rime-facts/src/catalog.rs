@@ -1958,9 +1958,10 @@ fn build_sku_from_pinned_facts(
                 "NVIDIA B300",
                 &[("bf16", 2.25e15), ("fp8", 4.5e15), ("nvfp4", 13.5e15)],
             )]);
-            // clock_hz (2032 MHz), memory_bandwidth (7.672 TB/s), and l2_bytes (132,120,576 B)
-            // come directly from pinned_sku_facts.json; partition geometry stays unset until stated.
+            // clock_hz (2032 MHz) and memory_bandwidth (7.672 TB/s) come directly from
+            // pinned_sku_facts.json; HBM capacity & L2 bytes (132,644,864 B) are driver-captured.
             spec.memory = Some(287_428_640_768);
+            spec.l2_bytes = Some(132_644_864);
             spec.l2_partitions = None;
             spec.triton_gemm_fusions = true;
             spec.host_links = links_map(&[("NVIDIA B300", 64e9), ("NVIDIA GB300", 450e9)]);
@@ -2030,6 +2031,16 @@ fn build_sku_from_pinned_facts(
             ProvenanceDep::L2Bytes,
         );
     } else if sku == "b300" {
+        push_bound(
+            prov(
+                "l2_bytes",
+                ProvenanceKind::Measured,
+                "NVIDIA B300",
+                UnitKind::Bytes,
+                "NVIDIA B300 driver L2 capacity capture (132,644,864 B)",
+            ),
+            ProvenanceDep::L2Bytes,
+        );
         push_bound(
             prov(
                 "memory",
@@ -2455,7 +2466,7 @@ mod tests {
         assert_eq!(b300.clock_hz, Some(2032e6));
         assert_eq!(b300.multiprocessors, NonZeroU32::new(148));
         assert_eq!(b300.memory, Some(287_428_640_768));
-        assert_eq!(b300.l2_bytes, Some(132_120_576));
+        assert_eq!(b300.l2_bytes, Some(132_644_864));
         assert_eq!(b300.l2_partitions, None);
         let unit_for = |field: &str| {
             b300.provenance
@@ -2592,9 +2603,9 @@ mod tests {
         assert!(!has(&gather_changed, "clocked.gather"));
         assert!(has(&gather_changed, "clockMHz"));
 
-        // B200 documented mem.l2Bytes (132,120,576) differs from driver-captured l2_bytes
+        // B200 and B300 documented mem.l2Bytes (132,120,576) differ from driver-captured l2_bytes
         // (132,644,864) -> overriding l2_bytes drops driver l2_bytes and keeps CatalogSource
-        // mem.l2Bytes; on B300 where mem.l2Bytes IS projected, overriding l2_bytes drops it.
+        // mem.l2Bytes.
         let b200 = target_with_deps_by_generation("sm100").unwrap();
         let mut b200_l2 = b200.spec.clone();
         let mut b200_deps = b200.provenance_deps.clone();
@@ -2607,7 +2618,8 @@ mod tests {
         let mut b300_l2_deps = b300.provenance_deps.clone();
         b300_l2.l2_bytes = Some(100_000_000);
         b300_l2.retain_valid_provenance(&mut b300_l2_deps, &b300.spec);
-        assert!(!has(&b300_l2, "mem.l2Bytes"));
+        assert!(!has(&b300_l2, "l2_bytes"));
+        assert!(has(&b300_l2, "mem.l2Bytes"));
         assert!(has(&b300_l2, "memory"));
 
         // Custom unrecognized, unresolved, or ambiguous provenance fields are refused when deps

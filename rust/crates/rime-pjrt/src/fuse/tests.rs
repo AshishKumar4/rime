@@ -4662,26 +4662,67 @@ fn chlo_square_lowers_to_multiply_and_runs_on_gpu() {
     assert_eq!(found, want);
 }
 
-/// Offline CUDA topologies for H100, B200, and B300 must match live driver-reported
-/// `(sm_major, sm_minor, arch_suffix, sm_count, smem_per_block_optin, l2_bytes)` to the byte so
-/// offline-compiled artifacts deserialize cleanly onto real hardware.
+/// Offline CUDA topologies for H100, B200, and B300 match live driver-reported hardware facts
+/// (including B300's 132,644,864 B L2 and newer driver PTX ISA 9.5 loading offline PTX 8.8), and
+/// `compatible_target` accepts non-breaking `l2_bytes` / `clock_mhz` / newer `driver_ptx`
+/// differences across both `serial::read` and `Client::load_executable`.
 #[test]
 fn offline_cuda_targets_match_driver_reported_h100_b200_b300_devices() {
     let mlir = include_str!("../../tests/fixtures/add_one.generic.mlir").as_bytes();
-    // Driver-reported `CU_DEVICE_ATTRIBUTE_*` hardware specs for NVIDIA H100 SXM (sm_90a),
-    // B200 SXM (sm_100a), and B300 SXM (sm_103a) matching `rime_facts::catalog` entries.
-    for (sku, sm_major, sm_minor, sm_count, clock_mhz, l2_bytes) in [
-        ("h100:1", 9, 0, 132, 1980, 52_428_800),
-        ("b200:1", 10, 0, 148, 1965, 132_644_864),
-        ("b300:1", 10, 3, 148, 2032, 132_120_576),
+    for (sku, sm_major, sm_minor, sm_count, clock_mhz, l2_bytes, live_ptx) in [
+        ("h100:1", 9, 0, 132, 1980, 52_428_800, (9, 1)),
+        ("b200:1", 10, 0, 148, 1965, 132_644_864, (9, 4)),
+        ("b300:1", 10, 3, 148, 2032, 132_644_864, (9, 5)),
     ] {
-        let live = DeviceTarget { sm_major, sm_minor, sm_count, clock_mhz, l2_bytes, ..B200 };
+        let live = DeviceTarget {
+            sm_major,
+            sm_minor,
+            sm_count,
+            clock_mhz,
+            l2_bytes,
+            driver_ptx_major: live_ptx.0,
+            driver_ptx_minor: live_ptx.1,
+            ..B200
+        };
         let offline = Target::cuda_offline(sku, &[]).expect("offline target");
+        let off_dev = offline.device.expect("offline device");
+        assert_eq!(off_dev.l2_bytes, l2_bytes, "{sku} catalog l2_bytes must match silicon");
         let exec = crate::client::Executable::compile_offline(&offline, mlir, &[]).expect("offline compile");
         let bytes = exec.serialize().expect("serialize");
         crate::serial::read(&bytes, Some(&live))
-            .unwrap_or_else(|e| panic!("{sku} offline target {:?} failed live load: {e}", offline.device));
+            .unwrap_or_else(|e| panic!("{sku} offline target {off_dev:?} failed live load: {e}"));
+        assert!(crate::serial::compatible_target(Some(&off_dev), Some(&live)));
     }
+
+    // Older AOT B300 executable compiled with documented 132,120,576 B L2 and PTX 8.8 loads
+    // cleanly onto live B300 silicon (132,644,864 B L2, PTX 9.5), while older PTX 8.7 or smaller
+    // opt-in SMEM is refused.
+    let b300_old_l2 = Target::cuda_offline(
+        "b300:1",
+        &[
+            ("l2_bytes".into(), crate::Value::Integer(132_120_576)),
+            ("driver_ptx".into(), crate::Value::Text("8.8".into())),
+        ],
+    )
+    .expect("offline b300 with old L2");
+    let exec_old_l2 = crate::client::Executable::compile_offline(&b300_old_l2, mlir, &[]).expect("compile");
+    let bytes_old_l2 = exec_old_l2.serialize().expect("serialize");
+    let live_b300 = DeviceTarget {
+        sm_major: 10,
+        sm_minor: 3,
+        sm_count: 148,
+        clock_mhz: 2032,
+        l2_bytes: 132_644_864,
+        driver_ptx_major: 9,
+        driver_ptx_minor: 5,
+        ..B200
+    };
+    assert!(crate::serial::read(&bytes_old_l2, Some(&live_b300)).is_ok());
+    assert!(crate::serial::compatible_target(b300_old_l2.device.as_ref(), Some(&live_b300)));
+    let older_b300_driver = DeviceTarget { driver_ptx_major: 8, driver_ptx_minor: 7, ..live_b300 };
+    assert!(crate::serial::read(&bytes_old_l2, Some(&older_b300_driver)).is_err());
+    let smaller_smem = DeviceTarget { smem_per_block_optin: live_b300.smem_per_block_optin - 1, ..live_b300 };
+    assert!(crate::serial::read(&bytes_old_l2, Some(&smaller_smem)).is_err());
 }
 
 /// When a large training step (>255 total buffer slots across parameter banks) updates donated Adam
