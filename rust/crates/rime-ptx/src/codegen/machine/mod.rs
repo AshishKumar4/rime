@@ -2437,6 +2437,8 @@ struct Warp {
     tmem_writes: Option<u32>,
     tmem_time: u32,
     cluster_arrivals: usize,
+    /// Whether a cluster barrier it waited on ended, so every CTA of its cluster runs.
+    met_cluster: bool,
     /// The waits its lanes saw end, and what they did in shared memory.
     waits: Apart,
     touches: Apart,
@@ -2557,6 +2559,7 @@ impl Warp {
             tmem_writes: None,
             tmem_time: 0,
             cluster_arrivals: 0,
+            met_cluster: false,
             waits: Apart::NOBODY,
             touches: Apart::NOBODY,
             polled: [(usize::MAX, 0); LANES],
@@ -6213,8 +6216,13 @@ impl<'a> Machine<'a> {
                 let warp = &mut self.ctas[c].warps[w];
                 warp.converge();
                 warp.clock.acquire(&joined);
+                warp.met_cluster = true;
             }
-            PtxInst::Tcgen05Alloc { dst, columns, .. } => {
+            PtxInst::Tcgen05Alloc { group, dst, columns } => {
+                // The pair's exchange inside it is lost on a CTA that has not started.
+                if *group == 2 && !self.ctas[c].warps[w].met_cluster {
+                    return Err("a pair allocates tensor memory before both its CTAs are known to run".into());
+                }
                 if self.ctas[c].tmem.is_some() {
                     return Err("the CTA already allocated tensor memory".into());
                 }

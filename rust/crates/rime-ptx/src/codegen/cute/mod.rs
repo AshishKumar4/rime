@@ -32,7 +32,7 @@ pub use mma::{
     DerivedTile, MmaAtom, MmaAtomKind, MmaOperandType, MmaSyncCoordRegs, MmaSyncScale, Tcgen05A,
     Tcgen05Collector, Tcgen05Kind, Tcgen05Operands, TiledMma, WgmmaA, emit_mma_sync_atom,
     emit_mma_sync_coords, emit_mma_sync_warp_tile, emit_tcgen05_commit, emit_tcgen05_mma,
-    emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type,
+    emit_tmem_alloc, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait, mma_operand_type,
     tcgen05_idesc, wgmma_accum_regs,
 };
 pub use schedule::{
