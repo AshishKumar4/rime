@@ -7424,7 +7424,7 @@ impl<'a> Machine<'a> {
         self.note_load(place, pc, index, &pieces, (nbytes, 1 << c))?;
         let access = self.phase_access(index);
         self.shared_write(c, by, (at, nbytes), access, None, Val::unknown(pc))?;
-        self.deliver(c, by, bar_off, nbytes)?;
+        self.deliver(c, by, bar_off, nbytes, false)?;
         Ok(())
     }
 

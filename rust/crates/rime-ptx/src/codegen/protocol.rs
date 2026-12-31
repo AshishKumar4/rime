@@ -6116,16 +6116,9 @@ mod tests {
                 crate::codegen::abi::derive_expected_tma_spec(0, 2, 16, 16, MmaDType::Bf16, SwizzleMode::None)
                     .unwrap(),
             ];
-            let kernel = PtxKernel {
-                name: "tma_relaxed_chain".into(),
-                params: vec![
-                    PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
-                    PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                ],
-                directives: KernelDirectives::default(),
-                extern_shared_sym: None,
-                reg_decls: Vec::new(),
-                body: vec![format!(
+            let kernel = tma_test_kernel(
+                "tma_relaxed_chain",
+                format!(
                     "ld.param.u64 %rd0, [out];
                      mov.u64 %rd2, tmap;
                      cvta.param.u64 %rd2, %rd2;
@@ -6155,15 +6148,28 @@ mod tests {
                      add.u64 %rd1, %rd0, %rd1;
                      st.global.f32 [%rd1], %f0;
                      ret;"
-                )]
-                .into(),
-            };
+                ),
+            );
             audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
         };
         assert_eq!(tma_transitive("release"), Ok(()));
         let trans_race = tma_transitive("relaxed")
             .expect_err("relaxed arrive must not transitively export TMA barrier_comp(A) visibility");
         assert!(trans_race.contains("a write"), "{trans_race}");
+    }
+
+    fn tma_test_kernel(name: &str, body: String) -> PtxKernel {
+        PtxKernel {
+            name: name.into(),
+            params: vec![
+                PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
+                PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
+            ],
+            directives: KernelDirectives::default(),
+            extern_shared_sym: None,
+            reg_decls: Vec::new(),
+            body: vec![body].into(),
+        }
     }
 
     /// The arrival that `cp.async` copies make when they are done ends a phase only as `.noinc`, which the count has to
@@ -7585,16 +7591,9 @@ mod tests {
                 dims: [DimConstraint::Fixed(16), DimConstraint::Fixed(16), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
                 same_dtype_as_arg: None,
             };
-            let kernel = PtxKernel {
-                name: "tma_peers_followers".into(),
-                params: vec![
-                    PtxParam { name: "tmap".into(), kind: PtxParamKind::TensorMap },
-                    PtxParam { name: "out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                ],
-                directives: KernelDirectives::default(),
-                extern_shared_sym: None,
-                reg_decls: Vec::new(),
-                body: vec![format!(
+            let kernel = tma_test_kernel(
+                "tma_peers_followers",
+                format!(
                     "ld.param.u64 %rd0, [out];
                      mov.u64 %rd_map, tmap;
                      cvta.param.u64 %rd_map, %rd_map;
@@ -7627,8 +7626,8 @@ mod tests {
                      add.u64 %rd1, %rd0, %rd1;
                      st.global.f32 [%rd1], %f0;
                      ret;"
-                )],
-            };
+                ),
+            );
             audit_protocol(&kernel, &abi, facts(TargetSm::Sm90a), 0).map(|_| ())
         };
         assert_eq!(tma_peers_case(3), Ok(()));
