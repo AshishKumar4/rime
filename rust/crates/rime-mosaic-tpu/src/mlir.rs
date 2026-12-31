@@ -434,7 +434,7 @@ fn resolve_view_ssa(
 fn emit_load_shaped_and_cast(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     view: &TensorView,
     ssa: &str,
     memref_ty: &str,
@@ -469,7 +469,7 @@ fn emit_load_shaped_and_cast(
 fn emit_tpu_grid_remap(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     grid: [u32; 3],
     remap: GridRemap,
     raw: [String; 3],
@@ -540,7 +540,7 @@ fn emit_tpu_grid_remap(
 pub(crate) fn emit_tpu_axis_offset(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     view_id: BufferId,
     tm: &ViewTileMap,
     axis: usize,
@@ -621,7 +621,7 @@ pub(crate) fn emit_tpu_axis_offset(
 fn emit_tpu_hbm_offsets(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     view: &TensorView,
     tm: Option<&ViewTileMap>,
     grid_coords: &[String; 3],
@@ -643,7 +643,7 @@ fn emit_tpu_hbm_offsets(
 fn emit_tpu_hbm_slice(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     view: &TensorView,
     base_ssa: &str,
     base_ty: &str,
@@ -668,7 +668,7 @@ fn emit_tpu_hbm_slice(
 pub(crate) fn emit_zero_inactive_lanes(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     vmem_shape: &[u64],
     dtype: ScalarDType,
     vmem_ssa: &str,
@@ -775,7 +775,7 @@ fn squeezed_vmem_dims(hbm_tile_shape: &[u64], vmem_shape: &[u64], hbm_slice_dims
 fn emit_tpu_tail_tree(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     offs: &[String],
     tails: &[TpuAxisTail],
     cur_dims: &mut [u64],
@@ -889,7 +889,7 @@ fn emit_tpu_sync_dma(
 pub(crate) fn emit_tpu_bounded_hbm_load(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     hbm_v: &TensorView,
     hbm_base: &(String, String),
     dst_ssa: &str,
@@ -921,7 +921,7 @@ pub(crate) fn emit_tpu_bounded_hbm_load(
 pub(crate) fn emit_tpu_bounded_hbm_store(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     hbm_v: &TensorView,
     hbm_base: &(String, String),
     src_ssa: &str,
@@ -949,7 +949,7 @@ pub(crate) fn emit_tpu_bounded_hbm_store(
 fn emit_tpu_bounded_radd_rmw(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     hbm_v: &TensorView,
     hbm_base: &(String, String),
     src_ssa: &str,
@@ -1003,7 +1003,7 @@ fn emit_tpu_bounded_radd_rmw(
 fn emit_radd_zero_hbm(
     out: &mut String,
     depth: usize,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     axis: usize,
     dv: &TensorView,
     gshape: &[u64],
@@ -1129,7 +1129,7 @@ fn is_unit_squeeze(src_shape: &[u64], dst_shape: &[u64]) -> bool {
 pub(crate) fn emit_tpu_load_f32_vec(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     v: &TensorView,
     loc: &(String, String),
     tag: &str,
@@ -1152,7 +1152,7 @@ pub(crate) fn emit_tpu_load_f32_vec(
 pub(crate) fn emit_tpu_store_f32_vec(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     v: &TensorView,
     loc: &(String, String),
     mut val_ssa: String,
@@ -1177,7 +1177,7 @@ pub(crate) fn emit_tpu_store_f32_vec(
 fn emit_tpu_rms_norm(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     src_v: &TensorView,
     dst_v: &TensorView,
     weight_v: Option<(&TensorView, &(String, String))>,
@@ -1240,7 +1240,7 @@ fn emit_tpu_rms_norm(
 fn emit_tpu_rms_norm_bwd(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     src_v: &TensorView,
     dst_v: &TensorView,
     x_v: &TensorView,
@@ -1326,7 +1326,7 @@ fn emit_tpu_rms_norm_bwd(
 fn emit_tpu_chunk_decay(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     src_v: &TensorView,
     dst_v: &TensorView,
     g_v: Option<(&TensorView, &(String, String))>,

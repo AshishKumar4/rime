@@ -2844,19 +2844,26 @@ struct BhsdAuxGmemIds {
     q_start: Option<BufferId>,
 }
 
-fn add_bhsd_qkv_gmem_views(
-    cfg: &FlashAttentionConfig,
-    c: &BhsdFlashCommon,
-    views: &mut TileViews,
-    tile_maps: &mut Vec<ViewTileMap>,
-) -> (BufferId, BufferId, BufferId) {
+struct BhsdFlashBuildInit {
+    c: BhsdFlashCommon,
+    views: TileViews,
+    tile_maps: Vec<ViewTileMap>,
+    q_g: BufferId,
+    k_g: BufferId,
+    v_g: BufferId,
+}
+
+fn init_bhsd_flash_build(cfg: &FlashAttentionConfig) -> Result<BhsdFlashBuildInit, TiledProgramError> {
+    let c = cfg.validate_common()?;
+    let mut views = TileViews::default();
+    let mut tile_maps = Vec::new();
     let q_g = views.add(cfg.io_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, false);
     let k_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
     let v_g = views.add(cfg.io_dtype, vec![1, 1, c.tk64, c.d64], &["b", "h", "k", "d"], MemorySpace::Gmem, false);
     tile_maps.push(ViewTileMap { view_id: q_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q, c.d64], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });
     tile_maps.push(ViewTileMap { view_id: k_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
     tile_maps.push(ViewTileMap { view_id: v_g, global_shape: vec![cfg.batch, cfg.num_kv_heads, cfg.seq_kv, c.d64], mappings: bhsd_kv_maps(cfg.batch, cfg.num_kv_heads, c.gqa_group, c.tk64) });
-    (q_g, k_g, v_g)
+    Ok(BhsdFlashBuildInit { c, views, tile_maps, q_g, k_g, v_g })
 }
 
 fn add_bhsd_aux_gmem_views(
@@ -3029,17 +3036,10 @@ fn push_bhsd_kv_copies(
 /// GMEM input order: `[Q, K, V, bias?, mask?, sinks?, q_seg?, kv_seg?, q_start?]`.
 /// GMEM output order: `[O, LSE]`.
 pub fn build_tiled_bhsd_flash_attention_fwd(
-    name: impl Into<String>,
-    cfg: FlashAttentionConfig,
-    stage_space: MemorySpace,
-    block_threads: u32,
-    grid_remap: GridRemap,
+    name: impl Into<String>, cfg: FlashAttentionConfig, stage_space: MemorySpace,
+    block_threads: u32, grid_remap: GridRemap,
 ) -> Result<TiledProgram, TiledProgramError> {
-    let c = cfg.validate_common()?;
-    let mut views = TileViews::default();
-    let mut tile_maps = Vec::new();
-
-    let (q_g, k_g, v_g) = add_bhsd_qkv_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
+    let BhsdFlashBuildInit { c, mut views, mut tile_maps, q_g, k_g, v_g } = init_bhsd_flash_build(&cfg)?;
     let aux_g = add_bhsd_aux_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
 
     let o_g = views.add(cfg.out_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, true);
@@ -3127,17 +3127,10 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
 /// GMEM input order: `[Q, K, V, dO, LSE, bias?, mask?, sinks?, q_seg?, kv_seg?, q_start?]`.
 /// GMEM output order: `[dQ, dK, dV, dBias?, dSinks?]` (all F32).
 pub fn build_tiled_bhsd_flash_attention_bwd(
-    name: impl Into<String>,
-    cfg: FlashAttentionConfig,
-    stage_space: MemorySpace,
-    block_threads: u32,
-    grid_remap: GridRemap,
+    name: impl Into<String>, cfg: FlashAttentionConfig, stage_space: MemorySpace,
+    block_threads: u32, grid_remap: GridRemap,
 ) -> Result<TiledProgram, TiledProgramError> {
-    let c = cfg.validate_common()?;
-    let mut views = TileViews::default();
-    let mut tile_maps = Vec::new();
-
-    let (q_g, k_g, v_g) = add_bhsd_qkv_gmem_views(&cfg, &c, &mut views, &mut tile_maps);
+    let BhsdFlashBuildInit { c, mut views, mut tile_maps, q_g, k_g, v_g } = init_bhsd_flash_build(&cfg)?;
     let do_g = views.add(cfg.io_dtype, vec![1, 1, c.tq64, c.d64], &["b", "h", "q", "d"], MemorySpace::Gmem, false);
     let lse_g = views.add(ScalarDType::F32, vec![1, 1, c.tq64], &["b", "h", "q"], MemorySpace::Gmem, false);
     tile_maps.push(ViewTileMap { view_id: do_g, global_shape: vec![cfg.batch, cfg.num_q_heads, cfg.seq_q, c.d64], mappings: bhsd_q_maps(cfg.batch, cfg.num_q_heads, c.tq64) });

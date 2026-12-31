@@ -44,7 +44,7 @@ pub(crate) struct TpuSoftmaxBwdGradViews<'a> {
 fn emit_global_axis_coords_i32(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     vid: BufferId,
     axis: usize,
@@ -83,7 +83,7 @@ fn emit_global_axis_coords_i32(
 fn emit_q_in_bounds_1d(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     q_bounds_from: Option<(BufferId, usize)>,
     m: u64,
@@ -115,7 +115,7 @@ fn emit_q_in_bounds_1d(
 fn emit_load_row_or_scalar_f32(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     v: &TensorView,
     loc: &(String, String),
     m: u64,
@@ -154,7 +154,7 @@ struct EvaluatedScores {
 fn emit_tpu_attention_logits_and_valid(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     s_f32: &str,
     m: u64,
@@ -407,7 +407,7 @@ fn emit_tpu_attention_logits_and_valid(
 pub(crate) fn emit_tpu_online_softmax(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     src_v: &TensorView,
     dst_v: &TensorView,
@@ -546,7 +546,7 @@ pub(crate) fn emit_tpu_online_softmax(
 pub(crate) fn emit_tpu_flash_softmax_finalize(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     acc_v: &TensorView,
     o_v: &TensorView,
@@ -686,7 +686,7 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
 pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     d_v: &TensorView,
     vis_total_v: &TensorView,
@@ -792,7 +792,7 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
 pub(crate) fn emit_tpu_softmax_bwd(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     src_v: &TensorView,
     dst_v: &TensorView,

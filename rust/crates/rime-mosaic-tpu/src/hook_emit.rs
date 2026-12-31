@@ -203,7 +203,7 @@ pub(crate) fn plan_hook_scratches(
 fn emit_stage_hook_side(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     sv: &TensorView,
     sv_base: &(String, String),
     sv_gshape: &[u64],
@@ -476,7 +476,7 @@ fn emit_stage_hook_side(
 fn emit_load_and_broadcast_side(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     src_ssa: &str,
     src_ty: &str,
     src_shape: &[u64],
@@ -680,7 +680,7 @@ fn emit_load_and_broadcast_side(
 pub(crate) fn emit_tpu_hook_op(
     out: &mut String,
     indent: &str,
-    next_ssa: &mut (impl FnMut(&str) -> String + ?Sized),
+    next_ssa: &mut dyn FnMut(&str) -> String,
     op_idx: usize,
     program_canonical: &str,
     inputs: &[BufferId],
