@@ -886,8 +886,19 @@ fn fused(program: &Program, node: &Node, constants: &HashMap<Value, ScalarConst>
         Op::DynamicSlice => Some(opaque("dynamic-slice")),
         Op::Pad { .. } => Some(opaque("pad")),
         Op::Gather(gather) => {
+            // Keep batched gathers (where an operand dim shares a result axis with `starts`) and
+            // non-monotonic/implicit-rank `starts` opaque so `GatherDims` stays exact for unbatched
+            // StableHLO/HLO gathers.
+            let starts_rank = shape(&node.operands[1]).dims.len();
+            let is_batched = gather
+                .from
+                .iter()
+                .any(|a| a.at.is_some_and(|d| gather.starts.contains(&Some(d))));
             let mapped: Vec<usize> = gather.starts.iter().flatten().copied().collect();
-            if mapped.windows(2).any(|w| w[0] >= w[1]) {
+            if is_batched
+                || gather.starts.len() != starts_rank
+                || mapped.windows(2).any(|w| w[0] >= w[1])
+            {
                 return opaque("gather");
             }
             let mut offset_dims: Vec<usize> = gather.from.iter().filter_map(|a| a.at).collect();

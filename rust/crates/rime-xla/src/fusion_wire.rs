@@ -5273,6 +5273,129 @@ mod tests {
                 assert!(rep_a.attrs.iter().any(|(k, v)| k == "has_initial" && *v == AttrVal::Bool(true)));
                 assert!(rep_a.attrs.iter().any(|(k, v)| k == "output_dtype" && *v == AttrVal::Str("bf16".into())));
                 compile_rep(rep_a);
+
+                // 14c. Negative P0 regressions:
+                //   - `broadcast(valid(idx), dims=[0, 2])` masks features (not routes!) when K == D == 2;
+                //     must NOT match either for broadcast-around-compare or compare-inside-broadcast.
+                //   - `Clamp(0, x, hi)` with unconstrained `hi` (can be `-1` when empty) must NOT pass
+                //     `nonneg_s32`, whereas `Clamp(0, x, const_pos)` DOES pass.
+                {
+                    let (t2, k2, d2) = (4u64, 2u64, 2u64);
+                    let g_kd = GatherDims {
+                        offset_dims: vec![2],
+                        collapsed_slice_dims: vec![0],
+                        start_index_map: vec![0],
+                        index_vector_dim: 2,
+                        slice_sizes: vec![1, d2],
+                    };
+                    for (bcast_dims, compare_inside, expect_match) in [
+                        (vec![0, 2], false, false), // feature-axis mask! must reject
+                        (vec![0, 2], true, false),  // compare-inside feature broadcast! must reject
+                        (vec![0, 1], true, true),   // valid route-axis compare-inside-broadcast
+                    ] {
+                        let mut gm = Graph::default();
+                        let (_, mr) = gm.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::F32, [4, d2])]);
+                        let (_, mi) = gm.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::S32, [t2, k2])]);
+                        let ok_full = if compare_inside {
+                            let (_, ib) = gm.push_node(Op::Broadcast { dims: bcast_dims.clone() }, vec![mi[0]], vec![Shape::new(FusionDtype::S32, [t2, k2, d2])]);
+                            let (_, c0) = gm.push_node(Op::Constant(ScalarConst::I64(0)), vec![], vec![Shape::new(FusionDtype::S32, [t2, k2, d2])]);
+                            let (_, c4) = gm.push_node(Op::Constant(ScalarConst::I64(4)), vec![], vec![Shape::new(FusionDtype::S32, [t2, k2, d2])]);
+                            let (_, ge) = gm.push_node(Op::Compare(CompareOp::Ge), vec![ib[0], c0[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2, d2])]);
+                            let (_, lt) = gm.push_node(Op::Compare(CompareOp::Lt), vec![ib[0], c4[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2, d2])]);
+                            gm.push_node(Op::Binary(BinaryOp::And), vec![ge[0], lt[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2, d2])]).1[0]
+                        } else {
+                            let (_, c0) = gm.push_node(Op::Constant(ScalarConst::I64(0)), vec![], vec![Shape::new(FusionDtype::S32, [t2, k2])]);
+                            let (_, c4) = gm.push_node(Op::Constant(ScalarConst::I64(4)), vec![], vec![Shape::new(FusionDtype::S32, [t2, k2])]);
+                            let (_, ge) = gm.push_node(Op::Compare(CompareOp::Ge), vec![mi[0], c0[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2])]);
+                            let (_, lt) = gm.push_node(Op::Compare(CompareOp::Lt), vec![mi[0], c4[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2])]);
+                            let (_, ok2) = gm.push_node(Op::Binary(BinaryOp::And), vec![ge[0], lt[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2])]);
+                            gm.push_node(Op::Broadcast { dims: bcast_dims.clone() }, vec![ok2[0]], vec![Shape::new(FusionDtype::Pred, [t2, k2, d2])]).1[0]
+                        };
+                        let (_, mg) = gm.push_node(Op::Gather(g_kd.clone()), vec![mr[0], mi[0]], vec![Shape::new(FusionDtype::F32, [t2, k2, d2])]);
+                        let (_, mz) = gm.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [t2, k2, d2])]);
+                        let (_, ms) = gm.push_node(Op::Select, vec![ok_full, mg[0], mz[0]], vec![Shape::new(FusionDtype::F32, [t2, k2, d2])]);
+                        let (_, msum) = gm.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![ms[0]], vec![Shape::new(FusionDtype::F32, [t2, d2])]);
+                        gm.outputs = vec![msum[0]];
+                        let got = rewrite_graph_admitted(&gm, target, &opts).unwrap();
+                        assert_eq!(
+                            !got.replacements.is_empty(),
+                            expect_match,
+                            "bcast_dims={bcast_dims:?} compare_inside={compare_inside}: {got:?}"
+                        );
+                    }
+
+                    // Clamp(0, x, hi): unconstrained `hi` must be rejected; non-negative const `hi` accepted.
+                    for (hi_is_const_pos, expect_match) in [(false, false), (true, true)] {
+                        let mut gc = Graph::default();
+                        let (_, cr) = gc.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                        let (_, cx) = gc.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let (_, chi_p) = gc.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let (_, clo) = gc.push_node(Op::Constant(ScalarConst::I64(0)), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let chi = if hi_is_const_pos {
+                            gc.push_node(Op::Constant(ScalarConst::I64(rows as i64)), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]).1[0]
+                        } else {
+                            chi_p[0]
+                        };
+                        let (_, cl) = gc.push_node(Op::Clamp, vec![clo[0], cx[0], chi], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let (_, cz) = gc.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::Bf16, [1, cols])]);
+                        let (_, ccat) = gc.push_node(Op::Concatenate { dim: 0 }, vec![cr[0], cz[0]], vec![Shape::new(FusionDtype::Bf16, [rows + 1, cols])]);
+                        let (_, cg) = gc.push_node(
+                            Op::Gather(GatherDims {
+                                offset_dims: vec![2],
+                                collapsed_slice_dims: vec![0],
+                                start_index_map: vec![0],
+                                index_vector_dim: 2,
+                                slice_sizes: vec![1, cols],
+                            }),
+                            vec![ccat[0], cl[0]],
+                            vec![Shape::new(FusionDtype::Bf16, [tokens, k, cols])],
+                        );
+                        let (_, cf) = gc.push_node(Op::Convert, vec![cg[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                        let (_, csum) = gc.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![cf[0]], vec![Shape::new(FusionDtype::F32, [tokens, cols])]);
+                        gc.outputs = vec![csum[0]];
+                        let got = rewrite_graph_admitted(&gc, target, &opts).unwrap();
+                        assert_eq!(
+                            !got.replacements.is_empty(),
+                            expect_match,
+                            "Clamp hi_is_const_pos={hi_is_const_pos}: {got:?}"
+                        );
+                    }
+
+                    // Bound-operand producer preservation: `idx_flat [T*K] -> Reshape [T, K]`
+                    // feeding BOTH Gather and Compare must not absorb the Reshape when `final_table`
+                    // stays bound to the reshaped `[T, K]` value.
+                    {
+                        let mut gr = Graph::default();
+                        let (_, rr) = gr.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [rows, cols])]);
+                        let (_, flat_i) = gr.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::S32, [tk])]);
+                        let (rsh_id, rsh_i) = gr.push_node(Op::Reshape, vec![flat_i[0]], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let (_, c0) = gr.push_node(Op::Constant(ScalarConst::I64(0)), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let (_, cn) = gr.push_node(Op::Constant(ScalarConst::I64(rows as i64)), vec![], vec![Shape::new(FusionDtype::S32, [tokens, k])]);
+                        let (_, ge) = gr.push_node(Op::Compare(CompareOp::Ge), vec![rsh_i[0], c0[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k])]);
+                        let (_, lt) = gr.push_node(Op::Compare(CompareOp::Lt), vec![rsh_i[0], cn[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k])]);
+                        let (_, ok) = gr.push_node(Op::Binary(BinaryOp::And), vec![ge[0], lt[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k])]);
+                        let (_, okb) = gr.push_node(Op::Broadcast { dims: vec![0, 1] }, vec![ok[0]], vec![Shape::new(FusionDtype::Pred, [tokens, k, cols])]);
+                        let (_, rg) = gr.push_node(
+                            Op::Gather(GatherDims {
+                                offset_dims: vec![2],
+                                collapsed_slice_dims: vec![0],
+                                start_index_map: vec![0],
+                                index_vector_dim: 2,
+                                slice_sizes: vec![1, cols],
+                            }),
+                            vec![rr[0], rsh_i[0]],
+                            vec![Shape::new(FusionDtype::Bf16, [tokens, k, cols])],
+                        );
+                        let (_, rgf) = gr.push_node(Op::Convert, vec![rg[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                        let (_, rz) = gr.push_node(Op::Constant(ScalarConst::from_f32(0.0)), vec![], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                        let (_, rsel) = gr.push_node(Op::Select, vec![okb[0], rgf[0], rz[0]], vec![Shape::new(FusionDtype::F32, [tokens, k, cols])]);
+                        let (_, rsum) = gr.push_node(Op::Reduce { dims: vec![1], kind: ReduceKind::Sum }, vec![rsel[0]], vec![Shape::new(FusionDtype::F32, [tokens, cols])]);
+                        gr.outputs = vec![rsum[0]];
+                        let p_rsh = rewrite_graph_admitted(&gr, target, &opts).unwrap();
+                        assert_eq!(p_rsh.replacements.len(), 1, "reshaped [T*K]->[T,K] table must commit cleanly: {p_rsh:?}");
+                        assert!(!p_rsh.replacements[0].replaced_nodes.contains(&rsh_id), "bound operand producer must not be absorbed");
+                    }
+                }
             }
         }
     }
