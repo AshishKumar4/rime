@@ -199,13 +199,15 @@ fn rows_and_tile128_base_tsim_probe() {
         eprintln!("=== CASE bquant_mxfp8_bf16_dual_128 sym={} smem={} tpb={} ===", dual_k.symbol, dual_k.smem_bytes, dual_k.threads_per_block);
         stream.run(load(&gpu, &dual_k).launch(&[&x_bf16], &[&codes, &scales, &codes2, &scales2], &[]).unwrap()).unwrap();
 
-        for (lbl, tr) in [("nvfp4_bf16_row_sibling", false), ("nvfp4_bf16_tr_sibling", true)] {
-            let k = emit_block_quantize_ptx_with_facts(
-                BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, transpose: tr, ..base },
-                facts,
-            ).unwrap();
-            eprintln!("=== CASE bquant_{lbl} sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
-            stream.run(load(&gpu, &k).launch(&[&x_bf16], &[&fp4_codes, &fp4_scales], &[fp4_ts]).unwrap()).unwrap();
+        if !matches!(target_sm, TargetSm::Sm90a | TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm89) {
+            for (lbl, tr) in [("nvfp4_bf16_row_sibling", false), ("nvfp4_bf16_tr_sibling", true)] {
+                let k = emit_block_quantize_ptx_with_facts(
+                    BlockQuantizeSpec { format: BlockQuantFormat::NvFp4, transpose: tr, ..base },
+                    facts,
+                ).unwrap();
+                eprintln!("=== CASE bquant_{lbl} sym={} smem={} tpb={} ===", k.symbol, k.smem_bytes, k.threads_per_block);
+                stream.run(load(&gpu, &k).launch(&[&x_bf16], &[&fp4_codes, &fp4_scales], &[fp4_ts]).unwrap()).unwrap();
+            }
         }
     }
 }
