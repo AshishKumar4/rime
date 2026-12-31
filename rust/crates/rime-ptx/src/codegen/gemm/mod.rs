@@ -22610,9 +22610,9 @@ mod tests {
         };
 
         // 1. Dense BF16 2-bank double-buffered TMA epilogue across `n_chunks == 2` (`2x64` at
-        //    N=128 with 5 stages -> 1 CTA/SM `ep_inc_regs = 232`), odd (`3x64` at N=192), and even
-        //    (`4x64` at N=256) chunk counts.
-        for &(m, n, tn, st) in &[(128usize, 128usize, 128u32, 5u32), (128, 192, 192, 2), (130, 256, 256, 2)] {
+        //    N=128 with 5 stages -> 1 CTA/SM `ep_inc_regs = 232`), odd (`3x64` at N=192 with 3
+        //    stages -> 1 CTA/SM `ep_inc_regs = 232`), and even (`4x64` at N=256) chunk counts.
+        for &(m, n, tn, st) in &[(128usize, 128usize, 128u32, 5u32), (128, 192, 192, 3), (130, 256, 256, 2)] {
             let k = 64usize;
             let spec = Stage4GemmSpec {
                 target_sm: TargetSm::Sm103a,
@@ -22648,12 +22648,12 @@ mod tests {
             let kern = emit_stage4_gemm_ptx_hooked(spec, b300, Hooks::default()).unwrap();
             let k_stmts = kern.module.kernels[0].body.stmts().unwrap();
             assert!(
-                distinct_tmem_ld_targets(&k_stmts) >= 4,
+                distinct_tmem_ld_targets(k_stmts) >= 4,
                 "dbuf dense (tn={tn}) must load two 64-col banks (4 distinct x32 targets)",
             );
             if tn == 128 {
                 assert!(
-                    has_overlapped_tmem_ld(&k_stmts) >= 4,
+                    has_overlapped_tmem_ld(k_stmts) >= 4,
                     "n_chunks == 2 must issue both 64-col banks before a single wait::ld",
                 );
             }
@@ -22736,7 +22736,7 @@ mod tests {
         let gmm_k = emit_grouped_gmm_ptx_called(gmm_spec, b300, GroupedCall::default()).unwrap();
         let gmm_stmts = gmm_k.module.kernels[0].body.stmts().unwrap();
         assert!(
-            distinct_tmem_ld_targets(&gmm_stmts) >= 2,
+            distinct_tmem_ld_targets(gmm_stmts) >= 2,
             "8-chunk F32 GroupedGmm must double-buffer across two distinct TMEM load banks",
         );
         let GridDimRule::Fixed(gx_g) = gmm_k.formal_abi.grid_rules[0] else { panic!("fixed grid") };
@@ -22802,7 +22802,7 @@ mod tests {
         let tgmm_k = emit_grouped_tgmm_ptx_called(tgmm_spec, b300, Hooks::default()).unwrap();
         let tgmm_stmts = tgmm_k.module.kernels[0].body.stmts().unwrap();
         assert!(
-            distinct_tmem_ld_targets(&tgmm_stmts) >= 2,
+            distinct_tmem_ld_targets(tgmm_stmts) >= 2,
             "8-chunk F32 GroupedTgmm must double-buffer across two distinct TMEM load banks",
         );
         let GridDimRule::Fixed(gx_t) = tgmm_k.formal_abi.grid_rules[0] else { panic!("fixed grid") };
@@ -22888,7 +22888,7 @@ mod tests {
         .unwrap();
         let sw_stmts = sw_k.module.kernels[0].body.stmts().unwrap();
         assert!(
-            has_overlapped_tmem_ld(&sw_stmts) >= 2,
+            has_overlapped_tmem_ld(sw_stmts) >= 2,
             "SwiGLU must issue gate and up tcgen05.ld back-to-back before one wait::ld",
         );
     }
