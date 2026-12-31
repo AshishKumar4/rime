@@ -8160,6 +8160,8 @@ mod tests {
     add.u32 %r_bar, %r_smem, 64;
     setp.eq.u32 %p0, %r_tid, 0;
     @%p0 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+    fence.proxy.async.shared::cta;
+    fence.mbarrier_init.release.cluster;
     bar.sync 0;
     @!%p0 bra L_LOCAL_SKIP;
     mbarrier.arrive.expect_tx.release.cta.shared::cta.b64 _, [%r_bar], 16;
@@ -8210,6 +8212,8 @@ L_WAIT:
     add.u32 %r_bar, %r_smem, 64;
     setp.eq.u32 %p0, %r_tid, 0;
     @%p0 mbarrier.init.shared::cta.b64 [%r_bar], 1;
+    fence.proxy.async.shared::cta;
+    fence.mbarrier_init.release.cluster;
     barrier.cluster.arrive;
     barrier.cluster.wait;
     mapa.shared::cluster.u32 %r_peer_bar, %r_bar, %r_peer;
