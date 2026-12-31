@@ -351,11 +351,7 @@ impl Stage4AttentionPlan {
             out.push(trailer);
         }
         if let Some(gate) = self.gate {
-            let dt_bits: u8 = match gate.dtype {
-                ReductionIoDType::Bf16 => 0,
-                ReductionIoDType::F16 => 1,
-                ReductionIoDType::F32 => 2,
-            };
+            let dt_bits = crate::stage4_families::encode_gate_dtype_bits(gate.dtype, self.io_dtype);
             out.push(match gate.act {
                 GateAct::Sigmoid => 1,
                 GateAct::Silu => 2,
@@ -422,12 +418,11 @@ impl Stage4AttentionPlan {
         };
         let gate = if trailer & 32 != 0 {
             let v = cur.read_u8()?;
-            let dt_bits = (v >> 5) & 3;
-            if v >> 7 != 0 || !(1..=4).contains(&(v & 15)) || dt_bits > 2 {
+            if v >> 7 != 0 || !(1..=4).contains(&(v & 15)) {
                 return Err(XlaError::Wire(format!("unknown decode gate {v}")));
             }
             let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
-            let dtype = [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32][usize::from(dt_bits)];
+            let dtype = crate::stage4_families::decode_gate_dtype_bits((v >> 5) & 3, io_dtype)?;
             Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: false, scale: cur.read_u32()?, dtype })
         } else {
             None
@@ -2146,5 +2141,59 @@ mod tests {
         assert_eq!(m_dec.io_dtype, ReductionIoDType::Bf16);
         assert_eq!(m_dec.gate.map(|g| g.dtype), Some(ReductionIoDType::F32));
         assert_eq!(compile_one(m_plan.backend_config, m_plan.output_aliases, &merge_f32_gate).launches.len(), 1);
+
+        // Legacy wire compatibility (`dt_bits == 0` decodes to `io_dtype` / Q dtype for F16 & F32, while
+        // distinct dtypes round-trip canonically on both RXA4 and RXF4).
+        for (io_dt, gate_dt) in [
+            (ReductionIoDType::F16, ReductionIoDType::F16),
+            (ReductionIoDType::F32, ReductionIoDType::F32),
+            (ReductionIoDType::F16, ReductionIoDType::F32),
+            (ReductionIoDType::F32, ReductionIoDType::Bf16),
+        ] {
+            let legacy_merge = Stage4AttentionPlan {
+                io_dtype: io_dt,
+                gate: Some(Gate {
+                    act: GateAct::Sigmoid,
+                    per_head: false,
+                    scale: 1.0f32.to_bits(),
+                    keeps_ungated: false,
+                    dtype: gate_dt,
+                }),
+                ..m_dec.clone()
+            };
+            let bytes = legacy_merge.encode().unwrap();
+            let round = Stage4AttentionPlan::decode(&bytes).unwrap();
+            assert_eq!(round, legacy_merge);
+            // Verify `dt_bits == 0` whenever `gate_dt == io_dt` (legacy wire layout).
+            let gate_byte = bytes[bytes.len() - 5];
+            assert_eq!((gate_byte >> 5) & 3 == 0, gate_dt == io_dt);
+        }
+        // RXF4 F16 Q/K/V + F16 gate uses legacy `dt_bits == 0`, while F16 Q/K/V + F32 gate encodes override `3`.
+        let rxf4_f16_req = RegionPlanRequest {
+            operands: vec![
+                tensor(Dtype::F16, &[2, 1, 16, 128], false),
+                tensor(Dtype::F16, &[2, 256, 2, 128], false),
+                tensor(Dtype::F16, &[2, 256, 2, 128], false),
+                tensor(Dtype::S32, &[2], false),
+                tensor(Dtype::F16, &[2, 1, 16, 128], false),
+            ],
+            results: vec![tensor(Dtype::F16, &[2, 1, 16, 128], false), tensor(Dtype::F32, &[2, 16, 1], false)],
+            attrs: vec![
+                ("mask".into(), AttrValue::Str("full".into())),
+                ("scale".into(), AttrValue::F64(0.08838834764831845)),
+                ("gate".into(), AttrValue::Str("sigmoid".into())),
+            ],
+            ..rx_f4_gated
+        };
+        let PlanOutcome::Accepted(f16_plan) = plan_region(&rxf4_f16_req).unwrap() else {
+            panic!("expected RXF4 F16 + F16 gate accepted");
+        };
+        let f16_dec = crate::stage4_families::Stage4FamilyPlan::decode(&f16_plan.backend_config).unwrap();
+        assert_eq!(f16_dec.encode(), f16_plan.backend_config);
+        assert_eq!(
+            (f16_plan.backend_config[f16_plan.backend_config.len() - 5] >> 6) & 3,
+            0,
+            "same-dtype F16 gate must emit legacy dt_bits == 0"
+        );
     }
 }

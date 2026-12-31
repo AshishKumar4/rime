@@ -2840,6 +2840,7 @@ def codegen_emit_attention_ptx(
     packed_heads: int = 1,
     gate: Literal["sigmoid", "silu", "softplus", "softplus2"] | None = None,
     gate_per_head: bool = False,
+    gate_dtype: Literal["bf16", "f16", "f32", "tf32"] | None = None,
     output_scale: float = 1.0,
     keeps_ungated: bool = False,
     query_norm_eps: float | None = None,

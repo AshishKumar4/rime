@@ -872,7 +872,52 @@ fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: 
 /// size and order, whether it writes partials); the splits and packed heads; the gate (its activation, each head's and
 /// kept ungated, and its scale); the query prologue (whether it norms, rotates, rotates first and keeps, the norm's
 /// epsilon and the rotation); the pullback (of which sides, and the rotation).
-fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) {
+/// Canonical 2-bit gate dtype tag shared by `RXA4` and `RXF4`: `0` means the legacy default
+/// (`legacy_dtype`, keeping all pre-existing wire records compatible for BF16/F16/F32), while
+/// `1 = Bf16`, `2 = F16`, `3 = F32` encode an explicit override strictly distinct from `legacy_dtype`.
+pub(crate) const fn encode_gate_dtype_bits(gate_dtype: ReductionIoDType, legacy_dtype: ReductionIoDType) -> u8 {
+    if matches!(
+        (gate_dtype, legacy_dtype),
+        (ReductionIoDType::Bf16, ReductionIoDType::Bf16)
+            | (ReductionIoDType::F16, ReductionIoDType::F16)
+            | (ReductionIoDType::F32, ReductionIoDType::F32)
+    ) {
+        0
+    } else {
+        match gate_dtype {
+            ReductionIoDType::Bf16 => 1,
+            ReductionIoDType::F16 => 2,
+            ReductionIoDType::F32 => 3,
+        }
+    }
+}
+
+pub(crate) fn decode_gate_dtype_bits(dt_bits: u8, legacy_dtype: ReductionIoDType) -> Result<ReductionIoDType, XlaError> {
+    match dt_bits {
+        0 => Ok(legacy_dtype),
+        1..=3 => {
+            let explicit = [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32][usize::from(dt_bits - 1)];
+            if explicit == legacy_dtype {
+                Err(XlaError::Wire(format!(
+                    "non-canonical gate dtype tag {dt_bits} duplicates legacy dtype {legacy_dtype:?}"
+                )))
+            } else {
+                Ok(explicit)
+            }
+        }
+        other => Err(XlaError::Wire(format!("unknown gate dtype tag {other}"))),
+    }
+}
+
+const fn legacy_gate_dtype_for_mma(dtype: MmaDType) -> ReductionIoDType {
+    match dtype {
+        MmaDType::F16 => ReductionIoDType::F16,
+        MmaDType::Tf32 => ReductionIoDType::F32,
+        _ => ReductionIoDType::Bf16,
+    }
+}
+
+fn encode_attention_extensions(out: &mut Vec<u8>, q_dtype: MmaDType, surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) {
     let tiles = kv_splits != 1 || packed_heads != 1;
     out.push(
         u8::from(surface.cache.is_some())
@@ -905,11 +950,7 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
         out.extend_from_slice(&packed_heads.to_le_bytes());
     }
     if let Some(gate) = surface.gate {
-        let dt_bits: u8 = match gate.dtype {
-            ReductionIoDType::Bf16 => 0,
-            ReductionIoDType::F16 => 1,
-            ReductionIoDType::F32 => 2,
-        };
+        let dt_bits = encode_gate_dtype_bits(gate.dtype, legacy_gate_dtype_for_mma(q_dtype));
         out.push(match gate.act {
             GateAct::Sigmoid => 1,
             GateAct::Silu => 2,
@@ -944,7 +985,7 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
 
 /// Decodes what `encode_attention_extensions` encodes into `surface`, and the splits and packed heads: each present only
 /// where it differs from a v4 plan's.
-fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
+fn decode_attention_extensions(cur: &mut PlanCursor<'_>, q_dtype: MmaDType, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let present = cur.read_u8()?;
     if present == 0 {
@@ -984,12 +1025,11 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
     };
     if present & 4 != 0 {
         let v = cur.read_u8()?;
-        let dt_bits = (v >> 6) & 3;
-        if !(1..=4).contains(&(v & 15)) || dt_bits > 2 {
+        if !(1..=4).contains(&(v & 15)) {
             return Err(wire("gate", v));
         }
         let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
-        let dtype = [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32][usize::from(dt_bits)];
+        let dtype = decode_gate_dtype_bits((v >> 6) & 3, legacy_gate_dtype_for_mma(q_dtype))?;
         surface.gate = Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: v & 32 != 0, scale: cur.read_u32()?, dtype });
     }
     let rope = |cur: &mut PlanCursor<'_>| -> Result<Rope, XlaError> {
@@ -1627,7 +1667,7 @@ impl Stage4FamilyPlan {
                     push_u32(&mut out, fill);
                 }
                 if extended {
-                    encode_attention_extensions(&mut out, &surface, kv_splits, packed_heads);
+                    encode_attention_extensions(&mut out, dtype, &surface, kv_splits, packed_heads);
                 }
                 if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
                     push_u32(&mut out, dq_bq);
@@ -1744,7 +1784,7 @@ impl Stage4FamilyPlan {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
                 }
                 let (kv_splits, packed_heads) =
-                    if extended { decode_attention_extensions(&mut cur, &mut surface)? } else { (1, 1) };
+                    if extended { decode_attention_extensions(&mut cur, dtype, &mut surface)? } else { (1, 1) };
                 if batch_on_x && surface.cache.is_none() {
                     return Err(XlaError::Wire(
                         "Attention batch_on_x requires a cache decode surface".into(),
