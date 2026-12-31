@@ -2,14 +2,18 @@
 //! lazy `ContractedDag` cycle-elimination cuts (`#![forbid(unsafe_code)]`).
 //!
 //! Architecture & trust boundary:
-//! - Unified selection seam shared by Stage 5 (`rime-xla` template fusions) and Stage 6
-//!   (`rime-pjrt` general `TileLoop` / register-cached fold clusters alongside template fusions).
-//! - External solvers (`rime_algebra::milp::MilpOracle`, backed by `rime-highs::HighsOracle` in
-//!   production) are treated strictly as untrusted oracles: every returned [`MilpProposal`] is
-//!   independently verified for integrality, exact node-disjointness, atomic-group coherence,
-//!   active lazy cycle-cuts, and exact quotient-DAG acyclicity before acceptance.
-//! - If no oracle is supplied or an untrusted proposal fails verification, a deterministic exact
-//!   connected-component branch-and-bound solver takes over inside the same lazy cycle-cut loop.
+//! - Exposes the shared candidate selection seam (`RegionKind::{Template, TileLoop}`,
+//!   `FusedRegionCandidate`, `select_unified_fusion_regions`) designed for both Stage 5 (`rime-xla`
+//!   template fusions, running the pure-safe exact solver without C++ dependencies) and native
+//!   frontends / Stage 6 (`rime-pjrt` general `TileLoop` clusters alongside template fusions,
+//!   optionally accelerated by `rime-highs::HighsOracle::global()`).
+//! - External solvers (`rime_algebra::milp::MilpOracle`) are treated strictly as untrusted
+//!   oracles: every returned [`MilpProposal`] is independently verified for primal feasibility AND
+//!   certified globally optimal (via exact Weak-Duality LP complementary slackness or seeded exact
+//!   residual branch-and-bound) before acceptance, plus exact quotient-DAG acyclicity.
+//! - If no oracle is supplied or an untrusted proposal is infeasible or suboptimal, a deterministic
+//!   exact iterative branch-and-bound solver with dynamic connected-component decomposition and
+//!   disjoint clique-cover bounds takes over inside the same lazy cycle-cut loop.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
@@ -19,9 +23,6 @@ use crate::ir::{Graph, NodeId, Replacement};
 
 /// Integrality tolerance for decoding untrusted `f64` primal columns from a [`MilpOracle`].
 const PRIMAL_INT_TOL: f64 = 1e-5;
-/// Exact branch-and-bound search node ceiling per connected component when running without an
-/// external MILP oracle (seeded with a verified acyclic greedy incumbent so fallback never stalls).
-const BNB_NODE_BUDGET: usize = 100_000;
 
 /// Kind of candidate fused region competing in the global partitioner.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,11 +95,15 @@ fn candidate_node_cover(graph: &Graph, cand: &FusedRegionCandidate) -> Option<Ve
     Some(set.into_iter().map(NodeId).collect())
 }
 
-/// Precomputed directed data-flow edge list `(producer_node, consumer_node)` over `graph`.
+/// Precomputed directed data-flow graph + topological ranks over `graph`.
 struct GraphEdges {
     n_nodes: usize,
     /// Unique directed edges `(u, v)` (`u != v`) where node `v` consumes a value produced by `u`.
     edges: Vec<(usize, usize)>,
+    /// Out-adjacency list indexed by node ID for fast local convexity checks.
+    out_adj: Vec<Vec<usize>>,
+    /// Topological rank of each node (`u -> v` implies `topo_rank[u] < topo_rank[v]`).
+    topo_rank: Vec<usize>,
 }
 
 impl GraphEdges {
@@ -122,10 +127,72 @@ impl GraphEdges {
                 }
             }
         }
+        let edges: Vec<(usize, usize)> = edge_set.into_iter().collect();
+        let mut out_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        let mut indeg: Vec<u32> = vec![0; n_nodes];
+        for &(u, v) in &edges {
+            out_adj[u].push(v);
+            indeg[v] += 1;
+        }
+        let mut q: VecDeque<usize> = (0..n_nodes).filter(|&i| indeg[i] == 0).collect();
+        let mut topo_rank: Vec<usize> = vec![0; n_nodes];
+        let mut next_rank = 0usize;
+        while let Some(u) = q.pop_front() {
+            topo_rank[u] = next_rank;
+            next_rank += 1;
+            for &w in &out_adj[u] {
+                indeg[w] -= 1;
+                if indeg[w] == 0 {
+                    q.push_back(w);
+                }
+            }
+        }
         Self {
             n_nodes,
-            edges: edge_set.into_iter().collect(),
+            edges,
+            out_adj,
+            topo_rank,
         }
+    }
+
+    /// Fast local convexity check for a single candidate node set `nodes` in `O(|interval|)`:
+    /// a subset `S` of a DAG is non-convex iff there exists a path `u -> w -> ... -> v` with
+    /// `u, v in S`, `w not in S`, and `min_rank(S) < topo_rank(w) < max_rank(S)`.
+    fn is_subset_convex(&self, nodes: &[NodeId]) -> bool {
+        if nodes.len() <= 1 {
+            return true;
+        }
+        let mut min_r = usize::MAX;
+        let mut max_r = 0usize;
+        for &nid in nodes {
+            let r = self.topo_rank[nid.0 as usize];
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+        }
+        if max_r - min_r + 1 == nodes.len() {
+            return true;
+        }
+        let in_set: BTreeSet<usize> = nodes.iter().map(|n| n.0 as usize).collect();
+        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        let mut queue: VecDeque<usize> = VecDeque::new();
+        for &u in &in_set {
+            for &w in &self.out_adj[u] {
+                if !in_set.contains(&w) && self.topo_rank[w] < max_r && visited.insert(w) {
+                    queue.push_back(w);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            for &nxt in &self.out_adj[cur] {
+                if in_set.contains(&nxt) {
+                    return false;
+                }
+                if self.topo_rank[nxt] < max_r && visited.insert(nxt) {
+                    queue.push_back(nxt);
+                }
+            }
+        }
+        true
     }
 }
 
@@ -280,9 +347,9 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
             covered_nodes: cover,
             saved_seconds: candidates[idx].saved_seconds,
         };
-        // Prune non-convex single-region candidates upfront so every variable in the MILP is
-        // individually acyclic and every lazy cut has cardinality >= 2.
-        if check_contraction_acyclic(ge, std::slice::from_ref(&ev), &[0]).is_ok() {
+        // Prune non-convex single-region candidates locally in O(|interval|) so every variable
+        // in the MILP is individually acyclic and every lazy cut has cardinality >= 2.
+        if ge.is_subset_convex(&ev.covered_nodes) {
             vars.push(ev);
         }
     }
@@ -317,11 +384,18 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         if !valid || !total_saved.is_finite() || total_saved <= 0.0 || member_vars.is_empty() {
             continue;
         }
-        // Check that contracting all members of the atomic group simultaneously (each member as
-        // its own super-node, e.g. producer + consumers) is acyclic.
-        let all_members: Vec<usize> = (0..member_vars.len()).collect();
-        if check_contraction_acyclic(ge, &member_vars, &all_members).is_err() {
+        // Check each member locally first, then verify joint multi-member acyclicity.
+        if !member_vars
+            .iter()
+            .all(|mv| ge.is_subset_convex(&mv.covered_nodes))
+        {
             continue;
+        }
+        if member_vars.len() > 1 {
+            let all_members: Vec<usize> = (0..member_vars.len()).collect();
+            if check_contraction_acyclic(ge, &member_vars, &all_members).is_err() {
+                continue;
+            }
         }
         vars.push(EffectiveVar {
             candidate_indices: members,
@@ -464,215 +538,492 @@ fn verify_oracle_proposal(
     Some(chosen)
 }
 
-/// Exact connected-component branch-and-bound solver for Weighted Set Packing + arbitrary no-good
-/// cuts, used both when no [`MilpOracle`] is supplied and as a verified fallback if an untrusted
-/// oracle fails or returns an invalid primal vector.
+/// Splits `active` vertices into connected components over `conflict_adj` and `cuts`.
+fn split_active_components(
+    active: &[usize],
+    cuts: &[(Vec<usize>, usize)],
+    conflict_adj: &[BTreeSet<usize>],
+) -> Vec<(Vec<usize>, Vec<(Vec<usize>, usize)>)> {
+    if active.len() <= 1 {
+        return vec![(active.to_vec(), cuts.to_vec())];
+    }
+    let active_set: BTreeSet<usize> = active.iter().copied().collect();
+    let mut local_cut_adj: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (cut_vars, _) in cuts {
+        for &u in cut_vars {
+            let entry = local_cut_adj.entry(u).or_default();
+            for &v in cut_vars {
+                if u != v {
+                    entry.push(v);
+                }
+            }
+        }
+    }
+    let mut visited: BTreeSet<usize> = BTreeSet::new();
+    let mut comps: Vec<Vec<usize>> = Vec::new();
+    for &start in active {
+        if !visited.insert(start) {
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut q = VecDeque::new();
+        q.push_back(start);
+        while let Some(u) = q.pop_front() {
+            comp.push(u);
+            for &nb in &conflict_adj[u] {
+                if active_set.contains(&nb) && visited.insert(nb) {
+                    q.push_back(nb);
+                }
+            }
+            if let Some(cnbs) = local_cut_adj.get(&u) {
+                for &nb in cnbs {
+                    if active_set.contains(&nb) && visited.insert(nb) {
+                        q.push_back(nb);
+                    }
+                }
+            }
+        }
+        comps.push(comp);
+    }
+    if comps.len() <= 1 {
+        return vec![(active.to_vec(), cuts.to_vec())];
+    }
+    let mut comp_of: HashMap<usize, usize> = HashMap::with_capacity(active.len());
+    for (ci, comp) in comps.iter().enumerate() {
+        for &v in comp {
+            comp_of.insert(v, ci);
+        }
+    }
+    let mut comp_cuts: Vec<Vec<(Vec<usize>, usize)>> = vec![Vec::new(); comps.len()];
+    for cut in cuts {
+        if let Some(&v0) = cut.0.first()
+            && let Some(&ci) = comp_of.get(&v0)
+        {
+            comp_cuts[ci].push(cut.clone());
+        }
+    }
+    comps.into_iter().zip(comp_cuts).collect()
+}
+
+/// Computes a greedy feasible incumbent `(val, sel)` and a sound disjoint clique-cover upper bound
+/// `(safe_ub, exact_clique_match)` on `(active, cuts)`. When `exact_clique_match` is true, every
+/// clique's maximum-weight vertex is selected by `sel`, proving `sel` globally optimal without
+/// floating-point tolerance assumptions.
+fn greedy_and_clique_bound(
+    active: &[usize],
+    cuts: &[(Vec<usize>, usize)],
+    vars: &[EffectiveVar],
+    conflict_adj: &[BTreeSet<usize>],
+) -> ((f64, Vec<usize>), f64, bool) {
+    let mut ordered: Vec<usize> = active.to_vec();
+    ordered.sort_by(|&a, &b| {
+        vars[b]
+            .saved_seconds
+            .total_cmp(&vars[a].saved_seconds)
+            .then_with(|| a.cmp(&b))
+    });
+
+    // Disjoint clique cover (greedy first-fit in descending weight order): each clique's first
+    // element is its exact maximum weight, and at most one vertex from each clique can be chosen.
+    let mut cliques: Vec<Vec<usize>> = Vec::new();
+    let mut raw_ub = 0.0f64;
+    for &v in &ordered {
+        if let Some(clq) = cliques
+            .iter_mut()
+            .find(|c| c.iter().all(|&u| conflict_adj[u].contains(&v)))
+        {
+            clq.push(v);
+        } else {
+            raw_ub += vars[v].saved_seconds;
+            cliques.push(vec![v]);
+        }
+    }
+    // Conservative upward rounding slack ensures IEEE-754 summation order never over-prunes a
+    // strictly better solution.
+    let safe_ub = raw_ub * (1.0 + ((cliques.len() + 2) as f64) * 4.0 * f64::EPSILON);
+
+    // Greedy feasible incumbent in descending weight order respecting both conflicts and cuts.
+    let mut sel: Vec<usize> = Vec::new();
+    let mut sel_set: BTreeSet<usize> = BTreeSet::new();
+    let mut sel_val = 0.0f64;
+    let mut cut_counts = vec![0usize; cuts.len()];
+    for &v in &ordered {
+        if sel_set.iter().any(|&u| conflict_adj[u].contains(&v)) {
+            continue;
+        }
+        let cuts_ok = cuts
+            .iter()
+            .enumerate()
+            .all(|(ci, (cv, lim))| !cv.contains(&v) || cut_counts[ci] + 1 <= *lim);
+        if !cuts_ok {
+            continue;
+        }
+        sel.push(v);
+        sel_set.insert(v);
+        sel_val += vars[v].saved_seconds;
+        for (ci, (cv, _)) in cuts.iter().enumerate() {
+            if cv.contains(&v) {
+                cut_counts[ci] += 1;
+            }
+        }
+    }
+
+    // Structural optimality certificate: if `sel` picks one maximum-weight element from EVERY
+    // clique, no feasible subset can achieve a higher weight (even by 1 ULP).
+    let exact_clique_match = cliques.iter().all(|c| {
+        let max_w = vars[c[0]].saved_seconds;
+        c.iter()
+            .any(|&v| sel_set.contains(&v) && vars[v].saved_seconds.to_bits() == max_w.to_bits())
+    });
+    ((sel_val, sel), safe_ub, exact_clique_match)
+}
+
+/// Propagates fixing `forced_excluded` (and optional `included` vertex) through `active` and
+/// `cuts`, recursively applying unit propagation whenever any cut reaches `limit == 0`.
+fn propagate_assignment(
+    active: &[usize],
+    cuts: &[(Vec<usize>, usize)],
+    included: Option<usize>,
+    excluded_seed: &[usize],
+    conflict_adj: &[BTreeSet<usize>],
+) -> (Vec<usize>, Vec<(Vec<usize>, usize)>) {
+    let mut removed: BTreeSet<usize> = excluded_seed.iter().copied().collect();
+    if let Some(v) = included {
+        removed.insert(v);
+        for &nb in &conflict_adj[v] {
+            removed.insert(nb);
+        }
+    }
+    let mut cur_cuts: Vec<(Vec<usize>, usize)> = Vec::with_capacity(cuts.len());
+    let mut newly_excluded: Vec<usize> = Vec::new();
+
+    for (cv, lim) in cuts {
+        let mut new_lim = *lim;
+        let mut satisfied = false;
+        let mut rem_vars = Vec::with_capacity(cv.len());
+        for &u in cv {
+            if Some(u) == included {
+                if new_lim == 0 {
+                    // Caller never includes a vertex that violates a 0-limit cut.
+                    satisfied = true;
+                    break;
+                }
+                new_lim -= 1;
+            } else if removed.contains(&u) {
+                // Excluding any variable in `sum x <= |C| - 1` satisfies the cut permanently.
+                satisfied = true;
+                break;
+            } else {
+                rem_vars.push(u);
+            }
+        }
+        if satisfied || rem_vars.is_empty() {
+            continue;
+        }
+        if new_lim == 0 {
+            newly_excluded.extend(rem_vars);
+        } else if rem_vars.len() > new_lim {
+            cur_cuts.push((rem_vars, new_lim));
+        }
+    }
+
+    // Iterate unit propagation to fixed point when `new_lim == 0` forces more exclusions.
+    while !newly_excluded.is_empty() {
+        let mut progressed = false;
+        for u in std::mem::take(&mut newly_excluded) {
+            if removed.insert(u) {
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+        let mut next_cuts = Vec::with_capacity(cur_cuts.len());
+        for (cv, lim) in cur_cuts {
+            if cv.iter().any(|u| removed.contains(u)) {
+                continue;
+            }
+            if lim == 0 {
+                newly_excluded.extend(cv);
+            } else if cv.len() > lim {
+                next_cuts.push((cv, lim));
+            }
+        }
+        cur_cuts = next_cuts;
+    }
+
+    let next_active: Vec<usize> = active
+        .iter()
+        .copied()
+        .filter(|v| !removed.contains(v))
+        .collect();
+    (next_active, cur_cuts)
+}
+
+/// Independently certifies optimality of a verified primal binary solution `chosen` using
+/// Weak Duality complementary slackness on untrusted LP row duals (`solve_lp`):
+/// for every `lambda_r = (-row_dual[r]).max(0.0) >= 0`:
+/// 1. Every row `r` with `lambda_r > 0` MUST be tight in exact integer arithmetic (`sum x == b_r`).
+/// 2. Every chosen `v` must satisfy `sum_{r containing v} lambda_r <= w_v` (conservative upward
+///    rounding) and every unchosen `v` must satisfy `sum_{r containing v} lambda_r >= w_v`
+///    (conservative downward rounding), proving `sum w_v x'_v <= sum w_v x_v` for every feasible
+///    `x' in {0, 1}^n` with zero trust in solver-reported objectives or dual bounds.
+fn certify_lp_complementary_slackness(
+    vars: &[EffectiveVar],
+    node_conflicts: &[Vec<usize>],
+    cuts: &[Vec<usize>],
+    chosen: &[usize],
+    row_duals: &[f64],
+) -> bool {
+    let total_rows = node_conflicts.len() + cuts.len();
+    if row_duals.len() != total_rows {
+        return false;
+    }
+    let mut is_chosen = vec![false; vars.len()];
+    for &v in chosen {
+        is_chosen[v] = true;
+    }
+    let mut dual_sum = vec![0.0f64; vars.len()];
+    let mut dual_terms = vec![0usize; vars.len()];
+    for (r_idx, &raw_y) in row_duals.iter().enumerate() {
+        if !raw_y.is_finite() {
+            return false;
+        }
+        let lambda = (-raw_y).max(0.0);
+        if lambda == 0.0 {
+            continue;
+        }
+        let (row_vars, rhs) = if r_idx < node_conflicts.len() {
+            (node_conflicts[r_idx].as_slice(), 1usize)
+        } else {
+            let cut = &cuts[r_idx - node_conflicts.len()];
+            (cut.as_slice(), cut.len().saturating_sub(1))
+        };
+        let lhs = row_vars.iter().filter(|&&v| is_chosen[v]).count();
+        if lhs != rhs {
+            return false;
+        }
+        for &v in row_vars {
+            dual_sum[v] += lambda;
+            dual_terms[v] += 1;
+        }
+    }
+    for (v, ev) in vars.iter().enumerate() {
+        let slack = ((dual_terms[v] + 2) as f64) * 4.0 * f64::EPSILON;
+        if is_chosen[v] {
+            if dual_sum[v] * (1.0 + slack) > ev.saved_seconds {
+                return false;
+            }
+        } else if dual_sum[v] * (1.0 - slack) < ev.saved_seconds {
+            return false;
+        }
+    }
+    true
+}
+
+/// Exact iterative Weighted Set Packing + arbitrary no-good cut solver with dynamic connected-
+/// component decomposition, disjoint clique-cover upper bounds, and unit propagation (zero
+/// recursion, zero node cap, zero epsilon improvement dropping).
 fn solve_exact_bnb(
     vars: &[EffectiveVar],
     node_conflicts: &[Vec<usize>],
     cuts: &[Vec<usize>],
-) -> Vec<usize> {
+    seed: Option<(f64, Vec<usize>)>,
+) -> (f64, Vec<usize>) {
     let n = vars.len();
     if n == 0 {
-        return Vec::new();
+        return (0.0, Vec::new());
     }
 
-    // Build undirected adjacency across node-conflict cliques and cycle cuts to split into
-    // independent connected components.
-    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut conflict_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     for group in node_conflicts {
         for &u in group {
             for &v in group {
                 if u != v {
-                    adj[u].insert(v);
                     conflict_adj[u].insert(v);
                 }
             }
         }
     }
+
+    // Seed initial active vertices, propagating any 1-element forbidden cuts upfront.
+    let mut initial_forbidden: Vec<usize> = Vec::new();
+    let mut initial_cuts: Vec<(Vec<usize>, usize)> = Vec::new();
     for cut in cuts {
-        for &u in cut {
-            for &v in cut {
-                if u != v {
-                    adj[u].insert(v);
-                }
-            }
+        if cut.len() == 1 {
+            initial_forbidden.push(cut[0]);
+        } else if cut.len() >= 2 {
+            initial_cuts.push((cut.clone(), cut.len() - 1));
         }
     }
+    let all_vars: Vec<usize> = (0..n).collect();
+    let (root_active, root_cuts) =
+        propagate_assignment(&all_vars, &initial_cuts, None, &initial_forbidden, &conflict_adj);
 
-    let mut visited = vec![false; n];
-    let mut all_chosen: Vec<usize> = Vec::new();
+    enum Frame {
+        Solve {
+            active: Vec<usize>,
+            cuts: Vec<(Vec<usize>, usize)>,
+            lb: f64,
+        },
+        SumComponents {
+            count: usize,
+        },
+        AddPivotThenExclude {
+            pivot: usize,
+            pivot_w: f64,
+            seed_val: f64,
+            seed_sel: Vec<usize>,
+            active_exc: Vec<usize>,
+            cuts_exc: Vec<(Vec<usize>, usize)>,
+            min_lb: f64,
+        },
+        MaxTwo,
+    }
 
-    for start in 0..n {
-        if visited[start] {
-            continue;
-        }
-        let mut comp: Vec<usize> = Vec::new();
-        let mut q: VecDeque<usize> = VecDeque::new();
-        visited[start] = true;
-        q.push_back(start);
-        while let Some(u) = q.pop_front() {
-            comp.push(u);
-            for &w in &adj[u] {
-                if !visited[w] {
-                    visited[w] = true;
-                    q.push_back(w);
+    let root_lb = seed.as_ref().map_or(0.0, |(v, _)| *v);
+    let mut frames: Vec<Frame> = vec![Frame::Solve {
+        active: root_active,
+        cuts: root_cuts,
+        lb: root_lb,
+    }];
+    let mut results: Vec<(f64, Vec<usize>)> = Vec::new();
+
+    while let Some(frame) = frames.pop() {
+        match frame {
+            Frame::Solve { active, cuts, lb } => {
+                if active.is_empty() {
+                    results.push((0.0, Vec::new()));
+                    continue;
                 }
-            }
-        }
-        if comp.len() == 1 {
-            let v = comp[0];
-            // Single isolated variable unless forbidden by a 1-element cut.
-            let forbidden = cuts.iter().any(|c| c.len() == 1 && c[0] == v);
-            if !forbidden {
-                all_chosen.push(v);
-            }
-            continue;
-        }
+                if active.len() == 1 {
+                    let v = active[0];
+                    results.push((vars[v].saved_seconds, vec![v]));
+                    continue;
+                }
+                let comps = split_active_components(&active, &cuts, &conflict_adj);
+                if comps.len() > 1 {
+                    frames.push(Frame::SumComponents { count: comps.len() });
+                    for (ca, cc) in comps.into_iter().rev() {
+                        frames.push(Frame::Solve {
+                            active: ca,
+                            cuts: cc,
+                            lb: 0.0,
+                        });
+                    }
+                    continue;
+                }
 
-        // Order component variables by descending savings for tight upper-bound pruning.
-        comp.sort_by(|&a, &b| {
-            vars[b]
-                .saved_seconds
-                .total_cmp(&vars[a].saved_seconds)
-                .then_with(|| a.cmp(&b))
-        });
-        let m = comp.len();
-        let mut local_of: HashMap<usize, usize> = HashMap::with_capacity(m);
-        for (li, &gv) in comp.iter().enumerate() {
-            local_of.insert(gv, li);
-        }
-        let local_weights: Vec<f64> = comp.iter().map(|&gv| vars[gv].saved_seconds).collect();
-        let mut suffix_sum = vec![0.0f64; m + 1];
-        for i in (0..m).rev() {
-            suffix_sum[i] = suffix_sum[i + 1] + local_weights[i];
-        }
-        let local_conflicts: Vec<Vec<usize>> = comp
-            .iter()
-            .map(|&gv| {
-                conflict_adj[gv]
+                let ((inc_val, inc_sel), safe_ub, exact_match) =
+                    greedy_and_clique_bound(&active, &cuts, vars, &conflict_adj);
+                if exact_match {
+                    results.push((inc_val, inc_sel));
+                    continue;
+                }
+                if safe_ub < lb {
+                    results.push((0.0, Vec::new()));
+                    continue;
+                }
+                let eff_lb = lb.max(inc_val);
+
+                // Pick highest-degree pivot in the active conflict+cut graph (ties: higher weight,
+                // smaller index) so articulation / hub candidates split the graph immediately.
+                let active_set: BTreeSet<usize> = active.iter().copied().collect();
+                let pivot = *active
                     .iter()
-                    .filter_map(|&nb| local_of.get(&nb).copied())
-                    .collect()
-            })
-            .collect();
-        let local_cuts: Vec<Vec<usize>> = cuts
-            .iter()
-            .filter(|c| !c.is_empty() && local_of.contains_key(&c[0]))
-            .map(|c| c.iter().map(|&gv| local_of[&gv]).collect())
-            .collect();
-        let mut var_cuts: Vec<Vec<usize>> = vec![Vec::new(); m];
-        for (ci, cut) in local_cuts.iter().enumerate() {
-            for &lv in cut {
-                var_cuts[lv].push(ci);
-            }
-        }
-        let cut_limits: Vec<usize> = local_cuts.iter().map(|c| c.len().saturating_sub(1)).collect();
+                    .max_by(|&&a, &&b| {
+                        let deg = |u: usize| {
+                            let cdeg = conflict_adj[u]
+                                .iter()
+                                .filter(|nb| active_set.contains(nb))
+                                .count();
+                            let kdeg = cuts.iter().filter(|(cv, _)| cv.contains(&u)).count();
+                            cdeg + kdeg
+                        };
+                        deg(a)
+                            .cmp(&deg(b))
+                            .then_with(|| vars[a].saved_seconds.total_cmp(&vars[b].saved_seconds))
+                            .then_with(|| b.cmp(&a))
+                    })
+                    .unwrap();
+                let pivot_w = vars[pivot].saved_seconds;
+                let (active_inc, cuts_inc) =
+                    propagate_assignment(&active, &cuts, Some(pivot), &[], &conflict_adj);
+                let (active_exc, cuts_exc) =
+                    propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj);
 
-        // Seed incumbent with greedy descending-savings feasible assignment.
-        let mut best_val = 0.0f64;
-        let mut best_sel: Vec<usize> = Vec::new();
-        {
-            let mut blocked = vec![0u32; m];
-            let mut cut_counts = vec![0usize; local_cuts.len()];
-            for i in 0..m {
-                if blocked[i] == 0
-                    && var_cuts[i]
-                        .iter()
-                        .all(|&ci| cut_counts[ci] + 1 <= cut_limits[ci])
-                {
-                    best_sel.push(i);
-                    best_val += local_weights[i];
-                    for &nb in &local_conflicts[i] {
-                        blocked[nb] += 1;
-                    }
-                    for &ci in &var_cuts[i] {
-                        cut_counts[ci] += 1;
-                    }
+                frames.push(Frame::AddPivotThenExclude {
+                    pivot,
+                    pivot_w,
+                    seed_val: inc_val,
+                    seed_sel: inc_sel,
+                    active_exc,
+                    cuts_exc,
+                    min_lb: eff_lb,
+                });
+                frames.push(Frame::Solve {
+                    active: active_inc,
+                    cuts: cuts_inc,
+                    lb: (eff_lb - pivot_w).max(0.0),
+                });
+            }
+            Frame::SumComponents { count } => {
+                let mut total_val = 0.0f64;
+                let mut total_sel = Vec::new();
+                for _ in 0..count {
+                    let (v, s) = results.pop().unwrap();
+                    total_val += v;
+                    total_sel.extend(s);
+                }
+                results.push((total_val, total_sel));
+            }
+            Frame::AddPivotThenExclude {
+                pivot,
+                pivot_w,
+                seed_val,
+                seed_sel,
+                active_exc,
+                cuts_exc,
+                min_lb,
+            } => {
+                let (sub_val, mut sub_sel) = results.pop().unwrap();
+                let inc_total = sub_val + pivot_w;
+                sub_sel.push(pivot);
+                let (best_so_far_val, best_so_far_sel) = if seed_val > inc_total {
+                    (seed_val, seed_sel)
+                } else {
+                    (inc_total, sub_sel)
+                };
+                results.push((best_so_far_val, best_so_far_sel));
+                let lb_exc = min_lb.max(best_so_far_val);
+                frames.push(Frame::MaxTwo);
+                frames.push(Frame::Solve {
+                    active: active_exc,
+                    cuts: cuts_exc,
+                    lb: lb_exc,
+                });
+            }
+            Frame::MaxTwo => {
+                let (val_exc, sel_exc) = results.pop().unwrap();
+                let (val_inc, sel_inc) = results.pop().unwrap();
+                if val_exc > val_inc {
+                    results.push((val_exc, sel_exc));
+                } else {
+                    results.push((val_inc, sel_inc));
                 }
             }
-        }
-
-        // Exact DFS branch-and-bound.
-        struct BnbCtx<'a> {
-            m: usize,
-            weights: &'a [f64],
-            suffix: &'a [f64],
-            conflicts: &'a [Vec<usize>],
-            var_cuts: &'a [Vec<usize>],
-            cut_limits: &'a [usize],
-            blocked: Vec<u32>,
-            cut_counts: Vec<usize>,
-            cur_sel: Vec<usize>,
-            best_val: f64,
-            best_sel: Vec<usize>,
-            nodes_left: usize,
-        }
-        impl BnbCtx<'_> {
-            fn dfs(&mut self, idx: usize, cur_val: f64) {
-                if self.nodes_left == 0 {
-                    return;
-                }
-                self.nodes_left -= 1;
-                if cur_val + self.suffix[idx] <= self.best_val + 1e-15 {
-                    return;
-                }
-                if idx == self.m {
-                    if cur_val > self.best_val {
-                        self.best_val = cur_val;
-                        self.best_sel.clone_from(&self.cur_sel);
-                    }
-                    return;
-                }
-                // Branch 1: pick `idx` if unblocked by node conflicts and all active cuts.
-                if self.blocked[idx] == 0
-                    && self.var_cuts[idx]
-                        .iter()
-                        .all(|&ci| self.cut_counts[ci] + 1 <= self.cut_limits[ci])
-                {
-                    self.cur_sel.push(idx);
-                    for &nb in &self.conflicts[idx] {
-                        self.blocked[nb] += 1;
-                    }
-                    for &ci in &self.var_cuts[idx] {
-                        self.cut_counts[ci] += 1;
-                    }
-                    self.dfs(idx + 1, cur_val + self.weights[idx]);
-                    for &ci in &self.var_cuts[idx] {
-                        self.cut_counts[ci] -= 1;
-                    }
-                    for &nb in &self.conflicts[idx] {
-                        self.blocked[nb] -= 1;
-                    }
-                    self.cur_sel.pop();
-                }
-                // Branch 2: skip `idx`.
-                self.dfs(idx + 1, cur_val);
-            }
-        }
-        let mut ctx = BnbCtx {
-            m,
-            weights: &local_weights,
-            suffix: &suffix_sum,
-            conflicts: &local_conflicts,
-            var_cuts: &var_cuts,
-            cut_limits: &cut_limits,
-            blocked: vec![0u32; m],
-            cut_counts: vec![0usize; local_cuts.len()],
-            cur_sel: Vec::with_capacity(m),
-            best_val,
-            best_sel,
-            nodes_left: BNB_NODE_BUDGET,
-        };
-        ctx.dfs(0, 0.0);
-        for lv in ctx.best_sel {
-            all_chosen.push(comp[lv]);
         }
     }
 
-    all_chosen.sort_unstable();
-    all_chosen
+    let (mut best_val, mut best) = results.pop().unwrap_or((0.0, Vec::new()));
+    if let Some((sv, ssel)) = seed
+        && sv >= best_val
+    {
+        best_val = sv;
+        best = ssel;
+    }
+    best.sort_unstable();
+    (best_val, best)
 }
 
 /// Solves the global unified fusion region selection problem over `candidates` (combining both
@@ -682,6 +1033,19 @@ fn solve_exact_bnb(
 pub fn select_unified_fusion_regions(
     graph: &Graph,
     candidates: &[FusedRegionCandidate],
+    oracle: Option<&dyn MilpOracle>,
+    solver_options: &[(String, MilpOptionValue)],
+) -> PartitionReport {
+    select_unified_fusion_regions_with_cuts(graph, candidates, &[], oracle, solver_options)
+}
+
+/// Same as [`select_unified_fusion_regions`] with caller-supplied forbidden candidate subsets
+/// (each entry `F` enforces `sum_{c in F} x_c <= |F| - 1`, used to re-solve cleanly if a higher-
+/// level `ContractedDag` value-erasure check rejects a chosen combination).
+pub fn select_unified_fusion_regions_with_cuts(
+    graph: &Graph,
+    candidates: &[FusedRegionCandidate],
+    forbidden_candidate_subsets: &[Vec<usize>],
     oracle: Option<&dyn MilpOracle>,
     solver_options: &[(String, MilpOptionValue)],
 ) -> PartitionReport {
@@ -695,6 +1059,13 @@ pub fn select_unified_fusion_regions(
             cycle_cuts_added: 0,
             used_fallback_exact: false,
         };
+    }
+
+    let mut cand_to_var: HashMap<usize, usize> = HashMap::new();
+    for (v_idx, ev) in vars.iter().enumerate() {
+        for &c_idx in &ev.candidate_indices {
+            cand_to_var.insert(c_idx, v_idx);
+        }
     }
 
     // Build minimal set of node-conflict cliques (only nodes covered by >= 2 effective vars).
@@ -716,6 +1087,26 @@ pub fn select_unified_fusion_regions(
 
     let mut cuts: Vec<Vec<usize>> = Vec::new();
     let mut seen_cuts: BTreeSet<Vec<usize>> = BTreeSet::new();
+    for fsub in forbidden_candidate_subsets {
+        let mut mapped: Vec<usize> = Vec::new();
+        let mut all_present = !fsub.is_empty();
+        for &c_idx in fsub {
+            if let Some(&v_idx) = cand_to_var.get(&c_idx) {
+                mapped.push(v_idx);
+            } else {
+                all_present = false;
+                break;
+            }
+        }
+        if all_present {
+            mapped.sort_unstable();
+            mapped.dedup();
+            if seen_cuts.insert(mapped.clone()) {
+                cuts.push(mapped);
+            }
+        }
+    }
+
     let mut oracle_rounds = 0usize;
     let mut cycle_cuts_added = 0usize;
     let mut used_fallback_exact = oracle.is_none();
@@ -732,14 +1123,45 @@ pub fn select_unified_fusion_regions(
                 .ok()
                 .and_then(|prop| verify_oracle_proposal(&prop, vars.len(), &node_conflicts, &cuts))
             {
-                Some(verified) => verified,
+                Some(verified) => {
+                    let primal_val: f64 = verified.iter().map(|&v| vars[v].saved_seconds).sum();
+                    let lp_certified = milp
+                        .solve_lp(&problem, solver_options)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|lp| {
+                            certify_lp_complementary_slackness(
+                                &vars,
+                                &node_conflicts,
+                                &cuts,
+                                &verified,
+                                &lp.row_duals,
+                            )
+                        });
+                    if lp_certified {
+                        verified
+                    } else {
+                        let (exact_val, exact_sel) = solve_exact_bnb(
+                            &vars,
+                            &node_conflicts,
+                            &cuts,
+                            Some((primal_val, verified.clone())),
+                        );
+                        if exact_val > primal_val {
+                            used_fallback_exact = true;
+                            exact_sel
+                        } else {
+                            verified
+                        }
+                    }
+                }
                 None => {
                     used_fallback_exact = true;
-                    solve_exact_bnb(&vars, &node_conflicts, &cuts)
+                    solve_exact_bnb(&vars, &node_conflicts, &cuts, None).1
                 }
             }
         } else {
-            solve_exact_bnb(&vars, &node_conflicts, &cuts)
+            solve_exact_bnb(&vars, &node_conflicts, &cuts, None).1
         };
 
         match check_selected_candidates_acyclic(&ge, candidates, &vars, &chosen_vars) {
@@ -762,16 +1184,10 @@ pub fn select_unified_fusion_regions(
                 };
             }
             Err(cycle_cut) => {
-                if !seen_cuts.insert(cycle_cut.clone()) {
-                    // Should never happen for a feasible solver; stop safely with empty fallback.
-                    return PartitionReport {
-                        selected: Vec::new(),
-                        total_saved_seconds: 0.0,
-                        oracle_rounds,
-                        cycle_cuts_added,
-                        used_fallback_exact: true,
-                    };
-                }
+                debug_assert!(
+                    seen_cuts.insert(cycle_cut.clone()),
+                    "verified feasible solution violated an already-active cycle cut: {cycle_cut:?}"
+                );
                 cuts.push(cycle_cut);
                 cycle_cuts_added += 1;
             }
@@ -843,8 +1259,8 @@ mod tests {
             },
         ];
 
-        let highs = HighsOracle::new();
-        let rep_highs = select_unified_fusion_regions(&g, &candidates, Some(&highs), &[]);
+        let highs = HighsOracle::global();
+        let rep_highs = select_unified_fusion_regions(&g, &candidates, Some(highs), &[]);
         assert_eq!(rep_highs.selected, vec![1, 2]);
         assert!((rep_highs.total_saved_seconds - 14.0e-6).abs() < 1e-12);
         assert!(!rep_highs.used_fallback_exact);
@@ -870,7 +1286,7 @@ mod tests {
             atomic_group: None,
             replacement: None,
         });
-        let rep_atomic = select_unified_fusion_regions(&g, &grouped, Some(&highs), &[]);
+        let rep_atomic = select_unified_fusion_regions(&g, &grouped, Some(highs), &[]);
         // Candidate 0 ({2,3}, 10.0) + Candidate 3 ({4}, 15.0) = 25.0 beats atomic {1,2} (14.0)
         // and proves candidate 1 is NOT left selected without candidate 2.
         assert_eq!(rep_atomic.selected, vec![0, 3]);
@@ -940,8 +1356,8 @@ mod tests {
             },
         ];
 
-        let highs = HighsOracle::new();
-        let rep = select_unified_fusion_regions(&g, &candidates, Some(&highs), &[]);
+        let highs = HighsOracle::global();
+        let rep = select_unified_fusion_regions(&g, &candidates, Some(highs), &[]);
         assert_eq!(rep.selected, vec![1], "lazy cycle cut must eliminate A+B 2-cycle and keep higher-saving B");
         assert_eq!(rep.cycle_cuts_added, 1);
         assert_eq!(rep.oracle_rounds, 2);
@@ -1003,5 +1419,119 @@ mod tests {
         assert!(rep.used_fallback_exact, "infeasible overlapping oracle witness must be rejected");
         assert_eq!(rep.selected, vec![1]);
         assert!((rep.total_saved_seconds - 11.0e-6).abs() < 1e-12);
+
+        // Feasible-but-suboptimal lie: returns all zeros `[0.0, 0.0]` with false `objective` and
+        // `dual_bound`. Independent optimality verification must reject it and recover `[1]` (11e-6).
+        struct SuboptimalZeroOracle;
+        impl MilpOracle for SuboptimalZeroOracle {
+            fn identity(&self, _: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
+                Ok(MilpSolverIdentity {
+                    solver_name: "subopt",
+                    major: 0,
+                    minor: 0,
+                    patch: 0,
+                    options: vec![],
+                    defaults: vec![],
+                    feasible_slack: 0.0,
+                    checker_version: 1,
+                })
+            }
+            fn solve(&self, p: &MilpProblem, _: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
+                Ok(MilpProposal {
+                    objective: -1e9,
+                    col_values: vec![0.0; p.width],
+                    dual_bound: Some(-1e9),
+                })
+            }
+        }
+        let rep_subopt = select_unified_fusion_regions(&g, &candidates, Some(&SuboptimalZeroOracle), &[]);
+        assert!(
+            rep_subopt.used_fallback_exact,
+            "feasible suboptimal all-zero oracle proposal must be rejected by optimality verification"
+        );
+        assert_eq!(rep_subopt.selected, vec![1]);
+        assert!((rep_subopt.total_saved_seconds - 11.0e-6).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_bnb_solves_hub_connected_40_pair_counterexample_without_cap_or_epsilon() {
+        // Adversarial component counterexample:
+        // - Pair {n1, n2} weight 10 vs singletons {n1} weight 6 and {n2} weight 6 (sum 12 > 10),
+        // - 40 disjoint nodes n3..=n42, each with TWO competing weight-1.0 candidates (one slightly
+        //   higher by 2e-15 on node n3 to test zero epsilon pruning!),
+        // - One whole-chain hub candidate covering all 42 nodes with weight 0.5, joining all 84
+        //   candidates into ONE connected component.
+        // Dynamic component decomposition + clique-cover upper bound + pivot selection must find
+        // the exact global optimum (12 + 40 + 2e-15) instantaneously with zero node cap.
+        let g = make_chain_graph(42);
+        let mut cands: Vec<FusedRegionCandidate> = Vec::with_capacity(84);
+        cands.push(FusedRegionCandidate {
+            id: 0,
+            kind: RegionKind::Template { composite_name: "rime.gemm".into() },
+            nodes: vec![NodeId(1), NodeId(2)],
+            dead_views: vec![],
+            saved_seconds: 10.0,
+            atomic_group: None,
+            replacement: None,
+        });
+        cands.push(FusedRegionCandidate {
+            id: 1,
+            kind: RegionKind::TileLoop,
+            nodes: vec![NodeId(1)],
+            dead_views: vec![],
+            saved_seconds: 6.0,
+            atomic_group: None,
+            replacement: None,
+        });
+        cands.push(FusedRegionCandidate {
+            id: 2,
+            kind: RegionKind::TileLoop,
+            nodes: vec![NodeId(2)],
+            dead_views: vec![],
+            saved_seconds: 6.0,
+            atomic_group: None,
+            replacement: None,
+        });
+        for k in 0..40u32 {
+            let nid = NodeId(3 + k);
+            let bonus = if k == 0 { 2e-15 } else { 0.0 };
+            cands.push(FusedRegionCandidate {
+                id: cands.len(),
+                kind: RegionKind::Template { composite_name: "rime.row_map".into() },
+                nodes: vec![nid],
+                dead_views: vec![],
+                saved_seconds: 1.0,
+                atomic_group: None,
+                replacement: None,
+            });
+            cands.push(FusedRegionCandidate {
+                id: cands.len(),
+                kind: RegionKind::TileLoop,
+                nodes: vec![nid],
+                dead_views: vec![],
+                saved_seconds: 1.0 + bonus,
+                atomic_group: None,
+                replacement: None,
+            });
+        }
+        cands.push(FusedRegionCandidate {
+            id: cands.len(),
+            kind: RegionKind::TileLoop,
+            nodes: (1..=42).map(NodeId).collect(),
+            dead_views: vec![],
+            saved_seconds: 0.5,
+            atomic_group: None,
+            replacement: None,
+        });
+
+        let highs = HighsOracle::global();
+        let rep_highs = select_unified_fusion_regions(&g, &cands, Some(highs), &[]);
+        let rep_bnb = select_unified_fusion_regions(&g, &cands, None, &[]);
+        assert!(rep_bnb.selected.contains(&1) && rep_bnb.selected.contains(&2));
+        assert!(!rep_bnb.selected.contains(&0));
+        assert!(rep_bnb.selected.contains(&4), "must pick 1.0 + 2e-15 over 1.0 without epsilon drop");
+        assert_eq!(rep_bnb.selected.len(), 42);
+        assert!((rep_bnb.total_saved_seconds - 52.0).abs() < 1e-12);
+        assert!((rep_highs.total_saved_seconds - 52.0).abs() < 1e-12);
     }
 }

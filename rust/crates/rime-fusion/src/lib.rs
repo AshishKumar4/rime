@@ -61,10 +61,25 @@ pub fn saved_kernel_dram_seconds(
     (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
 }
 
-/// Estimates CM02 time savings (seconds) of contracting `members` (plus optional `dead_views`)
-/// relative to executing their original nodes unfused: credits eliminated internal-value DRAM
-/// traffic (`(1 + uses) * bytes`) and eliminated compute launches, subtracting newly introduced
-/// inter-member communication buffers inside atomic split groups.
+fn is_zero_cost_view_op(op: &crate::ir::Op) -> bool {
+    matches!(
+        op,
+        crate::ir::Op::Parameter(_)
+            | crate::ir::Op::Constant(_)
+            | crate::ir::Op::Reshape
+            | crate::ir::Op::Bitcast
+            | crate::ir::Op::Broadcast { .. }
+    )
+}
+
+/// Estimates signed CM02 net time savings (seconds) of contracting `members` (plus optional
+/// `dead_views`) relative to executing their original nodes unfused:
+/// - Credits ONLY compute-produced values (skipping zero-cost reshape/bitcast/broadcast views)
+///   that are actually eliminated from DRAM (not graph outputs, not retained in any member's
+///   `Some(val)` result slots, and whose real consumers all lie inside the contracted region).
+/// - Charges retained cross-kernel `Some(val)` result slots emitted by one member and read by
+///   other members (`producer -> consumer` slot incidence) or escaping the region.
+/// - Credits signed launch reduction (`compute_nodes - members.len()`).
 pub fn candidate_saved_seconds(
     graph: &Graph,
     index: &GraphIndex,
@@ -77,57 +92,88 @@ pub fn candidate_saved_seconds(
         region_nodes.extend(rep.replaced_nodes.iter().copied());
     }
     region_nodes.extend(dead_views.iter().copied());
-    let mut compute_nodes: usize = 0;
-    let mut saved_bytes: u64 = 0;
-    for &nid in &region_nodes {
-        let node = graph.node(nid);
-        if !matches!(
-            node.op,
-            crate::ir::Op::Parameter(_)
-                | crate::ir::Op::Constant(_)
-                | crate::ir::Op::Reshape
-                | crate::ir::Op::Bitcast
-                | crate::ir::Op::Broadcast { .. }
-        ) {
-            compute_nodes += 1;
-        }
-        for &rv in &node.results {
-            if index.graph_outputs.contains(&rv) {
-                continue;
-            }
-            let users = &index.users[rv.0 as usize];
-            if !users.is_empty() && users.iter().all(|u| region_nodes.contains(u)) {
-                let bytes = graph.value_shape(rv).byte_size().unwrap_or(0);
-                saved_bytes = saved_bytes
-                    .saturating_add(bytes.saturating_mul((1 + users.len()) as u64));
+
+    // Actual producer/consumer slot incidence for retained `Some(val)` values emitted by members.
+    let mut retained_results: HashSet<ValueId> = HashSet::new();
+    for rep in members {
+        for slot in &rep.results {
+            if let Some(v) = slot.value {
+                retained_results.insert(v);
             }
         }
     }
-    if members.len() > 1 {
-        let consumers = (members.len() - 1) as u64;
-        for rep in members {
-            for slot in &rep.results {
-                if slot.value.is_none() {
-                    let elems = slot
-                        .composite_dims
-                        .iter()
-                        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
-                        .unwrap_or(0);
-                    let slot_bytes = elems.saturating_mul(u64::from(slot.dtype.byte_width()));
-                    saved_bytes = saved_bytes
-                        .saturating_sub(slot_bytes.saturating_mul(1 + consumers));
+    let mut member_operand_reads: HashMap<ValueId, u64> = HashMap::new();
+    for rep in members {
+        for slot in &rep.operands {
+            if let Some(v) = slot.value {
+                *member_operand_reads.entry(v).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut compute_nodes: i64 = 0;
+    let mut unfused_bytes: i128 = 0;
+    let mut fused_bytes: i128 = 0;
+
+    for &nid in &region_nodes {
+        let node = graph.node(nid);
+        if is_zero_cost_view_op(&node.op) {
+            continue;
+        }
+        compute_nodes += 1;
+        for &rv in &node.results {
+            let bytes = i128::from(graph.value_shape(rv).byte_size().unwrap_or(0));
+            if bytes == 0 {
+                continue;
+            }
+            // Walk through zero-cost view users inside `region_nodes` to find true compute users.
+            let mut compute_users: u64 = 0;
+            let mut all_inside = !index.graph_outputs.contains(&rv);
+            let mut stack: Vec<ValueId> = vec![rv];
+            let mut seen_vals: HashSet<ValueId> = HashSet::from([rv]);
+            while let Some(cur_v) = stack.pop() {
+                for &u_nid in &index.users[cur_v.0 as usize] {
+                    if !region_nodes.contains(&u_nid) {
+                        all_inside = false;
+                        continue;
+                    }
+                    let u_node = graph.node(u_nid);
+                    if is_zero_cost_view_op(&u_node.op) {
+                        for &ur in &u_node.results {
+                            if index.graph_outputs.contains(&ur) {
+                                all_inside = false;
+                            } else if seen_vals.insert(ur) {
+                                stack.push(ur);
+                            }
+                        }
+                    } else {
+                        compute_users += 1;
+                    }
+                }
+            }
+            if all_inside && compute_users > 0 && !retained_results.contains(&rv) {
+                unfused_bytes += bytes * i128::from(1 + compute_users);
+            } else if retained_results.contains(&rv) && !index.graph_outputs.contains(&rv) {
+                let internal_reads = member_operand_reads.get(&rv).copied().unwrap_or(0);
+                if internal_reads > 0 {
+                    // Value stays materialized across member kernels: charge its cross-kernel traffic
+                    // beyond any unfused reads already present (or full write+read if newly exposed).
+                    let delta_reads = internal_reads.saturating_sub(compute_users);
+                    if compute_users == 0 {
+                        fused_bytes += bytes * i128::from(1 + internal_reads);
+                    } else if delta_reads > 0 {
+                        fused_bytes += bytes * i128::from(delta_reads);
+                    }
                 }
             }
         }
     }
-    let saved_launches = compute_nodes.saturating_sub(members.len()) as u32;
-    let base = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
-    let tie = 1e-12 * (region_nodes.len() as f64);
-    if base.is_finite() && base >= 0.0 {
-        base + tie
-    } else {
-        tie
-    }
+
+    let net_bytes = unfused_bytes - fused_bytes;
+    let net_launches = compute_nodes - (members.len() as i64);
+    let bw = dram_bytes_per_sec(target);
+    let launch = kernel_launch_seconds(target);
+    (net_bytes as f64) / bw + (net_launches as f64) * launch
 }
 
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
@@ -767,6 +813,21 @@ fn run_single_round(
     let mut payloads: Vec<ProposalPayload> = Vec::new();
     let mut seen_single_keys: HashSet<RepStateKey> = HashSet::new();
 
+    let score_for_milp = |net_saved: f64| -> Option<f64> {
+        if !net_saved.is_finite() {
+            return None;
+        }
+        if net_saved > 0.0 {
+            Some(net_saved)
+        } else if net_saved == 0.0 || !options.use_cost_gate {
+            // Neutral 1-for-1 structural/layout rewrite (or explicit ungated mode): assign a tiny
+            // canonical weight below any real DRAM/launch saving so genuine fusions always win.
+            Some(1e-12)
+        } else {
+            None
+        }
+    };
+
     let push_single = |rep: Replacement,
                        aux_real_vals: Vec<Option<ValueId>>,
                        seen: &mut HashSet<RepStateKey>,
@@ -775,7 +836,10 @@ fn run_single_round(
         if !seen.insert(rep_state_key(&rep)) {
             return;
         }
-        let saved = candidate_saved_seconds(graph, index, target, &[&rep], &[]);
+        let Some(saved) = score_for_milp(candidate_saved_seconds(graph, index, target, &[&rep], &[]))
+        else {
+            return;
+        };
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
@@ -864,10 +928,16 @@ fn run_single_round(
             for d in &grp.deps {
                 all_refs.push(d);
             }
-            let total_saved =
-                candidate_saved_seconds(graph, index, target, &all_refs, &grp.dead_views);
-            let dep_eps = 1e-15f64;
-            let prod_saved = (total_saved - dep_eps * (grp.deps.len() as f64)).max(dep_eps);
+            let Some(total_saved) = score_for_milp(candidate_saved_seconds(
+                graph,
+                index,
+                target,
+                &all_refs,
+                &grp.dead_views,
+            )) else {
+                continue;
+            };
+            let member_share = total_saved / ((1 + grp.deps.len()) as f64);
 
             let pid = candidates.len();
             candidates.push(partition_milp::FusedRegionCandidate {
@@ -877,7 +947,7 @@ fn run_single_round(
                 },
                 nodes: grp.prod.replaced_nodes.clone(),
                 dead_views: grp.dead_views.clone(),
-                saved_seconds: prod_saved,
+                saved_seconds: member_share,
                 atomic_group: Some(g_id),
                 replacement: None,
             });
@@ -894,7 +964,7 @@ fn run_single_round(
                     },
                     nodes: dep.replaced_nodes.clone(),
                     dead_views: Vec::new(),
-                    saved_seconds: dep_eps,
+                    saved_seconds: member_share,
                     atomic_group: Some(g_id),
                     replacement: None,
                 });
@@ -950,54 +1020,94 @@ fn run_single_round(
     }
 
     // 3. Solve global Weighted Set Packing + Lazy Quotient-DAG Cycle Cuts and commit winners.
+    //    If a chosen combination ever fails `ContractedDag`'s value-erasure check, record that
+    //    exact failing subset as a no-good cut, roll back `contracted`, and re-solve cleanly.
     if !candidates.is_empty() {
-        let report =
-            partition_milp::select_unified_fusion_regions(graph, &candidates, oracle, &[]);
-        let mut committed_groups: HashSet<usize> = HashSet::new();
-        for sel_idx in report.selected {
-            match &payloads[sel_idx] {
-                ProposalPayload::GroupMember {
-                    group_idx,
-                    is_producer,
-                } => {
-                    if !*is_producer || !committed_groups.insert(*group_idx) {
-                        continue;
+        let mut extra_cuts: Vec<Vec<usize>> = Vec::new();
+        loop {
+            let report = partition_milp::select_unified_fusion_regions_with_cuts(
+                graph,
+                &candidates,
+                &extra_cuts,
+                oracle,
+                &[],
+            );
+            let mut trial_dag = base_dag_snapshot.clone();
+            let mut committed_sel_indices: Vec<usize> = Vec::new();
+            let mut committed_groups: HashSet<usize> = HashSet::new();
+            let mut failed_sel_idx: Option<usize> = None;
+
+            for &sel_idx in &report.selected {
+                match &payloads[sel_idx] {
+                    ProposalPayload::GroupMember {
+                        group_idx,
+                        is_producer,
+                    } => {
+                        if !*is_producer || !committed_groups.insert(*group_idx) {
+                            continue;
+                        }
+                        let grp = &proposed_groups[*group_idx];
+                        if !commit_split_group_in_dag(
+                            &mut trial_dag,
+                            &grp.deps,
+                            &grp.prod,
+                            &grp.dead_views,
+                        ) {
+                            failed_sel_idx = Some(sel_idx);
+                            break;
+                        }
+                        committed_sel_indices.push(sel_idx);
                     }
-                    let grp = &proposed_groups[*group_idx];
-                    if !commit_split_group_in_dag(
-                        &mut contracted.borrow_mut(),
-                        &grp.deps,
-                        &grp.prod,
-                        &grp.dead_views,
-                    ) {
-                        continue;
+                    ProposalPayload::Single { rep, .. } => {
+                        let Some(check) = trial_dag.check_replacement(graph, index, rep) else {
+                            failed_sel_idx = Some(sel_idx);
+                            break;
+                        };
+                        trial_dag.commit_replacement(graph, rep, check);
+                        committed_sel_indices.push(sel_idx);
                     }
-                    if !grp.dead_views.is_empty() {
-                        dead_views_by_anchor.insert(grp.prod.anchor, grp.dead_views.clone());
-                    }
-                    claimed.extend(grp.prod.replaced_nodes.iter().copied());
-                    claimed.extend(grp.dead_views.iter().copied());
-                    for dep in &grp.deps {
-                        claimed.extend(dep.replaced_nodes.iter().copied());
-                    }
-                    on_group_committed(&grp.deps, &grp.prod);
-                    replacements.push(grp.prod.clone());
-                    replacements.extend(grp.deps.iter().cloned());
-                }
-                ProposalPayload::Single { rep, aux_real_vals } => {
-                    let mut state = contracted.borrow_mut();
-                    let Some(check) = state.check_replacement(graph, index, rep) else {
-                        continue;
-                    };
-                    state.commit_replacement(graph, rep, check);
-                    drop(state);
-                    claimed.extend(rep.replaced_nodes.iter().copied());
-                    if !aux_real_vals.is_empty() {
-                        aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
-                    }
-                    replacements.push(rep.clone());
                 }
             }
+
+            if let Some(fail_idx) = failed_sel_idx {
+                let mut cut = committed_sel_indices;
+                cut.push(fail_idx);
+                cut.sort_unstable();
+                cut.dedup();
+                if extra_cuts.contains(&cut) {
+                    break;
+                }
+                extra_cuts.push(cut);
+                continue;
+            }
+
+            *contracted.borrow_mut() = trial_dag;
+            for sel_idx in committed_sel_indices {
+                match &payloads[sel_idx] {
+                    ProposalPayload::GroupMember { group_idx, .. } => {
+                        let grp = &proposed_groups[*group_idx];
+                        if !grp.dead_views.is_empty() {
+                            dead_views_by_anchor.insert(grp.prod.anchor, grp.dead_views.clone());
+                        }
+                        claimed.extend(grp.prod.replaced_nodes.iter().copied());
+                        claimed.extend(grp.dead_views.iter().copied());
+                        for dep in &grp.deps {
+                            claimed.extend(dep.replaced_nodes.iter().copied());
+                        }
+                        on_group_committed(&grp.deps, &grp.prod);
+                        replacements.push(grp.prod.clone());
+                        replacements.extend(grp.deps.iter().cloned());
+                    }
+                    ProposalPayload::Single { rep, aux_real_vals } => {
+                        claimed.extend(rep.replaced_nodes.iter().copied());
+                        if !aux_real_vals.is_empty() {
+                            aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
+                        }
+                        replacements.push(rep.clone());
+                    }
+                }
+            }
+            break;
         }
     }
 
@@ -4844,8 +4954,8 @@ mod tests {
         g.outputs = vec![dot[0]];
 
         let opts = RewriteOptions { use_cost_gate: true, ..RewriteOptions::default() };
-        let highs = rime_highs::HighsOracle::new();
-        let plan_highs = rewrite_graph_with_oracle(&g, facts, &opts, Some(&highs), |_| true);
+        let highs = rime_highs::HighsOracle::global();
+        let plan_highs = rewrite_graph_with_oracle(&g, facts, &opts, Some(highs), |_| true);
         let plan_bnb = rewrite_graph_with_oracle(&g, facts, &opts, None, |_| true);
         assert_eq!(plan_highs.replacements.len(), plan_bnb.replacements.len());
         assert!(
