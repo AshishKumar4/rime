@@ -471,12 +471,49 @@ fn attention_shape(
 /// them), a backward's output gradient, LSE and its `lse_tail`, `D` and `dQ`'s zeros (but a call of two passes',
 /// `two_passes`), the spans', the bias's, the dropout's seed and places, a quantized call's scales, the initial state's,
 /// and a backward's zeros for the bias's gradients.
-fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> AttentionOperands {
-    let mut count = 2 + usize::from(!surface.values_in_key);
-    // Prefill places the gate right after values; cached decode places it after sinks/carried (before any prologue).
-    if surface.cache.is_none() {
-        count += usize::from(surface.gate.is_some());
+fn decode_operand_flags(
+    surface: &AttentionSurface,
+    direct: bool,
+    (has_page_table, has_sources, has_codes): (bool, bool, bool),
+    (bias_terms, has_band_origin): (usize, bool),
+) -> crate::schema::DecodeOperandFlags {
+    crate::schema::DecodeOperandFlags {
+        is_direct: direct,
+        values_in_key: surface.values_in_key,
+        has_spans: surface.spans.is_some(),
+        span_ids: surface.spans.is_some_and(|s| s.ids),
+        span_bits: surface.spans.is_some_and(|s| s.bits),
+        has_page_table,
+        has_sources,
+        has_codes,
+        bias_terms,
+        has_band_origin,
+        has_sinks: surface.sinks.is_some(),
+        carried_values: surface.carried.map(|c| c.values),
+        has_gate: surface.gate.is_some(),
+        has_query_norm: surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()),
+        has_query_rope: surface.query_prologue.is_some_and(|p| p.rope.is_some()),
     }
+}
+
+fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> AttentionOperands {
+    if let Some(cache) = surface.cache {
+        let decode = crate::schema::DecodeOperandLayout::resolve(decode_operand_flags(
+            surface,
+            !cache.partials,
+            (cache.pages.is_some(), cache.sources, cache.codes.is_some()),
+            (terms, band),
+        ));
+        return AttentionOperands {
+            grads_at: decode.spans_at,
+            delta_o_at: decode.spans_at + 3,
+            spans_at: decode.spans_at,
+            bias_at: decode.bias_at,
+            count: decode.count,
+        };
+    }
+    let mut count = 2 + usize::from(!surface.values_in_key);
+    count += usize::from(surface.gate.is_some());
     let grads_at = count;
     // Output-form delta places `O` right after `dO`, `LSE`, and `lse_tail` (matches `build_attention_formal_abi`).
     let delta_o_at = grads_at + 3;
@@ -487,10 +524,6 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
         // A products-form delta call takes no `O` where `D` would lie.
         count += 3 + usize::from(!(surface.delta && surface.delta_products)) + usize::from(!caller_two_passes(surface));
         count += 2 * usize::from(surface.deterministic && surface.delta);
-    }
-    // A cache's lengths, table or sources and scales follow the spans.
-    if let Some(cache) = surface.cache {
-        count += 1 + usize::from(cache.pages.is_some() || cache.sources) + 2 * usize::from(cache.codes.is_some());
     }
     let spans_at = count;
     if let Some(spans) = surface.spans {
@@ -503,9 +536,6 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     }
     count += usize::from(surface.query_scales) + usize::from(surface.key_scales);
     count += usize::from(surface.sinks.is_some()) + surface.carried.map_or(0, |carried| 2 + usize::from(carried.values));
-    if surface.cache.is_some() {
-        count += usize::from(surface.gate.is_some());
-    }
     count += prologue_operands(surface);
     if surface.bias_grads {
         count += terms;
@@ -3234,10 +3264,14 @@ fn decode_forward_call(
     if let Err(reason) = validate_bshd_head_contract(name, u64::from(surface.heads), 0, q, None) {
         return Ok(Err(reason));
     }
-    // Decode places spans, lengths, table/sources, scales, bias, sinks, carried, and finally the output gate last.
-    let after_values = if surface.values_in_key { 2 } else { 3 };
-    let spans_count = surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits));
-    let table_at = after_values + 1 + spans_count;
+    // Derive every decode operand offset from `schema::DecodeOperandLayout` so schema and both planners stay in lockstep.
+    let op_layout = crate::schema::DecodeOperandLayout::resolve(decode_operand_flags(
+        &surface,
+        direct,
+        (pages.is_some(), sources, codes.is_some()),
+        (bias_terms(bias), bias == Some(BiasForm::Band)),
+    ));
+    let table_at = op_layout.table_at;
     let u32_of = |v: u64| u32::try_from(v).ok().filter(|&v| v > 0);
     let kv_heads_raw = if head_major { k[0] } else { k[2] };
     let capacity_raw = match pages {
@@ -3273,13 +3307,13 @@ fn decode_forward_call(
     let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
     // A gate of each head is one wide (with its own dtype, placed last before any query prologue); the query tables'
     // rows are each batch row's or one; a rotation of 0 channels is the head's.
-    let Some(prologue_at) = req.operands.len().checked_sub(prologue_operands(&surface)) else {
+    if req.operands.len() < op_layout.count && prologue_operands(&surface) > 0 {
         return Ok(Err(format!("{name} takes its query prologue's operands last")));
-    };
+    }
     let gate = match surface.gate {
         None => None,
         Some(gate) => {
-            let Some(gate_op) = prologue_at.checked_sub(1).and_then(|at| req.operands.get(at)) else {
+            let Some(gate_op) = req.operands.get(op_layout.gate_at) else {
                 return Ok(Err(format!("{name} takes its gate operand after sinks and carried state")));
             };
             let Some(gate_dtype) = crate::stage4_bridge::wire_dtype_to_io_dtype(gate_op.dtype) else {
@@ -3288,7 +3322,7 @@ fn decode_forward_call(
             Some(Gate { per_head: value_dim != 1 && gate_op.dims.last() == Some(&1), dtype: gate_dtype, ..gate })
         }
     };
-    let tables_at = prologue_at + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
+    let tables_at = op_layout.prologue_at + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue {
         rope: prologue.rope.map(|rope| Rope {
             rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },
@@ -3297,7 +3331,7 @@ fn decode_forward_call(
         }),
         ..prologue
     });
-    let key_id_heads = match key_id_heads(surface.spans, &req.operands, after_values + spans_count, heads) {
+    let key_id_heads = match key_id_heads(surface.spans, &req.operands, op_layout.spans_end, heads) {
         Ok(axis) => axis,
         Err(reason) => return Ok(Err(reason)),
     };
@@ -3313,11 +3347,10 @@ fn decode_forward_call(
     };
     // The bias's terms and a band's origins, after the table or sources and a cache's scales, as `rime.attention` takes
     // them: of the batch rows, query heads and queries, and the keys a row's cache holds.
-    let terms = bias_terms(bias);
-    let AttentionOperands { bias_at, .. } = operand_layout(&surface, AttentionDirection::Forward, (terms, bias == Some(BiasForm::Band)));
+    let (bias_at, bias_end) = (op_layout.bias_at, op_layout.bias_end);
     let bias = match bias {
         None => None,
-        Some(_) if req.operands.len() < bias_at + terms + usize::from(bias == Some(BiasForm::Band)) => {
+        Some(_) if req.operands.len() < bias_end => {
             return Ok(Err(format!("{name} takes its bias's operands after the table or sources")));
         }
         Some(form) => match bias_of(form, &req.operands[bias_at..], (batch, heads, seq_q, capacity)) {

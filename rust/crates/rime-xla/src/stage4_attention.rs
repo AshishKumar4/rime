@@ -591,7 +591,26 @@ fn build_attention_plan(
             if let Err(reason) = attrs.ensure_empty() {
                 return Ok(Err(reason));
             }
-            let kv_lens_at = 3 + 2 * usize::from(has_spans);
+            let op_layout = crate::schema::DecodeOperandLayout::resolve(
+                crate::schema::DecodeOperandFlags {
+                    is_direct,
+                    values_in_key: false,
+                    has_spans,
+                    span_ids: false,
+                    span_bits: false,
+                    has_page_table: page_size > 0,
+                    has_sources: false,
+                    has_codes: false,
+                    bias_terms: usize::from(has_band_bias),
+                    has_band_origin: has_band_bias,
+                    has_sinks,
+                    carried_values: None,
+                    has_gate: gate_act.is_some(),
+                    has_query_norm: false,
+                    has_query_rope: false,
+                },
+            );
+            let kv_lens_at = op_layout.kv_lens_at;
             if req.operands.len() < kv_lens_at + 1 || (!results_optional && req.results.len() != 2) {
                 return Err(XlaError::InvalidContract {
                     composite: req.composite_name.clone(),
@@ -604,7 +623,9 @@ fn build_attention_plan(
             if req.operands[0].dims.len() != 4
                 || req.operands[1].dims.len() != 4
                 || req.operands[2].dims.len() != 4
-                || (has_spans && (req.operands[3].dims.len() != 2 || req.operands[4].dims.len() != 2))
+                || (has_spans
+                    && (req.operands[op_layout.spans_at].dims.len() != 2
+                        || req.operands[op_layout.spans_at + 1].dims.len() != 2))
                 || req.operands[kv_lens_at].dims.len() != 1
             {
                 return Err(XlaError::InvalidContract {
@@ -634,7 +655,7 @@ fn build_attention_plan(
             let seq_kv_raw = if explicit_seq_kv > 0 {
                 u64::from(explicit_seq_kv)
             } else if page_size > 0 {
-                let pt_at = kv_lens_at + 1;
+                let pt_at = op_layout.table_at;
                 let Some(pt) = req.operands.get(pt_at) else {
                     return Err(XlaError::InvalidContract {
                         composite: req.composite_name.clone(),
@@ -684,15 +705,15 @@ fn build_attention_plan(
             };
 
             let band_bias = if has_band_bias {
-                let bias_at = kv_lens_at + 1 + usize::from(page_size > 0);
-                if req.operands.len() < bias_at + 2 {
+                let (bias_at, bias_end) = (op_layout.bias_at, op_layout.bias_end);
+                if req.operands.len() < bias_end {
                     return Ok(Err(format!(
                         "{}: bias=\"band\" requires values and origins operands at [{bias_at}..]",
                         req.composite_name
                     )));
                 }
                 match crate::stage4_families::parse_band_bias_operands(
-                    &req.operands[bias_at..bias_at + 2],
+                    &req.operands[bias_at..bias_end],
                     (u64::from(batch), u64::from(num_q_heads), u64::from(seq_q)),
                     &req.composite_name,
                 ) {
@@ -704,11 +725,7 @@ fn build_attention_plan(
             };
 
             let gate = if let Some(act) = gate_act {
-                let gate_at = kv_lens_at
-                    + 1
-                    + usize::from(page_size > 0)
-                    + 2 * usize::from(has_band_bias)
-                    + usize::from(has_sinks);
+                let gate_at = op_layout.gate_at;
                 let Some(gate_op) = req.operands.get(gate_at) else {
                     return Ok(Err(format!(
                         "{}: gated direct decode requires gate operand at index {gate_at}",
