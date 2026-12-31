@@ -4880,9 +4880,9 @@ mod tests {
             assert!(k.smem_bytes <= f.max_smem_bytes);
         }
 
-        // The reverse walk keeps the fp32 state in the registers of its products and packs
-        // single-column per-head `g` inside the 1024 B header.
-        assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off) - 1024);
+        // The reverse walk keeps the fp32 state in the registers of its products (leaving
+        // `g_in_header` compaction off when it does not improve CTA/SM residency).
+        assert_eq!(reverse.smem_bytes, current.total_bytes - (current.dh_16_off - current.dh_f32_off));
     }
 
     /// The delta rule's state launch on every family against float64 over the WY launch's own `W` and `U`: two heads
