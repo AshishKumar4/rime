@@ -14,7 +14,7 @@
 use rime_facts::TargetSm;
 use rime_schedule::ir::{ScalarDType, TargetCapabilities};
 use rime_schedule::tile_graph::{
-    GridRemap, RowOutputKind, TileOpAttachment, TiledProgram,
+    GridRemap, RowOutputKind, RowReduceMode, TileOpAttachment, TiledProgram,
     validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::VerifiedReport;
@@ -28,7 +28,9 @@ use crate::codegen::hooks::emit::{
     Run, Site, col_vector_entries, defect, emit_load_col_entry_vec_aligned, emit_side_addr,
     emit_where_preloaded_entries, held_over,
 };
-use crate::codegen::hooks::{Axis, Coordinate, Dtype, Extent, Kind, Program, buffer_dtype, side_specs};
+use crate::codegen::hooks::{
+    Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, buffer_dtype, side_specs,
+};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
@@ -41,8 +43,9 @@ use crate::codegen::rows::hooked::{
 };
 use crate::codegen::rows::plan::{ROW_CONTROL_REGISTERS, RowSpecError};
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_or_aligned_ptr, emit_warp_prefix_reduce_f32,
-    emit_warp_reduce_f32, finalize_planned_row_kernel, plain_row_abi, plan_row_kernel,
+    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_or_aligned_ptr,
+    emit_warp_prefix_reduce_f32, emit_warp_reduce_f32, finalize_planned_row_kernel,
+    io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
 };
 use crate::codegen::rows::row_map::{
     RowMapOut, row_map_price_opts, row_map_smem_bytes, row_map_vec_width_and_regs,
@@ -86,6 +89,16 @@ pub(crate) const fn hook_dtype_to_scalar(dt: Dtype) -> ScalarDType {
     }
 }
 
+/// Converts a `rime-schedule` `ScalarDType` back to `ReductionIoDType` for row kernels.
+const fn scalar_to_io_dtype(dt: ScalarDType) -> Result<ReductionIoDType, RowSpecError> {
+    match dt {
+        ScalarDType::Bf16 => Ok(ReductionIoDType::Bf16),
+        ScalarDType::F16 => Ok(ReductionIoDType::F16),
+        ScalarDType::F32 => Ok(ReductionIoDType::F32),
+        _ => Err(RowSpecError::InvalidChainConfig),
+    }
+}
+
 /// Converts a `RowMapOut` descriptor to its device-agnostic `RowOutputKind`.
 pub(crate) const fn row_map_out_to_kind(out: RowMapOut) -> RowOutputKind {
     match out {
@@ -106,26 +119,96 @@ struct DecodedRowProgram {
     uses_pdl: bool,
 }
 
-fn decode_row_program(
+fn decode_single_elem_op(
     prog: &TiledProgram,
-    facts: NvidiaTargetFacts,
-) -> Result<DecodedRowProgram, RowSpecError> {
+) -> Result<(&[rime_schedule::ir::BufferId], rime_schedule::ir::BufferId), RowSpecError> {
     if prog.schedule.ops.len() != 1
         || prog.grid_remap != GridRemap::Identity
         || prog.schedule.grid != [1, 1, 1]
+        || prog.schedule.block[1] != 1
+        || prog.schedule.block[2] != 1
         || !prog.tile_maps.is_empty()
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
-    let rime_schedule::ir::ScheduleOp::Elementwise {
-        inputs: op_inputs,
-        output: op_output,
-        role: 0,
-        ..
-    } = &prog.schedule.ops[0]
+    let rime_schedule::ir::ScheduleOp::Elementwise { inputs, output, role: 0, .. } =
+        &prog.schedule.ops[0]
     else {
         return Err(RowSpecError::InvalidChainConfig);
     };
+    Ok((inputs.as_slice(), *output))
+}
+
+fn validate_row_min_cta(
+    threads: u32,
+    smem_bytes: u32,
+    min_cta_per_sm: u32,
+    facts: NvidiaTargetFacts,
+) -> Result<u32, RowSpecError> {
+    if min_cta_per_sm == 0 {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    if min_cta_per_sm > facts.resident_blocks
+        || u64::from(threads) * u64::from(min_cta_per_sm) > u64::from(facts.resident_threads)
+    {
+        return Err(RowSpecError::ThreadsExceedHardwareLimit);
+    }
+    match crate::codegen::rows::plan::cta_smem_cap(facts, min_cta_per_sm) {
+        Some(cap) if smem_bytes <= cap => Ok(min_cta_per_sm),
+        _ => Err(RowSpecError::SmemBudgetInsufficient),
+    }
+}
+
+fn count_gmem_views(prog: &TiledProgram) -> usize {
+    prog.schedule
+        .views
+        .iter()
+        .filter(|v| v.space == rime_schedule::ir::MemorySpace::Gmem)
+        .count()
+}
+
+fn check_row_scratch_view(prog: &TiledProgram, want_smem: u32) -> Result<(), RowSpecError> {
+    let non_gmem: Vec<_> = prog
+        .schedule
+        .views
+        .iter()
+        .filter(|v| v.space != rime_schedule::ir::MemorySpace::Gmem)
+        .collect();
+    if want_smem == 0 {
+        return if non_gmem.is_empty() {
+            Ok(())
+        } else {
+            Err(RowSpecError::InvalidChainConfig)
+        };
+    }
+    let [scratch] = non_gmem.as_slice() else {
+        return Err(RowSpecError::InvalidChainConfig);
+    };
+    if scratch.space != rime_schedule::ir::MemorySpace::Smem
+        || scratch.is_output
+        || scratch.dtype != ScalarDType::U32
+        || scratch.shape != [u64::from(want_smem.div_ceil(4))]
+    {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    Ok(())
+}
+
+fn parse_and_validate_row_hook(
+    canonical: &str,
+    lanes: u8,
+    facts: NvidiaTargetFacts,
+) -> Result<Program, RowSpecError> {
+    let prog = Program::parse(canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
+    validate_row_program(&prog, lanes, facts)?;
+    Ok(prog)
+}
+
+fn decode_row_program(
+    prog: &TiledProgram,
+    facts: NvidiaTargetFacts,
+) -> Result<DecodedRowProgram, RowSpecError> {
+    let (op_inputs, op_output) = decode_single_elem_op(prog)?;
     let Some(TileOpAttachment::RowProgram {
         program_canonical,
         outputs: kind_bindings,
@@ -140,19 +223,12 @@ fn decode_row_program(
     if *uses_pdl && !facts.supports_pdl {
         return Err(RowSpecError::PdlUnsupportedOnTarget);
     }
-    let hooks_prog = Program::parse(program_canonical).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    validate_row_program(&hooks_prog, 0, facts)?;
-    let gmem_count = prog
-        .schedule
-        .views
-        .iter()
-        .filter(|v| v.space == rime_schedule::ir::MemorySpace::Gmem)
-        .count();
+    let hooks_prog = parse_and_validate_row_hook(program_canonical, 0, facts)?;
     if hooks_prog.sides().is_empty()
         || kind_bindings.is_empty()
         || op_inputs.len() != hooks_prog.sides().len()
-        || gmem_count != op_inputs.len() + kind_bindings.len()
-        || kind_bindings[0].0 != *op_output
+        || count_gmem_views(prog) != op_inputs.len() + kind_bindings.len()
+        || kind_bindings[0].0 != op_output
     {
         return Err(RowSpecError::InvalidChainConfig);
     }
@@ -224,28 +300,8 @@ fn decode_row_program(
     }
     let warps = threads / 32;
     let want_smem = row_map_smem_bytes(total_rowsums, warps, facts.max_smem_bytes)?;
-    let non_gmem: Vec<_> = prog
-        .schedule
-        .views
-        .iter()
-        .filter(|v| v.space != rime_schedule::ir::MemorySpace::Gmem)
-        .collect();
-    if want_smem == 0 {
-        if !non_gmem.is_empty() {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
-    } else {
-        let [scratch] = non_gmem.as_slice() else {
-            return Err(RowSpecError::InvalidChainConfig);
-        };
-        if scratch.space != rime_schedule::ir::MemorySpace::Smem
-            || scratch.is_output
-            || scratch.dtype != ScalarDType::U32
-            || scratch.shape != [u64::from(want_smem.div_ceil(4))]
-        {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
-    }
+    check_row_scratch_view(prog, want_smem)?;
+    let min_cta_per_sm = validate_row_min_cta(threads, want_smem, *min_cta_per_sm, facts)?;
     let live_regs = ROW_CONTROL_REGISTERS + 16 + u32::try_from(total_rowsums).unwrap_or(255);
     if live_regs > facts.thread_registers {
         return Err(RowSpecError::InvalidChainConfig);
@@ -256,7 +312,7 @@ fn decode_row_program(
         total_rowsums,
         threads,
         warps,
-        min_cta_per_sm: (*min_cta_per_sm).max(1),
+        min_cta_per_sm,
         accurate: *accurate,
         uses_pdl: *uses_pdl,
     })
@@ -429,11 +485,6 @@ fn plan_decoded_row_program(
         }
     };
     let smem_bytes = row_map_smem_bytes(dec.total_rowsums, dec.warps, facts.max_smem_bytes)?;
-    let min_cta_per_sm = if smem_bytes <= facts.max_smem_bytes / 2 {
-        dec.min_cta_per_sm
-    } else {
-        1
-    };
     let mut formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
@@ -448,7 +499,7 @@ fn plan_decoded_row_program(
         facts.target_sm,
         row_program_legalize_dtype(program),
         dec.threads,
-        min_cta_per_sm,
+        dec.min_cta_per_sm,
         dec.uses_pdl,
         facts,
         params,
@@ -496,13 +547,10 @@ fn emit_program_preloaded_entries_row(
     }
 }
 
-/// Verifies `prog` (`RowProgram`) against `rime-schedule` contracts and emits ONE certified,
-/// vectorized `[R, C]` PTX `GeneratedKernel`.
-pub(crate) fn emit_tiled_row_program_kernel(
+fn verify_tiled_row_program(
     prog: &TiledProgram,
-    emitter: Emitter,
     facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+) -> Result<std::borrow::Cow<'_, TiledProgram>, RowSpecError> {
     let target_spec = rime_facts::catalog::target_for_sm(facts.target_sm)
         .map_err(|_| RowSpecError::InvalidChainConfig)?;
     let caps = TargetCapabilities::from_target_spec(&target_spec);
@@ -517,6 +565,98 @@ pub(crate) fn emit_tiled_row_program_kernel(
     )?;
     validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
         .map_err(|_| RowSpecError::InvalidChainConfig)?;
+    Ok(active)
+}
+
+fn push_pack_out_reg_decls(reg_decls: &mut Vec<PtxRegDecl>, slot_dts: &[ReductionIoDType], vlen: u32) {
+    let mut f32_ev: Vec<String> = Vec::new();
+    let mut b32_ho: Vec<String> = Vec::new();
+    for (slot_idx, &dt) in slot_dts.iter().enumerate() {
+        if !matches!(dt, ReductionIoDType::F32) {
+            f32_ev.push(format!("%f_ho_ev{slot_idx}"));
+        }
+        let words = (vlen * dt.element_bytes()) / 4;
+        for w in 0..words {
+            b32_ho.push(format!("%r_ho{slot_idx}_{w}"));
+        }
+    }
+    if !f32_ev.is_empty() {
+        let refs: Vec<&str> = f32_ev.iter().map(String::as_str).collect();
+        reg_decls.push(PtxRegDecl::named(PtxType::F32, &refs));
+    }
+    if !b32_ho.is_empty() {
+        let refs: Vec<&str> = b32_ho.iter().map(String::as_str).collect();
+        reg_decls.push(PtxRegDecl::named(PtxType::B32, &refs));
+    }
+}
+
+struct VecSideHoist<'a> {
+    program: &'a Program,
+    side_refs: &'a [&'a str],
+    vec_entries: &'a [((u8, u16), u32)],
+    reg_prefix: &'a str,
+    vlen: u32,
+    accurate: bool,
+}
+
+fn emit_hoist_vec_side_ptrs(
+    body: &mut Vec<String>,
+    cfg: VecSideHoist<'_>,
+    uses_coff2: &mut bool,
+    uses_coff4: &mut bool,
+) {
+    let site_col0 = Site {
+        lanes: &[],
+        row: "%r_row",
+        col: "0",
+        group: None,
+        rows: "%r_rows",
+        cols: "%r_cols",
+        sides: cfg.side_refs,
+        accurate: cfg.accurate,
+    };
+    for (k, &(entry, _)) in cfg.vec_entries.iter().enumerate() {
+        let eb = cfg.program.sides()[usize::from(entry.0)].dtype.bytes();
+        if eb == 2 {
+            *uses_coff2 = true;
+        } else {
+            *uses_coff4 = true;
+        }
+        emit_side_addr(body, cfg.program, &site_col0, entry);
+        let reg = format!("{}{k}", cfg.reg_prefix);
+        body.push(format!("mov.u64 {reg}, %hkd0;"));
+        emit_or_aligned_ptr(body, "%rd_al", &reg, (cfg.vlen * eb).min(16));
+    }
+}
+
+fn emit_preload_vec_chunk_at_elem(
+    body: &mut Vec<String>,
+    program: &Program,
+    vec_entries: &[((u8, u16), u32)],
+    reg_prefix: &str,
+    vlen: u32,
+    e: u32,
+) {
+    for (k, &(entry, base_slot)) in vec_entries.iter().enumerate() {
+        let dtype = program.sides()[usize::from(entry.0)].dtype;
+        let eb = dtype.bytes();
+        let chunk = (16 / eb).min(vlen);
+        if e.is_multiple_of(chunk) {
+            let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
+            body.push(format!("add.u64 %rd_ptr, {reg_prefix}{k}, {coff};"));
+            emit_load_col_entry_vec_aligned(body, dtype, "%rd_ptr", e * eb, chunk, base_slot);
+        }
+    }
+}
+
+/// Verifies `prog` (`RowProgram`) against `rime-schedule` contracts and emits ONE certified,
+/// vectorized `[R, C]` PTX `GeneratedKernel`.
+pub(crate) fn emit_tiled_row_program_kernel(
+    prog: &TiledProgram,
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let active = verify_tiled_row_program(prog, facts)?;
     emit_verified_row_program_kernel(active.as_ref(), emitter, facts)
 }
 
@@ -586,27 +726,19 @@ fn emit_verified_row_program_kernel(
             .map(|i| format!("%hks{i}"))
             .collect();
         let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
-        let site_col0 = Site {
-            lanes: &[],
-            row: "%r_row",
-            col: "0",
-            group: None,
-            rows: "%r_rows",
-            cols: "%r_cols",
-            sides: &side_refs,
-            accurate: dec.accurate,
-        };
-        for (k, &(entry, _)) in vec_entries.iter().enumerate() {
-            let eb = program.sides()[usize::from(entry.0)].dtype.bytes();
-            if eb == 2 {
-                uses_coff2 = true;
-            } else {
-                uses_coff4 = true;
-            }
-            emit_side_addr(&mut body, program, &site_col0, entry);
-            body.push(format!("mov.u64 %rd_hkvr{k}, %hkd0;"));
-            emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkvr{k}"), (vlen * eb).min(16));
-        }
+        emit_hoist_vec_side_ptrs(
+            &mut body,
+            VecSideHoist {
+                program,
+                side_refs: &side_refs,
+                vec_entries: &vec_entries,
+                reg_prefix: "%rd_hkvr",
+                vlen,
+                accurate: dec.accurate,
+            },
+            &mut uses_coff2,
+            &mut uses_coff4,
+        );
 
         for (out_idx, &out) in outputs.iter().enumerate() {
             let dt = hook_out_io_dtype(out.dtype()).expect("vectorized row program output");
@@ -663,16 +795,7 @@ fn emit_verified_row_program_kernel(
             } else {
                 body.push(format!("add.u32 %r_ce, %r_col, {e};"));
             }
-            for (k, &(entry, base_slot)) in vec_entries.iter().enumerate() {
-                let dtype = program.sides()[usize::from(entry.0)].dtype;
-                let eb = dtype.bytes();
-                let chunk = (16 / eb).min(vlen);
-                if e.is_multiple_of(chunk) {
-                    let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
-                    body.push(format!("add.u64 %rd_ptr, %rd_hkvr{k}, {coff};"));
-                    emit_load_col_entry_vec_aligned(&mut body, dtype, "%rd_ptr", e * eb, chunk, base_slot);
-                }
-            }
+            emit_preload_vec_chunk_at_elem(&mut body, program, &vec_entries, "%rd_hkvr", vlen, e);
             let vsite = RowHookSite::standard(RowHookRole::Cotangent, "%r_ce", dec.accurate);
             let out_regs = emit_program_preloaded_entries_row(
                 &mut body,
@@ -872,25 +995,7 @@ fn emit_verified_row_program_kernel(
         }
         let u64_refs: Vec<&str> = u64_vec.iter().map(String::as_str).collect();
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &u64_refs));
-        let mut f32_ev: Vec<String> = Vec::new();
-        let mut b32_ho: Vec<String> = Vec::new();
-        for (slot_idx, &dt) in slot_dts.iter().enumerate() {
-            if !matches!(dt, ReductionIoDType::F32) {
-                f32_ev.push(format!("%f_ho_ev{slot_idx}"));
-            }
-            let words = (vlen * dt.element_bytes()) / 4;
-            for w in 0..words {
-                b32_ho.push(format!("%r_ho{slot_idx}_{w}"));
-            }
-        }
-        if !f32_ev.is_empty() {
-            let refs: Vec<&str> = f32_ev.iter().map(String::as_str).collect();
-            reg_decls.push(PtxRegDecl::named(PtxType::F32, &refs));
-        }
-        if !b32_ho.is_empty() {
-            let refs: Vec<&str> = b32_ho.iter().map(String::as_str).collect();
-            reg_decls.push(PtxRegDecl::named(PtxType::B32, &refs));
-        }
+        push_pack_out_reg_decls(&mut reg_decls, &slot_dts, vlen);
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_vec"]));
     }
     if total_rowsums > 0 {
@@ -920,8 +1025,819 @@ fn emit_verified_row_program_kernel(
     )
 }
 
-/// Lowers an already-verified `TileOpAttachment::RowProgram` inside `lower_tiled_schedule` into
-/// a standard [`LoweredSchedule`].
+struct DecodedRowReduceProgram {
+    pre_prog: Program,
+    pre_side_args: Vec<usize>,
+    post_prog: Program,
+    post_side_args: Vec<usize>,
+    reduce: RowReduceMode,
+    input_specs: Vec<(ReductionIoDType, bool)>,
+    output_dtypes: Vec<ReductionIoDType>,
+    aux_sources: Vec<(bool, u16)>,
+    threads: u32,
+    warps: u32,
+    min_cta_per_sm: u32,
+    reduce_scratch_bytes: u32,
+    stage_cap_elems: u32,
+    total_smem_bytes: u32,
+    accurate: bool,
+    uses_pdl: bool,
+}
+
+fn decode_row_reduce_program(
+    prog: &TiledProgram,
+    facts: NvidiaTargetFacts,
+) -> Result<DecodedRowReduceProgram, RowSpecError> {
+    let (op_inputs, op_output) = decode_single_elem_op(prog)?;
+    let Some(TileOpAttachment::RowReduceProgram {
+        pre_program,
+        pre_side_views,
+        post_program,
+        post_side_views,
+        reduce,
+        aux_sources,
+        stage_cap_elems,
+        outputs: out_views,
+        accurate,
+        uses_pdl,
+        min_cta_per_sm,
+        ..
+    }) = prog.op_attachments.get(&0)
+    else {
+        return Err(RowSpecError::InvalidChainConfig);
+    };
+    let (pre_prog, post_prog) = if *uses_pdl && !facts.supports_pdl {
+        return Err(RowSpecError::PdlUnsupportedOnTarget);
+    } else {
+        (
+            parse_and_validate_row_hook(pre_program, 0, facts)?,
+            parse_and_validate_row_hook(post_program, 3, facts)?,
+        )
+    };
+    if op_inputs.is_empty()
+        || out_views.is_empty()
+        || out_views[0] != op_output
+        || aux_sources.len() + 1 != out_views.len()
+        || pre_side_views.len() != pre_prog.sides().len()
+        || post_side_views.len() != post_prog.sides().len()
+        || count_gmem_views(prog) != op_inputs.len() + out_views.len()
+    {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    let mut seen_views = std::collections::BTreeSet::new();
+    let mut input_specs = Vec::with_capacity(op_inputs.len());
+    for (idx, &vid) in op_inputs.iter().enumerate() {
+        if !seen_views.insert(vid) {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        let Some(view) = prog.schedule.views.iter().find(|v| v.id == vid) else {
+            return Err(RowSpecError::InvalidChainConfig);
+        };
+        if view.space != rime_schedule::ir::MemorySpace::Gmem || view.is_output {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        let is_1d = match view.shape.len() {
+            1 if idx > 0 => true,
+            2 => false,
+            _ => return Err(RowSpecError::InvalidChainConfig),
+        };
+        input_specs.push((scalar_to_io_dtype(view.dtype)?, is_1d));
+    }
+    if pre_prog.outputs()[0].dtype != Dtype::F32 {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    let map_sides = |side_views: &[rime_schedule::ir::BufferId], hprog: &Program| -> Result<Vec<usize>, RowSpecError> {
+        let mut mapped = Vec::with_capacity(side_views.len());
+        for (&sv, side) in side_views.iter().zip(hprog.sides()) {
+            let arg_idx = op_inputs
+                .iter()
+                .position(|&id| id == sv)
+                .ok_or(RowSpecError::InvalidChainConfig)?;
+            let (io_dt, is_1d) = input_specs[arg_idx];
+            let expected_index = if is_1d { Index::COL } else { Index::ELEMENT };
+            if side.dtype != io_to_hook_dtype(io_dt) || side.index != expected_index {
+                return Err(RowSpecError::InvalidChainConfig);
+            }
+            mapped.push(arg_idx);
+        }
+        Ok(mapped)
+    };
+    let pre_side_args = map_sides(pre_side_views, &pre_prog)?;
+    let post_side_args = map_sides(post_side_views, &post_prog)?;
+
+    let mut output_dtypes = Vec::with_capacity(out_views.len());
+    for (out_idx, &oid) in out_views.iter().enumerate() {
+        if !seen_views.insert(oid) {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        let Some(view) = prog.schedule.views.iter().find(|v| v.id == oid) else {
+            return Err(RowSpecError::InvalidChainConfig);
+        };
+        if view.space != rime_schedule::ir::MemorySpace::Gmem
+            || !view.is_output
+            || view.shape.len() != 2
+        {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        let io_dt = scalar_to_io_dtype(view.dtype)?;
+        let expected_prog_out = if out_idx == 0 {
+            post_prog.outputs()[0].dtype
+        } else {
+            let (is_post, p_idx) = aux_sources[out_idx - 1];
+            let src_prog = if is_post { &post_prog } else { &pre_prog };
+            if p_idx == 0 {
+                return Err(RowSpecError::InvalidChainConfig);
+            }
+            src_prog
+                .outputs()
+                .get(usize::from(p_idx))
+                .ok_or(RowSpecError::InvalidChainConfig)?
+                .dtype
+        };
+        if expected_prog_out != io_to_hook_dtype(io_dt) {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        output_dtypes.push(io_dt);
+    }
+
+    let threads = prog.schedule.block[0];
+    if threads == 0 || !threads.is_multiple_of(32) || threads > facts.max_threads_per_block {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    let warps = threads / 32;
+    let reduce_scratch_bytes = (warps * 8).next_multiple_of(128);
+    let stage_smem_bytes = stage_cap_elems
+        .checked_mul(4)
+        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    let total_smem_bytes = reduce_scratch_bytes
+        .checked_add(stage_smem_bytes)
+        .ok_or(RowSpecError::SmemBudgetInsufficient)?;
+    if total_smem_bytes > facts.max_smem_bytes {
+        return Err(RowSpecError::SmemBudgetInsufficient);
+    }
+    check_row_scratch_view(prog, total_smem_bytes)?;
+    check_param_budget(op_inputs.len() + out_views.len() + 2)?;
+    let min_cta_per_sm = validate_row_min_cta(threads, total_smem_bytes, *min_cta_per_sm, facts)?;
+
+    Ok(DecodedRowReduceProgram {
+        pre_prog,
+        pre_side_args,
+        post_prog,
+        post_side_args,
+        reduce: *reduce,
+        input_specs,
+        output_dtypes,
+        aux_sources: aux_sources.clone(),
+        threads,
+        warps,
+        min_cta_per_sm,
+        reduce_scratch_bytes,
+        stage_cap_elems: *stage_cap_elems,
+        total_smem_bytes,
+        accurate: *accurate,
+        uses_pdl: *uses_pdl,
+    })
+}
+
+fn plan_decoded_row_reduce_program(
+    dec: &DecodedRowReduceProgram,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let d_any = DimConstraint::AnyPos;
+    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
+    let eq_c = DimConstraint::EqArgDim { arg: 0, dim: 1 };
+    let mut params = Vec::with_capacity(dec.input_specs.len() + dec.output_dtypes.len() + 2);
+    let mut param_roles = Vec::with_capacity(params.capacity());
+    let mut scalar_rules = Vec::with_capacity(params.capacity());
+    let mut arg_specs = Vec::with_capacity(dec.input_specs.len());
+    for (idx, &(io_dt, is_1d)) in dec.input_specs.iter().enumerate() {
+        let arg_u8 = u8::try_from(idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
+        params.push(PtxParam { name: format!("p_hook_s{idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceArg(arg_u8));
+        scalar_rules.push(ScalarParamRule::Any);
+        let (rank, dims) = if idx == 0 {
+            (Some(2), [d_any, d_any, d_any, d_any, d_any])
+        } else if is_1d {
+            (Some(1), [eq_c, d_any, d_any, d_any, d_any])
+        } else {
+            (Some(2), [eq_r, eq_c, d_any, d_any, d_any])
+        };
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: dtype_bit(io_to_buffer_dtype(io_dt)),
+            rank,
+            dims,
+            same_dtype_as_arg: None,
+        });
+    }
+    let mut ret_specs = Vec::with_capacity(dec.output_dtypes.len());
+    for (out_idx, &io_dt) in dec.output_dtypes.iter().enumerate() {
+        let ret_u8 = u8::try_from(out_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
+        params.push(PtxParam { name: format!("p_hook_o{out_idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceRet(ret_u8));
+        scalar_rules.push(ScalarParamRule::Any);
+        ret_specs.push(FormalBufferSpec {
+            dtype_mask: dtype_bit(io_to_buffer_dtype(io_dt)),
+            rank: Some(2),
+            dims: [eq_r, eq_c, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+    }
+    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+    scalar_rules.extend([
+        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
+        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+    ]);
+    check_param_budget(params.len())?;
+
+    let formal_abi = plain_row_abi(PlainRowAbi {
+        param_roles,
+        scalar_rules,
+        arg_specs,
+        ret_specs,
+        threads_per_block: dec.threads,
+        grid_rules: [
+            GridDimRule::EqArgDim { arg: 0, dim: 0 },
+            GridDimRule::Fixed(1),
+            GridDimRule::Fixed(1),
+        ],
+        smem_bytes: dec.total_smem_bytes,
+    });
+    plan_row_kernel(
+        facts.target_sm,
+        dec.input_specs[0].0,
+        dec.threads,
+        dec.min_cta_per_sm,
+        dec.uses_pdl,
+        facts,
+        params,
+        formal_abi,
+    )
+}
+
+/// Plans a `TileOpAttachment::RowReduceProgram` without emitting PTX or auditing.
+pub(crate) fn plan_tiled_row_reduce_program(
+    prog: &TiledProgram,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let dec = decode_row_reduce_program(prog, facts)?;
+    plan_decoded_row_reduce_program(&dec, facts)
+}
+
+#[derive(Clone, Copy)]
+struct RowChunkLoop {
+    threads: u32,
+    vlen: u32,
+    uses_coff2: bool,
+    uses_coff4: bool,
+}
+
+/// Walks `[0, cols)` in `vlen`-wide 128-bit chunks (`%rd_c < %rd_vlim`), then finishes
+/// `[%rd_vlim, cols)` in scalar mode: `chunked_scalar = true` keeps exact per-thread chunked
+/// reduction order across alignment (`P1`/`P1B`), while `chunked_scalar = false` uses
+/// warp-coalesced `stride = threads` steps (`P2`, `coalesced-stores` clean).
+fn emit_row_reduce_chunks(
+    body: &mut Vec<String>,
+    tag: &str,
+    cfg: RowChunkLoop,
+    chunked_scalar: bool,
+    mut emit_body: impl FnMut(&mut Vec<String>, usize),
+) {
+    let RowChunkLoop { threads, vlen, uses_coff2, uses_coff4 } = cfg;
+    let chunk_step = u64::from(threads) * u64::from(vlen);
+    body.push(format!("mul.wide.u32 %rd_c, %r_tid, {vlen};"));
+    body.push(format!("L_{tag}_V:"));
+    body.push("setp.ge.u64 %p_done, %rd_c, %rd_vlim;".into());
+    body.push(format!("@%p_done bra L_{tag}_S;"));
+    body.push("cvt.u32.u64 %r_col, %rd_c;".into());
+    if uses_coff2 {
+        body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
+    }
+    if uses_coff4 {
+        body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
+    }
+    emit_body(body, vlen as usize);
+    body.push(format!("add.u64 %rd_c, %rd_c, {chunk_step};"));
+    body.push(format!("bra L_{tag}_V;"));
+    body.push(format!("L_{tag}_S:"));
+    if chunked_scalar {
+        body.push("setp.ge.u64 %p_done, %rd_c, %rd_cols;".into());
+        body.push(format!("@%p_done bra L_{tag}_END;"));
+        body.push("mov.u32 %r_k, 0;".into());
+        body.push(format!("L_{tag}_SK:"));
+        body.push(format!("setp.ge.u32 %p_done, %r_k, {vlen};"));
+        body.push(format!("@%p_done bra L_{tag}_SNEXT;"));
+        body.push("cvt.u64.u32 %rd_k, %r_k;".into());
+        body.push("add.u64 %rd_col, %rd_c, %rd_k;".into());
+        body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols;".into());
+        body.push(format!("@%p_done bra L_{tag}_SNEXT;"));
+        body.push("cvt.u32.u64 %r_col, %rd_col;".into());
+        emit_body(body, 1);
+        body.push("add.u32 %r_k, %r_k, 1;".into());
+        body.push(format!("bra L_{tag}_SK;"));
+        body.push(format!("L_{tag}_SNEXT:"));
+        body.push(format!("add.u64 %rd_c, %rd_c, {chunk_step};"));
+        body.push(format!("bra L_{tag}_S;"));
+    } else {
+        body.push("cvt.u64.u32 %rd_k, %r_tid;".into());
+        body.push("add.u64 %rd_col, %rd_vlim, %rd_k;".into());
+        body.push(format!("L_{tag}_SK:"));
+        body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols;".into());
+        body.push(format!("@%p_done bra L_{tag}_END;"));
+        body.push("cvt.u32.u64 %r_col, %rd_col;".into());
+        emit_body(body, 1);
+        body.push(format!("add.u64 %rd_col, %rd_col, {threads};"));
+        body.push(format!("bra L_{tag}_SK;"));
+    }
+    body.push(format!("L_{tag}_END:"));
+}
+
+fn emit_smem_stage_f32_io(body: &mut Vec<String>, lanes: usize, store: bool) {
+    let col_reg = if lanes == 1 { "%rd_col" } else { "%rd_c" };
+    body.push(format!("cvt.u32.u64 %r_soff, {col_reg};"));
+    body.push("shl.b32 %r_soff, %r_soff, 2;".into());
+    body.push("add.u32 %r_saddr, %r_st_base, %r_soff;".into());
+    let transfer = |body: &mut Vec<String>, ty: &str, regs: &str| {
+        if store {
+            body.push(format!("st.shared.{ty} [%r_saddr], {regs};"));
+        } else {
+            body.push(format!("ld.shared.{ty} {regs}, [%r_saddr];"));
+        }
+    };
+    if lanes == 1 {
+        transfer(body, "f32", "%f_v0");
+    } else {
+        transfer(body, "v4.f32", "{%f_v0, %f_v1, %f_v2, %f_v3}");
+        if lanes == 8 {
+            body.push("add.u32 %r_saddr, %r_saddr, 16;".into());
+            transfer(body, "v4.f32", "{%f_v4, %f_v5, %f_v6, %f_v7}");
+        }
+    }
+}
+
+/// Verifies `prog` (`RowReduceProgram`) against `rime-schedule` contracts and emits ONE certified,
+/// vectorized multi-pass `[R, C]` PTX `GeneratedKernel`.
+pub(crate) fn emit_tiled_row_reduce_program_kernel(
+    prog: &TiledProgram,
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let active = verify_tiled_row_program(prog, facts)?;
+    emit_verified_row_reduce_program_kernel(active.as_ref(), emitter, facts)
+}
+
+fn emit_verified_row_reduce_program_kernel(
+    prog: &TiledProgram,
+    emitter: Emitter,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let dec = decode_row_reduce_program(prog, facts)?;
+    let planned = plan_decoded_row_reduce_program(&dec, facts)?;
+    let threads = dec.threads;
+    let warps = dec.warps;
+    let vlen = 16 / dec.input_specs[0].0.element_bytes();
+    let ex2 = if dec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
+    let stage_off = dec.reduce_scratch_bytes;
+    let stage_cap_elems = dec.stage_cap_elems;
+
+    let pre_side_regs: Vec<String> = dec.pre_side_args.iter().map(|i| format!("%hks{i}")).collect();
+    let pre_side_refs: Vec<&str> = pre_side_regs.iter().map(String::as_str).collect();
+    let post_side_regs: Vec<String> = dec.post_side_args.iter().map(|i| format!("%hks{i}")).collect();
+    let post_side_refs: Vec<&str> = post_side_regs.iter().map(String::as_str).collect();
+
+    let pre_vec_entries = col_vector_entries(&dec.pre_prog, vlen);
+    let post_vec_entries = col_vector_entries(&dec.post_prog, vlen);
+    let pre_held = held_over(&dec.pre_prog, Run { along: Coordinate::Col, length: 0 });
+    let has_pre_held = pre_held.iter().any(|&h| h);
+
+    // Output slot mapping: `0` -> primary `p_hook_o0` (always from `post_prog` output 0),
+    // `1 + aux_i` -> `p_hook_o{1 + aux_i}` from `(is_post, prog_out_idx)`.
+    let pre_aux_outs: Vec<(usize, usize, ReductionIoDType)> = dec
+        .aux_sources
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(is_post, p_idx))| {
+            (!is_post).then_some((1 + i, usize::from(p_idx), dec.output_dtypes[1 + i]))
+        })
+        .collect();
+    let mut post_outs: Vec<(usize, usize, ReductionIoDType)> = vec![(0, 0, dec.output_dtypes[0])];
+    for (i, &(is_post, p_idx)) in dec.aux_sources.iter().enumerate() {
+        if is_post {
+            post_outs.push((1 + i, usize::from(p_idx), dec.output_dtypes[1 + i]));
+        }
+    }
+    let post_reads_pre = dec
+        .post_prog
+        .nodes()
+        .iter()
+        .any(|n| matches!(*n, Node::Lane(1)));
+    let need_pre_in_p2 = post_reads_pre
+        || !matches!(dec.reduce, RowReduceMode::Sum | RowReduceMode::Max | RowReduceMode::Mean);
+    let need_stage = stage_cap_elems > 0
+        && (need_pre_in_p2 || matches!(dec.reduce, RowReduceMode::LayerNorm { .. } | RowReduceMode::Softmax));
+
+    let mut body = Vec::with_capacity(384);
+    body.push("// Unified TiledProgram multi-pass row-reduction program (cute::schedule::rows)".into());
+    if dec.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    emit_load_side_ptrs(&mut body, dec.input_specs.len(), RowHookRole::Cotangent);
+    emit_load_output_ptrs(&mut body, dec.output_dtypes.len());
+    body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
+    body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
+    body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
+    body.push("mov.u32 %r_tid, %tid.x; and.b32 %r_lane, %r_tid, 31; shr.u32 %r_warp, %r_tid, 5;".into());
+    body.push("cvt.u64.u32 %rd_cols, %r_cols; mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
+
+    let mut uses_coff2 = false;
+    let mut uses_coff4 = false;
+    body.push("mov.u64 %rd_al, 0;".into());
+    emit_hoist_vec_side_ptrs(
+        &mut body,
+        VecSideHoist {
+            program: &dec.pre_prog,
+            side_refs: &pre_side_refs,
+            vec_entries: &pre_vec_entries,
+            reg_prefix: "%rd_pre_vr",
+            vlen,
+            accurate: dec.accurate,
+        },
+        &mut uses_coff2,
+        &mut uses_coff4,
+    );
+    emit_hoist_vec_side_ptrs(
+        &mut body,
+        VecSideHoist {
+            program: &dec.post_prog,
+            side_refs: &post_side_refs,
+            vec_entries: &post_vec_entries,
+            reg_prefix: "%rd_post_vr",
+            vlen,
+            accurate: dec.accurate,
+        },
+        &mut uses_coff2,
+        &mut uses_coff4,
+    );
+    for (out_idx, &dt) in dec.output_dtypes.iter().enumerate() {
+        let eb = dt.element_bytes();
+        if eb == 2 {
+            uses_coff2 = true;
+        } else {
+            uses_coff4 = true;
+        }
+        body.push(format!(
+            "mul.lo.u64 %rd_tmp, %rd_row_el, {eb}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
+        ));
+        emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), (vlen * eb).min(16));
+    }
+    body.push("and.b64 %rd_al, %rd_al, 15; setp.eq.u64 %p_vec, %rd_al, 0;".into());
+    let vec_shift = vlen.trailing_zeros();
+    body.push(format!("shr.u64 %rd_vlim, %rd_cols, {vec_shift}; shl.b64 %rd_vlim, %rd_vlim, {vec_shift};"));
+    body.push("@!%p_vec mov.u64 %rd_vlim, 0;".into());
+    body.push("mov.u64 %rd_smem, smem_row; cvt.u32.u64 %r_smem_base, %rd_smem;".into());
+    if need_stage {
+        body.push(format!("setp.le.u32 %p_staged, %r_cols, {stage_cap_elems};"));
+        body.push(format!("add.u32 %r_st_base, %r_smem_base, {stage_off};"));
+    }
+
+    let run_prog = |body: &mut Vec<String>,
+                    program: &Program,
+                    sides: &[&str],
+                    lanes: &[&str],
+                    col_reg: &str,
+                    wanted: &dyn Fn(usize) -> bool,
+                    preloaded: &[((u8, u16), u32)],
+                    elem_idx: u32|
+     -> Vec<String> {
+        let site = Site {
+            lanes,
+            row: "%r_row",
+            col: col_reg,
+            group: None,
+            rows: "%r_rows",
+            cols: "%r_cols",
+            sides,
+            accurate: dec.accurate,
+        };
+        match emit_where_preloaded_entries(body, program, &site, wanted, preloaded, elem_idx) {
+            Ok(outs) => outs,
+            Err(err) => {
+                defect(body, &err.to_string());
+                Vec::new()
+            }
+        }
+    };
+
+    if has_pre_held {
+        run_prog(&mut body, &dec.pre_prog, &pre_side_refs, &[], "0", &|i| pre_held[i], &[], 0);
+    }
+
+    let emit_col_elem_idx = |body: &mut Vec<String>, e: u32| {
+        if e == 0 {
+            body.push("mov.u32 %r_ce, %r_col;".into());
+        } else {
+            body.push(format!("add.u32 %r_ce, %r_col, {e};"));
+        }
+    };
+    let emit_store_vec_outs = |body: &mut Vec<String>, outs: &[(usize, usize, ReductionIoDType)]| {
+        for &(out_idx, _, dt) in outs {
+            let coff = if dt.element_bytes() == 2 { "%rd_coff2" } else { "%rd_coff4" };
+            body.push(format!("add.u64 %rd_ptr, %rd_hkor{out_idx}, {coff};"));
+            emit_vec_store_b32(body, "%rd_ptr", &format!("%r_ho{out_idx}_"), vlen, dt);
+        }
+    };
+    let emit_inv_std = |body: &mut Vec<String>, sum_reg: &str, eps_bits: u32| {
+        body.push(format!("mul.f32 %f_nrm, {sum_reg}, %f_inv_cols;"));
+        body.push(format!("add.f32 %f_nrm, %f_nrm, 0f{eps_bits:08x};"));
+        if dec.accurate {
+            body.push("sqrt.rn.f32 %f_nrm, %f_nrm;".into());
+            body.push("div.rn.f32 %f_inv_std, 0f3f800000, %f_nrm;".into());
+        } else {
+            body.push("rsqrt.approx.ftz.f32 %f_inv_std, %f_nrm;".into());
+        }
+    };
+
+    let emit_store_scalar_outs = |body: &mut Vec<String>, targets: &[(usize, usize, ReductionIoDType)], outs: &[String]| {
+        for &(out_idx, p_idx, dt) in targets {
+            emit_store_row_output(
+                body,
+                out_idx,
+                &outs[p_idx],
+                io_to_hook_dtype(dt),
+                "%r_row",
+                "%r_col",
+                "%r_cols",
+            );
+        }
+    };
+    let chunk_cfg = RowChunkLoop { threads, vlen, uses_coff2, uses_coff4 };
+
+    let emit_eval_pre = |body: &mut Vec<String>, lanes: usize, write_aux: bool, use_held: bool| {
+        let wanted_held = |i: usize| !pre_held[i];
+        let wanted_all = |_: usize| true;
+        let wanted: &dyn Fn(usize) -> bool = if use_held { &wanted_held } else { &wanted_all };
+        if lanes == 1 {
+            let outs = run_prog(body, &dec.pre_prog, &pre_side_refs, &[], "%r_col", wanted, &[], 0);
+            body.push(format!("mov.f32 %f_v0, {};", outs[0]));
+            if write_aux {
+                emit_store_scalar_outs(body, &pre_aux_outs, &outs);
+            }
+        } else {
+            for e in 0..vlen {
+                emit_col_elem_idx(body, e);
+                emit_preload_vec_chunk_at_elem(body, &dec.pre_prog, &pre_vec_entries, "%rd_pre_vr", vlen, e);
+                let outs = run_prog(
+                    body,
+                    &dec.pre_prog,
+                    &pre_side_refs,
+                    &[],
+                    "%r_ce",
+                    wanted,
+                    &pre_vec_entries,
+                    e,
+                );
+                body.push(format!("mov.f32 %f_v{e}, {};", outs[0]));
+                if write_aux {
+                    for &(out_idx, p_idx, dt) in &pre_aux_outs {
+                        emit_pack_hook_out_elem(body, out_idx, dt, e, &outs[p_idx]);
+                    }
+                }
+            }
+            if write_aux {
+                emit_store_vec_outs(body, &pre_aux_outs);
+            }
+        }
+    };
+
+    // Pass 1: evaluate `pre_program` (+ write pre-aux once) + optionally stage FP32 + reduce.
+    let init_acc = match dec.reduce {
+        RowReduceMode::Max | RowReduceMode::Softmax => "0fff800000",
+        _ => "0f00000000",
+    };
+    body.push(format!("mov.f32 %f_acc, {init_acc};"));
+    emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
+        let ltag = if lanes == 1 { "S" } else { "V" };
+        emit_eval_pre(body, lanes, true, true);
+        if need_stage {
+            body.push(format!("@!%p_staged bra L_P1_NOST_{ltag};"));
+            emit_smem_stage_f32_io(body, lanes, true);
+            body.push(format!("L_P1_NOST_{ltag}:"));
+        }
+        for e in 0..lanes {
+            match dec.reduce {
+                RowReduceMode::Sum | RowReduceMode::Mean | RowReduceMode::LayerNorm { .. } => {
+                    body.push(format!("add.f32 %f_acc, %f_acc, %f_v{e};"));
+                }
+                RowReduceMode::Max | RowReduceMode::Softmax => {
+                    body.push(format!("max.f32 %f_acc, %f_acc, %f_v{e};"));
+                }
+                RowReduceMode::RmsNorm { .. } => {
+                    body.push(format!("fma.rn.f32 %f_acc, %f_v{e}, %f_v{e}, %f_acc;"));
+                }
+            }
+        }
+    });
+
+    let red_op = match dec.reduce {
+        RowReduceMode::Max | RowReduceMode::Softmax => ReduceOp::Max,
+        _ => ReduceOp::Sum,
+    };
+    emit_block_reduce_f32(&mut body, "%f_acc", "%f_red0", red_op, warps, 0, "ch_r0");
+    body.push("cvt.rn.f32.u32 %f_cols, %r_cols;".into());
+    if dec.accurate {
+        body.push("div.rn.f32 %f_inv_cols, 0f3f800000, %f_cols;".into());
+    } else {
+        body.push("rcp.approx.ftz.f32 %f_inv_cols, %f_cols;".into());
+    }
+
+    let emit_load_staged_or_reload = |body: &mut Vec<String>, pass_tag: &str, lanes: usize, use_held: bool| {
+        if !need_stage {
+            emit_eval_pre(body, lanes, false, use_held);
+            return;
+        }
+        let ltag = if lanes == 1 { "S" } else { "V" };
+        body.push(format!("@!%p_staged bra L_{pass_tag}_RELOAD_{ltag};"));
+        emit_smem_stage_f32_io(body, lanes, false);
+        body.push(format!("bra L_{pass_tag}_USE_{ltag};"));
+        body.push(format!("L_{pass_tag}_RELOAD_{ltag}:"));
+        emit_eval_pre(body, lanes, false, use_held);
+        body.push(format!("L_{pass_tag}_USE_{ltag}:"));
+    };
+
+    match dec.reduce {
+        RowReduceMode::Mean => {
+            body.push("mul.f32 %f_red0, %f_red0, %f_inv_cols;".into());
+        }
+        RowReduceMode::RmsNorm { eps_bits } => emit_inv_std(&mut body, "%f_red0", eps_bits),
+        RowReduceMode::LayerNorm { eps_bits } => {
+            body.push("mul.f32 %f_mean, %f_red0, %f_inv_cols;".into());
+            body.push("mov.f32 %f_acc, 0f00000000;".into());
+            emit_row_reduce_chunks(&mut body, "P1B", chunk_cfg, true, |body, lanes| {
+                emit_load_staged_or_reload(body, "P1B", lanes, true);
+                for e in 0..lanes {
+                    body.push(format!("sub.f32 %f_nrm, %f_v{e}, %f_mean;"));
+                    body.push("fma.rn.f32 %f_acc, %f_nrm, %f_nrm, %f_acc;".into());
+                }
+            });
+            emit_block_reduce_f32(&mut body, "%f_acc", "%f_var", ReduceOp::Sum, warps, 0, "ch_v");
+            emit_inv_std(&mut body, "%f_var", eps_bits);
+        }
+        RowReduceMode::Softmax => {
+            body.push("mov.f32 %f_acc, 0f00000000;".into());
+            emit_row_reduce_chunks(&mut body, "P1B", chunk_cfg, true, |body, lanes| {
+                emit_load_staged_or_reload(body, "P1B", lanes, true);
+                for e in 0..lanes {
+                    body.push(format!("sub.f32 %f_nrm, %f_v{e}, %f_red0;"));
+                    body.push("mul.f32 %f_nrm, %f_nrm, 0f3fb8aa3b;".into());
+                    body.push(format!("{ex2} %f_nrm, %f_nrm;"));
+                    body.push("add.f32 %f_acc, %f_acc, %f_nrm;".into());
+                }
+            });
+            emit_block_reduce_f32(&mut body, "%f_acc", "%f_sum", ReduceOp::Sum, warps, 0, "ch_s");
+            if dec.accurate {
+                body.push("div.rn.f32 %f_inv_std, 0f3f800000, %f_sum;".into());
+            } else {
+                body.push("rcp.approx.ftz.f32 %f_inv_std, %f_sum;".into());
+            }
+        }
+        RowReduceMode::Sum | RowReduceMode::Max => {}
+    }
+
+    // Pass 2: compute normalized/reduced value + run `post_program` + store primary & post-aux.
+    let emit_normed_elem = |body: &mut Vec<String>, vreg: &str| match dec.reduce {
+        RowReduceMode::Sum | RowReduceMode::Max | RowReduceMode::Mean => {
+            body.push("mov.f32 %f_nrm, %f_red0;".into());
+        }
+        RowReduceMode::RmsNorm { .. } => {
+            body.push(format!("mul.f32 %f_nrm, {vreg}, %f_inv_std;"));
+        }
+        RowReduceMode::LayerNorm { .. } => {
+            body.push(format!("sub.f32 %f_nrm, {vreg}, %f_mean;"));
+            body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
+        }
+        RowReduceMode::Softmax => {
+            body.push(format!("sub.f32 %f_nrm, {vreg}, %f_red0;"));
+            body.push("mul.f32 %f_nrm, %f_nrm, 0f3fb8aa3b;".into());
+            body.push(format!("{ex2} %f_nrm, %f_nrm;"));
+            body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
+        }
+    };
+    emit_row_reduce_chunks(&mut body, "P2", chunk_cfg, false, |body, lanes| {
+        if need_pre_in_p2 {
+            emit_load_staged_or_reload(body, "P2", lanes, false);
+        }
+        if lanes == 1 {
+            let vreg = if need_pre_in_p2 { "%f_v0" } else { "%f_red0" };
+            emit_normed_elem(body, vreg);
+            let outs = run_prog(
+                body,
+                &dec.post_prog,
+                &post_side_refs,
+                &["%f_nrm", vreg, "%f_red0"],
+                "%r_col",
+                &|_| true,
+                &[],
+                0,
+            );
+            emit_store_scalar_outs(body, &post_outs, &outs);
+        } else {
+            for e in 0..vlen {
+                emit_col_elem_idx(body, e);
+                emit_preload_vec_chunk_at_elem(body, &dec.post_prog, &post_vec_entries, "%rd_post_vr", vlen, e);
+                let vreg = if need_pre_in_p2 {
+                    format!("%f_v{e}")
+                } else {
+                    "%f_red0".to_string()
+                };
+                emit_normed_elem(body, &vreg);
+                let outs = run_prog(
+                    body,
+                    &dec.post_prog,
+                    &post_side_refs,
+                    &["%f_nrm", &vreg, "%f_red0"],
+                    "%r_ce",
+                    &|_| true,
+                    &post_vec_entries,
+                    e,
+                );
+                for &(out_idx, p_idx, dt) in &post_outs {
+                    emit_pack_hook_out_elem(body, out_idx, dt, e, &outs[p_idx]);
+                }
+            }
+            emit_store_vec_outs(body, &post_outs);
+        }
+    });
+
+    body.push("L_exit:".into());
+    if dec.uses_pdl {
+        body.push("bar.sync 0;".into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+
+    let mut u64_regs: Vec<String> = vec![
+        "%rd_cols", "%rd_row_el", "%rd_al", "%rd_vlim", "%rd_c", "%rd_k", "%rd_col", "%rd_tmp",
+        "%rd_ptr", "%rd_smem",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    if uses_coff2 {
+        u64_regs.push("%rd_coff2".into());
+    }
+    if uses_coff4 {
+        u64_regs.push("%rd_coff4".into());
+    }
+    for k in 0..pre_vec_entries.len() {
+        u64_regs.push(format!("%rd_pre_vr{k}"));
+    }
+    for k in 0..post_vec_entries.len() {
+        u64_regs.push(format!("%rd_post_vr{k}"));
+    }
+    for out_idx in 0..dec.output_dtypes.len() {
+        u64_regs.push(format!("%rd_hkor{out_idx}"));
+    }
+    let u64_refs: Vec<&str> = u64_regs.iter().map(String::as_str).collect();
+
+    let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_lane0", "%p_w0", "%p_inw"];
+    let mut u32s = vec![
+        "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_k", "%r_ce", "%r_col",
+        "%r_smem_base", "%r_soff", "%r_saddr",
+    ];
+    if need_stage {
+        preds.push("%p_staged");
+        u32s.push("%r_st_base");
+    }
+    let mut reg_decls = vec![
+        PtxRegDecl::named(PtxType::Pred, &preds),
+        PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
+        PtxRegDecl::named(PtxType::U32, &u32s),
+        PtxRegDecl::named(PtxType::U64, &u64_refs),
+        PtxRegDecl::named(
+            PtxType::F32,
+            &[
+                "%f_acc", "%f_red0", "%f_mean", "%f_var", "%f_sum", "%f_cols", "%f_inv_cols",
+                "%f_inv_std", "%f_nrm", "%f_shfl", "%f_wacc",
+            ],
+        ),
+        PtxRegDecl::bank(PtxType::F32, "%f_v", vlen),
+    ];
+    push_pack_out_reg_decls(&mut reg_decls, &dec.output_dtypes, vlen);
+
+    finalize_planned_row_kernel(
+        emitter,
+        facts,
+        planned,
+        prog.schedule.name.clone(),
+        Some("smem_row".into()),
+        reg_decls,
+        body,
+    )
+}
+
+/// Lowers an already-verified `TileOpAttachment::RowProgram` or `RowReduceProgram` inside
+/// `lower_tiled_schedule` into a standard [`LoweredSchedule`].
 pub(super) fn lower_tiled_row_program(
     prog: &TiledProgram,
     target: TargetSm,
@@ -929,8 +1845,15 @@ pub(super) fn lower_tiled_row_program(
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
     let facts = NvidiaTargetFacts::for_sm(target)
         .map_err(|e| ScheduleLowerError::TargetLookup(format!("{e:?}")))?;
-    let generated = emit_verified_row_program_kernel(prog, Emitter::RowMap, facts)
-        .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
+    let generated = if matches!(
+        prog.op_attachments.get(&0),
+        Some(TileOpAttachment::RowReduceProgram { .. })
+    ) {
+        emit_verified_row_reduce_program_kernel(prog, Emitter::RowChain, facts)
+    } else {
+        emit_verified_row_program_kernel(prog, Emitter::RowMap, facts)
+    }
+    .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
     let kernel = generated.module.kernels[0].clone();
     Ok(LoweredSchedule {
         kernel,
@@ -1086,6 +2009,230 @@ mod tests {
             let s2: f32 = x_in[row * 19..(row + 1) * 19].iter().map(|v| v * v).sum();
             assert!((got_rs[row * 2] - s1).abs() < 1e-4);
             assert!((got_rs[row * 2 + 1] - s2).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn lower_tiled_row_reduce_program_runs_rmsnorm_with_weight_aux_and_alignment() {
+        use rime_schedule::tile_graph::{
+            RowReduceMode, RowReduceProgramConfig, TileOpAttachment, build_tiled_row_reduce_program,
+        };
+        let eps = 1e-5f32;
+        let pre_prog = {
+            let mut b = Builder::new(0);
+            let x = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let h = b.binary(Binary::Add, x, s0).unwrap();
+            b.output(h, Dtype::F32).unwrap();
+            b.output(h, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        let post_prog = {
+            let mut b = Builder::new(3);
+            let nrm = b.lane(0).unwrap();
+            let w = b.side(Dtype::Bf16, Index::COL).unwrap();
+            let y = b.binary(Binary::Mul, nrm, w).unwrap();
+            b.output(y, Dtype::Bf16).unwrap();
+            b.finish().unwrap()
+        };
+        for &(stage_cap, smem_bytes) in &[(32u32, 256u32), (0u32, 128u32)] {
+            let tiled = build_tiled_row_reduce_program(RowReduceProgramConfig {
+                name: format!("tiled_row_reduce_rms_st{stage_cap}"),
+                variant: LaunchVariant::Main,
+                block_threads: 64,
+                min_cta_per_sm: 2,
+                row_width_hint: 19,
+                accurate: true,
+                uses_pdl: false,
+                reduce: RowReduceMode::RmsNorm { eps_bits: eps.to_bits() },
+                pre_program: pre_prog.canonical(),
+                pre_side_indices: vec![0, 1],
+                post_program: post_prog.canonical(),
+                post_side_indices: vec![2],
+                inputs: vec![
+                    (ScalarDType::Bf16, false),
+                    (ScalarDType::Bf16, false),
+                    (ScalarDType::Bf16, true),
+                ],
+                output_dtypes: vec![ScalarDType::Bf16, ScalarDType::Bf16],
+                aux_sources: vec![(false, 1)],
+                stage_cap_elems: stage_cap,
+                smem_bytes,
+            })
+            .expect("RowReduceProgram builds");
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(&tiled, &TargetSm::Sm103a)
+                .expect("NvidiaPtxLowerer lowers RowReduceProgram");
+            let kp = &lowered.kernel.params;
+            let (rows, cols) = (2usize, 19usize);
+            let x: Vec<f32> = (0..rows * cols).map(|i| (((i * 7 + 1) % 17) as f32 - 8.0) * 0.15).collect();
+            let s0: Vec<f32> = (0..rows * cols).map(|i| (((i * 5 + 3) % 13) as f32 - 6.0) * 0.1).collect();
+            let w: Vec<f32> = (0..cols).map(|c| 0.75 + (c as f32) * 0.03).collect();
+            let x_q = read_bf16s(&bf16_bytes(&x));
+            let s_q = read_bf16s(&bf16_bytes(&s0));
+            let w_q = read_bf16s(&bf16_bytes(&w));
+            let run = |shift: usize| {
+                let mut x_raw = vec![0u8; shift];
+                x_raw.extend_from_slice(&bf16_bytes(&x));
+                let res = run_ptx_grid(
+                    &lowered.ptx_text,
+                    [rows as u32, 1],
+                    64,
+                    lowered.smem_bytes,
+                    &[
+                        (kp[0].name.as_str(), if shift > 0 { ParamVal::BufFrom(0, shift) } else { ParamVal::Buf(0) }),
+                        (kp[1].name.as_str(), ParamVal::Buf(1)),
+                        (kp[2].name.as_str(), ParamVal::Buf(2)),
+                        (kp[3].name.as_str(), ParamVal::Buf(3)),
+                        (kp[4].name.as_str(), ParamVal::Buf(4)),
+                        (kp[5].name.as_str(), ParamVal::U32(rows as u32)),
+                        (kp[6].name.as_str(), ParamVal::U32(cols as u32)),
+                    ],
+                    vec![
+                        x_raw,
+                        bf16_bytes(&s0),
+                        bf16_bytes(&w),
+                        vec![0u8; rows * cols * 2],
+                        vec![0u8; rows * cols * 2],
+                    ],
+                );
+                (read_bf16s(&res.buffers[3]), read_bf16s(&res.buffers[4]))
+            };
+            let (out_a, aux_a) = run(0);
+            let (out_m, aux_m) = run(2);
+            assert_eq!(out_a, out_m, "aligned vs misaligned output drift");
+            assert_eq!(aux_a, aux_m, "aligned vs misaligned aux drift");
+            for r in 0..rows {
+                let mut msq = 0.0f64;
+                for c in 0..cols {
+                    let h = (x_q[r * cols + c] as f64) + (s_q[r * cols + c] as f64);
+                    assert!((aux_a[r * cols + c] as f64 - h).abs() <= 2e-2);
+                    msq += h * h;
+                }
+                let inv = 1.0 / (msq / (cols as f64) + (eps as f64)).sqrt();
+                for c in 0..cols {
+                    let h = (x_q[r * cols + c] as f64) + (s_q[r * cols + c] as f64);
+                    let exp = h * inv * (w_q[c] as f64);
+                    assert!((out_a[r * cols + c] as f64 - exp).abs() <= 3e-2);
+                }
+            }
+            if stage_cap == 0 {
+                // Reject view dtype mismatch, `Index::ROW` on 1-D `[C]` view, `Axis::Part` on
+                // 2-D `[R, C]` view, and non-F32 `pre_program` output 0.
+                let mut bad_dt = tiled.clone();
+                bad_dt.schedule.views[2].dtype = ScalarDType::F32;
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_dt, &TargetSm::Sm103a).is_err());
+
+                let bad_row_post = {
+                    let mut b = Builder::new(3);
+                    let nrm = b.lane(0).unwrap();
+                    let r = b.side(Dtype::Bf16, Index::ROW).unwrap();
+                    let y = b.binary(Binary::Mul, nrm, r).unwrap();
+                    b.output(y, Dtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let mut bad_row = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { post_program, .. }) =
+                    bad_row.op_attachments.get_mut(&0)
+                {
+                    *post_program = bad_row_post.canonical();
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_row, &TargetSm::Sm103a).is_err());
+
+                let bad_part_pre = {
+                    let mut b = Builder::new(0);
+                    let x = b
+                        .side(Dtype::Bf16, Index { group: false, row: Axis::EACH, col: Axis::Part { at: 0, count: 2 } })
+                        .unwrap();
+                    let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+                    let h = b.binary(Binary::Add, x, s0).unwrap();
+                    b.output(h, Dtype::F32).unwrap();
+                    b.output(h, Dtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let mut bad_part = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { pre_program, .. }) =
+                    bad_part.op_attachments.get_mut(&0)
+                {
+                    *pre_program = bad_part_pre.canonical();
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_part, &TargetSm::Sm103a).is_err());
+
+                let bad_kind_pre = {
+                    let mut b = Builder::new(0);
+                    let x = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+                    let s0 = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+                    let h = b.binary(Binary::Add, x, s0).unwrap();
+                    b.output(h, Dtype::Bf16).unwrap();
+                    b.output(h, Dtype::Bf16).unwrap();
+                    b.finish().unwrap()
+                };
+                let mut bad_kind = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { pre_program, .. }) =
+                    bad_kind.op_attachments.get_mut(&0)
+                {
+                    *pre_program = bad_kind_pre.canonical();
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_kind, &TargetSm::Sm103a).is_err());
+
+                // Reject 2-D block `[32, 2, 1]` instead of silently truncating to `block[0]`.
+                let mut bad_block = tiled.clone();
+                bad_block.schedule.block = [32, 2, 1];
+                assert!(NvidiaPtxLowerer.lower_tiled(&bad_block, &TargetSm::Sm103a).is_err());
+
+                // Exact B300 per-CTA SMEM reservation boundary (`smem_per_sm = 233,472`,
+                // `reserved_smem_per_cta = 1,024`, so 2-CTA cap is `115,712 B`):
+                // `115,712 B` passes `min_cta_per_sm = 2`, while `115,840 B` (`2*115,840 <= 232,448`
+                // without reservation, but `2*(115,840 + 1,024) > 233,472`) must fail `2` and pass `1`,
+                // and `derive_row_launch_plan` must auto-select `2` at `28,896` and `1` at `28,928`.
+                let sm103 = crate::codegen::legalize::NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+                let p_fit = crate::codegen::rows::plan::derive_row_launch_plan(
+                    crate::codegen::reduction::ReductionIoDType::F32, 28_896, 1, false, 64, sm103,
+                ).unwrap();
+                assert_eq!((p_fit.total_smem_bytes, p_fit.min_cta_per_sm), (115_712, 2));
+                let p_over = crate::codegen::rows::plan::derive_row_launch_plan(
+                    crate::codegen::reduction::ReductionIoDType::F32, 28_928, 1, false, 64, sm103,
+                ).unwrap();
+                assert_eq!((p_over.total_smem_bytes, p_over.min_cta_per_sm), (115_840, 1));
+
+                let mut at_cap = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { stage_cap_elems, min_cta_per_sm, .. }) =
+                    at_cap.op_attachments.get_mut(&0)
+                {
+                    *stage_cap_elems = 28_896; // 115,584 + 128 = 115,712 B == cta_smem_cap(sm103, 2)
+                    *min_cta_per_sm = 2;
+                }
+                at_cap.schedule.views.last_mut().unwrap().shape = vec![115_712 / 4];
+                assert!(NvidiaPtxLowerer.lower_tiled(&at_cap, &TargetSm::Sm103a).is_ok());
+
+                let mut over_cap = tiled.clone();
+                if let Some(TileOpAttachment::RowReduceProgram { stage_cap_elems, min_cta_per_sm, .. }) =
+                    over_cap.op_attachments.get_mut(&0)
+                {
+                    *stage_cap_elems = 28_928; // 115,712 + 128 = 115,840 B > cta_smem_cap(sm103, 2)
+                    *min_cta_per_sm = 2;
+                }
+                over_cap.schedule.views.last_mut().unwrap().shape = vec![115_840 / 4];
+                assert!(NvidiaPtxLowerer.lower_tiled(&over_cap, &TargetSm::Sm103a).is_err());
+
+                // Exact hardware `resident_blocks` boundary (`32` CTA slots on B300):
+                // `32 × 32` threads passes, while `33 × 32 = 1056 <= 2048` threads must fail `33 > 32`.
+                let mut slot_prog = tiled;
+                slot_prog.schedule.block = [32, 1, 1];
+                slot_prog.schedule.roles[0].threads = 32;
+                if let Some(TileOpAttachment::RowReduceProgram { min_cta_per_sm, .. }) =
+                    slot_prog.op_attachments.get_mut(&0)
+                {
+                    *min_cta_per_sm = 32;
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&slot_prog, &TargetSm::Sm103a).is_ok());
+                if let Some(TileOpAttachment::RowReduceProgram { min_cta_per_sm, .. }) =
+                    slot_prog.op_attachments.get_mut(&0)
+                {
+                    *min_cta_per_sm = 33;
+                }
+                assert!(NvidiaPtxLowerer.lower_tiled(&slot_prog, &TargetSm::Sm103a).is_err());
+            }
         }
     }
 }

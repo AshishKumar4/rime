@@ -1,6 +1,7 @@
-// Direct distribution between two rank rendezvous. Indexed updates have
-// one block each. Uniform gathers and all-to-alls use one grid row per
-// destination, with no per-update tables and no intermediate device copy.
+// Direct distribution between two rank rendezvous. Indexed updates stripe across `grid.y` CTAs
+// (`%ctaid.y` / `%nctaid.y`) so large peer sends saturate all SMs and NVLink bandwidth. Uniform
+// gathers and all-to-alls use one grid row per destination, with no per-update tables and no
+// intermediate device copy.
 .version 8.0
 .target sm_80
 .address_size 64
@@ -29,10 +30,12 @@
 )
 {
     .reg .pred %p, %signed, %w1, %w2, %w4, %w8;
-    .reg .b32 %i, %kinds, %kind, %log, %u, %width, %bits, %per, %peer, %thread, %threads, %narrow, %x, %y, %z, %w;
+    .reg .b32 %i, %kinds, %kind, %log, %u, %width, %bits, %per, %peer, %thread, %threads, %narrow, %x;
+    .reg .b32 %v0x, %v0y, %v0z, %v0w, %v1x, %v1y, %v1z, %v1w, %v2x, %v2y, %v2z, %v2w, %v3x, %v3y, %v3z, %v3w;
     .reg .b64 %array, %at, %off, %size, %out, %rb, %rows, %end, %src, %dst, %base, %bytes, %k, %step, %align, %t;
+    .reg .b64 %k1, %k2, %k3, %step4, %limit;
     .reg .b16 %h, %c;
-    .reg .b32 %blocks;
+    .reg .b32 %blocks, %stripe, %stripes;
 
     ld.param.u64 %at, [skip];
     setp.ne.u64 %p, %at, 0;
@@ -142,21 +145,21 @@ INDEXED:
     @%w8 ld.global.u64 %out, [%at];
 
     setp.lt.s64 %p, %off, 0;
-    @%p bra DONE;
+    @%p bra EARLY_EXIT;
     setp.le.s64 %p, %size, 0;
-    @%p bra DONE;
+    @%p bra EARLY_EXIT;
     setp.lt.s64 %p, %out, 0;
-    @%p bra DONE;
+    @%p bra EARLY_EXIT;
     ld.param.u64 %rows, [operand_rows];
     add.u64 %end, %off, %size;
     setp.gt.u64 %p, %end, %rows;
-    @%p bra DONE;
+    @%p bra EARLY_EXIT;
     ld.param.u64 %rows, [received_rows];
     add.u64 %end, %out, %size;
     setp.gt.u64 %p, %end, %rows;
-    @%p bra DONE;
+    @%p bra EARLY_EXIT;
 
-    // From the operand's rows to the receiver's.
+    // From the operand's rows to the receiver's, striped across `grid.y` CTAs.
     div.u32 %peer, %i, %per;
     // When landing staged rows the peer identifies a source in the
     // gathered operand. The local receiver is the only table entry.
@@ -165,8 +168,11 @@ INDEXED:
     @%p cvt.u64.u32 %t, %peer;
     @%p mad.lo.u64 %off, %t, %rows, %off;
     @%p mov.u32 %peer, 0;
+    mov.u32 %stripe, %ctaid.y;
+    mov.u32 %stripes, %nctaid.y;
     cvt.u64.u32 %k, %thread;
-    cvt.u64.u32 %step, %threads;
+    mad.wide.u32 %k, %stripe, %threads, %k;
+    mul.wide.u32 %step, %stripes, %threads;
 ADDRESS:
     ld.param.u64 %array, [table];
     ld.param.u64 %at, [skip];
@@ -188,21 +194,52 @@ HAVE_BASE:
     or.b64 %align, %src, %dst;
     or.b64 %align, %align, %bytes;
 
-    // Sixteen bytes at a time where all of it is so aligned, else four, else one.
+    // Sixteen bytes at a time (4x-unrolled for 64B/thread in-flight ILP) where aligned, else four, else one.
     and.b64 %t, %align, 15;
     setp.ne.u64 %p, %t, 0;
     @%p bra WORDS;
     shl.b64 %k, %k, 4;
     shl.b64 %step, %step, 4;
-VECTORS:
+    setp.ge.u64 %p, %k, %bytes;
+    @%p bra EARLY_EXIT;
+    shl.b64 %step4, %step, 2;
+    mul.lo.u64 %t, %step, 3;
+    setp.lt.u64 %p, %bytes, %t;
+    @%p bra VECTORS_TAIL;
+    sub.u64 %limit, %bytes, %t;
+VECTORS4:
+    setp.ge.u64 %p, %k, %limit;
+    @%p bra VECTORS_TAIL;
+    add.u64 %k1, %k, %step;
+    add.u64 %k2, %k1, %step;
+    add.u64 %k3, %k2, %step;
+    add.u64 %at, %src, %k;
+    ld.global.v4.u32 {%v0x, %v0y, %v0z, %v0w}, [%at];
+    add.u64 %at, %src, %k1;
+    ld.global.v4.u32 {%v1x, %v1y, %v1z, %v1w}, [%at];
+    add.u64 %at, %src, %k2;
+    ld.global.v4.u32 {%v2x, %v2y, %v2z, %v2w}, [%at];
+    add.u64 %at, %src, %k3;
+    ld.global.v4.u32 {%v3x, %v3y, %v3z, %v3w}, [%at];
+    add.u64 %at, %dst, %k;
+    st.global.v4.u32 [%at], {%v0x, %v0y, %v0z, %v0w};
+    add.u64 %at, %dst, %k1;
+    st.global.v4.u32 [%at], {%v1x, %v1y, %v1z, %v1w};
+    add.u64 %at, %dst, %k2;
+    st.global.v4.u32 [%at], {%v2x, %v2y, %v2z, %v2w};
+    add.u64 %at, %dst, %k3;
+    st.global.v4.u32 [%at], {%v3x, %v3y, %v3z, %v3w};
+    add.u64 %k, %k, %step4;
+    bra VECTORS4;
+VECTORS_TAIL:
     setp.ge.u64 %p, %k, %bytes;
     @%p bra DONE;
     add.u64 %at, %src, %k;
-    ld.global.v4.u32 {%x, %y, %z, %w}, [%at];
+    ld.global.v4.u32 {%v0x, %v0y, %v0z, %v0w}, [%at];
     add.u64 %at, %dst, %k;
-    st.global.v4.u32 [%at], {%x, %y, %z, %w};
+    st.global.v4.u32 [%at], {%v0x, %v0y, %v0z, %v0w};
     add.u64 %k, %k, %step;
-    bra VECTORS;
+    bra VECTORS_TAIL;
 
 WORDS:
     and.b64 %t, %align, 3;
@@ -210,6 +247,8 @@ WORDS:
     @%p bra BYTES;
     shl.b64 %k, %k, 2;
     shl.b64 %step, %step, 2;
+    setp.ge.u64 %p, %k, %bytes;
+    @%p bra EARLY_EXIT;
 WORD:
     setp.ge.u64 %p, %k, %bytes;
     @%p bra DONE;
@@ -221,6 +260,8 @@ WORD:
     bra WORD;
 
 BYTES:
+    setp.ge.u64 %p, %k, %bytes;
+    @%p bra EARLY_EXIT;
 BYTE:
     setp.ge.u64 %p, %k, %bytes;
     @%p bra DONE;
@@ -234,6 +275,7 @@ BYTE:
 DONE:
     // What it wrote into the others' memory is there before what this device does next says so.
     fence.acq_rel.sys;
+EARLY_EXIT:
     ret;
 }
 

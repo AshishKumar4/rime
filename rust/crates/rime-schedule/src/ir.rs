@@ -1944,15 +1944,21 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     attachments.get(&op_idx),
                     Some(crate::tile_graph::TileOpAttachment::Hook { .. })
                 );
-                let row_prog_outs = match attachments.get(&op_idx) {
-                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => Some(outputs.as_slice()),
-                    _ => None,
+                let extra_row_outs: Vec<BufferId> = match attachments.get(&op_idx) {
+                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => {
+                        outputs.iter().map(|&(oid, _)| oid).collect()
+                    }
+                    Some(crate::tile_graph::TileOpAttachment::RowReduceProgram { outputs, .. }) => {
+                        outputs.clone()
+                    }
+                    _ => Vec::new(),
                 };
+                let is_row_prog = !extra_row_outs.is_empty();
                 for (i, &inp) in inputs.iter().enumerate() {
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
                     hb.check_read(&consumer_active, iv, role, epoch)?;
-                    if row_prog_outs.is_none() && (!is_hook || i == 0) && iv.elements() != ov.elements() {
+                    if !is_row_prog && (!is_hook || i == 0) && iv.elements() != ov.elements() {
                         return Err(ScheduleContractError::ShapeMismatch {
                             op: "Elementwise",
                             detail: format!("input({inp}) elements {} != output({output}) elements {}", iv.elements(), ov.elements()),
@@ -1962,15 +1968,13 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 hb.check_write(ov, role, epoch, None)?;
                 consumer_active.remove(output);
                 mark_written(*output, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                if let Some(extra_outs) = row_prog_outs {
-                    for &(oid, _) in extra_outs {
-                        if oid != *output {
-                            let ev = find_view(oid)?;
-                            check_writable(ev, "RowProgram output")?;
-                            hb.check_write(ev, role, epoch, None)?;
-                            consumer_active.remove(&oid);
-                            mark_written(oid, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                        }
+                for oid in extra_row_outs {
+                    if oid != *output {
+                        let ev = find_view(oid)?;
+                        check_writable(ev, "RowProgram output")?;
+                        hb.check_write(ev, role, epoch, None)?;
+                        consumer_active.remove(&oid);
+                        mark_written(oid, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                 }
             }

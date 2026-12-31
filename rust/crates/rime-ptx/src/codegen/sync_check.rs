@@ -25,6 +25,8 @@
 //! a consumer taking turns the producer's tile `t` as its turn `t`. The trust base is the printer's spelling of these
 //! statements and their semantics as `nvgpu-lean` states them.
 
+use std::collections::{BTreeSet, HashMap, VecDeque};
+
 use crate::codegen::abi::FormalKernelAbi;
 use crate::codegen::inst::{Access, Operand, PtxBody, PtxInst, PtxStmt, Reg, ScalarOp, Space, parse_ptx_body};
 use crate::codegen::ir::PtxKernel;
@@ -39,6 +41,7 @@ pub(crate) struct RingSkeleton {
     pub stride: u32,
     pub kt: String,
     pub refills: bool,
+    pub interleaved: bool,
 }
 
 /// The consumers of a warp-specialized ring: the multiplying warpgroup's 128 threads, which meet at named barrier 1
@@ -334,6 +337,13 @@ enum Item {
     /// `loads` (a producer completing its slot by transactions; when `cluster_mcast` holds, includes a leader-only
     /// `@!%p_leader bra <own_label>;` multicast block with `peers = %rh_mcast`).
     Issue { loads: bool, cluster_mcast: bool },
+    /// Steady-state preparation of an interleaved `cp.async` ring: runs after `wait_group` and `bar.sync 0`
+    /// even while draining (`%p_pref == false`), so all `cp.async` and shared-memory writes must be unreachable
+    /// when `%p_pref` is false.
+    SteadyPrep,
+    /// Steady-state compute of an interleaved `cp.async` ring: computes the ready slot while optionally issuing
+    /// `cp.async` into the next refill slot, so every `cp.async` must be unreachable when `%p_pref` is false.
+    SteadyCompute,
     /// What a step computes from its slot: no synchronization at all.
     Compute,
     /// The asynchronous products of a Hopper step (`wgmma`), between `wgmma.fence` and their commit: one at least,
@@ -381,6 +391,8 @@ fn template(
         .map(|line| match line.as_str() {
             "<issue>" => Item::Issue { loads: false, cluster_mcast: false },
             "<load>" => Item::Issue { loads: true, cluster_mcast },
+            "<steady_prep>" => Item::SteadyPrep,
+            "<steady_compute>" => Item::SteadyCompute,
             "<compute>" => Item::Compute,
             "<multiply>" => Item::Multiply,
             "<after>" => Item::After,
@@ -398,10 +410,11 @@ fn template(
 
 /// A pipelined `cp.async` ring's template (`emit_pipelined_mma_sync_k_loop`).
 fn pipelined(ring: &RingSkeleton) -> Template {
-    let RingSkeleton { tag, stages, stride, kt, refills } = ring;
+    let RingSkeleton { tag, stages, stride, kt, refills, interleaved } = ring;
     let lines: Vec<String> = if *stages >= 3 && *refills {
         let prefill = stages - 1;
-        vec![
+        let warm_label = if *interleaved { format!("L_WARM_{tag}") } else { format!("L_ISSUE_{tag}") };
+        let mut lines = vec![
             "mov.u32 %r_stage, 0;".into(),
             "mov.u32 %r_pstage, 0;".into(),
             "mov.u32 %r_pk, 0;".into(),
@@ -410,33 +423,70 @@ fn pipelined(ring: &RingSkeleton) -> Template {
             format!("@%p_kdone bra L_K_DONE_{tag};"),
             format!("L_K_LOOP_{tag}:"),
             format!("setp.lt.u32 %p_kdone, %r_pk, {prefill};"),
-            format!("@%p_kdone bra L_ISSUE_{tag};"),
+            format!("@%p_kdone bra {warm_label};"),
             format!("cp.async.wait_group {};", stages - 2),
             "bar.sync 0;".into(),
-            format!("L_ISSUE_{tag}:"),
-            format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
-            format!("@!%p_pref bra L_REF_COM_{tag};"),
-            format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
-            "<issue>".into(),
-            format!("L_REF_COM_{tag}:"),
-            "cp.async.commit_group;".into(),
-            "add.u32 %r_pstage, %r_pstage, 1;".into(),
-            format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
-            "@%p_wrap mov.u32 %r_pstage, 0;".into(),
-            "add.u32 %r_pk, %r_pk, 1;".into(),
-            format!("@%p_kdone bra L_K_NEXT_{tag};"),
-            format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
-            "<compute>".into(),
-            "add.u32 %r_stage, %r_stage, 1;".into(),
-            format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
-            "@%p_wrap mov.u32 %r_stage, 0;".into(),
-            "add.u32 %r_kidx, %r_kidx, 1;".into(),
-            format!("L_K_NEXT_{tag}:"),
+        ];
+        let push_commit = |lines: &mut Vec<String>| {
+            lines.extend([
+                format!("L_REF_COM_{tag}:"),
+                "cp.async.commit_group;".into(),
+                "add.u32 %r_pstage, %r_pstage, 1;".into(),
+                format!("setp.eq.u32 %p_wrap, %r_pstage, {stages};"),
+                "@%p_wrap mov.u32 %r_pstage, 0;".into(),
+                "add.u32 %r_pk, %r_pk, 1;".into(),
+            ]);
+        };
+        let push_step_stage = |lines: &mut Vec<String>| {
+            lines.extend([
+                "add.u32 %r_stage, %r_stage, 1;".into(),
+                format!("setp.eq.u32 %p_wrap, %r_stage, {stages};"),
+                "@%p_wrap mov.u32 %r_stage, 0;".into(),
+                "add.u32 %r_kidx, %r_kidx, 1;".into(),
+            ]);
+        };
+        if *interleaved {
+            lines.extend([
+                format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+                format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+                "<steady_prep>".into(),
+                format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+                "<steady_compute>".into(),
+            ]);
+            push_step_stage(&mut lines);
+            lines.extend([
+                format!("bra L_REF_COM_{tag};"),
+                format!("L_WARM_{tag}:"),
+                format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+                format!("@!%p_pref bra L_REF_COM_{tag};"),
+                format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+                "<issue>".into(),
+            ]);
+            push_commit(&mut lines);
+        } else {
+            lines.extend([
+                format!("L_ISSUE_{tag}:"),
+                format!("setp.lt.u32 %p_pref, %r_pk, {kt};"),
+                format!("@!%p_pref bra L_REF_COM_{tag};"),
+                format!("mad.lo.u32 %r_psbase, %r_pstage, {stride}, %r_smem;"),
+                "<issue>".into(),
+            ]);
+            push_commit(&mut lines);
+            lines.extend([
+                format!("@%p_kdone bra L_K_NEXT_{tag};"),
+                format!("mad.lo.u32 %r_sbase, %r_stage, {stride}, %r_smem;"),
+                "<compute>".into(),
+            ]);
+            push_step_stage(&mut lines);
+            lines.push(format!("L_K_NEXT_{tag}:"));
+        }
+        lines.extend([
             format!("setp.lt.u32 %p_kdone, %r_kidx, {kt};"),
             format!("@%p_kdone bra L_K_LOOP_{tag};"),
             format!("L_K_DONE_{tag}:"),
             "bar.sync 0;".into(),
-        ]
+        ]);
+        lines
     } else if *stages > 1 {
         let mut lines = vec![
             "mov.u32 %r_stage, 0;".into(),
@@ -984,6 +1034,7 @@ fn matched_with_issue(
     let start = at.checked_sub(first_label.unwrap_or(0)).ok_or_else(|| format!("{name}: it starts before the kernel"))?;
     let mut q = start;
     let mut issue_span = None;
+    let mut steady_prep_span: Option<(usize, usize)> = None;
     for (i, item) in template.items.iter().enumerate() {
         match item {
             Item::Stmt(expected) => {
@@ -993,7 +1044,12 @@ fn matched_with_issue(
                 }
                 q += 1;
             }
-            Item::Issue { .. } | Item::Compute | Item::Multiply | Item::After => {
+            Item::Issue { .. }
+            | Item::SteadyPrep
+            | Item::SteadyCompute
+            | Item::Compute
+            | Item::Multiply
+            | Item::After => {
                 let Some(Item::Stmt(next)) = template.items.get(i + 1) else {
                     return Err(format!("{name}: a stage ends its template"));
                 };
@@ -1003,11 +1059,128 @@ fn matched_with_issue(
                 if matches!(item, Item::Issue { loads: true, .. }) && q < until {
                     issue_span = Some((q, until - 1));
                 }
+                if matches!(item, Item::SteadyPrep) {
+                    steady_prep_span = Some((q, until));
+                }
+                if matches!(item, Item::SteadyCompute) {
+                    let Some((prep_start, prep_end)) = steady_prep_span else {
+                        return Err(format!("{name}: steady compute without preceding steady prep"));
+                    };
+                    check_steady_drain_no_copies(&stmts[prep_start..until], prep_end - prep_start)
+                        .map_err(|why| format!("{name}: {why}"))?;
+                }
                 q = until;
             }
         }
     }
     Ok((start, q - 1, issue_span))
+}
+
+/// Proves via monotone CFG dataflow over the combined steady region (`prep`, `%r_sbase` setup,
+/// `compute`) that when `%p_pref == false` (the final `stages - 1` drain iterations after `pk >= kt`),
+/// no `cp.async` instruction anywhere in `steady` and no `st.shared` in `prep` (such as an unguarded
+/// slow-path refill) is reachable. Tracks predicates provably false on every incoming path (starting
+/// from `{%p_pref}`, propagated through unguarded `and.pred` and killed on any write).
+fn check_steady_drain_no_copies(steady: &[PtxStmt], prep_len: usize) -> Result<(), String> {
+    if steady.is_empty() {
+        return Ok(());
+    }
+    let mut labels = HashMap::new();
+    for (idx, stmt) in steady.iter().enumerate() {
+        if let PtxStmt::Label(label) = stmt
+            && labels.insert(label.as_str(), idx).is_some()
+        {
+            return Err(format!("duplicate label {label} in interleaved steady region"));
+        }
+    }
+    let mut false_at: Vec<Option<BTreeSet<String>>> = vec![None; steady.len()];
+    let mut queue = VecDeque::new();
+    let push = |pc: usize,
+                state: BTreeSet<String>,
+                false_at: &mut [Option<BTreeSet<String>>],
+                queue: &mut VecDeque<usize>| {
+        if pc >= false_at.len() {
+            return;
+        }
+        match &mut false_at[pc] {
+            None => {
+                false_at[pc] = Some(state);
+                queue.push_back(pc);
+            }
+            Some(existing) => {
+                let before = existing.len();
+                existing.retain(|p| state.contains(p));
+                if existing.len() < before {
+                    queue.push_back(pc);
+                }
+            }
+        }
+    };
+    let mut init = BTreeSet::new();
+    init.insert("%p_pref".to_owned());
+    push(0, init, &mut false_at, &mut queue);
+
+    while let Some(pc) = queue.pop_front() {
+        let cur_false = false_at[pc].clone().unwrap_or_default();
+        match &steady[pc] {
+            PtxStmt::Label(_) => push(pc + 1, cur_false, &mut false_at, &mut queue),
+            PtxStmt::Op { guard, inst } => {
+                if let Some(g) = guard
+                    && !g.negated
+                    && cur_false.contains(g.pred.as_str())
+                {
+                    push(pc + 1, cur_false, &mut false_at, &mut queue);
+                    continue;
+                }
+                if let PtxInst::Bra { target } = inst {
+                    let &dest = labels
+                        .get(target.as_str())
+                        .ok_or_else(|| format!("steady branch target {target} not in steady region"))?;
+                    let always_taken = guard
+                        .as_ref()
+                        .is_none_or(|g| g.negated && cur_false.contains(g.pred.as_str()));
+                    push(dest, cur_false.clone(), &mut false_at, &mut queue);
+                    if !always_taken {
+                        push(pc + 1, cur_false, &mut false_at, &mut queue);
+                    }
+                    continue;
+                }
+                if matches!(inst, PtxInst::CpAsync { .. }) {
+                    return Err(format!(
+                        "steady stage reaches `{}` when %p_pref is false",
+                        steady[pc]
+                    ));
+                }
+                if pc < prep_len && matches!(inst, PtxInst::Store { space: Space::Shared, .. }) {
+                    return Err(format!(
+                        "steady prep reaches shared store `{}` when %p_pref is false",
+                        steady[pc]
+                    ));
+                }
+                let derived_false = if guard.is_none()
+                    && let PtxInst::Scalar { op: ScalarOp::AndPred, dst, srcs } = inst
+                    && srcs
+                        .iter()
+                        .any(|op| matches!(op, Operand::Reg(r) if cur_false.contains(r.as_str())))
+                {
+                    Some(dst.as_str().to_owned())
+                } else {
+                    None
+                };
+                let mut next_false = cur_false;
+                inst.map_regs(&mut |access, reg: &Reg| {
+                    if access != Access::Use {
+                        next_false.remove(reg.as_str());
+                    }
+                });
+                if let Some(dst) = derived_false {
+                    next_false.insert(dst);
+                }
+                push(pc + 1, next_false, &mut false_at, &mut queue);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Whether a caller's stage (`span`, an `Issue` or a `Compute`) is inert to its ring: it writes none of the ring's
@@ -1060,7 +1233,7 @@ fn inert(span: &[PtxStmt], stage: &Item, inputs: &[String]) -> Result<(), String
             ),
             (_, PtxInst::Bra { target }) => own(target),
             (_, PtxInst::WgmmaMma { .. }) => false,
-            (Item::Issue { loads: false, .. }, PtxInst::CpAsync { .. }) => true,
+            (Item::Issue { loads: false, .. } | Item::SteadyPrep | Item::SteadyCompute, PtxInst::CpAsync { .. }) => true,
             (Item::Issue { loads: true, cluster_mcast }, PtxInst::TmaLoad { bar, peers, .. }) => {
                 (peers.is_none() || *cluster_mcast)
                     && bar.offset == 0
@@ -1873,5 +2046,80 @@ mod tests {
             (4096, 4096),
             "unreachable multicast B load must not contribute bytes to either rank"
         );
+    }
+
+    #[test]
+    fn interleaved_pipelined_ring_checks_and_rejects_protocol_breaches() {
+        use crate::codegen::gemm::ring::emit_pipelined_mma_sync_k_loop_interleaved;
+
+        #[derive(Clone, Copy)]
+        enum Variant {
+            Good,
+            ExtraBar,
+            UnguardedComputeCopy,
+            UnguardedPrepCopy,
+            UnguardedPrepSharedStore,
+            ClobberedDerivedPred,
+        }
+        let make = |variant: Variant| {
+            let mut body = vec!["L_TILE:".to_owned()];
+            let ring = emit_pipelined_mma_sync_k_loop_interleaved(
+                &mut body,
+                3,
+                4096,
+                "%r_kt",
+                "TI",
+                |body, _pk, psbase, _itag| {
+                    body.push(format!("cp.async.cg.shared.global [{psbase}], [%rd_a], 16;"));
+                },
+                |body, _pk, psbase, _itag| {
+                    body.push("and.pred %p_cp_int, %p_pref, %p_cp_fast;".to_owned());
+                    if !matches!(variant, Variant::UnguardedPrepCopy | Variant::UnguardedPrepSharedStore) {
+                        body.push("@!%p_pref bra L_PREP_DONE;".to_owned());
+                    }
+                    body.push("@!%p_cp_fast bra L_PREP_SLOW;".to_owned());
+                    body.push(format!("mov.u32 %r_cp_da, {psbase};"));
+                    body.push("bra L_PREP_DONE;".to_owned());
+                    body.push("L_PREP_SLOW:".to_owned());
+                    if matches!(variant, Variant::UnguardedPrepSharedStore) {
+                        body.push(format!("st.shared.u32 [{psbase}], %r_acc;"));
+                    } else {
+                        body.push(format!("cp.async.cg.shared.global [{psbase}], [%rd_a], 16;"));
+                    }
+                    body.push("L_PREP_DONE:".to_owned());
+                },
+                |body, _kidx, _sbase| {
+                    body.push("add.u32 %r_acc, %r_acc, 1;".to_owned());
+                    if matches!(variant, Variant::ClobberedDerivedPred) {
+                        body.push("setp.eq.u32 %p_cp_int, %r_acc, 0;".to_owned());
+                    }
+                    if !matches!(variant, Variant::UnguardedComputeCopy) {
+                        body.push("@!%p_cp_int bra L_SKIP_CP;".to_owned());
+                    }
+                    body.push("cp.async.cg.shared.global [%r_cp_da], [%rd_a], 16;".to_owned());
+                    if !matches!(variant, Variant::UnguardedComputeCopy) {
+                        body.push("L_SKIP_CP:".to_owned());
+                    }
+                    if matches!(variant, Variant::ExtraBar) {
+                        body.push("bar.sync 0;".to_owned());
+                    }
+                    body.push("add.u32 %r_acc, %r_acc, 1;".to_owned());
+                },
+            );
+            body.extend(["setp.lt.u32 %p_tile, %r_acc, %r_tiles;".to_owned(), "@%p_tile bra L_TILE;".to_owned()]);
+            (parsed(&body), vec![Ring::Pipelined(ring)])
+        };
+        let (good, rings) = make(Variant::Good);
+        check_rings(&good, &rings).expect("valid %p_pref-gated interleaved pipelined ring passes");
+        for (variant, why) in [
+            (Variant::ExtraBar, "interleaved compute must reject unauthorized bar.sync"),
+            (Variant::UnguardedComputeCopy, "interleaved compute must reject cp.async reachable under %p_pref=false"),
+            (Variant::UnguardedPrepCopy, "steady prep must reject n_minor cp.async reachable under %p_pref=false"),
+            (Variant::UnguardedPrepSharedStore, "steady prep must reject st.shared reachable under %p_pref=false"),
+            (Variant::ClobberedDerivedPred, "interleaved compute must reject clobbered %p_cp_int guard"),
+        ] {
+            let (bad, bad_rings) = make(variant);
+            refused(&bad, &bad_rings, why);
+        }
     }
 }

@@ -126,6 +126,9 @@ pub struct Kernel {
     /// Aliased inputs that provide storage without contributing data.
     /// A partial row store still needs this alias in the launch ABI.
     pub(crate) fill_inputs: Vec<usize>,
+    /// Compile-time predicted runtime in seconds from Rime's hardware cost model (`PlanResult::plan_seconds`,
+    /// incorporating CM02 / `nvgpu-lean` facts) for overlap scheduling in `ahead.rs`.
+    pub estimated_seconds: Option<f64>,
 }
 
 impl Kernel {
@@ -147,6 +150,7 @@ impl Kernel {
             updates: Vec::new(),
             optional_updates: Vec::new(),
             fill_inputs: Vec::new(),
+            estimated_seconds: None,
         }
     }
 }
@@ -898,6 +902,7 @@ impl Kernel {
             updates,
             optional_updates: Vec::new(),
             fill_inputs,
+            estimated_seconds: None,
         })
     }
 
@@ -1119,6 +1124,10 @@ impl Kernel {
         let because = |why: &str| Ok(Found::Nothing(Some(format!("{name}, {why}"))));
         let admitted = plan_region_standalone_with_output_dims(&request)
             .map_err(|why| Error::invalid(why.to_string()))?;
+        let estimated_seconds = admitted
+            .plan_seconds()
+            .map_err(|why| Error::internal(format!("{name}: {why}")))?
+            .filter(|s| s.is_finite() && *s > 0.0);
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
             PlanOutcome::Accepted(plan) => plan,
@@ -1175,6 +1184,7 @@ impl Kernel {
             updates,
             optional_updates,
             fill_inputs: Vec::new(),
+            estimated_seconds,
         })))
     }
 }
