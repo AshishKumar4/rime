@@ -44,7 +44,7 @@ use crate::codegen::tma::BufferDType;
 
 use super::copy::{
     CopyAtom, Tcgen05LdShape, emit_cp_async, emit_cp_async_commit, emit_cp_async_wait,
-    emit_tcgen05_st, emit_tcgen05_wait_st,
+    emit_tcgen05_ld, emit_tcgen05_st, emit_tcgen05_wait_ld, emit_tcgen05_wait_st,
 };
 use super::sync::{
     emit_bar_sync, emit_cluster_barrier, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
@@ -8373,7 +8373,7 @@ mod tests {
                 ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 1 },
             ];
             let mut sched = KernelSchedule::uniform_single_role(
-                "disjoint_role_cp_fifo", KernelFamily::Elementwise, LaunchVariant::Main, [1; 3], 64, views, ops,
+                "disjoint_role_cp_fifo", KernelFamily::Reduction, LaunchVariant::Main, [1; 3], 64, views, ops,
             );
             sched.roles = vec![
                 RoleSpec { id: 0, kind: RoleKind::Producer, threads: 32, reg_target: None },

@@ -1533,70 +1533,35 @@ impl Product {
                     emit_tcgen_wait_flush(body, self.cta_group, &tag)?;
                     if self.tmem_dst.is_none() && !in_fused_loop {
                         let half_w = self.atom.n / 2;
+                        let emit_sub_drain =
+                            |body: &mut Vec<String>, sub_tag: &str, c_base: u32, w: u32, tmem_off: u32, delta: Option<u32>| {
+                                emit_tmem_drain_vec(
+                                    body,
+                                    sub_tag,
+                                    self.cta_group,
+                                    c_base,
+                                    w,
+                                    tmem_off,
+                                    delta,
+                                    None,
+                                    false,
+                                    None,
+                                    |b, reg, _| store(b, reg, None),
+                                    store_quad,
+                                )
+                            };
                         if self.cta_group == 2 && self.m == 64 {
                             // Layout B (`cta_group::2, M=128`): lanes 0..63 hold CTA-0 half
                             // `column/2 + [0..half_w)`, lanes 64..127 hold CTA-1 half `n/2 + column/2 + [0..half_w)`.
-                            emit_tmem_drain_vec(
-                                body,
-                                &tag,
-                                self.cta_group,
-                                column / 2,
-                                half_w,
-                                0,
-                                Some(self.n / 2),
-                                None,
-                                false,
-                                None,
-                                |b, reg, _| store(b, reg, None),
-                                store_quad,
-                            )?;
+                            emit_sub_drain(body, &tag, column / 2, half_w, 0, Some(self.n / 2))?;
                         } else if self.cta_group == 2 && self.atom.n < self.n {
                             // Multi-atom split-B (`N > 256` with contiguous halves `[0..N/2)` and `[N/2..N)`):
                             // TMEM `0..half_w` maps to `column/2 + [0..half_w)`, TMEM `half_w..atom.n`
                             // maps to `n/2 + column/2 + [0..half_w)`.
-                            emit_tmem_drain_vec(
-                                body,
-                                &format!("{tag}_h0"),
-                                self.cta_group,
-                                column / 2,
-                                half_w,
-                                0,
-                                None,
-                                None,
-                                false,
-                                None,
-                                |b, reg, _| store(b, reg, None),
-                                store_quad,
-                            )?;
-                            emit_tmem_drain_vec(
-                                body,
-                                &format!("{tag}_h1"),
-                                self.cta_group,
-                                self.n / 2 + column / 2,
-                                half_w,
-                                half_w,
-                                None,
-                                None,
-                                false,
-                                None,
-                                |b, reg, _| store(b, reg, None),
-                                store_quad,
-                            )?;
+                            emit_sub_drain(body, &format!("{tag}_h0"), column / 2, half_w, 0, None)?;
+                            emit_sub_drain(body, &format!("{tag}_h1"), self.n / 2 + column / 2, half_w, half_w, None)?;
                         } else {
-                            emit_tmem_drain_vec(
-                                body,
-                                &tag,
-                                self.cta_group,
-                                column,
-                                self.atom.n,
-                                0,
-                                None,
-                                None,
-                                false,
-                                None,
-                                |b, reg, _| store(b, reg, None),
-                                store_quad,
-                            )?;
+                            emit_sub_drain(body, &tag, column, self.atom.n, 0, None)?;
                         }
                         emit_tmem_sync_barrier(body, self.cta_group);
                     }
