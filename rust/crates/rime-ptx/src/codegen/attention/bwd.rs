@@ -7110,6 +7110,14 @@ fn emit_pair_dkv_epilogue_and_dealloc(
         format!("L_{tag}_DEALLOC:"),
     ];
     body.splice(drained..drained, free);
+    if ws_3wg && spec.surface.rope_pullback.is_some_and(|back| back.key) && !atomic_dkv {
+        // Recompute `%r_kv_local_base` from `%r_kv_tok - (%r_tid & 63)` in the epilogue so it
+        // does not stay live across the entire `L_PK64_COMP_LOOP` (`232`-reg budget at `D=256`).
+        body.extend([
+            "and.b32 %r_step_a, %r_tid, 63;".into(),
+            "sub.u32 %r_kv_local_base, %r_kv_tok, %r_step_a;".into(),
+        ]);
+    }
     emit_key_rope_pullback_rows(body, spec, !atomic_dkv, 64, "%r_kv_local_base", None, tag);
     if !ws_3wg {
         body.extend([
@@ -7201,8 +7209,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     let prod_warp = if adds_dq { 12u32 } else { 8u32 };
     let (prod_dec_regs, comp_inc_regs) = if adds_dq {
         (40u32, 192u32)
-    } else if pk_sparse_bits {
-        (56u32, 224u32)
     } else {
         (40u32, 232u32)
     };
@@ -7379,9 +7385,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"),
     ]);
     emit_pair_heads(&mut body, spec, causal_remap, (prod_warp + 1) * 32, adds_dq, true);
-    if pk_sparse_bits {
-        surface::emit_span_pointers(&mut body, spec);
-    }
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
     body.extend([
         "setp.lt.u32 %p_role, %r_warp, 8;".into(),
@@ -7457,14 +7460,14 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         );
     });
     if pk_sparse_bits {
-        // Sparse-bits Warp 8: scans all 4 key-pair bitmask words (`128` keys) intersected with
-        // `[span_start, span_end)` & `walk_mask` across `tile_tokens`, skipping empty Q-tiles
-        // before TMA/MMA/softmax and publishing surviving `(kidx, local_2words)` via `act_full`.
+        // Sparse-bits Warp 8: materialize span pointers strictly inside Warp 8 (never live in
+        // other producer warps or prologue), scan all 4 key-pair bitmask words (`128` keys)
+        // intersected with `[span_start, span_end)` & `walk_mask` across `tile_tokens`, skip empty
+        // Q-tiles before TMA/MMA/softmax, and publish surviving `(kidx, local_2words)` via `act_full`.
+        surface::emit_span_pointers(&mut body, spec);
         let q_iters = tile_tokens.div_ceil(32);
         let q_bits_stage_bytes = tile_tokens * 8;
         body.extend([
-            "shr.u32 %r_bt_w0, %r_kv_base, 5;".into(),
-            "mul.wide.u32 %rd_bt_wstride, %r_seq_q, 4;".into(),
             "mov.u32 %r_kidx, 0;".into(),
             "mov.u32 %r_act_cnt, 0;".into(),
             "mov.u32 %r_stage, 0;".into(),
@@ -7474,7 +7477,10 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             "@%p_done bra L_PK64_LD_R_FIN;".into(),
         ]);
         emit_tile_origin_order(&mut body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
-        body.push("mov.u32 %r_bt_any, 0;".into());
+        body.extend([
+            "shr.u32 %r_bt_w0, %r_kv_base, 5;".into(),
+            "mov.u32 %r_bt_any, 0;".into(),
+        ]);
         for qi in 0..q_iters {
             let off_q = qi * 32;
             body.extend([
@@ -7570,7 +7576,10 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
                     _ => unreachable!(),
                 }
                 if w < 3 {
-                    body.push("add.u64 %rd_bt_ptr, %rd_bt_ptr, %rd_bt_wstride;".into());
+                    body.extend([
+                        "mul.wide.u32 %rd_sf, %r_seq_q, 4;".into(),
+                        "add.u64 %rd_bt_ptr, %rd_bt_ptr, %rd_sf;".into(),
+                    ]);
                 }
             }
             body.push(format!("L_PK64_SC_SK_{qi}:"));
@@ -7743,8 +7752,13 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
         "@%p_done bra L_PK64_ROLE_EXIT;".into(),
         format!("mul.lo.u32 %r_k_col_base, %r_rank, {half_d};"),
-        format!("mul.lo.u32 %r_v_col_base, %r_rank, {half_dv};"),
     ]);
+    let v_col_reg = if half_dv == half_d {
+        "%r_k_col_base"
+    } else {
+        body.push(format!("mul.lo.u32 %r_v_col_base, %r_rank, {half_dv};"));
+        "%r_v_col_base"
+    };
     let mut emit_col_tma = |body: &mut Vec<String>| {
         body.extend([
             format!("mad.lo.u32 %r_q_col_addr, %r_stage, {half_stage_bytes}, %r_smem32;"),
@@ -7758,7 +7772,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             "%r_q",
             true,
             ("%r_q_col_addr", (half_d, 64, 64, 32), Some(("%r_k_col_base", "%r_tma_col"))),
-            ("%r_do_col_addr", (half_dv, 64, 64, 32), Some(("%r_v_col_base", "%r_tma_col"))),
+            ("%r_do_col_addr", (half_dv, 64, 64, 32), Some((v_col_reg, "%r_tma_col"))),
         );
     };
     if pk_sparse_bits {
@@ -8429,7 +8443,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         vec!["%rd_dk_ptr", "%rd_dv_ptr", "%rd_vm"]
     };
     if pk_sparse_bits {
-        extra_u64s.extend(["%rd_bt_wstride", "%rd_bt_ptr"]);
+        extra_u64s.push("%rd_bt_ptr");
     }
     let mut reg_decls = surface::surface_registers(spec, &["0"]);
     reg_decls.extend(tma_atom_loop_registers());
