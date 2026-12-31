@@ -62,7 +62,7 @@ use crate::codegen::rows::plan::{
     GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesSpec, ROW_CONTROL_REGISTERS,
     ResidualMode, RouterSpec, RowCacheTier, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
     RowNormSpec, RowSpecError, SINKHORN_WORKING_MATRICES, SinkhornSpec, StreamMixKind, SwigluSpec,
-    TOPK_RADIX_REGISTERS, TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
+    TopKMaskSpec, derive_persistent_ctas, derive_row_launch_plan,
     sinkhorn_replay_rounds, validate_block_quant_spec, validate_chunked_prefix_scan_spec,
     validate_gather_row_spec,
     validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,

@@ -40,14 +40,13 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
 /// Hardware-derived `(min_cta_per_sm, live_regs)` for `O(V)` SMEM radix Top-K, shared by
 /// `plan_top_k_mask_inner` and `codegen::cost::row_launch_work`.
 pub(crate) fn topk_radix_launch_config(plan: RowLaunchPlan, facts: NvidiaTargetFacts) -> (u32, u32) {
+    const TARGET_REGS: u32 = 64;
     let threads = plan.threads_per_block;
     let by_threads = (facts.resident_threads / 2 / threads).max(1);
     let by_smem = (facts.max_smem_bytes / plan.total_smem_bytes.max(1)).max(1);
-    let by_regs = (facts.block_registers / (threads * 64)).max(1);
+    let by_regs = (facts.block_registers / (threads * TARGET_REGS)).max(1);
     let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).clamp(plan.min_cta_per_sm, 4);
-    let live_regs = (facts.block_registers / (threads * min_cta_per_sm))
-        .min(TOPK_RADIX_REGISTERS)
-        .min(64);
+    let live_regs = (facts.block_registers / (threads * min_cta_per_sm)).min(TARGET_REGS);
     (min_cta_per_sm, live_regs)
 }
 
