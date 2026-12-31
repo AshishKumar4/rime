@@ -15051,13 +15051,14 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             assert_eq!(single_launch_abi(&c_at), (l4_sms as u32, [256, 1, 1], 80));
         }
     }
+}
 
-    /// Stage 6 `Op::Case` (2-branch `cond`, 3-branch `switch`, and nested `Case`) lowers directly
-    /// to `Until::Select` (single native `CU_GRAPH_COND_TYPE_IF`/`SWITCH` node with zero per-arm
-    /// flag clears and one shared arm workspace envelope), preserves StableHLO clamping for
-    /// negative, out-of-range, and 64-bit selectors, and roundtrips cleanly through `serial`.
-    #[test]
-    fn stage6_native_if_else_and_switch_cond_lowering() {
+/// Stage 6 `Op::Case` (2-branch `cond`, 3-branch `switch`, and nested `Case`) lowers directly
+/// to `Until::Select` (single native `CU_GRAPH_COND_TYPE_IF`/`SWITCH` node with zero per-arm
+/// flag clears and one shared arm workspace envelope), preserves StableHLO clamping for
+/// negative, out-of-range, and 64-bit selectors, and roundtrips cleanly through `serial`.
+#[test]
+fn stage6_native_if_else_and_switch_cond_lowering() {
         let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
         let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
         let x_data: Vec<f32> = (0..16).map(|i| i as f32 * 0.5 - 3.0).collect();
@@ -15158,4 +15159,3 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
             }
         }
     }
-}
