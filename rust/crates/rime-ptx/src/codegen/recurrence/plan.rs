@@ -1030,7 +1030,7 @@ pub(super) fn carry_register_bytes(
 ) -> u32 {
     let owners = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) { 64 } else { 128 };
     let fixed = match (facts.family, decay) {
-        (NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma, DecayKind::PerHead) => 128,
+        (NvidiaIsaFamily::AmpereAdaMmaSync, DecayKind::PerHead) => 128,
         _ => 120,
     };
     let registers = fixed + extra_fixed + bytes / (2 * owners);
