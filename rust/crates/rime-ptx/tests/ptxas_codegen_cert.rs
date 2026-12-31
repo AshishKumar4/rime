@@ -5498,6 +5498,7 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
         (TargetSm::Sm80, "gemm_s4_sm80_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
         (TargetSm::Sm80, "gemm_s4_sm80_128x256x64_bf16", 4096, 4096, 4096, 128, 256, 64, 255u32),
         (TargetSm::Sm86, "gemm_s4_sm86_128x128x32_bf16", 1024, 4096, 4096, 128, 128, 32, 128u32),
+        (TargetSm::Sm86, "gemm_s4_sm86_128x256x32_bf16", 4096, 4096, 4096, 128, 256, 32, 255u32),
     ] {
         if !ptxas_supports_target(version, sm) {
             continue;
