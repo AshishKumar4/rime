@@ -37,6 +37,20 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
     emit_top_k_mask_ptx_with_facts(spec, facts)
 }
 
+/// Hardware-derived `(min_cta_per_sm, live_regs)` for `O(V)` SMEM radix Top-K, shared by
+/// `plan_top_k_mask_inner` and `codegen::cost::row_launch_work`.
+pub(crate) fn topk_radix_launch_config(plan: RowLaunchPlan, facts: NvidiaTargetFacts) -> (u32, u32) {
+    let threads = plan.threads_per_block;
+    let by_threads = (facts.resident_threads / 2 / threads).max(1);
+    let by_smem = (facts.max_smem_bytes / plan.total_smem_bytes.max(1)).max(1);
+    let by_regs = (facts.block_registers / (threads * 64)).max(1);
+    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).clamp(plan.min_cta_per_sm, 4);
+    let live_regs = (facts.block_registers / (threads * min_cta_per_sm))
+        .min(TOPK_RADIX_REGISTERS)
+        .min(64);
+    (min_cta_per_sm, live_regs)
+}
+
 fn plan_top_k_mask_inner(
     spec: TopKMaskSpec,
     facts: NvidiaTargetFacts,
@@ -105,10 +119,7 @@ fn plan_top_k_mask_inner(
         smem_bytes: plan.total_smem_bytes,
     });
     let min_cta_per_sm = if !spec.emit_indices && !spec.emit_values {
-        let by_threads = (facts.resident_threads / 2 / threads).max(1);
-        let by_smem = (facts.max_smem_bytes / plan.total_smem_bytes.max(1)).max(1);
-        let by_regs = (facts.block_registers / (threads * 64)).max(1);
-        by_threads.min(by_smem).min(by_regs).clamp(plan.min_cta_per_sm, 4)
+        topk_radix_launch_config(plan, facts).0
     } else {
         plan.min_cta_per_sm
     };
@@ -2856,89 +2867,99 @@ mod tests {
             threads_per_block: 512,
         })
         .unwrap();
-        assert_eq!(k512.min_cta_per_sm, 2, "B300 512t radix Top-K must target 2 CTAs/SM (50% occ)");
+        assert_eq!(
+            k512.module.kernels[0].directives.minnctapersm,
+            Some(2),
+            "B300 512t radix Top-K must target 2 CTAs/SM (50% occ)"
+        );
 
-        let (c_rows, c_cols, c_k) = (5usize, 43usize, 7u32);
-        let mut causal_logits = vec![f32::NEG_INFINITY; c_rows * c_cols];
-        // Row 0: unique finite scores in [0..19] (same Pass-0 exponent bin 1.0..1.9), causal `-inf` in [20..43) -> hits L_P4_EXACT.
-        for c in 0..20 {
-            causal_logits[c] = 1.0 + (c as f32) * 0.03125;
-        }
-        // Row 1: tied threshold at 1.5 across 6 cols + causal `-inf` tail -> hits L_P4V with tail skip.
-        for c in 0..16 {
-            causal_logits[c_cols + c] = if c % 2 == 0 { 1.5 } else { 0.5 + (c as f32) * 0.01 };
-        }
-        // Row 2: fewer than `c_k` finite elements (only 4 finite) -> `-inf` tie-breaking (`%p_pzero == false`).
-        for c in 0..4 {
-            causal_logits[2 * c_cols + c] = 2.0 - (c as f32) * 0.25;
-        }
-        // Row 3: all `-inf` -> lowest-index `0..c_k` selected.
-        // Row 4: only scalar tail element active (`act_quads == 0`, tail c=41 = 5.0, c=42 = NaN) + `-0.0` at c=0.
-        causal_logits[4 * c_cols] = -0.0;
-        causal_logits[4 * c_cols + 41] = 5.0;
-        causal_logits[4 * c_cols + 42] = f32::NAN;
-
-        for &mask_output in &[true, false] {
-            let ck = emit_top_k_mask_ptx(TopKMaskSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::F32,
-                top_k: c_k,
-                emit_indices: false,
-                emit_values: false,
-                has_keep: false,
-                mask_output,
-                uses_pdl: false,
-                threads_per_block: 64,
-            })
-            .unwrap();
-            let out_bytes = if mask_output { c_rows * c_cols } else { c_rows * c_cols * 4 };
-            let res = run_ptx_grid(
-                &ck.ptx_text,
-                [c_rows as u32, 1],
-                ck.threads_per_block,
-                ck.smem_bytes,
-                &[
-                    ("p_logits", ParamVal::Buf(0)),
-                    ("p_masked", ParamVal::Buf(1)),
-                    ("p_rows", ParamVal::U32(c_rows as u32)),
-                    ("p_cols", ParamVal::U32(c_cols as u32)),
-                ],
-                vec![f32_bytes(&causal_logits), vec![0u8; out_bytes]],
-            );
-            for r in 0..c_rows {
-                let mut order: Vec<(usize, u32)> = (0..c_cols)
-                    .map(|c| {
-                        let v = causal_logits[r * c_cols + c] + 0.0;
-                        let key = if v.is_nan() {
-                            u32::MAX
-                        } else {
-                            let b = v.to_bits();
-                            if b >= 0x8000_0000 { !b } else { b ^ 0x8000_0000 }
-                        };
-                        (c, key)
-                    })
-                    .collect();
-                order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-                let mut sel = vec![false; c_cols];
-                for &(c, _) in order.iter().take(c_k as usize) {
-                    sel[c] = true;
-                }
-                if mask_output {
-                    let want_u8: Vec<u8> = sel.iter().map(|&b| u8::from(b)).collect();
-                    assert_eq!(&res.buffers[1][r * c_cols..(r + 1) * c_cols], want_u8.as_slice(), "causal mask row {r}");
-                } else {
-                    let got = read_f32s(&res.buffers[1][r * c_cols * 4..(r + 1) * c_cols * 4]);
-                    for c in 0..c_cols {
-                        let exp = if sel[c] { causal_logits[r * c_cols + c] } else { f32::NEG_INFINITY };
-                        if exp.is_nan() {
-                            assert!(got[c].is_nan(), "causal masked row {r} col {c} expected NaN");
-                        } else {
-                            assert_eq!(got[c].to_bits(), exp.to_bits(), "causal masked row {r} col {c}");
+        let verify_causal = |c_rows: usize, c_cols: usize, c_k: u32, causal_logits: &[f32]| {
+            for &mask_output in &[true, false] {
+                let ck = emit_top_k_mask_ptx(TopKMaskSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::F32,
+                    top_k: c_k,
+                    emit_indices: false,
+                    emit_values: false,
+                    has_keep: false,
+                    mask_output,
+                    uses_pdl: false,
+                    threads_per_block: 64,
+                })
+                .unwrap();
+                let out_bytes = if mask_output { c_rows * c_cols } else { c_rows * c_cols * 4 };
+                let res = run_ptx_grid(
+                    &ck.ptx_text,
+                    [c_rows as u32, 1],
+                    ck.threads_per_block,
+                    ck.smem_bytes,
+                    &[
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_masked", ParamVal::Buf(1)),
+                        ("p_rows", ParamVal::U32(c_rows as u32)),
+                        ("p_cols", ParamVal::U32(c_cols as u32)),
+                    ],
+                    vec![f32_bytes(causal_logits), vec![0u8; out_bytes]],
+                );
+                for r in 0..c_rows {
+                    let mut order: Vec<(usize, u32)> = (0..c_cols)
+                        .map(|c| {
+                            let v = causal_logits[r * c_cols + c] + 0.0;
+                            let key = if v.is_nan() {
+                                u32::MAX
+                            } else {
+                                let b = v.to_bits();
+                                if b >= 0x8000_0000 { !b } else { b ^ 0x8000_0000 }
+                            };
+                            (c, key)
+                        })
+                        .collect();
+                    order.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                    let mut sel = vec![false; c_cols];
+                    for &(c, _) in order.iter().take(c_k as usize) {
+                        sel[c] = true;
+                    }
+                    if mask_output {
+                        let want_u8: Vec<u8> = sel.iter().map(|&b| u8::from(b)).collect();
+                        assert_eq!(&res.buffers[1][r * c_cols..(r + 1) * c_cols], want_u8.as_slice(), "causal mask cols={c_cols} row {r}");
+                    } else {
+                        let got = read_f32s(&res.buffers[1][r * c_cols * 4..(r + 1) * c_cols * 4]);
+                        for c in 0..c_cols {
+                            let exp = if sel[c] { causal_logits[r * c_cols + c] } else { f32::NEG_INFINITY };
+                            if exp.is_nan() {
+                                assert!(got[c].is_nan(), "causal masked cols={c_cols} row {r} col {c} expected NaN");
+                            } else {
+                                assert_eq!(got[c].to_bits(), exp.to_bits(), "causal masked cols={c_cols} row {r} col {c}");
+                            }
                         }
                     }
                 }
             }
+        };
+
+        // 16B-aligned multi-row matrix (`cols = 48`): every row keeps `%p_vec4 == true` so
+        // vectorized causal `-inf` tail skipping runs on unique-pivot (`L_P4E`), tied (`L_P4V`),
+        // `< k` finite (`%p_pzero == false`), and all-`-inf` (`act_quads == 0`) rows alike.
+        let (c_rows, c_cols, c_k) = (4usize, 48usize, 7u32);
+        let mut aligned_causal = vec![f32::NEG_INFINITY; c_rows * c_cols];
+        for c in 0..20 {
+            aligned_causal[c] = 1.0 + (c as f32) * 0.03125;
         }
+        for c in 0..16 {
+            aligned_causal[c_cols + c] = if c % 2 == 0 { 1.5 } else { 0.5 + (c as f32) * 0.01 };
+        }
+        for c in 0..4 {
+            aligned_causal[2 * c_cols + c] = 2.0 - (c as f32) * 0.25;
+        }
+        // Row 3 stays all `-inf` (`act_quads == 0`).
+        verify_causal(c_rows, c_cols, c_k, &aligned_causal);
+
+        // Single 16B-aligned row of non-multiple width `cols = 43`: ONLY scalar tail cols 41..42
+        // are non-`-inf` (`act_quads == 0` in vectorized loop, plus NaN ordering).
+        let mut tail_only = vec![f32::NEG_INFINITY; 43];
+        tail_only[41] = 5.0;
+        tail_only[42] = f32::NAN;
+        verify_causal(1, 43, 5, &tail_only);
 
         // 2. Hierarchical `ChunkedPrefixScan` 128-bit `v4.f32` loads (forward + reverse, Add + Affine,
         //    aligned + misaligned inputs, multiple-of-4 and non-multiple lengths).

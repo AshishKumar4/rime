@@ -9590,7 +9590,11 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if radix { TOPK_RADIX_REGISTERS } else { 48 };
+            let live_regs = if radix {
+                crate::codegen::rows::scan::topk_radix_launch_config(plan, *facts).1
+            } else {
+                48
+            };
             Ok((work, i64::from(rows), plan.threads_per_block, plan.total_smem_bytes, live_regs))
         }
         RowPriceSpec::ChunkedPrefixScan(spec) => {
@@ -11555,8 +11559,8 @@ mod tests {
             threads_per_block: 256,
         });
         let (_, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
-        assert_eq!(tk_regs, TOPK_RADIX_REGISTERS);
-        assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 3);
+        assert_eq!(tk_regs, 64);
+        assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 4);
         let bwd_fixed = RowPriceSpec::RowNorm {
             spec: rms_norm_spec(TargetSm::Sm103a, 4096),
             backward: true,
