@@ -48174,6 +48174,41 @@ def codegen.semantics.column_scale
   let i8 ← i6 + i7
   ok (i5, i8)
 
+/-- [rime_ptx::codegen::semantics::transfer_first]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.transfer_first
+  (warp : Std.U32) (row : Std.U32) : Result Std.U32 := do
+  if row < 32#u32
+  then let i ← warp % 4#u32
+       let i1 ← 32#u32 * i
+       i1 + row
+  else ok row
+
+/-- [rime_ptx::codegen::semantics::transfer_offset]:
+    Source: 'crates/rime-ptx/src/codegen/semantics.rs'
+    Visibility: public -/
+def codegen.semantics.transfer_offset
+  (half : Bool) (lane : Std.U32) (nth : Std.U32) :
+  Result (Std.U32 × Std.U32)
+  := do
+  if half
+  then
+    let i ← lane / 4#u32
+    let i1 ← nth % 4#u32
+    let i2 ← i1 / 2#u32
+    let i3 ← 8#u32 * i2
+    let i4 ← i + i3
+    let i5 ← nth / 4#u32
+    let i6 ← 8#u32 * i5
+    let i7 ← lane % 4#u32
+    let i8 ← 2#u32 * i7
+    let i9 ← i6 + i8
+    let i10 ← nth % 2#u32
+    let i11 ← i9 + i10
+    ok (i4, i11)
+  else ok (lane, nth)
+
 /-- [rime_ptx::codegen::semantics::BARRIER_MOST]
     Source: 'crates/rime-ptx/src/codegen/semantics.rs'
     Visibility: public -/

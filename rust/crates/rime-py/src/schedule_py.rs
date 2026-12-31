@@ -6,12 +6,18 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
+use rime_facts::TargetSm;
 use rime_facts::catalog::Multiprocessor;
 use rime_facts::work::Serial;
+use rime_mosaic_tpu::MosaicTpuLowerer;
 use rime_schedule::ir::{
     BarrierSpec, GradientBarrierKind, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
     PrecisionMode, RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope, SwizzleMode,
     TargetCapabilities, TensorView,
+};
+use rime_schedule::tile_graph::{
+    DrainMode, GridAxis, GridRemap, ReduceKind, TileDimMap, TileIndexSource, TileOpAttachment,
+    TiledProgram, TiledScheduleLowerer, ViewTileMap, validate_tiled_program_with_access_plan,
 };
 use rime_schedule::plan::{
     address_registers, allocated_smem, checked_tmem_alloc_ncols, copied_rows, derive_fitting_tile,
@@ -53,20 +59,24 @@ fn parse_space(s: &str) -> PyResult<MemorySpace> {
     }
 }
 
+// The long spellings are also NumPy/JAX dtype names used at dispatch.
+const SCALAR_DTYPES: &[(ScalarDType, &str, &str)] = &[
+    (ScalarDType::Bf16, "bf16", "bfloat16"),
+    (ScalarDType::F16, "f16", "float16"),
+    (ScalarDType::F32, "f32", "float32"),
+    (ScalarDType::F64, "f64", "float64"),
+    (ScalarDType::F8E4M3, "f8e4m3", "float8_e4m3fn"),
+    (ScalarDType::F8E5M2, "f8e5m2", "float8_e5m2"),
+    (ScalarDType::F4E2M1, "f4e2m1", "float4_e2m1fn"),
+    (ScalarDType::I32, "i32", "int32"),
+    (ScalarDType::U32, "u32", "uint32"),
+    (ScalarDType::Bool, "bool", "bool"),
+];
+
 fn parse_dtype(s: &str) -> PyResult<ScalarDType> {
-    match s {
-        "bf16" | "bfloat16" => Ok(ScalarDType::Bf16),
-        "f16" | "float16" => Ok(ScalarDType::F16),
-        "f32" | "float32" => Ok(ScalarDType::F32),
-        "f64" | "float64" => Ok(ScalarDType::F64),
-        "f8e4m3" | "float8_e4m3fn" => Ok(ScalarDType::F8E4M3),
-        "f8e5m2" | "float8_e5m2" => Ok(ScalarDType::F8E5M2),
-        "f4e2m1" | "float4_e2m1fn" => Ok(ScalarDType::F4E2M1),
-        "i32" | "int32" => Ok(ScalarDType::I32),
-        "u32" | "uint32" => Ok(ScalarDType::U32),
-        "bool" => Ok(ScalarDType::Bool),
-        other => Err(val_err(format!("unknown ScalarDType {other:?}"))),
-    }
+    SCALAR_DTYPES.iter()
+        .find_map(|&(dt, tag, name)| (s == tag || s == name).then_some(dt))
+        .ok_or_else(|| val_err(format!("unknown ScalarDType {s:?}")))
 }
 
 fn parse_scope(s: &str) -> PyResult<Scope> {
@@ -358,8 +368,43 @@ fn parse_schedule(d: &Bound<'_, PyDict>) -> PyResult<KernelSchedule> {
     })
 }
 
-/// Verifies `schedule` against `target`'s `TargetCapabilities` using the Aeneas-clean certifying
-/// core, derives `operand_dims`/`output_dims` mechanically, and computes resource occupancy budget.
+fn parse_tiled_program(schedule: &Bound<'_, PyDict>) -> PyResult<(TiledProgram, bool)> {
+    let sched = parse_schedule(schedule)?;
+    let has_remap = schedule
+        .get_item("grid_remap")?
+        .is_some_and(|v| !v.is_none());
+    let has_maps = schedule
+        .get_item("tile_maps")?
+        .is_some_and(|v| !v.is_none());
+    let has_atts = schedule
+        .get_item("op_attachments")?
+        .is_some_and(|v| !v.is_none());
+    let grid_remap = match schedule.get_item("grid_remap")? {
+        Some(v) => parse_grid_remap(&v)?,
+        None => GridRemap::Identity,
+    };
+    let tile_maps = match schedule.get_item("tile_maps")? {
+        Some(v) => parse_tile_maps(&v)?,
+        None => Vec::new(),
+    };
+    let op_attachments = match schedule.get_item("op_attachments")? {
+        Some(v) => parse_op_attachments(&v)?,
+        None => std::collections::BTreeMap::new(),
+    };
+    Ok((
+        TiledProgram {
+            schedule: sched,
+            grid_remap,
+            tile_maps,
+            op_attachments,
+        },
+        has_remap || has_maps || has_atts,
+    ))
+}
+
+/// Verifies `schedule` (plain [`KernelSchedule`] or tiled [`TiledProgram`] dict with
+/// `grid_remap`/`tile_maps`/`op_attachments`) against `target`'s `TargetCapabilities`, derives
+/// backing `operand_dims`/`output_dims` mechanically, and computes resource occupancy budget.
 #[pyfunction]
 #[pyo3(signature = (schedule, target, per_program_work=None, serial_consumers=None, serial_ahead=0.0, family=None))]
 fn schedule_verify_and_plan<'py>(
@@ -371,14 +416,42 @@ fn schedule_verify_and_plan<'py>(
     serial_ahead: f64,
     family: Option<&str>,
 ) -> PyResult<Bound<'py, PyDict>> {
-    let sched = parse_schedule(schedule)?;
+    let (prog, has_tiled_meta) = parse_tiled_program(schedule)?;
     let handle = extract_target(target)?;
     let spec = handle.priced.spec();
     let caps = TargetCapabilities::from_target_spec(spec);
-    let report = verify_schedule(&sched, caps)
-        .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?;
-    let budget = plan_resources(&sched, spec, report.peak_tmem_columns);
+    let invalid = |failure| val_err(format!("schedule verification failed: {failure:?}"));
+    let mut active = prog.normalize_zero_trip_loops().map_err(invalid)?;
+    let (report, global_shapes) = if has_tiled_meta {
+        let (report, access_plan) = TiledProgram::prepare_access(
+            &mut active, caps, invalid, |e| val_err(format!("schedule op contract invalid: {e}")),
+        )?;
+        let tiled = validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
+            .map_err(|e| val_err(format!("tiled program invalid: {e}")))?;
+        (report, Some(tiled.global_shapes))
+    } else {
+        (verify_schedule(&active.schedule, caps).map_err(invalid)?, None)
+    };
+    let sched = &active.schedule;
     let dims = sched.derive_dims();
+    let mut operand_shapes = Vec::new();
+    let mut output_shapes = Vec::new();
+    for v in &sched.views {
+        if v.space != MemorySpace::Gmem {
+            continue;
+        }
+        let shape = global_shapes
+            .as_ref()
+            .and_then(|m| m.get(&v.id))
+            .cloned()
+            .unwrap_or_else(|| v.shape.clone());
+        if v.is_output {
+            output_shapes.push(shape);
+        } else {
+            operand_shapes.push(shape);
+        }
+    }
+    let budget = plan_resources(sched, spec, report.peak_tmem_columns);
     let serial = match serial_consumers {
         Some(c) => {
             if c <= 0 {
@@ -396,10 +469,10 @@ fn schedule_verify_and_plan<'py>(
     };
     let seconds = per_program_work
         .as_ref()
-        .map(|w| price_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial));
+        .map(|w| price_schedule_launch(&w.inner, sched, &budget, &handle.priced, serial));
     // A kernel family names the calibration's cell: its quote and its rank key beside the analytic price.
     let read = |reading| match (&per_program_work, family) {
-        (Some(w), Some(family)) => read_schedule_launch(&w.inner, &sched, &budget, &handle.priced, serial, family, reading)
+        (Some(w), Some(family)) => read_schedule_launch(&w.inner, sched, &budget, &handle.priced, serial, family, reading)
             .transpose()
             .map_err(|e| val_err(format!("{e:?}"))),
         _ => Ok(None),
@@ -419,6 +492,8 @@ fn schedule_verify_and_plan<'py>(
     out.set_item("wave_size", budget.wave_size)?;
     out.set_item("operand_dims", dims.operand_dims)?;
     out.set_item("output_dims", dims.output_dims)?;
+    out.set_item("operand_shapes", operand_shapes)?;
+    out.set_item("output_shapes", output_shapes)?;
     out.set_item("launch_seconds", seconds)?;
     out.set_item("quoted_seconds", quoted)?;
     out.set_item("rank_key", rank_key)?;
@@ -836,6 +911,384 @@ fn schedule_fragment_swizzle(rows: u32, columns: u32, itemsize: u32) -> PyResult
     fragment_swizzle(rows, columns, itemsize).map_err(val_err)
 }
 
+fn parse_grid_remap(obj: &Bound<'_, PyAny>) -> PyResult<GridRemap> {
+    if obj.is_none() {
+        return Ok(GridRemap::Identity);
+    }
+    let d = obj.downcast::<PyDict>()?;
+    let kind: String = req(d, "kind")?.extract()?;
+    match kind.as_str() {
+        "identity" => Ok(GridRemap::Identity),
+        "swizzle_group" => Ok(GridRemap::SwizzleGroup {
+            group_x: opt_or(d, "group_x", 1u32)?,
+        }),
+        "causal_band_partition" => Ok(GridRemap::CausalBandPartition {
+            group_x: opt_or(d, "group_x", 1u32)?,
+            longest_first: opt_or(d, "longest_first", true)?,
+        }),
+        other => Err(val_err(format!("unknown GridRemap kind {other:?}"))),
+    }
+}
+
+fn parse_tile_maps(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ViewTileMap>> {
+    if obj.is_none() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for item in obj.downcast::<PyList>()?.iter() {
+        let d = item.downcast::<PyDict>()?;
+        let mut mappings = Vec::new();
+        for m_item in req(d, "mappings")?.downcast::<PyList>()?.iter() {
+            let md = m_item.downcast::<PyDict>()?;
+            let src_kind: String = req(md, "source")?.extract()?;
+            let source = match src_kind.as_str() {
+                "grid_x" => TileIndexSource::Grid(GridAxis::X),
+                "grid_y" => TileIndexSource::Grid(GridAxis::Y),
+                "grid_z" => TileIndexSource::Grid(GridAxis::Z),
+                "loop" => TileIndexSource::Loop(req(md, "depth")?.extract()?),
+                "loop_reverse" => TileIndexSource::LoopReverse(req(md, "depth")?.extract()?),
+                other => return Err(val_err(format!("unknown TileIndexSource {other:?}"))),
+            };
+            mappings.push(TileDimMap {
+                axis: req(md, "axis")?.extract()?,
+                source,
+                step: req(md, "step")?.extract()?,
+            });
+        }
+        out.push(ViewTileMap {
+            view_id: req(d, "view_id")?.extract()?,
+            global_shape: req(d, "global_shape")?.extract()?,
+            mappings,
+        });
+    }
+    Ok(out)
+}
+
+fn parse_op_attachments(
+    obj: &Bound<'_, PyAny>,
+) -> PyResult<std::collections::BTreeMap<usize, TileOpAttachment>> {
+    let mut out = std::collections::BTreeMap::new();
+    if obj.is_none() {
+        return Ok(out);
+    }
+    for (k, v) in obj.downcast::<PyDict>()?.iter() {
+        let op_idx: usize = k.extract()?;
+        let d = v.downcast::<PyDict>()?;
+        let kind: String = req(d, "kind")?.extract()?;
+        let att = match kind.as_str() {
+            "reduce_sum" => TileOpAttachment::Reduce(ReduceKind::Sum),
+            "reduce_max" => TileOpAttachment::Reduce(ReduceKind::Max),
+            "online_softmax" => {
+                let scale: f32 = req(d, "scale")?.extract()?;
+                let acc_view: Option<u32> = opt_or(d, "acc_view", None)?;
+                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
+                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 1usize)?;
+                TileOpAttachment::Reduce(ReduceKind::OnlineSoftmax {
+                    p_view: req(d, "p_view")?.extract()?,
+                    sum_view: req(d, "sum_view")?.extract()?,
+                    acc_view,
+                    mask_view: opt_or(d, "mask_view", None)?,
+                    bias_view: opt_or(d, "bias_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                })
+            }
+            "drain_store" => TileOpAttachment::Drain(DrainMode::Store),
+            "drain_reduce_add" => TileOpAttachment::Drain(DrainMode::ReduceAdd),
+            "drain_release_before_store" => TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore),
+            "product" => TileOpAttachment::Product {
+                transpose_lhs: opt_or(d, "transpose_lhs", false)?,
+                transpose_rhs: opt_or(d, "transpose_rhs", false)?,
+            },
+            "softmax_bwd_accum_d" => {
+                let scale: f32 = req(d, "scale")?.extract()?;
+                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
+                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
+                TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD {
+                    dp_view: req(d, "dp_view")?.extract()?,
+                    lse_view: req(d, "lse_view")?.extract()?,
+                    mask_view: opt_or(d, "mask_view", None)?,
+                    bias_view: opt_or(d, "bias_view", None)?,
+                    vis_view: opt_or(d, "vis_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                })
+            }
+            "softmax_bwd_grad" => {
+                let scale: f32 = req(d, "scale")?.extract()?;
+                let kv_bounds_view: Option<u32> = opt_or(d, "kv_bounds_view", None)?;
+                let kv_bounds_axis: usize = opt_or(d, "kv_bounds_axis", 0usize)?;
+                TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad {
+                    dp_view: req(d, "dp_view")?.extract()?,
+                    lse_view: req(d, "lse_view")?.extract()?,
+                    d_view: req(d, "d_view")?.extract()?,
+                    p_view: req(d, "p_view")?.extract()?,
+                    mask_view: opt_or(d, "mask_view", None)?,
+                    bias_view: opt_or(d, "bias_view", None)?,
+                    vis_view: opt_or(d, "vis_view", None)?,
+                    d_out_view: opt_or(d, "d_out_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
+                })
+            }
+            "rms_norm" => {
+                let eps: f32 = opt_or(d, "eps", 1e-6f32)?;
+                TileOpAttachment::Reduce(ReduceKind::RmsNorm {
+                    weight_view: opt_or(d, "weight_view", None)?,
+                    inv_view: opt_or(d, "inv_view", None)?,
+                    eps_bits: eps.to_bits(),
+                })
+            }
+            "rms_norm_bwd" => TileOpAttachment::Reduce(ReduceKind::RmsNormBwd {
+                x_view: req(d, "x_view")?.extract()?,
+                inv_view: req(d, "inv_view")?.extract()?,
+                weight_view: opt_or(d, "weight_view", None)?,
+                dw_view: opt_or(d, "dw_view", None)?,
+            }),
+            "chunk_decay" => {
+                let scale: f32 = opt_or(d, "scale", 1.0f32)?;
+                let mode_s: String = req(d, "mode")?.extract()?;
+                let mode = match mode_s.as_str() {
+                    "causal_intra" => rime_schedule::tile_graph::ChunkDecayMode::CausalIntra,
+                    "row_forward" => rime_schedule::tile_graph::ChunkDecayMode::RowForward,
+                    "row_to_terminal" => rime_schedule::tile_graph::ChunkDecayMode::RowToTerminal,
+                    "tile_terminal" => rime_schedule::tile_graph::ChunkDecayMode::TileTerminal,
+                    other => return Err(val_err(format!("unknown chunk_decay mode {other:?}"))),
+                };
+                TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
+                    g_view: opt_or(d, "g_view", None)?,
+                    scale_bits: scale.to_bits(),
+                    mode,
+                })
+            }
+            "hook" => TileOpAttachment::Hook {
+                program_canonical: req(d, "program")?.extract()?,
+            },
+            other => return Err(val_err(format!("unknown TileOpAttachment kind {other:?}"))),
+        };
+        out.insert(op_idx, att);
+    }
+    Ok(out)
+}
+
+fn lower_tpu_program_dict<'py>(
+    py: Python<'py>,
+    prog: &TiledProgram,
+    target: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+    let lowered = MosaicTpuLowerer
+        .lower_tiled(prog, &sm)
+        .map_err(|e| val_err(e.to_string()))?;
+    let out = PyDict::new(py);
+    out.set_item("kernel_name", &prog.schedule.name)?;
+    for (key, buffers) in [("inputs", &lowered.inputs), ("outputs", &lowered.outputs)] {
+        let entries = PyList::empty(py);
+        for buffer in buffers {
+            let name = |ty| SCALAR_DTYPES.iter()
+                .find_map(|&(dt, _, name)| (dt == ty).then_some(name))
+                .ok_or_else(|| val_err(format!("unknown TPU dtype {ty:?}")));
+            let physical = rime_mosaic_tpu::layout::storage_dtype(buffer.dtype);
+            let entry = PyDict::new(py);
+            entry.set_item("view_id", buffer.view_id)?;
+            entry.set_item("shape", &buffer.shape)?;
+            entry.set_item("dtype", name(physical)?)?;
+            entry.set_item("logical_dtype", name(buffer.dtype)?)?;
+            entries.append(entry)?;
+        }
+        out.set_item(key, entries)?;
+    }
+    out.set_item("input_output_aliases", lowered.input_output_aliases)?;
+    out.set_item("mlir_text", lowered.mlir_text)?;
+    out.set_item("mlir_blake3_hex", crate::to_hex(&lowered.mlir_blake3))?;
+    out.set_item("vmem_bytes", lowered.vmem_bytes)?;
+    out.set_item("dma_semaphores", lowered.dma_semaphores)?;
+    out.set_item("mxu_tile", lowered.block_spec.mxu_tile)?;
+    out.set_item("vreg_tile", lowered.block_spec.vreg_tile)?;
+    Ok(out)
+}
+
+#[pyfunction]
+fn schedule_lower_tpu_mlir<'py>(
+    py: Python<'py>,
+    schedule: &Bound<'_, PyDict>,
+    target: &str,
+) -> PyResult<Bound<'py, PyDict>> {
+    let (prog, _) = parse_tiled_program(schedule)?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+// The two passes have the same shape, remap, mask and bias contract.
+macro_rules! tpu_attention_binding {
+    ($binding:ident, $builder:ident) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (name, seq_q, seq_kv, head_dim, tile_q, tile_kv, dtype, target, scale, has_mask=false, has_bias=false, causal_group_x=0))]
+        fn $binding<'py>(
+            py: Python<'py>,
+            name: &str,
+            seq_q: u64,
+            seq_kv: u64,
+            head_dim: u64,
+            tile_q: u32,
+            tile_kv: u32,
+            dtype: &str,
+            target: &str,
+            scale: f32,
+            has_mask: bool,
+            has_bias: bool,
+            causal_group_x: u32,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let remap = if causal_group_x > 0 {
+                GridRemap::CausalBandPartition { group_x: causal_group_x, longest_first: true }
+            } else {
+                GridRemap::Identity
+            };
+            let prog = rime_schedule::tile_graph::$builder(
+                name, (seq_q, seq_kv, head_dim), (tile_q, tile_kv), parse_dtype(dtype)?,
+                MemorySpace::Vmem, 1, remap, scale, has_mask, has_bias,
+            ).map_err(|e| val_err(e.to_string()))?;
+            lower_tpu_program_dict(py, &prog, target)
+        }
+    };
+}
+
+tpu_attention_binding!(schedule_lower_tpu_flash_attention_fwd, build_tiled_flash_attention_masked_program);
+tpu_attention_binding!(schedule_lower_tpu_flash_attention_bwd, build_tiled_flash_attention_bwd_program);
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, rows, cols, tile_rows, dtype, target, eps=1e-6, has_weight=true, has_residual=false, emit_inv_rms=false))]
+fn schedule_lower_tpu_row_norm<'py>(
+    py: Python<'py>,
+    name: &str,
+    rows: u64,
+    cols: u64,
+    tile_rows: u32,
+    dtype: &str,
+    target: &str,
+    eps: f32,
+    has_weight: bool,
+    has_residual: bool,
+    emit_inv_rms: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let prog = rime_schedule::tile_graph::build_tiled_row_norm_program(
+        name,
+        (rows, cols),
+        tile_rows,
+        dt,
+        MemorySpace::Vmem,
+        1,
+        eps,
+        has_weight,
+        has_residual,
+        emit_inv_rms,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, rows, cols, tile_rows, dtype, target, has_weight=true))]
+fn schedule_lower_tpu_row_norm_bwd<'py>(
+    py: Python<'py>,
+    name: &str,
+    rows: u64,
+    cols: u64,
+    tile_rows: u32,
+    dtype: &str,
+    target: &str,
+    has_weight: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let prog = rime_schedule::tile_graph::build_tiled_row_norm_bwd_program(
+        name,
+        (rows, cols),
+        tile_rows,
+        dt,
+        MemorySpace::Vmem,
+        1,
+        has_weight,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+macro_rules! tpu_recurrence_binding {
+    ($binding:ident, $builder:ident $(, $option:ident)*) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (name, seq_len, dk, dv, chunk_size, dtype, target, scale=1.0, gated=true $(, $option=false)*))]
+        fn $binding<'py>(
+            py: Python<'py>,
+            name: &str,
+            seq_len: u64,
+            dk: u64,
+            dv: u64,
+            chunk_size: u32,
+            dtype: &str,
+            target: &str,
+            scale: f32,
+            gated: bool,
+            $($option: bool,)*
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let prog = rime_schedule::tile_graph::$builder(
+                name, (seq_len, dk, dv), chunk_size, parse_dtype(dtype)?,
+                MemorySpace::Vmem, 1, scale, gated, $($option,)*
+            ).map_err(|e| val_err(e.to_string()))?;
+            lower_tpu_program_dict(py, &prog, target)
+        }
+    };
+}
+
+tpu_recurrence_binding!(
+    schedule_lower_tpu_chunk_recurrence_fwd, build_tiled_chunk_recurrence_fwd_with_options,
+    has_initial_state, emit_chunk_states
+);
+tpu_recurrence_binding!(schedule_lower_tpu_chunk_recurrence_bwd, build_tiled_chunk_recurrence_bwd_program);
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (name, experts, m, n, k, tile_m, tile_n, tile_k, dtype, target, swizzle_group_x=0, transpose_b=false))]
+fn schedule_lower_tpu_grouped_gemm<'py>(
+    py: Python<'py>,
+    name: &str,
+    experts: u32,
+    m: u64,
+    n: u64,
+    k: u64,
+    tile_m: u32,
+    tile_n: u32,
+    tile_k: u32,
+    dtype: &str,
+    target: &str,
+    swizzle_group_x: u32,
+    transpose_b: bool,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dt = parse_dtype(dtype)?;
+    let remap = if swizzle_group_x > 1 {
+        GridRemap::SwizzleGroup {
+            group_x: swizzle_group_x,
+        }
+    } else {
+        GridRemap::Identity
+    };
+    let prog = rime_schedule::tile_graph::build_tiled_grouped_gemm_program(
+        name,
+        (experts, m, n, k),
+        (tile_m, tile_n, tile_k),
+        dt,
+        MemorySpace::Vmem,
+        1,
+        remap,
+        transpose_b,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
 #[pyfunction]
 fn schedule_to_ranker_graph<'py>(
     py: Python<'py>,
@@ -890,6 +1343,14 @@ pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
         schedule_staged_address,
         schedule_wavefronts,
         schedule_fragment_swizzle,
+        schedule_lower_tpu_mlir,
+        schedule_lower_tpu_flash_attention_fwd,
+        schedule_lower_tpu_flash_attention_bwd,
+        schedule_lower_tpu_row_norm,
+        schedule_lower_tpu_row_norm_bwd,
+        schedule_lower_tpu_chunk_recurrence_fwd,
+        schedule_lower_tpu_chunk_recurrence_bwd,
+        schedule_lower_tpu_grouped_gemm,
     );
     Ok(())
 }

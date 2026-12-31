@@ -311,13 +311,14 @@ pub fn quote_emitted_from<T: EmittedLaunchView>(
 
     for entry in launches {
         let feat = entry.as_feature_ref();
-        let secs = work::launch_seconds(
+        let secs = work::launch_seconds_with_slots(
             feat.work,
             feat.programs as i64,
             target,
             feat.resident as i64,
             feat.warps,
             None,
+            feat.wave_slots.map(|n| n as i64),
         );
         total += secs;
         if options.per_kernel {

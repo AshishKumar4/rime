@@ -5407,8 +5407,8 @@ fn blackwell_packed_sparse_gqa_and_pair_d256_3k2v_match_fp64() {
         let p_em = emit_attention_ptx(&p_spec).unwrap();
         assert_eq!(
             p_em.smem_bytes,
-            226 * 1024,
-            "256x128 D=256 pair forward must select 3K+2V + dedicated correction WG 226 KiB ring"
+            225 * 1024,
+            "256x128 D=256 pair forward must select the 3K+2V ring"
         );
         let po = gpu.zeros(&mut stream, BufferDType::Bf16, &sizes(&[2, 300, 256])).unwrap();
         let pl = gpu.zeros(&mut stream, BufferDType::F32, &sizes(&[2, 300])).unwrap();

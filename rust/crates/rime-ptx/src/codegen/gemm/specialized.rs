@@ -31,8 +31,7 @@ use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, StageLayout, TileRowSource, TmaLoadCluster, emit_epilogue_elem_f32,
     emit_epilogue_load_f32, emit_epilogue_store_f32, emit_mma_sync_quad,
     emit_stage_kn_b_tile_to_smem, emit_stage_rowmajor_tile_to_smem, emit_tma_kn_b_atoms,
-    epilogue_side_elem_bytes, legalize_gemm_isa_request, smem_offset_expr, spec_ring_bar_offsets,
-    tcgen05_tile_spec,
+    epilogue_side_elem_bytes, legalize_gemm_isa_request, smem_offset_expr, tcgen05_tile_spec,
 };
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -464,7 +463,6 @@ fn build_spec_blackwell(
     let b_bytes = cfg.dtype.checked_tile_bytes(tile_n * tile_k).unwrap_or(0);
     let tx_bytes = a_bytes + b_bytes * (p_cnt as u32);
     let (stage_stride, stages) = (plan.stage_stride_bytes, plan.stages);
-    let (tma_bars, mma_bars, tmem_addr_off) = spec_ring_bar_offsets(plan);
     let (k_unit, tc_kind, tc_tiled, idesc) = tcgen05_tile_spec(
         cfg.dtype, 1, tile_m, tile_n, false, cfg.a_km_swz.is_some(), cfg.b_kn_swz.is_some(),
     );
@@ -502,34 +500,7 @@ fn build_spec_blackwell(
         ]);
     }
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
-    body.push("mov.u64 %rd_smem, smem_pool;".into());
-    body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
-    body.push(format!("add.u32 %r_tma_bars, %r_smem, {tma_bars};"));
-    body.push(format!("add.u32 %r_mma_bars, %r_smem, {mma_bars};"));
-    body.push(format!("add.u32 %r_taddr, %r_smem, {tmem_addr_off};"));
-    body.push(format!("add.u32 %r_done, %r_smem, {};", tmem_addr_off + 8));
-    staging.emit_bars(&mut body, "%r_smem", tmem_addr_off + 16);
-    let loaded = staging.loaded_arrivals(plan.uses_tma);
-    body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
-
-    body.push("@!%p_w0 bra L_ALLOC_DONE;".into());
-    body.push(format!(
-        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        plan.tmem_columns
-    ));
-    body.push("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into());
-    body.push("L_ALLOC_DONE:".into());
-    body.push("@!%p_t0 bra L_MBAR_DONE;".into());
-    for s in 0..stages {
-        let off = s * 8;
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_tma_bars + {off}], {loaded};"));
-        body.push(format!("mbarrier.init.shared::cta.b64 [%r_mma_bars + {off}], 1;"));
-        staging.emit_bar_init(&mut body, s);
-    }
-    body.push("mbarrier.init.shared::cta.b64 [%r_done], 1;".into());
-    body.push("L_MBAR_DONE:".into());
-    body.push("fence.proxy.async.shared::cta;".into());
+    staging.emit_ring_start(&mut body, plan);
     body.push("tcgen05.fence::before_thread_sync;".into());
     body.push("bar.sync 0;".into());
     body.push("tcgen05.fence::after_thread_sync;".into());
