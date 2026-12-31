@@ -4,6 +4,7 @@ use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
+    emit_recurrence_chunk_fwd_h_ptx,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::BufferDType;
@@ -209,6 +210,76 @@ fn a_recurrence_by_chunks_goes_back_to_its_gradients() {
             ("decays", &of_exponents, &decays),
         ] {
             assert_near(&format!("{name} (token tape {token_tape})"), &values(&mut stream, got), want, 0.02);
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn recurrence_chunk_state_cycles() {
+    let (gpu, mut stream, target_sm) = device();
+    const T: usize = 256; // 4 chunks (steady-state loop + CTA overlap)
+    const NC: usize = T / 64;
+    const HK: usize = 16;
+    const HV: usize = 32;
+    const DK: usize = 128;
+    const DV: usize = 128;
+    for batch in [2usize, 1usize] {
+        let keys_sh = sizes(&[batch, T, HK, DK]);
+        let val_k_sh = sizes(&[batch, T, HV, DK]);
+        let val_v_sh = sizes(&[batch, T, HV, DV]);
+        let g_sh = sizes(&[batch, T, HV]);
+        let st_sh = sizes(&[batch, HV, NC, DK, DV]);
+        let h0_sh = sizes(&[batch, HV, DK, DV]);
+
+        let q = gpu.zeros(&mut stream, BufferDType::Bf16, &keys_sh).unwrap();
+        let k = gpu.zeros(&mut stream, BufferDType::Bf16, &keys_sh).unwrap();
+        let w = gpu.zeros(&mut stream, BufferDType::Bf16, &val_k_sh).unwrap();
+        let u = gpu.zeros(&mut stream, BufferDType::Bf16, &val_v_sh).unwrap();
+        let do_buf = gpu.zeros(&mut stream, BufferDType::Bf16, &val_v_sh).unwrap();
+        let g = gpu.zeros(&mut stream, BufferDType::F32, &g_sh).unwrap();
+        let h_chunks = gpu.zeros(&mut stream, BufferDType::F32, &st_sh).unwrap();
+        let dh0 = gpu.zeros(&mut stream, BufferDType::F32, &h0_sh).unwrap();
+        let v_new = gpu.zeros(&mut stream, BufferDType::Bf16, &val_v_sh).unwrap();
+
+        for bv in [64u32, 32u32] {
+            let mk = |kind| ChunkRecurrenceBwdSpec {
+                requested_key_heads: HK as u32,
+                ..ChunkRecurrenceBwdSpec::plain(
+                    target_sm,
+                    ReductionIoDType::Bf16,
+                    RecurrencePlanRequest {
+                        kind,
+                        dtype: MmaDType::Bf16,
+                        decay: DecayKind::PerHead,
+                        delta_rule: true,
+                        batch: batch as u32,
+                        seq_len: T as u32,
+                        num_heads: HV as u32,
+                        key_dim: DK as u32,
+                        value_dim: DV as u32,
+                        conv_width: 0,
+                        has_skip: false,
+                        has_state_in: false,
+                        has_state_out: false,
+                        has_silu: false,
+                        has_bias: false,
+                        accurate: false,
+                        uses_pdl: false,
+                        requested_chunk_size: 64,
+                        requested_value_block: bv,
+                    },
+                )
+            };
+            let fh = emit_recurrence_chunk_fwd_h_ptx(mk(RecurrenceKernelKind::ChunkFwdH)).unwrap();
+            eprintln!("=== B={batch} T={T} cfwd_h bv={bv} sym={} smem={} ===", fh.symbol, fh.smem_bytes);
+            let fh_launch = load(&gpu, &fh).launch(&[&k, &w, &u, &g], &[&h_chunks, &v_new], &[]).unwrap();
+            stream.run(fh_launch).unwrap();
+
+            let bd = emit_recurrence_chunk_bwd_dq_dh_ptx(mk(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap();
+            eprintln!("=== B={batch} T={T} cbwd_dqdh bv={bv} sym={} smem={} ===", bd.symbol, bd.smem_bytes);
+            let bd_launch = load(&gpu, &bd).launch(&[&q, &k, &do_buf, &w, &g], &[&h_chunks, &dh0, &v_new], &[]).unwrap();
+            stream.run(bd_launch).unwrap();
         }
     }
 }
