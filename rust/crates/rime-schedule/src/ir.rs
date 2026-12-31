@@ -534,27 +534,13 @@ impl KernelSchedule {
         let mut has_zero_loop = false;
         for op in &self.ops {
             match op {
-                ScheduleOp::MaskedStart { .. } => {
-                masked_depth += 1;
-            }
-            ScheduleOp::MaskedEnd { .. } => {
-                masked_depth = masked_depth.saturating_sub(1);
-            }
-            ScheduleOp::LoopStart { trip_count_hint, .. } => {
-                let is_zero = *trip_count_hint == 0;
-                loop_zero_stack.push(is_zero);
-                if is_zero {
-                    zero_trip_depth += 1;
-                }
+                ScheduleOp::LoopStart { trip_count_hint, .. } => {
                     if *trip_count_hint == 0 {
                         has_zero_loop = true;
                     }
                     scope_stack.push(1);
                 }
                 ScheduleOp::LoopEnd { .. } => {
-                if loop_zero_stack.pop() == Some(true) {
-                    zero_trip_depth = zero_trip_depth.saturating_sub(1);
-                }
                     if scope_stack.pop() != Some(1) {
                         return Err(crate::verify::VerifyFailure::UnbalancedLoop);
                     }

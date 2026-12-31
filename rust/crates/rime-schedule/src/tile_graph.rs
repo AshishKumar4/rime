@@ -4489,19 +4489,12 @@ mod tests {
         // 4. Multi-axis sibling loops covering `[0,16)x[0,8)` and `[0,8)x[0,16)` leave `[8,16)x[8,16)` undefined.
         // 5. Masked-only write to a fresh output is rejected by BOTH `ir.rs` and `tile_graph.rs`.
         {
-            let mut gap_prog = build_tiled_row_norm_program(
-                "fresh_output_gap_256_in_384",
-                (384, 64),
-                128,
-                ScalarDType::Bf16,
-                MemorySpace::Smem,
-                128,
-                1e-5,
-                false,
-                false,
-                false,
-            )
-            .expect("valid 3x128 row norm");
+            let make_rn = |name: &str, rows: u64| {
+                build_tiled_row_norm_program(
+                    name, (rows, 64), 128, ScalarDType::Bf16, MemorySpace::Smem, 128, 1e-5, false, false, false,
+                )
+            };
+            let mut gap_prog = make_rn("fresh_output_gap_256_in_384", 384).expect("valid 3x128 row norm");
             // Drop grid from 3 -> 2 and widen Y store stride to 256 (writes [0..128) and [256..384)).
             gap_prog.schedule.grid = [2, 1, 1];
             gap_prog.tile_maps[0].mappings[0].step = 256;
@@ -4520,19 +4513,8 @@ mod tests {
                 Err(TiledProgramError::IncompleteOutputCoverage { view: 1, axis: 0, .. })
             ));
             // Valid ragged 192 rows in two 128-row tiles at stride 128 MUST pass.
-            let ragged_ok = build_tiled_row_norm_program(
-                "fresh_output_ragged_192_in_128s",
-                (192, 64),
-                128,
-                ScalarDType::Bf16,
-                MemorySpace::Smem,
-                128,
-                1e-5,
-                false,
-                false,
-                false,
-            )
-            .expect("192 rows in 128-row tiles covers [0..192)");
+            let ragged_ok = make_rn("fresh_output_ragged_192_in_128s", 192)
+                .expect("192 rows in 128-row tiles covers [0..192)");
             assert!(
                 validate_tiled_program(&ragged_ok)
                     .expect("ragged full coverage validates")

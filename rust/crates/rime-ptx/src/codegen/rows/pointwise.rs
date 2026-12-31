@@ -184,18 +184,10 @@ fn build_swiglu_tiled_program(
         (false, true) => vec![(gate_s, RowOutputKind::Row), (up_s, RowOutputKind::Row)],
         (true, true) => vec![(gate_s, RowOutputKind::Parted { parts: 2 })],
     };
+    let variant = if spec.backward { LaunchVariant::Backward } else { LaunchVariant::Main };
     build_tiled_row_program(
-        kernel_name,
-        if spec.backward { LaunchVariant::Backward } else { LaunchVariant::Main },
-        stride,
-        plan.min_cta_per_sm,
-        spec.row_width_hint,
-        spec.accurate,
-        spec.uses_pdl,
-        program.canonical(),
-        &input_dtypes,
-        &outputs,
-        0,
+        kernel_name, variant, stride, plan.min_cta_per_sm, spec.row_width_hint,
+        spec.accurate, spec.uses_pdl, program.canonical(), &input_dtypes, &outputs, 0,
     )
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }
