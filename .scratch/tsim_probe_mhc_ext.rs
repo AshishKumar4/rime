@@ -111,7 +111,7 @@ fn mhc_ext_tsim_probe() {
                     threads_per_block: tpb,
                     row_width_hint: d as u32,
                 },
-                MhcStreamMixOptions { transpose_mix: true, emit_param_grads: true },
+                MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true },
                 facts,
             )
             .unwrap();
