@@ -1357,6 +1357,9 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
                     s.spawn(move || {
                         let mut step = Step::new();
                         let (vi, vo) = (step.tensor(inp), step.tensor(out));
+                        // Include a host transfer boundary so `compile_among` builds a hosted graph
+                        // exercised through `Graph::coordinate` and `Rendezvous::submit`.
+                        step.transfer(1, None, true).unwrap();
                         step.collective(comm, SUM, &[(vi, vo)]).unwrap();
                         let mut st = stream.lock().unwrap();
                         gpu.compile_among(&mut st, step, |mine| {
@@ -1375,30 +1378,27 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
         let mut refs: Vec<&mut Graph> = graphs.iter_mut().collect();
         Graph::coordinate(&mut refs).unwrap();
     }
+    struct NoopHost;
+    impl Host for NoopHost {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), String> { Ok(()) }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> { unreachable!() }
+    }
+    let host = NoopHost;
     let rendezvous = Arc::new(rime_runtime::Rendezvous::new(order, streams.clone(), || {}));
     std::thread::scope(|s| {
-        let mut g_iter = graphs.iter_mut();
-        let g0 = g_iter.next().unwrap();
-        let g1 = g_iter.next().unwrap();
-        let r0 = Arc::clone(&rendezvous);
-        let r1 = Arc::clone(&rendezvous);
-        let s0 = Arc::clone(&streams[0]);
-        let s1 = Arc::clone(&streams[1]);
-        let h0 = s.spawn(move || {
-            // SAFETY: exclusive graph & stream access for this test replay.
-            unsafe { Stream::replay_hosted(&s0, g0, &[], None, Some((&r0, 0))) }.unwrap();
-        });
-        let h1 = s.spawn(move || {
-            // SAFETY: exclusive graph & stream access for this test replay.
-            unsafe { Stream::replay_hosted(&s1, g1, &[], None, Some((&r1, 1))) }.unwrap();
-        });
-        h0.join().unwrap();
-        h1.join().unwrap();
+        for (r, ((graph, out), stream)) in graphs.iter_mut().zip(&outputs).zip(&streams).enumerate() {
+            let rendezvous = &rendezvous;
+            let host = &host;
+            s.spawn(move || {
+                // SAFETY: exclusive graph, output, and stream access for this test replay.
+                let mut guard = unsafe {
+                    Stream::replay_hosted(stream, graph, &[], Some(host), Some((rendezvous, r)))
+                }
+                .unwrap();
+                assert_eq!(out.to_host::<u32>(&mut guard).unwrap(), [3, 20], "rank {r}");
+            });
+        }
     });
-    for (r, (out, stream)) in outputs.iter().zip(&streams).enumerate() {
-        let mut guard = stream.lock().unwrap();
-        assert_eq!(out.to_host::<u32>(&mut guard).unwrap(), [3, 20], "rank {r}");
-    }
     drop(blocking_guard);
     drop((rendezvous, graphs, outputs, inputs, comms, streams, gpus));
     assert_sound(&mut driver);
