@@ -16,16 +16,7 @@ use std::ffi::c_void;
 
 use rime_facts::TargetSm;
 use rime_ptx::codegen::tma::{
-    KernelParamBinding, TMA_DESCRIPTOR_BYTES, TMA_MAX_BOX_DIM, TMA_MAX_ELEMENT_STRIDE,
-    TMA_MAX_GLOBAL_DIM, TMA_MAX_RANK, TMA_MAX_STRIDE_BYTES, TmaTiledSpec, validate_tma_tiled_spec,
-};
-
-const _: () = {
-    assert!(TMA_MAX_RANK == 5);
-    assert!(TMA_MAX_BOX_DIM == 256);
-    assert!(TMA_MAX_ELEMENT_STRIDE == 8);
-    assert!(TMA_MAX_GLOBAL_DIM == 4_294_967_296);
-    assert!(TMA_MAX_STRIDE_BYTES == 1_099_511_627_776);
+    KernelParamBinding, TMA_DESCRIPTOR_BYTES, TmaTiledSpec, validate_tma_tiled_spec,
 };
 
 use crate::FfiError;
@@ -125,20 +116,6 @@ pub unsafe fn encode_tma_tiled(
             "TMA tiled spec illegal for {target}: {err:?}"
         )))
     })?;
-    let req_align = spec.interleave.required_addr_alignment();
-    if !crate::ffi_abi::validate_tma_raw_encode_bounds(
-        spec.rank,
-        global_ptr.addr() as u64,
-        req_align,
-        &spec.global_dim,
-        &spec.global_stride_bytes,
-        &spec.box_dim,
-        &spec.element_stride,
-    ) {
-        return Err(FfiError::InvalidLaunchDescriptor(Cow::Borrowed(
-            "TMA tiled spec failed Verus raw encode bounds check",
-        )));
-    }
 
     #[cfg(target_os = "linux")]
     {

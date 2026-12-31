@@ -270,9 +270,10 @@ fn verify_peer_graph_pdl_and_control_lattice(
     if cap >= 1 {
         let s = peer_ragged_stripes(max_bytes, groups, sms, cap);
         assert(1 <= s && s <= cap);
+        assert(s as int == peer_ragged_stripes_spec(max_bytes, groups, sms, cap));
     }
     let s_b300 = peer_ragged_stripes(16_777_216, 2, 160, 65_535);
-    assert(1 <= s_b300 && s_b300 <= 65_535);
+    assert(s_b300 == 320u32);
 
     let tw = peer_table_words(ranks);
     let skip_off = peer_table_skip_offset(ranks);
@@ -321,9 +322,10 @@ fn verify_peer_graph_pdl_and_control_lattice(
     let slice_ok = validate_pdl_edge_slice(waits_len, edges_len);
     assert(slice_ok <==> match edges_len { Some(n) => n == waits_len, None => true });
 
-    // Unbounded monotonicity of `Control` lattice: proving `max_possible_control` (where every
-    // collective/captured external is bounded above by `Written = 1`) soundly upper-bounds actual
-    // post-capture `controls` (`Device = 0` or `Written = 1`).
+    // Unbounded monotonicity of `Control` lattice transfer operators (`control_join`,
+    // `control_loop_mode`, `control_conditional_mode`) over ordered `0 <= a1 <= a2 <= 2` inputs.
+    // Whole-frame `may_run_on_host >= controls` follows by structural induction when both frame
+    // traversals fold the same tree with pointwise-ordered leaf bounds.
     if a1 <= a2 && a2 <= 2u8 && b1 <= b2 && b2 <= 2u8 {
         let j1 = control_join(a1, b1);
         let j2 = control_join(a2, b2);

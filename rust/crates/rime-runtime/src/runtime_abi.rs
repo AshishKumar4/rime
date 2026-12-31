@@ -828,6 +828,18 @@ vstd::prelude::verus! {
             within
         }
     }
+
+    pub open spec fn peer_ragged_stripes_spec(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> int {
+        let work_raw: int = (max_bytes / 16_384u64) as int;
+        let work: int = if work_raw > 1 { work_raw } else { 1 };
+        let target_raw: int = if sms > u32::MAX / 4 { u32::MAX as int } else { (sms as int) * 4 };
+        let target_ctas: int = if target_raw > 1 { target_raw } else { 1 };
+        let denom: int = if groups > 1 { groups as int } else { 1 };
+        let budget_raw: int = target_ctas / denom;
+        let budget: int = if budget_raw > 1 { budget_raw } else { 1 };
+        let bounded_work: int = if work < budget { work } else { budget };
+        if bounded_work < cap as int { bounded_work } else { cap as int }
+    }
 }
 
 /// Computes CTA stripe count for `rime_ragged` peer sends (`4 * 16 * 256 = 16 KiB` per stripe,
@@ -837,6 +849,7 @@ vstd::prelude::verus! {
         cap >= 1,
     ensures
         1 <= ret && ret <= cap,
+        ret as int == peer_ragged_stripes_spec(max_bytes, groups, sms, cap),
 ))]
 pub fn peer_ragged_stripes(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> u32 {
     let work_raw: u64 = max_bytes / 16_384u64;

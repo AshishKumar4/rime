@@ -2639,13 +2639,9 @@ impl Builder<'_> {
         pdl_producers: &HashSet<usize>,
     ) -> Result<sys::CUgraphNode, DriverError> {
         self.executables[self.current].functions.push(work.function.clone());
-        let use_pdl = waits.iter().any(|&w| {
-            crate::runtime_abi::should_emit_pdl_edge(
-                self.pdl_capable,
-                work.pdl_consumer,
-                pdl_producers.contains(&(w as usize)),
-            )
-        });
+        let use_pdl = self.pdl_capable
+            && work.pdl_consumer
+            && waits.iter().any(|&w| pdl_producers.contains(&(w as usize)));
         let edges: Option<Vec<sys::CUgraphEdgeData>> = use_pdl.then(|| {
             waits
                 .iter()

@@ -764,11 +764,6 @@ unsafe fn extract_gemm_buffers_and_meta(
 ) -> Result<(*mut c_void, *mut c_void, *mut c_void, GemmLeafMeta, GemmBufferSlicePlan), String> {
     let args = unsafe { &(*frame).args };
     let rets = unsafe { &(*frame).rets };
-    if args.size < 0 || rets.size < 0 {
-        return Err(format!("negative buffer arity ({}, {})", args.size, rets.size));
-    }
-    let n_args = usize::try_from(args.size).map_err(|_| "args.size exceeds usize".to_owned())?;
-    let n_rets = usize::try_from(rets.size).map_err(|_| "rets.size exceeds usize".to_owned())?;
     let expected_args = state.desc.expected_args as usize;
     let expected_rets = state.desc.expected_rets as usize;
 
@@ -783,23 +778,10 @@ unsafe fn extract_gemm_buffers_and_meta(
             state.desc.flags
         )
     })?;
-    if n_args != required_args || n_rets != 1 {
-        return Err(format!(
-            "buffer arity mismatch: got ({n_args} args, {n_rets} rets), expected ({required_args}, 1)"
-        ));
-    }
+    let (n_args, n_rets) = unsafe {
+        validate_callframe_buffer_tables(args, rets, required_args, 1, required_args, 1)
+    }?;
     let donate = (state.desc.flags & FLAG_ACCUMULATE_INPLACE) != 0;
-    if args.args.is_null() || rets.rets.is_null() || args.types.is_null() || rets.types.is_null() {
-        return Err("null XLA FFI args/rets table pointer".into());
-    }
-    for i in 0..n_args {
-        if unsafe { *args.types.add(i) } != XLA_FFI_ARG_BUFFER {
-            return Err(format!("FFI arg[{i}] is not a buffer"));
-        }
-    }
-    if unsafe { *rets.types.add(0) } != XLA_FFI_RET_BUFFER {
-        return Err("FFI ret[0] is not a buffer".into());
-    }
 
     let buf_a_ptr = unsafe { *args.args.add(0) as *const XLA_FFI_Buffer };
     let buf_b_ptr = unsafe { *args.args.add(1) as *const XLA_FFI_Buffer };
@@ -960,6 +942,51 @@ unsafe fn validate_xla_buffer_against_contract(
     Ok(buf.data)
 }
 
+/// Shared Verus-backed validation of `XLA_FFI_Args` / `XLA_FFI_Rets` counts, non-null pointer &
+/// type-tag tables, byte extents, and `XLA_FFI_{ARG,RET}_BUFFER` tags across both legacy and
+/// Stage 4 dispatch before casting any table entry to `*const XLA_FFI_Buffer`.
+unsafe fn validate_callframe_buffer_tables(
+    args: &XLA_FFI_Args,
+    rets: &XLA_FFI_Rets,
+    expected_args: usize,
+    expected_rets: usize,
+    arg_contracts_len: usize,
+    ret_contracts_len: usize,
+) -> Result<(usize, usize), String> {
+    let Some((n_args, n_rets)) = ffi_abi::validate_ffi_callframe_arity_and_tables(
+        args.size,
+        rets.size,
+        expected_args,
+        expected_rets,
+        arg_contracts_len,
+        ret_contracts_len,
+        !args.args.is_null(),
+        !args.types.is_null(),
+        !rets.rets.is_null(),
+        !rets.types.is_null(),
+        std::mem::size_of::<*mut c_void>(),
+        std::mem::size_of::<i32>(),
+    ) else {
+        return Err(format!(
+            "XLA FFI callframe buffer arity/table mismatch: got ({} args, {} rets), expected ({expected_args}, {expected_rets})",
+            args.size, rets.size
+        ));
+    };
+    if n_args > 0 {
+        let arg_tags = unsafe { std::slice::from_raw_parts(args.types, n_args) };
+        if !ffi_abi::validate_ffi_buffer_tags(arg_tags, XLA_FFI_ARG_BUFFER) {
+            return Err("XLA FFI arg entry does not carry XLA_FFI_ARG_BUFFER tag".into());
+        }
+    }
+    if n_rets > 0 {
+        let ret_tags = unsafe { std::slice::from_raw_parts(rets.types, n_rets) };
+        if !ffi_abi::validate_ffi_buffer_tags(ret_tags, XLA_FFI_RET_BUFFER) {
+            return Err("XLA FFI ret entry does not carry XLA_FFI_RET_BUFFER tag".into());
+        }
+    }
+    Ok((n_args, n_rets))
+}
+
 unsafe fn extract_validated_buffer_ptrs(
     frame: *mut XLA_FFI_CallFrame,
     state: &SiteState,
@@ -970,22 +997,16 @@ unsafe fn extract_validated_buffer_ptrs(
     let rets = unsafe { &(*frame).rets };
     let expected_args = state.desc.expected_args as usize;
     let expected_rets = state.desc.expected_rets as usize;
-    let Some((n_args, n_rets)) = ffi_abi::validate_ffi_callframe_arity_and_tables(
-        args.size,
-        rets.size,
-        expected_args,
-        expected_rets,
-        arg_contracts.len(),
-        ret_contracts.len(),
-        !args.args.is_null(),
-        !rets.rets.is_null(),
-        std::mem::size_of::<*mut c_void>(),
-    ) else {
-        return Err(format!(
-            "XLA FFI callframe buffer arity/table mismatch: got ({} args, {} rets), expected ({expected_args}, {expected_rets})",
-            args.size, rets.size
-        ));
-    };
+    let (n_args, n_rets) = unsafe {
+        validate_callframe_buffer_tables(
+            args,
+            rets,
+            expected_args,
+            expected_rets,
+            arg_contracts.len(),
+            ret_contracts.len(),
+        )
+    }?;
     let mut arg_ptrs = Vec::with_capacity(n_args);
     for (i, contract) in arg_contracts.iter().enumerate() {
         let buf_ptr = unsafe { *args.args.add(i) } as *const XLA_FFI_Buffer;
@@ -2615,5 +2636,94 @@ mod tests {
         }
         assert!(!err.is_null(), "INSTANTIATE must reject non-empty zeroed_ret_indices");
         assert_eq!(LAST_ERRC.load(Ordering::SeqCst), XLA_FFI_ERR_UNIMPLEMENTED);
+    }
+
+    #[test]
+    fn shared_callframe_table_validator_rejects_null_types_and_non_buffer_tags() {
+        let mut arg_ptrs = [ptr::null_mut::<c_void>()];
+        let mut ret_ptrs = [ptr::null_mut::<c_void>()];
+        let mut bad_arg_types = [0i32]; // not XLA_FFI_ARG_BUFFER (1)
+        let mut ok_arg_types = [XLA_FFI_ARG_BUFFER];
+        let mut ok_ret_types = [XLA_FFI_RET_BUFFER];
+        let mut bad_ret_types = [0i32];
+        let mk_args = |types: *mut i32, size: i64| XLA_FFI_Args {
+            struct_size: std::mem::size_of::<XLA_FFI_Args>(),
+            extension_start: ptr::null_mut(),
+            size,
+            types,
+            args: arg_ptrs.as_mut_ptr(),
+        };
+        let mk_rets = |types: *mut i32, size: i64| XLA_FFI_Rets {
+            struct_size: std::mem::size_of::<XLA_FFI_Rets>(),
+            extension_start: ptr::null_mut(),
+            size,
+            types,
+            rets: ret_ptrs.as_mut_ptr(),
+        };
+
+        // Valid buffer tags accepted.
+        let ok = unsafe {
+            validate_callframe_buffer_tables(
+                &mk_args(ok_arg_types.as_mut_ptr(), 1),
+                &mk_rets(ok_ret_types.as_mut_ptr(), 1),
+                1,
+                1,
+                1,
+                1,
+            )
+        };
+        assert_eq!(ok, Ok((1, 1)));
+
+        // Null args.types rejected before dereferencing.
+        assert!(unsafe {
+            validate_callframe_buffer_tables(
+                &mk_args(ptr::null_mut(), 1),
+                &mk_rets(ok_ret_types.as_mut_ptr(), 1),
+                1,
+                1,
+                1,
+                1,
+            )
+        }
+        .is_err());
+
+        // Non-BUFFER arg tag rejected before casting args.args[0] to *const XLA_FFI_Buffer.
+        assert!(unsafe {
+            validate_callframe_buffer_tables(
+                &mk_args(bad_arg_types.as_mut_ptr(), 1),
+                &mk_rets(ok_ret_types.as_mut_ptr(), 1),
+                1,
+                1,
+                1,
+                1,
+            )
+        }
+        .is_err());
+
+        // Non-BUFFER ret tag rejected before casting rets.rets[0] to *const XLA_FFI_Buffer.
+        assert!(unsafe {
+            validate_callframe_buffer_tables(
+                &mk_args(ok_arg_types.as_mut_ptr(), 1),
+                &mk_rets(bad_ret_types.as_mut_ptr(), 1),
+                1,
+                1,
+                1,
+                1,
+            )
+        }
+        .is_err());
+
+        // Negative size rejected even when expected == 0.
+        assert!(unsafe {
+            validate_callframe_buffer_tables(
+                &mk_args(ptr::null_mut(), -1),
+                &mk_rets(ptr::null_mut(), 0),
+                0,
+                0,
+                0,
+                0,
+            )
+        }
+        .is_err());
     }
 }

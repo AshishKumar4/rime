@@ -1074,34 +1074,8 @@ pub fn check_extension_version(
 
 #[cfg(verus_keep_ghost)]
 vstd::prelude::verus! {
-    pub spec const SPEC_TMA_MAX_RANK: u32 = 5;
-    pub spec const SPEC_TMA_MAX_BOX_DIM: u32 = 256;
-    pub spec const SPEC_TMA_MAX_ELEMENT_STRIDE: u32 = 8;
-    pub spec const SPEC_TMA_MAX_GLOBAL_DIM: u64 = 4_294_967_296;
-    pub spec const SPEC_TMA_MAX_STRIDE_BYTES: u64 = 1_099_511_627_776;
-
-    pub open spec fn valid_tma_raw_encode_spec(
-        rank: u32,
-        global_addr: u64,
-        req_align: u64,
-        global_dims: [u64; 5],
-        global_strides: [u64; 4],
-        box_dims: [u32; 5],
-        elem_strides: [u32; 5],
-    ) -> bool {
-        1 <= rank && rank <= SPEC_TMA_MAX_RANK
-            && req_align >= 16
-            && global_addr != 0
-            && global_addr % req_align == 0
-            && (forall|d: int| 0 <= d < rank as int ==> (
-                1 <= global_dims[d] && global_dims[d] <= SPEC_TMA_MAX_GLOBAL_DIM
-                    && 1 <= box_dims[d] && box_dims[d] <= SPEC_TMA_MAX_BOX_DIM
-                    && 1 <= elem_strides[d] && elem_strides[d] <= SPEC_TMA_MAX_ELEMENT_STRIDE
-            ))
-            && (forall|s: int| 0 <= s < (rank as int) - 1 ==> (
-                1 <= global_strides[s] && global_strides[s] < SPEC_TMA_MAX_STRIDE_BYTES
-                    && global_strides[s] % req_align == 0
-            ))
+    pub open spec fn valid_ffi_buffer_tags_spec(tags: Seq<i32>, expected_tag: i32) -> bool {
+        forall|i: int| 0 <= i < tags.len() ==> tags[i] == expected_tag
     }
 
     pub open spec fn valid_ffi_buffer_dims_spec(
@@ -1119,85 +1093,9 @@ vstd::prelude::verus! {
     }
 }
 
-/// Final Verus-verified raw array/alignment guard immediately before `unsafe cuTensorMapEncodeTiled`:
-/// guarantees rank `1..=5`, aligned non-null global pointer, valid active global/box/element dims,
-/// and 16B/32B-aligned active 40-bit global strides.
-#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
-    ensures
-        ret <==> valid_tma_raw_encode_spec(
-            rank,
-            global_addr,
-            req_align,
-            *global_dims,
-            *global_strides,
-            *box_dims,
-            *elem_strides,
-        ),
-))]
-#[allow(clippy::manual_is_multiple_of)]
-pub fn validate_tma_raw_encode_bounds(
-    rank: u32,
-    global_addr: u64,
-    req_align: u64,
-    global_dims: &[u64; 5],
-    global_strides: &[u64; 4],
-    box_dims: &[u32; 5],
-    elem_strides: &[u32; 5],
-) -> bool {
-    if rank == 0 || rank > 5 || req_align < 16 || global_addr == 0 || global_addr % req_align != 0 {
-        return false;
-    }
-    let r = rank as usize;
-    let mut d: usize = 0;
-    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
-        invariant
-            d <= r,
-            1 <= r && r <= 5,
-            r == rank as usize,
-            forall|k: int| 0 <= k < d as int ==> (
-                1 <= global_dims[k] && global_dims[k] <= SPEC_TMA_MAX_GLOBAL_DIM
-                    && 1 <= box_dims[k] && box_dims[k] <= SPEC_TMA_MAX_BOX_DIM
-                    && 1 <= elem_strides[k] && elem_strides[k] <= SPEC_TMA_MAX_ELEMENT_STRIDE
-            ),
-        decreases r - d,
-    ))]
-    while d < r {
-        let g = global_dims[d];
-        let b = box_dims[d];
-        let e = elem_strides[d];
-        if g == 0 || g > 4_294_967_296u64 || b == 0 || b > 256 || e == 0 || e > 8 {
-            return false;
-        }
-        d += 1;
-    }
-    let n_strides = r - 1;
-    let mut s: usize = 0;
-    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
-        invariant
-            s <= n_strides,
-            n_strides == r - 1,
-            1 <= r && r <= 5,
-            r == rank as usize,
-            req_align >= 16,
-            forall|k: int| 0 <= k < s as int ==> (
-                1 <= global_strides[k] && global_strides[k] < SPEC_TMA_MAX_STRIDE_BYTES
-                    && global_strides[k] % req_align == 0
-            ),
-        decreases n_strides - s,
-    ))]
-    while s < n_strides {
-        let st = global_strides[s];
-        if st == 0 || st >= 1_099_511_627_776u64 || st % req_align != 0 {
-            return false;
-        }
-        s += 1;
-    }
-    true
-}
-
 /// Validates XLA FFI `CallFrame` arg/ret counts (rejecting negative `i64` counts rather than
-/// clamping), contract slice lengths, non-null pointer tables for non-empty arrays, and
-/// `isize::MAX` pointer-table byte extents before dereferencing `args.args.add(i)` / `rets.rets.add(i)`.
+/// clamping), contract slice lengths, non-null pointer & type-tag tables for non-empty arrays,
+/// and `isize::MAX` byte extents for both tables before dereferencing `args`/`rets` slices.
 #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
     ensures
         match ret {
@@ -1206,11 +1104,13 @@ pub fn validate_tma_raw_encode_bounds(
                     && na == expected_args && nr == expected_rets
                     && na as i64 == args_size && nr as i64 == rets_size
                     && na == arg_contracts_len && nr == ret_contracts_len
-                    && (na == 0 || args_ptr_nonnull)
-                    && (nr == 0 || rets_ptr_nonnull)
-                    && ptr_size > 0
+                    && (na == 0 || (args_ptr_nonnull && args_types_nonnull))
+                    && (nr == 0 || (rets_ptr_nonnull && rets_types_nonnull))
+                    && ptr_size > 0 && tag_size > 0
                     && (na as int) * (ptr_size as int) <= isize::MAX as int
                     && (nr as int) * (ptr_size as int) <= isize::MAX as int
+                    && (na as int) * (tag_size as int) <= isize::MAX as int
+                    && (nr as int) * (tag_size as int) <= isize::MAX as int
             }
             None => true,
         },
@@ -1224,10 +1124,13 @@ pub fn validate_ffi_callframe_arity_and_tables(
     arg_contracts_len: usize,
     ret_contracts_len: usize,
     args_ptr_nonnull: bool,
+    args_types_nonnull: bool,
     rets_ptr_nonnull: bool,
+    rets_types_nonnull: bool,
     ptr_size: usize,
+    tag_size: usize,
 ) -> Option<(usize, usize)> {
-    if args_size < 0 || rets_size < 0 || ptr_size == 0 {
+    if args_size < 0 || rets_size < 0 || ptr_size == 0 || tag_size == 0 {
         return None;
     }
     if expected_args > i64::MAX as usize || expected_rets > i64::MAX as usize {
@@ -1239,26 +1142,67 @@ pub fn validate_ffi_callframe_arity_and_tables(
     if arg_contracts_len != expected_args || ret_contracts_len != expected_rets {
         return None;
     }
-    if (expected_args > 0 && !args_ptr_nonnull) || (expected_rets > 0 && !rets_ptr_nonnull) {
+    if (expected_args > 0 && (!args_ptr_nonnull || !args_types_nonnull))
+        || (expected_rets > 0 && (!rets_ptr_nonnull || !rets_types_nonnull))
+    {
         return None;
     }
-    let max_entries = (isize::MAX as usize) / ptr_size;
-    if expected_args > max_entries || expected_rets > max_entries {
+    let max_ptr_entries = (isize::MAX as usize) / ptr_size;
+    let max_tag_entries = (isize::MAX as usize) / tag_size;
+    if expected_args > max_ptr_entries
+        || expected_rets > max_ptr_entries
+        || expected_args > max_tag_entries
+        || expected_rets > max_tag_entries
+    {
         return None;
     }
     proof! {
         assert((expected_args as int) * (ptr_size as int) <= isize::MAX as int) by (nonlinear_arith)
             requires
                 ptr_size > 0,
-                max_entries == (isize::MAX as usize) / ptr_size,
-                expected_args <= max_entries;
+                max_ptr_entries == (isize::MAX as usize) / ptr_size,
+                expected_args <= max_ptr_entries;
         assert((expected_rets as int) * (ptr_size as int) <= isize::MAX as int) by (nonlinear_arith)
             requires
                 ptr_size > 0,
-                max_entries == (isize::MAX as usize) / ptr_size,
-                expected_rets <= max_entries;
+                max_ptr_entries == (isize::MAX as usize) / ptr_size,
+                expected_rets <= max_ptr_entries;
+        assert((expected_args as int) * (tag_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                tag_size > 0,
+                max_tag_entries == (isize::MAX as usize) / tag_size,
+                expected_args <= max_tag_entries;
+        assert((expected_rets as int) * (tag_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                tag_size > 0,
+                max_tag_entries == (isize::MAX as usize) / tag_size,
+                expected_rets <= max_tag_entries;
     }
     Some((expected_args, expected_rets))
+}
+
+/// Validates that every entry in a validated `XLA_FFI_Args.types` / `XLA_FFI_Rets.types` slice
+/// carries `expected_tag` (`XLA_FFI_ARG_BUFFER` / `XLA_FFI_RET_BUFFER`) before casting pointers
+/// to `*const XLA_FFI_Buffer`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> valid_ffi_buffer_tags_spec(tags@, expected_tag),
+))]
+pub fn validate_ffi_buffer_tags(tags: &[i32], expected_tag: i32) -> bool {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            i <= tags@.len(),
+            forall|k: int| 0 <= k < i as int ==> tags@[k] == expected_tag,
+        decreases tags@.len() - i,
+    ))]
+    while i < tags.len() {
+        if tags[i] != expected_tag {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Validates runtime `XLA_FFI_Buffer` rank and non-negative dimensions against a `BufferContract`.
