@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyList, PyTuple};
+use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
 use rime_facts::neural_ranker::{
     GraphScheduleRanker, MpLayerWeights, NeuralRankerConfig, RankedGraphExample, ScheduleGraph,
@@ -491,6 +491,40 @@ impl PyGraphScheduleRanker {
     fn predict_log_residual(&self, graph: &Bound<'_, PyAny>) -> PyResult<f64> {
         let g = parse_graph(graph)?;
         self.inner.predict_log_residual(&g).map_err(val_err)
+    }
+
+    fn rank_candidates(
+        &self,
+        candidates: &Bound<'_, PyAny>,
+    ) -> PyResult<Vec<(usize, f64, f64)>> {
+        let mut parsed = Vec::new();
+        for item in candidates.try_iter()? {
+            let item = item?;
+            let mut elems = Vec::with_capacity(2);
+            for field in item.try_iter()? {
+                elems.push(field?);
+            }
+            if elems.len() != 2 {
+                return Err(val_err(format!(
+                    "each candidate must be (graph, base_log_seconds), got len {}",
+                    elems.len()
+                )));
+            }
+            let graph = parse_graph(&elems[0])?;
+            let base_log_seconds: f64 = elems[1].extract()?;
+            parsed.push((graph, base_log_seconds));
+        }
+        self.inner.rank_candidates(&parsed).map_err(val_err)
+    }
+
+    fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        PyBytes::new(py, &self.inner.to_bytes())
+    }
+
+    #[staticmethod]
+    fn from_bytes(data: &[u8]) -> PyResult<Self> {
+        let inner = GraphScheduleRanker::from_bytes(data).map_err(val_err)?;
+        Ok(Self { inner })
     }
 
     fn to_dict<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
