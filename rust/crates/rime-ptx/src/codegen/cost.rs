@@ -4857,12 +4857,9 @@ fn rank_dense_gemm_tiles_pass(
     let wo_prefer_n64 = req.scale_mode.is_weight_only()
         && req.requested_tile_n == 0
         && (req.n >= 64 || req.epilogue.is_gated_packed());
-    // On clean unhooked/unscaled/ungated dense Hopper/Blackwell products with wide 64-aligned N,
+    // On clean unhooked/unscaled/ungated dense Blackwell products with wide 64-aligned N,
     // search 64-col tiles in pass 1 while preserving skipped 8-col tiles in pass 2.
-    let clean_dense_n64 = matches!(
-        facts.family,
-        NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-    )
+    let clean_dense_n64 = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && matches!(req.kind, GemmKernelKind::Dense)
         && req.requested_tile_n == 0
         && reads.a.is_none()
@@ -5213,13 +5210,7 @@ fn rank_dense_gemm_tiles_pass(
                     has_part_rows = true;
                 }
             }
-            let n_step = if !part_rows_only && clean_dense_n64 {
-                has_part_rows = true;
-                64
-            } else {
-                8
-            };
-            (ms, n_step, 256, 256 * 256, 8)
+            (ms, 8, 256, 256 * 256, 8)
         }
         NvidiaIsaFamily::BlackwellConsumerMmaTma | NvidiaIsaFamily::AmpereAdaMmaSync => {
             let dense_wg2 = ampere_dense_clean;
