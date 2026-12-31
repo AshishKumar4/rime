@@ -3839,14 +3839,26 @@ pub(crate) fn emit_hopper_plain_acc_subtile(
     }
 }
 
+/// Register-addressing and write mode for [`emit_hopper_smem_coalesced_subtile_stores`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HopperCoalescedStoreMode {
+    /// Direct global store or accumulate via `%rd_ep_off` / `%rd_ep_ptr`.
+    Direct,
+    /// Ordered split-K plane store via dedicated `%rd_out_off` / `%rd_out_ptr` so scratch
+    /// address provenance stays disjoint from operand/group addressing.
+    IsolatedScratch,
+    /// Atomic FP32 reduction (`red.global.add.v4.f32`) via `%rd_red_ptr` / `%r_red_al`.
+    ReduceF32,
+}
+
 /// Shared Hopper SMEM coalesced 16-byte epilogue drain for `build_gmm_hopper`, `build_tgmm_hopper`,
 /// and dense `build_ws_hopper_gemm_kernel` (`Launch::Sums`): stores one `ep.cols`-column subtile
 /// from WGMMA Table 139 registers into XOR-swizzled SMEM (`stmatrix.m8n8.x{2,4}` for BF16/F16,
 /// `st.shared.v2.f32` for F32), syncs the consumer warpgroup, then drains 16B coalesced global
 /// stores (`st.global.v4.b32`), coalesced F32 accumulate (`ld.global.v4.f32 + add + st.global.v4.f32`
 /// when `acc_ptr` is `Some`), or atomic reductions (`red.global.add.v4.f32` via
-/// `%rd_red_ptr`/`%r_red_al` when `reduce_f32`) with a scalar fallback for unaligned or partial tail
-/// columns.
+/// `%rd_red_ptr`/`%r_red_al` when `mode == ReduceF32`) with a scalar fallback for unaligned or
+/// partial tail columns.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     body: &mut Vec<String>,
@@ -3855,7 +3867,7 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     consumer_wgs: u32,
     out_dtype: GemmOutputDType,
     scatter: bool,
-    reduce_f32: bool,
+    mode: HopperCoalescedStoreMode,
     acc_ptr: Option<&str>,
     out_ptr: &str,
     bcol_reg: &str,
@@ -3863,6 +3875,7 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     ldo_reg: &str,
     tag: &str,
 ) {
+    let reduce_f32 = mode == HopperCoalescedStoreMode::ReduceF32;
     debug_assert!(acc_ptr.is_none() || (matches!(out_dtype, GemmOutputDType::F32) && !reduce_f32));
     let chunks_per_row = ep.atom_bytes / 16;
     let chunk_shift = chunks_per_row.trailing_zeros();
@@ -3871,12 +3884,10 @@ pub(crate) fn emit_hopper_smem_coalesced_subtile_stores(
     let out_elem = out_dtype.element_bytes();
     let elems_per_chunk = 16 / out_elem;
     let elem_shift = out_elem.trailing_zeros();
-    let (off_reg, tmp_reg, ptr_reg) = if out_ptr == "%rd_plane_out" {
-        ("%rd_out_off", "%rd_out_ptr", "%rd_out_ptr")
-    } else if reduce_f32 {
-        ("%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr")
-    } else {
-        ("%rd_ep_off", "%rd_ep_ptr", "%rd_ep_ptr")
+    let (off_reg, tmp_reg, ptr_reg) = match mode {
+        HopperCoalescedStoreMode::IsolatedScratch => ("%rd_out_off", "%rd_out_ptr", "%rd_out_ptr"),
+        HopperCoalescedStoreMode::ReduceF32 => ("%rd_ep_off", "%rd_ep_ptr", "%rd_red_ptr"),
+        HopperCoalescedStoreMode::Direct => ("%rd_ep_off", "%rd_ep_ptr", "%rd_ep_ptr"),
     };
     let al_reg = if reduce_f32 { "%r_red_al" } else { "%r_st0" };
 

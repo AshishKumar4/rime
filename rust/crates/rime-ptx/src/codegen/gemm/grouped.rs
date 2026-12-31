@@ -28,7 +28,7 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::cute::{self, CopyAtom, MmaAtom, TmaCopyMode, WgmmaA};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    GemmEpilogueScales, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
+    GemmEpilogueScales, HopperCoalescedStoreMode, PlannedGemmKernel, TmaLoadCluster, TileRowSource,
     emit_apply_epilogue_input_scales_f32, emit_apply_gated_input_scales_f32, emit_epilogue_load_f32,
     emit_epilogue_store_f32, emit_gated_pair_f32, emit_gmm_unrouted_tail_fill,
     emit_hopper_smem_coalesced_subtile_stores, emit_load_block_scale_word,
@@ -480,6 +480,36 @@ fn emit_local_gmm_tma_atoms(
     );
 }
 
+/// Operand index of the `[G+1]` group-offsets tensor in `rime.grouped_gmm` / `rime.grouped_tgmm`
+/// (`[a, w, (w1), (a1, w1), offsets, ...]`). Shared across ABI construction, Stage 4 XLA planning,
+/// and PJRT FLOP accounting.
+pub const fn grouped_offsets_arg_index(b_parts: u8, k_parted: bool) -> u8 {
+    2 + (b_parts == 2) as u8 + 2 * (k_parted as u8)
+}
+
+/// Shared eligibility rule for `k_parts=2` dual-pair `GroupedGmm` across launch planning and ABI
+/// construction (`plan_grouped_gmm_called` and `build_gmm_abi_and_params`).
+fn k_parted_supported(
+    spec: GroupedGemmSpec,
+    plan: GemmLaunchPlan,
+    ef: NvidiaIsaFamily,
+    hooks: Hooks<'_>,
+) -> bool {
+    let req = spec.req;
+    matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && plan.uses_tma
+        && plan.b_uses_tma
+        && !spec.b_kn
+        && spec.b_parts == 1
+        && matches!(req.gather_mode, GemmGatherMode::None)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && !req.accumulate
+        && hooks.is_empty()
+        && req.k >= 2 * plan.tile_k
+        && req.k.is_multiple_of(2 * plan.tile_k)
+}
+
 /// Builds common `.param` list and `FormalKernelAbi` for Stage 4 MoE `GroupedGmm`.
 fn build_gmm_abi_and_params(
     spec: GroupedGemmSpec,
@@ -508,23 +538,10 @@ fn build_gmm_abi_and_params(
     // W's second part where it lies in two (`b_parts == 2`, a gated pair's values apart): the next argument,
     // its offsets past it. When `k_parted`, `(a1, w1)` follow `(a0, w0)` before `offsets`.
     let parted = spec.b_parts == 2;
-    if k_parted
-        && (parted
-            || spec.b_kn
-            || has_gather
-            || !matches!(req.epilogue, GemmEpilogue::Plain)
-            || !matches!(req.scale_mode, GemmScaleMode::None)
-            || req.accumulate
-            || !hooks.is_empty()
-            || !a_uses_tma
-            || !w_uses_tma
-            || !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            || req.k < 2 * plan.tile_k
-            || !req.k.is_multiple_of(2 * plan.tile_k))
-    {
+    if k_parted && !k_parted_supported(spec, plan, plan.exec_family(), hooks) {
         return Err(EmitError::Plan(GemmPlanError::TileUnsupportedOnFamily));
     }
-    let offsets_arg = 2 + u8::from(parted) + 2 * u8::from(k_parted);
+    let offsets_arg = grouped_offsets_arg_index(spec.b_parts, k_parted);
     let (tma_box_m, tma_box_n) = derive_gemm_tma_box_mn(plan, req.epilogue);
 
     let in_mask = mma_dtype_mask(req.dtype);
@@ -563,7 +580,7 @@ fn build_gmm_abi_and_params(
     // A packed operand's K is the planned one (`Hooks::packed_depth`); a `k_parted` call pins each half's depth.
     let (_, wo_packed_stages) = super::plan::weight_only_tcgen05_plan_ep_and_packed(req, plan, facts);
     let k_rule = if k_parted {
-        DimConstraint::Fixed(u64::from(req.k / 2))
+        DimConstraint::LogicalFixed(u64::from(req.k / 2))
     } else {
         match (hooks.packed_depth(req), req.scale_mode) {
             (Some(planned), _) => planned,
@@ -1809,7 +1826,7 @@ fn build_gmm_hopper(
                 consumer_wgs,
                 req.output_dtype,
                 call.scatter,
-                false,
+                HopperCoalescedStoreMode::Direct,
                 gmm_coalesced_acc.then_some("%rd_acc_in"),
                 "%rd_out",
                 "%r_bcol",
@@ -4301,20 +4318,7 @@ pub fn plan_grouped_gmm_called(
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
-        if call.k_parted
-            && (!matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                || !plan.uses_tma
-                || !plan.b_uses_tma
-                || spec.b_kn
-                || spec.b_parts != 1
-                || has_gather
-                || !matches!(req.epilogue, GemmEpilogue::Plain)
-                || !matches!(req.scale_mode, GemmScaleMode::None)
-                || req.accumulate
-                || !hooks.is_empty()
-                || req.k < 2 * plan.tile_k
-                || !req.k.is_multiple_of(2 * plan.tile_k))
-        {
+        if call.k_parted && !k_parted_supported(spec, *plan, ef, hooks) {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         if super::plan::is_block_scaled_tcgen05_was_a(req, *plan)
@@ -4363,7 +4367,7 @@ pub fn plan_grouped_gmm_called(
             hooks,
             crate::codegen::cost::PairMode::Whole,
         )
-        .with_b_tiled_scales(spec.input_tiled_scales || call.b_tiled_scales),
+        .with_tiled_scales(spec.input_tiled_scales, spec.input_tiled_scales || call.b_tiled_scales),
         None,
         admit_plan,
     )?;
@@ -6160,7 +6164,11 @@ fn build_tgmm_hopper(
                     consumer_wgs,
                     req.output_dtype,
                     false,
-                    splits > 1,
+                    if splits > 1 {
+                        HopperCoalescedStoreMode::ReduceF32
+                    } else {
+                        HopperCoalescedStoreMode::Direct
+                    },
                     coalesced_acc.then_some("%rd_acc_g"),
                     "%rd_dw_g",
                     "%r_kbase",
@@ -6861,7 +6869,8 @@ fn plan_grouped_tgmm_internal(
             if is_sums { GemmEpilogueScales::default() } else { spec.epilogue_scales },
             if is_sums { Hooks { epilogue: None, ..hooks } } else { hooks },
             crate::codegen::cost::PairMode::Whole,
-        ),
+        )
+        .with_tiled_scales(spec.input_tiled_scales, spec.input_tiled_scales),
         None,
         admit_plan,
     )?;
@@ -7449,7 +7458,8 @@ fn plan_tgmm_pair<'a>(
         if let Ok(whole) = plan_grouped_tgmm_internal(spec, facts, hooks, false)
             && let Some(whole_plan) = whole.launch_plan
         {
-            let single = crate::codegen::cost::gemm_product_seconds_mode(
+            let tiled_sf = (spec.input_tiled_scales, spec.input_tiled_scales);
+            let single = crate::codegen::cost::gemm_product_seconds_mode_tiled(
                 &spec.req,
                 &whole_plan,
                 &facts,
@@ -7457,8 +7467,9 @@ fn plan_tgmm_pair<'a>(
                 hooks,
                 spec.epilogue_scales,
                 crate::codegen::cost::PairMode::Whole,
+                tiled_sf,
             )?;
-            let split = crate::codegen::cost::gemm_product_seconds_mode(
+            let split = crate::codegen::cost::gemm_product_seconds_mode_tiled(
                 &spec.req,
                 &sums_plan,
                 &facts,
@@ -7466,6 +7477,7 @@ fn plan_tgmm_pair<'a>(
                 hooks,
                 spec.epilogue_scales,
                 crate::codegen::cost::PairMode::Atomic,
+                tiled_sf,
             )?;
             if let (Some(single_s), Some(split_s)) = (single, split)
                 && split_s >= single_s

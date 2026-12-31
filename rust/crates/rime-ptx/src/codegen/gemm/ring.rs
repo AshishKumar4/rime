@@ -5626,20 +5626,18 @@ fn build_ws_tcgen05_kernel(
         if tma_direct_block_scales {
             emit_load_sf_ptrs(&mut body);
             body.push(format!("shr.u32 %r_kblks, %r_K, {blk_shift};"));
-            for (src, dst, add, sh) in [
-                ("%r_kblks", "%r_sf_ktiles", 3u32, 2u32),
-                ("%r_M", "%r_sf_mmax", 127, 7),
-                ("%r_N", "%r_sf_nmax", 127, 7),
+            for (src, count_dst, max_dst, add, sh) in [
+                ("%r_kblks", Some("%r_sf_ktiles"), "%r_sf_kmax", 3u32, 2u32),
+                ("%r_M", None, "%r_sf_mmax", 127, 7),
+                ("%r_N", None, "%r_sf_nmax", 127, 7),
             ] {
                 body.push(format!("add.u32 %r_tmp, {src}, {add};"));
                 body.push(format!("shr.u32 %r_tmp, %r_tmp, {sh};"));
                 body.push("max.u32 %r_tmp, %r_tmp, 1;".into());
-                if dst == "%r_sf_ktiles" {
-                    body.push("mov.u32 %r_sf_ktiles, %r_tmp;".into());
-                    body.push("sub.u32 %r_sf_kmax, %r_sf_ktiles, 1;".into());
-                } else {
-                    body.push(format!("sub.u32 {dst}, %r_tmp, 1;"));
+                if let Some(cnt) = count_dst {
+                    body.push(format!("mov.u32 {cnt}, %r_tmp;"));
                 }
+                body.push(format!("sub.u32 {max_dst}, %r_tmp, 1;"));
             }
         }
         if cfg.k_parted {

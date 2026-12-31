@@ -2630,7 +2630,11 @@ fn build_stage4_hopper_wgmma(
                 consumer_wgs,
                 GemmOutputDType::F32,
                 false,
-                !ordered_planes,
+                if ordered_planes {
+                    crate::codegen::gemm::epilogue::HopperCoalescedStoreMode::IsolatedScratch
+                } else {
+                    crate::codegen::gemm::epilogue::HopperCoalescedStoreMode::ReduceF32
+                },
                 None,
                 if ordered_planes { "%rd_plane_out" } else { "%rd_out" },
                 "%r_gc_tile",
@@ -4778,7 +4782,8 @@ fn plan_dense(
             Some((_, _, false)) => crate::codegen::cost::PairMode::Atomic,
             Some((_, _, true)) => crate::codegen::cost::PairMode::Ordered,
         },
-    );
+    )
+    .with_tiled_scales(spec.input_tiled_scales, spec.input_tiled_scales);
     let (_, plan, b_kn_swz) = crate::codegen::cost::cheapest_gemm_launch(
         spec.req,
         &facts,
@@ -5158,7 +5163,7 @@ fn plan_pair_mode<'a>(
     } else {
         crate::codegen::cost::PairMode::Atomic
     };
-    let split_seconds = crate::codegen::cost::gemm_product_seconds_mode(
+    let split_seconds = crate::codegen::cost::gemm_product_seconds_mode_tiled(
         &spec.req,
         &plan,
         &facts,
@@ -5166,6 +5171,7 @@ fn plan_pair_mode<'a>(
         hooks,
         spec.epilogue_scales,
         pair_mode,
+        (spec.input_tiled_scales, spec.input_tiled_scales),
     )?;
     if let Some(whole_seconds) = direct {
         // The sums and the direct result can use different tile shapes.
@@ -5285,7 +5291,7 @@ fn plan_pair<'a>(
         match plan_dense(hooked_spec(direct_spec, hooks)?, facts, hooks, None) {
             Ok(kernel) => match kernel.launch_plan {
                 Some(lp) => {
-                    let s = crate::codegen::cost::gemm_product_seconds_mode(
+                    let s = crate::codegen::cost::gemm_product_seconds_mode_tiled(
                         &spec.req,
                         &lp,
                         &facts,
@@ -5293,6 +5299,7 @@ fn plan_pair<'a>(
                         hooks,
                         spec.epilogue_scales,
                         crate::codegen::cost::PairMode::Whole,
+                        (spec.input_tiled_scales, spec.input_tiled_scales),
                     )?;
                     Some(s)
                 }

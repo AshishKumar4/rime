@@ -47,8 +47,9 @@ pub use epilogue::{
 pub use grouped::{
     GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called, emit_grouped_gmm_ptx_with_facts,
     emit_grouped_tgmm_pair, emit_grouped_tgmm_ptx, emit_grouped_tgmm_ptx_called, emit_grouped_tgmm_ptx_overwrite,
-    emit_grouped_tgmm_ptx_with_facts, plan_grouped_gmm_called, plan_grouped_gmm_with_facts, plan_grouped_tgmm_called,
-    plan_grouped_tgmm_pair, plan_grouped_tgmm_with_facts,
+    emit_grouped_tgmm_ptx_with_facts, grouped_offsets_arg_index, plan_grouped_gmm_called,
+    plan_grouped_gmm_with_facts, plan_grouped_tgmm_called, plan_grouped_tgmm_pair,
+    plan_grouped_tgmm_with_facts,
 };
 pub use linear_ce::{
     LinearCeSpec, emit_linear_ce_fwd_ptx, emit_linear_ce_fwd_ptx_with_facts,
@@ -14102,7 +14103,7 @@ mod tests {
                 assert_eq!(g4_gmm_k.formal_abi.tma_expectations[0].box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
             } else {
                 assert!(!g4_gmm_k.ptx_text.contains("tile::gather4"), "tk={tk_req} (>2 atoms) must use B128 cp.async");
-                assert!(g4_gmm_k.ptx_text.contains("L_B128_VEC_WSA:"), "tk={tk_req} must emit B128 gathered-A copier");
+                assert_eq!(g4_gmm_k.formal_abi.tma_expectations.len(), 1, "tk={tk_req} must stage A via non-TMA copy while keeping TMA W");
             }
             let g4_w_exp = &g4_gmm_k.formal_abi.tma_expectations[usize::from(expect_g4)];
             let mut ga = vec![0.0f32; gm_src * gk];
@@ -23553,6 +23554,252 @@ mod tests {
                         "k_parted exact dyadic mismatch g={gi} r={r} c={c}"
                     );
                 }
+            }
+        }
+
+        // Single-group partial offsets `[0, m - 16]` on `k_parts=2` (unbanked): active rows
+        // `[0, m - 16)` match exact dual product while inactive rows `[m - 16, m)` stay untouched.
+        let partial_m = m - 16;
+        let single_spec = GroupedGemmSpec {
+            req: GemmPlanRequest { groups: 1, ..spec.req },
+            ..spec
+        };
+        let single_kern = emit_grouped_gmm_ptx_called(
+            single_spec,
+            facts,
+            GroupedCall { k_parted: true, ..GroupedCall::default() },
+        )
+        .expect("single-group k_parted GMM emits cleanly");
+        assert_eq!(single_kern.formal_abi.arg_specs.len(), 5);
+        let single_grid_x = match single_kern.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        let single_w0_f = w0_f[..(n * k_half) as usize].to_vec();
+        let single_w1_f = w1_f[..(n * k_half) as usize].to_vec();
+        let partial_off_b: Vec<u8> = [0u32, partial_m].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let sentinel_bits = 7.5f32.to_le_bytes();
+        let mut partial_out_b = vec![0u8; (m * n * 4) as usize];
+        for chunk in partial_out_b.chunks_exact_mut(4) {
+            chunk.copy_from_slice(&sentinel_bits);
+        }
+        let mk_w_single = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma3d {
+                    buf,
+                    batches: 1,
+                    rows: n,
+                    cols: k_half,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                single_kern.formal_abi.tma_expectations[1].swizzle,
+            )
+        };
+        let partial_res = run_ptx_grid(
+            &single_kern.ptx_text,
+            [single_grid_x, 1],
+            single_kern.threads_per_block,
+            single_kern.smem_bytes,
+            &[
+                ("tmap_a", mk_a(0)),
+                ("tmap_w", mk_w_single(1)),
+                ("tmap_a1", mk_a(2)),
+                ("tmap_w1", mk_w_single(3)),
+                ("p_offsets", ParamVal::Buf(4)),
+                ("p_out", ParamVal::Buf(5)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(n)),
+                ("p_k", ParamVal::U32(k)),
+                ("p_m_src", ParamVal::U32(m)),
+                ("p_m_out", ParamVal::U32(m)),
+            ],
+            vec![
+                bf16_bytes(&a0_f),
+                bf16_bytes(&single_w0_f),
+                bf16_bytes(&a1_f),
+                bf16_bytes(&single_w1_f),
+                partial_off_b,
+                partial_out_b,
+            ],
+        );
+        let partial_got = read_f32s(&partial_res.buffers[5]);
+        for r in 0..m as usize {
+            for c in 0..n as usize {
+                if r < partial_m as usize {
+                    let mut ref_sum = 0.0f32;
+                    for kk in 0..k_half as usize {
+                        let av0 = bf16_to_f32(f32_to_bf16(a0_f[r * k_half as usize + kk]));
+                        let wv0 = bf16_to_f32(f32_to_bf16(single_w0_f[c * k_half as usize + kk]));
+                        let av1 = bf16_to_f32(f32_to_bf16(a1_f[r * k_half as usize + kk]));
+                        let wv1 = bf16_to_f32(f32_to_bf16(single_w1_f[c * k_half as usize + kk]));
+                        ref_sum += av0 * wv0 + av1 * wv1;
+                    }
+                    assert_eq!(partial_got[r * n as usize + c], ref_sum, "partial active ({r},{c})");
+                } else {
+                    assert_eq!(partial_got[r * n as usize + c], 7.5, "partial inactive row {r} col {c} must remain untouched");
+                }
+            }
+        }
+
+        // Packed `U8` (`[128, 256]` = 512 logical elements/half) vs native `F4E2M1Fn` (`[128, 512]`/half)
+        // `k_parts=2` NVFP4 (`total K = 1024`) with nonzero values in the upper half of BOTH parts
+        // (elements `256..512`, bytes `128..256`): ABI `LogicalFixed(512)` accepts both U8[128,256]
+        // and F4E2M1Fn[128,512] (rejecting half-width U8[128,128]), `p_k == 1024`, and execution
+        // matches exact FP4 dual product including the upper halves.
+        let (fm, fn_, fk_half) = (128usize, 128usize, 512usize);
+        let fk_total = 2 * fk_half;
+        let fp4_spec = GroupedGemmSpec {
+            target_sm: sm,
+            req: GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::NvFp4,
+                output_dtype: GemmOutputDType::F32,
+                m: fm as u32,
+                n: fn_ as u32,
+                k: fk_total as u32,
+                groups: 1,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 128,
+                requested_tile_n: 128,
+                requested_tile_k: 128,
+                requested_stages: 2,
+                requested_splits: 1,
+                ..base_stage4_req()
+            },
+            b_kn: false,
+            b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false,
+            round_pre_act: false,
+        };
+        let fp4_kern = emit_grouped_gmm_ptx_called(
+            fp4_spec,
+            facts,
+            GroupedCall { k_parted: true, ..GroupedCall::default() },
+        )
+        .expect("FP4 k_parts=2 GMM emits cleanly");
+        let fp4_ret = [BufferContract { dtype: BufferDType::F32, rank: 2, dims: [fm as u64, fn_ as u64, 1, 1, 1] }];
+        let fp4_off_c = BufferContract { dtype: BufferDType::S32, rank: 1, dims: [2, 1, 1, 1, 1] };
+        for (in_dt, half_dim) in [
+            (BufferDType::U8, (fk_half / 2) as u64),
+            (BufferDType::F4E2M1Fn, fk_half as u64),
+        ] {
+            let a_c = BufferContract { dtype: in_dt, rank: 2, dims: [fm as u64, half_dim, 1, 1, 1] };
+            let w_c = BufferContract { dtype: in_dt, rank: 3, dims: [1, fn_ as u64, half_dim, 1, 1] };
+            let launch = fp4_kern
+                .formal_abi
+                .eval_launch(sm, &[a_c, w_c, a_c, w_c, fp4_off_c], &fp4_ret, &[], None)
+                .unwrap_or_else(|e| panic!("FP4 k_parts=2 ABI must accept {in_dt:?} dim={half_dim}: {e:?}"));
+            assert!(
+                launch
+                    .bindings()
+                    .contains(&crate::codegen::abi::KernelParamBinding::ScalarU32(fk_total as u32)),
+                "{in_dt:?}: ABI must bind logical p_k={fk_total}"
+            );
+        }
+        let bad_u8_a = BufferContract { dtype: BufferDType::U8, rank: 2, dims: [fm as u64, (fk_half / 4) as u64, 1, 1, 1] };
+        let bad_u8_w = BufferContract { dtype: BufferDType::U8, rank: 3, dims: [1, fn_ as u64, (fk_half / 4) as u64, 1, 1] };
+        assert!(
+            fp4_kern
+                .formal_abi
+                .eval_launch(sm, &[bad_u8_a, bad_u8_w, bad_u8_a, bad_u8_w, fp4_off_c], &fp4_ret, &[], None)
+                .is_err(),
+            "half-width U8[128,128] must be rejected by LogicalFixed(512)"
+        );
+        let nibs: [u8; 6] = [0x1, 0x2, 0x3, 0x9, 0xA, 0xB];
+        let fk_bytes = fk_half / 2;
+        let pack_fp4_mat = |rows: usize, seed: usize| -> (Vec<u8>, Vec<f32>) {
+            let mut packed = vec![0u8; rows * fk_bytes];
+            let mut vals = vec![0.0f32; rows * fk_half];
+            for r in 0..rows {
+                for kk in 0..fk_half {
+                    // Place distinct nonzero nibbles across BOTH lower (`0..256`) and upper
+                    // (`256..512`, packed bytes `128..256`) halves so skipping the upper half fails.
+                    let nib = if kk == 0 || kk == 256 || kk == 384 || (r + kk + seed) % 17 == 0 {
+                        nibs[(r * 3 + kk * 5 + seed) % nibs.len()]
+                    } else {
+                        0
+                    };
+                    vals[r * fk_half + kk] = e2m1(nib);
+                    packed[r * fk_bytes + (kk >> 1)] |= nib << ((kk & 1) * 4);
+                }
+            }
+            (packed, vals)
+        };
+        let (fa0_b, fa0_v) = pack_fp4_mat(fm, 1);
+        let (fw0_b, fw0_v) = pack_fp4_mat(fn_, 2);
+        let (fa1_b, fa1_v) = pack_fp4_mat(fm, 3);
+        let (fw1_b, fw1_v) = pack_fp4_mat(fn_, 4);
+        let fp4_off_b: Vec<u8> = [0u32, fm as u32].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let fp4_grid_x = match fp4_kern.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(c) => c,
+            _ => 1,
+        };
+        let fp4_swz_a = fp4_kern.formal_abi.tma_expectations[0].swizzle;
+        let fp4_swz_w = fp4_kern.formal_abi.tma_expectations[1].swizzle;
+        let mk_fp4_a = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: fm as u32,
+                    cols: fk_bytes as u32,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 1,
+                }),
+                fp4_swz_a,
+            )
+        };
+        let mk_fp4_w = |buf: usize| {
+            ParamVal::Swizzled(
+                Box::new(ParamVal::Tma3d {
+                    buf,
+                    batches: 1,
+                    rows: fn_ as u32,
+                    cols: fk_bytes as u32,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 1,
+                }),
+                fp4_swz_w,
+            )
+        };
+        let fp4_res = run_ptx_grid(
+            &fp4_kern.ptx_text,
+            [fp4_grid_x, 1],
+            fp4_kern.threads_per_block,
+            fp4_kern.smem_bytes,
+            &[
+                ("tmap_a", mk_fp4_a(0)),
+                ("tmap_w", mk_fp4_w(1)),
+                ("tmap_a1", mk_fp4_a(2)),
+                ("tmap_w1", mk_fp4_w(3)),
+                ("p_offsets", ParamVal::Buf(4)),
+                ("p_out", ParamVal::Buf(5)),
+                ("p_groups", ParamVal::U32(1)),
+                ("p_n", ParamVal::U32(fn_ as u32)),
+                ("p_k", ParamVal::U32(fk_total as u32)),
+                ("p_m_src", ParamVal::U32(fm as u32)),
+                ("p_m_out", ParamVal::U32(fm as u32)),
+            ],
+            vec![fa0_b, fw0_b, fa1_b, fw1_b, fp4_off_b, vec![0u8; fm * fn_ * 4]],
+        );
+        let fp4_got = read_f32s(&fp4_res.buffers[5]);
+        for r in 0..fm {
+            for c in 0..fn_ {
+                let mut ref_sum = 0.0f32;
+                for kk in 0..fk_half {
+                    ref_sum += fa0_v[r * fk_half + kk] * fw0_v[c * fk_half + kk]
+                        + fa1_v[r * fk_half + kk] * fw1_v[c * fk_half + kk];
+                }
+                assert!(
+                    (fp4_got[r * fn_ + c] - ref_sum).abs() <= 1e-3,
+                    "FP4 k_parts=2 upper-half mismatch ({r},{c}): got {} want {ref_sum}",
+                    fp4_got[r * fn_ + c],
+                );
             }
         }
     }

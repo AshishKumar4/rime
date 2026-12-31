@@ -346,6 +346,16 @@ impl Stage4GemmPlan {
         }
     }
 
+    /// Operand index of the `[G+1]` group-offsets tensor for grouped GEMMs (`None` for dense/other).
+    pub const fn grouped_offsets_arg_index(&self) -> Option<u8> {
+        match self.req.kind {
+            GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm => {
+                Some(rime_ptx::codegen::gemm::grouped_offsets_arg_index(self.b_parts, self.k_parted))
+            }
+            _ => None,
+        }
+    }
+
     /// Plain, unhooked, ungrouped BF16 dense products on architectures where XLA's native
     /// reference (cuBLAS / Triton) currently outruns Rime's default schedule are declined cleanly
     /// in post-fusion `plan_region` so XLA compiles its own product (for both plain `Op::Dot` and
@@ -1574,7 +1584,9 @@ fn build_gemm_plan(
                     ));
                 }
             }
-            let k_past = 2 * usize::from(k_parted);
+            let offsets_idx = usize::from(
+                rime_ptx::codegen::gemm::grouped_offsets_arg_index(b_parts, k_parted),
+            );
 
             let (m, n, k, groups) = match kind {
                 GemmKernelKind::Dense => {
@@ -1615,7 +1627,7 @@ fn build_gemm_plan(
                 GemmKernelKind::GroupedGmm => {
                     if req.operands[0].dims.len() != 2
                         || req.operands[1].dims.len() != 3
-                        || req.operands.get(2 + past + k_past).is_none_or(|offsets| offsets.dims.len() != 1)
+                        || req.operands.get(offsets_idx).is_none_or(|offsets| offsets.dims.len() != 1)
                     {
                         return Err(XlaError::InvalidContract {
                             composite: req.composite_name.clone(),
@@ -1660,7 +1672,7 @@ fn build_gemm_plan(
                     } else {
                         req.operands[0].dims[0]
                     };
-                    let raw_k = if dtype.is_block_scaled_fp4()
+                    let part_k = if dtype.is_block_scaled_fp4()
                         && req.operands[0].dtype == Dtype::U8
                     {
                         match req.operands[0].dims[1].checked_mul(2) {
@@ -1672,11 +1684,12 @@ fn build_gemm_plan(
                             }
                         }
                     } else {
-                        match req.operands[0].dims[1].checked_mul(u64::from(k_parts)) {
-                            Some(v) => v,
-                            None => {
-                                return Ok(Err("rime.grouped_gmm k_parts K overflows u64".into()));
-                            }
+                        req.operands[0].dims[1]
+                    };
+                    let raw_k = match part_k.checked_mul(u64::from(k_parts)) {
+                        Some(v) => v,
+                        None => {
+                            return Ok(Err("rime.grouped_gmm k_parts K overflows u64".into()));
                         }
                     };
                     let w_n_raw = if b_kn {
@@ -1684,7 +1697,7 @@ fn build_gemm_plan(
                     } else {
                         req.operands[1].dims[1]
                     } * u64::from(b_parts);
-                    let offsets_g = req.operands[2 + past + k_past].dims[0].saturating_sub(1);
+                    let offsets_g = req.operands[offsets_idx].dims[0].saturating_sub(1);
                     let shared_gmm = !first && req.operands[1].dims[0] == 1 && offsets_g > 1;
                     let (Ok(m), Ok(g), Ok(n), Ok(k)) = (
                         positive_u32_dim(m_raw, "M"),
@@ -2561,7 +2574,7 @@ impl PlanResult {
             plan.hooks.hooks(),
             plan.epilogue_scales,
             *mode,
-            plan.input_tiled_scales || plan.b_tiled_scales,
+            (plan.input_tiled_scales, plan.input_tiled_scales || plan.b_tiled_scales),
         )
         .map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
     }
@@ -5435,6 +5448,7 @@ mod tests {
         };
         let kp_dec = Stage4GemmPlan::decode(&kp_plan.backend_config).unwrap();
         assert!(kp_dec.k_parted && !kp_dec.routed_prologue_a);
+        assert_eq!(kp_dec.grouped_offsets_arg_index(), Some(4));
         assert_eq!(kp_dec.encode().unwrap(), kp_plan.backend_config);
         let kp_comp = compile_kernel(&CompileKernelRequest {
             backend_config: kp_plan.backend_config,
@@ -5448,6 +5462,61 @@ mod tests {
         .expect("k_parts=2 grouped_gmm must compile");
         assert_eq!(kp_comp.launches.len(), 1);
         assert_eq!(kp_comp.launches[0].tma_descriptors.len(), 4);
+
+        // Packed `U8` FP4 (`input_dtype="nvfp4"`, `[128, 256]` = 512 logical elements per part)
+        // and native `F4E2M1Fn` (`[128, 512]` per part) with `k_parts=2` must both decode total
+        // logical `K = 1024`, bind `p_k = 1024`, and compile identically via `LogicalFixed(512)`.
+        for (tag, in_dt, half_k, extra_attr) in [
+            ("u8_packed_nvfp4", Dtype::U8, 256u64, Some(("input_dtype", "nvfp4"))),
+            ("native_f4e2m1fn", Dtype::F4E2M1Fn, 512u64, None),
+        ] {
+            let mut attrs = vec![
+                ("k_parts".into(), AttrValue::I64(2)),
+                ("output_dtype".into(), AttrValue::Str("f32".into())),
+            ];
+            if let Some((k, v)) = extra_attr {
+                attrs.push((k.into(), AttrValue::Str(v.into())));
+            }
+            let fp4_req = RegionPlanRequest {
+                composite_name: COMPOSITE_GROUPED_GMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(in_dt, &[128, half_k], false),
+                    tensor(in_dt, &[2, 128, half_k], false),
+                    tensor(in_dt, &[128, half_k], false),
+                    tensor(in_dt, &[2, 128, half_k], false),
+                    tensor(Dtype::S32, &[3], false),
+                ],
+                results: vec![tensor(Dtype::F32, &[128, 128], false)],
+                attrs,
+                has_inplace_accumulator: false,
+            };
+            let PlanOutcome::Accepted(fp4_plan) = plan_region(&fp4_req).unwrap() else {
+                panic!("{tag}: expected k_parts=2 FP4 grouped_gmm accepted");
+            };
+            let fp4_dec = Stage4GemmPlan::decode(&fp4_plan.backend_config).unwrap();
+            assert_eq!(fp4_dec.req.k, 1024, "{tag}: total logical K must be 1024, got {}", fp4_dec.req.k);
+            assert_eq!(fp4_dec.grouped_offsets_arg_index(), Some(4));
+            let fp4_comp = compile_kernel(&CompileKernelRequest {
+                backend_config: fp4_plan.backend_config,
+                target: b300,
+                operands: fp4_req.operands.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+                results: fp4_req.results.iter().map(|t| tensor(t.dtype, &t.dims, true)).collect(),
+                output_aliases: fp4_plan.output_aliases,
+                ptxas_path: None,
+                scratch_dir: None,
+            })
+            .unwrap_or_else(|e| panic!("{tag}: k_parts=2 FP4 grouped_gmm must compile: {e:?}"));
+            assert_eq!(fp4_comp.launches[0].tma_descriptors.len(), 4);
+            assert!(
+                fp4_comp.launches[0]
+                    .param_bindings
+                    .contains(&crate::wire::KernelParamBinding::ScalarU32(1024)),
+                "{tag}: k_parts=2 FP4 launch must pass logical p_k=1024",
+            );
+        }
+
         let mut kp_bad = kp_req;
         kp_bad.attrs[0] = ("k_parts".into(), AttrValue::I64(3));
         assert!(matches!(plan_region(&kp_bad).unwrap(), PlanOutcome::Declined(_)));

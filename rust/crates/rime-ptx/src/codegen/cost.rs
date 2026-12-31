@@ -436,7 +436,9 @@ pub(crate) struct DrainMode {
     pub(crate) has_b_col_scales: bool,
     pub(crate) has_input_scales: bool,
     pub(crate) blocks_was_a_vec16: bool,
+    pub(crate) input_tiled_scales: bool,
     pub(crate) b_tiled_scales: bool,
+    pub(crate) b_parted: bool,
     pub(crate) side_f32_count: u8,
     pub(crate) side_f16_count: u8,
 }
@@ -465,14 +467,24 @@ impl DrainMode {
             has_input_scales: whole && scales.has_input_scales(),
             blocks_was_a_vec16: whole
                 && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
+            input_tiled_scales: false,
             b_tiled_scales: false,
+            b_parted: false,
             side_f32_count,
             side_f16_count,
         }
     }
 
-    pub(crate) const fn with_b_tiled_scales(self, b_tiled_scales: bool) -> Self {
-        Self { b_tiled_scales, ..self }
+    pub(crate) const fn with_tiled_scales(
+        self,
+        input_tiled_scales: bool,
+        b_tiled_scales: bool,
+    ) -> Self {
+        Self {
+            input_tiled_scales,
+            b_tiled_scales: b_tiled_scales || input_tiled_scales,
+            ..self
+        }
     }
 
     pub(crate) const fn dense_destination(self) -> DenseDestination {
@@ -673,7 +685,7 @@ fn gemm_chains(
     drain: DrainMode,
     store_priced: bool,
 ) -> Option<Vec<Chain>> {
-    gemm_chains_with_decode(req, plan, family, reads, drain, store_priced, None, None, 1)
+    gemm_chains_with_decode(req, plan, family, reads, drain, store_priced, None, 0.0, None, 1)
 }
 
 /// Execution chains for one tile launch of `req` under `plan`, routing optional producer/inline
@@ -687,6 +699,7 @@ fn gemm_chains_with_decode(
     drain: DrainMode,
     store_priced: bool,
     decode: Option<(f64, bool)>,
+    aux_scale_secs: f64,
     wave_clusters: Option<u64>,
     residual_slices: u8,
 ) -> Option<Vec<Chain>> {
@@ -896,6 +909,9 @@ fn gemm_chains_with_decode(
                 stage_settle(local_a_rows, plan.tile_n / cta_div)?
             };
             let direct_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
+            let bs_acct = (req.scale_mode.is_block_scaled() && !direct_wasa).then(|| {
+                block_scale_staging_accounting(req, plan, reads, 1, 1, drain, residual_slices)
+            });
             if direct_wasa {
                 // `weight_only::build_tcgen05_block_scaled_was_a` runs Warps 4..5 (64 threads:
                 // X when gathered + active `sfb` quarters + flat/partial-quartet `sfa`, 2 proxy
@@ -922,15 +938,38 @@ fn gemm_chains_with_decode(
                 } else {
                     staged
                 };
+                let sf_fenced = bs_acct
+                    .filter(|acct| !acct.tma_direct)
+                    .map_or(0.0, |acct| acct.aux_fenced_bytes_per_tile);
                 producers.push((
                     Chain {
-                        fences: if fenced > 0.0 { fences_per_step * steps } else { 0.0 },
-                        fence_bytes: fenced,
-                        barriers: if settles { steps } else { 0.0 },
+                        fences: if fenced > 0.0 || sf_fenced > 0.0 {
+                            fences_per_step * steps
+                        } else {
+                            0.0
+                        },
+                        fence_bytes: fenced + sf_fenced,
+                        barriers: if settles || sf_fenced > 0.0 { steps } else { 0.0 },
                         copy_bytes: prod_copy_bytes,
+                        seconds: aux_scale_secs,
                         ..Chain::default()
                     },
                     ProducerRole::Decode,
+                ));
+            } else if let Some(acct) = bs_acct.filter(|acct| !acct.tma_direct) {
+                // `L_ROLE_AUX` (Warps 6..7, 64 threads) stages 512 B block-scale panels (and masks
+                // TGMM boundary K-steps after `tmad_bars`) with acquire+release `fence.proxy.async`
+                // and `bar.warp.sync`/`mbarrier.arrive` each K-step; eliminated when `tma_direct`.
+                producers.push((
+                    Chain {
+                        fences: 2.0 * steps,
+                        fence_bytes: acct.aux_fenced_bytes_per_tile,
+                        barriers: steps,
+                        copy_bytes: if req.kind.is_tgmm() { staged } else { 0.0 },
+                        seconds: aux_scale_secs,
+                        ..Chain::default()
+                    },
+                    ProducerRole::TmaZero,
                 ));
             }
             let barriers = if blackwell_relays_2cta_peer(req, plan, reads) {
@@ -2115,6 +2154,249 @@ impl WasAScaleAccounting {
     }
 }
 
+/// Physical block-scale staging accounting for non-W-as-A Blackwell `tcgen05` block-scaled
+/// launches (`Dense`, `GroupedGmm`, `GroupedTgmm`), shared across `gemm_work_slices`,
+/// `gemm_chains_with_decode`, and `tma_ring_service_slices`:
+/// - When `blackwell_dense_tma_block_scales` holds (`tma_direct == true`), `L_ROLE_TMA` issues
+///   `sf_slots * (1 + sfb_chunks)` 512 B 1D `cp.async.bulk.shared::cta` loads per CTA per K-step
+///   onto local `full_bars` (`tma_sf_bytes_per_step == ring_sf_l2_bytes_per_step`), eliminating
+///   `L_ROLE_AUX` and both `fence.proxy.async.shared::cta` per K-step.
+/// - Otherwise `L_ROLE_AUX` (Warps 6..7, 64 threads) executes `emit_stage_block_scale_slots`
+///   (plus `emit_tgmm_smem_mask_k_bounds` on boundary TGMM steps) with 2 proxy fences and 1
+///   barrier per K-step: 128-aligned tiled 4-kblk panels take `emit_fast_tiled_512b` (1 coalesced
+///   16 B `v4.b32` warp load = 512 B L2), unaligned tiled panels fall back to 2-pass `emit_place`
+///   + strided `ld.global.u32` (2,048 B L2 sector traffic + 17-op swizzle per pass), and flat
+///   panels execute linear `ld.global.u32` loads across valid rows.
+#[derive(Debug, Clone, Copy)]
+struct BlockScaleAccounting {
+    tma_direct: bool,
+    tma_sf_bytes_per_step: u64,
+    ring_sf_l2_bytes_per_step: u64,
+    total_a_sf_l2_bytes: f64,
+    total_b_sf_l2_bytes: f64,
+    aux_smem_bytes: f64,
+    aux_l2_bytes: f64,
+    aux_int_ops: f64,
+    aux_ctrl_ops: f64,
+    aux_fenced_bytes_per_tile: f64,
+    #[cfg(test)]
+    kmask_frac: f64,
+}
+
+fn block_scale_staging_accounting(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    reads: GemmReads,
+    tiles_m: i64,
+    tiles_n: i64,
+    drain: DrainMode,
+    residual_slices: u8,
+) -> BlockScaleAccounting {
+    let gcd_u32 = |mut a: u32, mut b: u32| -> u32 {
+        while b != 0 {
+            let r = a % b;
+            a = b;
+            b = r;
+        }
+        a.max(1)
+    };
+    let red_k = if req.kind.is_tgmm() {
+        req.m.div_ceil(req.groups.max(1))
+    } else {
+        req.k
+    };
+    let k_steps_tile = red_k.div_ceil(plan.tile_k).max(1);
+    let k_steps_cta = gemm_cta_k_steps(req, plan).max(1);
+    let total_steps = (tiles_m.max(1) as f64) * (tiles_n.max(1) as f64) * f64::from(k_steps_tile);
+    let cta_div = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
+    let sfb_chunks = crate::codegen::gemm::plan::tcgen05_sfb_panel_chunks(plan.tile_n);
+    let sf_slots = crate::codegen::gemm::plan::block_scale_sf_slots(*req, plan.tile_k);
+    let slice_mult = u32::from(residual_slices.max(1));
+    let a_panels_per_step = sf_slots.saturating_mul(slice_mult);
+    let b_panels_per_step = sf_slots.saturating_mul(sfb_chunks).saturating_mul(slice_mult);
+    let total_panels_per_step = a_panels_per_step.saturating_add(b_panels_per_step);
+    let panel_bytes_per_step = u64::from(total_panels_per_step).saturating_mul(512);
+    let b_parts = if drain.b_parted { 2u8 } else { 1u8 };
+    let tma_direct = reads.a.is_none()
+        && reads.b.is_none()
+        && crate::codegen::gemm::plan::blackwell_dense_tma_block_scales(
+            *req,
+            *plan,
+            drain.input_tiled_scales,
+            b_parts,
+            residual_slices,
+        );
+    if tma_direct {
+        let total_a_sf_l2_bytes =
+            total_steps * f64::from(cta_div) * f64::from(a_panels_per_step) * 512.0;
+        let total_b_sf_l2_bytes =
+            total_steps * f64::from(cta_div) * f64::from(b_panels_per_step) * 512.0;
+        return BlockScaleAccounting {
+            tma_direct: true,
+            tma_sf_bytes_per_step: panel_bytes_per_step,
+            ring_sf_l2_bytes_per_step: panel_bytes_per_step,
+            total_a_sf_l2_bytes,
+            total_b_sf_l2_bytes,
+            aux_smem_bytes: 0.0,
+            aux_l2_bytes: 0.0,
+            aux_int_ops: 0.0,
+            aux_ctrl_ops: 0.0,
+            aux_fenced_bytes_per_tile: 0.0,
+            #[cfg(test)]
+            kmask_frac: 0.0,
+        };
+    }
+
+    let sf_blk = block_scale_block_size(req.dtype);
+    let k_blks = red_k.div_ceil(sf_blk);
+    let step_k_blks = (plan.tile_k / sf_blk).max(1);
+    let total_k_slots = k_steps_tile.saturating_mul(sf_slots).max(1);
+    let full_k_slots = if step_k_blks.is_multiple_of(4) {
+        (k_blks / 4).min(total_k_slots)
+    } else {
+        let mut cnt = 0u32;
+        let period = 4 / gcd_u32(step_k_blks, 4);
+        let full_periods = k_steps_tile / period;
+        let rem_steps = k_steps_tile % period;
+        for step in 0..period {
+            let mult = full_periods + u32::from(step < rem_steps);
+            if mult == 0 {
+                continue;
+            }
+            if step.saturating_mul(step_k_blks).is_multiple_of(4) {
+                cnt = cnt.saturating_add(mult.saturating_mul(step_k_blks / 4));
+            }
+        }
+        cnt.min(k_blks / 4)
+    };
+    let kmask_steps = if req.kind.is_tgmm() {
+        if req.groups <= 1 {
+            u32::from(!req.m.is_multiple_of(plan.tile_k))
+        } else {
+            2u32.min(k_steps_tile)
+        }
+    } else {
+        0u32
+    };
+    let kmask_frac = f64::from(kmask_steps) / f64::from(k_steps_tile);
+    let k_fast_frac =
+        (f64::from(full_k_slots) / f64::from(total_k_slots)) * (1.0 - 0.5 * kmask_frac);
+
+    let aligned_chunk_frac = |extent: u32, step: u32, chunks: u32, tiles: u32| -> f64 {
+        let total_chunks = u64::from(tiles.max(1)).saturating_mul(u64::from(chunks.max(1)));
+        if extent < 128 || total_chunks == 0 {
+            return 0.0;
+        }
+        let period = 128 / gcd_u32(step, 128);
+        let full_stride = u64::from(period).saturating_mul(u64::from(step));
+        let limit = u64::from(extent - 128);
+        let mut fast = 0u64;
+        let max_k = u64::from(tiles.saturating_sub(1)) / u64::from(period);
+        for ch in 0..chunks {
+            let ch_off = u64::from(ch) * 128;
+            if ch_off <= limit {
+                let fit_k = (limit - ch_off) / full_stride;
+                fast = fast.saturating_add(fit_k.min(max_k) + 1);
+            }
+        }
+        (fast as f64) / (total_chunks as f64)
+    };
+    let a_tiled = drain.input_tiled_scales;
+    let b_tiled = drain.input_tiled_scales || drain.b_tiled_scales;
+    let a_ext = if req.kind.is_tgmm() { req.n } else { req.m };
+    let b_ext = if req.kind.is_tgmm() { req.k } else { req.n };
+    let local_m = (plan.tile_m / cta_div).max(1);
+    let local_n = (plan.tile_n / cta_div).max(1);
+    let a_tiles_single = a_ext.div_ceil(plan.tile_m).max(1);
+    let b_tiles_single = b_ext.div_ceil(plan.tile_n).max(1);
+    let a_fast_frac = if a_tiled
+        && !matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::GatheredRows)
+    {
+        aligned_chunk_frac(a_ext, local_m, 1, a_tiles_single.saturating_mul(cta_div)) * k_fast_frac
+    } else {
+        0.0
+    };
+    let b_fast_frac = if b_tiled && !req.epilogue.is_gated_packed() {
+        aligned_chunk_frac(b_ext, plan.tile_n, sfb_chunks, b_tiles_single) * k_fast_frac
+    } else {
+        0.0
+    };
+
+    let k_blks_per_slot = f64::from(step_k_blks) / f64::from(sf_slots.max(1));
+    let valid_a_per_panel = f64::from(local_m.min(a_ext)) * k_blks_per_slot;
+    let valid_b_per_panel =
+        (f64::from(plan.tile_n.min(b_ext)) / f64::from(sfb_chunks.max(1))) * k_blks_per_slot;
+    let panel_metrics = |tiled: bool, fast_frac: f64, valid_l2: f64| -> (f64, f64, f64) {
+        if tiled {
+            let slow = 1.0 - fast_frac;
+            (
+                fast_frac * 512.0 + slow * 2048.0,
+                fast_frac * 1376.0 + slow * 3712.0,
+                fast_frac * 192.0 + slow * 512.0,
+            )
+        } else {
+            (valid_l2, 1792.0, 384.0)
+        }
+    };
+    let (a_l2_p, a_int_p, a_ctrl_p) = panel_metrics(a_tiled, a_fast_frac, valid_a_per_panel);
+    let (b_l2_p, b_int_p, b_ctrl_p) = panel_metrics(b_tiled, b_fast_frac, valid_b_per_panel);
+    let a_l2_per_step = f64::from(a_panels_per_step) * a_l2_p;
+    let b_l2_per_step = f64::from(b_panels_per_step) * b_l2_p;
+    let ring_sf_l2_bytes_per_step = (a_l2_per_step + b_l2_per_step).ceil() as u64;
+
+    let row_bytes = req.dtype.checked_tile_bytes(plan.tile_k).unwrap_or(0);
+    let kmask_chunks =
+        f64::from(local_m.saturating_add(local_n)) * f64::from((row_bytes / 16).max(1));
+    let kmask_int_per_step = kmask_frac * kmask_chunks * 12.0;
+    let kmask_ctrl_per_step = kmask_frac * kmask_chunks;
+    let kmask_smem_per_step =
+        kmask_frac * 0.5 * f64::from(local_m.saturating_add(local_n)) * f64::from(row_bytes);
+
+    let total_cta_steps = total_steps * f64::from(cta_div);
+    let total_a_sf_l2_bytes = total_cta_steps * a_l2_per_step;
+    let total_b_sf_l2_bytes = total_cta_steps * b_l2_per_step;
+    let aux_smem_bytes =
+        total_cta_steps * (panel_bytes_per_step as f64 + kmask_smem_per_step);
+    let aux_l2_bytes = total_a_sf_l2_bytes + total_b_sf_l2_bytes;
+    let aux_int_ops = total_cta_steps
+        * (f64::from(a_panels_per_step) * a_int_p
+            + f64::from(b_panels_per_step) * b_int_p
+            + kmask_int_per_step);
+    let aux_ctrl_ops = total_cta_steps
+        * (f64::from(a_panels_per_step) * a_ctrl_p
+            + f64::from(b_panels_per_step) * b_ctrl_p
+            + kmask_ctrl_per_step);
+    let aux_fenced_bytes_per_tile =
+        f64::from(k_steps_cta) * (panel_bytes_per_step as f64 + kmask_smem_per_step);
+
+    BlockScaleAccounting {
+        tma_direct: false,
+        tma_sf_bytes_per_step: 0,
+        ring_sf_l2_bytes_per_step,
+        total_a_sf_l2_bytes,
+        total_b_sf_l2_bytes,
+        aux_smem_bytes,
+        aux_l2_bytes,
+        aux_int_ops,
+        aux_ctrl_ops,
+        aux_fenced_bytes_per_tile,
+        #[cfg(test)]
+        kmask_frac,
+    }
+}
+
+impl BlockScaleAccounting {
+    fn aux_work(self) -> Work {
+        Work {
+            shared_bytes: self.aux_smem_bytes,
+            l2_bytes: self.aux_l2_bytes,
+            integer_operations: self.aux_int_ops,
+            control: self.aux_ctrl_ops,
+            ..Work::default()
+        }
+    }
+}
+
 /// The weight bank stores a byte scale per block alongside the codes.
 /// Shared-memory padding between rows never crosses the device link.
 fn weight_bytes(mode: GemmScaleMode, depth: u32) -> f64 {
@@ -2511,11 +2793,35 @@ fn gemm_work_slices(
     // clip only at global `M`.
     let wasa_acct = tcgen05_wasa
         .then(|| was_a_scale_accounting(req, plan, tiles_m, tiles_n, drain.b_tiled_scales));
+    let bs_acct = (matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && bs_in && !tcgen05_wasa)
+        .then(|| {
+            block_scale_staging_accounting(
+                req,
+                plan,
+                reads,
+                tiles_m,
+                tiles_n,
+                drain,
+                residual_slices,
+            )
+        });
     let (a_lying, b_lying) = match req.kind {
-        GemmKernelKind::Dense => (
-            (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * a_row(req.k)?,
-            tiles_m as f64 * f64::from(req.n) * b_row(req.k)?,
-        ),
+        GemmKernelKind::Dense => {
+            if let Some(acct) = bs_acct {
+                let code_row = f64::from(req.k) * element;
+                (
+                    (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * code_row * slice_ops_mult
+                        + acct.total_a_sf_l2_bytes,
+                    tiles_m as f64 * f64::from(req.n) * code_row * slice_ops_mult
+                        + acct.total_b_sf_l2_bytes,
+                )
+            } else {
+                (
+                    (tiles_n / bw_a_peers) as f64 * f64::from(req.m) * a_row(req.k)? * slice_ops_mult,
+                    tiles_m as f64 * f64::from(req.n) * b_row(req.k)? * slice_ops_mult,
+                )
+            }
+        }
         GemmKernelKind::GroupedGmm => {
             let a_rows_l2 = if plan.uses_tma
                 && matches!(req.gather_mode, crate::codegen::gemm::plan::GemmGatherMode::None)
@@ -2541,24 +2847,38 @@ fn gemm_work_slices(
             if let Some(acct) = wasa_acct {
                 let code_row = f64::from(req.k) * element;
                 (
-                    tiles_n as f64 * a_rows_l2 * code_row + acct.total_x_sf_l2_bytes,
-                    tiles_m as f64 * f64::from(req.n) * code_row + acct.total_w_sf_l2_bytes,
+                    (tiles_n as f64 * a_rows_l2 * code_row + acct.total_x_sf_l2_bytes) * slice_ops_mult,
+                    (tiles_m as f64 * f64::from(req.n) * code_row + acct.total_w_sf_l2_bytes) * slice_ops_mult,
+                )
+            } else if let Some(acct) = bs_acct {
+                let code_row = f64::from(req.k) * element;
+                (
+                    tiles_n as f64 * a_rows_l2 * code_row * slice_ops_mult + acct.total_a_sf_l2_bytes,
+                    tiles_m as f64 * f64::from(req.n) * code_row * slice_ops_mult + acct.total_b_sf_l2_bytes,
                 )
             } else {
                 (
-                    tiles_n as f64 * a_rows_l2 * a_row(req.k)?,
-                    tiles_m as f64 * f64::from(req.n) * b_row(req.k)?,
+                    tiles_n as f64 * a_rows_l2 * a_row(req.k)? * slice_ops_mult,
+                    tiles_m as f64 * f64::from(req.n) * b_row(req.k)? * slice_ops_mult,
                 )
             }
         }
-        _ => (
-            steps * f64::from(a_rows) * a_row(plan.tile_k)?,
-            steps * f64::from(plan.tile_n) * b_row(plan.tile_k)?,
-        ),
+        _ => {
+            if let Some(acct) = bs_acct {
+                let code_step = f64::from(plan.tile_k) * element;
+                (
+                    steps * f64::from(a_rows) * code_step * slice_ops_mult + acct.total_a_sf_l2_bytes,
+                    steps * f64::from(plan.tile_n) * code_step * slice_ops_mult + acct.total_b_sf_l2_bytes,
+                )
+            } else {
+                (
+                    steps * f64::from(a_rows) * a_row(plan.tile_k)? * slice_ops_mult,
+                    steps * f64::from(plan.tile_n) * b_row(plan.tile_k)? * slice_ops_mult,
+                )
+            }
+        }
     };
     let operands = operands * slice_ops_mult;
-    let a_lying = a_lying * slice_ops_mult;
-    let b_lying = b_lying * slice_ops_mult;
     let sf_smem = if bs_in && !tcgen05_wasa {
         f64::from(crate::codegen::gemm::plan::block_scale_smem_bytes_per_stage(
             *req, family, plan.uses_tma, plan.tile_n, plan.tile_k,
@@ -3146,6 +3466,22 @@ fn gemm_work_slices(
             }
         }
     }
+    let mut aux_scale_secs = 0.0;
+    if let Some(acct) = bs_acct.filter(|acct| !acct.tma_direct) {
+        let aux_w = acct.aux_work();
+        extra_l1_bytes += acct.aux_smem_bytes;
+        producer_work.integer_operations += acct.aux_int_ops;
+        producer_work.control += acct.aux_ctrl_ops;
+        if let Some(ch) = staged_producer_chain(
+            facts,
+            programs,
+            resident,
+            &aux_w,
+            StagedProducerParams::plain(plan.threads_per_block, 64, 4.0),
+        ) {
+            aux_scale_secs = ch.seconds;
+        }
+    }
     let store_priced = priced_target(facts)
         .ok()
         .is_some_and(|t| t.spec().store_latency().is_some());
@@ -3174,6 +3510,7 @@ fn gemm_work_slices(
         drain,
         store_priced,
         decode,
+        aux_scale_secs,
         Some(wave_clusters),
         residual_slices,
     )?;
@@ -3259,7 +3596,7 @@ fn gemm_work_slices(
         plan,
         facts,
         reads,
-        (b_kn, drain.b_tiled_scales, residual_slices),
+        (b_kn, drain, residual_slices),
         [programs, resident],
     ) {
         chains.push(Chain { seconds: ring_svc.seconds, ..Chain::default() });
@@ -3364,9 +3701,10 @@ fn tma_ring_service(
     programs: i64,
     resident: i64,
 ) -> Option<TmaRingService> {
-    tma_ring_service_slices(req, plan, facts, reads, (b_kn, false, 1), [programs, resident])
+    tma_ring_service_slices(req, plan, facts, reads, (b_kn, DrainMode::default(), 1), [programs, resident])
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn tma_ring_service_tiled(
     req: &GemmPlanRequest,
@@ -3378,7 +3716,29 @@ fn tma_ring_service_tiled(
     programs: i64,
     resident: i64,
 ) -> Option<TmaRingService> {
-    tma_ring_service_slices(req, plan, facts, reads, (b_kn, b_tiled_scales, 1), [programs, resident])
+    tma_ring_service_slices(
+        req,
+        plan,
+        facts,
+        reads,
+        (b_kn, DrainMode::default().with_tiled_scales(false, b_tiled_scales), 1),
+        [programs, resident],
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn tma_ring_service_mode(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    reads: GemmReads,
+    b_kn: bool,
+    drain: DrainMode,
+    programs: i64,
+    resident: i64,
+) -> Option<TmaRingService> {
+    tma_ring_service_slices(req, plan, facts, reads, (b_kn, drain, 1), [programs, resident])
 }
 
 fn tma_ring_service_slices(
@@ -3386,7 +3746,7 @@ fn tma_ring_service_slices(
     plan: &GemmLaunchPlan,
     facts: &NvidiaTargetFacts,
     reads: GemmReads,
-    (b_kn, b_tiled_scales, residual_slices): (bool, bool, u8),
+    (b_kn, drain, residual_slices): (bool, DrainMode, u8),
     [programs, resident]: [i64; 2],
 ) -> Option<TmaRingService> {
     let slice_ops_u64 = u64::from(residual_slices.max(1));
@@ -3492,7 +3852,9 @@ fn tma_ring_service_slices(
     };
     let b_raw_row = raw_row_per_step(reads.b, valid_placed_row)?;
     let is_wasa = crate::codegen::gemm::plan::is_block_scaled_tcgen05_was_a(*req, *plan);
-    let wasa_acct = is_wasa.then(|| was_a_scale_accounting(req, plan, 1, 1, b_tiled_scales));
+    let wasa_acct = is_wasa.then(|| was_a_scale_accounting(req, plan, 1, 1, drain.b_tiled_scales));
+    let bs_acct = (req.scale_mode.is_block_scaled() && !is_wasa)
+        .then(|| block_scale_staging_accounting(req, plan, reads, 1, 1, drain, residual_slices));
     let valid_a_rows = if is_wasa {
         let active_g = req.groups.min(req.m).max(1);
         u64::from(plan.tile_m)
@@ -3520,26 +3882,21 @@ fn tma_ring_service_slices(
             tma_bytes = tma_bytes.saturating_add(rows * placed_row);
         }
     }
-    // Charge actual valid scale-plane L2 bytes per stage (and Warp 6 1D bulk TMA W-scale panels
-    // on tiled W-as-A) separately from padded 512 B SMEM panels; zero-filled padded rows never
-    // issue L2 reads.
-    let scale_bytes = if let Some(acct) = wasa_acct {
-        tma_bytes = tma_bytes.saturating_add(acct.tma_w_sf_bytes_per_step);
-        acct.ring_scale_l2_bytes_per_step
-    } else if req.scale_mode.is_block_scaled() {
-        let sf_blk = block_scale_block_size(req.dtype);
-        let walk_k_blks = walk_full_steps
-            .saturating_mul(u64::from(plan.tile_k.div_ceil(sf_blk)))
-            .saturating_add(if walk_tail_k > 0 { u64::from(walk_tail_k.div_ceil(sf_blk)) } else { 0 });
-        valid_a_rows
-            .saturating_add(valid_b_rows)
-            .saturating_mul(walk_k_blks)
-            .div_ceil(k_steps_u64)
+    tma_bytes = tma_bytes.saturating_mul(slice_ops_u64);
+    raw_l2_bytes = raw_l2_bytes.saturating_mul(slice_ops_u64);
+    // Charge actual scale-plane L2 & 1D bulk TMA bytes per CTA per K-step from the shared
+    // `was_a_scale_accounting` / `block_scale_staging_accounting` models (which already include
+    // `residual_slices` when `bs_acct` is active).
+    let scale_l2_bytes = if let Some(acct) = wasa_acct {
+        tma_bytes = tma_bytes.saturating_add(acct.tma_w_sf_bytes_per_step.saturating_mul(slice_ops_u64));
+        acct.ring_scale_l2_bytes_per_step.saturating_mul(slice_ops_u64)
+    } else if let Some(acct) = bs_acct {
+        tma_bytes = tma_bytes.saturating_add(acct.tma_sf_bytes_per_step);
+        acct.ring_sf_l2_bytes_per_step
     } else {
         0
     };
-    tma_bytes = tma_bytes.saturating_mul(slice_ops_u64);
-    raw_l2_bytes = raw_l2_bytes.saturating_add(scale_bytes).saturating_mul(slice_ops_u64);
+    raw_l2_bytes = raw_l2_bytes.saturating_add(scale_l2_bytes);
     if raw_l2_bytes == 0 {
         return None;
     }
@@ -3826,8 +4183,9 @@ pub fn gemm_product_seconds_for(
     gemm_product_seconds_mode(req, plan, facts, b_kn, hooks, epilogue_scales, mode)
 }
 
-/// [`gemm_product_seconds_mode`] with explicit `b_tiled_scales` (for block-scaled `W`-as-`A`
-/// `GroupedGmm` whose tiled W scales move from Role 1 to Warp 6 1D bulk TMA).
+/// [`gemm_product_seconds_mode`] with explicit `(input_tiled_scales, b_tiled_scales)` layout
+/// flags so direct 1D bulk TMA block-scale pricing and `emit_fast_tiled_512b` panel accounting
+/// match emitted PTX.
 #[allow(clippy::too_many_arguments)]
 pub fn gemm_product_seconds_mode_tiled(
     req: &GemmPlanRequest,
@@ -3837,10 +4195,10 @@ pub fn gemm_product_seconds_mode_tiled(
     hooks: Hooks<'_>,
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
     mode: PairMode,
-    b_tiled_scales: bool,
+    (input_tiled_scales, b_tiled_scales): (bool, bool),
 ) -> Result<Option<f64>, GemmPlanError> {
     let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode)
-        .with_b_tiled_scales(b_tiled_scales);
+        .with_tiled_scales(input_tiled_scales, b_tiled_scales);
     product_price_inner(
         req,
         plan,
@@ -3863,7 +4221,16 @@ pub fn gemm_product_seconds_mode(
     epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
     mode: PairMode,
 ) -> Result<Option<f64>, GemmPlanError> {
-    gemm_product_seconds_mode_tiled(req, plan, facts, b_kn, hooks, epilogue_scales, mode, false)
+    gemm_product_seconds_mode_tiled(
+        req,
+        plan,
+        facts,
+        b_kn,
+        hooks,
+        epilogue_scales,
+        mode,
+        (false, false),
+    )
 }
 
 /// One planned GEMM launch to compare in [`gemm_product_delta_seconds`].
@@ -5131,15 +5498,7 @@ fn rank_dense_gemm_tiles_pass(
                 && blackwell_relays_2cta_peer(&req, plan, reads);
             bad_k || bad_swz || relayed_2cta
         } else {
-            // Block-scaled MXFP8 `GroupedTgmm` contracts over 128-row scale-block groups: `tile_k > 128`
-            // straddles group boundaries (triggering SMEM K-bound zeroing on most experts) while cutting
-            // ring depth; 2-CTA block-scaled TGMM also relays every K-step through peer `pfull_bars`.
-            let bs_mx_tgmm_bad = matches!(req.kind, GemmKernelKind::GroupedTgmm)
-                && matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8)
-                && ((req.requested_tile_k == 0 && plan.tile_k > 128)
-                    || (req.requested_tile_m == 0 && blackwell_relays_2cta_peer(&req, plan, reads)));
-            bs_mx_tgmm_bad
-                || (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
+            (red_k >= row_k && !plan.tile_k.is_multiple_of(row_k))
                 || (red_k >= row_k
                     && (plan.uses_tma || plan.b_uses_tma)
                     && tile_rows > 64
@@ -5147,6 +5506,12 @@ fn rank_dense_gemm_tiles_pass(
                 || b_swizzle.is_some_and(|swizzle| swizzle.bytes() < min_b_swz_for(plan))
         }
     };
+    let pair = match finish {
+        None => drain.pair,
+        Some((_, false)) => PairMode::Atomic,
+        Some((_, true)) => PairMode::Ordered,
+    };
+    let drain = DrainMode { pair, b_parted: b_layout.1 == 2, ..drain };
     let walk = |plan: &GemmLaunchPlan| -> KWalk {
         let k_steps = gemm_cta_k_steps(&req, plan);
         let clusters = gemm_tiles(&req, plan).unwrap_or(1);
@@ -5155,15 +5520,13 @@ fn rank_dense_gemm_tiles_pass(
         let res = gemm_resident_ctas(&req, plan, facts, reads);
         let bw_ring_starved = plan.cluster_ctas == 1
             && (bw_c1_ring_starved(plan)
-                || tma_ring_service_tiled(
+                || tma_ring_service_slices(
                     &req,
                     plan,
                     facts,
                     reads,
-                    b_layout.0,
-                    drain.b_tiled_scales,
-                    progs,
-                    res,
+                    (b_layout.0, drain, 1),
+                    [progs, res],
                 )
                 .is_some_and(|svc| svc.ring_starved));
         let ampere_ring_starved = ampere_ring_starved_fn(plan);
@@ -5190,12 +5553,6 @@ fn rank_dense_gemm_tiles_pass(
         let padded_k = k_steps.saturating_mul(plan.tile_k);
         (ring_starved, sw_tile_key, padded_k, std::cmp::Reverse(in_flight_k), k_steps)
     };
-    let pair = match finish {
-        None => drain.pair,
-        Some((_, false)) => PairMode::Atomic,
-        Some((_, true)) => PairMode::Ordered,
-    };
-    let drain = DrainMode { pair, ..drain };
     let finish_req = finish.map(|(r, _)| r);
     let hooks = Hooks { a: read_hooks.a, b: read_hooks.b, epilogue: None };
     let price = |tile: &GemmLaunchPlan| product_price_inner(
@@ -5474,20 +5831,7 @@ fn rank_dense_gemm_tiles_pass(
                 vec![128, 256]
             }
         } else {
-            let mut ns: Vec<u32> = sides(req.requested_tile_n, n_step, max_n).collect();
-            // Block-scaled `tcgen05` tiled scales pack 128-column panels (`emit_fast_tiled_512b`
-            // requires `base_col & 127 == 0`); drop non-128-multiple widths above 128 (`192`/`208`/
-            // `224`/`232`) when `out_n` is a multiple of 128 so wide tiles hit the 512 B fast path.
-            if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                && req.scale_mode.is_block_scaled()
-                && req.requested_tile_n == 0
-                && !req.epilogue.is_gated_packed()
-                && out_n >= 128
-                && out_n.is_multiple_of(128)
-            {
-                ns.retain(|&tn| tn <= 128 || tn.is_multiple_of(128));
-            }
-            ns
+            sides(req.requested_tile_n, n_step, max_n).collect()
         };
         for tile_n in n_iter {
             for &cl in clusters {
@@ -5843,7 +6187,7 @@ pub(crate) fn cheapest_gemm_launch(
         Some((_, false)) => PairMode::Atomic,
         Some((_, true)) => PairMode::Ordered,
     };
-    let drain = DrainMode { pair, ..drain };
+    let drain = DrainMode { pair, b_parted: b_layout.1 == 2, ..drain };
     if !matches!(
         req.kind,
         GemmKernelKind::Dense | GemmKernelKind::GroupedGmm | GemmKernelKind::GroupedTgmm
@@ -18055,6 +18399,157 @@ mod tests {
                 w_plain_ep.shared_bytes,
                 w_hook_ep.shared_bytes,
             );
+
+            // Non-W-as-A Blackwell block-scaled direct 1D TMA vs `L_ROLE_AUX` panel/instruction
+            // pricing, tiled vs flat legal-width ranking, and aligned 1-group MXFP8 TGMM:
+            let mx2_req = GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                output_dtype: GemmOutputDType::Bf16,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                persistent: true,
+                uses_pdl: false,
+                requested_tile_m: 256,
+                requested_tile_n: 256,
+                requested_tile_k: 128,
+                requested_splits: 1,
+                ..request(256, 256, 128)
+            };
+            let mx2_lp = crate::codegen::gemm::plan::derive_gemm_plan(mx2_req, b300).unwrap();
+            assert!(mx2_lp.uses_cta_group_2);
+            let drain_tiled = DrainMode::default().with_tiled_scales(true, true);
+            let svc_mx2_tiled = tma_ring_service_mode(
+                &mx2_req, &mx2_lp, &b300, GemmReads::NONE, false, drain_tiled, 2, 1,
+            ).unwrap();
+            let svc_mx2_flat = tma_ring_service_mode(
+                &mx2_req, &mx2_lp, &b300, GemmReads::NONE, false, DrainMode::default(), 2, 1,
+            ).unwrap();
+            assert_eq!(
+                svc_mx2_tiled.tma_bytes - svc_mx2_flat.tma_bytes,
+                3 * 512,
+                "2-CTA 256x256x128 MXFP8 direct-TMA must bill exact 3x512=1536 B/CTA scale TMA",
+            );
+            assert_eq!(
+                svc_mx2_tiled.raw_l2_bytes,
+                32_768 + 3 * 512,
+                "2-CTA 256x256x128 MXFP8 direct-TMA must bill 32768 code + 1536 scale = 34304 B/CTA L2",
+            );
+            let (w_mx2_tiled, _) = gemm_launch_geometry_with_hooks(
+                &mx2_req, &mx2_lp, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false, drain_tiled,
+            ).unwrap();
+            let (w_mx2_flat, _) = gemm_launch_geometry_with_hooks(
+                &mx2_req, &mx2_lp, &b300, (GemmReads::NONE, OperandReadHooks::NONE), false, DrainMode::default(),
+            ).unwrap();
+            assert!(
+                w_mx2_tiled.chains.iter().all(|c| c.fences == 0.0),
+                "direct-TMA MXFP8 Dense must eliminate L_ROLE_AUX proxy fences: {:?}",
+                w_mx2_tiled.chains,
+            );
+            assert!(
+                w_mx2_flat.chains.iter().any(|c| c.fences > 0.0),
+                "flat MXFP8 Dense must retain L_ROLE_AUX proxy fences: {:?}",
+                w_mx2_flat.chains,
+            );
+            assert_eq!(
+                w_mx2_tiled.l2_bytes,
+                65_536.0 + 2.0 * 1536.0 + 256.0 * 256.0 * 2.0,
+                "2-CTA 256x256x128 MXFP8 aggregate L2 must charge 2 CTAs x 3x512 B scales",
+            );
+            // Tiled MXFP8 Dense ranks 128-aligned `tile_n` (`128`/`256`) ahead of unaligned widths
+            // purely through physics (no `ns.retain` drop), while flat scales still evaluate all
+            // legal widths (`192`/`224`/`240`) honestly.
+            for (lbl, m, n, k) in [
+                ("dense_2k", 32_768u32, 2048u32, 2048u32),
+                ("dense_8k", 32_768, 8192, 2048),
+                ("dense_qkvz_dw", 2048, 12_288, 32_768),
+            ] {
+                let lp = crate::codegen::gemm::plan_stage4_gemm_with_facts(
+                    crate::codegen::gemm::Stage4GemmSpec {
+                        target_sm: TargetSm::Sm103a,
+                        req: GemmPlanRequest {
+                            dtype: MmaDType::F8E4M3,
+                            scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                            output_dtype: GemmOutputDType::Bf16,
+                            persistent: true,
+                            uses_pdl: true,
+                            ..request(m, n, k)
+                        },
+                        b_kn: false,
+                        b_parts: 1,
+                        epilogue_scales: crate::codegen::gemm::GemmEpilogueScales::default(),
+                        input_tiled_scales: true,
+                        round_pre_act: false,
+                    },
+                    b300,
+                )
+                .unwrap()
+                .launch_plan
+                .unwrap();
+                assert!(
+                    lp.tile_n >= 128 && lp.tile_n.is_multiple_of(128),
+                    "tiled MXFP8 Dense {lbl} ({m}x{n}x{k}) should rank 128-aligned width via physics: {lp:?}",
+                );
+            }
+            let flat_384_req = GemmPlanRequest {
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                output_dtype: GemmOutputDType::Bf16,
+                persistent: true,
+                uses_pdl: false,
+                ..request(4096, 384, 2048)
+            };
+            let ranked_flat = rank_dense_gemm_tiles(
+                flat_384_req,
+                &b300,
+                (false, 1),
+                (GemmReads::NONE, OperandReadHooks::NONE),
+                DrainMode::default(),
+                None,
+            )
+            .unwrap();
+            assert!(
+                ranked_flat.tiles.iter().any(|t| matches!(t, Some((_, 192, ..)))),
+                "flat MXFP8 N=384 must keep legal width tile_n=192 in pass-1 candidate pool",
+            );
+            // Aligned 1-group `M=4096` MXFP8 `GroupedTgmm` must NOT blanket-defer `tile_k > 128`
+            // in pass 1 and must report `kmask_frac == 0.0` (zero boundary straddling).
+            let tg_1g_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedTgmm,
+                dtype: MmaDType::F8E4M3,
+                scale_mode: GemmScaleMode::BlockScaledMxFp8,
+                output_dtype: GemmOutputDType::Bf16,
+                groups: 1,
+                persistent: true,
+                uses_pdl: false,
+                ..request(4096, 2048, 2048)
+            };
+            let ranked_tg = rank_dense_gemm_tiles(
+                tg_1g_req,
+                &b300,
+                (false, 1),
+                (GemmReads::NONE, OperandReadHooks::NONE),
+                drain_tiled,
+                None,
+            )
+            .unwrap();
+            assert!(
+                ranked_tg.tiles.iter().any(|t| matches!(t, Some((_, _, 256, ..)))),
+                "aligned 1-group M=4096 MXFP8 TGMM must rank tile_k=256 in pass 1 (no blanket deferral)",
+            );
+            let tg_1g_k256 = crate::codegen::gemm::plan::derive_gemm_plan(
+                GemmPlanRequest { requested_tile_k: 256, ..tg_1g_req },
+                b300,
+            )
+            .unwrap();
+            assert_eq!(tg_1g_k256.tile_k, 256);
+            let tg_1g_acct = block_scale_staging_accounting(
+                &tg_1g_req, &tg_1g_k256, GemmReads::NONE, 1, 1, drain_tiled, 1,
+            );
+            assert_eq!(tg_1g_acct.kmask_frac, 0.0, "aligned 1-group M=4096 TGMM must have 0 kmask fraction");
+            let tg_moe_req = GemmPlanRequest { groups: 128, ..tg_1g_req };
+            let tg_moe_acct = block_scale_staging_accounting(
+                &tg_moe_req, &tg_1g_k256, GemmReads::NONE, 1, 1, drain_tiled, 1,
+            );
+            assert!(tg_moe_acct.kmask_frac > 0.0, "multi-group short-expert TGMM must charge boundary kmask");
         }
     }
 

@@ -500,7 +500,7 @@ impl Numbers {
                         moved.copy_from_slice(from);
                     }
                     let (dst_cta, at) = if *cluster {
-                        machine.cluster_addr((c, w, lane), dst)?
+                        machine.resolve_cluster_or_local_addr((c, w, lane), dst, "a bulk destination address")?
                     } else {
                         (c, machine.shared_addr((c, w, lane), dst)?)
                     };
