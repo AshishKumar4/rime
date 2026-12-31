@@ -3395,6 +3395,7 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
 
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
+    gpu.share_workspace().unwrap();
     let mut stream = gpu.stream().unwrap();
 
     // 1. Standalone pure-GPU `captured_external_call` captures once into a non-empty child graph
@@ -3515,11 +3516,35 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     let err = bad.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())));
     assert!(matches!(err, Err(RuntimeError::Buffers(_))));
 
-    // 4. Captured external call recording a CUDA event inside `if_else` promotes to
+    // 4. Captured external call recording an external CUDA event inside `if_else` promotes to
     //    `Control::Host` (`waits_for_host() == true`) and must own exclusive private workspace
-    //    so concurrent `Stream::replay_hosted` invocations on the same GPU never overwrite each
-    //    other's intermediates (while straight-line captured externals still share workspace).
-    let make_hosted_cond = |ws_addr: Arc<std::sync::atomic::AtomicU64>| {
+    //    even with `gpu.share_workspace()` enabled, so concurrent `Stream::replay_hosted`
+    //    invocations on the same GPU never overwrite each other's intermediates (while straight-line
+    //    captured externals still share the GPU VMM workspace).
+    let mut make_straight = |ws_addr: Arc<std::sync::atomic::AtomicU64>| {
+        let mut s = Step::new();
+        let a_in = s.argument(BufferDType::U8, &[16]).unwrap();
+        let ws = s.workspace(BufferDType::U8, &[16]).unwrap();
+        s.copy(a_in, ws).unwrap();
+        let cb: rime_runtime::ExternalCall = Arc::new(move |ctx| {
+            ws_addr.store(ctx.inputs[0].expect("ws ptr"), Ordering::SeqCst);
+            Ok(())
+        });
+        s.captured_external_call(&[Some(ws)], &[], &[], cb).unwrap();
+        gpu.compile(&mut stream, s).unwrap()
+    };
+    let ws_s1 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let ws_s2 = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let straight_1 = make_straight(Arc::clone(&ws_s1));
+    let straight_2 = make_straight(Arc::clone(&ws_s2));
+    assert!(!straight_1.waits_for_host() && !straight_2.waits_for_host());
+    assert_eq!(
+        ws_s1.load(Ordering::SeqCst),
+        ws_s2.load(Ordering::SeqCst),
+        "straight-line captured externals must continue sharing the GPU VMM workspace"
+    );
+
+    let mut make_hosted_cond = |ws_addr: Arc<std::sync::atomic::AtomicU64>| {
         let mut s = Step::new();
         let a_flag = s.argument(BufferDType::U32, &[1]).unwrap();
         let a_in = s.argument(BufferDType::U8, &[16]).unwrap();
@@ -3529,10 +3554,18 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
         s.copy(a_in, ws).unwrap();
         let ev = gpu.context().new_event_with_flags(None).unwrap();
         let cb: rime_runtime::ExternalCall = Arc::new(move |ctx| {
-            ws_addr.store(ctx.inputs[0], Ordering::SeqCst);
-            let err = unsafe { sys::cuEventRecord(ev.cu_event(), ctx.stream) };
+            let in_ptr = ctx.inputs[0].expect("ws in ptr");
+            let out_ptr = ctx.outputs[0].expect("ws out ptr");
+            ws_addr.store(in_ptr, Ordering::SeqCst);
+            let err = unsafe {
+                sys::cuEventRecordWithFlags(
+                    ev.cu_event(),
+                    ctx.stream,
+                    sys::CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
+                )
+            };
             assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
-            let err = unsafe { sys::cuMemcpyDtoDAsync_v2(ctx.outputs[0], ctx.inputs[0], 16, ctx.stream) };
+            let err = unsafe { sys::cuMemcpyDtoDAsync_v2(out_ptr, in_ptr, 16, ctx.stream) };
             assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
             Ok(())
         });
@@ -3589,7 +3622,7 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
         resource_dropped.load(Ordering::SeqCst),
         "captured callback resources must drop once Graph is destroyed"
     );
-    drop((hosted_a, hosted_b, queue_a, queue_b, flag_one, in_a, in_b, out_a, out_b));
+    drop((straight_1, straight_2, hosted_a, hosted_b, queue_a, queue_b, flag_one, in_a, in_b, out_a, out_b));
     drop((cgraph, cond_out, flag, dst, src, stream, gpu));
     driver.assert_no_misuse();
 }

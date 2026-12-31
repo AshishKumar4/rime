@@ -1403,3 +1403,42 @@ fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
     drop((rendezvous, graphs, outputs, inputs, comms, streams, gpus));
     assert_sound(&mut driver);
 }
+
+/// Uneven SPMD groups inside `repeat_while` (ranks 0..1 running a subgroup collective while
+/// singleton rank 2 lowers to a local copy) must pre-agree `may_host` before workspace allocation
+/// and cut synchronization, avoiding unequal `BUILT` packet lengths and sharing hazards.
+#[test]
+fn uneven_subgroup_repeat_while_agrees_on_potential_host_cuts() {
+    let mut driver = Driver::take();
+    for reach_out in [0u64, 0b01] {
+        driver.set(b"stand_in_reach_out", reach_out);
+        on_ranks(3, |mut rank| {
+            rank.gpu.share_workspace().unwrap();
+            let pair = rank.join(&[&[0, 1]]).remove(0);
+            let [own, flag] = [(); 2].map(|()| rank.words(&[0]));
+            let mut step = Step::new();
+            let [v_own, v_flag] = [&own, &flag].map(|t| step.tensor(t));
+            let ws = step.workspace(BufferDType::U32, &[1]).unwrap();
+            step.copy(v_own, ws).unwrap();
+            if let Some(comm) = &pair {
+                step.collective(comm, MAX, &[(ws, v_flag)]).unwrap();
+            } else {
+                step.copy(ws, v_flag).unwrap();
+            }
+            step.repeat_while(v_flag, |body| {
+                if let Some(comm) = &pair {
+                    body.collective(comm, MAX, &[(ws, v_flag)])
+                } else {
+                    body.copy(ws, v_flag)
+                }
+            })
+            .unwrap();
+            let mut graph = rank.compile(step).unwrap();
+            assert_eq!(graph.waits_for_host(), reach_out != 0, "rank {} reach_out={reach_out}", rank.number);
+            rank.replay(&mut graph);
+            assert_eq!(rank.read(&flag), [0]);
+        });
+    }
+    driver.set(b"stand_in_reach_out", 0);
+    assert_sound(&mut driver);
+}

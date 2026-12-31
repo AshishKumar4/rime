@@ -1155,16 +1155,15 @@ impl Graph {
         Ok(())
     }
 
-    /// All of a step's graph that a rank can make by itself, and the collectives in it.
-    fn prepare(
+    /// Step 1 of compilation: validates device, computes placement & collective schedule, and
+    /// inspects worst-case control without allocating workspace (so SPMD ranks can pre-agree
+    /// whether any rank may require private hosted workspace before storage allocation).
+    fn plan_step(
         gpu: &Gpu,
-        stream: &mut Stream,
-        step: Step,
-    ) -> Result<(Self, Schedule), RuntimeError> {
-        let mut step = step;
+        mut step: Step,
+    ) -> Result<(Vec<Slot>, Frame, StepPlan, Schedule, bool), RuntimeError> {
         let mut placements = step.placement.take().map(Vec::into_iter);
         let (slots, network, frame) = step.finish()?;
-        let context = gpu.context();
         if !of_device(&frame, gpu) {
             return Err(INVALID_CONTEXT.into());
         }
@@ -1175,6 +1174,20 @@ impl Graph {
             return Err(Violation::Shape.into());
         }
         let schedule = schedule(&plan, &frame, &slots, network)?;
+        let may_host = may_run_on_host(&frame);
+        Ok((slots, frame, plan, schedule, may_host))
+    }
+
+    /// Step 2 of compilation: allocates ordinary/collective workspace (private whenever any rank
+    /// in the SPMD group may promote to `Control::Host`), binds non-argument kernels, and builds
+    /// the initial empty executable before any rank enters NCCL capture.
+    fn allocate(
+        gpu: &Gpu,
+        stream: &mut Stream,
+        (slots, frame, plan, collective): (Vec<Slot>, Frame, StepPlan, bool),
+        may_host: bool,
+    ) -> Result<Self, RuntimeError> {
+        let context = gpu.context();
 
         let mut buffers = Vec::new();
         let mut addresses = vec![0; slots.len()];
@@ -1212,11 +1225,11 @@ impl Graph {
         let size = |plan: &Plan| usize::try_from(plan.bytes).map_err(|_| PlanError::TooLarge);
         let shared = gpu.shared_workspace();
         // A transfer, non-captured external call, or a conditional/data-dependent loop containing
-        // a collective or captured external call can promote to `Control::Host` and run under
-        // `Stream::replay_hosted` (releasing the device submission queue between segments).
-        // Allocate exclusive private ordinary and collective workspace before capture so concurrent
-        // hosted invocations can never overwrite each other's intermediates.
-        let private = may_run_on_host(&frame);
+        // a collective or captured external call (on this rank or any SPMD peer) can promote to
+        // `Control::Host` and run under `Stream::replay_hosted` (releasing the device submission
+        // queue between segments). Allocate exclusive private ordinary and collective workspace
+        // before capture so concurrent hosted invocations can never overwrite each other's buffers.
+        let private = may_host;
         let mut bases = (0, 0);
         let mut deferred_shared: Option<(Arc<crate::workspace::Workspace>, usize)> = None;
         if plan.plan.bytes > 0 {
@@ -1255,7 +1268,6 @@ impl Graph {
                 }
             }
         }
-        let collective = !schedule.events.is_empty();
         let conditions = match plan.loops.is_empty() && plan.branches.is_empty() {
             true => None,
             false => Some(ConditionKernels::load(context)?),
@@ -1290,6 +1302,7 @@ impl Graph {
             registrations: Vec::new(),
             windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
+            may_host,
             groups: Vec::new(),
             first: Executable::new(context)?,
         };
@@ -1321,7 +1334,7 @@ impl Graph {
             network: collective.then(|| gpu.network().clone()),
             plan: Arc::new(plan),
         };
-        Ok((graph, schedule))
+        Ok(graph)
     }
 
     /// Has NCCL and any captured external calls make their parts, and CUDA all of the graph
@@ -1347,7 +1360,7 @@ impl Graph {
             }
             self.waits_for_host = prepared.resolve_controls() == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
-            if may_run_on_host(&prepared.frame) { return Ok(()); }
+            if prepared.may_host { return Ok(()); }
         }
         match self.arguments.is_empty() {
             true => {
@@ -1416,34 +1429,59 @@ impl Graph {
         step: Step,
         exchange: Option<Exchange>,
     ) -> Result<Self, RuntimeError> {
-        let prepared = Self::prepare(gpu, stream, step);
+        let planned = Self::plan_step(gpu, step);
         let Some(exchange) = exchange else {
-            let (mut graph, schedule) = prepared?;
+            let (slots, frame, plan, schedule, may_host) = planned?;
             if !schedule.events.is_empty() {
                 return Err(RuntimeError::Alone);
             }
+            let mut graph = Self::allocate(gpu, stream, (slots, frame, plan, false), may_host)?;
             graph.complete()?;
             return Ok(graph);
         };
-        // NCCL may wait for the other ranks as soon as it is asked for a collective. So all that can fail on
-        // one rank by itself has by now, and none goes on unless all can.
-        let mine = (prepared.as_ref()).map_or(Vec::new(), |(_, schedule)| schedule.to_bytes());
-        let schedules = all_well(exchange, &mine);
-        let (mut graph, schedule) = prepared?;
-        let schedules: Vec<Schedule> = (schedules?.iter().enumerate())
-            .map(|(rank, bytes)| Schedule::from_bytes(bytes).ok_or(RuntimeError::Peer { rank }))
+        // Pre-agree schedules AND whether any rank may promote to `Control::Host` (e.g. uneven
+        // SPMD groups where a singleton rank lowered a collective to a copy inside `repeat_while`)
+        // before allocating storage, so every rank agrees on private workspace and cut sync.
+        let mine = planned.as_ref().map_or_else(
+            |_| Vec::new(),
+            |(_, _, _, schedule, may_host)| {
+                let mut bytes = schedule.to_bytes();
+                bytes.push(u8::from(*may_host));
+                bytes
+            },
+        );
+        let packets = all_well(exchange, &mine);
+        let (slots, frame, plan, schedule, local_may_host) = planned?;
+        let packets = packets?;
+        let mut agreed_may_host = local_may_host;
+        let schedules: Vec<Schedule> = (packets.iter().enumerate())
+            .map(|(rank, bytes)| {
+                let (&host_flag, sched_bytes) = bytes.split_last().ok_or(RuntimeError::Peer { rank })?;
+                if host_flag > 1 {
+                    return Err(RuntimeError::Peer { rank });
+                }
+                agreed_may_host |= host_flag != 0;
+                Schedule::from_bytes(sched_bytes).ok_or(RuntimeError::Peer { rank })
+            })
             .collect::<Result<_, _>>()?;
         rime_graph::agree(&schedules)?;
+        // NCCL may wait for the other ranks as soon as it is asked for a collective. Complete all
+        // rank-local storage/kernel allocation and confirm every rank succeeded before capture.
+        let collective = !schedule.events.is_empty();
+        let allocated = Self::allocate(gpu, stream, (slots, frame, plan, collective), agreed_may_host);
+        let ready = all_well(exchange, if allocated.is_ok() { b"ready" } else { b"" });
+        let mut graph = allocated?;
+        ready?;
         graph.find_peers(stream, exchange, &schedule, &schedules)?;
         let built = graph.complete();
         // The successful completion packet includes cuts required by
-        // the local NCCL capture. One exchange covers every process.
+        // the local capture. One exchange covers every process.
         const BUILT: &[u8] = b"built";
         let mut cuts = Vec::new();
         let mut slots = Vec::new();
         if built.is_ok() {
             cuts.extend_from_slice(BUILT);
-            if let State::Unbuilt(plan) = &graph.state && may_run_on_host(&plan.frame) {
+            if let State::Unbuilt(plan) = &graph.state && plan.may_host {
                 loop_slots(&plan.frame, &mut slots);
                 cuts.extend(slots.iter().map(|&slot| u8::from(plan.control[slot] == Control::Host)));
             }
@@ -1637,6 +1675,8 @@ struct Prepared {
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
     control: Vec<Control>,
+    /// Pre-agreed across SPMD ranks: whether this rank (or any peer) may promote to `Control::Host`.
+    may_host: bool,
     groups: Boundaries,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.

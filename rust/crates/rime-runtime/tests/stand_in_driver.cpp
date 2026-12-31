@@ -713,8 +713,14 @@ CUresult CUDAAPI cuEventCreate(CUevent* event, unsigned int) {
 }
 CUresult CUDAAPI cuEventRecord(CUevent event, CUstream stream) {
     Guard guard(lock);
+    *reinterpret_cast<Event*>(event) = {of(stream), of(stream)->submitted};
+    return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuEventRecordWithFlags(CUevent event, CUstream stream, unsigned int flags) {
+    Guard guard(lock);
     Stream* target = of(stream);
-    if (target->capture) {
+    if (flags & CU_EVENT_RECORD_EXTERNAL) {
+        if (!target->capture) return CUDA_ERROR_INVALID_VALUE;
         return record_or_submit(stream, CU_GRAPH_NODE_TYPE_EVENT_RECORD, [] {});
     }
     *reinterpret_cast<Event*>(event) = {target, target->submitted};
