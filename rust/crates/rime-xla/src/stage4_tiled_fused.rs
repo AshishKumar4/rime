@@ -180,6 +180,7 @@ fn estimate_tiled_fused_seconds(
     dag: &TiledFusedDag,
     prog: &TiledProgram,
     smem_bytes: u32,
+    peak_tmem_columns: u32,
     zeroed_ret_indices: &[u8],
     facts: NvidiaTargetFacts,
 ) -> Option<f64> {
@@ -195,9 +196,16 @@ fn estimate_tiled_fused_seconds(
         .copied()
         .fold(1u32, u32::saturating_mul)
         .clamp(32, facts.max_threads_per_block);
-    let resident = rime_ptx::codegen::cost::attention_cta_resident(threads, smem_bytes, 0, &facts)
-        .min(facts.resident_blocks)
-        .max(1);
+    let hw_resident = rime_ptx::codegen::cost::attention_cta_resident(
+        threads,
+        smem_bytes,
+        peak_tmem_columns,
+        &facts,
+    )
+    .min(facts.resident_blocks)
+    .max(1);
+    let resident = i64::from(hw_resident)
+        .min(programs.div_ceil(i64::from(facts.multiprocessors.max(1))).max(1));
 
     let external_bytes: u64 = dag
         .inputs
@@ -273,7 +281,7 @@ fn estimate_tiled_fused_seconds(
         &facts,
         family,
         work.clone(),
-        (programs, i64::from(resident), threads, smem_bytes),
+        (programs, resident, threads, smem_bytes),
         &clear_bytes,
     )
     .unwrap_or_else(|_| {
@@ -281,7 +289,7 @@ fn estimate_tiled_fused_seconds(
             &work,
             programs,
             &priced,
-            i64::from(resident),
+            resident,
             f64::from(threads) / 32.0,
             None,
         );
@@ -403,6 +411,7 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         &plan.dag,
         &prog,
         lowered.smem_bytes,
+        lowered.peak_tmem_columns,
         &lowered.abi.zeroed_ret_indices,
         facts,
     );

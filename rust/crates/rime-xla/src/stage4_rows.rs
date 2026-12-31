@@ -14,7 +14,7 @@ use rime_facts::TargetSm;
 use rime_ptx::codegen::certify::EmitError;
 use rime_ptx::codegen::cost::{
     RowPriceSpec, block_quantize_price_opts, cheapest_row_spec, gated_read_price_opts,
-    row_norm_price_opts, row_plan_seconds,
+    row_norm_price_opts, row_plan_timing,
 };
 use rime_ptx::codegen::hooks::{Dtype as HookDtype, Program};
 use rime_ptx::codegen::ir::GeneratedKernel;
@@ -778,13 +778,13 @@ impl Stage4RowsPlan {
         *self.threads_per_block_mut() = chosen.requested_threads();
     }
 
-    fn quote_seconds(
+    fn quote_timing(
         &self,
         operands: &[TensorDesc],
         results: &[TensorDesc],
         facts: &NvidiaTargetFacts,
         emitted_threads: u32,
-    ) -> Result<Option<f64>, XlaError> {
+    ) -> Result<Option<rime_ptx::codegen::cost::LaunchTiming>, XlaError> {
         let Some((mut price_spec, rows, cols)) = self.price_spec(operands, results) else {
             return Ok(None);
         };
@@ -796,8 +796,8 @@ impl Stage4RowsPlan {
             }
             _ => {}
         }
-        match row_plan_seconds(price_spec, rows, cols, facts) {
-            Ok(secs) => Ok(Some(secs)),
+        match row_plan_timing(price_spec, rows, cols, facts) {
+            Ok(timing) => Ok(Some(timing)),
             Err(RowSpecError::Legalize(rime_ptx::codegen::legalize::IsaLegalityError::CatalogFactUnavailable)) => {
                 Ok(None)
             }
@@ -3757,7 +3757,7 @@ pub(crate) fn plan_rows_composite_detailed(
         Some(ref bits) => std::slice::from_ref(bits),
         None => &[],
     };
-    let seconds = plan.quote_seconds(&req.operands, &req.results, &facts, planned.formal_abi.required_block[0])?;
+    let timing = plan.quote_timing(&req.operands, &req.results, &facts, planned.formal_abi.required_block[0])?;
     let backend_config = plan.encode(facts.max_smem_bytes, facts.multiprocessors)?;
     Ok(finalize_stage4_plan_abi(
         req,
@@ -3771,7 +3771,7 @@ pub(crate) fn plan_rows_composite_detailed(
         plan.composite_name(),
         results_optional,
     )?
-    .with_seconds(seconds))
+    .with_timing(timing))
 }
 
 /// Compiles a planned Stage 4 `rows` `"__rime$kernel"` custom call after XLA `LayoutAssignment`.

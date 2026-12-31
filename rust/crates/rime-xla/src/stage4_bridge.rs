@@ -1988,13 +1988,13 @@ pub(crate) fn finalize_stage4_plan_abi(
     )
 }
 
-fn evaluated_launches_seconds(
+fn evaluated_launches_timing(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
     launch_plans: &[Stage4LaunchPlan<'_>],
     evaluated: &[XlaLaunch],
     overrides: &[Option<f64>],
-) -> Option<u64> {
+) -> Option<rime_ptx::codegen::cost::LaunchTiming> {
     let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
     let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
     let mut total = 0.0f64;
@@ -2050,7 +2050,7 @@ fn evaluated_launches_seconds(
             None,
         );
     }
-    crate::plan::canonical_seconds_bits(total)
+    rime_ptx::codegen::cost::LaunchTiming::calibrated_only(total)
 }
 
 /// General plan finalizer supporting declared scratch buffers and ordered multi-launch sequences,
@@ -2118,7 +2118,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
             derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
         // When results are omitted, never invent unknown output extents: price only if every launch
         // supplies its own operand-determined quote (plus any declared scratch clear).
-        let seconds_bits = if launch_price_overrides.len() == launch_plans.len()
+        let timing = if launch_price_overrides.len() == launch_plans.len()
             && launch_price_overrides.iter().all(|p| p.is_some_and(|s| s.is_finite() && s >= 0.0))
         {
             let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok();
@@ -2134,7 +2134,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
                 }
                 total += secs.unwrap_or(0.0);
             }
-            ok.then(|| crate::plan::canonical_seconds_bits(total)).flatten()
+            ok.then(|| rime_ptx::codegen::cost::LaunchTiming::calibrated_only(total)).flatten()
         } else {
             None
         };
@@ -2154,7 +2154,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
             output_dims: Some(output_dims),
             gemm_launch: None,
             gemm_price: None,
-            seconds_bits,
+            timing,
         });
     }
 
@@ -2180,7 +2180,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
 
     let output_dims =
         derive_output_dims_from_launches(launch_plans, req.results.len(), &req.operands);
-    let seconds_bits = evaluated_launches_seconds(req, target_sm, launch_plans, &evaluated, launch_price_overrides);
+    let timing = evaluated_launches_timing(req, target_sm, launch_plans, &evaluated, launch_price_overrides);
 
     let backend_config = if scratch_buffers.is_empty() {
         backend_config
@@ -2243,7 +2243,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
         splits: None,
         gemm_launch: None,
         gemm_price: None,
-        seconds_bits,
+        timing,
     })
 }
 

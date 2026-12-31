@@ -250,6 +250,108 @@ pub fn zero_fill_seconds(size_bytes: u64, facts: &NvidiaTargetFacts, priced: &Pr
     launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
 }
 
+/// Calibrated CM02 timing for one admitted launch plan, optionally carrying the uncalibrated
+/// hardware-physics analytic launch time, auxiliary non-launch time, and a structural schedule
+/// fingerprint. When a single-anchor fusion compares `fused` against `bare` on the same
+/// `schedule_key`, [`LaunchTiming::delta_seconds`] holds `bare`'s calibrated residual multiplier
+/// fixed (`scale * (fused_a - bare_a) + (fused_aux - bare_aux)`), matching
+/// [`gemm_product_delta_seconds`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LaunchTiming {
+    calibrated_bits: u64,
+    analytic_bits: u64,
+    auxiliary_bits: u64,
+    schedule_key: Option<u64>,
+}
+
+fn canonical_nonneg_bits(secs: f64) -> Option<u64> {
+    (secs.is_finite() && secs >= 0.0).then(|| if secs == 0.0 { 0.0f64 } else { secs }.to_bits())
+}
+
+impl LaunchTiming {
+    pub fn calibrated_only(seconds: f64) -> Option<Self> {
+        let bits = canonical_nonneg_bits(seconds)?;
+        Some(Self {
+            calibrated_bits: bits,
+            analytic_bits: bits,
+            auxiliary_bits: 0.0f64.to_bits(),
+            schedule_key: None,
+        })
+    }
+
+    pub fn with_schedule(
+        calibrated: f64,
+        analytic: f64,
+        auxiliary: f64,
+        schedule_key: Option<u64>,
+    ) -> Option<Self> {
+        let calibrated_bits = canonical_nonneg_bits(calibrated)?;
+        let analytic_bits = canonical_nonneg_bits(analytic)?;
+        if !auxiliary.is_finite() {
+            return None;
+        }
+        let auxiliary_bits = if auxiliary == 0.0 { 0.0f64 } else { auxiliary }.to_bits();
+        Some(Self { calibrated_bits, analytic_bits, auxiliary_bits, schedule_key })
+    }
+
+    pub const fn calibrated_seconds(self) -> f64 {
+        f64::from_bits(self.calibrated_bits)
+    }
+
+    pub const fn analytic_seconds(self) -> f64 {
+        f64::from_bits(self.analytic_bits)
+    }
+
+    pub const fn auxiliary_seconds(self) -> f64 {
+        f64::from_bits(self.auxiliary_bits)
+    }
+
+    pub const fn schedule_key(self) -> Option<u64> {
+        self.schedule_key
+    }
+
+    /// Time delta (`fused - bare`, seconds) between two single-anchor launches, holding `bare`'s
+    /// calibrated residual ratio fixed when both launches share the exact same schedule key.
+    pub fn delta_seconds(bare: Self, fused: Self) -> f64 {
+        if bare.schedule_key.is_some()
+            && bare.schedule_key == fused.schedule_key
+            && bare.analytic_seconds() > 0.0
+        {
+            let bare_launch_q = (bare.calibrated_seconds() - bare.auxiliary_seconds()).max(0.0);
+            let scale = if bare_launch_q.is_finite() {
+                bare_launch_q / bare.analytic_seconds()
+            } else {
+                1.0
+            };
+            scale * (fused.analytic_seconds() - bare.analytic_seconds())
+                + (fused.auxiliary_seconds() - bare.auxiliary_seconds())
+        } else {
+            fused.calibrated_seconds() - bare.calibrated_seconds()
+        }
+    }
+}
+
+struct Fnv64(u64);
+
+impl Fnv64 {
+    const fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+impl std::hash::Hasher for Fnv64 {
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
 /// CM02 GBDT-calibrated runtime quote (seconds) for one launch on `family` (plus any leading
 /// zero-fill clears in `clear_bytes`), sharing [`score_launches`] and [`zero_fill_launch`] with
 /// [`row_plan_seconds`] so Stage 4/5/6 fusion comparisons live on one calibrated clock.
@@ -3937,6 +4039,140 @@ pub struct GemmQuotedLaunch<'a> {
 /// delta so discrete GBDT tree-boundary jumps never invert a monotone epilogue reduction (such as
 /// narrowing `F32 -> Bf16` or fusing in-place `accumulate=true`).
 /// Otherwise compares independent calibrated quotes `quote(fused) - quote(bare)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum GemmDrainSignature {
+    BlackwellTma(u32, u32, u32, u32, u32, crate::codegen::ir::SwizzleMode),
+    BlackwellSmem(u32, u32, u32),
+    BlackwellWasA(u32, u32, u32),
+    BlackwellVec(u32),
+    BlackwellScalar,
+    BlackwellNone,
+    HopperSmem(u32, u32, u32, u32, u32, crate::codegen::ir::SwizzleMode),
+    HopperPlain(bool),
+    MmaSync(Option<u32>),
+}
+
+fn gemm_drain_signature(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    hooks: Hooks<'_>,
+    drain: DrainMode,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+) -> GemmDrainSignature {
+    let prod = if drain.is_pair() { req.fp32_sums() } else { *req };
+    let fam = plan.exec_family();
+    match fam {
+        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
+            match blackwell_drain_kind(&prod, plan, fam, drain) {
+                Some(BlackwellDrainKind::TmaStore(b)) => GemmDrainSignature::BlackwellTma(
+                    b.box_rows, b.atom_bytes, b.cols, b.bufs, b.sub_bytes, b.swizzle,
+                ),
+                Some(BlackwellDrainKind::SmemCoalesced { sub_bytes, stage_elem_bytes, vec_bytes }) => {
+                    GemmDrainSignature::BlackwellSmem(sub_bytes, stage_elem_bytes, vec_bytes)
+                }
+                Some(BlackwellDrainKind::WasATranspose { vec_bytes, full_n_cols, partial_n_cols }) => {
+                    GemmDrainSignature::BlackwellWasA(vec_bytes, full_n_cols, partial_n_cols)
+                }
+                Some(BlackwellDrainKind::DirectVector(v)) => GemmDrainSignature::BlackwellVec(v),
+                Some(BlackwellDrainKind::DirectScalar) => GemmDrainSignature::BlackwellScalar,
+                None => GemmDrainSignature::BlackwellNone,
+            }
+        }
+        NvidiaIsaFamily::HopperWgmmaTma => {
+            match crate::codegen::gemm::persistent::hopper_smem_epilogue(prod, *plan, fam) {
+                Some(b) => GemmDrainSignature::HopperSmem(
+                    b.atom_bytes, b.cols, b.subtiles, b.bufs, b.sub_bytes, b.swizzle,
+                ),
+                None => GemmDrainSignature::HopperPlain(
+                    crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
+                        prod,
+                        prod.epilogue.is_gated_packed(),
+                        drain.elem_ops,
+                        epilogue_scales,
+                    ),
+                ),
+            }
+        }
+        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
+            GemmDrainSignature::MmaSync(
+                crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
+                    prod,
+                    *plan,
+                    !drain.is_pair() && hooks.epilogue.is_some(),
+                    drain.has_input_scales,
+                    drain.pair == PairMode::Ordered,
+                ),
+            )
+        }
+    }
+}
+
+fn gemm_schedule_key(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    mode: PairMode,
+    drain: DrainMode,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = Fnv64::new();
+    b"gemm".hash(&mut h);
+    let norm_req = GemmPlanRequest {
+        output_dtype: GemmOutputDType::F32,
+        epilogue: if req.epilogue.is_gated_packed() { req.epilogue } else { GemmEpilogue::Plain },
+        accumulate: false,
+        ..*req
+    };
+    norm_req.hash(&mut h);
+    plan.hash(&mut h);
+    b_kn.hash(&mut h);
+    mode.hash(&mut h);
+    drain.b_tiled_scales.hash(&mut h);
+    hooks.a.map(|r| (r.stored, r.program)).hash(&mut h);
+    hooks.b.map(|r| (r.stored, r.program)).hash(&mut h);
+    gemm_drain_signature(req, plan, hooks, drain, epilogue_scales).hash(&mut h);
+    h.finish()
+}
+
+/// [`gemm_product_seconds_mode_tiled`] returning the full [`LaunchTiming`] (calibrated total,
+/// uncalibrated analytic launch time, auxiliary time, and structural schedule key matching
+/// [`gemm_product_delta_seconds`]) in one pricing pass.
+#[allow(clippy::too_many_arguments)]
+pub fn gemm_product_timing_mode_tiled(
+    req: &GemmPlanRequest,
+    plan: &GemmLaunchPlan,
+    facts: &NvidiaTargetFacts,
+    b_kn: bool,
+    hooks: Hooks<'_>,
+    epilogue_scales: crate::codegen::gemm::GemmEpilogueScales,
+    mode: PairMode,
+    b_tiled_scales: bool,
+) -> Result<Option<LaunchTiming>, GemmPlanError> {
+    let drain = DrainMode::from_epilogue(epilogue_scales, hooks, mode)
+        .with_b_tiled_scales(b_tiled_scales);
+    let (mut launch_a, mut launch_q) = (0.0, 0.0);
+    let Some(total_q) = product_price_inner(
+        req,
+        plan,
+        facts,
+        b_kn,
+        (hooks.reads(), hooks),
+        drain,
+        false,
+        |sku, fam, launches, analytic| {
+            launch_a = analytic;
+            quote(sku, fam, launches, analytic).inspect(|&q| launch_q = q)
+        },
+    )? else {
+        return Ok(None);
+    };
+    let auxiliary = total_q - launch_q;
+    let key = gemm_schedule_key(req, plan, b_kn, hooks, mode, drain, epilogue_scales);
+    Ok(LaunchTiming::with_schedule(total_q, launch_a, auxiliary, Some(key)))
+}
+
 fn gemm_delta_shares_residual(
     bare: GemmQuotedLaunch<'_>,
     fused: GemmQuotedLaunch<'_>,
@@ -3956,76 +4192,14 @@ fn gemm_delta_shares_residual(
         }
         && (bare.req.epilogue == fused.req.epilogue
             || (!bare.req.epilogue.is_gated_packed() && !fused.req.epilogue.is_gated_packed()));
-    if !(same_product
+    same_product
         && bare.plan == fused.plan
         && bare.b_kn == fused.b_kn
         && bare.mode == fused.mode
         && same_read(bare.hooks.a, fused.hooks.a)
-        && same_read(bare.hooks.b, fused.hooks.b))
-    {
-        return false;
-    }
-    let bare_prod = if bare_drain.is_pair() { bare.req.fp32_sums() } else { *bare.req };
-    let fused_prod = if fused_drain.is_pair() { fused.req.fp32_sums() } else { *fused.req };
-    let fam = bare.plan.exec_family();
-    match fam {
-        NvidiaIsaFamily::BlackwellTcgen05Tmem => {
-            let bk = blackwell_drain_kind(&bare_prod, bare.plan, fam, bare_drain);
-            let fk = blackwell_drain_kind(&fused_prod, fused.plan, fam, fused_drain);
-            match (bk, fk) {
-                (
-                    Some(BlackwellDrainKind::TmaStore(b)),
-                    Some(BlackwellDrainKind::TmaStore(f)),
-                ) => {
-                    (b.box_rows, b.atom_bytes, b.cols, b.bufs, b.sub_bytes, b.swizzle)
-                        == (f.box_rows, f.atom_bytes, f.cols, f.bufs, f.sub_bytes, f.swizzle)
-                }
-                _ => bk == fk,
-            }
-        }
-        NvidiaIsaFamily::HopperWgmmaTma => {
-            let b_ep =
-                crate::codegen::gemm::persistent::hopper_smem_epilogue(bare_prod, *bare.plan, fam);
-            let f_ep = crate::codegen::gemm::persistent::hopper_smem_epilogue(
-                fused_prod,
-                *fused.plan,
-                fam,
-            );
-            match (b_ep, f_ep) {
-                (Some(b), Some(f)) => {
-                    (b.atom_bytes, b.cols, b.subtiles, b.bufs, b.sub_bytes, b.swizzle)
-                        == (f.atom_bytes, f.cols, f.subtiles, f.bufs, f.sub_bytes, f.swizzle)
-                }
-                (None, None) => {
-                    crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
-                        bare_prod,
-                        bare_prod.epilogue.is_gated_packed(),
-                        bare_drain.elem_ops,
-                        epilogue_scales,
-                    ) == crate::codegen::gemm::epilogue::hopper_plain_acc_pair_eligible(
-                        fused_prod,
-                        fused_prod.epilogue.is_gated_packed(),
-                        fused_drain.elem_ops,
-                        epilogue_scales,
-                    )
-                }
-                _ => false,
-            }
-        }
-        NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma => {
-            let chunk = |prod: GemmPlanRequest, plan: &GemmLaunchPlan, hooks: Hooks<'_>, d: DrainMode| {
-                crate::codegen::gemm::epilogue::mma_sync_smem_atomic_reduce_chunk(
-                    prod,
-                    *plan,
-                    !d.is_pair() && hooks.epilogue.is_some(),
-                    d.has_input_scales,
-                    d.pair == PairMode::Ordered,
-                )
-            };
-            chunk(bare_prod, bare.plan, bare.hooks, bare_drain)
-                == chunk(fused_prod, fused.plan, fused.hooks, fused_drain)
-        }
-    }
+        && same_read(bare.hooks.b, fused.hooks.b)
+        && gemm_drain_signature(bare.req, bare.plan, bare.hooks, bare_drain, epilogue_scales)
+            == gemm_drain_signature(fused.req, fused.plan, fused.hooks, fused_drain, epilogue_scales)
 }
 
 pub fn gemm_product_delta_seconds(
@@ -9912,6 +10086,95 @@ fn row_launch_work(
     }
 }
 
+fn row_schedule_key(
+    resolved: RowPriceSpec,
+    rows: u32,
+    cols: u32,
+    geometry: LaunchGeometry,
+    live_regs: u32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = Fnv64::new();
+    b"rows".hash(&mut h);
+    (rows, cols, geometry, live_regs).hash(&mut h);
+    match resolved {
+        RowPriceSpec::RowNorm { spec, backward, opts, .. } => {
+            (0u8, backward, spec.kind, row_norm_fwd_warp_per_row(spec, opts), spec.epilogue, spec.accurate)
+                .hash(&mut h);
+        }
+        RowPriceSpec::Swiglu(s) => (1u8, s.backward, s.accurate).hash(&mut h),
+        RowPriceSpec::MhcCollapsedNorm(s, _) => (2u8, s.backward, s.streams, s.accurate).hash(&mut h),
+        RowPriceSpec::MhcStreamMix(s, _) => {
+            (3u8, std::mem::discriminant(&s.kind), s.streams, s.accurate).hash(&mut h);
+        }
+        RowPriceSpec::Sinkhorn(_) => 4u8.hash(&mut h),
+        RowPriceSpec::MixedSources(s, _) => (5u8, s.backward, s.streams, s.accurate).hash(&mut h),
+        RowPriceSpec::GatedRead(s, _) => (6u8, s.backward, s.ways, s.accurate).hash(&mut h),
+        RowPriceSpec::BlockQuantize { spec, scale_group_blocks, .. } => {
+            (
+                7u8,
+                spec.format,
+                spec.transpose,
+                spec.dual_orientation,
+                spec.fused_gated_swiglu,
+                scale_group_blocks,
+            )
+                .hash(&mut h);
+        }
+        RowPriceSpec::Router(..) => 8u8.hash(&mut h),
+        RowPriceSpec::GatherRow(s) => (9u8, s.kind, s.accurate).hash(&mut h),
+        RowPriceSpec::RowChain(_) => 10u8.hash(&mut h),
+        RowPriceSpec::RowMap { .. } => 11u8.hash(&mut h),
+        RowPriceSpec::TopKMask(_) => 12u8.hash(&mut h),
+        RowPriceSpec::ChunkedPrefixScan(_) => 13u8.hash(&mut h),
+        RowPriceSpec::ChannelScan { .. } => 14u8.hash(&mut h),
+    }
+    h.finish()
+}
+
+/// Predicted [`LaunchTiming`] of launching `spec` on `(rows, cols)` on `facts`' device, through
+/// Rime's calibrated `"rows"` quote (`rime_facts::quote::quote`), sharing one schedule key across
+/// single-launch variants that preserve geometry, SMEM, registers, and reduction path.
+pub fn row_plan_timing(
+    spec: RowPriceSpec,
+    rows: u32,
+    cols: u32,
+    facts: &NvidiaTargetFacts,
+) -> Result<LaunchTiming, RowSpecError> {
+    let resolved = if spec.requested_threads() > 0 {
+        spec
+    } else {
+        cheapest_row_spec(spec, rows, cols, facts)?
+    };
+    let (work, programs, threads, shared, live_regs) = row_launch_work(resolved, rows, cols, facts)?;
+    let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
+    let geom = (programs, resident, threads, shared);
+    let main = (work, geom, live_regs);
+    let mut launch_a = 0.0;
+    let is_two_launch = matches!(
+        resolved,
+        RowPriceSpec::Router(router_spec, router_opts)
+            if router_spec.emit_counts && router_opts.atomic_counts
+    );
+    let calibrated = if is_two_launch {
+        let clear = zero_fill_launch(f64::from(cols) * 4.0, facts);
+        score_launches(facts, "rows", &[clear, main], |sku, fam, launches, analytic| {
+            launch_a = analytic;
+            quote(sku, fam, launches, analytic)
+        })
+        .map_err(RowSpecError::Legalize)?
+    } else {
+        score_launches(facts, "rows", &[main], |sku, fam, launches, analytic| {
+            launch_a = analytic;
+            quote(sku, fam, launches, analytic)
+        })
+        .map_err(RowSpecError::Legalize)?
+    };
+    let schedule_key = (!is_two_launch).then(|| row_schedule_key(resolved, rows, cols, geom, live_regs));
+    LaunchTiming::with_schedule(calibrated, launch_a, 0.0, schedule_key)
+        .ok_or(RowSpecError::Legalize(IsaLegalityError::CatalogFactUnavailable))
+}
+
 /// Predicted seconds of launching `spec` on `(rows, cols)` on `facts`' device, through Rime's calibrated
 /// `"rows"` quote (`rime_facts::quote::quote`), bounded below by the `nvgpu-lean` physics floor.
 /// Unpinned (`threads_per_block == 0`) specs resolve through [`cheapest_row_spec`] first so callers
@@ -9922,23 +10185,7 @@ pub fn row_plan_seconds(
     cols: u32,
     facts: &NvidiaTargetFacts,
 ) -> Result<f64, RowSpecError> {
-    let resolved = if spec.requested_threads() > 0 {
-        spec
-    } else {
-        cheapest_row_spec(spec, rows, cols, facts)?
-    };
-    let (work, programs, threads, shared, live_regs) = row_launch_work(resolved, rows, cols, facts)?;
-    let resident = rows_resident(facts, threads, shared, live_regs).map_err(RowSpecError::Legalize)?;
-    let main = (work, (programs, resident, threads, shared), live_regs);
-    if let RowPriceSpec::Router(router_spec, router_opts) = resolved
-        && router_spec.emit_counts
-        && router_opts.atomic_counts
-    {
-        let clear = zero_fill_launch(f64::from(cols) * 4.0, facts);
-        score_launches(facts, "rows", &[clear, main], quote).map_err(RowSpecError::Legalize)
-    } else {
-        score_launches(facts, "rows", &[main], quote).map_err(RowSpecError::Legalize)
-    }
+    row_plan_timing(spec, rows, cols, facts).map(LaunchTiming::calibrated_seconds)
 }
 
 /// Resolves any unpinned (`threads_per_block == 0`) row spec to its emitted thread count via
