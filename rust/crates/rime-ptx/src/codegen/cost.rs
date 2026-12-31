@@ -9466,23 +9466,36 @@ fn row_launch_work(
             let out_elem = f64::from(spec.out_dtype.element_bytes());
             let routes = f64::from(spec.routes);
             let table_bytes = r * routes * if spec.has_weights { 8.0 } else { 4.0 };
-            let (device_bytes, passes) = match spec.kind {
-                GatherRowKind::GatherSum => (
-                    elems * elem * routes
+            let (device_bytes, l2_bytes, shared_bytes, passes) = match spec.kind {
+                GatherRowKind::GatherSum => {
+                    let dev = elems * elem * routes
                         + elems * out_elem * if spec.has_initial { 2.0 } else { 1.0 }
-                        + table_bytes,
-                    0.0,
-                ),
-                GatherRowKind::GatherDot => (
-                    elems * elem * (routes + 1.0) + r * routes * out_elem + table_bytes,
-                    routes,
-                ),
+                        + table_bytes;
+                    let smem = if cfg.direct_routes { 0.0 } else { table_bytes * 2.0 };
+                    (dev, dev, smem, 0.0)
+                }
+                GatherRowKind::GatherDot => {
+                    let dev = elems * elem * (routes + 1.0) + r * routes * out_elem + table_bytes;
+                    if cfg.fused_dot {
+                        let smem = if plan.warps_per_block > 1 {
+                            r * routes * f64::from(plan.warps_per_block) * 8.0
+                        } else {
+                            0.0
+                        };
+                        (dev, dev, smem, routes)
+                    } else {
+                        let l2 = dev + elems * elem * (routes - 1.0).max(0.0);
+                        let smem = table_bytes * 2.0
+                            + warp_reduce_smem(r, plan.warps_per_block, routes)
+                            + r * routes * 8.0;
+                        (dev, l2, smem, routes)
+                    }
+                }
             };
-            let shared_table = if cfg.direct_routes { 0.0 } else { table_bytes * 2.0 };
             let work = Work {
                 device_bytes,
-                l2_bytes: device_bytes,
-                shared_bytes: shared_table + warp_reduce_smem(r, plan.warps_per_block, passes),
+                l2_bytes,
+                shared_bytes,
                 operations: elems * 2.0 * routes,
                 conversions: if elem < 4.0 { elems * (routes + 1.0) } else { 0.0 },
                 shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
@@ -11564,6 +11577,33 @@ mod tests {
         let (_, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
         assert_eq!(tk_regs, TOPK_RADIX_REGISTERS);
         assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 3);
+        let mk_gdot = |routes: u32, tpb: u32| {
+            RowPriceSpec::GatherRow(GatherRowSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::F32,
+                kind: GatherRowKind::GatherDot,
+                routes,
+                has_weights: false,
+                has_initial: false,
+                uses_pdl: false,
+                threads_per_block: tpb,
+                row_width_hint: 2048,
+            })
+        };
+        let (gd_1w, _, _, gd_1w_smem, _) = row_launch_work(mk_gdot(8, 32), 10, 2048, &sm103).unwrap();
+        assert_eq!(gd_1w_smem, 0);
+        assert_eq!(gd_1w.shared_bytes, 0.0, "1-warp fused GatherDot uses zero SMEM");
+        assert_eq!(gd_1w.l2_bytes, gd_1w.device_bytes);
+        let (gd_2w, _, _, _, _) = row_launch_work(mk_gdot(8, 64), 10, 2048, &sm103).unwrap();
+        assert_eq!(gd_2w.shared_bytes, 10.0 * 8.0 * 2.0 * 8.0, "2-warp fused GatherDot stores/reads 1 f32 per warp per route");
+        assert_eq!(gd_2w.l2_bytes, gd_2w.device_bytes);
+        let (gd_unfused, _, _, _, _) = row_launch_work(mk_gdot(20, 64), 10, 2048, &sm103).unwrap();
+        assert_eq!(
+            gd_unfused.l2_bytes - gd_unfused.device_bytes,
+            10.0 * 2048.0 * 2.0 * 19.0,
+            "non-fused GatherDot reloads p_against on every route"
+        );
         let bwd_fixed = RowPriceSpec::RowNorm {
             spec: rms_norm_spec(TargetSm::Sm103a, 4096),
             backward: true,
