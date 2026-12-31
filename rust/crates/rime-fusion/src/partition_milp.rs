@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use rime_algebra::milp::{MilpOptionValue, MilpOracle, MilpProblem, MilpProposal};
 use rime_facts::exact::ExactSum;
 
-use crate::ir::{Graph, NodeId, Replacement};
+use crate::ir::{Graph, NodeId, Replacement, ValueId};
 
 /// Integrality tolerance for decoding untrusted `f64` primal columns from a [`MilpOracle`].
 const PRIMAL_INT_TOL: f64 = 1e-5;
@@ -89,8 +89,24 @@ struct EffectiveVar {
     saved_seconds: f64,
 }
 
-/// Active no-good cut `(remaining_vars, remaining_upper_bound)` inside the exact B&B solver.
-type ActiveCut = (Vec<usize>, usize);
+/// Assignment-aware lazy cycle-elimination cut `sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`:
+/// `pos` holds the chosen super-nodes lying on the quotient cycle, while `neg` holds any unselected
+/// variables that replace an unselected singleton vertex on the cycle and drop its incoming cycle
+/// edge via `external_operands` (preserving exact optimality when selecting a breaker makes the
+/// cycle acyclic).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct CycleCut {
+    pos: Vec<usize>,
+    neg: Vec<usize>,
+}
+
+/// Active linear cut `sum_{v in pos} x_v - sum_{w in neg} x_w <= rhs` inside the exact B&B solver.
+#[derive(Debug, Clone)]
+struct ActiveCut {
+    pos: Vec<usize>,
+    neg: Vec<usize>,
+    rhs: isize,
+}
 
 /// Connected subproblem `(active_vars, active_cuts)` produced by dynamic component splitting.
 type ActiveSubproblem = (Vec<usize>, Vec<ActiveCut>);
@@ -128,8 +144,13 @@ fn exact_minus_var(a: &ExactSum, candidates: &[FusedRegionCandidate], var: &Effe
     }
 }
 
-/// Builds deduplicated node coverage for a candidate, returning `None` if malformed.
-fn candidate_node_cover(graph: &Graph, cand: &FusedRegionCandidate) -> Option<Vec<NodeId>> {
+/// Builds deduplicated node coverage for a candidate, rejecting out-of-range nodes/values and
+/// self-dependent `external_operands` (values produced by the candidate's own covered nodes).
+fn candidate_node_cover(
+    graph: &Graph,
+    ge: &GraphEdges,
+    cand: &FusedRegionCandidate,
+) -> Option<Vec<NodeId>> {
     if cand.nodes.is_empty() || !cand.saved_seconds.is_finite() || cand.saved_seconds <= 0.0 {
         return None;
     }
@@ -140,6 +161,19 @@ fn candidate_node_cover(graph: &Graph, cand: &FusedRegionCandidate) -> Option<Ve
             return None;
         }
         set.insert(nid.0);
+    }
+    if let Some(ext_ops) = &cand.external_operands {
+        for &val in ext_ops {
+            let idx = val.0 as usize;
+            if idx >= graph.values.len() {
+                return None;
+            }
+            if let Some(Some(prod)) = ge.val_producer.get(idx)
+                && set.contains(&(*prod as u32))
+            {
+                return None;
+            }
+        }
     }
     Some(set.into_iter().map(NodeId).collect())
 }
@@ -251,15 +285,17 @@ impl GraphEdges {
 /// Checks whether contracting the chosen effective variables into super-nodes preserves acyclicity
 /// of the quotient DAG of `graph`.
 ///
-/// Returns `Ok(())` if the contracted graph is strictly acyclic, or `Err(cycle_vars)` naming the
-/// sorted, deduplicated non-empty subset of chosen variable indices lying on a directed cycle in
-/// the quotient graph (used directly to emit an exact lazy no-good cut
-/// `sum_{v in cycle_vars} x_v <= |cycle_vars| - 1`).
+/// Returns `Ok(())` if the contracted graph is strictly acyclic, or `Err((cycle_chosen_indices,
+/// cycle_singleton_in_edges))` naming the chosen super-nodes on one directed cycle together with
+/// every unselected singleton `(singleton_node_id, prev_component_original_nodes)` pair on that
+/// cycle so the caller can compute exact assignment-aware breaker variables.
+type RawCycleWitness = (Vec<usize>, Vec<(usize, BTreeSet<usize>)>);
+
 fn check_contraction_acyclic(
     ge: &GraphEdges,
     vars: &[EffectiveVar],
     chosen: &[usize],
-) -> Result<(), Vec<usize>> {
+) -> Result<(), RawCycleWitness> {
     if chosen.is_empty() {
         return Ok(());
     }
@@ -268,15 +304,18 @@ fn check_contraction_acyclic(
     // - `chosen.len()..` for uncovered singleton original nodes.
     let n_super = chosen.len();
     let mut node_comp: Vec<usize> = vec![usize::MAX; ge.n_nodes];
+    let mut comp_nodes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_super];
     for (k, &v_idx) in chosen.iter().enumerate() {
         for &nid in &vars[v_idx].covered_nodes {
             node_comp[nid.0 as usize] = k;
+            comp_nodes[k].insert(nid.0 as usize);
         }
     }
     let mut next_comp = n_super;
-    for slot in &mut node_comp {
+    for (u, slot) in node_comp.iter_mut().enumerate() {
         if *slot == usize::MAX {
             *slot = next_comp;
+            comp_nodes.push(BTreeSet::from([u]));
             next_comp += 1;
         }
     }
@@ -364,14 +403,20 @@ fn check_contraction_acyclic(
                 }
                 if color[w] == 1 {
                     let cyc_start = pos_in_path[w];
+                    let cyc_comps = &path[cyc_start..];
+                    let len = cyc_comps.len();
                     let mut cyc_vars: BTreeSet<usize> = BTreeSet::new();
-                    for &comp in &path[cyc_start..] {
+                    let mut singleton_edges: Vec<(usize, BTreeSet<usize>)> = Vec::new();
+                    for (ci, &comp) in cyc_comps.iter().enumerate() {
                         if comp < n_super {
                             cyc_vars.insert(chosen[comp]);
+                        } else if let Some(&u_nid) = comp_nodes[comp].iter().next() {
+                            let prev_comp = cyc_comps[(ci + len - 1) % len];
+                            singleton_edges.push((u_nid, comp_nodes[prev_comp].clone()));
                         }
                     }
                     debug_assert!(!cyc_vars.is_empty());
-                    return Err(cyc_vars.into_iter().collect());
+                    return Err((cyc_vars.into_iter().collect(), singleton_edges));
                 }
                 if color[w] == 0 {
                     color[w] = 1;
@@ -391,12 +436,13 @@ fn check_contraction_acyclic(
     let mut fallback: Vec<usize> = chosen.to_vec();
     fallback.sort_unstable();
     fallback.dedup();
-    Err(fallback)
+    Err((fallback, Vec::new()))
 }
 
 /// Checks whether contracting each candidate inside `group_covers` individually AND jointly is
-/// pairwise node-disjoint and acyclic (convex) in `graph`.
+/// pairwise node-disjoint and (when no external-operand cycle breakers exist) locally convex.
 fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegionCandidate]) -> Vec<EffectiveVar> {
+    let any_ext_ops = candidates.iter().any(|c| c.external_operands.is_some());
     let mut grouped: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut ungrouped: Vec<usize> = Vec::new();
     for (idx, cand) in candidates.iter().enumerate() {
@@ -410,7 +456,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
     let mut vars: Vec<EffectiveVar> = Vec::new();
 
     for idx in ungrouped {
-        let Some(cover) = candidate_node_cover(graph, &candidates[idx]) else {
+        let Some(cover) = candidate_node_cover(graph, ge, &candidates[idx]) else {
             continue;
         };
         let mut exact_weight = ExactSum::new();
@@ -422,14 +468,12 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
             exact_weight,
             saved_seconds: exact_weight.finish(),
         };
-        // Prune cyclic single-region candidates locally so every variable in the MILP is
-        // individually acyclic and every lazy cut has cardinality >= 2.
-        let single_acyclic = if ev.external_operands.is_some() {
-            check_contraction_acyclic(ge, std::slice::from_ref(&ev), &[0]).is_ok()
-        } else {
-            ge.is_subset_convex(&ev.covered_nodes)
-        };
-        if single_acyclic {
+        // When no candidate carries `external_operands`, quotient cycles are monotone under adding
+        // variables, so non-convex singletons can be pruned immediately in O(|interval|). When any
+        // candidate carries `external_operands`, defer single-var cycle handling to the exact
+        // assignment-aware cut loop so a breaker variable covering a cycle singleton can make the
+        // combination acyclic.
+        if any_ext_ops || ge.is_subset_convex(&ev.covered_nodes) {
             vars.push(ev);
         }
     }
@@ -440,7 +484,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         let mut member_vars: Vec<EffectiveVar> = Vec::with_capacity(members.len());
         let mut valid = true;
         for &idx in &members {
-            let Some(cover) = candidate_node_cover(graph, &candidates[idx]) else {
+            let Some(cover) = candidate_node_cover(graph, ge, &candidates[idx]) else {
                 valid = false;
                 break;
             };
@@ -469,20 +513,15 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         if !valid || !total_saved.is_finite() || total_saved <= 0.0 || member_vars.is_empty() {
             continue;
         }
-        // Check each member locally first, then verify joint multi-member acyclicity.
-        if !member_vars.iter().all(|mv| {
-            if mv.external_operands.is_some() {
-                check_contraction_acyclic(ge, std::slice::from_ref(mv), &[0]).is_ok()
-            } else {
-                ge.is_subset_convex(&mv.covered_nodes)
-            }
-        }) {
-            continue;
-        }
-        if member_vars.len() > 1 {
-            let all_members: Vec<usize> = (0..member_vars.len()).collect();
-            if check_contraction_acyclic(ge, &member_vars, &all_members).is_err() {
+        if !any_ext_ops {
+            if !member_vars.iter().all(|mv| ge.is_subset_convex(&mv.covered_nodes)) {
                 continue;
+            }
+            if member_vars.len() > 1 {
+                let all_members: Vec<usize> = (0..member_vars.len()).collect();
+                if check_contraction_acyclic(ge, &member_vars, &all_members).is_err() {
+                    continue;
+                }
             }
         }
         vars.push(EffectiveVar {
@@ -498,14 +537,14 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
 }
 
 /// Checks acyclicity of the actual candidate-level regions (expanding atomic groups into their
-/// individual member regions so producer -> consumer edges inside an atomic group stay directed
-/// edges between distinct super-nodes rather than collapsed into one self-merged blob).
+/// individual member regions) and returns an exact assignment-aware [`CycleCut`] whenever a cycle
+/// is found (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
 fn check_selected_candidates_acyclic(
     ge: &GraphEdges,
     candidates: &[FusedRegionCandidate],
     vars: &[EffectiveVar],
     chosen_vars: &[usize],
-) -> Result<(), Vec<usize>> {
+) -> Result<(), CycleCut> {
     if chosen_vars.is_empty() {
         return Ok(());
     }
@@ -533,21 +572,60 @@ fn check_selected_candidates_acyclic(
     let all_idx: Vec<usize> = (0..expanded.len()).collect();
     match check_contraction_acyclic(ge, &expanded, &all_idx) {
         Ok(()) => Ok(()),
-        Err(cyc_members) => {
-            let mut cut_vars: BTreeSet<usize> = BTreeSet::new();
-            for m in cyc_members {
-                cut_vars.insert(member_to_var[m]);
+        Err((cyc_members, singleton_edges)) => {
+            let pos_set: BTreeSet<usize> = cyc_members.into_iter().map(|m| member_to_var[m]).collect();
+            let mut pos_nodes: BTreeSet<NodeId> = BTreeSet::new();
+            for &v_idx in &pos_set {
+                pos_nodes.extend(vars[v_idx].covered_nodes.iter().copied());
             }
-            Err(cut_vars.into_iter().collect())
+            // Any unselected variable `w` (node-disjoint from `pos`) that covers an unselected
+            // cycle singleton `u_nid` via a member whose `external_operands` drops the incoming
+            // edge from `prev_nodes` can break this cycle if selected -> include `w` in `neg`!
+            let mut neg_set: BTreeSet<usize> = BTreeSet::new();
+            for (u_nid, prev_nodes) in &singleton_edges {
+                let u_node = NodeId(*u_nid as u32);
+                for (w_idx, ev) in vars.iter().enumerate() {
+                    if pos_set.contains(&w_idx)
+                        || ev.covered_nodes.binary_search(&u_node).is_err()
+                        || ev.covered_nodes.iter().any(|n| pos_nodes.contains(n))
+                    {
+                        continue;
+                    }
+                    let breaks_edge = ev.candidate_indices.iter().any(|&c_idx| {
+                        let cand = &candidates[c_idx];
+                        let covers_u = cand.nodes.contains(&u_node) || cand.dead_views.contains(&u_node);
+                        if !covers_u {
+                            return false;
+                        }
+                        let Some(ext_ops) = &cand.external_operands else {
+                            return false;
+                        };
+                        !ext_ops.iter().any(|val| {
+                            ge.val_producer
+                                .get(val.0 as usize)
+                                .and_then(|p| *p)
+                                .is_some_and(|p| prev_nodes.contains(&p))
+                        })
+                    });
+                    if breaks_edge {
+                        neg_set.insert(w_idx);
+                    }
+                }
+            }
+            Err(CycleCut {
+                pos: pos_set.into_iter().collect(),
+                neg: neg_set.into_iter().collect(),
+            })
         }
     }
 }
 
-/// Builds the sparse CSR Weighted Set Packing MILP plus any accumulated lazy cycle cuts.
+/// Builds the sparse CSR Weighted Set Packing MILP plus any accumulated assignment-aware lazy
+/// cycle cuts (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
 fn build_milp_problem(
     vars: &[EffectiveVar],
     node_conflicts: &[Vec<usize>],
-    cuts: &[Vec<usize>],
+    cuts: &[CycleCut],
 ) -> MilpProblem {
     let width = vars.len();
     let cost_vec: Vec<f64> = vars.iter().map(|v| -v.saved_seconds).collect();
@@ -569,13 +647,17 @@ fn build_milp_problem(
         row_upper.push(1.0);
     }
     for cut in cuts {
-        for &v in cut {
+        for &v in &cut.pos {
             row_indices.push(v as i32);
             row_data.push(1.0);
         }
+        for &w in &cut.neg {
+            row_indices.push(w as i32);
+            row_data.push(-1.0);
+        }
         row_indptr.push(row_indices.len() as i32);
-        row_lower.push(0.0);
-        row_upper.push((cut.len().saturating_sub(1)) as f64);
+        row_lower.push(-(cut.neg.len() as f64));
+        row_upper.push((cut.pos.len().saturating_sub(1)) as f64);
     }
 
     MilpProblem {
@@ -594,12 +676,13 @@ fn build_milp_problem(
 
 /// Independently verifies an untrusted [`MilpProposal`] in exact integer arithmetic:
 /// checks column width, finiteness, binary integrality within `PRIMAL_INT_TOL`, every node-packing
-/// row (`<= 1`), and every active lazy cycle-cut row (`<= |C| - 1`).
+/// row (`<= 1`), and every active assignment-aware lazy cycle-cut row
+/// (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
 fn verify_oracle_proposal(
     proposal: &MilpProposal,
     width: usize,
     node_conflicts: &[Vec<usize>],
-    cuts: &[Vec<usize>],
+    cuts: &[CycleCut],
 ) -> Option<Vec<usize>> {
     if proposal.col_values.len() != width {
         return None;
@@ -625,7 +708,10 @@ fn verify_oracle_proposal(
         }
     }
     for cut in cuts {
-        if cut.iter().filter(|&&v| bits[v]).count() >= cut.len() {
+        let pos_ones = cut.pos.iter().filter(|&&v| bits[v]).count() as isize;
+        let neg_ones = cut.neg.iter().filter(|&&w| bits[w]).count() as isize;
+        let rhs = (cut.pos.len() as isize) - 1;
+        if pos_ones - neg_ones > rhs {
             return None;
         }
     }
@@ -643,10 +729,11 @@ fn split_active_components(
     }
     let active_set: BTreeSet<usize> = active.iter().copied().collect();
     let mut local_cut_adj: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (cut_vars, _) in cuts {
-        for &u in cut_vars {
+    for cut in cuts {
+        let all_in_cut: Vec<usize> = cut.pos.iter().chain(&cut.neg).copied().collect();
+        for &u in &all_in_cut {
             let entry = local_cut_adj.entry(u).or_default();
-            for &v in cut_vars {
+            for &v in &all_in_cut {
                 if u != v {
                     entry.push(v);
                 }
@@ -690,7 +777,7 @@ fn split_active_components(
     }
     let mut comp_cuts: Vec<Vec<ActiveCut>> = vec![Vec::new(); comps.len()];
     for cut in cuts {
-        if let Some(&v0) = cut.0.first()
+        if let Some(&v0) = cut.pos.first().or_else(|| cut.neg.first())
             && let Some(&ci) = comp_of.get(&v0)
         {
             comp_cuts[ci].push(cut.clone());
@@ -700,15 +787,13 @@ fn split_active_components(
 }
 
 struct GreedyBound {
-    val: ExactSum,
-    sel: Vec<usize>,
+    incumbent: Option<(ExactSum, Vec<usize>)>,
     ub: ExactSum,
     exact_match: bool,
 }
 
-/// Computes a greedy feasible incumbent and an exact Kulisch-summed disjoint clique-cover upper
-/// bound on `(active, cuts)`. When `exact_match` is true (`val >= ub` in exact arithmetic), `sel`
-/// is mathematically certified globally optimal with zero floating-point rounding uncertainty.
+/// Computes a greedy feasible incumbent (when all cuts are monotone positive no-goods) and an exact
+/// Kulisch-summed disjoint clique-cover upper bound on `(active, cuts)`.
 fn greedy_and_clique_bound(
     active: &[usize],
     cuts: &[ActiveCut],
@@ -737,11 +822,19 @@ fn greedy_and_clique_bound(
         }
     }
 
+    if cuts.iter().any(|c| !c.neg.is_empty() || c.rhs < 0) {
+        return GreedyBound {
+            incumbent: None,
+            ub,
+            exact_match: false,
+        };
+    }
+
     // Greedy feasible incumbent in exact descending weight order respecting conflicts and cuts.
     let mut sel: Vec<usize> = Vec::new();
     let mut sel_set: BTreeSet<usize> = BTreeSet::new();
     let mut val = ExactSum::new();
-    let mut cut_counts = vec![0usize; cuts.len()];
+    let mut cut_counts = vec![0isize; cuts.len()];
     for &v in &ordered {
         if sel_set.iter().any(|&u| conflict_adj[u].contains(&v)) {
             continue;
@@ -749,15 +842,15 @@ fn greedy_and_clique_bound(
         let cuts_ok = cuts
             .iter()
             .enumerate()
-            .all(|(ci, (cv, lim))| !cv.contains(&v) || cut_counts[ci] < *lim);
+            .all(|(ci, cut)| !cut.pos.contains(&v) || cut_counts[ci] < cut.rhs);
         if !cuts_ok {
             continue;
         }
         sel.push(v);
         sel_set.insert(v);
         val.merge(&vars[v].exact_weight);
-        for (ci, (cv, _)) in cuts.iter().enumerate() {
-            if cv.contains(&v) {
+        for (ci, cut) in cuts.iter().enumerate() {
+            if cut.pos.contains(&v) {
                 cut_counts[ci] += 1;
             }
         }
@@ -765,22 +858,22 @@ fn greedy_and_clique_bound(
 
     let exact_match = val.at_least(&ub);
     GreedyBound {
-        val,
-        sel,
+        incumbent: Some((val, sel)),
         ub,
         exact_match,
     }
 }
 
 /// Propagates fixing `excluded_seed` (and optional `included` vertex) through `active` and `cuts`,
-/// applying unit propagation whenever any cut reaches `limit == 0`.
+/// applying unit propagation whenever a pure-positive cut reaches `rhs == 0` and returning `None`
+/// immediately if any cut becomes infeasible (`-(neg.len()) > rhs`).
 fn propagate_assignment(
     active: &[usize],
     cuts: &[ActiveCut],
     included: Option<usize>,
     excluded_seed: &[usize],
     conflict_adj: &[BTreeSet<usize>],
-) -> ActiveSubproblem {
+) -> Option<ActiveSubproblem> {
     let mut removed: BTreeSet<usize> = excluded_seed.iter().copied().collect();
     if let Some(v) = included {
         removed.insert(v);
@@ -791,31 +884,34 @@ fn propagate_assignment(
     let mut cur_cuts: Vec<ActiveCut> = Vec::with_capacity(cuts.len());
     let mut newly_excluded: Vec<usize> = Vec::new();
 
-    for (cv, lim) in cuts {
-        let mut new_lim = *lim;
-        let mut satisfied = false;
-        let mut rem_vars = Vec::with_capacity(cv.len());
-        for &u in cv {
+    for cut in cuts {
+        let mut new_rhs = cut.rhs;
+        let mut rem_pos = Vec::with_capacity(cut.pos.len());
+        let mut rem_neg = Vec::with_capacity(cut.neg.len());
+        for &u in &cut.pos {
             if Some(u) == included {
-                if new_lim == 0 {
-                    satisfied = true;
-                    break;
-                }
-                new_lim -= 1;
-            } else if removed.contains(&u) {
-                satisfied = true;
-                break;
-            } else {
-                rem_vars.push(u);
+                new_rhs -= 1;
+            } else if !removed.contains(&u) {
+                rem_pos.push(u);
             }
         }
-        if satisfied || rem_vars.is_empty() {
+        for &w in &cut.neg {
+            if Some(w) == included {
+                new_rhs += 1;
+            } else if !removed.contains(&w) {
+                rem_neg.push(w);
+            }
+        }
+        if -(rem_neg.len() as isize) > new_rhs {
+            return None;
+        }
+        if (rem_pos.len() as isize) <= new_rhs {
             continue;
         }
-        if new_lim == 0 {
-            newly_excluded.extend(rem_vars);
-        } else if rem_vars.len() > new_lim {
-            cur_cuts.push((rem_vars, new_lim));
+        if rem_neg.is_empty() && new_rhs == 0 {
+            newly_excluded.extend(rem_pos);
+        } else {
+            cur_cuts.push(ActiveCut { pos: rem_pos, neg: rem_neg, rhs: new_rhs });
         }
     }
 
@@ -830,14 +926,19 @@ fn propagate_assignment(
             break;
         }
         let mut next_cuts = Vec::with_capacity(cur_cuts.len());
-        for (cv, lim) in cur_cuts {
-            if cv.iter().any(|u| removed.contains(u)) {
+        for cut in cur_cuts {
+            let rem_pos: Vec<usize> = cut.pos.into_iter().filter(|u| !removed.contains(u)).collect();
+            let rem_neg: Vec<usize> = cut.neg.into_iter().filter(|w| !removed.contains(w)).collect();
+            if -(rem_neg.len() as isize) > cut.rhs {
+                return None;
+            }
+            if (rem_pos.len() as isize) <= cut.rhs {
                 continue;
             }
-            if lim == 0 {
-                newly_excluded.extend(cv);
-            } else if cv.len() > lim {
-                next_cuts.push((cv, lim));
+            if rem_neg.is_empty() && cut.rhs == 0 {
+                newly_excluded.extend(rem_pos);
+            } else {
+                next_cuts.push(ActiveCut { pos: rem_pos, neg: rem_neg, rhs: cut.rhs });
             }
         }
         cur_cuts = next_cuts;
@@ -848,21 +949,20 @@ fn propagate_assignment(
         .copied()
         .filter(|v| !removed.contains(v))
         .collect();
-    (next_active, cur_cuts)
+    Some((next_active, cur_cuts))
 }
 
 /// Independently certifies optimality of a verified primal binary solution `chosen` using exact
 /// Kulisch Weak-Duality complementary slackness on untrusted LP row duals (`solve_lp`):
 /// 1. Every row `r` with `lambda_r = (-row_dual[r]).max(0.0) > 0` MUST be tight in exact integer
-///    arithmetic (`sum_{v in r} x_v == b_r`).
+///    arithmetic (`sum_{v in pos} x_v - sum_{w in neg} x_w == b_r`).
 /// 2. In exact Kulisch arithmetic over underlying candidate weights (`ExactSum`), every chosen `v`
-///    satisfies `sum_{r containing v} lambda_r <= w_v` and every unchosen `v` satisfies
-///    `sum_{r containing v} lambda_r >= w_v`, proving `sum w_v x'_v <= sum w_v x_v` for every
-///    feasible `x' in {0, 1}^n` with zero floating-point rounding uncertainty.
+///    satisfies `dual_sum[v] <= w_v` and every unchosen `v` satisfies `dual_sum[v] >= w_v`, proving
+///    `sum w_v x'_v <= sum w_v x_v` for every feasible `x' in {0, 1}^n` with zero rounding drift.
 fn certify_lp_complementary_slackness(
     vars: &[EffectiveVar],
     node_conflicts: &[Vec<usize>],
-    cuts: &[Vec<usize>],
+    cuts: &[CycleCut],
     chosen: &[usize],
     row_duals: &[f64],
 ) -> bool {
@@ -883,18 +983,28 @@ fn certify_lp_complementary_slackness(
         if lambda == 0.0 {
             continue;
         }
-        let (row_vars, rhs) = if r_idx < node_conflicts.len() {
-            (node_conflicts[r_idx].as_slice(), 1usize)
+        if r_idx < node_conflicts.len() {
+            let row_vars = &node_conflicts[r_idx];
+            if row_vars.iter().filter(|&&v| is_chosen[v]).count() != 1 {
+                return false;
+            }
+            for &v in row_vars {
+                dual_sum[v].add(lambda);
+            }
         } else {
             let cut = &cuts[r_idx - node_conflicts.len()];
-            (cut.as_slice(), cut.len().saturating_sub(1))
-        };
-        let lhs = row_vars.iter().filter(|&&v| is_chosen[v]).count();
-        if lhs != rhs {
-            return false;
-        }
-        for &v in row_vars {
-            dual_sum[v].add(lambda);
+            let pos_ones = cut.pos.iter().filter(|&&v| is_chosen[v]).count() as isize;
+            let neg_ones = cut.neg.iter().filter(|&&w| is_chosen[w]).count() as isize;
+            let rhs = (cut.pos.len() as isize) - 1;
+            if pos_ones - neg_ones != rhs {
+                return false;
+            }
+            for &v in &cut.pos {
+                dual_sum[v].add(lambda);
+            }
+            for &w in &cut.neg {
+                dual_sum[w].add(-lambda);
+            }
         }
     }
     for (v, ev) in vars.iter().enumerate() {
@@ -909,14 +1019,14 @@ fn certify_lp_complementary_slackness(
     true
 }
 
-/// Exact iterative Weighted Set Packing + arbitrary no-good cut solver with dynamic connected-
-/// component decomposition, Kulisch `ExactSum` disjoint clique-cover bounds, and unit propagation
-/// (zero recursion, zero node cap, zero rounding or epsilon loss across underlying candidate weights).
+/// Exact iterative Weighted Set Packing + assignment-aware linear cut solver with dynamic
+/// connected-component decomposition, Kulisch `ExactSum` disjoint clique-cover bounds, and unit
+/// propagation (zero recursion, zero node cap, zero rounding or epsilon loss).
 fn solve_exact_bnb(
     candidates: &[FusedRegionCandidate],
     vars: &[EffectiveVar],
     node_conflicts: &[Vec<usize>],
-    cuts: &[Vec<usize>],
+    cuts: &[CycleCut],
     seed: Option<(ExactSum, Vec<usize>)>,
 ) -> (ExactSum, Vec<usize>) {
     let n = vars.len();
@@ -938,30 +1048,35 @@ fn solve_exact_bnb(
     let mut initial_forbidden: Vec<usize> = Vec::new();
     let mut initial_cuts: Vec<ActiveCut> = Vec::new();
     for cut in cuts {
-        if cut.len() == 1 {
-            initial_forbidden.push(cut[0]);
-        } else if cut.len() >= 2 {
-            initial_cuts.push((cut.clone(), cut.len() - 1));
+        if cut.pos.len() == 1 && cut.neg.is_empty() {
+            initial_forbidden.push(cut.pos[0]);
+        } else if !cut.pos.is_empty() {
+            initial_cuts.push(ActiveCut {
+                pos: cut.pos.clone(),
+                neg: cut.neg.clone(),
+                rhs: (cut.pos.len() as isize) - 1,
+            });
         }
     }
     let all_vars: Vec<usize> = (0..n).collect();
-    let (root_active, root_cuts) =
-        propagate_assignment(&all_vars, &initial_cuts, None, &initial_forbidden, &conflict_adj);
+    let Some((root_active, root_cuts)) =
+        propagate_assignment(&all_vars, &initial_cuts, None, &initial_forbidden, &conflict_adj)
+    else {
+        return seed.unwrap_or_else(|| (ExactSum::new(), Vec::new()));
+    };
 
     struct PivotExcludeFrame {
         pivot: usize,
-        seed_val: ExactSum,
-        seed_sel: Vec<usize>,
-        active_exc: Vec<usize>,
-        cuts_exc: Vec<ActiveCut>,
-        min_lb: ExactSum,
+        seed_incumbent: Option<(ExactSum, Vec<usize>)>,
+        exc_sub: Option<ActiveSubproblem>,
+        min_lb: Option<ExactSum>,
     }
 
     enum Frame {
         Solve {
             active: Vec<usize>,
             cuts: Vec<ActiveCut>,
-            lb: ExactSum,
+            lb: Option<ExactSum>,
         },
         SumComponents {
             count: usize,
@@ -970,24 +1085,51 @@ fn solve_exact_bnb(
         MaxTwo,
     }
 
-    let root_lb = seed.as_ref().map_or_else(ExactSum::new, |(v, _)| *v);
+    let root_lb = seed.as_ref().map(|(v, _)| *v);
     let mut frames: Vec<Frame> = vec![Frame::Solve {
         active: root_active,
         cuts: root_cuts,
         lb: root_lb,
     }];
-    let mut results: Vec<(ExactSum, Vec<usize>)> = Vec::new();
+    let mut results: Vec<Option<(ExactSum, Vec<usize>)>> = Vec::new();
+
+    let pick_better = |a: Option<(ExactSum, Vec<usize>)>, b: Option<(ExactSum, Vec<usize>)>| {
+        match (a, b) {
+            (Some((va, sa)), Some((vb, sb))) => {
+                if exact_gt(&vb, &va) {
+                    Some((vb, sb))
+                } else {
+                    Some((va, sa))
+                }
+            }
+            (Some(x), None) | (None, Some(x)) => Some(x),
+            (None, None) => None,
+        }
+    };
 
     while let Some(frame) = frames.pop() {
         match frame {
             Frame::Solve { active, cuts, lb } => {
                 if active.is_empty() {
-                    results.push((ExactSum::new(), Vec::new()));
+                    if cuts.iter().all(|c| c.rhs >= 0) {
+                        results.push(Some((ExactSum::new(), Vec::new())));
+                    } else {
+                        results.push(None);
+                    }
                     continue;
                 }
                 if active.len() == 1 {
                     let v = active[0];
-                    results.push((vars[v].exact_weight, vec![v]));
+                    let ok_one = cuts.iter().all(|c| {
+                        isize::from(c.pos.contains(&v)) - isize::from(c.neg.contains(&v)) <= c.rhs
+                    });
+                    if ok_one {
+                        results.push(Some((vars[v].exact_weight, vec![v])));
+                    } else if cuts.iter().all(|c| c.rhs >= 0) {
+                        results.push(Some((ExactSum::new(), Vec::new())));
+                    } else {
+                        results.push(None);
+                    }
                     continue;
                 }
                 let comps = split_active_components(&active, &cuts, &conflict_adj);
@@ -997,7 +1139,7 @@ fn solve_exact_bnb(
                         frames.push(Frame::Solve {
                             active: ca,
                             cuts: cc,
-                            lb: ExactSum::new(),
+                            lb: None,
                         });
                     }
                     continue;
@@ -1005,14 +1147,20 @@ fn solve_exact_bnb(
 
                 let gb = greedy_and_clique_bound(&active, &cuts, vars, &conflict_adj);
                 if gb.exact_match {
-                    results.push((gb.val, gb.sel));
+                    results.push(gb.incumbent);
                     continue;
                 }
-                if !gb.ub.at_least(&lb) {
-                    results.push((ExactSum::new(), Vec::new()));
+                if let Some(cur_lb) = lb
+                    && !gb.ub.at_least(&cur_lb)
+                {
+                    results.push(None);
                     continue;
                 }
-                let eff_lb = if gb.val.at_least(&lb) { gb.val } else { lb };
+                let eff_lb = match (lb, gb.incumbent.as_ref().map(|(v, _)| *v)) {
+                    (Some(a), Some(b)) => Some(if b.at_least(&a) { b } else { a }),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
 
                 let active_set: BTreeSet<usize> = active.iter().copied().collect();
                 let pivot = *active
@@ -1023,7 +1171,10 @@ fn solve_exact_bnb(
                                 .iter()
                                 .filter(|nb| active_set.contains(nb))
                                 .count();
-                            let kdeg = cuts.iter().filter(|(cv, _)| cv.contains(&u)).count();
+                            let kdeg = cuts
+                                .iter()
+                                .filter(|c| c.pos.contains(&u) || c.neg.contains(&u))
+                                .count();
                             cdeg + kdeg
                         };
                         deg(a)
@@ -1032,79 +1183,98 @@ fn solve_exact_bnb(
                             .then_with(|| b.cmp(&a))
                     })
                     .unwrap();
-                let (active_inc, cuts_inc) =
-                    propagate_assignment(&active, &cuts, Some(pivot), &[], &conflict_adj);
-                let (active_exc, cuts_exc) =
-                    propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj);
+                let inc_sub = propagate_assignment(&active, &cuts, Some(pivot), &[], &conflict_adj);
+                let exc_sub = propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj);
 
-                let inc_lb = exact_minus_var(&eff_lb, candidates, &vars[pivot]);
-                frames.push(Frame::AddPivotThenExclude(Box::new(PivotExcludeFrame {
-                    pivot,
-                    seed_val: gb.val,
-                    seed_sel: gb.sel,
-                    active_exc,
-                    cuts_exc,
-                    min_lb: eff_lb,
-                })));
-                frames.push(Frame::Solve {
-                    active: active_inc,
-                    cuts: cuts_inc,
-                    lb: inc_lb,
-                });
+                match inc_sub {
+                    Some((active_inc, cuts_inc)) => {
+                        let inc_lb = eff_lb.map(|l| exact_minus_var(&l, candidates, &vars[pivot]));
+                        frames.push(Frame::AddPivotThenExclude(Box::new(PivotExcludeFrame {
+                            pivot,
+                            seed_incumbent: gb.incumbent,
+                            exc_sub,
+                            min_lb: eff_lb,
+                        })));
+                        frames.push(Frame::Solve {
+                            active: active_inc,
+                            cuts: cuts_inc,
+                            lb: inc_lb,
+                        });
+                    }
+                    None => match exc_sub {
+                        Some((active_exc, cuts_exc)) => {
+                            if let Some(seed_inc) = gb.incumbent {
+                                results.push(Some(seed_inc));
+                                frames.push(Frame::MaxTwo);
+                            }
+                            frames.push(Frame::Solve {
+                                active: active_exc,
+                                cuts: cuts_exc,
+                                lb: eff_lb,
+                            });
+                        }
+                        None => results.push(gb.incumbent),
+                    },
+                }
             }
             Frame::SumComponents { count } => {
                 let mut total_val = ExactSum::new();
                 let mut total_sel = Vec::new();
+                let mut feasible = true;
                 for _ in 0..count {
-                    let (v, s) = results.pop().unwrap();
-                    total_val.merge(&v);
-                    total_sel.extend(s);
+                    match results.pop().unwrap() {
+                        Some((v, s)) => {
+                            total_val.merge(&v);
+                            total_sel.extend(s);
+                        }
+                        None => feasible = false,
+                    }
                 }
-                results.push((total_val, total_sel));
+                results.push(feasible.then_some((total_val, total_sel)));
             }
             Frame::AddPivotThenExclude(frame) => {
                 let PivotExcludeFrame {
                     pivot,
-                    seed_val,
-                    seed_sel,
-                    active_exc,
-                    cuts_exc,
+                    seed_incumbent,
+                    exc_sub,
                     min_lb,
                 } = *frame;
-                let (mut inc_total, mut sub_sel) = results.pop().unwrap();
-                inc_total.merge(&vars[pivot].exact_weight);
-                sub_sel.push(pivot);
-                let (best_val, best_sel) = if exact_gt(&seed_val, &inc_total) {
-                    (seed_val, seed_sel)
-                } else {
+                let inc_opt = results.pop().unwrap().map(|(mut inc_total, mut sub_sel)| {
+                    inc_total.merge(&vars[pivot].exact_weight);
+                    sub_sel.push(pivot);
                     (inc_total, sub_sel)
-                };
-                let lb_exc = if best_val.at_least(&min_lb) {
-                    best_val
-                } else {
-                    min_lb
-                };
-                results.push((best_val, best_sel));
-                frames.push(Frame::MaxTwo);
-                frames.push(Frame::Solve {
-                    active: active_exc,
-                    cuts: cuts_exc,
-                    lb: lb_exc,
                 });
+                let best_inc = pick_better(seed_incumbent, inc_opt);
+                let lb_exc = match (min_lb, best_inc.as_ref().map(|(v, _)| *v)) {
+                    (Some(a), Some(b)) => Some(if b.at_least(&a) { b } else { a }),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                match exc_sub {
+                    Some((active_exc, cuts_exc)) => {
+                        results.push(best_inc);
+                        frames.push(Frame::MaxTwo);
+                        frames.push(Frame::Solve {
+                            active: active_exc,
+                            cuts: cuts_exc,
+                            lb: lb_exc,
+                        });
+                    }
+                    None => results.push(best_inc),
+                }
             }
             Frame::MaxTwo => {
-                let (val_exc, sel_exc) = results.pop().unwrap();
-                let (val_inc, sel_inc) = results.pop().unwrap();
-                if exact_gt(&val_exc, &val_inc) {
-                    results.push((val_exc, sel_exc));
-                } else {
-                    results.push((val_inc, sel_inc));
-                }
+                let exc_opt = results.pop().unwrap();
+                let inc_opt = results.pop().unwrap();
+                results.push(pick_better(inc_opt, exc_opt));
             }
         }
     }
 
-    let (mut best_val, mut best) = results.pop().unwrap_or_else(|| (ExactSum::new(), Vec::new()));
+    let (mut best_val, mut best) = results
+        .pop()
+        .flatten()
+        .unwrap_or_else(|| (ExactSum::new(), Vec::new()));
     if let Some((sv, ssel)) = seed
         && exact_gt(&sv, &best_val)
     {
@@ -1174,8 +1344,8 @@ pub fn select_unified_fusion_regions_with_cuts(
     }
     let node_conflicts: Vec<Vec<usize>> = conflict_set.into_iter().collect();
 
-    let mut cuts: Vec<Vec<usize>> = Vec::new();
-    let mut seen_cuts: BTreeSet<Vec<usize>> = BTreeSet::new();
+    let mut cuts: Vec<CycleCut> = Vec::new();
+    let mut seen_cuts: BTreeSet<CycleCut> = BTreeSet::new();
     for fsub in forbidden_candidate_subsets {
         let mut mapped: Vec<usize> = Vec::new();
         let mut all_present = !fsub.is_empty();
@@ -1190,8 +1360,9 @@ pub fn select_unified_fusion_regions_with_cuts(
         if all_present {
             mapped.sort_unstable();
             mapped.dedup();
-            if seen_cuts.insert(mapped.clone()) {
-                cuts.push(mapped);
+            let cut = CycleCut { pos: mapped, neg: Vec::new() };
+            if seen_cuts.insert(cut.clone()) {
+                cuts.push(cut);
             }
         }
     }
@@ -1277,7 +1448,7 @@ pub fn select_unified_fusion_regions_with_cuts(
                 };
             }
             Err(cycle_cut) => {
-                debug_assert!(
+                assert!(
                     seen_cuts.insert(cycle_cut.clone()),
                     "verified feasible solution violated an already-active cycle cut: {cycle_cut:?}"
                 );
@@ -1566,10 +1737,48 @@ mod tests {
         }];
         let rep_ok = select_unified_fusion_regions(&g, &bypass_cand, None, &[]);
         assert_eq!(rep_ok.selected, vec![0], "partial-escape bypass candidate must be acyclic");
-        let mut cyc_cand = bypass_cand;
+        let mut cyc_cand = bypass_cand.clone();
         cyc_cand[0].external_operands = Some(vec![p_val, n2_val]);
         let rep_cyc = select_unified_fusion_regions(&g, &cyc_cand, None, &[]);
         assert!(rep_cyc.selected.is_empty(), "true cycle reading bypassed intermediate must be rejected");
+
+        // Malformed external_operands: out-of-range ValueId or self-dependency on own covered output
+        // must be rejected cleanly by `candidate_node_cover`.
+        let n1_val = g.node(NodeId(1)).results[0];
+        let mut self_dep = bypass_cand.clone();
+        self_dep[0].external_operands = Some(vec![p_val, n1_val]);
+        assert!(select_unified_fusion_regions(&g, &self_dep, None, &[]).selected.is_empty());
+        let mut oob_val = bypass_cand;
+        oob_val[0].external_operands = Some(vec![ValueId(9999)]);
+        assert!(select_unified_fusion_regions(&g, &oob_val, None, &[]).selected.is_empty());
+
+        // Assignment-aware breaker cycle-cut witness:
+        //   A = {n1, n3} (ext=[p, n2], w=10) cycles alone (`A -> n2 -> A`),
+        //   D = {n2}     (ext=None,    w=2)  competes with B and keeps `n1 -> n2` (so `{A, D}` cycles),
+        //   B = {n2}     (ext=[p],     w=1)  recomputes `n2` from `p`, breaking `n1 -> n2` (`B -> A` acyclic!).
+        // Both HiGHS and exact B&B must emit `x_A + x_D <= 1` and `x_A - x_B <= 0` and select `{A, B}` (11)!
+        let mk_cand = |id, kind, nodes, saved_seconds, external_operands| FusedRegionCandidate {
+            id,
+            kind,
+            nodes,
+            dead_views: vec![],
+            saved_seconds,
+            atomic_group: None,
+            external_operands,
+            replacement: None,
+        };
+        let row_map = || RegionKind::Template { composite_name: "rime.row_map".into() };
+        let breaker_cands = vec![
+            mk_cand(0, row_map(), vec![NodeId(1), NodeId(3)], 10.0, Some(vec![p_val, n2_val])),
+            mk_cand(1, row_map(), vec![NodeId(2)], 1.0, Some(vec![p_val])),
+            mk_cand(2, RegionKind::TileLoop, vec![NodeId(2)], 2.0, None),
+        ];
+        let rep_br_hi = select_unified_fusion_regions(&g, &breaker_cands, Some(HighsOracle::global()), &[]);
+        let rep_br_bb = select_unified_fusion_regions(&g, &breaker_cands, None, &[]);
+        assert_eq!(rep_br_hi.selected, vec![0, 1], "HiGHS must select breaker pair {{A, B}} (11.0)");
+        assert_eq!(rep_br_bb.selected, vec![0, 1], "exact B&B must select breaker pair {{A, B}} (11.0)");
+        assert!((rep_br_hi.total_saved_seconds - 11.0).abs() < 1e-12);
+        assert!((rep_br_bb.total_saved_seconds - 11.0).abs() < 1e-12);
     }
 
     #[test]

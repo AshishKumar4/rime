@@ -23,9 +23,8 @@
 use std::collections::HashSet;
 
 use rime_ptx::codegen::cost::gemm_product_seconds_mode;
-use rime_ptx::codegen::gemm::hooked::{Packing, Stored, multiplied_as};
 use rime_ptx::codegen::gemm::plan::{
-    GemmEpilogue, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+    GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmScaleMode,
 };
 use rime_ptx::codegen::gemm::{GemmEpilogueScales, Hooks, Read};
 use rime_ptx::codegen::hooks::{
@@ -45,9 +44,10 @@ use crate::ir::{
     ValueId, has_duplicate_attrs, set_attr,
 };
 use crate::product_fusion::{
-    DEFAULT_B_LAYOUT_KN, DenseMatmul, GemmControls, GemmLaunchOptions, PrologueCapture,
-    match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm, parse_b_layout_str,
-    plan_gemm_launch, wire_to_gemm_out_dtype,
+    DEFAULT_B_LAYOUT_KN, DenseMatmul, ExistingCommonAttrs, GemmControls, GemmLaunchOptions,
+    PrologueCapture, match_dense_matmul, match_plain_gemm_composite, match_swiglu_grouped_gmm,
+    owned_prologue_reads, parse_b_layout_str, plan_gemm_launch,
+    resolve_existing_prologues_and_dtype, wire_to_gemm_out_dtype,
 };
 use crate::{RewriteOptions, saved_kernel_dram_seconds};
 
@@ -1487,12 +1487,11 @@ fn try_fuse_prologued_gemm_quant(
 
     let mut b_kn = DEFAULT_B_LAYOUT_KN;
     let mut controls = GemmControls::default();
-    let mut pro_a: Option<HookProgram> = None;
-    let mut pro_b: Option<HookProgram> = None;
-    let mut pack_a: Option<&str> = None;
-    let mut pack_b: Option<&str> = None;
+    let mut common = ExistingCommonAttrs::new();
     for (k, v) in attrs {
-        if controls.parse_attr(k.as_str(), v, true, true)? {
+        if controls.parse_attr(k.as_str(), v, true, true)?
+            || common.parse_attr(k.as_str(), v, false, true)?
+        {
             continue;
         }
         match k.as_str() {
@@ -1500,33 +1499,12 @@ fn try_fuse_prologued_gemm_quant(
                 let AttrVal::Str(s) = v else { return None };
                 b_kn = parse_b_layout_str(s)?;
             }
-            "prologue_a" => {
-                let AttrVal::Str(s) = v else { return None };
-                pro_a = Some(HookProgram::parse(s).ok()?);
-            }
-            "prologue_b" => {
-                let AttrVal::Str(s) = v else { return None };
-                pro_b = Some(HookProgram::parse(s).ok()?);
-            }
-            "prologue_a_packing" => {
-                let AttrVal::Str(s) = v else { return None };
-                pack_a = Some(s.as_str());
-            }
-            "prologue_b_packing" => {
-                let AttrVal::Str(s) = v else { return None };
-                pack_b = Some(s.as_str());
-            }
             "epilogue" => {
                 if !matches!(v, AttrVal::Str(s) if s == "plain" || s == "none") {
                     return None;
                 }
             }
-            "output_dtype" => {
-                if !matches!(v, AttrVal::Str(s) if s == "f32") {
-                    return None;
-                }
-            }
-            "scale_mode" | "gather_mode" => {
+            "gather_mode" => {
                 if !matches!(v, AttrVal::Str(s) if s == "none") {
                     return None;
                 }
@@ -1539,11 +1517,16 @@ fn try_fuse_prologued_gemm_quant(
             _ => return None,
         }
     }
-    if pro_a.is_none() && pro_b.is_none() {
+    if (common.prologue_a.is_none() && common.prologue_b.is_none())
+        || common.scale_mode != GemmScaleMode::None
+        || common.explicit_input_dtype.is_some()
+        || common.tiled_scales_attr
+        || matches!(common.explicit_output_dtype, Some(dt) if dt != GemmOutputDType::F32)
+    {
         return None;
     }
-    let expected_sides = pro_a.as_ref().map_or(0, |p| p.sides().len())
-        + pro_b.as_ref().map_or(0, |p| p.sides().len());
+    let expected_sides = common.prologue_a.as_ref().map_or(0, |p| p.sides().len())
+        + common.prologue_b.as_ref().map_or(0, |p| p.sides().len());
     if node.operands.len() != 2 + expected_sides {
         return None;
     }
@@ -1554,34 +1537,30 @@ fn try_fuse_prologued_gemm_quant(
         return None;
     }
     let k = a_sh.dims[1];
-    let b_ok = if b_kn {
-        b_sh.dims[0] == k && b_sh.dims[1] == n
-    } else {
-        b_sh.dims[0] == n && b_sh.dims[1] == k
+    let (read_a, read_b, mma_dtype) =
+        resolve_existing_prologues_and_dtype(common, a_sh.dtype, b_sh.dtype)?;
+    let b_ok = match &read_b {
+        Some((rime_ptx::codegen::gemm::hooked::Stored::Packed(pk), _)) => {
+            let group = u64::from(pk.group);
+            let words = u64::from(pk.words);
+            !b_kn
+                && group > 0
+                && k.is_multiple_of(group)
+                && (k / group).checked_mul(words) == Some(b_sh.dims[1])
+                && b_sh.dims[0] == n
+        }
+        _ => {
+            if b_kn {
+                b_sh.dims[0] == k && b_sh.dims[1] == n
+            } else {
+                b_sh.dims[0] == n && b_sh.dims[1] == k
+            }
+        }
     };
     if !b_ok {
         return None;
     }
-
-    let resolve_read = |prog: Option<&HookProgram>, pack: Option<&str>, dt: Dtype| -> Option<(Option<Read<'_>>, rime_ptx::codegen::ir::MmaDType)> {
-        match (prog, pack) {
-            (None, Some(_)) => None,
-            (None, None) => Some((None, dt.to_mma_dtype()?)),
-            (Some(p), pk) => {
-                let stored = match (pk, dt) {
-                    (Some(t), Dtype::U32) => Stored::Packed(Packing::parse(t)?),
-                    (Some(_), _) => return None,
-                    (None, d) => Stored::Elements(d.to_mma_dtype()?),
-                };
-                Some((Some(Read { stored, program: p }), multiplied_as(p)?))
-            }
-        }
-    };
-    let (read_a, mma_a) = resolve_read(pro_a.as_ref(), pack_a, a_sh.dtype)?;
-    let (read_b, mma_b) = resolve_read(pro_b.as_ref(), pack_b, b_sh.dtype)?;
-    if mma_a != mma_b {
-        return None;
-    }
+    let (_, hooks) = owned_prologue_reads(&read_a, &read_b);
 
     let (bq, bq_views) = match_post_gemm_block_quantize(graph, index, claimed, out_val, m, n, false)?;
     let out_dt = match bq.format {
@@ -1600,49 +1579,59 @@ fn try_fuse_prologued_gemm_quant(
     let base_acc = options.accurate || controls.accurate;
     let fused_acc = base_acc || bq.accurate;
     let det = options.deterministic || controls.deterministic;
-    let hooks = Hooks { epilogue: None, a: read_a, b: read_b };
+
+    let req_splits = if det {
+        crate::deterministic_splits(controls.splits)?
+    } else {
+        controls.splits
+    };
+    let dims = [u32::try_from(m).ok()?, u32::try_from(n).ok()?, u32::try_from(k).ok()?, 1];
+    let base_opts = GemmLaunchOptions {
+        deterministic: det,
+        ..GemmLaunchOptions::plain(b_kn)
+    };
+    let fused_req = controls.build_request(
+        GemmKernelKind::Dense,
+        mma_dtype,
+        out_dt,
+        GemmEpilogue::Plain,
+        GemmScaleMode::None,
+        GemmGatherMode::None,
+        dims,
+        false,
+        bq.tiled_scales,
+        fused_acc,
+        req_splits,
+    );
+    let fused_opts = GemmLaunchOptions {
+        epilogue_scales: GemmEpilogueScales {
+            has_out_tensor_scale_buf: bq.scale_operand.is_some(),
+            ..GemmEpilogueScales::default()
+        },
+        ..base_opts
+    };
+    let (fused_plan, fused_mode) = plan_gemm_launch(target, fused_req, fused_opts, hooks)?;
 
     let mut saved_s = saved_kernel_dram_seconds(target, post_bytes.saturating_mul(2), 1);
     if options.use_cost_gate {
-        let base_req = GemmPlanRequest {
-            kind: GemmKernelKind::Dense,
-            dtype: mma_a,
-            m: u32::try_from(m).ok()?,
-            n: u32::try_from(n).ok()?,
-            k: u32::try_from(k).ok()?,
-            groups: 1,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: rime_ptx::codegen::gemm::plan::GemmGatherMode::None,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Plain,
-            b_parts: 1,
-            tiled_scales: false,
-            accurate: base_acc,
-            target,
-        };
-        let fused_req = GemmPlanRequest {
-            output_dtype: out_dt,
-            tiled_scales: bq.tiled_scales,
-            accurate: fused_acc,
-            ..base_req
-        };
-        let base_opts = GemmLaunchOptions {
-            deterministic: det,
-            ..GemmLaunchOptions::plain(b_kn)
-        };
-        let fused_opts = GemmLaunchOptions {
-            epilogue_scales: GemmEpilogueScales {
-                has_out_tensor_scale_buf: bq.scale_operand.is_some(),
-                ..GemmEpilogueScales::default()
-            },
-            ..base_opts
-        };
+        let base_req = controls.build_request(
+            GemmKernelKind::Dense,
+            mma_dtype,
+            GemmOutputDType::F32,
+            GemmEpilogue::Plain,
+            GemmScaleMode::None,
+            GemmGatherMode::None,
+            dims,
+            false,
+            false,
+            base_acc,
+            req_splits,
+        );
         let (base_plan, base_mode) = plan_gemm_launch(target, base_req, base_opts, hooks)?;
         let base_s = gemm_product_seconds_mode(
             &base_req, base_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, base_mode,
         )
         .ok()??;
-        let (fused_plan, fused_mode) = plan_gemm_launch(target, fused_req, fused_opts, hooks)?;
         let fused_s = gemm_product_seconds_mode(
             &fused_req, fused_plan.launch_plan.as_ref()?, &target, b_kn, hooks, false, fused_mode,
         )
