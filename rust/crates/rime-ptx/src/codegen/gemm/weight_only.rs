@@ -515,13 +515,7 @@ fn emit_was_a_prologue_and_init(body: &mut Vec<String>, cfg: WasAPrologueCfg<'_>
     body.push(format!("add.u32 %r_taddr, %r_smem, {};", cfg.taddr_off));
 
     body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-    body.push("@!%p_w0 bra L_AFTER_ALLOC;".into());
-    body.push(format!(
-        "tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_taddr], {};",
-        cfg.tmem_columns
-    ));
-    body.push("tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into());
-    body.push("L_AFTER_ALLOC:".into());
+    cute::emit_tmem_alloc(body, 1, "%p_w0", "L_AFTER_ALLOC", "%r_taddr", cfg.tmem_columns);
 
     body.push("setp.eq.u32 %p_t0, %r_tid, 0;".into());
     body.push("@!%p_t0 bra L_AFTER_MBAR;".into());

@@ -3783,11 +3783,8 @@ pub(super) fn build_blackwell_tcgen05_attn_bwd_kernel(
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {bar}], 1;"));
         }
     }
+    cute::emit_tmem_alloc(&mut body, 1, "%p_alloc", "L_BWD_AFTER_ALLOC", &format!("%r_smem32 + {tmem_slot_off}"), tmem_columns);
     body.extend([
-        "@!%p_alloc bra L_BWD_AFTER_ALLOC;".into(),
-        format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
-        "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
-        "L_BWD_AFTER_ALLOC:".into(),
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.sync 0;".into(),
@@ -6206,11 +6203,8 @@ pub(super) fn build_blackwell_keys_first_attn_bwd_kernel(
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {count};", base + 8 * st));
         }
     }
+    cute::emit_tmem_alloc(&mut body, 1, "%p_alloc", "L_KF_AFTER_ALLOC", &format!("%r_smem32 + {tmem_slot_off}"), tmem_columns);
     body.extend([
-        "@!%p_alloc bra L_KF_AFTER_ALLOC;".into(),
-        format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
-        "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
-        "L_KF_AFTER_ALLOC:".into(),
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.sync 0;".into(),
@@ -7123,11 +7117,8 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 4;", stats_empty_off + 8 * st),
         ]);
     }
+    cute::emit_tmem_alloc(&mut body, 2, "%p_alloc", "L_PK64_AFTER_ALLOC", &format!("%r_smem32 + {tmem_slot_off}"), tmem_columns);
     body.extend([
-        "@!%p_alloc bra L_PK64_AFTER_ALLOC;".into(),
-        format!("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
-        "tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;".into(),
-        "L_PK64_AFTER_ALLOC:".into(),
         "fence.mbarrier_init.release.cluster;".into(),
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
@@ -8025,13 +8016,8 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     for st in 0..stages {
         body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], {q_row_init_count};", q_row_bar_off + 8 * st));
     }
-    body.extend([
-        "@!%p_alloc bra L_P2_AFTER_ALLOC;".into(),
-        format!("tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot_off}], {tmem_columns};"),
-        "tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;".into(),
-        "L_P2_AFTER_ALLOC:".into(),
-        "fence.mbarrier_init.release.cluster;".into(),
-    ]);
+    cute::emit_tmem_alloc(&mut body, 2, "%p_alloc", "L_P2_AFTER_ALLOC", &format!("%r_smem32 + {tmem_slot_off}"), tmem_columns);
+    body.push("fence.mbarrier_init.release.cluster;".into());
     emit_cluster_sync(&mut body, false);
     body.push(format!("ld.shared.u32 %r_tmem_dk, [%r_smem32 + {tmem_slot_off}];"));
     emit_tile_count(&mut body, spec, threads_per_block, slots_off);
@@ -8817,11 +8803,8 @@ pub(super) fn build_blackwell_tcgen05_attn_dq_kernel(spec: &AttentionCodegenSpec
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 1;", q_bars_off + stage * 8));
         }
     }
+    cute::emit_tmem_alloc(&mut body, 1, "%p_alloc", "L_DQ_AFTER_ALLOC", &format!("%r_smem32 + {tmem_slot}"), tmem_columns);
     body.extend([
-        "@!%p_alloc bra L_DQ_AFTER_ALLOC;".into(),
-        format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {tmem_slot}], {tmem_columns};"),
-        "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
-        "L_DQ_AFTER_ALLOC:".into(),
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.sync 0;".into(),
@@ -17431,11 +17414,8 @@ pub(super) fn build_attention_delta_kernel(
         body.extend([
             "@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + 0], 1;".into(),
             "setp.lt.u32 %p_alloc, %r_tid, 32;".into(),
-            "@!%p_alloc bra L_DELTA_ALLOCATED;".into(),
-            format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + 8], {tmem};"),
-            "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
-            "L_DELTA_ALLOCATED:".into(),
         ]);
+        cute::emit_tmem_alloc(&mut body, 1, "%p_alloc", "L_DELTA_ALLOCATED", "%r_smem32 + 8", tmem);
     }
     // Rows `q0 + j * bkv` on of `O` take `V`'s place in tile `j`; every tile's queries are some tile of `O`'s rows.
     for j in 0..bq.div_ceil(bkv) {

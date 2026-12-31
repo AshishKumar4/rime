@@ -1937,11 +1937,10 @@ fn build_blackwell_tcgen05_indexer_kernel(
             body.push(format!("@%p_w0 mbarrier.init.shared::cta.b64 [%r_smem32 + {}], 4;", lay.s_empty_off + 8 * sl));
         }
     }
+    cute::emit_tmem_alloc(
+        &mut body, 1, "%p_alloc", "L_AFTER_ALLOC", &format!("%r_smem32 + {}", lay.tmem_slot_off), lay.tmem_columns,
+    );
     body.extend([
-        "@!%p_alloc bra L_AFTER_ALLOC;".into(),
-        format!("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%r_smem32 + {}], {};", lay.tmem_slot_off, lay.tmem_columns),
-        "tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;".into(),
-        "L_AFTER_ALLOC:".into(),
         "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.sync 0;".into(),
