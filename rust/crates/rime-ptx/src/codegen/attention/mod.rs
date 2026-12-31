@@ -8250,7 +8250,10 @@ fn build_blackwell_tcgen05_attn_kernel(
         && local_q.is_multiple_of(32)
         && rows == 128
         && spec.valid_q_rows() == local_q
-        && double_buf_o;
+        && double_buf_o
+        && spec.surface.gate.is_none_or(|g| {
+            !g.per_head && !g.keeps_ungated && g.dtype != crate::codegen::reduction::ReductionIoDType::F32
+        });
     let half_cols = spec.value_dim / 2;
     let half_chunks = o_chunks / 2;
     let co_row_bytes = half_cols * 4;
@@ -8291,6 +8294,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         body.push("bar.warp.sync 0xffffffff;".into());
     };
+    let co_gate_4x = can_stage_coalesced_o && spec.surface.gate.is_some();
     let emit_flush_o_half = |body: &mut Vec<String>, col_start: u32, tag: &str| {
         let lanes_per_row = (half_cols / 8).next_power_of_two();
         let rows_per_step = 32 / lanes_per_row;
@@ -8298,6 +8302,8 @@ fn build_blackwell_tcgen05_attn_kernel(
         let lpr_mask = lanes_per_row - 1;
         let partial_lanes = lanes_per_row * 8 > half_cols;
         let o_elem = if spec.narrow_output() { 2u32 } else { 4u32 };
+        let ld_p = if partial_lanes { "@%p_pad " } else { "" };
+        let cvt_o = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
         body.extend([
             "ld.param.u64 %rd_off, [ptr_o];".into(),
             "cvta.to.global.u64 %rd_off, %rd_off;".into(),
@@ -8317,52 +8323,103 @@ fn build_blackwell_tcgen05_attn_kernel(
         }
         body.extend([
             format!("add.u32 %r_load_v, %r_v_addr, {col_start};"),
+            format!("mul.wide.u32 %rd_co_ooff, %r_load_v, {o_elem};"),
+            "add.u64 %rd_off, %rd_off, %rd_co_ooff;".into(),
+        ]);
+        if let Some(gate) = spec.surface.gate {
+            let g_elem = gate.dtype.element_bytes();
+            body.extend([
+                "ld.param.u64 %rd_co_gbase, [ptr_gate];".into(),
+                "cvta.to.global.u64 %rd_co_gbase, %rd_co_gbase;".into(),
+                format!("mul.wide.u32 %rd_co_goff, %r_load_v, {g_elem};"),
+                "add.u64 %rd_co_gbase, %rd_co_gbase, %rd_co_goff;".into(),
+            ]);
+        }
+        body.extend([
             format!("shr.u32 %r_b, %r_lane, {lpr_shift};"),
             format!("L_CO_LOOP_{tag}:"),
             "setp.ge.u32 %p_done, %r_b, 32;".into(),
             format!("@%p_done bra L_CO_DONE_{tag};"),
         ]);
-        crate::codegen::cute::emit_warp_transpose_f32_smem_off(
-            body,
-            "%r_step_a",
-            ("%r_b", "%r_k_addr"),
-            co_row_bytes,
-            ("%r_step_b", "%r_load_bar"),
-        );
-        let ld_p = if partial_lanes { "@%p_pad " } else { "" };
-        body.extend([
-            "add.u32 %r_step_b, %r_step_a, %r_q_addr;".into(),
-            "xor.b32 %r_step_a, %r_step_a, 16;".into(),
-            "add.u32 %r_step_a, %r_step_a, %r_q_addr;".into(),
-            format!("{ld_p}ld.shared.v4.f32 {{%f_o0, %f_o1, %f_o2, %f_o3}}, [%r_step_b];"),
-            format!("{ld_p}ld.shared.v4.f32 {{%f_o4, %f_o5, %f_o6, %f_o7}}, [%r_step_a];"),
-            "shl.b32 %r_step_a, %r_warp, 5;".into(),
-            "add.u32 %r_step_a, %r_step_a, %r_b;".into(),
-        ]);
-        let qrow = surface::emit_query_row(body, spec, "0", "%r_step_a");
-        body.push(format!("setp.lt.u32 %p_in_q, {}, %r_seq_q;", qrow.tok));
-        if partial_lanes {
-            body.push("and.pred %p_in_q, %p_in_q, %p_pad;".into());
-        }
-        emit_output_row_address(body, spec, &qrow, "%rd_out", "%rd_off");
-        body.extend([
-            format!("mul.wide.u32 %rd_tmp, %r_load_v, {o_elem};"),
-            "add.u64 %rd_out, %rd_out, %rd_tmp;".into(),
-        ]);
-        if let Some(gate) = spec.surface.gate {
-            if gate.keeps_ungated {
-                body.push("add.u64 %rd_ou_row, %rd_ou_row, %rd_tmp;".into());
+        // 4-way batch (`steps ∈ {4, 8, 16}` divides 4 cleanly): pre-issue all 4 independent coalesced
+        // `gate` `LDG.E.128` packets ahead of consumption so 4× MLP hides L2/DRAM latency.
+        for u in 0..4u32 {
+            let row_delta = u * rows_per_step;
+            body.push("shl.b32 %r_step_a, %r_warp, 5;".into());
+            body.push("add.u32 %r_step_a, %r_step_a, %r_b;".into());
+            if row_delta > 0 {
+                body.push(format!("add.u32 %r_step_a, %r_step_a, {row_delta};"));
             }
-            if !gate.per_head {
+            let qrow = surface::emit_query_row(body, spec, "0", "%r_step_a");
+            body.push(format!("setp.lt.u32 %p_co_q{u}, {}, %r_seq_q;", qrow.tok));
+            if partial_lanes {
+                body.push(format!("and.pred %p_co_q{u}, %p_co_q{u}, %p_pad;"));
+            }
+            surface::emit_row_address(
+                body, spec, surface::Side::Query, &format!("%rd_co_out{u}"), "%rd_off",
+                (&qrow.tok, "%r_seq_q"), (&qrow.bh, &qrow.head), o_elem * spec.value_dim,
+            );
+            if let Some(gate) = spec.surface.gate {
+                surface::emit_row_address(
+                    body, spec, surface::Side::Query, "%rd_gate_row", "%rd_co_gbase",
+                    (&qrow.tok, "%r_seq_q"), (&qrow.bh, &qrow.head), gate.dtype.element_bytes() * spec.value_dim,
+                );
+                let g0 = u * 4;
+                for k in 0..4u32 {
+                    body.push(format!("mov.b32 %r_co_g{}, 0;", g0 + k));
+                }
+                body.push(format!(
+                    "@%p_co_q{u} ld.global.v4.b32 {{%r_co_g{}, %r_co_g{}, %r_co_g{}, %r_co_g{}}}, [%rd_gate_row];",
+                    g0, g0 + 1, g0 + 2, g0 + 3,
+                ));
+            }
+        }
+        for u in 0..4u32 {
+            let row_delta = u * rows_per_step;
+            let row_r = if row_delta == 0 {
+                "%r_b"
+            } else {
+                body.push(format!("add.u32 %r_load_k, %r_b, {row_delta};"));
+                "%r_load_k"
+            };
+            crate::codegen::cute::emit_warp_transpose_f32_smem_off(
+                body, "%r_step_a", (row_r, "%r_k_addr"), co_row_bytes, ("%r_step_b", "%r_load_bar"),
+            );
+            body.extend([
+                "add.u32 %r_step_b, %r_step_a, %r_q_addr;".into(),
+                "xor.b32 %r_step_a, %r_step_a, 16;".into(),
+                "add.u32 %r_step_a, %r_step_a, %r_q_addr;".into(),
+                format!("{ld_p}ld.shared.v4.f32 {{%f_o0, %f_o1, %f_o2, %f_o3}}, [%r_step_b];"),
+                format!("{ld_p}ld.shared.v4.f32 {{%f_o4, %f_o5, %f_o6, %f_o7}}, [%r_step_a];"),
+            ]);
+            if let Some(gate) = spec.surface.gate {
+                let g0 = u * 4;
+                let g_regs = [
+                    format!("%r_co_g{g0}"),
+                    format!("%r_co_g{}", g0 + 1),
+                    format!("%r_co_g{}", g0 + 2),
+                    format!("%r_co_g{}", g0 + 3),
+                ];
+                surface::emit_gate_apply_16bit_v4(
+                    body, gate, [&g_regs[0], &g_regs[1], &g_regs[2], &g_regs[3]], &o_regs[..8],
+                );
+            }
+            if spec.narrow_output() {
+                for p in 0..4usize {
+                    body.push(format!("{cvt_o} %r_o_pk{p}, %f_o{}, %f_o{};", 2 * p + 1, 2 * p));
+                }
+                body.push(format!(
+                    "@%p_co_q{u} st.global.v4.b32 [%rd_co_out{u}], {{%r_o_pk0, %r_o_pk1, %r_o_pk2, %r_o_pk3}};"
+                ));
+            } else {
                 body.extend([
-                    format!("mul.wide.u32 %rd_tmp, %r_load_v, {};", gate.dtype.element_bytes()),
-                    "add.u64 %rd_gate_row, %rd_gate_row, %rd_tmp;".into(),
+                    format!("@%p_co_q{u} st.global.v4.f32 [%rd_co_out{u}], {{%f_o0, %f_o1, %f_o2, %f_o3}};"),
+                    format!("@%p_co_q{u} st.global.v4.f32 [%rd_co_out{u} + 16], {{%f_o4, %f_o5, %f_o6, %f_o7}};"),
                 ]);
             }
         }
-        emit_output_values(body, spec, "%rd_out", (None, 0), &o_regs[..8], "@%p_in_q ");
         body.extend([
-            format!("add.u32 %r_b, %r_b, {rows_per_step};"),
+            format!("add.u32 %r_b, %r_b, {};", 4 * rows_per_step),
             format!("bra L_CO_LOOP_{tag};"),
             format!("L_CO_DONE_{tag}:"),
         ]);
@@ -8615,6 +8672,9 @@ fn build_blackwell_tcgen05_attn_kernel(
     if !in_regs {
         preds.push("%p_chunk");
     }
+    if can_stage_coalesced_o {
+        preds.extend(["%p_co_q0", "%p_co_q1", "%p_co_q2", "%p_co_q3"]);
+    }
     let mut u32s = vec![
         "%r_tid",
         "%r_warp",
@@ -8748,6 +8808,12 @@ fn build_blackwell_tcgen05_attn_kernel(
     if persistent {
         u64s.extend(["%rd_kv_lens_base", "%rd_pages_base", "%rd_sources_base", "%rd_o_base"]);
     }
+    if can_stage_coalesced_o {
+        u64s.extend(["%rd_co_ooff", "%rd_co_out0", "%rd_co_out1", "%rd_co_out2", "%rd_co_out3"]);
+    }
+    if co_gate_4x {
+        u64s.extend(["%rd_co_gbase", "%rd_co_goff"]);
+    }
     let mut reg_decls = surface::surface_registers(spec, &["0"]);
     if surface::key_terms_ahead(spec) {
         let words = if in_regs { spec.bit_words() } else { 1 };
@@ -8767,6 +8833,11 @@ fn build_blackwell_tcgen05_attn_kernel(
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]),
         PtxRegDecl::bank(PtxType::B32, "%r_p", p_bank + 1),
+    ]);
+    if co_gate_4x {
+        reg_decls.push(PtxRegDecl::bank(PtxType::B32, "%r_co_g", 16));
+    }
+    reg_decls.extend([
         // `tcgen05.mma` takes its tensor-memory addresses in `.b32` registers.
         PtxRegDecl::named(
             PtxType::B32,

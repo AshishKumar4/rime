@@ -3814,6 +3814,24 @@ pub(super) fn emit_gate_rows(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     }
 }
 
+/// Applies a pre-loaded 16-byte (`4 × b32` = `8` 16-bit elements) gate packet `gw_regs` to `8` FP32
+/// output registers `regs` (`scale · act(f32(gate))`). Shared between `emit_gate_values` and
+/// pipelined coalesced epilogues so gate math has one single source of truth.
+pub(super) fn emit_gate_apply_16bit_v4(body: &mut Vec<String>, gate: Gate, gw_regs: [&str; 4], regs: &[String]) {
+    debug_assert!(gate.dtype != ReductionIoDType::F32 && regs.len() == 8);
+    let scale = f32::from_bits(gate.scale);
+    for (pair, values) in regs.chunks(2).enumerate() {
+        for (high, reg) in values.iter().enumerate() {
+            emit_gate_element(body, gate.dtype, gw_regs[pair], high == 1);
+            emit_gate_act(body, gate.act, false);
+            if scale != 1.0 {
+                body.push(format!("mul.f32 %f_ga, %f_ga, 0f{:08X};", gate.scale));
+            }
+            body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
+        }
+    }
+}
+
 /// Gates the output's `regs` of columns from `col` on (`col_reg` a register holding it, else the immediate `col`), each by
 /// `scale · act(f32(gate))`, the gate's row at `%rd_gate_row` (`emit_gate_rows`) in `gate.dtype`, its loads under `pred`.
 pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (col_reg, col): (Option<&str>, u32), regs: &[String], pred: &str) {
@@ -3875,13 +3893,7 @@ pub(super) fn emit_gate_values(body: &mut Vec<String>, spec: &AttentionCodegenSp
             body.push(format!(
                 "{pred}ld.global.v4.b32 {{%r_gw0, %r_gw1, %r_gw2, %r_gw3}}, [%rd_gate_at + {off}];"
             ));
-            for (pair, values) in chunk.chunks(2).enumerate() {
-                for (high, reg) in values.iter().enumerate() {
-                    emit_gate_element(body, gate.dtype, &format!("%r_gw{pair}"), high == 1);
-                    scaled(body);
-                    body.push(format!("mul.f32 {reg}, {reg}, %f_ga;"));
-                }
-            }
+            emit_gate_apply_16bit_v4(body, gate, ["%r_gw0", "%r_gw1", "%r_gw2", "%r_gw3"], chunk);
         }
         return;
     }
