@@ -12,7 +12,7 @@ use rime_fusion::ir::{
 
 use crate::XlaError;
 use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region, plan_region_standalone};
-use crate::stage4_bridge::device_facts;
+use crate::stage4_bridge::{device_facts, row_major_layout};
 use crate::wire::{
     AttrValue, DeviceTarget, Dtype as WireDtype, RegionPlanRequest, RegionPlanResponse,
     TensorDesc, WireReader, WireWriter,
@@ -64,26 +64,43 @@ fn fusion_attr_to_wire(v: &AttrVal) -> AttrValue {
     }
 }
 
-fn row_major_layout(rank: usize) -> Vec<u32> {
-    (0..rank as u32).rev().collect()
+/// Selects whether [`rewrite_graph_unified`] plans candidates against XLA's reference policy
+/// (Stage 5 `librime_xla.so`) or standalone native lowering (Stage 6 `rime-pjrt`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionMode {
+    Xla,
+    Standalone,
+}
+
+/// Returns the active native HiGHS MILP oracle (`rime_highs::HighsOracle::global()`) when compiled
+/// with the `highs` feature outside Miri, or `None` (exact branch-and-bound fallback) otherwise.
+pub fn default_milp_oracle() -> Option<&'static dyn rime_algebra::milp::MilpOracle> {
+    #[cfg(all(feature = "highs", not(miri)))]
+    {
+        Some(rime_highs::HighsOracle::global())
+    }
+    #[cfg(not(all(feature = "highs", not(miri))))]
+    {
+        None
+    }
 }
 
 /// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and plans it through
-/// [`plan_region`] at those exact shapes, attributes, and hardware target, returning `Ok(Some(plan))`
-/// iff accepted, `Ok(None)` iff declined (or unsupported dtype), and propagating real planning or
-/// contract errors as `Err`.
-fn plan_replacement_for(
+/// [`plan_region`] (Stage 5 `Xla`) or [`plan_region_standalone`] (Stage 6 `Standalone`) at those
+/// exact shapes, attributes, and hardware target, returning `Ok(Some(plan))` iff accepted,
+/// `Ok(None)` iff declined (or unsupported dtype), and propagating real planning or contract
+/// errors as `Err`.
+pub fn plan_replacement_for(
     target: DeviceTarget,
     rep: &Replacement,
-    standalone: bool,
+    mode: FusionMode,
 ) -> Result<Option<RegionPlanResponse>, XlaError> {
     let Some(request) = replacement_request(target, rep) else {
         return Ok(None);
     };
-    let outcome = if standalone {
-        plan_region_standalone(&request)?
-    } else {
-        plan_region(&request)?
+    let outcome = match mode {
+        FusionMode::Standalone => plan_region_standalone(&request)?,
+        FusionMode::Xla => plan_region(&request)?,
     };
     match outcome {
         PlanOutcome::Accepted(plan) => Ok(Some(plan)),
@@ -92,10 +109,10 @@ fn plan_replacement_for(
 }
 
 pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Result<Option<RegionPlanResponse>, XlaError> {
-    plan_replacement_for(target, rep, false)
+    plan_replacement_for(target, rep, FusionMode::Xla)
 }
 
-fn replacement_request(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanRequest> {
+pub fn replacement_request(target: DeviceTarget, rep: &Replacement) -> Option<RegionPlanRequest> {
     let tensors = |slots: &[SlotShape]| {
         slots.iter().map(|s| Some(TensorDesc {
             dtype: fusion_dtype_to_wire(s.dtype)?,
@@ -123,15 +140,21 @@ pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> Resul
     Ok(plan_replacement(target, rep)?.is_some())
 }
 
-fn rewrite_graph_admitted_mode_with_tile_loops(
+/// Shared Stage 5 + Stage 6 unified fusion driver competing all `rime-fusion` template proposals
+/// against optional `extra_candidates` (`RegionKind::TileLoop`) via one MILP oracle (defaulting
+/// to [`default_milp_oracle`]), evaluating cheap `pre_check(rep)` before Stage 4 `admit_plan(rep)`.
+#[allow(clippy::too_many_arguments)]
+pub fn rewrite_graph_unified<E>(
     graph: &Graph,
     target: DeviceTarget,
     options: &RewriteOptions,
-    standalone: bool,
+    oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
     extra_candidates: &[rime_fusion::partition_milp::FusedRegionCandidate],
-    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
-) -> Result<rime_fusion::UnifiedRewritePlan, XlaError> {
-    graph.validate().map_err(XlaError::Wire)?;
+    pre_check: impl Fn(&Replacement) -> bool,
+    admit_plan: impl Fn(&Replacement) -> Result<bool, E>,
+    map_xla_err: impl Fn(XlaError) -> E,
+) -> Result<rime_fusion::UnifiedRewritePlan, E> {
+    graph.validate().map_err(|why| map_xla_err(XlaError::Wire(why)))?;
     // Unsupported CUDA SMs (e.g. sm_75, base sm_90) or drivers below a target's minimum PTX ISA
     // cleanly emit zero rewrites rather than turning plain XLA computations into errors.
     let Some(sm) = target.to_target_sm().filter(|sm| {
@@ -142,20 +165,19 @@ fn rewrite_graph_admitted_mode_with_tile_loops(
     let Ok(facts) = device_facts(sm, target.smem_per_block_optin, target.sm_count) else {
         return Ok(rime_fusion::UnifiedRewritePlan::default());
     };
-    let failure: std::cell::RefCell<Option<XlaError>> = std::cell::RefCell::new(None);
+    let failure: std::cell::RefCell<Option<E>> = std::cell::RefCell::new(None);
     let unified = rime_fusion::rewrite_graph_with_tile_loops(
         graph,
         facts,
         options,
-        None,
+        oracle,
         extra_candidates,
         |rep| {
-            if failure.borrow().is_some() {
+            if failure.borrow().is_some() || !pre_check(rep) {
                 return false;
             }
-            match plan_replacement_for(target, rep, standalone) {
-                Ok(Some(plan)) => also(rep, &plan),
-                Ok(None) => false,
+            match admit_plan(rep) {
+                Ok(ok) => ok,
                 Err(err) => {
                     *failure.borrow_mut() = Some(err);
                     false
@@ -173,22 +195,20 @@ fn rewrite_graph_admitted_mode(
     graph: &Graph,
     target: DeviceTarget,
     options: &RewriteOptions,
-    standalone: bool,
+    mode: FusionMode,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
-    Ok(rewrite_graph_admitted_mode_with_tile_loops(graph, target, options, standalone, &[], also)?.plan)
-}
-
-/// Standalone unified MILP rewrite competing ALL `rime-fusion` template proposals against Stage 6
-/// `TileLoop` candidates before committing either, returning winning templates + tile-loop IDs.
-pub fn rewrite_graph_admitted_standalone_with_tile_loops(
-    graph: &Graph,
-    target: DeviceTarget,
-    options: &RewriteOptions,
-    extra_candidates: &[rime_fusion::partition_milp::FusedRegionCandidate],
-    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
-) -> Result<rime_fusion::UnifiedRewritePlan, XlaError> {
-    rewrite_graph_admitted_mode_with_tile_loops(graph, target, options, true, extra_candidates, also)
+    Ok(rewrite_graph_unified(
+        graph,
+        target,
+        options,
+        default_milp_oracle(),
+        &[],
+        |_| true,
+        |rep| Ok(plan_replacement_for(target, rep, mode)?.is_some_and(|plan| also(rep, &plan))),
+        |err| err,
+    )?
+    .plan)
 }
 
 /// Runs `rime_fusion::rewrite_graph_with_admission` gated by BOTH [`plan_region`] AND a caller
@@ -200,7 +220,7 @@ pub fn rewrite_graph_admitted_with(
     options: &RewriteOptions,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
-    rewrite_graph_admitted_mode(graph, target, options, false, also)
+    rewrite_graph_admitted_mode(graph, target, options, FusionMode::Xla, also)
 }
 
 /// Standalone equivalent of [`rewrite_graph_admitted_with`] for `rime-pjrt`, using
@@ -211,7 +231,7 @@ pub fn rewrite_graph_admitted_standalone_with(
     options: &RewriteOptions,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
-    rewrite_graph_admitted_mode(graph, target, options, true, also)
+    rewrite_graph_admitted_mode(graph, target, options, FusionMode::Standalone, also)
 }
 
 /// Runs [`rewrite_graph_admitted_with`] accepting every [`plan_region`]-admitted composite.

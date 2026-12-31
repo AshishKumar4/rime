@@ -15,7 +15,7 @@
 //!   exact iterative branch-and-bound solver with dynamic connected-component decomposition and
 //!   disjoint clique-cover bounds takes over inside the same lazy cycle-cut loop.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use rime_algebra::milp::{MilpOptionValue, MilpOracle, MilpProblem, MilpProposal};
 use rime_facts::exact::ExactSum;
@@ -197,22 +197,28 @@ impl GraphEdges {
                 }
             }
         }
-        let mut edge_set: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut edges: Vec<(usize, usize)> = Vec::with_capacity(n_nodes.saturating_mul(2));
+        let mut out_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+        let mut indeg: Vec<u32> = vec![0; n_nodes];
+        let mut srcs: Vec<usize> = Vec::new();
         for (dst, node) in graph.nodes.iter().enumerate() {
+            srcs.clear();
             for &ov in &node.operands {
                 if let Some(Some(src)) = val_producer.get(ov.0 as usize)
                     && *src != dst
                 {
-                    edge_set.insert((*src, dst));
+                    srcs.push(*src);
                 }
             }
-        }
-        let edges: Vec<(usize, usize)> = edge_set.into_iter().collect();
-        let mut out_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-        let mut indeg: Vec<u32> = vec![0; n_nodes];
-        for &(u, v) in &edges {
-            out_adj[u].push(v);
-            indeg[v] += 1;
+            if srcs.len() > 1 {
+                srcs.sort_unstable();
+                srcs.dedup();
+            }
+            for &src in &srcs {
+                edges.push((src, dst));
+                out_adj[src].push(dst);
+                indeg[dst] += 1;
+            }
         }
         let mut q: VecDeque<usize> = (0..n_nodes).filter(|&i| indeg[i] == 0).collect();
         let mut topo_rank: Vec<usize> = vec![0; n_nodes];
@@ -236,102 +242,140 @@ impl GraphEdges {
         }
     }
 
-    /// Fast local convexity check for a single candidate node set `nodes` in `O(|interval|)`:
-    /// a subset `S` of a DAG is non-convex iff there exists a path `u -> w -> ... -> v` with
-    /// `u, v in S`, `w not in S`, and `min_rank(S) < topo_rank(w) < max_rank(S)`.
-    fn is_subset_convex(&self, nodes: &[NodeId]) -> bool {
-        if nodes.len() <= 1 {
-            return true;
+    /// Exact local self-cycle test in `O(|interval|)` respecting `external_operands` and
+    /// `breakable_edges`: returns `true` iff there exists a directed path
+    /// `u (in cover) -> w_1 -> ... -> p (in effective incoming producers of cover)` avoiding
+    /// `cover` whose every edge is non-breakable (not dropped by any candidate's
+    /// `external_operands`). Such a candidate creates a quotient cycle in EVERY valid selection
+    /// containing it and can be pruned soundly before solving.
+    fn has_unbreakable_self_cycle(
+        &self,
+        graph: &Graph,
+        cover: &[NodeId],
+        external_operands: Option<&[ValueId]>,
+        breakable_edges: &HashSet<(usize, usize)>,
+    ) -> bool {
+        if cover.is_empty() || (external_operands.is_none() && cover.len() <= 1) {
+            return false;
         }
-        let mut min_r = usize::MAX;
-        let mut max_r = 0usize;
-        for &nid in nodes {
-            let r = self.topo_rank[nid.0 as usize];
-            min_r = min_r.min(r);
-            max_r = max_r.max(r);
+        let mut in_set: HashSet<usize> = HashSet::with_capacity(cover.len());
+        let mut min_cover_rank = usize::MAX;
+        for &nid in cover {
+            let u = nid.0 as usize;
+            in_set.insert(u);
+            min_cover_rank = min_cover_rank.min(self.topo_rank[u]);
         }
-        if max_r - min_r + 1 == nodes.len() {
-            return true;
+        let mut in_prods: HashSet<usize> = HashSet::new();
+        let mut max_in_rank = 0usize;
+        if let Some(ext_ops) = external_operands {
+            for &val in ext_ops {
+                if let Some(Some(p)) = self.val_producer.get(val.0 as usize)
+                    && !in_set.contains(p)
+                {
+                    in_prods.insert(*p);
+                    max_in_rank = max_in_rank.max(self.topo_rank[*p]);
+                }
+            }
+        } else {
+            for &nid in cover {
+                for &ov in &graph.nodes[nid.0 as usize].operands {
+                    if let Some(Some(p)) = self.val_producer.get(ov.0 as usize)
+                        && !in_set.contains(p)
+                    {
+                        in_prods.insert(*p);
+                        max_in_rank = max_in_rank.max(self.topo_rank[*p]);
+                    }
+                }
+            }
         }
-        let in_set: BTreeSet<usize> = nodes.iter().map(|n| n.0 as usize).collect();
-        let mut visited: BTreeSet<usize> = BTreeSet::new();
+        if in_prods.is_empty() || max_in_rank <= min_cover_rank {
+            return false;
+        }
+        let mut visited: HashSet<usize> = HashSet::new();
         let mut queue: VecDeque<usize> = VecDeque::new();
         for &u in &in_set {
             for &w in &self.out_adj[u] {
-                if !in_set.contains(&w) && self.topo_rank[w] < max_r && visited.insert(w) {
+                if in_set.contains(&w)
+                    || self.topo_rank[w] > max_in_rank
+                    || breakable_edges.contains(&(u, w))
+                {
+                    continue;
+                }
+                if in_prods.contains(&w) {
+                    return true;
+                }
+                if visited.insert(w) {
                     queue.push_back(w);
                 }
             }
         }
         while let Some(cur) = queue.pop_front() {
             for &nxt in &self.out_adj[cur] {
-                if in_set.contains(&nxt) {
-                    return false;
+                if in_set.contains(&nxt)
+                    || self.topo_rank[nxt] > max_in_rank
+                    || breakable_edges.contains(&(cur, nxt))
+                {
+                    continue;
                 }
-                if self.topo_rank[nxt] < max_r && visited.insert(nxt) {
+                if in_prods.contains(&nxt) {
+                    return true;
+                }
+                if visited.insert(nxt) {
                     queue.push_back(nxt);
                 }
             }
         }
-        true
+        false
     }
 }
 
 /// Checks whether contracting the chosen effective variables into super-nodes preserves acyclicity
 /// of the quotient DAG of `graph`.
 ///
-/// Returns `Ok(())` if the contracted graph is strictly acyclic, or `Err((cycle_chosen_indices,
-/// cycle_singleton_in_edges))` naming the chosen super-nodes on one directed cycle together with
-/// every unselected singleton `(singleton_node_id, prev_component_original_nodes)` pair on that
-/// cycle so the caller can compute exact assignment-aware breaker variables.
-type RawCycleWitness = (Vec<usize>, Vec<(usize, BTreeSet<usize>)>);
+/// Returns `Ok(())` if the contracted graph is strictly acyclic, or `Err(cycles)` naming one or
+/// more super-node-disjoint directed cycles together with every unselected singleton
+/// `(singleton_node_id, prev_component_original_nodes)` pair on each cycle so the caller can
+/// compute exact assignment-aware breaker variables in one pass.
+type RawCycleWitness = (Vec<usize>, Vec<(usize, Vec<usize>)>);
 
 fn check_contraction_acyclic(
     ge: &GraphEdges,
     vars: &[EffectiveVar],
     chosen: &[usize],
-) -> Result<(), RawCycleWitness> {
+) -> Result<(), Vec<RawCycleWitness>> {
     if chosen.is_empty() {
         return Ok(());
     }
     // Map each original node to its quotient component ID:
     // - `0..chosen.len()` for the chosen super-nodes (component `k` corresponds to `chosen[k]`)
-    // - `chosen.len()..` for uncovered singleton original nodes.
+    // - `chosen.len()..` for uncovered singleton original nodes (`singleton_node[comp - n_super]`).
     let n_super = chosen.len();
     let mut node_comp: Vec<usize> = vec![usize::MAX; ge.n_nodes];
-    let mut comp_nodes: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_super];
     for (k, &v_idx) in chosen.iter().enumerate() {
         for &nid in &vars[v_idx].covered_nodes {
             node_comp[nid.0 as usize] = k;
-            comp_nodes[k].insert(nid.0 as usize);
         }
     }
-    let mut next_comp = n_super;
+    let mut singleton_node: Vec<usize> = Vec::with_capacity(ge.n_nodes);
     for (u, slot) in node_comp.iter_mut().enumerate() {
         if *slot == usize::MAX {
-            *slot = next_comp;
-            comp_nodes.push(BTreeSet::from([u]));
-            next_comp += 1;
+            *slot = n_super + singleton_node.len();
+            singleton_node.push(u);
         }
     }
-    let n_comp = next_comp;
+    let n_comp = n_super + singleton_node.len();
 
-    // Build deduplicated quotient adjacency list and indegrees.
-    // For any super-node carrying explicit `external_operands` (`rep.operands`), its true incoming
-    // edges are strictly from the producers of those external operands (ignoring bypassed raw-HLO
-    // inputs such as an escaping `Reshape` that `rep` no longer reads).
+    // Build deduplicated quotient adjacency list and indegrees using flat per-source sort+dedup
+    // (avoiding O(V) BTreeSet allocations and O(E log E) global edge sets on 60k+ node graphs).
     let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n_comp];
-    let mut indeg: Vec<u32> = vec![0; n_comp];
-    let mut seen_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
     for &(u, v) in &ge.edges {
         let cu = node_comp[u];
         let cv = node_comp[v];
         if cv < n_super && vars[chosen[cv]].external_operands.is_some() {
             continue;
         }
-        if cu != cv && seen_edges.insert((cu, cv)) {
+        if cu != cv {
             adj[cu].push(cv);
-            indeg[cv] += 1;
         }
     }
     for (k, &v_idx) in chosen.iter().enumerate() {
@@ -339,12 +383,21 @@ fn check_contraction_acyclic(
             for &val in ext_ops {
                 if let Some(Some(u)) = ge.val_producer.get(val.0 as usize) {
                     let cu = node_comp[*u];
-                    if cu != k && seen_edges.insert((cu, k)) {
+                    if cu != k {
                         adj[cu].push(k);
-                        indeg[k] += 1;
                     }
                 }
             }
+        }
+    }
+    let mut indeg: Vec<u32> = vec![0; n_comp];
+    for nbrs in &mut adj {
+        if nbrs.len() > 1 {
+            nbrs.sort_unstable();
+            nbrs.dedup();
+        }
+        for &cv in nbrs.iter() {
+            indeg[cv] += 1;
         }
     }
 
@@ -371,15 +424,18 @@ fn check_contraction_acyclic(
         return Ok(());
     }
 
-    // Extract one simple directed cycle from the unpeeled subgraph using iterative 3-color DFS.
-    // Every cycle in the quotient of a DAG must pass through at least one super-node (`c < n_super`).
+    // Extract all super-node-disjoint simple directed cycles found across unpeeled super-node
+    // roots using iterative 3-color DFS so independent cycles across parallel layers settle in
+    // one round instead of one cycle per MILP re-solve.
     let mut color: Vec<u8> = vec![0; n_comp]; // 0 = unvisited, 1 = on stack, 2 = done
+    let mut cut_supers: Vec<bool> = vec![false; n_super];
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut path: Vec<usize> = Vec::new();
     let mut pos_in_path: Vec<usize> = vec![usize::MAX; n_comp];
+    let mut cycles: Vec<RawCycleWitness> = Vec::new();
 
     for start in 0..n_super {
-        if peeled[start] || color[start] != 0 {
+        if peeled[start] || color[start] != 0 || cut_supers[start] {
             continue;
         }
         color[start] = 1;
@@ -389,29 +445,48 @@ fn check_contraction_acyclic(
         stack.clear();
         stack.push((start, 0));
 
-        while let Some((u, edge_i)) = stack.pop() {
+        'dfs: while let Some((u, edge_i)) = stack.pop() {
             if edge_i < adj[u].len() {
                 stack.push((u, edge_i + 1));
                 let w = adj[u][edge_i];
-                if peeled[w] {
+                if peeled[w] || (w < n_super && cut_supers[w]) {
                     continue;
                 }
                 if color[w] == 1 {
                     let cyc_start = pos_in_path[w];
                     let cyc_comps = &path[cyc_start..];
                     let len = cyc_comps.len();
-                    let mut cyc_vars: BTreeSet<usize> = BTreeSet::new();
-                    let mut singleton_edges: Vec<(usize, BTreeSet<usize>)> = Vec::new();
+                    let mut cyc_vars: Vec<usize> = Vec::new();
+                    let mut singleton_edges: Vec<(usize, Vec<usize>)> = Vec::new();
                     for (ci, &comp) in cyc_comps.iter().enumerate() {
                         if comp < n_super {
-                            cyc_vars.insert(chosen[comp]);
-                        } else if let Some(&u_nid) = comp_nodes[comp].iter().next() {
+                            cut_supers[comp] = true;
+                            cyc_vars.push(chosen[comp]);
+                        } else {
+                            let u_nid = singleton_node[comp - n_super];
                             let prev_comp = cyc_comps[(ci + len - 1) % len];
-                            singleton_edges.push((u_nid, comp_nodes[prev_comp].clone()));
+                            let prev_nodes = if prev_comp < n_super {
+                                vars[chosen[prev_comp]]
+                                    .covered_nodes
+                                    .iter()
+                                    .map(|n| n.0 as usize)
+                                    .collect()
+                            } else {
+                                vec![singleton_node[prev_comp - n_super]]
+                            };
+                            singleton_edges.push((u_nid, prev_nodes));
                         }
                     }
+                    cyc_vars.sort_unstable();
+                    cyc_vars.dedup();
                     debug_assert!(!cyc_vars.is_empty());
-                    return Err((cyc_vars.into_iter().collect(), singleton_edges));
+                    cycles.push((cyc_vars, singleton_edges));
+                    for &p in &path {
+                        color[p] = 2;
+                        pos_in_path[p] = usize::MAX;
+                    }
+                    path.clear();
+                    break 'dfs;
                 }
                 if color[w] == 0 {
                     color[w] = 1;
@@ -427,17 +502,73 @@ fn check_contraction_acyclic(
         }
     }
 
+    if !cycles.is_empty() {
+        return Err(cycles);
+    }
+
     // Defensive fallback if an unpeeled cycle somehow evaded super-node roots: cut the whole chosen set.
     let mut fallback: Vec<usize> = chosen.to_vec();
     fallback.sort_unstable();
     fallback.dedup();
-    Err((fallback, Vec::new()))
+    Err(vec![(fallback, Vec::new())])
+}
+
+/// Computes the exact set of raw directed edges `(src, dst)` dropped by at least one valid
+/// candidate's `external_operands` (i.e. candidate covers `dst`, omits `src`, and has no value in
+/// `external_operands` produced by `src`), together with per-node lists of candidates capable of
+/// dropping an incoming edge into that node.
+fn compute_breakable_edges(
+    graph: &Graph,
+    ge: &GraphEdges,
+    candidates: &[FusedRegionCandidate],
+    valid_covers: &[Option<Vec<NodeId>>],
+) -> (HashSet<(usize, usize)>, HashMap<usize, Vec<usize>>) {
+    let mut breakable: HashSet<(usize, usize)> = HashSet::new();
+    let mut node_droppers: HashMap<usize, Vec<usize>> = HashMap::new();
+    for (c_idx, (cand, cover_opt)) in candidates.iter().zip(valid_covers).enumerate() {
+        let (Some(ext_ops), Some(cover)) = (&cand.external_operands, cover_opt) else {
+            continue;
+        };
+        let mut ext_prods: HashSet<usize> = HashSet::with_capacity(ext_ops.len());
+        for &val in ext_ops {
+            if let Some(Some(p)) = ge.val_producer.get(val.0 as usize) {
+                ext_prods.insert(*p);
+            }
+        }
+        for &dst_nid in cover {
+            let dst = dst_nid.0 as usize;
+            let mut drops_into_dst = false;
+            for &ov in &graph.nodes[dst].operands {
+                if let Some(Some(src)) = ge.val_producer.get(ov.0 as usize)
+                    && cover.binary_search(&NodeId(*src as u32)).is_err()
+                    && !ext_prods.contains(src)
+                {
+                    breakable.insert((*src, dst));
+                    drops_into_dst = true;
+                }
+            }
+            if drops_into_dst {
+                node_droppers.entry(dst).or_default().push(c_idx);
+            }
+        }
+    }
+    (breakable, node_droppers)
 }
 
 /// Checks whether contracting each candidate inside `group_covers` individually AND jointly is
-/// pairwise node-disjoint and (when no external-operand cycle breakers exist) locally convex.
-fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegionCandidate]) -> Vec<EffectiveVar> {
-    let any_ext_ops = candidates.iter().any(|c| c.external_operands.is_some());
+/// pairwise node-disjoint and free of unbreakable local self-cycles.
+fn build_effective_vars(
+    graph: &Graph,
+    ge: &GraphEdges,
+    candidates: &[FusedRegionCandidate],
+) -> (Vec<EffectiveVar>, HashMap<usize, Vec<usize>>) {
+    let valid_covers: Vec<Option<Vec<NodeId>>> = candidates
+        .iter()
+        .map(|cand| candidate_node_cover(graph, ge, cand))
+        .collect();
+    let (breakable_edges, node_cand_droppers) =
+        compute_breakable_edges(graph, ge, candidates, &valid_covers);
+
     let mut grouped: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
     let mut ungrouped: Vec<usize> = Vec::new();
     for (idx, cand) in candidates.iter().enumerate() {
@@ -451,26 +582,26 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
     let mut vars: Vec<EffectiveVar> = Vec::new();
 
     for idx in ungrouped {
-        let Some(cover) = candidate_node_cover(graph, ge, &candidates[idx]) else {
+        let Some(cover) = valid_covers[idx].as_ref() else {
             continue;
         };
+        if ge.has_unbreakable_self_cycle(
+            graph,
+            cover,
+            candidates[idx].external_operands.as_deref(),
+            &breakable_edges,
+        ) {
+            continue;
+        }
         let mut exact_weight = ExactSum::new();
         exact_weight.add(candidates[idx].saved_seconds);
-        let ev = EffectiveVar {
+        vars.push(EffectiveVar {
             candidate_indices: vec![idx],
-            covered_nodes: cover,
+            covered_nodes: cover.clone(),
             external_operands: candidates[idx].external_operands.clone(),
             exact_weight,
             saved_seconds: exact_weight.finish(),
-        };
-        // When no candidate carries `external_operands`, quotient cycles are monotone under adding
-        // variables, so non-convex singletons can be pruned immediately in O(|interval|). When any
-        // candidate carries `external_operands`, defer single-var cycle handling to the exact
-        // assignment-aware cut loop so a breaker variable covering a cycle singleton can make the
-        // combination acyclic.
-        if any_ext_ops || ge.is_subset_convex(&ev.covered_nodes) {
-            vars.push(ev);
-        }
+        });
     }
 
     for (_, members) in grouped {
@@ -479,11 +610,20 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         let mut member_vars: Vec<EffectiveVar> = Vec::with_capacity(members.len());
         let mut valid = true;
         for &idx in &members {
-            let Some(cover) = candidate_node_cover(graph, ge, &candidates[idx]) else {
+            let Some(cover) = valid_covers[idx].as_ref() else {
                 valid = false;
                 break;
             };
-            for &nid in &cover {
+            if ge.has_unbreakable_self_cycle(
+                graph,
+                cover,
+                candidates[idx].external_operands.as_deref(),
+                &breakable_edges,
+            ) {
+                valid = false;
+                break;
+            }
+            for &nid in cover {
                 if !combined_nodes.insert(nid.0) {
                     // Two members of the same atomic group overlap on a node -> infeasible group.
                     valid = false;
@@ -498,7 +638,7 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
             total_exact.add(candidates[idx].saved_seconds);
             member_vars.push(EffectiveVar {
                 candidate_indices: vec![idx],
-                covered_nodes: cover,
+                covered_nodes: cover.clone(),
                 external_operands: candidates[idx].external_operands.clone(),
                 exact_weight: m_exact,
                 saved_seconds: m_exact.finish(),
@@ -508,15 +648,10 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         if !valid || !total_saved.is_finite() || total_saved <= 0.0 || member_vars.is_empty() {
             continue;
         }
-        if !any_ext_ops {
-            if !member_vars.iter().all(|mv| ge.is_subset_convex(&mv.covered_nodes)) {
+        if breakable_edges.is_empty() && member_vars.len() > 1 {
+            let all_members: Vec<usize> = (0..member_vars.len()).collect();
+            if check_contraction_acyclic(ge, &member_vars, &all_members).is_err() {
                 continue;
-            }
-            if member_vars.len() > 1 {
-                let all_members: Vec<usize> = (0..member_vars.len()).collect();
-                if check_contraction_acyclic(ge, &member_vars, &all_members).is_err() {
-                    continue;
-                }
             }
         }
         vars.push(EffectiveVar {
@@ -528,102 +663,159 @@ fn build_effective_vars(graph: &Graph, ge: &GraphEdges, candidates: &[FusedRegio
         });
     }
 
-    vars
+    // Map per-node edge-dropping candidates to surviving effective variable indices so lazy cut
+    // breaker discovery touches only the tiny subset of vars that actually drop incoming edges.
+    let mut cand_to_var: HashMap<usize, usize> = HashMap::with_capacity(vars.len());
+    for (v_idx, ev) in vars.iter().enumerate() {
+        for &c_idx in &ev.candidate_indices {
+            cand_to_var.insert(c_idx, v_idx);
+        }
+    }
+    let mut node_var_droppers: HashMap<usize, Vec<usize>> = HashMap::with_capacity(node_cand_droppers.len());
+    for (dst, c_idxs) in node_cand_droppers {
+        let mut vs: Vec<usize> = c_idxs
+            .into_iter()
+            .filter_map(|c_idx| cand_to_var.get(&c_idx).copied())
+            .collect();
+        if !vs.is_empty() {
+            vs.sort_unstable();
+            vs.dedup();
+            node_var_droppers.insert(dst, vs);
+        }
+    }
+
+    (vars, node_var_droppers)
 }
 
 /// Checks acyclicity of the actual candidate-level regions (expanding atomic groups into their
-/// individual member regions) and returns an exact assignment-aware [`CycleCut`] whenever a cycle
-/// is found (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
+/// individual member regions) and returns one or more exact assignment-aware [`CycleCut`]s
+/// whenever cycles are found (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
 fn check_selected_candidates_acyclic(
     ge: &GraphEdges,
     candidates: &[FusedRegionCandidate],
     vars: &[EffectiveVar],
+    node_var_droppers: &HashMap<usize, Vec<usize>>,
     chosen_vars: &[usize],
-) -> Result<(), CycleCut> {
+) -> Result<(), Vec<CycleCut>> {
     if chosen_vars.is_empty() {
         return Ok(());
     }
-    let mut expanded: Vec<EffectiveVar> = Vec::new();
-    let mut member_to_var: Vec<usize> = Vec::new();
+    let mut expanded: Vec<EffectiveVar> = Vec::with_capacity(chosen_vars.len());
+    let mut member_to_var: Vec<usize> = Vec::with_capacity(chosen_vars.len());
     for &v_idx in chosen_vars {
-        for &c_idx in &vars[v_idx].candidate_indices {
-            let cand = &candidates[c_idx];
-            let mut set: BTreeSet<u32> = BTreeSet::new();
-            for &nid in cand.nodes.iter().chain(&cand.dead_views) {
-                set.insert(nid.0);
-            }
-            let mut m_exact = ExactSum::new();
-            m_exact.add(cand.saved_seconds);
+        if vars[v_idx].candidate_indices.len() == 1 {
+            let ev = &vars[v_idx];
             expanded.push(EffectiveVar {
-                candidate_indices: vec![c_idx],
-                covered_nodes: set.into_iter().map(NodeId).collect(),
-                external_operands: cand.external_operands.clone(),
-                exact_weight: m_exact,
-                saved_seconds: cand.saved_seconds,
+                candidate_indices: ev.candidate_indices.clone(),
+                covered_nodes: ev.covered_nodes.clone(),
+                external_operands: ev.external_operands.clone(),
+                exact_weight: ev.exact_weight,
+                saved_seconds: ev.saved_seconds,
             });
             member_to_var.push(v_idx);
+        } else {
+            for &c_idx in &vars[v_idx].candidate_indices {
+                let cand = &candidates[c_idx];
+                let mut set: BTreeSet<u32> = BTreeSet::new();
+                for &nid in cand.nodes.iter().chain(&cand.dead_views) {
+                    set.insert(nid.0);
+                }
+                let mut m_exact = ExactSum::new();
+                m_exact.add(cand.saved_seconds);
+                expanded.push(EffectiveVar {
+                    candidate_indices: vec![c_idx],
+                    covered_nodes: set.into_iter().map(NodeId).collect(),
+                    external_operands: cand.external_operands.clone(),
+                    exact_weight: m_exact,
+                    saved_seconds: cand.saved_seconds,
+                });
+                member_to_var.push(v_idx);
+            }
         }
     }
     let all_idx: Vec<usize> = (0..expanded.len()).collect();
     match check_contraction_acyclic(ge, &expanded, &all_idx) {
         Ok(()) => Ok(()),
-        Err((cyc_members, singleton_edges)) => {
-            let pos_set: BTreeSet<usize> = cyc_members.into_iter().map(|m| member_to_var[m]).collect();
-            let mut pos_nodes: BTreeSet<NodeId> = BTreeSet::new();
-            for &v_idx in &pos_set {
-                pos_nodes.extend(vars[v_idx].covered_nodes.iter().copied());
-            }
-            // Any unselected variable `w` (node-disjoint from `pos`) that covers an unselected
-            // cycle singleton `u_nid` via a member whose `external_operands` drops the incoming
-            // edge from `prev_nodes` can break this cycle if selected -> include `w` in `neg`!
-            let mut neg_set: BTreeSet<usize> = BTreeSet::new();
-            for (u_nid, prev_nodes) in &singleton_edges {
-                let u_node = NodeId(*u_nid as u32);
-                for (w_idx, ev) in vars.iter().enumerate() {
-                    if pos_set.contains(&w_idx)
-                        || ev.covered_nodes.binary_search(&u_node).is_err()
-                        || ev.covered_nodes.iter().any(|n| pos_nodes.contains(n))
-                    {
+        Err(raw_cycles) => {
+            let mut cuts: Vec<CycleCut> = Vec::with_capacity(raw_cycles.len());
+            for (cyc_members, singleton_edges) in raw_cycles {
+                let mut pos: Vec<usize> = cyc_members.into_iter().map(|m| member_to_var[m]).collect();
+                pos.sort_unstable();
+                pos.dedup();
+                let mut pos_nodes: HashSet<NodeId> = HashSet::new();
+                for &v_idx in &pos {
+                    pos_nodes.extend(vars[v_idx].covered_nodes.iter().copied());
+                }
+                // Any unselected edge-dropping variable `w` (node-disjoint from `pos`) that covers
+                // an unselected cycle singleton `u_nid` via a member crossing `prev_nodes -> u_nid`
+                // externally and omitting every external predecessor in `prev_nodes` from
+                // `external_operands` can break this cycle if selected -> include `w` in `neg`.
+                let mut neg_set: BTreeSet<usize> = BTreeSet::new();
+                for (u_nid, prev_nodes) in &singleton_edges {
+                    let Some(droppers) = node_var_droppers.get(u_nid) else {
                         continue;
-                    }
-                    let breaks_edge = ev.candidate_indices.iter().any(|&c_idx| {
-                        let cand = &candidates[c_idx];
-                        let covers_u = cand.nodes.contains(&u_node) || cand.dead_views.contains(&u_node);
-                        if !covers_u {
-                            return false;
+                    };
+                    let u_node = NodeId(*u_nid as u32);
+                    for &w_idx in droppers {
+                        if pos.binary_search(&w_idx).is_ok()
+                            || vars[w_idx].covered_nodes.iter().any(|n| pos_nodes.contains(n))
+                        {
+                            continue;
                         }
-                        let Some(ext_ops) = &cand.external_operands else {
-                            return false;
-                        };
-                        !ext_ops.iter().any(|val| {
-                            ge.val_producer
-                                .get(val.0 as usize)
-                                .and_then(|p| *p)
-                                .is_some_and(|p| prev_nodes.contains(&p))
-                        })
-                    });
-                    if breaks_edge {
-                        neg_set.insert(w_idx);
+                        let breaks_edge = vars[w_idx].candidate_indices.iter().any(|&c_idx| {
+                            let cand = &candidates[c_idx];
+                            let covers = |nid: NodeId| {
+                                cand.nodes.contains(&nid) || cand.dead_views.contains(&nid)
+                            };
+                            if !covers(u_node) {
+                                return false;
+                            }
+                            let Some(ext_ops) = &cand.external_operands else {
+                                return false;
+                            };
+                            // Require at least one predecessor in `prev_nodes` outside `cand` so
+                            // absorbing an internal edge `u1 -> u2` is never mistaken for breaking it.
+                            let has_external_prev =
+                                prev_nodes.iter().any(|&p| !covers(NodeId(p as u32)));
+                            if !has_external_prev {
+                                return false;
+                            }
+                            !ext_ops.iter().any(|val| {
+                                ge.val_producer
+                                    .get(val.0 as usize)
+                                    .and_then(|p| *p)
+                                    .is_some_and(|p| {
+                                        !covers(NodeId(p as u32)) && prev_nodes.contains(&p)
+                                    })
+                            })
+                        });
+                        if breaks_edge {
+                            neg_set.insert(w_idx);
+                        }
                     }
                 }
+                cuts.push(CycleCut {
+                    pos,
+                    neg: neg_set.into_iter().collect(),
+                });
             }
-            Err(CycleCut {
-                pos: pos_set.into_iter().collect(),
-                neg: neg_set.into_iter().collect(),
-            })
+            cuts.sort();
+            cuts.dedup();
+            Err(cuts)
         }
     }
 }
 
-/// Builds the sparse CSR Weighted Set Packing MILP plus any accumulated assignment-aware lazy
-/// cycle cuts (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
+/// Builds the sparse CSR Weighted Set Packing MILP over local indices `0..comp_vars.len()` plus
+/// any accumulated assignment-aware lazy cycle cuts (`sum_{v in pos} x_v - sum_{w in neg} x_w <= |pos| - 1`).
 fn build_milp_problem(
     vars: &[EffectiveVar],
+    comp_vars: &[usize],
     node_conflicts: &[Vec<usize>],
     cuts: &[CycleCut],
 ) -> MilpProblem {
-    let width = vars.len();
-    let cost_vec: Vec<f64> = vars.iter().map(|v| -v.saved_seconds).collect();
+    let width = comp_vars.len();
+    let cost_vec: Vec<f64> = comp_vars.iter().map(|&gv| -vars[gv].saved_seconds).collect();
     let total_rows = node_conflicts.len() + cuts.len();
     let mut row_data: Vec<f64> = Vec::new();
     let mut row_indices: Vec<i32> = Vec::new();
@@ -713,48 +905,64 @@ fn verify_oracle_proposal(
     Some(chosen)
 }
 
-/// Splits `active` vertices into connected components over `conflict_adj` and `cuts`.
+/// Splits `active` vertices into connected components over `conflict_adj` and `cuts` in linear
+/// `O(|active| + sum deg + sum |cut|)` time using flat boolean arrays and bipartite var<->cut
+/// adjacency (avoiding quadratic `O(|cut|^2)` cliques and `BTreeSet` / `HashMap` churn).
 fn split_active_components(
     active: &[usize],
     cuts: &[ActiveCut],
-    conflict_adj: &[BTreeSet<usize>],
+    conflict_adj: &[Vec<usize>],
+    n: usize,
 ) -> Vec<ActiveSubproblem> {
     if active.len() <= 1 {
         return vec![(active.to_vec(), cuts.to_vec())];
     }
-    let active_set: BTreeSet<usize> = active.iter().copied().collect();
-    let mut local_cut_adj: HashMap<usize, Vec<usize>> = HashMap::new();
-    for cut in cuts {
-        let all_in_cut: Vec<usize> = cut.pos.iter().chain(&cut.neg).copied().collect();
-        for &u in &all_in_cut {
-            let entry = local_cut_adj.entry(u).or_default();
-            for &v in &all_in_cut {
-                if u != v {
-                    entry.push(v);
+    let mut in_active = vec![false; n];
+    for &v in active {
+        in_active[v] = true;
+    }
+    let var_to_cuts: Vec<Vec<usize>> = if cuts.is_empty() {
+        Vec::new()
+    } else {
+        let mut map = vec![Vec::new(); n];
+        for (ci, cut) in cuts.iter().enumerate() {
+            for &u in cut.pos.iter().chain(&cut.neg) {
+                if in_active[u] {
+                    map[u].push(ci);
                 }
             }
         }
-    }
-    let mut visited: BTreeSet<usize> = BTreeSet::new();
+        map
+    };
+    let mut visited = vec![false; n];
+    let mut cut_visited = vec![false; cuts.len()];
     let mut comps: Vec<Vec<usize>> = Vec::new();
+    let mut q: VecDeque<usize> = VecDeque::new();
     for &start in active {
-        if !visited.insert(start) {
+        if visited[start] {
             continue;
         }
+        visited[start] = true;
         let mut comp = Vec::new();
-        let mut q = VecDeque::new();
         q.push_back(start);
         while let Some(u) = q.pop_front() {
             comp.push(u);
             for &nb in &conflict_adj[u] {
-                if active_set.contains(&nb) && visited.insert(nb) {
+                if in_active[nb] && !visited[nb] {
+                    visited[nb] = true;
                     q.push_back(nb);
                 }
             }
-            if let Some(cnbs) = local_cut_adj.get(&u) {
-                for &nb in cnbs {
-                    if active_set.contains(&nb) && visited.insert(nb) {
-                        q.push_back(nb);
+            if !var_to_cuts.is_empty() {
+                for &ci in &var_to_cuts[u] {
+                    if !cut_visited[ci] {
+                        cut_visited[ci] = true;
+                        for &nb in cuts[ci].pos.iter().chain(&cuts[ci].neg) {
+                            if in_active[nb] && !visited[nb] {
+                                visited[nb] = true;
+                                q.push_back(nb);
+                            }
+                        }
                     }
                 }
             }
@@ -764,18 +972,19 @@ fn split_active_components(
     if comps.len() <= 1 {
         return vec![(active.to_vec(), cuts.to_vec())];
     }
-    let mut comp_of: HashMap<usize, usize> = HashMap::with_capacity(active.len());
+    let mut comp_of = vec![usize::MAX; n];
     for (ci, comp) in comps.iter().enumerate() {
         for &v in comp {
-            comp_of.insert(v, ci);
+            comp_of[v] = ci;
         }
     }
     let mut comp_cuts: Vec<Vec<ActiveCut>> = vec![Vec::new(); comps.len()];
     for cut in cuts {
-        if let Some(&v0) = cut.pos.first().or_else(|| cut.neg.first())
-            && let Some(&ci) = comp_of.get(&v0)
-        {
-            comp_cuts[ci].push(cut.clone());
+        if let Some(&v0) = cut.pos.first().or_else(|| cut.neg.first()) {
+            let ci = comp_of[v0];
+            if ci != usize::MAX {
+                comp_cuts[ci].push(cut.clone());
+            }
         }
     }
     comps.into_iter().zip(comp_cuts).collect()
@@ -793,12 +1002,37 @@ fn greedy_and_clique_bound(
     active: &[usize],
     cuts: &[ActiveCut],
     vars: &[EffectiveVar],
-    conflict_adj: &[BTreeSet<usize>],
+    comp_vars: &[usize],
+    conflict_adj: &[Vec<usize>],
+    n: usize,
 ) -> GreedyBound {
     let mut ordered: Vec<usize> = active.to_vec();
     ordered.sort_by(|&a, &b| {
-        exact_cmp(&vars[b].exact_weight, &vars[a].exact_weight).then_with(|| a.cmp(&b))
+        exact_cmp(&vars[comp_vars[b]].exact_weight, &vars[comp_vars[a]].exact_weight)
+            .then_with(|| a.cmp(&b))
     });
+
+    // Fast path for a pure conflict clique with no cuts: max-weight single vertex is provably exact.
+    if cuts.is_empty() && ordered.len() >= 2 {
+        let mut in_active = vec![false; n];
+        for &v in &ordered {
+            in_active[v] = true;
+        }
+        let target_deg = ordered.len() - 1;
+        let is_clique = ordered.iter().all(|&u| {
+            conflict_adj[u].len() >= target_deg
+                && conflict_adj[u].iter().filter(|&&nb| in_active[nb]).count() == target_deg
+        });
+        if is_clique {
+            let best = ordered[0];
+            let w = vars[comp_vars[best]].exact_weight;
+            return GreedyBound {
+                incumbent: Some((w, vec![best])),
+                ub: w,
+                exact_match: true,
+            };
+        }
+    }
 
     // Disjoint clique cover (greedy first-fit in exact descending weight order): each clique's
     // first element is its exact maximum weight, and at most one vertex from each clique can be
@@ -806,13 +1040,14 @@ fn greedy_and_clique_bound(
     let mut cliques: Vec<Vec<usize>> = Vec::new();
     let mut ub = ExactSum::new();
     for &v in &ordered {
+        let adj_v = &conflict_adj[v];
         if let Some(clq) = cliques
             .iter_mut()
-            .find(|c| c.iter().all(|&u| conflict_adj[u].contains(&v)))
+            .find(|c| c.iter().all(|&u| adj_v.binary_search(&u).is_ok()))
         {
             clq.push(v);
         } else {
-            ub.merge(&vars[v].exact_weight);
+            ub.merge(&vars[comp_vars[v]].exact_weight);
             cliques.push(vec![v]);
         }
     }
@@ -826,26 +1061,40 @@ fn greedy_and_clique_bound(
     }
 
     // Greedy feasible incumbent in exact descending weight order respecting conflicts and cuts.
+    let var_pos_cuts: Vec<Vec<usize>> = if cuts.is_empty() {
+        Vec::new()
+    } else {
+        let mut map = vec![Vec::new(); n];
+        for (ci, cut) in cuts.iter().enumerate() {
+            for &u in &cut.pos {
+                map[u].push(ci);
+            }
+        }
+        map
+    };
+    let mut blocked = vec![false; n];
     let mut sel: Vec<usize> = Vec::new();
-    let mut sel_set: BTreeSet<usize> = BTreeSet::new();
     let mut val = ExactSum::new();
     let mut cut_counts = vec![0isize; cuts.len()];
     for &v in &ordered {
-        if sel_set.iter().any(|&u| conflict_adj[u].contains(&v)) {
+        if blocked[v] {
             continue;
         }
-        let cuts_ok = cuts
-            .iter()
-            .enumerate()
-            .all(|(ci, cut)| !cut.pos.contains(&v) || cut_counts[ci] < cut.rhs);
-        if !cuts_ok {
+        if !var_pos_cuts.is_empty()
+            && var_pos_cuts[v]
+                .iter()
+                .any(|&ci| cut_counts[ci] >= cuts[ci].rhs)
+        {
             continue;
         }
         sel.push(v);
-        sel_set.insert(v);
-        val.merge(&vars[v].exact_weight);
-        for (ci, cut) in cuts.iter().enumerate() {
-            if cut.pos.contains(&v) {
+        blocked[v] = true;
+        for &nb in &conflict_adj[v] {
+            blocked[nb] = true;
+        }
+        val.merge(&vars[comp_vars[v]].exact_weight);
+        if !var_pos_cuts.is_empty() {
+            for &ci in &var_pos_cuts[v] {
                 cut_counts[ci] += 1;
             }
         }
@@ -867,13 +1116,17 @@ fn propagate_assignment(
     cuts: &[ActiveCut],
     included: Option<usize>,
     excluded_seed: &[usize],
-    conflict_adj: &[BTreeSet<usize>],
+    conflict_adj: &[Vec<usize>],
+    n: usize,
 ) -> Option<ActiveSubproblem> {
-    let mut removed: BTreeSet<usize> = excluded_seed.iter().copied().collect();
+    let mut removed = vec![false; n];
+    for &u in excluded_seed {
+        removed[u] = true;
+    }
     if let Some(v) = included {
-        removed.insert(v);
+        removed[v] = true;
         for &nb in &conflict_adj[v] {
-            removed.insert(nb);
+            removed[nb] = true;
         }
     }
     let mut cur_cuts: Vec<ActiveCut> = Vec::with_capacity(cuts.len());
@@ -886,14 +1139,14 @@ fn propagate_assignment(
         for &u in &cut.pos {
             if Some(u) == included {
                 new_rhs -= 1;
-            } else if !removed.contains(&u) {
+            } else if !removed[u] {
                 rem_pos.push(u);
             }
         }
         for &w in &cut.neg {
             if Some(w) == included {
                 new_rhs += 1;
-            } else if !removed.contains(&w) {
+            } else if !removed[w] {
                 rem_neg.push(w);
             }
         }
@@ -913,7 +1166,8 @@ fn propagate_assignment(
     while !newly_excluded.is_empty() {
         let mut progressed = false;
         for u in std::mem::take(&mut newly_excluded) {
-            if removed.insert(u) {
+            if !removed[u] {
+                removed[u] = true;
                 progressed = true;
             }
         }
@@ -922,8 +1176,8 @@ fn propagate_assignment(
         }
         let mut next_cuts = Vec::with_capacity(cur_cuts.len());
         for cut in cur_cuts {
-            let rem_pos: Vec<usize> = cut.pos.into_iter().filter(|u| !removed.contains(u)).collect();
-            let rem_neg: Vec<usize> = cut.neg.into_iter().filter(|w| !removed.contains(w)).collect();
+            let rem_pos: Vec<usize> = cut.pos.into_iter().filter(|&u| !removed[u]).collect();
+            let rem_neg: Vec<usize> = cut.neg.into_iter().filter(|&w| !removed[w]).collect();
             if -(rem_neg.len() as isize) > cut.rhs {
                 return None;
             }
@@ -942,7 +1196,7 @@ fn propagate_assignment(
     let next_active: Vec<usize> = active
         .iter()
         .copied()
-        .filter(|v| !removed.contains(v))
+        .filter(|&v| !removed[v])
         .collect();
     Some((next_active, cur_cuts))
 }
@@ -956,6 +1210,7 @@ fn propagate_assignment(
 ///    `sum w_v x'_v <= sum w_v x_v` for every feasible `x' in {0, 1}^n` with zero rounding drift.
 fn certify_lp_complementary_slackness(
     vars: &[EffectiveVar],
+    comp_vars: &[usize],
     node_conflicts: &[Vec<usize>],
     cuts: &[CycleCut],
     chosen: &[usize],
@@ -965,11 +1220,12 @@ fn certify_lp_complementary_slackness(
     if row_duals.len() != total_rows {
         return false;
     }
-    let mut is_chosen = vec![false; vars.len()];
+    let width = comp_vars.len();
+    let mut is_chosen = vec![false; width];
     for &v in chosen {
         is_chosen[v] = true;
     }
-    let mut dual_sum = vec![ExactSum::new(); vars.len()];
+    let mut dual_sum = vec![ExactSum::new(); width];
     for (r_idx, &raw_y) in row_duals.iter().enumerate() {
         if !raw_y.is_finite() {
             return false;
@@ -1002,7 +1258,8 @@ fn certify_lp_complementary_slackness(
             }
         }
     }
-    for (v, ev) in vars.iter().enumerate() {
+    for (v, &gv) in comp_vars.iter().enumerate() {
+        let ev = &vars[gv];
         if is_chosen[v] {
             if !ev.exact_weight.at_least(&dual_sum[v]) {
                 return false;
@@ -1014,29 +1271,37 @@ fn certify_lp_complementary_slackness(
     true
 }
 
-/// Exact iterative Weighted Set Packing + assignment-aware linear cut solver with dynamic
-/// connected-component decomposition, Kulisch `ExactSum` disjoint clique-cover bounds, and unit
-/// propagation (zero recursion, zero node cap, zero rounding or epsilon loss).
+/// Exact iterative Weighted Set Packing + assignment-aware linear cut solver on one local
+/// connected component (`0..comp_vars.len()`) with dynamic connected-component decomposition,
+/// Kulisch `ExactSum` disjoint clique-cover bounds, and unit propagation (zero recursion, zero
+/// node cap, zero rounding or epsilon loss).
 fn solve_exact_bnb(
     candidates: &[FusedRegionCandidate],
     vars: &[EffectiveVar],
+    comp_vars: &[usize],
     node_conflicts: &[Vec<usize>],
     cuts: &[CycleCut],
     seed: Option<(ExactSum, Vec<usize>)>,
 ) -> (ExactSum, Vec<usize>) {
-    let n = vars.len();
+    let n = comp_vars.len();
     if n == 0 {
         return (ExactSum::new(), Vec::new());
     }
 
-    let mut conflict_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut conflict_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for group in node_conflicts {
         for &u in group {
             for &v in group {
                 if u != v {
-                    conflict_adj[u].insert(v);
+                    conflict_adj[u].push(v);
                 }
             }
+        }
+    }
+    for nbrs in &mut conflict_adj {
+        if nbrs.len() > 1 {
+            nbrs.sort_unstable();
+            nbrs.dedup();
         }
     }
 
@@ -1055,7 +1320,7 @@ fn solve_exact_bnb(
     }
     let all_vars: Vec<usize> = (0..n).collect();
     let Some((root_active, root_cuts)) =
-        propagate_assignment(&all_vars, &initial_cuts, None, &initial_forbidden, &conflict_adj)
+        propagate_assignment(&all_vars, &initial_cuts, None, &initial_forbidden, &conflict_adj, n)
     else {
         return seed.unwrap_or_else(|| (ExactSum::new(), Vec::new()));
     };
@@ -1119,7 +1384,7 @@ fn solve_exact_bnb(
                         isize::from(c.pos.contains(&v)) - isize::from(c.neg.contains(&v)) <= c.rhs
                     });
                     if ok_one {
-                        results.push(Some((vars[v].exact_weight, vec![v])));
+                        results.push(Some((vars[comp_vars[v]].exact_weight, vec![v])));
                     } else if cuts.iter().all(|c| c.rhs >= 0) {
                         results.push(Some((ExactSum::new(), Vec::new())));
                     } else {
@@ -1127,7 +1392,7 @@ fn solve_exact_bnb(
                     }
                     continue;
                 }
-                let comps = split_active_components(&active, &cuts, &conflict_adj);
+                let comps = split_active_components(&active, &cuts, &conflict_adj, n);
                 if comps.len() > 1 {
                     frames.push(Frame::SumComponents { count: comps.len() });
                     for (ca, cc) in comps.into_iter().rev() {
@@ -1140,7 +1405,7 @@ fn solve_exact_bnb(
                     continue;
                 }
 
-                let gb = greedy_and_clique_bound(&active, &cuts, vars, &conflict_adj);
+                let gb = greedy_and_clique_bound(&active, &cuts, vars, comp_vars, &conflict_adj, n);
                 if gb.exact_match {
                     results.push(gb.incumbent);
                     continue;
@@ -1158,33 +1423,46 @@ fn solve_exact_bnb(
                     (None, None) => None,
                 };
 
-                let active_set: BTreeSet<usize> = active.iter().copied().collect();
+                // Precompute active degree once in O(|active| + sum deg + sum |cut|) instead of
+                // recomputing inside the `max_by` comparator.
+                let mut in_active = vec![false; n];
+                for &u in &active {
+                    in_active[u] = true;
+                }
+                let mut deg = vec![0usize; n];
+                for &u in &active {
+                    deg[u] = conflict_adj[u].iter().filter(|&&nb| in_active[nb]).count();
+                }
+                for cut in &cuts {
+                    for &u in cut.pos.iter().chain(&cut.neg) {
+                        if in_active[u] {
+                            deg[u] += 1;
+                        }
+                    }
+                }
                 let pivot = *active
                     .iter()
                     .max_by(|&&a, &&b| {
-                        let deg = |u: usize| {
-                            let cdeg = conflict_adj[u]
-                                .iter()
-                                .filter(|nb| active_set.contains(nb))
-                                .count();
-                            let kdeg = cuts
-                                .iter()
-                                .filter(|c| c.pos.contains(&u) || c.neg.contains(&u))
-                                .count();
-                            cdeg + kdeg
-                        };
-                        deg(a)
-                            .cmp(&deg(b))
-                            .then_with(|| exact_cmp(&vars[a].exact_weight, &vars[b].exact_weight))
+                        deg[a]
+                            .cmp(&deg[b])
+                            .then_with(|| {
+                                exact_cmp(
+                                    &vars[comp_vars[a]].exact_weight,
+                                    &vars[comp_vars[b]].exact_weight,
+                                )
+                            })
                             .then_with(|| b.cmp(&a))
                     })
                     .unwrap();
-                let inc_sub = propagate_assignment(&active, &cuts, Some(pivot), &[], &conflict_adj);
-                let exc_sub = propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj);
+                let inc_sub =
+                    propagate_assignment(&active, &cuts, Some(pivot), &[], &conflict_adj, n);
+                let exc_sub =
+                    propagate_assignment(&active, &cuts, None, &[pivot], &conflict_adj, n);
 
                 match inc_sub {
                     Some((active_inc, cuts_inc)) => {
-                        let inc_lb = eff_lb.map(|l| Box::new(exact_minus_var(&l, candidates, &vars[pivot])));
+                        let inc_lb = eff_lb
+                            .map(|l| Box::new(exact_minus_var(&l, candidates, &vars[comp_vars[pivot]])));
                         frames.push(Frame::AddPivotThenExclude(Box::new(PivotExcludeFrame {
                             pivot,
                             seed_incumbent: gb.incumbent,
@@ -1236,7 +1514,7 @@ fn solve_exact_bnb(
                     min_lb,
                 } = *frame;
                 let inc_opt = results.pop().unwrap().map(|(mut inc_total, mut sub_sel)| {
-                    inc_total.merge(&vars[pivot].exact_weight);
+                    inc_total.merge(&vars[comp_vars[pivot]].exact_weight);
                     sub_sel.push(pivot);
                     (inc_total, sub_sel)
                 });
@@ -1281,6 +1559,119 @@ fn solve_exact_bnb(
     (best_val, best)
 }
 
+struct UnionFind {
+    parent: Vec<usize>,
+}
+
+impl UnionFind {
+    fn new(n: usize) -> Self {
+        Self { parent: (0..n).collect() }
+    }
+
+    fn find(&mut self, mut x: usize) -> usize {
+        while self.parent[x] != x {
+            self.parent[x] = self.parent[self.parent[x]];
+            x = self.parent[x];
+        }
+        x
+    }
+
+    fn union(&mut self, a: usize, b: usize) {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        if ra != rb {
+            if ra < rb {
+                self.parent[rb] = ra;
+            } else {
+                self.parent[ra] = rb;
+            }
+        }
+    }
+}
+
+/// Solves a single connected component `(comp_vars, local_conflicts, local_cuts)` using the
+/// optional untrusted MILP oracle + exact Weak-Duality LP certification on this component alone,
+/// falling back to exact flat B&B on this component alone if uncertified or rejected.
+#[allow(clippy::too_many_arguments)]
+fn solve_component(
+    candidates: &[FusedRegionCandidate],
+    vars: &[EffectiveVar],
+    comp_vars: &[usize],
+    local_conflicts: &[Vec<usize>],
+    local_cuts: &[CycleCut],
+    oracle: Option<&dyn MilpOracle>,
+    solver_options: &[(String, MilpOptionValue)],
+) -> (Vec<usize>, bool) {
+    if comp_vars.len() == 1 {
+        let v = comp_vars[0];
+        let ok_one = local_cuts.iter().all(|c| {
+            let pos_ones = isize::from(c.pos.contains(&0));
+            let neg_ones = isize::from(c.neg.contains(&0));
+            pos_ones - neg_ones <= (c.pos.len() as isize) - 1
+        });
+        return (if ok_one { vec![v] } else { Vec::new() }, false);
+    }
+    if local_conflicts.is_empty() && local_cuts.is_empty() {
+        return (comp_vars.to_vec(), false);
+    }
+    let (local_chosen, comp_used_fallback) = if let Some(milp) = oracle {
+        let problem = build_milp_problem(vars, comp_vars, local_conflicts, local_cuts);
+        match milp
+            .solve(&problem, solver_options)
+            .ok()
+            .and_then(|prop| verify_oracle_proposal(&prop, comp_vars.len(), local_conflicts, local_cuts))
+        {
+            Some(verified) => {
+                let mut primal_exact = ExactSum::new();
+                for &lv in &verified {
+                    primal_exact.merge(&vars[comp_vars[lv]].exact_weight);
+                }
+                let lp_certified = milp
+                    .solve_lp(&problem, solver_options)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|lp| {
+                        certify_lp_complementary_slackness(
+                            vars,
+                            comp_vars,
+                            local_conflicts,
+                            local_cuts,
+                            &verified,
+                            &lp.row_duals,
+                        )
+                    });
+                if lp_certified {
+                    (verified, false)
+                } else {
+                    let (exact_val, exact_sel) = solve_exact_bnb(
+                        candidates,
+                        vars,
+                        comp_vars,
+                        local_conflicts,
+                        local_cuts,
+                        Some((primal_exact, verified.clone())),
+                    );
+                    if exact_gt(&exact_val, &primal_exact) {
+                        (exact_sel, true)
+                    } else {
+                        (verified, false)
+                    }
+                }
+            }
+            None => (
+                solve_exact_bnb(candidates, vars, comp_vars, local_conflicts, local_cuts, None).1,
+                true,
+            ),
+        }
+    } else {
+        (
+            solve_exact_bnb(candidates, vars, comp_vars, local_conflicts, local_cuts, None).1,
+            false,
+        )
+    };
+    (local_chosen.into_iter().map(|lv| comp_vars[lv]).collect(), comp_used_fallback)
+}
+
 /// Solves the global unified fusion region selection problem over `candidates` (combining both
 /// [`RegionKind::Template`] and [`RegionKind::TileLoop`] candidates on one shared `saved_seconds`
 /// objective) subject to node-disjointness, atomic-group coherence, and exact quotient-DAG
@@ -1304,8 +1695,24 @@ pub fn select_unified_fusion_regions_with_cuts(
     oracle: Option<&dyn MilpOracle>,
     solver_options: &[(String, MilpOptionValue)],
 ) -> PartitionReport {
+    let signed: Vec<(Vec<usize>, Vec<usize>)> = forbidden_candidate_subsets
+        .iter()
+        .map(|f| (f.clone(), Vec::new()))
+        .collect();
+    select_unified_fusion_regions_with_signed_cuts(graph, candidates, &signed, oracle, solver_options)
+}
+
+/// Internal entry point supporting minimal signed conflict cuts
+/// (`sum_{c in pos} x_c - sum_{d in neg} x_d <= |pos| - 1`) supplied by `ContractedDag`.
+pub(crate) fn select_unified_fusion_regions_with_signed_cuts(
+    graph: &Graph,
+    candidates: &[FusedRegionCandidate],
+    extra_signed_cuts: &[(Vec<usize>, Vec<usize>)],
+    oracle: Option<&dyn MilpOracle>,
+    solver_options: &[(String, MilpOptionValue)],
+) -> PartitionReport {
     let ge = GraphEdges::build(graph);
-    let vars = build_effective_vars(graph, &ge, candidates);
+    let (vars, node_var_droppers) = build_effective_vars(graph, &ge, candidates);
     if vars.is_empty() {
         return PartitionReport {
             selected: Vec::new(),
@@ -1316,7 +1723,7 @@ pub fn select_unified_fusion_regions_with_cuts(
         };
     }
 
-    let mut cand_to_var: HashMap<usize, usize> = HashMap::new();
+    let mut cand_to_var: HashMap<usize, usize> = HashMap::with_capacity(vars.len());
     for (v_idx, ev) in vars.iter().enumerate() {
         for &c_idx in &ev.candidate_indices {
             cand_to_var.insert(c_idx, v_idx);
@@ -1342,89 +1749,152 @@ pub fn select_unified_fusion_regions_with_cuts(
 
     let mut cuts: Vec<CycleCut> = Vec::new();
     let mut seen_cuts: BTreeSet<CycleCut> = BTreeSet::new();
-    for fsub in forbidden_candidate_subsets {
-        let mut mapped: Vec<usize> = Vec::new();
-        let mut all_present = !fsub.is_empty();
-        for &c_idx in fsub {
+    for (fpos, fneg) in extra_signed_cuts {
+        let mut mapped_pos: Vec<usize> = Vec::new();
+        let mut all_present = !fpos.is_empty();
+        for &c_idx in fpos {
             if let Some(&v_idx) = cand_to_var.get(&c_idx) {
-                mapped.push(v_idx);
+                mapped_pos.push(v_idx);
             } else {
                 all_present = false;
                 break;
             }
         }
-        if all_present {
-            mapped.sort_unstable();
-            mapped.dedup();
-            let cut = CycleCut { pos: mapped, neg: Vec::new() };
-            if seen_cuts.insert(cut.clone()) {
-                cuts.push(cut);
-            }
+        if !all_present {
+            continue;
+        }
+        mapped_pos.sort_unstable();
+        mapped_pos.dedup();
+        let mut mapped_neg: Vec<usize> = fneg
+            .iter()
+            .filter_map(|c_idx| cand_to_var.get(c_idx).copied())
+            .filter(|v_idx| mapped_pos.binary_search(v_idx).is_err())
+            .collect();
+        mapped_neg.sort_unstable();
+        mapped_neg.dedup();
+        let cut = CycleCut { pos: mapped_pos, neg: mapped_neg };
+        if seen_cuts.insert(cut.clone()) {
+            cuts.push(cut);
         }
     }
 
     let mut oracle_rounds = 0usize;
     let mut cycle_cuts_added = 0usize;
     let mut used_fallback_exact = oracle.is_none();
+    // Cache solved connected components `(sorted_global_vars, sorted_cut_indices)` across lazy
+    // cycle-cut rounds so components untouched by a new cut resolve in O(1).
+    let mut comp_cache: HashMap<(Vec<usize>, Vec<usize>), (Vec<usize>, bool)> = HashMap::new();
+    let mut global_to_local = vec![usize::MAX; vars.len()];
 
     loop {
         oracle_rounds += 1;
         let chosen_vars = if node_conflicts.is_empty() && cuts.is_empty() {
-            // Unconstrained positive-weight binary problem: unique optimum selects every variable.
             (0..vars.len()).collect::<Vec<usize>>()
-        } else if let Some(milp) = oracle {
-            let problem = build_milp_problem(&vars, &node_conflicts, &cuts);
-            match milp
-                .solve(&problem, solver_options)
-                .ok()
-                .and_then(|prop| verify_oracle_proposal(&prop, vars.len(), &node_conflicts, &cuts))
-            {
-                Some(verified) => {
-                    let mut primal_exact = ExactSum::new();
-                    for &v in &verified {
-                        primal_exact.merge(&vars[v].exact_weight);
-                    }
-                    let lp_certified = milp
-                        .solve_lp(&problem, solver_options)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|lp| {
-                            certify_lp_complementary_slackness(
-                                &vars,
-                                &node_conflicts,
-                                &cuts,
-                                &verified,
-                                &lp.row_duals,
-                            )
-                        });
-                    if lp_certified {
-                        verified
-                    } else {
-                        let (exact_val, exact_sel) = solve_exact_bnb(
-                            candidates,
-                            &vars,
-                            &node_conflicts,
-                            &cuts,
-                            Some((primal_exact, verified.clone())),
-                        );
-                        if exact_gt(&exact_val, &primal_exact) {
-                            used_fallback_exact = true;
-                            exact_sel
-                        } else {
-                            verified
-                        }
-                    }
-                }
-                None => {
-                    used_fallback_exact = true;
-                    solve_exact_bnb(candidates, &vars, &node_conflicts, &cuts, None).1
+        } else {
+            let mut uf = UnionFind::new(vars.len());
+            for group in &node_conflicts {
+                let first = group[0];
+                for &v in &group[1..] {
+                    uf.union(first, v);
                 }
             }
-        } else {
-            solve_exact_bnb(candidates, &vars, &node_conflicts, &cuts, None).1
+            for cut in &cuts {
+                if let Some(&first) = cut.pos.first().or_else(|| cut.neg.first()) {
+                    for &v in cut.pos.iter().chain(&cut.neg) {
+                        uf.union(first, v);
+                    }
+                }
+            }
+
+            let mut root_to_cid: Vec<usize> = vec![usize::MAX; vars.len()];
+            let mut comp_vars_all: Vec<Vec<usize>> = Vec::new();
+            for v in 0..vars.len() {
+                let r = uf.find(v);
+                let cid = if root_to_cid[r] == usize::MAX {
+                    let id = comp_vars_all.len();
+                    root_to_cid[r] = id;
+                    comp_vars_all.push(Vec::new());
+                    id
+                } else {
+                    root_to_cid[r]
+                };
+                comp_vars_all[cid].push(v);
+            }
+            let n_comps = comp_vars_all.len();
+            let mut comp_conflict_ids: Vec<Vec<usize>> = vec![Vec::new(); n_comps];
+            for (gi, group) in node_conflicts.iter().enumerate() {
+                let cid = root_to_cid[uf.find(group[0])];
+                comp_conflict_ids[cid].push(gi);
+            }
+            let mut comp_cut_ids: Vec<Vec<usize>> = vec![Vec::new(); n_comps];
+            for (ci, cut) in cuts.iter().enumerate() {
+                if let Some(&first) = cut.pos.first().or_else(|| cut.neg.first()) {
+                    let cid = root_to_cid[uf.find(first)];
+                    comp_cut_ids[cid].push(ci);
+                }
+            }
+
+            let mut all_chosen: Vec<usize> = Vec::with_capacity(vars.len());
+            for cid in 0..n_comps {
+                let comp_vars = &comp_vars_all[cid];
+                let c_cuts = &comp_cut_ids[cid];
+                if comp_vars.len() == 1 && c_cuts.is_empty() {
+                    all_chosen.push(comp_vars[0]);
+                    continue;
+                }
+                let cache_key = (comp_vars.clone(), c_cuts.clone());
+                if let Some((cached_sel, cached_fb)) = comp_cache.get(&cache_key) {
+                    all_chosen.extend(cached_sel.iter().copied());
+                    if *cached_fb {
+                        used_fallback_exact = true;
+                    }
+                    continue;
+                }
+                for (li, &gv) in comp_vars.iter().enumerate() {
+                    global_to_local[gv] = li;
+                }
+                let local_conflicts: Vec<Vec<usize>> = comp_conflict_ids[cid]
+                    .iter()
+                    .map(|&gi| {
+                        node_conflicts[gi]
+                            .iter()
+                            .map(|&gv| global_to_local[gv])
+                            .collect()
+                    })
+                    .collect();
+                let local_cuts: Vec<CycleCut> = c_cuts
+                    .iter()
+                    .map(|&ci| CycleCut {
+                        pos: cuts[ci].pos.iter().map(|&gv| global_to_local[gv]).collect(),
+                        neg: cuts[ci].neg.iter().map(|&gv| global_to_local[gv]).collect(),
+                    })
+                    .collect();
+                let (sel, comp_fb) = solve_component(
+                    candidates,
+                    &vars,
+                    comp_vars,
+                    &local_conflicts,
+                    &local_cuts,
+                    oracle,
+                    solver_options,
+                );
+                if comp_fb {
+                    used_fallback_exact = true;
+                }
+                all_chosen.extend(sel.iter().copied());
+                comp_cache.insert(cache_key, (sel, comp_fb));
+            }
+            all_chosen.sort_unstable();
+            all_chosen
         };
 
-        match check_selected_candidates_acyclic(&ge, candidates, &vars, &chosen_vars) {
+        match check_selected_candidates_acyclic(
+            &ge,
+            candidates,
+            &vars,
+            &node_var_droppers,
+            &chosen_vars,
+        ) {
             Ok(()) => {
                 let mut selected: Vec<usize> = Vec::new();
                 let mut total_exact = ExactSum::new();
@@ -1443,13 +1913,19 @@ pub fn select_unified_fusion_regions_with_cuts(
                     used_fallback_exact,
                 };
             }
-            Err(cycle_cut) => {
+            Err(new_cuts) => {
+                let mut added_any = false;
+                for cycle_cut in new_cuts {
+                    if seen_cuts.insert(cycle_cut.clone()) {
+                        cuts.push(cycle_cut);
+                        cycle_cuts_added += 1;
+                        added_any = true;
+                    }
+                }
                 assert!(
-                    seen_cuts.insert(cycle_cut.clone()),
-                    "verified feasible solution violated an already-active cycle cut: {cycle_cut:?}"
+                    added_any,
+                    "verified feasible solution violated already-active cycle cuts"
                 );
-                cuts.push(cycle_cut);
-                cycle_cuts_added += 1;
             }
         }
     }
@@ -1873,5 +2349,132 @@ mod tests {
             vec![1, 2],
             "ExactSum must pick 6.0 + 4.000000000000001 > 10.0 over 10.0"
         );
+    }
+
+    #[test]
+    fn multilayer_unbreakable_self_cycles_and_disjoint_layer_cycles_settle_in_two_rounds() {
+        // Regression test for multi-layer unified MILP scaling:
+        // - 12 independent layers, each with:
+        //     * 20 unbreakable non-convex TileLoop candidates carrying explicit `external_operands`
+        //       (a -> b -> c with covered = {a, c}, ext = [p, b]), which MUST be pruned upfront in
+        //       `build_effective_vars` rather than peeled one-by-one across 240 MILP rounds;
+        //     * 1 cross-region 2-cycle pair (A, B) where B (9.0) beats A (5.0), all 12 layers'
+        //       cycles extracted in ONE round and solved per-component with caching;
+        // - Plus 1 breakable self-cycle block (same structure as `breaker_cands`) proving upfront
+        //   unbreakable pruning never discards candidates whose self-cycle hits a breakable edge.
+        let mut g = Graph::default();
+        let sh = || Shape::new(Dtype::F32, vec![64, 64]);
+        let (_, p_res) = g.push_node(Op::Parameter(0), vec![], vec![sh()]);
+        let p = p_res[0];
+
+        let mut cands: Vec<FusedRegionCandidate> = Vec::new();
+        let mut expected_selected: Vec<usize> = Vec::new();
+        let mut outputs: Vec<ValueId> = Vec::new();
+
+        for _layer in 0..12 {
+            // 20 unbreakable non-convex TileLoop candidates (`a -> b -> c`, cover = {a, c}).
+            for _ in 0..20 {
+                let (na, va) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p], vec![sh()]);
+                let (_nb, vb) = g.push_node(Op::Unary(UnaryOp::Exp), vec![va[0]], vec![sh()]);
+                let (nc, vc) = g.push_node(Op::Binary(BinaryOp::Add), vec![vb[0], p], vec![sh()]);
+                outputs.push(vb[0]);
+                outputs.push(vc[0]);
+                let id = cands.len();
+                cands.push(FusedRegionCandidate {
+                    id,
+                    kind: RegionKind::TileLoop,
+                    nodes: vec![na, nc],
+                    dead_views: vec![],
+                    saved_seconds: 12.0e-6,
+                    atomic_group: None,
+                    external_operands: Some(vec![p, vb[0]]),
+                    replacement: None,
+                });
+            }
+            // Cross-region 2-cycle pair: A = {n1, n2} (5.0) vs B = {n4, n5} (9.0).
+            let (n1, v1) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p], vec![sh()]);
+            let (n4, v4) = g.push_node(Op::Unary(UnaryOp::Exp), vec![p], vec![sh()]);
+            let (n2, v2) = g.push_node(Op::Binary(BinaryOp::Add), vec![v1[0], v4[0]], vec![sh()]);
+            let (n5, v5) = g.push_node(Op::Binary(BinaryOp::Mul), vec![v4[0], v1[0]], vec![sh()]);
+            outputs.push(v2[0]);
+            outputs.push(v5[0]);
+            let id_a = cands.len();
+            cands.push(FusedRegionCandidate {
+                id: id_a,
+                kind: RegionKind::Template { composite_name: "rime.row_map".into() },
+                nodes: vec![n1, n2],
+                dead_views: vec![],
+                saved_seconds: 5.0e-6,
+                atomic_group: None,
+                external_operands: Some(vec![p, v4[0]]),
+                replacement: None,
+            });
+            let id_b = cands.len();
+            cands.push(FusedRegionCandidate {
+                id: id_b,
+                kind: RegionKind::TileLoop,
+                nodes: vec![n4, n5],
+                dead_views: vec![],
+                saved_seconds: 9.0e-6,
+                atomic_group: None,
+                external_operands: Some(vec![p, v1[0]]),
+                replacement: None,
+            });
+            expected_selected.push(id_b);
+        }
+
+        // Breakable self-cycle block: A = {b1, b3} (10.0) broken by B = {b2, b4} (1.0, ext=[p])
+        // competing against D = {b4} (2.0).
+        let (b1, vb1) = g.push_node(Op::Unary(UnaryOp::Neg), vec![p], vec![sh()]);
+        let (b2, vb2) = g.push_node(Op::Unary(UnaryOp::Neg), vec![vb1[0]], vec![sh()]);
+        let (b3, vb3) = g.push_node(Op::Unary(UnaryOp::Neg), vec![vb2[0]], vec![sh()]);
+        let (b4, vb4) = g.push_node(Op::Unary(UnaryOp::Neg), vec![vb3[0]], vec![sh()]);
+        outputs.push(vb4[0]);
+        let id_ba = cands.len();
+        cands.push(FusedRegionCandidate {
+            id: id_ba,
+            kind: RegionKind::Template { composite_name: "rime.row_map".into() },
+            nodes: vec![b1, b3],
+            dead_views: vec![],
+            saved_seconds: 10.0e-6,
+            atomic_group: None,
+            external_operands: Some(vec![p, vb2[0]]),
+            replacement: None,
+        });
+        let id_bb = cands.len();
+        cands.push(FusedRegionCandidate {
+            id: id_bb,
+            kind: RegionKind::Template { composite_name: "rime.row_map".into() },
+            nodes: vec![b2, b4],
+            dead_views: vec![],
+            saved_seconds: 1.0e-6,
+            atomic_group: None,
+            external_operands: Some(vec![p]),
+            replacement: None,
+        });
+        let id_bd = cands.len();
+        cands.push(FusedRegionCandidate {
+            id: id_bd,
+            kind: RegionKind::TileLoop,
+            nodes: vec![b4],
+            dead_views: vec![],
+            saved_seconds: 2.0e-6,
+            atomic_group: None,
+            external_operands: Some(vec![vb3[0]]),
+            replacement: None,
+        });
+        expected_selected.push(id_ba);
+        expected_selected.push(id_bb);
+        g.outputs = outputs;
+
+        let rep_hi = select_unified_fusion_regions(&g, &cands, Some(HighsOracle::global()), &[]);
+        let rep_bb = select_unified_fusion_regions(&g, &cands, None, &[]);
+        assert_eq!(rep_hi.selected, expected_selected);
+        assert_eq!(rep_bb.selected, expected_selected);
+        assert_eq!(rep_hi.oracle_rounds, 2, "all 12 disjoint cycles + 1 breakable cut settle in 2 rounds");
+        assert_eq!(rep_bb.oracle_rounds, 2, "exact B&B settles all 12 disjoint cycles + 1 breakable cut in 2 rounds");
+        assert_eq!(rep_hi.cycle_cuts_added, 13, "240 unbreakable self-cycles must be pruned upfront");
+        assert_eq!(rep_bb.cycle_cuts_added, 13, "240 unbreakable self-cycles must be pruned upfront");
+        assert!(!rep_hi.used_fallback_exact);
     }
 }

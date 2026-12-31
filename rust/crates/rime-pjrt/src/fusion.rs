@@ -13,14 +13,14 @@ use rime_fusion::ir::{
 use rime_fusion::partition_milp::{FusedRegionCandidate, RegionKind};
 use rime_fusion::{RewriteOptions, candidate_saved_seconds, tile_loop_replacement};
 use rime_ptx::codegen::loops::Parallelism;
-use rime_xla::fusion_wire::rewrite_graph_admitted_standalone_with_tile_loops;
+use rime_xla::fusion_wire::{default_milp_oracle, replacement_request, rewrite_graph_unified};
 use rime_xla::schema::{COMPOSITE_ROW_NORM_FWD, COMPOSITE_VERSION};
-use rime_xla::wire::{DeviceTarget, RegionPlanResponse};
+use rime_xla::wire::DeviceTarget;
 
 use crate::Error;
 use crate::flat::value as fresh;
 use crate::fuse::{ProposedTileLoop, loop_aliases_of, propose_tile_loops};
-use crate::kernel::{on_tensor_cores, stored_by_rows};
+use crate::kernel::{Kernels, on_tensor_cores};
 use crate::number::{Element, Number};
 use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, Op, Origin, Param, Program, Setting, Shape, Space, Unary, Value};
 
@@ -30,7 +30,8 @@ pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, determinis
     let parallel = rime_xla::loops::LoopTarget::new(device, None)
         .map_err(|why| Error::unimplemented(why.to_string()))?
         .parallelism();
-    let _ = partition_unified(program, device, parallel, &HashSet::new(), &[], &HashMap::new(), deterministic)?;
+    let kernels = Kernels::default();
+    let _ = partition_unified(program, device, &kernels, parallel, &HashSet::new(), &[], &HashMap::new(), deterministic)?;
     Ok(())
 }
 
@@ -92,9 +93,11 @@ fn build_tile_loop_candidates(
 /// `ContractedDag::try_commit_batch` solve BEFORE either is committed. Returns a `value -> group_id`
 /// map for every winning `TileLoop` cluster so downstream `for_kernels`, `simplify_preserving`, and
 /// `Fuser` preserve each selected partition intact without foreign stealing or splitting.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn partition_unified(
     program: &mut Program,
     device: &DeviceTarget,
+    kernels: &Kernels,
     parallel: Parallelism,
     viewable: &HashSet<Value>,
     main_aliases: &[(Value, Value)],
@@ -150,22 +153,25 @@ pub(crate) fn partition_unified(
         .collect();
     let unified_plans = {
         let program_ref: &Program = program;
+        let oracle = default_milp_oracle();
         rime_xla::try_map_lpt(
             &work_items,
             workers,
             |(read, _)| read.graph.nodes.len(),
             |(read, extra_cands)| {
-                let admitted = |found: &Replacement, plan: &RegionPlanResponse| {
-                    stored_by_rows(plan) && read.can_splice(program_ref, found)
-                };
-                rewrite_graph_admitted_standalone_with_tile_loops(
+                rewrite_graph_unified(
                     &read.graph,
                     *device,
                     &options,
+                    oracle,
                     extra_cands,
-                    admitted,
+                    |found| read.can_splice(program_ref, found),
+                    |found| match replacement_request(*device, found) {
+                        Some(req) => kernels.admit_standalone(&req),
+                        None => Ok(false),
+                    },
+                    |why| Error::internal(format!("Rime's recognition: {why}")),
                 )
-                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))
             },
         )?
     };

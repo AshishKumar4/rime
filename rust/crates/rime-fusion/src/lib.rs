@@ -1211,13 +1211,14 @@ fn run_single_round(
 
     // 3. Solve global Weighted Set Packing + Lazy Quotient-DAG Cycle Cuts and commit winners.
     //    Validate the ENTIRE selected batch simultaneously over its final bound operand/result
-    //    edges via `try_commit_batch` (never failing on temporary candidate-index prefixes when a
-    //    later selected breaker removes an intermediate edge). If a whole selected batch fails
-    //    value-erasure or batch consistency, forbid that exact batch and re-solve cleanly.
+    //    edges via `try_commit_batch_detailed` (never failing on temporary candidate-index
+    //    prefixes when a later selected breaker removes an intermediate edge). If a selected batch
+    //    fails value-erasure or batch consistency, emit the minimal 1-var, 2-var, or signed cut
+    //    describing that exact conflict instead of forbidding the entire multi-layer selection.
     if !candidates.is_empty() {
-        let mut extra_cuts: Vec<Vec<usize>> = Vec::new();
+        let mut extra_cuts: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
         loop {
-            let report = partition_milp::select_unified_fusion_regions_with_cuts(
+            let report = partition_milp::select_unified_fusion_regions_with_signed_cuts(
                 graph,
                 &candidates,
                 &extra_cuts,
@@ -1233,6 +1234,7 @@ fn run_single_round(
             let mut committed_groups: HashSet<usize> = HashSet::new();
             let mut owned_prods: Vec<Option<Replacement>> = Vec::new();
             let mut batch_items: Vec<BatchItem> = Vec::new();
+            let mut batch_item_sel: Vec<usize> = Vec::new();
 
             for &sel_idx in &report.selected {
                 match &payloads[sel_idx] {
@@ -1247,13 +1249,16 @@ fn run_single_round(
                         let prod_idx = owned_prods.len();
                         owned_prods.push(prod_with_dead_views(&grp.prod, &grp.dead_views, index));
                         batch_items.push(BatchItem::GroupProd(*group_idx, prod_idx));
+                        batch_item_sel.push(sel_idx);
                         for dep_i in 0..grp.deps.len() {
                             batch_items.push(BatchItem::GroupDep(*group_idx, dep_i));
+                            batch_item_sel.push(sel_idx);
                         }
                         committed_sel_indices.push(sel_idx);
                     }
                     ProposalPayload::Single { .. } | ProposalPayload::TileLoop { .. } => {
                         batch_items.push(BatchItem::Single(sel_idx));
+                        batch_item_sel.push(sel_idx);
                         committed_sel_indices.push(sel_idx);
                     }
                 }
@@ -1275,16 +1280,46 @@ fn run_single_round(
                 })
                 .collect();
 
-            let Some(trial_dag) = base_dag_snapshot.try_commit_batch(graph, index, &batch_reps)
-            else {
-                let mut cut = report.selected;
-                cut.sort_unstable();
-                cut.dedup();
-                if cut.is_empty() || extra_cuts.contains(&cut) {
-                    break;
+            let trial_dag = match base_dag_snapshot.try_commit_batch_detailed(graph, index, &batch_reps) {
+                Ok(dag) => dag,
+                Err(conflict) => {
+                    let (mut pos, mut neg) = match conflict {
+                        BatchConflict::Single(bi) => (vec![batch_item_sel[bi]], Vec::new()),
+                        BatchConflict::Pair(a, b) => {
+                            let sa = batch_item_sel[a];
+                            let sb = batch_item_sel[b];
+                            if sa == sb { (vec![sa], Vec::new()) } else { (vec![sa, sb], Vec::new()) }
+                        }
+                        BatchConflict::ErasedUsedByUncovered { batch_idx, uncovered_user } => {
+                            let sa = batch_item_sel[batch_idx];
+                            let a_group = candidates[sa].atomic_group;
+                            let neg_cands: Vec<usize> = candidates
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(ci, cand)| {
+                                    if ci == sa || (a_group.is_some() && cand.atomic_group == a_group) {
+                                        return None;
+                                    }
+                                    (cand.nodes.contains(&uncovered_user)
+                                        || cand.dead_views.contains(&uncovered_user))
+                                    .then_some(ci)
+                                })
+                                .collect();
+                            (vec![sa], neg_cands)
+                        }
+                        BatchConflict::WholeBatch => (report.selected, Vec::new()),
+                    };
+                    pos.sort_unstable();
+                    pos.dedup();
+                    neg.sort_unstable();
+                    neg.dedup();
+                    let cut = (pos, neg);
+                    if cut.0.is_empty() || extra_cuts.contains(&cut) {
+                        break;
+                    }
+                    extra_cuts.push(cut);
+                    continue;
                 }
-                extra_cuts.push(cut);
-                continue;
             };
 
             *contracted.borrow_mut() = trial_dag;
@@ -1822,6 +1857,15 @@ impl DagUndo {
     }
 }
 
+/// Minimal conflict reason reported by [`ContractedDag::try_commit_batch_detailed`] so
+/// `run_single_round` emits a 1-var, 2-var, or signed cut instead of forbidding the whole batch.
+enum BatchConflict {
+    Single(usize),
+    Pair(usize, usize),
+    ErasedUsedByUncovered { batch_idx: usize, uncovered_user: NodeId },
+    WholeBatch,
+}
+
 /// Maintains an exact strict topological order (`ord[u] < ord[v]` for every live edge `u -> v`)
 /// across all unreplaced singleton nodes and contracted replacement supernodes.
 ///
@@ -1975,19 +2019,26 @@ impl ContractedDag {
         Some(bound)
     }
 
-    /// Validates and commits an entire batch of replacements simultaneously over their final bound
-    /// operand/result edges via one deterministic whole-graph Kahn topological sort (`O(V + E)`).
-    /// Unlike sequential per-replacement checks, this is order-independent and accepts legal
-    /// cycle-breaker batches (e.g. `A, B, C` where `C` recomputes an intermediate breaking a cycle
-    /// present in prefix `{A, B}`).
     fn try_commit_batch(
         &self,
         graph: &Graph,
         index: &GraphIndex,
         batch: &[&Replacement],
     ) -> Option<Self> {
+        self.try_commit_batch_detailed(graph, index, batch).ok()
+    }
+
+    /// Validates and commits an entire batch of replacements simultaneously over their final bound
+    /// operand/result edges via one deterministic whole-graph Kahn topological sort (`O(V + E)`),
+    /// returning the minimal [`BatchConflict`] reason on rejection so callers add minimal cuts.
+    fn try_commit_batch_detailed(
+        &self,
+        graph: &Graph,
+        index: &GraphIndex,
+        batch: &[&Replacement],
+    ) -> Result<Self, BatchConflict> {
         if batch.is_empty() {
-            return Some(self.clone());
+            return Ok(self.clone());
         }
         let n = graph.nodes.len();
         let base_supers = self.super_ord.len();
@@ -1997,25 +2048,36 @@ impl ContractedDag {
 
         for (i, rep) in batch.iter().enumerate() {
             if rep.replaced_nodes.is_empty() {
-                return None;
+                return Err(BatchConflict::Single(i));
             }
             let super_id = base_supers + i;
             for &nid in &rep.replaced_nodes {
                 let idx = nid.0 as usize;
-                if idx >= n || new_node_to_rep[idx].is_some() {
-                    return None;
+                if idx >= n {
+                    return Err(BatchConflict::Single(i));
+                }
+                if let Some(prev) = new_node_to_rep[idx] {
+                    return if prev >= base_supers && prev != super_id {
+                        Err(BatchConflict::Pair(prev - base_supers, i))
+                    } else {
+                        Err(BatchConflict::Single(i))
+                    };
                 }
                 new_node_to_rep[idx] = Some(super_id);
             }
-            bound_results.push(self.checked_bound_results(
+            let Some(bound) = self.checked_bound_results(
                 graph,
                 index,
                 rep,
                 |pid| new_node_to_rep[pid.0 as usize] == Some(super_id),
-            )?);
+            ) else {
+                return Err(BatchConflict::Single(i));
+            };
+            bound_results.push(bound);
         }
 
         let mut new_erased = self.erased_values.clone();
+        let mut erased_by_batch: Vec<Option<usize>> = vec![None; graph.values.len()];
         for (i, rep) in batch.iter().enumerate() {
             for &nid in &rep.replaced_nodes {
                 for &r in &graph.node(nid).results {
@@ -2024,14 +2086,21 @@ impl ContractedDag {
                     }
                     if index.is_graph_output(r)
                         || self.super_operand_users.get(&r).is_some_and(|us| !us.is_empty())
-                        || index
-                            .users_of(r)
-                            .iter()
-                            .any(|&u| new_node_to_rep[u.0 as usize].is_none())
                     {
-                        return None;
+                        return Err(BatchConflict::Single(i));
+                    }
+                    if let Some(&u) = index
+                        .users_of(r)
+                        .iter()
+                        .find(|&&u| new_node_to_rep[u.0 as usize].is_none())
+                    {
+                        return Err(BatchConflict::ErasedUsedByUncovered {
+                            batch_idx: i,
+                            uncovered_user: u,
+                        });
                     }
                     new_erased[r.0 as usize] = true;
+                    erased_by_batch[r.0 as usize] = Some(i);
                 }
             }
         }
@@ -2042,20 +2111,31 @@ impl ContractedDag {
             let super_id = base_supers + i;
             for &v in &bound_results[i] {
                 if new_erased.get(v.0 as usize).copied().unwrap_or(true) {
-                    return None;
+                    return if let Some(eraser) = erased_by_batch.get(v.0 as usize).copied().flatten() {
+                        Err(BatchConflict::Pair(eraser, i))
+                    } else {
+                        Err(BatchConflict::Single(i))
+                    };
                 }
             }
             for slot in &rep.operands {
-                let v = slot.value?;
-                if new_erased.get(v.0 as usize).copied().unwrap_or(true)
-                    || !Self::slot_matches_graph(graph, slot)
-                {
-                    return None;
+                let Some(v) = slot.value else {
+                    return Err(BatchConflict::Single(i));
+                };
+                if new_erased.get(v.0 as usize).copied().unwrap_or(true) {
+                    return if let Some(eraser) = erased_by_batch.get(v.0 as usize).copied().flatten() {
+                        Err(BatchConflict::Pair(eraser, i))
+                    } else {
+                        Err(BatchConflict::Single(i))
+                    };
+                }
+                if !Self::slot_matches_graph(graph, slot) {
+                    return Err(BatchConflict::Single(i));
                 }
                 if let Some((prod_id, _)) = index.producer_of(v)
                     && new_node_to_rep[prod_id.0 as usize] == Some(super_id)
                 {
-                    return None;
+                    return Err(BatchConflict::Single(i));
                 }
                 let users = new_super_operand_users.entry(v).or_default();
                 if users.last() != Some(&super_id) {
@@ -2081,15 +2161,18 @@ impl ContractedDag {
             })
         };
 
-        let mut edge_set: std::collections::BTreeSet<(usize, usize)> =
-            std::collections::BTreeSet::new();
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_verts];
         for (&v, users) in &new_super_operand_users {
             if let Some(src) = prod_vid(v) {
                 for &r in users {
                     if src == r {
-                        return None;
+                        return if r >= base_supers {
+                            Err(BatchConflict::Single(r - base_supers))
+                        } else {
+                            Err(BatchConflict::WholeBatch)
+                        };
                     }
-                    edge_set.insert((src, r));
+                    adj[src].push(r);
                 }
             }
         }
@@ -2100,18 +2183,22 @@ impl ContractedDag {
             for &v in &graph.node(NodeId(u as u32)).operands {
                 if let Some(src) = prod_vid(v) {
                     if src == dst {
-                        return None;
+                        return Err(BatchConflict::WholeBatch);
                     }
-                    edge_set.insert((src, dst));
+                    adj[src].push(dst);
                 }
             }
         }
 
-        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); total_verts];
         let mut indeg: Vec<u32> = vec![0; total_verts];
-        for (src, dst) in edge_set {
-            adj[src].push(dst);
-            indeg[dst] += 1;
+        for nbrs in &mut adj {
+            if nbrs.len() > 1 {
+                nbrs.sort_unstable();
+                nbrs.dedup();
+            }
+            for &dst in nbrs.iter() {
+                indeg[dst] += 1;
+            }
         }
         let mut queue: VecDeque<usize> = indeg
             .iter()
@@ -2138,10 +2225,10 @@ impl ContractedDag {
             }
         }
         if ord != total_verts {
-            return None;
+            return Err(BatchConflict::WholeBatch);
         }
 
-        Some(Self {
+        Ok(Self {
             node_to_rep: new_node_to_rep,
             single_ord,
             super_ord,

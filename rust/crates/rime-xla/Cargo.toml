@@ -13,12 +13,15 @@ crate-type = ["cdylib", "rlib"]
 [features]
 default = ["c-api"]
 c-api = []
+highs = ["dep:rime-highs"]
 
 [dependencies]
+rime-algebra = { path = "../rime-algebra" }
 rime-canon = { path = "../rime-canon" }
 rime-facts = { path = "../rime-facts" }
 rime-fs = { path = "../rime-fs" }
 rime-fusion = { path = "../rime-fusion" }
+rime-highs = { path = "../rime-highs", optional = true }
 rime-ptx = { path = "../rime-ptx" }
 thiserror.workspace = true
 
