@@ -9639,6 +9639,17 @@ fn row_launch_work(
             } else {
                 k * in_read
             };
+            let shuffles = if radix {
+                let p4_iters = f64::from(cols.div_ceil(4 * plan.threads_per_block));
+                let warp_scan_steps = f64::from(plan.warps_per_block.next_power_of_two().trailing_zeros());
+                let hist_refine = r * 3.0 * 15.0 * 32.0;
+                let tie_scans = r
+                    * p4_iters
+                    * (5.0 * f64::from(plan.threads_per_block) + 32.0 * warp_scan_steps);
+                warp_reduce_shuffles(r, plan.threads_per_block, passes) + hist_refine + tie_scans
+            } else {
+                warp_reduce_shuffles(r, plan.threads_per_block, passes)
+            };
             let work = Work {
                 device_bytes,
                 l2_bytes: device_bytes + extra_l2_reads,
@@ -9650,7 +9661,7 @@ fn row_launch_work(
                     },
                 operations: elems * (if radix { 10.0 } else { k + 3.0 }),
                 conversions: if elem < 4.0 { elems } else { 0.0 },
-                shuffles: warp_reduce_shuffles(r, plan.threads_per_block, passes),
+                shuffles,
                 whole_reductions: r * passes,
                 kernels: 1.0,
                 ..Work::default()
@@ -11616,7 +11627,7 @@ mod tests {
         let (_, _, s_threads, s_smem, s_regs) = row_launch_work(sink_h12, 1024, 144, &sm103).unwrap();
         assert_eq!(s_regs, 144 + ROW_CONTROL_REGISTERS);
         assert_eq!(rows_resident(&sm103, s_threads, s_smem, s_regs).unwrap(), 1);
-        let topk_radix = RowPriceSpec::TopKMask(TopKMaskSpec {
+        let topk_radix_spec = TopKMaskSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::F32,
             top_k: 2048,
@@ -11626,8 +11637,9 @@ mod tests {
             mask_output: false,
             uses_pdl: false,
             threads_per_block: 256,
-        });
-        let (tk_work, _, tk_threads, tk_smem, tk_regs) = row_launch_work(topk_radix, 64, 8192, &sm103).unwrap();
+        };
+        let (tk_work, _, tk_threads, tk_smem, tk_regs) =
+            row_launch_work(RowPriceSpec::TopKMask(topk_radix_spec), 64, 8192, &sm103).unwrap();
         assert_eq!(tk_regs, 64);
         assert_eq!(rows_resident(&sm103, tk_threads, tk_smem, tk_regs).unwrap(), 4);
         assert_eq!(
@@ -11635,6 +11647,20 @@ mod tests {
             3.0 * (64.0 * 8192.0 * (4.0 + 1.0)),
             "radix TopK L2 reread must include p_keep bytes when has_keep=true"
         );
+        assert_eq!(
+            tk_work.shuffles,
+            64.0 * 17_568.0,
+            "radix TopK shuffles must include histogram warp-0 refinement and Pass-4 tie scans"
+        );
+        let (_, _, t128, s128, r128) = row_launch_work(
+            RowPriceSpec::TopKMask(TopKMaskSpec { has_keep: false, threads_per_block: 128, ..topk_radix_spec }),
+            64,
+            8192,
+            &sm103,
+        )
+        .unwrap();
+        assert_eq!(r128, 64);
+        assert_eq!(rows_resident(&sm103, t128, s128, r128).unwrap(), 8);
         let mk_gdot = |routes: u32, tpb: u32| {
             RowPriceSpec::GatherRow(GatherRowSpec {
                 target_sm: TargetSm::Sm103a,

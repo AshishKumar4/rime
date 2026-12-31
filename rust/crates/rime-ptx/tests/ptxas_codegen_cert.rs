@@ -6799,6 +6799,7 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
             ("rows_s4_topk_radix_masked_bf16", ReductionIoDType::Bf16, 128u32, false, true, false, 0u32),
             ("rows_s4_topk_radix_mask_u8", ReductionIoDType::Bf16, 128u32, false, true, true, 0u32),
             ("rows_s4_topk_radix_f32_512t", ReductionIoDType::F32, 2048u32, false, false, true, 512u32),
+            ("rows_s4_topk_radix_f32_1024t", ReductionIoDType::F32, 2048u32, false, false, true, 1024u32),
         ] {
             let tkm_k = emit_top_k_mask_ptx(TopKMaskSpec {
                 target_sm: sm,

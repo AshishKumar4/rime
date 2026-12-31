@@ -21,7 +21,7 @@ use crate::codegen::rows::primitives::{
     emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
     emit_warp_argmax_key_idx, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
-    plan_row_kernel,
+    plan_row_kernel, row_target_min_cta_per_sm,
 };
 use crate::codegen::tma::BufferDType;
 
@@ -42,25 +42,37 @@ pub fn emit_top_k_mask_ptx(spec: TopKMaskSpec) -> Result<GeneratedKernel, EmitEr
 /// `plan_top_k_mask_inner` and `codegen::cost::row_launch_work`.
 pub(crate) fn topk_radix_launch_config(plan: RowLaunchPlan, facts: NvidiaTargetFacts) -> (u32, u32) {
     let threads = plan.threads_per_block;
-    let by_threads = (facts.resident_threads / 2 / threads).max(1);
-    let by_smem = (facts.max_smem_bytes / plan.total_smem_bytes.max(1)).max(1);
-    let by_regs = (facts.block_registers / (threads * TOPK_RADIX_REGISTERS)).max(1);
-    let min_cta_per_sm = by_threads.min(by_smem).min(by_regs).clamp(plan.min_cta_per_sm, 4);
+    let min_cta_per_sm = row_target_min_cta_per_sm(
+        threads,
+        plan.total_smem_bytes,
+        TOPK_RADIX_REGISTERS,
+        plan.min_cta_per_sm,
+        facts,
+    );
     let live_regs = (facts.block_registers / (threads * min_cta_per_sm)).min(TOPK_RADIX_REGISTERS);
     (min_cta_per_sm, live_regs)
 }
 
-fn emit_warp_inclusive_scan_u32(body: &mut Vec<String>, src: &str, dst: &str) {
+fn emit_warp_inclusive_scan_u32(
+    body: &mut Vec<String>,
+    src: &str,
+    dst: &str,
+    active_lanes: u32,
+    pred: &str,
+) {
     body.push(format!("mov.u32 {dst}, {src};"));
     for delta in [1u32, 2, 4, 8, 16] {
+        if delta >= active_lanes {
+            break;
+        }
         body.push(format!("mov.b32 %b_shfl_in, {dst};"));
         body.push(format!(
             "shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"
         ));
         body.push("mov.b32 %r_peer, %b_shfl_out;".into());
-        body.push(format!("setp.ge.u32 %p_up, %r_lane, {delta};"));
+        body.push(format!("setp.ge.u32 {pred}, %r_lane, {delta};"));
         body.push(format!(
-            "add.u32 %r_tmp, {dst}, %r_peer; selp.u32 {dst}, %r_tmp, {dst}, %p_up;"
+            "add.u32 %r_tmp, {dst}, %r_peer; selp.u32 {dst}, %r_tmp, {dst}, {pred};"
         ));
     }
 }
@@ -902,7 +914,7 @@ fn emit_top_k_mask_radix_ptx(
         body.push(format!("add.u32 %r_j, %r_j, 1; bra L_SC{p}; L_SCE{p}:"));
 
         // Warp inclusive prefix sum of `%r_cnt` via `shfl.sync.up.b32`.
-        emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl");
+        emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl", 32, "%p_up");
         body.push("sub.u32 %r_excl, %r_incl, %r_cnt;".into());
         // Unique winning lane satisfies `excl < rem_k && rem_k <= incl` (suppressed when already exact).
         body.push("setp.lt.u32 %p_lo, %r_excl, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_incl;".into());
@@ -933,7 +945,7 @@ fn emit_top_k_mask_radix_ptx(
             body.push("mov.u32 %r_b, %r_tmp; shl.b32 %r_soff, %r_b, 2; add.u32 %r_saddr, %r_hist_base, %r_soff;".into());
             body.push("ld.shared.u32 %r_hv, [%r_saddr]; mov.u32 %r_cnt, %r_hv;".into());
         }
-        emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl");
+        emit_warp_inclusive_scan_u32(&mut body, "%r_cnt", "%r_incl", 32, "%p_up");
         body.push("sub.u32 %r_acc, %r_incl, %r_cnt; add.u32 %r_acc, %r_acc, %r_excl; add.u32 %r_next_acc, %r_acc, %r_cnt;".into());
         body.push("setp.lt.u32 %p_lo, %r_acc, %r_rem_k; setp.le.u32 %p_hi, %r_rem_k, %r_next_acc; and.pred %p_win, %p_lo, %p_hi;".into());
         body.push("and.pred %p_win, %p_win, %p_hit;".into());
@@ -1054,14 +1066,7 @@ fn emit_top_k_mask_radix_ptx(
         body.push(format!("L_P4VS_{q}:"));
     }
     body.push("L_P4V_SCAN:".into());
-    body.push("mov.u32 %r_incl, %r_tcnt;".into());
-    for delta in [1u32, 2, 4, 8, 16] {
-        body.push("mov.b32 %b_shfl_in, %r_incl;".into());
-        body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
-        body.push("mov.b32 %r_peer, %b_shfl_out;".into());
-        body.push(format!("setp.ge.u32 %p_up, %r_lane, {delta};"));
-        body.push("add.u32 %r_tmp, %r_incl, %r_peer; selp.u32 %r_incl, %r_tmp, %r_incl, %p_up;".into());
-    }
+    emit_warp_inclusive_scan_u32(&mut body, "%r_tcnt", "%r_incl", 32, "%p_up");
     body.push("sub.u32 %r_lrank, %r_incl, %r_tcnt;".into());
     body.push("setp.eq.u32 %p_lane31, %r_lane, 31; @!%p_lane31 bra L_P4V_WST;".into());
     body.push("shl.b32 %r_soff, %r_warp, 2;".into());
@@ -1076,16 +1081,7 @@ fn emit_top_k_mask_radix_ptx(
     body.push(format!("mad.lo.u32 %r_soff, %r_flip, {half_bytes}, %r_soff;"));
     body.push("add.u32 %r_saddr, %r_smem_base, %r_soff;".into());
     body.push("@%p_up ld.shared.u32 %r_hv, [%r_saddr];".into());
-    body.push("mov.u32 %r_incl, %r_hv;".into());
-    for delta in [1u32, 2, 4, 8, 16] {
-        if delta < warps {
-            body.push("mov.b32 %b_shfl_in, %r_incl;".into());
-            body.push(format!("shfl.sync.up.b32 %b_shfl_out, %b_shfl_in, {delta}, 0, 0xffffffff;"));
-            body.push("mov.b32 %r_peer, %b_shfl_out;".into());
-            body.push(format!("setp.ge.u32 %p_lo, %r_lane, {delta};"));
-            body.push("add.u32 %r_tmp, %r_incl, %r_peer; selp.u32 %r_incl, %r_tmp, %r_incl, %p_lo;".into());
-        }
-    }
+    emit_warp_inclusive_scan_u32(&mut body, "%r_hv", "%r_incl", warps, "%p_lo");
     body.push("sub.u32 %r_excl, %r_incl, %r_hv;".into());
     body.push("@%p_up st.shared.u32 [%r_saddr], %r_excl;".into());
     body.push(format!("setp.eq.u32 %p_lo, %r_lane, {}; @!%p_lo bra L_P4V_WSC;", warps - 1));
