@@ -45,6 +45,7 @@ permissions:
 # branch runs share two lanes, main's push makes only the builds that branches start from, and every run skips the cells that
 # passed on a tree with the same of all they read. Both architectures' release wheels build only when called by release.yml
 # (inputs.upload_artifacts) and for a candidate. A newer push ends a branch's run, but no candidate's, and waits for main's.
+# Miri, Kani and the runtime's jobs, half of a run's minutes, begin once the tests' build has compiled the commit, as the tests do.
 concurrency:
   group: ${{ (inputs.upload_artifacts || inputs.candidate) && format('ci-{0}', github.run_id) || format('ci-{0}-{1}', github.ref, inputs.job || 'all') }}
   cancel-in-progress: ${{ !inputs.upload_artifacts && !inputs.candidate && github.ref != 'refs/heads/main' }}
@@ -882,8 +883,8 @@ jobs:
   # rime-pjrt's tests apart from the others': each process of either interprets the catalog's facts again, for a minute.
   miri:
     name: Miri UB checks (${{ matrix.crates }})
-    needs: passed
-    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_miri == 'true' }}
+    needs: [passed, rust-test-build]
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_miri == 'true' && (needs.rust-test-build.result == 'success' || needs.rust-test-build.result == 'skipped') }}
     strategy:
       fail-fast: false
       matrix:
@@ -939,8 +940,8 @@ jobs:
   # (tools/ci/plan.py's ALGEBRA_KANI_SHARES) beside the others'.
   kani:
     name: Kani harnesses (${{ matrix.part }})
-    needs: passed
-    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_kani == 'true' }}
+    needs: [passed, rust-test-build]
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_kani == 'true' && (needs.rust-test-build.result == 'success' || needs.rust-test-build.result == 'skipped') }}
     concurrency:
       group: kani-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
@@ -1162,8 +1163,8 @@ jobs:
   # hid that a merge no longer compiled there.
   runtime:
     name: Runtime
-    needs: passed
-    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_runtime == 'true' }}
+    needs: [passed, rust-test-build]
+    if: ${{ !cancelled() && needs.passed.result == 'success' && needs.passed.outputs.run_runtime == 'true' && (needs.rust-test-build.result == 'success' || needs.rust-test-build.result == 'skipped') }}
     concurrency:
       group: runtime-lane-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
