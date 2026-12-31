@@ -188,7 +188,7 @@ pub fn extract_residual_features_from_facts(
 /// in `SkuBounds`).
 #[derive(Clone, Copy)]
 pub(crate) struct SkuFeatureRates {
-    pub(crate) sms: f64,
+    pub(crate) sms: std::num::NonZeroU32,
     pub(crate) clock_mhz: f64,
     pub(crate) clock_hz: f64,
     pub(crate) dram_per_s: f64,
@@ -298,7 +298,7 @@ impl SkuFeatureRates {
             .map_or(0.0, |ps| (ps as f64) * 1e-12);
 
         Ok(Self {
-            sms,
+            sms: std::num::NonZeroU32::new(sms_u32).expect("validated SM count"),
             clock_mhz,
             clock_hz,
             dram_per_s,
@@ -436,27 +436,27 @@ pub(crate) fn launch_features_from<T: LaunchFeatureView>(
         let programs = launch.programs.max(1) as f64;
         let resident = launch.resident.max(1);
         let resident_f = resident as f64;
-        let full_slots = rates.sms * resident_f;
-        let slots = launch
-            .wave_slots
-            .filter(|&s| s > 0)
-            .map_or(full_slots, |s| (s as f64).min(full_slots));
+        let (active_sms, cap) = crate::work::wave_geometry(rates.sms, resident, launch.wave_slots);
+        let sms = f64::from(rates.sms.get());
+        let full_slots = sms * resident_f;
+        let slots = cap.get() as f64;
         let waves = programs / slots;
         let tail = waves.ceil() / waves;
         // When GPC cluster limits hold simultaneous slots below `sms * resident` (e.g. 132 vs
         // 148 SMs on Blackwell 4-CTA clusters), per-SM pipelines run at `slots / full_slots` of
         // chip-wide peak (`work.rs:1959`) while chip-wide DRAM/L2 keep full bandwidth.
         let sm_scale = (full_slots / slots).max(1.0);
-        let sm_other = [t_shared, t_tensor_total, t_mufu, t_issue]
+        let sm_service = [t_shared, t_tensor_total, t_mufu, t_issue]
             .into_iter()
-            .fold(0.0f64, f64::max)
-            * sm_scale;
+            .fold(0.0f64, f64::max);
         // The residual model was trained on the full CTA traffic and wave
         // estimate. Keep that feature separate from the hardware lower bound:
         // only work on the participating SMs is quantized into CTA waves.
-        lean_total += sm_other.max(t_dram).max(t_l2) * tail + rates.kernel_gap_s;
+        lean_total += (sm_service * sm_scale).max(t_dram).max(t_l2) * tail + rates.kernel_gap_s;
         let compulsory = demand_time(w.compulsory_l2(), rates.l2_per_s, "compulsory L2 bytes")?;
-        floor += (sm_other * tail).max(t_dram).max(compulsory) + rates.kernel_gap_s;
+        let busiest = launch.programs.max(1).div_ceil(u64::from(active_sms.get()));
+        let sm_floor = sm_service * (sms * busiest as f64 / programs);
+        floor += sm_floor.max(t_dram).max(compulsory) + rates.kernel_gap_s;
 
         for i in 0..8 {
             term_sums[i] += terms[i];
@@ -1780,8 +1780,15 @@ mod tests {
             let waves = programs.div_ceil(slots.unwrap_or(full));
             assert!((time(dram, slots) - 1e-3).abs() < 1e-14);
             assert!((time(l2, slots) - 1e-3).abs() < 1e-14);
-            let busy = 1e-3 * rates.sms * waves as f64 / programs as f64;
+            let busy = 1e-3 * full as f64 * waves as f64 / programs as f64;
             assert!((time(tensor, slots) - busy).abs() < 1e-14);
+        }
+        for slots in [None, Some(3 * full)] {
+            let mut partly_filled = launch(Work { flops: rates.tensor16_flops_per_s * 1e-3, ..Work::default() }, slots);
+            partly_filled.resident = 2;
+            partly_filled.programs = full;
+            let (bound, _) = extract_residual_features_from_facts(facts, &[partly_filled], None, None).unwrap();
+            assert!((bound - rates.kernel_gap_s - 1e-3).abs() < 1e-14);
         }
     }
 

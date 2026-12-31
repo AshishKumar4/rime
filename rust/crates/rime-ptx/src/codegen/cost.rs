@@ -817,7 +817,7 @@ fn gemm_chains_with_decode(
         }
         Some((fenced, settles))
     };
-    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
+    let (a_tma, b_tma) = gemm_operand_tma(req, plan, reads);
     let waited = match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             // Aux warps (`L_AUX_K` in `ring.rs`) settle non-TMA staged rows in parallel with
@@ -3075,11 +3075,10 @@ fn gemm_work_slices(
     // Hopper's L2 request coalescer can combine simultaneous reads of a TMA
     // tile. The analytic traffic and ranker features still count all requests.
     // Only the slice bandwidth floor uses the distinct operand volume.
-    let compulsory_l2_bytes = if family == NvidiaIsaFamily::HopperWgmmaTma
-        && (plan.uses_tma || plan.b_uses_tma)
-    {
-        let a_required = if plan.uses_tma { a_lying.min(unique_a) } else { a_lying };
-        let b_required = if plan.b_uses_tma { b_lying.min(unique_b) } else { b_lying };
+    let compulsory_l2_bytes = if family == NvidiaIsaFamily::HopperWgmmaTma {
+        let (a_tma, b_tma) = gemm_operand_tma(req, plan, reads);
+        let a_required = if a_tma { a_lying.min(unique_a) } else { a_lying };
+        let b_required = if b_tma { b_lying.min(unique_b) } else { b_lying };
         a_required + b_required + result + extra_l2_bytes
     } else {
         0.0
@@ -3129,7 +3128,7 @@ fn blackwell_relays_2cta_peer(
 
 /// Actual per-operand TMA issue flags matching `ring.rs` (`GatheredRows` uses `TMA gather4` when
 /// `blackwell_gmm_a_gather4` holds, otherwise stages A via the copier) and `TgmmLoads::planned`.
-fn blackwell_actual_tma(
+fn gemm_operand_tma(
     req: &GemmPlanRequest,
     plan: &GemmLaunchPlan,
     reads: GemmReads,
@@ -3162,7 +3161,7 @@ struct TmaRingService {
 /// Steady-state TMA ring service lower bound (`Pipeline.lean`: `max(load_busy, mma_busy,
 /// (load_done + mma_done) / stages)` per K-step plus exposed tile-end sync drain) for a Blackwell
 /// `tcgen05` TMA pipeline, derived from `facts.ring` (`nvgpu-lean` L2/TMA/tensor capacities) and
-/// separate L2 boost vs SM loaded clock domains. Uses `blackwell_actual_tma` so `GatheredRows` A
+/// separate L2 boost vs SM loaded clock domains. Uses `gemm_operand_tma` so `GatheredRows` A
 /// and non-TMA operands charge raw L2 bytes without TMA issue throttling, applies the per-SM TMA
 /// cap divided by `ctas_per_sm` across all occupancy tiers, separates NVFP4 K96 full triples from
 /// K64 remainder steps per split, and amortizes tile-end drain across double-buffered persistent
@@ -3199,7 +3198,7 @@ fn tma_ring_service_slices(
     {
         return None;
     }
-    let (a_tma, b_tma) = blackwell_actual_tma(req, plan, reads);
+    let (a_tma, b_tma) = gemm_operand_tma(req, plan, reads);
     if !(a_tma || b_tma) {
         return None;
     }
@@ -16806,6 +16805,39 @@ mod tests {
         assert!(hopper.uses_tma && hopper.b_uses_tma);
         assert!(tma.l2_bytes > tma.device_bytes);
         assert_eq!(tma.compulsory_l2(), tma.device_bytes);
+
+        // Independent alignment on A's K axis and B's N axis permits exactly
+        // one TMA operand. Only that side's repeats can be coalesced.
+        for (k, n) in [(2048, 2050), (2050, 2048)] {
+            let req = GemmPlanRequest {
+                requested_tile_m: 128, requested_tile_n: 128, requested_tile_k: 64,
+                requested_splits: 2, output_dtype: GemmOutputDType::F32,
+                ..request(2048, n, k)
+            };
+            let plan = crate::codegen::gemm::plan::derive_gemm_plan_for_b(
+                req, h100, true, GemmReads::NONE,
+            ).unwrap();
+            assert_eq!((plan.uses_tma, plan.b_uses_tma), (k == 2048, n == 2048));
+            let repeats = if plan.uses_tma {
+                f64::from(n.div_ceil(plan.tile_n) - 1) * f64::from(req.m)
+            } else {
+                f64::from(req.m.div_ceil(plan.tile_m) - 1) * f64::from(n)
+            } * f64::from(k) * 2.0;
+            let (base, _) = gemm_launch_geometry_with_hooks(
+                &req, &plan, &h100, (GemmReads::NONE, OperandReadHooks::NONE), true, DrainMode::default(),
+            ).unwrap();
+            assert_eq!(base.l2_bytes - base.compulsory_l2(), repeats);
+            product_price(
+                &req, &plan, &h100, true, (GemmReads::NONE, Hooks::default()), DrainMode::default(),
+                |_, _, launches, analytic| {
+                    let updated = &launches[0].work;
+                    assert!(updated.l2_bytes > base.l2_bytes);
+                    assert_eq!(updated.l2_bytes - updated.compulsory_l2(), repeats);
+                    Ok::<_, ()>(analytic)
+                },
+            ).unwrap().unwrap();
+        }
+
 
         let attn_fwd_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillForward, dtype: MmaDType::Bf16,
