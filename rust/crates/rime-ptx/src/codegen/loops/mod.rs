@@ -355,6 +355,7 @@ pub const fn has_binary(op: Binary, ty: Ty) -> bool {
 }
 
 /// The instruction that combines an element of type `ty` in memory with another by `op` while others do too.
+#[cfg(test)]
 const fn reduction(op: Binary, ty: Ty) -> Option<RedOp> {
     reduction_for(op, ty, false)
 }

@@ -3465,7 +3465,7 @@ impl Maker<'_> {
 
     /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one
     /// already, or cannot be made of those.
-    fn scatter(&mut self, scatter: &Scatter, node: &Node, device: DeviceTarget) -> Option<()> {
+    fn scatter(&mut self, scatter: &Scatter, node: &Node, device: Option<DeviceTarget>) -> Option<()> {
         // A unique update does its arithmetic in registers and needs no atomic widening.
         if scatter.unique {
             return None;
@@ -3477,7 +3477,10 @@ impl Maker<'_> {
         let element = self.shape(into).element;
         // Hopper/Blackwell (`sm_90+`) execute native vectorized `red.global.add.noftz.{bf16,f16}x2`
         // directly in half precision without widening destination buffers to F32.
-        if device.sm_major >= 9 && by == Binary::Add && matches!(element, Element::Bf16 | Element::F16) {
+        if device.is_some_and(|d| d.sm_major >= 9)
+            && by == Binary::Add
+            && matches!(element, Element::Bf16 | Element::F16)
+        {
             return None;
         }
         let as_wide = match element {
