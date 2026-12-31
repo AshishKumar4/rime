@@ -335,7 +335,8 @@ bool graph_blocks_launch(const Graph* graph) {
     for (Comm* comm : graph->comms)
         if (comm->world && comm->world->blocking_launch) return true;
     for (const Node* node : graph->nodes) {
-        if (node->turn && graph_blocks_launch(of(node->turn))) return true;
+        for (CUgraph sub : node->cond_graphs)
+            if (graph_blocks_launch(of(sub))) return true;
         if (node->child && graph_blocks_launch(node->child)) return true;
     }
     return false;
