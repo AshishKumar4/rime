@@ -10218,16 +10218,18 @@ mod tests {
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         facts.multiprocessors = 4;
 
-        // 1. Cooperative 128x128 (once-per-warpgroup empty release, double-buffered `stmatrix` + TMA store,
-        //    non-persistent planar-snake L2 swizzle, odd M=135 & non-tile N=144 verifying hardware TMA clipping).
-        for (out_dtype, out_buf_dt, out_eb, b_kn, persistent) in [
-            (GemmOutputDType::Bf16, BufferDType::Bf16, 2usize, false, true),
-            (GemmOutputDType::Bf16, BufferDType::Bf16, 2, true, true),
-            (GemmOutputDType::F16, BufferDType::F16, 2, false, false),
-            (GemmOutputDType::F32, BufferDType::F32, 4, false, true),
-            (GemmOutputDType::F8E4M3, BufferDType::F8E4M3Fn, 1, false, true),
+        // 1. Cooperative 128x128 (single-shot batched `stmatrix` + TMA store, once-per-warpgroup empty
+        //    release, non-persistent planar-snake L2 swizzle) and 128x224 (`bufs=6 -> batch=3, banks=2`
+        //    multi-subtile double-buffered batches `[0..3), [3..6), [6..7)` across odd M & non-tile N).
+        for (out_dtype, out_buf_dt, out_eb, b_kn, persistent, tn, m, n) in [
+            (GemmOutputDType::Bf16, BufferDType::Bf16, 2usize, false, true, 128u32, 135usize, 144usize),
+            (GemmOutputDType::Bf16, BufferDType::Bf16, 2, true, true, 128, 135, 144),
+            (GemmOutputDType::Bf16, BufferDType::Bf16, 2, true, true, 224, 135, 232),
+            (GemmOutputDType::F16, BufferDType::F16, 2, false, false, 128, 135, 144),
+            (GemmOutputDType::F32, BufferDType::F32, 4, false, true, 128, 135, 144),
+            (GemmOutputDType::F8E4M3, BufferDType::F8E4M3Fn, 1, false, true, 128, 135, 144),
         ] {
-            let (m, n, k) = (135usize, 144usize, 128usize);
+            let k = 128usize;
             let a = draw(m * k, 3);
             let b = draw(n * k, 7);
             let spec = Stage4GemmSpec {
@@ -10240,7 +10242,7 @@ mod tests {
                     persistent,
                     uses_pdl: false,
                     requested_tile_m: 128,
-                    requested_tile_n: 128,
+                    requested_tile_n: tn,
                     requested_tile_k: 64,
                     ..base_stage4_req()
                 },
@@ -10252,6 +10254,12 @@ mod tests {
             };
             let plan = plan_stage4_gemm_with_facts(spec, facts).unwrap().launch_plan.unwrap();
             assert_eq!(plan.cluster_ctas, 1);
+            if tn == 224 {
+                let ep = persistent::hopper_smem_epilogue(spec.req, plan, facts.family).unwrap();
+                assert_eq!(ep.subtiles, 7);
+                assert!(ep.bufs >= 4, "128x224 Hopper epilogue must expand into free SMEM slack: {ep:?}");
+                assert!(ep.batch_plan().0 >= 2 && ep.batch_plan().1 == 2, "128x224 must batch >=2 subtiles/bank: {ep:?}");
+            }
             let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
             assert!(
                 kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
@@ -20637,15 +20645,19 @@ mod tests {
             _ => 1,
         };
         // 1. Ampere (Sm80/Sm86) persistent mma.sync: single-barrier S-1 overlapped ring,
-        //    paired `ldmatrix.x4` B + hoisted XOR-swizzle + hoisted `cp.async.cg`, and warp-local
-        //    SMEM-coalesced `st.global.v4.b32` epilogue (aligned `128x128` + `128x256` `m_atoms=4`,
-        //    narrow `64x16`, and unaligned `135x135` tail fallback).
-        for &(sm, out_dt, m, n, k, tm, tn, tk) in &[
-            (TargetSm::Sm80, GemmOutputDType::Bf16, 192usize, 192usize, 128usize, 128u32, 128u32, 64u32),
-            (TargetSm::Sm86, GemmOutputDType::F32, 192, 192, 128, 128, 128, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, 132, 260, 96, 128, 256, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, 64, 16, 96, 64, 16, 32),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, 135, 135, 96, 128, 128, 32),
+        //    paired `ldmatrix.x4{.trans}` B + hoisted XOR-swizzle + hoisted `cp.async.cg` across both
+        //    K-major (`b_kn=false`) and N-minor (`b_kn=true`) B including non-pow2 tiles (`128x192`,
+        //    `128x208`, `192x160`), and coalesced `st.global.v4.b32` SMEM epilogue for pow2 & non-pow2 `vecs`.
+        for &(sm, out_dt, b_kn, m, n, k, tm, tn, tk) in &[
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 192usize, 192usize, 128usize, 128u32, 128u32, 64u32),
+            (TargetSm::Sm86, GemmOutputDType::F32, false, 192, 192, 128, 128, 128, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 132, 260, 96, 128, 256, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 64, 16, 96, 64, 16, 32),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 135, 96, 128, 128, 32),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 135, 128, 256, 64),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 200, 99, 128, 192, 32),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 216, 99, 128, 208, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 195, 168, 99, 192, 160, 32),
         ] {
             let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             facts.multiprocessors = 2;
@@ -20661,7 +20673,7 @@ mod tests {
                     requested_tile_m: tm, requested_tile_n: tn, requested_tile_k: tk,
                     requested_stages: 3, requested_splits: 1,
                 },
-                b_kn: false, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
+                b_kn, b_parts: 1, epilogue_scales: GemmEpilogueScales::default(),
                 input_tiled_scales: false, round_pre_act: false,
             };
             let kern = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
@@ -20678,7 +20690,7 @@ mod tests {
                     !stmts.iter().any(|s| matches!(
                         s, PtxStmt::Op { inst: PtxInst::LdMatrix { dst, .. }, .. } if dst.len() == 2
                     )),
-                    "{sm:?} {tm}x{tn}x{tk}: even-n_atoms Ampere tile must use ldmatrix.x4 for B (zero x2)",
+                    "{sm:?} b_kn={b_kn} {tm}x{tn}x{tk}: even-n_atoms Ampere tile must use ldmatrix.x4 for B (zero x2)",
                 );
             }
             assert!(
@@ -20686,7 +20698,7 @@ mod tests {
                     s,
                     PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4
                 )),
-                "{sm:?} {out_dt:?} N={n}: whole launch keeps dynamic-N st.global.v4.b32 warp-local SMEM epilogue",
+                "{sm:?} {out_dt:?} b_kn={b_kn} {tm}x{tn}: whole launch keeps dynamic-N st.global.v4.b32 warp-local SMEM epilogue",
             );
             let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
             let a: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 5 + 3) % 13) as f32 - 6.0) * 0.0625)).collect();
@@ -20703,14 +20715,16 @@ mod tests {
             );
             for r in [0usize, 7, 15, m / 2, m - 1] {
                 for c in [0usize, 1, 7, n / 2, n - 1] {
-                    let exp: f64 = (0..k).map(|kk| f64::from(a[r * k + kk]) * f64::from(b[c * k + kk])).sum();
+                    let exp: f64 = (0..k)
+                        .map(|kk| f64::from(a[r * k + kk]) * f64::from(if b_kn { b[kk * n + c] } else { b[c * k + kk] }))
+                        .sum();
                     let got = if matches!(out_dt, GemmOutputDType::Bf16) {
                         f64::from(read_bf16s(&res.buffers[2])[r * n + c])
                     } else {
                         f64::from(read_f32s(&res.buffers[2])[r * n + c])
                     };
                     let tol = if matches!(out_dt, GemmOutputDType::Bf16) { 2e-2 } else { 2e-3 };
-                    assert!((got - exp).abs() <= tol * exp.abs().max(1.0), "{sm:?} {out_dt:?} ({m}x{n}) ({r},{c}): {got} vs {exp}");
+                    assert!((got - exp).abs() <= tol * exp.abs().max(1.0), "{sm:?} {out_dt:?} b_kn={b_kn} ({m}x{n}) ({r},{c}): {got} vs {exp}");
                 }
             }
         }

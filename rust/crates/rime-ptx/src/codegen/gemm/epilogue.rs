@@ -2334,12 +2334,12 @@ impl NMinorB {
         self.aligned.then_some(DimConstraint::LogicalMultipleOf(8))
     }
 
-    const fn row_bytes(self) -> u32 {
+    pub(crate) const fn row_bytes(self) -> u32 {
         self.tile_n * 2
     }
 
     /// Bank-conflict-free SMEM row swizzle matching `emit_stage_rows`.
-    const fn layout(self) -> StageLayout {
+    pub(crate) const fn layout(self) -> StageLayout {
         StageLayout::swizzled(self.row_bytes())
     }
 
@@ -2380,10 +2380,7 @@ impl NMinorB {
         );
     }
 
-    /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
-    /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
-    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
-        body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
+    fn emit_swz_from_lk(self, body: &mut Vec<String>) {
         match self.layout() {
             StageLayout::Swizzled { row_shl, byte_mask } => {
                 let row_shift = 4 - row_shl;
@@ -2396,8 +2393,79 @@ impl NMinorB {
             }
             _ => body.push("mov.u32 %r_nb_lx, 0;".into()),
         }
+    }
+
+    /// Each thread's place in the fragments it reads, once `warp_col` holds its warp's index along N: its row of the
+    /// sixteen an `ldmatrix.trans` reads, that row's swizzle and its warp's first piece.
+    pub(crate) fn emit_lanes(self, body: &mut Vec<String>, warp_col: &str) {
+        body.push("and.b32 %r_nb_lk, %r_tid, 15;".into());
+        self.emit_swz_from_lk(body);
         body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
         body.push(format!("mul.lo.u32 %r_nb_wp, {warp_col}, {};", self.warp_n / 8));
+    }
+
+    /// Like [`Self::emit_lanes`] for paired `ldmatrix.x4.trans` (`emit_mma_sync_dbl_k_subtiles_x4`):
+    /// maps lanes `0..7` -> `(k 0..7, ni0)`, `8..15` -> `(k 0..7, ni1)`,
+    /// `16..23` -> `(k 8..15, ni0)`, `24..31` -> `(k 8..15, ni1)`, folding `n_half` into `%r_nb_wp`.
+    pub(crate) fn emit_lanes_x4(self, body: &mut Vec<String>, warp_col: &str) {
+        body.push("and.b32 %r_nb_lk, %r_tid, 7;".into());
+        body.push("and.b32 %r_nb_p, %r_tid, 16;".into());
+        body.push("shr.u32 %r_nb_p, %r_nb_p, 1;".into());
+        body.push("or.b32 %r_nb_lk, %r_nb_lk, %r_nb_p;".into());
+        self.emit_swz_from_lk(body);
+        body.push(format!("mul.lo.u32 %r_nb_lk, %r_nb_lk, {};", self.row_bytes()));
+        body.push("shr.u32 %r_nb_p, %r_tid, 3;".into());
+        body.push("and.b32 %r_nb_p, %r_nb_p, 1;".into());
+        body.push(format!("mad.lo.u32 %r_nb_wp, {warp_col}, {}, %r_nb_p;", self.warp_n / 8));
+    }
+
+    /// Precomputes the K-step-invariant swizzled SMEM byte offset for paired `ldmatrix.x4.trans`
+    /// columns `[16 p, 16 p + 16)` (`row_bank_bits` has period dividing 8, so `+ 16 * ks` rows
+    /// preserves the XOR swizzle).
+    pub(crate) fn emit_swz_base_x4(self, body: &mut Vec<String>, p: u32, dst_reg: &str) {
+        if p == 0 {
+            body.push(format!("mov.u32 {dst_reg}, %r_nb_wp;"));
+        } else {
+            body.push(format!("add.u32 {dst_reg}, %r_nb_wp, {};", p * 2));
+        }
+        body.push(format!("xor.b32 {dst_reg}, {dst_reg}, %r_nb_lx;"));
+        body.push(format!("shl.b32 {dst_reg}, {dst_reg}, 4;"));
+        body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_nb_lk;"));
+    }
+
+    /// Loads two adjacent `m16n8k16` B fragments via one hoisted `ldmatrix.x4.trans` at step `ks`.
+    pub(crate) fn emit_load_hoisted_x4(
+        self,
+        body: &mut Vec<String>,
+        addr_reg: &str,
+        swz_base: &str,
+        sbase: &str,
+        ks: u32,
+        regs: [&str; 4],
+    ) {
+        body.push(format!("add.u32 {addr_reg}, {swz_base}, {sbase};"));
+        let k_off = ks * 16 * self.row_bytes();
+        if k_off > 0 {
+            body.push(format!("add.u32 {addr_reg}, {addr_reg}, {k_off};"));
+        }
+        cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, &regs, addr_reg);
+    }
+
+    /// Unhoisted `ldmatrix.x4.trans` fallback for `NMinorB` when register budget disables `%r_bswz`.
+    pub(crate) fn emit_fragment_x4(
+        self,
+        body: &mut Vec<String>,
+        (sbase, b_off): (&str, u32),
+        (ks, p): (u32, u32),
+        regs: [&str; 4],
+    ) {
+        self.emit_swz_base_x4(body, p, "%r_nb_p");
+        let at = b_off + ks * 16 * self.row_bytes();
+        if at > 0 {
+            body.push(format!("add.u32 %r_nb_p, %r_nb_p, {at};"));
+        }
+        body.push(format!("add.u32 %r_nb_p, %r_nb_p, {sbase};"));
+        cute::emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, &regs, "%r_nb_p");
     }
 
     /// Loads the B fragment (`regs`, an `m16n8k16`'s two) of steps `[16 ks, 16 ks + 16)` and the warp's columns
