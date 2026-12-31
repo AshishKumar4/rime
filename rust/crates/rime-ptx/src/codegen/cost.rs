@@ -10105,10 +10105,12 @@ fn row_schedule_key(
         RowPriceSpec::Swiglu(s) => (1u8, s.backward, s.accurate).hash(&mut h),
         RowPriceSpec::MhcCollapsedNorm(s, _) => (2u8, s.backward, s.streams, s.accurate).hash(&mut h),
         RowPriceSpec::MhcStreamMix(s, _) => {
-            (3u8, std::mem::discriminant(&s.kind), s.streams, s.accurate).hash(&mut h);
+            (3u8, std::mem::discriminant(&s.kind), s.streams, s.backward).hash(&mut h);
         }
         RowPriceSpec::Sinkhorn(_) => 4u8.hash(&mut h),
-        RowPriceSpec::MixedSources(s, _) => (5u8, s.backward, s.streams, s.accurate).hash(&mut h),
+        RowPriceSpec::MixedSources(s, _) => {
+            (5u8, std::mem::discriminant(&s.kind), s.sources, s.accurate).hash(&mut h);
+        }
         RowPriceSpec::GatedRead(s, _) => (6u8, s.backward, s.ways, s.accurate).hash(&mut h),
         RowPriceSpec::BlockQuantize { spec, scale_group_blocks, .. } => {
             (
@@ -10122,7 +10124,7 @@ fn row_schedule_key(
                 .hash(&mut h);
         }
         RowPriceSpec::Router(..) => 8u8.hash(&mut h),
-        RowPriceSpec::GatherRow(s) => (9u8, s.kind, s.accurate).hash(&mut h),
+        RowPriceSpec::GatherRow(s) => (9u8, s.kind, s.routes).hash(&mut h),
         RowPriceSpec::RowChain(_) => 10u8.hash(&mut h),
         RowPriceSpec::RowMap { .. } => 11u8.hash(&mut h),
         RowPriceSpec::TopKMask(_) => 12u8.hash(&mut h),
