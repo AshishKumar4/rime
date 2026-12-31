@@ -6,10 +6,17 @@
 //! residual/norm/softmax chains into ONE zero-spill `LDG.E.128` PTX kernel with SMEM single-load
 //! staging (and automatic streaming fallback for arbitrarily wide rows, zero static width cap).
 
+use rime_schedule::ir::LaunchVariant;
+use rime_schedule::tile_graph::{RowOutputKind, TiledProgram, build_tiled_row_program};
+
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
+use crate::codegen::cute::schedule::rows::{
+    emit_tiled_row_program_kernel, hook_dtype_to_scalar, io_to_hook_dtype, plan_tiled_row_program,
+};
+use crate::codegen::hooks::{Binary, Builder, Dtype, HookError, Index, Program, Unary, Value};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -621,6 +628,131 @@ fn plan_row_chain_inner(
     Ok((plan, planned))
 }
 
+fn build_row_chain_pointwise_program(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+) -> Result<Program, HookError> {
+    let io_dt = io_to_hook_dtype(spec.io_dtype);
+    let out_dt = io_to_hook_dtype(spec.out_dtype);
+    let mut b = Builder::new(0);
+    let mut cur = b.side(io_dt, Index::ELEMENT)?;
+    let mut side_vals: Vec<Value> = Vec::with_capacity(spec.num_sides as usize);
+    for _ in 0..spec.num_sides {
+        side_vals.push(b.side(io_dt, Index::ELEMENT)?);
+    }
+    let mut aux_vals: Vec<Option<Value>> = vec![None; spec.num_aux_outs as usize];
+    for &op in pre_ops.iter().chain(post_ops.iter()) {
+        cur = match op {
+            RowChainOp::AddSide(i) => b.binary(Binary::Add, cur, side_vals[usize::from(i)])?,
+            RowChainOp::SubSide(i) => b.binary(Binary::Sub, cur, side_vals[usize::from(i)])?,
+            RowChainOp::MulSide(i) => b.binary(Binary::Mul, cur, side_vals[usize::from(i)])?,
+            RowChainOp::ScaleConst(bits) => {
+                let c = b.constant_bits(bits)?;
+                b.binary(Binary::Mul, cur, c)?
+            }
+            RowChainOp::BiasConst(bits) => {
+                let c = b.constant_bits(bits)?;
+                b.binary(Binary::Add, cur, c)?
+            }
+            RowChainOp::Silu => b.unary(Unary::Silu, cur)?,
+            RowChainOp::Sigmoid => b.unary(Unary::Sigmoid, cur)?,
+            RowChainOp::Gelu => b.unary(Unary::GeluTanh, cur)?,
+            RowChainOp::Tanh => b.unary(Unary::Tanh, cur)?,
+            RowChainOp::ReluSq => {
+                let z = b.constant(0.0)?;
+                let m = b.binary(Binary::Max, cur, z)?;
+                b.binary(Binary::Mul, m, m)?
+            }
+            RowChainOp::Neg => b.unary(Unary::Neg, cur)?,
+            RowChainOp::Abs => b.unary(Unary::Abs, cur)?,
+            RowChainOp::Exp2 => b.unary(Unary::Exp2, cur)?,
+            RowChainOp::Clamp { lo_bits, hi_bits } => {
+                let lo = b.constant_bits(lo_bits)?;
+                let hi = b.constant_bits(hi_bits)?;
+                let m = b.binary(Binary::Max, cur, lo)?;
+                b.binary(Binary::Min, m, hi)?
+            }
+            RowChainOp::CastRoundIo => {
+                if io_dt == Dtype::F32 {
+                    cur
+                } else {
+                    b.round(io_dt, cur)?
+                }
+            }
+            RowChainOp::TeeAuxOut(i) => {
+                aux_vals[usize::from(i)] = Some(cur);
+                cur
+            }
+            RowChainOp::PreSubRed | RowChainOp::PreDivRed => return Err(HookError::Unreadable),
+        };
+    }
+    b.output(cur, out_dt)?;
+    for aux in aux_vals {
+        let v = aux.ok_or(HookError::NoOutput)?;
+        b.output(v, io_dt)?;
+    }
+    b.finish()
+}
+
+fn build_row_chain_pointwise_tiled_program(
+    spec: RowChainSpec,
+    pre_ops: &[RowChainOp],
+    post_ops: &[RowChainOp],
+    facts: NvidiaTargetFacts,
+) -> Result<TiledProgram, RowSpecError> {
+    validate_row_chain_ops(pre_ops, post_ops, spec)?;
+    let plan = validate_row_chain_spec(spec, facts)?;
+    let program = build_row_chain_pointwise_program(spec, pre_ops, post_ops)
+        .map_err(|_| RowSpecError::InvalidChainConfig)?;
+    let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
+    let threads = plan.threads_per_block;
+    let pre_tag: String = pre_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
+    let post_tag: String = post_ops.iter().map(|o| o.tag()).collect::<Vec<_>>().join("_");
+    let spec_key = format!(
+        "rime_rows_chain_none_{}_to_{}_s{}_a{}_t{threads}_st0|pre{}:{}|post{}:{}{}{}_{}",
+        spec.io_dtype.tag(),
+        spec.out_dtype.tag(),
+        spec.num_sides,
+        spec.num_aux_outs,
+        pre_ops.len(),
+        if pre_tag.is_empty() { "id" } else { &pre_tag },
+        post_ops.len(),
+        if post_tag.is_empty() { "id" } else { &post_tag },
+        if spec.accurate { "_acc" } else { "" },
+        if spec.uses_pdl { "_pdl" } else { "" },
+        arch,
+    );
+    let kernel_name = crate::codegen::ir::kernel_symbol(
+        &format!("rime_rows_chain_none_{}", spec.io_dtype.tag()),
+        &spec_key,
+    );
+    let input_dtypes: Vec<_> = program
+        .sides()
+        .iter()
+        .map(|s| hook_dtype_to_scalar(s.dtype))
+        .collect();
+    let outputs: Vec<_> = program
+        .outputs()
+        .iter()
+        .map(|o| (hook_dtype_to_scalar(o.dtype), RowOutputKind::Row))
+        .collect();
+    build_tiled_row_program(
+        kernel_name,
+        LaunchVariant::Main,
+        threads,
+        plan.min_cta_per_sm,
+        spec.row_width_hint,
+        spec.accurate,
+        spec.uses_pdl,
+        program.canonical(),
+        &input_dtypes,
+        &outputs,
+        0,
+    )
+    .map_err(|_| RowSpecError::InvalidChainConfig)
+}
+
 /// Plans a Stage 4 composable row-chain kernel without emitting PTX or auditing.
 pub fn plan_row_chain_with_facts(
     spec: RowChainSpec,
@@ -628,6 +760,10 @@ pub fn plan_row_chain_with_facts(
     post_ops: &[RowChainOp],
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
+    if matches!(spec.reduce, RowChainReduce::None) {
+        let tiled = build_row_chain_pointwise_tiled_program(spec, pre_ops, post_ops, facts)?;
+        return plan_tiled_row_program(&tiled, facts);
+    }
     plan_row_chain_inner(spec, pre_ops, post_ops, facts).map(|(_, planned)| planned)
 }
 
@@ -638,6 +774,10 @@ pub fn emit_row_chain_ptx_with_facts(
     post_ops: &[RowChainOp],
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    if matches!(spec.reduce, RowChainReduce::None) {
+        let tiled = build_row_chain_pointwise_tiled_program(spec, pre_ops, post_ops, facts)?;
+        return emit_tiled_row_program_kernel(&tiled, Emitter::RowChain, facts);
+    }
     let (plan, planned) = plan_row_chain_inner(spec, pre_ops, post_ops, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let in_eb = spec.io_dtype.element_bytes();
@@ -804,16 +944,8 @@ pub fn emit_row_chain_ptx_with_facts(
         }
     };
 
-    if matches!(spec.reduce, RowChainReduce::None) {
-        // Pure single-pass pointwise chain over `[R, D]` (pre_ops then post_ops).
-        emit_chain_chunks(&mut body, "PW", threads, vec_elems, in_eb, false, |body, lanes| {
-            load_x_and_pre(body, lanes, true);
-            for &op in post_ops {
-                emit_chain_op_f32(body, op, lanes, spec.io_dtype, spec.accurate, true);
-            }
-            store_out(body, lanes);
-        });
-    } else {
+    // Reduction chain (`RowChainReduce::None` already lowered above via `TiledProgram` -> `cute::schedule::rows`).
+    {
         // Determine at runtime whether row fits in SMEM single-load cache (`%p_staged`) when staging is provisioned.
         if stage_cap_elems > 0 {
             body.push(format!("setp.le.u32 %p_staged, %r_cols, {stage_cap_elems};"));
