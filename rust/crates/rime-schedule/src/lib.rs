@@ -9,4 +9,5 @@
 pub mod ir;
 pub mod plan;
 pub mod protocol;
+pub mod tile_graph;
 pub mod verify;
