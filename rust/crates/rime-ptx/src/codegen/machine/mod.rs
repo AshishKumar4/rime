@@ -4752,7 +4752,7 @@ impl<'a> Machine<'a> {
         let band = 1usize << (previous | rows.start | rows.end).trailing_zeros();
         if band < previous {
             let pages = &mut cta.cells.pages;
-            *pages = pages.chunks_exact(TMEM_COLUMNS as usize / PAGE)
+            *pages = pages.as_chunks::<{ TMEM_COLUMNS as usize / PAGE }>().0.iter()
                 .flat_map(|chunk| std::iter::repeat_n(chunk, previous / band).flatten().cloned())
                 .collect();
             tmem.rows_per_band = band;
