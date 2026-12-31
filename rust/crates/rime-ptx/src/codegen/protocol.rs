@@ -6541,7 +6541,7 @@ mod tests {
             let op = if is_reduce {
                 "cp.reduce.async.bulk.tensor.2d.global.shared::cta.add.tile.bulk_group"
             } else {
-                "cp.async.bulk.tensor.2d.global.shared::cta.tile.bulk_group"
+                "cp.async.bulk.tensor.2d.global.shared::cta.bulk_group"
             };
             let kernel = tma_test_kernel(
                 if is_reduce { "tma_reduce_clip" } else { "tma_store_clip" },
@@ -6551,7 +6551,7 @@ mod tests {
                      mov.u32 %r_src, 128; shl.b32 %r_off, %r0, 3; add.u32 %r_at, %r_src, %r_off;
                      mov.f32 %f0, 0f00000000;
                      st.shared.f32 [%r_at], %f0; st.shared.f32 [%r_at + 4], %f0;
-                     bar.sync 0; fence.proxy.async.shared::cta;
+                     fence.proxy.async.shared::cta; bar.sync 0;
                      setp.eq.u32 %p0, %r0, 0; @!%p0 bra L_END;
                      {op} [%rd_map, {{%r_x, %r_y}}], [%r_src];
                      cp.async.bulk.commit_group; cp.async.bulk.wait_group.read 0;
