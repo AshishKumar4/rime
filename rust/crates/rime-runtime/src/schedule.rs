@@ -90,13 +90,21 @@ impl Writer<'_> {
                     let within = self.write(turn, body)?;
                     let turns = match *until {
                         Until::Turns(count) => Turns::Count(count),
-                        Until::Zero(flag) => Turns::While {
+                        Until::Zero(flag) | Until::OnceIf(flag) => Turns::While {
                             first: self.all_reduce(plan, frame, &firsts, op, flag)?,
                             again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
                         },
                     };
                     self.schedule.events[begin] = Event::Begin(turns);
                     self.schedule.events.push(Event::End);
+                }
+                Action::Conditional { .. }
+                    if node
+                        .accesses
+                        .iter()
+                        .any(|access| Some(access.tensor) == self.network) =>
+                {
+                    return Err(RuntimeError::OwnWord);
                 }
                 _ => {}
             }
@@ -118,6 +126,9 @@ impl Writer<'_> {
                 })
             }
             Action::Loop { body, .. } => body.nodes.iter().any(|node| self.writes_flag(node, flag)),
+            Action::Conditional { bodies, .. } => {
+                bodies.iter().any(|body| body.nodes.iter().any(|node| self.writes_flag(node, flag)))
+            }
             Action::Fill { slot, span, .. } => overlaps(*slot, *span),
             Action::Barrier => false,
             _ => node.accesses.iter().any(|a| a.writes() && overlaps(a.tensor, None)),
