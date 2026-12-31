@@ -14,9 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    GemmQuotedLaunch, PairMode, bare_dense_product_seconds_mode, defers_hooked_bf16_dense_fusion,
-    defers_hopper_bf16_batched_gemm, defers_hopper_bf16_syrk, gemm_product_delta_seconds,
-    gemm_product_seconds_mode, is_plain_bf16_dense_deferred_request,
+    GemmQuotedLaunch, PairMode, gemm_product_delta_seconds, gemm_product_seconds_mode,
 };
 use rime_ptx::codegen::gemm::epilogue::{GemmEpilogueScales, PlannedGemmKernel};
 use rime_ptx::codegen::gemm::grouped::{
@@ -1451,21 +1449,22 @@ fn try_fuse_batched_matmul(
                     syrk_ops.push(acc.clone());
                 }
                 let syrk_rets = vec![SlotShape::bound(out_val, out_shape.dtype, vec![bm.batch, bm.m, bm.m])];
-                let syrk_spec = SyrkSpec {
-                    target_sm: target.target_sm,
-                    dtype: bm.mma_dtype,
-                    output_dtype,
-                    batch: Some(batch),
-                    m,
-                    k,
-                    a_km,
-                    accumulate: syrk_acc,
-                    uses_pdl: false,
-                    requested_tile: 0,
-                };
-                if !(options.use_cost_gate && defers_hopper_bf16_syrk(&syrk_spec, &target))
-                    && is_region_cycle_free(graph, index, &rep_nodes, syrk_ops.iter().filter_map(|s| s.value))
-                    && let Ok(planned) = plan_syrk_with_facts(syrk_spec, target)
+                if is_region_cycle_free(graph, index, &rep_nodes, syrk_ops.iter().filter_map(|s| s.value))
+                    && let Ok(planned) = plan_syrk_with_facts(
+                        SyrkSpec {
+                            target_sm: target.target_sm,
+                            dtype: bm.mma_dtype,
+                            output_dtype,
+                            batch: Some(batch),
+                            m,
+                            k,
+                            a_km,
+                            accumulate: syrk_acc,
+                            uses_pdl: false,
+                            requested_tile: 0,
+                        },
+                        target,
+                    )
                     && validate_abi_slots(&planned.formal_abi, &syrk_ops, &syrk_rets, target)
                 {
                     let mut attrs = vec![("output_dtype".to_owned(), AttrVal::Str(out_shape.dtype.wire_tag().to_owned()))];
@@ -1542,9 +1541,6 @@ fn try_fuse_batched_matmul(
                 accurate: options.accurate,
                 deterministic: options.deterministic,
             };
-            if options.use_cost_gate && defers_hopper_bf16_batched_gemm(&spec, &target) {
-                continue;
-            }
             let Ok(planned) = plan_batched_gemm_with_facts(spec, target) else {
                 continue;
             };
@@ -2372,59 +2368,28 @@ fn try_fuse_matmul_inner(
             };
             let Some(output_dtype) = wire_to_gemm_out_dtype(graph.value_shape(mm.out_val).dtype) else { continue };
             let bare_req = GemmPlanRequest { output_dtype, ..base_req };
-            if !has_synthetic_a
-                && options.use_cost_gate
-                && !req.output_dtype.is_block_quant()
-                && defers_hooked_bf16_dense_fusion(&bare_req, &target)
-            {
-                continue;
-            }
             let quoted = try_plan(bare_req, mm.b_kn, Hooks::default()).and_then(|(bare, bare_mode)| {
-                if is_plain_bf16_dense_deferred_request(&bare_req, &target) {
-                    let fused_s = gemm_product_seconds_mode(
-                        &req,
-                        fused_planned.launch_plan.as_ref()?,
-                        &target,
-                        eff_b_kn,
-                        hooks,
-                        GemmEpilogueScales::default(),
-                        fused_mode,
-                    )
-                    .ok()??;
-                    let bare_s = bare_dense_product_seconds_mode(
-                        &bare_req,
-                        bare.launch_plan.as_ref()?,
-                        &target,
-                        mm.b_kn,
-                        Hooks::default(),
-                        GemmEpilogueScales::default(),
+                let delta = gemm_product_delta_seconds(
+                    GemmQuotedLaunch {
+                        req: &bare_req, plan: bare.launch_plan.as_ref()?, b_kn: mm.b_kn,
+                        hooks: Hooks::default(), mode: bare_mode,
+                    },
+                    GemmQuotedLaunch {
+                        req: &req, plan: fused_planned.launch_plan.as_ref()?, b_kn: eff_b_kn,
+                        hooks, mode: fused_mode,
+                    },
+                    &target,
+                    GemmEpilogueScales::default(),
+                )
+                .ok()??;
+                let extra_s = unfused_extra_s
+                    + pair_finish_launch_clock_align(
+                        target,
                         bare_mode,
-                    )
-                    .ok()??;
-                    Some((fused_s - bare_s) - unfused_extra_s)
-                } else {
-                    let delta = gemm_product_delta_seconds(
-                        GemmQuotedLaunch {
-                            req: &bare_req, plan: bare.launch_plan.as_ref()?, b_kn: mm.b_kn,
-                            hooks: Hooks::default(), mode: bare_mode,
-                        },
-                        GemmQuotedLaunch {
-                            req: &req, plan: fused_planned.launch_plan.as_ref()?, b_kn: eff_b_kn,
-                            hooks, mode: fused_mode,
-                        },
-                        &target,
-                        GemmEpilogueScales::default(),
-                    )
-                    .ok()??;
-                    let extra_s = unfused_extra_s
-                        + pair_finish_launch_clock_align(
-                            target,
-                            bare_mode,
-                            fused_mode,
-                            epilogue_eliminated_launch,
-                        );
-                    Some(delta - extra_s)
-                }
+                        fused_mode,
+                        epilogue_eliminated_launch,
+                    );
+                Some(delta - extra_s)
             });
             match quoted {
                 Some(delta_s) => {
@@ -3345,42 +3310,22 @@ fn score_existing_saved_seconds(
     if !options.use_cost_gate {
         return Some(0.0);
     }
-    if !fused.0.output_dtype.is_block_quant()
-        && defers_hooked_bf16_dense_fusion(bare.0, &target)
-    {
-        return None;
-    }
-    let saved = if opts.b_parts == 1 && is_plain_bf16_dense_deferred_request(bare.0, &target) {
-        let fused_s = quote_existing_gemm(fused.0, fused.1, &target, opts, fused.2, fused.3)?;
-        let bare_s = bare_dense_product_seconds_mode(
-            bare.0,
-            bare.1.launch_plan.as_ref()?,
-            &target,
-            opts.b_kn,
-            bare.2,
-            opts.epilogue_scales,
-            bare.3,
-        )
-        .ok()??;
-        unfused_extra_s - (fused_s - bare_s)
-    } else {
-        let delta_s = gemm_product_delta_seconds(
-            GemmQuotedLaunch {
-                req: bare.0, plan: bare.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
-                hooks: bare.2, mode: bare.3,
-            },
-            GemmQuotedLaunch {
-                req: fused.0, plan: fused.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
-                hooks: fused.2, mode: fused.3,
-            },
-            &target,
-            opts.epilogue_scales,
-        )
-        .ok()??;
-        let extra_s = unfused_extra_s
-            + pair_finish_launch_clock_align(target, bare.3, fused.3, epilogue_eliminated_launch);
-        extra_s - delta_s
-    };
+    let delta_s = gemm_product_delta_seconds(
+        GemmQuotedLaunch {
+            req: bare.0, plan: bare.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
+            hooks: bare.2, mode: bare.3,
+        },
+        GemmQuotedLaunch {
+            req: fused.0, plan: fused.1.launch_plan.as_ref()?, b_kn: opts.b_kn,
+            hooks: fused.2, mode: fused.3,
+        },
+        &target,
+        opts.epilogue_scales,
+    )
+    .ok()??;
+    let extra_s = unfused_extra_s
+        + pair_finish_launch_clock_align(target, bare.3, fused.3, epilogue_eliminated_launch);
+    let saved = extra_s - delta_s;
     (saved > 0.0).then_some(saved)
 }
 
@@ -4849,19 +4794,15 @@ mod tests {
             vec![Shape::new(Dtype::Bf16, [1, 2048, 2560])],
         );
         g.outputs = vec![sum[0]];
-        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts");
-        let plan = crate::rewrite_graph(&g, b300, &RewriteOptions::default());
-        assert_eq!(plan.replacements.len(), 1, "expected row-factorized residual add to fuse on sm_103a");
+        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm_90a facts");
+        let plan = crate::rewrite_graph(&g, h100, &RewriteOptions::default());
+        assert_eq!(plan.replacements.len(), 1, "expected row-factorized residual add to fuse");
         let rep = &plan.replacements[0];
         assert_eq!(rep.composite_name, "rime.gemm");
         assert!(rep.attrs.iter().any(|(k, _)| k == "hook"), "expected hooked epilogue: {:?}", rep.attrs);
         for nid in [gemm_n, rsh_n, add_n] {
             assert!(rep.replaced_nodes.contains(&nid));
         }
-        // Hopper compute-bound BF16 dense defers hooked fusion to keep cuBLASLt instead of Hopper WGMMA.
-        let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).expect("sm_90a facts");
-        let h100_plan = crate::rewrite_graph(&g, h100, &RewriteOptions::default());
-        assert!(h100_plan.replacements.is_empty(), "expected Hopper compute-bound BF16 dense residual add to stay on cuBLASLt");
 
         // 2. Single-group `rime.grouped_tgmm` `[2048, 248320]^T @ [2048, 2560] -> [1, 248320, 2560] f32`
         // followed by `reshape -> add(0.0) -> mul(broadcast(scalar)) -> convert(bf16)` fuses into

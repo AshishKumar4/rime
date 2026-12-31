@@ -797,13 +797,12 @@ enum Stage4GemmExtSpec {
 }
 
 pub fn plan_stage4_gemm_ext_composite(req: &RegionPlanRequest) -> Result<PlanOutcome, XlaError> {
-    Ok(plan_stage4_gemm_ext_composite_detailed(req, false, true)?.outcome)
+    Ok(plan_stage4_gemm_ext_composite_detailed(req, false)?.outcome)
 }
 
 pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
     req: &RegionPlanRequest,
     results_optional: bool,
-    defer_to_xla_reference: bool,
 ) -> Result<PlanResult, XlaError> {
     let target_sm = match check_plan_target(req) {
         Ok(sm) => sm,
@@ -813,16 +812,6 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Ok(p) => p,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let deferred_hopper_ext = defer_to_xla_reference
-        && plan.to_spec_and_facts().is_ok_and(|(spec, facts)| match spec {
-            Stage4GemmExtSpec::BatchedGemm(ref bs) => {
-                rime_ptx::codegen::cost::defers_hopper_bf16_batched_gemm(bs, &facts)
-            }
-            Stage4GemmExtSpec::Syrk(ref ss) => {
-                rime_ptx::codegen::cost::defers_hopper_bf16_syrk(ss, &facts)
-            }
-            Stage4GemmExtSpec::ChainedGemm(_) => false,
-        });
     if let Some(pair) = match plan.plan_pair() {
         Ok(p) => p,
         Err(EmitError::Plan(reason)) => {
@@ -860,7 +849,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
                 zeroed_scratch_regions: &[],
             },
         ];
-        let res = finalize_stage4_plan_launches(
+        return Ok(finalize_stage4_plan_launches(
             req,
             target_sm,
             Vec::new(),
@@ -871,14 +860,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
             plan.composite_name(),
             results_optional,
         )?
-        .with_launch(pair.sums.launch_plan);
-        if deferred_hopper_ext && matches!(res.outcome, PlanOutcome::Accepted(_)) {
-            return Ok(PlanResult::reference(format!(
-                "compute-bound Hopper BF16 {} deferred to XLA cuBLASLt",
-                plan.composite_name()
-            )));
-        }
-        return Ok(res);
+        .with_launch(pair.sums.launch_plan));
     }
     let planned = match plan.plan_kernel() {
         Ok(p) => p,
@@ -910,7 +892,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         Vec::new()
     };
     let backend_config = plan.encode()?;
-    let res = finalize_stage4_plan_abi(
+    Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
         &planned.formal_abi,
@@ -922,14 +904,7 @@ pub(crate) fn plan_stage4_gemm_ext_composite_detailed(
         plan.composite_name(),
         results_optional,
     )?
-    .with_launch(planned.launch_plan);
-    if deferred_hopper_ext && matches!(res.outcome, PlanOutcome::Accepted(_)) {
-        return Ok(PlanResult::reference(format!(
-            "compute-bound Hopper BF16 {} deferred to XLA cuBLASLt",
-            plan.composite_name()
-        )));
-    }
-    Ok(res)
+    .with_launch(planned.launch_plan))
 }
 
 pub fn compile_stage4_gemm_ext_kernel(
@@ -1626,64 +1601,5 @@ mod tests {
             assert!(split_compiled.launches[0].zeroed_scratch_regions.is_empty());
             assert!(split_compiled.launches[1].zeroed_scratch_regions.is_empty());
         }
-    }
-
-    #[test]
-    fn hopper_compute_bound_bf16_batched_gemm_and_syrk_defer_to_reference() {
-        let b300 = b300_target();
-        let h100 = DeviceTarget { sm_major: 9, sm_minor: 0, sm_count: 132, ..b300 };
-        let req = |dev: DeviceTarget, m: u64, n: u64, k: u64| RegionPlanRequest {
-            composite_name: COMPOSITE_BATCHED_GEMM.into(),
-            composite_version: 1,
-            target: dev,
-            operands: vec![
-                tensor(Dtype::Bf16, &[4, m, k], false),
-                tensor(Dtype::Bf16, &[4, n, k], false),
-            ],
-            results: vec![tensor(Dtype::Bf16, &[4, m, n], false)],
-            attrs: vec![("output_dtype".into(), crate::wire::AttrValue::Str("bf16".into()))],
-            has_inplace_accumulator: false,
-        };
-        assert!(
-            matches!(plan_region(&req(h100, 1024, 2048, 1024)).unwrap(), PlanOutcome::Reference(_)),
-            "Hopper compute-bound BF16 batched GEMM must defer to cuBLASLt"
-        );
-        assert!(
-            matches!(crate::plan::plan_region_standalone(&req(h100, 1024, 2048, 1024)).unwrap(), PlanOutcome::Accepted(_)),
-            "standalone mode must still accept Hopper BF16 batched GEMM"
-        );
-        assert!(
-            matches!(plan_region(&req(h100, 64, 128, 128)).unwrap(), PlanOutcome::Accepted(_)),
-            "small Hopper BF16 batched GEMM must stay on Rime"
-        );
-        assert!(
-            matches!(plan_region(&req(b300, 1024, 2048, 1024)).unwrap(), PlanOutcome::Accepted(_)),
-            "Blackwell compute-bound BF16 batched GEMM must stay on Rime"
-        );
-        let syrk_req = |dev: DeviceTarget, m: u64, k: u64| RegionPlanRequest {
-            composite_name: COMPOSITE_SYRK.into(),
-            composite_version: 1,
-            target: dev,
-            operands: vec![tensor(Dtype::Bf16, &[4, m, k], false)],
-            results: vec![tensor(Dtype::Bf16, &[4, m, m], false)],
-            attrs: vec![("output_dtype".into(), crate::wire::AttrValue::Str("bf16".into()))],
-            has_inplace_accumulator: false,
-        };
-        assert!(
-            matches!(plan_region(&syrk_req(h100, 1024, 2048)).unwrap(), PlanOutcome::Reference(_)),
-            "Hopper compute-bound BF16 syrk must defer to cuBLASLt"
-        );
-        assert!(
-            matches!(crate::plan::plan_region_standalone(&syrk_req(h100, 1024, 2048)).unwrap(), PlanOutcome::Accepted(_)),
-            "standalone mode must still accept Hopper BF16 syrk"
-        );
-        assert!(
-            matches!(plan_region(&syrk_req(h100, 64, 128)).unwrap(), PlanOutcome::Accepted(_)),
-            "small Hopper BF16 syrk must stay on Rime"
-        );
-        assert!(
-            matches!(plan_region(&syrk_req(b300, 1024, 2048)).unwrap(), PlanOutcome::Accepted(_)),
-            "Blackwell compute-bound BF16 syrk must stay on Rime"
-        );
     }
 }

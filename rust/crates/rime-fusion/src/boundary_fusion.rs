@@ -22,9 +22,7 @@
 
 use std::collections::HashSet;
 
-use rime_ptx::codegen::cost::{
-    bare_dense_product_seconds_mode, defers_hooked_bf16_dense_fusion, gemm_product_seconds_mode,
-};
+use rime_ptx::codegen::cost::gemm_product_seconds_mode;
 use rime_ptx::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmScaleMode,
 };
@@ -1075,12 +1073,6 @@ impl SwigluQuantFusion {
         let bare_out_dtype = wire_to_gemm_out_dtype(graph.value_shape(self.mm.out_val).dtype)?;
         let bare_acc = options.accurate || self.mm.controls.accurate;
         let bare_req = self.mm.plan_request(bare_out_dtype, GemmEpilogue::Plain, 1, false, bare_acc)?;
-        if options.use_cost_gate
-            && !self.output_dtype.is_block_quant()
-            && defers_hooked_bf16_dense_fusion(&bare_req, &target)
-        {
-            return None;
-        }
         let first = self.mm.grouped_extras.first_val.is_some();
         let shared_matrix = self.mm.grouped_extras.shared_matrix;
         let quote_one = |b_kn: bool| -> Option<f64> {
@@ -1091,7 +1083,7 @@ impl SwigluQuantFusion {
                 ..GemmLaunchOptions::plain(b_kn)
             };
             let (planned, mode) = plan_gemm_launch(target, bare_req, opts, Hooks::default())?;
-            bare_dense_product_seconds_mode(
+            gemm_product_seconds_mode(
                 &bare_req, planned.launch_plan.as_ref()?, &target, b_kn, Hooks::default(),
                 GemmEpilogueScales::default(), mode,
             )

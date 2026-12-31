@@ -15,9 +15,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use rime_ptx::codegen::cost::{
-    BlockQuantizePriceOpts, RowPriceSpec, bare_dense_product_seconds_mode,
-    block_quantize_price_opts, defers_hooked_bf16_dense_fusion, gated_read_price_opts,
-    gemm_product_seconds_mode, is_plain_bf16_dense_deferred_request, resolve_row_plan_seconds,
+    BlockQuantizePriceOpts, RowPriceSpec, block_quantize_price_opts, gated_read_price_opts,
+    gemm_product_seconds_mode, resolve_row_plan_seconds,
 };
 use rime_ptx::codegen::gemm::epilogue::GemmEpilogueScales;
 use rime_ptx::codegen::gemm::hooked::{
@@ -817,17 +816,10 @@ fn try_split_row_norm(
                     &fused_req, fused_k.launch_plan.as_ref()?, &target,
                     eff_b_kn, hooks_fused, prod.epilogue_scales, fused_mode,
                 ).ok()?;
-                let bare_secs = if prod.b_parts == 1 {
-                    bare_dense_product_seconds_mode(
-                        &bare_req, bare_k.launch_plan.as_ref()?, &target,
-                        prod.b_kn, hooks_bare, prod.epilogue_scales, bare_mode,
-                    ).ok()?
-                } else {
-                    gemm_product_seconds_mode(
-                        &bare_req, bare_k.launch_plan.as_ref()?, &target,
-                        prod.b_kn, hooks_bare, prod.epilogue_scales, bare_mode,
-                    ).ok()?
-                };
+                let bare_secs = gemm_product_seconds_mode(
+                    &bare_req, bare_k.launch_plan.as_ref()?, &target,
+                    prod.b_kn, hooks_bare, prod.epilogue_scales, bare_mode,
+                ).ok()?;
                 let replace_idx = usize::from(!prod.is_a);
                 let mut operands: Vec<SlotShape> = node
                     .operands
@@ -932,27 +924,9 @@ fn try_split_row_norm(
                     .filter_map(|s| s.value)
                     .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
                     .sum();
-                let bare_deferred_to_ref = prod.b_parts == 1
-                    && hooks_bare.a.is_none()
-                    && hooks_bare.b.is_none()
-                    && hooks_bare.epilogue.is_none()
-                    && !prod.epilogue_scales.any()
-                    && !prod.scatter
-                    && is_plain_bf16_dense_deferred_request(&bare_req, &target);
-                if options.use_cost_gate
-                    && !prod.output_dtype.is_block_quant()
-                    && !prod.scatter
-                    && defers_hooked_bf16_dense_fusion(&bare_req, &target)
-                {
-                    return None;
-                }
-                let tr_saved_s = if bare_deferred_to_ref {
-                    0.0
-                } else {
-                    b_tr_node.map_or(0.0, |(_, _, bytes)| {
-                        crate::kernel_launch_seconds(target) + (bytes.saturating_mul(2) as f64) / bw
-                    })
-                };
+                let tr_saved_s = b_tr_node.map_or(0.0, |(_, _, bytes)| {
+                    crate::kernel_launch_seconds(target) + (bytes.saturating_mul(2) as f64) / bw
+                });
                 let prod_delta_s = match (fused_secs, bare_secs) {
                     (Some(fused_s), Some(bare_s)) => (fused_s - bare_s) - tr_saved_s,
                     _ if options.use_cost_gate => return None,

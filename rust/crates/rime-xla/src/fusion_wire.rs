@@ -153,7 +153,7 @@ fn rewrite_graph_admitted_mode_with_tile_loops(
             if failure.borrow().is_some() {
                 return false;
             }
-            match plan_replacement_for(target, rep, standalone || !options.use_cost_gate) {
+            match plan_replacement_for(target, rep, standalone) {
                 Ok(Some(plan)) => also(rep, &plan),
                 Ok(None) => false,
                 Err(err) => {
@@ -3402,19 +3402,7 @@ mod tests {
                 vec![Shape::new(FusionDtype::Bf16, [4096, 4096])],
             );
             gt.outputs = vec![tsum[0]];
-            if dev.sm_major == 9 {
-                let default_plan = rewrite_graph_admitted(&gt, dev, &RewriteOptions::default()).unwrap();
-                assert!(
-                    default_plan.replacements.is_empty(),
-                    "{tag}: compute-bound dense BF16 residual must defer to cuBLASLt under default cost gate, got {default_plan:?}"
-                );
-            }
-            let tplan = rewrite_graph_admitted(
-                &gt,
-                dev,
-                &RewriteOptions { use_cost_gate: dev.sm_major != 9, ..RewriteOptions::default() },
-            )
-            .unwrap();
+            let tplan = rewrite_graph_admitted(&gt, dev, &RewriteOptions::default()).unwrap();
             assert_eq!(tplan.replacements.len(), 1, "{tag}: dense TMA residual must fuse");
             let trep = &tplan.replacements[0];
             assert!(
@@ -3422,28 +3410,13 @@ mod tests {
                 "{tag}: TmaOutput dense residual must not set inplace_side: {:?}",
                 trep.attrs
             );
-            let (mut forced, tpl, tcomp) = if dev.sm_major == 9 {
-                let mut trep_explicit = trep.clone();
-                trep_explicit.attrs.push(("explicit".into(), AttrVal::Bool(true)));
-                let (mut req, tpl, tcomp) = compile_admitted(dev, &trep_explicit);
-                req.attrs.retain(|(k, _)| k != "explicit");
-                (req, tpl, tcomp)
-            } else {
-                compile_admitted(dev, trep)
-            };
+            let (mut forced, tpl, tcomp) = compile_admitted(dev, trep);
             assert!(tpl.output_aliases.is_empty(), "{tag}");
             assert!(
                 tcomp.launches[0].tma_descriptors.iter().any(|d| d.is_result),
                 "{tag}: expected TmaOutput(0) descriptor in {:?}",
                 tcomp.launches[0].tma_descriptors
             );
-            if dev.sm_major == 9 {
-                assert!(
-                    matches!(plan_region(&forced).unwrap(), PlanOutcome::Reference(_)),
-                    "{tag}: non-explicit compute-bound hooked dense BF16 must defer to cuBLASLt reference"
-                );
-                forced.attrs.push(("explicit".into(), AttrValue::Bool(true)));
-            }
             forced.attrs.push(("inplace_side".into(), AttrValue::I64(0)));
             let forced_out = plan_region(&forced).unwrap();
             assert!(

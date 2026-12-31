@@ -7187,9 +7187,9 @@ mod tests {
                     }
                     if gpu == "B300" && d == 128 {
                         let bl = comp.launches.last().unwrap();
+                        assert_eq!(bl.cluster_dims, [1, 1, 1], "B300 {b}x{s} d128 bwd must select 1-CTA Tcgen05KeysFirst");
                         assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t 4-WG kernel");
-                        let expected_smem = if bl.cluster_dims == [2, 1, 1] { 216_064 } else { 232_448 };
-                        assert_eq!(bl.shared_memory_bytes, expected_smem, "B300 {b}x{s} d128 bwd must emit st=3 4-WG ring");
+                        assert_eq!(bl.shared_memory_bytes, 232_448, "B300 {b}x{s} d128 bwd must emit st=3 1-CTA 4-WG ring");
                     }
                     if gpu == "B300" && d == 256 {
                         let bl = comp.launches.last().unwrap();
