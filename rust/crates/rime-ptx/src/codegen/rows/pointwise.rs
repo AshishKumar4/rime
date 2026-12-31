@@ -2935,10 +2935,12 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
         body.push(format!("L_col_n: add.u64 %rd_col, %rd_col, {}; bra L_col;", u64::from(stride) * u64::from(vec_elems)));
     } else {
         // Warp-coalesced 64-bit scalar fallback (backward, or forward without vector-matched squares).
-        body.push("cvt.u64.u32 %rd_col, %r_tid;".into());
-        body.push(format!("L_col: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra {col_done_lbl};"));
-        body.push(format!("mul.lo.u64 %rd_coff, %rd_col, {elem_bytes};"));
-        body.push(format!("mul.lo.u64 %rd_br_coff, %rd_col, {br_elem_bytes};"));
+        if !pg_in_smem {
+            body.push("cvt.u64.u32 %rd_col, %r_tid;".into());
+            body.push(format!("L_col: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra {col_done_lbl};"));
+            body.push(format!("mul.lo.u64 %rd_coff, %rd_col, {elem_bytes};"));
+            body.push(format!("mul.lo.u64 %rd_br_coff, %rd_col, {br_elem_bytes};"));
+        }
         if !spec.backward {
             body.push("add.u64 %rd_ptr, %rd_br_row, %rd_br_coff;".into());
             emit_scalar_load_to_f32(&mut body, "%f_br", "%rd_ptr", spec.branch_dtype);
