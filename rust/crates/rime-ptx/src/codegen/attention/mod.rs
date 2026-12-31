@@ -471,7 +471,6 @@ impl AttentionCodegenSpec {
             && self.value_dim.is_multiple_of(128)
             && self.head_dim <= 256
             && self.value_dim <= 256
-            && self.packed_heads <= 1
             && self.makes_key_grads()
             && !self.surface.delta
             && !self.surface.split_grads
@@ -480,18 +479,43 @@ impl AttentionCodegenSpec {
             && !self.surface.fill
             && !self.surface.deterministic
             && self.surface.dropout.is_none()
-            && self.surface.rope_pullback.is_none()
-            && self.surface.spans.is_none()
             && self.surface.sinks.is_none()
     }
 
+    /// Whether `self` runs sparse bitmask + optional GQA-packed mode inside `Tcgen05PairedKeys64`.
+    pub(super) fn pk64_sparse_bits(&self) -> bool {
+        self.surface.separate_dq
+            && !self.surface.output_only
+            && self.surface.spans.is_some_and(|s| s.bits && s.runs == 1 && !s.ids)
+            && !self.varying_key_ids()
+    }
+
     /// Whether `self` uses the Blackwell `cta_group::2` Layout B (`M=128`) 64×128 keys-first
-    /// two-pass `dK+dV` backward kernel (`Tcgen05PairedKeys64`, `384t/CTA`, `TURNS = 2`, `stages >= 2`).
+    /// backward kernel (`Tcgen05PairedKeys64`, `TURNS = 2`, `stages >= 2`): 3-WG (`384t/CTA`)
+    /// two-pass `dK+dV` for `D, Dv ∈ {128, 256}` (including `rope_pullback.key`, single-run
+    /// `spans.bits`, and GQA `packed_heads`) or 4-WG (`512t/CTA`) fused single-pass `dK+dV+dQ`
+    /// for `D = Dv = 128`.
     pub fn supports_blackwell_paired_keys64(&self) -> bool {
-        self.blackwell_pair_bwd_common()
-            && self.block_q == 64
-            && self.surface.separate_dq
-            && self.stages >= 2
+        if !(self.blackwell_pair_bwd_common() && self.block_q == 64 && self.stages >= 2) {
+            return false;
+        }
+        if !self.surface.separate_dq {
+            return self.head_dim == 128
+                && self.value_dim == 128
+                && self.packed_heads <= 1
+                && self.surface.rope_pullback.is_none()
+                && self.surface.spans.is_none();
+        }
+        let spans_ok = self.surface.spans.is_none() || self.pk64_sparse_bits();
+        let packed_ok = self.packed_heads <= 1
+            || (self.pk64_sparse_bits()
+                && self.surface.layout == AttentionLayout::Bshd
+                && self.packed_heads == self.gqa_ratio
+                && 64u32.is_multiple_of(self.packed_heads)
+                && (64 / self.packed_heads) >= 2
+                && (64 / self.packed_heads).is_multiple_of(2));
+        let rope_ok = self.surface.rope_pullback.is_none() || self.bwd_gqa_splits() <= 1;
+        spans_ok && packed_ok && rope_ok
     }
 
     /// Whether `self` uses a Blackwell `cta_group::2` Layout B (`M=128`) backward kernel
@@ -499,6 +523,9 @@ impl AttentionCodegenSpec {
     pub fn supports_blackwell_pair_bwd(&self) -> bool {
         self.supports_blackwell_paired_keys64()
             || (self.blackwell_pair_bwd_common()
+                && self.packed_heads <= 1
+                && self.surface.rope_pullback.is_none()
+                && self.surface.spans.is_none()
                 && self.block_q == 128
                 && !self.surface.separate_dq
                 && (self.stages == 1 || self.stages == 2))
@@ -843,7 +870,12 @@ impl AttentionCodegenSpec {
         if is_bwd && is_blackwell_dc && self.uses_cta_group_2 {
             if let Some(pk64_smem) = bwd::blackwell_bwd_paired_keys64_for(self, facts.max_smem_bytes) {
                 res.smem_bytes = pk64_smem;
-                res.threads_per_block = 384;
+                if bwd::walk_adds_dq(self) {
+                    res.threads_per_block = 512;
+                    res.tmem_columns = 512;
+                } else {
+                    res.threads_per_block = 384;
+                }
                 is_pk64 = true;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
                 res.threads_per_block = 384;
@@ -1286,13 +1318,13 @@ pub fn plan_attention_with_facts(
         && !surface.dq_only
         && !surface.bias_grads
         && surface.bias.is_none()
-        && surface.rope_pullback.is_none()
         && !surface.deterministic
         && surface.dropout.is_none()
         && !surface.fill
         && !surface.split_grads
         && surface.gqa_splits <= 1
-        && !spec.varying_key_ids();
+        && !spec.varying_key_ids()
+        && (!spec.uses_cta_group_2 || spec.supports_blackwell_paired_keys64());
     if surface.spans.is_some_and(|spans| spans.runs == 0)
         || !surface::valid_key_id_heads(surface.spans, surface.key_id_heads, surface.heads)
         || surface.output_only && (forward || surface.delta || surface.fill)
@@ -1300,7 +1332,7 @@ pub fn plan_attention_with_facts(
         || packed > 1
             && (!gqa_packs
                 || surface.layout != AttentionLayout::Bshd
-                || spec.uses_cta_group_2
+                || (spec.uses_cta_group_2 && (forward || !bwd_packed_ok))
                 || (!forward && !bwd_packed_ok))
         || surface.cache.is_some() && (!forward || spec.uses_cta_group_2 || spec.cluster_ctas > 1)
         || surface.batch_on_x && (!forward || surface.cache.is_none())
@@ -2090,12 +2122,14 @@ fn build_attention_formal_abi(
         }
     };
     let map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| map_of(spec.dtype, param, rows, inner, swizzle);
-    let packed_map_of = |dtype: MmaDType, param: u8, inner: u32, swizzle: SwizzleMode| {
-        let head_rows = derive_expected_head_tma_spec(param, spec.tile_tokens(), inner, dtype, swizzle)?;
+    let packed_map_of = |dtype: MmaDType, param: u8, rows_tok: u32, inner: u32, swizzle: SwizzleMode| {
+        let head_rows = derive_expected_head_tma_spec(param, rows_tok, inner, dtype, swizzle)?;
         let [inner, _, rows, ..] = head_rows.box_dim;
         Ok::<_, String>(crate::codegen::abi::FormalTmaExpectation { box_dim: [inner, spec.packed_heads, rows, 1, 1], ..head_rows })
     };
-    let packed_map = |param: u8, inner: u32, swizzle: SwizzleMode| packed_map_of(spec.dtype, param, inner, swizzle);
+    let packed_map = |param: u8, rows_tok: u32, inner: u32, swizzle: SwizzleMode| {
+        packed_map_of(spec.dtype, param, rows_tok, inner, swizzle)
+    };
     let key_map = |param: u8, rows: u32, inner: u32, swizzle: SwizzleMode| match pages {
         Some(Pages { head_major: true, .. }) => {
             let page_rows = derive_expected_tma_spec(param, 3, rows, inner, spec.dtype, swizzle)?;
@@ -2126,7 +2160,16 @@ fn build_attention_formal_abi(
             && !spec.walks_keys()
             && spec.block_q == 64
             && spec.block_kv == 128;
-        tma_expectations.push(if spec.packed_heads > 1 { packed_map(0, spec.head_cols(), qk_swz)? } else { map(0, local_q, spec.head_cols(), qk_swz)? });
+        let packed_q_toks = if !forward && blackwell && cta_div == 2 {
+            spec.tile_tokens() / 2
+        } else {
+            spec.tile_tokens()
+        };
+        tma_expectations.push(if spec.packed_heads > 1 {
+            packed_map(0, packed_q_toks, spec.head_cols(), qk_swz)?
+        } else {
+            map(0, local_q, spec.head_cols(), qk_swz)?
+        });
         if keys_by_tma {
             let k_rows = if hopper_kv_split { 64 } else { surface::keys_a_load(spec, local_kv) };
             tma_expectations.push(key_map(1, k_rows, spec.head_cols(), qk_swz)?);
@@ -2144,7 +2187,7 @@ fn build_attention_formal_abi(
         if !forward {
             let (grad, grad_swz) = grad_tile(spec);
             tma_expectations.push(if spec.packed_heads > 1 {
-                packed_map_of(grad, 3, spec.value_cols(), grad_swz)?
+                packed_map_of(grad, 3, packed_q_toks, spec.value_cols(), grad_swz)?
             } else {
                 map_of(grad, 3, local_q, spec.value_cols(), grad_swz)?
             });
@@ -5173,7 +5216,9 @@ pub(crate) const fn mma_sync_fwd_split_kv_frags(
     }
     if block_q == 128 && matches!(block_kv, 64 | 128) && block_kv.saturating_add(value_dim) <= 192 {
         Some(2)
-    } else if matches!(block_q, 64 | 128) && matches!(block_kv, 64 | 96) && head_dim == 256 && value_dim == 256 {
+    } else if (matches!(block_q, 64 | 128) && matches!(block_kv, 64 | 96) && head_dim == 256 && value_dim == 256)
+        || (block_q == 64 && block_kv == 64 && matches!(head_dim, 64 | 128) && value_dim == head_dim)
+    {
         Some(1)
     } else {
         None
@@ -5303,8 +5348,11 @@ const fn fwd_packed_groups(spec: &AttentionCodegenSpec) -> u32 {
     if spec.packed_heads > 1 { spec.gqa_ratio / spec.packed_heads } else { 1 }
 }
 
-/// Shared L2-bounded KV-head band parameters `(max_kv_rows, copies_per_kv)` for causal forward grid
-/// remapping, shared between PTX emission (`attention/mod.rs`) and `cost.rs` wave pricing.
+/// Shared width-derived L2-bounded KV-head band parameters `(max_kv_rows, copies_per_kv, min_band_ctas)`
+/// for causal forward grid remapping, shared between PTX emission (`attention/mod.rs`) and `cost.rs` wave pricing.
+/// Narrow heads (`D=64`, `256 B/row`) use tighter `L2/16` bands for L2 line locality while wide heads
+/// (`D=256`, `1024 B/row`) scale up to the `2×L2` causal half-triangle budget to avoid extra band-tail waves,
+/// floored at `2 * sms / group_x` logical CTAs per band.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn fwd_causal_l2_band_params(
     target_sm: TargetSm,
@@ -5316,7 +5364,8 @@ pub(crate) fn fwd_causal_l2_band_params(
     packed_heads: u32,
     kv_splits: u32,
     part_ctas: u32,
-) -> Option<(u32, u32)> {
+    group_x: u32,
+) -> Option<(u32, u32, u32)> {
     if kv_splits > 1 || part_ctas > 1 {
         return None;
     }
@@ -5324,30 +5373,42 @@ pub(crate) fn fwd_causal_l2_band_params(
     if l2_bytes <= 0 {
         return None;
     }
+    let sms = NvidiaTargetFacts::for_sm(target_sm).ok()?.multiprocessors.max(1);
     let row_elems = if values_share_keys { head_cols } else { head_cols.saturating_add(value_cols) };
     let row_bytes = u64::from(row_elems).saturating_mul(u64::from(dtype.element_bits())) / 8;
     if row_bytes == 0 {
         return None;
     }
-    let max_kv_rows = ((l2_bytes as u64 / 2) / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
+    let w_step = (row_bytes / 256).clamp(1, 4);
+    let eff_l2_bytes = ((l2_bytes as u64)
+        .saturating_mul(w_step)
+        .saturating_mul(w_step)
+        .saturating_mul(w_step)
+        / 16)
+        .min((l2_bytes as u64).saturating_mul(2))
+        .max(row_bytes);
+    let max_kv_rows = (eff_l2_bytes / row_bytes).clamp(1, u64::from(u32::MAX)) as u32;
     let copies_per_kv = (gqa_ratio / packed_heads.max(1)).max(1);
-    Some((max_kv_rows, copies_per_kv))
+    let min_band_ctas = (2 * sms).div_ceil(group_x.max(1));
+    Some((max_kv_rows, copies_per_kv, min_band_ctas))
 }
 
 pub(crate) use surface::CausalBandPartition;
 
 /// Exact balanced head-band partition emitted by [`surface::emit_causal_tile_outer_remap_banded`]
-/// for forward causal grids with L2-bounded KV-head banding.
+/// for forward causal grids with width-derived L2-bounded KV-head banding and SM wave floor.
 pub(crate) fn fwd_causal_l2_bands(
-    params: Option<(u32, u32)>,
+    params: Option<(u32, u32, u32)>,
     seq_kv: u32,
+    total_tiles: u64,
     total_copies: u64,
 ) -> CausalBandPartition {
-    surface::balanced_l2_band_partition(params.map(|(m, c)| (m, c, 0)), seq_kv, 1, total_copies)
+    surface::balanced_l2_band_partition(params, seq_kv, total_tiles, total_copies)
 }
 
 fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32, u32, u32)> {
-    let (max_kv_rows, cpk) = fwd_causal_l2_band_params(
+    let group_x = if spec.uses_cta_group_2 { 2 } else { 1 };
+    let (max_kv_rows, cpk, min_band_ctas) = fwd_causal_l2_band_params(
         spec.target_sm,
         spec.dtype,
         spec.head_cols(),
@@ -5357,8 +5418,9 @@ fn fwd_causal_l2_band(spec: &AttentionCodegenSpec) -> Option<(&'static str, u32,
         spec.packed_heads,
         spec.kv_splits,
         spec.part_ctas(),
+        group_x,
     )?;
-    Some(("%r_seq_kv", max_kv_rows, cpk, 0))
+    Some(("%r_seq_kv", max_kv_rows, cpk, min_band_ctas))
 }
 
 /// Emits forward head coordinates from remapped `(%r_bid_q, %r_cg_y, %r_cg_z)` or raw `%ctaid.{x,y,z}`.
@@ -5435,7 +5497,6 @@ fn split_kv_3k2v_for_input(input: BlackwellFwdLayoutInput) -> bool {
         && !input.has_rounds
         && !input.shares
         && !input.has_codes
-        && !input.has_prologue
         && input.dtype.element_bits() == 16
         && input.stages == 2
         && input.multi_tile
@@ -7719,11 +7780,12 @@ fn build_blackwell_tcgen05_attn_kernel(
         body.push(format!("max.f32 {acc}, {acc}, {sr};"));
     };
     if fwd_sparse_meta {
-        // Issue all 4 TMEM loads first, then build the 64-bit visibility mask `(%r_vm0, %r_vm1)` from SMEM
+        // Issue wide `.x32` TMEM loads first, then build the 64-bit visibility mask `(%r_vm0, %r_vm1)` from SMEM
         // `v_bits`/`v_uni`/`v_kids` while the TMEM loads are in flight, overlapping mask construction with TMEM latency.
-        for chunk in 0..chunks {
-            body.push(format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16));
-            tmem_ld(&mut body, chunk * 16, 16, "%f_s", "%r_tmem_col");
+        let ld_w = if spec.block_kv.is_multiple_of(32) { 32u32 } else { 16u32 };
+        for chunk in 0..spec.block_kv / ld_w {
+            body.push(format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * ld_w));
+            tmem_ld(&mut body, chunk * ld_w, ld_w, "%f_s", "%r_tmem_col");
         }
         body.extend([
             "shl.b32 %r_bt_t, %r_sm_stage, 10;".into(),
@@ -7837,9 +7899,10 @@ fn build_blackwell_tcgen05_attn_kernel(
         emit_meta_scores(&mut body, true);
         body.push("L_SM_META_SCORED:".into());
     } else if in_regs {
-        for chunk in 0..chunks {
-            body.push(format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * 16));
-            tmem_ld(&mut body, chunk * 16, 16, "%f_s", "%r_tmem_col");
+        let ld_w = if spec.block_kv.is_multiple_of(32) { 32u32 } else { 16u32 };
+        for chunk in 0..spec.block_kv / ld_w {
+            body.push(format!("add.u32 %r_tmem_col, %r_scol, {};", chunk * ld_w));
+            tmem_ld(&mut body, chunk * ld_w, ld_w, "%f_s", "%r_tmem_col");
         }
         surface::emit_span_bits(&mut body, spec, "0", "%r_kv", None);
         crate::codegen::cute::emit_tcgen05_wait_ld(&mut body);
@@ -7961,30 +8024,27 @@ fn build_blackwell_tcgen05_attn_kernel(
     let emit_p_chunk = |body: &mut Vec<String>, base: u32, p_word: u32, kv_base: &str, kv_off: u32, dst_col: &str| {
         for g4 in 0..4u32 {
             let c0 = g4 * 4;
-            for k in 0..4u32 {
-                let sr = format!("%f_s{}", base + c0 + k);
+            let s4: Vec<String> = (0..4u32).map(|k| format!("%f_s{}", base + c0 + k)).collect();
+            for sr in &s4 {
                 if fused_scale {
                     body.push(format!("fma.rn.f32 {sr}, {sr}, %f_s_eff, %f_tmp;"));
                 } else {
                     body.push(format!("sub.f32 {sr}, {sr}, %f_tmp;"));
                 }
             }
-            for k in 0..4u32 {
-                let sr = format!("%f_s{}", base + c0 + k);
+            for sr in &s4 {
                 body.push(format!("{ex2} {sr}, {sr};"));
             }
-            for k in 0..4u32 {
-                let sr = format!("%f_s{}", base + c0 + k);
-                let sacc = rsum_lanes[k as usize];
+            for (k, sr) in s4.iter().enumerate() {
+                let sacc = rsum_lanes[k];
                 body.push(format!("add.f32 {sacc}, {sacc}, {sr};"));
             }
             if spec.surface.rounds.is_some() || spec.surface.dropout.is_some() {
-                for k in 0..4u32 {
-                    let sr = format!("%f_s{}", base + c0 + k);
-                    surface::emit_round_codes(body, spec, &sr);
+                for (k, sr) in s4.iter().enumerate() {
+                    surface::emit_round_codes(body, spec, sr);
                     // The values take what the dropout keeps; the sum, every probability.
                     if spec.surface.dropout.is_some() {
-                        body.push(format!("add.u32 %r_kv_tok, {kv_base}, {};", kv_off + c0 + k));
+                        body.push(format!("add.u32 %r_kv_tok, {kv_base}, {};", kv_off + c0 + k as u32));
                         surface::emit_drop(body, spec, "0", "%r_kv_tok");
                         body.push(format!("mul.f32 {sr}, {sr}, %f_drop;"));
                     }
@@ -11269,12 +11329,15 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "V0");
     crate::codegen::cute::emit_cp_async_commit(&mut body);
     crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+    let multi_kv_tile = mask_may_walk_multiple_tiles(true, spec.walk_mask(), spec.block_q, spec.block_kv, 1);
     body.extend([
         "bar.sync 0;".into(),
         // `%p_kdone` = true on tile 0 (specializes first tile to skip `alpha` ex2 & `O * 0` rescale), false after.
         "setp.eq.u32 %p_kdone, %r_zero, 0;".into(),
-        "L_FA2_LOOP:".into(),
     ]);
+    if multi_kv_tile {
+        body.push("L_FA2_LOOP:".into());
+    }
 
     // 2. S = Q @ K[t]^T (`m_frags` 16-row fragments sharing every `ldmatrix.x4` K load).
     let qk_double_b = s_regs < 64;
@@ -11376,15 +11439,17 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     }
 
     // 3. K[t] is consumed — launch K[t+1] asynchronously so it overlaps both softmax and P @ V[t].
-    body.extend([
-        "bar.sync 0;".into(),
-        format!("add.u32 %r_kv_next, %r_kv, {block_kv};"),
-        "setp.lt.u32 %p_more, %r_kv_next, %r_kv_end;".into(),
-        "@!%p_more bra L_FA2_NO_NEXT_K;".into(),
-    ]);
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
-    crate::codegen::cute::emit_cp_async_commit(&mut body);
-    body.push("L_FA2_NO_NEXT_K:".into());
+    if multi_kv_tile {
+        body.extend([
+            "bar.sync 0;".into(),
+            format!("add.u32 %r_kv_next, %r_kv, {block_kv};"),
+            "setp.lt.u32 %p_more, %r_kv_next, %r_kv_end;".into(),
+            "@!%p_more bra L_FA2_NO_NEXT_K;".into(),
+        ]);
+        emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, q_row_bytes, threads_per_block), "%rd_k0", "%r_kv_next", "%r_seq_kv", "%r_k_addr", "KN");
+        crate::codegen::cute::emit_cp_async_commit(&mut body);
+        body.push("L_FA2_NO_NEXT_K:".into());
+    }
 
     // 4. Online softmax + lazy rescale + register-packed P for each 16-row fragment sequentially,
     //    so `%f_s` dies into `%r_p` (`-32` regs) before `%f_t` runs its score-max/mask/pack pass.
@@ -11470,7 +11535,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             format!("max.f32 %f_m0_new, {m_a}, %f_row_max0;"),
             format!("max.f32 %f_m1_new, {m_b}, %f_row_max1;"),
         ]);
-        if growth > 0.0 {
+        if growth > 0.0 && multi_kv_tile {
             body.push(format!("sub.f32 %f_tmp, %f_m0_new, {m_a};"));
             if fused_scale {
                 body.push("mul.f32 %f_tmp, %f_tmp, %f_s_eff;".into());
@@ -11494,12 +11559,14 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             (m_b, "%f_m1_new", "%f_alpha1", "%p_all_masked1"),
         ] {
             body.push(format!("setp.eq.f32 {all_masked_p}, {m_new}, 0fFF800000;"));
-            body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
-            if fused_scale {
-                body.push(format!("mul.f32 {alpha_reg}, {alpha_reg}, %f_s_eff;"));
+            if multi_kv_tile {
+                body.push(format!("sub.f32 {alpha_reg}, {m_reg}, {m_new};"));
+                if fused_scale {
+                    body.push(format!("mul.f32 {alpha_reg}, {alpha_reg}, %f_s_eff;"));
+                }
+                body.push(format!("selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"));
+                body.push(format!("{ex2} {alpha_reg}, {alpha_reg};"));
             }
-            body.push(format!("selp.f32 {alpha_reg}, 0f00000000, {alpha_reg}, {all_masked_p};"));
-            body.push(format!("{ex2} {alpha_reg}, {alpha_reg};"));
             body.push(format!("mov.f32 {m_reg}, {m_new};"));
         }
         if fused_scale {
@@ -11564,46 +11631,59 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
         ]);
         // Keep lane-local `row_sum` inside the KV loop (deferring the 4-lane quad butterfly shuffle to once in
         // the epilogue, since `alpha` is uniform across each 4-lane row) and skip `O * alpha` rescale on tile 0.
-        let first_lbl = format!("L_FA2_FIRST_L_{frag}");
-        let done_l_lbl = format!("L_FA2_DONE_L_{frag}");
-        body.extend([
-            format!("@%p_kdone bra {first_lbl};"),
-            format!("fma.rn.f32 {l_a}, {l_a}, %f_alpha0, %f_row_sum0;"),
-            format!("fma.rn.f32 {l_b}, {l_b}, %f_alpha1, %f_row_sum1;"),
-        ]);
-        let skip_lbl = format!("L_FA2_SKIP_RSC_{frag}");
-        body.extend([
-            "setp.ne.f32 %p_mask, %f_alpha0, 0f3f800000;".into(),
-            "setp.ne.f32 %p_m2, %f_alpha1, 0f3f800000;".into(),
-            "or.pred %p_mask, %p_mask, %p_m2;".into(),
-            "vote.sync.ballot.b32 %r_ballot, %p_mask, 0xffffffff;".into(),
-            "setp.eq.u32 %p_mask, %r_ballot, 0;".into(),
-            format!("@%p_mask bra {skip_lbl};"),
-        ]);
-        for g in 0..o_n_tiles {
-            let r0 = g * 4;
-            body.push(format!("mul.f32 {o_bank}{r0}, {o_bank}{r0}, %f_alpha0;"));
-            body.push(format!("mul.f32 {o_bank}{}, {o_bank}{}, %f_alpha0;", r0 + 1, r0 + 1));
-            body.push(format!("mul.f32 {o_bank}{}, {o_bank}{}, %f_alpha1;", r0 + 2, r0 + 2));
-            body.push(format!("mul.f32 {o_bank}{}, {o_bank}{}, %f_alpha1;", r0 + 3, r0 + 3));
+        if multi_kv_tile {
+            let first_lbl = format!("L_FA2_FIRST_L_{frag}");
+            let done_l_lbl = format!("L_FA2_DONE_L_{frag}");
+            body.extend([
+                format!("@%p_kdone bra {first_lbl};"),
+                format!("fma.rn.f32 {l_a}, {l_a}, %f_alpha0, %f_row_sum0;"),
+                format!("fma.rn.f32 {l_b}, {l_b}, %f_alpha1, %f_row_sum1;"),
+            ]);
+            let skip_lbl = format!("L_FA2_SKIP_RSC_{frag}");
+            body.extend([
+                "setp.ne.f32 %p_mask, %f_alpha0, 0f3f800000;".into(),
+                "setp.ne.f32 %p_m2, %f_alpha1, 0f3f800000;".into(),
+                "or.pred %p_mask, %p_mask, %p_m2;".into(),
+                "vote.sync.ballot.b32 %r_ballot, %p_mask, 0xffffffff;".into(),
+                "setp.eq.u32 %p_mask, %r_ballot, 0;".into(),
+                format!("@%p_mask bra {skip_lbl};"),
+            ]);
+            for g in 0..o_n_tiles {
+                let r0 = g * 4;
+                body.push(format!("mul.f32 {o_bank}{r0}, {o_bank}{r0}, %f_alpha0;"));
+                body.push(format!("mul.f32 {o_bank}{}, {o_bank}{}, %f_alpha0;", r0 + 1, r0 + 1));
+                body.push(format!("mul.f32 {o_bank}{}, {o_bank}{}, %f_alpha1;", r0 + 2, r0 + 2));
+                body.push(format!("mul.f32 {o_bank}{}, {o_bank}{}, %f_alpha1;", r0 + 3, r0 + 3));
+            }
+            body.extend([
+                format!("{skip_lbl}:"),
+                format!("bra {done_l_lbl};"),
+                format!("{first_lbl}:"),
+                format!("mov.f32 {l_a}, %f_row_sum0;"),
+                format!("mov.f32 {l_b}, %f_row_sum1;"),
+                format!("{done_l_lbl}:"),
+                "bar.warp.sync 0xffffffff;".into(),
+            ]);
+        } else {
+            body.extend([
+                format!("mov.f32 {l_a}, %f_row_sum0;"),
+                format!("mov.f32 {l_b}, %f_row_sum1;"),
+                "bar.warp.sync 0xffffffff;".into(),
+            ]);
         }
-        body.extend([
-            format!("{skip_lbl}:"),
-            format!("bra {done_l_lbl};"),
-            format!("{first_lbl}:"),
-            format!("mov.f32 {l_a}, %f_row_sum0;"),
-            format!("mov.f32 {l_b}, %f_row_sum1;"),
-            format!("{done_l_lbl}:"),
-            "bar.warp.sync 0xffffffff;".into(),
-        ]);
     }
 
     // 5. Wait for V[t] only (leaving K[t+1] in flight while P @ V[t] executes).
-    body.push("@!%p_more bra L_FA2_WV0;".into());
-    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
-    body.extend(["bra L_FA2_WV_DONE;".into(), "L_FA2_WV0:".into()]);
-    crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
-    body.extend(["L_FA2_WV_DONE:".into(), "bar.sync 0;".into()]);
+    if multi_kv_tile {
+        body.push("@!%p_more bra L_FA2_WV0;".into());
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+        body.extend(["bra L_FA2_WV_DONE;".into(), "L_FA2_WV0:".into()]);
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+        body.extend(["L_FA2_WV_DONE:".into(), "bar.sync 0;".into()]);
+    } else {
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 0);
+        body.push("bar.sync 0;".into());
+    }
 
     // 6. O_m0 += P_m0 @ V[t] and O_m1 += P_m1 @ V[t] sharing every double-buffered `ldmatrix.x4.trans` V load.
     for step in 0..pv_steps {
@@ -11646,18 +11726,22 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
     // 7. Release `V[t]` via `bar.sync 0`, launch `V[t+1]` BEFORE waiting on `K[t+1]` (`NeededWaits`:
     //    `V[t+1]` does not depend on `K[t+1]`), then wait only for `K[t+1]` (`wait_group 1`) while `V[t+1]`
     //    flies across `QK[t+1]`.
+    if multi_kv_tile {
+        body.extend([
+            "@!%p_more bra L_FA2_EPILOGUE;".into(),
+            "bar.sync 0;".into(),
+            "mov.u32 %r_kv, %r_kv_next;".into(),
+        ]);
+        emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
+        crate::codegen::cute::emit_cp_async_commit(&mut body);
+        crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
+        body.extend([
+            "bar.sync 0;".into(),
+            "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
+            "bra L_FA2_LOOP;".into(),
+        ]);
+    }
     body.extend([
-        "@!%p_more bra L_FA2_EPILOGUE;".into(),
-        "bar.sync 0;".into(),
-        "mov.u32 %r_kv, %r_kv_next;".into(),
-    ]);
-    emit_fa2_dense_cp_async(&mut body, spec, Side::Key, (block_kv, v_row_bytes, threads_per_block), "%rd_v0", "%r_kv", "%r_seq_kv", "%r_v_addr", "VN");
-    crate::codegen::cute::emit_cp_async_commit(&mut body);
-    crate::codegen::cute::emit_cp_async_wait(&mut body, 1);
-    body.extend([
-        "bar.sync 0;".into(),
-        "setp.ne.u32 %p_kdone, %r_zero, 0;".into(),
-        "bra L_FA2_LOOP;".into(),
         "L_FA2_EPILOGUE:".into(),
         "add.u32 %r_q_tok1, %r_q_tok, 8;".into(),
     ]);
@@ -14227,6 +14311,8 @@ pub(crate) mod tests {
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);
                 assert_eq!(k_pb2.threads_per_block, 384, "pair bwd st=2 must use 384t 3-WG warp specialization");
+                let k_pk64_fused = run_bwd6("Sm103a d128 pk64 fused 4wg st3 bwd", &mk6("rime_c6_bw_d128_pk64_fused", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 3), true, bshd_out_only), 32, 64, 4, true);
+                assert_eq!((k_pk64_fused.threads_per_block, k_pk64_fused.tmem_columns), (512, 512), "fused Tcgen05PairedKeys64 D=128 st=3 must use 512t 512 TMEM");
                 run_bwd6("Sm90a d128 RS dQ bwd", &mk6("rime_c6_h_d128_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
                 let dq_spec = mk6("rime_c6_bw_d128_dq", TargetSm::Sm103a, AttentionDirection::BackwardDq, (128, 64, 2), false, AttentionSurface { separate_dq: true, ..bshd_out_only });
                 let k_dq = emit_attention_ptx(&dq_spec).unwrap();
@@ -15143,16 +15229,29 @@ pub(crate) mod tests {
                     nan_bytes(s_p * hd_p), nan_bytes(s_p * hd_p),
                 ],
             );
+            let assert_rel_l2 = |tag: &str, got: &[f32], want: &[f64], max_rel: f64| {
+                let (mut num, mut den) = (0.0f64, 0.0f64);
+                for (&g, &w) in got.iter().zip(want.iter()) {
+                    assert!(g.is_finite(), "{tag}: non-finite {g}");
+                    let d = f64::from(g) - w;
+                    num += d * d;
+                    den += w * w;
+                }
+                assert!(den > 0.0, "{tag}: reference slice has zero energy");
+                let rel = (num / den).sqrt();
+                assert!(rel < max_rel, "{tag}: rel L2 {rel:.4e} >= {max_rel:.4e}");
+            };
             let check_dkv = |tag: &str, bufs: &[Vec<u8>], want: [&[f64]; 2], empty_from: Option<usize>| {
                 for (name, idx, w) in [("dK", 7usize, want[0]), ("dV", 8, want[1])] {
                     let got = read_f32s(&bufs[idx]);
-                    for i in 0..w.len() {
+                    for (i, (&g, &r)) in got.iter().zip(w.iter()).enumerate() {
                         assert!(
-                            got[i].is_finite() && (f64::from(got[i]) - w[i]).abs() < 3.5e-2 * w[i].abs().max(1.0),
-                            "{tag} {name}[{i}] got={} ref={}",
-                            got[i], w[i],
+                            g.is_finite() && (f64::from(g) - r).abs() < 3.5e-2 * r.abs().max(1.0),
+                            "{tag} {name}[{i}] got={g} ref={r}",
                         );
                     }
+                    let active_end = empty_from.unwrap_or(w.len());
+                    assert_rel_l2(&format!("{tag} {name}"), &got[..active_end], &w[..active_end], 2.5e-2);
                     if let Some(from) = empty_from {
                         assert!(got[from..].iter().all(|&x| x == 0.0), "{tag} empty causal KV {name} must be exact zero");
                     }
@@ -15193,6 +15292,356 @@ pub(crate) mod tests {
                 ],
             );
             check_dkv("pk64 d256 softcap", &res_pk64_sc.buffers, [&ref_dk_pe, &ref_dv_pe], Some(128 * hd_p));
+
+            // 3-WG `Tcgen05PairedKeys64` sparse-bits + GQA `packed_heads = 8` + `rope_pullback` (both `query` and `key`)
+            // + companion `BackwardDq` (`packed_heads = 8` + `rope_pullback.query`) + `packed_heads = 1` sparse-bits
+            // (`q_iters = 2`, rolled `L_PK64_SV`, `232,448 B`): covers bitmask Q-tile skipping, ring wrap (`act_cnt = 3 > 2`),
+            // and all-empty KV pair (`r_tiles > 0 && act_cnt == 0`) sentinel exit + exact zeroing.
+            let (b_qsa, sq_qsa, skv_qsa, hq_qsa, rot_dim) = (2usize, 32usize, 256usize, 8usize, 64usize);
+            let rot_half = rot_dim / 2;
+            let words_qsa = skv_qsa / 32;
+            let q_qsa = hash_bf16(701, b_qsa * sq_qsa * hq_qsa * hd_p, 0.5);
+            let k_qsa = hash_bf16(709, b_qsa * skv_qsa * hd_p, 0.5);
+            let v_qsa = hash_bf16(719, b_qsa * skv_qsa * hd_p, 0.5);
+            let do_qsa = hash_bf16(727, b_qsa * sq_qsa * hq_qsa * hd_p, 0.5);
+            let q_cos: Vec<f32> = (0..b_qsa * sq_qsa * rot_half)
+                .map(|i| (((i * 7 + 1) % 23) as f64 * 0.13).cos() as f32)
+                .collect();
+            let q_sin: Vec<f32> = (0..b_qsa * sq_qsa * rot_half)
+                .map(|i| (((i * 7 + 1) % 23) as f64 * 0.13).sin() as f32)
+                .collect();
+            let k_cos: Vec<f32> = (0..b_qsa * skv_qsa * rot_half)
+                .map(|i| (((i * 5 + 3) % 29) as f64 * 0.11).cos() as f32)
+                .collect();
+            let k_sin: Vec<f32> = (0..b_qsa * skv_qsa * rot_half)
+                .map(|i| (((i * 5 + 3) % 29) as f64 * 0.11).sin() as f32)
+                .collect();
+            let s0_qsa = vec![0i32; b_qsa * sq_qsa];
+            let s1_qsa = vec![skv_qsa as i32; b_qsa * sq_qsa];
+            let mut bits_qsa = vec![0i32; b_qsa * words_qsa * sq_qsa];
+            for b in 0..b_qsa {
+                for t in 0..sq_qsa {
+                    // Q-tile 1 (`t ∈ [8..16)`) has zero bits (skipped by Warp 8); KV block 1 (`w >= 4`) is all empty.
+                    if (8..16).contains(&t) {
+                        continue;
+                    }
+                    for w in 0..4usize {
+                        let mut m = 0u32;
+                        for bit in 0..32usize {
+                            let ki = w * 32 + bit;
+                            if (ki + t + b) % 5 != 0 || ki == t {
+                                m |= 1u32 << bit;
+                            }
+                        }
+                        bits_qsa[(b * words_qsa + w) * sq_qsa + t] = m as i32;
+                    }
+                }
+            }
+            let sc_qsa = 1.0f64 / (hd_p as f64).sqrt();
+            let sparse_bits_bwd_ref = |b_n: usize,
+                                       sq: usize,
+                                       skv: usize,
+                                       hq: usize,
+                                       q_buf: &[f32],
+                                       k_buf: &[f32],
+                                       v_buf: &[f32],
+                                       do_buf: &[f32],
+                                       bits_buf: &[i32]| {
+                let words = skv / 32;
+                let mut lse = vec![0.0f32; b_n * hq * sq];
+                let mut d_row = vec![0.0f32; b_n * hq * sq];
+                let mut ref_dq = vec![0.0f64; b_n * sq * hq * hd_p];
+                let mut ref_dk = vec![0.0f64; b_n * skv * hd_p];
+                let mut ref_dv = vec![0.0f64; b_n * skv * hd_p];
+                for b in 0..b_n {
+                    for h in 0..hq {
+                        for t in 0..sq {
+                            let q_off = ((b * sq + t) * hq + h) * hd_p;
+                            let st_off = (b * hq + h) * sq + t;
+                            let live: Vec<usize> = (0..skv)
+                                .filter(|&ki| (((bits_buf[(b * words + ki / 32) * sq + t] as u32) >> (ki & 31)) & 1) != 0)
+                                .collect();
+                            if live.is_empty() {
+                                lse[st_off] = f32::NEG_INFINITY;
+                                continue;
+                            }
+                            let scores: Vec<f64> = live
+                                .iter()
+                                .map(|&ki| {
+                                    let k_off = (b * skv + ki) * hd_p;
+                                    (0..hd_p).map(|j| f64::from(q_buf[q_off + j]) * f64::from(k_buf[k_off + j])).sum::<f64>() * sc_qsa
+                                })
+                                .collect();
+                            let mx = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                            let exps: Vec<f64> = scores.iter().map(|&x| (x - mx).exp()).collect();
+                            let denom: f64 = exps.iter().sum();
+                            lse[st_off] = ((mx + denom.ln()) * log2e) as f32;
+                            let probs: Vec<f64> = exps.iter().map(|&e| e / denom).collect();
+                            let mut out_row = vec![0.0f64; hd_p];
+                            for (li, &ki) in live.iter().enumerate() {
+                                let v_off = (b * skv + ki) * hd_p;
+                                for j in 0..hd_p {
+                                    out_row[j] += probs[li] * f64::from(v_buf[v_off + j]);
+                                }
+                            }
+                            let d_val: f64 = (0..hd_p).map(|j| out_row[j] * f64::from(do_buf[q_off + j])).sum();
+                            d_row[st_off] = d_val as f32;
+                            for (li, &ki) in live.iter().enumerate() {
+                                let k_off = (b * skv + ki) * hd_p;
+                                let dp: f64 = (0..hd_p).map(|j| f64::from(do_buf[q_off + j]) * f64::from(v_buf[k_off + j])).sum();
+                                let ds = probs[li] * (dp - d_val) * sc_qsa;
+                                for j in 0..hd_p {
+                                    ref_dv[k_off + j] += probs[li] * f64::from(do_buf[q_off + j]);
+                                    ref_dk[k_off + j] += ds * f64::from(q_buf[q_off + j]);
+                                    ref_dq[q_off + j] += ds * f64::from(k_buf[k_off + j]);
+                                }
+                            }
+                        }
+                    }
+                }
+                (lse, d_row, ref_dq, ref_dk, ref_dv)
+            };
+            let (lse_qsa, d_qsa, mut ref_dq_qsa, mut ref_dk_qsa, ref_dv_qsa) =
+                sparse_bits_bwd_ref(b_qsa, sq_qsa, skv_qsa, hq_qsa, &q_qsa, &k_qsa, &v_qsa, &do_qsa, &bits_qsa);
+            let apply_inv_rope = |buf: &mut [f64], cos: &[f32], sin: &[f32], b_n: usize, seq: usize, heads: usize| {
+                for b in 0..b_n {
+                    for t in 0..seq {
+                        let cs_off = (b * seq + t) * rot_half;
+                        for h in 0..heads {
+                            let r_off = ((b * seq + t) * heads + h) * hd_p;
+                            for p in 0..rot_half {
+                                let (a, b_v) = (buf[r_off + p], buf[r_off + rot_half + p]);
+                                let (c, s) = (f64::from(cos[cs_off + p]), f64::from(sin[cs_off + p]));
+                                buf[r_off + p] = c * a + s * b_v;
+                                buf[r_off + rot_half + p] = c * b_v - s * a;
+                            }
+                        }
+                    }
+                }
+            };
+            apply_inv_rope(&mut ref_dq_qsa, &q_cos, &q_sin, b_qsa, sq_qsa, hq_qsa);
+            apply_inv_rope(&mut ref_dk_qsa, &k_cos, &k_sin, b_qsa, skv_qsa, 1);
+            let (lse_hi_qsa, lse_tail_qsa) = split_lse_tail(&lse_qsa);
+            let qsa_surf = AttentionSurface {
+                layout: AttentionLayout::Bshd,
+                heads: hq_qsa as u32,
+                separate_dq: true,
+                spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                rope_pullback: Some(RopePullback {
+                    rope: Rope { rotary_dim: rot_dim as u32, interleaved: false, trailing: false, rows: true },
+                    query: true,
+                    key: true,
+                }),
+                ..AttentionSurface::default()
+            };
+            let pk64_qsa_spec = AttentionCodegenSpec {
+                gqa_ratio: hq_qsa as u32,
+                packed_heads: hq_qsa as u32,
+                ..mk_c7(
+                    "rime_c7_pk64_d256_sparse_pk8_rope".into(),
+                    AttentionDirection::BackwardDkvDq,
+                    (64, 128, hd_p as u32, 2),
+                    true,
+                    AttentionMask::Full,
+                    false,
+                    qsa_surf,
+                )
+            };
+            let k_pk64_qsa = emit_attention_ptx(&pk64_qsa_spec).expect("pk64 sparse pk8 rope emit");
+            assert_eq!((k_pk64_qsa.threads_per_block, k_pk64_qsa.tmem_columns, k_pk64_qsa.smem_bytes), (384, 512, 231_424));
+            let tma_qsa_q = |buf: usize, box_rows: u32| {
+                ParamVal::BoxHeads(
+                    Box::new(ParamVal::Tma4d {
+                        buf, batches: b_qsa as u32, rows: sq_qsa as u32, heads: hq_qsa as u32, cols: hd_p as u32,
+                        box_rows, box_cols: 64, elem_bytes: 2,
+                    }),
+                    hq_qsa as u32,
+                )
+            };
+            let tma_qsa_kv = |buf: usize| ParamVal::Tma4d {
+                buf, batches: b_qsa as u32, rows: skv_qsa as u32, heads: 1, cols: hd_p as u32,
+                box_rows: 64, box_cols: 64, elem_bytes: 2,
+            };
+            let res_pk64_qsa = run_ptx_grid_3d(
+                &k_pk64_qsa.ptx_text,
+                [4, b_qsa as u32, 1],
+                k_pk64_qsa.threads_per_block,
+                k_pk64_qsa.smem_bytes,
+                &[
+                    ("tmap_q", tma_qsa_q(0, 4)), ("tmap_k", tma_qsa_kv(1)),
+                    ("tmap_v", tma_qsa_kv(2)), ("tmap_do", tma_qsa_q(3, 4)),
+                    ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dk", ParamVal::Buf(7)), ("ptr_dv", ParamVal::Buf(8)),
+                    ("ptr_span_start", ParamVal::Buf(9)), ("ptr_span_end", ParamVal::Buf(10)), ("ptr_key_bits", ParamVal::Buf(11)),
+                    ("ptr_query_cos", ParamVal::Buf(12)), ("ptr_query_sin", ParamVal::Buf(13)),
+                    ("ptr_key_cos", ParamVal::Buf(14)), ("ptr_key_sin", ParamVal::Buf(15)),
+                    ("seq_q", ParamVal::U32(sq_qsa as u32)), ("seq_kv", ParamVal::U32(skv_qsa as u32)),
+                    ("key_words", ParamVal::U32(words_qsa as u32)),
+                    ("scale_log2e", ParamVal::F32((sc_qsa * log2e) as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_qsa), bf16_bytes(&k_qsa), bf16_bytes(&v_qsa), bf16_bytes(&do_qsa),
+                    f32_bytes(&lse_hi_qsa), f32_bytes(&lse_tail_qsa), f32_bytes(&d_qsa),
+                    nan_bytes(b_qsa * skv_qsa * hd_p), nan_bytes(b_qsa * skv_qsa * hd_p),
+                    s32_bytes(&s0_qsa), s32_bytes(&s1_qsa), s32_bytes(&bits_qsa),
+                    f32_bytes(&q_cos), f32_bytes(&q_sin), f32_bytes(&k_cos), f32_bytes(&k_sin),
+                ],
+            );
+            check_dkv("pk64 d256 sparse pk8 rope", &res_pk64_qsa.buffers, [&ref_dk_qsa, &ref_dv_qsa], None);
+            let got_dk_qsa = read_f32s(&res_pk64_qsa.buffers[7]);
+            let got_dv_qsa = read_f32s(&res_pk64_qsa.buffers[8]);
+            for b in 0..b_qsa {
+                let act_lo = b * skv_qsa * hd_p;
+                let act_hi = (b * skv_qsa + 128) * hd_p;
+                let empty_hi = (b * skv_qsa + skv_qsa) * hd_p;
+                assert_rel_l2(&format!("pk64 sparse dK b={b}"), &got_dk_qsa[act_lo..act_hi], &ref_dk_qsa[act_lo..act_hi], 2.5e-2);
+                assert_rel_l2(&format!("pk64 sparse dV b={b}"), &got_dv_qsa[act_lo..act_hi], &ref_dv_qsa[act_lo..act_hi], 2.5e-2);
+                let (mut g_rot, mut r_rot, mut g_plain, mut r_plain) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                for ki in 0..128usize {
+                    let off = (b * skv_qsa + ki) * hd_p;
+                    g_rot.extend_from_slice(&got_dk_qsa[off..off + rot_dim]);
+                    r_rot.extend_from_slice(&ref_dk_qsa[off..off + rot_dim]);
+                    g_plain.extend_from_slice(&got_dk_qsa[off + rot_dim..off + hd_p]);
+                    r_plain.extend_from_slice(&ref_dk_qsa[off + rot_dim..off + hd_p]);
+                }
+                assert_rel_l2(&format!("pk64 sparse dK rotary b={b}"), &g_rot, &r_rot, 2.5e-2);
+                assert_rel_l2(&format!("pk64 sparse dK non-rotary b={b}"), &g_plain, &r_plain, 2.5e-2);
+                assert!(got_dk_qsa[act_hi..empty_hi].iter().all(|&x| x == 0.0), "pk64 sparse empty KV (b={b}) dK must be exact zero");
+                assert!(got_dv_qsa[act_hi..empty_hi].iter().all(|&x| x == 0.0), "pk64 sparse empty KV (b={b}) dV must be exact zero");
+            }
+            let dq_qsa_spec = AttentionCodegenSpec {
+                gqa_ratio: hq_qsa as u32,
+                packed_heads: hq_qsa as u32,
+                ..mk_c7(
+                    "rime_c7_dq_d256_sparse_pk8_rope".into(),
+                    AttentionDirection::BackwardDq,
+                    (128, 64, hd_p as u32, 1),
+                    false,
+                    AttentionMask::Full,
+                    false,
+                    qsa_surf,
+                )
+            };
+            let k_dq_qsa = emit_attention_ptx(&dq_qsa_spec).expect("dq sparse pk8 rope emit");
+            let res_dq_qsa = run_ptx_grid_3d(
+                &k_dq_qsa.ptx_text,
+                [2, b_qsa as u32, 1],
+                k_dq_qsa.threads_per_block,
+                k_dq_qsa.smem_bytes,
+                &[
+                    ("tmap_q", tma_qsa_q(0, 16)), ("tmap_k", tma_qsa_kv(1)),
+                    ("tmap_v", tma_qsa_kv(2)), ("tmap_do", tma_qsa_q(3, 16)),
+                    ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dq", ParamVal::Buf(7)),
+                    ("ptr_span_start", ParamVal::Buf(8)), ("ptr_span_end", ParamVal::Buf(9)), ("ptr_key_bits", ParamVal::Buf(10)),
+                    ("ptr_query_cos", ParamVal::Buf(11)), ("ptr_query_sin", ParamVal::Buf(12)),
+                    ("ptr_key_cos", ParamVal::Buf(13)), ("ptr_key_sin", ParamVal::Buf(14)),
+                    ("seq_q", ParamVal::U32(sq_qsa as u32)), ("seq_kv", ParamVal::U32(skv_qsa as u32)),
+                    ("key_words", ParamVal::U32(words_qsa as u32)),
+                    ("scale_log2e", ParamVal::F32((sc_qsa * log2e) as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_qsa), bf16_bytes(&k_qsa), bf16_bytes(&v_qsa), bf16_bytes(&do_qsa),
+                    f32_bytes(&lse_hi_qsa), f32_bytes(&lse_tail_qsa), f32_bytes(&d_qsa),
+                    nan_bytes(b_qsa * sq_qsa * hq_qsa * hd_p),
+                    s32_bytes(&s0_qsa), s32_bytes(&s1_qsa), s32_bytes(&bits_qsa),
+                    f32_bytes(&q_cos), f32_bytes(&q_sin), f32_bytes(&k_cos), f32_bytes(&k_sin),
+                ],
+            );
+            let got_dq_qsa = read_f32s(&res_dq_qsa.buffers[7]);
+            for (i, (&g, &w)) in got_dq_qsa.iter().zip(ref_dq_qsa.iter()).enumerate() {
+                assert!(
+                    g.is_finite() && (f64::from(g) - w).abs() < 3.5e-2 * w.abs().max(1.0),
+                    "BackwardDq d256 sparse pk8 rope dQ[{i}] got={g} ref={w}",
+                );
+            }
+            for b in 0..b_qsa {
+                for h in 0..hq_qsa {
+                    let (mut g_rot, mut r_rot, mut g_plain, mut r_plain) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    for t in 0..sq_qsa {
+                        let off = ((b * sq_qsa + t) * hq_qsa + h) * hd_p;
+                        if (8..16).contains(&t) {
+                            assert!(
+                                got_dq_qsa[off..off + hd_p].iter().all(|&x| x == 0.0),
+                                "BackwardDq skipped query (b={b}, h={h}, t={t}) dQ must be exact zero",
+                            );
+                        } else {
+                            g_rot.extend_from_slice(&got_dq_qsa[off..off + rot_dim]);
+                            r_rot.extend_from_slice(&ref_dq_qsa[off..off + rot_dim]);
+                            g_plain.extend_from_slice(&got_dq_qsa[off + rot_dim..off + hd_p]);
+                            r_plain.extend_from_slice(&ref_dq_qsa[off + rot_dim..off + hd_p]);
+                        }
+                    }
+                    assert_rel_l2(&format!("BackwardDq sparse dQ rotary b={b} h={h}"), &g_rot, &r_rot, 2.5e-2);
+                    assert_rel_l2(&format!("BackwardDq sparse dQ non-rotary b={b} h={h}"), &g_plain, &r_plain, 2.5e-2);
+                }
+            }
+            // `packed_heads = 1` sparse-bits `Tcgen05PairedKeys64` (`tile_tokens = 64`, `q_iters = 2`, rolled `L_PK64_SV`, `232,448 B`).
+            let (sq_p1, skv_p1) = (128usize, 128usize);
+            let mut bits_p1 = vec![0i32; 4 * sq_p1];
+            for t in 0..sq_p1 {
+                for w in 0..4usize {
+                    let mut m = 0u32;
+                    for bit in 0..32usize {
+                        let ki = w * 32 + bit;
+                        if ki <= t && ((ki + t) % 3 != 1 || ki == t) {
+                            m |= 1u32 << bit;
+                        }
+                    }
+                    bits_p1[w * sq_p1 + t] = m as i32;
+                }
+            }
+            let (lse_p1, d_p1, _, ref_dk_p1, ref_dv_p1) = sparse_bits_bwd_ref(
+                1,
+                sq_p1,
+                skv_p1,
+                1,
+                &q_p[..sq_p1 * hd_p],
+                &k_p[..skv_p1 * hd_p],
+                &v_p[..skv_p1 * hd_p],
+                &do_p[..sq_p1 * hd_p],
+                &bits_p1,
+            );
+            let (lse_hi_p1, lse_tail_p1) = split_lse_tail(&lse_p1);
+            let pk64_p1_spec = mk_c7(
+                "rime_c7_pk64_d256_sparse_pk1".into(),
+                AttentionDirection::BackwardDkvDq,
+                (64, 128, hd_p as u32, 2),
+                true,
+                AttentionMask::Causal,
+                false,
+                AttentionSurface {
+                    separate_dq: true,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                    ..surf7
+                },
+            );
+            let k_pk64_p1 = emit_attention_ptx(&pk64_p1_spec).expect("pk64 sparse pk1 emit");
+            assert_eq!(k_pk64_p1.smem_bytes, 232_448);
+            let res_pk64_p1 = run_ptx_grid_3d(
+                &k_pk64_p1.ptx_text,
+                [2, 1, 1],
+                k_pk64_p1.threads_per_block,
+                k_pk64_p1.smem_bytes,
+                &[
+                    ("tmap_q", tma_pk_q(0, sq_p1)), ("tmap_k", tma_pk_kv(1, skv_p1)),
+                    ("tmap_v", tma_pk_kv(2, skv_p1)), ("tmap_do", tma_pk_q(3, sq_p1)),
+                    ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                    ("ptr_dk", ParamVal::Buf(7)), ("ptr_dv", ParamVal::Buf(8)),
+                    ("ptr_span_start", ParamVal::Buf(9)), ("ptr_span_end", ParamVal::Buf(10)), ("ptr_key_bits", ParamVal::Buf(11)),
+                    ("seq_q", ParamVal::U32(sq_p1 as u32)), ("seq_kv", ParamVal::U32(skv_p1 as u32)),
+                    ("key_words", ParamVal::U32(4)),
+                    ("scale_log2e", ParamVal::F32((sc_qsa * log2e) as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_p[..sq_p1 * hd_p]), bf16_bytes(&k_p[..skv_p1 * hd_p]),
+                    bf16_bytes(&v_p[..skv_p1 * hd_p]), bf16_bytes(&do_p[..sq_p1 * hd_p]),
+                    f32_bytes(&lse_hi_p1), f32_bytes(&lse_tail_p1), f32_bytes(&d_p1),
+                    nan_bytes(skv_p1 * hd_p), nan_bytes(skv_p1 * hd_p),
+                    s32_bytes(&vec![0i32; sq_p1]), s32_bytes(&vec![skv_p1 as i32; sq_p1]), s32_bytes(&bits_p1),
+                ],
+            );
+            check_dkv("pk64 d256 sparse pk1", &res_pk64_p1.buffers, [&ref_dk_p1, &ref_dv_p1], None);
 
             // Packed-head BSHD causal forward with global longest-first remap:
             // (a) `packed_heads = 8` (`groups = 1`) bitmask + doc-ID sparse QSA (`fwd_sparse_meta`),
@@ -15364,29 +15813,32 @@ pub(crate) mod tests {
             // - 1-frag split K-then-V forward at `D=256` (`Sm80` `128x64 st=1` 256t & `Sm86` `64x64 st=1` 128t),
             // - `q_2frag` backward with `output_only: true` (`Sm80` `64x128 D=128 st=2` & `Sm86` `64x64 D=128 st=1`),
             //   verifying both FP64 gradient parity and exact-zero causal row-0 singleton gradients.
+            let causal_fwd_o_ref = |s: usize, hd: usize, sc: f64, q: &[f32], k: &[f32], v: &[f32]| -> Vec<f64> {
+                let mut out = vec![0.0f64; s * hd];
+                for qi in 0..s {
+                    let dots: Vec<f64> = (0..=qi)
+                        .map(|ki| {
+                            (0..hd).map(|c| f64::from(q[qi * hd + c]) * f64::from(k[ki * hd + c])).sum::<f64>() * sc
+                        })
+                        .collect();
+                    let mx = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let exps: Vec<f64> = dots.iter().map(|&x| (x - mx).exp()).collect();
+                    let inv = 1.0 / exps.iter().sum::<f64>();
+                    for (ki, &e) in exps.iter().enumerate() {
+                        let w = e * inv;
+                        for c in 0..hd {
+                            out[qi * hd + c] += w * f64::from(v[ki * hd + c]);
+                        }
+                    }
+                }
+                out
+            };
             let (s_a, hd_a256) = (128usize, 256usize);
             let q_a256 = hash_bf16(701, s_a * hd_a256, 0.9);
             let k_a256 = hash_bf16(709, s_a * hd_a256, 0.9);
             let v_a256 = hash_bf16(719, s_a * hd_a256, 0.9);
             let sc_a256 = 1.0f64 / (hd_a256 as f64).sqrt();
-            let mut ref_o_a256 = vec![0.0f64; s_a * hd_a256];
-            for qi in 0..s_a {
-                let dots: Vec<f64> = (0..=qi)
-                    .map(|ki| {
-                        (0..hd_a256).map(|c| f64::from(q_a256[qi * hd_a256 + c]) * f64::from(k_a256[ki * hd_a256 + c])).sum::<f64>()
-                            * sc_a256
-                    })
-                    .collect();
-                let mx = dots.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-                let exps: Vec<f64> = dots.iter().map(|&s| (s - mx).exp()).collect();
-                let inv = 1.0 / exps.iter().sum::<f64>();
-                for (ki, &e) in exps.iter().enumerate() {
-                    let w = e * inv;
-                    for c in 0..hd_a256 {
-                        ref_o_a256[qi * hd_a256 + c] += w * f64::from(v_a256[ki * hd_a256 + c]);
-                    }
-                }
-            }
+            let ref_o_a256 = causal_fwd_o_ref(s_a, hd_a256, sc_a256, &q_a256, &k_a256, &v_a256);
             for (tag, sm, bq, bkv, want_t) in [
                 ("sm80_d256_128x96", TargetSm::Sm80, 128u32, 96u32, 256u32),
                 ("sm86_d256_64x64", TargetSm::Sm86, 64, 64, 128),
@@ -15480,6 +15932,109 @@ pub(crate) mod tests {
                 check_grads(tag, &res_b.buffers, [&ref_dq_ab, &ref_dk_ab, &ref_dv_ab]);
                 assert!(
                     read_f32s(&res_b.buffers[7])[..hd_ab].iter().all(|&x| x == 0.0),
+                    "{tag} output_only causal row 0 dQ must be exact zero",
+                );
+            }
+            // Sm86 `64x64 st=1 D=128` 1-frag split-KV forward (49 KiB, 2 CTAs/SM) + `64x64 st=2 D=64` 4-warp
+            // `q_2frag` backward (49 KiB, 2 CTAs/SM, generalized `grid.cols=2` split `dQ` + 4 rows/k-step).
+            let sp_f128 = AttentionCodegenSpec {
+                target_sm: TargetSm::Sm86,
+                swizzle: SwizzleMode::None,
+                ..mk_c7(
+                    "rime_c7_sm86_split_kv_64x64_d128".into(),
+                    AttentionDirection::Forward,
+                    (64, 64, 128, 1),
+                    false,
+                    AttentionMask::Causal,
+                    false,
+                    AttentionSurface { narrow_output: true, ..surf7 },
+                )
+            };
+            assert_eq!(sp_f128.mma_sync_split_kv_frags(NvidiaIsaFamily::AmpereAdaMmaSync), Some(1));
+            let kf128 = emit_attention_ptx(&sp_f128).unwrap();
+            assert_eq!(kf128.threads_per_block, 128);
+            let res_f128 = run_ptx_grid_3d(
+                &kf128.ptx_text,
+                [(s_ab as u32) / 64, 1, 1],
+                kf128.threads_per_block,
+                kf128.smem_bytes,
+                &[
+                    ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)), ("ptr_v", ParamVal::Buf(2)),
+                    ("ptr_o", ParamVal::Buf(3)), ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)),
+                    ("seq_q", ParamVal::U32(s_ab as u32)), ("seq_kv", ParamVal::U32(s_ab as u32)),
+                    ("scale_log2e", ParamVal::F32((sc_ab * log2e) as f32)),
+                ],
+                vec![
+                    bf16_bytes(&q_ab), bf16_bytes(&k_ab), bf16_bytes(&v_ab),
+                    vec![0xFFu8; s_ab * hd_ab * 2], nan_bytes(s_ab), vec![0u8; s_ab * 4],
+                ],
+            );
+            let ref_o_ab = causal_fwd_o_ref(s_ab, hd_ab, sc_ab, &q_ab, &k_ab, &v_ab);
+            let got_o_f128 = read_bf16s(&res_f128.buffers[3]);
+            for i in 0..ref_o_ab.len() {
+                assert!(
+                    got_o_f128[i].is_finite() && (f64::from(got_o_f128[i]) - ref_o_ab[i]).abs() < 3.5e-2,
+                    "sm86_split_kv_64x64_d128 O[{i}] got={} ref={}",
+                    got_o_f128[i], ref_o_ab[i],
+                );
+            }
+            let got_lse_f128 = read_f32s(&res_f128.buffers[4]);
+            for i in 0..s_ab {
+                assert!(
+                    (got_lse_f128[i] - ref_lse_ab[i]).abs() < 2e-2,
+                    "sm86_split_kv_64x64_d128 lse[{i}] got={} ref={}",
+                    got_lse_f128[i], ref_lse_ab[i],
+                );
+            }
+
+            let hd_a64 = 64usize;
+            let (q_a64, k_a64, v_a64, do_a64) = (
+                hash_bf16(757, s_ab * hd_a64, 0.9), hash_bf16(761, s_ab * hd_a64, 0.9),
+                hash_bf16(769, s_ab * hd_a64, 0.9), hash_bf16(773, s_ab * hd_a64, 0.9),
+            );
+            let (sc_a64, ref_lse_a64, ref_d_a64, ref_dq_a64, ref_dk_a64, ref_dv_a64) =
+                causal_bwd_ref(s_ab, s_ab, hd_a64, None, &q_a64, &k_a64, &v_a64, &do_a64);
+            for (tag, bkv, st, want_t) in [
+                ("sm86_q2f_64x64_st2_d64", 64u32, 2u32, 128u32),
+                ("sm86_q2f_64x128_st2_d64", 128, 2, 256),
+            ] {
+                let sp_b64 = AttentionCodegenSpec {
+                    target_sm: TargetSm::Sm86,
+                    swizzle: SwizzleMode::None,
+                    ..mk_c7(
+                        format!("rime_c7_{tag}"),
+                        AttentionDirection::BackwardDkvDq,
+                        (64, bkv, 64, st),
+                        false,
+                        AttentionMask::Causal,
+                        false,
+                        AttentionSurface { output_only: true, ..surf7 },
+                    )
+                };
+                let kb64 = emit_attention_ptx(&sp_b64).unwrap();
+                assert_eq!(kb64.threads_per_block, want_t, "{tag} threads");
+                let res_b64 = run_ptx_grid_3d(
+                    &kb64.ptx_text,
+                    [(s_ab as u32) / bkv, 1, 1],
+                    kb64.threads_per_block,
+                    kb64.smem_bytes,
+                    &[
+                        ("ptr_q", ParamVal::Buf(0)), ("ptr_k", ParamVal::Buf(1)),
+                        ("ptr_v", ParamVal::Buf(2)), ("ptr_do", ParamVal::Buf(3)),
+                        ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
+                        ("ptr_dq", ParamVal::Buf(7)), ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),
+                        ("seq_q", ParamVal::U32(s_ab as u32)), ("seq_kv", ParamVal::U32(s_ab as u32)),
+                        ("scale_log2e", ParamVal::F32((sc_a64 * log2e) as f32)),
+                    ],
+                    vec![
+                        bf16_bytes(&q_a64), bf16_bytes(&k_a64), bf16_bytes(&v_a64), bf16_bytes(&do_a64),
+                        f32_bytes(&ref_lse_a64), vec![0u8; s_ab * 4], f32_bytes(&ref_d_a64),
+                        vec![0u8; s_ab * hd_a64 * 4], nan_bytes(s_ab * hd_a64), nan_bytes(s_ab * hd_a64),
+                    ],
+                );
+                check_grads(tag, &res_b64.buffers, [&ref_dq_a64, &ref_dk_a64, &ref_dv_a64]);
+                assert!(
+                    read_f32s(&res_b64.buffers[7])[..hd_a64].iter().all(|&x| x == 0.0),
                     "{tag} output_only causal row 0 dQ must be exact zero",
                 );
             }
@@ -18640,6 +19195,32 @@ pub(crate) mod tests {
                 227 * 1024,
             ),
             (
+                "d256_split_prologue_sparse_bits",
+                256,
+                2,
+                AttentionMask::Causal,
+                AttentionSurface {
+                    layout: AttentionLayout::Bshd,
+                    heads: 16,
+                    spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+                    gate: Some(Gate {
+                        act: GateAct::Sigmoid,
+                        per_head: false,
+                        scale: 1.0f32.to_bits(),
+                        keeps_ungated: false,
+                        dtype: crate::codegen::reduction::ReductionIoDType::Bf16,
+                    }),
+                    query_prologue: Some(QueryPrologue {
+                        norm_eps: Some(1e-6f32.to_bits()),
+                        rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: true }),
+                        rope_first: false,
+                        keeps: false,
+                    }),
+                    ..AttentionSurface::default()
+                },
+                227 * 1024,
+            ),
+            (
                 "d128_combined_sparse_ids",
                 128,
                 3,
@@ -18702,21 +19283,23 @@ pub(crate) mod tests {
             assert_eq!(smem_cfg.lookahead, 2, "{tag}: expected lookahead=2");
             if surface.spans.is_some() {
                 assert!(smem_cfg.fwd_sparse_meta, "{tag}: expected SMEM sparse metadata path");
-                let fwd_stmts = emitted.module.kernels[0].body.stmts().unwrap();
-                assert!(
-                    fwd_stmts.iter().any(|s| matches!(
-                        s,
-                        crate::codegen::inst::PtxStmt::Op {
-                            inst: crate::codegen::inst::PtxInst::Load {
-                                space: crate::codegen::inst::Space::Shared,
-                                dst,
+                if surface.spans.is_some_and(|s| s.ids) {
+                    let fwd_stmts = emitted.module.kernels[0].body.stmts().unwrap();
+                    assert!(
+                        fwd_stmts.iter().any(|s| matches!(
+                            s,
+                            crate::codegen::inst::PtxStmt::Op {
+                                inst: crate::codegen::inst::PtxInst::Load {
+                                    space: crate::codegen::inst::Space::Shared,
+                                    dst,
+                                    ..
+                                },
                                 ..
-                            },
-                            ..
-                        } if dst.len() == 4
-                    )),
-                    "{tag}: expected 16B v4 shared loads for mixed-doc key IDs"
-                );
+                            } if dst.len() == 4
+                        )),
+                        "{tag}: expected 16B v4 shared loads for mixed-doc key IDs"
+                    );
+                }
             }
         }
 

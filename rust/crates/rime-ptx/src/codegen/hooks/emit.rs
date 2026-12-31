@@ -1330,7 +1330,7 @@ mod tests {
         b.output(value, Dtype::F32).unwrap();
         let window = b.finish().unwrap();
         assert_eq!(Program::parse(&window.canonical()).unwrap(), window);
-        let specs = window.side_specs(Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos).unwrap();
+        let specs = crate::codegen::hooks::side_specs(&window, Extent::of(0, 0), Extent::of(0, 1), DimConstraint::AnyPos).unwrap();
         assert_eq!(specs[2].rank, Some(2));
         assert_eq!(specs[2].dims[..2], [DimConstraint::CeilDivArgDim { arg: 0, dim: 1, div: 4 }, DimConstraint::Fixed(4)]);
         // Two groups of four: base 120 then 1; escapes 0x11, 0x22, 0x33, 0x44, then 0x80, 0x8001, 0x7F, 0xFF.

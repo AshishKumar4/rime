@@ -250,8 +250,7 @@ pub(crate) fn declare_sides(
     cols: Extent,
 ) -> Result<(), RowSpecError> {
     let (param_prefix, _) = role.prefixes();
-    let specs = program
-        .side_specs(rows, cols, DimConstraint::AnyPos)
+    let specs = crate::codegen::hooks::side_specs(program, rows, cols, DimConstraint::AnyPos)
         .ok_or(RowSpecError::InvalidChainConfig)?;
     for (idx, spec) in specs.into_iter().enumerate() {
         let arg_idx = u8::try_from(tables.arg_specs.len())
@@ -296,8 +295,7 @@ pub(crate) fn declare_formed_sides_anchoring_cols(
     let cols = Extent::divided(anchor_arg, anchor_col_dim, div);
 
     let (param_prefix, _) = RowHookRole::Formed.prefixes();
-    let mut specs = formed
-        .side_specs(rows, cols, DimConstraint::AnyPos)
+    let mut specs = crate::codegen::hooks::side_specs(formed, rows, cols, DimConstraint::AnyPos)
         .ok_or(RowSpecError::InvalidChainConfig)?;
     // Replace the anchor side's self-referential column constraint with its intrinsic divisibility.
     specs[anchor_idx].dims[usize::from(anchor_col_dim)] = if div == 1 {
@@ -341,7 +339,7 @@ pub(crate) fn declare_rms_cotangent_outputs(
         dims[0] = rows.whole();
         dims[1] = cols.whole();
         tables.ret_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(out.dtype.buffer()),
+            dtype_mask: dtype_bit(crate::codegen::hooks::buffer_dtype(out.dtype)),
             rank: Some(2),
             dims,
             same_dtype_as_arg: None,
@@ -379,7 +377,7 @@ pub(crate) fn declare_collapsed_cotangent_outputs(
             CollapsedHookOut::RowSums(_) => DimConstraint::Fixed(streams.into()),
         };
         tables.ret_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(out.dtype().buffer()),
+            dtype_mask: dtype_bit(crate::codegen::hooks::buffer_dtype(out.dtype())),
             rank: Some(2),
             dims,
             same_dtype_as_arg: None,

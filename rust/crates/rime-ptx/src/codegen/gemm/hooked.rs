@@ -600,9 +600,7 @@ impl<'a> Hooked<'a> {
     /// for.
     pub fn declare(&self, declared: &mut Declared<'_>, extents: Extents) -> Result<(), GemmPlanError> {
         let (param, _) = self.role.sides();
-        let specs = self
-            .program
-            .side_specs(extents.rows, extents.cols, extents.groups)
+        let specs = crate::codegen::hooks::side_specs(self.program, extents.rows, extents.cols, extents.groups)
             .ok_or(GemmPlanError::ProgramUnfit)?;
         for (side, spec) in specs.into_iter().enumerate() {
             declared.params.push(PtxParam {
@@ -636,7 +634,7 @@ impl<'a> Hooked<'a> {
                 }
             }
             declared.ret_specs.push(FormalBufferSpec {
-                dtype_mask: dtype_bit(made.dtype.buffer()),
+                dtype_mask: dtype_bit(crate::codegen::hooks::buffer_dtype(made.dtype)),
                 rank: Some(2),
                 dims,
                 same_dtype_as_arg: None,
@@ -693,7 +691,7 @@ impl<'a> Hooked<'a> {
         let Some(out0) = self.program.outputs().first() else {
             return Vec::new();
         };
-        if out0.summed.is_some() || ret0.dtype_mask != dtype_bit(out0.dtype.buffer()) {
+        if out0.summed.is_some() || ret0.dtype_mask != dtype_bit(crate::codegen::hooks::buffer_dtype(out0.dtype)) {
             return Vec::new();
         }
         let expected_index = match ret0.rank {
