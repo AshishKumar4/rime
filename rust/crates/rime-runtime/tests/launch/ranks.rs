@@ -1297,3 +1297,109 @@ fn collectives_that_make_no_sense_are_refused() {
     });
     drop(driver);
 }
+
+/// When `cuGraphLaunch` blocks on GPFIFO backpressure until an in-graph collective/barrier meets
+/// its peer GPU (modeled by `stand_in_blocking_graph_launch`), `Rendezvous::submit` must enqueue
+/// every local rank concurrently on its own thread instead of serializing `cuGraphLaunch`.
+#[test]
+fn rendezvous_enqueues_ranks_concurrently_under_blocking_graph_launch() {
+    let mut driver = Driver::take();
+    let order = Arc::new(Mutex::new(()));
+    let mut gpus = Vec::new();
+    let mut streams = Vec::new();
+    for dev in 0..2 {
+        let gpu = Gpu::open(dev).unwrap();
+        let stream = Arc::new(Mutex::new(gpu.stream().unwrap()));
+        gpus.push(gpu);
+        streams.push(stream);
+    }
+    let id = CommunicatorId::new().unwrap();
+    let comms: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = gpus
+            .iter()
+            .enumerate()
+            .map(|(r, gpu)| s.spawn(move || gpu.join(&id, &[0, 1], r).unwrap()))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    struct ResetBlocking<'a> {
+        driver: &'a Driver,
+        id: CommunicatorId,
+    }
+    impl Drop for ResetBlocking<'_> {
+        fn drop(&mut self) {
+            self.driver.set_blocking_launch_world(&self.id, false);
+        }
+    }
+    driver.set_blocking_launch_world(&id, true);
+    let blocking_guard = ResetBlocking { driver: &driver, id };
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for (r, (gpu, stream)) in gpus.iter().zip(&streams).enumerate() {
+        let mut guard = stream.lock().unwrap();
+        inputs.push(gpu.from_host(&mut guard, BufferDType::U32, &[2], &[r as u32 + 1, 10]).unwrap());
+        outputs.push(gpu.zeros(&mut guard, BufferDType::U32, &[2]).unwrap());
+    }
+    let mut graphs: Vec<Graph> = {
+        let (tx0, rx0) = std::sync::mpsc::channel::<Vec<u8>>();
+        let (tx1, rx1) = std::sync::mpsc::channel::<Vec<u8>>();
+        let channels = [(tx0, rx1), (tx1, rx0)];
+        std::thread::scope(|s| {
+            let handles: Vec<_> = channels
+                .into_iter()
+                .enumerate()
+                .map(|(r, (tx, rx))| {
+                    let gpu = &gpus[r];
+                    let comm = &comms[r];
+                    let inp = &inputs[r];
+                    let out = &outputs[r];
+                    let stream = &streams[r];
+                    s.spawn(move || {
+                        let mut step = Step::new();
+                        let (vi, vo) = (step.tensor(inp), step.tensor(out));
+                        // Include a host transfer boundary so `compile_among` builds a hosted graph
+                        // exercised through `Graph::coordinate` and `Rendezvous::submit`.
+                        step.transfer(1, None, true).unwrap();
+                        step.collective(comm, SUM, &[(vi, vo)]).unwrap();
+                        let mut st = stream.lock().unwrap();
+                        gpu.compile_among(&mut st, step, |mine| {
+                            tx.send(mine.to_vec()).unwrap();
+                            let other = rx.recv().unwrap();
+                            Ok(if r == 0 { vec![mine.to_vec(), other] } else { vec![other, mine.to_vec()] })
+                        })
+                        .unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        })
+    };
+    {
+        let mut refs: Vec<&mut Graph> = graphs.iter_mut().collect();
+        Graph::coordinate(&mut refs).unwrap();
+    }
+    struct NoopHost;
+    impl Host for NoopHost {
+        fn send(&self, _: i64, _: &[u8]) -> Result<(), String> { Ok(()) }
+        fn receive(&self, _: i64, _: &mut [u8]) -> Result<(), String> { unreachable!() }
+    }
+    let host = NoopHost;
+    let rendezvous = Arc::new(rime_runtime::Rendezvous::new(order, streams.clone(), || {}));
+    std::thread::scope(|s| {
+        for (r, ((graph, out), stream)) in graphs.iter_mut().zip(&outputs).zip(&streams).enumerate() {
+            let rendezvous = &rendezvous;
+            let host = &host;
+            s.spawn(move || {
+                // SAFETY: exclusive graph, output, and stream access for this test replay.
+                let mut guard = unsafe {
+                    Stream::replay_hosted(stream, graph, &[], Some(host), Some((rendezvous, r)))
+                }
+                .unwrap();
+                assert_eq!(out.to_host::<u32>(&mut guard).unwrap(), [3, 20], "rank {r}");
+            });
+        }
+    });
+    drop(blocking_guard);
+    drop((rendezvous, graphs, outputs, inputs, comms, streams, gpus));
+    assert_sound(&mut driver);
+}
