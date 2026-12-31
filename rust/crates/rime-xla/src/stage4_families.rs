@@ -3013,9 +3013,18 @@ pub(crate) fn prefers_vector_decode(req: &RegionPlanRequest) -> bool {
         .attrs
         .iter()
         .any(|(k, v)| k == "kv_head_major_pages" && matches!(v, AttrValue::Bool(true)));
+    let batch = q.dims[0];
     let h_q = q.dims[2];
     let h_kv = if head_major { k.dims[0] } else { k.dims[2] };
     let seq_q = q.dims[1];
+    // Multi-wave Blackwell direct decode (`batch * h_kv >= sm_count`) saturates HBM bandwidth via
+    // hardware 3D TMA on the TC forward route (`RXF4`) faster than vector `LDG.E.128`.
+    if req.target.sm_major >= 10
+        && req.composite_name == crate::stage4_attention::COMPOSITE_ATTENTION_DECODE_DIRECT
+        && batch.saturating_mul(h_kv) >= u64::from(req.target.sm_count.max(1))
+    {
+        return false;
+    }
     h_kv > 0 && h_q.is_multiple_of(h_kv) && seq_q.saturating_mul(h_q / h_kv) < 4
 }
 
