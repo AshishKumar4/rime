@@ -19,7 +19,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::emit::col_vector_sides;
 use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
@@ -33,10 +33,25 @@ use crate::codegen::rows::plan::{
     GateActivation, MAX_ABI_STREAM_DIVISOR, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_or_aligned_ptr, emit_round_to_io_f32,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
-    io_to_buffer_dtype, plain_row_abi, plan_row_kernel, row_legalize_dtype,
+    PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_or_aligned_ptr, emit_pack_b32_pair,
+    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
+    emit_unpack_b32_pair, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
+    plan_row_kernel, row_legalize_dtype, row_target_min_cta_per_sm,
 };
+
+/// Hardware-derived register target for unhooked vectorized `rime.gated_read`:
+/// `64` regs (`4` CTAs/SM = 50% occ at 256t) everywhere except Ampere/Ada backward with
+/// `has_other=true` (whose extra base/load pair spills 8 B at 64 regs, so `80` regs = 3 CTAs/SM).
+pub(crate) fn gated_read_target_regs(spec: GatedReadSpec, facts: NvidiaTargetFacts) -> u32 {
+    if spec.backward
+        && spec.has_other
+        && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+    {
+        80
+    } else {
+        64
+    }
+}
 
 /// Specification for Stage 4 fused `gated_read` (forward or backward).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,14 +249,27 @@ pub(crate) fn gated_read_launch_plan(
             warps = plan.warps_per_block.min(spec.row_width_hint.div_ceil(width * 32).max(1));
         }
     }
-    let vlen = gated_read_vec_elems(spec, opts, warps * 32, facts);
+    let threads = warps * 32;
+    let vlen = gated_read_vec_elems(spec, opts, threads, facts);
+    let min_cta_per_sm = if !opts.has_hooks && threads <= 512 {
+        row_target_min_cta_per_sm(
+            threads,
+            0,
+            gated_read_target_regs(spec, facts),
+            plan.min_cta_per_sm,
+            facts,
+        )
+    } else {
+        plan.min_cta_per_sm
+    };
     Ok(RowLaunchPlan {
-        threads_per_block: warps * 32,
+        threads_per_block: threads,
         warps_per_block: warps,
         vec_elems: vlen,
         reduce_scratch_bytes: 0,
         stage_smem_bytes: 0,
         total_smem_bytes: 0,
+        min_cta_per_sm,
         ..plan
     })
 }
@@ -700,22 +728,22 @@ pub fn emit_gated_read_ptx_with_facts(
         let sp_vec_sides = hooks
             .streams_prologue
             .map_or_else(Vec::new, |p| col_vector_sides(p, vec_elems));
-        let emit_vec_streams_prologue = |body: &mut Vec<String>, s_imm: Option<u32>| {
-            if let Some(prog) = hooks.streams_prologue {
-                let tag = match s_imm {
-                    Some(s) => format!("GRSP{s}"),
-                    None => "GRSPL".into(),
-                };
-                match s_imm {
-                    Some(0) => body.push("mov.u32 %r_cflat, %r_col;".into()),
-                    Some(s) => body.push(format!("mad.lo.u32 %r_cflat, %r_cols, {s}, %r_col;")),
-                    None => body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into()),
-                }
-                for e in 0..vec_elems {
-                    if e > 0 {
+        let emit_vec_streams_prologue_elem =
+            |body: &mut Vec<String>, s_imm: Option<u32>, e: u32, reg: &str| {
+                if let Some(prog) = hooks.streams_prologue {
+                    let tag = match s_imm {
+                        Some(s) => format!("GRSP{s}"),
+                        None => "GRSPL".into(),
+                    };
+                    if e == 0 {
+                        match s_imm {
+                            Some(0) => body.push("mov.u32 %r_cflat, %r_col;".into()),
+                            Some(s) => body.push(format!("mad.lo.u32 %r_cflat, %r_cols, {s}, %r_col;")),
+                            None => body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into()),
+                        }
+                    } else {
                         body.push("add.u32 %r_cflat, %r_cflat, 1;".into());
                     }
-                    let reg = format!("%f_vs{e}");
                     let sp_site = RowHookSite {
                         role: RowHookRole::Formed,
                         row: "%r_row",
@@ -725,19 +753,18 @@ pub fn emit_gated_read_ptx_with_facts(
                         accurate: spec.accurate,
                     };
                     let outs = emit_program_preloaded_at(
-                        body, prog, sp_site, &[reg.as_str()], &sp_vec_sides, e, &tag,
+                        body, prog, sp_site, &[reg], &sp_vec_sides, e, &tag,
                     );
                     if let Some(res_reg) = outs.first() {
                         crate::codegen::hooks::emit::emit_round(
                             body,
                             prog.outputs()[0].dtype,
                             res_reg,
-                            &reg,
+                            reg,
                         );
                     }
                 }
-            }
-        };
+            };
         let emit_prefetch_pair = |body: &mut Vec<String>, nxt_u: &str, nxt_s: &str| {
             body.push("add.u64 %rd_up_p, %rd_up_p, %rd_d_up;".into());
             body.push("add.u64 %rd_st_p, %rd_st_p, %rd_d_io;".into());
@@ -769,41 +796,52 @@ pub fn emit_gated_read_ptx_with_facts(
                 body.push(format!("add.f32 {st_reg}, {st_reg}, {oth};"));
             }
         };
+        // Pair-by-pair (word-by-word) unpack/compute/pack keeps live unpacked FP32 state at 4..6
+        // registers instead of 16..24, cutting register pressure by 12..18 regs on BF16/F16.
         let emit_stream_body = |body: &mut Vec<String>,
                                 cur_u: &str,
                                 cur_s: &str,
                                 advance: bool,
                                 s_imm: Option<u32>,
                                 cot_dst_pfx: Option<&str>| {
-            emit_unpack_vec(body, cur_u, "%f_vu", spec.up_dtype);
-            emit_unpack_vec(body, cur_s, "%f_vs", spec.io_dtype);
-            emit_vec_streams_prologue(body, s_imm);
-            if !spec.backward {
-                for e in 0..vec_elems {
-                    emit_vec_fwd_elem(body, &format!("%f_vu{e}"), &format!("%f_vs{e}"), &format!("%f_va{e}"));
-                }
-            } else {
-                if spec.has_other {
-                    emit_vec_ld_b32(body, "%r_vo", "%rd_oth_p", spec.io_dtype);
-                    emit_unpack_vec(body, "%r_vo", "%f_vo", spec.io_dtype);
-                }
-                for e in 0..vec_elems {
-                    let oth = spec.has_other.then(|| format!("%f_vo{e}"));
+            if spec.backward && spec.has_other {
+                emit_vec_ld_b32(body, "%r_vo", "%rd_oth_p", spec.io_dtype);
+            }
+            for p in 0..(vec_elems / 2) {
+                let (lane0, lane1) = (2 * p, 2 * p + 1);
+                emit_unpack_b32_pair(body, cur_u, "%f_u0", "%f_u1", p, spec.up_dtype);
+                emit_unpack_b32_pair(body, cur_s, "%f_s0", "%f_s1", p, spec.io_dtype);
+                emit_vec_streams_prologue_elem(body, s_imm, lane0, "%f_s0");
+                emit_vec_streams_prologue_elem(body, s_imm, lane1, "%f_s1");
+                if !spec.backward {
+                    emit_vec_fwd_elem(body, "%f_u0", "%f_s0", &format!("%f_va{lane0}"));
+                    emit_vec_fwd_elem(body, "%f_u1", "%f_s1", &format!("%f_va{lane1}"));
+                } else {
+                    if spec.has_other {
+                        emit_unpack_b32_pair(body, "%r_vo", "%f_o0", "%f_o1", p, spec.io_dtype);
+                    }
                     emit_vec_bwd_elem(
                         body,
-                        &format!("%f_vu{e}"),
-                        &format!("%f_vs{e}"),
-                        oth.as_deref(),
-                        &format!("%f_va{e}"),
+                        "%f_u0",
+                        "%f_s0",
+                        spec.has_other.then_some("%f_o0"),
+                        &format!("%f_va{lane0}"),
                     );
+                    emit_vec_bwd_elem(
+                        body,
+                        "%f_u1",
+                        "%f_s1",
+                        spec.has_other.then_some("%f_o1"),
+                        &format!("%f_va{lane1}"),
+                    );
+                    emit_pack_b32_pair(body, "%f_u0", "%f_u1", cur_u, p, spec.up_dtype);
+                    let ds_dst = cot_dst_pfx.unwrap_or(cur_s);
+                    emit_pack_b32_pair(body, "%f_s0", "%f_s1", ds_dst, p, spec.io_dtype);
                 }
-                emit_pack_vec(body, "%f_vu", cur_u, spec.up_dtype);
+            }
+            if spec.backward {
                 emit_vec_st_b32(body, "%rd_dup_p", cur_u, spec.up_dtype);
-                if let Some(hds_pfx) = cot_dst_pfx {
-                    // Pack rounded `d_streams` directly into the per-stream cotangent input bank.
-                    emit_pack_vec(body, "%f_vs", hds_pfx, spec.io_dtype);
-                } else {
-                    emit_pack_vec(body, "%f_vs", cur_s, spec.io_dtype);
+                if cot_dst_pfx.is_none() {
                     emit_vec_st_b32(body, "%rd_dst_p", cur_s, spec.io_dtype);
                 }
                 if advance {
@@ -817,34 +855,51 @@ pub fn emit_gated_read_ptx_with_facts(
                 }
             }
         };
-        // 64-bit column cursor avoids u32 wrap on valid large rows near `u32::MAX` elements.
+        // 64-bit column cursor + direct per-row pointer advancement avoids `%rd_cio`/`%rd_cup`/
+        // `%rd_cout` live across the inner stream walk (path is disjoint from `L_scalar_entry`).
+        let col_step = u64::from(stride) * u64::from(vec_elems);
         body.push(format!("mul.wide.u32 %rd_col64, %r_tid, {vec_elems};"));
+        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {up_bytes}; add.u64 %rd_up_row, %rd_up_row, %rd_tmp;"));
+        if spec.backward {
+            body.push("add.u64 %rd_dup_row, %rd_dup_row, %rd_tmp;".into());
+        }
+        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {io_bytes}; add.u64 %rd_st_row, %rd_st_row, %rd_tmp;"));
+        if spec.backward {
+            if hooks.cotangent.is_none() {
+                body.push("add.u64 %rd_dst_row, %rd_dst_row, %rd_tmp;".into());
+            }
+            if spec.has_other {
+                body.push("add.u64 %rd_oth_row, %rd_oth_row, %rd_tmp;".into());
+            }
+        }
+        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {out_bytes};"));
+        if !spec.backward {
+            body.push("add.u64 %rd_out_row, %rd_out_row, %rd_tmp;".into());
+        } else {
+            body.push("add.u64 %rd_dr_row, %rd_dr_row, %rd_tmp;".into());
+        }
         body.push("L_vcol: setp.ge.u64 %p_done, %rd_col64, %rd_cols64; @%p_done bra L_exit;".into());
         if hooks.has_any() {
             body.push("cvt.u32.u64 %r_col, %rd_col64;".into());
         }
-        body.push(format!("mul.lo.u64 %rd_cio, %rd_col64, {io_bytes};"));
-        body.push(format!("mul.lo.u64 %rd_cup, %rd_col64, {up_bytes};"));
-        body.push(format!("mul.lo.u64 %rd_cout, %rd_col64, {out_bytes};"));
         if !spec.backward {
             for e in 0..vec_elems {
                 body.push(format!("mov.f32 %f_va{e}, 0f00000000;"));
             }
         } else {
-            body.push("add.u64 %rd_ptr, %rd_dr_row, %rd_cout;".into());
-            emit_vec_ld_b32(&mut body, "%r_vo", "%rd_ptr", spec.out_dtype);
-            body.push("add.u64 %rd_dup_p, %rd_dup_row, %rd_cup;".into());
+            emit_vec_ld_b32(&mut body, "%r_vo", "%rd_dr_row", spec.out_dtype);
+            body.push("mov.u64 %rd_dup_p, %rd_dup_row;".into());
             if hooks.cotangent.is_none() {
-                body.push("add.u64 %rd_dst_p, %rd_dst_row, %rd_cio;".into());
+                body.push("mov.u64 %rd_dst_p, %rd_dst_row;".into());
             }
             if spec.has_other {
-                body.push("add.u64 %rd_oth_p, %rd_oth_row, %rd_cio;".into());
+                body.push("mov.u64 %rd_oth_p, %rd_oth_row;".into());
             }
         }
         // Issue stream 0 (`up`, `streams`) load (overlapped with `d_read` on backward), then run
         // a 2-stage software-pipelined walk.
-        body.push("add.u64 %rd_up_p, %rd_up_row, %rd_cup;".into());
-        body.push("add.u64 %rd_st_p, %rd_st_row, %rd_cio;".into());
+        body.push("mov.u64 %rd_up_p, %rd_up_row;".into());
+        body.push("mov.u64 %rd_st_p, %rd_st_row;".into());
         emit_vec_ld_b32(&mut body, "%r_vu", "%rd_up_p", spec.up_dtype);
         emit_vec_ld_b32(&mut body, "%r_vs", "%rd_st_p", spec.io_dtype);
         if spec.backward {
@@ -978,10 +1033,21 @@ pub fn emit_gated_read_ptx_with_facts(
                 body.push(format!("mul.f32 %f_va{e}, %f_va{e}, {inv_ways_hex};"));
             }
             emit_pack_vec(&mut body, "%f_va", "%r_vo", spec.out_dtype);
-            body.push("add.u64 %rd_ptr, %rd_out_row, %rd_cout;".into());
-            emit_vec_st_b32(&mut body, "%rd_ptr", "%r_vo", spec.out_dtype);
+            emit_vec_st_b32(&mut body, "%rd_out_row", "%r_vo", spec.out_dtype);
+            body.push(format!("add.u64 %rd_out_row, %rd_out_row, {};", col_step * u64::from(out_bytes)));
+        } else {
+            body.push(format!("add.u64 %rd_dr_row, %rd_dr_row, {};", col_step * u64::from(out_bytes)));
+            body.push(format!("add.u64 %rd_dup_row, %rd_dup_row, {};", col_step * u64::from(up_bytes)));
+            if hooks.cotangent.is_none() {
+                body.push(format!("add.u64 %rd_dst_row, %rd_dst_row, {};", col_step * u64::from(io_bytes)));
+            }
+            if spec.has_other {
+                body.push(format!("add.u64 %rd_oth_row, %rd_oth_row, {};", col_step * u64::from(io_bytes)));
+            }
         }
-        body.push(format!("add.u64 %rd_col64, %rd_col64, {}; bra L_vcol;", u64::from(stride) * u64::from(vec_elems)));
+        body.push(format!("add.u64 %rd_up_row, %rd_up_row, {};", col_step * u64::from(up_bytes)));
+        body.push(format!("add.u64 %rd_st_row, %rd_st_row, {};", col_step * u64::from(io_bytes)));
+        body.push(format!("add.u64 %rd_col64, %rd_col64, {col_step}; bra L_vcol;"));
         body.push("L_scalar_entry:".into());
     }
 
@@ -1163,11 +1229,10 @@ pub fn emit_gated_read_ptx_with_facts(
     if can_vec16 {
         for e in 0..vec_elems {
             f32_regs.push(format!("%f_va{e}"));
-            f32_regs.push(format!("%f_vu{e}"));
-            f32_regs.push(format!("%f_vs{e}"));
-            if spec.backward && spec.has_other {
-                f32_regs.push(format!("%f_vo{e}"));
-            }
+        }
+        f32_regs.extend(["%f_u0", "%f_u1", "%f_s0", "%f_s1"].into_iter().map(String::from));
+        if spec.backward && spec.has_other {
+            f32_regs.extend(["%f_o0", "%f_o1"].into_iter().map(String::from));
         }
     }
     if hooks.cotangent.is_some() {
