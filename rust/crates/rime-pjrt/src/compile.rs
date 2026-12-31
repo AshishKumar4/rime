@@ -565,6 +565,9 @@ pub enum Until {
     /// by `selector` (`U32[1]`), visiting arms in strict `0..steps.len()` pre-order with zero
     /// per-arm flag clears.
     Select(usize),
+    /// One mutually exclusive arm body inside an [`Until::Select`] conditional node, executing
+    /// zero or one time according to the enclosing selector.
+    Arm,
 }
 
 /// Compiles `program` for `target`.
@@ -2201,7 +2204,7 @@ impl Placer<'_> {
                         for frame in frames {
                             let first = self.tensors.len();
                             let turn = self.frame(frame, &goals)?;
-                            arms.push(self.turn(first, Until::Choice, turn));
+                            arms.push(self.turn(first, Until::Arm, turn));
                         }
                         Action::Loop { until: Until::Select(selector), own: Vec::new(), steps: arms, stacks: Vec::new() }
                     }

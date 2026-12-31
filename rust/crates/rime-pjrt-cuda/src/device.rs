@@ -1256,7 +1256,7 @@ impl Writer<'_> {
                             let flag = step.view(flag, BufferDType::U32, &[1])?;
                             step.repeat_while(flag, turn)?;
                         }
-                        (Until::Zero(_), None) | (Until::Select(_), _) => return Err(RuntimeError::OutOfScope),
+                        (Until::Zero(_), None) | (Until::Select(_) | Until::Arm, _) => return Err(RuntimeError::OutOfScope),
                     }
                 }
                 // What it sends or receives is the first tensor it reads or writes: the others are tokens, of no bytes.

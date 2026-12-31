@@ -53,8 +53,20 @@ pub(crate) fn share(
     steps: &mut Vec<Step>, own: Option<&mut Vec<usize>>, tensors: &mut Vec<Tensor>, memory: &mut Vec<Memory>, speeds: &Speeds,
 ) {
     for step in steps.iter_mut() {
-        if let Action::Loop { own, steps, .. } = &mut step.action {
-            share(steps, Some(own), tensors, memory, speeds);
+        match &mut step.action {
+            Action::Loop { until: Until::Choice | Until::Select(_), steps: arms, .. } => {
+                // Keep arm order fixed (`Until::Select` indexes arms by position `0..N` and
+                // `abi/ffi.rs` walks custom calls in pre-order); schedule inside each arm body.
+                for arm in arms {
+                    if let Action::Loop { own, steps, .. } = &mut arm.action {
+                        share(steps, Some(own), tensors, memory, speeds);
+                    }
+                }
+            }
+            Action::Loop { own, steps, .. } => {
+                share(steps, Some(own), tensors, memory, speeds);
+            }
+            _ => {}
         }
     }
     let is_own = |tensor: &usize| match &own {
@@ -949,7 +961,13 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
         }
         Action::Loop { until, steps, .. } => {
             let turn: f64 = steps.iter().map(|step| seconds(step, tensors, speeds)).sum();
-            turn * if let Until::Count(count) = until { f64::from(*count) } else { crate::partition::SOME }
+            let trips = match until {
+                Until::Count(count) => f64::from(*count),
+                Until::Arm => 1.0,
+                Until::Zero(_) => crate::partition::SOME,
+                Until::Choice | Until::Select(_) => unreachable!("handled above"),
+            };
+            turn * trips
         }
         Action::Launch(kernel) => {
             let data_read = if kernel.fill_inputs.is_empty() {

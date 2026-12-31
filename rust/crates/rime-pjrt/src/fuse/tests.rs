@@ -298,7 +298,7 @@ fn steps(
                     let goes_on = match until {
                         Until::Count(count) => taken < *count,
                         Until::Zero(flag) => memory[*flag].iter().any(|byte| *byte != 0),
-                        Until::Choice => taken == 0,
+                        Until::Choice | Until::Arm => taken == 0,
                         Until::Select(_) => unreachable!(),
                     };
                     if !goes_on {

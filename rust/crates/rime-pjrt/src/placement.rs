@@ -615,7 +615,7 @@ impl Recording<'_> {
                         vec![write(condition), update(counter)]
                     }
                     Until::Zero(flag) => vec![read(flag), write(condition)],
-                    Until::Choice | Until::Select(_) => unreachable!("a choice has no loop of its own"),
+                    Until::Choice | Until::Select(_) | Until::Arm => unreachable!("a choice has no loop of its own"),
                 };
                 push_plan(self.tensors, pf, decision.clone());
                 let mut child_frame = Frame::Plan(Box::new(child));

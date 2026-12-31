@@ -381,6 +381,9 @@ fn accumulate_steps<'a>(
                 accumulate_steps(compiled, host_ctx, inner, 1.0, &mut inner_acc);
                 record_dynamic_loop(&inner_acc, trips, acc);
             }
+            Action::Loop { until: Until::Arm, steps: inner, .. } => {
+                accumulate_steps(compiled, host_ctx, inner, trips, acc);
+            }
             Action::CustomCall(call) => {
                 let is_py_callback = call.target.starts_with("xla_ffi_") && call.target.ends_with("_callback");
                 if !is_py_callback {
@@ -897,7 +900,7 @@ fn flatten(
                 let (stacked, complete) = stacks.iter().map(|s| (storage(s.tensor), s.complete)).unzip();
                 let trip_count = match until {
                     Until::Count(n) => Some(*n),
-                    Until::Zero(_) | Until::Choice | Until::Select(_) => None,
+                    Until::Zero(_) | Until::Choice | Until::Select(_) | Until::Arm => None,
                 };
                 flat.loops.push(Looped {
                     start,
