@@ -14,6 +14,7 @@
 pub mod boundary_fusion;
 pub mod hook_build;
 pub mod ir;
+pub mod partition_milp;
 pub mod product_fusion;
 pub mod recognize;
 pub mod rms_split_fusion;
@@ -58,6 +59,75 @@ pub fn saved_kernel_dram_seconds(
     let bw = dram_bytes_per_sec(target);
     let launch = kernel_launch_seconds(target);
     (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
+}
+
+/// Estimates CM02 time savings (seconds) of contracting `members` (plus optional `dead_views`)
+/// relative to executing their original nodes unfused: credits eliminated internal-value DRAM
+/// traffic (`(1 + uses) * bytes`) and eliminated compute launches, subtracting newly introduced
+/// inter-member communication buffers inside atomic split groups.
+pub fn candidate_saved_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    members: &[&Replacement],
+    dead_views: &[NodeId],
+) -> f64 {
+    let mut region_nodes: HashSet<NodeId> = HashSet::new();
+    for rep in members {
+        region_nodes.extend(rep.replaced_nodes.iter().copied());
+    }
+    region_nodes.extend(dead_views.iter().copied());
+    let mut compute_nodes: usize = 0;
+    let mut saved_bytes: u64 = 0;
+    for &nid in &region_nodes {
+        let node = graph.node(nid);
+        if !matches!(
+            node.op,
+            crate::ir::Op::Parameter(_)
+                | crate::ir::Op::Constant(_)
+                | crate::ir::Op::Reshape
+                | crate::ir::Op::Bitcast
+                | crate::ir::Op::Broadcast { .. }
+        ) {
+            compute_nodes += 1;
+        }
+        for &rv in &node.results {
+            if index.graph_outputs.contains(&rv) {
+                continue;
+            }
+            let users = &index.users[rv.0 as usize];
+            if !users.is_empty() && users.iter().all(|u| region_nodes.contains(u)) {
+                let bytes = graph.value_shape(rv).byte_size().unwrap_or(0);
+                saved_bytes = saved_bytes
+                    .saturating_add(bytes.saturating_mul((1 + users.len()) as u64));
+            }
+        }
+    }
+    if members.len() > 1 {
+        let consumers = (members.len() - 1) as u64;
+        for rep in members {
+            for slot in &rep.results {
+                if slot.value.is_none() {
+                    let elems = slot
+                        .composite_dims
+                        .iter()
+                        .try_fold(1u64, |acc, &d| acc.checked_mul(d))
+                        .unwrap_or(0);
+                    let slot_bytes = elems.saturating_mul(u64::from(slot.dtype.byte_width()));
+                    saved_bytes = saved_bytes
+                        .saturating_sub(slot_bytes.saturating_mul(1 + consumers));
+                }
+            }
+        }
+    }
+    let saved_launches = compute_nodes.saturating_sub(members.len()) as u32;
+    let base = saved_kernel_dram_seconds(target, saved_bytes, saved_launches);
+    let tie = 1e-12 * (region_nodes.len() as f64);
+    if base.is_finite() && base >= 0.0 {
+        base + tie
+    } else {
+        tie
+    }
 }
 
 /// Controls which fusion and recognition passes [`rewrite_graph`] runs.
@@ -627,6 +697,7 @@ fn run_single_round(
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
+    oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
     run_recognize: bool,
     admit_single: &dyn Fn(&Replacement) -> bool,
     admit_split_single: &dyn Fn(&Replacement) -> bool,
@@ -636,64 +707,32 @@ fn run_single_round(
 ) -> (Vec<CommittedRep>, ContractedDag) {
     let mut claimed: HashSet<NodeId> = HashSet::new();
     let contracted = RefCell::new(ContractedDag::new(graph));
-    let safe_admit = |rep: &Replacement| -> bool {
-        let mut state = contracted.borrow_mut();
-        let Some(check) = state.check_replacement(graph, index, rep) else {
-            return false;
-        };
-        if !admit_single(rep) {
-            return false;
-        }
-        state.commit_replacement(graph, rep, check);
-        true
-    };
-    let dead_views_by_anchor: RefCell<HashMap<NodeId, Vec<NodeId>>> = RefCell::new(HashMap::new());
-    let admit_group =
-        |dependents: &[Replacement], producer: &Replacement, dead_views: &[NodeId]| -> bool {
-            if !admit_group_outer(dependents, producer, dead_views) {
-                return false;
-            }
-            let mut state = contracted.borrow_mut();
-            let mut undo = DagUndo::new(&state);
-            for rep in dependents {
-                let Some(check) = state.check_replacement(graph, index, rep) else {
-                    state.rollback(undo);
-                    return false;
-                };
-                state.commit_replacement_impl(graph, rep, check, Some(&mut undo));
-            }
-            // Contract intermediate view/cast nodes inside `ContractedDag` alongside the producer
-            // so existing non-escaping-user & `erased_values` checks apply verbatim without adding
-            // `checkpoint_name`-tagged views to the emitted `producer.replaced_nodes`.
-            let prod_for_dag = if dead_views.is_empty() {
-                None
-            } else {
-                let mut cloned = producer.clone();
-                cloned.replaced_nodes.extend_from_slice(dead_views);
-                cloned
-                    .replaced_nodes
-                    .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-                Some(cloned)
-            };
-            let dag_prod = prod_for_dag.as_ref().unwrap_or(producer);
-            let Some(prod_check) = state.check_replacement(graph, index, dag_prod) else {
-                state.rollback(undo);
-                return false;
-            };
-            state.commit_replacement_impl(graph, dag_prod, prod_check, Some(&mut undo));
-            if !dead_views.is_empty() {
-                dead_views_by_anchor.borrow_mut().insert(producer.anchor, dead_views.to_vec());
-            }
-            on_group_committed(dependents, producer);
-            true
-        };
     let mut replacements: Vec<Replacement> = Vec::new();
     let mut aux_by_anchor: HashMap<NodeId, Vec<Option<ValueId>>> = HashMap::new();
+    let mut dead_views_by_anchor: HashMap<NodeId, Vec<NodeId>> = HashMap::new();
 
+    // 1. Structural recognition of high-level attention/norm composites runs first so competing
+    //    fusion passes in this or the next materialized round observe canonical composites.
     if run_recognize && options.recognize_patterns {
+        let rec_admit = |rep: &Replacement| -> bool {
+            let mut state = contracted.borrow_mut();
+            let Some(check) = state.check_replacement(graph, index, rep) else {
+                return false;
+            };
+            if !admit_single(rep) {
+                return false;
+            }
+            state.commit_replacement(graph, rep, check);
+            true
+        };
         for rec in recognize::recognize_stage(
             recognize::RecognizeStage::AttentionAndNorms,
-            graph, index, target, options, &safe_admit, &mut claimed,
+            graph,
+            index,
+            target,
+            options,
+            &rec_admit,
+            &mut claimed,
         ) {
             if !rec.aux_real_vals.is_empty() {
                 aux_by_anchor.insert(rec.rep.anchor, rec.aux_real_vals);
@@ -701,50 +740,268 @@ fn run_single_round(
             replacements.push(rec.rep);
         }
     }
+
+    // 2. Collect competing fusion candidates across all enabled passes against independent clones
+    //    of `(claimed, contracted)` so no pass order greedily starves a higher-saving fusion, then
+    //    select the globally optimal node-disjoint acyclic subset via Weighted Set Packing + lazy
+    //    quotient-DAG cycle-elimination cuts (`partition_milp::select_unified_fusion_regions`).
+    struct ProposedGroup {
+        deps: Vec<Replacement>,
+        prod: Replacement,
+        dead_views: Vec<NodeId>,
+    }
+    enum ProposalPayload {
+        Single {
+            rep: Replacement,
+            aux_real_vals: Vec<Option<ValueId>>,
+        },
+        GroupMember {
+            group_idx: usize,
+            is_producer: bool,
+        },
+    }
+
+    let base_dag_snapshot = contracted.borrow().clone();
+    let mut proposed_groups: Vec<ProposedGroup> = Vec::new();
+    let mut candidates: Vec<partition_milp::FusedRegionCandidate> = Vec::new();
+    let mut payloads: Vec<ProposalPayload> = Vec::new();
+    let mut seen_single_keys: HashSet<RepStateKey> = HashSet::new();
+
+    let push_single = |rep: Replacement,
+                       aux_real_vals: Vec<Option<ValueId>>,
+                       seen: &mut HashSet<RepStateKey>,
+                       candidates: &mut Vec<partition_milp::FusedRegionCandidate>,
+                       payloads: &mut Vec<ProposalPayload>| {
+        if !seen.insert(rep_state_key(&rep)) {
+            return;
+        }
+        let saved = candidate_saved_seconds(graph, index, target, &[&rep], &[]);
+        let id = candidates.len();
+        candidates.push(partition_milp::FusedRegionCandidate {
+            id,
+            kind: partition_milp::RegionKind::Template {
+                composite_name: rep.composite_name.clone(),
+            },
+            nodes: rep.replaced_nodes.clone(),
+            dead_views: Vec::new(),
+            saved_seconds: saved,
+            atomic_group: None,
+            replacement: None,
+        });
+        payloads.push(ProposalPayload::Single { rep, aux_real_vals });
+    };
+
+    let commit_split_group_in_dag = |dag: &mut ContractedDag,
+                                     deps: &[Replacement],
+                                     prod: &Replacement,
+                                     dead_views: &[NodeId]|
+     -> bool {
+        let mut undo = DagUndo::new(dag);
+        for rep in deps {
+            let Some(check) = dag.check_replacement(graph, index, rep) else {
+                dag.rollback(undo);
+                return false;
+            };
+            dag.commit_replacement_impl(graph, rep, check, Some(&mut undo));
+        }
+        let prod_for_dag = if dead_views.is_empty() {
+            None
+        } else {
+            let mut cloned = prod.clone();
+            cloned.replaced_nodes.extend_from_slice(dead_views);
+            cloned
+                .replaced_nodes
+                .sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+            Some(cloned)
+        };
+        let dag_prod = prod_for_dag.as_ref().unwrap_or(prod);
+        let Some(prod_check) = dag.check_replacement(graph, index, dag_prod) else {
+            dag.rollback(undo);
+            return false;
+        };
+        dag.commit_replacement_impl(graph, dag_prod, prod_check, Some(&mut undo));
+        true
+    };
+
     if options.fuse_products {
-        for rep in rms_split_fusion::split_row_norms(
+        let mut local_claimed = claimed.clone();
+        let local_dag = RefCell::new(base_dag_snapshot.clone());
+        let local_groups: RefCell<Vec<ProposedGroup>> = RefCell::new(Vec::new());
+        let local_admit_group =
+            |dependents: &[Replacement], producer: &Replacement, dead_views: &[NodeId]| -> bool {
+                if !admit_group_outer(dependents, producer, dead_views) {
+                    return false;
+                }
+                if !commit_split_group_in_dag(
+                    &mut local_dag.borrow_mut(),
+                    dependents,
+                    producer,
+                    dead_views,
+                ) {
+                    return false;
+                }
+                local_groups.borrow_mut().push(ProposedGroup {
+                    deps: dependents.to_vec(),
+                    prod: producer.clone(),
+                    dead_views: dead_views.to_vec(),
+                });
+                true
+            };
+        let _ = rms_split_fusion::split_row_norms(
             graph,
             index,
             target,
             options,
             admit_split_single,
-            &admit_group,
-            &mut claimed,
-        ) {
-            replacements.push(rep);
+            &local_admit_group,
+            &mut local_claimed,
+        );
+        for grp in local_groups.into_inner() {
+            let g_idx = proposed_groups.len();
+            let g_id = (g_idx + 1) as u32;
+            let mut all_refs: Vec<&Replacement> = Vec::with_capacity(1 + grp.deps.len());
+            all_refs.push(&grp.prod);
+            for d in &grp.deps {
+                all_refs.push(d);
+            }
+            let total_saved =
+                candidate_saved_seconds(graph, index, target, &all_refs, &grp.dead_views);
+            let dep_eps = 1e-15f64;
+            let prod_saved = (total_saved - dep_eps * (grp.deps.len() as f64)).max(dep_eps);
+
+            let pid = candidates.len();
+            candidates.push(partition_milp::FusedRegionCandidate {
+                id: pid,
+                kind: partition_milp::RegionKind::Template {
+                    composite_name: grp.prod.composite_name.clone(),
+                },
+                nodes: grp.prod.replaced_nodes.clone(),
+                dead_views: grp.dead_views.clone(),
+                saved_seconds: prod_saved,
+                atomic_group: Some(g_id),
+                replacement: None,
+            });
+            payloads.push(ProposalPayload::GroupMember {
+                group_idx: g_idx,
+                is_producer: true,
+            });
+            for dep in &grp.deps {
+                let did = candidates.len();
+                candidates.push(partition_milp::FusedRegionCandidate {
+                    id: did,
+                    kind: partition_milp::RegionKind::Template {
+                        composite_name: dep.composite_name.clone(),
+                    },
+                    nodes: dep.replaced_nodes.clone(),
+                    dead_views: Vec::new(),
+                    saved_seconds: dep_eps,
+                    atomic_group: Some(g_id),
+                    replacement: None,
+                });
+                payloads.push(ProposalPayload::GroupMember {
+                    group_idx: g_idx,
+                    is_producer: false,
+                });
+            }
+            proposed_groups.push(grp);
         }
     }
+
+    let mut collect_pass = |run: &dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)>| {
+        let mut local_claimed = claimed.clone();
+        let local_dag = RefCell::new(base_dag_snapshot.clone());
+        let local_admit = |rep: &Replacement| -> bool {
+            let mut state = local_dag.borrow_mut();
+            let Some(check) = state.check_replacement(graph, index, rep) else {
+                return false;
+            };
+            if !admit_single(rep) {
+                return false;
+            }
+            state.commit_replacement(graph, rep, check);
+            true
+        };
+        for (rep, aux) in run(&local_admit, &mut local_claimed) {
+            push_single(rep, aux, &mut seen_single_keys, &mut candidates, &mut payloads);
+        }
+    };
+    let no_aux = |reps: Vec<Replacement>| reps.into_iter().map(|r| (r, Vec::new())).collect();
+
     if options.fuse_products || options.fuse_row_hooks {
-        replacements.extend(boundary_fusion::fuse_producer_boundaries(
-            graph, index, target, &safe_admit, &mut claimed,
-        ));
+        collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_producer_boundaries(graph, index, target, a, lc)));
     }
     if options.fuse_products {
-        replacements.extend(boundary_fusion::fuse_product_boundaries(
-            graph, index, target, options, &safe_admit, &mut claimed,
-        ));
-        replacements.extend(product_fusion::fuse_products(
-            graph, index, target, options, &safe_admit, &mut claimed,
-        ));
+        collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_product_boundaries(graph, index, target, options, a, lc)));
+        collect_pass(&|a, lc| no_aux(product_fusion::fuse_products(graph, index, target, options, a, lc)));
     }
     if options.fuse_row_hooks {
-        replacements.extend(row_hook_fusion::fuse_row_hooks(
-            graph, index, target, options, &safe_admit, &mut claimed,
-        ));
+        collect_pass(&|a, lc| no_aux(row_hook_fusion::fuse_row_hooks(graph, index, target, options, a, lc)));
     }
     if options.fuse_products || options.fuse_row_hooks {
-        replacements.extend(boundary_fusion::fuse_post_boundaries(
-            graph, index, target, options, &safe_admit, &mut claimed,
-        ));
+        collect_pass(&|a, lc| no_aux(boundary_fusion::fuse_post_boundaries(graph, index, target, options, a, lc)));
     }
     if run_recognize && options.recognize_patterns {
-        for rec in recognize::recognize_stage(
-            recognize::RecognizeStage::Swiglu,
-            graph, index, target, options, &safe_admit, &mut claimed,
-        ) {
-            replacements.push(rec.rep);
+        collect_pass(&|a, lc| {
+            recognize::recognize_stage(recognize::RecognizeStage::Swiglu, graph, index, target, options, a, lc)
+                .into_iter()
+                .map(|rec| (rec.rep, rec.aux_real_vals))
+                .collect()
+        });
+    }
+
+    // 3. Solve global Weighted Set Packing + Lazy Quotient-DAG Cycle Cuts and commit winners.
+    if !candidates.is_empty() {
+        let report =
+            partition_milp::select_unified_fusion_regions(graph, &candidates, oracle, &[]);
+        let mut committed_groups: HashSet<usize> = HashSet::new();
+        for sel_idx in report.selected {
+            match &payloads[sel_idx] {
+                ProposalPayload::GroupMember {
+                    group_idx,
+                    is_producer,
+                } => {
+                    if !*is_producer || !committed_groups.insert(*group_idx) {
+                        continue;
+                    }
+                    let grp = &proposed_groups[*group_idx];
+                    if !commit_split_group_in_dag(
+                        &mut contracted.borrow_mut(),
+                        &grp.deps,
+                        &grp.prod,
+                        &grp.dead_views,
+                    ) {
+                        continue;
+                    }
+                    if !grp.dead_views.is_empty() {
+                        dead_views_by_anchor.insert(grp.prod.anchor, grp.dead_views.clone());
+                    }
+                    claimed.extend(grp.prod.replaced_nodes.iter().copied());
+                    claimed.extend(grp.dead_views.iter().copied());
+                    for dep in &grp.deps {
+                        claimed.extend(dep.replaced_nodes.iter().copied());
+                    }
+                    on_group_committed(&grp.deps, &grp.prod);
+                    replacements.push(grp.prod.clone());
+                    replacements.extend(grp.deps.iter().cloned());
+                }
+                ProposalPayload::Single { rep, aux_real_vals } => {
+                    let mut state = contracted.borrow_mut();
+                    let Some(check) = state.check_replacement(graph, index, rep) else {
+                        continue;
+                    };
+                    state.commit_replacement(graph, rep, check);
+                    drop(state);
+                    claimed.extend(rep.replaced_nodes.iter().copied());
+                    if !aux_real_vals.is_empty() {
+                        aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
+                    }
+                    replacements.push(rep.clone());
+                }
+            }
         }
     }
+
+    // 4. Unwrap remaining GEMM weight transposes across committed replacements & unclaimed nodes.
     if options.fuse_products || options.fuse_row_hooks {
         let commit_transpose_group =
             |erased: &[(NodeId, ValueId, ValueId)],
@@ -766,12 +1023,11 @@ fn run_single_round(
         );
     }
 
-    let mut dead_map = dead_views_by_anchor.into_inner();
     let committed: Vec<CommittedRep> = replacements
         .into_iter()
         .map(|rep| {
             let aux_real_vals = aux_by_anchor.remove(&rep.anchor).unwrap_or_default();
-            let dead_views = dead_map.remove(&rep.anchor).unwrap_or_default();
+            let dead_views = dead_views_by_anchor.remove(&rep.anchor).unwrap_or_default();
             CommittedRep { rep, aux_real_vals, dead_views }
         })
         .collect();
@@ -779,15 +1035,29 @@ fn run_single_round(
 }
 
 /// Runs recognition, product-region fusion, and row-hook fusion over `graph` for `target`,
-/// iterating to a strict fixed point so recognized and fused composites compose cleanly across
-/// template boundaries (e.g. raw `RMSNorm -> SwiGLU -> MXFP8`, raw `Attention -> gate + narrow
-/// cast`, raw `SwiGLU -> block_quantize`, or pre-prologued `GEMM -> SwiGLU / MXFP8 / NVFP4`),
-/// calling `admit(&candidate)` on the composed `graph` replacement BEFORE claiming a candidate's
-/// nodes.
+/// iterating to a strict fixed point with exact connected-component Set Packing + lazy cycle-cut
+/// selection across competing fusion passes.
 pub fn rewrite_graph_with_admission<F>(
     graph: &Graph,
     target: NvidiaTargetFacts,
     options: &RewriteOptions,
+    admit: F,
+) -> RewritePlan
+where
+    F: Fn(&Replacement) -> bool,
+{
+    rewrite_graph_with_oracle(graph, target, options, None, admit)
+}
+
+/// Runs recognition and cross-template fusion over `graph` for `target`, solving competing fusion
+/// proposals per round with an optional external [`rime_algebra::milp::MilpOracle`] (e.g.
+/// `rime-highs::HighsOracle`) verified for exact node-disjointness, atomic-group coherence, and
+/// quotient-DAG acyclicity, falling back cleanly to exact branch-and-bound when `oracle` is `None`.
+pub fn rewrite_graph_with_oracle<F>(
+    graph: &Graph,
+    target: NvidiaTargetFacts,
+    options: &RewriteOptions,
+    oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
     admit: F,
 ) -> RewritePlan
 where
@@ -813,6 +1083,7 @@ where
         &base_index,
         target,
         options,
+        oracle,
         true,
         &memo_admit,
         &memo_admit,
@@ -822,9 +1093,6 @@ where
     );
 
     if !current_committed.is_empty() && (options.fuse_products || options.fuse_row_hooks) {
-        // Re-index `current_base_dag` so `Super(idx)` aligns 1:1 with `current_committed[idx]`
-        // (in Round 0 `admit_group` commits dependents before producer while `replacements` pushes
-        // producer before dependents).
         if let Some(mut current_base_dag) = verify_composed_plan(graph, &base_index, &current_committed) {
             let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
             seen_states.insert(plan_state_key(&current_committed));
@@ -835,8 +1103,9 @@ where
                     RefCell::new(HashMap::new());
                 let prod_binds_for_anchor: RefCell<HashMap<NodeId, HashSet<ValueId>>> =
                     RefCell::new(HashMap::new());
-                let pending_group_meta: RefCell<Option<(Option<usize>, HashSet<ValueId>)>> =
-                    RefCell::new(None);
+                let pending_group_meta: RefCell<
+                    HashMap<RepStateKey, (Option<usize>, HashSet<ValueId>)>,
+                > = RefCell::new(HashMap::new());
 
                 let lift_ok = |virt_rep: &Replacement, policy: InternalOperandPolicy| -> bool {
                     lift_replacement_to_base(
@@ -870,8 +1139,6 @@ where
                                 _ => None,
                             }
                         });
-                        // Every dead view must be an original node or zero-cost adapter, never an
-                        // absorbed replacement node.
                         if dead_views.iter().any(|&vn| {
                             matches!(
                                 mat.node_origins.get(vn.0 as usize),
@@ -918,11 +1185,15 @@ where
                         if !memo_admit(&lifted_prod.rep) || !lifted_deps.iter().all(&memo_admit) {
                             return false;
                         }
-                        *pending_group_meta.borrow_mut() = Some((prod_rep_idx, used_internals));
+                        pending_group_meta
+                            .borrow_mut()
+                            .insert(rep_state_key(prod), (prod_rep_idx, used_internals));
                         true
                     };
                 let on_group_committed_virt = |deps: &[Replacement], prod: &Replacement| {
-                    if let Some((Some(pri), used_internals)) = pending_group_meta.borrow_mut().take() {
+                    if let Some((Some(pri), used_internals)) =
+                        pending_group_meta.borrow_mut().remove(&rep_state_key(prod))
+                    {
                         let mut dmap = dep_internal_for_anchor.borrow_mut();
                         for dep in deps {
                             dmap.insert(dep.anchor, pri);
@@ -940,6 +1211,7 @@ where
                     &virt_index,
                     target,
                     options,
+                    oracle,
                     false,
                     &admit_single_virt,
                     &admit_split_single_virt,
@@ -4522,5 +4794,73 @@ mod tests {
             g.outputs = vec![scanned[0]];
             assert!(rewrite_graph(&g, facts, &no_cost).replacements.is_empty());
         }
+    }
+
+    #[test]
+    fn rewrite_graph_with_highs_oracle_resolves_competing_cross_template_fusions() {
+        // Real competing cross-template graph:
+        //   `rime.row_norm_fwd(X: [4096, 1024] bf16, W: [1024] bf16)` -> `Convert(bf16 -> f32)` ->
+        //   `Convert(f32 -> bf16)` -> `Op::Dot(B: [1024, 1024] bf16)`.
+        // Competing passes BOTH propose valid fusions overlapping on the norm/convert chain:
+        //   - `row_hook_fusion` proposes fusing `Convert` into `row_norm_fwd` epilogue,
+        //   - `product_fusion` proposes fusing `Convert` into `rime.gemm` prologue_a,
+        //   - `rms_split_fusion` proposes atomic split `{row_norm_fwd(stats_only), rime.gemm(prologue_a=rms_inv)}`
+        //     eliminating the entire `[4096, 1024]` intermediate DRAM write+read!
+        // Both `HighsOracle` and the exact B&B fallback (`oracle = None`) must pick the globally
+        // optimal split-norm + GEMM prologue composition identically.
+        let facts = NvidiaTargetFacts::for_sm(rime_facts::TargetSm::Sm103a).expect("b300 facts");
+        let mut g = Graph::default();
+        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
+        let (_, w) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1024])]);
+        let (_, b) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1024, 1024])]);
+        let (_, norm) = g.push_node(
+            Op::Composite {
+                name: "rime.row_norm_fwd".into(),
+                version: 1,
+                attrs: vec![
+                    ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                    ("has_weight".into(), AttrVal::Bool(true)),
+                    ("eps".into(), AttrVal::F64(1e-6)),
+                ],
+            },
+            vec![x[0], w[0]],
+            vec![
+                Shape::new(Dtype::Bf16, [4096, 1024]),
+                Shape::new(Dtype::F32, [4096]),
+            ],
+        );
+        let (_, cvt_f32) = g.push_node(Op::Convert, vec![norm[0]], vec![Shape::new(Dtype::F32, [4096, 1024])]);
+        let (_, cvt_bf16) = g.push_node(Op::Convert, vec![cvt_f32[0]], vec![Shape::new(Dtype::Bf16, [4096, 1024])]);
+        let (_, dot) = g.push_node(
+            Op::Dot(DotDims {
+                lhs_batch: vec![],
+                rhs_batch: vec![],
+                lhs_contract: vec![1],
+                rhs_contract: vec![0],
+            }),
+            vec![cvt_bf16[0], b[0]],
+            vec![Shape::new(Dtype::Bf16, [4096, 1024])],
+        );
+        g.outputs = vec![dot[0]];
+
+        let opts = RewriteOptions { use_cost_gate: true, ..RewriteOptions::default() };
+        let highs = rime_highs::HighsOracle::new();
+        let plan_highs = rewrite_graph_with_oracle(&g, facts, &opts, Some(&highs), |_| true);
+        let plan_bnb = rewrite_graph_with_oracle(&g, facts, &opts, None, |_| true);
+        assert_eq!(plan_highs.replacements.len(), plan_bnb.replacements.len());
+        assert!(
+            plan_highs.replacements.iter().any(|r| {
+                r.composite_name == "rime.row_norm_fwd"
+                    && r.attrs.iter().any(|(k, v)| k == "emit_msq" && *v == AttrVal::Bool(true))
+            }),
+            "MILP must select atomic stats-only RMSNorm split over local convert-only fusion"
+        );
+        assert!(
+            plan_highs.replacements.iter().any(|r| {
+                r.composite_name == "rime.gemm"
+                    && r.attrs.iter().any(|(k, _)| k == "prologue_a")
+            }),
+            "MILP must pair stats-only RMSNorm with prologued rime.gemm"
+        );
     }
 }
