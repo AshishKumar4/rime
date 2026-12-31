@@ -2117,7 +2117,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
             mk_allreduce(1, 2),
             mk_launch("B", small_s, vec![2], vec![3]),
             Step {
-                action: Action::CustomCall(crate::program::CustomCall {
+                action: Action::CustomCall(Box::new(crate::program::CustomCall {
                     target: "pure_gpu_ffi".to_string(),
                     api_version: 4,
                     has_side_effect,
@@ -2125,7 +2125,7 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
                     operand_tokens: vec![false],
                     result_tokens: vec![false],
                     aliases: Vec::new(),
-                }),
+                })),
                 reads: vec![0],
                 writes: vec![4],
                 definitions: Vec::new(),

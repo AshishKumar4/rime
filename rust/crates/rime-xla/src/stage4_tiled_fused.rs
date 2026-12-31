@@ -296,7 +296,7 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
     if dag_hex.is_empty() {
         return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: missing dag_hex")));
     }
-    let dag = match decode_dag_hex(&dag_hex) {
+    let dag = match decode_dag_hex(dag_hex) {
         Ok(d) => d,
         Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: invalid dag_hex: {why}"))),
     };

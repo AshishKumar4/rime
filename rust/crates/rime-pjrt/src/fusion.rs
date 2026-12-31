@@ -188,7 +188,7 @@ pub(crate) fn partition_unified(
                     &extra_cands,
                     |found| read.can_splice(program_ref, found),
                     |found| match replacement_request(*device, found) {
-                        Some(req) => kernels.admit_standalone_with_seconds(&req),
+                        Some(req) => kernels.admit_standalone(&req),
                         None => Ok(rime_fusion::AdmitOutcome::Reject),
                     },
                     |why| Error::internal(format!("Rime's recognition: {why}")),
