@@ -1501,20 +1501,21 @@ mod tests {
             &[RowChainOp::Silu, RowChainOp::MulSide(1)],
         )
         .unwrap();
+        let chp = &ch.module.kernels[0].params;
         let ch_res = run_ptx_grid(
             &ch.ptx_text,
             [rows as u32, 1],
             ch.threads_per_block,
             ch.smem_bytes,
             &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_side0", ParamVal::Buf(1)),
-                ("p_side1", ParamVal::Buf(2)),
-                ("p_w", ParamVal::Buf(3)),
-                ("p_out", ParamVal::Buf(4)),
-                ("p_aux0", ParamVal::Buf(5)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
+                (chp[0].name.as_str(), ParamVal::Buf(0)),
+                (chp[1].name.as_str(), ParamVal::Buf(1)),
+                (chp[2].name.as_str(), ParamVal::Buf(2)),
+                (chp[3].name.as_str(), ParamVal::Buf(3)),
+                (chp[4].name.as_str(), ParamVal::Buf(4)),
+                (chp[5].name.as_str(), ParamVal::Buf(5)),
+                (chp[6].name.as_str(), ParamVal::U32(rows as u32)),
+                (chp[7].name.as_str(), ParamVal::U32(cols as u32)),
             ],
             vec![
                 f32_bytes(&x),
@@ -1912,16 +1913,17 @@ mod tests {
                 post_ops,
             )
             .unwrap();
+            let kp = &k.module.kernels[0].params;
             let res = run_ptx_grid(
                 &k.ptx_text,
                 [1, 1],
                 k.threads_per_block,
                 k.smem_bytes,
                 &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_out", ParamVal::Buf(1)),
-                    ("p_rows", ParamVal::U32(1)),
-                    ("p_cols", ParamVal::U32(2)),
+                    (kp[0].name.as_str(), ParamVal::Buf(0)),
+                    (kp[1].name.as_str(), ParamVal::Buf(1)),
+                    (kp[2].name.as_str(), ParamVal::U32(1)),
+                    (kp[3].name.as_str(), ParamVal::U32(2)),
                 ],
                 vec![f32_bytes(&[1.0, 3.0]), vec![0u8; 8]],
             );
