@@ -3977,6 +3977,7 @@ fn build_ws_tcgen05_kernel(
     };
     let emit_gmm_n_tn = |body: &mut Vec<String>| {
         body.push("ld.param.u32 %r_N, [p_n];".into());
+        emit_gated_rows(body, is_swiglu, cfg.b_parts);
         emit_pos_ceil_div_u32(body, "%r_tn", "%r_N", plan.tile_n * bw_a_peers);
     };
     let emit_gmm_k_kt = |body: &mut Vec<String>| {
@@ -4576,9 +4577,6 @@ fn build_ws_tcgen05_kernel(
         emit_gmm_k_kt(body);
         if need_m_src {
             body.push("ld.param.u32 %r_M_src, [p_m_src];".into());
-        }
-        if is_swiglu || cfg.b_parts == 2 || !staging.is_empty() {
-            emit_gated_rows(body, is_swiglu, cfg.b_parts);
         }
         if plain_parted_bs {
             body.push("shr.u32 %r_part_n, %r_N, 1;".into());
@@ -5210,7 +5208,6 @@ fn build_ws_tcgen05_kernel(
             emit_gmm_off_g_mout(&mut body);
         }
         emit_gmm_n_tn(&mut body);
-        emit_gated_rows(&mut body, is_swiglu, cfg.b_parts);
         if plain_parted_bs {
             body.push("shr.u32 %r_part_n, %r_N, 1;".into());
         }
