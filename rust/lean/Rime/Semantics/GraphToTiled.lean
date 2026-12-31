@@ -760,8 +760,7 @@ theorem loopsToTiled_covers {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
     split at hlift
     · simp only [Option.some.injEq] at hlift
       subst hlift
-      simp only [GridCoversTiledOp, lowerElementwiseToTiled]
-      exact ⟨rfl, hdisj.1, hdisj.2, htm, htn, rfl, rfl⟩
+      simp [GridCoversTiledOp, lowerElementwiseToTiled, hdisj.1, hdisj.2, htm, htn]
     · cases hlift
   | rowReduce srcBuf outBuf rows cols kind =>
     simp only [LoopsOp.Disjoint, hop] at hdisj
@@ -771,16 +770,14 @@ theorem loopsToTiled_covers {V : Type} {lp : LoopsProg V} {tp : TiledProg V}
       split at hlift
       · simp only [Option.some.injEq] at hlift
         subst hlift
-        simp only [GridCoversTiledOp, lowerRowReduceToTiled]
-        exact ⟨rfl, hdisj.1, htm, rfl, rfl, trivial⟩
+        simp [GridCoversTiledOp, lowerRowReduceToTiled, hdisj.1, htm]
       · cases hlift
     | max =>
       simp only [loopsToTiled, hop] at hlift
       split at hlift
       · simp only [Option.some.injEq] at hlift
         subst hlift
-        simp only [GridCoversTiledOp, lowerRowReduceToTiled]
-        exact ⟨rfl, hdisj.1, htm, rfl, rfl, trivial⟩
+        simp [GridCoversTiledOp, lowerRowReduceToTiled, hdisj.1, htm]
       · cases hlift
     | rmsNorm _ _ _ =>
       simp [loopsToTiled, hop] at hlift
