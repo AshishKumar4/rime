@@ -691,7 +691,9 @@ fn build_linear_ce_blackwell(
                     &format!("LCE_{tag}"),
                 );
             } else {
+                body.push(format!("@!%p_row_ok bra L_Z_SKIP_{tag};"));
                 emit_store_logit_chunk(body, req.dtype, drain, true, &format!("F_{tag}"));
+                body.push(format!("L_Z_SKIP_{tag}:"));
             }
         }
         body.push("setp.eq.f32 %p_col_ok, %f_m0, %f_m;".into());

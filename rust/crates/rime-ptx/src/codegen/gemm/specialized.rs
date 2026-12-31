@@ -1495,10 +1495,10 @@ fn build_syrk_blackwell(
             }
             for cc in 0..chunks_16 {
                 let off = cc * 16;
+                let done_lbl = format!("L_SY_DONE_{cc}");
                 emit_spec_tmem_ld(body, off, 16, drained);
                 if coalesced_f32 {
                     let slow_lbl = format!("L_SY_SLOW_{cc}");
-                    let done_lbl = format!("L_SY_DONE_{cc}");
                     body.extend([
                         format!("add.u32 %r_dst, %r_bcol, {off};"),
                         "add.u32 %r_off, %r_dst, 16;".into(),
