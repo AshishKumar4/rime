@@ -1287,7 +1287,8 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
               have hst_w : ∀ (s a' : Nat) (w : UInt32), (stEv tid s a' w).e.isWrite = true :=
                 fun _ _ _ => rfl
               simp only [List.filter_cons, List.filter_nil, hst_w, ↓reduceIte, List.map_cons,
-                List.map_nil, stEv, Ev.key, List.cons_append, List.nil_append]
+                List.map_nil, List.cons_append, List.nil_append]
+              simp only [stEv, Ev.key]
               congr 1
               exact ihl _ (fun x hx => hsub x (List.mem_cons_of_mem t hx))
           exact hgen ts ctr (fun _ h => h)
@@ -1363,7 +1364,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
             induction l with
             | nil => rfl
             | cons x xs ihx =>
-              cases hx : x.e.isWrite <;> simp [List.filter_cons, List.countP_cons, ihx]
+              cases hx : x.e.isWrite <;> simp [hx, ihx]
           rw [h1 evs evs[a].key]
           have hge : ∀ (l : List Ev) (p : Ev → Bool) (i j : Fin l.length),
               i ≠ j → p l[i] = true → p l[j] = true → 2 ≤ l.countP p := by
@@ -1378,16 +1379,16 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                 cases jv with
                 | zero => exact absurd rfl hij
                 | succ jv' =>
-                  simp only [List.getElem_cons_zero] at hi
-                  simp only [List.getElem_cons_succ] at hj
+                  simp only [Fin.getElem_fin, List.getElem_cons_zero] at hi
+                  simp only [Fin.getElem_fin, List.getElem_cons_succ] at hj
                   have hj_lt : jv' < xs.length := Nat.lt_of_succ_lt_succ jlt
                   have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[jv']'hj_lt, List.getElem_mem hj_lt, hj⟩
                   rw [List.countP_cons, hi]; omega
               | succ iv' =>
                 cases jv with
                 | zero =>
-                  simp only [List.getElem_cons_succ] at hi
-                  simp only [List.getElem_cons_zero] at hj
+                  simp only [Fin.getElem_fin, List.getElem_cons_succ] at hi
+                  simp only [Fin.getElem_fin, List.getElem_cons_zero] at hj
                   have hi_lt : iv' < xs.length := Nat.lt_of_succ_lt_succ ilt
                   have h1 : 1 ≤ xs.countP p := List.countP_pos_iff.mpr ⟨xs[iv']'hi_lt, List.getElem_mem hi_lt, hi⟩
                   rw [List.countP_cons, hj]; omega
@@ -1586,7 +1587,9 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
         | true => rcases Rel.tc_first h with ⟨_, hv⟩; simp [Rel.empty] at hv
       have hco_e : c.exec.co = Rel.empty := rfl
       have hrf_e : c.exec.rf = Rel.empty := rfl
-      simp [Execution.com, hfr_false a b, hco_e, hrf_e, htc_e, Rel.empty]
+      rw [Execution.com, hco_e, hrf_e]
+      simp only [Rel.get_union, hfr_false a b, htc_e, Bool.or_false]
+      simp [Rel.empty]
     have hcoherence : c.exec.coherence = true := by
       simp only [Execution.coherence, Rel.subset_iff, Rel.get_inter, Bool.and_eq_true]
       intro a b h
@@ -1594,7 +1597,9 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       rcases Rel.get_comp.mp hpath with ⟨x, hx, hxb⟩
       rcases Rel.get_comp.mp hx with ⟨y, hy, hyx⟩
       simp only [Rel.get_dom, Bool.and_eq_true, beq_iff_eq] at hy hxb
-      rcases hy with ⟨rfl, hy2⟩; rcases hxb with ⟨rfl, hxb2⟩
+      rcases hy with ⟨hay, hy2⟩; rcases hxb with ⟨hxb_eq, hxb2⟩
+      rw [← hay, hxb_eq] at hyx
+      rw [hxb_eq] at hxb2
       simp only [Execution.sameLocation, Rel.get_ofFn, Bool.and_eq_true, beq_iff_eq] at hloc
       have hab : a = b := hwrites_uniq a b hy2 hxb2 hloc.2
       subst hab
@@ -1645,7 +1650,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       | some v =>
         left
         have hv_mem : v ∈ evs := List.mem_of_find?_eq_some hfind
-        have hv_cov : v.covers l = true := List.find?_some (p := fun v => v.covers l) hfind
+        have hv_cov : v.covers l = true := List.find?_some (p := fun (v : Ev) => v.covers l) hfind
         rcases List.mem_iff_getElem.mp hv_mem with ⟨i, hi, rfl⟩
         exact ⟨⟨i, hi⟩, hv_cov, fun _ => by simp [c, Rel.empty], by simp [m', hfind]⟩
 
@@ -2013,13 +2018,16 @@ theorem nodup_tileCoords2d (rows cols r0 s0 c0 s1 : Nat) :
   · intro r _
     apply pairwise_filterMap_of_inj List.nodup_range
     intro dc1 dc2 b1 b2 hne h1 h2
+    dsimp only at h1 h2
     split at h1 <;> split at h2 <;> simp_all; omega
   · apply pairwise_filterMap_of_inj List.nodup_range
     intro dr1 dr2 r1 r2 hne h1 h2
+    dsimp only at h1 h2
     split at h1 <;> split at h2 <;> simp_all
     intro p hp q hq heq
     simp only [List.mem_filterMap, List.mem_range] at hp hq
     rcases hp with ⟨dc1, _, hp1⟩; rcases hq with ⟨dc2, _, hq1⟩
+    dsimp only at hp1 hq1
     split at hp1 <;> split at hq1 <;> simp_all; omega
 
 /-- Lowering helper: all valid 1D row indices `r ∈ [r0, r0+s0) ∩ [0, rows)`. -/
@@ -2043,6 +2051,7 @@ theorem nodup_tileCoords1d (rows r0 s0 : Nat) : (tileCoords1d rows r0 s0).Nodup 
   unfold tileCoords1d
   apply pairwise_filterMap_of_inj List.nodup_range
   intro d1 d2 b1 b2 hne h1 h2
+  dsimp only at h1 h2
   split at h1 <;> split at h2 <;> simp_all; omega
 
 /-- Fold a list of `UInt64` values matching `sumRange ops (fun j => xs.getD j ops.zero) xs.length`. -/
@@ -2334,8 +2343,8 @@ private theorem nodup_tiled_2d_addrs {layout : BufferLayout} {bufSize : BufferId
     set lg2 := remap.eval (ceilDiv rows tileM) (ceilDiv cols tileN) 1 raw2.1 raw2.2.1 raw2.2.2
     rcases mem_gridCoords.mp hraw1 with ⟨hx1, hy1, hz1⟩
     rcases mem_gridCoords.mp hraw2 with ⟨hx2, hy2, hz2⟩
-    have hb1 := gridRemap_bounds remap hx1 hy1 hz1
-    have hb2' := gridRemap_bounds remap hx2 hy2 hz2
+    rcases gridRemap_bounds remap hx1 hy1 hz1 with ⟨_, _, hz1'⟩
+    rcases gridRemap_bounds remap hx2 hy2 hz2 with ⟨_, _, hz2'⟩
     have hlx_eq : lg1.1 = lg2.1 := by
       by_contra hneq
       rcases lt_or_gt_of_ne hneq with hlt | hgt
@@ -2381,8 +2390,8 @@ private theorem nodup_tiled_1d_addrs {layout : BufferLayout} {bufSize : BufferId
     set lg2 := remap.eval (ceilDiv rows tileM) 1 1 raw2.1 raw2.2.1 raw2.2.2
     rcases mem_gridCoords.mp hraw1 with ⟨hx1, hy1, hz1⟩
     rcases mem_gridCoords.mp hraw2 with ⟨hx2, hy2, hz2⟩
-    have hb1 := gridRemap_bounds remap hx1 hy1 hz1
-    have hb2' := gridRemap_bounds remap hx2 hy2 hz2
+    rcases gridRemap_bounds remap hx1 hy1 hz1 with ⟨_, hy1', hz1'⟩
+    rcases gridRemap_bounds remap hx2 hy2 hz2 with ⟨_, hy2', hz2'⟩
     have hlx_eq : lg1.1 = lg2.1 := by
       by_contra hneq
       rcases lt_or_gt_of_ne hneq with hlt | hgt
@@ -2418,32 +2427,45 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
         mappings := [{ axis := 0, source := .grid .x, step := tileM },
                      { axis := 1, source := .grid .y, step := tileN }] } := hwf_tm.2
   have h01 : ((0 : Nat) == 1) = false := by decide
+  have htasks_eq : lowerTiledToTasks ops layout tp =
+      (gridCoords (ceilDiv rows tileM) (ceilDiv cols tileN) 1).map fun raw =>
+        let lg := remap.eval (ceilDiv rows tileM) (ceilDiv cols tileN) 1 raw.1 raw.2.1 raw.2.2
+        (tileCoords2d rows cols (lg.1 * tileM) tileM (lg.2.1 * tileN) tileN).map fun (r, c) =>
+          { reads := collectHookReads layout primaryBuf sideBufs cols r c hook
+            compute := fun ws => (evalHookStream ops hook ws).1
+            writeAddr := elemAddr layout outBuf (ravel2 cols r c) } := by
+    unfold lowerTiledToTasks
+    rw [show tp.gridX = ceilDiv rows tileM from rfl,
+        show tp.gridY = ceilDiv cols tileN from rfl,
+        show tp.gridZ = 1 from rfl,
+        show tp.gridRemap = remap from rfl,
+        show tp.op = TiledOp.elementwise2d primaryBuf sideBufs outBuf rows cols tileM tileN hook .store from rfl]
+    apply List.map_congr_left
+    intro raw _
+    rw [htm_out]
+    simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
+      beq_self_eq_true, h01, GridAxis.coord]
   have htasks_wf : TasksWellFormed (lowerTiledToTasks ops layout tp) := by
+    rw [htasks_eq]
     refine ⟨?_, ?_, ?_, ?_⟩
     · intro tasks hts t ht a ha
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨raw, _, rfl⟩
-      simp only [tp, lowerElementwiseToTiled] at ht
-      rw [show (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap).findTileMap outBuf = _ from htm_out] at ht
       simp only [List.mem_map] at ht
       rcases ht with ⟨⟨r, c⟩, hrc, rfl⟩
       rcases mem_tileCoords2d.mp hrc with ⟨hr, _, _, hc_lt, _, _⟩
       rcases collectHookReads_spec hr hc_lt hin_bounds hdisj_out a ha with ⟨b, idx, _, hidx, rfl⟩
       exact ⟨disjointLayout64_addr_mod hlay b idx, hlay.in_u64 b idx hidx⟩
     · intro tasks hts t ht
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨raw, _, rfl⟩
-      simp only [tp, lowerElementwiseToTiled] at ht
-      rw [show (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap).findTileMap outBuf = _ from htm_out] at ht
       simp only [List.mem_map] at ht
       rcases ht with ⟨⟨r, c⟩, hrc, rfl⟩
       rcases mem_tileCoords2d.mp hrc with ⟨hr, _, _, hc_lt, _, _⟩
       exact ⟨disjointLayout64_addr_mod hlay outBuf _, hlay.in_u64 outBuf _ (lt_of_lt_of_le (ravel2_lt hr hc_lt) hout_sz)⟩
     · intro ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
-      simp only [lowerTiledToTasks, List.mem_map] at hts1 hts2
+      simp only [List.mem_map] at hts1 hts2
       rcases hts1 with ⟨_, _, rfl⟩; rcases hts2 with ⟨_, _, rfl⟩
-      simp only [tp, lowerElementwiseToTiled] at ht1 ht2
-      rw [show (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap).findTileMap outBuf = _ from htm_out] at ht1 ht2
       simp only [List.mem_map] at ht1 ht2
       rcases ht1 with ⟨⟨r1, c1⟩, hrc1, rfl⟩; rcases ht2 with ⟨⟨r2, c2⟩, hrc2, rfl⟩
       rcases mem_tileCoords2d.mp hrc1 with ⟨hr1, _, _, hc1, _, _⟩
@@ -2451,18 +2473,21 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
       rcases collectHookReads_spec hr1 hc1 hin_bounds hdisj_out a ha with ⟨b, idx, hne, hidx, rfl⟩
       exact hlay.disjoint_bufs b idx outBuf (ravel2 cols r2 c2) hne hidx (lt_of_lt_of_le (ravel2_lt hr2 hc2) hout_sz)
     · have hflat_eq :
-          (lowerTiledToTasks ops layout tp).flatMap (fun ts => ts.map LoweredTask.writeAddr) =
+          ((gridCoords (ceilDiv rows tileM) (ceilDiv cols tileN) 1).map fun raw =>
+            let lg := remap.eval (ceilDiv rows tileM) (ceilDiv cols tileN) 1 raw.1 raw.2.1 raw.2.2
+            (tileCoords2d rows cols (lg.1 * tileM) tileM (lg.2.1 * tileN) tileN).map fun (r, c) =>
+              ({ reads := collectHookReads layout primaryBuf sideBufs cols r c hook
+                 compute := fun ws => (evalHookStream ops hook ws).1
+                 writeAddr := elemAddr layout outBuf (ravel2 cols r c) } : LoweredTask)).flatMap
+            (fun ts => ts.map LoweredTask.writeAddr) =
           (gridCoords (ceilDiv rows tileM) (ceilDiv cols tileN) 1).flatMap fun raw =>
             let lg := remap.eval (ceilDiv rows tileM) (ceilDiv cols tileN) 1 raw.1 raw.2.1 raw.2.2
             (tileCoords2d rows cols (lg.1 * tileM) tileM (lg.2.1 * tileN) tileN).map
               fun p => elemAddr layout outBuf (ravel2 cols p.1 p.2) := by
-        simp only [lowerTiledToTasks, List.flatMap_map]
+        rw [List.flatMap_map]
         apply List.flatMap_congr
         intro raw _
-        simp only [tp, lowerElementwiseToTiled]
-        rw [show (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap).findTileMap outBuf = _ from htm_out]
-        simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?, beq_self_eq_true,
-          h01, GridAxis.coord, List.map_map]
+        rw [List.map_map]
         rfl
       rw [hflat_eq]
       exact nodup_tiled_2d_addrs hlay outBuf rows cols tileM tileN remap hout_sz
@@ -2483,7 +2508,7 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
   have hcm := Nat.div_add_mod c tileN; have hcm' := Nat.mod_lt c htn
   have hown : ctaOwns tp.op (r / tileM, c / tileN, 0) outBuf idx := by
     simp only [tp, lowerElementwiseToTiled, ctaOwns]
-    refine ⟨rfl, hidx, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega,
+    refine ⟨trivial, hidx, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega,
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
@@ -2502,12 +2527,8 @@ theorem lowerElementwise_refines_ptx (ops : ValueOps UInt64) (layout : BufferLay
           compute := fun ws => (evalHookStream ops hook ws).1
           writeAddr := elemAddr layout outBuf (ravel2 cols r' c') : LoweredTask }) ∈
       lowerTiledToTasks ops layout tp := by
-    simp only [lowerTiledToTasks, List.mem_map]
-    refine ⟨raw, hraw_in, ?_⟩
-    simp only [tp, lowerElementwiseToTiled]
-    rw [show (lowerElementwiseToTiled name primaryBuf sideBufs outBuf rows cols tileM tileN hook remap).findTileMap outBuf = _ from htm_out]
-    simp only [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
-      beq_self_eq_true, h01, GridAxis.coord]
+    rw [htasks_eq, List.mem_map]
+    exact ⟨raw, hraw_in, by simp only [hbij]⟩
   have ht_in : t ∈ _ := by
     rw [List.mem_map]
     refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
@@ -2538,54 +2559,72 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
   have hwf_tm := @lowerRowReduceToTiled_wf UInt64 name srcBuf outBuf hne rows cols tileM isMax remap
   have htm_out : tp.findTileMap outBuf = some
       { viewId := outBuf, globalShape := [rows],
-        mappings := [{ axis := 0, source := .grid .x, step := tileM }] } := hwf_tm.2
+        mappings := [{ axis := 0, source := .grid .x, step := tileM }] } := by
+    cases isMax <;> exact hwf_tm.2
+  have htasks_eq : lowerTiledToTasks ops layout tp =
+      (gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+        let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
+        (tileCoords1d rows (lg.1 * tileM) tileM).map fun r =>
+          { reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
+            compute := fun ws => foldRowReduceU64 ops isMax ws
+            writeAddr := elemAddr layout outBuf r } := by
+    unfold lowerTiledToTasks
+    rw [show tp.gridX = ceilDiv rows tileM from rfl,
+        show tp.gridY = 1 from rfl,
+        show tp.gridZ = 1 from rfl,
+        show tp.gridRemap = remap from rfl,
+        show tp.op = TiledOp.rowReduce srcBuf outBuf rows cols tileM (if isMax then .max else .sum) .store from rfl]
+    apply List.map_congr_left
+    intro raw _
+    rw [htm_out]
+    cases isMax <;> simp only [↓reduceIte, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
+      List.find?, beq_self_eq_true, GridAxis.coord]
   have htasks_wf : TasksWellFormed (lowerTiledToTasks ops layout tp) := by
+    rw [htasks_eq]
     refine ⟨?_, ?_, ?_, ?_⟩
     · intro tasks hts t ht a ha
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨_, _, rfl⟩
-      simp only [tp, lowerRowReduceToTiled] at ht
-      rw [show (@lowerRowReduceToTiled UInt64 name srcBuf outBuf rows cols tileM isMax remap).findTileMap outBuf = _ from htm_out] at ht
-      cases isMax <;> simp only [↓reduceIte, List.mem_map] at ht <;>
-      · rcases ht with ⟨r, hr, rfl⟩
-        rcases mem_tileCoords1d.mp hr with ⟨hr_lt, _, _⟩
-        simp only [List.mem_map, List.mem_range] at ha
-        rcases ha with ⟨c, hc, rfl⟩
-        exact ⟨disjointLayout64_addr_mod hlay srcBuf _, hlay.in_u64 srcBuf _ (lt_of_lt_of_le (ravel2_lt hr_lt hc) hsrc_sz)⟩
+      simp only [List.mem_map] at ht
+      rcases ht with ⟨r, hr, rfl⟩
+      rcases mem_tileCoords1d.mp hr with ⟨hr_lt, _, _⟩
+      simp only [List.mem_map, List.mem_range] at ha
+      rcases ha with ⟨c, hc, rfl⟩
+      exact ⟨disjointLayout64_addr_mod hlay srcBuf _, hlay.in_u64 srcBuf _ (lt_of_lt_of_le (ravel2_lt hr_lt hc) hsrc_sz)⟩
     · intro tasks hts t ht
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨_, _, rfl⟩
-      simp only [tp, lowerRowReduceToTiled] at ht
-      rw [show (@lowerRowReduceToTiled UInt64 name srcBuf outBuf rows cols tileM isMax remap).findTileMap outBuf = _ from htm_out] at ht
-      cases isMax <;> simp only [↓reduceIte, List.mem_map] at ht <;>
-      · rcases ht with ⟨r, hr, rfl⟩
-        rcases mem_tileCoords1d.mp hr with ⟨hr_lt, _, _⟩
-        exact ⟨disjointLayout64_addr_mod hlay outBuf r, hlay.in_u64 outBuf r (lt_of_lt_of_le hr_lt hout_sz)⟩
+      simp only [List.mem_map] at ht
+      rcases ht with ⟨r, hr, rfl⟩
+      rcases mem_tileCoords1d.mp hr with ⟨hr_lt, _, _⟩
+      exact ⟨disjointLayout64_addr_mod hlay outBuf r, hlay.in_u64 outBuf r (lt_of_lt_of_le hr_lt hout_sz)⟩
     · intro ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
-      simp only [lowerTiledToTasks, List.mem_map] at hts1 hts2
+      simp only [List.mem_map] at hts1 hts2
       rcases hts1 with ⟨_, _, rfl⟩; rcases hts2 with ⟨_, _, rfl⟩
-      simp only [tp, lowerRowReduceToTiled] at ht1 ht2
-      rw [show (@lowerRowReduceToTiled UInt64 name srcBuf outBuf rows cols tileM isMax remap).findTileMap outBuf = _ from htm_out] at ht1 ht2
-      cases isMax <;> simp only [↓reduceIte, List.mem_map] at ht1 ht2 <;>
-      · rcases ht1 with ⟨r1, hr1, rfl⟩; rcases ht2 with ⟨r2, hr2, rfl⟩
-        rcases mem_tileCoords1d.mp hr1 with ⟨hr1_lt, _, _⟩
-        rcases mem_tileCoords1d.mp hr2 with ⟨hr2_lt, _, _⟩
-        simp only [List.mem_map, List.mem_range] at ha
-        rcases ha with ⟨c, hc, rfl⟩
-        exact hlay.disjoint_bufs srcBuf (ravel2 cols r1 c) outBuf r2 hne
-          (lt_of_lt_of_le (ravel2_lt hr1_lt hc) hsrc_sz) (lt_of_lt_of_le hr2_lt hout_sz)
+      simp only [List.mem_map] at ht1 ht2
+      rcases ht1 with ⟨r1, hr1, rfl⟩; rcases ht2 with ⟨r2, hr2, rfl⟩
+      rcases mem_tileCoords1d.mp hr1 with ⟨hr1_lt, _, _⟩
+      rcases mem_tileCoords1d.mp hr2 with ⟨hr2_lt, _, _⟩
+      simp only [List.mem_map, List.mem_range] at ha
+      rcases ha with ⟨c, hc, rfl⟩
+      exact hlay.disjoint_bufs srcBuf (ravel2 cols r1 c) outBuf r2 hne
+        (lt_of_lt_of_le (ravel2_lt hr1_lt hc) hsrc_sz) (lt_of_lt_of_le hr2_lt hout_sz)
     · have hflat_eq :
-          (lowerTiledToTasks ops layout tp).flatMap (fun ts => ts.map LoweredTask.writeAddr) =
+          ((gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+            let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
+            (tileCoords1d rows (lg.1 * tileM) tileM).map fun r =>
+              ({ reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
+                 compute := fun ws => foldRowReduceU64 ops isMax ws
+                 writeAddr := elemAddr layout outBuf r } : LoweredTask)).flatMap
+            (fun ts => ts.map LoweredTask.writeAddr) =
           (gridCoords (ceilDiv rows tileM) 1 1).flatMap fun raw =>
             let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
             (tileCoords1d rows (lg.1 * tileM) tileM).map fun r => elemAddr layout outBuf r := by
-        simp only [lowerTiledToTasks, List.flatMap_map]
+        rw [List.flatMap_map]
         apply List.flatMap_congr
         intro raw _
-        simp only [tp, lowerRowReduceToTiled]
-        rw [show (@lowerRowReduceToTiled UInt64 name srcBuf outBuf rows cols tileM isMax remap).findTileMap outBuf = _ from htm_out]
-        cases isMax <;> simp only [↓reduceIte, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
-          List.find?, beq_self_eq_true, GridAxis.coord, List.map_map] <;> rfl
+        rw [List.map_map]
+        rfl
       rw [hflat_eq]
       exact nodup_tiled_1d_addrs hlay outBuf rows tileM remap hout_sz
   refine ⟨fun initG _ => buildPtx_exists_done htasks_wf initG, ?_,
@@ -2599,7 +2638,7 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
   have hrm := Nat.div_add_mod r tileM; have hrm' := Nat.mod_lt r htm
   have hown : ctaOwns tp.op (r / tileM, 0, 0) outBuf r := by
     cases isMax <;> simp only [tp, lowerRowReduceToTiled, ↓reduceIte, ctaOwns] <;>
-      exact ⟨rfl, hr, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
+      exact ⟨trivial, hr, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf r :=
     ⟨r / tileM, 0, 0, hlx, Nat.zero_lt_one, Nat.zero_lt_one, hown⟩
   simp only [hex, ↓reduceIte]
@@ -2612,7 +2651,8 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
   have hws_get : ∀ j < cols, ws.getD j ops.zero = projectWordMem layout initG srcBuf (ravel2 cols r j) := by
     intro j hj
     have hj' : j < ws.length := by rw [hws_len]; exact hj
-    simp [List.getD, List.getElem?_eq_getElem hj', ws, rowReads, projectWordMem_eq_readU64 hlay]
+    rw [List.getD_eq_getElem _ _ hj']
+    simp [ws, rowReads, projectWordMem_eq_readU64 hlay]
   cases isMax with
   | false =>
     let t : LoweredTask := { reads := rowReads, compute := fun xs => foldRowReduceU64 ops false xs, writeAddr := elemAddr layout outBuf r }
@@ -2620,11 +2660,8 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
         (fun r' => { reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r' c)
                      compute := fun xs => foldRowReduceU64 ops false xs
                      writeAddr := elemAddr layout outBuf r' : LoweredTask }) ∈ lowerTiledToTasks ops layout tp := by
-      simp only [lowerTiledToTasks, List.mem_map]
-      refine ⟨raw, hraw_in, ?_⟩
-      simp only [tp, lowerRowReduceToTiled]
-      rw [show (@lowerRowReduceToTiled UInt64 name srcBuf outBuf rows cols tileM false remap).findTileMap outBuf = _ from htm_out]
-      simp [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep, GridAxis.coord]
+      rw [htasks_eq, List.mem_map]
+      exact ⟨raw, hraw_in, by simp only [hbij]⟩
     have ht_in : t ∈ _ := List.mem_map.mpr ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
     have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -2638,11 +2675,8 @@ theorem lowerRowReduce_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayou
         (fun r' => { reads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r' c)
                      compute := fun xs => foldRowReduceU64 ops true xs
                      writeAddr := elemAddr layout outBuf r' : LoweredTask }) ∈ lowerTiledToTasks ops layout tp := by
-      simp only [lowerTiledToTasks, List.mem_map]
-      refine ⟨raw, hraw_in, ?_⟩
-      simp only [tp, lowerRowReduceToTiled]
-      rw [show (@lowerRowReduceToTiled UInt64 name srcBuf outBuf rows cols tileM true remap).findTileMap outBuf = _ from htm_out]
-      simp [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep, GridAxis.coord]
+      rw [htasks_eq, List.mem_map]
+      exact ⟨raw, hraw_in, by simp only [hbij]⟩
     have ht_in : t ∈ _ := List.mem_map.mpr ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, rfl⟩
     have hdone := buildPtx_done_exact htasks_wf initG hout _ hts_in t ht_in
     change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -2695,6 +2729,52 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   have htm_out : tp.findTileMap outBuf = some
       { viewId := outBuf, globalShape := [rows, cols],
         mappings := [{ axis := 0, source := .grid .x, step := tileM }] } := hwf_tm.2
+  have htasks_eq : lowerTiledToTasks ops layout tp =
+      (gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+        let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
+        (tileCoords1d rows (lg.1 * tileM) tileM).flatMap fun r =>
+          let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
+          let outTasks : List LoweredTask := (List.range cols).map fun c =>
+            match weightView with
+            | none =>
+              { reads := rowReads
+                compute := fun ws =>
+                  let meanSq := ops.binary .div (sumRange ops (fun j =>
+                    let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+                  let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
+                  ops.binary .mul (ws.getD c ops.zero) inv
+                writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
+            | some wb =>
+              { reads := elemAddr layout wb c :: rowReads
+                compute := fun ws =>
+                  let w := ws.getD 0 ops.zero
+                  let rowWs := ws.drop 1
+                  let meanSq := ops.binary .div (sumRange ops (fun j =>
+                    let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+                  let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
+                  ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
+                writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
+          let invTasks : List LoweredTask := match invView with
+            | none => []
+            | some ib =>
+              [{ reads := rowReads
+                 compute := fun ws =>
+                   let meanSq := ops.binary .div (sumRange ops (fun j =>
+                     let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+                   ops.unary .rsqrt (ops.binary .add meanSq eps)
+                 writeAddr := elemAddr layout ib r }]
+          outTasks ++ invTasks := by
+    unfold lowerTiledToTasks
+    rw [show tp.gridX = ceilDiv rows tileM from rfl,
+        show tp.gridY = 1 from rfl,
+        show tp.gridZ = 1 from rfl,
+        show tp.gridRemap = remap from rfl,
+        show tp.op = TiledOp.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView invView eps) .store from rfl]
+    apply List.map_congr_left
+    intro raw _
+    rw [htm_out]
+    simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
+      beq_self_eq_true, GridAxis.coord]
   have hrow_tasks_info : ∀ (r : Nat) (hr : r < rows),
       let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
       let outTasks : List LoweredTask := (List.range cols).map fun c =>
@@ -2758,12 +2838,11 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         rcases ha with ⟨j, hj, rfl⟩
         exact .inl ⟨j, hj, rfl⟩
   have htasks_wf : TasksWellFormed (lowerTiledToTasks ops layout tp) := by
+    rw [htasks_eq]
     refine ⟨?_, ?_, ?_, ?_⟩
     · intro tasks hts t ht a ha
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨_, _, rfl⟩
-      simp only [tp, lowerRmsNormToTiled] at ht
-      rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out] at ht
       simp only [List.mem_flatMap] at ht
       rcases ht with ⟨r, hr, ht_r⟩
       rcases mem_tileCoords1d.mp hr with ⟨hr_lt, _, _⟩
@@ -2771,10 +2850,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       · exact ⟨disjointLayout64_addr_mod hlay srcBuf _, hlay.in_u64 srcBuf _ (lt_of_lt_of_le (ravel2_lt hr_lt hc_lt) hsrc_sz)⟩
       · exact ⟨disjointLayout64_addr_mod hlay wb c, hlay.in_u64 wb c (lt_of_lt_of_le hc_lt (hw_sz wb hwb))⟩
     · intro tasks hts t ht
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨_, _, rfl⟩
-      simp only [tp, lowerRmsNormToTiled] at ht
-      rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out] at ht
       simp only [List.mem_flatMap] at ht
       rcases ht with ⟨r, hr, ht_r⟩
       rcases mem_tileCoords1d.mp hr with ⟨hr_lt, _, _⟩
@@ -2782,10 +2859,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       · rw [heq]; exact ⟨disjointLayout64_addr_mod hlay outBuf _, hlay.in_u64 outBuf _ (lt_of_lt_of_le (ravel2_lt hr_lt hc_lt) hout_sz)⟩
       · rw [heq]; exact ⟨disjointLayout64_addr_mod hlay ib r, hlay.in_u64 ib r (lt_of_lt_of_le hr_lt (hinv_sz ib hib))⟩
     · intro ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
-      simp only [lowerTiledToTasks, List.mem_map] at hts1 hts2
+      simp only [List.mem_map] at hts1 hts2
       rcases hts1 with ⟨_, _, rfl⟩; rcases hts2 with ⟨_, _, rfl⟩
-      simp only [tp, lowerRmsNormToTiled] at ht1 ht2
-      rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out] at ht1 ht2
       simp only [List.mem_flatMap] at ht1 ht2
       rcases ht1 with ⟨r1, hr1, ht1_r⟩; rcases ht2 with ⟨r2, hr2, ht2_r⟩
       rcases mem_tileCoords1d.mp hr1 with ⟨hr1_lt, _, _⟩
@@ -2802,17 +2877,47 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         ((List.range cols).map fun c => elemAddr layout outBuf (ravel2 cols r c)) ++
         (match invView with | none => [] | some ib => [elemAddr layout ib r])
       have hflat_eq :
-          (lowerTiledToTasks ops layout tp).flatMap (fun ts => ts.map LoweredTask.writeAddr) =
+          ((gridCoords (ceilDiv rows tileM) 1 1).map fun raw =>
+            let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
+            (tileCoords1d rows (lg.1 * tileM) tileM).flatMap fun r =>
+              let rowReads := (List.range cols).map fun c => elemAddr layout srcBuf (ravel2 cols r c)
+              let outTasks : List LoweredTask := (List.range cols).map fun c =>
+                match weightView with
+                | none =>
+                  { reads := rowReads
+                    compute := fun ws =>
+                      let meanSq := ops.binary .div (sumRange ops (fun j =>
+                        let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+                      let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
+                      ops.binary .mul (ws.getD c ops.zero) inv
+                    writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
+                | some wb =>
+                  { reads := elemAddr layout wb c :: rowReads
+                    compute := fun ws =>
+                      let w := ws.getD 0 ops.zero
+                      let rowWs := ws.drop 1
+                      let meanSq := ops.binary .div (sumRange ops (fun j =>
+                        let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+                      let inv := ops.unary .rsqrt (ops.binary .add meanSq eps)
+                      ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero) inv) w
+                    writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
+              let invTasks : List LoweredTask := match invView with
+                | none => []
+                | some ib =>
+                  [{ reads := rowReads
+                     compute := fun ws =>
+                       let meanSq := ops.binary .div (sumRange ops (fun j =>
+                         let x := ws.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)
+                       ops.unary .rsqrt (ops.binary .add meanSq eps)
+                     writeAddr := elemAddr layout ib r }]
+              outTasks ++ invTasks).flatMap (fun ts => ts.map LoweredTask.writeAddr) =
           (gridCoords (ceilDiv rows tileM) 1 1).flatMap fun raw =>
             let lg := remap.eval (ceilDiv rows tileM) 1 1 raw.1 raw.2.1 raw.2.2
             (tileCoords1d rows (lg.1 * tileM) tileM).flatMap rowAddrs := by
-        simp only [lowerTiledToTasks, List.flatMap_map]
+        rw [List.flatMap_map]
         apply List.flatMap_congr
         intro raw _
-        simp only [tp, lowerRmsNormToTiled]
-        rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out]
-        simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?, beq_self_eq_true,
-          GridAxis.coord, List.map_flatMap]
+        rw [List.map_flatMap]
         apply List.flatMap_congr
         intro r _
         simp only [rowAddrs, List.map_append, List.map_map]
@@ -2887,8 +2992,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
           set lg2 := remap.eval (ceilDiv rows tileM) 1 1 raw2.1 raw2.2.1 raw2.2.2
           rcases mem_gridCoords.mp hraw1 with ⟨hx1, hy1, hz1⟩
           rcases mem_gridCoords.mp hraw2 with ⟨hx2, hy2, hz2⟩
-          have hb1 := gridRemap_bounds remap hx1 hy1 hz1
-          have hb2' := gridRemap_bounds remap hx2 hy2 hz2
+          rcases gridRemap_bounds remap hx1 hy1 hz1 with ⟨_, hy1', hz1'⟩
+          rcases gridRemap_bounds remap hx2 hy2 hz2 with ⟨_, hy2', hz2'⟩
           have hlx_eq : lg1.1 = lg2.1 := by
             by_contra hneq
             rcases lt_or_gt_of_ne hneq with hlt | hgt
@@ -2914,7 +3019,7 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
     have hrm := Nat.div_add_mod r tileM; have hrm' := Nat.mod_lt r htm
     have hown : ctaOwns tp.op (r / tileM, 0, 0) outBuf idx := by
       simp only [tp, lowerRmsNormToTiled, ctaOwns]
-      exact .inl ⟨rfl, hidx, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
+      exact .inl ⟨trivial, hidx, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
     have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
       ⟨r / tileM, 0, 0, hlx, Nat.zero_lt_one, Nat.zero_lt_one, hown⟩
     simp only [hex, ↓reduceIte, ctaCompute]
@@ -2926,7 +3031,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
     have hws_get : ∀ j < cols, rowWs.getD j ops.zero = projectWordMem layout initG srcBuf (ravel2 cols r j) := by
       intro j hj
       have hj' : j < rowWs.length := by simp [rowWs, rowReads, hj]
-      simp [List.getD, List.getElem?_eq_getElem hj', rowWs, rowReads, projectWordMem_eq_readU64 hlay]
+      rw [List.getD_eq_getElem _ _ hj']
+      simp [rowWs, rowReads, projectWordMem_eq_readU64 hlay]
     have hrav : ravel2 cols r c = idx := ravel2_unravel2
     rw [← hrav]
     cases hwb : weightView with
@@ -2940,15 +3046,11 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
             ops.binary .mul (ws.getD c ops.zero) inv
           writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
       have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
-        refine ⟨_, ?_, ?_⟩
-        · simp only [lowerTiledToTasks, List.mem_map]
-          exact ⟨raw, hraw_in, rfl⟩
-        · simp only [tp, lowerRmsNormToTiled]
-          rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out]
-          simp only [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
-            beq_self_eq_true, GridAxis.coord, List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
-          exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
-            .inl ⟨c, hclt, rfl⟩⟩
+        rw [htasks_eq]
+        refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+        simp only [hbij, List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
+        exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
+          .inl ⟨c, hclt, rfl⟩⟩
       rcases hts_in with ⟨ts, hts, ht⟩
       have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
       change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -2959,7 +3061,10 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         sumRange_congr_u64 ops fun j hj => by simpa [ravel2] using congrArg (fun x => ops.binary .mul x x) (hws_get j hj)
       have hxc : rowWs.getD c ops.zero = projectWordMem layout initG srcBuf (r * cols + c) := by
         simpa [ravel2] using hws_get c hclt
-      simpa [rowWs, hsum, hxc]
+      change ops.binary .mul (rowWs.getD c ops.zero)
+        (ops.unary .rsqrt (ops.binary .add (ops.binary .div
+          (sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)) eps)) = _
+      rw [hsum, hxc]
     | some wb =>
       let t : LoweredTask :=
         { reads := elemAddr layout wb c :: rowReads
@@ -2972,15 +3077,11 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
             ops.binary .mul (ops.binary .mul (rws.getD c ops.zero) inv) w
           writeAddr := elemAddr layout outBuf (ravel2 cols r c) }
       have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
-        refine ⟨_, ?_, ?_⟩
-        · simp only [lowerTiledToTasks, List.mem_map]
-          exact ⟨raw, hraw_in, rfl⟩
-        · simp only [tp, lowerRmsNormToTiled]
-          rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out]
-          simp only [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
-            beq_self_eq_true, GridAxis.coord, List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
-          exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
-            .inl ⟨c, hclt, rfl⟩⟩
+        rw [htasks_eq]
+        refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+        simp only [hbij, List.mem_flatMap, List.mem_append, hwb, List.mem_map, List.mem_range]
+        exact ⟨r, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩,
+          .inl ⟨c, hclt, rfl⟩⟩
       rcases hts_in with ⟨ts, hts, ht⟩
       have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
       change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -2994,24 +3095,28 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         simpa [ravel2] using hws_get c hclt
       have hwc : readU64 initG (elemAddr layout wb c) = projectWordMem layout initG wb c :=
         (projectWordMem_eq_readU64 hlay initG wb c).symm
-      simpa [rowWs, hsum, hxc, hwc]
+      change ops.binary .mul (ops.binary .mul (rowWs.getD c ops.zero)
+        (ops.unary .rsqrt (ops.binary .add (ops.binary .div
+          (sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)) eps)))
+        (readU64 initG (elemAddr layout wb c)) = _
+      rw [hsum, hxc, hwc]
   · -- `b = ib` for `invView = some ib`
     simp only [hbo, ↓reduceIte] at hidx
     cases hib : invView with
     | none =>
-      simp only [tp, lowerRmsNormToTiled, hib, List.mem_singleton] at hb
+      simp only [tp, lowerRmsNormToTiled, hib, Option.toList, List.mem_singleton] at hb
       exact absurd hb hbo
     | some ib =>
-      simp only [tp, lowerRmsNormToTiled, hib, List.mem_cons, List.mem_singleton] at hb
+      simp only [tp, lowerRmsNormToTiled, hib, Option.toList, List.mem_cons, List.mem_singleton] at hb
       rcases hb with h1 | h2
       · exact absurd h1 hbo
-      · subst b
+      · subst h2
         have hr : idx < rows := hidx
         have hlx : idx / tileM < ceilDiv rows tileM := div_lt_ceilDiv' hr htm
         have hrm := Nat.div_add_mod idx tileM; have hrm' := Nat.mod_lt idx htm
         have hown : ctaOwns tp.op (idx / tileM, 0, 0) ib idx := by
           simp only [tp, lowerRmsNormToTiled, hib, ctaOwns]
-          exact .inr ⟨rfl, hr, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
+          exact .inr ⟨trivial, hr, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
         have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) ib idx :=
           ⟨idx / tileM, 0, 0, hlx, Nat.zero_lt_one, Nat.zero_lt_one, hown⟩
         simp only [hex, ↓reduceIte, ctaCompute]
@@ -3023,7 +3128,8 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         have hws_get : ∀ j < cols, rowWs.getD j ops.zero = projectWordMem layout initG srcBuf (ravel2 cols idx j) := by
           intro j hj
           have hj' : j < rowWs.length := by simp [rowWs, rowReads, hj]
-          simp [List.getD, List.getElem?_eq_getElem hj', rowWs, rowReads, projectWordMem_eq_readU64 hlay]
+          rw [List.getD_eq_getElem _ _ hj']
+          simp [rowWs, rowReads, projectWordMem_eq_readU64 hlay]
         let t : LoweredTask :=
           { reads := rowReads
             compute := fun ws =>
@@ -3032,14 +3138,10 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
               ops.unary .rsqrt (ops.binary .add meanSq eps)
             writeAddr := elemAddr layout ib idx }
         have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
-          refine ⟨_, ?_, ?_⟩
-          · simp only [lowerTiledToTasks, List.mem_map]
-            exact ⟨raw, hraw_in, rfl⟩
-          · simp only [tp, lowerRmsNormToTiled]
-            rw [show (lowerRmsNormToTiled name srcBuf outBuf weightView invView rows cols tileM eps remap).findTileMap outBuf = _ from htm_out]
-            simp only [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
-              beq_self_eq_true, GridAxis.coord, List.mem_flatMap, List.mem_append, hib, List.mem_singleton]
-            exact ⟨idx, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, .inr rfl⟩
+          rw [htasks_eq]
+          refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+          simp only [hbij, List.mem_flatMap, List.mem_append, hib, List.mem_singleton]
+          exact ⟨idx, mem_tileCoords1d.mpr ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩, .inr rfl⟩
         rcases hts_in with ⟨ts, hts, ht⟩
         have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
         change UInt64.ofNat (readLeNat (globalMemOf m') t.writeAddr 8) = _
@@ -3048,8 +3150,11 @@ theorem lowerRmsNorm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         have hsum : sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols =
             sumRange ops (fun j => let x := projectWordMem layout initG srcBuf (idx * cols + j); ops.binary .mul x x) cols :=
           sumRange_congr_u64 ops fun j hj => by simpa [ravel2] using congrArg (fun x => ops.binary .mul x x) (hws_get j hj)
-        simpa [rowWs, hsum]
+        change ops.unary .rsqrt (ops.binary .add (ops.binary .div
+          (sumRange ops (fun j => let x := rowWs.getD j ops.zero; ops.binary .mul x x) cols) (ops.ofNat cols)) eps) = _
+        rw [hsum]
 
+set_option maxHeartbeats 800000 in
 /-- **Layer 2 Witness 4 — Tiled-K 2D GEMM (`lowerGemm_refines_ptx`)**:
 Multi-CTA lowered PTX `NV.Formal.Program` for `lowerGemmToTiled` satisfies `RefinesTiledToPtx`
 over `NV.Formal.Outcomes` for ALL `[M, N, K]`, ALL `[tileM, tileN, tileK]`, and ALL `GridRemap`s! -/
@@ -3070,13 +3175,39 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
         mappings := [{ axis := 0, source := .grid .x, step := tileM },
                      { axis := 1, source := .grid .y, step := tileN }] } := hwf_tm.2.2
   have h01 : ((0 : Nat) == 1) = false := by decide
+  have htasks_eq : lowerTiledToTasks ops layout tp =
+      (gridCoords (ceilDiv m tileM) (ceilDiv n tileN) 1).map fun raw =>
+        let lg := remap.eval (ceilDiv m tileM) (ceilDiv n tileN) 1 raw.1 raw.2.1 raw.2.2
+        let numTiles := (k + tileK - 1) / tileK
+        (tileCoords2d m n (lg.1 * tileM) tileM (lg.2.1 * tileN) tileN).map fun (r, c) =>
+          { reads :=
+              ((List.range k).map fun kk => elemAddr layout aBuf (ravel2 k r kk)) ++
+              ((List.range k).map fun kk => elemAddr layout bBuf (ravel2 n kk c))
+            compute := fun ws =>
+              let aAt := fun kk => ws.getD kk ops.zero
+              let bAt := fun kk => ws.getD (k + kk) ops.zero
+              sumRange ops (fun ti =>
+                sumRange ops (fun j =>
+                  let kk := ti * tileK + j
+                  if kk < k then ops.binary .mul (aAt kk) (bAt kk) else ops.zero) tileK) numTiles
+            writeAddr := elemAddr layout outBuf (ravel2 n r c) } := by
+    unfold lowerTiledToTasks
+    rw [show tp.gridX = ceilDiv m tileM from rfl,
+        show tp.gridY = ceilDiv n tileN from rfl,
+        show tp.gridZ = 1 from rfl,
+        show tp.gridRemap = remap from rfl,
+        show tp.op = TiledOp.gemm2d aBuf bBuf outBuf m n k tileM tileN tileK .store from rfl]
+    apply List.map_congr_left
+    intro raw _
+    rw [htm_out]
+    simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?,
+      beq_self_eq_true, h01, GridAxis.coord]
   have htasks_wf : TasksWellFormed (lowerTiledToTasks ops layout tp) := by
+    rw [htasks_eq]
     refine ⟨?_, ?_, ?_, ?_⟩
     · intro tasks hts t ht a ha
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨_, _, rfl⟩
-      simp only [tp, lowerGemmToTiled] at ht
-      rw [show (@lowerGemmToTiled UInt64 name aBuf bBuf outBuf m n k tileM tileN tileK remap).findTileMap outBuf = _ from htm_out] at ht
       simp only [List.mem_map] at ht
       rcases ht with ⟨⟨r, c⟩, hrc, rfl⟩
       rcases mem_tileCoords2d.mp hrc with ⟨hr, _, _, hc_lt, _, _⟩
@@ -3085,19 +3216,15 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       · exact ⟨disjointLayout64_addr_mod hlay aBuf _, hlay.in_u64 aBuf _ (lt_of_lt_of_le (ravel2_lt hr hkk) ha_sz)⟩
       · exact ⟨disjointLayout64_addr_mod hlay bBuf _, hlay.in_u64 bBuf _ (lt_of_lt_of_le (ravel2_lt hkk hc_lt) hb_sz)⟩
     · intro tasks hts t ht
-      simp only [lowerTiledToTasks, List.mem_map] at hts
+      simp only [List.mem_map] at hts
       rcases hts with ⟨_, _, rfl⟩
-      simp only [tp, lowerGemmToTiled] at ht
-      rw [show (@lowerGemmToTiled UInt64 name aBuf bBuf outBuf m n k tileM tileN tileK remap).findTileMap outBuf = _ from htm_out] at ht
       simp only [List.mem_map] at ht
       rcases ht with ⟨⟨r, c⟩, hrc, rfl⟩
       rcases mem_tileCoords2d.mp hrc with ⟨hr, _, _, hc_lt, _, _⟩
       exact ⟨disjointLayout64_addr_mod hlay outBuf _, hlay.in_u64 outBuf _ (lt_of_lt_of_le (ravel2_lt hr hc_lt) hout_sz)⟩
     · intro ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
-      simp only [lowerTiledToTasks, List.mem_map] at hts1 hts2
+      simp only [List.mem_map] at hts1 hts2
       rcases hts1 with ⟨_, _, rfl⟩; rcases hts2 with ⟨_, _, rfl⟩
-      simp only [tp, lowerGemmToTiled] at ht1 ht2
-      rw [show (@lowerGemmToTiled UInt64 name aBuf bBuf outBuf m n k tileM tileN tileK remap).findTileMap outBuf = _ from htm_out] at ht1 ht2
       simp only [List.mem_map] at ht1 ht2
       rcases ht1 with ⟨⟨r1, c1⟩, hrc1, rfl⟩; rcases ht2 with ⟨⟨r2, c2⟩, hrc2, rfl⟩
       rcases mem_tileCoords2d.mp hrc1 with ⟨hr1, _, _, hc1, _, _⟩
@@ -3109,18 +3236,30 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
       · exact hlay.disjoint_bufs bBuf _ outBuf _ hbo
           (lt_of_lt_of_le (ravel2_lt hkk hc1) hb_sz) (lt_of_lt_of_le (ravel2_lt hr2 hc2) hout_sz)
     · have hflat_eq :
-          (lowerTiledToTasks ops layout tp).flatMap (fun ts => ts.map LoweredTask.writeAddr) =
+          ((gridCoords (ceilDiv m tileM) (ceilDiv n tileN) 1).map fun raw =>
+            let lg := remap.eval (ceilDiv m tileM) (ceilDiv n tileN) 1 raw.1 raw.2.1 raw.2.2
+            let numTiles := (k + tileK - 1) / tileK
+            (tileCoords2d m n (lg.1 * tileM) tileM (lg.2.1 * tileN) tileN).map fun (r, c) =>
+              ({ reads :=
+                   ((List.range k).map fun kk => elemAddr layout aBuf (ravel2 k r kk)) ++
+                   ((List.range k).map fun kk => elemAddr layout bBuf (ravel2 n kk c))
+                 compute := fun ws =>
+                   let aAt := fun kk => ws.getD kk ops.zero
+                   let bAt := fun kk => ws.getD (k + kk) ops.zero
+                   sumRange ops (fun ti =>
+                     sumRange ops (fun j =>
+                       let kk := ti * tileK + j
+                       if kk < k then ops.binary .mul (aAt kk) (bAt kk) else ops.zero) tileK) numTiles
+                 writeAddr := elemAddr layout outBuf (ravel2 n r c) } : LoweredTask)).flatMap
+            (fun ts => ts.map LoweredTask.writeAddr) =
           (gridCoords (ceilDiv m tileM) (ceilDiv n tileN) 1).flatMap fun raw =>
             let lg := remap.eval (ceilDiv m tileM) (ceilDiv n tileN) 1 raw.1 raw.2.1 raw.2.2
             (tileCoords2d m n (lg.1 * tileM) tileM (lg.2.1 * tileN) tileN).map
               fun p => elemAddr layout outBuf (ravel2 n p.1 p.2) := by
-        simp only [lowerTiledToTasks, List.flatMap_map]
+        rw [List.flatMap_map]
         apply List.flatMap_congr
         intro raw _
-        simp only [tp, lowerGemmToTiled]
-        rw [show (@lowerGemmToTiled UInt64 name aBuf bBuf outBuf m n k tileM tileN tileK remap).findTileMap outBuf = _ from htm_out]
-        simp only [ViewTileMap.axisOrigin, ViewTileMap.axisStep, List.find?, beq_self_eq_true,
-          h01, GridAxis.coord, List.map_map]
+        rw [List.map_map]
         rfl
       rw [hflat_eq]
       exact nodup_tiled_2d_addrs hlay outBuf m n tileM tileN remap hout_sz
@@ -3141,7 +3280,7 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   have hcm := Nat.div_add_mod c tileN; have hcm' := Nat.mod_lt c htn
   have hown : ctaOwns tp.op (r / tileM, c / tileN, 0) outBuf idx := by
     simp only [tp, lowerGemmToTiled, ctaOwns]
-    refine ⟨rfl, hidx, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega,
+    refine ⟨trivial, hidx, by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega,
       by rw [Nat.mul_comm]; omega, by rw [Nat.add_mul, Nat.one_mul, Nat.mul_comm]; omega⟩
   have hex : ∃ lx ly lz, lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧ ctaOwns tp.op (lx, ly, lz) outBuf idx :=
     ⟨r / tileM, c / tileN, 0, hlx, hly, Nat.zero_lt_one, hown⟩
@@ -3165,16 +3304,12 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
             if kk < k then ops.binary .mul (aAt kk) (bAt kk) else ops.zero) tileK) numTiles
       writeAddr := elemAddr layout outBuf (ravel2 n r c) }
   have hts_in : ∃ ts ∈ lowerTiledToTasks ops layout tp, t ∈ ts := by
-    refine ⟨_, ?_, ?_⟩
-    · simp only [lowerTiledToTasks, List.mem_map]
-      exact ⟨raw, hraw_in, rfl⟩
-    · simp only [tp, lowerGemmToTiled]
-      rw [show (@lowerGemmToTiled UInt64 name aBuf bBuf outBuf m n k tileM tileN tileK remap).findTileMap outBuf = _ from htm_out]
-      simp only [hbij, ViewTileMap.axisOrigin, ViewTileMap.axisStep,
-        List.find?, beq_self_eq_true, h01, GridAxis.coord, List.mem_map]
-      refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
-      exact ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega,
-             hclt, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩
+    rw [htasks_eq]
+    refine ⟨_, List.mem_map.mpr ⟨raw, hraw_in, rfl⟩, ?_⟩
+    simp only [hbij, List.mem_map]
+    refine ⟨(r, c), mem_tileCoords2d.mpr ?_, rfl⟩
+    exact ⟨hr, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega,
+           hclt, by rw [Nat.mul_comm]; omega, by rw [Nat.mul_comm]; omega⟩
   rcases hts_in with ⟨ts, hts, ht⟩
   have hdone := buildPtx_done_exact htasks_wf initG hout ts hts t ht
   have hrav : ravel2 n r c = idx := ravel2_unravel2
@@ -3185,16 +3320,23 @@ theorem lowerGemm_refines_ptx (ops : ValueOps UInt64) (layout : BufferLayout)
   have ha_get : ∀ kk < k, ws.getD kk ops.zero = projectWordMem layout initG aBuf (ravel2 k r kk) := by
     intro kk hkk
     have hlt : kk < ws.length := by simp [ws, abReads]; omega
-    simp only [List.getD, List.getElem?_eq_getElem hlt, Option.getD_some, ws, abReads,
-      List.map_append, List.getElem_append_left (by simp [hkk]), List.getElem_map, List.getElem_range]
+    rw [List.getD_eq_getElem _ _ hlt]
+    simp only [ws, abReads, List.map_append]
+    rw [List.getElem_append_left (by simp [hkk])]
+    simp only [List.getElem_map, List.getElem_range]
     exact (projectWordMem_eq_readU64 hlay initG aBuf (ravel2 k r kk)).symm
   have hb_get : ∀ kk < k, ws.getD (k + kk) ops.zero = projectWordMem layout initG bBuf (ravel2 n kk c) := by
     intro kk hkk
     have hlt : k + kk < ws.length := by simp [ws, abReads]; omega
-    simp only [List.getD, List.getElem?_eq_getElem hlt, Option.getD_some, ws, abReads, List.map_append,
-      List.getElem_append_right (by simp : ((List.range k).map fun x => readU64 initG (elemAddr layout aBuf (ravel2 k r x))).length ≤ k + kk),
-      List.length_map, List.length_range, Nat.add_sub_cancel_left, List.getElem_map, List.getElem_range]
+    rw [List.getD_eq_getElem _ _ hlt]
+    simp only [ws, abReads, List.map_append]
+    rw [List.getElem_append_right (by simp)]
+    simp only [List.length_map, List.length_range, Nat.add_sub_cancel_left, List.getElem_map, List.getElem_range]
     exact (projectWordMem_eq_readU64 hlay initG bBuf (ravel2 n kk c)).symm
+  change sumRange ops (fun ti =>
+    sumRange ops (fun j =>
+      let kk := ti * tileK + j
+      if kk < k then ops.binary .mul (ws.getD kk ops.zero) (ws.getD (k + kk) ops.zero) else ops.zero) tileK) numTiles = _
   apply sumRange_congr_u64 ops
   intro ti _
   apply sumRange_congr_u64 ops
