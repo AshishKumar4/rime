@@ -1885,15 +1885,21 @@ impl Fuser<'_> {
     }
 }
 
-/// Whether `node` is a static, 256B-aligned contiguous slice `Op::DynamicUpdateSlice` on device
-/// memory that `Placer::direct_parts` eliminates at zero launch/traffic cost by redirecting its
-/// slice producer into a `within` view of the destination bank.
+/// Whether `body_nodes[nth]` is a static, 256B-aligned contiguous slice `Op::DynamicUpdateSlice`
+/// on device memory whose slice producer is a non-escaping, single-use, non-given redirectable
+/// producer (`Placer::direct_parts`, `compile.rs:1638-1715`), eliminating the DUS copy at zero
+/// launch/traffic cost.
 fn is_static_aligned_full_slice_dus(
-    program: &Program,
-    node: &Node,
+    values: &[Shape],
+    body_nodes: &[Node],
+    nth: usize,
     constants: &HashMap<Value, i128>,
     hosted: &HashSet<Value>,
+    body_results: &HashSet<Value>,
+    val_graph: (&HashMap<Value, usize>, &HashMap<Value, Vec<usize>>),
 ) -> bool {
+    let (val_to_node, val_consumers) = val_graph;
+    let node = &body_nodes[nth];
     let (Op::DynamicUpdateSlice, [old, upd, starts @ ..], [res]) =
         (&node.op, &node.operands[..], &node.results[..])
     else {
@@ -1902,8 +1908,56 @@ fn is_static_aligned_full_slice_dus(
     if hosted.contains(old) || hosted.contains(upd) || hosted.contains(res) {
         return false;
     }
-    let bank_shape = &program.values[*old];
-    let upd_shape = &program.values[*upd];
+    // Peel sole-use, non-escaping pure byte-preserving views (`Reshape` / same-width `Bitcast`)
+    // to locate the actual producing node that `direct_parts` would redirect into `within(bank, off)`.
+    let mut cur = *upd;
+    let producer_nth = loop {
+        if body_results.contains(&cur) || hosted.contains(&cur) {
+            return false;
+        }
+        if val_consumers.get(&cur).is_none_or(|users| users.len() != 1) {
+            return false;
+        }
+        let Some(&prod_nth) = val_to_node.get(&cur) else {
+            // Body parameter (given tensor) or outer capture: `direct_parts` cannot redirect `is_given`.
+            return false;
+        };
+        let prod = &body_nodes[prod_nth];
+        if let Some(src) = crate::apart::renamed(prod, values) {
+            cur = src;
+            continue;
+        }
+        break prod_nth;
+    };
+    let prod_node = &body_nodes[producer_nth];
+    // Reject in-place updaters, dense constants, control/fence/host ops, and multi-write aliases
+    // that `direct_parts` (`compile.rs:1695-1713`) refuses to redirect.
+    if matches!(
+        prod_node.op,
+        Op::DynamicUpdateSlice
+            | Op::Scatter(_)
+            | Op::Constant(_)
+            | Op::PartitionId
+            | Op::ReplicaId
+            | Op::Barrier
+            | Op::While { .. }
+            | Op::Case { .. }
+            | Op::Exchange(_)
+            | Op::Send { .. }
+            | Op::Recv { .. }
+            | Op::CustomCall(_)
+            | Op::Call { .. }
+            | Op::Manual { .. }
+            | Op::After
+            | Op::Place(_)
+            | Op::Constrain(_)
+            | Op::PropagationBarrier { .. }
+            | Op::Unknown(_)
+    ) {
+        return false;
+    }
+    let bank_shape = &values[*old];
+    let upd_shape = &values[*upd];
     if bank_shape.dims.len() != upd_shape.dims.len() || bank_shape.dims.len() != starts.len() {
         return false;
     }
@@ -2094,10 +2148,13 @@ pub(crate) fn propose_tile_loops(
             .copied()
             .filter(|&nth| {
                 is_static_aligned_full_slice_dus(
-                    program,
-                    &program.bodies[body].nodes[nth],
+                    &program.values,
+                    &program.bodies[body].nodes,
+                    nth,
                     &constants,
                     hosted,
+                    &body_results,
+                    (&val_to_node, &val_consumers),
                 )
             })
             .collect();
