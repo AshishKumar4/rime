@@ -355,10 +355,26 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
     for (rule, cluster) in abi.grid_rules.iter().zip(abi.required_cluster) {
         if let GridDimRule::CeilDivArgDim { arg, dim, mul, .. }
         | GridDimRule::CeilDivArgDimClamped { arg, dim, mul, .. } = *rule
-            && let Some((root, _)) = root_of(abi, arg_dim(arg, dim))
+            && let Some((root, factor)) = root_of(abi, arg_dim(arg, dim))
             && let Some(free) = free.iter_mut().find(|f| f.at == root)
         {
             free.cluster_tiles = u64::from(cluster) / gcd(cluster.into(), mul.into());
+            if let GridDimRule::CeilDivArgDimClamped { div, max, .. } = *rule {
+                // `grid = min(ceil(extent / div) * mul, max)`: once `extent` exceeds
+                // `ceil(max / mul) * div`, CTA 0 wraps past `nctaid` and executes a second
+                // persistent iteration.
+                let tiles = u64::from(max.div_ceil(mul.max(1)));
+                let past_cap = tiles
+                    .saturating_mul(u64::from(div))
+                    .saturating_add(1)
+                    .saturating_mul(factor);
+                if past_cap <= u64::from(u32::MAX) {
+                    free.clamp_extent = Some(
+                        free.clamp_extent
+                            .map_or(past_cap, |prev| prev.min(past_cap)),
+                    );
+                }
+            }
         }
     }
     let mut refine = |at: DimRef, multiple: u64, tile: Option<u64>, in_grid: bool| {
@@ -412,31 +428,9 @@ fn free_dims(abi: &FormalKernelAbi) -> Vec<FreeDim> {
                 let at = DimRef { side: Side::Ret, buffer: ret.into(), dim: dim.into() };
                 refine(at, cluster.into(), Some(1), true);
             }
-            GridDimRule::CeilDivArgDim { arg, dim, div, .. } => {
+            GridDimRule::CeilDivArgDim { arg, dim, div, .. }
+            | GridDimRule::CeilDivArgDimClamped { arg, dim, div, .. } => {
                 refine(arg_dim(arg, dim), 1, Some(div.into()), true);
-            }
-            GridDimRule::CeilDivArgDimClamped { arg, dim, div, mul, max } => {
-                let at = arg_dim(arg, dim);
-                refine(at, 1, Some(div.into()), true);
-                if let Some((root, factor)) = root_of(abi, at)
-                    && let Some(free_dim) = free.iter_mut().find(|f| f.at == root)
-                {
-                    // `grid = min(ceil(extent / div) * mul, max)`: once `extent` exceeds
-                    // `ceil(max / mul) * div`, CTA 0 wraps past `nctaid` and executes a second
-                    // persistent iteration.
-                    let tiles = u64::from(max.div_ceil(mul.max(1)));
-                    let past_cap = tiles
-                        .saturating_mul(u64::from(div))
-                        .saturating_add(1)
-                        .saturating_mul(factor);
-                    if past_cap <= u64::from(u32::MAX) {
-                        free_dim.clamp_extent = Some(
-                            free_dim
-                                .clamp_extent
-                                .map_or(past_cap, |prev| prev.min(past_cap)),
-                        );
-                    }
-                }
             }
         }
     }
