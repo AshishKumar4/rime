@@ -14662,4 +14662,195 @@ fn stage6_beat_xla_fold_then_sfu_multi_output_and_row_factorized_fusion() {
         assert_eq!(ms_reads[&c_ms.inputs[0]], rows * cols * 4, "masked Softmax must read x 1x from HBM");
         assert_eq!(ms_reads[&c_ms.inputs[1]], rows * cols * 4, "masked Softmax must read mask 1x from HBM");
     }
+
+    // 6. CTA-wide block-cooperative folds (`BLOCK = 256` threads = 8 warps per row):
+    //    (a) `[4, 4096]` BF16 LayerNorm on H100 (`132` SMs) compiles to 1 CTA/row (`block = [256,1,1]`,
+    //        `smem = 80 B`), fits all 3 passes (`mean -> var -> norm`) inside `FoldCache` (`2` turns
+    //        = `8` regs <= `16`), reads `x` exactly 1x from HBM, and matches reference within 1 BF16 ULP.
+    //    (b) `[160, 8192]` BF16 Softmax and `[160, 32768]` BF16 LogSoftmax on B300 (`148` SMs) keep
+    //        all SMs active at 1 CTA/row (`160 >= 148`), staying 100% unsplit into 1 launch with 0
+    //        workspace (instead of 5 split launches + partial buffers), and `[2, 8192]` BF16 Softmax
+    //        executes end-to-end on 1-SM `B200` with 1x HBM read (`4` turns = `16` regs) and parity.
+    {
+        let h100 = Target::cuda_offline("h100:1", &[]).expect("h100:1").device.expect("h100 device");
+        let b300_target = Target::cuda_offline("b300:1", &[]).expect("b300:1");
+        let make_bf16_softmax = |seed: u64, r: u64, c: u64, log_sm: bool| -> Program {
+            let mut m = Maker::new(seed);
+            let x = m.param(Element::Bf16, &[r, c]);
+            let xf = m.op(0, Op::Convert, &[x], (Element::F32, &[r, c]));
+            let mx = m.reduce(0, xf, &[1], Binary::Maximum, -1_000_000);
+            let mx_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[mx], (Element::F32, &[r, c]));
+            let diff = m.op(0, Op::Binary(Binary::Subtract), &[xf, mx_b], (Element::F32, &[r, c]));
+            let ex = m.op(0, Op::Unary(Unary::Exp), &[diff], (Element::F32, &[r, c]));
+            let sm = m.reduce(0, ex, &[1], Binary::Add, 0);
+            let out_f = if log_sm {
+                let lse = m.op(0, Op::Unary(Unary::Log), &[sm], (Element::F32, &[r]));
+                let lse_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[lse], (Element::F32, &[r, c]));
+                m.op(0, Op::Binary(Binary::Subtract), &[diff, lse_b], (Element::F32, &[r, c]))
+            } else {
+                let sm_b = m.op(0, Op::Broadcast { dims: vec![0] }, &[sm], (Element::F32, &[r, c]));
+                m.op(0, Op::Binary(Binary::Divide), &[ex, sm_b], (Element::F32, &[r, c]))
+            };
+            let out = m.op(0, Op::Convert, &[out_f], (Element::Bf16, &[r, c]));
+            m.returns(&[out])
+        };
+        let single_launch_abi = |compiled: &Compiled| -> (u32, [u32; 3], u32) {
+            let step = compiled
+                .steps
+                .iter()
+                .find(|s| matches!(s.action, Action::Launch(_)))
+                .expect("launch step");
+            let Action::Launch(kernel) = &step.action else {
+                unreachable!();
+            };
+            assert_eq!(kernel.launches.len(), 1);
+            let abi = &kernel.launches[0].code.abi;
+            let grid_x = match abi.grid_rules[0] {
+                rime_ptx::codegen::abi::GridDimRule::Fixed(g) => g,
+                other => panic!("expected fixed grid_x, got {other:?}"),
+            };
+            (grid_x, abi.required_block, abi.smem_bytes)
+        };
+
+        // (a) [4, 4096] BF16 training LayerNorm (returning y, mean, var so Stage 4 row_norm_fwd
+        //     does not intercept it) on H100 (132 SMs): 1 launch, 0 workspace, 1x HBM read.
+        let (ln_r, ln_c) = (4u64, 4096u64);
+        let mut m_wln = Maker::new(207375);
+        let wx = m_wln.param(Element::Bf16, &[ln_r, ln_c]);
+        let wxf = m_wln.op(0, Op::Convert, &[wx], (Element::F32, &[ln_r, ln_c]));
+        let wsum = m_wln.reduce(0, wxf, &[1], Binary::Add, 0);
+        let inv_c = f32_const(&mut m_wln, 1.0 / ln_c as f32);
+        let inv_cr = m_wln.op(0, Op::Broadcast { dims: Vec::new() }, &[inv_c], (Element::F32, &[ln_r]));
+        let wmean = m_wln.op(0, Op::Binary(Binary::Multiply), &[wsum, inv_cr], (Element::F32, &[ln_r]));
+        let wmean_b = m_wln.op(0, Op::Broadcast { dims: vec![0] }, &[wmean], (Element::F32, &[ln_r, ln_c]));
+        let wdiff = m_wln.op(0, Op::Binary(Binary::Subtract), &[wxf, wmean_b], (Element::F32, &[ln_r, ln_c]));
+        let wsq = m_wln.op(0, Op::Binary(Binary::Multiply), &[wdiff, wdiff], (Element::F32, &[ln_r, ln_c]));
+        let wsum_sq = m_wln.reduce(0, wsq, &[1], Binary::Add, 0);
+        let wvar = m_wln.op(0, Op::Binary(Binary::Multiply), &[wsum_sq, inv_cr], (Element::F32, &[ln_r]));
+        let weps = f32_const(&mut m_wln, 1e-5);
+        let weps_r = m_wln.op(0, Op::Broadcast { dims: Vec::new() }, &[weps], (Element::F32, &[ln_r]));
+        let wveps = m_wln.op(0, Op::Binary(Binary::Add), &[wvar, weps_r], (Element::F32, &[ln_r]));
+        let wrstd = m_wln.op(0, Op::Unary(Unary::Rsqrt), &[wveps], (Element::F32, &[ln_r]));
+        let wrstd_b = m_wln.op(0, Op::Broadcast { dims: vec![0] }, &[wrstd], (Element::F32, &[ln_r, ln_c]));
+        let wyf = m_wln.op(0, Op::Binary(Binary::Multiply), &[wdiff, wrstd_b], (Element::F32, &[ln_r, ln_c]));
+        let wy = m_wln.op(0, Op::Convert, &[wyf], (Element::Bf16, &[ln_r, ln_c]));
+        let wln_prog = m_wln.returns(&[wy, wmean, wvar]);
+        let (c_wln, f_wln, w_wln) = both_on(&wln_prog, &mut Random(207376), h100);
+        assert_eq!(launch_names(&c_wln), vec!["loops"]);
+        assert_eq!(c_wln.workspace, 0);
+        assert_eq!(single_launch_abi(&c_wln), (ln_r as u32, [256, 1, 1], 80));
+        assert_eq!(
+            single_launch_reads(&c_wln)[&c_wln.inputs[0]],
+            ln_r * ln_c * 2,
+            "H100 [4, 4096] BF16 LayerNorm must read x 1x via CTA-wide block FoldCache"
+        );
+        near_bf16_1ulp(&f_wln, &w_wln, &c_wln);
+
+        // (b) [160, 8192] Softmax and [160, 32768] LogSoftmax on B300 (148 SMs): 1 launch, 0 ws.
+        for (cols_wide, log_sm) in [(8192u64, false), (32768u64, true)] {
+            let p_wide = make_bf16_softmax(207377 + cols_wide, 160, cols_wide, log_sm);
+            let c_wide = compile(p_wide, &Options::default(), &b300_target)
+                .expect("B300 wide CTA block-fold compile");
+            assert_eq!(
+                launch_names(&c_wide),
+                vec!["loops"],
+                "B300 [160, {cols_wide}] BF16 must fuse into 1 CTA-wide launch"
+            );
+            assert_eq!(c_wide.workspace, 0, "B300 [160, {cols_wide}] must need 0 workspace");
+            assert_eq!(single_launch_abi(&c_wide), (160, [256, 1, 1], 80));
+        }
+
+        // Executed end-to-end 1x-HBM-read FoldCache parity at D=8192 BF16 (`4` turns = `16` regs).
+        let sm8k_prog = make_bf16_softmax(207379, 2, 8192, false);
+        let (c_sm8k, f_sm8k, w_sm8k) = both_on(&sm8k_prog, &mut Random(207380), B200);
+        assert_eq!(launch_names(&c_sm8k), vec!["loops"]);
+        assert_eq!(c_sm8k.workspace, 0);
+        assert_eq!(single_launch_abi(&c_sm8k), (2, [256, 1, 1], 80));
+        assert_eq!(
+            single_launch_reads(&c_sm8k)[&c_sm8k.inputs[0]],
+            2 * 8192 * 2,
+            "D=8192 BF16 Softmax must read x 1x via CTA-wide block FoldCache"
+        );
+        near_bf16_1ulp(&f_sm8k, &w_sm8k, &c_sm8k);
+
+        // (c) Multi-row `Phases` sizing uses `Loops::phase_steps` (`allow_cta = false`), matching
+        //     `write_phases`: both `[4, 1024]` and `[4, 2048]` F32 row-sums feeding a `[4] -> []`
+        //     scalar reduction pack into 1 `Doing::Phases` launch (`128` threads, `smem == 0`),
+        //     preserving warp-cooperative `fold.joined` (never serializing `[4, 1024]` via `alone`
+        //     and never rejecting `[4, 2048]` into 2 launches).
+        for cols_ph in [1024u64, 2048u64] {
+            let mut m_ph = Maker::new(207381 + cols_ph);
+            let px = m_ph.param(Element::F32, &[4, cols_ph]);
+            let row_sums = m_ph.reduce(0, px, &[1], Binary::Add, 0);
+            let total = m_ph.reduce(0, row_sums, &[0], Binary::Add, 0);
+            let ph_prog = m_ph.returns(&[row_sums, total]);
+            let ph_frame = fuse_main_frame(&ph_prog, &b200_target, &[]);
+            assert_eq!(ph_frame.work.len(), 1, "[4, {cols_ph}] -> [] must pack into 1 Phases work item");
+            let Doing::Phases(phases) = &ph_frame.work[0].doing else {
+                panic!("expected Doing::Phases for [4, {cols_ph}] -> [], got {:?}", ph_frame.work[0].doing);
+            };
+            assert_eq!(phases.phases.len(), 2);
+            assert!(
+                !phases.phases[0].parts[0].fold.as_ref().expect("phase 0 fold").joined.is_empty(),
+                "Phase 0 of [4, {cols_ph}] must stay warp-cooperative, not serialized via alone"
+            );
+            let (c_ph, f_ph, w_ph) = both_on(&ph_prog, &mut Random(207383 + cols_ph), B200);
+            assert_eq!(launch_names(&c_ph), vec!["loops"]);
+            assert_eq!(single_launch_abi(&c_ph), (1, [128, 1, 1], 0));
+            near(&f_ph, &w_ph, &c_ph);
+        }
+
+        // (d) Planner/emitter agreement on uncollapsible multi-dim folds and SM89 (`1536` resident
+        //     threads/SM):
+        //     - H100 (`132` SMs) `[160, 128, 64]` reducing `[1, 2]` with per-axis bias `[160, 128]`
+        //       preventing axis collapse has `shared_extent = 128 < 4096` (so emitter would use
+        //       WARP, not BLOCK); planner keeps WARP limits (`4096`) and splits across SMs.
+        //     - SM89 (`58` SMs, `1536` resident threads/SM) uses `parallel.multiprocessors()` (`58`)
+        //       directly rather than `resident / 8` (`43.5`), so `rows = 50` (`44..57`) splits `8192`
+        //       while `rows = 58` keeps 1 unsplit CTA-wide launch (`[58, 1, 1]`, `block=[256,1,1]`).
+        {
+            let h100_target = Target { device: Some(h100), devices: vec![0], ..Target::default() };
+            let mut m_uncoll = Maker::new(207390);
+            let ux = m_uncoll.param(Element::F32, &[160, 128, 64]);
+            let ub = m_uncoll.param(Element::F32, &[160, 128]);
+            let ub_b = m_uncoll.op(0, Op::Broadcast { dims: vec![0, 1] }, &[ub], (Element::F32, &[160, 128, 64]));
+            let uadd = m_uncoll.op(0, Op::Binary(Binary::Add), &[ux, ub_b], (Element::F32, &[160, 128, 64]));
+            let usum = m_uncoll.reduce(0, uadd, &[1, 2], Binary::Add, 0);
+            let c_uncoll = compile(m_uncoll.returns(&[usum]), &Options::default(), &h100_target)
+                .expect("compile uncollapsible [160,128,64]");
+            assert_eq!(
+                launch_names(&c_uncoll).len(),
+                2,
+                "uncollapsible [160,128,64] (shared_extent=128) must split rather than taking CTA unsplit limit"
+            );
+            let mut m_coll = Maker::new(207393);
+            let cx = m_coll.param(Element::F32, &[160, 128, 64]);
+            let csum = m_coll.reduce(0, cx, &[1, 2], Binary::Add, 0);
+            let c_coll = compile(m_coll.returns(&[csum]), &Options::default(), &h100_target)
+                .expect("compile collapsible [160,128,64]");
+            assert_eq!(launch_names(&c_coll), vec!["loops"]);
+            assert_eq!(single_launch_abi(&c_coll), (160, [256, 1, 1], 80));
+
+            let l4_target = Target::cuda_offline("l4:1", &[]).expect("l4:1");
+            let l4_sms = u64::from(l4_target.device.expect("l4 device").sm_count);
+            assert!(l4_sms > 4, "L4 catalog SM count must exceed 4");
+            let below_sms = l4_sms - 4;
+            let mut m_below = Maker::new(207391);
+            let bx = m_below.param(Element::Bf16, &[below_sms, 8192]);
+            let bxf = m_below.op(0, Op::Convert, &[bx], (Element::F32, &[below_sms, 8192]));
+            let bsum = m_below.reduce(0, bxf, &[1], Binary::Add, 0);
+            let c_below = compile(m_below.returns(&[bsum]), &Options::default(), &l4_target)
+                .expect("compile SM89 below-SM 8192");
+            assert_eq!(
+                launch_names(&c_below).len(),
+                2,
+                "SM89 ({l4_sms} SMs, 1536 thr/SM) {below_sms} rows < {l4_sms} SMs must split 8192 instead of using resident/8"
+            );
+
+            let p_at = make_bf16_softmax(207392, l4_sms, 8192, false);
+            let c_at = compile(p_at, &Options::default(), &l4_target).expect("compile SM89 at-SM 8192");
+            assert_eq!(launch_names(&c_at), vec!["loops"]);
+            assert_eq!(single_launch_abi(&c_at), (l4_sms as u32, [256, 1, 1], 80));
+        }
+    }
 }

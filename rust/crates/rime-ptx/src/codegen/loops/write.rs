@@ -41,8 +41,13 @@ struct Shares {
     lanes: u64,
     /// Threads the part takes.
     threads: u64,
-    /// Whether the threads of a warp share each step's fold.
-    warp: bool,
+    /// Cooperative thread group size per row (`1` = independent thread, `WARP` = 32-thread warp,
+    /// `BLOCK` = 256-thread CTA using `block_smem` bytes of dynamic shared memory).
+    group: u64,
+    /// Dynamic shared-memory bytes required by a CTA-wide block fold (`0` unless `group == BLOCK`).
+    block_smem: u64,
+    /// Byte offset of the cross-warp broadcast slots inside `block_smem` (`0` unless `group == BLOCK`).
+    block_bcast_base: u64,
     /// Threads with complete, contiguous loads in the fold's prefetch window.
     streaming: Option<StreamGrid>,
     /// Coalesced 2D tiled shared-memory transpose plan when active for this part.
@@ -148,14 +153,15 @@ fn shared_fold_axis(dims: &[u64]) -> Option<usize> {
     dims.iter().enumerate().max_by_key(|(_, extent)| **extent).map(|(nth, _)| nth)
 }
 
-/// Largest power-of-two lane count `<= width` that keeps all 32 warp lanes active when
-/// `total >= WARP` (e.g. `4` for `D=128` BF16 -> 8B `v2.b32` x 32 lanes, `2` for `D=64` BF16 ->
-/// 4B `b32` x 32 lanes, `8` for `D>=256` BF16 -> 16B `v4.b32` x 32 lanes, `1` for `D=32`).
-const fn warp_balanced_lanes(width: u64, total: u64) -> u64 {
-    if total < WARP || total >= WARP * width {
+/// Largest power-of-two lane count `<= width` that keeps all `group` cooperative threads active
+/// when `total >= group` (e.g. for `group = 32`: `4` at `D=128` BF16 -> 8B `v2.b32`, `2` at `D=64`
+/// BF16 -> 4B `b32`, `8` at `D>=256` BF16 -> 16B `v4.b32`; for `group = 256`: `8` at `D>=2048`
+/// BF16 -> 16B `v4.b32`, `4` at `D>=1024` F32 -> 16B `v4.b32`).
+const fn group_balanced_lanes(width: u64, total: u64, group: u64) -> u64 {
+    if total < group || total >= group.saturating_mul(width) {
         return width;
     }
-    max_pow2_at_most(total / WARP)
+    max_pow2_at_most(total / group)
 }
 
 /// Largest power-of-two aligned vector width `<= min(VECTOR / bytes, cap)` (at least 4 bytes)
@@ -289,9 +295,86 @@ fn column_lanes(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
     select_column_lanes(part, outputs, (axis, extent, 1), (&extents, width), (false, 0))
 }
 
+/// Raw aligned vector width (`1..=16`) along the innermost fold axis across live fold loads,
+/// before cooperative group balancing.
+fn raw_fold_along_width(part: &Part, inputs: &[Buffer]) -> u64 {
+    let Some(fold_spec) = part.fold.as_ref() else {
+        return 1;
+    };
+    let Some(&extent) = fold_spec.dims.last() else {
+        return 1;
+    };
+    let along_fold = part.dims.len() + fold_spec.dims.len() - 1;
+    let extents = part.extents();
+    let reached = part.reached(&fold_spec.next);
+    let raw_needs = needs_of(part, Some(along_fold), Some(0), 1);
+    let live_fold_loads = part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+        Node::Load { input, at } => Some((at, inputs[*input].ty.bytes())),
+        _ => None,
+    });
+    aligned_vector_width(live_fold_loads, std::iter::empty(), (along_fold, extent), (&extents, &raw_needs))
+}
+
+/// Shared-memory scratch `(total_bytes, bcast_base)` needed by a CTA-wide (`BLOCK` = 8-warp)
+/// cooperative fold. Each stage writes up to `max_stage_len` 8-byte per-warp partials in
+/// `[0, bcast_base)` and broadcasts the warp-0 result through the disjoint
+/// `[bcast_base, bcast_base + max_stage_len * 8)` region so consecutive stages stay race-free
+/// with two `bar.sync 0` barriers per stage.
+fn block_fold_smem(part: &Part) -> Option<(u64, u64)> {
+    let fold = part.fold.as_ref()?;
+    if fold.joined.is_empty() || fold.dims.is_empty() {
+        return None;
+    }
+    let stages = fold.stage_ranges().ok()?;
+    let max_stage_len = stages.iter().map(|r| r.len()).max().unwrap_or(0) as u64;
+    if max_stage_len == 0 {
+        return None;
+    }
+    let warps_per_block = super::BLOCK / WARP;
+    let bcast_base = max_stage_len.checked_mul(warps_per_block)?.checked_mul(8)?;
+    let total = bcast_base.checked_add(max_stage_len.checked_mul(8)?)?.checked_next_multiple_of(16)?;
+    Some((total, bcast_base))
+}
+
+/// Selects a CTA-wide (`BLOCK = 256` threads = 8 warps) cooperative fold when `allow_cta` is true
+/// and the fold axis is wide enough that all 256 threads sustain full aligned vector width without
+/// idle warps (`>= BLOCK * raw_width`, e.g. `>= 2048` BF16 / `>= 1024` F32, or `>= 1024` scalar)
+/// while delivering either multi-pass `FoldCache` register reuse, higher SM occupancy, or wide-row
+/// unsplit execution.
+fn plan_block_fold(part: &Part, loops: &Loops, device: Parallelism, allow_cta: bool) -> Option<(u64, u64)> {
+    if !allow_cta || u64::from(device.max_threads_per_block()) < super::BLOCK {
+        return None;
+    }
+    let (smem_bytes, bcast_base) = block_fold_smem(part)?;
+    if smem_bytes > u64::from(device.max_smem_bytes()) / 2 {
+        return None;
+    }
+    let fold = part.fold.as_ref()?;
+    let rows = part.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    if rows == 0 || rows > u64::from(super::CUDA_MAX_GRID_X) || rows.checked_mul(super::BLOCK).is_none() {
+        return None;
+    }
+    let shared_axis = shared_fold_axis(&fold.dims)?;
+    let shared_extent = fold.dims[shared_axis];
+    let fold_elems = fold.dims.iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))?;
+    let min_extent = if shared_axis == fold.dims.len() - 1 {
+        let raw_width = raw_fold_along_width(part, &loops.inputs);
+        if raw_width > 1 { super::BLOCK.saturating_mul(raw_width) } else { super::BLOCK * 4 }
+    } else {
+        super::BLOCK * 4
+    };
+    if shared_extent < min_extent {
+        return None;
+    }
+    let multi_pass = !fold.then.is_empty() || fold.stage_count() > 1;
+    let under_occupied = rows.saturating_mul(WARP) < device.resident;
+    let wide_fold = fold_elems > 4096;
+    (multi_pass || under_occupied || wide_fold).then_some((smem_bytes, bcast_base))
+}
+
 /// Aligned vector width and largest vectorized input byte count along the innermost fold axis
-/// of `part` (after warp balancing and live-load recheck), returning `(1, 0)` when scalar.
-fn fold_along_width(part: &Part, inputs: &[Buffer], warp: bool) -> (u64, u64) {
+/// of `part` (after cooperative group balancing and live-load recheck), returning `(1, 0)` when scalar.
+fn fold_along_width(part: &Part, inputs: &[Buffer], group: Option<u64>) -> (u64, u64) {
     let Some(fold_spec) = part.fold.as_ref() else {
         return (1, 0);
     };
@@ -308,14 +391,11 @@ fn fold_along_width(part: &Part, inputs: &[Buffer], warp: bool) -> (u64, u64) {
             _ => None,
         })
     };
-    let width = aligned_vector_width(
-        live_fold_loads().map(|(at, buf)| (at, buf.ty.bytes())),
-        std::iter::empty(),
-        (along_fold, extent),
-        (&extents, &raw_needs),
-    );
-    let width = if warp && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1) {
-        let balanced = warp_balanced_lanes(width, extent);
+    let width = raw_fold_along_width(part, inputs);
+    let width = if let Some(group) = group
+        && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1)
+    {
+        let balanced = group_balanced_lanes(width, extent, group);
         if extent.is_multiple_of(balanced) { balanced } else { width }
     } else {
         width
@@ -338,12 +418,12 @@ pub(super) fn part_vector_profile(part: &Part, inputs: &[Buffer], outputs: &[Buf
     match &part.fold {
         None => (column_lanes(part, inputs, outputs), 1, 0),
         Some(fold) if !fold.joined.is_empty() => {
-            let (along, _) = fold_along_width(part, inputs, true);
+            let (along, _) = fold_along_width(part, inputs, Some(WARP));
             let shared = shared_fold_axis(&fold.dims).map_or(0, |ax| fold.dims[ax]).min(WARP);
             (1, along, shared)
         }
         Some(_) => {
-            let (along, _) = fold_along_width(part, inputs, false);
+            let (along, _) = fold_along_width(part, inputs, None);
             (column_lanes(part, inputs, outputs), along, 0)
         }
     }
@@ -354,15 +434,17 @@ pub(super) fn part_vector_profile(part: &Part, inputs: &[Buffer], outputs: &[Buf
 /// When `vectorize_non_folding` is false (the whole `Loops` already fits in one
 /// scalar block `<= BLOCK`), non-folding parts stay scalar to preserve full warp
 /// parallelism and avoid sub-warp PTX unrolling.
-fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool, allow_tiled: bool) -> Shares {
-    if allow_tiled && let Some(plan) = transpose::plan(part, loops, device) {
+fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding: bool, allow_cta: bool) -> Shares {
+    if allow_cta && let Some(plan) = transpose::plan(part, loops, device) {
         let threads = plan.total_tiles * super::BLOCK;
         return Shares {
             axis: None,
             folds: false,
             lanes: 1,
             threads,
-            warp: false,
+            group: 1,
+            block_smem: 0,
+            block_bcast_base: 0,
             streaming: None,
             tiled: Some(plan),
         };
@@ -383,11 +465,20 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         });
         whole.map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes())).max().unwrap_or(0)
     };
-    let warp = part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty() && !fold.dims.is_empty());
+    let coop = part.fold.as_ref().is_some_and(|fold| !fold.joined.is_empty() && !fold.dims.is_empty());
+    let (group, block_smem, block_bcast_base) = if coop {
+        if let Some((smem, bcast)) = plan_block_fold(part, loops, device, allow_cta) {
+            (super::BLOCK, smem, bcast)
+        } else {
+            (WARP, 0, 0)
+        }
+    } else {
+        (1, 0, 0)
+    };
     let fold = part.fold.as_ref().and_then(|fold| fold.dims.last()).copied();
     let along_fold = kept + part.fold.as_ref().map_or(0, |fold| fold.dims.len()).saturating_sub(1);
     let outer: u64 = part.dims.iter().rev().skip(1).product();
-    let columns = part.dims.split_last().filter(|_| !warp).and_then(|(&extent, prefix)| {
+    let columns = part.dims.split_last().filter(|_| !coop).and_then(|(&extent, prefix)| {
         let axis = prefix.len();
         let raw_needs = needs_of(part, Some(axis), Some(0), 1);
         let width = column_vector_width(part, (&loops.inputs, &loops.outputs), (axis, extent), (&extents, &raw_needs));
@@ -429,7 +520,7 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
         Some((axis, chosen, largest, None))
     });
     let along_it = fold.and_then(|_| {
-        let (width, whole) = fold_along_width(part, &loops.inputs, warp);
+        let (width, whole) = fold_along_width(part, &loops.inputs, (group > 1).then_some(group));
         (width > 1 && whole >= columns.map_or(0, |(_, _, bytes, _)| bytes)).then_some(width)
     });
     let (axis, lanes, folds, streaming) = if let Some(width) = along_it {
@@ -439,8 +530,18 @@ fn shares(part: &Part, loops: &Loops, device: Parallelism, vectorize_non_folding
     } else {
         (None, 1, false, None)
     };
-    let mut found = Shares { axis, folds, lanes, threads: 0, warp, streaming, tiled: None };
-    found.threads = outer.saturating_mul(found.along(part)).saturating_mul(if warp { WARP } else { 1 });
+    let mut found = Shares {
+        axis,
+        folds,
+        lanes,
+        threads: 0,
+        group,
+        block_smem,
+        block_bcast_base,
+        streaming,
+        tiled: None,
+    };
+    found.threads = outer.saturating_mul(found.along(part)).saturating_mul(group);
     found
 }
 
@@ -450,10 +551,14 @@ const WARP: u64 = 32;
 /// Turns of a loop whose loads a thread puts in flight together, each turn's before it uses any.
 pub(super) const AHEAD: u64 = 4;
 
-/// A part whose threads of a warp share each step's fold.
+/// A part whose cooperative thread group (`WARP` = 32 or `BLOCK` = 256) shares each step's fold.
 struct Warp {
-    /// The register of the thread's number in its warp.
+    /// Register holding this thread's index `0..group` within its cooperative group.
     lane: String,
+    /// Cooperative thread group size (`WARP` = 32 or `BLOCK` = 256).
+    group: u64,
+    /// Broadcast scratch offset in dynamic SMEM (`max_stage_len * 64` when `group == BLOCK`, else `0`).
+    bcast_base: u64,
 }
 
 pub(super) const fn is_half(ty: Ty) -> bool {
@@ -781,18 +886,13 @@ pub(super) struct Body<'a> {
 
 /// `loops` for a target that adds vectors of floats to memory if `sums`.
 /// The step each part of `shares` starts at, aligned to a whole CTA (`BLOCK`) for tiled SMEM
-/// transposes or a warp (`WARP`) for warp-shared folds, and the total steps of all parts.
+/// transposes and CTA-wide block folds or a warp (`WARP`) for warp-shared folds, and the total
+/// steps of all parts.
 fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);
     for part in shares {
-        let align = if part.tiled.is_some() {
-            super::BLOCK
-        } else if part.warp {
-            WARP
-        } else {
-            1
-        };
+        let align = if part.tiled.is_some() { super::BLOCK } else { part.group };
         let start = steps.and_then(|end| if align > 1 { end.checked_next_multiple_of(align) } else { Some(end) });
         starts.push(start.unwrap_or(0));
         steps = start.and_then(|start| start.checked_add(part.threads));
@@ -801,7 +901,7 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     Ok((starts, steps))
 }
 
-fn distribution(loops: &Loops, device: Parallelism, allow_tiled: bool) -> Vec<Shares> {
+fn distribution(loops: &Loops, device: Parallelism, allow_cta: bool) -> Vec<Shares> {
     // Prefer scalar when the entire `Loops` already fits within one block (`<= BLOCK` threads),
     // retaining vector packing whenever scalar threads would exceed one block (including multipart
     // phases that pack into one block and multi-block layout loops below `device.resident`).
@@ -819,12 +919,12 @@ fn distribution(loops: &Loops, device: Parallelism, allow_tiled: bool) -> Vec<Sh
     let mut all: Vec<_> = loops
         .parts
         .iter()
-        .map(|part| shares(part, loops, device, vectorize_non_folding, allow_tiled))
+        .map(|part| shares(part, loops, device, vectorize_non_folding, allow_cta))
         .collect();
-    // If tiling multi-part loops would exceed the CUDA X-grid ceiling, fall back to untiled so
-    // tiling never refuses a launch that standard vectorized loops can emit.
-    if allow_tiled
-        && all.iter().any(|part| part.tiled.is_some())
+    // If whole-CTA tiled transposes or block folds would exceed the CUDA X-grid ceiling, fall back
+    // to non-CTA scheduling so CTA expansion never refuses a launch that standard loops can emit.
+    if allow_cta
+        && all.iter().any(|part| part.tiled.is_some() || part.block_smem > 0)
         && !laid_out(&all)
             .is_ok_and(|(_, steps)| steps.div_ceil(super::BLOCK) <= u64::from(super::CUDA_MAX_GRID_X))
     {
@@ -841,7 +941,7 @@ fn distribution(loops: &Loops, device: Parallelism, allow_tiled: bool) -> Vec<Sh
     }
     for (part, chosen) in loops.parts.iter().zip(&mut all) {
         if let Some(grid) = chosen.streaming && active[&grid] < grid.threads {
-            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding, allow_tiled);
+            *chosen = shares(part, loops, Parallelism { stream: None, ..device }, vectorize_non_folding, allow_cta);
         }
     }
     all
@@ -888,13 +988,13 @@ fn covers_results(loops: &Loops) -> bool {
     true
 }
 
-pub(super) fn steps(loops: &Loops, device: Parallelism) -> Result<u64, LoopsError> {
-    Ok(laid_out(&distribution(loops, device, true))?.1)
+pub(super) fn steps_in(loops: &Loops, device: Parallelism, allow_cta: bool) -> Result<u64, LoopsError> {
+    Ok(laid_out(&distribution(loops, device, allow_cta))?.1)
 }
 
-/// Maximum increment added to a loop counter in one step (`AHEAD * WARP * VECTOR`), reserving
+/// Maximum increment added to a loop counter in one step (`AHEAD * BLOCK * VECTOR`), reserving
 /// headroom below `u32::MAX` so 32-bit counter loops never wrap on their exit add.
-const COUNTER_HEADROOM: u64 = AHEAD * WARP * VECTOR;
+const COUNTER_HEADROOM: u64 = AHEAD * super::BLOCK * VECTOR;
 
 /// Whether any loop counter dimension or post-fold product of `part` requires 64-bit counter math.
 fn part_counters_exceed_u32(part: &Part) -> bool {
@@ -933,7 +1033,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let shares = distribution(loops, device, true);
     let shared_bytes = shares
         .iter()
-        .filter_map(|s| s.tiled.as_ref().map(|plan| plan.smem_bytes))
+        .map(|s| s.tiled.as_ref().map_or(0, |plan| plan.smem_bytes).max(s.block_smem))
         .max()
         .unwrap_or(0);
     let (starts, steps) = laid_out(&shares)?;
@@ -964,7 +1064,7 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     let mut done = 0;
     let mut fold_edges = Vec::new();
     for ((part, shares), first) in loops.parts.iter().zip(&shares).zip(starts) {
-        if (shares.warp || shares.tiled.is_some()) && shares.threads != 0 {
+        if (shares.group > 1 || shares.tiled.is_some()) && shares.threads != 0 {
             fold_edges.extend([first, first + shares.threads - 1]);
         }
         let next = body.out.label();
@@ -1275,10 +1375,11 @@ impl<'a> Body<'a> {
         let along = shares.along(part);
         let mut left = step.to_owned();
         self.warp = None;
-        if shares.warp {
-            let lane = self.index_op("rem", &[step, &WARP.to_string()]);
-            left = self.index_op("div", &[step, &WARP.to_string()]);
-            self.warp = Some(Warp { lane });
+        if shares.group > 1 {
+            let group = shares.group;
+            let lane = self.index_op("rem", &[step, &group.to_string()]);
+            left = self.index_op("div", &[step, &group.to_string()]);
+            self.warp = Some(Warp { lane, group, bcast_base: shares.block_bcast_base });
         }
         for dim in (0..kept).rev() {
             let extent = if dim + 1 == kept { along } else { part.dims[dim] }.to_string();
@@ -1411,6 +1512,13 @@ impl<'a> Body<'a> {
         self.known.pop();
     }
 
+    const fn coop_size(&self) -> u64 {
+        match &self.warp {
+            Some(warp) => warp.group,
+            None => WARP,
+        }
+    }
+
     /// Live 16-bit half-register count occupied by one turn of `load` node `nth` under `needs` and `lanes`.
     fn load_half_regs(&self, nth: usize, needs: &[Needs], lanes: u64) -> u64 {
         let steps = if needs[nth].axis { lanes } else { 1 };
@@ -1453,25 +1561,13 @@ impl<'a> Body<'a> {
             return None;
         }
         let fold_inner = *fold.dims.last()?;
-        let raw_fold_width = || {
-            let reached = part.reached(&fold.next);
-            let raw_needs = needs_of(part, Some(fold_axis), Some(0), 1);
-            aligned_vector_width(
-                part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
-                    Node::Load { input, at } => Some((at, self.loops.inputs[*input].ty.bytes())),
-                    _ => None,
-                }),
-                std::iter::empty(),
-                (fold_axis, fold_inner),
-                (&self.extents, &raw_needs),
-            )
-        };
+        let group = self.coop_size();
         let target_lanes = if has_then {
             then_lanes
         } else if lanes > 1 {
             lanes
         } else if fold_len > 1 {
-            warp_balanced_lanes(raw_fold_width(), extent)
+            group_balanced_lanes(raw_fold_along_width(part, &self.loops.inputs), extent, group)
         } else {
             return None;
         };
@@ -1483,8 +1579,8 @@ impl<'a> Body<'a> {
         } else if fold_len > 1 && target_lanes > lanes && fold_inner.is_multiple_of(target_lanes) {
             // For multi-dim folds (e.g. `[4, 64]`, `[8, 32]`), `fold_along_width` balances against
             // `fold_inner` alone whereas flattened `FoldCache` spreads all `extent` elements across
-            // the warp; upgrade `fold_lanes` when the live fold loads support it.
-            if raw_fold_width() >= target_lanes { target_lanes } else { return None }
+            // the cooperative group; upgrade `fold_lanes` when the live fold loads support it.
+            if raw_fold_along_width(part, &self.loops.inputs) >= target_lanes { target_lanes } else { return None }
         } else {
             return None;
         };
@@ -1495,8 +1591,8 @@ impl<'a> Body<'a> {
             return None;
         }
         let whole = extent / cache_lanes;
-        let full_turns = whole / WARP;
-        let tail_lanes = whole % WARP;
+        let full_turns = whole / group;
+        let tail_lanes = whole % group;
         let total_turns = full_turns + u64::from(tail_lanes > 0);
         let reg_budget = self.fold_reg_budget;
         let mut mutated_in_place = vec![false; self.loops.inputs.len()];
@@ -1827,7 +1923,7 @@ impl<'a> Body<'a> {
         }
         let once = self.out.label();
         let before = self.known.clone();
-        if let Some(Warp { lane }) = &self.warp {
+        if let Some(Warp { lane, .. }) = &self.warp {
             let lane = lane.clone();
             let first = self.out.op(Bank::Pred, if self.wide { "setp.eq.u64" } else { "setp.eq.u32" }, &[&lane, "0"]);
             self.out.put(format!("@!{first} bra {once};"));
@@ -1927,7 +2023,7 @@ impl<'a> Body<'a> {
         let (_, first) = zones(part);
         let all: u64 = then.iter().product();
         let (start, by) = match &self.warp {
-            Some(Warp { lane }) => (lane.clone(), WARP),
+            Some(Warp { lane, group, .. }) => (lane.clone(), *group),
             None => ("0".to_owned(), 1),
         };
         let done = self.out.label();
@@ -1947,8 +2043,8 @@ impl<'a> Body<'a> {
             self.out.put(format!("{scalars}:"));
         }
         let at = self.copy(self.bank(), &start);
-        if self.warp.is_some() && all > 0 && all <= WARP {
-            let past = (all < WARP).then(|| {
+        if self.warp.is_some() && all > 0 && all <= by {
+            let past = (all < by).then(|| {
                 let label = self.out.label();
                 self.leave_unless_below(&at, all, &label);
                 label
@@ -1997,7 +2093,7 @@ impl<'a> Body<'a> {
         let stored = stores.iter().map(|store| (&store.at, self.loops.outputs[store.output].ty.bytes()));
         let width = aligned_vector_width(loads, stored, (axis, extent), (&self.extents, &raw_needs));
         let all: u64 = then.iter().product();
-        let mut lanes = warp_balanced_lanes(width, all);
+        let mut lanes = group_balanced_lanes(width, all, self.coop_size());
         while lanes > 1 {
             if then.len() == 1 || extent.is_multiple_of(lanes) {
                 let vec_needs = needs_of(part, Some(axis), None, lanes);
@@ -2050,6 +2146,7 @@ impl<'a> Body<'a> {
         self.needs = needs_of(part, self.axis, None, lanes);
         // What the fold holds is one for all the steps (`needs_of`), and each store puts a vector at once.
         (self.folds, self.vectors) = (false, true);
+        let group = self.coop_size();
         let all: u64 = then.iter().product();
         let (whole, rest) = (all / lanes, all % lanes);
         let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
@@ -2057,10 +2154,10 @@ impl<'a> Body<'a> {
         let cached = self
             .fold_cache
             .as_ref()
-            .filter(|c| c.stage_idx.is_none() && rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+            .filter(|c| c.stage_idx.is_none() && rest == 0 && whole == c.full_turns * group + c.tail_lanes)
             .map(|c| (c.full_turns, c.tail_lanes, c.preissue_then));
         if let Some((full_turns, tail_lanes, preissue)) = cached {
-            let stride = WARP * lanes;
+            let stride = group * lanes;
             if full_turns == 1 {
                 if let Some(cache) = &mut self.fold_cache {
                     cache.turn = 0;
@@ -2084,8 +2181,8 @@ impl<'a> Body<'a> {
                 self.emit_then_stores(turns, (then, first), &tail_at, lanes);
                 self.out.put(format!("{done_tail}:"));
             }
-        } else if whole > 0 && whole <= WARP {
-            let past = (whole < WARP).then(|| {
+        } else if whole > 0 && whole <= group {
+            let past = (whole < group).then(|| {
                 let label = self.out.label();
                 self.leave_unless_below(&at, whole * lanes, &label);
                 label
@@ -2095,7 +2192,7 @@ impl<'a> Body<'a> {
                 self.out.put(format!("{past}:"));
             }
         } else {
-            let stride = WARP * lanes;
+            let stride = group * lanes;
             if self.loops.in_place.is_empty() {
                 self.then_ahead(turns, (roots, lanes), (then, first), (&at, stride, whole * lanes));
             }
@@ -2431,6 +2528,7 @@ impl<'a> Body<'a> {
             self.held[stage.start + k].clone_from(sum);
         }
         let lane = self.warp.as_ref().map(|warp| warp.lane.clone());
+        let group = self.coop_size();
         if self.folds
             && let Some(lane) = &lane
             && !fold.dims.is_empty()
@@ -2442,13 +2540,13 @@ impl<'a> Body<'a> {
                 .as_ref()
                 .and_then(|c| {
                     let s = c.stage_idx?;
-                    (rest == 0 && whole == c.full_turns * WARP + c.tail_lanes)
+                    (rest == 0 && whole == c.full_turns * group + c.tail_lanes)
                         .then(|| (s, c.records_in_stage(s), c.full_turns, c.tail_lanes, c.preissue_stages[s]))
                 });
             if let Some((stage_idx, recording, full_turns, tail_lanes, preissue)) = cached {
                 let start = self.index_op("mul.lo", &[lane, &lanes.to_string()]);
                 let at = self.copy(self.bank(), &start);
-                let stride = WARP * lanes;
+                let stride = group * lanes;
                 if full_turns == 1 {
                     if let Some(cache) = &mut self.fold_cache {
                         cache.turn = 0;
@@ -2510,7 +2608,7 @@ impl<'a> Body<'a> {
                     let at = self.copy(self.bank(), lane);
                     let past = self.out.label();
                     self.leave_unless_below(&at, *extent, &past);
-                    (at, WARP, Some(past))
+                    (at, group, Some(past))
                 }
                 _ => (self.copy(self.bank(), "0"), 1, None),
             };
@@ -2528,12 +2626,12 @@ impl<'a> Body<'a> {
                 let axis = own + outer.len();
                 match (&lane, shared == Some(outer.len())) {
                     (Some(lane), true) => {
-                        // Each thread takes every 32nd vector, and the first threads an element each of what is left.
+                        // Each thread takes every `group`-th vector, and the first threads an element each of what is left.
                         let at = if by == 1 { lane.clone() } else { self.index_op("mul.lo", &[lane, &by.to_string()]) };
                         let at = self.copy(self.bank(), &at);
                         self.counters[axis].clone_from(&at);
-                        if whole > 0 && whole <= WARP {
-                            let past = (whole < WARP).then(|| {
+                        if whole > 0 && whole <= group {
+                            let past = (whole < group).then(|| {
                                 let label = self.out.label();
                                 self.leave_unless_below(&at, whole * by, &label);
                                 label
@@ -2543,13 +2641,13 @@ impl<'a> Body<'a> {
                                 self.out.put(format!("{past}:"));
                             }
                         } else {
-                            self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (WARP * by, whole * by), steps);
+                            self.turns_ahead(fold, stage.clone(), (banks, sums), (&at, axis), (group * by, whole * by), steps);
                             self.counters[axis].clone_from(&at);
                             let (again, past) = (self.out.label(), self.out.label());
                             self.leave_unless_below(&at, whole * by, &past);
                             self.out.put(format!("{again}:"));
                             self.fold_once(fold, stage.clone(), banks, sums, steps);
-                            self.out.put(format!("add.u{bits} {at}, {at}, {};", WARP * by));
+                            self.out.put(format!("add.u{bits} {at}, {at}, {};", group * by));
                             let more = self.below(&at, whole * by);
                             self.out.put(format!("@{more} bra {again};"));
                             self.out.put(format!("{past}:"));
@@ -2667,10 +2765,17 @@ impl<'a> Body<'a> {
         });
     }
 
-    /// Joins what the threads of the warp have folded in `stage`, each with the one `1 << k` from
-    /// it for each `k` down from 4, so that all of them come to all of it, in `sums`.
-    fn join(&mut self, fold: &'a Fold, stage: std::ops::Range<usize>, banks: &[Bank], sums: &[Vec<String>]) {
-        for apart in [16u32, 8, 4, 2, 1] {
+    /// Butterfly warp-shuffle reduction over `aparts` (`[16, 8, 4, 2, 1]` for a 32-thread warp,
+    /// `[4, 2, 1]` for combining 8 warp partials inside warp 0).
+    fn join_butterfly(
+        &mut self,
+        fold: &'a Fold,
+        stage: std::ops::Range<usize>,
+        banks: &[Bank],
+        sums: &[Vec<String>],
+        aparts: &[u32],
+    ) {
+        for &apart in aparts {
             let mut beside = vec![String::new(); fold.inits.len()];
             for (k, (sum, bank)) in sums.iter().zip(banks).enumerate() {
                 beside[stage.start + k] = self.shuffled(*bank, &sum[0], apart);
@@ -2692,6 +2797,85 @@ impl<'a> Body<'a> {
                 }
             }
             self.known.pop();
+        }
+    }
+
+    fn store_smem(&mut self, bank: Bank, addr: &str, off: i64, reg: &str) {
+        let dst = place(addr, off);
+        match bank {
+            Bank::B64 => self.out.put(format!("st.shared.b64 {dst}, {reg};")),
+            Bank::B32 => self.out.put(format!("st.shared.b32 {dst}, {reg};")),
+            Bank::B16 => self.out.put(format!("st.shared.b16 {dst}, {reg};")),
+            Bank::Pred => {
+                let word = self.out.op(Bank::B32, "selp.b32", &["1", "0", reg]);
+                self.out.put(format!("st.shared.b32 {dst}, {word};"));
+            }
+        }
+    }
+
+    fn load_smem(&mut self, bank: Bank, addr: &str, off: i64) -> String {
+        let src = place(addr, off);
+        match bank {
+            Bank::B64 => self.out.op(Bank::B64, "ld.shared.b64", &[&src]),
+            Bank::B32 => self.out.op(Bank::B32, "ld.shared.b32", &[&src]),
+            Bank::B16 => self.out.op(Bank::B16, "ld.shared.b16", &[&src]),
+            Bank::Pred => {
+                let word = self.out.op(Bank::B32, "ld.shared.b32", &[&src]);
+                self.out.op(Bank::Pred, "setp.ne.u32", &[&word, "0"])
+            }
+        }
+    }
+
+    /// Joins what the threads of the cooperative group (`WARP` or `BLOCK`) have folded in `stage`,
+    /// writing the full reduced result into `sums` on every participating thread.
+    fn join(&mut self, fold: &'a Fold, stage: std::ops::Range<usize>, banks: &[Bank], sums: &[Vec<String>]) {
+        self.join_butterfly(fold, stage.clone(), banks, sums, &[16, 8, 4, 2, 1]);
+        let Some((lane, bcast_base)) = self
+            .warp
+            .as_ref()
+            .and_then(|w| (w.group == super::BLOCK).then(|| (w.lane.clone(), w.bcast_base)))
+        else {
+            return;
+        };
+        // Cross-warp CTA join across 8 warps via disjoint SMEM partial (`[0, bcast_base)`) and
+        // broadcast (`[bcast_base, ...)`) slots separated by two `bar.sync 0` barriers.
+        let lane32 = if self.wide { self.out.op(Bank::B32, "cvt.u32.u64", &[&lane]) } else { lane };
+        let wlane = self.out.op(Bank::B32, "and.b32", &[&lane32, "31"]);
+        let wid = self.out.op(Bank::B32, "shr.u32", &[&lane32, "5"]);
+        let smem_base = self.out.op(Bank::B32, "mov.u32", &[super::sort::SHARED]);
+        let w_slot = self.out.op(Bank::B32, "mad.lo.u32", &[&wid, "8", &smem_base]);
+        let is_wlane0 = self.out.op(Bank::Pred, "setp.eq.u32", &[&wlane, "0"]);
+        let skip_st = self.out.label();
+        self.out.put(format!("@!{is_wlane0} bra {skip_st};"));
+        for (k, (sum, bank)) in sums.iter().zip(banks).enumerate() {
+            self.store_smem(*bank, &w_slot, (k as i64) * 64, &sum[0]);
+        }
+        self.out.put(format!("{skip_st}:"));
+        self.out.put("bar.sync 0;".into());
+
+        let is_warp0 = self.out.op(Bank::Pred, "setp.eq.u32", &[&wid, "0"]);
+        let skip_w0 = self.out.label();
+        self.out.put(format!("@!{is_warp0} bra {skip_w0};"));
+        let clamped = self.out.op(Bank::B32, "and.b32", &[&wlane, "7"]);
+        let r_slot = self.out.op(Bank::B32, "mad.lo.u32", &[&clamped, "8", &smem_base]);
+        let mut w0_sums: Vec<Vec<String>> = Vec::with_capacity(sums.len());
+        for (k, bank) in banks.iter().enumerate() {
+            w0_sums.push(vec![self.load_smem(*bank, &r_slot, (k as i64) * 64)]);
+        }
+        self.join_butterfly(fold, stage.clone(), banks, &w0_sums, &[4, 2, 1]);
+        let skip_bcast = self.out.label();
+        self.out.put(format!("@!{is_wlane0} bra {skip_bcast};"));
+        for (k, (sum, bank)) in w0_sums.iter().zip(banks).enumerate() {
+            self.store_smem(*bank, &smem_base, (bcast_base + (k as u64) * 8) as i64, &sum[0]);
+        }
+        self.out.put(format!("{skip_bcast}:"));
+        self.out.put(format!("{skip_w0}:"));
+        self.out.put("bar.sync 0;".into());
+
+        for (k, (sum, bank)) in sums.iter().zip(banks).enumerate() {
+            let val = self.load_smem(*bank, &smem_base, (bcast_base + (k as u64) * 8) as i64);
+            self.set(*bank, &sum[0], &val);
+            self.held[stage.start + k].clone_from(sum);
         }
     }
 
