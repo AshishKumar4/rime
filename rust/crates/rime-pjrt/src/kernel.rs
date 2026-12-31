@@ -274,7 +274,10 @@ impl TryFrom<EmittedKernel> for Launch {
         for entry in &kernel.module.kernels {
             let body = entry.body.stmts().map_err(Error::internal)?;
             repeatable &= !body.iter().any(|stmt| matches!(stmt, PtxStmt::Op {
-                inst: PtxInst::RedGlobal { op: RedOp::AddF32 | RedOp::AddF64, .. }
+                inst: PtxInst::RedGlobal {
+                    op: RedOp::AddBf16 | RedOp::AddBf16x2 | RedOp::AddF16 | RedOp::AddF16x2 | RedOp::AddF32 | RedOp::AddF64,
+                    ..
+                }
                     | PtxInst::TmaReduceAdd { .. } | PtxInst::AtomGlobalCas { .. },
                 ..
             }));

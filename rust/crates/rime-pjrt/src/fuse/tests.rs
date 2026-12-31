@@ -15510,3 +15510,70 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         near(&got_s, &want_s, &c_s);
     }
 }
+
+/// On Hopper/Blackwell (`sm_90+`), BF16 `Op::Scatter(Add)` stays strictly in native BF16 via
+/// 16-byte `red.global.add.noftz.v4.bf16x2` (1 launch, 0 workspace bytes, 0 F32 widening/narrowing
+/// copies), while Ampere (`sm_80`) continues widening cleanly through F32 atomics.
+#[test]
+fn sm90_plus_bf16_scatter_add_stays_native_without_f32_widening_or_workspace() {
+    let mut m = Maker::new(207519);
+    let rows = 32u64;
+    let cols = 32u64;
+    let updates_n = 48u64;
+    let into = m.param(Element::Bf16, &[rows, cols]);
+    let idx = m.param(Element::S32, &[updates_n, 1]);
+    let upd = m.param(Element::Bf16, &[updates_n, cols]);
+    m.program.functions[0].params[0].alias = Some(0);
+    let scatter_op = Op::Scatter(Scatter {
+        unique: false,
+        to: vec![
+            Along { start: Some(0), at: None, size: 1 },
+            Along { start: None, at: Some(1), size: cols },
+        ],
+        starts: vec![Some(0), None],
+        by: Some(Binary::Add),
+    });
+    let out = m.op(0, scatter_op, &[into, idx, upd], (Element::Bf16, &[rows, cols]));
+    let prog = m.returns(&[out]);
+
+    let b200_t = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let a100 = DeviceTarget {
+        sm_major: 8,
+        sm_minor: 0,
+        arch_suffix: ArchSuffix::Base,
+        smem_per_block_optin: 163 * 1024,
+        ..B200
+    };
+    let a100_t = Target { device: Some(a100), devices: vec![0], ..Target::default() };
+
+    let c_b200 = compile(prog.clone(), &Options::default(), &b200_t).expect("compile B200 BF16 scatter-add");
+    let c_a100 = compile(prog.clone(), &Options::default(), &a100_t).expect("compile A100 BF16 scatter-add");
+    let c_host = compile(prog, &Options::default(), &Target::default()).expect("compile Host BF16 scatter-add");
+
+    assert_eq!(launch_names(&c_b200), vec!["loops"], "B200 BF16 scatter-add must compile to 1 native launch");
+    assert_eq!(c_b200.workspace, 0, "B200 native BF16 scatter-add must use 0 workspace bytes (no F32 widening buffer)");
+    let repeatable_b200 = c_b200
+        .steps
+        .iter()
+        .find_map(|s| match &s.action {
+            Action::Launch(k) if k.name == "loops" => Some(k.launches[0].code.repeatable),
+            _ => None,
+        })
+        .expect("B200 loops launch");
+    assert!(!repeatable_b200, "B200 BF16 red.global.add.noftz must be classified non-repeatable");
+
+    // Dyadic BF16 inputs + colliding and OOB indices verify exact parity on both B200 and A100.
+    let enc_bf16 = |v: f32| -> [u8; 2] { ((v.to_bits() >> 16) as u16).to_le_bytes() };
+    let into_b: Vec<u8> = (0..rows * cols).flat_map(|i| enc_bf16(((i % 5) as f32 - 2.0) * 0.25)).collect();
+    let idx_b: Vec<u8> = (0..updates_n)
+        .flat_map(|i| {
+            let r: i32 = if i % 9 == 0 { -1 } else if i % 11 == 0 { rows as i32 } else { (i % 7) as i32 };
+            r.to_le_bytes()
+        })
+        .collect();
+    let upd_b: Vec<u8> = (0..updates_n * cols).flat_map(|i| enc_bf16(((i % 3) as f32 - 1.0) * 0.25)).collect();
+    let inputs = vec![vec![into_b, idx_b, upd_b]];
+    let want = run(&c_host, &inputs);
+    assert_eq!(run(&c_b200, &inputs), want, "B200 native BF16 scatter-add must match Host");
+    assert_eq!(run(&c_a100, &inputs), want, "A100 widened BF16 scatter-add must match Host");
+}

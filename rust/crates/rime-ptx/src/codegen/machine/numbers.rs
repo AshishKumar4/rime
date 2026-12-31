@@ -1064,7 +1064,16 @@ fn approximation(op: ScalarOp) -> Option<fn([f32; 2]) -> f32> {
 /// What `op` makes of an element of global memory and another.
 pub(crate) const fn reduced(op: RedOp, old: u64, new: u64) -> u64 {
     use semantics::{int_add, int_min_max};
+    const fn add_half_x2(fmt: Format, old: u64, new: u64) -> u64 {
+        let lo = semantics::add(fmt, Rounding::Nearest, old & 0xffff, new & 0xffff) & 0xffff;
+        let hi = semantics::add(fmt, Rounding::Nearest, (old >> 16) & 0xffff, (new >> 16) & 0xffff) & 0xffff;
+        lo | (hi << 16)
+    }
     match op {
+        RedOp::AddBf16 => semantics::add(BF16, Rounding::Nearest, old & 0xffff, new & 0xffff) & 0xffff,
+        RedOp::AddBf16x2 => add_half_x2(BF16, old, new),
+        RedOp::AddF16 => semantics::add(F16, Rounding::Nearest, old & 0xffff, new & 0xffff) & 0xffff,
+        RedOp::AddF16x2 => add_half_x2(F16, old, new),
         // Of numbers too small to be normal it takes and leaves the zero.
         RedOp::AddF32 => {
             let sum = semantics::add(F32, Rounding::Nearest, semantics::flushed(F32, old), semantics::flushed(F32, new));

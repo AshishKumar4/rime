@@ -276,7 +276,11 @@ pub struct Store {
 
 impl Store {
     pub const fn can_combine(op: Binary, ty: Ty, unique: bool) -> bool {
-        if unique { has_binary(op, ty) } else { has_reduction(op, ty) }
+        Self::can_combine_for(op, ty, unique, false)
+    }
+
+    pub const fn can_combine_for(op: Binary, ty: Ty, unique: bool, half_adds: bool) -> bool {
+        if unique { has_binary(op, ty) } else { has_reduction_for(op, ty, half_adds) }
     }
 
     /// An element that always takes the place of what is there.
@@ -352,7 +356,13 @@ pub const fn has_binary(op: Binary, ty: Ty) -> bool {
 
 /// The instruction that combines an element of type `ty` in memory with another by `op` while others do too.
 const fn reduction(op: Binary, ty: Ty) -> Option<RedOp> {
+    reduction_for(op, ty, false)
+}
+
+const fn reduction_for(op: Binary, ty: Ty, half_adds: bool) -> Option<RedOp> {
     Some(match (op, ty) {
+        (Binary::Add, Ty::Bf16) if half_adds => RedOp::AddBf16,
+        (Binary::Add, Ty::F16) if half_adds => RedOp::AddF16,
         (Binary::Add, Ty::F32) => RedOp::AddF32,
         (Binary::Add, Ty::F64) => RedOp::AddF64,
         (Binary::Add, Ty::S32 | Ty::U32) => RedOp::AddU32,
@@ -378,8 +388,12 @@ const fn reduction(op: Binary, ty: Ty) -> Option<RedOp> {
 /// Whether a [`Store`] can combine elements of type `ty` by `op`. A sum of floats takes those too small to be normal for
 /// zero, as the target's instruction does.
 pub const fn has_reduction(op: Binary, ty: Ty) -> bool {
+    has_reduction_for(op, ty, false)
+}
+
+pub const fn has_reduction_for(op: Binary, ty: Ty, half_adds: bool) -> bool {
     // There is no instruction for a product, but one that says whether an element is still what it was made of.
-    reduction(op, ty).is_some() || matches!(op, Binary::Multiply) && ty.bytes() >= 4
+    reduction_for(op, ty, half_adds).is_some() || matches!(op, Binary::Multiply) && ty.bytes() >= 4
 }
 
 /// What counts a counter of a part: see [`Part::zone`].
@@ -547,7 +561,7 @@ impl Part {
     }
 
     /// Checks that every index is inside its buffer, and that a store is of its output's type.
-    fn check(&self, loops: &Loops) -> Result<(), LoopsError> {
+    fn check(&self, loops: &Loops, half_adds: bool) -> Result<(), LoopsError> {
         let (types, extents) = (self.types(&loops.inputs, &loops.scalars)?, self.extents());
         if extents.contains(&0) {
             return malformed("a part takes no steps");
@@ -675,7 +689,7 @@ impl Part {
             if when.is_some_and(|when| types.get(when) != Some(&Ty::Pred)) {
                 return malformed(format!("a part stores {of} where what is no truth is true"));
             }
-            if by.is_some_and(|by| !Store::can_combine(by, buffer.ty, *unique)) {
+            if by.is_some_and(|by| !Store::can_combine_for(by, buffer.ty, *unique, half_adds)) {
                 return malformed(format!("a part combines elements of output {output} by {by:?}, which has no instruction"));
             }
             if (when.is_some() || by.is_some()) && loops.in_place.iter().all(|(own, _)| own != output) {
@@ -908,8 +922,8 @@ impl Loops {
                 if Self::parts_compatible(&self.parts[i], &self.parts[j])
                     && self.part_shareable(&self.parts[j])
                     && self.parts_share_tensor_load(&self.parts[i], &self.parts[j])
-                    && self.parts[i].check(self).is_ok()
-                    && self.parts[j].check(self).is_ok()
+                    && self.parts[i].check(self, true).is_ok()
+                    && self.parts[j].check(self, true).is_ok()
                 {
                     let combined = Part::together(&[&self.parts[i], &self.parts[j]]);
                     let pa = self.simplified_vector_profile(&self.parts[i]);
@@ -1063,6 +1077,10 @@ impl Parallelism {
         self.multiprocessors
     }
 
+    pub const fn reduces_vectors(self) -> bool {
+        self.sums
+    }
+
     pub(super) const fn max_smem_bytes(self) -> u32 {
         self.max_smem_bytes
     }
@@ -1181,7 +1199,7 @@ pub fn emit_with_facts(loops: &Loops, facts: NvidiaTargetFacts) -> Result<Genera
 pub fn emit_planned(
     loops: &Loops, facts: NvidiaTargetFacts, parallel: Parallelism,
 ) -> Result<GeneratedKernel, EmitError<LoopsError>> {
-    check(loops)?;
+    check(loops, parallel.sums)?;
     if loops.inputs.len() + loops.outputs.len() + loops.scalars.len() > MOST_BUFFERS {
         return Err(LoopsError::TooLarge.into());
     }
@@ -1204,9 +1222,9 @@ pub fn emit_planned(
 
 /// Whether each part of `loops` is as it says, and each output it updates in place can be the memory of its input, one
 /// of each.
-fn check(loops: &Loops) -> Result<(), LoopsError> {
+fn check(loops: &Loops, half_adds: bool) -> Result<(), LoopsError> {
     for part in &loops.parts {
-        part.check(loops)?;
+        part.check(loops, half_adds)?;
     }
     if let Some((output, input)) = loops.in_place.iter().find(|(output, input)| !loops.can_update(*output, *input)) {
         return Err(LoopsError::Malformed(format!("output {output} cannot be the memory of input {input}")));
@@ -1374,7 +1392,7 @@ pub fn emit_phases_planned(
                 return malformed("a bound input is an earlier phase's output of its type and size");
             }
         }
-        check(loops)?;
+        check(loops, parallel.sums)?;
         loops.parts.iter_mut().for_each(Part::simplify);
     }
     let [inputs, outputs] = simple.buffers();
