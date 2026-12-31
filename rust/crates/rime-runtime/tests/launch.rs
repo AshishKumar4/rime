@@ -3884,66 +3884,7 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     assert_eq!(out_y.to_host::<u8>(&mut stream).unwrap(), [0x43u8; 16]);
     drop((graph_two, y3));
 
-    // 3. Counted loop (`repeat(3, ...)`) unrolled via `CU_EVENT_RECORD_EXTERNAL` must share ONE
-    //    callback capture per relocation across all 3 unrolled child-graph nodes.
-    let loop_calls = Arc::new(AtomicUsize::new(0));
-    let loop_calls_cb = Arc::clone(&loop_calls);
-    let ev = gpu.context().new_event_with_flags(None).unwrap();
-    let loop_out = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
-    let mut step3 = Step::new();
-    let v_in = step3.argument(BufferDType::U8, &[16]).unwrap();
-    let v_out = step3.tensor(&loop_out);
-    step3
-        .repeat(3, |body| {
-            body.captured_external_call(
-                &[Some(v_in)],
-                &[Some(v_out)],
-                &[],
-                Arc::new(move |ctx| {
-                    loop_calls_cb.fetch_add(1, Ordering::SeqCst);
-                    let src = ctx.inputs[0].expect("loop in");
-                    let dst = ctx.outputs[0].expect("loop out");
-                    // SAFETY: `ev` is retained inside this closure and `ctx.stream` is capturing.
-                    let err = unsafe {
-                        sys::cuEventRecordWithFlags(
-                            ev.cu_event(),
-                            ctx.stream,
-                            sys::CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
-                        )
-                    };
-                    assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
-                    // SAFETY: live 16-byte device buffers on `ctx.stream`.
-                    unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
-                    Ok(())
-                }),
-            )
-        })
-        .unwrap();
-    let mut graph3 = gpu.compile(&mut stream, step3).unwrap();
-    stream.replay_with(&mut graph3, &[&x1], None).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(loop_calls.load(Ordering::SeqCst), 1, "initial bind must capture counted-loop external once");
-    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
-
-    let before_copies = driver.journal().len();
-    stream.replay_with(&mut graph3, &[&x2], None).unwrap();
-    stream.synchronize().unwrap();
-    assert_eq!(
-        loop_calls.load(Ordering::SeqCst),
-        2,
-        "relocation across 3 unrolled loop turns must recapture once, not once per turn"
-    );
-    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
-    let relocated_copies = driver.journal()[before_copies..]
-        .iter()
-        .filter(|line| line.starts_with(&format!("copy {} {} 16", address(&x2), address(&loop_out))))
-        .count();
-    assert_eq!(relocated_copies, 3, "all 3 unrolled child-graph nodes must execute with the relocated address");
-
-    // 4. Same node count & node type (`KERNEL` -> `KERNEL`) with different `CUfunction` is
-    //    detected via `cuGraphKernelNodeGetParams_v2` in `ChildTopology` (with zero eager
-    //    launches during stream capture), rebuilds cleanly to launch `rime_test_fn_b`, and
-    //    launches `rime_test_fn_b` again on an unchanged third replay with zero recapture.
+    // Shared two-function PTX module for counted-loop relocation and CUfunction-mismatch tests.
     const TWO_FUNCS_PTX: &str = "\
         .version 8.0\n\
         .target sm_80\n\
@@ -3966,6 +3907,81 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     // SAFETY: `OwnedFunc` exposes only read-only immutable `CUfunction` access.
     unsafe impl Sync for OwnedFunc {}
     let two_mod = Arc::new(gpu.context().load_module_from_ptx_src(TWO_FUNCS_PTX).unwrap());
+    let fn_a_loop = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_a").unwrap() };
+
+    // 3. Counted loop (`repeat(3, ...)`) unrolled via `CU_EVENT_RECORD_EXTERNAL` must share ONE
+    //    callback capture per relocation across all 3 unrolled child-graph nodes.
+    let loop_calls = Arc::new(AtomicUsize::new(0));
+    let loop_calls_cb = Arc::clone(&loop_calls);
+    let ev = gpu.context().new_event_with_flags(None).unwrap();
+    let loop_out = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+    let mut step3 = Step::new();
+    let v_in = step3.argument(BufferDType::U8, &[16]).unwrap();
+    let v_out = step3.tensor(&loop_out);
+    step3
+        .repeat(3, |body| {
+            body.captured_external_call(
+                &[Some(v_in)],
+                &[Some(v_out)],
+                &[],
+                Arc::new(move |ctx| {
+                    loop_calls_cb.fetch_add(1, Ordering::SeqCst);
+                    let mut src = ctx.inputs[0].expect("loop in");
+                    let dst = ctx.outputs[0].expect("loop out");
+                    // SAFETY: `ev` is retained inside this closure and `ctx.stream` is capturing.
+                    let err = unsafe {
+                        sys::cuEventRecordWithFlags(
+                            ev.cu_event(),
+                            ctx.stream,
+                            sys::CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
+                        )
+                    };
+                    assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+                    let mut params: [*mut c_void; 1] = [(&raw mut src).cast()];
+                    // SAFETY: `fn_a_loop` stays live in this closure and `ctx.stream` is capturing.
+                    unsafe {
+                        sys::cuLaunchKernel(
+                            fn_a_loop.raw(), 1, 1, 1, 1, 1, 1, 0, ctx.stream, params.as_mut_ptr(), std::ptr::null_mut(),
+                        )
+                    }
+                    .result()?;
+                    // SAFETY: live 16-byte device buffers on `ctx.stream`.
+                    unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) }.result()?;
+                    Ok(())
+                }),
+            )
+        })
+        .unwrap();
+    let mut graph3 = gpu.compile(&mut stream, step3).unwrap();
+    stream.replay_with(&mut graph3, &[&x1], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(loop_calls.load(Ordering::SeqCst), 1, "initial bind must capture counted-loop external once");
+    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+
+    let before_loop_k = driver.launches().len();
+    stream.replay_with(&mut graph3, &[&x2], None).unwrap();
+    stream.synchronize().unwrap();
+    assert_eq!(
+        loop_calls.load(Ordering::SeqCst),
+        2,
+        "relocation across 3 unrolled loop turns must recapture once, not once per turn"
+    );
+    assert_eq!(loop_out.to_host::<u8>(&mut stream).unwrap(), [0x32u8; 16]);
+    let relocated_ptrs: Vec<Vec<u64>> = driver.launches()[before_loop_k..]
+        .iter()
+        .filter(|l| l.symbol == "rime_test_fn_a")
+        .map(pointers)
+        .collect();
+    assert_eq!(
+        relocated_ptrs,
+        vec![vec![address(&x2)]; 3],
+        "all 3 unrolled child-graph nodes must execute with the relocated address"
+    );
+
+    // 4. Same node count & node type (`KERNEL` -> `KERNEL`) with different `CUfunction` is
+    //    detected via `cuGraphKernelNodeGetParams_v2` in `ChildTopology` (with zero eager
+    //    launches during stream capture), rebuilds cleanly to launch `rime_test_fn_b`, and
+    //    launches `rime_test_fn_b` again on an unchanged third replay with zero recapture.
     let fn_a = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_a").unwrap() };
     let fn_b = OwnedFunc { _module: Arc::clone(&two_mod), func: two_mod.load_function("rime_test_fn_b").unwrap() };
     let x2_addr = address(&x2);

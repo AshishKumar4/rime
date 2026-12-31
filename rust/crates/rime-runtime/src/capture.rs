@@ -110,7 +110,7 @@ unsafe fn capture(
 /// Complete structural fingerprint of a captured child graph (including nested child graphs):
 /// ordered per-node `(depth, graph_ord, CUgraphNodeType, kernel CUfunction)` entries and canonical
 /// dependency edges `(depth, graph_ord, from_idx, to_idx, from_port, to_port, edge_type)`.
-#[derive(Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ChildTopology {
     nodes: Vec<(u32, usize, sys::CUgraphNodeType, usize)>,
     edges: Vec<(u32, usize, usize, usize, u8, u8, u8)>,
@@ -334,12 +334,10 @@ mod tests {
 
     use super::Captured;
     use crate::Gpu;
-    use crate::work::{add_node_with_edges, default_edge, programmatic_edge};
+    use crate::work::{add_node_with_edges, default_edge, programmatic_edge, zeroed_node};
 
     fn make_empty_node(graph: sys::CUgraph) -> sys::CUgraphNode {
-        // SAFETY: zero-initialized `CUgraphNodeParams` with `CU_GRAPH_NODE_TYPE_EMPTY` is valid.
-        let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
-        params.type_ = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EMPTY;
+        let mut params = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_EMPTY);
         // SAFETY: `graph` is live and `params` is a valid empty-node descriptor.
         unsafe { add_node_with_edges(graph, &[], None, &mut params) }.unwrap()
     }
@@ -350,9 +348,7 @@ mod tests {
         waits: &[sys::CUgraphNode],
         edges: Option<&[sys::CUgraphEdgeData]>,
     ) -> sys::CUgraphNode {
-        // SAFETY: zero-initialized `CUgraphNodeParams` populated below for a 0-param kernel.
-        let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
-        params.type_ = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL;
+        let mut params = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_KERNEL);
         params.__bindgen_anon_1.kernel = sys::CUDA_KERNEL_NODE_PARAMS_v3 {
             func,
             gridDimX: 1,
@@ -372,9 +368,7 @@ mod tests {
     }
 
     fn make_child_node(parent: sys::CUgraph, child: sys::CUgraph) -> sys::CUgraphNode {
-        // SAFETY: zero-initialized `CUgraphNodeParams` populated for `CU_GRAPH_NODE_TYPE_GRAPH`.
-        let mut params: sys::CUgraphNodeParams = unsafe { std::mem::zeroed() };
-        params.type_ = sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH;
+        let mut params = zeroed_node(sys::CUgraphNodeType_enum_CU_GRAPH_NODE_TYPE_GRAPH);
         #[repr(C)]
         struct ChildParams {
             graph: sys::CUgraph,
