@@ -1322,21 +1322,30 @@ pub fn lower_tiled_tpu_schedule(
             .saturating_add(ring.bytes_per_stage.saturating_mul(u64::from(ring.stages)));
     }
 
-    // Allocate one scratch VMEM tile param for each `DrainMode::ReduceAdd` op targeting HBM.
-    let mut radd_scratches: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    // Allocate one scratch VMEM tile param for each `DrainMode::ReduceAdd` op targeting HBM,
+    // squeezed to `src`'s rank when `dst` carries unit batch/expert dims (`[1, M, N]` -> `[M, N]`).
+    let mut radd_scratches: BTreeMap<usize, (String, String, Vec<u64>)> = BTreeMap::new();
     for (&op_idx, att) in &prog.op_attachments {
         if *att == TileOpAttachment::Drain(DrainMode::ReduceAdd)
-            && let Some(ScheduleOp::AsyncCopy { dst, .. }) = schedule.ops.get(op_idx)
+            && let Some(ScheduleOp::AsyncCopy { src, dst, .. }) = schedule.ops.get(op_idx)
         {
+            let sv = view_by_id[src];
             let dv = view_by_id[dst];
+            let scratch_shape = if sv.shape != dv.shape && dv.rank() > sv.rank() && is_unit_squeeze(&dv.shape, &sv.shape) {
+                sv.shape.clone()
+            } else {
+                dv.shape.clone()
+            };
             let ssa = format!("%radd_{op_idx}");
-            let ty = format_tpu_memref_shape(&dv.shape, dv.dtype, MemorySpace::Vmem, None)
+            let ty = format_tpu_memref_shape(&scratch_shape, dv.dtype, MemorySpace::Vmem, None)
                 .map_err(TpuLowerError::Lower)?;
             let mut scratch_view = dv.clone();
+            scratch_view.shape = scratch_shape.clone();
+            scratch_view.major_to_minor = (0..scratch_shape.len() as u32).collect();
             scratch_view.space = MemorySpace::Vmem;
             let tl = derive_tpu_tile_layout(&scratch_view, caps).map_err(TpuLowerError::Lower)?;
             total_tiled_vmem = total_tiled_vmem.saturating_add(tl.vmem_bytes);
-            radd_scratches.insert(op_idx, (ssa, ty));
+            radd_scratches.insert(op_idx, (ssa, ty, scratch_shape));
         }
     }
 
@@ -1437,7 +1446,7 @@ pub fn lower_tiled_tpu_schedule(
         fn_params.push(format!("{ssa}: {ty}"));
         scratch_operands += 1;
     }
-    for (ssa, ty) in radd_scratches.values() {
+    for (ssa, ty, _) in radd_scratches.values() {
         fn_params.push(format!("{ssa}: {ty}"));
         scratch_operands += 1;
     }
@@ -1494,13 +1503,13 @@ pub fn lower_tiled_tpu_schedule(
     // shape in tile-sized steps before the grid loops so both grid-indexed split-K and loop-indexed
     // reductions (e.g. FlashAttention backward `dK`/`dV`) never read stale HBM contents.
     let mut zeroed_views = BTreeSet::new();
-    for (&op_idx, (radd_ssa, radd_ty)) in &radd_scratches {
+    for (&op_idx, (radd_ssa, radd_ty, radd_shape)) in &radd_scratches {
         if let Some(ScheduleOp::AsyncCopy { dst, .. }) = schedule.ops.get(op_idx)
             && zeroed_views.insert(*dst)
         {
             let dv = view_by_id[dst];
-            let vty = format_mlir_vector(&dv.shape, dv.dtype);
-            let idxs = repeated_tokens("%c0", dv.rank());
+            let vty = format_mlir_vector(radd_shape, dv.dtype);
+            let idxs = repeated_tokens("%c0", radd_shape.len());
             let zv = next_ssa("radd_z");
             let _ = writeln!(out, "    {zv} = arith.constant dense<0.0> : {vty}");
             let _ = writeln!(out, "    vector.store {zv}, {radd_ssa}[{idxs}] : {radd_ty}, {vty}");
@@ -1530,7 +1539,7 @@ pub fn lower_tiled_tpu_schedule(
             }
             let zi = "    ".to_string() + &"  ".repeat(z_depth);
             let (base_ssa, base_ty) = &view_ssa[dst];
-            let (z_dst_ssa, z_dst_ty) = if gshape != dv.shape.as_slice() {
+            let (mut z_dst_ssa, mut z_dst_ty) = if gshape != dv.shape.as_slice() {
                 let tile_hbm_ty = format_tpu_memref(dv, None).map_err(TpuLowerError::Lower)?;
                 let sl = next_ssa("zhbm");
                 let _ = writeln!(
@@ -1542,6 +1551,14 @@ pub fn lower_tiled_tpu_schedule(
             } else {
                 (base_ssa.clone(), base_ty.clone())
             };
+            if radd_shape.as_slice() != dv.shape.as_slice() {
+                let sq_ty = format_tpu_memref_shape(radd_shape, dv.dtype, dv.space, None)
+                    .map_err(TpuLowerError::Lower)?;
+                let sq = next_ssa("zhsq");
+                let _ = writeln!(out, "{zi}{sq} = tpu.memref_squeeze {z_dst_ssa} : {z_dst_ty} -> {sq_ty}");
+                z_dst_ssa = sq;
+                z_dst_ty = sq_ty;
+            }
             let z_sem = next_ssa("zsem");
             let _ = writeln!(out, "{zi}{z_sem} = tpu.sem_alloc : {DMA_SEM_TY}");
             let _ = writeln!(
@@ -1770,11 +1787,11 @@ pub fn lower_tiled_tpu_schedule(
                         dst_ty = sq_ty;
                     }
                     consumer_ring_slice.remove(dst);
-                    if let Some((radd_ssa, radd_ty)) = radd_scratches.get(&op_idx) {
+                    if let Some((radd_ssa, radd_ty, radd_shape)) = radd_scratches.get(&op_idx) {
                         let sem_r = next_ssa("dma_sem");
                         let sem_w = next_ssa("dma_sem");
-                        let vty = format_mlir_vector(&dv.shape, dv.dtype);
-                        let idxs = repeated_tokens("%c0", dv.rank());
+                        let vty = format_mlir_vector(radd_shape, dv.dtype);
+                        let idxs = repeated_tokens("%c0", radd_shape.len());
                         let v_cur = next_ssa("rcur");
                         let v_inc = next_ssa("rinc");
                         let v_sum = next_ssa("rsum");
@@ -2869,6 +2886,13 @@ mod tests {
             true,
         )
         .expect("build_tiled_grouped_gemm_program valid");
+        let mut moe_gmm_radd = moe_gmm.clone();
+        let last_op = moe_gmm_radd.schedule.ops.len() - 1;
+        moe_gmm_radd.op_attachments.insert(last_op, TileOpAttachment::Drain(DrainMode::ReduceAdd));
+        let gm_radd_art = MosaicTpuLowerer
+            .lower_tiled(&moe_gmm_radd, &TargetSm::TpuV6e)
+            .expect("3D->2D squeezed ReduceAdd Grouped GEMM lowers cleanly on TPU");
+        assert_eq!(gm_radd_art.block_spec.grid, [2, 2, 4]);
         let moe_gmm_irr = rime_schedule::tile_graph::build_tiled_grouped_gemm_program(
             "tpu_tiled_grouped_gemm_irregular",
             (4, 200, 256, 256),

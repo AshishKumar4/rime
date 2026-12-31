@@ -1131,69 +1131,75 @@ pub fn lower_tiled_schedule(
         });
     }
 
-    // Compute 16B-aligned physical per-view ring stage layouts shared identically by producer
-    // `AsyncCopy` writes and consumer `RingAcquire` bindings, so odd `bytes_per_stage` or sub-4B
-    // prefix views (e.g. `Bool[1]` before `BF16[16, 16]`) never misalign downstream loads or MMA.
+    // Derive one stable, fill-order-independent 16B-aligned physical layout per `(ring, slot)`
+    // across all fills reaching any consumer (sorted by `BufferId`), so reversed-order loop
+    // refills (`[Bool1, A512]` in prefill vs `[A512, Bool1]` in loop refill) always map each view
+    // to the exact same aligned physical offset for both producer `AsyncCopy` and consumer
+    // `RingAcquire`.
+    let mut slot_views: BTreeMap<(u32, u32), BTreeSet<BufferId>> = BTreeMap::new();
+    for op in &schedule.ops {
+        if let ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, .. } = op {
+            slot_views.entry((*rid, *slot)).or_default().insert(*dst);
+        }
+    }
     let mut ring_phys_stage_bytes: BTreeMap<u32, u64> = schedule
         .rings
         .iter()
         .map(|r| (r.id, r.bytes_per_stage.next_multiple_of(16)))
         .collect();
-    let mut cur_slot_cursor: BTreeMap<(u32, u32), u64> = BTreeMap::new();
-    let mut cur_slot_view_phys: BTreeMap<(u32, u32), BTreeMap<BufferId, u32>> = BTreeMap::new();
-    let mut ready_slot_phys: BTreeMap<(u32, u32), BTreeMap<BufferId, u32>> = BTreeMap::new();
+    let mut slot_view_phys: BTreeMap<(u32, u32), BTreeMap<BufferId, u32>> = BTreeMap::new();
+    for ((rid, slot), vids) in &slot_views {
+        let mut cursor = 0u64;
+        let mut vmap = BTreeMap::new();
+        for &vid in vids {
+            let aligned = cursor.next_multiple_of(16);
+            let end = aligned.checked_add(view_by_id[&vid].bytes()).ok_or_else(|| {
+                ScheduleLowerError::SmemOverflow {
+                    needed: u64::MAX,
+                    limit: caps.max_smem_bytes,
+                }
+            })?;
+            let base32 = u32::try_from(aligned).map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: aligned,
+                limit: caps.max_smem_bytes,
+            })?;
+            vmap.insert(vid, base32);
+            cursor = end;
+        }
+        let stage_need = cursor.next_multiple_of(16);
+        let max_s = ring_phys_stage_bytes.entry(*rid).or_insert(0);
+        *max_s = (*max_s).max(stage_need);
+        slot_view_phys.insert((*rid, *slot), vmap);
+    }
     let mut ring_copy_phys_view_base: BTreeMap<usize, u32> = BTreeMap::new();
     let mut consumer_ring_phys_bindings: BTreeMap<usize, BTreeMap<BufferId, u32>> = BTreeMap::new();
     for (op_idx, op) in schedule.ops.iter().enumerate() {
         match op {
-            ScheduleOp::RingAcquire { ring, slot, for_producer: true, .. } => {
-                ready_slot_phys.remove(&(*ring, *slot));
-                cur_slot_cursor.insert((*ring, *slot), 0);
-                cur_slot_view_phys.insert((*ring, *slot), BTreeMap::new());
-            }
             ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, .. } => {
-                let vmap = cur_slot_view_phys.entry((*rid, *slot)).or_default();
-                let phys_base = if let Some(&existing) = vmap.get(dst) {
-                    existing
-                } else {
-                    let cur = cur_slot_cursor.entry((*rid, *slot)).or_insert(0);
-                    let aligned = cur.next_multiple_of(16);
-                    let end = aligned.checked_add(view_by_id[dst].bytes()).ok_or_else(|| {
-                        ScheduleLowerError::SmemOverflow {
-                            needed: u64::MAX,
-                            limit: caps.max_smem_bytes,
-                        }
+                let phys_base = slot_view_phys
+                    .get(&(*rid, *slot))
+                    .and_then(|m| m.get(dst).copied())
+                    .ok_or_else(|| {
+                        ScheduleLowerError::Emit(format!(
+                            "missing stable physical ring offset for copy op {op_idx} view {dst} in ring {rid} slot {slot}"
+                        ))
                     })?;
-                    *cur = end;
-                    let base32 = u32::try_from(aligned).map_err(|_| {
-                        ScheduleLowerError::SmemOverflow {
-                            needed: aligned,
-                            limit: caps.max_smem_bytes,
-                        }
-                    })?;
-                    vmap.insert(*dst, base32);
-                    let stage_need = end.next_multiple_of(16);
-                    let max_s = ring_phys_stage_bytes.entry(*rid).or_insert(0);
-                    *max_s = (*max_s).max(stage_need);
-                    base32
-                };
                 ring_copy_phys_view_base.insert(op_idx, phys_base);
-            }
-            ScheduleOp::RingRelease { ring, slot, for_producer: true, .. } => {
-                if let Some(vmap) = cur_slot_view_phys.remove(&(*ring, *slot))
-                    && !vmap.is_empty()
-                {
-                    ready_slot_phys.insert((*ring, *slot), vmap);
-                }
             }
             ScheduleOp::RingAcquire { ring, slot, for_producer: false, .. } => {
                 if let Some(logical_bound) = access_plan.consumer_ring_bindings.get(&op_idx) {
-                    let phys_map = ready_slot_phys.get(&(*ring, *slot));
+                    let phys_map = slot_view_phys.get(&(*ring, *slot)).ok_or_else(|| {
+                        ScheduleLowerError::Emit(format!(
+                            "missing physical ring layout for consumer acquire op {op_idx} ring {ring} slot {slot}"
+                        ))
+                    })?;
                     let mut bound = BTreeMap::new();
-                    for (&vid, &logical_off) in logical_bound {
-                        let off32 = phys_map
-                            .and_then(|m| m.get(&vid).copied())
-                            .unwrap_or(logical_off as u32);
+                    for &vid in logical_bound.keys() {
+                        let off32 = phys_map.get(&vid).copied().ok_or_else(|| {
+                            ScheduleLowerError::Emit(format!(
+                                "consumer acquire op {op_idx} references unstaged view {vid} in ring {ring} slot {slot}"
+                            ))
+                        })?;
                         bound.insert(vid, off32);
                     }
                     consumer_ring_phys_bindings.insert(op_idx, bound);
@@ -6311,6 +6317,9 @@ mod tests {
                         ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 512, masked_drain: false },
                         ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 1, bytes: 512, role: 0, multicast_mask: 0 },
                         ScheduleOp::RingRelease { ring: 0, slot: 1, for_producer: true, role: 0 },
+                        ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
+                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
                         ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 },
                         ScheduleOp::RingAcquire { ring: 0, slot: 1, phase: 0, for_producer: false, role: 0 },
                         ScheduleOp::Product { lhs: 4, rhs: 5, acc: 3, m: 16, n: 8, k: 16, cta_group: 1, role: 0 },
@@ -6334,35 +6343,43 @@ mod tests {
                 }
             }
 
+            let pfx1_views = vec![
+                TensorView::row_major(0, ScalarDType::Bool, vec![1], &["f"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![16, 16], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::Bf16, vec![16, 8], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(3, ScalarDType::Bool, vec![1], &["f"], MemorySpace::Gmem, true),
+                TensorView::row_major(4, ScalarDType::F32, vec![16, 8], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(5, ScalarDType::Bool, vec![1], &["f"], MemorySpace::Smem, false),
+                TensorView::row_major(6, ScalarDType::Bf16, vec![16, 16], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(7, ScalarDType::Bf16, vec![16, 8], &["k", "n"], MemorySpace::Smem, false),
+            ];
+            let pfx1_prefill = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 2, dst: 7, ring: None, slot: 0, bytes: 16 * 8 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 1, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 512, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 1, dst: 6, ring: Some(0), slot: 0, bytes: 512, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+            ];
+            let consume_slot0 = |phase: u8| {
+                [
+                    ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase },
+                    ScheduleOp::RingAcquire { ring: 0, slot: 0, phase, for_producer: false, role: 0 },
+                    ScheduleOp::AsyncCopy { src: 5, dst: 3, ring: None, slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
+                    ScheduleOp::Product { lhs: 6, rhs: 7, acc: 4, m: 16, n: 8, k: 16, cta_group: 1, role: 0 },
+                    ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
+                ]
+            };
+            let mut pfx1_ops = pfx1_prefill.clone();
+            pfx1_ops.extend(consume_slot0(0));
             let pfx1_prog = attach_ring(
                 KernelSchedule::uniform_single_role(
                     "sched_tc_mma_1byte_prefix_slot0", KernelFamily::Gemm, LaunchVariant::Main, [1, 1, 1], 32,
-                    vec![
-                        TensorView::row_major(0, ScalarDType::Bool, vec![1], &["f"], MemorySpace::Gmem, false),
-                        TensorView::row_major(1, ScalarDType::Bf16, vec![16, 16], &["m", "k"], MemorySpace::Gmem, false),
-                        TensorView::row_major(2, ScalarDType::Bf16, vec![16, 8], &["k", "n"], MemorySpace::Gmem, false),
-                        TensorView::row_major(3, ScalarDType::Bool, vec![1], &["f"], MemorySpace::Gmem, true),
-                        TensorView::row_major(4, ScalarDType::F32, vec![16, 8], &["m", "n"], MemorySpace::Gmem, true),
-                        TensorView::row_major(5, ScalarDType::Bool, vec![1], &["f"], MemorySpace::Smem, false),
-                        TensorView::row_major(6, ScalarDType::Bf16, vec![16, 16], &["m", "k"], MemorySpace::Smem, false),
-                        TensorView::row_major(7, ScalarDType::Bf16, vec![16, 8], &["k", "n"], MemorySpace::Smem, false),
-                    ],
-                    vec![
-                        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-                        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-                        ScheduleOp::AsyncCopy { src: 2, dst: 7, ring: None, slot: 0, bytes: 16 * 8 * 2, role: 0, multicast_mask: 0 },
-                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
-                        ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 1, masked_drain: false },
-                        ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
-                        ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 512, masked_drain: false },
-                        ScheduleOp::AsyncCopy { src: 1, dst: 6, ring: Some(0), slot: 0, bytes: 512, role: 0, multicast_mask: 0 },
-                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-                        ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
-                        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
-                        ScheduleOp::AsyncCopy { src: 5, dst: 3, ring: None, slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
-                        ScheduleOp::Product { lhs: 6, rhs: 7, acc: 4, m: 16, n: 8, k: 16, cta_group: 1, role: 0 },
-                        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
-                    ],
+                    pfx1_views.clone(),
+                    pfx1_ops,
                 ),
                 1, 2,
             );
@@ -6372,6 +6389,50 @@ mod tests {
             );
             assert_eq!(out_p1.buffers[3], vec![1u8], "1B prefix Bool[1] must round-trip intact");
             assert_eq!(read_f32s(&out_p1.buffers[4]), got_ob, "1B-prefix BF16 MMA must match slot-1 MMA exactly");
+
+            // (c) Reversed-order loop refill witness: prefill 513B slot 0 as `[Bool1, A512]`,
+            //     then `Loop(2)` consume/release and refill in REVERSED order `[A512, Bool1]`,
+            //     then post-loop drain. Both fill orders must share one stable physical layout!
+            let mut lrf_ops = pfx1_prefill;
+            lrf_ops.push(ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 });
+            lrf_ops.extend(consume_slot0(0));
+            lrf_ops.extend([
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 1, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 512, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 1, dst: 6, ring: Some(0), slot: 0, bytes: 512, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 1, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: Some(0), slot: 0, bytes: 1, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
+            ]);
+            lrf_ops.extend(consume_slot0(1));
+            let loop_rev_fill = attach_ring(
+                KernelSchedule::uniform_single_role(
+                    "sched_tc_mma_loop_rev_fill_order", KernelFamily::Gemm, LaunchVariant::Main, [1, 1, 1], 32,
+                    pfx1_views,
+                    lrf_ops,
+                ),
+                1, 2,
+            );
+            let out_lrf = exec_tiled(
+                &loop_rev_fill,
+                vec![vec![1u8], bf16_bytes(&a1_ob), bf16_bytes(&b_ob), vec![0u8; 1], vec![0u8; 16 * 8 * 4]],
+            );
+            assert_eq!(out_lrf.buffers[3], vec![1u8], "reversed loop refill Bool[1] must round-trip intact");
+            assert_eq!(read_f32s(&out_lrf.buffers[4]), got_ob, "reversed loop refill BF16 MMA must stay exact across iterations");
+
+            // Negative backedge witness: loop refill omitting view 5 (`Bool1`) must fail `RingSlotConflict`.
+            let mut bad_backedge = loop_rev_fill.clone();
+            bad_backedge.schedule.barriers[0].expected_arrivals = 1;
+            bad_backedge.schedule.ops.remove(19);
+            bad_backedge.schedule.ops.remove(18);
+            bad_backedge.schedule.ops.remove(4);
+            bad_backedge.schedule.ops.insert(4, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 513, masked_drain: false });
+            bad_backedge.schedule.ops.remove(6);
+            assert!(matches!(
+                NvidiaPtxLowerer.lower_tiled(&bad_backedge, &TargetSm::Sm103a),
+                Err(ScheduleLowerError::OpContract(ScheduleContractError::RingSlotConflict { ring: 0, slot: 0, .. }))
+            ));
         }
 
         // F16 `transpose_lhs=true` (`A^T @ B`, 16x8x16, 32 threads) exercising BOTH `.f16.f16`

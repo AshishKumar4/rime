@@ -972,6 +972,13 @@ pub fn validate_schedule_op_contracts_with_attachments(
         std::collections::BTreeMap::new();
     let mut flushed_ring_slots: std::collections::BTreeSet<(RingId, u32)> =
         std::collections::BTreeSet::new();
+    struct LoopRingFrame {
+        trips: u64,
+        filled_slots: std::collections::BTreeSet<(RingId, u32)>,
+        carried_consumed:
+            std::collections::BTreeMap<(RingId, u32), std::collections::BTreeSet<BufferId>>,
+    }
+    let mut loop_ring_stack: Vec<LoopRingFrame> = Vec::new();
     let mut hb = InterRoleHb::new(&schedule.roles);
 
     let check_readable = |init: &std::collections::BTreeSet<BufferId>,
@@ -1006,7 +1013,34 @@ pub fn validate_schedule_op_contracts_with_attachments(
             ScheduleOp::BarrierInit { .. } | ScheduleOp::RematBarrier { .. } => {
                 hb.sync_all(epoch);
             }
-            ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. } => {}
+            ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                loop_ring_stack.push(LoopRingFrame {
+                    trips: *trip_count_hint,
+                    filled_slots: std::collections::BTreeSet::new(),
+                    carried_consumed: std::collections::BTreeMap::new(),
+                });
+            }
+            ScheduleOp::LoopEnd { .. } => {
+                if let Some(frame) = loop_ring_stack.pop()
+                    && frame.trips >= 2
+                {
+                    for ((ring, slot), expected_views) in frame.carried_consumed {
+                        let actual_views: std::collections::BTreeSet<BufferId> = ready_slots
+                            .get(&(ring, slot))
+                            .map(|m| m.keys().copied().collect())
+                            .unwrap_or_default();
+                        if actual_views != expected_views {
+                            return Err(ScheduleContractError::RingSlotConflict {
+                                ring,
+                                slot,
+                                detail: format!(
+                                    "loop backedge refills ring slot with views {actual_views:?}, expected {expected_views:?}"
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
             ScheduleOp::BarrierArrive { barrier, slot, .. } => {
                 if let Some(&rid) = ring_by_full_bar.get(barrier) {
                     let e = pending_ring_full.entry((*barrier, *slot)).or_insert((rid, 0, role));
@@ -1035,12 +1069,24 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     });
                 }
                 if *for_producer {
+                    for frame in &mut loop_ring_stack {
+                        frame.filled_slots.insert((*ring, *slot));
+                    }
                     ready_slots.remove(&(*ring, *slot));
                     flushed_ring_slots.remove(&(*ring, *slot));
                     ring_fills.insert((*ring, *slot), RingSlotFill::default());
                 } else {
                     hb.acquire_ring(*ring, *slot, role);
                     if let Some(bound) = ready_slots.get(&(*ring, *slot)) {
+                        for frame in &mut loop_ring_stack {
+                            if !frame.filled_slots.contains(&(*ring, *slot)) {
+                                frame
+                                    .carried_consumed
+                                    .entry((*ring, *slot))
+                                    .or_default()
+                                    .extend(bound.keys().copied());
+                            }
+                        }
                         for (&vid, &off) in bound {
                             if let Some(&(existing_ring, existing_slot, _, _)) = consumer_active.get(&vid)
                                 && (existing_ring, existing_slot) != (*ring, *slot)

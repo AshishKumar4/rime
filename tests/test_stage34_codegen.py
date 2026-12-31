@@ -1878,11 +1878,34 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
         },
     }
 
+    # Also verify squeezed 3D->2D HBM DrainMode::ReduceAdd (2D VMEM [128,128] -> 3D HBM [4,256,256])
+    # parses & verifies cleanly under OpenXLA Mosaic TPU MLIR!
+    tiled_3d_radd = {
+        **tiled_gemm_splitk,
+        "name": "tpu_tiled_3d_squeezed_radd",
+        "grid": [2, 2, 4],
+        "views": [
+            _view(0, "bf16", [1, 128, 128], ["e", "m", "k"], "gmem"),
+            _view(1, "bf16", [1, 128, 128], ["e", "k", "n"], "gmem"),
+            _view(2, "f32", [1, 128, 128], ["e", "m", "n"], "gmem", True),
+            _view(3, "bf16", [128, 128], ["m", "k"], "vmem"),
+            _view(4, "bf16", [128, 128], ["k", "n"], "vmem"),
+            _view(5, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(6, "f32", [128, 128], ["m", "n"], "vmem"),
+            _view(7, "f32", [128, 128], ["m", "n"], "vmem"),
+        ],
+        "tile_maps": [
+            {"view_id": 0, "global_shape": [4, 256, 256], "mappings": [{"axis": 0, "source": "grid_z", "step": 1}, {"axis": 1, "source": "grid_x", "step": 128}, {"axis": 2, "source": "loop", "depth": 0, "step": 128}]},
+            {"view_id": 1, "global_shape": [4, 256, 256], "mappings": [{"axis": 0, "source": "grid_z", "step": 1}, {"axis": 1, "source": "loop", "depth": 0, "step": 128}, {"axis": 2, "source": "grid_y", "step": 128}]},
+            {"view_id": 2, "global_shape": [4, 256, 256], "mappings": [{"axis": 0, "source": "grid_z", "step": 1}, {"axis": 1, "source": "grid_x", "step": 128}, {"axis": 2, "source": "grid_y", "step": 128}]},
+        ],
+    }
+
     with jax_mlir.make_ir_context() as ctx:
         tpu.register_dialect(ctx)
         ctx.load_all_available_dialects()
         for sku, want_mxu in [("v5e", (128, 128)), ("v5p", (128, 128)), ("v6e", (256, 256)), ("tpu7x", (256, 256))]:
-            for sched in (ring_gemm, sync_reduce_ew, tiled_gemm_splitk, tiled_flash_attn):
+            for sched in (ring_gemm, sync_reduce_ew, tiled_gemm_splitk, tiled_flash_attn, tiled_3d_radd):
                 res = rime.schedule_lower_tpu_mlir(sched, sku)
                 assert res["mxu_tile"] == want_mxu
                 assert len(res["mlir_blake3_hex"]) == 64

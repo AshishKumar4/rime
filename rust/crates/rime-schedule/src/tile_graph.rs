@@ -991,9 +991,10 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     // Verify every op referencing a loop-indexed `ViewTileMap` executes inside loops covering all
-    // referenced depths, and record per-(view, depth) maximum observed trip counts.
+    // referenced depths, and record the exact enclosing trip-count tuple per accessed view so
+    // sibling loops with different trip counts are never collapsed to one max-trip tuple.
     let mut loop_stack: Vec<u64> = Vec::new();
-    let mut view_loop_trips: BTreeMap<(BufferId, u32), u64> = BTreeMap::new();
+    let mut view_access_trips: BTreeMap<BufferId, BTreeSet<Vec<u64>>> = BTreeMap::new();
     let mut read_gmem_views: BTreeSet<BufferId> = BTreeSet::new();
     for (op_idx, op) in sched.ops.iter().enumerate() {
         match op {
@@ -1150,20 +1151,22 @@ pub fn validate_tiled_program_with_access_plan(
         for vid in refs {
             if let Some(tm) = map_by_view.get(&vid) {
                 for m in &tm.mappings {
-                    if let Some(d) = m.source.loop_depth() {
-                        let Some(&trips) = loop_stack.get(d as usize) else {
-                            return Err(TiledProgramError::InvalidTileDimMap {
-                                view: vid,
-                                detail: format!(
-                                    "op {op_idx} accesses loop-depth {d} mapped view {vid} outside enclosing loop (active depth {})",
-                                    loop_stack.len()
-                                ),
-                            });
-                        };
-                        let e = view_loop_trips.entry((vid, d)).or_insert(0);
-                        *e = (*e).max(trips);
+                    if let Some(d) = m.source.loop_depth()
+                        && (d as usize) >= loop_stack.len()
+                    {
+                        return Err(TiledProgramError::InvalidTileDimMap {
+                            view: vid,
+                            detail: format!(
+                                "op {op_idx} accesses loop-depth {d} mapped view {vid} outside enclosing loop (active depth {})",
+                                loop_stack.len()
+                            ),
+                        });
                     }
                 }
+                view_access_trips
+                    .entry(vid)
+                    .or_default()
+                    .insert(loop_stack.clone());
             }
         }
     }
@@ -1177,121 +1180,132 @@ pub fn validate_tiled_program_with_access_plan(
 
     type NormAxisTerms = (u64, Vec<(NormIndexSource, u64, u64)>);
 
-    // Normalize per-axis `(Grid, Loop, LoopReverse)` mappings into `(const_off, active_terms)`
-    // using exact signed net steps: `iv*fwd + (T-1-iv)*rev = min(fwd,rev)*(T-1) + net_iv*|fwd-rev|`.
-    let normalize_axis = |tm: &ViewTileMap, axis: usize| -> Result<NormAxisTerms, TiledProgramError> {
-        let mut grid_steps: BTreeMap<GridAxis, u64> = BTreeMap::new();
-        let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
-        for m in tm.mappings.iter().filter(|m| m.axis == axis) {
-            match m.source {
-                TileIndexSource::Grid(ga) => {
-                    let e = grid_steps.entry(ga).or_insert(0);
-                    *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
-                        view: tm.view_id,
-                        detail: "combined grid tile step overflows u64".into(),
-                    })?;
-                }
-                TileIndexSource::Loop(d) => {
-                    let e = loop_steps.entry(d).or_insert((0, 0));
-                    e.0 = e.0.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
-                        view: tm.view_id,
-                        detail: "combined loop tile step overflows u64".into(),
-                    })?;
-                }
-                TileIndexSource::LoopReverse(d) => {
-                    let e = loop_steps.entry(d).or_insert((0, 0));
-                    e.1 = e.1.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
-                        view: tm.view_id,
-                        detail: "combined reverse loop tile step overflows u64".into(),
-                    })?;
-                }
-            }
-        }
-        let mut const_off = 0u64;
-        let mut terms: Vec<(NormIndexSource, u64, u64)> = Vec::new();
-        for (ga, step) in grid_steps {
-            let extent = u64::from(sched.grid[ga.index()]);
-            if extent > 1 && step > 0 {
-                terms.push((NormIndexSource::Grid(ga), extent, step));
-            }
-        }
-        for (d, (fwd, rev)) in loop_steps {
-            let extent = view_loop_trips
-                .get(&(tm.view_id, d))
-                .copied()
-                .unwrap_or(loop_max_trips[d as usize]);
-            let max_idx = extent.saturating_sub(1);
-            let min_s = fwd.min(rev);
-            if min_s > 0 && max_idx > 0 {
-                let c = max_idx.checked_mul(min_s).ok_or_else(|| {
-                    TiledProgramError::InvalidTileDimMap {
-                        view: tm.view_id,
-                        detail: "normalized loop constant offset overflows u64".into(),
+    // Normalize per-axis `(Grid, Loop, LoopReverse)` mappings for one concrete enclosing loop trip
+    // tuple into `(const_off, active_terms)` using exact signed net steps:
+    // `iv*fwd + (T-1-iv)*rev = min(fwd,rev)*(T-1) + net_iv*|fwd-rev|`.
+    let normalize_axis =
+        |tm: &ViewTileMap, axis: usize, trips: &[u64]| -> Result<NormAxisTerms, TiledProgramError> {
+            let mut grid_steps: BTreeMap<GridAxis, u64> = BTreeMap::new();
+            let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            for m in tm.mappings.iter().filter(|m| m.axis == axis) {
+                match m.source {
+                    TileIndexSource::Grid(ga) => {
+                        let e = grid_steps.entry(ga).or_insert(0);
+                        *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "combined grid tile step overflows u64".into(),
+                        })?;
                     }
-                })?;
-                const_off = const_off.checked_add(c).ok_or_else(|| {
-                    TiledProgramError::InvalidTileDimMap {
-                        view: tm.view_id,
-                        detail: "normalized constant offset sum overflows u64".into(),
+                    TileIndexSource::Loop(d) => {
+                        let e = loop_steps.entry(d).or_insert((0, 0));
+                        e.0 = e.0.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "combined loop tile step overflows u64".into(),
+                        })?;
                     }
-                })?;
+                    TileIndexSource::LoopReverse(d) => {
+                        let e = loop_steps.entry(d).or_insert((0, 0));
+                        e.1 = e.1.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "combined reverse loop tile step overflows u64".into(),
+                        })?;
+                    }
+                }
             }
-            let net_s = fwd.abs_diff(rev);
-            if extent > 1 && net_s > 0 {
-                let src = if fwd >= rev {
-                    NormIndexSource::LoopFwd(d)
-                } else {
-                    NormIndexSource::LoopRev(d)
-                };
-                terms.push((src, extent, net_s));
+            let mut const_off = 0u64;
+            let mut terms: Vec<(NormIndexSource, u64, u64)> = Vec::new();
+            for (ga, step) in grid_steps {
+                let extent = u64::from(sched.grid[ga.index()]);
+                if extent > 1 && step > 0 {
+                    terms.push((NormIndexSource::Grid(ga), extent, step));
+                }
             }
-        }
-        Ok((const_off, terms))
-    };
+            for (d, (fwd, rev)) in loop_steps {
+                let extent = trips
+                    .get(d as usize)
+                    .copied()
+                    .unwrap_or(loop_max_trips[d as usize]);
+                let max_idx = extent.saturating_sub(1);
+                let min_s = fwd.min(rev);
+                if min_s > 0 && max_idx > 0 {
+                    let c = max_idx.checked_mul(min_s).ok_or_else(|| {
+                        TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "normalized loop constant offset overflows u64".into(),
+                        }
+                    })?;
+                    const_off = const_off.checked_add(c).ok_or_else(|| {
+                        TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "normalized constant offset sum overflows u64".into(),
+                        }
+                    })?;
+                }
+                let net_s = fwd.abs_diff(rev);
+                if extent > 1 && net_s > 0 {
+                    let src = if fwd >= rev {
+                        NormIndexSource::LoopFwd(d)
+                    } else {
+                        NormIndexSource::LoopRev(d)
+                    };
+                    terms.push((src, extent, net_s));
+                }
+            }
+            Ok((const_off, terms))
+        };
 
     let mut global_shapes = BTreeMap::new();
     let mut views_needing_tail_bounds = BTreeSet::new();
-    let mut norm_view_axes: BTreeMap<BufferId, Vec<NormAxisTerms>> = BTreeMap::new();
+    let mut norm_view_tuples: BTreeMap<BufferId, BTreeSet<Vec<NormAxisTerms>>> = BTreeMap::new();
     for v in &sched.views {
         if v.space != MemorySpace::Gmem {
             continue;
         }
         if let Some(tm) = map_by_view.get(&v.id) {
             global_shapes.insert(v.id, tm.global_shape.clone());
-            let mut axes_norm = Vec::with_capacity(v.shape.len());
-            // Check per-axis exact normalized maximum tile origin and tail overhang.
-            for axis in 0..v.shape.len() {
-                let (const_off, terms) = normalize_axis(tm, axis)?;
-                let mut max_origin = const_off;
-                for &(_, extent, step) in &terms {
-                    let max_idx = extent.saturating_sub(1);
-                    max_origin = max_origin
-                        .checked_add(max_idx.checked_mul(step).ok_or_else(|| {
-                            TiledProgramError::InvalidTileDimMap {
+            let observed: Vec<Vec<u64>> = view_access_trips
+                .get(&v.id)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.iter().cloned().collect())
+                .unwrap_or_else(|| vec![loop_max_trips.clone()]);
+            let mut tuple_set: BTreeSet<Vec<NormAxisTerms>> = BTreeSet::new();
+            for trips in &observed {
+                let mut axes_norm = Vec::with_capacity(v.shape.len());
+                // Check per-axis exact normalized maximum tile origin and tail overhang for this trip tuple.
+                for axis in 0..v.shape.len() {
+                    let (const_off, terms) = normalize_axis(tm, axis, trips)?;
+                    let mut max_origin = const_off;
+                    for &(_, extent, step) in &terms {
+                        let max_idx = extent.saturating_sub(1);
+                        max_origin = max_origin
+                            .checked_add(max_idx.checked_mul(step).ok_or_else(|| {
+                                TiledProgramError::InvalidTileDimMap {
+                                    view: v.id,
+                                    detail: "tile origin overflows u64".into(),
+                                }
+                            })?)
+                            .ok_or_else(|| TiledProgramError::InvalidTileDimMap {
                                 view: v.id,
-                                detail: "tile origin overflows u64".into(),
-                            }
-                        })?)
-                        .ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                                detail: "tile origin sum overflows u64".into(),
+                            })?;
+                    }
+                    let gdim = tm.global_shape[axis];
+                    if max_origin >= gdim {
+                        return Err(TiledProgramError::OutOfBoundsTileOrigin {
                             view: v.id,
-                            detail: "tile origin sum overflows u64".into(),
-                        })?;
+                            axis,
+                            max_origin,
+                            global_dim: gdim,
+                        });
+                    }
+                    if max_origin.saturating_add(v.shape[axis]) > gdim {
+                        views_needing_tail_bounds.insert(v.id);
+                    }
+                    axes_norm.push((const_off, terms));
                 }
-                let gdim = tm.global_shape[axis];
-                if max_origin >= gdim {
-                    return Err(TiledProgramError::OutOfBoundsTileOrigin {
-                        view: v.id,
-                        axis,
-                        max_origin,
-                        global_dim: gdim,
-                    });
-                }
-                if max_origin.saturating_add(v.shape[axis]) > gdim {
-                    views_needing_tail_bounds.insert(v.id);
-                }
-                axes_norm.push((const_off, terms));
+                tuple_set.insert(axes_norm);
             }
-            norm_view_axes.insert(v.id, axes_norm);
+            norm_view_tuples.insert(v.id, tuple_set);
         } else {
             global_shapes.insert(v.id, v.shape.clone());
         }
@@ -1304,9 +1318,9 @@ pub fn validate_tiled_program_with_access_plan(
         access_plan.map(|p| &p.consumer_ring_bindings),
     )?;
 
-    // Prove multi-CTA / multi-program output write disjointness: every GMEM output written via
-    // normal `DrainMode::Store` MUST partition across EVERY grid axis with `grid[ga] > 1` with
-    // non-overlapping tile steps.
+    // Prove multi-CTA / multi-program output write disjointness over the UNION of all enclosing
+    // loop trip tuples accessing each output view: every GMEM output written via normal
+    // `DrainMode::Store` MUST partition across EVERY grid axis with `grid[ga] > 1`.
     let active_grid_axes: Vec<GridAxis> = GridAxis::ALL
         .into_iter()
         .filter(|&ga| sched.grid[ga.index()] > 1)
@@ -1323,55 +1337,137 @@ pub fn validate_tiled_program_with_access_plan(
             {
                 continue;
             }
-            let Some(axes_norm) = norm_view_axes.get(&v.id) else {
+            let Some(tuple_set) = norm_view_tuples.get(&v.id) else {
                 return Err(TiledProgramError::OverlappingOutputTiles {
                     view: v.id,
                     grid_axis: active_grid_axes[0],
                 });
             };
-            // On any axis carrying at least one active grid axis, verify a mixed-radix
-            // non-overlapping stride hierarchy across normalized grid AND loop net steps so
-            // distinct CTAs can never collide on any loop iteration (admitting per-CTA contiguous
-            // panels, interleaved tiles, and non-colliding mixed forward/reverse loop steps while
-            // rejecting true collisions).
             let mut covered_axes = BTreeSet::new();
-            for (tensor_axis, (_, orig_terms)) in axes_norm.iter().enumerate() {
-                let Some(first_grid_axis) = orig_terms.iter().find_map(|&(src, _, _)| match src {
-                    NormIndexSource::Grid(ga) => Some(ga),
-                    NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => None,
-                }) else {
+            for tensor_axis in 0..v.shape.len() {
+                let first_tuple = tuple_set.iter().next().expect("non-empty tuple_set");
+                let grid_terms: Vec<(GridAxis, u64, u64)> = first_tuple[tensor_axis]
+                    .1
+                    .iter()
+                    .filter_map(|&(src, ext, step)| match src {
+                        NormIndexSource::Grid(ga) => Some((ga, ext, step)),
+                        NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => None,
+                    })
+                    .collect();
+                let Some(&(first_grid_axis, _, _)) = grid_terms.first() else {
                     continue;
                 };
-                let mut terms = orig_terms.clone();
-                terms.sort_by_key(|&(src, _, step)| {
-                    (step, matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)))
-                });
-                let mut span = v.shape[tensor_axis];
-                let mut seen_grid: Option<GridAxis> = None;
-                for (src, extent, step) in terms {
-                    match src {
-                        NormIndexSource::Grid(ga) => {
-                            if step < span {
-                                return Err(TiledProgramError::OverlappingOutputTiles {
-                                    view: v.id,
-                                    grid_axis: ga,
-                                });
+                // Check whether every access tuple shares the exact same constant offset AND
+                // consistent per-depth loop direction; if so, the union is bounded cleanly by
+                // max-extent mixed-radix terms (preserving interleaved Grid + Loop hierarchies).
+                // Otherwise (e.g. sibling loops with differing `const_off`), bound the CTA-local
+                // union interval `[min_const_off, max_end)` and require grid strides >= union span.
+                let min_const = tuple_set
+                    .iter()
+                    .map(|t| t[tensor_axis].0)
+                    .min()
+                    .unwrap_or(0);
+                let max_const = tuple_set
+                    .iter()
+                    .map(|t| t[tensor_axis].0)
+                    .max()
+                    .unwrap_or(0);
+                let mut loop_dir: BTreeMap<u32, bool> = BTreeMap::new();
+                let mut loop_consistent = min_const == max_const;
+                let mut max_loop_ext: BTreeMap<(NormIndexSource, u64), u64> = BTreeMap::new();
+                for t in tuple_set {
+                    for &(src, ext, step) in &t[tensor_axis].1 {
+                        match src {
+                            NormIndexSource::Grid(_) => {}
+                            NormIndexSource::LoopFwd(d) => {
+                                if let Some(&prev) = loop_dir.get(&d)
+                                    && !prev
+                                {
+                                    loop_consistent = false;
+                                }
+                                loop_dir.insert(d, true);
+                                let e = max_loop_ext.entry((src, step)).or_insert(0);
+                                *e = (*e).max(ext);
                             }
-                            covered_axes.insert(ga);
-                            seen_grid = Some(ga);
-                        }
-                        NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => {
-                            if step < span && seen_grid.is_some() {
-                                return Err(TiledProgramError::OverlappingOutputTiles {
-                                    view: v.id,
-                                    grid_axis: seen_grid.unwrap_or(first_grid_axis),
-                                });
+                            NormIndexSource::LoopRev(d) => {
+                                if let Some(&prev) = loop_dir.get(&d)
+                                    && prev
+                                {
+                                    loop_consistent = false;
+                                }
+                                loop_dir.insert(d, false);
+                                let e = max_loop_ext.entry((src, step)).or_insert(0);
+                                *e = (*e).max(ext);
                             }
                         }
                     }
-                    span = (extent - 1)
-                        .saturating_mul(step)
-                        .saturating_add(span);
+                }
+                if loop_consistent {
+                    let mut terms: Vec<(NormIndexSource, u64, u64)> = grid_terms
+                        .iter()
+                        .map(|&(ga, ext, step)| (NormIndexSource::Grid(ga), ext, step))
+                        .chain(
+                            max_loop_ext
+                                .into_iter()
+                                .map(|((src, step), ext)| (src, ext, step)),
+                        )
+                        .collect();
+                    terms.sort_by_key(|&(src, _, step)| {
+                        (step, matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)))
+                    });
+                    let mut span = v.shape[tensor_axis];
+                    let mut seen_grid: Option<GridAxis> = None;
+                    for (src, extent, step) in terms {
+                        match src {
+                            NormIndexSource::Grid(ga) => {
+                                if step < span {
+                                    return Err(TiledProgramError::OverlappingOutputTiles {
+                                        view: v.id,
+                                        grid_axis: ga,
+                                    });
+                                }
+                                covered_axes.insert(ga);
+                                seen_grid = Some(ga);
+                            }
+                            NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => {
+                                if step < span && seen_grid.is_some() {
+                                    return Err(TiledProgramError::OverlappingOutputTiles {
+                                        view: v.id,
+                                        grid_axis: seen_grid.unwrap_or(first_grid_axis),
+                                    });
+                                }
+                            }
+                        }
+                        span = (extent - 1)
+                            .saturating_mul(step)
+                            .saturating_add(span);
+                    }
+                } else {
+                    let mut max_end = min_const.saturating_add(v.shape[tensor_axis]);
+                    for t in tuple_set {
+                        let mut end = t[tensor_axis].0.saturating_add(v.shape[tensor_axis]);
+                        for &(src, ext, step) in &t[tensor_axis].1 {
+                            if matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)) {
+                                end = end.saturating_add((ext - 1).saturating_mul(step));
+                            }
+                        }
+                        max_end = max_end.max(end);
+                    }
+                    let mut span = max_end.saturating_sub(min_const);
+                    let mut gterms = grid_terms;
+                    gterms.sort_by_key(|&(_, _, step)| step);
+                    for (ga, extent, step) in gterms {
+                        if step < span {
+                            return Err(TiledProgramError::OverlappingOutputTiles {
+                                view: v.id,
+                                grid_axis: ga,
+                            });
+                        }
+                        covered_axes.insert(ga);
+                        span = (extent - 1)
+                            .saturating_mul(step)
+                            .saturating_add(span);
+                    }
                 }
             }
             for &ga in &active_grid_axes {
@@ -1389,13 +1485,14 @@ pub fn validate_tiled_program_with_access_plan(
     // 1. Disallow aliasing a live input into a zeroed `DrainMode::ReduceAdd` output.
     // 2. Require identical backing global shape, layout (`major_to_minor`), and dtype.
     // 3. On multi-CTA grids (`active_grid_axes` non-empty), require identical normalized tile
-    //    mappings `(const_off, active_terms)` on the aliased output and input so each CTA reads
-    //    and writes strictly its own disjoint partition of the shared backing buffer.
-    let canonical_norm = |vid: BufferId, rank: usize| -> Vec<NormAxisTerms> {
-        norm_view_axes
-            .get(&vid)
-            .cloned()
-            .unwrap_or_else(|| vec![(0, Vec::new()); rank])
+    //    mapping tuple sets across every observed enclosing loop tuple so each CTA reads and
+    //    writes strictly its own disjoint partition of the shared backing buffer.
+    let canonical_norm_set = |vid: BufferId, rank: usize| -> BTreeSet<Vec<NormAxisTerms>> {
+        norm_view_tuples.get(&vid).cloned().unwrap_or_else(|| {
+            let mut s = BTreeSet::new();
+            s.insert(vec![(0, Vec::new()); rank]);
+            s
+        })
     };
     for out_v in sched
         .views
@@ -1437,8 +1534,8 @@ pub fn validate_tiled_program_with_access_plan(
         }
         if !active_grid_axes.is_empty()
             && (in_v.shape != out_v.shape
-                || canonical_norm(out_v.id, out_v.shape.len())
-                    != canonical_norm(in_id, in_v.shape.len()))
+                || canonical_norm_set(out_v.id, out_v.shape.len())
+                    != canonical_norm_set(in_id, in_v.shape.len()))
         {
             return Err(TiledProgramError::InvalidAlias {
                 output: out_v.id,
@@ -4236,6 +4333,48 @@ mod tests {
         // Constant-offset mismatch on aliased input/output (`Loop*4` vs `Loop*8+LoopRev*4` -> const_off 0 vs 4) fails.
         assert!(matches!(
             validate_tiled_program(&make_mixed_loop_prog(8, 4, 20, true)),
+            Err(TiledProgramError::InvalidAlias { output: 1, input: 0, .. })
+        ));
+        // Sibling-loop varying-const_off collision: adding a sibling `Loop(0, T=1)` storing view 1
+        // makes CTA1 T=1 write `[8,12)` colliding with CTA0 T=2 i=1 `[8,12)` -> MUST reject;
+        // widening Grid(X) step to 12 (`global=24`) cleanly separates `[0,12)` vs `[12,24)`!
+        let push_sib_t1 = |p: &mut TiledProgram, out: BufferId| {
+            p.schedule.ops.extend([
+                ScheduleOp::LoopStart { trip_count_hint: 1, role: 0 },
+                ScheduleOp::Elementwise {
+                    inputs: vec![0],
+                    output: out,
+                    role: 0,
+                    accurate_subnormal_lift: false,
+                    fast_flush_approx: false,
+                },
+                ScheduleOp::LoopEnd { role: 0 },
+            ]);
+        };
+        let mut sibling_collide = make_mixed_loop_prog(8, 4, 20, false);
+        push_sib_t1(&mut sibling_collide, 1);
+        assert!(matches!(
+            validate_tiled_program(&sibling_collide),
+            Err(TiledProgramError::OverlappingOutputTiles { view: 1, grid_axis: GridAxis::X })
+        ));
+        let mut sibling_disjoint = make_mixed_loop_prog(12, 4, 24, false);
+        push_sib_t1(&mut sibling_disjoint, 1);
+        validate_tiled_program(&sibling_disjoint)
+            .expect("sibling T=1+T=2 loops with grid_step=12 must partition [0,12) and [12,24)");
+        // Sibling-loop alias mismatch: view 0 accessed in T=1 + T=2, aliased output 1 written only
+        // in T=2 -> different normalized tuple sets MUST fail `InvalidAlias`.
+        let mut sibling_alias_bad = make_mixed_loop_prog(12, 4, 24, true);
+        sibling_alias_bad.tile_maps[0] = ViewTileMap {
+            view_id: 0,
+            global_shape: vec![24],
+            mappings: sibling_alias_bad.tile_maps[1].mappings.clone(),
+        };
+        sibling_alias_bad.schedule.views.push(TensorView::row_major(
+            2, ScalarDType::F32, vec![4], &["n"], MemorySpace::Smem, false,
+        ));
+        push_sib_t1(&mut sibling_alias_bad, 2);
+        assert!(matches!(
+            validate_tiled_program(&sibling_alias_bad),
             Err(TiledProgramError::InvalidAlias { output: 1, input: 0, .. })
         ));
 
