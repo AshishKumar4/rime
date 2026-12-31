@@ -322,6 +322,102 @@ fn verify_record_slots_and_extension_version_pin(
     assert(ver.is_ok() <==> (maj == exp_maj && min == exp_min));
 }
 
+/// Proves TMA raw encode array/alignment invariants before `unsafe cuTensorMapEncodeTiled`,
+/// negative-count rejection & pointer-table byte-extent bounds on `XLA_FFI_CallFrame`, and
+/// exact runtime `XLA_FFI_Buffer` rank/dim validation against `BufferContract`.
+fn verify_tma_encode_and_callframe_bounds(
+    rank: u32,
+    global_addr: u64,
+    req_align: u64,
+    global_dims: &[u64; 5],
+    global_strides: &[u64; 4],
+    box_dims: &[u32; 5],
+    elem_strides: &[u32; 5],
+    args_size: i64,
+    rets_size: i64,
+    expected_args: usize,
+    expected_rets: usize,
+    arg_contracts_len: usize,
+    ret_contracts_len: usize,
+    args_ptr_nonnull: bool,
+    rets_ptr_nonnull: bool,
+    ptr_size: usize,
+    actual_rank: i64,
+    expected_rank: u8,
+    actual_dims: &[i64],
+    expected_dims: &[u64],
+) {
+    let tma_ok = validate_tma_raw_encode_bounds(
+        rank,
+        global_addr,
+        req_align,
+        global_dims,
+        global_strides,
+        box_dims,
+        elem_strides,
+    );
+    if tma_ok {
+        assert(1 <= rank && rank <= 5);
+        assert(req_align >= 16 && global_addr != 0 && global_addr % req_align == 0);
+        assert(forall|d: int| 0 <= d < rank as int ==> (
+            1 <= global_dims[d] && global_dims[d] <= SPEC_TMA_MAX_GLOBAL_DIM
+                && 1 <= box_dims[d] && box_dims[d] <= SPEC_TMA_MAX_BOX_DIM
+                && 1 <= elem_strides[d] && elem_strides[d] <= SPEC_TMA_MAX_ELEMENT_STRIDE
+        ));
+        assert(forall|s: int| 0 <= s < (rank as int) - 1 ==> (
+            1 <= global_strides[s] && global_strides[s] < SPEC_TMA_MAX_STRIDE_BYTES
+                && global_strides[s] % req_align == 0
+        ));
+    }
+    let bad_tma_rank = validate_tma_raw_encode_bounds(
+        6,
+        0x1000,
+        16,
+        &[16, 16, 1, 1, 1],
+        &[32, 0, 0, 0],
+        &[16, 16, 1, 1, 1],
+        &[1, 1, 1, 1, 1],
+    );
+    assert(!bad_tma_rank);
+    let bad_tma_align = validate_tma_raw_encode_bounds(
+        2,
+        0x1008,
+        16,
+        &[16, 16, 1, 1, 1],
+        &[32, 0, 0, 0],
+        &[16, 16, 1, 1, 1],
+        &[1, 1, 1, 1, 1],
+    );
+    assert(!bad_tma_align);
+
+    let cf = validate_ffi_callframe_arity_and_tables(
+        args_size,
+        rets_size,
+        expected_args,
+        expected_rets,
+        arg_contracts_len,
+        ret_contracts_len,
+        args_ptr_nonnull,
+        rets_ptr_nonnull,
+        ptr_size,
+    );
+    if let Some((na, nr)) = cf {
+        assert(args_size >= 0 && rets_size >= 0);
+        assert(na == expected_args && nr == expected_rets);
+        assert(na == arg_contracts_len && nr == ret_contracts_len);
+        assert(na == 0 || args_ptr_nonnull);
+        assert(nr == 0 || rets_ptr_nonnull);
+        assert((na as int) * (ptr_size as int) <= isize::MAX as int);
+        assert((nr as int) * (ptr_size as int) <= isize::MAX as int);
+    }
+    // Concrete witness: negative args.size is rejected even when expected_args == 0.
+    let neg_args = validate_ffi_callframe_arity_and_tables(-1, 0, 0, 0, 0, 0, true, true, 8);
+    assert(neg_args.is_none());
+
+    let dims_ok = validate_ffi_buffer_contract_dims(actual_rank, expected_rank, actual_dims, expected_dims);
+    assert(dims_ok <==> valid_ffi_buffer_dims_spec(actual_rank, expected_rank, actual_dims@, expected_dims@));
+}
+
 } // verus!
 
 /// Proves wire-derived `LaunchDescriptor` raw/hex ceilings (`<= isize::MAX`), defensive raw

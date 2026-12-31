@@ -1071,3 +1071,228 @@ pub fn check_extension_version(
         Err(ExtensionVersionMismatch)
     }
 }
+
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
+    pub spec const SPEC_TMA_MAX_RANK: u32 = 5;
+    pub spec const SPEC_TMA_MAX_BOX_DIM: u32 = 256;
+    pub spec const SPEC_TMA_MAX_ELEMENT_STRIDE: u32 = 8;
+    pub spec const SPEC_TMA_MAX_GLOBAL_DIM: u64 = 4_294_967_296;
+    pub spec const SPEC_TMA_MAX_STRIDE_BYTES: u64 = 1_099_511_627_776;
+
+    pub open spec fn valid_tma_raw_encode_spec(
+        rank: u32,
+        global_addr: u64,
+        req_align: u64,
+        global_dims: [u64; 5],
+        global_strides: [u64; 4],
+        box_dims: [u32; 5],
+        elem_strides: [u32; 5],
+    ) -> bool {
+        1 <= rank && rank <= SPEC_TMA_MAX_RANK
+            && req_align >= 16
+            && global_addr != 0
+            && global_addr % req_align == 0
+            && (forall|d: int| 0 <= d < rank as int ==> (
+                1 <= global_dims[d] && global_dims[d] <= SPEC_TMA_MAX_GLOBAL_DIM
+                    && 1 <= box_dims[d] && box_dims[d] <= SPEC_TMA_MAX_BOX_DIM
+                    && 1 <= elem_strides[d] && elem_strides[d] <= SPEC_TMA_MAX_ELEMENT_STRIDE
+            ))
+            && (forall|s: int| 0 <= s < (rank as int) - 1 ==> (
+                1 <= global_strides[s] && global_strides[s] < SPEC_TMA_MAX_STRIDE_BYTES
+                    && global_strides[s] % req_align == 0
+            ))
+    }
+
+    pub open spec fn valid_ffi_buffer_dims_spec(
+        actual_rank: i64,
+        expected_rank: u8,
+        actual_dims: Seq<i64>,
+        expected_dims: Seq<u64>,
+    ) -> bool {
+        actual_rank == expected_rank as i64
+            && actual_dims.len() == expected_rank as nat
+            && expected_dims.len() >= expected_rank as nat
+            && (forall|d: int| 0 <= d < expected_rank as int ==> (
+                actual_dims[d] >= 0 && (actual_dims[d] as u64) == expected_dims[d]
+            ))
+    }
+}
+
+/// Final Verus-verified raw array/alignment guard immediately before `unsafe cuTensorMapEncodeTiled`:
+/// guarantees rank `1..=5`, aligned non-null global pointer, valid active global/box/element dims,
+/// and 16B/32B-aligned active 40-bit global strides.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> valid_tma_raw_encode_spec(
+            rank,
+            global_addr,
+            req_align,
+            *global_dims,
+            *global_strides,
+            *box_dims,
+            *elem_strides,
+        ),
+))]
+pub fn validate_tma_raw_encode_bounds(
+    rank: u32,
+    global_addr: u64,
+    req_align: u64,
+    global_dims: &[u64; 5],
+    global_strides: &[u64; 4],
+    box_dims: &[u32; 5],
+    elem_strides: &[u32; 5],
+) -> bool {
+    if rank == 0 || rank > 5 || req_align < 16 || global_addr == 0 || global_addr % req_align != 0 {
+        return false;
+    }
+    let r = rank as usize;
+    let mut d: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            d <= r,
+            1 <= r && r <= 5,
+            r == rank as usize,
+            forall|k: int| 0 <= k < d as int ==> (
+                1 <= global_dims[k] && global_dims[k] <= SPEC_TMA_MAX_GLOBAL_DIM
+                    && 1 <= box_dims[k] && box_dims[k] <= SPEC_TMA_MAX_BOX_DIM
+                    && 1 <= elem_strides[k] && elem_strides[k] <= SPEC_TMA_MAX_ELEMENT_STRIDE
+            ),
+        decreases r - d,
+    ))]
+    while d < r {
+        let g = global_dims[d];
+        let b = box_dims[d];
+        let e = elem_strides[d];
+        if g == 0 || g > 4_294_967_296u64 || b == 0 || b > 256 || e == 0 || e > 8 {
+            return false;
+        }
+        d += 1;
+    }
+    let n_strides = r - 1;
+    let mut s: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            s <= n_strides,
+            n_strides == r - 1,
+            1 <= r && r <= 5,
+            r == rank as usize,
+            req_align >= 16,
+            forall|k: int| 0 <= k < s as int ==> (
+                1 <= global_strides[k] && global_strides[k] < SPEC_TMA_MAX_STRIDE_BYTES
+                    && global_strides[k] % req_align == 0
+            ),
+        decreases n_strides - s,
+    ))]
+    while s < n_strides {
+        let st = global_strides[s];
+        if st == 0 || st >= 1_099_511_627_776u64 || st % req_align != 0 {
+            return false;
+        }
+        s += 1;
+    }
+    true
+}
+
+/// Validates XLA FFI `CallFrame` arg/ret counts (rejecting negative `i64` counts rather than
+/// clamping), contract slice lengths, non-null pointer tables for non-empty arrays, and
+/// `isize::MAX` pointer-table byte extents before dereferencing `args.args.add(i)` / `rets.rets.add(i)`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some((na, nr)) => {
+                args_size >= 0 && rets_size >= 0
+                    && na == expected_args && nr == expected_rets
+                    && na as i64 == args_size && nr as i64 == rets_size
+                    && na == arg_contracts_len && nr == ret_contracts_len
+                    && (na == 0 || args_ptr_nonnull)
+                    && (nr == 0 || rets_ptr_nonnull)
+                    && ptr_size > 0
+                    && (na as int) * (ptr_size as int) <= isize::MAX as int
+                    && (nr as int) * (ptr_size as int) <= isize::MAX as int
+            }
+            None => true,
+        },
+))]
+#[allow(clippy::too_many_arguments)]
+pub fn validate_ffi_callframe_arity_and_tables(
+    args_size: i64,
+    rets_size: i64,
+    expected_args: usize,
+    expected_rets: usize,
+    arg_contracts_len: usize,
+    ret_contracts_len: usize,
+    args_ptr_nonnull: bool,
+    rets_ptr_nonnull: bool,
+    ptr_size: usize,
+) -> Option<(usize, usize)> {
+    if args_size < 0 || rets_size < 0 || ptr_size == 0 {
+        return None;
+    }
+    if expected_args > i64::MAX as usize || expected_rets > i64::MAX as usize {
+        return None;
+    }
+    if args_size != expected_args as i64 || rets_size != expected_rets as i64 {
+        return None;
+    }
+    if arg_contracts_len != expected_args || ret_contracts_len != expected_rets {
+        return None;
+    }
+    if (expected_args > 0 && !args_ptr_nonnull) || (expected_rets > 0 && !rets_ptr_nonnull) {
+        return None;
+    }
+    let max_entries = (isize::MAX as usize) / ptr_size;
+    if expected_args > max_entries || expected_rets > max_entries {
+        return None;
+    }
+    proof! {
+        assert((expected_args as int) * (ptr_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                ptr_size > 0,
+                max_entries == (isize::MAX as usize) / ptr_size,
+                expected_args <= max_entries;
+        assert((expected_rets as int) * (ptr_size as int) <= isize::MAX as int) by (nonlinear_arith)
+            requires
+                ptr_size > 0,
+                max_entries == (isize::MAX as usize) / ptr_size,
+                expected_rets <= max_entries;
+    }
+    Some((expected_args, expected_rets))
+}
+
+/// Validates runtime `XLA_FFI_Buffer` rank and non-negative dimensions against a `BufferContract`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> valid_ffi_buffer_dims_spec(actual_rank, expected_rank, actual_dims@, expected_dims@),
+))]
+pub fn validate_ffi_buffer_contract_dims(
+    actual_rank: i64,
+    expected_rank: u8,
+    actual_dims: &[i64],
+    expected_dims: &[u64],
+) -> bool {
+    let rank = expected_rank as usize;
+    if actual_rank != expected_rank as i64 || actual_dims.len() != rank || expected_dims.len() < rank {
+        return false;
+    }
+    let mut d: usize = 0;
+    #[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(
+        invariant
+            d <= rank,
+            rank == expected_rank as usize,
+            actual_dims@.len() == rank,
+            expected_dims@.len() >= rank,
+            forall|k: int| 0 <= k < d as int ==> (
+                actual_dims@[k] >= 0 && (actual_dims@[k] as u64) == expected_dims@[k]
+            ),
+        decreases rank - d,
+    ))]
+    while d < rank {
+        let actual = actual_dims[d];
+        if actual < 0 || (actual as u64) != expected_dims[d] {
+            return false;
+        }
+        d += 1;
+    }
+    true
+}

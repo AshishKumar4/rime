@@ -245,6 +245,91 @@ fn verify_graph_bindings_disjointness(
     }
 }
 
+/// Proves bounded non-zero `rime_ragged` striping, overflow-free `PeerTables` word & skip-word
+/// offsets, conditional `IF`/`SWITCH` arm counts, PDL edge-gating & slice matching, and unbounded
+/// monotonicity of the CUDA graph `Control` lattice (`may_run_on_host` >= post-capture `controls`).
+fn verify_peer_graph_pdl_and_control_lattice(
+    max_bytes: u64,
+    groups: u32,
+    sms: u32,
+    cap: u32,
+    ranks: u64,
+    is_switch: bool,
+    arm_count: usize,
+    pdl_capable: bool,
+    consumer_pdl: bool,
+    wait_is_pdl_producer: bool,
+    waits_len: usize,
+    edges_len: Option<usize>,
+    a1: u8,
+    a2: u8,
+    b1: u8,
+    b2: u8,
+    dyn_loop: bool,
+) {
+    if cap >= 1 {
+        let s = peer_ragged_stripes(max_bytes, groups, sms, cap);
+        assert(1 <= s && s <= cap);
+    }
+    let s_b300 = peer_ragged_stripes(16_777_216, 2, 160, 65_535);
+    assert(1 <= s_b300 && s_b300 <= 65_535);
+
+    let tw = peer_table_words(ranks);
+    let skip_off = peer_table_skip_offset(ranks);
+    match (tw, skip_off) {
+        (Some(w), Some(off)) => {
+            assert(w as nat == 3 * (ranks as nat) + 2);
+            assert(off as nat == (3 * (ranks as nat) + 1) * 8);
+            assert((off as nat) + 8 == (w as nat) * 8);
+            assert((off as nat) + 8 <= u64::MAX as nat);
+        }
+        (_, None) => {
+            assert((3 * (ranks as nat) + 2) * 8 > u64::MAX as nat);
+        }
+        (None, Some(_)) => {
+            assert(false);
+        }
+    }
+    assert(peer_table_words(2) == Some(8u64));
+    assert(peer_table_skip_offset(2) == Some(56u64));
+
+    let arms = validate_conditional_arm_count(is_switch, arm_count);
+    match arms {
+        Some(n) => {
+            assert(n >= 1 && (is_switch || n <= 2));
+        }
+        None => {
+            assert(arm_count == 0 || (!is_switch && arm_count > 2) || arm_count > u32::MAX as usize);
+        }
+    }
+    assert(validate_conditional_arm_count(false, 0).is_none());
+    assert(validate_conditional_arm_count(false, 2) == Some(2u32));
+    assert(validate_conditional_arm_count(false, 3).is_none());
+    assert(validate_conditional_arm_count(true, 3) == Some(3u32));
+
+    let emit_pdl = should_emit_pdl_edge(pdl_capable, consumer_pdl, wait_is_pdl_producer);
+    assert(emit_pdl <==> (pdl_capable && consumer_pdl && wait_is_pdl_producer));
+    assert(!should_emit_pdl_edge(false, true, true));
+
+    let slice_ok = validate_pdl_edge_slice(waits_len, edges_len);
+    assert(slice_ok <==> match edges_len { Some(n) => n == waits_len, None => true });
+
+    // Unbounded monotonicity of `Control` lattice: proving `max_possible_control` (where every
+    // collective/captured external is bounded above by `Written = 1`) soundly upper-bounds actual
+    // post-capture `controls` (`Device = 0` or `Written = 1`).
+    if a1 <= a2 && a2 <= SPEC_CONTROL_HOST && b1 <= b2 && b2 <= SPEC_CONTROL_HOST {
+        let j1 = control_join(a1, b1);
+        let j2 = control_join(a2, b2);
+        assert(j1 <= j2 && j2 <= SPEC_CONTROL_HOST);
+        let l1 = control_loop_mode(a1, dyn_loop);
+        let l2 = control_loop_mode(a2, dyn_loop);
+        assert(l1 <= l2 && l2 <= SPEC_CONTROL_HOST);
+        let c1 = control_conditional_mode(a1);
+        let c2 = control_conditional_mode(a2);
+        assert(c1 <= c2 && c2 <= SPEC_CONTROL_HOST);
+    }
+}
+
 fn main() {}
 
 } // verus!

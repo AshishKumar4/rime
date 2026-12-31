@@ -935,19 +935,19 @@ unsafe fn validate_xla_buffer_against_contract(
         ));
     }
     let rank = contract.rank as usize;
-    if rank > 0 {
+    let dims: &[i64] = if rank > 0 {
         if buf.dims.is_null() {
             return Err(format!("null XLA FFI {kind}[{index}] dims pointer for rank {rank}"));
         }
-        let dims = unsafe { std::slice::from_raw_parts(buf.dims, rank) };
-        for (d, &actual) in dims.iter().enumerate() {
-            let expected = contract.dims[d];
-            if actual < 0 || actual as u64 != expected {
-                return Err(format!(
-                    "XLA FFI {kind}[{index}] dim[{d}] mismatch: runtime {actual}, contract expects {expected}"
-                ));
-            }
-        }
+        unsafe { std::slice::from_raw_parts(buf.dims, rank) }
+    } else {
+        &[]
+    };
+    if !ffi_abi::validate_ffi_buffer_contract_dims(buf.rank, contract.rank, dims, &contract.dims) {
+        return Err(format!(
+            "XLA FFI {kind}[{index}] dims mismatch: runtime {dims:?}, contract expects {:?}",
+            &contract.dims[..rank]
+        ));
     }
     let byte_len = contract
         .checked_byte_len()
@@ -968,25 +968,24 @@ unsafe fn extract_validated_buffer_ptrs(
 ) -> Result<(Vec<*mut c_void>, Vec<*mut c_void>), String> {
     let args = unsafe { &(*frame).args };
     let rets = unsafe { &(*frame).rets };
-    let n_args = args.size.max(0) as usize;
-    let n_rets = rets.size.max(0) as usize;
     let expected_args = state.desc.expected_args as usize;
     let expected_rets = state.desc.expected_rets as usize;
-    if n_args != expected_args
-        || n_rets != expected_rets
-        || arg_contracts.len() != expected_args
-        || ret_contracts.len() != expected_rets
-    {
+    let Some((n_args, n_rets)) = ffi_abi::validate_ffi_callframe_arity_and_tables(
+        args.size,
+        rets.size,
+        expected_args,
+        expected_rets,
+        arg_contracts.len(),
+        ret_contracts.len(),
+        !args.args.is_null(),
+        !rets.rets.is_null(),
+        std::mem::size_of::<*mut c_void>(),
+    ) else {
         return Err(format!(
-            "buffer arity mismatch: got ({n_args} args, {n_rets} rets), expected ({expected_args}, {expected_rets})"
+            "XLA FFI callframe buffer arity/table mismatch: got ({} args, {} rets), expected ({expected_args}, {expected_rets})",
+            args.size, rets.size
         ));
-    }
-    if n_args > 0 && args.args.is_null() {
-        return Err("null XLA FFI args table pointer".into());
-    }
-    if n_rets > 0 && rets.rets.is_null() {
-        return Err("null XLA FFI rets table pointer".into());
-    }
+    };
     let mut arg_ptrs = Vec::with_capacity(n_args);
     for (i, contract) in arg_contracts.iter().enumerate() {
         let buf_ptr = unsafe { *args.args.add(i) } as *const XLA_FFI_Buffer;

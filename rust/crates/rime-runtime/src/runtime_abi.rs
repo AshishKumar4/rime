@@ -800,3 +800,184 @@ pub fn find_sorted_spans_write_overlap(spans: &[(u64, u64, bool)]) -> Option<Spa
     }
     None
 }
+
+#[cfg(verus_keep_ghost)]
+vstd::prelude::verus! {
+    /// Exact byte size of one 4x-unrolled 16B `rime_ragged` pass (`4 * 16 * 256 = 16 KiB`).
+    pub spec const SPEC_RAGGED_BYTES_PER_STRIPE: u64 = 16_384;
+    pub spec const SPEC_CONTROL_DEVICE: u8 = 0;
+    pub spec const SPEC_CONTROL_WRITTEN: u8 = 1;
+    pub spec const SPEC_CONTROL_HOST: u8 = 2;
+
+    pub open spec fn control_join_spec(a: u8, b: u8) -> u8 {
+        if a >= b { a } else { b }
+    }
+
+    pub open spec fn control_loop_mode_spec(within: u8, dynamic_or_once_if: bool) -> u8 {
+        if dynamic_or_once_if && within == SPEC_CONTROL_WRITTEN {
+            SPEC_CONTROL_HOST
+        } else {
+            within
+        }
+    }
+
+    pub open spec fn control_conditional_mode_spec(within: u8) -> u8 {
+        if within == SPEC_CONTROL_WRITTEN {
+            SPEC_CONTROL_HOST
+        } else {
+            within
+        }
+    }
+}
+
+/// Computes CTA stripe count for `rime_ragged` peer sends (`4 * 16 * 256 = 16 KiB` per stripe,
+/// targeting `4 * sms` resident CTAs split across `groups`, bounded in `1..=cap`).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        cap >= 1,
+    ensures
+        1 <= ret && ret <= cap,
+))]
+pub fn peer_ragged_stripes(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> u32 {
+    let work_raw: u64 = max_bytes / 16_384u64;
+    let work: u64 = if work_raw > 1 { work_raw } else { 1 };
+    let target_raw: u32 = if sms > u32::MAX / 4 { u32::MAX } else { sms * 4 };
+    let target_ctas: u32 = if target_raw > 1 { target_raw } else { 1 };
+    let denom: u32 = if groups > 1 { groups } else { 1 };
+    let budget_raw: u32 = target_ctas / denom;
+    let budget: u64 = if budget_raw > 1 { budget_raw as u64 } else { 1 };
+    let bounded_work: u64 = if work < budget { work } else { budget };
+    let cap64: u64 = cap as u64;
+    let chosen: u64 = if bounded_work < cap64 { bounded_work } else { cap64 };
+    chosen as u32
+}
+
+/// Exact number of 8-byte words in a leader `PeerTables` entry (`3 * ranks + 2`) without overflow.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(words) => words as nat == 3 * (ranks as nat) + 2 && words >= 2,
+            None => 3 * (ranks as nat) + 2 > u64::MAX as nat,
+        }
+))]
+pub const fn peer_table_words(ranks: u64) -> Option<u64> {
+    let max_ranks: u64 = (u64::MAX - 2) / 3;
+    if ranks > max_ranks {
+        return None;
+    }
+    Some(3 * ranks + 2)
+}
+
+/// Exact byte offset of the trailing cancellation skip word inside a leader `PeerTables` entry
+/// (`(3 * ranks + 1) * 8`), proving the entire `(3 * ranks + 2) * 8`-byte table fits in `u64`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(off) => {
+                off as nat == (3 * (ranks as nat) + 1) * 8
+                    && (off as nat) + 8 == (3 * (ranks as nat) + 2) * 8
+                    && (off as nat) + 8 <= u64::MAX as nat
+            }
+            None => (3 * (ranks as nat) + 2) * 8 > u64::MAX as nat,
+        }
+))]
+pub const fn peer_table_skip_offset(ranks: u64) -> Option<u64> {
+    let max_ranks: u64 = (u64::MAX / 8 - 2) / 3;
+    if ranks > max_ranks {
+        return None;
+    }
+    Some((3 * ranks + 1) * 8)
+}
+
+/// Validates CUDA conditional node arm count (`CU_GRAPH_COND_TYPE_IF`: `1..=2`;
+/// `CU_GRAPH_COND_TYPE_SWITCH`: `1..=u32::MAX`) before constructing a conditional graph node.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(n) => n as usize == arm_count && n >= 1 && (is_switch || n <= 2),
+            None => arm_count == 0
+                || (!is_switch && arm_count > 2)
+                || arm_count > u32::MAX as usize,
+        }
+))]
+pub const fn validate_conditional_arm_count(is_switch: bool, arm_count: usize) -> Option<u32> {
+    if arm_count == 0 || arm_count > u32::MAX as usize {
+        return None;
+    }
+    if !is_switch && arm_count > 2 {
+        return None;
+    }
+    Some(arm_count as u32)
+}
+
+/// Returns whether a CUDA graph dependency edge qualifies for Hopper/Blackwell Programmatic
+/// Dependent Launch (`CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> (pdl_capable && consumer_pdl && wait_is_pdl_producer),
+))]
+pub const fn should_emit_pdl_edge(
+    pdl_capable: bool,
+    consumer_pdl: bool,
+    wait_is_pdl_producer: bool,
+) -> bool {
+    pdl_capable && consumer_pdl && wait_is_pdl_producer
+}
+
+/// Validates that an optional `CUgraphEdgeData` slice has exact length `waits_len` before
+/// `cuGraphAddNode_v2`.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret <==> match edges_len {
+            Some(n) => n == waits_len,
+            None => true,
+        },
+))]
+pub const fn validate_pdl_edge_slice(waits_len: usize, edges_len: Option<usize>) -> bool {
+    match edges_len {
+        Some(n) => n == waits_len,
+        None => true,
+    }
+}
+
+/// Monotone join on the CUDA graph `Control` lattice (`0 = Device < 1 = Written < 2 = Host`).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        a <= SPEC_CONTROL_HOST && b <= SPEC_CONTROL_HOST,
+    ensures
+        ret == control_join_spec(a, b),
+        ret <= SPEC_CONTROL_HOST && ret >= a && ret >= b,
+))]
+pub const fn control_join(a: u8, b: u8) -> u8 {
+    if a >= b { a } else { b }
+}
+
+/// Monotone `Control` transfer across an enclosing loop (`Until::Zero` / `Until::OnceIf` promotes
+/// `Written` to `Host`, while counted loops keep `Written` to unroll turns).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        within <= SPEC_CONTROL_HOST,
+    ensures
+        ret == control_loop_mode_spec(within, dynamic_or_once_if),
+        ret <= SPEC_CONTROL_HOST && ret >= within,
+))]
+pub const fn control_loop_mode(within: u8, dynamic_or_once_if: bool) -> u8 {
+    if dynamic_or_once_if && within == 1 {
+        2
+    } else {
+        within
+    }
+}
+
+/// Monotone `Control` transfer across an enclosing conditional (`IF`/`SWITCH` promotes `Written`
+/// host/event captures to `Host` because CUDA forbids host/event nodes in conditional bodies).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    requires
+        within <= SPEC_CONTROL_HOST,
+    ensures
+        ret == control_conditional_mode_spec(within),
+        ret <= SPEC_CONTROL_HOST && ret >= within,
+))]
+pub const fn control_conditional_mode(within: u8) -> u8 {
+    if within == 1 { 2 } else { within }
+}
