@@ -2419,7 +2419,9 @@ impl Builder<'_> {
                     let (table0, skip) = match among {
                         Some(_) => {
                             let t = self.tables[self.at.table];
-                            (t, t + (table_words(ranks.into()) - 1) * 8)
+                            let skip_off = crate::runtime_abi::peer_table_skip_offset(u64::from(ranks))
+                                .expect("peer table skip offset fits u64");
+                            (t, t + skip_off)
                         }
                         None => (0, 0),
                     };
@@ -2531,7 +2533,9 @@ impl Builder<'_> {
                         // `CU_GRAPH_COND_TYPE_SWITCH = 2` (CUDA 12.8+).
                         ConditionalKind::Switch => 2 as sys::CUgraphConditionalNodeType,
                     };
-                    let size = u32::try_from(bodies.len()).expect("conditional arm count fits u32");
+                    let is_switch = matches!(kind, ConditionalKind::Switch);
+                    let size = crate::runtime_abi::validate_conditional_arm_count(is_switch, bodies.len())
+                        .expect("conditional arm count validated at Step construction");
                     let (added, graphs) = self.conditional_node(
                         graph,
                         &waits,
@@ -2642,7 +2646,11 @@ impl Builder<'_> {
             waits
                 .iter()
                 .map(|&w| {
-                    if pdl_producers.contains(&(w as usize)) {
+                    if crate::runtime_abi::should_emit_pdl_edge(
+                        self.pdl_capable,
+                        work.pdl_consumer,
+                        pdl_producers.contains(&(w as usize)),
+                    ) {
                         programmatic_edge()
                     } else {
                         default_edge()
@@ -3112,6 +3120,37 @@ enum Control {
     Host,
 }
 
+impl Control {
+    const fn rank(self) -> u8 {
+        match self {
+            Self::Device => 0,
+            Self::Written => 1,
+            Self::Host => 2,
+        }
+    }
+
+    const fn from_rank(r: u8) -> Self {
+        match r {
+            0 => Self::Device,
+            1 => Self::Written,
+            _ => Self::Host,
+        }
+    }
+
+    const fn join(self, other: Self) -> Self {
+        Self::from_rank(crate::runtime_abi::control_join(self.rank(), other.rank()))
+    }
+
+    const fn enclosing_loop(self, until: &Until) -> Self {
+        let dynamic = matches!(until, Until::Zero(_) | Until::OnceIf(_));
+        Self::from_rank(crate::runtime_abi::control_loop_mode(self.rank(), dynamic))
+    }
+
+    const fn enclosing_conditional(self) -> Self {
+        Self::from_rank(crate::runtime_abi::control_conditional_mode(self.rank()))
+    }
+}
+
 /// Worst-case [`Control`] before stream capture (assuming any collective or captured external
 /// call may capture a host or event node, i.e. `Control::Written`). Single source of truth for
 /// private workspace allocation, deferred graph build, and SPMD cut synchronization so every
@@ -3122,17 +3161,14 @@ fn max_possible_control(frame: &Frame) -> Control {
         let mode = match &node.action {
             Action::Collective { .. } | Action::External { capture: true, .. } => Control::Written,
             Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
-            Action::Loop { until, body, .. } => match (max_possible_control(body), until) {
-                (Control::Written, Until::Zero(_) | Until::OnceIf(_)) => Control::Host,
-                (within, _) => within,
-            },
+            Action::Loop { until, body, .. } => max_possible_control(body).enclosing_loop(until),
             Action::Conditional { bodies, .. } => {
-                let within = bodies.iter().map(max_possible_control).max().unwrap_or(Control::Device);
-                if within == Control::Written { Control::Host } else { within }
+                let within = bodies.iter().fold(Control::Device, |acc, b| acc.join(max_possible_control(b)));
+                within.enclosing_conditional()
             }
             _ => Control::Device,
         };
-        needed = needed.max(mode);
+        needed = needed.join(mode);
     }
     needed
 }
@@ -3163,23 +3199,20 @@ fn controls(
             Action::Transfer { .. } | Action::External { capture: false, .. } => Control::Host,
             Action::Loop { condition, until, body, .. } => {
                 let within = controls(body, captured, captured_externals, loops);
-                loops[*condition] = match (within, until) {
-                    (Control::Written, Until::Zero(_) | Until::OnceIf(_)) => Control::Host,
-                    _ => within,
-                };
+                loops[*condition] = within.enclosing_loop(until);
                 loops[*condition]
             }
             Action::Conditional { condition, bodies, .. } => {
                 let mut within = Control::Device;
                 for body in bodies {
-                    within = within.max(controls(body, captured, captured_externals, loops));
+                    within = within.join(controls(body, captured, captured_externals, loops));
                 }
-                loops[*condition] = if within == Control::Written { Control::Host } else { within };
+                loops[*condition] = within.enclosing_conditional();
                 loops[*condition]
             }
             _ => Control::Device,
         };
-        needed = needed.max(mode);
+        needed = needed.join(mode);
     }
     needed
 }
@@ -3198,11 +3231,8 @@ impl PeerKernels {
     /// every stripe executes at least one full 4x-unrolled 16B pass (`16 KiB`) while saturating
     /// NVLink bandwidth instead of launching 1 CTA per update or thousands of 1-iteration blocks.
     fn stripes(max_bytes: u64, groups: u32, sms: u32, cap: u32) -> u32 {
-        const BYTES_PER_STRIPE: u64 = 4 * 16 * (RAGGED_THREADS as u64);
-        let work = (max_bytes / BYTES_PER_STRIPE).max(1);
-        let target_ctas = sms.saturating_mul(4).max(1);
-        let budget = u64::from((target_ctas / groups.max(1)).max(1));
-        work.min(budget).min(u64::from(cap)) as u32
+        const { assert!(4 * 16 * (RAGGED_THREADS as u64) == 16_384) };
+        crate::runtime_abi::peer_ragged_stripes(max_bytes, groups, sms, cap)
     }
 
     /// One or more `grid.y` stripes per indexed update; uniform transfers stripe across `grid.x`
@@ -3263,7 +3293,10 @@ impl PeerKernels {
 /// of its counts, then this rank's count of each, how many times it waited for them
 /// (`rime_ragged_barrier`), and the word that inhibits a send after cancellation.
 const fn table_words(ranks: u64) -> u64 {
-    3 * ranks + 2
+    match crate::runtime_abi::peer_table_words(ranks) {
+        Some(w) => w,
+        None => panic!("peer table word count overflow"),
+    }
 }
 
 /// One pinned upload initializes every rendezvous on a device. A table
