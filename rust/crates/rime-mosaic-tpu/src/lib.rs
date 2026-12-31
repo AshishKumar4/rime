@@ -11,7 +11,7 @@ pub mod tpu_verify;
 
 pub use layout::{BlockSpecDesc, TpuTileLayout, derive_tpu_block_spec, derive_tpu_tile_layout};
 pub use mlir::{
-    MosaicTpuLowerer, TpuLowerError, TpuLoweredArtifact, audit_mosaic_mlir, compute_mlir_blake3,
+    HbmBuffer, MosaicTpuLowerer, TpuLowerError, TpuLoweredArtifact, audit_mosaic_mlir, compute_mlir_blake3,
     lower_tiled_tpu_schedule, lower_verified_tpu_schedule,
 };
 pub use tpu_verify::{TpuVerifyError, VerifiedTpuSchedule, verify_tiled_tpu_program, verify_tpu_schedule};

@@ -1634,6 +1634,32 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
     from jax._src.interpreters import mlir as jax_mlir
     from jax._src.lib.mlir import ir
     from jax.experimental.mosaic.dialects import tpu
+    import jax
+    from jax.experimental import mosaic
+
+    def as_kernel(artifact, ctx):
+        module = ir.Module.parse(artifact["mlir_text"], context=ctx)
+        assert module.operation.verify()
+        function = next(iter(module.body.operations))
+        grid_rank = len(ir.DenseI64ArrayAttr(function.attributes["iteration_bounds"]))
+        scratch = ir.IntegerAttr(function.attributes["scratch_operands"]).value
+        buffers = [*artifact["inputs"], *artifact["outputs"]]
+        args = list(function.type.inputs)
+        assert len(args) == grid_rank + len(buffers) + scratch
+        assert all(ir.IntegerType(t).width == 32 for t in args[:grid_rank])
+        shapes = [list(ir.MemRefType(t).shape) for t in args[grid_rank:grid_rank + len(buffers)]]
+        assert shapes == [buffer["shape"] for buffer in buffers]
+
+        def signature(buffers):
+            return tuple(jax.ShapeDtypeStruct(tuple(b["shape"]), b["dtype"]) for b in buffers)
+
+        kernel = mosaic.as_tpu_kernel(
+            module,
+            signature(artifact["outputs"]),
+            kernel_name=artifact["kernel_name"],
+            input_output_aliases=tuple(artifact["input_output_aliases"]),
+        )
+        return jax.eval_shape(kernel, *signature(artifact["inputs"]))
 
     def _view(
         vid: int, dtype: str, shape: list[int], dims: list[str], space: str, is_output: bool = False
@@ -1915,12 +1941,18 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 "tpu_fa_fwd_masked", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
             )
             assert res_fwd["mxu_tile"] == want_mxu
-            assert ir.Module.parse(res_fwd["mlir_text"], context=ctx).operation.verify() is True
+            fwd = as_kernel(res_fwd, ctx)
+            assert [v.shape for v in fwd] == [(256, 128), (256,), (256,)]
+            assert [b["shape"] for b in res_fwd["inputs"]] == [
+                [256, 128], [128, 256], [256, 128], [256, 256], [256, 256],
+            ]
             res_bwd = rime.schedule_lower_tpu_flash_attention_bwd(
                 "tpu_fa_bwd", 256, 256, 128, 128, 128, "bf16", sku, 0.08838835, True, True, 2,
             )
             assert res_bwd["mxu_tile"] == want_mxu
-            assert ir.Module.parse(res_bwd["mlir_text"], context=ctx).operation.verify() is True
+            bwd = as_kernel(res_bwd, ctx)
+            assert [v.shape for v in bwd] == [(256, 128)] * 3 + [(256,)]
+            assert all(v.dtype == jax.numpy.float32 for v in (*fwd, *bwd))
             res_rn = rime.schedule_lower_tpu_row_norm(
                 "tpu_rmsnorm", 256, 128, 128, "bf16", sku, 1e-6, True, True, True,
             )

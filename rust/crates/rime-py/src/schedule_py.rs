@@ -59,20 +59,24 @@ fn parse_space(s: &str) -> PyResult<MemorySpace> {
     }
 }
 
+// The long spellings are also NumPy/JAX dtype names used at dispatch.
+const SCALAR_DTYPES: &[(ScalarDType, &str, &str)] = &[
+    (ScalarDType::Bf16, "bf16", "bfloat16"),
+    (ScalarDType::F16, "f16", "float16"),
+    (ScalarDType::F32, "f32", "float32"),
+    (ScalarDType::F64, "f64", "float64"),
+    (ScalarDType::F8E4M3, "f8e4m3", "float8_e4m3fn"),
+    (ScalarDType::F8E5M2, "f8e5m2", "float8_e5m2"),
+    (ScalarDType::F4E2M1, "f4e2m1", "float4_e2m1fn"),
+    (ScalarDType::I32, "i32", "int32"),
+    (ScalarDType::U32, "u32", "uint32"),
+    (ScalarDType::Bool, "bool", "bool"),
+];
+
 fn parse_dtype(s: &str) -> PyResult<ScalarDType> {
-    match s {
-        "bf16" | "bfloat16" => Ok(ScalarDType::Bf16),
-        "f16" | "float16" => Ok(ScalarDType::F16),
-        "f32" | "float32" => Ok(ScalarDType::F32),
-        "f64" | "float64" => Ok(ScalarDType::F64),
-        "f8e4m3" | "float8_e4m3fn" => Ok(ScalarDType::F8E4M3),
-        "f8e5m2" | "float8_e5m2" => Ok(ScalarDType::F8E5M2),
-        "f4e2m1" | "float4_e2m1fn" => Ok(ScalarDType::F4E2M1),
-        "i32" | "int32" => Ok(ScalarDType::I32),
-        "u32" | "uint32" => Ok(ScalarDType::U32),
-        "bool" => Ok(ScalarDType::Bool),
-        other => Err(val_err(format!("unknown ScalarDType {other:?}"))),
-    }
+    SCALAR_DTYPES.iter()
+        .find_map(|&(dt, tag, name)| (s == tag || s == name).then_some(dt))
+        .ok_or_else(|| val_err(format!("unknown ScalarDType {s:?}")))
 }
 
 fn parse_scope(s: &str) -> PyResult<Scope> {
@@ -1077,6 +1081,22 @@ fn lower_tpu_program_dict<'py>(
         .lower_tiled(prog, &sm)
         .map_err(|e| val_err(e.to_string()))?;
     let out = PyDict::new(py);
+    out.set_item("kernel_name", &prog.schedule.name)?;
+    for (key, buffers) in [("inputs", &lowered.inputs), ("outputs", &lowered.outputs)] {
+        let entries = PyList::empty(py);
+        for buffer in buffers {
+            let dtype = SCALAR_DTYPES.iter()
+                .find_map(|&(dt, _, name)| (dt == buffer.dtype).then_some(name))
+                .ok_or_else(|| val_err(format!("unknown TPU dtype {:?}", buffer.dtype)))?;
+            let entry = PyDict::new(py);
+            entry.set_item("view_id", buffer.view_id)?;
+            entry.set_item("shape", &buffer.shape)?;
+            entry.set_item("dtype", dtype)?;
+            entries.append(entry)?;
+        }
+        out.set_item(key, entries)?;
+    }
+    out.set_item("input_output_aliases", lowered.input_output_aliases)?;
     out.set_item("mlir_text", lowered.mlir_text)?;
     out.set_item("mlir_blake3_hex", crate::to_hex(&lowered.mlir_blake3))?;
     out.set_item("vmem_bytes", lowered.vmem_bytes)?;

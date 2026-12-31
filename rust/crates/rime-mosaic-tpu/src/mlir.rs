@@ -47,9 +47,21 @@ pub enum TpuLowerError {
     Audit(String),
 }
 
+/// A buffer at the Mosaic custom-call boundary, before the tile windows
+/// select a subarray. The view ID relates it to the producer/consumer graph.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HbmBuffer {
+    pub view_id: BufferId,
+    pub dtype: ScalarDType,
+    pub shape: Vec<u64>,
+}
+
 /// Complete certified Mosaic TPU MLIR artifact lowered from one verified [`KernelSchedule`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TpuLoweredArtifact {
+    pub inputs: Vec<HbmBuffer>,
+    pub outputs: Vec<HbmBuffer>,
+    pub input_output_aliases: Vec<(usize, usize)>,
     pub mlir_text: String,
     pub mlir_blake3: [u8; 32],
     pub vmem_bytes: u64,
@@ -1358,7 +1370,8 @@ pub fn lower_tiled_tpu_schedule(
         .into());
     }
 
-    let mut hbm_args: Vec<(BufferId, String, String)> = Vec::new();
+    let mut inputs = Vec::with_capacity(report.num_operands);
+    let mut outputs = Vec::with_capacity(report.num_outputs);
     let mut vmem_views: Vec<(BufferId, String, String)> = Vec::new();
     let mut view_ssa: BTreeMap<BufferId, (String, String)> = BTreeMap::new();
     for view in &schedule.views {
@@ -1371,8 +1384,9 @@ pub fn lower_tiled_tpu_schedule(
                 let ty = format_tpu_memref_shape(gshape, view.dtype, MemorySpace::Gmem, None)
                     .map_err(TpuLowerError::Lower)?;
                 let ssa = format!("%hbm_{}", view.id);
-                view_ssa.insert(view.id, (ssa.clone(), ty.clone()));
-                hbm_args.push((view.id, ssa, ty));
+                view_ssa.insert(view.id, (ssa, ty));
+                let buffers = if view.is_output { &mut outputs } else { &mut inputs };
+                buffers.push(HbmBuffer { view_id: view.id, dtype: view.dtype, shape: gshape.to_vec() });
             }
             MemorySpace::Vmem => {
                 let ty = format_tpu_memref(view, None).map_err(TpuLowerError::Lower)?;
@@ -1431,12 +1445,35 @@ pub fn lower_tiled_tpu_schedule(
 
     let mut out = String::with_capacity(4096);
     let _ = writeln!(out, "// target: {target}");
-    let _ = writeln!(out, "builtin.module {{");
+    // The function and module use the same MLIR symbol. Quote bytes outside
+    // the identifier alphabet so kernel names cannot introduce IR syntax.
+    let mut symbol = String::new();
+    for b in schedule.name.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' {
+            symbol.push(char::from(b));
+        } else {
+            let _ = write!(symbol, "\\{b:02X}");
+        }
+    }
+    let _ = writeln!(out, "builtin.module @\"{symbol}\" {{");
 
-    let mut fn_params = Vec::new();
-    for (_, ssa, ty) in &hbm_args {
+    // Mosaic supplies one i32 index per launch dimension, followed by all
+    // inputs, then all outputs, then scratch. HBM windows are explicit DMAs.
+    let mut fn_params: Vec<_> = (0..block_spec.launch_bounds.len())
+        .map(|axis| format!("%grid{axis}: i32")).collect();
+    let mut input_output_aliases = Vec::new();
+    for (output, buffer) in outputs.iter().enumerate() {
+        if let Some(id) = view_by_id[&buffer.view_id].aliased_input {
+            let input = inputs.iter().position(|v| v.view_id == id)
+                .ok_or_else(|| TpuLowerError::Lower(format!("missing aliased HBM input {id}")))?;
+            input_output_aliases.push((input, output));
+        }
+    }
+    for buffer in inputs.iter().chain(&outputs) {
+        let (ssa, ty) = &view_ssa[&buffer.view_id];
         fn_params.push(format!("{ssa}: {ty}"));
     }
+    let windows = repeated_tokens("{}", inputs.len() + outputs.len());
     let mut scratch_operands = 0usize;
     for (_, ssa, ty) in &vmem_views {
         fn_params.push(format!("{ssa}: {ty}"));
@@ -1482,8 +1519,7 @@ pub fn lower_tiled_tpu_schedule(
 
     let _ = writeln!(
         out,
-        "  func.func @{}({}) attributes {{dimension_semantics = [{}], iteration_bounds = array<i64: {}>, scalar_prefetch = 0 : i64, scratch_operands = {scratch_operands} : i64}} {{",
-        schedule.name,
+        "  func.func @\"{symbol}\"({}) attributes {{tpu.core_type = #tpu.core_type<tc>, window_params = [{windows}], dimension_semantics = [{}], iteration_bounds = array<i64: {}>, scalar_prefetch = 0 : i64, scratch_operands = {scratch_operands} : i64}} {{",
         fn_params.join(", "),
         sem_attrs.join(", "),
         bounds_attrs.join(", "),
@@ -2394,6 +2430,9 @@ pub fn lower_tiled_tpu_schedule(
     let mlir_blake3 = compute_mlir_blake3(&out);
 
     Ok(TpuLoweredArtifact {
+        inputs,
+        outputs,
+        input_output_aliases,
         mlir_text: out,
         mlir_blake3,
         vmem_bytes: total_tiled_vmem,
