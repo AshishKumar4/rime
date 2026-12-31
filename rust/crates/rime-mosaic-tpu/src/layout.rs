@@ -222,6 +222,12 @@ pub(crate) fn is_unit_squeeze(src_shape: &[u64], dst_shape: &[u64]) -> bool {
     di == dst_shape.len()
 }
 
+/// Per-op `DrainMode::ReduceAdd` VMEM scratch descriptor `(ssa, memref_ty, scratch_shape)`.
+pub(crate) type ReduceAddScratch = (String, String, Vec<u64>);
+
+/// Planned `DrainMode::ReduceAdd` scratch map and total extra VMEM bytes.
+pub(crate) type ReduceAddScratchPlan = (BTreeMap<usize, ReduceAddScratch>, u64);
+
 /// Shared scratch VMEM/SMEM planner for every `DrainMode::ReduceAdd` op targeting HBM, returning
 /// `(op_idx -> (ssa, memref_ty, scratch_shape), total_extra_vmem_bytes)`. Used by BOTH
 /// `mlir.rs` (buffer allocation) and [`plan_tpu_bhsd_flash_attention_tiles`] (VMEM budget).
@@ -229,7 +235,7 @@ pub(crate) fn plan_tpu_reduce_add_scratches(
     prog: &TiledProgram,
     view_by_id: &BTreeMap<BufferId, &TensorView>,
     caps: TpuCapabilities,
-) -> Result<(BTreeMap<usize, (String, String, Vec<u64>)>, u64), String> {
+) -> Result<ReduceAddScratchPlan, String> {
     let mut scratches = BTreeMap::new();
     let mut extra_vmem = 0u64;
     for (&op_idx, att) in &prog.op_attachments {

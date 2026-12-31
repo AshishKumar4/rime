@@ -123,6 +123,52 @@ pub fn replacement_is_admitted(target: DeviceTarget, rep: &Replacement) -> Resul
     Ok(plan_replacement(target, rep)?.is_some())
 }
 
+fn rewrite_graph_admitted_mode_with_tile_loops(
+    graph: &Graph,
+    target: DeviceTarget,
+    options: &RewriteOptions,
+    standalone: bool,
+    extra_candidates: &[rime_fusion::partition_milp::FusedRegionCandidate],
+    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
+) -> Result<rime_fusion::UnifiedRewritePlan, XlaError> {
+    graph.validate().map_err(XlaError::Wire)?;
+    // Unsupported CUDA SMs (e.g. sm_75, base sm_90) or drivers below a target's minimum PTX ISA
+    // cleanly emit zero rewrites rather than turning plain XLA computations into errors.
+    let Some(sm) = target.to_target_sm().filter(|sm| {
+        driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
+    }) else {
+        return Ok(rime_fusion::UnifiedRewritePlan::default());
+    };
+    let Ok(facts) = device_facts(sm, target.smem_per_block_optin, target.sm_count) else {
+        return Ok(rime_fusion::UnifiedRewritePlan::default());
+    };
+    let failure: std::cell::RefCell<Option<XlaError>> = std::cell::RefCell::new(None);
+    let unified = rime_fusion::rewrite_graph_with_tile_loops(
+        graph,
+        facts,
+        options,
+        None,
+        extra_candidates,
+        |rep| {
+            if failure.borrow().is_some() {
+                return false;
+            }
+            match plan_replacement_for(target, rep, standalone) {
+                Ok(Some(plan)) => also(rep, &plan),
+                Ok(None) => false,
+                Err(err) => {
+                    *failure.borrow_mut() = Some(err);
+                    false
+                }
+            }
+        },
+    );
+    if let Some(err) = failure.into_inner() {
+        return Err(err);
+    }
+    Ok(unified)
+}
+
 fn rewrite_graph_admitted_mode(
     graph: &Graph,
     target: DeviceTarget,
@@ -130,35 +176,19 @@ fn rewrite_graph_admitted_mode(
     standalone: bool,
     also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
 ) -> Result<RewritePlan, XlaError> {
-    graph.validate().map_err(XlaError::Wire)?;
-    // Unsupported CUDA SMs (e.g. sm_75, base sm_90) or drivers below a target's minimum PTX ISA
-    // cleanly emit zero rewrites rather than turning plain XLA computations into errors.
-    let Some(sm) = target.to_target_sm().filter(|sm| {
-        driver_ptx_supports_target(*sm, target.driver_ptx_major, target.driver_ptx_minor)
-    }) else {
-        return Ok(RewritePlan { replacements: Vec::new() });
-    };
-    let Ok(facts) = device_facts(sm, target.smem_per_block_optin, target.sm_count) else {
-        return Ok(RewritePlan { replacements: Vec::new() });
-    };
-    let failure: std::cell::RefCell<Option<XlaError>> = std::cell::RefCell::new(None);
-    let plan = rime_fusion::rewrite_graph_with_admission(graph, facts, options, |rep| {
-        if failure.borrow().is_some() {
-            return false;
-        }
-        match plan_replacement_for(target, rep, standalone) {
-            Ok(Some(plan)) => also(rep, &plan),
-            Ok(None) => false,
-            Err(err) => {
-                *failure.borrow_mut() = Some(err);
-                false
-            }
-        }
-    });
-    if let Some(err) = failure.into_inner() {
-        return Err(err);
-    }
-    Ok(plan)
+    Ok(rewrite_graph_admitted_mode_with_tile_loops(graph, target, options, standalone, &[], also)?.plan)
+}
+
+/// Standalone unified MILP rewrite competing ALL `rime-fusion` template proposals against Stage 6
+/// `TileLoop` candidates before committing either, returning winning templates + tile-loop IDs.
+pub fn rewrite_graph_admitted_standalone_with_tile_loops(
+    graph: &Graph,
+    target: DeviceTarget,
+    options: &RewriteOptions,
+    extra_candidates: &[rime_fusion::partition_milp::FusedRegionCandidate],
+    also: impl Fn(&Replacement, &RegionPlanResponse) -> bool,
+) -> Result<rime_fusion::UnifiedRewritePlan, XlaError> {
+    rewrite_graph_admitted_mode_with_tile_loops(graph, target, options, true, extra_candidates, also)
 }
 
 /// Runs `rime_fusion::rewrite_graph_with_admission` gated by BOTH [`plan_region`] AND a caller

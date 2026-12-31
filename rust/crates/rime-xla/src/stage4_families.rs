@@ -265,7 +265,13 @@ fn parse_attention_edges(
     if act.is_none() && (scale.is_some() || keeps_ungated) {
         return Ok(Err("rime.attention output_scale and keeps_ungated describe a gate: set gate".into()));
     }
-    let gate = act.map(|act| Gate { act, per_head: false, scale: scale.unwrap_or(1.0).to_bits(), keeps_ungated });
+    let gate = act.map(|act| Gate {
+        act,
+        per_head: false,
+        scale: scale.unwrap_or(1.0).to_bits(),
+        keeps_ungated,
+        dtype: ReductionIoDType::Bf16,
+    });
     let query_norm = attrs.take_bool("query_norm", false)?;
     let eps = attrs.take_opt_f32("query_norm_eps")?;
     let pairing = match attrs.take_str("rope")? {
@@ -436,8 +442,18 @@ fn attention_shape(
         None => None,
         Some(form) => Some(bias_of(form, &operands[bias_at..], (batch, heads, q[1], k[1]))?),
     };
-    // A gate of each head is one wide; the tables' rows are each batch row's or one; a rotation of 0 channels is the head's.
-    let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && operands[2 + usize::from(!surface.values_in_key)].dims.last() == Some(&1), ..gate });
+    // A gate of each head is one wide (with its own dtype independent of Q/K/V); the tables' rows are each batch row's
+    // or one; a rotation of 0 channels is the head's.
+    let gate = match surface.gate {
+        None => None,
+        Some(gate) => {
+            let gate_op = &operands[2 + usize::from(!surface.values_in_key)];
+            let Some(dtype) = crate::stage4_bridge::wire_dtype_to_io_dtype(gate_op.dtype) else {
+                return Err(format!("rime.attention unsupported gate dtype {:?}", gate_op.dtype));
+            };
+            Some(Gate { per_head: value_dim != 1 && gate_op.dims.last() == Some(&1), dtype, ..gate })
+        }
+    };
     let tables_at = count - prologue_operands(surface) - if surface.bias_grads { terms } else { 0 } + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
     let shaped = |rope: Rope| Rope {
         rotary_dim: if rope.rotary_dim == 0 { head_dim } else { rope.rotary_dim },
@@ -457,8 +473,10 @@ fn attention_shape(
 /// and a backward's zeros for the bias's gradients.
 fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (terms, band): (usize, bool)) -> AttentionOperands {
     let mut count = 2 + usize::from(!surface.values_in_key);
-    // The gate, after the values.
-    count += usize::from(surface.gate.is_some());
+    // Prefill places the gate right after values; cached decode places it after sinks/carried (before any prologue).
+    if surface.cache.is_none() {
+        count += usize::from(surface.gate.is_some());
+    }
     let grads_at = count;
     // Output-form delta places `O` right after `dO`, `LSE`, and `lse_tail` (matches `build_attention_formal_abi`).
     let delta_o_at = grads_at + 3;
@@ -485,6 +503,9 @@ fn operand_layout(surface: &AttentionSurface, direction: AttentionDirection, (te
     }
     count += usize::from(surface.query_scales) + usize::from(surface.key_scales);
     count += usize::from(surface.sinks.is_some()) + surface.carried.map_or(0, |carried| 2 + usize::from(carried.values));
+    if surface.cache.is_some() {
+        count += usize::from(surface.gate.is_some());
+    }
     count += prologue_operands(surface);
     if surface.bias_grads {
         count += terms;
@@ -851,7 +872,52 @@ fn attention_extended(surface: &AttentionSurface, kv_splits: u32, packed_heads: 
 /// size and order, whether it writes partials); the splits and packed heads; the gate (its activation, each head's and
 /// kept ungated, and its scale); the query prologue (whether it norms, rotates, rotates first and keeps, the norm's
 /// epsilon and the rotation); the pullback (of which sides, and the rotation).
-fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) {
+/// Canonical 2-bit gate dtype tag shared by `RXA4` and `RXF4`: `0` means the legacy default
+/// (`legacy_dtype`, keeping all pre-existing wire records compatible for BF16/F16/F32), while
+/// `1 = Bf16`, `2 = F16`, `3 = F32` encode an explicit override strictly distinct from `legacy_dtype`.
+pub(crate) const fn encode_gate_dtype_bits(gate_dtype: ReductionIoDType, legacy_dtype: ReductionIoDType) -> u8 {
+    if matches!(
+        (gate_dtype, legacy_dtype),
+        (ReductionIoDType::Bf16, ReductionIoDType::Bf16)
+            | (ReductionIoDType::F16, ReductionIoDType::F16)
+            | (ReductionIoDType::F32, ReductionIoDType::F32)
+    ) {
+        0
+    } else {
+        match gate_dtype {
+            ReductionIoDType::Bf16 => 1,
+            ReductionIoDType::F16 => 2,
+            ReductionIoDType::F32 => 3,
+        }
+    }
+}
+
+pub(crate) fn decode_gate_dtype_bits(dt_bits: u8, legacy_dtype: ReductionIoDType) -> Result<ReductionIoDType, XlaError> {
+    match dt_bits {
+        0 => Ok(legacy_dtype),
+        1..=3 => {
+            let explicit = [ReductionIoDType::Bf16, ReductionIoDType::F16, ReductionIoDType::F32][usize::from(dt_bits - 1)];
+            if explicit == legacy_dtype {
+                Err(XlaError::Wire(format!(
+                    "non-canonical gate dtype tag {dt_bits} duplicates legacy dtype {legacy_dtype:?}"
+                )))
+            } else {
+                Ok(explicit)
+            }
+        }
+        other => Err(XlaError::Wire(format!("unknown gate dtype tag {other}"))),
+    }
+}
+
+const fn legacy_gate_dtype_for_mma(dtype: MmaDType) -> ReductionIoDType {
+    match dtype {
+        MmaDType::F16 => ReductionIoDType::F16,
+        MmaDType::Tf32 => ReductionIoDType::F32,
+        _ => ReductionIoDType::Bf16,
+    }
+}
+
+fn encode_attention_extensions(out: &mut Vec<u8>, q_dtype: MmaDType, surface: &AttentionSurface, kv_splits: u32, packed_heads: u32) {
     let tiles = kv_splits != 1 || packed_heads != 1;
     out.push(
         u8::from(surface.cache.is_some())
@@ -884,12 +950,13 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
         out.extend_from_slice(&packed_heads.to_le_bytes());
     }
     if let Some(gate) = surface.gate {
+        let dt_bits = encode_gate_dtype_bits(gate.dtype, legacy_gate_dtype_for_mma(q_dtype));
         out.push(match gate.act {
             GateAct::Sigmoid => 1,
             GateAct::Silu => 2,
             GateAct::Softplus => 3,
             GateAct::Softplus2 => 4,
-        } | (u8::from(gate.per_head) << 4) | (u8::from(gate.keeps_ungated) << 5));
+        } | (u8::from(gate.per_head) << 4) | (u8::from(gate.keeps_ungated) << 5) | (dt_bits << 6));
         out.extend_from_slice(&gate.scale.to_le_bytes());
     }
     let rope = |out: &mut Vec<u8>, rope: Rope| {
@@ -918,7 +985,7 @@ fn encode_attention_extensions(out: &mut Vec<u8>, surface: &AttentionSurface, kv
 
 /// Decodes what `encode_attention_extensions` encodes into `surface`, and the splits and packed heads: each present only
 /// where it differs from a v4 plan's.
-fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
+fn decode_attention_extensions(cur: &mut PlanCursor<'_>, q_dtype: MmaDType, surface: &mut AttentionSurface) -> Result<(u32, u32), XlaError> {
     let wire = |what: &str, v: u8| XlaError::Wire(format!("unknown attention {what} {v}"));
     let present = cur.read_u8()?;
     if present == 0 {
@@ -958,11 +1025,12 @@ fn decode_attention_extensions(cur: &mut PlanCursor<'_>, surface: &mut Attention
     };
     if present & 4 != 0 {
         let v = cur.read_u8()?;
-        if v >> 6 != 0 || !(1..=4).contains(&(v & 15)) {
+        if !(1..=4).contains(&(v & 15)) {
             return Err(wire("gate", v));
         }
         let act = [GateAct::Sigmoid, GateAct::Silu, GateAct::Softplus, GateAct::Softplus2][usize::from(v & 15) - 1];
-        surface.gate = Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: v & 32 != 0, scale: cur.read_u32()? });
+        let dtype = decode_gate_dtype_bits((v >> 6) & 3, legacy_gate_dtype_for_mma(q_dtype))?;
+        surface.gate = Some(Gate { act, per_head: v & 16 != 0, keeps_ungated: v & 32 != 0, scale: cur.read_u32()?, dtype });
     }
     let rope = |cur: &mut PlanCursor<'_>| -> Result<Rope, XlaError> {
         let v = cur.read_u8()?;
@@ -1599,7 +1667,7 @@ impl Stage4FamilyPlan {
                     push_u32(&mut out, fill);
                 }
                 if extended {
-                    encode_attention_extensions(&mut out, &surface, kv_splits, packed_heads);
+                    encode_attention_extensions(&mut out, dtype, &surface, kv_splits, packed_heads);
                 }
                 if let Some((dq_bq, dq_bkv, dq_st)) = dq_tile {
                     push_u32(&mut out, dq_bq);
@@ -1716,7 +1784,7 @@ impl Stage4FamilyPlan {
                     return Err(XlaError::Wire("Attention fill must be finite f32".into()));
                 }
                 let (kv_splits, packed_heads) =
-                    if extended { decode_attention_extensions(&mut cur, &mut surface)? } else { (1, 1) };
+                    if extended { decode_attention_extensions(&mut cur, dtype, &mut surface)? } else { (1, 1) };
                 if batch_on_x && surface.cache.is_none() {
                     return Err(XlaError::Wire(
                         "Attention batch_on_x requires a cache decode surface".into(),
@@ -3123,9 +3191,8 @@ fn decode_forward_call(
     if let Err(reason) = validate_bshd_head_contract(name, u64::from(surface.heads), 0, q, None) {
         return Ok(Err(reason));
     }
-    // The gate follows the values.
-    let gate_at = if surface.values_in_key { 2 } else { 3 };
-    let after_values = gate_at + usize::from(surface.gate.is_some());
+    // Decode places spans, lengths, table/sources, scales, bias, sinks, carried, and finally the output gate last.
+    let after_values = if surface.values_in_key { 2 } else { 3 };
     let spans_count = surface.spans.map_or(0, |spans| 2 + 2 * usize::from(spans.ids) + usize::from(spans.bits));
     let table_at = after_values + 1 + spans_count;
     let u32_of = |v: u64| u32::try_from(v).ok().filter(|&v| v > 0);
@@ -3161,11 +3228,22 @@ fn decode_forward_call(
     }
     let capacity = seq_kv;
     let seq_kv = if planned_keys > 0 { planned_keys } else { seq_kv };
-    // A gate of each head is one wide; the query tables' rows are each batch row's or one; a rotation of 0 channels is the
-    // head's.
-    let gate = surface.gate.map(|gate| Gate { per_head: value_dim != 1 && dims(gate_at).and_then(<[u64]>::last) == Some(&1), ..gate });
+    // A gate of each head is one wide (with its own dtype, placed last before any query prologue); the query tables'
+    // rows are each batch row's or one; a rotation of 0 channels is the head's.
     let Some(prologue_at) = req.operands.len().checked_sub(prologue_operands(&surface)) else {
         return Ok(Err(format!("{name} takes its query prologue's operands last")));
+    };
+    let gate = match surface.gate {
+        None => None,
+        Some(gate) => {
+            let Some(gate_op) = prologue_at.checked_sub(1).and_then(|at| req.operands.get(at)) else {
+                return Ok(Err(format!("{name} takes its gate operand after sinks and carried state")));
+            };
+            let Some(gate_dtype) = crate::stage4_bridge::wire_dtype_to_io_dtype(gate_op.dtype) else {
+                return Ok(Err(format!("{name}: unsupported gate dtype {:?}", gate_op.dtype)));
+            };
+            Some(Gate { per_head: value_dim != 1 && gate_op.dims.last() == Some(&1), dtype: gate_dtype, ..gate })
+        }
     };
     let tables_at = prologue_at + usize::from(surface.query_prologue.is_some_and(|p| p.norm_eps.is_some()));
     let query_prologue = surface.query_prologue.map(|prologue| QueryPrologue {

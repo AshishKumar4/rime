@@ -1491,10 +1491,25 @@ impl Maker<'_> {
         self.scan_doubling_up_to(shifted, (dim, up, len - 1), by, init)
     }
 
+    /// Stage 4 `rime.chunked_prefix_scan` attribute tag for 32-bit associative scans supported
+    /// across `F32`/`S32`/`U32` and `Add`/`Multiply`/`Maximum`/`Minimum`.
+    fn chunked_scan_op_tag(element: Element, by: Binary) -> Option<&'static str> {
+        if !matches!(element, Element::F32 | Element::S32 | Element::U32) {
+            return None;
+        }
+        Some(match by {
+            Binary::Add => "add",
+            Binary::Multiply => "mul",
+            Binary::Maximum => "max",
+            Binary::Minimum => "min",
+            _ => return None,
+        })
+    }
+
     /// Emits a Stage 4 `rime.chunked_prefix_scan` composite for a 2-D `[rows, len]` or 3-D
-    /// `[rows, len, channels]` F32 `Add`/`Multiply` scan along axis 1, together with a self-contained
-    /// portable fallback body matching the exact chunking and reverse-tile contract for Host
-    /// execution and `partition/composite.rs` `Role::Each` analysis.
+    /// `[rows, len, channels]` 32-bit (`F32`/`S32`/`U32`) `Add`/`Multiply`/`Maximum`/`Minimum`
+    /// scan along axis 1, together with a self-contained portable fallback body matching the exact
+    /// chunking and reverse-tile contract for Host execution and `partition/composite.rs` `Role::Each`.
     fn chunked_scan_composite(
         &mut self,
         functions: &mut Vec<Function>,
@@ -1503,20 +1518,24 @@ impl Maker<'_> {
         by: Binary,
     ) -> Vec<Value> {
         let Shape { dims, element } = self.shape(input);
-        debug_assert_eq!(element, Element::F32);
+        let op_tag = Self::chunked_scan_op_tag(element, by).expect("supported chunked scan op");
         debug_assert!(matches!(dims.len(), 2 | 3));
         let len = dims[1];
         let ntiles = len.div_ceil(CHUNK_SCAN_TILE);
         let mut totals_dims = dims.clone();
         totals_dims[1] = ntiles;
 
-        let arg = self.value(Element::F32, &dims);
+        let arg = self.value(element, &dims);
         let mut body_maker = Maker { values: self.values, bodies: self.bodies, nodes: Vec::new() };
-        let id_bytes = if by == Binary::Add { 0.0f32.to_le_bytes() } else { 1.0f32.to_le_bytes() };
+        let id_bytes = if (element, by) == (Element::F32, Binary::Add) {
+            0.0f32.to_le_bytes().to_vec()
+        } else {
+            crate::program::nothing(element, by).expect("supported chunked scan identity")
+        };
         let id_val = body_maker.op(
-            Op::Constant(Literal { bytes: id_bytes.to_vec(), splat: true }),
+            Op::Constant(Literal { bytes: id_bytes, splat: true }),
             &[],
-            Element::F32,
+            element,
             &[],
         );
         let body_results = if !emit_chunk_totals {
@@ -1530,7 +1549,7 @@ impl Maker<'_> {
             let logical = if up {
                 arg
             } else {
-                body_maker.op(Op::Reverse { dims: vec![1] }, &[arg], Element::F32, &dims)
+                body_maker.op(Op::Reverse { dims: vec![1] }, &[arg], element, &dims)
             };
             let padded_len = ntiles * CHUNK_SCAN_TILE;
             let mut padded_dims = dims.clone();
@@ -1539,7 +1558,7 @@ impl Maker<'_> {
                 body_maker.op(
                     Op::Pad { low: vec![0; dims.len()], interior: vec![0; dims.len()] },
                     &[logical, id_val],
-                    Element::F32,
+                    element,
                     &padded_dims,
                 )
             } else {
@@ -1560,7 +1579,7 @@ impl Maker<'_> {
                 body_maker.op(
                     Op::Pad { low, interior: vec![0; tile_dims.len()] },
                     &[shifted, id_val],
-                    Element::F32,
+                    element,
                     &tile_dims,
                 )
             } else {
@@ -1575,7 +1594,7 @@ impl Maker<'_> {
             let out = if up {
                 trimmed
             } else {
-                body_maker.op(Op::Reverse { dims: vec![1] }, &[trimmed], Element::F32, &dims)
+                body_maker.op(Op::Reverse { dims: vec![1] }, &[trimmed], element, &dims)
             };
             vec![out, totals]
         };
@@ -1592,16 +1611,16 @@ impl Maker<'_> {
             spaces: vec![Space::Device; n_res],
         });
         let attrs = vec![
-            ("op".to_owned(), Setting::Text(if by == Binary::Add { "add" } else { "mul" }.to_owned())),
+            ("op".to_owned(), Setting::Text(op_tag.to_owned())),
             ("exclusive".to_owned(), Setting::Bool(exclusive)),
             ("reverse".to_owned(), Setting::Bool(!up)),
             ("emit_chunk_totals".to_owned(), Setting::Bool(emit_chunk_totals)),
             ("has_carry_in".to_owned(), Setting::Bool(false)),
             ("threads_per_block".to_owned(), Setting::Integer(i64::from(DEFAULT_SCAN_THREADS))),
         ];
-        let mut results = vec![self.value(Element::F32, &dims)];
+        let mut results = vec![self.value(element, &dims)];
         if emit_chunk_totals {
-            results.push(self.value(Element::F32, &totals_dims));
+            results.push(self.value(element, &totals_dims));
         }
         self.nodes.push(Node {
             op: Op::Composite(Composite {
@@ -1618,9 +1637,9 @@ impl Maker<'_> {
     }
 
     /// Hierarchical `O(log_{1024} N)` prefix/suffix scan for 2-D `[rows, len]` or 3-D
-    /// `[rows, len, channels]` F32 `Add`/`Multiply` tensors: 1 `rime.chunked_prefix_scan` launch
-    /// for `len <= 1024`, 2 launches for `len <= 2048` (2-tile exclusive carry is a pure shifted
-    /// pad that fuses into the add-carries loop), and 3 launches for `len <= 1,048,576`.
+    /// `[rows, len, channels]` 32-bit (`F32`/`S32`/`U32`) `Add`/`Multiply`/`Maximum`/`Minimum`
+    /// tensors: 1 `rime.chunked_prefix_scan` launch for `len <= 1024`, 2 launches for `len <= 2048`,
+    /// and 3 launches for `len <= 1,048,576`.
     fn scan_hierarchical(
         &mut self,
         functions: &mut Vec<Function>,
@@ -1629,7 +1648,7 @@ impl Maker<'_> {
         by: Binary,
         init: Value,
     ) -> Value {
-        let dims = self.shape(input).dims;
+        let Shape { dims, element } = self.shape(input);
         let len = dims[1];
         // A 2-element exclusive scan is a single shifted pad (0 binary ops, fusible into the
         // broadcast add-carries loop); 3..=7 elements cannot fuse into the 1024x broadcast and
@@ -1659,20 +1678,21 @@ impl Maker<'_> {
                 vec![dims[0], padded_len, dims[2]],
             )
         };
-        let bcast = self.op(Op::Broadcast { dims: bcast_dims }, &[carries], Element::F32, &tile_dims);
+        let bcast = self.op(Op::Broadcast { dims: bcast_dims }, &[carries], element, &tile_dims);
         let flat = self.reshape(bcast, &padded_dims);
         let trimmed = if padded_len > len { self.slice(flat, 1, (0, len)) } else { flat };
         let aligned = if up {
             trimmed
         } else {
-            self.op(Op::Reverse { dims: vec![1] }, &[trimmed], Element::F32, &dims)
+            self.op(Op::Reverse { dims: vec![1] }, &[trimmed], element, &dims)
         };
         self.binary(by, chunk_out, aligned)
     }
 
     /// A prefix (or suffix) reduction along `dim`, using Stage 4 `rime.chunked_prefix_scan` for
-    /// F32 `Add`/`Multiply` scans of length `>= CHUNK_SCAN_MIN_LEN` when `functions` is provided
-    /// and `O(log N)` Hillis-Steele doubling otherwise.
+    /// 32-bit (`F32`/`S32`/`U32`) `Add`/`Multiply`/`Maximum`/`Minimum` scans of length
+    /// `>= CHUNK_SCAN_MIN_LEN` when `functions` is provided and `O(log N)` Hillis-Steele doubling
+    /// otherwise.
     fn scan(
         &mut self,
         functions: Option<&mut Vec<Function>>,
@@ -1687,8 +1707,7 @@ impl Maker<'_> {
         let prefix = dims[..dim].iter().try_fold(1u64, |a, &d| a.checked_mul(d));
         let suffix = dims[dim + 1..].iter().try_fold(1u64, |a, &d| a.checked_mul(d));
         if let Some(functions) = functions
-            && element == Element::F32
-            && matches!(by, Binary::Add | Binary::Multiply)
+            && Self::chunked_scan_op_tag(element, by).is_some()
             && (CHUNK_SCAN_MIN_LEN..=u64::from(u32::MAX)).contains(&n)
             && let Some(rows) = prefix.filter(|&r| (1..=u64::from(u32::MAX)).contains(&r))
             && let Some(channels) = suffix.filter(|&c| (1..=u64::from(u32::MAX)).contains(&c))
@@ -2195,6 +2214,144 @@ pub(crate) fn narrow_exact_dots(program: &mut Program) {
     }
 }
 
+/// Harvested from deleted `dew.algebra.xla_dots::_batch_summed` (`261b8db0111^`): folds a sole-use
+/// `Op::Reduce(Add, zero)` over leading batch axes of an `Op::Dot` directly into the dot's
+/// contracting axes, eliminating both the materialized batched intermediate and the reduction kernel
+/// (for example transposed batched weight gradients `sum_b (A_b^T @ B_b)`). Reorders floating sums,
+/// so floating dots fold only when `!deterministic`; integer sums fold unconditionally.
+pub(crate) fn fold_batch_summed_dots(program: &mut Program, deterministic: bool) {
+    let is_add_body = |body_id: usize, bodies: &[Body]| -> bool {
+        let body = &bodies[body_id];
+        body.args.len() == 2
+            && body.results.len() == 1
+            && body.nodes.len() == 1
+            && matches!(
+                (&body.nodes[0].op, &body.nodes[0].operands[..], &body.nodes[0].results[..]),
+                (Op::Binary(Binary::Add), &[a, b], &[r])
+                    if r == body.results[0]
+                        && ((a == body.args[0] && b == body.args[1])
+                            || (a == body.args[1] && b == body.args[0]))
+            )
+    };
+    let is_zero_splat = |val: Value, constants: &HashMap<Value, &Literal>, values: &[Shape]| -> bool {
+        let Some(lit) = constants.get(&val) else {
+            return false;
+        };
+        if !lit.splat {
+            return false;
+        }
+        let el = values[val].element;
+        match Number::read(el, &lit.bytes) {
+            Number::Int(0) => true,
+            Number::Float(f) => f == 0.0,
+            _ => false,
+        }
+    };
+
+    // Global capture/use count so a Dot result captured by a nested body is never folded away.
+    let mut global_uses: HashMap<Value, usize> = HashMap::new();
+    for body in &program.bodies {
+        for &r in &body.results {
+            *global_uses.entry(r).or_default() += 1;
+        }
+        for node in &body.nodes {
+            for &v in node.operands.iter().chain(&node.captures) {
+                *global_uses.entry(v).or_default() += 1;
+            }
+        }
+    }
+
+    for body_idx in 0..program.bodies.len() {
+        let has_dot = program.bodies[body_idx].nodes.iter().any(|node| {
+            !program.is_no_fusion(node)
+                && matches!(&node.op, Op::Dot(dot) if !dot.batch.is_empty())
+        });
+        if !has_dot {
+            continue;
+        }
+        let old = std::mem::take(&mut program.bodies[body_idx].nodes);
+        let mut constants: HashMap<Value, &Literal> = HashMap::new();
+        let mut sole_reduce_of: HashMap<Value, usize> = HashMap::new();
+        for (nth, node) in old.iter().enumerate() {
+            if let (Op::Constant(lit), &[res]) = (&node.op, &node.results[..]) {
+                constants.insert(res, lit);
+            }
+            if !program.is_no_fusion(node)
+                && let (Op::Reduce { dims, body: red_body }, &[src, init], &[red_out]) =
+                    (&node.op, &node.operands[..], &node.results[..])
+                && !dims.is_empty()
+                && global_uses.get(&src).copied() == Some(1)
+                && program.values[src].element == program.values[red_out].element
+                && program.values[init].element == program.values[src].element
+                && is_add_body(*red_body, &program.bodies)
+                && is_zero_splat(init, &constants, &program.values)
+            {
+                sole_reduce_of.insert(src, nth);
+            }
+        }
+        let mut consumed_reduces: HashSet<usize> = HashSet::new();
+        let mut rewritten = Vec::with_capacity(old.len());
+        for (nth, node) in old.iter().enumerate() {
+            if consumed_reduces.contains(&nth) {
+                continue;
+            }
+            if !program.is_no_fusion(node)
+                && let (Op::Dot(dot), &[a, b], &[dot_out]) = (&node.op, &node.operands[..], &node.results[..])
+                && !dot.batch.is_empty()
+                && let Some(&red_idx) = sole_reduce_of.get(&dot_out)
+                && red_idx > nth
+            {
+                let el = program.values[dot_out].element;
+                // Only fold when the dot's result dtype equals its accumulation precision (no
+                // intermediate narrowing/overflow rounding boundary between batch slices).
+                let allowed_order = match el.class() {
+                    Class::Signed | Class::Unsigned => true,
+                    Class::Float => {
+                        !deterministic
+                            && ((el == Element::F32 && matches!(dot.accumulator, None | Some(Element::F32)))
+                                || (el == Element::F64 && matches!(dot.accumulator, None | Some(Element::F64))))
+                    }
+                    _ => false,
+                };
+                let Op::Reduce { dims, .. } = &old[red_idx].op else {
+                    unreachable!();
+                };
+                if allowed_order && dims.iter().all(|&d| d < dot.batch.len()) {
+                    let red_out = old[red_idx].results[0];
+                    let mut sorted_dims = dims.clone();
+                    sorted_dims.sort_unstable();
+                    sorted_dims.dedup();
+                    let mut new_batch = Vec::with_capacity(dot.batch.len() - sorted_dims.len());
+                    let mut new_contract = dot.contract.clone();
+                    for (bi, &pair) in dot.batch.iter().enumerate() {
+                        if sorted_dims.binary_search(&bi).is_ok() {
+                            new_contract.push(pair);
+                        } else {
+                            new_batch.push(pair);
+                        }
+                    }
+                    new_contract.sort_by_key(|&(la, _)| la);
+                    if !program.origins.contains_key(&red_out)
+                        && let Some(origin) = program.origins.get(&dot_out).cloned()
+                    {
+                        program.origins.insert(red_out, origin);
+                    }
+                    consumed_reduces.insert(red_idx);
+                    rewritten.push(Node {
+                        op: Op::Dot(Dot { batch: new_batch, contract: new_contract, ..dot.clone() }),
+                        operands: vec![a, b],
+                        results: vec![red_out],
+                        captures: node.captures.clone(),
+                    });
+                    continue;
+                }
+            }
+            rewritten.push(node.clone());
+        }
+        program.bodies[body_idx].nodes = rewritten;
+    }
+}
+
 /// Has `program`, which is flat, without the operations that kernels on `device` do not compute as they are but as others.
 /// A sort that the device has too little memory for stays one. Where runs are to agree to the bit (`deterministic`), the
 /// updates of a scatter that go to one place are combined in the order they are given (`orderly`).
@@ -2231,7 +2388,12 @@ pub(crate) fn prepare_dots_for_fusion(
     Ok(swapped_any)
 }
 
-pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
+pub(crate) fn for_kernels(
+    program: &mut Program,
+    device: &DeviceTarget,
+    deterministic: bool,
+    protected: &HashSet<Value>,
+) -> Result<(), Error> {
     // A device has no complex numbers: what they are of is computed of their parts.
     if program.values.iter().any(|shape| shape.element.class() == Class::Complex) {
         let has_complex_reduce = |body: &Body, values: &[Shape]| {
@@ -2290,16 +2452,13 @@ pub(crate) fn for_kernels(program: &mut Program, device: &DeviceTarget, determin
         |body, _| body.nodes.iter().any(|node| matches!(node.op, Op::Dot(_))),
         sole_transpose_consumers,
         |maker, sole_transpose, origins, node| {
-            if !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
+            let is_protected = node.results.iter().any(|v| protected.contains(v));
+            if is_protected || !maker.in_kernel_order(&node, sole_transpose, device, deterministic, origins)? {
                 maker.nodes.push(node);
             }
             Ok(())
         },
     )?;
-    // Rewrite sparse `Add(x, Scatter_Add(0, idx, upd))` (e.g. tied-embedding gradients) using
-    // compact O(T*D + V) bucketed reduction + unique replace into `x + 0`, preserving bit-exact
-    // semantics (including colliding updates, -0.0, and deterministic `orderly` lowering).
-    compact_zero_scatter_adds(program);
     if deterministic {
         try_rewrite_if(
             program,
@@ -2470,7 +2629,7 @@ fn compact_row_geometry(
 /// Rewrites single-use zero-seeded `Add(x, Scatter_Add(0, starts, updates))` in each barrier region
 /// so sparse scatters (such as tied-embedding gradients) never materialize a full `[V, D]` zero
 /// buffer or add pass, while preserving exact IEEE-754 semantics and `deterministic` ordering.
-fn compact_zero_scatter_adds(program: &mut Program) {
+pub(crate) fn compact_zero_scatter_adds(program: &mut Program) {
     if !program
         .bodies
         .iter()

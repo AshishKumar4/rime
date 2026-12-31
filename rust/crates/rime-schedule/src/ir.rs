@@ -965,6 +965,44 @@ pub fn validate_schedule_op_contracts_with_attachments(
         .filter(|v| v.space == MemorySpace::Gmem && !v.is_output)
         .map(|v| v.id)
         .collect();
+    let mut uncond_initialized = initialized.clone();
+    let mut masked_depth: usize = 0;
+    let mut zero_trip_depth: usize = 0;
+    let mut loop_zero_stack: Vec<bool> = Vec::new();
+    let mut reduce_add_views: std::collections::BTreeSet<BufferId> =
+        std::collections::BTreeSet::new();
+    for (&op_idx, att) in attachments {
+        if matches!(
+            att,
+            crate::tile_graph::TileOpAttachment::Drain(crate::tile_graph::DrainMode::ReduceAdd)
+        ) && let Some(op) = schedule.ops.get(op_idx)
+        {
+            match *op {
+                ScheduleOp::AsyncCopy { dst, .. }
+                | ScheduleOp::GenericStore { dst, .. }
+                | ScheduleOp::Reduce { dst, .. } => {
+                    reduce_add_views.insert(dst);
+                }
+                ScheduleOp::Product { acc, .. } => {
+                    reduce_add_views.insert(acc);
+                }
+                ScheduleOp::ScanStep { output, .. } | ScheduleOp::Elementwise { output, .. } => {
+                    reduce_add_views.insert(output);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mark_written = |id: BufferId,
+                        masked: usize,
+                        zero_trip: usize,
+                        init: &mut std::collections::BTreeSet<BufferId>,
+                        uncond: &mut std::collections::BTreeSet<BufferId>| {
+        init.insert(id);
+        if masked == 0 && zero_trip == 0 {
+            uncond.insert(id);
+        }
+    };
     let mut ring_fills: std::collections::BTreeMap<(RingId, u32), RingSlotFill> =
         std::collections::BTreeMap::new();
     let mut ready_slots: std::collections::BTreeMap<
@@ -1029,7 +1067,18 @@ pub fn validate_schedule_op_contracts_with_attachments(
             ScheduleOp::BarrierInit { .. } | ScheduleOp::RematBarrier { .. } => {
                 hb.sync_all(epoch);
             }
+            ScheduleOp::MaskedStart { .. } => {
+                masked_depth += 1;
+            }
+            ScheduleOp::MaskedEnd { .. } => {
+                masked_depth = masked_depth.saturating_sub(1);
+            }
             ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                let is_zero = *trip_count_hint == 0;
+                loop_zero_stack.push(is_zero);
+                if is_zero {
+                    zero_trip_depth += 1;
+                }
                 // An outer repeated loop owns the transition if it inherited
                 // this same slot. A slot acquired in the body of that loop is
                 // instead refreshed on each outer iteration.
@@ -1050,6 +1099,9 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 });
             }
             ScheduleOp::LoopEnd { .. } => {
+                if loop_zero_stack.pop() == Some(true) {
+                    zero_trip_depth = zero_trip_depth.saturating_sub(1);
+                }
                 if let Some(frame) = loop_ring_stack.pop()
                     && frame.trips >= 2
                 {
@@ -1323,7 +1375,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     }
                     hb.check_write(dv, role, epoch, None)?;
                     consumer_active.remove(dst);
-                    initialized.insert(*dst);
+                    mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                 }
             }
             ScheduleOp::GenericStore { dst, .. } => {
@@ -1331,7 +1383,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 check_writable(dv, "GenericStore")?;
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
-                initialized.insert(*dst);
+                mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
             }
             ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
                 let lv = find_view(*lhs)?;
@@ -1403,7 +1455,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 }
                 hb.check_write(av, role, epoch, None)?;
                 consumer_active.remove(acc);
-                initialized.insert(*acc);
+                mark_written(*acc, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
             }
             ScheduleOp::Reduce { src, dst, axis, .. } => {
                 let sv = find_view(*src)?;
@@ -1751,7 +1803,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 }
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
-                initialized.insert(*dst);
+                mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                 match red_att {
                     Some(crate::tile_graph::ReduceKind::OnlineSoftmax {
                         p_view,
@@ -1781,8 +1833,8 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         hb.check_write(lv, role, epoch, None)?;
                         consumer_active.remove(&p_view);
                         consumer_active.remove(&sum_view);
-                        initialized.insert(p_view);
-                        initialized.insert(sum_view);
+                        mark_written(p_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                        mark_written(sum_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                         if let Some(av_id) = acc_view {
                             let av = find_view(av_id)?;
                             check_writable(av, "OnlineSoftmax acc_view")?;
@@ -1795,7 +1847,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             }
                             hb.check_write(av, role, epoch, None)?;
                             consumer_active.remove(&av_id);
-                            initialized.insert(av_id);
+                            mark_written(av_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                         }
                     }
                     Some(crate::tile_graph::ReduceKind::SoftmaxBwdAccumD {
@@ -1805,7 +1857,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         let vv = find_view(vv_id)?;
                         hb.check_write(vv, role, epoch, None)?;
                         consumer_active.remove(&vv_id);
-                        initialized.insert(vv_id);
+                        mark_written(vv_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     Some(crate::tile_graph::ReduceKind::SoftmaxBwdGrad {
                         p_view,
@@ -1816,19 +1868,19 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         let pv = find_view(p_view)?;
                         hb.check_write(pv, role, epoch, None)?;
                         consumer_active.remove(&p_view);
-                        initialized.insert(p_view);
+                        mark_written(p_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                         for wid in d_out_view.into_iter().chain(dbias_view) {
                             let wv = find_view(wid)?;
                             hb.check_write(wv, role, epoch, None)?;
                             consumer_active.remove(&wid);
-                            initialized.insert(wid);
+                            mark_written(wid, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                         }
                     }
                     Some(crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { lse_view, .. }) => {
                         let lv = find_view(lse_view)?;
                         hb.check_write(lv, role, epoch, None)?;
                         consumer_active.remove(&lse_view);
-                        initialized.insert(lse_view);
+                        mark_written(lse_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     Some(crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd {
                         dsinks_view: Some(dsv),
@@ -1837,7 +1889,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         let wv = find_view(dsv)?;
                         hb.check_write(wv, role, epoch, None)?;
                         consumer_active.remove(&dsv);
-                        initialized.insert(dsv);
+                        mark_written(dsv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     Some(crate::tile_graph::ReduceKind::RmsNorm {
                         inv_view: Some(i_id),
@@ -1850,7 +1902,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                         let iv = find_view(i_id)?;
                         hb.check_write(iv, role, epoch, None)?;
                         consumer_active.remove(&i_id);
-                        initialized.insert(i_id);
+                        mark_written(i_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     _ => {}
                 }
@@ -1875,10 +1927,10 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 hb.check_write(stv, role, epoch, state_ring_owner)?;
                 hb.check_write(outv, role, epoch, None)?;
                 if state_ring_owner.is_none() {
-                    initialized.insert(*state);
+                    mark_written(*state, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                 }
                 consumer_active.remove(output);
-                initialized.insert(*output);
+                mark_written(*output, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 if inputs.is_empty() {
@@ -1892,11 +1944,15 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     attachments.get(&op_idx),
                     Some(crate::tile_graph::TileOpAttachment::Hook { .. })
                 );
+                let row_prog_outs = match attachments.get(&op_idx) {
+                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => Some(outputs.as_slice()),
+                    _ => None,
+                };
                 for (i, &inp) in inputs.iter().enumerate() {
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
                     hb.check_read(&consumer_active, iv, role, epoch)?;
-                    if (!is_hook || i == 0) && iv.elements() != ov.elements() {
+                    if row_prog_outs.is_none() && (!is_hook || i == 0) && iv.elements() != ov.elements() {
                         return Err(ScheduleContractError::ShapeMismatch {
                             op: "Elementwise",
                             detail: format!("input({inp}) elements {} != output({output}) elements {}", iv.elements(), ov.elements()),
@@ -1905,15 +1961,33 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 }
                 hb.check_write(ov, role, epoch, None)?;
                 consumer_active.remove(output);
-                initialized.insert(*output);
+                mark_written(*output, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                if let Some(extra_outs) = row_prog_outs {
+                    for &(oid, _) in extra_outs {
+                        if oid != *output {
+                            let ev = find_view(oid)?;
+                            check_writable(ev, "RowProgram output")?;
+                            hb.check_write(ev, role, epoch, None)?;
+                            consumer_active.remove(&oid);
+                            mark_written(oid, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                        }
+                    }
+                }
             }
             _ => {}
         }
     }
 
     for v in &schedule.views {
-        if v.space == MemorySpace::Gmem && v.is_output && !initialized.contains(&v.id) {
-            return Err(ScheduleContractError::UnwrittenOutput { view: v.id });
+        if v.space == MemorySpace::Gmem && v.is_output {
+            let written = if v.aliased_input.is_none() && !reduce_add_views.contains(&v.id) {
+                uncond_initialized.contains(&v.id)
+            } else {
+                initialized.contains(&v.id)
+            };
+            if !written {
+                return Err(ScheduleContractError::UnwrittenOutput { view: v.id });
+            }
         }
     }
     Ok(plan)

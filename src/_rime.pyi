@@ -2890,6 +2890,7 @@ def codegen_emit_attention_ptx(
     packed_heads: int = 1,
     gate: Literal["sigmoid", "silu", "softplus", "softplus2"] | None = None,
     gate_per_head: bool = False,
+    gate_dtype: Literal["bf16", "f16", "f32", "tf32"] | None = None,
     output_scale: float = 1.0,
     keeps_ungated: bool = False,
     query_norm_eps: float | None = None,
@@ -3636,6 +3637,7 @@ def codegen_emit_recurrence_chunk_bwd_ptx(
     step_decay: bool = False,
     whole: bool = False,
     step_exponents: bool = False,
+    gated: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_recurrence_chunk_fwd_ptx(
     target_sm: str,
@@ -3666,9 +3668,12 @@ def codegen_emit_recurrence_chunk_fwd_ptx(
     score_tape: bool = False,
     key_tape: bool = False,
     query_tape: bool = False,
+    tapes_only: bool = False,
     step_decay: bool = False,
     whole: bool = False,
     step_exponents: bool = False,
+    delta_rule: bool = True,
+    gated: bool = False,
 ) -> GeneratedKernelDict: ...
 def codegen_emit_row_chain_ptx(
     target_sm: str,

@@ -277,6 +277,11 @@ pub fn verify_tiled_tpu_program(
     }
 
     for (&op_idx, att) in &prog.op_attachments {
+        if matches!(att, TileOpAttachment::RowProgram { .. }) {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "TileOpAttachment::RowProgram",
+            });
+        }
         if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReleaseBeforeStore) {
             return Err(TpuVerifyError::UnsupportedOp {
                 op: "DrainMode::ReleaseBeforeStore",
@@ -348,13 +353,13 @@ pub fn verify_tiled_tpu_program(
                 require_vmem(*input)?;
                 require_vmem(*output)?;
             }
-            ScheduleOp::Elementwise { inputs, output, .. } => {
-                if !matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::Hook { .. })) {
-                    for &inp in inputs {
-                        require_vmem(inp)?;
-                    }
-                    require_vmem(*output)?;
+            ScheduleOp::Elementwise { inputs, output, .. }
+                if !matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::Hook { .. })) =>
+            {
+                for &inp in inputs {
+                    require_vmem(inp)?;
                 }
+                require_vmem(*output)?;
             }
             _ => {}
         }

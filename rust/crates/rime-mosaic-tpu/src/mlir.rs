@@ -14,8 +14,8 @@ use rime_schedule::ir::{
     TpuCapabilities, TensorView,
 };
 use rime_schedule::tile_graph::{
-    ChunkDecayMode, DrainMode, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment,
-    TiledProgram, TiledScheduleLowerer, ViewTileMap,
+    ChunkDecayMode, GridRemap, ReduceKind, TileIndexSource, TileOpAttachment, TiledProgram,
+    TiledScheduleLowerer, ViewTileMap,
 };
 use rime_schedule::verify::VerifiedReport;
 
@@ -810,6 +810,10 @@ fn emit_tpu_tail_tree(
     Ok(())
 }
 
+/// Resolved HBM-side and VMEM/SMEM-side memref slice operands `(h_ssa, h_ty, v_ssa, v_ty,
+/// effective_shape, is_smem)` for a single Mosaic TPU DMA transfer.
+type TpuDmaSlicePair = (String, String, String, String, Vec<u64>, bool);
+
 /// Shared HBM + VMEM/SMEM tile slice pair emitter for bounded loads, stores, and ReduceAdd RMW.
 #[allow(clippy::too_many_arguments)]
 fn emit_tpu_slice_hbm_and_vmem(
@@ -825,7 +829,7 @@ fn emit_tpu_slice_hbm_and_vmem(
     has_tm: bool,
     offs: &[String],
     slice_dims: &[u64],
-) -> Result<(String, String, String, String, Vec<u64>, bool), TpuLowerError> {
+) -> Result<TpuDmaSlicePair, TpuLowerError> {
     let h_slice_ty = format_tpu_memref_shape(slice_dims, hbm_v.dtype, MemorySpace::Gmem, None)
         .map_err(TpuLowerError::Lower)?;
     let (mut h_ssa, mut h_ty) = if has_tm || slice_dims != hbm_v.shape.as_slice() {
@@ -3338,6 +3342,19 @@ mod tests {
 
             // 1c. Canonical shift >= 32 -> 0, saturating f32 -> u32, and primary U32 lane check.
             use rime_schedule::hook_ir::{Bits, Convert};
+            let build_hook_gemm = |name: &str| {
+                build_tiled_gemm_program(
+                    name,
+                    (128, 128, 128),
+                    (128, 128, 128),
+                    ScalarDType::Bf16,
+                    MemorySpace::Vmem,
+                    1,
+                    GridRemap::Identity,
+                    1,
+                )
+                .unwrap()
+            };
             let mut hb_bits = Builder::new(1);
             let lx = hb_bits.lane(0).unwrap();
             let u = hb_bits.convert(Convert::ToU32, lx).unwrap();
@@ -3346,23 +3363,60 @@ mod tests {
             let back = hb_bits.convert(Convert::ToF32, shifted).unwrap();
             hb_bits.output(back, Dtype::F32).unwrap();
             let hp_bits = hb_bits.finish().unwrap();
-            let base_bits = build_tiled_gemm_program(
-                "tpu_hook_sat_shift",
-                (128, 128, 128),
-                (128, 128, 128),
-                ScalarDType::Bf16,
-                MemorySpace::Vmem,
-                1,
-                GridRemap::Identity,
-                1,
-            )
-            .unwrap();
-            let comp_bits = base_bits.with_output_hook(2, &[], hp_bits.canonical()).unwrap();
+            let comp_bits = build_hook_gemm("tpu_hook_sat_shift")
+                .with_output_hook(2, &[], hp_bits.canonical())
+                .unwrap();
             let art_bits = MosaicTpuLowerer
                 .lower_tiled(&comp_bits, &TargetSm::TpuV6e)
                 .expect("guarded shift + saturating ToU32 lowers on TPU");
-            assert!(art_bits.mlir_text.contains("arith.cmpi ult") && art_bits.mlir_text.contains("dense<32>"));
-            assert!(art_bits.mlir_text.contains("arith.cmpf ogt") && art_bits.mlir_text.contains("dense<-1>"));
+            // Verify def-use SSA operand flow: `fptoui` consumes the range-clamped `select` SSA,
+            // and `shrui` consumes the `andi`-masked shift amount whose result is selected by `cmpi ult`.
+            let def_of = |needle: &str| -> String {
+                art_bits
+                    .mlir_text
+                    .lines()
+                    .find(|l| l.contains(needle))
+                    .and_then(|l| l.trim().split(" = ").next())
+                    .unwrap_or_else(|| panic!("missing SSA def matching `{needle}`"))
+                    .to_string()
+            };
+            let fptoui_line = art_bits
+                .mlir_text
+                .lines()
+                .find(|l| l.contains("= arith.fptoui "))
+                .expect("fptoui emitted");
+            let clamp_ssa = def_of("= arith.select %hk_uok");
+            assert!(
+                fptoui_line.contains(&format!("arith.fptoui {clamp_ssa} :")),
+                "fptoui must consume range-clamped SSA {clamp_ssa}, got `{fptoui_line}`"
+            );
+            let umax_ssa = def_of("= arith.constant dense<-1> :");
+            let raw_ssa = def_of("= arith.fptoui ");
+            let sat_line = art_bits
+                .mlir_text
+                .lines()
+                .find(|l| l.contains(&format!("{umax_ssa}, {raw_ssa}")))
+                .expect("saturating select consumes umax and raw fptoui result");
+            assert!(sat_line.contains("= arith.select %hk_uge"));
+            let mask_ssa = def_of("= arith.andi %hk_iv");
+            let shrui_line = art_bits
+                .mlir_text
+                .lines()
+                .find(|l| l.contains("= arith.shrui "))
+                .expect("shrui emitted");
+            assert!(
+                shrui_line.contains(&format!(", {mask_ssa} :")),
+                "shrui must consume masked shift SSA {mask_ssa}, got `{shrui_line}`"
+            );
+            let shifted_ssa = def_of("= arith.shrui ");
+            let in_rng_ssa = def_of("= arith.cmpi ult,");
+            assert!(
+                art_bits
+                    .mlir_text
+                    .lines()
+                    .any(|l| l.contains(&format!("= arith.select {in_rng_ssa}, {shifted_ssa},"))),
+                "shift guard select must consume `{in_rng_ssa}` and `{shifted_ssa}`"
+            );
 
             // Primary input dtype mismatch: F32 input feeding a U32-kind lane must be refused.
             let mut hb_u32 = Builder::with_lanes(&[rime_schedule::hook_ir::Kind::U32]).unwrap();
@@ -3370,18 +3424,9 @@ mod tests {
             let lf = hb_u32.convert(Convert::ToF32, lu).unwrap();
             hb_u32.output(lf, Dtype::F32).unwrap();
             let hp_u32 = hb_u32.finish().unwrap();
-            let bad_base = build_tiled_gemm_program(
-                "tpu_hook_bad_u32_lane",
-                (128, 128, 128),
-                (128, 128, 128),
-                ScalarDType::Bf16,
-                MemorySpace::Vmem,
-                1,
-                GridRemap::Identity,
-                1,
-            )
-            .unwrap();
-            let bad_comp = bad_base.with_output_hook(2, &[], hp_u32.canonical()).unwrap();
+            let bad_comp = build_hook_gemm("tpu_hook_bad_u32_lane")
+                .with_output_hook(2, &[], hp_u32.canonical())
+                .unwrap();
             assert!(
                 matches!(
                     MosaicTpuLowerer.lower_tiled(&bad_comp, &TargetSm::TpuV6e),

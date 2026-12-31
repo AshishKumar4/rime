@@ -27,14 +27,16 @@ use crate::mlir::{
 use crate::tpu_verify::TpuAxisTail;
 
 /// Pre-allocated VMEM/SMEM scratch params for one `TileOpAttachment::Hook` op.
+/// Per-side VMEM/SMEM staging buffer `(ssa, memref_ty, tile_shape, is_smem)`.
+pub(crate) type SideScratchSlot = (String, String, Vec<u64>, bool);
+
 pub(crate) struct HookOpScratch {
     /// Optional VMEM staging buffer when primary `inputs[0]` lives in HBM.
     pub primary_vmem: Option<(String, String, Vec<u64>)>,
     /// Optional VMEM staging buffer when `output` lives in HBM (e.g. `with_output_hook`).
     pub output_vmem: Option<(String, String, Vec<u64>)>,
-    /// Optional per-side VMEM/SMEM staging buffer `(ssa, memref_ty, tile_shape, is_smem)` when the
-    /// side operand lives in HBM.
-    pub side_scratches: Vec<Option<(String, String, Vec<u64>, bool)>>,
+    /// Optional per-side VMEM/SMEM staging buffer when the side operand lives in HBM.
+    pub side_scratches: Vec<Option<SideScratchSlot>>,
 }
 
 /// Computes the local VMEM tile shape `[R, C]` (or `[N]`) for a hook's primary/output tile,
