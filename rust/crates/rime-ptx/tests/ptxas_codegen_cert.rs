@@ -4447,97 +4447,64 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 );
             }
             if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
-                let paired_tgmm = emit_grouped_tgmm_ptx_called(
-                    GroupedGemmSpec {
-                        target_sm: sm,
-                        req: GemmPlanRequest {
-                            kind: GemmKernelKind::GroupedTgmm,
-                            dtype: MmaDType::Bf16,
-                            output_dtype: GemmOutputDType::F32,
-                            epilogue: GemmEpilogue::Plain,
-                            gather_mode: GemmGatherMode::None,
-                            m: 1024,
-                            n: 256,
-                            k: 256,
-                            groups: 4,
-                            persistent: true,
-                            requested_tile_m: 256,
-                            requested_tile_n: 128,
-                            requested_tile_k: 64,
-                            ..base_req
+                for (label, m, n, k, groups, check_paired_tma) in [
+                    ("gemm_s4_tgmm_2cta_paired_interior_bf16", 1024u32, 256u32, 256u32, 4u32, true),
+                    ("gemm_s4_tgmm_2cta_unaligned_k260_bf16", 65536u32, 8192u32, 260u32, 1u32, false),
+                ] {
+                    let tgmm = emit_grouped_tgmm_ptx_called(
+                        GroupedGemmSpec {
+                            target_sm: sm,
+                            req: GemmPlanRequest {
+                                kind: GemmKernelKind::GroupedTgmm,
+                                dtype: MmaDType::Bf16,
+                                output_dtype: GemmOutputDType::F32,
+                                epilogue: GemmEpilogue::Plain,
+                                gather_mode: GemmGatherMode::None,
+                                m,
+                                n,
+                                k,
+                                groups,
+                                persistent: true,
+                                requested_tile_m: 256,
+                                requested_tile_n: 128,
+                                requested_tile_k: 64,
+                                ..base_req
+                            },
+                            b_kn: false,
+                            b_parts: 1,
+                            epilogue_scales: GemmEpilogueScales::default(),
+                            input_tiled_scales: false,
+                            round_pre_act: false,
                         },
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    facts,
-                    Hooks::default(),
-                )
-                .unwrap();
-                assert_eq!(paired_tgmm.formal_abi.required_cluster, [2, 1, 1]);
-                {
-                    use rime_ptx::codegen::inst::{PtxInst, PtxStmt};
-                    let stmts = paired_tgmm.module.kernels[0].body.stmts().unwrap();
-                    assert!(
-                        stmts.iter().any(|s| matches!(
-                            s,
-                            PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
-                        )) && stmts.iter().any(|s| matches!(
-                            s,
-                            PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
-                        )),
-                        "2-CTA paired-interior TGMM cert must exercise both paired interior and local tail TMA loads",
+                        facts,
+                        Hooks::default(),
+                    )
+                    .unwrap();
+                    if check_paired_tma {
+                        assert_eq!(tgmm.formal_abi.required_cluster, [2, 1, 1]);
+                        use rime_ptx::codegen::inst::{PtxInst, PtxStmt};
+                        let stmts = tgmm.module.kernels[0].body.stmts().unwrap();
+                        assert!(
+                            stmts.iter().any(|s| matches!(
+                                s,
+                                PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: true, .. }, .. }
+                            )) && stmts.iter().any(|s| matches!(
+                                s,
+                                PtxStmt::Op { inst: PtxInst::TmaLoad { cta_group_2: false, .. }, .. }
+                            )),
+                            "2-CTA paired-interior TGMM cert must exercise both paired interior and local tail TMA loads",
+                        );
+                    }
+                    check_clean_cubin(
+                        label,
+                        &tgmm,
+                        sm,
+                        &tgmm.module.kernels[0].name,
+                        ptxas,
+                        &scratch,
+                        &mut report,
                     );
                 }
-                check_clean_cubin(
-                    "gemm_s4_tgmm_2cta_paired_interior_bf16",
-                    &paired_tgmm,
-                    sm,
-                    &paired_tgmm.module.kernels[0].name,
-                    ptxas,
-                    &scratch,
-                    &mut report,
-                );
-                let unaligned_k_tgmm = emit_grouped_tgmm_ptx_called(
-                    GroupedGemmSpec {
-                        target_sm: sm,
-                        req: GemmPlanRequest {
-                            kind: GemmKernelKind::GroupedTgmm,
-                            dtype: MmaDType::Bf16,
-                            output_dtype: GemmOutputDType::F32,
-                            epilogue: GemmEpilogue::Plain,
-                            gather_mode: GemmGatherMode::None,
-                            m: 65536,
-                            n: 8192,
-                            k: 260,
-                            groups: 1,
-                            persistent: true,
-                            requested_tile_m: 256,
-                            requested_tile_n: 128,
-                            requested_tile_k: 64,
-                            ..base_req
-                        },
-                        b_kn: false,
-                        b_parts: 1,
-                        epilogue_scales: GemmEpilogueScales::default(),
-                        input_tiled_scales: false,
-                        round_pre_act: false,
-                    },
-                    facts,
-                    Hooks::default(),
-                )
-                .unwrap();
-                check_clean_cubin(
-                    "gemm_s4_tgmm_2cta_unaligned_k260_bf16",
-                    &unaligned_k_tgmm,
-                    sm,
-                    &unaligned_k_tgmm.module.kernels[0].name,
-                    ptxas,
-                    &scratch,
-                    &mut report,
-                );
             }
         }
 
