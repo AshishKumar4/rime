@@ -7318,79 +7318,138 @@ fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmas
     assert_eq!(read(&s_out.buffers[3]), x_vals, "unmasked consumer must receive full unpredicated load");
 }
 
-/// Small-bin integer `Scatter(Add)` (`input_scatter_fusion.149` `s32[3]` peer bincount pattern):
-/// accumulates arbitrary signed integers (positive, negative, zero) with an active `when` guard
-/// in per-thread registers, warp-reduces via `shfl.sync.bfly.b32`, merges 8 warps in SMEM, and
-/// emits per-CTA global `red.global.add.u32` matching the exact sequential reference.
+/// Hardware-derived persistent CTA-aggregated integer `Scatter(Add)` (`S32`/`U32` histogram):
+/// 1. Odd item count (`1,357`) strictly exceeding the multi-CTA grid stride (`512` across 2 CTAs)
+///    with arbitrary positive/negative/zero updates and out-of-bounds indices matches the exact
+///    sequential reference, executes multi-turn grid-stride loops while committing `<= blocks`
+///    times per bin (verified dynamically via `Outcome.label_hits`, and `0` commits for an
+///    untouched bin).
+/// 2. Formerly excluded bin count (`bins = 12`, admitted from register/SMEM occupancy physics)
+///    over an odd count (`4,117`) matches the exact reference with 384 B SMEM.
+/// 3. Uncontended tiny input (`n = 16`, `bins = 12`) stays direct (`smem_bytes == 0`).
 #[test]
 fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
     let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
     let parallel = Parallelism::of(&facts).expect("sm100a parallelism");
-    let n = 1536u64; // >= MIN_HISTOGRAM_ITEMS (1024), 6 CTAs
-    let bins = 3u64;
-
-    let part = Part {
-        dims: vec![n],
-        nodes: vec![
-            Node::Load { input: 1, at: Index::dim(0) }, // 0: raw bin index (s32)
-            Node::Load { input: 2, at: Index::dim(0) }, // 1: arbitrary update value (s32)
-            Node::Const(Ty::S32, 0),                    // 2: 0
-            Node::Const(Ty::S32, bins),                 // 3: bins
-            Node::Compare(Compare::Ge, 0, 2),           // 4: idx >= 0
-            Node::Compare(Compare::Lt, 0, 3),           // 5: idx < bins
-            Node::Binary(Binary::And, 4, 5),            // 6: in_bounds
-            Node::Start { of: 0, most: bins - 1 },      // 7: clamped bin
-        ],
-        fold: None,
-        stores: vec![Store {
-            output: 0,
-            at: Index::start(7, bins - 1),
-            of: 1,
-            when: Some(6),
-            by: Some(Binary::Add),
-            unique: false,
-        }],
-    };
-    let loops = Loops {
+    let build_hist = |bins: u64, n: u64| Loops {
         inputs: vec![buffer(Ty::S32, bins), buffer(Ty::S32, n), buffer(Ty::S32, n)],
         outputs: vec![buffer(Ty::S32, bins)],
-        parts: vec![part],
+        parts: vec![Part {
+            dims: vec![n],
+            nodes: vec![
+                Node::Load { input: 1, at: Index::dim(0) }, // 0: raw bin index (s32)
+                Node::Load { input: 2, at: Index::dim(0) }, // 1: arbitrary update value (s32)
+                Node::Const(Ty::S32, 0),                    // 2: 0
+                Node::Const(Ty::S32, bins),                 // 3: bins
+                Node::Compare(Compare::Ge, 0, 2),           // 4: idx >= 0
+                Node::Compare(Compare::Lt, 0, 3),           // 5: idx < bins
+                Node::Binary(Binary::And, 4, 5),            // 6: in_bounds
+                Node::Start { of: 0, most: bins - 1 },      // 7: clamped bin
+            ],
+            fold: None,
+            stores: vec![Store {
+                output: 0,
+                at: Index::start(7, bins - 1),
+                of: 1,
+                when: Some(6),
+                by: Some(Binary::Add),
+                unique: false,
+            }],
+        }],
         in_place: vec![(0, 0)],
         scalars: Vec::new(),
     };
-    let kernel = emit_planned(&loops, facts, parallel).expect("emit small-bin histogram scatter-add");
-    assert!(kernel.formal_abi.smem_bytes >= 96, "3-bin CTA histogram must allocate 8*3*4=96 B SMEM");
-    assert!(kernel.ptx_text.contains("shfl.sync.bfly.b32"), "histogram must warp-reduce via shfl.sync");
-    assert!(kernel.ptx_text.contains("bar.sync 0;"), "histogram must merge warps across CTA");
-    assert!(kernel.ptx_text.contains("red.global.add.u32"), "histogram must commit per-CTA global update");
-
-    let idx_vals: Vec<i32> = (0..n as usize)
-        .map(|i| if i % 7 == 0 { 3 } else if i % 11 == 0 { -1 } else { (i % 3) as i32 })
-        .collect();
-    let upd_vals: Vec<i32> = (0..n as usize)
-        .map(|i| ((i as i32 * 13) % 29) - 14) // arbitrary positive, negative, and zero ints
-        .collect();
-    let init_bins = [10i32, -5, 100];
-    let mut want = init_bins;
-    for (&bin, &val) in idx_vals.iter().zip(&upd_vals) {
-        if (0..bins as i32).contains(&bin) {
-            want[bin as usize] = want[bin as usize].wrapping_add(val);
-        }
-    }
     let to_bytes = |xs: &[i32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
-    let args = vec![
+    let from_bytes = |buf: &[u8]| -> Vec<i32> {
+        buf.as_chunks::<4>().0.iter().map(|c| i32::from_le_bytes(*c)).collect()
+    };
+    let hist_args = [
         ("in0", Argument::Buffer { buffer: 0, first: 0 }),
         ("in1", Argument::Buffer { buffer: 1, first: 0 }),
         ("in2", Argument::Buffer { buffer: 2, first: 0 }),
         ("out0", Argument::Buffer { buffer: 0, first: 0 }),
     ];
-    let out = numbers::launch(&kernel, &args, vec![to_bytes(&init_bins), to_bytes(&idx_vals), to_bytes(&upd_vals)])
-        .expect("emulate small-bin CTA histogram");
-    let got: Vec<i32> = out.buffers[0]
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| i32::from_le_bytes(*c))
+
+    // 1. Odd count (1,357) > 2-CTA grid stride (512) on a 1-SM (2 resident CTA) target.
+    let mut small_facts = facts;
+    small_facts.multiprocessors = 1;
+    small_facts.resident_threads = 512;
+    let small_parallel = Parallelism::of(&small_facts).expect("1-SM parallelism");
+    let (bins3, n_odd) = (3u64, 1_357u64);
+    let k3 = emit_planned(&build_hist(bins3, n_odd), small_facts, small_parallel)
+        .expect("emit multi-turn 3-bin CTA histogram");
+    assert_eq!(k3.formal_abi.smem_bytes, 96, "3-bin CTA histogram allocates 8*3*4 = 96 B SMEM");
+    let idx3: Vec<i32> = (0..n_odd as usize)
+        .map(|i| if i % 7 == 0 { 3 } else if i % 11 == 0 { -1 } else { (i % 3) as i32 })
         .collect();
-    assert_eq!(got, want, "CTA-aggregated small-bin S32 Scatter(Add) must match exact reference");
+    let upd3: Vec<i32> = (0..n_odd as usize).map(|i| ((i as i32 * 13) % 29) - 14).collect();
+    let init3 = [10i32, -5, 100];
+    let mut want3 = init3;
+    for (&bin, &val) in idx3.iter().zip(&upd3) {
+        if (0..bins3 as i32).contains(&bin) {
+            want3[bin as usize] = want3[bin as usize].wrapping_add(val);
+        }
+    }
+    let out3 = numbers::launch(&k3, &hist_args, vec![to_bytes(&init3), to_bytes(&idx3), to_bytes(&upd3)])
+        .expect("emulate multi-turn 3-bin histogram");
+    assert_eq!(from_bytes(&out3.buffers[0]), want3);
+    // Verify multi-turn execution AND per-CTA commit reduction: `again` runs 8 CTA-iterations
+    // (3 active turns + 1 exit per CTA across 2 CTAs), while `commit` runs at most 2 times (once
+    // per CTA for bin 0) instead of hundreds of direct global atomics.
+    let hits: Vec<usize> = out3.label_hits.values().copied().collect();
+    assert!(
+        hits.iter().any(|&h| h >= 8),
+        "odd count 1,357 > stride 512 must execute multi-turn grid-stride loop: {:?}",
+        out3.label_hits
+    );
+    let commit_hits = out3.label_hits.values().copied().min().unwrap_or(usize::MAX);
+    assert!(
+        commit_hits <= 2,
+        "CTA histogram must reduce bin-0 global commits to <= 2 (1 per CTA), got {:?}",
+        out3.label_hits
+    );
+    // When bin 0 receives zero updates, `total != 0` skips bin 0's global atomic completely.
+    let idx_no_b0: Vec<i32> = (0..n_odd as usize)
+        .map(|i| if i % 5 == 0 { -2 } else { 1 + (i % 2) as i32 })
+        .collect();
+    let mut want_no_b0 = init3;
+    for (&bin, &val) in idx_no_b0.iter().zip(&upd3) {
+        if (0..bins3 as i32).contains(&bin) {
+            want_no_b0[bin as usize] = want_no_b0[bin as usize].wrapping_add(val);
+        }
+    }
+    let out_no_b0 = numbers::launch(&k3, &hist_args, vec![to_bytes(&init3), to_bytes(&idx_no_b0), to_bytes(&upd3)])
+        .expect("emulate untouched-bin-0 histogram");
+    assert_eq!(from_bytes(&out_no_b0.buffers[0]), want_no_b0);
+    assert!(
+        out_no_b0.label_hits.len() < out3.label_hits.len(),
+        "untouched bin 0 must skip its per-CTA commit label entirely: {:?} vs {:?}",
+        out_no_b0.label_hits,
+        out3.label_hits
+    );
+
+    // 2. Formerly excluded 12-bin histogram (`bins = 12`, odd `n = 4,117`) admitted by occupancy physics.
+    let (bins12, n12) = (12u64, 4_117u64);
+    let k12 = emit_planned(&build_hist(bins12, n12), facts, parallel)
+        .expect("emit 12-bin occupancy-derived CTA histogram");
+    assert_eq!(k12.formal_abi.smem_bytes, 384, "12-bin CTA histogram allocates 8*12*4 = 384 B SMEM");
+    let idx12: Vec<i32> = (0..n12 as usize)
+        .map(|i| if i % 17 == 0 { 12 } else if i % 19 == 0 { -3 } else { (i % 12) as i32 })
+        .collect();
+    let upd12: Vec<i32> = (0..n12 as usize).map(|i| ((i as i32 * 7) % 19) - 9).collect();
+    let init12: Vec<i32> = (0..12).map(|b| b * 10 - 50).collect();
+    let mut want12 = init12.clone();
+    for (&bin, &val) in idx12.iter().zip(&upd12) {
+        if (0..bins12 as i32).contains(&bin) {
+            want12[bin as usize] = want12[bin as usize].wrapping_add(val);
+        }
+    }
+    let out12 = numbers::launch(&k12, &hist_args, vec![to_bytes(&init12), to_bytes(&idx12), to_bytes(&upd12)])
+        .expect("emulate 12-bin CTA histogram");
+    assert_eq!(from_bytes(&out12.buffers[0]), want12);
+
+    // 3. Tiny uncontended scatter (`n = 16`, `bins = 12`) stays direct with zero SMEM overhead.
+    let k_tiny = emit_planned(&build_hist(bins12, 16), facts, parallel)
+        .expect("emit uncontended direct scatter");
+    assert_eq!(k_tiny.formal_abi.smem_bytes, 0, "uncontended scatter must stay direct without SMEM");
 }

@@ -20,6 +20,7 @@
 //!
 //! To put elements in order is no such loop, but what says which of two comes first is a step of one ([`Sort`]).
 
+mod histogram;
 mod index;
 mod math;
 mod param;

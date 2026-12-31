@@ -735,9 +735,18 @@ enum PullStep {
 type GatherMemo = HashMap<(Value, Gather, Value, Vec<u64>), (Value, bool)>;
 
 /// Classifies whether `node` can be recorded for bit-exact `Gather` pullback within one barrier region.
-fn is_gather_pullback_def(program: &Program, node: &Node, hosted: &HashSet<Value>) -> bool {
+fn is_gather_pullback_def(
+    program: &Program,
+    node: &Node,
+    hosted: &HashSet<Value>,
+    protected: &HashSet<Value>,
+) -> bool {
     let [dst] = node.results[..] else { return false };
-    if !node.captures.is_empty() || hosted.contains(&dst) {
+    if !node.captures.is_empty()
+        || hosted.contains(&dst)
+        || protected.contains(&dst)
+        || program.is_no_fusion(node)
+    {
         return false;
     }
     match &node.op {
@@ -2698,8 +2707,11 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
             // Rewrite `Gather(Concatenate([data, splat]), starts)` -> `Select(idx < N, Gather(data), splat)`
             // before general gather pullback so padded MoE gather tables drop their `[N + 1, D]` copy
             // and immediately compose with widening `Convert` pullback and predicated `@%p ld.global`.
+            // Never cross `rime_no_fusion` or winning `TileLoop` `protected` value boundaries.
             if let (Op::Gather(gather), [src, starts], [dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
+                && !program.is_no_fusion(&node)
+                && !protected.contains(dst)
                 && let Some(rewritten) = rewrite_gather_concat_splat(
                     program,
                     gather,
@@ -2720,9 +2732,12 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
             }
             // Pull a shrinking `Op::Gather` back through same-region elementwise ops, `Broadcast`,
             // and splat constants when the projected frontier reads <= half of `src`'s bytes
-            // (or pull any `Op::Gather` back through a pure widening `Op::Convert` chain).
+            // (or pull any `Op::Gather` back through a pure widening `Op::Convert` chain),
+            // preserving `rime_no_fusion` and `protected` TileLoop boundaries.
             if let (Op::Gather(gather), [src, starts], [dst]) =
                 (&node.op, &node.operands[..], &node.results[..])
+                && !program.is_no_fusion(&node)
+                && !protected.contains(dst)
                 && let Some(pulled) = pull_back_gather(
                     program,
                     gather,
@@ -2854,11 +2869,14 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                         prefix_reshapes.insert(dst, (src, k));
                     }
                 }
-                if is_gather_pullback_def(program, &node, &hosted) {
+                if is_gather_pullback_def(program, &node, &hosted, protected) {
                     gather_defs.insert(node.results[0], node.clone());
                 }
                 if let (Op::Concatenate { dim }, &[data_op, pad_op], &[dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
+                    && !program.is_no_fusion(&node)
+                    && !protected.contains(&dst)
+                    && !protected.contains(&data_op)
                     && !hosted.contains(&dst)
                     && !hosted.contains(&data_op)
                     && program.values[data_op].count() > 0
@@ -2877,6 +2895,9 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                 }
                 if let (Op::Pad { low, interior }, &[data_op, pad_op], &[dst]) =
                     (&node.op, &node.operands[..], &node.results[..])
+                    && !program.is_no_fusion(&node)
+                    && !protected.contains(&dst)
+                    && !protected.contains(&data_op)
                     && !hosted.contains(&dst)
                     && !hosted.contains(&data_op)
                     && program.values[data_op].count() > 0
@@ -4494,5 +4515,49 @@ mod tests {
             vec![vec![bf16_bytes, idx_bytes]],
             "gather(pad(convert, 0)) must match raw eval bit-for-bit",
         );
+
+        // Forced-portable (`no_fusion`) and winning TileLoop (`protected`) boundaries must never
+        // be replaced by fresh unmarked ops in either `rewrite_gather_concat_splat` or widening
+        // `pull_back_gather`.
+        for mode in ["no_fusion_gather", "no_fusion_concat", "no_fusion_convert", "protected_gather"] {
+            let mut guarded = orig.clone();
+            let mut prot = HashSet::new();
+            match mode {
+                "no_fusion_gather" => {
+                    guarded.no_fusion.insert(out);
+                }
+                "no_fusion_concat" => {
+                    guarded.no_fusion.insert(padded);
+                }
+                "no_fusion_convert" => {
+                    guarded.no_fusion.insert(wide);
+                }
+                _ => {
+                    prot.insert(out);
+                }
+            }
+            simplify_preserving(&mut guarded, &prot).expect("simplify guarded gather");
+            let has_concat = guarded.bodies[0].nodes.iter().any(|n| matches!(n.op, Op::Concatenate { .. }));
+            let gather_src_el = guarded.bodies[0]
+                .nodes
+                .iter()
+                .find(|n| matches!(n.op, Op::Gather(_)))
+                .map(|n| guarded.values[n.operands[0]].element);
+            match mode {
+                "no_fusion_gather" | "no_fusion_concat" | "protected_gather" => {
+                    assert!(has_concat, "{mode}: Concatenate must stay intact");
+                    assert_eq!(gather_src_el, Some(Element::F32), "{mode}: Gather must stay intact");
+                }
+                "no_fusion_convert" => {
+                    assert!(!has_concat, "{mode}: unmarked Concat may rewrite to Select");
+                    assert_eq!(
+                        gather_src_el,
+                        Some(Element::F32),
+                        "{mode}: Gather must not pull through no_fusion Convert"
+                    );
+                }
+                _ => unreachable!(),
+            }
+        }
     }
 }
