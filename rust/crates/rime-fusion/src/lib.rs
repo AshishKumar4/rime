@@ -879,6 +879,37 @@ fn batch_conflict_to_cut(
     (pos, neg)
 }
 
+/// Iteratively solves the unified MILP over `candidates` with lazy signed cuts derived from
+/// `try_commit` (`BatchConflict` + per-batch-item candidate selector map) until a batch commits
+/// cleanly or no new cut can be added.
+fn solve_milp_with_cuts<T>(
+    graph: &Graph,
+    candidates: &[partition_milp::FusedRegionCandidate],
+    oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
+    mut try_commit: impl FnMut(&[usize]) -> Result<T, (BatchConflict, Vec<usize>)>,
+) -> Option<T> {
+    let mut extra_cuts: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
+    loop {
+        let report = partition_milp::select_unified_fusion_regions_with_signed_cuts(
+            graph,
+            candidates,
+            &extra_cuts,
+            oracle,
+            &[],
+        );
+        match try_commit(&report.selected) {
+            Ok(done) => return Some(done),
+            Err((conflict, batch_item_sel)) => {
+                let cut = batch_conflict_to_cut(conflict, &batch_item_sel, candidates, report.selected);
+                if cut.0.is_empty() || extra_cuts.contains(&cut) {
+                    return None;
+                }
+                extra_cuts.push(cut);
+            }
+        }
+    }
+}
+
 /// Runs one full fusion/recognition pass sequence over `graph`, returning the replacements
 /// committed in this round alongside their auxiliary real-value maps, dead-view lists,
 /// and `ContractedDag`.
@@ -1122,10 +1153,6 @@ fn run_single_round(
         }
     }
 
-    for (rep, aux) in contested_attention_norms {
-        push_single(rep, aux, &mut seen_single_keys, &mut candidates, &mut payloads);
-    }
-
     type CollectPassFn<'a> =
         dyn Fn(&dyn Fn(&Replacement) -> bool, &mut HashSet<NodeId>) -> Vec<(Replacement, Vec<Option<ValueId>>)> + 'a;
     let mut collect_pass = |run: &CollectPassFn<'_>| {
@@ -1176,109 +1203,91 @@ fn run_single_round(
     //    prefixes when a later selected breaker removes an intermediate edge). If a selected batch
     //    fails value-erasure or batch consistency, emit the minimal 1-var, 2-var, or signed cut
     //    describing that exact conflict instead of forbidding the entire multi-layer selection.
-    if !candidates.is_empty() {
-        let mut extra_cuts: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-        loop {
-            let report = partition_milp::select_unified_fusion_regions_with_signed_cuts(
-                graph,
-                &candidates,
-                &extra_cuts,
-                oracle,
-                &[],
-            );
-            enum BatchItem {
-                Single(usize),
-                GroupProd(usize, usize),
-                GroupDep(usize, usize),
-            }
-            let mut committed_sel_indices: Vec<usize> = Vec::new();
-            let mut committed_groups: HashSet<usize> = HashSet::new();
-            let mut owned_prods: Vec<Option<Replacement>> = Vec::new();
-            let mut batch_items: Vec<BatchItem> = Vec::new();
-            let mut batch_item_sel: Vec<usize> = Vec::new();
-
-            for &sel_idx in &report.selected {
-                match &payloads[sel_idx] {
-                    ProposalPayload::GroupMember {
-                        group_idx,
-                        is_producer,
-                    } => {
-                        if !*is_producer || !committed_groups.insert(*group_idx) {
-                            continue;
-                        }
-                        let grp = &proposed_groups[*group_idx];
-                        let prod_idx = owned_prods.len();
-                        owned_prods.push(prod_with_dead_views(&grp.prod, &grp.dead_views, index));
-                        batch_items.push(BatchItem::GroupProd(*group_idx, prod_idx));
-                        batch_item_sel.push(sel_idx);
-                        for dep_i in 0..grp.deps.len() {
-                            batch_items.push(BatchItem::GroupDep(*group_idx, dep_i));
+    if !candidates.is_empty()
+        && let Some((trial_dag, committed_sel_indices)) = solve_milp_with_cuts(
+            graph,
+            &candidates,
+            oracle,
+            |selected| {
+                enum BatchItem {
+                    Single(usize),
+                    GroupProd(usize, usize),
+                    GroupDep(usize, usize),
+                }
+                let mut committed_sel_indices: Vec<usize> = Vec::new();
+                let mut committed_groups: HashSet<usize> = HashSet::new();
+                let mut owned_prods: Vec<Option<Replacement>> = Vec::new();
+                let mut batch_items: Vec<BatchItem> = Vec::new();
+                let mut batch_item_sel: Vec<usize> = Vec::new();
+                for &sel_idx in selected {
+                    match &payloads[sel_idx] {
+                        ProposalPayload::GroupMember { group_idx, is_producer } => {
+                            if !*is_producer || !committed_groups.insert(*group_idx) {
+                                continue;
+                            }
+                            let grp = &proposed_groups[*group_idx];
+                            let prod_idx = owned_prods.len();
+                            owned_prods.push(prod_with_dead_views(&grp.prod, &grp.dead_views, index));
+                            batch_items.push(BatchItem::GroupProd(*group_idx, prod_idx));
                             batch_item_sel.push(sel_idx);
+                            for dep_i in 0..grp.deps.len() {
+                                batch_items.push(BatchItem::GroupDep(*group_idx, dep_i));
+                                batch_item_sel.push(sel_idx);
+                            }
+                            committed_sel_indices.push(sel_idx);
                         }
-                        committed_sel_indices.push(sel_idx);
-                    }
-                    ProposalPayload::Single { .. } => {
-                        batch_items.push(BatchItem::Single(sel_idx));
-                        batch_item_sel.push(sel_idx);
-                        committed_sel_indices.push(sel_idx);
+                        ProposalPayload::Single { .. } => {
+                            batch_items.push(BatchItem::Single(sel_idx));
+                            batch_item_sel.push(sel_idx);
+                            committed_sel_indices.push(sel_idx);
+                        }
                     }
                 }
-            }
-            let batch_reps: Vec<&Replacement> = batch_items
-                .iter()
-                .map(|item| match *item {
-                    BatchItem::Single(sel_idx) => match &payloads[sel_idx] {
-                        ProposalPayload::Single { rep, .. } => rep,
-                        ProposalPayload::GroupMember { .. } => unreachable!(),
-                    },
-                    BatchItem::GroupProd(group_idx, prod_idx) => {
-                        owned_prods[prod_idx]
+                let batch_reps: Vec<&Replacement> = batch_items
+                    .iter()
+                    .map(|item| match *item {
+                        BatchItem::Single(sel_idx) => match &payloads[sel_idx] {
+                            ProposalPayload::Single { rep, .. } => rep,
+                            ProposalPayload::GroupMember { .. } => unreachable!(),
+                        },
+                        BatchItem::GroupProd(group_idx, prod_idx) => owned_prods[prod_idx]
                             .as_ref()
-                            .unwrap_or(&proposed_groups[group_idx].prod)
+                            .unwrap_or(&proposed_groups[group_idx].prod),
+                        BatchItem::GroupDep(group_idx, dep_i) => &proposed_groups[group_idx].deps[dep_i],
+                    })
+                    .collect();
+                base_dag_snapshot
+                    .try_commit_batch_detailed(graph, index, &batch_reps)
+                    .map(|dag| (dag, committed_sel_indices))
+                    .map_err(|conflict| (conflict, batch_item_sel))
+            },
+        )
+    {
+        *contracted.borrow_mut() = trial_dag;
+        for sel_idx in committed_sel_indices {
+            match &payloads[sel_idx] {
+                ProposalPayload::GroupMember { group_idx, .. } => {
+                    let grp = &proposed_groups[*group_idx];
+                    if !grp.dead_views.is_empty() {
+                        dead_views_by_anchor.insert(grp.prod.anchor, grp.dead_views.clone());
                     }
-                    BatchItem::GroupDep(group_idx, dep_i) => &proposed_groups[group_idx].deps[dep_i],
-                })
-                .collect();
-
-            let trial_dag = match base_dag_snapshot.try_commit_batch_detailed(graph, index, &batch_reps) {
-                Ok(dag) => dag,
-                Err(conflict) => {
-                    let cut = batch_conflict_to_cut(conflict, &batch_item_sel, &candidates, report.selected);
-                    if cut.0.is_empty() || extra_cuts.contains(&cut) {
-                        break;
+                    claimed.extend(grp.prod.replaced_nodes.iter().copied());
+                    claimed.extend(grp.dead_views.iter().copied());
+                    for dep in &grp.deps {
+                        claimed.extend(dep.replaced_nodes.iter().copied());
                     }
-                    extra_cuts.push(cut);
-                    continue;
+                    on_group_committed(&grp.deps, &grp.prod);
+                    replacements.push(grp.prod.clone());
+                    replacements.extend(grp.deps.iter().cloned());
                 }
-            };
-
-            *contracted.borrow_mut() = trial_dag;
-            for sel_idx in committed_sel_indices {
-                match &payloads[sel_idx] {
-                    ProposalPayload::GroupMember { group_idx, .. } => {
-                        let grp = &proposed_groups[*group_idx];
-                        if !grp.dead_views.is_empty() {
-                            dead_views_by_anchor.insert(grp.prod.anchor, grp.dead_views.clone());
-                        }
-                        claimed.extend(grp.prod.replaced_nodes.iter().copied());
-                        claimed.extend(grp.dead_views.iter().copied());
-                        for dep in &grp.deps {
-                            claimed.extend(dep.replaced_nodes.iter().copied());
-                        }
-                        on_group_committed(&grp.deps, &grp.prod);
-                        replacements.push(grp.prod.clone());
-                        replacements.extend(grp.deps.iter().cloned());
+                ProposalPayload::Single { rep, aux_real_vals } => {
+                    claimed.extend(rep.replaced_nodes.iter().copied());
+                    if !aux_real_vals.is_empty() {
+                        aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
                     }
-                    ProposalPayload::Single { rep, aux_real_vals } => {
-                        claimed.extend(rep.replaced_nodes.iter().copied());
-                        if !aux_real_vals.is_empty() {
-                            aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
-                        }
-                        replacements.push(rep.clone());
-                    }
+                    replacements.push(rep.clone());
                 }
             }
-            break;
         }
     }
 
@@ -1520,67 +1529,60 @@ fn compete_composed_with_tile_loops(
     }
 
     let base_dag = ContractedDag::new(graph);
-    let mut extra_cuts: Vec<(Vec<usize>, Vec<usize>)> = Vec::new();
-    loop {
-        let report = partition_milp::select_unified_fusion_regions_with_signed_cuts(
-            graph,
-            &candidates,
-            &extra_cuts,
-            oracle,
-            &[],
-        );
-        let mut owned_with_dead: Vec<Option<Replacement>> = Vec::with_capacity(report.selected.len());
-        for &sel_idx in &report.selected {
-            match &payloads[sel_idx] {
-                Phase2Payload::Template(i) => {
-                    let cre = &current_committed[*i];
-                    owned_with_dead.push(prod_with_dead_views(&cre.rep, &cre.dead_views, index));
-                }
-                Phase2Payload::TileLoop { .. } => owned_with_dead.push(None),
-            }
-        }
-        let batch_reps: Vec<&Replacement> = report
-            .selected
-            .iter()
-            .zip(&owned_with_dead)
-            .map(|(&sel_idx, owned)| match &payloads[sel_idx] {
-                Phase2Payload::Template(i) => owned.as_ref().unwrap_or(&current_committed[*i].rep),
-                Phase2Payload::TileLoop { synthetic_rep, .. } => synthetic_rep,
-            })
-            .collect();
-        match base_dag.try_commit_batch_detailed(graph, index, &batch_reps) {
-            Ok(_) => {
-                let mut kept_indices: Vec<usize> = Vec::new();
-                let mut selected_tile_loops: Vec<usize> = Vec::new();
-                for &sel_idx in &report.selected {
-                    match &payloads[sel_idx] {
-                        Phase2Payload::Template(i) => kept_indices.push(*i),
-                        Phase2Payload::TileLoop { extra_id, .. } => selected_tile_loops.push(*extra_id),
+    let Some((mut kept_indices, mut selected_tile_loops)) = solve_milp_with_cuts(
+        graph,
+        &candidates,
+        oracle,
+        |selected| {
+            let owned_with_dead: Vec<Option<Replacement>> = selected
+                .iter()
+                .map(|&sel_idx| match &payloads[sel_idx] {
+                    Phase2Payload::Template(i) => {
+                        let cre = &current_committed[*i];
+                        prod_with_dead_views(&cre.rep, &cre.dead_views, index)
                     }
-                }
-                kept_indices.sort_unstable();
-                let mut next_committed = Vec::with_capacity(kept_indices.len());
-                let mut old: Vec<Option<CommittedRep>> =
-                    std::mem::take(current_committed).into_iter().map(Some).collect();
-                for i in kept_indices {
-                    if let Some(cre) = old[i].take() {
-                        next_committed.push(cre);
+                    Phase2Payload::TileLoop { .. } => None,
+                })
+                .collect();
+            let batch_reps: Vec<&Replacement> = selected
+                .iter()
+                .zip(&owned_with_dead)
+                .map(|(&sel_idx, owned)| match &payloads[sel_idx] {
+                    Phase2Payload::Template(i) => owned.as_ref().unwrap_or(&current_committed[*i].rep),
+                    Phase2Payload::TileLoop { synthetic_rep, .. } => synthetic_rep,
+                })
+                .collect();
+            base_dag
+                .try_commit_batch_detailed(graph, index, &batch_reps)
+                .map(|_| {
+                    let mut kept = Vec::new();
+                    let mut tiles = Vec::new();
+                    for &sel_idx in selected {
+                        match &payloads[sel_idx] {
+                            Phase2Payload::Template(i) => kept.push(*i),
+                            Phase2Payload::TileLoop { extra_id, .. } => tiles.push(*extra_id),
+                        }
                     }
-                }
-                *current_committed = next_committed;
-                selected_tile_loops.sort_unstable();
-                selected_tile_loops.dedup();
-                return selected_tile_loops;
-            }
-            Err(conflict) => {
-                let cut = batch_conflict_to_cut(conflict, &report.selected, &candidates, report.selected.clone());
-                if cut.0.is_empty() || extra_cuts.contains(&cut) {
-                    return Vec::new();
-                }
-                extra_cuts.push(cut);
-            }
+                    (kept, tiles)
+                })
+                .map_err(|conflict| (conflict, selected.to_vec()))
+        },
+    ) else {
+        return Vec::new();
+    };
+    kept_indices.sort_unstable();
+    let mut next_committed = Vec::with_capacity(kept_indices.len());
+    let mut old: Vec<Option<CommittedRep>> =
+        std::mem::take(current_committed).into_iter().map(Some).collect();
+    for i in kept_indices {
+        if let Some(cre) = old[i].take() {
+            next_committed.push(cre);
         }
     }
+    *current_committed = next_committed;
+    selected_tile_loops.sort_unstable();
+    selected_tile_loops.dedup();
+    selected_tile_loops
 }
 
 /// Output of [`rewrite_graph_with_tile_loops`]: winning template replacements plus the sorted

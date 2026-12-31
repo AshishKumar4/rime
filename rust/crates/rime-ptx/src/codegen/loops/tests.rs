@@ -7067,6 +7067,102 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
     }
 }
 
+fn build_moe_combine_loops(rows: u64, tokens: u64, cols: u64, k: u64, mask_sentinels: bool) -> Loops {
+    let at_tk = Index::ravel(&[Index::dim(0), Index::dim(2)], &[tokens, k]);
+    let at_out = Index::ravel(&[Index::dim(0), Index::dim(1)], &[tokens, cols]);
+    let at_exp = Index::start(3, rows - 1).times(cols as i64).plus(&Index::dim(1));
+    let mut nodes = vec![
+        Node::Const(Ty::F32, 0.0f32.to_bits() as u64), // 0: 0.0f32
+        Node::Held(0),                                 // 1: acc
+        Node::Load { input: 1, at: at_tk.clone() },    // 2: idx (s32)
+        Node::Start { of: 2, most: rows - 1 },         // 3: clamped idx
+        Node::Load { input: 0, at: at_exp },           // 4: expert bf16
+        Node::Convert(Ty::F32, 4),                     // 5: widen bf16->f32
+    ];
+    let term_src = if mask_sentinels {
+        nodes.push(Node::Const(Ty::S32, rows));        // 6: limit
+        nodes.push(Node::Compare(Compare::Lt, 2, 6));  // 7: idx < rows
+        nodes.push(Node::Select(7, 5, 0));             // 8: select(in_bounds, expert_f32, 0.0)
+        8
+    } else {
+        5
+    };
+    let w_id = nodes.len();
+    nodes.push(Node::Load { input: 2, at: at_tk });
+    let prod_id = nodes.len();
+    nodes.push(Node::Binary(Binary::Multiply, term_src, w_id));
+    let acc_next = nodes.len();
+    nodes.push(Node::Binary(Binary::Add, 1, prod_id));
+    let out_id = nodes.len();
+    nodes.push(Node::Convert(Ty::Bf16, 1));
+    Loops {
+        inputs: vec![
+            buffer(Ty::Bf16, rows * cols),
+            buffer(Ty::S32, tokens * k),
+            buffer(Ty::F32, tokens * k),
+        ],
+        outputs: vec![buffer(Ty::Bf16, tokens * cols)],
+        parts: vec![Part {
+            dims: vec![tokens, cols],
+            nodes,
+            fold: Some(Fold {
+                dims: vec![k],
+                inits: vec![0],
+                next: vec![acc_next],
+                joined: Vec::new(),
+                then: Vec::new(),
+                stages: Vec::new(),
+            }),
+            stores: vec![Store::new(0, at_out, out_id)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    }
+}
+
+fn run_moe_combine_check(
+    kernel: &GeneratedKernel,
+    (rows, tokens, cols, k): (u64, u64, u64, u64),
+    experts_u16: &[u16],
+    idx_vals: &[i32],
+    w_vals: &[f32],
+    mask_sentinels: bool,
+) -> numbers::Outcome {
+    let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
+    let experts_bytes: Vec<u8> = experts_u16.iter().flat_map(|b| b.to_le_bytes()).collect();
+    let idx_bytes: Vec<u8> = idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let args = vec![
+        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+        ("in2", Argument::Buffer { buffer: 2, first: 0 }),
+        ("out0", Argument::Buffer { buffer: 3, first: 0 }),
+    ];
+    let out = numbers::launch(
+        kernel,
+        &args,
+        vec![experts_bytes, idx_bytes, w_bytes, vec![0u8; (tokens * cols * 2) as usize]],
+    )
+    .expect("emulate MoE top-k combine");
+    let got_u16: Vec<u16> = out.buffers[3].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+    for t in 0..tokens as usize {
+        for d in 0..cols as usize {
+            let mut acc = 0.0f32;
+            for e in 0..k as usize {
+                let raw_i = idx_vals[t * k as usize + e];
+                if !mask_sentinels || raw_i < rows as i32 {
+                    let row = raw_i.clamp(0, rows as i32 - 1) as usize;
+                    acc += from_bf16(experts_u16[row * cols as usize + d]) * w_vals[t * k as usize + e];
+                }
+            }
+            let want_bits = f32_to_bf16(acc);
+            let got_bits = got_u16[t * cols as usize + d];
+            assert_eq!(got_bits, want_bits, "k={k} token={t} col={d}");
+        }
+    }
+    out
+}
+
 /// MoE top-k weighted combine (`k = 8`, BF16 `[R, D]` gathered by S32 `[T, 8]` * F32 `[T, 8]`
 /// -> BF16 `[T, D]`):
 /// 1. `unrolled_turns` pre-issues all 4 level-0 index/weight loads across the `AHEAD = 4`
@@ -7080,66 +7176,20 @@ fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop()
     use crate::codegen::inst::{PtxInst, PtxStmt, Space};
     use crate::codegen::ir::PtxType;
 
-    let build_combine = |rows: u64, tokens: u64, cols: u64, k: u64| {
-        let at_tk = Index::ravel(&[Index::dim(0), Index::dim(2)], &[tokens, k]);
-        let at_out = Index::ravel(&[Index::dim(0), Index::dim(1)], &[tokens, cols]);
-        let at_exp = Index::start(3, rows - 1).times(cols as i64).plus(&Index::dim(1));
-        let part = Part {
-            dims: vec![tokens, cols],
-            nodes: vec![
-                Node::Const(Ty::F32, 0.0f32.to_bits() as u64),
-                Node::Held(0),
-                Node::Load { input: 1, at: at_tk.clone() },
-                Node::Start { of: 2, most: rows - 1 },
-                Node::Load { input: 0, at: at_exp },
-                Node::Convert(Ty::F32, 4),
-                Node::Load { input: 2, at: at_tk },
-                Node::Binary(Binary::Multiply, 5, 6),
-                Node::Binary(Binary::Add, 1, 7),
-                Node::Convert(Ty::Bf16, 1),
-            ],
-            fold: Some(Fold {
-                dims: vec![k],
-                inits: vec![0],
-                next: vec![8],
-                joined: Vec::new(),
-                then: Vec::new(),
-                stages: Vec::new(),
-            }),
-            stores: vec![Store::new(0, at_out, 9)],
-        };
-        Loops {
-            inputs: vec![
-                buffer(Ty::Bf16, rows * cols),
-                buffer(Ty::S32, tokens * k),
-                buffer(Ty::F32, tokens * k),
-            ],
-            outputs: vec![buffer(Ty::Bf16, tokens * cols)],
-            parts: vec![part],
-            in_place: Vec::new(),
-            scalars: Vec::new(),
-        }
-    };
-
     let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
     let mut small_parallel = Parallelism::of(&facts).expect("sm100a parallelism");
     small_parallel.resident = 1;
 
-    let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
     let (rows, tokens, cols) = (12u64, 4u64, 64u64);
     let experts_u16: Vec<u16> = (0..(rows * cols) as usize)
         .map(|i| f32_to_bf16((((i * 13) % 33) as f32 - 16.0) * 0.125))
         .collect();
-    let experts_f32: Vec<f32> = experts_u16.iter().map(|&b| from_bf16(b)).collect();
-    let experts_bytes: Vec<u8> = experts_u16.iter().flat_map(|b| b.to_le_bytes()).collect();
     let dyadic_weights = [0.125f32, 0.25, 0.375, 0.5, -0.25, 0.625, -0.5, 0.75];
 
     for k in [8u64, 5u64] {
-        // Production-width B200/B300 shape (`[2048, 2048]`, `k = 8 | 5`) emits 16B `v4.b32`
-        // expert loads under full chip residency.
-        let wide_loops = build_combine(4096, 2048, 2048, k);
+        let wide_loops = build_moe_combine_loops(4096, 2048, 2048, k, false);
         let wide_kernel = emit(&wide_loops, TargetSm::Sm100a).expect("emit wide MoE top-k combine");
-        let loops = build_combine(rows, tokens, cols, k);
+        let loops = build_moe_combine_loops(rows, tokens, cols, k, false);
         let kernel = emit_planned(&loops, facts, small_parallel).expect("emit emulated MoE top-k combine");
 
         for (label, k_gen) in [("wide", &wide_kernel), ("emulated", &kernel)] {
@@ -7170,50 +7220,11 @@ fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop()
             );
         }
 
-        // Emulate and verify bit-exact rounded BF16 output against exact dyadic F32 reference.
-        let idx_vals: Vec<i32> = (0..(tokens * k) as usize)
-            .map(|i| ((i * 5 + 3) % rows as usize) as i32)
-            .collect();
+        let idx_vals: Vec<i32> = (0..(tokens * k) as usize).map(|i| ((i * 5 + 3) % rows as usize) as i32).collect();
         let w_vals: Vec<f32> = (0..(tokens * k) as usize)
             .map(|i| dyadic_weights[(i * 3 + 1) % dyadic_weights.len()])
             .collect();
-        let idx_bytes: Vec<u8> = idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let args = vec![
-            ("in0", Argument::Buffer { buffer: 0, first: 0 }),
-            ("in1", Argument::Buffer { buffer: 1, first: 0 }),
-            ("in2", Argument::Buffer { buffer: 2, first: 0 }),
-            ("out0", Argument::Buffer { buffer: 3, first: 0 }),
-        ];
-        let out = numbers::launch(
-            &kernel,
-            &args,
-            vec![experts_bytes.clone(), idx_bytes, w_bytes, vec![0u8; (tokens * cols * 2) as usize]],
-        )
-        .expect("emulate MoE top-k combine");
-        let got_u16: Vec<u16> = out.buffers[3]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        for t in 0..tokens as usize {
-            for d in 0..cols as usize {
-                let mut acc = 0.0f32;
-                for e in 0..k as usize {
-                    let row = idx_vals[t * k as usize + e] as usize;
-                    acc += experts_f32[row * cols as usize + d] * w_vals[t * k as usize + e];
-                }
-                let want_bits = f32_to_bf16(acc);
-                let got_bits = got_u16[t * cols as usize + d];
-                assert_eq!(
-                    got_bits, want_bits,
-                    "k={k} token={t} col={d}: got bf16 {got_bits:#06x} ({}) vs want {want_bits:#06x} ({})",
-                    from_bf16(got_bits),
-                    from_bf16(want_bits),
-                );
-            }
-        }
+        run_moe_combine_check(&kernel, (rows, tokens, cols, k), &experts_u16, &idx_vals, &w_vals, false);
     }
 }
 
@@ -7235,58 +7246,18 @@ fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmas
     small_parallel.resident = 1;
 
     let (rows, tokens, cols, k) = (12u64, 4u64, 64u64, 8u64);
-    let at_tk = Index::ravel(&[Index::dim(0), Index::dim(2)], &[tokens, k]);
-    let at_out = Index::ravel(&[Index::dim(0), Index::dim(1)], &[tokens, cols]);
-    let at_exp = Index::start(3, rows - 1).times(cols as i64).plus(&Index::dim(1));
-    let part = Part {
-        dims: vec![tokens, cols],
-        nodes: vec![
-            Node::Const(Ty::F32, 0.0f32.to_bits() as u64), // 0: 0.0f32
-            Node::Held(0),                                 // 1: acc
-            Node::Load { input: 1, at: at_tk.clone() },    // 2: idx (s32)
-            Node::Start { of: 2, most: rows - 1 },         // 3: clamped idx
-            Node::Load { input: 0, at: at_exp },           // 4: expert bf16 (masked!)
-            Node::Convert(Ty::F32, 4),                     // 5: widen bf16->f32 (single-use)
-            Node::Const(Ty::S32, rows),                    // 6: limit = rows
-            Node::Compare(Compare::Lt, 2, 6),              // 7: idx < rows (uniform over cols)
-            Node::Select(7, 5, 0),                         // 8: select(in_bounds, expert_f32, 0.0)
-            Node::Load { input: 2, at: at_tk },            // 9: weight f32
-            Node::Binary(Binary::Multiply, 8, 9),          // 10: masked_val * weight
-            Node::Binary(Binary::Add, 1, 10),              // 11: acc + term
-            Node::Convert(Ty::Bf16, 1),                    // 12: narrow f32->bf16
-        ],
-        fold: Some(Fold {
-            dims: vec![k],
-            inits: vec![0],
-            next: vec![11],
-            joined: Vec::new(),
-            then: Vec::new(),
-            stages: Vec::new(),
-        }),
-        stores: vec![Store::new(0, at_out, 12)],
-    };
-    let loops = Loops {
-        inputs: vec![
-            buffer(Ty::Bf16, rows * cols),
-            buffer(Ty::S32, tokens * k),
-            buffer(Ty::F32, tokens * k),
-        ],
-        outputs: vec![buffer(Ty::Bf16, tokens * cols)],
-        parts: vec![part],
-        in_place: Vec::new(),
-        scalars: Vec::new(),
-    };
+    let loops = build_moe_combine_loops(rows, tokens, cols, k, true);
     let kernel = emit_planned(&loops, facts, small_parallel).expect("emit predicated gathered combine");
     let mut predicated_v4 = 0usize;
     let mut unpredicated_v4 = 0usize;
     for stmt in kernel.module.kernels[0].body.stmts().expect("parsed PTX statements") {
         if let PtxStmt::Op {
-            pred,
+            guard,
             inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. },
         } = stmt
             && dst.len() == 4
         {
-            if pred.is_some() {
+            if guard.is_some() {
                 predicated_v4 += 1;
             } else {
                 unpredicated_v4 += 1;
@@ -7296,35 +7267,16 @@ fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmas
     assert!(predicated_v4 >= 4, "sentinel-masked gather must emit predicated @%p ld.global.v4.b32, got {predicated_v4}");
     assert_eq!(unpredicated_v4, 0, "sentinel-masked gather must not emit unpredicated v4 expert loads");
 
-    // 7/8 entries are sentinels (`rows` = 12 or `99`), 1/8 are real (including negative -> clamped to row 0).
-    let from_bf16 = |b: u16| f32::from_bits(u32::from(b) << 16);
     let experts_u16: Vec<u16> = (0..(rows * cols) as usize)
         .map(|i| f32_to_bf16((((i * 7 + 3) % 19) as f32 - 9.0) * 0.25))
         .collect();
-    let experts_f32: Vec<f32> = experts_u16.iter().copied().map(from_bf16).collect();
-    let experts_bytes: Vec<u8> = experts_u16.iter().flat_map(|v| v.to_le_bytes()).collect();
     let mut idx_vals = vec![rows as i32; (tokens * k) as usize];
     idx_vals[0] = 3;      // token 0: 1 real slot
     idx_vals[8 + 2] = -2; // token 1: negative clamps to row 0 (< rows -> real)
     idx_vals[16 + 5] = 11;// token 2: last valid row
     idx_vals[24 + 7] = 99;// token 3: all-sentinel token (0 real loads!)
     let w_vals: Vec<f32> = (0..(tokens * k) as usize).map(|i| ((i % 4) as f32 + 1.0) * 0.25).collect();
-    let idx_bytes: Vec<u8> = idx_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let w_bytes: Vec<u8> = w_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    let args = vec![
-        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
-        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
-        ("in2", Argument::Buffer { buffer: 2, first: 0 }),
-        ("out0", Argument::Buffer { buffer: 3, first: 0 }),
-    ];
-    let out = numbers::launch(
-        &kernel,
-        &args,
-        vec![experts_bytes, idx_bytes, w_bytes, vec![0u8; (tokens * cols * 2) as usize]],
-    )
-    .expect("emulate predicated gathered fold");
-
-    // Only 3 of 32 slots are real (3 * 64 * 2 = 384 B vs 32 * 64 * 2 = 4096 B unmasked).
+    let out = run_moe_combine_check(&kernel, (rows, tokens, cols, k), &experts_u16, &idx_vals, &w_vals, true);
     let read_exp = out.buffer_read_bytes.get(&0).copied().unwrap_or(0);
     assert_eq!(
         read_exp,
@@ -7332,20 +7284,6 @@ fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmas
         "predicated gather must read exactly 3 real rows ({} B), not sentinel rows (got {read_exp} B)",
         3 * cols * 2
     );
-    let got_u16: Vec<u16> = out.buffers[3].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-    for t in 0..tokens as usize {
-        for d in 0..cols as usize {
-            let mut acc = 0.0f32;
-            for e in 0..k as usize {
-                let raw_i = idx_vals[t * k as usize + e];
-                if raw_i < rows as i32 {
-                    let row = raw_i.clamp(0, rows as i32 - 1) as usize;
-                    acc += experts_f32[row * cols as usize + d] * w_vals[t * k as usize + e];
-                }
-            }
-            assert_eq!(got_u16[t * cols as usize + d], f32_to_bf16(acc), "token={t} col={d}");
-        }
-    }
 
     // Shared unmasked consumer check: load 0 feeds both `Select` (out0) and direct store (out1).
     let shared_loops = Loops {
