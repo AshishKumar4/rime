@@ -29,9 +29,7 @@ use crate::codegen::tma::{
 /// Derived hardware TMA descriptor contract for one GMEM view bound via `TmaTransfer`.
 #[derive(Debug, Clone)]
 pub(super) struct TmaViewPlan {
-    pub(super) is_output: bool,
     pub(super) rank: u8,
-    pub(super) elem_bytes: u32,
     pub(super) inner_elems: u32,
     pub(super) outer_rows: u32,
     pub(super) swizzle: SwizzleMode,
@@ -258,9 +256,7 @@ impl TmaSchedulePlan {
             let num_atoms = row_bytes / atom_bytes;
             let atom_elems = inner_elems / num_atoms;
             let vp = TmaViewPlan {
-                is_output,
                 rank: rank as u8,
-                elem_bytes,
                 inner_elems,
                 outer_rows,
                 swizzle,

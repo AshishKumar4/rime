@@ -1059,7 +1059,7 @@ pub(super) fn emit_tmem_drain_vec(
         if let Some(s) = slice
             && !s.gaps.is_empty()
         {
-            s.emit_base(body);
+            s.emit_base(body, ctx.span);
             body.push("mov.u32 %r_col, 0;".into());
             body.push(format!("L_TDR1_{tag}:"));
             body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
@@ -1188,7 +1188,7 @@ pub(super) fn emit_tmem_drain_vec(
 
     if is_fragmented {
         let s = slice.expect("fragmented slice");
-        s.emit_base(body);
+        s.emit_base(body, ctx.span);
         if release_before_store {
             // Load ALL fragmented columns into registers FIRST, release TMEM, THEN store.
             for c in 0..n_cols {

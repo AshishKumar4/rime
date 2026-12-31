@@ -881,8 +881,13 @@ impl TmemPlan {
 }
 
 impl TmemSlice {
-    pub(super) fn emit_base(&self, body: &mut Vec<String>) {
-        body.push("shr.u32 %r_row, %r_i, 5;".into());
+    pub(super) fn emit_base(&self, body: &mut Vec<String>, span: RoleSpan) {
+        if span.start == 0 {
+            body.push("shr.u32 %r_row, %r_tid, 5;".into());
+        } else {
+            body.push(format!("sub.u32 %r_row, %r_tid, {};", span.start));
+            body.push("shr.u32 %r_row, %r_row, 5;".into());
+        }
         body.push("shl.b32 %r_off, %r_row, 21;".into());
         body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
         if self.start != 0 {
@@ -2915,7 +2920,7 @@ pub fn lower_tiled_schedule(
                         let reg_names: Vec<String> = (0..chunk).map(|j| format!("%b_tst{j}")).collect();
                         let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
                         emit_role_local_tid(&mut body, span, "%r_i");
-                        slice.emit_base(&mut body);
+                        slice.emit_base(&mut body, span);
                         body.push("mov.u32 %r_col, 0;".into());
                         body.push(format!("{l_cp}:"));
                         body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
@@ -3459,7 +3464,7 @@ pub fn lower_tiled_schedule(
                     let slice = &tmem.slices[&op_idx];
                     let l_col = format!("L_TC_{op_idx}");
                     let l_cole = format!("L_TCE_{op_idx}");
-                    slice.emit_base(&mut body);
+                    slice.emit_base(&mut body, span);
                     body.push("mov.u32 %r_col, 0;".into());
                     body.push(format!("{l_col}:"));
                     body.push(format!("setp.ge.u32 %p_done, %r_col, {n};"));
@@ -8803,8 +8808,8 @@ mod tests {
 
         // 1. Warp-specialized 3-stage rolling TMA + RingCycle + ProductAccum(defer_wait) +
         //    ReleaseBeforeStore GEMM: 4 K-tiles wrap across 3 ring stages with exact parity flip
-        //    on BOTH Blackwell (`Sm103a`, 256t = 128t dec40 TMA + 128t inc232 tcgen05 TMEM) and
-        //    Hopper (`Sm90a`, 256t = 128t dec40 TMA + 128t inc232 WGMMA, transposed B).
+        //    on BOTH Blackwell (`Sm103a`, 256t = 128t dec40 TMA + 128t inc256 tcgen05 TMEM) and
+        //    Hopper (`Sm90a`, 256t = 128t dec40 TMA + 128t inc256 WGMMA, transposed B).
         for (target, use_tmem, tr_b, m, n, k) in [
             (TargetSm::Sm103a, true, false, 128usize, 64usize, 256usize),
             (TargetSm::Sm90a, false, true, 64usize, 64usize, 256usize),
@@ -8825,7 +8830,7 @@ mod tests {
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
             let stmts = lowered.kernel.body.stmts().unwrap();
             assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: false, count: 40 }, .. })));
-            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, count: 232 }, .. })));
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::SetMaxNReg { raise: true, count: 256 }, .. })));
             assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::TmaLoad { .. }, .. })));
             if use_tmem {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Mma { .. }, .. })));

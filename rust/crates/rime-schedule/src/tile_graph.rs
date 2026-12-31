@@ -3717,7 +3717,7 @@ pub(crate) fn rhs_tile_and_global_shape(
 /// GEMM [`TiledProgram`] (`C[M,N] = A[M,K] @ B[K,N]`):
 /// - Role 0 (`128t`, `setmaxnreg.dec 40`): TMA producer cycling `stages` SMEM slots via `RingCycle`
 ///   with `TmaTransfer` loads (`FormalParamRole::TmaInput` + derived `FormalTmaExpectation` swizzle).
-/// - Role 1 (`128t`, `setmaxnreg.inc 232`): Tensor-core consumer cycling the same `stages` ring,
+/// - Role 1 (`128t`, `setmaxnreg.inc 256`): Tensor-core consumer cycling the same `stages` ring,
 ///   accumulating in-place across all K tiles in Blackwell TMEM (`use_tmem=true`, drained via
 ///   `ReleaseBeforeStore`) or Hopper WGMMA registers (`use_tmem=false`).
 #[allow(clippy::too_many_arguments)]
@@ -3816,7 +3816,7 @@ pub fn build_tiled_pipelined_gemm_program(
         cta_group: 1,
         roles: vec![
             crate::ir::RoleSpec { id: 0, kind: crate::ir::RoleKind::Producer, threads: 128, reg_target: Some(40) },
-            crate::ir::RoleSpec { id: 1, kind: crate::ir::RoleKind::Consumer, threads: 128, reg_target: Some(232) },
+            crate::ir::RoleSpec { id: 1, kind: crate::ir::RoleKind::Consumer, threads: 128, reg_target: Some(256) },
         ],
         views,
         barriers: vec![
