@@ -4217,16 +4217,18 @@ fn gemm_launch_geometry_slices(
     let work = gemm_work_slices(
         req, plan, facts, (reads, read_hooks), (b_kn, residual_slices), drain, [programs, resident],
     )?;
-    // On Hopper dense `Whole` TMA launches at `resident == 1`, `hopper_epilogue_tma_box_expanded`
-    // (`epilogue.rs:848-861`) fills already-idle SMEM slack with TMA epilogue staging without
-    // changing CTA occupancy or L1 capacity for TMA loads, whereas `drain.is_pair()` (`Launch::Sums`
-    // scratch, `epilogue.rs:822-847`) allocates mandatory single-buffered LSU staging. Report
-    // `ep.base_offset` as `shared_bytes_cta` only for qualifying `Whole` TMA launches so free-slack
-    // epilogue expansion never crosses the stale H100 GBDT SMEM cliff while required scratch
-    // staging retains exact `plan.smem_bytes`.
+    // On Hopper 2-WG (`warpgroups >= 2`) dense `Whole` TMA launches at `resident == 1` inside the
+    // top 228 KiB SMEM carveout (`plan.smem_bytes > 196 KiB`), `hopper_epilogue_tma_box_expanded`
+    // (`epilogue.rs:848-861`) fills already-idle SMEM slack with multi-WG TMA epilogue staging
+    // without changing CTA occupancy or L1 carveout for TMA loads, whereas `drain.is_pair()`
+    // (`Launch::Sums` scratch, `epilogue.rs:822-847`), 1-WG decode tiles, and sub-196 KiB tiles
+    // retain exact `plan.smem_bytes`.
+    const HOPPER_PENULTIMATE_CARVEOUT_BYTES: u32 = 196 * 1024;
     let feature_smem = if !drain.is_pair()
         && req.kind.is_dense()
         && resident == 1
+        && plan.warpgroups >= 2
+        && plan.smem_bytes > HOPPER_PENULTIMATE_CARVEOUT_BYTES
         && matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
         && (plan.uses_tma || plan.b_uses_tma)
         && let Some(ep) =
