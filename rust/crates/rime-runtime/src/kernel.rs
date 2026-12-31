@@ -280,59 +280,134 @@ const fn target_supports_pdl(target: TargetSm) -> bool {
 }
 
 /// Extracts `(pdl_producer, pdl_consumer)` strictly within the balanced `{ ... }` body of
-/// `.entry <symbol>` (ignoring comments and sibling entries in multi-entry PTX modules).
+/// `.entry <symbol>` using proper PTX tokenization (skipping `//` line comments, `/* ... */`
+/// block comments, and `"..."` string literals both before and inside the entry, and matching exact
+/// standalone `griddepcontrol.launch_dependents` / `griddepcontrol.wait` instruction tokens).
 fn ptx_entry_pdl_flags(ptx: &str, symbol: &str) -> (bool, bool) {
-    let mut rest = ptx;
-    while let Some(pos) = rest.find(".entry") {
-        let after = &rest[pos + 6..];
-        let trimmed = after.trim_start();
-        let name_end = trimmed
-            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
-            .unwrap_or(trimmed.len());
-        if &trimmed[..name_end] == symbol
-            && let Some(open) = trimmed[name_end..].find('{')
-        {
-            let body_start = name_end + open;
-            let bytes = trimmed.as_bytes();
-            let mut depth = 0usize;
-            let mut end = bytes.len();
-            let mut i = body_start;
-            while i < bytes.len() {
-                if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                    while i < bytes.len() && bytes[i] != b'\n' {
-                        i += 1;
-                    }
-                    continue;
-                }
-                match bytes[i] {
-                    b'{' => depth += 1,
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            end = i + 1;
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-                i += 1;
+    let bytes = ptx.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    let is_ident = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$' | b'.');
+    let next_token = |idx: &mut usize| -> Option<&str> {
+        while *idx < len {
+            let b = bytes[*idx];
+            if b.is_ascii_whitespace() {
+                *idx += 1;
+                continue;
             }
-            let mut producer = false;
-            let mut consumer = false;
-            for raw_line in trimmed[body_start..end].lines() {
-                let code = raw_line.split("//").next().unwrap_or("");
-                if code.contains("griddepcontrol.launch_dependents") {
-                    producer = true;
+            if b == b'/' && *idx + 1 < len && bytes[*idx + 1] == b'/' {
+                *idx += 2;
+                while *idx < len && bytes[*idx] != b'\n' {
+                    *idx += 1;
                 }
-                if code.contains("griddepcontrol.wait") {
-                    consumer = true;
-                }
+                continue;
             }
-            return (producer, consumer);
+            if b == b'/' && *idx + 1 < len && bytes[*idx + 1] == b'*' {
+                *idx += 2;
+                while *idx + 1 < len && !(bytes[*idx] == b'*' && bytes[*idx + 1] == b'/') {
+                    *idx += 1;
+                }
+                *idx = (*idx + 2).min(len);
+                continue;
+            }
+            if b == b'"' {
+                *idx += 1;
+                while *idx < len {
+                    if bytes[*idx] == b'\\' && *idx + 1 < len {
+                        *idx += 2;
+                    } else if bytes[*idx] == b'"' {
+                        *idx += 1;
+                        break;
+                    } else {
+                        *idx += 1;
+                    }
+                }
+                continue;
+            }
+            let start = *idx;
+            if is_ident(b) {
+                while *idx < len && is_ident(bytes[*idx]) {
+                    *idx += 1;
+                }
+            } else {
+                *idx += 1;
+            }
+            return Some(&ptx[start..*idx]);
         }
-        rest = after;
+        None
+    };
+
+    while let Some(tok) = next_token(&mut i) {
+        if tok != ".entry" {
+            continue;
+        }
+        let Some(name) = next_token(&mut i) else {
+            break;
+        };
+        if name != symbol {
+            continue;
+        }
+        // Advance past parameter list to the opening `{` of the entry body (or `;` prototype).
+        let mut found_body = false;
+        while let Some(t) = next_token(&mut i) {
+            if t == "{" {
+                found_body = true;
+                break;
+            }
+            if t == ";" {
+                break;
+            }
+        }
+        if !found_body {
+            continue;
+        }
+        let mut depth = 1usize;
+        let mut producer = false;
+        let mut consumer = false;
+        while depth > 0 {
+            let Some(t) = next_token(&mut i) else {
+                break;
+            };
+            match t {
+                "{" => depth += 1,
+                "}" => depth -= 1,
+                "griddepcontrol.launch_dependents" => producer = true,
+                "griddepcontrol.wait" => consumer = true,
+                _ => {}
+            }
+        }
+        return (producer, consumer);
     }
     (false, false)
+}
+
+#[cfg(test)]
+mod pdl_tests {
+    use super::ptx_entry_pdl_flags;
+
+    #[test]
+    fn ptx_entry_pdl_flags_ignores_comments_strings_and_siblings() {
+        let ptx = r#"
+            // .entry target() { griddepcontrol.wait; griddepcontrol.launch_dependents; }
+            /* .entry target() { griddepcontrol.wait; } */
+            .visible .entry sibling() {
+                griddepcontrol.wait;
+                griddepcontrol.launch_dependents;
+                ret;
+            }
+            .visible .entry target(.param .u64 p0) {
+                /* griddepcontrol.wait; */
+                // griddepcontrol.launch_dependents;
+                .pragma "griddepcontrol.wait";
+                griddepcontrol.launch_dependents;
+                ret;
+            }
+        "#;
+        assert_eq!(ptx_entry_pdl_flags(ptx, "target"), (true, false));
+        assert_eq!(ptx_entry_pdl_flags(ptx, "sibling"), (true, true));
+        assert_eq!(ptx_entry_pdl_flags(ptx, "missing"), (false, false));
+    }
 }
 
 /// Device memory of a known type and shape.

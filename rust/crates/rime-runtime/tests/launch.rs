@@ -3136,6 +3136,7 @@ fn device_conditionals_if_else_switch_and_alternatives_avoid_while_retest() {
         let (va, vo) = (step.tensor(&src_a), step.tensor(&out));
         step.if_nonzero(flag, |s| s.copy(va, vo)).unwrap();
         let mut graph = gpu.compile(&mut stream, step).unwrap();
+        assert_eq!(graph.plan().plan.waits, vec![vec![], vec![0]], "if_nonzero must wait on Action::Test");
         stream.replay_with(&mut graph, &[&zero_u32], None).unwrap();
         stream.synchronize().unwrap();
         assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [0, 0]);
@@ -3164,6 +3165,7 @@ fn device_conditionals_if_else_switch_and_alternatives_avoid_while_retest() {
         step.if_else(flag, |s| s.copy(va, ws), |s| s.copy(vb, ws)).unwrap();
         step.copy(ws, vo).unwrap();
         let mut graph = gpu.compile(&mut stream, step).unwrap();
+        assert_eq!(graph.plan().plan.waits[1], vec![0], "if_else must wait on Action::Test");
         stream.replay_with(&mut graph, &[&one_u32], None).unwrap();
         stream.synchronize().unwrap();
         assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), [11, 12]);
@@ -3188,6 +3190,7 @@ fn device_conditionals_if_else_switch_and_alternatives_avoid_while_retest() {
         let mut arm2 = |s: &mut Step| s.copy(vc, vo);
         step.switch(sel, &mut [&mut arm0, &mut arm1, &mut arm2]).unwrap();
         let mut graph = gpu.compile(&mut stream, step).unwrap();
+        assert_eq!(graph.plan().plan.waits, vec![vec![], vec![0]], "switch must wait on Action::Test");
         for (idx_buf, expected) in [
             (&zero_u32, [11u32, 12]),
             (&one_u32, [21, 22]),

@@ -1192,11 +1192,10 @@ impl Step {
         Ok(built)
     }
 
-    /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
-    /// before each turn, the first included, so `body` may run no times.
-    pub fn repeat_while(
+    fn add_flag_loop(
         &mut self,
         flag: Value,
+        once: bool,
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
         let flag = self.flag_slot(flag)?;
@@ -1207,7 +1206,22 @@ impl Step {
                 Action::Test { condition, flag },
             );
         };
-        self.add_loop(condition, Until::Zero(flag), test, body, test)
+        let until = if once { Until::OnceIf(flag) } else { Until::Zero(flag) };
+        self.add_loop(condition, until, test, body, |step| {
+            if !once {
+                test(step);
+            }
+        })
+    }
+
+    /// Runs what `body` adds while `flag`, a `U32[1]`, is not zero, without the host. It is looked at
+    /// before each turn, the first included, so `body` may run no times.
+    pub fn repeat_while(
+        &mut self,
+        flag: Value,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        self.add_flag_loop(flag, false, body)
     }
 
     /// Runs `body` once on device via `CU_GRAPH_COND_TYPE_IF` (`size = 1`) if `flag`, a `U32[1]`,
@@ -1217,15 +1231,7 @@ impl Step {
         flag: Value,
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
     ) -> Result<(), RuntimeError> {
-        let flag = self.flag_slot(flag)?;
-        let condition = self.place(0);
-        let test = |step: &mut Self| {
-            step.push(
-                vec![read(flag), write(condition)],
-                Action::Test { condition, flag },
-            );
-        };
-        self.add_loop(condition, Until::OnceIf(flag), test, body, |_| {})
+        self.add_flag_loop(flag, true, body)
     }
 
     /// Runs `when_nonzero` if `flag` (`U32[1]`) is non-zero or `when_zero` otherwise inside a
@@ -1248,6 +1254,7 @@ impl Step {
             outside(&else_body, &self.slots, true),
         ];
         rime_graph::placement::alternatives(&definite, &mut accesses);
+        accesses.push(read(condition));
         self.push(vec![read(flag), write(condition)], Action::Test { condition, flag });
         self.push(
             accesses,
@@ -1280,6 +1287,7 @@ impl Step {
             bodies.push(body);
         }
         let condition = self.place(0);
+        accesses.push(read(condition));
         self.push(
             vec![read(selector), write(condition)],
             Action::Test { condition, flag: selector },
@@ -1306,29 +1314,19 @@ impl Step {
         body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
         decide: impl FnOnce(&mut Self),
     ) -> Result<(), RuntimeError> {
-        let frame = Frame::new();
-        let open = OpenLoop {
-            frame: frame.id,
-            depth: self.frames.len(),
-            step: self,
-        };
-        open.step.frames.push(frame);
-        body(open.step)?;
-        // Not so where `body` has put another step in this one's place, or put this one back with a loop
-        // inside this one still open.
-        if open.step.frames.last().map(|last| last.id) != Some(open.frame) {
-            return Err(RuntimeError::OutOfScope);
-        }
-        decide(open.step);
-        let body = open
-            .step
-            .frames
-            .pop()
-            .expect("the loop is open until `open` is dropped");
-        drop(open);
+        let body = self.capture_frame(|step| {
+            body(step)?;
+            decide(step);
+            Ok(())
+        })?;
         // A counted loop takes at least one turn.
         let runs = matches!(until, Until::Turns(_));
-        let accesses = outside(&body, &self.slots, runs);
+        let mut accesses = outside(&body, &self.slots, runs);
+        // Every loop/conditional depends on its pre-node `Action::Count`/`Action::Test` setting
+        // `condition` (critical for `Until::OnceIf`, which has no in-body `Action::Test`).
+        if !accesses.iter().any(|a| a.tensor == condition) {
+            accesses.push(read(condition));
+        }
         start(self);
         self.push(
             accesses,
