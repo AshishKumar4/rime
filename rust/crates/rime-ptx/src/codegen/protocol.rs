@@ -7518,6 +7518,7 @@ mod tests {
                      setp.eq.u32 %p0, %r0, 0;
                      @!%p0 bra L_INIT;
                      mbarrier.init.shared::cta.b64 [%r_bar], 1;
+                     fence.proxy.async.shared::cta;
                      fence.mbarrier_init.release.cluster;
                      L_INIT: barrier.cluster.arrive.release.aligned;
                      barrier.cluster.wait.acquire.aligned;
