@@ -1447,13 +1447,10 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 _ => {
-                    prog.visit_reads(op_idx, |vid| {
-                        if !held.contains_key(&vid) {
-                            ring_only_smem_views.remove(&vid);
-                        }
-                    });
-                    prog.visit_writes(op_idx, |vid, _| {
-                        ring_only_smem_views.remove(&vid);
+                    let att = prog.op_attachments.get(&op_idx);
+                    ring_only_smem_views.retain(|&vid| {
+                        let (reads, writes) = product::op_touches_view(op, att, vid);
+                        !writes && (!reads || held.contains_key(&vid))
                     });
                 }
             }
