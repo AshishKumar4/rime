@@ -13,6 +13,7 @@ mod heads;
 mod inverse;
 mod lanes;
 pub mod plan;
+pub mod ring_step;
 pub mod step;
 pub mod walk;
 
@@ -28,11 +29,14 @@ pub use chunk_bwd::{
 pub use chunk_fwd::CHUNK_DIM_QUANTUM;
 pub use heads::{CHUNK as RECURRENCE_CHUNK, TABLE_WORDS as CHUNK_TABLE_WORDS};
 pub use conv1d::{
-    ConvLayout, ConvPiece, DepthwiseConv1dSpec, ShortConvRingStepSpec, derive_conv1d_layout,
+    ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout,
     emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_bwd_ptx_with_facts,
     emit_depthwise_conv1d_fwd_ptx, emit_depthwise_conv1d_fwd_ptx_with_facts,
-    emit_short_conv_ring_step_ptx_with_facts, plan_depthwise_conv1d_bwd_with_facts,
-    plan_depthwise_conv1d_fwd_with_facts, plan_short_conv_ring_step_with_facts,
+    plan_depthwise_conv1d_bwd_with_facts, plan_depthwise_conv1d_fwd_with_facts,
+};
+pub use ring_step::{
+    ShortConvRingStepSpec, emit_short_conv_ring_step_ptx_with_facts,
+    plan_short_conv_ring_step_with_facts,
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,

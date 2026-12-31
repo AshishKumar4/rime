@@ -22,9 +22,12 @@ use rime_ptx::codegen::recurrence::chunk_fwd::{
     plan_recurrence_chunk_fwd_wu_with_facts, plan_recurrence_chunk_wu_bwd_with_facts,
 };
 use rime_ptx::codegen::recurrence::conv1d::{
-    ConvPiece, ConvScratch, ShortConvRingStepSpec, conv1d_scratch, derive_conv1d_layout,
-    emit_depthwise_conv1d_bwd_sums_ptx_with_facts, emit_short_conv_ring_step_ptx_with_facts,
-    plan_depthwise_conv1d_bwd_sums_with_facts, plan_short_conv_ring_step_with_facts,
+    ConvPiece, ConvScratch, conv1d_scratch, derive_conv1d_layout,
+    emit_depthwise_conv1d_bwd_sums_ptx_with_facts, plan_depthwise_conv1d_bwd_sums_with_facts,
+};
+use rime_ptx::codegen::recurrence::ring_step::{
+    ShortConvRingStepSpec, emit_short_conv_ring_step_ptx_with_facts,
+    plan_short_conv_ring_step_with_facts,
 };
 use rime_ptx::codegen::recurrence::{
     CHUNK_TABLE_WORDS, ChunkReadout, ChunkRecurrenceBwdSpec, ChunkSlots, DecayKind, DepthwiseConv1dSpec, PlannedRecurrenceKernel,
