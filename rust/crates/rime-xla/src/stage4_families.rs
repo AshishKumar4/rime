@@ -2351,8 +2351,10 @@ fn build_family_plan(
                         Err(EmitError::Plan(err)) => Ok(Err(err)),
                         Err(internal) => Err(emission_failure(COMPOSITE_ATTENTION, emit_reason(internal))),
                     };
+                    type RankedPass = (u32, u32, AttentionPlanRequest, AttentionLaunchPlan);
+                    type RankedTwoPass = (u32, u32, Option<(u32, u32, u32)>, AttentionLaunchPlan);
                     let rank_pass_sparse = |pass_dir: AttentionDirection, pass_surface: AttentionSurface, pass_makes: BackwardMakes, pinned: bool|
-                        -> Result<Result<(u32, u32, AttentionPlanRequest, AttentionLaunchPlan), AttentionPlanError>, XlaError>
+                        -> Result<Result<RankedPass, AttentionPlanError>, XlaError>
                     {
                         let pk = sparse_packed_eligible(pass_dir, &pass_surface, bw_family);
                         if pk > 1
@@ -2365,7 +2367,7 @@ fn build_family_plan(
                             .map(|(splits, req_ok, plan_ok)| (1, splits, req_ok, plan_ok)))
                     };
                     let rank_two_pass_pair = |pass_surface: AttentionSurface, pinned: bool|
-                        -> Result<Result<(u32, u32, Option<(u32, u32, u32)>, AttentionLaunchPlan), AttentionPlanError>, XlaError>
+                        -> Result<Result<RankedTwoPass, AttentionPlanError>, XlaError>
                     {
                         let surface_dq = AttentionSurface {
                             dq_only: false,
