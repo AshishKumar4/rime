@@ -62,17 +62,23 @@ pub fn saved_kernel_dram_seconds(
     (saved_bytes as f64) / bw + f64::from(saved_launches) * launch
 }
 
+pub use rime_ptx::codegen::cost::LaunchTiming;
+
 /// Result of admitting one proposed composite replacement, optionally carrying its calibrated
-/// Stage 4 hardware cost-model runtime quote (`PlanResult::plan_seconds()`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Stage 4 hardware cost-model runtime quote (`PlanResult::plan_timing()`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdmitOutcome {
     Reject,
-    Admit { planned_seconds: Option<f64> },
+    Admit { timing: Option<LaunchTiming> },
 }
 
 impl AdmitOutcome {
-    pub const fn admitted(planned_seconds: Option<f64>) -> Self {
-        Self::Admit { planned_seconds }
+    pub fn admitted(planned_seconds: Option<f64>) -> Self {
+        Self::Admit { timing: planned_seconds.and_then(LaunchTiming::calibrated_only) }
+    }
+
+    pub const fn admitted_timing(timing: Option<LaunchTiming>) -> Self {
+        Self::Admit { timing }
     }
 
     pub const fn is_admitted(self) -> bool {
@@ -82,14 +88,24 @@ impl AdmitOutcome {
     pub const fn planned_seconds(self) -> Option<f64> {
         match self {
             Self::Reject => None,
-            Self::Admit { planned_seconds } => planned_seconds,
+            Self::Admit { timing } => match timing {
+                Some(t) => Some(t.calibrated_seconds()),
+                None => None,
+            },
+        }
+    }
+
+    pub const fn planned_timing(self) -> Option<LaunchTiming> {
+        match self {
+            Self::Reject => None,
+            Self::Admit { timing } => timing,
         }
     }
 }
 
 impl From<bool> for AdmitOutcome {
     fn from(ok: bool) -> Self {
-        if ok { Self::Admit { planned_seconds: None } } else { Self::Reject }
+        if ok { Self::Admit { timing: None } } else { Self::Reject }
     }
 }
 
@@ -225,8 +241,8 @@ fn region_saved_seconds(
     target: NvidiaTargetFacts,
     members: &[&Replacement],
     dead_views: &[NodeId],
-    quote_rep: &dyn Fn(&Replacement) -> Option<f64>,
-    quote_baseline: &dyn Fn(&Replacement) -> Option<f64>,
+    quote_rep: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
+    quote_baseline: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
 ) -> (Option<f64>, f64) {
     let dram_fallback = candidate_saved_seconds(graph, index, target, members, dead_views);
     let mut region_nodes: HashSet<NodeId> = HashSet::new();
@@ -260,29 +276,27 @@ fn region_saved_seconds(
     let is_single_node_upgrade =
         base_reps.len() == 1 && raw_nodes.is_empty() && members.len() == 1;
     if !base_reps.is_empty() && !unquotable_dot && !is_single_node_upgrade {
-        let fused_s = members.iter().try_fold(0.0f64, |acc, rep| {
-            quote_rep(rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
-        });
-        // Query `quote_baseline` lazily only when `members` actually carry `plan_seconds()`,
+        let fused_timings: Option<Vec<LaunchTiming>> =
+            members.iter().map(|rep| quote_rep(rep)).collect();
+        // Query `quote_baseline` lazily only when `members` actually carry `plan_timing()`,
         // avoiding redundant baseline calls when `admit` returns `bool`.
-        if let Some(fused_s) = fused_s
-            && let Some(base_s) = base_reps.iter().try_fold(0.0f64, |acc, base_rep| {
-                quote_baseline(base_rep).filter(|s| s.is_finite() && *s >= 0.0).map(|s| acc + s)
-            })
+        if let Some(fused_ts) = fused_timings
+            && let Some(base_ts) = base_reps
+                .iter()
+                .map(quote_baseline)
+                .collect::<Option<Vec<LaunchTiming>>>()
         {
             let raw_s: f64 = raw_nodes
                 .iter()
                 .map(|&nid| raw_node_unfused_seconds(graph, index, target, nid))
                 .sum();
-            let exact_saved = (base_s + raw_s) - fused_s;
-            if std::env::var_os("RIME_DBG_COST").is_some() {
-                let mnames: Vec<&str> = members.iter().map(|m| m.composite_name.as_str()).collect();
-                let bnames: Vec<&str> = base_reps.iter().map(|b| b.composite_name.as_str()).collect();
-                eprintln!(
-                    "[SCORE] members={mnames:?} bases={bnames:?} raw_n={} base_us={:.3} raw_us={:.3} fused_us={:.3} exact_us={:.3} fb_us={:.3}",
-                    raw_nodes.len(), base_s * 1e6, raw_s * 1e6, fused_s * 1e6, exact_saved * 1e6, dram_fallback * 1e6
-                );
-            }
+            let exact_saved = if base_ts.len() == 1 && fused_ts.len() == 1 {
+                raw_s - LaunchTiming::delta_seconds(base_ts[0], fused_ts[0])
+            } else {
+                let base_s: f64 = base_ts.iter().map(|t| t.calibrated_seconds()).sum();
+                let fused_s: f64 = fused_ts.iter().map(|t| t.calibrated_seconds()).sum();
+                (base_s + raw_s) - fused_s
+            };
             if exact_saved.is_finite() {
                 return (Some(exact_saved), dram_fallback);
             }
@@ -1305,8 +1319,8 @@ fn run_single_round(
     admit_group_outer: GroupAdmitFn<'_>,
     on_group_committed: GroupCommitFn<'_>,
     admit_transpose: &dyn Fn(&Replacement) -> bool,
-    quote_rep: &dyn Fn(&Replacement) -> Option<f64>,
-    quote_baseline: &dyn Fn(&Replacement) -> Option<f64>,
+    quote_rep: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
+    quote_baseline: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
 ) -> (Vec<CommittedRep>, ContractedDag) {
     let mut claimed: HashSet<NodeId> = pre_claimed.clone();
     let contracted = RefCell::new(initial_dag);
@@ -2033,10 +2047,10 @@ fn compose_templates_to_fixed_point(
     locked_nodes: &HashSet<NodeId>,
     locked_tile_reps: &[Replacement],
     memo_admit_outcome: &dyn Fn(&Replacement) -> AdmitOutcome,
-    memo_quote_baseline: &dyn Fn(&Replacement) -> Option<f64>,
+    memo_quote_baseline: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
 ) -> Option<Vec<CommittedRep>> {
     let memo_admit = |rep: &Replacement| memo_admit_outcome(rep).is_admitted();
-    let quote_base = |rep: &Replacement| memo_admit_outcome(rep).planned_seconds();
+    let quote_base = |rep: &Replacement| memo_admit_outcome(rep).planned_timing();
     let admit_group_r0 =
         |deps: &[Replacement], prod: &Replacement, _dead: &[NodeId]| -> bool {
             memo_admit(prod) && deps.iter().all(&memo_admit)
@@ -2209,7 +2223,7 @@ fn compose_templates_to_fixed_point(
                 }
             };
 
-            let quote_virt = |virt_rep: &Replacement| -> Option<f64> {
+            let quote_virt = |virt_rep: &Replacement| -> Option<LaunchTiming> {
                 if let [vn] = virt_rep.replaced_nodes.as_slice()
                     && let Some(&VirtNodeOrigin::Replacement(rep_idx)) =
                         mat.node_origins.get(vn.0 as usize)
@@ -2218,7 +2232,7 @@ fn compose_templates_to_fixed_point(
                     if virt_rep.composite_name == prev.composite_name
                         && virt_rep.attrs == prev.attrs
                     {
-                        return memo_admit_outcome(prev).planned_seconds();
+                        return memo_admit_outcome(prev).planned_timing();
                     }
                 }
                 let policy = dep_internal_for_anchor
@@ -2237,10 +2251,10 @@ fn compose_templates_to_fixed_point(
                     policy,
                     bind_set,
                 )?;
-                memo_admit_outcome(&cre.rep).planned_seconds()
+                memo_admit_outcome(&cre.rep).planned_timing()
             };
 
-            let quote_virt_baseline = |virt_rep: &Replacement| -> Option<f64> {
+            let quote_virt_baseline = |virt_rep: &Replacement| -> Option<LaunchTiming> {
                 if let [vn] = virt_rep.replaced_nodes.as_slice()
                     && let Some(&VirtNodeOrigin::Replacement(rep_idx)) =
                         mat.node_origins.get(vn.0 as usize)
@@ -2250,7 +2264,7 @@ fn compose_templates_to_fixed_point(
                         && virt_rep.attrs == prev.attrs
                     {
                         return memo_admit_outcome(prev)
-                            .planned_seconds()
+                            .planned_timing()
                             .or_else(|| memo_quote_baseline(prev));
                     }
                 }
@@ -2381,7 +2395,7 @@ where
         oracle,
         extra_candidates,
         admit_ref,
-        |rep| admit_ref(rep).into().planned_seconds(),
+        |rep| admit_ref(rep).into().planned_timing(),
     )
 }
 
@@ -2401,7 +2415,7 @@ pub fn rewrite_graph_with_tile_loops_priced<F, R, B>(
 where
     F: Fn(&Replacement) -> R,
     R: Into<AdmitOutcome>,
-    B: Fn(&Replacement) -> Option<f64>,
+    B: Fn(&Replacement) -> Option<LaunchTiming>,
 {
     let base_index = GraphIndex::build(graph);
     let admit_cache: RefCell<HashMap<RepStateKey, AdmitOutcome>> = RefCell::new(HashMap::new());
@@ -2414,21 +2428,22 @@ where
         admit_cache.borrow_mut().insert(key, outcome);
         outcome
     };
-    let baseline_cache: RefCell<HashMap<RepStateKey, Option<f64>>> = RefCell::new(HashMap::new());
-    let memo_quote_baseline = |rep: &Replacement| -> Option<f64> {
+    let baseline_cache: RefCell<HashMap<RepStateKey, Option<LaunchTiming>>> =
+        RefCell::new(HashMap::new());
+    let memo_quote_baseline = |rep: &Replacement| -> Option<LaunchTiming> {
         let key = rep_state_key(rep);
         if let Some(&cached) = baseline_cache.borrow().get(&key) {
             return cached;
         }
         if let Some(&admitted) = admit_cache.borrow().get(&key)
-            && let Some(secs) = admitted.planned_seconds()
+            && let Some(timing) = admitted.planned_timing()
         {
-            baseline_cache.borrow_mut().insert(key, Some(secs));
-            return Some(secs);
+            baseline_cache.borrow_mut().insert(key, Some(timing));
+            return Some(timing);
         }
-        let secs = quote_baseline(rep);
-        baseline_cache.borrow_mut().insert(key, secs);
-        secs
+        let timing = quote_baseline(rep);
+        baseline_cache.borrow_mut().insert(key, timing);
+        timing
     };
     let empty_claimed: HashSet<NodeId> = HashSet::new();
     let mut current_committed = compose_templates_to_fixed_point(
@@ -6741,7 +6756,7 @@ mod tests {
     /// Verifies that the unified MILP:
     /// 1. Collects competing overlapping alternatives across adjacent `rime.gemm` anchors
     ///    (`GEMM_1 -> Silu -> GEMM_2`) without earlier anchors greedily blinding later ones.
-    /// 2. Prices composite-based regions from exact `AdmitOutcome::Admit { planned_seconds }`
+    /// 2. Prices composite-based regions from exact `AdmitOutcome::Admit { timing }`
     ///    deltas (`T_base + T_raw - T_fused`), rejecting slower hooked plans under
     ///    `use_cost_gate: true` even when raw DRAM traffic drops, and flipping the winner cleanly
     ///    between `GEMM_1` epilogue and `GEMM_2` prologue_a according to `planned_seconds`.

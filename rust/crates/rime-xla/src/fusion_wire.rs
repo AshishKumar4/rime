@@ -91,13 +91,13 @@ pub fn default_milp_oracle() -> Option<&'static dyn rime_algebra::milp::MilpOrac
 /// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and plans it through
 /// [`plan_region_with_output_dims`] (Stage 5 `Xla`) or [`plan_region_standalone_with_output_dims`]
 /// (Stage 6 `Standalone`) at those exact shapes, attributes, and hardware target, returning
-/// `Ok(Some((plan, plan_seconds)))` iff accepted, `Ok(None)` iff declined (or unsupported dtype),
+/// `Ok(Some((plan, timing)))` iff accepted, `Ok(None)` iff declined (or unsupported dtype),
 /// and propagating real planning or contract errors as `Err`.
-pub fn plan_replacement_detailed_for(
+pub fn plan_replacement_timing_for(
     target: DeviceTarget,
     rep: &Replacement,
     mode: FusionMode,
-) -> Result<Option<(RegionPlanResponse, Option<f64>)>, XlaError> {
+) -> Result<Option<(RegionPlanResponse, Option<rime_fusion::LaunchTiming>)>, XlaError> {
     let Some(request) = replacement_request(target, rep) else {
         return Ok(None);
     };
@@ -105,11 +105,20 @@ pub fn plan_replacement_detailed_for(
         FusionMode::Standalone => plan_region_standalone_with_output_dims(&request)?,
         FusionMode::Xla => plan_region_with_output_dims(&request)?,
     };
-    let secs = result.plan_seconds()?;
+    let timing = result.plan_timing()?;
     match result.outcome {
-        PlanOutcome::Accepted(plan) => Ok(Some((plan, secs))),
+        PlanOutcome::Accepted(plan) => Ok(Some((plan, timing))),
         PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(None),
     }
+}
+
+pub fn plan_replacement_detailed_for(
+    target: DeviceTarget,
+    rep: &Replacement,
+    mode: FusionMode,
+) -> Result<Option<(RegionPlanResponse, Option<f64>)>, XlaError> {
+    Ok(plan_replacement_timing_for(target, rep, mode)?
+        .map(|(plan, t)| (plan, t.map(rime_fusion::LaunchTiming::calibrated_seconds))))
 }
 
 pub fn plan_replacement_for(
@@ -200,10 +209,10 @@ pub fn rewrite_graph_unified<E>(
         // never poisons `failure` on legacy omitted attrs, and prices plain `rime.gemm` honestly
         // even when `FusionMode::Xla` defers plain dense GEMMs to `PlanOutcome::Reference`.
         |base_rep| {
-            plan_replacement_detailed_for(target, base_rep, FusionMode::Standalone)
+            plan_replacement_timing_for(target, base_rep, FusionMode::Standalone)
                 .ok()
                 .flatten()
-                .and_then(|(_, secs)| secs)
+                .and_then(|(_, timing)| timing)
         },
     );
     if let Some(err) = failure.into_inner() {
@@ -227,8 +236,8 @@ fn rewrite_graph_admitted_mode(
         &[],
         |_| true,
         |rep| {
-            Ok(match plan_replacement_detailed_for(target, rep, mode)? {
-                Some((plan, secs)) if also(rep, &plan) => AdmitOutcome::admitted(secs),
+            Ok(match plan_replacement_timing_for(target, rep, mode)? {
+                Some((plan, timing)) if also(rep, &plan) => AdmitOutcome::admitted_timing(timing),
                 _ => AdmitOutcome::Reject,
             })
         },

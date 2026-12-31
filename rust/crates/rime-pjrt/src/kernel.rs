@@ -368,12 +368,12 @@ impl Kernels {
         self.admitted.get_or_build(key, || {
             let res = rime_xla::plan::plan_region_standalone_with_output_dims(request)
                 .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
-            let secs = res
-                .plan_seconds()
+            let timing = res
+                .plan_timing()
                 .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
             match res.outcome {
                 PlanOutcome::Accepted(plan) if stored_by_rows(&plan) => {
-                    Ok(rime_fusion::AdmitOutcome::admitted(secs))
+                    Ok(rime_fusion::AdmitOutcome::admitted_timing(timing))
                 }
                 _ => Ok(rime_fusion::AdmitOutcome::Reject),
             }
