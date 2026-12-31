@@ -7077,7 +7077,8 @@ fn cta_wide_block_cooperative_fold_unlocks_fold_cache_and_passes_protocol_audit(
 ///    and odd-tail (`k = 5`) gathered folds.
 #[test]
 fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, PtxType, Space};
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+    use crate::codegen::ir::PtxType;
 
     let build_combine = |rows: u64, tokens: u64, cols: u64, k: u64| {
         let at_tk = Index::ravel(&[Index::dim(0), Index::dim(2)], &[tokens, k]);
