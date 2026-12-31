@@ -6,6 +6,7 @@
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -70,13 +71,23 @@ use rime_ptx::codegen::rows::{
     emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
     emit_top_k_mask_ptx,
 };
+use rime_ptx::cubin::audit_sass;
 use rime_ptx::ptxas::{
     assemble_ptx, fingerprint_ptxas, ptxas_scratch_dir, ptxas_supports_mma_throughput,
-    ptxas_supports_target, require_blackwell_ptxas_if_enforced, resolve_ptxas_from_env,
+    ptxas_supports_target, require_blackwell_ptxas_if_enforced, resolve_nvdisasm_beside,
+    resolve_ptxas_from_env,
 };
 
 fn resolve_ptxas() -> Option<PathBuf> {
     resolve_ptxas_from_env().expect("resolve ptxas from env")
+}
+
+static NVDISASM: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+fn resolve_nvdisasm(ptxas: &Path) -> Option<&'static Path> {
+    NVDISASM
+        .get_or_init(|| resolve_nvdisasm_beside(ptxas).expect("resolve nvdisasm"))
+        .as_deref()
 }
 
 fn require_blackwell_targets_if_enforced(version: (u32, u32, u32)) {
@@ -123,6 +134,7 @@ fn accepted(certify: fn(&Path, Version) -> Report) {
     let Some(ptxas) = resolve_ptxas() else {
         return;
     };
+    let _ = resolve_nvdisasm(&ptxas);
     let version = fingerprint_ptxas(&ptxas, &[]).expect("fingerprint ptxas").version;
     require_blackwell_targets_if_enforced(version);
     let failures = certify(&ptxas, version).failures;
@@ -273,7 +285,7 @@ fn check_clean_cubin_ptx(
     let bad_notes: Vec<_> = assembled
         .notes
         .iter()
-        .filter(|n| matches!(n.code.as_str(), "C7507" | "C7508" | "C7511" | "C7519"))
+        .filter(|n| n.is_disallowed())
         .collect();
     if !bad_notes.is_empty() {
         report.failures.push(format!(
@@ -281,16 +293,73 @@ fn check_clean_cubin_ptx(
         ));
         return None;
     }
-    eprintln!(
-        "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
-        label,
-        sm,
-        entry.name,
-        entry.registers,
-        entry.frame_bytes,
-        entry.static_smem_bytes,
-        assembled.notes.len()
-    );
+    let sass = if let Some(nvdisasm) = resolve_nvdisasm(ptxas) {
+        let audited = match audit_sass(&assembled.cubin, nvdisasm, scratch) {
+            Ok(s) => s,
+            Err(err) => {
+                report
+                    .failures
+                    .push(format!("{label} ({sm}): nvdisasm audit failed: {err}"));
+                return None;
+            }
+        };
+        if audited.has_spills() {
+            report.failures.push(format!(
+                "{label} ({sm}): SASS local spills ldl={} stl={} (regs={})",
+                audited.local_loads, audited.local_stores, entry.registers
+            ));
+            return None;
+        }
+        if audited.is_wgmma_serialized() {
+            report.failures.push(format!(
+                "{label} ({sm}): serialized WGMMA pipeline wgmma_mma={} depbars={} depbar_zero={} single_drains={} max_run={} notes={:?}",
+                audited.wgmma_mma_ops,
+                audited.warpgroup_depbars,
+                audited.warpgroup_depbar_zero,
+                audited.wgmma_single_drains,
+                audited.max_serialized_wgmma_run,
+                assembled.notes
+            ));
+            return None;
+        }
+        if audited.has_uniform_spills() {
+            report.failures.push(format!(
+                "{label} ({sm}): SASS uniform-register spills mov_spill={} r2ur_fill={} (regs={})",
+                audited.uniform_spills, audited.uniform_fills, entry.registers
+            ));
+            return None;
+        }
+        Some(audited)
+    } else {
+        None
+    };
+    if let Some(s) = sass {
+        eprintln!(
+            "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={} wgmma={}/dep0={} ur_spill={}/{}",
+            label,
+            sm,
+            entry.name,
+            entry.registers,
+            entry.frame_bytes,
+            entry.static_smem_bytes,
+            assembled.notes.len(),
+            s.wgmma_mma_ops,
+            s.warpgroup_depbar_zero,
+            s.uniform_spills,
+            s.uniform_fills,
+        );
+    } else {
+        eprintln!(
+            "[PTXAS OK] {:<36} sm={:<7} sym={:<34} regs={:>3} frame={}B smem_static={}B notes={}",
+            label,
+            sm,
+            entry.name,
+            entry.registers,
+            entry.frame_bytes,
+            entry.static_smem_bytes,
+            assembled.notes.len()
+        );
+    }
     Some(entry.registers)
 }
 

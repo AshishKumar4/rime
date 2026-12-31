@@ -326,6 +326,16 @@ fn assemble_and_inspect<'py>(
         sd.set_item("uses_tmem", sass.uses_tmem)?;
         sd.set_item("setmaxnreg_ops", sass.setmaxnreg_ops)?;
         sd.set_item("wgmma_ops", sass.wgmma_ops)?;
+        sd.set_item("wgmma_mma_ops", sass.wgmma_mma_ops)?;
+        sd.set_item("warpgroup_depbars", sass.warpgroup_depbars)?;
+        sd.set_item("warpgroup_depbar_zero", sass.warpgroup_depbar_zero)?;
+        sd.set_item("wgmma_single_drains", sass.wgmma_single_drains)?;
+        sd.set_item("max_serialized_wgmma_run", sass.max_serialized_wgmma_run)?;
+        sd.set_item("is_wgmma_serialized", sass.is_wgmma_serialized())?;
+        sd.set_item("uniform_spills", sass.uniform_spills)?;
+        sd.set_item("uniform_fills", sass.uniform_fills)?;
+        sd.set_item("r2ur_ops", sass.r2ur_ops)?;
+        sd.set_item("has_uniform_spills", sass.has_uniform_spills())?;
         sd.set_item("tcgen05_ops", sass.tcgen05_ops)?;
         out.set_item("sass", sd)?;
     } else {
