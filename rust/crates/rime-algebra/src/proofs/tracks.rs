@@ -43,23 +43,6 @@ fn validate_axes(in_rank: usize, axes: &[usize]) -> Result<(), ProofError> {
     Ok(())
 }
 
-/// That a layout change from `in_shape` to `out_shape` has no negative extent, and that its `broadcast_dims`, if any,
-/// place every input axis in the output.
-fn validate_layout(in_shape: &[i64], out_shape: &[i64], broadcast_dims: Option<&[usize]>) -> Result<(), ProofError> {
-    if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
-        return Err(ProofError::InvalidShape("negative shape extent"));
-    }
-    if let Some(dims) = broadcast_dims {
-        if dims.len() != in_shape.len() {
-            return Err(ProofError::InvalidBroadcastDims("broadcast_dims length must match in_shape"));
-        }
-        if dims.iter().any(|&ax| ax >= out_shape.len()) {
-            return Err(ProofError::InvalidBroadcastDims("broadcast dimension out of range"));
-        }
-    }
-    Ok(())
-}
-
 /// The inner variable of each origin root (`root` of an outer variable) that `pairs` maps first, in order.
 fn origins(pairs: &[(usize, usize)], root: impl Fn(usize) -> usize) -> Vec<(usize, usize)> {
     let mut by_origin: Vec<(usize, usize)> = Vec::new();
@@ -378,7 +361,23 @@ impl NormTrack {
         out_shape: &[i64],
         broadcast_dims: Option<&[usize]>,
     ) -> Result<(), ProofError> {
-        validate_layout(in_shape, out_shape, broadcast_dims)?;
+        if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+            return Err(ProofError::InvalidShape("negative shape extent"));
+        }
+        if let Some(dims) = broadcast_dims {
+            if dims.len() != in_shape.len() {
+                return Err(ProofError::InvalidBroadcastDims(
+                    "broadcast_dims length must match in_shape",
+                ));
+            }
+            for &ax in dims {
+                if ax >= out_shape.len() {
+                    return Err(ProofError::InvalidBroadcastDims(
+                        "broadcast dimension out of range",
+                    ));
+                }
+            }
+        }
         if let Some(Some(entry)) = self.sq_sum.get(src).copied()
             && let Some(kept) = self.move_kept_ref(entry.kept, in_shape, out_shape, broadcast_dims)?
         {
@@ -677,7 +676,23 @@ impl SoftmaxTrack {
         out_shape: &[i64],
         broadcast_dims: Option<&[usize]>,
     ) -> Result<(), ProofError> {
-        validate_layout(in_shape, out_shape, broadcast_dims)?;
+        if in_shape.iter().any(|&d| d < 0) || out_shape.iter().any(|&d| d < 0) {
+            return Err(ProofError::InvalidShape("negative shape extent"));
+        }
+        if let Some(dims) = broadcast_dims {
+            if dims.len() != in_shape.len() {
+                return Err(ProofError::InvalidBroadcastDims(
+                    "broadcast_dims length must match in_shape",
+                ));
+            }
+            for &ax in dims {
+                if ax >= out_shape.len() {
+                    return Err(ProofError::InvalidBroadcastDims(
+                        "broadcast dimension out of range",
+                    ));
+                }
+            }
+        }
         if let Some(Some(entry)) = self.max_of.get(src).cloned()
             && entry.kept.len() == in_shape.len()
             && let Some(moved) = move_kept_checked(&entry.kept, in_shape, out_shape, broadcast_dims)?
