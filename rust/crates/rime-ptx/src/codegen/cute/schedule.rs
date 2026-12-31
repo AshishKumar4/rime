@@ -9929,10 +9929,10 @@ mod tests {
             }
             let inp: Vec<f32> = (0..(8 * cols) as usize).map(|i| (i as f32) * 0.5 - 8.0).collect();
             let (box_r, box_c) = if cols > 256 { (1u32, 256u32) } else { (8u32, cols as u32) };
-            let tma_out = ParamVal::Swizzled(
+            let tma_out = ParamVal::Writable(Box::new(ParamVal::Swizzled(
                 Box::new(ParamVal::Tma2d { buf: 1, rows: 8, cols: cols as u32, box_rows: box_r, box_cols: box_c, elem_bytes: 4 }),
                 TmaSwizzle::None,
-            );
+            )));
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 stmts, Some("smem_sched"), [gx, 1, 1], [1; 3], 32,
                 lowered.smem_bytes,
