@@ -20,6 +20,7 @@
 //!
 //! To put elements in order is no such loop, but what says which of two comes first is a step of one ([`Sort`]).
 
+mod histogram;
 mod index;
 mod math;
 mod param;
@@ -1045,7 +1046,12 @@ pub struct Parallelism {
     stream: Option<Stream>,
     sums: bool,
     max_smem_bytes: u32,
+    smem_per_sm: u32,
+    reserved_smem_per_cta: u32,
     max_threads_per_block: u32,
+    resident_blocks: u32,
+    thread_registers: u32,
+    block_registers: u32,
 }
 
 impl Parallelism {
@@ -1061,8 +1067,28 @@ impl Parallelism {
         self.max_smem_bytes
     }
 
+    pub(super) const fn smem_per_sm(self) -> u32 {
+        self.smem_per_sm
+    }
+
+    pub(super) const fn reserved_smem_per_cta(self) -> u32 {
+        self.reserved_smem_per_cta
+    }
+
     pub(super) const fn max_threads_per_block(self) -> u32 {
         self.max_threads_per_block
+    }
+
+    pub(super) const fn resident_blocks(self) -> u32 {
+        self.resident_blocks
+    }
+
+    pub(super) const fn thread_registers(self) -> u32 {
+        self.thread_registers
+    }
+
+    pub(super) const fn block_registers(self) -> u32 {
+        self.block_registers
     }
 
     /// The SKU and cache reported by a particular device. A named board
@@ -1095,7 +1121,12 @@ impl Parallelism {
             stream,
             sums,
             max_smem_bytes: facts.max_smem_bytes,
+            smem_per_sm: facts.smem_per_sm,
+            reserved_smem_per_cta: facts.reserved_smem_per_cta,
             max_threads_per_block: facts.max_threads_per_block,
+            resident_blocks: facts.resident_blocks,
+            thread_registers: facts.thread_registers,
+            block_registers: facts.block_registers,
         })
     }
 

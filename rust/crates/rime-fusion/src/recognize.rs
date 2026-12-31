@@ -2811,23 +2811,27 @@ fn try_recognize_gather_row(
     }
 
     // Optional per-route F32 weight multiply: `Mul(term, Broadcast(weights[tokens, routes]))`.
-    let match_weight_bcast = |v: ValueId| -> Option<(ValueId, Vec<NodeId>)> {
-        let (src, aux) = unwrap_feature_broadcast(graph, index, v, &in_sh.dims, tk_elems)?;
+    let match_weight_bcast = |v: ValueId, full_dims: &[u64]| -> Option<(ValueId, Vec<NodeId>)> {
+        let (src, aux) = unwrap_feature_broadcast(graph, index, v, full_dims, tk_elems)?;
         (graph.value_shape(src).dtype == Dtype::F32).then_some((src, aux))
     };
-    let split_weight_mul = |v: ValueId, core: &mut Vec<NodeId>, opt: &mut Vec<NodeId>| -> (ValueId, Option<ValueId>) {
+    let split_weight_mul = |v: ValueId,
+                            full_dims: &[u64],
+                            core: &mut Vec<NodeId>,
+                            opt: &mut Vec<NodeId>|
+     -> (ValueId, Option<ValueId>) {
         if let Some((mul_id, _)) = index.producer_of(v)
             && !claimed.contains(&mul_id)
             && matches!(graph.node(mul_id).op, Op::Binary(BinaryOp::Mul))
         {
             let mul = graph.node(mul_id);
             let (a, b) = (mul.operands[0], mul.operands[1]);
-            if let Some((w, w_aux)) = match_weight_bcast(b) {
+            if let Some((w, w_aux)) = match_weight_bcast(b, full_dims) {
                 core.push(mul_id);
                 opt.extend(w_aux);
                 return (a, Some(w));
             }
-            if let Some((w, w_aux)) = match_weight_bcast(a) {
+            if let Some((w, w_aux)) = match_weight_bcast(a, full_dims) {
                 core.push(mul_id);
                 opt.extend(w_aux);
                 return (b, Some(w));
@@ -2836,7 +2840,8 @@ fn try_recognize_gather_row(
         (v, None)
     };
 
-    let (term_val, mut weights_val) = split_weight_mul(reduce_in, &mut core_nodes, &mut optional_nodes);
+    let (term_val, mut weights_val) =
+        split_weight_mul(reduce_in, &in_sh.dims, &mut core_nodes, &mut optional_nodes);
     let mul_outside_select = weights_val.is_some();
 
     // Unwrap optional widening `Convert(Bf16|F16 -> F32)` around `Select` or `Gather`.
@@ -2925,12 +2930,32 @@ fn try_recognize_gather_row(
         (rows_v, graph.value_shape(rows_v).dtype)
     };
 
-    // Form A (`Select(bounds, Gather | Mul(Gather, w), 0)`) vs Form B (`Gather(Concat([rows, zeros]), table)`).
+    // Form A (`Select(bounds, Gather | Mul(Gather, w), 0)`, optionally wrapped in a row-preserving
+    // `Reshape` such as `[T*K, D] -> [T, K, D]` emitted after `simplify::rewrite_gather_concat_splat`)
+    // vs Form B (`Gather(Concat([rows, zeros]), table)`).
     let term_unwrapped = unwrap_widen(term_val, &mut core_nodes);
-    let (rows_val, table_val, io_dtype) = if let Some((sel_id, _)) = index.producer_of(term_unwrapped)
-        && !claimed.contains(&sel_id)
-        && matches!(graph.node(sel_id).op, Op::Select)
-    {
+    let select_target = {
+        let mut peek_nodes = Vec::new();
+        let mut cur = term_unwrapped;
+        if let Some((rnid, _)) = index.producer_of(cur)
+            && !claimed.contains(&rnid)
+            && matches!(graph.node(rnid).op, Op::Reshape)
+        {
+            let inner = graph.node(rnid).operands[0];
+            let inner_sh = graph.value_shape(inner);
+            if inner_sh.num_elements() == Some(tkd_elems) && inner_sh.dims.last().copied() == Some(cols) {
+                peek_nodes.push(rnid);
+                cur = unwrap_widen(inner, &mut peek_nodes);
+            }
+        }
+        index
+            .producer_of(cur)
+            .filter(|&(sel_id, _)| !claimed.contains(&sel_id) && matches!(graph.node(sel_id).op, Op::Select))
+            .map(|(sel_id, _)| (sel_id, cur, peek_nodes))
+    };
+    let (rows_val, table_val, io_dtype) = if let Some((sel_id, sel_val, pre_sel_nodes)) = select_target {
+        core_nodes.extend(pre_sel_nodes);
+        let sel_dims = graph.value_shape(sel_val).dims.as_slice();
         let sel = graph.node(sel_id);
         let (pred_v, yes_v, no_v) = (sel.operands[0], sel.operands[1], sel.operands[2]);
         let mut z_aux = Vec::new();
@@ -2949,7 +2974,8 @@ fn try_recognize_gather_row(
         // When `Select` is outside `Mul` (`Select(in_bounds, Mul(Gather, w), 0.0)`), invalid
         // routes yield `0.0` directly even for `NaN`/`Inf` weights.
         if weights_val.is_none() {
-            let (inner_g, inner_w) = split_weight_mul(g_branch, &mut core_nodes, &mut optional_nodes);
+            let (inner_g, inner_w) =
+                split_weight_mul(g_branch, sel_dims, &mut core_nodes, &mut optional_nodes);
             g_branch = inner_g;
             weights_val = inner_w;
         }
@@ -2961,7 +2987,7 @@ fn try_recognize_gather_row(
             index,
             nonneg_s32,
             pred_v,
-            &in_sh.dims,
+            sel_dims,
             src_rows,
             starts_v,
             tk_elems,
