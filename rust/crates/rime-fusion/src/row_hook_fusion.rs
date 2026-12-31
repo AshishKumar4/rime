@@ -2498,7 +2498,7 @@ fn try_fuse_sinkhorn(
         .map(|&v| SlotShape::bound(v, graph.value_shape(v).dtype, vec![rows, hh]))
         .collect();
     let orig_rets = vec![SlotShape::bound(out_val, out_sh.dtype, vec![rows, hh])];
-    let free_scalars = [KernelParamBinding::ScalarF32(eps.to_bits())];
+    let free_scalars = [KernelParamBinding::ScalarF32Bits(eps.to_bits())];
     let orig_planned = plan_sinkhorn_with_options(spec, orig_opts, target).ok()?;
     if !validate_abi_slots_with_scalars(
         &orig_planned.formal_abi,
