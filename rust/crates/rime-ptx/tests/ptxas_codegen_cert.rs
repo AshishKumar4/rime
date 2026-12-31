@@ -5096,38 +5096,6 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 &scratch,
                 &mut report,
             );
-            let gmm_ep128 = emit_grouped_gmm_ptx(GroupedGemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
-                    kind: GemmKernelKind::GroupedGmm,
-                    epilogue: GemmEpilogue::Plain,
-                    output_dtype: GemmOutputDType::Bf16,
-                    m: 8192,
-                    n: 2048,
-                    k: 512,
-                    groups: 8,
-                    persistent: true,
-                    requested_tile_m: 256,
-                    requested_tile_n: 256,
-                    requested_tile_k: 64,
-                    ..base_req
-                },
-                b_kn: true,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            })
-            .unwrap();
-            check_clean_cubin(
-                "gmm_kn_plain_bf16_ep128",
-                &gmm_ep128,
-                sm,
-                &gmm_ep128.module.kernels[0].name,
-                ptxas,
-                &scratch,
-                &mut report,
-            );
             let swiglu_keep = {
                 use rime_ptx::codegen::hooks::{Binary, Builder, Dtype as HD, Unary};
                 let mut b = Builder::new(2);
@@ -5140,45 +5108,49 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
                 b.output(u, HD::Bf16).unwrap();
                 b.finish().unwrap()
             };
-            let gmm_keep = emit_grouped_gmm_ptx_called(
-                GroupedGemmSpec {
-                    target_sm: sm,
-                    req: GemmPlanRequest {
-                        kind: GemmKernelKind::GroupedGmm,
-                        epilogue: GemmEpilogue::SwigluPacked,
-                        output_dtype: GemmOutputDType::Bf16,
-                        m: 8192,
-                        n: 1024,
-                        k: 512,
-                        groups: 8,
-                        persistent: true,
-                        requested_tile_m: 256,
-                        requested_tile_n: 256,
-                        requested_tile_k: 64,
-                        ..base_req
+            let gmm_256_req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                output_dtype: GemmOutputDType::Bf16,
+                m: 8192,
+                k: 512,
+                groups: 8,
+                persistent: true,
+                requested_tile_m: 256,
+                requested_tile_n: 256,
+                requested_tile_k: 64,
+                ..base_req
+            };
+            for (tag, epilogue, n, b_kn, b_parts, hook) in [
+                ("gmm_kn_plain_bf16_ep128", GemmEpilogue::Plain, 2048u32, true, 1u8, None),
+                ("gmm_swiglu_3out_kept_smem", GemmEpilogue::SwigluPacked, 1024u32, false, 2u8, Some(&swiglu_keep)),
+            ] {
+                let gmm_k = emit_grouped_gmm_ptx_called(
+                    GroupedGemmSpec {
+                        target_sm: sm,
+                        req: GemmPlanRequest { epilogue, n, ..gmm_256_req },
+                        b_kn,
+                        b_parts,
+                        epilogue_scales: GemmEpilogueScales::default(),
+                        input_tiled_scales: false,
+                        round_pre_act: false,
                     },
-                    b_kn: false,
-                    b_parts: 2,
-                    epilogue_scales: GemmEpilogueScales::default(),
-                    input_tiled_scales: false,
-                    round_pre_act: false,
-                },
-                facts,
-                GroupedCall {
-                    hooks: Hooks { epilogue: Some(&swiglu_keep), ..Hooks::default() },
-                    ..GroupedCall::default()
-                },
-            )
-            .unwrap();
-            check_clean_cubin(
-                "gmm_swiglu_3out_kept_smem",
-                &gmm_keep,
-                sm,
-                &gmm_keep.module.kernels[0].name,
-                ptxas,
-                &scratch,
-                &mut report,
-            );
+                    facts,
+                    GroupedCall {
+                        hooks: Hooks { epilogue: hook, ..Hooks::default() },
+                        ..GroupedCall::default()
+                    },
+                )
+                .unwrap();
+                check_clean_cubin(
+                    tag,
+                    &gmm_k,
+                    sm,
+                    &gmm_k.module.kernels[0].name,
+                    ptxas,
+                    &scratch,
+                    &mut report,
+                );
+            }
             // Traced device-buffer tensor/column scales (+ NVFP4 output tensor scale buffer on Blackwell).
             let dev_scales = GemmEpilogueScales {
                 has_a_tensor_scale: true,
