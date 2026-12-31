@@ -477,6 +477,25 @@ pub const fn derive_row_warps(
     }
 }
 
+/// Usable dynamic SMEM per CTA when `c` CTAs reside on one SM, accounting for per-CTA reserved
+/// shared memory (`min(max_smem_bytes, smem_per_sm / c - reserved_smem_per_cta)`), or `None` if
+/// `c` CTAs cannot fit even with zero dynamic shared memory.
+pub(crate) const fn cta_smem_cap(facts: NvidiaTargetFacts, c: u32) -> Option<u32> {
+    if c == 0 {
+        return None;
+    }
+    let per_cta_sm = facts.smem_per_sm / c;
+    if per_cta_sm < facts.reserved_smem_per_cta {
+        return None;
+    }
+    let sm_usable = per_cta_sm - facts.reserved_smem_per_cta;
+    if sm_usable < facts.max_smem_bytes {
+        Some(sm_usable)
+    } else {
+        Some(facts.max_smem_bytes)
+    }
+}
+
 /// Pure Aeneas-extractable launch & SMEM staging planner for all `rows` kernels.
 ///
 /// Guarantees:
@@ -522,12 +541,16 @@ pub const fn derive_row_launch_plan(
         }
     };
     let total_smem_bytes = reduce_scratch + stage_smem_bytes;
-    let fits_two_smem = total_smem_bytes <= facts.max_smem_bytes / 2;
-    let min_cta_per_sm = if threads <= 512 && threads * 2 <= facts.resident_threads && fits_two_smem {
-        2u32
-    } else {
-        1u32
+    let fits_two = match cta_smem_cap(facts, 2) {
+        Some(cap) => {
+            total_smem_bytes <= cap
+                && facts.resident_blocks >= 2
+                && threads <= 512
+                && threads * 2 <= facts.resident_threads
+        }
+        None => false,
     };
+    let min_cta_per_sm = if fits_two { 2u32 } else { 1u32 };
     Ok(RowLaunchPlan {
         threads_per_block: threads,
         warps_per_block: warps,
@@ -646,25 +669,6 @@ const fn sinkhorn_checkpoint_schedule(rounds: u32, avail: u32, per_ckpt_smem: u3
     let stride = q + 1;
     let actual_kept = (rounds - 1) / stride + 1;
     (actual_kept, stride)
-}
-
-/// Usable dynamic SMEM per CTA when `c` CTAs reside on one SM, accounting for per-CTA reserved
-/// shared memory (`min(max_smem_bytes, smem_per_sm / c - reserved_smem_per_cta)`), or `None` if
-/// `c` CTAs cannot fit even with zero dynamic shared memory.
-const fn cta_smem_cap(facts: NvidiaTargetFacts, c: u32) -> Option<u32> {
-    if c == 0 {
-        return None;
-    }
-    let per_cta_sm = facts.smem_per_sm / c;
-    if per_cta_sm < facts.reserved_smem_per_cta {
-        return None;
-    }
-    let sm_usable = per_cta_sm - facts.reserved_smem_per_cta;
-    if sm_usable < facts.max_smem_bytes {
-        Some(sm_usable)
-    } else {
-        Some(facts.max_smem_bytes)
-    }
 }
 
 const fn sinkhorn_work(iters: u32, avail: u32, per_ckpt_smem: u32) -> u64 {

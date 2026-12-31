@@ -775,6 +775,7 @@ pub(crate) fn finish(
         winning_tile_groups = crate::fusion::partition_unified(
             &mut local.program,
             device,
+            &target.kernels,
             loop_target.parallelism(),
             &viewable,
             &pre_aliases,

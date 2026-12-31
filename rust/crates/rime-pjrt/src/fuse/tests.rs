@@ -15448,4 +15448,65 @@ fn stage6_unified_milp_tiled_lowering_and_batch_summed_dot() {
         );
         near(&got_w, &want_w, &c_w);
     }
+
+    // 7. Shared `Constant -> Broadcast` feeding multiple distinct loop branches: fixed-point
+    //    private-node pruning in `propose_tile_loops` must transitively exclude BOTH the shared
+    //    `Broadcast` AND its private `Constant` ancestor from every branch's `TileLoop` cover so
+    //    sibling groups remain pairwise node-disjoint and strictly convex (never linking unrelated
+    //    layers into a shared-constant conflict clique or non-convex self-cycle).
+    {
+        let (rows, cols) = (4u64, 128u64);
+        let mut ms = Maker::new(207517);
+        let x = ms.param(Element::F32, &[rows, cols]);
+        let scalar_c = ms.splat(0, Element::F32, &[], 2);
+        let shared_bcast = ms.op(
+            0,
+            Op::Broadcast { dims: vec![] },
+            &[scalar_c],
+            (Element::F32, &[rows, cols]),
+        );
+        let mut outs = Vec::new();
+        for branch in 0..8i64 {
+            let b_scale = ms.splat(0, Element::F32, &[], branch + 3);
+            let b_bcast = ms.op(0, Op::Broadcast { dims: vec![] }, &[b_scale], (Element::F32, &[rows, cols]));
+            let a = ms.op(0, Op::Binary(Binary::Multiply), &[x, b_bcast], (Element::F32, &[rows, cols]));
+            let b = ms.op(0, Op::Binary(Binary::Add), &[a, shared_bcast], (Element::F32, &[rows, cols]));
+            let out = ms.op(0, Op::Unary(Unary::Tanh), &[b], (Element::F32, &[rows, cols]));
+            outs.push(out);
+        }
+        let mut prog_s = ms.returns(&outs);
+        let parallel = rime_xla::loops::LoopTarget::new(&B200, None).unwrap().parallelism();
+        let proposals = propose_tile_loops(
+            &mut prog_s,
+            0,
+            parallel,
+            &HashSet::new(),
+            &HashSet::new(),
+            &[],
+            &HashMap::new(),
+        );
+        assert_eq!(
+            proposals.len(),
+            8,
+            "all 8 distinct branches must propose independent TileLoop clusters"
+        );
+        // Node 0 is `scalar_c`, Node 1 is `shared_bcast`: NEITHER may appear in any proposal, and
+        // all 8 proposals must be strictly pairwise node-disjoint.
+        let mut seen_nodes: HashSet<usize> = HashSet::new();
+        for (pi, prop) in proposals.iter().enumerate() {
+            assert!(
+                !prop.nodes.contains(&0) && !prop.nodes.contains(&1),
+                "proposal {pi} leaked shared constant/broadcast into TileLoop cover: {:?}",
+                prop.nodes
+            );
+            for &nth in &prop.nodes {
+                assert!(
+                    seen_nodes.insert(nth),
+                    "node {nth} overlapped across sibling TileLoop proposals"
+                );
+            }
+        }
+        let (c_s, got_s, want_s) = both_on(&prog_s, &mut Random(207518), B200);
+        near(&got_s, &want_s, &c_s);
+    }
 }

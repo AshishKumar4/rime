@@ -1053,6 +1053,7 @@ impl SwigluQuantFusion {
             shared_matrix: self.mm.grouped_extras.shared_matrix,
             scatter: false,
             deterministic: self.deterministic,
+            routed_prologue_a: false,
         };
         let (planned, mode) = plan_gemm_launch(target, req, launch_opts, hooks)?;
         gemm_product_seconds_mode(

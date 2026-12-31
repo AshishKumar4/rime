@@ -277,10 +277,12 @@ pub fn verify_tiled_tpu_program(
     }
 
     for (&op_idx, att) in &prog.op_attachments {
-        if matches!(att, TileOpAttachment::RowProgram { .. }) {
-            return Err(TpuVerifyError::UnsupportedOp {
-                op: "TileOpAttachment::RowProgram",
-            });
+        if let Some(op) = match att {
+            TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
+            TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
+            _ => None,
+        } {
+            return Err(TpuVerifyError::UnsupportedOp { op });
         }
         if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReleaseBeforeStore) {
             return Err(TpuVerifyError::UnsupportedOp {

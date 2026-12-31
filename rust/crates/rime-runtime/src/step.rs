@@ -1544,7 +1544,7 @@ impl Step {
         arms: &mut [SwitchArm<'_>],
         exhaustive: bool,
     ) -> Result<(), RuntimeError> {
-        if arms.is_empty() || u32::try_from(arms.len()).is_err() {
+        if crate::runtime_abi::validate_conditional_arm_count(true, arms.len()).is_none() {
             return Err(RuntimeError::OutOfScope);
         }
         let selector = self.flag_slot(index)?;
