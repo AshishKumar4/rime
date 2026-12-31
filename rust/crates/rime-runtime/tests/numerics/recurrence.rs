@@ -1,10 +1,10 @@
 //! A recurrence by chunks of its sequence going back to its gradients, against 64-bit arithmetic.
 
 use rime_ptx::codegen::ir::MmaDType;
+use rime_ptx::codegen::recurrence::chunk_fwd::emit_recurrence_chunk_fwd_h_ptx;
 use rime_ptx::codegen::recurrence::{
     ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
     emit_recurrence_chunk_bwd_dq_dh_ptx, emit_recurrence_chunk_bwd_wy_key_ptx,
-    emit_recurrence_chunk_fwd_h_ptx,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_runtime::BufferDType;
@@ -271,7 +271,7 @@ fn recurrence_chunk_state_cycles() {
                     },
                 )
             };
-            let fh = emit_recurrence_chunk_fwd_h_ptx(mk(RecurrenceKernelKind::ChunkFwdH)).unwrap();
+            let fh = emit_recurrence_chunk_fwd_h_ptx(mk(RecurrenceKernelKind::ChunkState)).unwrap();
             eprintln!("=== B={batch} T={T} cfwd_h bv={bv} sym={} smem={} ===", fh.symbol, fh.smem_bytes);
             let fh_launch = load(&gpu, &fh).launch(&[&k, &w, &u, &g], &[&h_chunks, &v_new], &[]).unwrap();
             stream.run(fh_launch).unwrap();

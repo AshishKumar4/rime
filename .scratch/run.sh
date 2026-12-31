@@ -25,14 +25,7 @@ export DEW_PTXAS="$site/nvidia/cu13/bin/ptxas"
 export LIBCLANG_PATH="$site/clang/native"
 export NCCL_PATH="$site/nvidia/nccl"
 
-# 1. Verify the 3 cbwd_dqdh staged_s tests pass after g_in_header fix.
-sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml -p rime-ptx --release --locked --lib -- \
-  a_chunks_readouts_pull_back_as_float64_on_every_family \
-  step_exponents_eliminate_cumulative_subtraction_loss_across_all_stages \
-  whole_fp32_intermediates_match_widened_f32_exactly \
-  --nocapture | tee .scratch/out/rec_fix_unit.txt
-
-# 2. Time cfwd_h & cbwd_dqdh bv=64 vs bv=32 on emulated B300 tsim.
+# Time cfwd_h & cbwd_dqdh bv=64 vs bv=32 on emulated B300 tsim.
 export NVGPU_LEAN_GPU=b300
 export NVGPU_LEAN_TIMED=rime_rec
 export NVGPU_LEAN_VERBOSE=1
