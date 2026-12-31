@@ -197,7 +197,7 @@ private theorem mma_tiles_invalid_spec
                       refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
                       have hle : ¬ (req.tile_n > 256#u32) := by simpa using hbf
                       have hne : (req.tile_m == 256#u32) = false := beq_false_of_ne hm256
-                      simp only [Bool.true_and, hne, ↓reduceIte]
+                      simp only [Bool.true_and, hne]
                       scalar_tac
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
 
