@@ -81,7 +81,7 @@ impl HopperTmaEpilogue {
         if self.bufs >= self.subtiles && self.subtiles > 1 {
             (self.subtiles, 1)
         } else if self.bufs >= 2 {
-            ((self.bufs / 2).max(1), 2)
+            (self.bufs / 2, 2)
         } else {
             (1, 1)
         }
@@ -3693,7 +3693,7 @@ fn build_stage4_mma_sync(
                             body.push(format!("L_CPA_SK_{itag}:"));
                         }
                     }
-                    if let Some(nm) = n_minor {
+                    if n_minor.is_some() {
                         body.push(format!("mul.lo.u32 %r_nb_krow, {k_step}, {};", plan.tile_k));
                         body.push("add.u32 %r_nb_krow, %r_nb_krow, %r_cp_b_lr0;".into());
                         body.push(format!("add.u32 %r_dst, {psbase}, %r_sw_bcp0;"));

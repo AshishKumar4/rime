@@ -20654,10 +20654,11 @@ mod tests {
             (TargetSm::Sm86, GemmOutputDType::Bf16, false, 132, 260, 96, 128, 256, 32),
             (TargetSm::Sm86, GemmOutputDType::Bf16, false, 64, 16, 96, 64, 16, 32),
             (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 135, 96, 128, 128, 32),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 135, 128, 256, 64),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 200, 99, 128, 192, 32),
-            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 216, 99, 128, 208, 32),
-            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 195, 168, 99, 192, 160, 32),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, true, 132, 264, 136, 128, 256, 64),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 264, 99, 128, 256, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, true, 132, 200, 104, 128, 192, 32),
+            (TargetSm::Sm80, GemmOutputDType::Bf16, false, 135, 216, 104, 128, 208, 32),
+            (TargetSm::Sm86, GemmOutputDType::Bf16, false, 195, 168, 104, 192, 160, 32),
         ] {
             let mut facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             facts.multiprocessors = 2;
