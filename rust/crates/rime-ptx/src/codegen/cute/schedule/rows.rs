@@ -1077,8 +1077,10 @@ mod tests {
             vec![x_bytes, vec![0u8; 4 * 4]],
         );
         let got_rs: Vec<f32> = rres.buffers[1]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         for row in 0..2usize {
             let s1: f32 = x_in[row * 19..(row + 1) * 19].iter().sum();
