@@ -2737,9 +2737,8 @@ impl Warp {
             self.converge();
             return;
         }
-        let at = self.now;
-        if (self.waits.lanes & group != 0 && self.waits.last == at)
-            || (self.touches.lanes & group != 0 && self.touches.last == at)
+        if (self.waits.lanes & group != 0 && self.waits.last == self.now)
+            || (self.touches.lanes & group != 0 && self.touches.last == self.now)
         {
             self.close_time();
         }
@@ -2747,7 +2746,7 @@ impl Warp {
             .lane_seen
             .get_or_insert_with(|| Box::new([[0u32; LANES]; LANES]));
         for l in lanes(group) {
-            seen[l][l] = seen[l][l].max(at);
+            seen[l][l] = seen[l][l].max(self.now);
         }
         let mut merged = [0u32; LANES];
         for l in lanes(group) {
@@ -2761,7 +2760,7 @@ impl Warp {
         let mut joined = self.observed(group);
         joined.hear(&Word {
             comp: by,
-            waited: merged,
+            waited: std::array::from_fn(|k| merged[k].saturating_sub(1)),
             fenced: [0; LANES],
             cluster_fenced: [0; LANES],
         });
