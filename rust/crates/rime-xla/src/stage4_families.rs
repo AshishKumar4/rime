@@ -2371,11 +2371,24 @@ fn build_family_plan(
                             ))?
                             .map(Some)
                         };
+                        let pk64_packed = if surface_two.spans.is_some_and(|s| s.bits && s.runs == 1 && !s.ids)
+                            && !surface_two.key_id_heads.is_some_and(|n| n > 1)
+                            && surface_two.layout == AttentionLayout::Bshd
+                            && gqa_ratio > 1
+                            && 64u32.is_multiple_of(gqa_ratio)
+                            && (64 / gqa_ratio) >= 2
+                            && (64 / gqa_ratio).is_multiple_of(2)
+                        {
+                            gqa_ratio
+                        } else {
+                            1
+                        };
                         let rank_bw_pair = |tag: &str,
                                             surf: AttentionSurface,
                                             pass_makes: BackwardMakes,
                                             bq: u32,
-                                            stages_list: &[u32]|
+                                            stages_list: &[u32],
+                                            packed_cand: u32|
                          -> Result<Option<(f64, u32, AttentionLaunchPlan)>, XlaError> {
                             if cluster_pinned
                                 || !matches!(products_facts(facts, dtype).family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
@@ -2383,7 +2396,11 @@ fn build_family_plan(
                                 return Ok(None);
                             }
                             let base_req = make_plan_req(direction, surf, pass_makes, false);
-                            let splits = bwd_split_cands(direction, surf, pass_makes, false, &base_req);
+                            let splits = if packed_cand > 1 {
+                                vec![1u32]
+                            } else {
+                                bwd_split_cands(direction, surf, pass_makes, false, &base_req)
+                            };
                             let swz = req_swizzle.unwrap_or(SwizzleMode::B128);
                             let mut best_p: Option<(f64, u32, AttentionLaunchPlan)> = None;
                             for &st in stages_list {
@@ -2392,7 +2409,9 @@ fn build_family_plan(
                                         gqa_splits: if s > 1 { s } else { 0 },
                                         ..surf
                                     };
-                                    let cand_spec = make_admit_spec(tag, (bq, 128, st), (2, true), swz, cand_surface, 1);
+                                    let cand_spec = make_admit_spec(
+                                        tag, (bq, 128, st), (2, true), swz, cand_surface, packed_cand,
+                                    );
                                     let planned = match plan_attention_with_facts(&cand_spec, facts) {
                                         Ok(p) => p,
                                         Err(EmitError::Plan(_)) => continue,
@@ -2417,8 +2436,8 @@ fn build_family_plan(
                             }
                             Ok(best_p)
                         };
-                        let pair128_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1])?;
-                        let pk64_fused_res = rank_bw_pair("rime_attn_pk64_fused_bwd_admit", surface, makes, 64, &[3, 2])?;
+                        let pair128_res = rank_bw_pair("rime_attn_pair_bwd_admit", surface, makes, 128, &[2, 1], 1)?;
+                        let pk64_fused_res = rank_bw_pair("rime_attn_pk64_fused_bwd_admit", surface, makes, 64, &[3, 2], 1)?;
                         let pair_res = match (pair128_res, pk64_fused_res) {
                             (Some(a), Some(b)) => Some(if b.0 < a.0 { b } else { a }),
                             (a, b) => a.or(b),
@@ -2430,6 +2449,7 @@ fn build_family_plan(
                                 two_pass_key_makes(surface_two),
                                 64,
                                 &[3, 2],
+                                pk64_packed,
                             )?
                         } else {
                             None
@@ -2842,12 +2862,17 @@ fn build_family_plan(
             // query tile by `gqa_ratio` (e.g. `128 -> 16` tokens for GQA=8), dramatically sharpening `spans.bits`
             // sparsity while eliminating `gqa_ratio`x K/V traffic (Fwd/dQ) and the sequential GQA loop (dKV).
             let mut packed_heads = 1u32;
+            let paired_pk64_ok = direction == AttentionDirection::BackwardDkvDq
+                && two_passes(&surface)
+                && cluster_ctas == 2
+                && uses_cta_group_2
+                && block_q == 64
+                && block_kv == 128;
             if surface.spans.is_some_and(|s| s.bits)
                 && !surface.key_id_heads.is_some_and(|n| n > 1)
                 && surface.layout == AttentionLayout::Bshd
                 && gqa_ratio > 1
-                && cluster_ctas == 1
-                && !uses_cta_group_2
+                && ((cluster_ctas == 1 && !uses_cta_group_2) || paired_pk64_ok)
                 && block_q >= gqa_ratio
                 && block_q.is_multiple_of(gqa_ratio)
                 && dq_tile.is_none_or(|(dq_bq, _, _)| dq_bq >= gqa_ratio && dq_bq.is_multiple_of(gqa_ratio))
@@ -2885,6 +2910,8 @@ fn build_family_plan(
                         block_q: dq_bq,
                         block_kv: dq_bkv,
                         stages: dq_st,
+                        cluster_ctas: 1,
+                        uses_cta_group_2: false,
                         surface: AttentionSurface { dq_only: false, gqa_splits: 0, ..surface },
                         ..cand.clone()
                     };
@@ -6786,11 +6813,11 @@ mod tests {
         let b300 = DeviceTarget { sm_count: 148, ..target(10, 3, true, 232_448, 8) };
         let (b, s, hq, hkv, d) = (1u64, 4096u64, 32u64, 4u64, 256u64);
         let words = s.div_ceil(32);
-        let run_case = |dir: &str, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
+        let run_case = |dir: &str, heads_q: u64, extra_attrs: &[(&str, AttrValue)], ops: Vec<TensorDesc>, res: Vec<TensorDesc>| {
             let mut attrs = vec![
                 ("direction".into(), AttrValue::Str(dir.into())),
                 ("layout".into(), AttrValue::Str("bshd".into())),
-                ("heads".into(), AttrValue::I64(hq as i64)),
+                ("heads".into(), AttrValue::I64(heads_q as i64)),
                 ("mask".into(), AttrValue::Str("causal".into())),
                 ("scale".into(), AttrValue::F64(1.0 / (d as f64).sqrt())),
             ];
@@ -6837,6 +6864,7 @@ mod tests {
         ];
         let (dense_plan, dense_comp) = run_case(
             "forward",
+            hq,
             &[("output_dtype", AttrValue::Str("bf16".into()))],
             dense_ops.clone(),
             fwd_res.clone(),
@@ -6868,6 +6896,7 @@ mod tests {
         ];
         let (bwd256_plan, bwd256_comp) = run_case(
             "backward",
+            hq,
             &[("output_only", AttrValue::Bool(true))],
             dense_bwd_ops,
             dense_bwd_res,
@@ -6906,7 +6935,7 @@ mod tests {
         ];
         let mut qsa_fwd_ops = dense_ops.clone();
         qsa_fwd_ops.extend_from_slice(&span_ops);
-        let (qsa_fwd_plan, qsa_fwd_comp) = run_case("forward", &span_attrs, qsa_fwd_ops, fwd_res);
+        let (qsa_fwd_plan, qsa_fwd_comp) = run_case("forward", hq, &span_attrs, qsa_fwd_ops, fwd_res);
         let Stage4FamilyPlan::Attention { packed_heads: fwd_pk, cluster_ctas: fwd_cl, .. } = qsa_fwd_plan else {
             panic!("expected Attention");
         };
@@ -6927,13 +6956,124 @@ mod tests {
             tensor(Dtype::F32, &[b, s, hkv, d], false),
             tensor(Dtype::F32, &[b, s, hkv, d], false),
         ];
-        let (qsa_bwd_plan, qsa_bwd_comp) = run_case("backward", &span_attrs, qsa_bwd_ops, qsa_bwd_res);
+        let (qsa_bwd_plan, qsa_bwd_comp) = run_case("backward", hq, &span_attrs, qsa_bwd_ops, qsa_bwd_res);
         let Stage4FamilyPlan::Attention { packed_heads: bwd_pk, surface: bwd_surf, .. } = qsa_bwd_plan else {
             panic!("expected Attention");
         };
         assert!(bwd_surf.separate_dq, "B300 QSA D=256 backward uses two-pass separate_dq");
         assert_eq!(bwd_pk, 8, "sparse QSA GQA=8 two-pass backward must pack all 8 heads");
         assert_eq!(qsa_bwd_comp.launches.len(), 2);
+
+        // 2b. Long-context B300 QSA (`B=2, S=32768, Hq=16, Hkv=2, D=256`, `spans.bits` without `ids`,
+        //     `query_prologue` norm+rope + `gate` on forward, `rope_pullback` query+key on backward):
+        //     forward selects `128x64` `packed_heads=8` `3K+2V` (`232,448 B`), backward selects two-pass
+        //     `packed_heads=8` with 1-CTA `BackwardDq` + 2-CTA `Tcgen05PairedKeys64` (`384t`, `231,424 B`).
+        let (bl, sl, hql, hkvl) = (2u64, 32_768u64, 16u64, 2u64);
+        let wordsl = sl.div_ceil(32);
+        let qsa_long_qkv = [
+            tensor(Dtype::Bf16, &[bl, sl, hql, d], false),
+            tensor(Dtype::Bf16, &[bl, sl, hkvl, d], false),
+            tensor(Dtype::Bf16, &[bl, sl, hkvl, d], false),
+        ];
+        let qsa_long_spans = [
+            tensor(Dtype::S32, &[bl, sl], false),
+            tensor(Dtype::S32, &[bl, sl], false),
+            tensor(Dtype::S32, &[bl, wordsl, sl], false),
+        ];
+        let qsa_long_fwd_attrs = [
+            ("output_dtype", AttrValue::Str("bf16".into())),
+            ("spans", AttrValue::Bool(true)),
+            ("runs", AttrValue::I64(1)),
+            ("ids", AttrValue::Bool(false)),
+            ("bits", AttrValue::Bool(true)),
+            ("gate", AttrValue::Str("sigmoid".into())),
+            ("query_norm", AttrValue::Bool(true)),
+            ("query_norm_eps", AttrValue::F64(1e-6)),
+            ("rope", AttrValue::Str("half".into())),
+            ("rotary_dim", AttrValue::I64(64)),
+        ];
+        let mut qsa_long_fwd_ops = qsa_long_qkv.to_vec();
+        qsa_long_fwd_ops.push(tensor(Dtype::Bf16, &[bl, sl, hql, d], false));
+        qsa_long_fwd_ops.extend_from_slice(&qsa_long_spans);
+        qsa_long_fwd_ops.extend([
+            tensor(Dtype::F32, &[d], false),
+            tensor(Dtype::F32, &[bl, sl, 32], false),
+            tensor(Dtype::F32, &[bl, sl, 32], false),
+        ]);
+        let qsa_long_fwd_res = vec![
+            tensor(Dtype::Bf16, &[bl, sl, hql, d], false),
+            tensor(Dtype::F32, &[bl, hql, sl], false),
+            tensor(Dtype::F32, &[bl, hql, sl], false),
+        ];
+        let (ql_fwd_plan, ql_fwd_comp) = run_case(
+            "forward",
+            hql,
+            &qsa_long_fwd_attrs,
+            qsa_long_fwd_ops,
+            qsa_long_fwd_res,
+        );
+        let Stage4FamilyPlan::Attention { packed_heads: ql_fpk, block_q: ql_fbq, block_kv: ql_fbkv, .. } = ql_fwd_plan else {
+            panic!("expected Attention");
+        };
+        assert_eq!((ql_fpk, ql_fbq, ql_fbkv), (8, 128, 64));
+        assert_eq!(ql_fwd_comp.launches[0].shared_memory_bytes, 232_448, "B300 QSA fwd prologue+bits must use 3K+2V");
+
+        let qsa_long_bwd_attrs = [
+            ("spans", AttrValue::Bool(true)),
+            ("runs", AttrValue::I64(1)),
+            ("ids", AttrValue::Bool(false)),
+            ("bits", AttrValue::Bool(true)),
+            ("rope", AttrValue::Str("half".into())),
+            ("rotary_dim", AttrValue::I64(64)),
+            ("query_rope", AttrValue::Bool(true)),
+            ("key_rope", AttrValue::Bool(true)),
+        ];
+        let mut qsa_long_bwd_ops = qsa_long_qkv.to_vec();
+        qsa_long_bwd_ops.extend([
+            tensor(Dtype::Bf16, &[bl, sl, hql, d], false),
+            tensor(Dtype::F32, &[bl, hql, sl], false),
+            tensor(Dtype::F32, &[bl, hql, sl], false),
+            tensor(Dtype::F32, &[bl, hql, sl], false),
+            tensor(Dtype::F32, &[bl, sl, hql, d], false),
+        ]);
+        qsa_long_bwd_ops.extend_from_slice(&qsa_long_spans);
+        qsa_long_bwd_ops.extend([
+            tensor(Dtype::F32, &[bl, sl, 32], false),
+            tensor(Dtype::F32, &[bl, sl, 32], false),
+            tensor(Dtype::F32, &[bl, sl, 32], false),
+            tensor(Dtype::F32, &[bl, sl, 32], false),
+        ]);
+        let qsa_long_bwd_res = vec![
+            tensor(Dtype::F32, &[bl, sl, hql, d], false),
+            tensor(Dtype::F32, &[bl, sl, hkvl, d], false),
+            tensor(Dtype::F32, &[bl, sl, hkvl, d], false),
+        ];
+        let (ql_bwd_plan, ql_bwd_comp) = run_case(
+            "backward",
+            hql,
+            &qsa_long_bwd_attrs,
+            qsa_long_bwd_ops,
+            qsa_long_bwd_res,
+        );
+        let Stage4FamilyPlan::Attention {
+            cluster_ctas: ql_cl,
+            uses_cta_group_2: ql_cg2,
+            block_q: ql_bq,
+            block_kv: ql_bkv,
+            stages: ql_st,
+            packed_heads: ql_bpk,
+            surface: ql_bsurf,
+            ..
+        } = ql_bwd_plan
+        else {
+            panic!("expected Attention");
+        };
+        assert_eq!((ql_cl, ql_cg2, ql_bq, ql_bkv, ql_st, ql_bpk, ql_bsurf.separate_dq), (2, true, 64, 128, 2, 8, true));
+        assert_eq!(ql_bwd_comp.launches.len(), 2);
+        assert_eq!(ql_bwd_comp.launches[0].cluster_dims, [1, 1, 1], "BackwardDq stays 1-CTA");
+        assert_eq!(ql_bwd_comp.launches[1].cluster_dims, [2, 1, 1], "dKV uses 2-CTA Tcgen05PairedKeys64");
+        assert_eq!(ql_bwd_comp.launches[1].block_dims, [384, 1, 1]);
+        assert_eq!(ql_bwd_comp.launches[1].shared_memory_bytes, 231_424);
     }
 
     #[test]
@@ -7043,8 +7183,9 @@ mod tests {
                     }
                     if gpu == "B300" && d == 128 {
                         let bl = comp.launches.last().unwrap();
-                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t Tcgen05KeysFirst");
-                        assert_eq!(bl.shared_memory_bytes, 232_448, "B300 {b}x{s} d128 bwd must emit 232,448 B Tcgen05KeysFirst st=3 ring");
+                        assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t 4-WG kernel");
+                        let expected_smem = if bl.cluster_dims == [2, 1, 1] { 216_064 } else { 232_448 };
+                        assert_eq!(bl.shared_memory_bytes, expected_smem, "B300 {b}x{s} d128 bwd must emit st=3 4-WG ring");
                     }
                     if gpu == "B300" && d == 256 {
                         let bl = comp.launches.last().unwrap();

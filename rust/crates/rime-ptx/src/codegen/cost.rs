@@ -5772,6 +5772,10 @@ pub struct AttentionCostSurface {
     pub caller_two_passes: bool,
     /// Surface carries bias/deterministic/rope/sinks disallowed on `Tcgen05KeysFirst` backward.
     pub has_keys_first_disallowed: bool,
+    /// Surface carries single-run `spans.bits` (no `ids`/`fill`/`output_only`) eligible for `Tcgen05PairedKeys64`.
+    pub has_pk64_sparse_bits: bool,
+    /// Surface carries bias/deterministic/sinks (or `rope_pullback` with `gqa_splits > 1`) disallowed on two-pass `Tcgen05PairedKeys64`.
+    pub has_pk64_disallowed: bool,
     /// Backward requests deterministic accumulation (`surface.deterministic`), disabling causal CTA grid remap.
     pub has_deterministic: bool,
 }
@@ -5797,6 +5801,11 @@ impl AttentionCostSurface {
             has_mma_sync_bwd_q2f_extras: !crate::codegen::attention::bwd::mma_sync_bwd_q2f_surface_ok(surface),
             caller_two_passes: crate::codegen::attention::caller_two_passes(surface),
             has_keys_first_disallowed: crate::codegen::attention::bwd::blackwell_bwd_keys_first_surface_disallowed(surface),
+            has_pk64_sparse_bits: crate::codegen::attention::bwd::blackwell_bwd_paired_keys64_sparse_bits_surface(surface),
+            has_pk64_disallowed: crate::codegen::attention::bwd::blackwell_bwd_paired_keys64_surface_disallowed(
+                surface,
+                gqa_splits.max(1),
+            ),
             has_deterministic: surface.deterministic,
         }
     }
@@ -7733,9 +7742,11 @@ fn attention_launch_entries_with_grid_and_balance(
                     split_grads: req.split_grads,
                     bias_grads: req.makes.bias_grads,
                     has_spans: surface.has_spans,
+                    pk64_sparse_bits: surface.has_pk64_sparse_bits,
                     has_dropout: surface.has_dropout,
                     has_fill: surface.has_fill,
                     disallowed_surface: surface.has_keys_first_disallowed || req.has_sinks,
+                    pk64_disallowed_surface: surface.has_pk64_disallowed || req.has_sinks,
                     multi_tile,
                 };
                 let bw_kf_smem = crate::codegen::attention::bwd::blackwell_bwd_keys_first_cfg(bw_cfg)
@@ -7754,6 +7765,8 @@ fn attention_launch_entries_with_grid_and_balance(
                             plan.value_dim,
                             plan.stages,
                             bw_cfg.adds_query_grads,
+                            bw_cfg.pk64_sparse_bits && !bw_cfg.adds_query_grads,
+                            tile_tokens,
                             facts.max_smem_bytes,
                         )
                     })
