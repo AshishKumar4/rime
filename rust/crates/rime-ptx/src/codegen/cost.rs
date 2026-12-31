@@ -4217,24 +4217,40 @@ fn gemm_launch_geometry_slices(
     let work = gemm_work_slices(
         req, plan, facts, (reads, read_hooks), (b_kn, residual_slices), drain, [programs, resident],
     )?;
-    // On Hopper 2-WG (`warpgroups >= 2`) dense `Whole` TMA launches at `resident == 1` inside the
-    // top 228 KiB SMEM carveout (`plan.smem_bytes > 196 KiB`), `hopper_epilogue_tma_box_expanded`
-    // (`epilogue.rs:848-861`) fills already-idle SMEM slack with multi-WG TMA epilogue staging
-    // without changing CTA occupancy or L1 carveout for TMA loads, whereas `drain.is_pair()`
-    // (`Launch::Sums` scratch, `epilogue.rs:822-847`), 1-WG decode tiles, and sub-196 KiB tiles
-    // retain exact `plan.smem_bytes`.
-    const HOPPER_PENULTIMATE_CARVEOUT_BYTES: u32 = 196 * 1024;
+    // On Hopper dense `Whole` TMA launches at `resident == 1`, `hopper_epilogue_tma_box_expanded`
+    // (`epilogue.rs:848-861`) expands epilogue staging beyond one legal bank (`ep.base_offset +
+    // warpgroups * ep.sub_bytes`). When both the one-bank baseline and `plan.smem_bytes` (including
+    // `reserved_smem_per_cta`) land in the exact same hardware SMEM carveout
+    // (`sm_allocated_smem_bytes`), the extra buffers cost zero occupancy and zero L1 SRAM — score
+    // the one-bank baseline as `shared_bytes_cta` while keeping exact `plan.smem_bytes` whenever
+    // extra buffers step up the carveout or belong to `drain.is_pair()` (`Launch::Sums` scratch).
     let feature_smem = if !drain.is_pair()
         && req.kind.is_dense()
         && resident == 1
-        && plan.warpgroups >= 2
-        && plan.smem_bytes > HOPPER_PENULTIMATE_CARVEOUT_BYTES
         && matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
         && (plan.uses_tma || plan.b_uses_tma)
         && let Some(ep) =
             crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, plan.exec_family())
+        && let Some(unified_sram) = sm_unified_sram_bytes(facts.target_sm)
     {
-        ep.base_offset
+        let one_bank_smem =
+            ep.base_offset.saturating_add(plan.warpgroups.saturating_mul(ep.sub_bytes));
+        let reserved = u64::from(facts.reserved_smem_per_cta);
+        if one_bank_smem < plan.smem_bytes
+            && sm_allocated_smem_bytes(
+                facts.target_sm,
+                u64::from(one_bank_smem).saturating_add(reserved),
+                unified_sram,
+            ) == sm_allocated_smem_bytes(
+                facts.target_sm,
+                u64::from(plan.smem_bytes).saturating_add(reserved),
+                unified_sram,
+            )
+        {
+            one_bank_smem
+        } else {
+            plan.smem_bytes
+        }
     } else {
         plan.smem_bytes
     };
@@ -18839,6 +18855,16 @@ mod tests {
         //    `cluster_ctas = 1` tile, and learned GBDT pricing is active and strictly informs
         //    quotes beyond the compulsory L2 floor.
         assert!(rime_facts::quote::shipped().gbdt_active_for(Some("h100"), Some("gemm")));
+        let capture_whole_smem = |r: &GemmPlanRequest, p: &GemmLaunchPlan| {
+            let mut smem = None;
+            product_price(
+                r, p, &h100, true, (GemmReads::NONE, Hooks::default()), DrainMode::default(),
+                |_, _, launches, _| -> Result<f64, ()> { smem = Some(launches[0].shared_bytes_cta); Ok(0.0) },
+            )
+            .unwrap()
+            .expect("whole Hopper price");
+            smem
+        };
         for (m, n, k) in [(512, 4096, 2048), (1024, 8192, 24576), (4096, 4096, 512), (4096, 4096, 4096)] {
             let req = GemmPlanRequest { persistent: true, ..request(m, n, k) };
             let (chosen_req, chosen_plan, _) =
@@ -18883,21 +18909,33 @@ mod tests {
                     (256, 256, 4, 2),
                     "H100 4096x4096x{k} kn must keep full 4-stage double-buffered 256x256 ring (no stale GBDT SMEM cliff or b1 downgrade): {chosen_plan:?} ep={ep:?}",
                 );
-                let mut whole_smem = None;
-                product_price(
-                    &req, &chosen_plan, &h100, true, (GemmReads::NONE, Hooks::default()),
-                    DrainMode::default(),
-                    |_, _, launches, _| -> Result<f64, ()> {
-                        whole_smem = Some(launches[0].shared_bytes_cta);
-                        Ok(0.0)
-                    },
-                ).unwrap().expect("whole Hopper price");
+                let one_bank = ep.base_offset + chosen_plan.warpgroups * ep.sub_bytes;
                 assert_eq!(
-                    whole_smem,
-                    Some(u64::from(ep.base_offset)),
-                    "H100 4096x4096x{k} Whole TMA must score ring ep.base_offset, not free-slack epilogue SMEM",
+                    capture_whole_smem(&req, &chosen_plan),
+                    Some(u64::from(one_bank)),
+                    "H100 4096x4096x{k} Whole TMA must score same-carveout one-bank baseline, not expanded epilogue SMEM",
                 );
             }
         }
+        // When extra Hopper TMA epilogue buffers cross a hardware SMEM carveout boundary
+        // (e.g. `128x192x64 st=4` 2-WG: 177 KiB one-bank in 196 KiB carveout vs 209 KiB 3-buf
+        // in 228 KiB carveout), staging is NOT free and `shared_bytes_cta` retains `smem_bytes`.
+        let req_192 = GemmPlanRequest {
+            persistent: true,
+            requested_tile_m: 128,
+            requested_tile_n: 192,
+            requested_tile_k: 64,
+            requested_stages: 4,
+            ..request(4096, 4096, 4096)
+        };
+        let (p192, _) = derive_gemm_plan_for_destination(
+            req_192, h100, (true, 1), GemmReads::NONE, DenseDestination::WHOLE, 1,
+        )
+        .unwrap();
+        assert_eq!(
+            capture_whole_smem(&req_192, &p192),
+            Some(u64::from(p192.smem_bytes)),
+            "128x192x64 st=4 stepping up hardware carveout (196->228 KiB) must retain exact smem_bytes",
+        );
     }
 }
