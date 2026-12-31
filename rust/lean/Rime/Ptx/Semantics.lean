@@ -2031,7 +2031,8 @@ theorem transfer_offset_refines (half : Bool) (lane nth : Std.U32)
       (p.1.val, p.2.val) = NV.Async.Tcgen05.Shape.pos
         (if half then .s16x256b else .s32x32b) 0 lane.val nth.val 0 0 ⦄ := by
   cases half <;> simp only [codegen.semantics.transfer_offset, Bool.false_eq_true, ↓reduceIte,
-    NV.Async.Tcgen05.Shape.pos, Nat.zero_add, WP.spec_ok] <;> step*
+    NV.Async.Tcgen05.Shape.pos, Nat.zero_add, WP.spec_ok]
+  step*
 
 /-- `product_lane` is nvgpu-lean's `NV.Async.Tcgen05.rowLane` for every `tcgen05` product of 64 or 128 rows. -/
 theorem product_lane_refines (rows first row : Std.U32)
