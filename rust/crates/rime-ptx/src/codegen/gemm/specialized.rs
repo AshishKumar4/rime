@@ -620,22 +620,7 @@ fn build_spec_blackwell(
         "%r_mma_bar", "%r_kcoord", "%r_kcur", "%r_da", "%r_db", "%r_da_base", "%r_db_base", "%r_lrow",
         "%r_grow", "%r_tmp", "%r_wbase", "%r_tcol", "%r_gcol", "%r_cvt",
     ];
-    let cta_smem = plan.smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
-    let by_smem = facts.smem_per_sm / cta_smem;
-    let by_tmem = if plan.tmem_columns > 0 && facts.max_tmem_columns > 0 {
-        facts.max_tmem_columns / plan.tmem_columns
-    } else {
-        facts.resident_blocks.max(1)
-    };
-    let by_thr = facts.resident_threads / plan.threads_per_block.max(1);
-    let by_regs = facts.block_registers
-        / plan.threads_per_block.saturating_mul(facts.thread_registers).max(1);
-    let min_cta = by_smem
-        .min(by_tmem)
-        .min(by_thr)
-        .min(by_regs)
-        .min(facts.resident_blocks.max(1))
-        .max(1);
+    let min_cta = super::epilogue::blackwell_min_cta_per_sm(plan, facts);
     finish_spec_kernel(cfg, kernel_name, params, preds, b32s, BW_U32S, extra_tail, 16, &staging, true, min_cta, body.into())
 }
 
@@ -1159,14 +1144,28 @@ pub fn plan_syrk_with_facts(
         requested_splits: 0,
     };
     let b_syrk = spec.batch.unwrap_or(1);
-    let (plan, a_km_swz, _) = derive_batched_gemm_plan(
+    let (mut raw_plan, a_km_swz, _) = derive_batched_gemm_plan(
         req,
         facts,
         (b_syrk, b_syrk),
         (spec.a_km, spec.a_km),
         BatchedSplitPolicy::None,
     )?;
-    let mut plan = one_tile(req, plan);
+    raw_plan.threads_per_block = specialized_threads_per_block(&raw_plan);
+    let syrk_tiles = u64::from(spec.m.div_ceil(raw_plan.tile_m));
+    let syrk_out_tiles = u64::from(b_syrk).saturating_mul(syrk_tiles * (syrk_tiles + 1) / 2);
+    if let Some(s) = super::epilogue::blackwell_half_smem_stages(raw_plan, syrk_out_tiles, facts)
+        && let Ok((capped, _, _)) = derive_batched_gemm_plan(
+            GemmPlanRequest { requested_stages: s, ..req },
+            facts,
+            (b_syrk, b_syrk),
+            (spec.a_km, spec.a_km),
+            BatchedSplitPolicy::None,
+        )
+    {
+        raw_plan = capped;
+    }
+    let mut plan = one_tile(req, raw_plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     if plan.tile_m != plan.tile_n || plan.uses_cta_group_2 {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
@@ -1177,7 +1176,7 @@ pub fn plan_syrk_with_facts(
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let spec_key = format!(
-        "rime_syrk_{}_{}{}{}{}{}_{}x{}_{}",
+        "rime_syrk_{}_{}{}{}{}{}_{}x{}_s{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
         if spec.batch.is_some() { "_b3d" } else { "" },
@@ -1186,6 +1185,7 @@ pub fn plan_syrk_with_facts(
         if spec.uses_pdl { "_pdl" } else { "" },
         tile,
         tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(
@@ -1374,7 +1374,7 @@ fn syrk_contract(spec: SyrkSpec, plan: GemmLaunchPlan, banner: &'static str) -> 
     }
 }
 
-fn syrk_extra_regs(batched: bool) -> SpecExtraRegs {
+fn syrk_extra_regs(batched: bool, blackwell_coalesced: bool) -> SpecExtraRegs {
     let mut extra = SpecExtraRegs {
         preds: vec!["%p_lower".into(), "%p_up".into(), "%p_mir".into()],
         u64s: vec!["%rd_acc_in".into(), "%rd_out".into()],
@@ -1384,6 +1384,17 @@ fn syrk_extra_regs(batched: bool) -> SpecExtraRegs {
     if batched {
         extra.preds.push("%p_oob".into());
         extra.u32s.extend(["%r_B".into(), "%r_b".into()]);
+    }
+    if blackwell_coalesced {
+        extra.preds.push("%p_row_base".into());
+        extra.u32s.extend(
+            [
+                "%r_lane", "%r_ep_rb", "%r_ep_re", "%r_ep_r", "%r_ep_g", "%r_ep_c",
+                "%r_ep_s", "%r_lr", "%r_c1", "%r_dst", "%r_off",
+            ]
+            .into_iter()
+            .map(String::from),
+        );
     }
     extra
 }
@@ -1436,12 +1447,16 @@ fn build_syrk_blackwell(
         "// Stage 5.4 Blackwell tcgen05 symmetric SYRK (single TMA + upper-triangle skip)",
     );
     let tile = plan.tile_m;
+    let coalesced_f32 = !spec.accumulate
+        && matches!(spec.output_dtype, GemmOutputDType::F32)
+        && (tile == 64 || tile == 128)
+        && plan.smem_bytes >= tile.saturating_mul(64);
     build_spec_blackwell(
         &cfg,
         facts,
         kernel_name,
         params,
-        syrk_extra_regs(spec.batch.is_some()),
+        syrk_extra_regs(spec.batch.is_some(), coalesced_f32),
         |body, staging| {
             emit_syrk_common_prologue(body, spec, "L_EXIT", |b| {
                 staging.emit_operand(b, 0, "a");
@@ -1452,9 +1467,160 @@ fn build_syrk_blackwell(
         },
         |body, drained| {
             let chunks_16 = tile / 16;
+            let rows_per_warp = tile / 4; // 16 or 32
+            let emit_f32_v4_out = |b: &mut Vec<String>| {
+                b.extend([
+                    "mul.wide.u32 %rd_ep_off, %r_c1, %r_M;".into(),
+                    "cvt.u64.u32 %rd_ep_ptr, %r_off;".into(),
+                    "add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into(),
+                    "shl.b64 %rd_ep_off, %rd_ep_off, 2;".into(),
+                    "add.u64 %rd_ep_ptr, %rd_out, %rd_ep_off;".into(),
+                    "st.global.v4.f32 [%rd_ep_ptr], {%f0, %f1, %f2, %f3};".into(),
+                ]);
+            };
+            if coalesced_f32 {
+                let warp_bytes = rows_per_warp * 64;
+                body.extend([
+                    "fence.proxy.async.shared::cta;".into(),
+                    "bar.sync 0;".into(),
+                    "and.b32 %r_lane, %r_tid, 31;".into(),
+                    format!("mad.lo.u32 %r_ep_rb, %r_warp, {rows_per_warp}, %r_arow;"),
+                    format!("add.u32 %r_ep_re, %r_ep_rb, {rows_per_warp};"),
+                    format!("shl.b32 %r_sbase, %r_warp, {};", warp_bytes.trailing_zeros()),
+                    "add.u32 %r_sbase, %r_sbase, %r_smem;".into(),
+                ]);
+                if tile == 64 {
+                    body.push("setp.lt.u32 %p_row_base, %r_lane, 16;".into());
+                }
+            }
             for cc in 0..chunks_16 {
                 let off = cc * 16;
                 emit_spec_tmem_ld(body, off, 16, drained);
+                if coalesced_f32 {
+                    let slow_lbl = format!("L_SY_SLOW_{cc}");
+                    let done_lbl = format!("L_SY_DONE_{cc}");
+                    body.extend([
+                        format!("add.u32 %r_dst, %r_bcol, {off};"),
+                        "add.u32 %r_off, %r_dst, 16;".into(),
+                        "setp.le.u32 %p_up, %r_off, %r_ep_rb;".into(),
+                        format!("@%p_up bra {done_lbl};"),
+                        "setp.le.u32 %p_col_ok, %r_ep_re, %r_dst;".into(),
+                        format!("@!%p_col_ok bra {slow_lbl};"),
+                        "setp.le.u32 %p_col_ok, %r_ep_re, %r_M;".into(),
+                        format!("@!%p_col_ok bra {slow_lbl};"),
+                        "setp.le.u32 %p_col_ok, %r_off, %r_M;".into(),
+                        format!("@!%p_col_ok bra {slow_lbl};"),
+                        "and.b32 %r_tmp, %r_M, 3;".into(),
+                        "setp.eq.u32 %p_col_ok, %r_tmp, 0;".into(),
+                        format!("@!%p_col_ok bra {slow_lbl};"),
+                        "cvt.u32.u64 %r_tmp, %rd_out;".into(),
+                        "and.b32 %r_tmp, %r_tmp, 15;".into(),
+                        "setp.eq.u32 %p_col_ok, %r_tmp, 0;".into(),
+                        format!("@!%p_col_ok bra {slow_lbl};"),
+                    ]);
+                    if tile == 64 {
+                        body.push(format!("@!%p_row_base bra L_SY_PA_E_{cc};"));
+                    }
+                    body.extend([
+                        "and.b32 %r_ep_g, %r_lane, 3;".into(),
+                        "shr.u32 %r_tmp, %r_lane, 2;".into(),
+                        "and.b32 %r_tmp, %r_tmp, 3;".into(),
+                        "xor.b32 %r_ep_g, %r_ep_g, %r_tmp;".into(),
+                        "shl.b32 %r_ep_r, %r_lane, 6;".into(),
+                        "add.u32 %r_ep_r, %r_ep_r, %r_sbase;".into(),
+                    ]);
+                    for g in 0..4u32 {
+                        let f0 = g * 4;
+                        if g == 0 {
+                            body.push("shl.b32 %r_ep_s, %r_ep_g, 4;".into());
+                        } else {
+                            body.push(format!("xor.b32 %r_ep_s, %r_ep_g, {g};"));
+                            body.push("shl.b32 %r_ep_s, %r_ep_s, 4;".into());
+                        }
+                        body.push("add.u32 %r_ep_s, %r_ep_r, %r_ep_s;".into());
+                        body.push(format!(
+                            "st.shared.v4.f32 [%r_ep_s], {{%f{f0}, %f{}, %f{}, %f{}}};",
+                            f0 + 1, f0 + 2, f0 + 3
+                        ));
+                    }
+                    if tile == 64 {
+                        body.push(format!("L_SY_PA_E_{cc}:"));
+                    }
+                    body.extend([
+                        "bar.warp.sync 0xffffffff;".into(),
+                        "and.b32 %r_ep_g, %r_lane, 3;".into(),
+                        "shr.u32 %r_ep_r, %r_lane, 2;".into(),
+                        "shl.b32 %r_off, %r_ep_g, 2;".into(),
+                        "add.u32 %r_off, %r_dst, %r_off;".into(),
+                    ]);
+                    for p in 0..(rows_per_warp / 8) {
+                        if p == 0 {
+                            body.push("mov.u32 %r_lr, %r_ep_r;".into());
+                        } else {
+                            body.push(format!("add.u32 %r_lr, %r_ep_r, {};", p * 8));
+                        }
+                        body.extend([
+                            "and.b32 %r_tmp, %r_lr, 3;".into(),
+                            "shr.u32 %r_ep_c, %r_lr, 2;".into(),
+                            "and.b32 %r_ep_c, %r_ep_c, 3;".into(),
+                            "xor.b32 %r_tmp, %r_tmp, %r_ep_c;".into(),
+                            "xor.b32 %r_tmp, %r_tmp, %r_ep_g;".into(),
+                            "shl.b32 %r_tmp, %r_tmp, 4;".into(),
+                            "shl.b32 %r_ep_s, %r_lr, 6;".into(),
+                            "add.u32 %r_ep_s, %r_ep_s, %r_tmp;".into(),
+                            "add.u32 %r_ep_s, %r_ep_s, %r_sbase;".into(),
+                            "ld.shared.v4.f32 {%f0, %f1, %f2, %f3}, [%r_ep_s];".into(),
+                            "add.u32 %r_c1, %r_ep_rb, %r_lr;".into(),
+                        ]);
+                        emit_f32_v4_out(body);
+                    }
+                    let v_vecs = rows_per_warp / 4;
+                    let v_shift = v_vecs.trailing_zeros();
+                    let t_rows = 32 / v_vecs;
+                    body.extend([
+                        format!("and.b32 %r_ep_r, %r_lane, {};", v_vecs - 1),
+                        format!("shr.u32 %r_ep_g, %r_lane, {v_shift};"),
+                        "shl.b32 %r_off, %r_ep_r, 2;".into(),
+                        "add.u32 %r_off, %r_ep_rb, %r_off;".into(),
+                    ]);
+                    for p in 0..(16 / t_rows) {
+                        if p == 0 {
+                            body.push("mov.u32 %r_ep_c, %r_ep_g;".into());
+                        } else {
+                            body.push(format!("add.u32 %r_ep_c, %r_ep_g, {};", p * t_rows));
+                        }
+                        body.extend([
+                            "shr.u32 %r_lr, %r_ep_c, 2;".into(),
+                            "and.b32 %r_tmp, %r_ep_r, 3;".into(),
+                            "xor.b32 %r_lr, %r_lr, %r_tmp;".into(),
+                            "and.b32 %r_c1, %r_ep_c, 3;".into(),
+                            "shl.b32 %r_c1, %r_c1, 2;".into(),
+                        ]);
+                        for k in 0..4u32 {
+                            if k == 0 {
+                                body.push("shl.b32 %r_tmp, %r_lr, 4;".into());
+                            } else {
+                                body.push(format!("xor.b32 %r_tmp, %r_lr, {k};"));
+                                body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+                            }
+                            body.extend([
+                                "shl.b32 %r_ep_s, %r_ep_r, 8;".into(),
+                                format!("add.u32 %r_ep_s, %r_ep_s, {};", k * 64),
+                                "add.u32 %r_ep_s, %r_ep_s, %r_tmp;".into(),
+                                "add.u32 %r_ep_s, %r_ep_s, %r_c1;".into(),
+                                "add.u32 %r_ep_s, %r_ep_s, %r_sbase;".into(),
+                                format!("ld.shared.f32 %f{k}, [%r_ep_s];"),
+                            ]);
+                        }
+                        body.push("add.u32 %r_c1, %r_dst, %r_ep_c;".into());
+                        emit_f32_v4_out(body);
+                    }
+                    body.extend([
+                        "bar.warp.sync 0xffffffff;".into(),
+                        format!("bra {done_lbl};"),
+                        format!("{slow_lbl}:"),
+                    ]);
+                }
                 for c in 0..16u32 {
                     let reg = format!("%f{c}");
                     body.push(format!("add.u32 %r_gcol, %r_bcol, {};", off + c));
@@ -1468,6 +1634,9 @@ fn build_syrk_blackwell(
                         &format!("L_SY_{cc}_{c}"),
                     );
                     body.push(format!("L_SY_{cc}_{c}:"));
+                }
+                if coalesced_f32 {
+                    body.push(format!("{done_lbl}:"));
                 }
             }
         },
@@ -1489,7 +1658,7 @@ fn build_syrk_hopper(
         &cfg,
         kernel_name,
         params,
-        syrk_extra_regs(spec.batch.is_some()),
+        syrk_extra_regs(spec.batch.is_some(), false),
         |body, staging| {
             emit_syrk_common_prologue(body, spec, "L_EARLY_EXIT", |b| {
                 staging.emit_operand(b, 0, "a");
@@ -1539,7 +1708,7 @@ fn build_syrk_mma_sync(
         &cfg,
         kernel_name,
         params,
-        syrk_extra_regs(spec.batch.is_some()),
+        syrk_extra_regs(spec.batch.is_some(), false),
         |body| {
             emit_syrk_common_prologue(body, spec, "L_EXIT", |b| {
                 if plan.uses_tma {
@@ -2290,6 +2459,19 @@ fn batched_plan_request(spec: BatchedGemmSpec, facts: NvidiaTargetFacts) -> Gemm
     } else {
         64
     };
+    let tile_n_req = if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && tile_m_req == 128
+        && spec.n >= 256
+        && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
+        && u64::from(spec.batch)
+            .saturating_mul(u64::from(spec.m.div_ceil(128)))
+            .saturating_mul(u64::from(spec.n.div_ceil(256)))
+            >= u64::from(facts.multiprocessors)
+    {
+        256
+    } else {
+        0
+    };
     GemmPlanRequest {
         kind: GemmKernelKind::Dense,
         dtype: spec.dtype,
@@ -2308,7 +2490,7 @@ fn batched_plan_request(spec: BatchedGemmSpec, facts: NvidiaTargetFacts) -> Gemm
         uses_clc: false,
         accurate: spec.accurate,
         requested_tile_m: tile_m_req,
-        requested_tile_n: 0,
+        requested_tile_n: tile_n_req,
         requested_tile_k: 0,
         requested_stages: 0,
         requested_splits: 0,
@@ -2360,20 +2542,36 @@ pub fn plan_batched_gemm_with_facts(
     } else {
         BatchedSplitPolicy::Atomic
     };
-    let (plan, a_km_swz, b_kn_swz) = derive_batched_gemm_plan(
+    let (mut raw_plan, a_km_swz, b_kn_swz) = derive_batched_gemm_plan(
         req,
         facts,
         (spec.batch, b_batch),
         (spec.a_km, spec.b_kn),
         split_policy,
     )?;
-    let mut plan = one_tile(req, plan);
+    raw_plan.threads_per_block = specialized_threads_per_block(&raw_plan);
+    let bg_out_tiles = u64::from(spec.batch)
+        .saturating_mul(u64::from(spec.m.div_ceil(raw_plan.tile_m)))
+        .saturating_mul(u64::from(spec.n.div_ceil(raw_plan.tile_n)))
+        .saturating_mul(u64::from(raw_plan.splits.max(1)));
+    if let Some(s) = super::epilogue::blackwell_half_smem_stages(raw_plan, bg_out_tiles, facts)
+        && let Ok((capped, _, _)) = derive_batched_gemm_plan(
+            GemmPlanRequest { requested_stages: s, ..req },
+            facts,
+            (spec.batch, b_batch),
+            (spec.a_km, spec.b_kn),
+            split_policy,
+        )
+    {
+        raw_plan = capped;
+    }
+    let mut plan = one_tile(req, raw_plan);
     plan.threads_per_block = specialized_threads_per_block(&plan);
     let exec_family = plan.exec_family();
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let spec_key = format!(
-        "rime_bgemm_{}_{}_{}{}{}{}{}{}{}{}_{}x{}x{}_{}",
+        "rime_bgemm_{}_{}_{}{}{}{}{}{}{}{}_{}x{}x{}_s{}_{}",
         spec.dtype.ptx_elem(),
         spec.output_dtype.tag(),
         spec.epilogue.tag(),
@@ -2387,6 +2585,7 @@ pub fn plan_batched_gemm_with_facts(
         plan.tile_m,
         plan.tile_n,
         plan.tile_k,
+        plan.stages,
         arch,
     );
     let kernel_name = crate::codegen::ir::kernel_symbol(
@@ -5143,6 +5342,191 @@ mod tests {
                     got[idx],
                     expected[idx]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn blackwell_syrk_and_batched_half_smem_2cta_and_coalesced_mirror_exact() {
+        use crate::codegen::machine::launch::read_bf16s;
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let half_room = (b300.smem_per_sm / 2).saturating_sub(b300.reserved_smem_per_cta);
+        let mk_dyadic = |len: usize, seed: usize| -> Vec<f32> {
+            (0..len)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + seed * 7 + 1) % 9) as f32 - 4.0) * 0.125)))
+                .collect()
+        };
+
+        // 1. Multi-wave Blackwell SYRK caps stages to half-SMEM (2 CTAs/SM).
+        let big_syrk = SyrkSpec {
+            target_sm: TargetSm::Sm103a,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            batch: Some(3328),
+            m: 512,
+            k: 2048,
+            a_km: false,
+            accumulate: false,
+            uses_pdl: false,
+            requested_tile: 0,
+        };
+        let big_syrk_p = plan_syrk_with_facts(big_syrk, b300).unwrap().launch_plan.unwrap();
+        assert_eq!((big_syrk_p.tile_m, big_syrk_p.stages), (128, 3));
+        assert!(big_syrk_p.smem_bytes <= half_room, "SYRK must fit half-SMEM: {big_syrk_p:?}");
+        let big_syrk_k = emit_syrk_ptx_with_facts(big_syrk, b300).unwrap();
+        assert_eq!(big_syrk_k.module.kernels[0].directives.minnctapersm, Some(2));
+
+        // 2. Coalesced SMEM upper + transposed mirror SYRK on both `tile=128` (`B=2, M=256, K=128`)
+        //    and `tile=64` (`B=1, M=128, K=64`): exact dyadic FP32 + exact bitwise symmetry.
+        let b300_2 = NvidiaTargetFacts { multiprocessors: 2, ..b300 };
+        for (b_cnt, m, k, req_tile) in [(2usize, 256usize, 128usize, 0u32), (1, 128, 64, 64)] {
+            let spec = SyrkSpec {
+                target_sm: TargetSm::Sm103a,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                batch: Some(b_cnt as u32),
+                m: m as u32,
+                k: k as u32,
+                a_km: false,
+                accumulate: false,
+                uses_pdl: false,
+                requested_tile: req_tile,
+            };
+            let gk = emit_syrk_ptx_with_facts(spec, b300_2).unwrap();
+            let tma = &gk.formal_abi.tma_expectations[0];
+            let tiles = (m as u32) / if req_tile > 0 { req_tile } else { 128 };
+            let a = mk_dyadic(b_cnt * m * k, b_cnt + m);
+            let res = run_ptx_grid_3d(
+                &gk.ptx_text,
+                [tiles, tiles, b_cnt as u32],
+                gk.threads_per_block,
+                gk.smem_bytes,
+                &[
+                    (
+                        "tmap_a",
+                        ParamVal::Swizzled(
+                            Box::new(ParamVal::Tma3d {
+                                buf: 0,
+                                batches: b_cnt as u32,
+                                rows: m as u32,
+                                cols: k as u32,
+                                box_rows: tma.box_dim[1],
+                                box_cols: tma.box_dim[0],
+                                elem_bytes: 2,
+                            }),
+                            tma.swizzle,
+                        ),
+                    ),
+                    ("p_out", ParamVal::Buf(1)),
+                    ("p_batch", ParamVal::U32(b_cnt as u32)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![bf16_bytes(&a), vec![0u8; b_cnt * m * m * 4]],
+            );
+            let got = read_f32s(&res.buffers[1]);
+            for b in 0..b_cnt {
+                for r in 0..m {
+                    for c in 0..m {
+                        let dot: f64 = (0..k)
+                            .map(|kk| f64::from(a[(b * m + r) * k + kk]) * f64::from(a[(b * m + c) * k + kk]))
+                            .sum();
+                        let g = got[(b * m + r) * m + c];
+                        let gm = got[(b * m + c) * m + r];
+                        assert!(
+                            g == dot as f32 && g.to_bits() == gm.to_bits(),
+                            "SYRK tile={req_tile} ({b},{r},{c}): got={g} mirror={gm} exp={dot}",
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Multi-wave Blackwell Batched GEMM (`b_kn=true`, `N>=256`) selects `128x256x64 st=2`
+        //    (half-SMEM, 2 CTAs/SM) and matches exact rounded BF16 across all elements.
+        let big_bg = BatchedGemmSpec {
+            target_sm: TargetSm::Sm103a,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::Bf16,
+            epilogue: GemmEpilogue::Plain,
+            batch: 3328,
+            b_batch: 0,
+            m: 512,
+            n: 2048,
+            k: 512,
+            a_km: false,
+            b_kn: true,
+            accumulate: false,
+            deterministic: false,
+            accurate: false,
+            uses_pdl: false,
+        };
+        let big_bg_p = plan_batched_gemm_with_facts(big_bg, b300).unwrap().launch_plan.unwrap();
+        assert_eq!((big_bg_p.tile_m, big_bg_p.tile_n, big_bg_p.stages), (128, 256, 2));
+        assert!(big_bg_p.smem_bytes <= half_room, "BatchedGemm 128x256 must fit half-SMEM: {big_bg_p:?}");
+        let big_bg_k = emit_batched_gemm_ptx_with_facts(big_bg, b300).unwrap();
+        assert_eq!(big_bg_k.module.kernels[0].directives.minnctapersm, Some(2));
+
+        let (bg_b, bg_m, bg_n, bg_k) = (2usize, 128usize, 256usize, 128usize);
+        let small_bg = BatchedGemmSpec {
+            batch: bg_b as u32,
+            m: bg_m as u32,
+            n: bg_n as u32,
+            k: bg_k as u32,
+            ..big_bg
+        };
+        let bg_p = plan_batched_gemm_with_facts(small_bg, b300_2).unwrap().launch_plan.unwrap();
+        assert_eq!((bg_p.tile_m, bg_p.tile_n, bg_p.stages), (128, 256, 2));
+        let bg_gk = emit_batched_gemm_ptx_with_facts(small_bg, b300_2).unwrap();
+        let ta = &bg_gk.formal_abi.tma_expectations[0];
+        let tb = &bg_gk.formal_abi.tma_expectations[1];
+        let a_bg = mk_dyadic(bg_b * bg_m * bg_k, 3);
+        let b_bg = mk_dyadic(bg_b * bg_k * bg_n, 11);
+        let bg_res = run_ptx_grid_3d(
+            &bg_gk.ptx_text,
+            [1, 1, bg_b as u32],
+            bg_gk.threads_per_block,
+            bg_gk.smem_bytes,
+            &[
+                (
+                    "tmap_a",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma3d {
+                            buf: 0, batches: bg_b as u32, rows: bg_m as u32, cols: bg_k as u32,
+                            box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2,
+                        }),
+                        ta.swizzle,
+                    ),
+                ),
+                (
+                    "tmap_b",
+                    ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma3d {
+                            buf: 1, batches: bg_b as u32, rows: bg_k as u32, cols: bg_n as u32,
+                            box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2,
+                        }),
+                        tb.swizzle,
+                    ),
+                ),
+                ("p_out", ParamVal::Buf(2)),
+                ("p_batch", ParamVal::U32(bg_b as u32)),
+                ("p_m", ParamVal::U32(bg_m as u32)),
+                ("p_n", ParamVal::U32(bg_n as u32)),
+                ("p_k", ParamVal::U32(bg_k as u32)),
+            ],
+            vec![bf16_bytes(&a_bg), bf16_bytes(&b_bg), vec![0u8; bg_b * bg_m * bg_n * 2]],
+        );
+        let bg_got = read_bf16s(&bg_res.buffers[2]);
+        for b in 0..bg_b {
+            for r in 0..bg_m {
+                for c in 0..bg_n {
+                    let dot: f64 = (0..bg_k)
+                        .map(|kk| f64::from(a_bg[(b * bg_m + r) * bg_k + kk]) * f64::from(b_bg[(b * bg_k + kk) * bg_n + c]))
+                        .sum();
+                    let exp = bf16_to_f32(f32_to_bf16(dot as f32));
+                    let g = bg_got[(b * bg_m + r) * bg_n + c];
+                    assert!(g == exp, "BatchedGemm 128x256 b_kn ({b},{r},{c}): got={g} exp={exp}");
+                }
             }
         }
     }

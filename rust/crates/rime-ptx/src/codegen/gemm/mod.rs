@@ -22438,6 +22438,134 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn blackwell_linear_ce_half_smem_2cta_and_coalesced_store_logits_exact() {
+        use crate::codegen::machine::launch::{
+            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, read_u32s,
+            run_ptx_grid_3d, s32_bytes,
+        };
+        let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let half_room = (b300.smem_per_sm / 2).saturating_sub(b300.reserved_smem_per_cta);
+        let mk_lce_req = |m, v, k, tn| GemmPlanRequest {
+            kind: GemmKernelKind::LinearCe,
+            dtype: MmaDType::Bf16,
+            output_dtype: GemmOutputDType::F32,
+            epilogue: GemmEpilogue::Plain,
+            scale_mode: GemmScaleMode::None,
+            gather_mode: GemmGatherMode::None,
+            m, n: v, k, groups: 1, accumulate: false, tiled_scales: false,
+            persistent: false, uses_pdl: false, uses_clc: false, accurate: false,
+            requested_tile_m: 0, requested_tile_n: tn, requested_tile_k: 0,
+            requested_stages: 0, requested_splits: 0,
+        };
+        // 1. Multi-wave Blackwell LinearCe caps stages to half-SMEM (2 CTAs/SM).
+        let big_spec = LinearCeSpec {
+            target_sm: TargetSm::Sm103a,
+            req: mk_lce_req(2048, 248_320, 2048, 128),
+            round_logits: false, emit_best: true, keep_oob_logsumexp: false, store_logits: true,
+        };
+        let big_plan = plan_linear_ce_fwd_with_facts(big_spec, b300).unwrap().launch_plan.unwrap();
+        assert_eq!((big_plan.tile_m, big_plan.tile_n, big_plan.stages), (128, 128, 3));
+        assert!(big_plan.smem_bytes <= half_room, "LinearCe must fit half-SMEM: {big_plan:?}");
+        let big_k = emit_linear_ce_fwd_ptx_with_facts(big_spec, b300).unwrap();
+        assert_eq!(big_k.module.kernels[0].directives.minnctapersm, Some(2));
+
+        // 2. Coalesced SMEM `store_logits` on partial-M (`M=113, V=136`: aligned full tile + partial-V edge)
+        //    and unaligned-V (`M=64, V=130`: exercises `L_BWS_FALL` fallback) — exact BF16 logits + FP64 summaries.
+        let b300_1 = NvidiaTargetFacts { multiprocessors: 1, ..b300 };
+        let r_bf16 = |x: f32| bf16_to_f32(f32_to_bf16(x));
+        for (m, v, k) in [(113usize, 136usize, 64usize), (64, 130, 64)] {
+            let spec = LinearCeSpec {
+                target_sm: TargetSm::Sm103a,
+                req: mk_lce_req(m as u32, v as u32, k as u32, 128),
+                round_logits: false, emit_best: true, keep_oob_logsumexp: false, store_logits: true,
+            };
+            let gk = emit_linear_ce_fwd_ptx_with_facts(spec, b300_1).unwrap();
+            let col_tiles = v.div_ceil(128);
+            let x: Vec<f32> = (0..m * k).map(|i| r_bf16((((i * 7 + 3) % 9) as f32 - 4.0) * 0.125)).collect();
+            let w: Vec<f32> = (0..v * k).map(|i| r_bf16((((i * 5 + 1) % 7) as f32 - 3.0) * 0.125)).collect();
+            let targets: Vec<i32> = (0..m).map(|r| ((r * 17 + 5) % v) as i32).collect();
+            let ta = &gk.formal_abi.tma_expectations[0];
+            let tb = &gk.formal_abi.tma_expectations[1];
+            let res = run_ptx_grid_3d(
+                &gk.ptx_text,
+                [col_tiles as u32, m.div_ceil(128) as u32, 1],
+                gk.threads_per_block,
+                gk.smem_bytes,
+                &[
+                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: ta.box_dim[1], box_cols: ta.box_dim[0], elem_bytes: 2 }), ta.swizzle)),
+                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: v as u32, cols: k as u32, box_rows: tb.box_dim[1], box_cols: tb.box_dim[0], elem_bytes: 2 }), tb.swizzle)),
+                    ("p_targets", ParamVal::Buf(2)),
+                    ("p_out_m", ParamVal::Buf(3)),
+                    ("p_out_l", ParamVal::Buf(4)),
+                    ("p_out_t", ParamVal::Buf(5)),
+                    ("p_out_r", ParamVal::Buf(6)),
+                    ("p_out_b", ParamVal::Buf(7)),
+                    ("p_out_z", ParamVal::Buf(8)),
+                    ("p_m", ParamVal::U32(m as u32)),
+                    ("p_v", ParamVal::U32(v as u32)),
+                    ("p_k", ParamVal::U32(k as u32)),
+                ],
+                vec![
+                    bf16_bytes(&x), bf16_bytes(&w), s32_bytes(&targets),
+                    vec![0u8; col_tiles * m * 4], vec![0u8; col_tiles * m * 4],
+                    vec![0u8; col_tiles * m * 4], vec![0u8; col_tiles * m * 4],
+                    vec![0u8; col_tiles * m * 4], vec![0u8; m * v * 2],
+                ],
+            );
+            let got_m = read_f32s(&res.buffers[3]);
+            let got_l = read_f32s(&res.buffers[4]);
+            let got_t = read_f32s(&res.buffers[5]);
+            let got_r = read_f32s(&res.buffers[6]);
+            let got_b = read_u32s(&res.buffers[7]);
+            let got_z = read_bf16s(&res.buffers[8]);
+            for r in 0..m {
+                for nt in 0..col_tiles {
+                    let c0 = nt * 128;
+                    let c1 = (c0 + 128).min(v);
+                    let mut mx = f64::NEG_INFINITY;
+                    let mut best = c0 as u32;
+                    let mut t_val = 0.0f64;
+                    let mut logits = Vec::with_capacity(c1 - c0);
+                    for c in c0..c1 {
+                        let dot: f64 = (0..k)
+                            .map(|kk| f64::from(x[r * k + kk]) * f64::from(w[c * k + kk]))
+                            .sum();
+                        let z_bf16 = r_bf16(dot as f32);
+                        assert!(
+                            got_z[r * v + c] == z_bf16,
+                            "LinearCe store_logits (M={m},V={v},r={r},c={c}): {} vs {z_bf16}",
+                            got_z[r * v + c]
+                        );
+                        logits.push(dot);
+                        if dot > mx {
+                            mx = dot;
+                            best = c as u32;
+                        }
+                        if c as i32 == targets[r] {
+                            t_val = dot;
+                        }
+                    }
+                    let mut l_sum = 0.0f64;
+                    let mut r_sum = 0.0f64;
+                    for (ci, &lv) in logits.iter().enumerate() {
+                        let e = (lv - mx).exp();
+                        l_sum += e;
+                        if (c0 + ci) as i32 != targets[r] {
+                            r_sum += e;
+                        }
+                    }
+                    let si = nt * m + r;
+                    assert!(got_m[si] == mx as f32, "LinearCe out_m ({m},{v},{nt},{r}): {} vs {mx}", got_m[si]);
+                    assert!(got_t[si] == t_val as f32, "LinearCe out_t ({m},{v},{nt},{r}): {} vs {t_val}", got_t[si]);
+                    assert_eq!(got_b[si], best, "LinearCe out_b ({m},{v},{nt},{r})");
+                    assert!((f64::from(got_l[si]) - l_sum).abs() < 2e-3 * l_sum.max(1.0), "LinearCe out_l ({m},{v},{nt},{r}): {} vs {l_sum}", got_l[si]);
+                    assert!((f64::from(got_r[si]) - r_sum).abs() < 2e-3 * r_sum.max(1.0), "LinearCe out_r ({m},{v},{nt},{r}): {} vs {r_sum}", got_r[si]);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(kani)]
