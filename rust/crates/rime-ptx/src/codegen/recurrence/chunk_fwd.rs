@@ -7465,9 +7465,14 @@ mod tests {
                     ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm86, ReductionIoDType::F32, s_req)
                 };
                 let s_tapes_spec = ChunkRecurrenceBwdSpec { tapes_only: true, ..s_full_spec };
+                let sm86_facts = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
+                assert_eq!(
+                    plan_chunk_fwd_o_internal(s_tapes_spec, sm86_facts).unwrap().2,
+                    CHUNK,
+                    "Sm86 TF32 Dk=256 tapes_only must stream dk_tile=64"
+                );
                 let s_full_k = emit_recurrence_chunk_fwd_o_ptx(s_full_spec).unwrap();
                 let s_tapes_k = emit_recurrence_chunk_fwd_o_ptx(s_tapes_spec).unwrap();
-                assert!(s_tapes_k.ptx_text.contains("L_QS_64"), "Sm86 TF32 Dk=256 tapes_only must stream dk_tile=64");
                 let sq_f: Vec<f32> = (0..64 * 256).map(|i| (((i * 11 + 3) % 17) as f32 - 8.0) * 0.0625).collect();
                 let sk_f: Vec<f32> = (0..64 * 256).map(|i| (((i * 7 + 5) % 13) as f32 - 6.0) * 0.0625).collect();
                 let sg_f: Vec<f32> = (0..64).map(|i| -(i as f32) * 0.05).collect();
