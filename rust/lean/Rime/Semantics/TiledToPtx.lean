@@ -63,7 +63,7 @@ theorem combineU32_lo_hi (v : UInt64) : combineU32 (loU32 v) (hiU32 v) = v := by
   rw [hlo, hhi]
   have hrec : v.toNat % 2 ^ 32 + 2 ^ 32 * (v.toNat / 2 ^ 32) = v.toNat := by
     rw [Nat.add_comm]; exact Nat.div_add_mod v.toNat (2 ^ 32)
-  rw [hrec, UInt64.toNat_ofNat_of_lt hv]
+  rw [hrec]; simp [UInt64.ofNat, UInt64.toNat, Nat.mod_eq_of_lt hv]
 
 theorem readLeNat_add (mem : GlobalMem) (addr a b : Nat) :
     readLeNat mem addr (a + b) = readLeNat mem addr a + 256 ^ a * readLeNat mem (addr + a) b := by
@@ -141,8 +141,7 @@ theorem combineU32_from_initG (initG : GlobalMem) (addr : Nat) :
   have hhi := readLeNat_four_lt initG (addr + 4)
   have h8 : readLeNat initG addr 8 = readLeNat initG addr 4 + 2 ^ 32 * readLeNat initG (addr + 4) 4 := by
     simpa [show (256 ^ 4 : Nat) = 2 ^ 32 by decide] using readLeNat_add initG addr 4 4
-  simp only [combineU32, readU64, h8]
-  rw [UInt32.toNat_ofNat_of_lt hlo, UInt32.toNat_ofNat_of_lt hhi]
+  simp only [combineU32, readU64, h8, UInt32.ofNat, UInt32.toNat, Nat.mod_eq_of_lt hlo, Nat.mod_eq_of_lt hhi]
 
 /-! ## 2. Concrete PTX 32-bit global load/store thread machine over `NV.Formal.Program` -/
 
@@ -158,17 +157,17 @@ def stWordReq (addr : Nat) (w : UInt32) : NV.Req :=
 
 theorem ldWordReq_pieces (addr : Nat) :
     (ldWordReq addr).pieces = [{ write := false, off := 0, size := 4, rmwRead := false }] := by
-  simp [ldWordReq, NV.Req.pieces, NV.Req.granule]
+  simp [ldWordReq, NV.Req.pieces, NV.Req.granule, NV.Req.strong]
 
 theorem stWordReq_pieces (addr : Nat) (w : UInt32) :
     (stWordReq addr w).pieces = [{ write := true, off := 0, size := 4, rmwRead := false }] := by
-  simp [stWordReq, NV.Req.pieces, NV.Req.granule]
+  simp [stWordReq, NV.Req.pieces, NV.Req.granule, NV.Req.strong]
 
 theorem ldWordReq_readLen (addr : Nat) : (ldWordReq addr).readLen = 4 := by
-  simp [NV.Req.readLen, ldWordReq_pieces, ldWordReq]
+  rw [NV.Req.readLen, ldWordReq_pieces]; rfl
 
 theorem stWordReq_readLen (addr : Nat) (w : UInt32) : (stWordReq addr w).readLen = 0 := by
-  simp [NV.Req.readLen, stWordReq_pieces, stWordReq]
+  rw [NV.Req.readLen, stWordReq_pieces]; rfl
 
 theorem ldWordReq_unsupported (addr : Nat) (rd : Nat → List UInt8) :
     (ldWordReq addr).unsupported rd = false := by
@@ -675,13 +674,14 @@ theorem buildPtx_read_returns_init {ctaTasks : List (List LoweredTask)} (hwf : T
       ⟨_, _, _, _, _, _, ts1, hts1, t1, ht1, a, ha, hr_addr⟩ | ⟨_, hrf, _⟩
     · rcases buildPtx_event_shape hwf initG c (List.getElem_mem w.isLt) with
         ⟨_, hwf', _⟩ | ⟨_, _, _, _, _, _, ts2, hts2, t2, ht2, hw_addr⟩
-      · simp [hw_write] at hwf'
+      · have hw_is : c.evs[w].e.isWrite = true := by simpa [Candidate.writes_iff] using hw_write
+        rw [hw_is] at hwf'; cases hwf'
       · have haddr_eq : c.evs[w].loc.addr = c.evs[r].loc.addr := congrArg (fun k => k.1.addr) hkey
         have ha_al := (hwf.reads_aligned ts1 hts1 t1 ht1 a ha).1
         have hw_al := (hwf.writes_aligned ts2 hts2 t2 ht2).1
         have hne := hwf.read_write_disjoint ts1 hts1 t1 ht1 a ha ts2 hts2 t2 ht2
-        omega
-    · simp [hr] at hrf
+        rcases hr_addr with h1 | h1 <;> rcases hw_addr with h2 | h2 <;> omega
+    · rw [hr] at hrf; cases hrf
 
 /-- Canonical action list for one task reading directly from `initG`. -/
 def canonicalReadActs (initG : GlobalMem) : List Nat → List Act
@@ -723,8 +723,10 @@ theorem canonicalTasksActs_run (initG : GlobalMem) (tasks : List LoweredTask) :
         intro acc
         simp only [canonicalReadActs, List.nil_append, List.map_nil, List.append_nil, List.cons_append]
         refine Run.next rfl ?_
-        refine Run.mem rfl (fun _ _ => by simp [stWordReq_readLen]) (stWordReq_unsupported _ _ _) ?_
-        refine Run.mem rfl (fun _ _ => by simp [stWordReq_readLen]) (stWordReq_unsupported _ _ _) ih
+        refine Run.mem (rf := fun _ => stWordReq t.writeAddr (loU32 (t.compute acc.reverse)))
+          rfl (fun _ _ => by simp [stWordReq_readLen]) (stWordReq_unsupported _ _ _) ?_
+        refine Run.mem (rf := fun _ => stWordReq (t.writeAddr + 4) (hiU32 (t.compute acc.reverse)))
+          rfl (fun _ _ => by simp [stWordReq_readLen]) (stWordReq_unsupported _ _ _) ih
       | cons a as ihr =>
         intro acc
         simp only [canonicalReadActs, List.cons_append]
@@ -734,8 +736,8 @@ theorem canonicalTasksActs_run (initG : GlobalMem) (tasks : List LoweredTask) :
         have hlen_hi : ∀ l, (ldWordReq (a + 4)).active l →
             (NV.initBytes (initLocMem initG) ({ space := .global, owner := 0, addr := a + 4 }, 4)).length =
               (ldWordReq (a + 4)).readLen := fun _ _ => by simp [NV.initBytes, ldWordReq_readLen]
-        refine Run.mem rfl hlen_lo (ldWordReq_unsupported a _) ?_
-        refine Run.mem rfl hlen_hi (ldWordReq_unsupported (a + 4) _) ?_
+        refine Run.mem (rf := fun _ => ldWordReq a) rfl hlen_lo (ldWordReq_unsupported a _) ?_
+        refine Run.mem (rf := fun _ => ldWordReq (a + 4)) rfl hlen_hi (ldWordReq_unsupported (a + 4) _) ?_
         have hresp_lo : ((ldWordReq a).resp fun _ =>
             NV.initBytes (initLocMem initG) ({ space := .global, owner := 0, addr := a }, 4)).getD 0 0 =
             UInt32.ofNat (readLeNat initG a 4) := by
@@ -766,7 +768,7 @@ theorem exit_run_canonical_stores {initG : GlobalMem} {tasks : List LoweredTask}
   induction tasks generalizing acts with
   | nil =>
     rcases Run.of_exit rfl hrun with ⟨rfl, _⟩
-    exact ⟨fun _ ht => by cases ht, fun _ _ hm => by cases hm⟩
+    exact ⟨fun _ ht => by cases ht, fun _ _ hm _ => by cases hm⟩
   | cons t ts ih =>
     rcases Run.of_next (s := ⟨none, t :: ts⟩) rfl hrun with ⟨_, hst⟩ | hrun1
     · cases hst
@@ -1069,18 +1071,19 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
                 ctr [act] rest (by simpa [Program.agentEvents] using hvp) hvq
               have hp_t : vp.e.thread = tid := hthr_act act ctr vp (hok act (by simp)) hvp
               have hq_t : vq.e.thread = tid := by
-                clear hp_t hlt_seq hvp
-                have hrest_ok : ∀ x ∈ rest, ActFromTasks ts x :=
-                  fun x hx => hok x (List.mem_cons_of_mem act hx)
-                generalize hc' : (fun t => ctr t + act.width { init := ⟨none, ts⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } } t) = c' at hvq
-                clear hc'
-                induction rest generalizing c' with
-                | nil => simp [Program.agentEvents] at hvq
-                | cons r0 rs0 ihr0 =>
-                  simp only [Program.agentEvents, List.mem_append] at hvq
-                  rcases hvq with h0 | ht0
-                  · exact hthr_act r0 c' vq (hrest_ok r0 (by simp)) h0
-                  · exact ihr0 (fun x hx => hrest_ok x (List.mem_cons_of_mem r0 hx)) _ ht0
+                let ag : Agent PtxState := { init := ⟨none, ts⟩, tid := tid, lanes := 1, place := { cta := tid, cluster := 0, gpu := 0 } }
+                have hwalk : ∀ (rs : List Act) (c' : Nat → Nat),
+                    (∀ x ∈ rs, ActFromTasks ts x) → vq ∈ P.agentEvents ag c' rs → vq.e.thread = tid := by
+                  intro rs
+                  induction rs with
+                  | nil => intro _ _ hv0; simp [Program.agentEvents] at hv0
+                  | cons r0 rs0 ihr0 =>
+                    intro c' hok0 hv0
+                    simp only [Program.agentEvents, List.mem_append] at hv0
+                    rcases hv0 with h0 | ht0
+                    · exact hthr_act r0 c' vq (hok0 r0 (by simp)) h0
+                    · exact ihr0 _ (fun x hx => hok0 x (List.mem_cons_of_mem r0 hx)) ht0
+                exact hwalk rest _ (fun x hx => hok x (List.mem_cons_of_mem act hx)) hvq
               exact ⟨by rw [hp_t, hq_t], hlt_seq (by rw [hp_t, hq_t])⟩
         exact (h1 _ _ hact_ok).imp fun h => by intro heq; have := congrArg Prod.snd heq; omega
       · exact (NV.Formal.zipIdx_lt ctaTasks 0).imp_of_mem fun hx hy hlt => by
@@ -1123,17 +1126,17 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
     have his : ∀ a b : Fin evs.length, c.exec.issue a b = false := by
       intro a b
       have ha_af := (hshape evs[b] (List.getElem_mem b.isLt)).2.2.2.2.2.2.2.1
-      simp [Candidate.exec, toExec, Rel.get_ofFn, ha_af]
+      simp [c, Candidate.exec, toExec, ha_af]
     have hrmw : ∀ a b : Fin evs.length, c.exec.rmw a b = false := by
       intro a b
       have ha_r := (hshape evs[a] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
-      simp [Candidate.exec, toExec, Rel.get_ofFn, ha_r]
+      simp [c, Candidate.exec, toExec, ha_r]
     have hbar : ∀ a b : Fin evs.length, c.exec.bar a b = false := by
       intro a b
       rcases (hshape evs[a] (List.getElem_mem a.isLt)).1 with hk | hk <;>
-        simp [Candidate.exec, toExec, Rel.get_ofFn, hk]
+        simp [c, Candidate.exec, toExec, hk]
     have hpo_irref : ∀ a : Fin evs.length, c.exec.po a a = false := by
-      intro a; simp [Candidate.exec, toExec, Rel.get_ofFn]
+      intro a; simp [c, Candidate.exec, toExec]
     have hpo_trans : ∀ a b d : Fin evs.length, c.exec.po a b = true → c.exec.po b d = true → c.exec.po a d = true := by
       intro a b d hab hbd
       rw [Candidate.po_iff] at hab hbd ⊢
@@ -1146,7 +1149,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       | tail _ h2 ih => exact hpo_trans _ _ _ ih h2
     have hord_sub_po : ∀ a b : Fin evs.length, c.exec.order a b = true → c.exec.po a b = true := by
       intro a b h
-      simp only [Execution.order, Rel.union, Rel.get_ofFn, his a b, Bool.or_false] at h
+      simp only [Execution.order, Rel.get_union, his a b, Bool.or_false] at h
       exact h
     have hpoWF : c.exec.poWF = true := by
       simp only [Execution.poWF, Execution.strictOrder, Rel.irreflexive_iff, Rel.subset_iff,
@@ -1155,7 +1158,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
       refine ⟨⟨⟨⟨hpo_irref, fun a d ⟨b, hab, hbd⟩ => hpo_trans a b d hab hbd⟩, ?_⟩, ?_⟩, ?_⟩
       · intro a b hab
         rw [Candidate.po_iff] at hab
-        simp [Execution.sameThread, Execution.thr, Candidate.exec, toExec, hab.1]
+        simp [c, Execution.sameThread, Execution.thr, Candidate.exec, toExec, hab.1]
       · intro a b
         by_cases heq : a = b
         · simp [heq]
@@ -1166,7 +1169,7 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
               simp [hp]
             · have hp : c.exec.po b a = true := (Candidate.po_iff c).2 ⟨hth.symm, hgt⟩
               simp [hp]
-          · simp [Execution.sameThread, Execution.thr, Candidate.exec, toExec, hth]
+          · simp [c, Execution.sameThread, Execution.thr, Candidate.exec, toExec, hth]
       · intro a
         cases htc : Rel.tc c.exec.order a a with
         | false => rfl
@@ -1390,12 +1393,8 @@ theorem buildPtx_exists_done {ctaTasks : List (List LoweredTask)} (hwf : TasksWe
         simp [Candidate.exec, toExec, Event.isFenceSC, hk]
     have hdep_sub_po : ∀ a b : Fin evs.length, c.exec.dep a b = true → c.exec.po a b = true := by
       intro a b h
-      simp only [Candidate.exec, toExec, Rel.union, Rel.get_ofFn, Bool.or_eq_true,
-        readPo, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at h
-      rcases h with h1 | h2
-      · have := (hshape evs[a] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
-        simp [this] at h1
-      · exact (Candidate.po_iff c).2 ⟨h2.1.2, h2.2⟩
+      have ha_r := (hshape evs[a] (List.getElem_mem a.isLt)).2.2.2.2.2.2.1
+      simp [c, Candidate.exec, toExec, ha_r] at h
     have hrmwWF : c.exec.rmwWF = true := by
       simp only [Execution.rmwWF, Rel.subset_iff, Bool.and_eq_true, List.all_eq_true,
         List.mem_finRange, true_implies]
