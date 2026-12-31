@@ -25,6 +25,10 @@ pub(crate) struct Work {
     pub(crate) cluster: [u32; 3],
     pub(crate) smem_bytes: u32,
     pub(crate) params: Vec<Param>,
+    /// Whether this kernel signals programmatic launch completion (`griddepcontrol.launch_dependents`).
+    pub(crate) pdl_producer: bool,
+    /// Whether this kernel waits on programmatic dependencies (`griddepcontrol.wait`).
+    pub(crate) pdl_consumer: bool,
 }
 
 #[derive(Clone)]
@@ -120,20 +124,24 @@ impl Work {
         then(&mut node)
     }
 
-    /// Adds the launch to `graph`, after `waits`.
+    /// Adds the launch to `graph`, after `waits` (with optional per-edge dependency annotations).
     ///
     /// # Safety
-    /// `graph` must be a live graph and `waits` nodes of it, the kernel's context must be current, and
-    /// the memory the parameters point into must be held whenever the graph runs.
-    pub(crate) unsafe fn add_to(
+    /// `graph` must be a live graph and `waits` nodes of it, `edges` (when `Some`) must have
+    /// length `waits.len()`, the kernel's context must be current, and the memory the parameters
+    /// point into must be held whenever the graph runs.
+    pub(crate) unsafe fn add_to_with_edges(
         mut self,
         graph: sys::CUgraph,
         waits: &[sys::CUgraphNode],
+        edges: Option<&[sys::CUgraphEdgeData]>,
     ) -> Result<sys::CUgraphNode, DriverError> {
         let cluster = self.cluster;
         let mut ptrs = Vec::with_capacity(self.params.len());
         // SAFETY: the caller's promises; the driver copies the parameters during the call.
-        let added = self.with_node_params(&mut ptrs, |node| unsafe { add_node(graph, waits, node) })?;
+        let added = self.with_node_params(&mut ptrs, |node| unsafe {
+            add_node_with_edges(graph, waits, edges, node)
+        })?;
         if cluster != [1, 1, 1] {
             // SAFETY: every bit pattern is a value of this C union.
             let mut value: sys::CUkernelNodeAttrValue = unsafe { std::mem::zeroed() };
@@ -150,6 +158,20 @@ impl Work {
             .result()?;
         }
         Ok(added)
+    }
+
+    /// Adds the launch to `graph`, after `waits` with ordinary dependency edges.
+    ///
+    /// # Safety
+    /// As for [`add_to_with_edges`](Self::add_to_with_edges).
+    #[allow(dead_code)]
+    pub(crate) unsafe fn add_to(
+        self,
+        graph: sys::CUgraph,
+        waits: &[sys::CUgraphNode],
+    ) -> Result<sys::CUgraphNode, DriverError> {
+        // SAFETY: the caller's promises.
+        unsafe { self.add_to_with_edges(graph, waits, None) }
     }
 
     /// Makes this the launch of `node` when `executable` runs from now on, reusing `ptrs` across
@@ -246,7 +268,50 @@ pub(crate) fn zeroed_node(kind: sys::CUgraphNodeType) -> sys::CUgraphNodeParams 
     node
 }
 
-/// Adds a node to `graph` after `waits`.
+/// Ordinary full-serialization CUDA graph edge annotation.
+pub(crate) fn default_edge() -> sys::CUgraphEdgeData {
+    // SAFETY: zero-initialized `CUgraphEdgeData` denotes `CU_GRAPH_DEPENDENCY_TYPE_DEFAULT`.
+    unsafe { std::mem::zeroed() }
+}
+
+/// Programmatic Dependent Launch (`PDL`) CUDA graph edge annotation
+/// (`CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC` + `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC`), allowing
+/// a downstream `griddepcontrol.wait` kernel on sm_90+ to overlap prologue setup with an upstream
+/// `griddepcontrol.launch_dependents` kernel's epilogue.
+pub(crate) fn programmatic_edge() -> sys::CUgraphEdgeData {
+    let mut edge = default_edge();
+    edge.from_port = 1; // CU_GRAPH_KERNEL_NODE_PORT_PROGRAMMATIC
+    edge.to_port = 0;
+    edge.type_ = sys::CUgraphDependencyType_enum_CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC as u8;
+    edge
+}
+
+/// Adds a node to `graph` after `waits`, with optional per-edge dependency annotations.
+///
+/// # Safety
+/// `graph` must be a live graph, `waits` nodes of it with none twice, `edges` (when `Some`) must
+/// have `edges.len() == waits.len()`, and `node` must be valid parameters of its type.
+pub(crate) unsafe fn add_node_with_edges(
+    graph: sys::CUgraph,
+    waits: &[sys::CUgraphNode],
+    edges: Option<&[sys::CUgraphEdgeData]>,
+    node: &mut sys::CUgraphNodeParams,
+) -> Result<sys::CUgraphNode, DriverError> {
+    let mut added = null_mut();
+    let edge_ptr = match edges {
+        Some(slice) => {
+            assert_eq!(slice.len(), waits.len());
+            slice.as_ptr()
+        }
+        None => null(),
+    };
+    // SAFETY: the caller's promises.
+    unsafe { sys::cuGraphAddNode_v2(&mut added, graph, waits.as_ptr(), edge_ptr, waits.len(), node) }
+        .result()?;
+    Ok(added)
+}
+
+/// Adds a node to `graph` after `waits` with ordinary dependency edges.
 ///
 /// # Safety
 /// `graph` must be a live graph, `waits` nodes of it with none twice, and `node` valid parameters of its
@@ -256,9 +321,6 @@ pub(crate) unsafe fn add_node(
     waits: &[sys::CUgraphNode],
     node: &mut sys::CUgraphNodeParams,
 ) -> Result<sys::CUgraphNode, DriverError> {
-    let mut added = null_mut();
-    // SAFETY: the caller's promises. No edge data means ordinary waits.
-    unsafe { sys::cuGraphAddNode_v2(&mut added, graph, waits.as_ptr(), null(), waits.len(), node) }
-        .result()?;
-    Ok(added)
+    // SAFETY: the caller's promises.
+    unsafe { add_node_with_edges(graph, waits, None, node) }
 }

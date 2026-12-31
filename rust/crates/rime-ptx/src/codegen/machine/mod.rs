@@ -47,7 +47,7 @@ pub(crate) use followers::{Run, Watch};
 use followers::{Followers, Reach};
 use numbers::Numbers;
 pub use tally::EmittedWork;
-pub(crate) use tally::{Global, MapGeometry, SECTOR_BYTES, Tally};
+pub(crate) use tally::{Global, MapGeometry, SECTOR_BYTES, SharedRequest, Tally};
 use shadow::{
     Access, Event, Events, Footprint, Kind, MANY_LANES, Overlap, PAGE, Part, Proxy, Queue, Seen, Shadow, TICKET,
     WHOLE, bits, parts,
@@ -3748,6 +3748,9 @@ impl<'a> Machine<'a> {
         } else {
             Val::unknown(pc)
         };
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.record_shared(SharedRequest::Lanes { bytes_per_lane: 4, active_lanes: 1 });
+        }
         self.shared_write(c, by, reach, access, Some(Overlap::Atomic), sum)?;
         self.ctas[c].warps[w].regs.set(dst, lane, Val::unknown(pc));
         Ok(())
@@ -4378,7 +4381,7 @@ impl<'a> Machine<'a> {
     ) -> Step<()> {
         let total = bytes * src.len() as u32;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+            tally.record_shared(SharedRequest::Lanes { bytes_per_lane: total, active_lanes: mask.count_ones() });
         }
         let access = self.access(c, w, mask);
         let places = self.shared_places((c, w), addr, mask);
@@ -4491,7 +4494,7 @@ impl<'a> Machine<'a> {
         let ((c, w), (addr, src)) = (place_cw, args);
         let total = bytes * src.len() as u32;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+            tally.record_shared(SharedRequest::Lanes { bytes_per_lane: total, active_lanes: mask.count_ones() });
         }
         let access = self.access(c, w, mask);
         let mut vals = Vec::with_capacity(src.len());
@@ -4524,7 +4527,7 @@ impl<'a> Machine<'a> {
         let ((c, w), (dst, addr)) = (place_cw, args);
         let total = bytes * dst.len() as u32;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+            tally.record_shared(SharedRequest::Lanes { bytes_per_lane: total, active_lanes: mask.count_ones() });
         }
         let access = self.access(c, w, mask);
         for lane in lanes(mask) {
@@ -6269,7 +6272,7 @@ impl<'a> Machine<'a> {
             PtxInst::LdMatrix { dst, addr, .. } => {
                 // Each matrix is 8 rows of 16 bytes.
                 if let Some(tally) = self.tally.as_deref_mut() {
-                    tally.shared(128 * dst.len() as u64);
+                    tally.record_shared(SharedRequest::Matrix8x8 { matrices: dst.len() as u32 });
                 }
                 self.shared_reads((c, w), ALL_LANES, addr, 16)?;
                 for &reg in dst {
@@ -6282,7 +6285,7 @@ impl<'a> Machine<'a> {
                     return Err(format!("stmatrix.m8n8 expects 1, 2 or 4 matrices, got {n}"));
                 }
                 if let Some(tally) = self.tally.as_deref_mut() {
-                    tally.shared(128 * n as u64);
+                    tally.record_shared(SharedRequest::Matrix8x8 { matrices: n as u32 });
                 }
                 let access = self.access(c, w, ALL_LANES);
                 let addr_mask = if n == 4 { ALL_LANES } else { (1u32 << (8 * n)) - 1 };
@@ -6346,6 +6349,9 @@ impl<'a> Machine<'a> {
                 // Any base the hardware may hand out but 0, so that code assuming 0 fails.
                 let base = TMEM_COLUMNS - columns;
                 let access = self.access(c, w, ALL_LANES);
+                if let Some(tally) = self.tally.as_deref_mut() {
+                    tally.record_shared(SharedRequest::Lanes { bytes_per_lane: 4, active_lanes: 1 });
+                }
                 self.shared_write(c, leader, (at, 4), access, None, Val::known(base.into()))?;
                 let cta = &mut self.ctas[c];
                 cta.tmem = Some(Tmem { base, columns: *columns, freed: false, rows_per_band: LANES });
@@ -6546,7 +6552,8 @@ impl<'a> Machine<'a> {
                 spans.extend(matrix_spans(matrix(desc), (*n, *k), elem_bits(*b_elem), !trans_b));
                 if let Some(tally) = self.tally.as_deref_mut() {
                     tally.products(elem_bits(*a_elem), *k, 64 * u64::from(*n) * u64::from(*k));
-                    tally.shared(spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum());
+                    let read: u64 = spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
+                    tally.record_shared(SharedRequest::TensorOperands { span_bytes: read, ctas: 1 });
                 }
                 for (at, bytes) in spans {
                     self.shared_read(c, by, at, bytes, access)?;
@@ -7081,7 +7088,7 @@ impl<'a> Machine<'a> {
     ) -> Step<()> {
         let total = bytes * dst.len() as u32;
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(u64::from(total) * u64::from(mask.count_ones()));
+            tally.record_shared(SharedRequest::Lanes { bytes_per_lane: total, active_lanes: mask.count_ones() });
         }
         let mut causes = Vec::new();
         if let Some(places) = self.shared_places((c, w), addr, mask) {
@@ -7189,7 +7196,7 @@ impl<'a> Machine<'a> {
             .and_then(|size| self.reach((c, w), mask, src, size))
             .filter(|reach| self.unzeroed[reach.buffer].is_none());
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.shared(u64::from(cp_bytes) * u64::from(mask.count_ones()));
+            tally.record_shared(SharedRequest::Lanes { bytes_per_lane: cp_bytes, active_lanes: mask.count_ones() });
         }
         if let (Some(reach), Some(size)) = (&reach, size) {
             if let Some(tally) = self.tally.as_deref_mut() {
@@ -7320,13 +7327,14 @@ impl<'a> Machine<'a> {
                 // Coordinates are signed: a box may start before a dimension's first element.
                 at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
             }
+            let target_ctas = targets.count_ones();
             if let Some(tally) = self.tally.as_deref_mut() {
                 if gather4 {
                     for &y in &at_coords[1..5] {
-                        tally.tensor_copy(index as usize, &[at_coords[0], y], shape.bytes().into(), Global::Copy)?;
+                        tally.tensor_copy(index as usize, &[at_coords[0], y], shape.bytes().into(), target_ctas, Global::Copy)?;
                     }
                 } else {
-                    tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Copy)?;
+                    tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), target_ctas, Global::Copy)?;
                 }
             }
         } else if !gather4 {
@@ -7413,7 +7421,7 @@ impl<'a> Machine<'a> {
             if from.is_known() {
                 tally.global(from.bits, u64::from(nbytes), Global::Copy);
             }
-            tally.shared(u64::from(nbytes));
+            tally.record_shared(SharedRequest::BulkCopy { bytes: u64::from(nbytes), ctas: 1 });
         }
         let at = self.shared_addr(place, dst)?;
         self.check_aligned(at, 16)?;
@@ -7508,7 +7516,7 @@ impl<'a> Machine<'a> {
             }
         }
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Store)?;
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), 1, Global::Store)?;
         }
         Ok(())
     }
@@ -7549,7 +7557,8 @@ impl<'a> Machine<'a> {
             at_coords.push(i64::from(self.known_operand(place, coord, "a tile coordinate")? as u32 as i32));
         }
         if let Some(tally) = self.tally.as_deref_mut() {
-            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), Global::Atomic)?;
+            // `NV.Bounds.Ptx` counts TMA `.red` as write-only, matching `NV.Async.storeCopy`.
+            tally.tensor_copy(index as usize, &at_coords, shape.bytes().into(), 1, Global::Store)?;
         }
         let at = self.shared_addr(place, src)?;
         self.check_aligned(at, 128)?;
@@ -7632,7 +7641,7 @@ impl<'a> Machine<'a> {
         if let Some(tally) = self.tally.as_deref_mut() {
             tally.products(bits, k, u64::from(m) * u64::from(n) * u64::from(k));
             let read: u64 = spans.iter().map(|(_, bytes)| u64::from(*bytes)).sum();
-            tally.shared(read * ctas.len() as u64);
+            tally.record_shared(SharedRequest::TensorOperands { span_bytes: read, ctas: ctas.len() as u32 });
         }
         let to = self.shared_addr(place, dst)?;
         let mut causes = Vec::new();
@@ -7682,7 +7691,8 @@ impl<'a> Machine<'a> {
         self.note_product(place, &causes)
     }
 
-    /// `tcgen05.cp` of one 32x128b block of scales: 512 bytes into 4 columns (both CTAs on `cta_group::2`).
+    /// `tcgen05.cp` of one 32x128b block of scales: deduplicates 16-byte shared-memory chunks
+    /// through the decoded matrix descriptor (`NV.Async.Tcgen05.Cp.op` + `NV.Async.Wgmma.chunks`).
     fn copy_scales(
         &mut self,
         place: (usize, usize, usize),
@@ -7694,13 +7704,38 @@ impl<'a> Machine<'a> {
         let desc = self.known(self.ctas[c].warps[w].regs.get(src, lane), "a matrix descriptor")?;
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
-        let from = decode_smem_matrix_desc(desc).start;
+        let d = decode_smem_matrix_desc(desc);
+        let span = d.swizzle.span();
+        let shift = 128u32 * ((8 - u32::from(d.base_offset % 8)) % 8);
+        let mut seen = BTreeSet::new();
+        let mut chunks: Vec<(u32, u32)> = Vec::with_capacity(32);
+        for r in 0..32u32 {
+            let off = if span == 0 {
+                (r % 8) * 16 + (r / 8) * d.sbo
+            } else {
+                (r % 8) * span + (r / 8) * d.sbo
+            };
+            let addr = d.swizzle.apply(d.start.wrapping_add(off).wrapping_add(shift)).wrapping_sub(shift);
+            let chunk = addr & !15;
+            if seen.insert(chunk) {
+                chunks.push((chunk, 16));
+            }
+        }
+        let bytes_per_cta = (chunks.len() as u64) * 16;
         let to = self.shared_addr(place, dst)?;
         let ctas = self.product_ctas(c, group)?;
+        if let Some(tally) = self.tally.as_deref_mut() {
+            tally.record_shared(SharedRequest::Tcgen05ScaleCopy {
+                bytes_per_cta,
+                ctas: ctas.len() as u32,
+            });
+        }
         let mut causes = Vec::new();
         for cta in ctas {
-            self.shared_causes(&mut causes, cta, &[(from, 512)], false)?;
-            self.shared_read(cta, by, from, 512, access)?;
+            self.shared_causes(&mut causes, cta, &chunks, false)?;
+            for &(at, bytes) in &chunks {
+                self.shared_read(cta, by, at, bytes, access)?;
+            }
             let cells = self.product_cells(cta, to, 4, false)?;
             self.tmem_causes(&mut causes, cta, &cells, true, queue);
             self.tmem_write(cta, by, &cells, access)?;
