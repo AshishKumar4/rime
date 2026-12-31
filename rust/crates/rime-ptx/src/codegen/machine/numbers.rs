@@ -13,7 +13,7 @@ use super::shadow::PAGE;
 use super::values::{ALL_LANES, LANES, NOTHING, Out, Val, lanes};
 use super::{
     BoxShape, Buffer, Coverage, GROUP_WARPS, Launch, Machine, PARAM_BASE, PARAM_SHIFT, ParamValue, Product, Program,
-    Run, Step, TMEM_COLUMNS, TensorMapTarget, Watch, elem_bits, matrix,
+    Run, Step, TMEM_COLUMNS, TensorMapTarget, Transfer, Watch, elem_bits, matrix,
 };
 use crate::codegen::abi::GridDimRule;
 use crate::codegen::inst::{
@@ -360,7 +360,12 @@ impl Numbers {
                 let vals = row(&mut |lane| {
                     let mut args = [0.0; 2];
                     for (arg, src) in args.iter_mut().zip(srcs) {
-                        *arg = f32::from_bits(known(lane, src)? as u32);
+                        let value = machine.operand((c, w, lane), src);
+                        if value.by == NOTHING {
+                            // put_results leaves this lane undefined.
+                            return Ok(0);
+                        }
+                        *arg = f32::from_bits(machine.known(value, "a number")? as u32);
                     }
                     Ok(of(args).to_bits().into())
                 })?;
@@ -626,17 +631,20 @@ impl Numbers {
                 }
             }
             PtxInst::Tcgen05Ld { shape, dst, addr } => {
-                let at = machine.warp_uniform(c, w, addr)?;
+                let transfer = Transfer::new(*shape, w, machine.warp_uniform(c, w, addr)?)?;
                 for (nth, reg) in (0..).zip(dst) {
-                    let vals = row(&mut |lane| Ok((*self.cell(c, moved(*shape, at, w, lane, nth))?).into()))?;
+                    let vals = row(&mut |lane| Ok((*self.cell(c, transfer.position(lane, nth))?).into()))?;
                     results.registers.push((w, *reg, mask, vals));
                 }
             }
             PtxInst::Tcgen05St { shape, addr, src } => {
-                let at = machine.warp_uniform(c, w, addr)?;
+                let transfer = Transfer::new(*shape, w, machine.warp_uniform(c, w, addr)?)?;
                 for (nth, reg) in (0..).zip(src) {
                     for lane in lanes(mask) {
-                        *self.cell(c, moved(*shape, at, w, lane, nth))? = held(lane, *reg)? as u32;
+                        let value = machine.ctas[c].warps[w].regs.get(*reg, lane);
+                        if value.by != NOTHING {
+                            *self.cell(c, transfer.position(lane, nth))? = machine.known(value, "a number")? as u32;
+                        }
                     }
                 }
             }
@@ -984,30 +992,6 @@ impl TensorMap {
             }
         }
         Ok(())
-    }
-}
-
-/// The lane and the column that `lane` of warp `w` moves its register `nth` to or from, matching
-/// `NV/Async/Tcgen05.lean` `Shape.pos`. An address in the first 32 lanes stands for those of the warp.
-const fn moved(
-    shape: crate::codegen::inst::Tcgen05LdShape,
-    at: u32,
-    w: usize,
-    lane: usize,
-    nth: u32,
-) -> (u32, u32) {
-    let first = semantics::tmem_lane(at);
-    let first = if first < 32 { (w % GROUP_WARPS * LANES) as u32 + first } else { first };
-    let col0 = semantics::tmem_column(at);
-    match shape {
-        crate::codegen::inst::Tcgen05LdShape::S32x32b => (first + lane as u32, col0 + nth),
-        crate::codegen::inst::Tcgen05LdShape::S16x256b => {
-            let t = lane as u32;
-            (
-                first + t / 4 + 8 * ((nth % 4) / 2),
-                col0 + 8 * (nth / 4) + 2 * (t % 4) + (nth % 2),
-            )
-        }
     }
 }
 
