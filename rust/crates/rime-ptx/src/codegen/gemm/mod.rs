@@ -23524,16 +23524,29 @@ mod tests {
                 }
             }
         }
+        let bad_320 = mk_legacy("legacy_bad_320", MmaDType::Bf16, 320);
+        assert!(
+            bad_320.to_isa_request().is_ok(),
+            "256x320 must pass to_isa_request so legalize_nvidia_request is what rejects it"
+        );
         assert!(
             matches!(
-                emit_gemm_ptx(&mk_legacy("legacy_bad_320", MmaDType::Bf16, 320)),
+                emit_gemm_ptx(&bad_320),
                 Err(EmitError::Plan(GemmPlanError::Legalize(_)))
             ),
             "256x320 must be rejected by shared Blackwell wide-N legalizer"
         );
+        let bad_fp4 = GemmCodegenSpec {
+            swizzle: SwizzleMode::B32,
+            ..mk_legacy("legacy_bad_fp4_384", MmaDType::NvFp4, 384)
+        };
+        assert!(
+            bad_fp4.to_isa_request().is_ok(),
+            "256x384 NvFp4 B32 must pass to_isa_request so legalize_nvidia_request rejects wide N"
+        );
         assert!(
             matches!(
-                emit_gemm_ptx(&mk_legacy("legacy_bad_fp4_384", MmaDType::NvFp4, 384)),
+                emit_gemm_ptx(&bad_fp4),
                 Err(EmitError::Plan(GemmPlanError::Legalize(_)))
             ),
             "256x384 NvFp4 must be rejected by shared Blackwell wide-N legalizer"

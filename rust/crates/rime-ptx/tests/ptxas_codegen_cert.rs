@@ -27,10 +27,10 @@ use rime_ptx::codegen::gemm::{
     emit_gemm_ptx, emit_grouped_gmm_ptx, emit_grouped_gmm_ptx_called,
     emit_grouped_gmm_ptx_with_facts, emit_grouped_tgmm_ptx,
     emit_grouped_tgmm_ptx_called, GroupedCall,
-    emit_stage4_gemm_pair_for, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_residual2_with_facts,
-    Hooks,
+    emit_stage4_gemm_pair_for, emit_stage4_gemm_ptx_hooked, emit_stage4_gemm_ptx_with_facts,
+    emit_stage4_gemm_residual2_with_facts, Hooks,
     emit_linear_ce_fwd_ptx, emit_linear_ce_merge_ptx, emit_splitk_gemv_merge_ptx,
-    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, plan_bilinear_gemm,
+    emit_splitk_gemv_ptx, emit_stage4_gemm_ptx, plan_bilinear_gemm, plan_stage4_gemm_with_facts,
 };
 use rime_ptx::codegen::ir::{GeneratedKernel, MmaDType, SwizzleMode};
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
