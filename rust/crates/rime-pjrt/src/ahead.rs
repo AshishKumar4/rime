@@ -221,10 +221,11 @@ pub(crate) fn share(
         apply_order(steps, &mut takes, &mut uses, &order);
         overlap_pinned = pinned;
     }
-    let pre_ws = WorkspaceTracks::build(steps.len(), &is_own, &uses);
-    let pre_times_peak = pre_ws.peak_live(0..steps.len(), &pre_ws.freed_static);
     let hard_limit = match budget {
-        OverlapBudget::Limit(limit) => Some(pre_times_peak.max(limit)),
+        OverlapBudget::Limit(limit) => {
+            let pre_ws = WorkspaceTracks::build(steps.len(), &is_own, &uses);
+            Some(pre_ws.peak_live(0..steps.len(), &pre_ws.freed_static).max(limit))
+        }
         OverlapBudget::Unbounded | OverlapBudget::PrefetchOnly => None,
     };
     let try_timeline = |anchor_non_early: bool| {
@@ -242,16 +243,16 @@ pub(crate) fn share(
         // pull an exchange back ahead of a workspace-releasing step, while still testing whether
         // post-sharing lifetimes fit the bound.
         (order, names) = try_timeline(true);
-    }
-    if !fits_limit(&order, &names) {
-        let identity: Vec<usize> = (0..steps.len()).collect();
-        let fallback_times = Times::in_order(steps, &uses, &takes);
-        let mut fallback_names = share_names(steps, &is_own, &uses, tensors, speeds, &identity, &fallback_times);
-        if !fits_limit(&identity, &fallback_names) {
-            fallback_names.clear();
+        if !fits_limit(&order, &names) {
+            let identity: Vec<usize> = (0..steps.len()).collect();
+            let fallback_times = Times::in_order(steps, &uses, &takes);
+            let mut fallback_names = share_names(steps, &is_own, &uses, tensors, speeds, &identity, &fallback_times);
+            if !fits_limit(&identity, &fallback_names) {
+                fallback_names.clear();
+            }
+            order = identity;
+            names = fallback_names;
         }
-        order = identity;
-        names = fallback_names;
     }
     let mut old: Vec<Option<Step>> = std::mem::take(steps).into_iter().map(Some).collect();
     steps.extend(order.drain(..).filter_map(|nth| old[nth].take()));
