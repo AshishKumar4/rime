@@ -35,7 +35,7 @@ use crate::codegen::recurrence::chunk_bwd::{
     Access, Carry, Contribution, ChunkRecurrenceBwdSpec, ChunkSlots, READOUT_PRED, READOUT_U32, SLICE, STAGE_F32, THREADS,
     COPY_U32, COPY_PRED, STAGE_U32, STAGE_PRED, STAGE_B32, SmemAccumMode, Staged, Tail, decay_tag,
     ChunkReadout, emit_copy_rows, emit_g_tma_tail_fixup, emit_mbar_init, emit_mbar_wait,
-    emit_query_exponent, emit_stage_tile, emit_tma_4d_load,
+    emit_query_exponent, emit_stage_tile, emit_tma_4d_load, emit_tma_packed_tail_zero,
     emit_drain_tc_to_smem_f32, emit_load_global_ptr, emit_non_bw_lane_setup, emit_pack_f32_to_16, emit_pack_quad,
     MatrixResult, accurate_reg_decls, decay_columns, emit_exp2_f32, emit_rec_bwd_tc_mma_ss, emit_tile_addr,
     emit_unpack_16_to_f32,
@@ -963,6 +963,96 @@ pub(super) enum ProductOutput {
     Wide,
 }
 
+/// Derives a safe `.minnctapersm` target for 128-thread `mma.sync` chunked recurrence kernels
+/// (`fwd_wu`, `fwd_o`, `fwd_h`, `cwu_bwd`, `cbwd_dqdh`, `cbwd_wykey`) bounded simultaneously by
+/// SMEM residency, register budget (`reg_floor` regs/thread), and resident thread capacity.
+pub(super) fn chunk_min_cta_per_sm(
+    exec_family: NvidiaIsaFamily,
+    facts: NvidiaTargetFacts,
+    smem_bytes: u32,
+    reg_floor: u32,
+    max_ctas: u32,
+) -> u32 {
+    if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma | NvidiaIsaFamily::BlackwellTcgen05Tmem) {
+        return 1;
+    }
+    let cta_smem = smem_bytes.saturating_add(facts.reserved_smem_per_cta).max(1);
+    let by_smem = facts.smem_per_sm / cta_smem;
+    let by_regs = facts.block_registers / (THREADS * reg_floor).max(1);
+    let by_thr = facts.resident_threads / THREADS;
+    by_smem.min(by_regs).min(by_thr).min(max_ctas).max(1)
+}
+
+/// Stages a finished `64 x n` 16-bit product (`%f_c`'s) through a retired shared strip (`strip_cols`
+/// wide) and streams 128-bit coalesced `st.global.v4.b32` stores instead of scattered fragment stores.
+#[allow(clippy::too_many_arguments)]
+fn emit_store_product_staged_strip(
+    body: &mut Vec<String>,
+    family: NvidiaIsaFamily,
+    (dtype, io_dtype): (MmaDType, ReductionIoDType),
+    n: u32,
+    strip_cols: u32,
+    col_off: u32,
+    width: u32,
+    stride: u64,
+    output: ProductOutput,
+    scratch: Option<(&str, u32, &str)>,
+) {
+    let acc = slice_acc_prefix(family, dtype, n);
+    let strip = strip_cols.min(n);
+    if let Some((scratch_reg, threads, tag)) = scratch
+        && output != ProductOutput::Wide
+        && n > 0
+        && n <= CHUNK
+        && strip > 0
+        && strip.is_multiple_of(8)
+        && n.is_multiple_of(strip)
+        && col_off.is_multiple_of(8)
+        && stride.is_multiple_of(8)
+        && col_off + n <= width
+    {
+        let pack = gram::pack_instruction(dtype);
+        let groups_per_strip = strip / 8;
+        for (pass, sub) in (0..n).step_by(strip as usize).enumerate() {
+            if pass > 0 {
+                body.push("bar.sync 0;".into());
+            }
+            let g0 = sub / 8;
+            for lg in 0..groups_per_strip {
+                let g = g0 + lg;
+                for (ri, row) in [(0u32, "%r_row0"), (1u32, "%r_row1")] {
+                    let f = g * 4 + ri * 2;
+                    body.push(format!("{pack} %r_pk0, {acc}{}, {acc}{f};", f + 1));
+                    if output == ProductOutput::Negated {
+                        body.push("xor.b32 %r_pk0, %r_pk0, 0x80008000;".into());
+                    }
+                    body.push(format!("add.u32 %r_dc, %r_c2, {};", lg * 8));
+                    body.push("shl.b32 %r_lcb, %r_dc, 1;".into());
+                    emit_tile_addr(body, false, scratch_reg, row, "%r_lcb", CHUNK, strip * 2);
+                    body.push("st.shared.b32 [%r_saddr], %r_pk0;".into());
+                }
+            }
+            body.push("bar.sync 0;".into());
+            let pass_tag = if strip == n {
+                tag.to_string()
+            } else {
+                format!("{tag}_S{pass}")
+            };
+            emit_each_element(body, CHUNK, groups_per_strip, threads, &pass_tag, |body| {
+                body.push("shl.b32 %r_lcb, %r_lc, 4;".into());
+                emit_tile_addr(body, false, scratch_reg, "%r_lr", "%r_lcb", CHUNK, strip * 2);
+                body.push("ld.shared.v4.b32 {%r_pk0, %r_pk1, %r_pk2, %r_pk3}, [%r_saddr];".into());
+                body.push(format!("add.u32 %r_dc, %r_lc, {};", (col_off + sub) / 8));
+                emit_row_address(body, "%rd_dst", "%r_lr", stride * 2, "%r_dc", 16);
+                body.push("setp.lt.u32 %p_rowok, %r_lr, %r_valid;".into());
+                body.push("@%p_rowok st.global.v4.b32 [%rd_ptr], {%r_pk0, %r_pk1, %r_pk2, %r_pk3};".into());
+            });
+        }
+        return;
+    }
+    emit_store_product(body, family, (dtype, io_dtype), n, col_off, width, stride, output, None);
+}
+
 /// Stores a finished `64 x n` product (`%f_c`'s) to the rows of `width`
 /// columns, `stride` apart, at `%rd_dst` from column `col_off`: rows past the chunk's tokens (`%r_valid`) and columns
 /// past `width` none.
@@ -1148,7 +1238,11 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     // Keys and values copy while the lanes read the scalar write gates.
     if uses_tma {
         body.push("mov.u32 %r_bars, %r_smem_base;".into());
-        body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+        if spec.requested_chunks == 0 {
+            body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+        } else {
+            body.push("mov.u32 %r_tma_row0, %r_cfirst;".into());
+        }
         emit_mbar_init(&mut body, "%r_bars", 1);
         let tx_bytes = c * (dk_pad * 2 + dv * 2 + if spec.reads { dk_pad * 2 } else { 0 } + if by_key { dk * 4 } else { 0 });
         emit_elected_tma_issue(&mut body, "%p_tma", "L_WU_TMA", false, |body| {
@@ -1197,26 +1291,36 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         if by_key {
             emit_g_tma_tail_fixup(&mut body, dk, THREADS, "CFW");
         }
+        let mut ptz_tiles: Vec<(&str, u32)> = vec![("%r_k_addr", dk_pad), ("%r_v_addr", dv)];
+        if spec.reads {
+            ptz_tiles.push(("%r_r_addr", dk_pad));
+        }
+        emit_tma_packed_tail_zero(&mut body, spec, &ptz_tiles, THREADS, async_mma, "CFW");
     } else {
         publish_copies(&mut body, core_matrix);
     }
     if spec.step_exponents {
-        if documents_within(spec) {
-            super::heads::emit_zero_mid_chunk_resets(&mut body, "%r_g_addr");
-            body.push("bar.sync 0;".into());
-        }
-        super::lanes::emit_scan_64_f32(
+        body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+        body.push("@!%p_in bra L_WU_SE_DONE;".into());
+        super::lanes::emit_warp_load_steps_64_f32(
+            &mut body,
+            ("%r_g_addr", 0),
+            documents_within(spec),
+            "%f_dg",
+            "%f_old",
+        );
+        super::lanes::emit_warp_scan_64_f32(
             &mut body,
             super::lanes::ScanDir::ForwardIncl,
-            ("%r_g_addr", 0),
-            ("%r_a_addr", 0),
             "%f_dg",
+            "%f_old",
+            "%f_gi",
         );
         body.push(format!("{ex2} %f_dg, %f_dg;"));
-        body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
-        body.push("shl.b32 %r_soff, %r_tid, 2;".into());
-        body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
-        body.push(format!("@%p_in st.shared.f32 [%r_saddr + {}], %f_dg;", c * 4));
+        body.push(format!("{ex2} %f_old, %f_old;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_dg;", c * 4));
+        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", c * 4 + 128));
+        body.push("L_WU_SE_DONE:".into());
         body.push("bar.sync 0;".into());
     }
 
@@ -1514,11 +1618,12 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
     reg_decls.extend(inverse::registers(c));
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, 160, 3);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardWeighted,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -1605,11 +1710,19 @@ fn plan_chunk_fwd_h_internal(
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
     let walks = if spec.slots.independent { spec.requested_chunks } else { 1 };
     let heads = u64::from(req.batch) * u64::from(hv) * u64::from(walks);
-    let buffers = spec.stages(2);
     let eb = chunk_elem_bytes(req.dtype);
     let terminal_g = spec.terminal_gate();
     let (bv, stages, layout, _, _) = value_blocks(req)
         .filter_map(|bv| {
+            let blocks = heads * u64::from(dv / bv);
+            // When at most one CTA maps to each SM (`blocks <= multiprocessors`), residency is
+            // capped at 1 CTA/SM regardless of SMEM, so spend spare SMEM on a 4-stage prefetch
+            // ring instead of leaving it idle; keep 2 stages on multi-wave grids so 2 CTAs/SM fit.
+            let buffers = if blocks <= u64::from(facts.multiprocessors) {
+                spec.stages(4)
+            } else {
+                spec.stages(2)
+            };
             let (stages, layout) = (1..=buffers).rev().find_map(|stages| {
                 let mut layout = derive_chunk_fwd_h_layout_bytes(
                     req.decay, req.delta_rule, spec.gated, dk, bv, stages, eb, terminal_g,
@@ -1628,7 +1741,6 @@ fn plan_chunk_fwd_h_internal(
                 }
                 (layout.total_bytes <= facts.max_smem_bytes).then_some((stages, layout))
             })?;
-            let blocks = heads * u64::from(dv / bv);
             let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, dk, bv)?;
             let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
             Some((bv, stages, layout, slices, grid))
@@ -2051,7 +2163,15 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
                 emit_scalar_rows(body, false);
             }
             let issue_tma = |body: &mut Vec<String>| {
-                body.push(format!("shl.b32 %r_tma_row0, {chunk}, 6;"));
+                if spec.requested_chunks == 0 {
+                    body.push(format!("shl.b32 %r_tma_row0, {chunk}, 6;"));
+                } else {
+                    if !needs_scalar_async {
+                        emit_chunk_span(body, spec, c, chunk, "%r_valid_ld", "%rd_load");
+                    }
+                    body.push("setp.eq.u32 %p_in, %r_valid_ld, 0;".into());
+                    body.push("selp.u32 %r_tma_row0, %r_T, %r_cfirst, %p_in;".into());
+                }
                 let tx_bytes = c * (if by_key_h && !terminal_g { dk * 4 } else { 0 }
                     + dk_pad * 2
                     + if delta { dk_pad * 2 } else { 0 }
@@ -2101,8 +2221,15 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         }
         let chunk = chunk_at(body, "%r_kidx", independent);
         emit_chunk_span(body, spec, c, chunk, "%r_valid", "%rd_cidx");
-        if uses_tma && by_key_h && !terminal_g {
-            emit_g_tma_tail_fixup(body, dk, THREADS, "CFH");
+        if uses_tma {
+            if by_key_h && !terminal_g {
+                emit_g_tma_tail_fixup(body, dk, THREADS, "CFH");
+            }
+            let mut ptz_tiles: Vec<(&str, u32)> = vec![("%r_k_addr", dk_pad), ("%r_u_addr", bv)];
+            if delta {
+                ptz_tiles.push(("%r_w_addr", dk_pad));
+            }
+            emit_tma_packed_tail_zero(body, spec, &ptz_tiles, THREADS, async_mma, "CFH");
         }
         if delta {
             body.push(format!("mul.lo.u64 %rd_dst, %rd_cidx, {value_rows};"));
@@ -2503,12 +2630,13 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
     if spec.step_exponents {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, if carry.registers { 184 } else { 144 }, 2);
     reg_decls.extend(accurate_reg_decls(req, eb));
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardState,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -2528,6 +2656,10 @@ pub struct ChunkFwdOLayout {
     pub vn_off: u32,
     pub h_off: u32,
     pub s_off: u32,
+    pub store_off: Option<u32>,
+    /// Columns staged per pass into `store_off` (`CHUNK` when reusing retired `q_off`, `16` when
+    /// using the compact `2,048 B` trailing strip for `value_block > CHUNK`).
+    pub store_strip_cols: u32,
     pub total_bytes: u32,
 }
 
@@ -2538,9 +2670,10 @@ pub fn derive_chunk_fwd_o_layout(
     value_block: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
     let dk_pad = checked_align_up(key_dim, CHUNK).ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
-    derive_chunk_fwd_o_layout_with(decay, false, false, key_dim, value_block, 2, dk_pad)
+    derive_chunk_fwd_o_layout_with(decay, false, false, key_dim, value_block, 2, dk_pad, false, u32::MAX)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn derive_chunk_fwd_o_layout_with(
     decay: DecayKind,
     gated: bool,
@@ -2549,6 +2682,8 @@ fn derive_chunk_fwd_o_layout_with(
     value_block: u32,
     elem_bytes: u32,
     dk_tile: u32,
+    wide: bool,
+    max_smem: u32,
 ) -> Result<ChunkFwdOLayout, RecurrencePlanError> {
     let (mut tiles, dk) = chunk_storage(key_dim)?;
     let streamed = dk_tile < dk;
@@ -2569,16 +2704,31 @@ fn derive_chunk_fwd_o_layout_with(
         tiles.tile(CHUNK, gate_columns(decay, key_dim, 1), 4)?
     };
     let beta_off = if gated { tiles.tile(CHUNK, 1, 4)? } else { 0 };
-    let (vn_off, h_off) = if tapes_only {
-        (0, 0)
+    let (vn_off, h_off, store_off, store_strip_cols) = if tapes_only {
+        (0, 0, None, 0)
     } else {
         let vn_off = output.tile(CHUNK, value_block, elem_bytes)?;
         let h_off = output.tile(dk_tile, value_block, elem_bytes)?;
         tiles.overlay(output)?;
-        (vn_off, h_off)
+        let (store_off, store_strip_cols) = if !wide && elem_bytes == 2 && !streamed && value_block <= CHUNK {
+            (Some(q_off), CHUNK)
+        } else if !wide && elem_bytes == 2 && !streamed && value_block > CHUNK {
+            let mut with_strip = tiles;
+            if let Ok(st_off) = with_strip.tile(CHUNK, 16, 2)
+                && with_strip.bytes() <= max_smem
+            {
+                tiles = with_strip;
+                (Some(st_off), 16)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+        (vn_off, h_off, store_off, store_strip_cols)
     };
     let total_bytes = tiles.bytes();
-    Ok(ChunkFwdOLayout { g_off, beta_off, q_off, k_off, vn_off, h_off, s_off, total_bytes })
+    Ok(ChunkFwdOLayout { g_off, beta_off, q_off, k_off, vn_off, h_off, s_off, store_off, store_strip_cols, total_bytes })
 }
 
 /// Plans a chunk's output launch of `spec` (`ChunkStage::O`) against `facts`: a CTA a chunk of a head's block of
@@ -2595,12 +2745,14 @@ fn plan_chunk_fwd_o_internal(
     let find_tile = |dk_tile: u32| {
         if spec.tapes_only {
             let layout = derive_chunk_fwd_o_layout_with(
-                req.decay, false, true, req.key_dim, req.value_dim, eb, dk_tile,
+                req.decay, false, true, req.key_dim, req.value_dim, eb, dk_tile, spec.wide, facts.max_smem_bytes,
             ).ok()?;
             return (layout.total_bytes <= facts.max_smem_bytes).then_some((req.value_dim, layout, dk_tile));
         }
         value_blocks(req).find_map(|bv| {
-            let layout = derive_chunk_fwd_o_layout_with(req.decay, spec.gated, false, req.key_dim, bv, eb, dk_tile).ok()?;
+            let layout = derive_chunk_fwd_o_layout_with(
+                req.decay, spec.gated, false, req.key_dim, bv, eb, dk_tile, spec.wide, facts.max_smem_bytes,
+            ).ok()?;
             (layout.total_bytes <= facts.max_smem_bytes).then_some((bv, layout, dk_tile))
         })
     };
@@ -2832,6 +2984,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         ("%r_vn_addr", layout.vn_off),
         ("%r_h16_addr", layout.h_off),
         ("%r_s_addr", layout.s_off),
+        ("%r_st_addr", layout.store_off.unwrap_or(0)),
     ] {
         body.push(format!("add.u32 {reg}, %r_smem_base, {off};"));
     }
@@ -2840,7 +2993,11 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     // The exponent tile and (when keys fit resident) the two score operands arrive together.
     if uses_tma {
         body.push("mov.u32 %r_bars, %r_smem_base;".into());
-        body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+        if spec.requested_chunks == 0 {
+            body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+        } else {
+            body.push("mov.u32 %r_tma_row0, %r_cfirst;".into());
+        }
         emit_mbar_init(&mut body, "%r_bars", if spec.tapes_only { 1 } else { 2 });
         let tx_bytes = c * (2 * dk_pad * 2 + if by_key { dk * 4 } else { 0 });
         emit_elected_tma_issue(&mut body, "%p_tma", "L_O_TMA0", false, |body| {
@@ -2915,6 +3072,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         if by_key {
             emit_g_tma_tail_fixup(&mut body, dk, THREADS, "CFO");
         }
+        emit_tma_packed_tail_zero(&mut body, spec, &[("%r_q_addr", dk_pad), ("%r_k_addr", dk_pad)], THREADS, async_mma, "CFO0");
     } else if streamed_dk || spec.mixed_whole() {
         body.push("bar.sync 0;".into());
     } else {
@@ -3193,6 +3351,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
             );
             if uses_tma {
                 emit_mbar_wait(&mut body, "%r_fbar", "0", "L_O_TMA1W");
+                emit_tma_packed_tail_zero(&mut body, spec, &[("%r_vn_addr", bv)], THREADS, async_mma, "CFO1");
             }
             publish_tiles(&mut body, async_mma);
 
@@ -3207,8 +3366,30 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
                 emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, dk_pad, "%r_q_addr", 0, c, dk_pad * eb, false, "%r_h16_addr", h_values, dk_pad, bv * eb, true, false, true);
                 emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, dtype, req.accurate, n, c, "%r_s_addr", 0, c, c * eb, false, "%r_vn_addr", vn_values, c, bv * eb, true, true, false);
                 let tag = format!("O_V4_{off}");
-                let scratch = (!spec.wide && io_eb == 2 && off + n == bv).then_some(("%r_vn_addr", tag.as_str()));
-                emit_store_product(&mut body, family, (dtype, spec.io_dtype), n, off, dv, token_stride(hv, dv), if spec.wide || io_eb == 4 { ProductOutput::Wide } else { ProductOutput::Narrow }, scratch);
+                if !spec.wide && io_eb == 2 && off == 0 && n == bv {
+                    emit_store_product(&mut body, family, (dtype, spec.io_dtype), n, off, dv, token_stride(hv, dv), ProductOutput::Narrow, Some(("%r_vn_addr", tag.as_str())));
+                } else if io_eb == 2 && !spec.mixed_whole() {
+                    let is_last_slice = off + n >= bv;
+                    let (scratch_reg, strip_cols) = if !spec.wide && is_last_slice && n <= CHUNK {
+                        body.push("bar.sync 0;".into());
+                        (Some("%r_q_addr"), n)
+                    } else if layout.store_off.is_some() && n <= CHUNK {
+                        if layout.store_off == Some(layout.q_off) {
+                            body.push("bar.sync 0;".into());
+                        }
+                        (Some("%r_st_addr"), layout.store_strip_cols)
+                    } else {
+                        (None, 0)
+                    };
+                    emit_store_product_staged_strip(
+                        &mut body, family, (dtype, spec.io_dtype), n, strip_cols, off, dv, token_stride(hv, dv),
+                        if spec.wide { ProductOutput::Wide } else { ProductOutput::Narrow },
+                        scratch_reg.map(|reg| (reg, THREADS, tag.as_str())),
+                    );
+                } else {
+                    let scratch = (!spec.wide && io_eb == 2 && off + n == bv).then_some(("%r_vn_addr", tag.as_str()));
+                    emit_store_product(&mut body, family, (dtype, spec.io_dtype), n, off, dv, token_stride(hv, dv), if spec.wide || io_eb == 4 { ProductOutput::Wide } else { ProductOutput::Narrow }, scratch);
+                }
                 body.push("bar.sync 0;".into());
                 off += n;
             }
@@ -3223,7 +3404,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     let u32s = [
         "%r_B", "%r_b", "%r_h", "%r_hk",
         "%r_BH", "%r_T", "%r_NC", "%r_tid", "%r_lane", "%r_warp", "%r_bh", "%r_cidx", "%r_voff", "%r_valid", "%r_last",
-        "%r_smem_base", "%r_g_addr", "%r_beta_addr", "%r_q_addr", "%r_k_addr", "%r_vn_addr", "%r_h16_addr", "%r_s_addr",
+        "%r_smem_base", "%r_g_addr", "%r_beta_addr", "%r_q_addr", "%r_k_addr", "%r_vn_addr", "%r_h16_addr", "%r_s_addr", "%r_st_addr",
         "%r_bars", "%r_fbar", "%r_tma_row0", "%r_tma_col",
         "%r_tmp", "%r_grp", "%r_clane", "%r_c2", "%r_row0",
         "%r_row1", "%r_lm_arow", "%r_lm_acol", "%r_lm_brow", "%r_lm_bcol", "%r_lm_atrow", "%r_lm_atcol", "%r_i",
@@ -3254,12 +3435,20 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
     if spec.mixed_whole() {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_t"]));
     }
+    let o_reg_floor = if !matches!(spec.readout, super::chunk_bwd::ChunkReadout::After)
+        || (uses_tma && spec.requested_chunks > 0)
+    {
+        176
+    } else {
+        160
+    };
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, o_reg_floor, 3);
     reg_decls.extend(accurate_reg_decls(req, eb));
     finalize_planned_recurrence_kernel(
         Emitter::ChunkForwardOutput,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -3622,7 +3811,11 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     };
     if uses_tma {
         body.push("mov.u32 %r_bars, %r_smem_base;".into());
-        body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+        if spec.requested_chunks == 0 {
+            body.push("shl.b32 %r_tma_row0, %r_cidx, 6;".into());
+        } else {
+            body.push("mov.u32 %r_tma_row0, %r_cfirst;".into());
+        }
         emit_mbar_init(&mut body, "%r_bars", 4);
         let mut init = Vec::new();
         if !keys_after_du {
@@ -3685,26 +3878,48 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if uses_tma {
         emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_INIT");
         body.push("bar.sync 0;".into());
+        let mut ptz_init: Vec<(&str, u32)> = Vec::new();
+        if !keys_after_du {
+            ptz_init.push(("%r_k_addr", dk_pad));
+        }
+        if spec.reads {
+            ptz_init.push(("%r_r_addr", dk_pad));
+        }
+        ptz_init.push(("%r_dw_addr", dk_pad));
+        if early_t {
+            ptz_init.push(("%r_t_addr", c));
+        }
+        if !by_key {
+            ptz_init.push(("%r_v_addr", dv));
+            ptz_init.push(("%r_du_addr", dv));
+        }
+        emit_tma_packed_tail_zero(&mut body, spec, &ptz_init, THREADS, async_mma, "WUB_INIT");
     } else {
         publish_copies(&mut body, false);
     }
     let documents = documents_within(spec);
     if spec.step_exponents {
-        if documents {
-            super::heads::emit_zero_mid_chunk_resets(&mut body, "%r_vec_addr");
-            body.push("bar.sync 0;".into());
-        }
-        super::lanes::emit_scan_64_f32(
+        body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+        body.push("@!%p_in bra L_WUB_SE_DONE;".into());
+        super::lanes::emit_warp_load_steps_64_f32(
+            &mut body,
+            ("%r_vec_addr", g_vec),
+            documents,
+            "%f_dg",
+            "%f_old",
+        );
+        super::lanes::emit_warp_scan_64_f32(
             &mut body,
             super::lanes::ScanDir::ForwardIncl,
-            ("%r_vec_addr", g_vec),
-            ("%r_f1_addr", 0),
             "%f_dg",
+            "%f_old",
+            "%f_gi",
         );
         body.push(format!("{ex2} %f_dg, %f_dg;"));
-        body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
-        vec_at(&mut body, db_vec, "%r_tid");
-        body.push("@%p_in st.shared.f32 [%r_saddr], %f_dg;".into());
+        body.push(format!("{ex2} %f_old, %f_old;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {db_vec}], %f_dg;"));
+        body.push(format!("st.shared.f32 [%r_saddr + {}], %f_old;", db_vec + 128));
+        body.push("L_WUB_SE_DONE:".into());
         body.push("bar.sync 0;".into());
     }
     emit_each_element(&mut body, c, dk_pad / 8, THREADS, "KG", |body| {
@@ -3868,6 +4083,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("bar.sync 0;".into());
             tma_phase(body, 2, &[("p_a", "%r_t_addr", dtype, c, "%r_h")], "T");
             emit_mbar_wait(body, "%r_fbar", "0", "L_WUB_TMAW_T");
+            emit_tma_packed_tail_zero(body, spec, &[("%r_t_addr", c)], THREADS, async_mma, "WUB_T");
         } else {
             body.push("bar.sync 0;".into());
             replace_tokens(body, core_matrix, spec, ("%rd_a", "%r_t_addr"), c, token_stride(hv, c), "T");
@@ -3885,6 +4101,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     // gates' gradient and leave dT in the next product's input layout.
     if overlap_vdu {
         emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_VDU");
+        emit_tma_packed_tail_zero(&mut body, spec, &[("%r_v_addr", dv), ("%r_du_addr", dv)], THREADS, async_mma, "WUB_VDU");
     }
     emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, dtype, false, c, dv, "%r_du_addr", 0, c, dv * 2, false, "%r_v_addr", 0, c, dv * 2, false, !by_head, false);
     emit_drain_tc_to_smem_f32(&mut body, family, dtype, c, "%r_f1_addr", 0, 0, c, by_head.then_some(SmemAccumMode::Add), false);
@@ -3974,6 +4191,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("bar.sync 0;".into());
             tma_phase(&mut body, 3, &[("p_k", "%r_k_addr", dtype, dk_pad, "%r_hk")], "K");
             emit_mbar_wait(&mut body, "%r_fbar", "0", "L_WUB_TMAW_K");
+            emit_tma_packed_tail_zero(&mut body, spec, &[("%r_k_addr", dk_pad)], THREADS, async_mma, "WUB_K");
         } else {
             keys(&mut body);
             publish_copies(&mut body, async_mma);
@@ -4065,13 +4283,18 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     //    otherwise cumulative-exponent subtraction for callers that reverse-cumsum downstream).
     if by_head {
         if spec.step_decay {
-            super::lanes::emit_scan_64_f32(
-                &mut body,
-                super::lanes::ScanDir::ReverseIncl,
-                ("%r_vec_addr", dg_vec),
-                ("%r_f2_addr", 0),
-                "%f_gi",
-            );
+            // Scan `dg_vec` (ReverseIncl) in warp 0 with zero extra barriers; `L_WUSD_ROW` never
+            // touches `dg_vec` and already finishes with `bar.sync 0` before threads 0..63 read it.
+            body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+            body.push("@!%p_in bra L_WUSD_DG_DONE;".into());
+            body.push("shl.b32 %r_soff, %r_lane, 2;".into());
+            body.push(format!("add.u32 %r_saddr, %r_vec_addr, {dg_vec}; add.u32 %r_saddr, %r_saddr, %r_soff;"));
+            body.push("ld.shared.f32 %f_gi, [%r_saddr];".into());
+            body.push("ld.shared.f32 %f_gj, [%r_saddr + 128];".into());
+            super::lanes::emit_warp_scan_64_f32(&mut body, super::lanes::ScanDir::ReverseIncl, "%f_gi", "%f_gj", "%f_sum");
+            body.push("st.shared.f32 [%r_saddr], %f_gi;".into());
+            body.push("st.shared.f32 [%r_saddr + 128], %f_gj;".into());
+            body.push("L_WUSD_DG_DONE:".into());
             // 4 warps × 16 rows: zero-subtraction 32-lane row prefix scan of `beta[i] * P[i, j]`
             // (`j < i` strictly in `%r_f1_addr`), accumulated across rows into `%r_f2_addr[4, 64]`.
             body.push("mov.f32 %f_qv, 0f00000000;".into());
@@ -4105,25 +4328,36 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             body.push("st.shared.v2.f32 [%r_saddr], {%f_qv, %f_kv};".into());
             body.push("bar.sync 0;".into());
             super::lanes::emit_sum_4warps_shifted_64(&mut body, "%r_f2_addr", "%f_sum");
-            body.push("add.f32 %f_sum, %f_sum, %f_gi;".into());
             vec_at(&mut body, dg_vec, "%r_tid");
+            body.push("mov.f32 %f_gi, 0f00000000; @%p_rowok ld.shared.f32 %f_gi, [%r_saddr];".into());
+            body.push("add.f32 %f_sum, %f_sum, %f_gi;".into());
             body.push("@%p_rowok st.shared.f32 [%r_saddr], %f_sum;".into());
             body.push("bar.sync 0;".into());
         } else {
             fold(&mut body, Columns::Later);
         }
         if spec.step_exponents {
-            super::lanes::emit_scan_64_f32(
+            body.push("setp.lt.u32 %p_in, %r_tid, 32;".into());
+            body.push("@!%p_in bra L_WUB_SE2_DONE;".into());
+            super::lanes::emit_warp_load_steps_64_f32(
+                &mut body,
+                ("%r_vec_addr", g_vec),
+                false,
+                "%f_dg",
+                "%f_old",
+            );
+            super::lanes::emit_warp_scan_64_f32(
                 &mut body,
                 super::lanes::ScanDir::ForwardIncl,
-                ("%r_vec_addr", g_vec),
-                ("%r_f2_addr", 8448),
                 "%f_dg",
+                "%f_old",
+                "%f_gi",
             );
-            body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
-            body.push("shl.b32 %r_soff, %r_tid, 2;".into());
+            body.push("shl.b32 %r_soff, %r_lane, 2;".into());
             body.push("add.u32 %r_saddr, %r_f2_addr, %r_soff;".into());
-            body.push("@%p_in st.shared.f32 [%r_saddr + 8192], %f_dg;".into());
+            body.push("st.shared.f32 [%r_saddr + 8192], %f_dg;".into());
+            body.push("st.shared.f32 [%r_saddr + 8320], %f_old;".into());
+            body.push("L_WUB_SE2_DONE:".into());
             body.push("bar.sync 0;".into());
         }
         scaled_t(&mut body, true, "%r_ts_addr", "TSK");
@@ -4252,11 +4486,12 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     } else {
         reg_decls.push(PtxRegDecl::named(PtxType::B32, &["%b_shfl_out", "%b_shfl_in"]));
     }
+    let min_cta = chunk_min_cta_per_sm(family, facts, layout.total_bytes, 144, 2);
     finalize_planned_recurrence_kernel(
         Emitter::ChunkBackwardWeighted,
         facts,
         planned,
-        1,
+        min_cta,
         Some("smem_cfwd".into()),
         reg_decls,
         body,
@@ -4867,7 +5102,9 @@ mod tests {
             whole_f16.io_dtype = ReductionIoDType::F16;
             whole_f16.req.dtype = MmaDType::Tf32;
             whole_f16.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
+            whole_f16.req.delta_rule = false;
             whole_f16.req.has_state_in = false;
+            whole_f16.req.has_state_out = false;
             whole_f16.req.accurate = true;
             let k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(whole_f16, f).unwrap();
             assert!(k.smem_bytes <= f.max_smem_bytes);
@@ -7202,7 +7439,7 @@ mod tests {
         for sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
             let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
             let mut h_req = h_spec(sm, DecayKind::PerKeyDim, 4096, 128, 128);
-            h_req.req.batch = 1;
+            h_req.req.batch = 4;
             h_req.req.num_heads = 32;
             h_req.requested_key_heads = 32;
             h_req.token_tape = true;
@@ -7886,7 +8123,10 @@ mod tests {
                 wub_sm103.formal_abi.tma_expectations, wub_sm90.formal_abi.tma_expectations,
                 "Sm103a cwu_bwd (packed={packed}) TMA expectations must match Sm90a"
             );
-            assert_eq!(!wub_sm103.formal_abi.tma_expectations.is_empty(), !packed);
+            assert!(
+                !wub_sm103.formal_abi.tma_expectations.is_empty(),
+                "both dense and packed-doc KDA cwu_bwd (packed={packed}) use 4D TMA"
+            );
             let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
             let base_wub = derive_chunk_wu_bwd_layout(DecayKind::PerKeyDim, hd as u32, hd as u32, reads).unwrap();
             let b300_half = (b300.smem_per_sm / 2).saturating_sub(b300.reserved_smem_per_cta);
