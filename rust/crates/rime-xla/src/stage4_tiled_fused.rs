@@ -683,6 +683,14 @@ mod tests {
         //    plans, compiles to 1 certified launch with `zeroed_output_indices = [0]`, and unsupported
         //    `has_write_gate=true` / malformed hex decline cleanly.
         {
+            let chunk_kind = FusedStageKind::Recurrence {
+                kind: FusedRecurrenceKind::ChunkO,
+                chunk_size: 64, heads_k: 2, heads_v: 4, head_dim: 64, value_dim: 64,
+                decay: FusedDecayKind::PerHead, readout: FusedReadout::After, ranks: 1,
+                delta_rule: true, score_tape: true, query_tape: true,
+                has_write_gate: false, has_chunks: false, has_own: false,
+                wide: false, whole: false, step_exponents: false,
+            };
             let mut rec_dag = fused_dag_2stage(
                 vec![
                     slot(ScalarDType::Bf16, &[1, 128, 2, 64]),
@@ -695,47 +703,24 @@ mod tests {
                 vec![128, 64],
                 vec![
                     FusedStage {
-                        kind: FusedStageKind::Recurrence {
-                            kind: FusedRecurrenceKind::ChunkO,
-                            chunk_size: 64,
-                            heads_k: 2,
-                            heads_v: 4,
-                            head_dim: 64,
-                            value_dim: 64,
-                            decay: FusedDecayKind::PerHead,
-                            delta_rule: true,
-                            has_write_gate: false,
-                            has_chunks: false,
-                            has_own: false,
-                            score_tape: true,
-                            query_tape: true,
-                            readout: FusedReadout::After,
-                            ranks: 1,
-                            wide: false,
-                            whole: false,
-                            step_exponents: false,
-                        },
+                        kind: chunk_kind,
                         operands: (0..5u32).map(FusedValueRef::ExternalInput).collect(),
-                        result_dtypes: vec![ScalarDType::Bf16, ScalarDType::Bf16, ScalarDType::Bf16],
-                        result_shapes: vec![vec![1, 128, 4, 64], vec![1, 128, 4, 64], vec![1, 128, 4, 64]],
+                        result_dtypes: vec![ScalarDType::Bf16; 3],
+                        result_shapes: vec![vec![1, 128, 4, 64]; 3],
                     },
                     gemm_stage_2d(128, 64, 256, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(5), ScalarDType::F32),
                 ],
                 BridgeSpace::Smem,
             );
             rec_dag.bridges[0].placement = BridgePlacement::ReduceAcrossGrid;
-            rec_dag.outputs.push(FusedOutputSlot {
-                source: FusedValueRef::StageOutput { stage: 0, output: 1 },
-                dtype: ScalarDType::Bf16,
-                shape: vec![1, 128, 4, 64],
-                escapes: true,
-            });
-            rec_dag.outputs.push(FusedOutputSlot {
-                source: FusedValueRef::StageOutput { stage: 0, output: 2 },
-                dtype: ScalarDType::Bf16,
-                shape: vec![1, 128, 4, 64],
-                escapes: true,
-            });
+            for output in [1u32, 2u32] {
+                rec_dag.outputs.push(FusedOutputSlot {
+                    source: FusedValueRef::StageOutput { stage: 0, output },
+                    dtype: ScalarDType::Bf16,
+                    shape: vec![1, 128, 4, 64],
+                    escapes: true,
+                });
+            }
             let req = make_req(
                 b300,
                 &rec_dag,

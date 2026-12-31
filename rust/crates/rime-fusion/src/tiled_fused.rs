@@ -625,6 +625,45 @@ fn value_escapes(index: &GraphIndex, val: ValueId, rep_set: &HashSet<NodeId>) ->
         || index.users[val.0 as usize].iter().any(|u| !rep_set.contains(u))
 }
 
+/// Unwraps `[Convert?] -> Reshape -> [Convert?]` feeding `wo_gemm.lhs`, recording absorbed nodes
+/// and returning `(reshaped_input, handoff_dtype)`.
+fn unwrap_proj_reshape(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    wo_gemm: &PlainGemm2d,
+    replaced: &mut Vec<NodeId>,
+) -> Option<(ValueId, ScalarDType)> {
+    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(wo_gemm.lhs).dtype)?;
+    let cur = strip_opt_convert(graph, index, claimed, wo_gemm.lhs, replaced);
+    let (rsh_id, _) = index.producer_of(cur)?;
+    if claimed.contains(&rsh_id) || !matches!(graph.node(rsh_id).op, Op::Reshape) {
+        return None;
+    }
+    replaced.push(rsh_id);
+    let pre = strip_opt_convert(graph, index, claimed, graph.node(rsh_id).operands[0], replaced);
+    Some((pre, handoff_dtype))
+}
+
+/// Matches a version-1 `Op::Composite` producer at result slot `0` with exact `want_name`.
+fn match_composite_slot0<'a>(
+    graph: &'a Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    val: ValueId,
+    want_name: &str,
+) -> Option<(NodeId, &'a crate::ir::Node, &'a [(String, AttrVal)])> {
+    let (nid, slot) = index.producer_of(val)?;
+    if slot != 0 || claimed.contains(&nid) {
+        return None;
+    }
+    let node = graph.node(nid);
+    let Op::Composite { name, version: 1, attrs } = &node.op else {
+        return None;
+    };
+    (name == want_name).then_some((nid, node, attrs.as_slice()))
+}
+
 /// Pattern 3: production rank-4 BHSD or BSHD `rime.attention` (`direction="forward"|"fwd"`,
 /// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, non-escaping `lse`)
 /// feeding `[Convert?] -> [Transpose(0,2,1,3)?] -> Reshape([B*Sq, Hq*Dv]) -> [Convert?] -> Gemm(W_o)`.
@@ -635,18 +674,8 @@ fn try_fuse_attention_gemm(
 ) -> Option<Replacement> {
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
-    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(wo_gemm.lhs).dtype)?;
-    let cur = strip_opt_convert(graph, index, claimed, wo_gemm.lhs, &mut replaced);
-
-    // Required `Reshape` flattening `[B, Sq, Hq, Dv]` (or `[B, Hq, Sq, Dv]` when `Hq == 1`) -> `[B*Sq, Hq*Dv]`.
-    let (rsh_id, _) = index.producer_of(cur)?;
-    if claimed.contains(&rsh_id) || !matches!(graph.node(rsh_id).op, Op::Reshape) {
-        return None;
-    }
-    replaced.push(rsh_id);
-    let mut cur = strip_opt_convert(graph, index, claimed, graph.node(rsh_id).operands[0], &mut replaced);
-    let rsh_in_dims = graph.value_shape(cur).dims.clone();
-    if rsh_in_dims.len() != 4 {
+    let (mut cur, handoff_dtype) = unwrap_proj_reshape(graph, index, claimed, wo_gemm, &mut replaced)?;
+    if graph.value_shape(cur).rank() != 4 {
         return None;
     }
 
@@ -661,16 +690,8 @@ fn try_fuse_attention_gemm(
         had_bhsd_transpose = true;
     }
 
-    // Producer must be `rime.attention` result slot 0 (`out`).
-    let (att_id, att_slot) = index.producer_of(cur)?;
-    if att_slot != 0 || claimed.contains(&att_id) {
-        return None;
-    }
-    let att = graph.node(att_id);
-    let Op::Composite { name, version: 1, attrs } = &att.op else {
-        return None;
-    };
-    if name != "rime.attention" || att.operands.len() != 3 || att.results.is_empty() {
+    let (att_id, att, attrs) = match_composite_slot0(graph, index, claimed, cur, "rime.attention")?;
+    if att.operands.len() != 3 || att.results.is_empty() {
         return None;
     }
     if !matches!(attr_str(attrs, "direction"), Some("forward" | "fwd")) {
@@ -846,25 +867,9 @@ fn try_fuse_recurrence_gemm(
 ) -> Option<Replacement> {
     let (graph, index) = (ctx.graph, ctx.index);
     let mut replaced: Vec<NodeId> = vec![wo_gemm.node_id];
-    let handoff_dtype = fusion_to_scalar_dtype(graph.value_shape(wo_gemm.lhs).dtype)?;
-    let cur = strip_opt_convert(graph, index, claimed, wo_gemm.lhs, &mut replaced);
-
-    let (rsh_id, _) = index.producer_of(cur)?;
-    if claimed.contains(&rsh_id) || !matches!(graph.node(rsh_id).op, Op::Reshape) {
-        return None;
-    }
-    replaced.push(rsh_id);
-    let cur = strip_opt_convert(graph, index, claimed, graph.node(rsh_id).operands[0], &mut replaced);
-
-    let (rec_id, rec_slot) = index.producer_of(cur)?;
-    if rec_slot != 0 || claimed.contains(&rec_id) {
-        return None;
-    }
-    let rec = graph.node(rec_id);
-    let Op::Composite { name, version: 1, attrs } = &rec.op else {
-        return None;
-    };
-    if name != "rime.recurrence_chunk_o" || attr_bool(attrs, "tapes_only", false) {
+    let (cur, handoff_dtype) = unwrap_proj_reshape(graph, index, claimed, wo_gemm, &mut replaced)?;
+    let (rec_id, rec, attrs) = match_composite_slot0(graph, index, claimed, cur, "rime.recurrence_chunk_o")?;
+    if attr_bool(attrs, "tapes_only", false) {
         return None;
     }
     let decay = match attr_str(attrs, "decay")? {
@@ -1225,23 +1230,17 @@ mod tests {
             let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 4, 2, 64, 64])]);
             let (_, decay) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::F32, [1, 128, 4])]);
             let (_, wo) = g.push_node(Op::Parameter(5), vec![], vec![Shape::new(Dtype::Bf16, [256, 64])]);
+            let chunk_attrs = vec![
+                ("decay".into(), AttrVal::Str("per_head".into())),
+                ("delta_rule".into(), AttrVal::Bool(true)),
+                ("score_tape".into(), AttrVal::Bool(true)),
+                ("query_tape".into(), AttrVal::Bool(true)),
+            ];
+            let chunk_shapes = vec![Shape::new(Dtype::Bf16, [1, 128, 4, 64]); 3];
             let (_, rec_out) = g.push_node(
-                Op::Composite {
-                    name: "rime.recurrence_chunk_o".into(),
-                    version: 1,
-                    attrs: vec![
-                        ("decay".into(), AttrVal::Str("per_head".into())),
-                        ("delta_rule".into(), AttrVal::Bool(true)),
-                        ("score_tape".into(), AttrVal::Bool(true)),
-                        ("query_tape".into(), AttrVal::Bool(true)),
-                    ],
-                },
+                Op::Composite { name: "rime.recurrence_chunk_o".into(), version: 1, attrs: chunk_attrs },
                 vec![q[0], k[0], v[0], h[0], decay[0]],
-                vec![
-                    Shape::new(Dtype::Bf16, [1, 128, 4, 64]),
-                    Shape::new(Dtype::Bf16, [1, 128, 4, 64]),
-                    Shape::new(Dtype::Bf16, [1, 128, 4, 64]),
-                ],
+                chunk_shapes,
             );
             let (_, o_2d) = g.push_node(Op::Reshape, vec![rec_out[0]], vec![Shape::new(Dtype::Bf16, [128, 256])]);
             let (_, y) = g.push_node(
