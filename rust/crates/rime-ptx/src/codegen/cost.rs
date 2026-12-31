@@ -4217,22 +4217,22 @@ fn gemm_launch_geometry_slices(
     let work = gemm_work_slices(
         req, plan, facts, (reads, read_hooks), (b_kn, residual_slices), drain, [programs, resident],
     )?;
-    // On Hopper dense TMA launches at `resident == 1`, `hopper_epilogue_tma_box_expanded` fills
-    // already-idle SMEM slack with TMA epilogue staging without changing CTA occupancy or L1
-    // capacity for TMA loads. Report the ring's `base_smem` as `shared_bytes_cta` so expanding
-    // a wide tile's epilogue inside free slack never crosses the stale H100 GBDT SMEM cliff
-    // while `plan.smem_bytes` retains the exact dynamic SMEM allocated on device.
-    let feature_smem = if req.kind.is_dense()
+    // On Hopper dense `Whole` TMA launches at `resident == 1`, `hopper_epilogue_tma_box_expanded`
+    // (`epilogue.rs:848-861`) fills already-idle SMEM slack with TMA epilogue staging without
+    // changing CTA occupancy or L1 capacity for TMA loads, whereas `drain.is_pair()` (`Launch::Sums`
+    // scratch, `epilogue.rs:822-847`) allocates mandatory single-buffered LSU staging. Report
+    // `ep.base_offset` as `shared_bytes_cta` only for qualifying `Whole` TMA launches so free-slack
+    // epilogue expansion never crosses the stale H100 GBDT SMEM cliff while required scratch
+    // staging retains exact `plan.smem_bytes`.
+    let feature_smem = if !drain.is_pair()
+        && req.kind.is_dense()
         && resident == 1
         && matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
         && (plan.uses_tma || plan.b_uses_tma)
-        && crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, plan.exec_family())
-            .is_some()
+        && let Some(ep) =
+            crate::codegen::gemm::persistent::hopper_smem_epilogue(*req, *plan, plan.exec_family())
     {
-        plan.stage_stride_bytes
-            .saturating_mul(plan.stages)
-            .saturating_add(gemm_stage_trailer_bytes(plan.stages))
-            .min(plan.smem_bytes)
+        ep.base_offset
     } else {
         plan.smem_bytes
     };
@@ -14197,15 +14197,30 @@ mod tests {
                 .expect("gemm_tile must retain a single-buffered Hopper sums SMEM box");
                 assert_eq!(ep.bufs, 1, "Hopper sums SMEM box must be single-buffered: {ep:?}");
                 assert!(w.quad_reductions > 0.0 && w.global_reductions == 0.0);
-                // Ordered Hopper sums keep the same single-buffered SMEM box and WG sync barriers,
-                // pricing plain 16B stores instead of atomic reductions.
-                let mut ord_w = None;
-                product_price(
-                    &pair_req, &pair_plan, &sm_facts, false, (GemmReads::NONE, Hooks::default()),
-                    DrainMode { pair: PairMode::Ordered, ..DrainMode::default() },
-                    |_, _, launches, _| -> Result<f64, ()> { ord_w = Some(launches[0].work.clone()); Ok(0.0) },
-                ).unwrap().expect("ordered Hopper price");
-                let ow = ord_w.unwrap();
+                // Ordered and atomic Hopper sums keep the same mandatory single-buffered SMEM box
+                // (never free-slack TMA expansion), so `shared_bytes_cta` retains exact `smem_bytes`
+                // while ordered sums price plain 16B stores instead of atomic reductions.
+                let capture_sums = |pair: PairMode| {
+                    let mut out = None;
+                    product_price(
+                        &pair_req, &pair_plan, &sm_facts, false, (GemmReads::NONE, Hooks::default()),
+                        DrainMode { pair, ..DrainMode::default() },
+                        |_, _, launches, _| -> Result<f64, ()> {
+                            out = Some((launches[0].work.clone(), launches[0].shared_bytes_cta));
+                            Ok(0.0)
+                        },
+                    )
+                    .unwrap()
+                    .expect("Hopper sums price");
+                    out.unwrap()
+                };
+                let (_, atomic_smem) = capture_sums(PairMode::Atomic);
+                let (ow, ord_smem) = capture_sums(PairMode::Ordered);
+                assert_eq!(
+                    (atomic_smem, ord_smem),
+                    (u64::from(pair_plan.smem_bytes), u64::from(pair_plan.smem_bytes)),
+                    "atomic and ordered Hopper sums must retain exact mandatory scratch shared_bytes_cta",
+                );
                 let oc = ow.chains[0];
                 assert!(
                     ow.quad_reductions == 0.0
@@ -18865,6 +18880,20 @@ mod tests {
                     (chosen_plan.tile_m, chosen_plan.tile_n, chosen_plan.stages, ep.bufs),
                     (256, 256, 4, 2),
                     "H100 4096x4096x{k} kn must keep full 4-stage double-buffered 256x256 ring (no stale GBDT SMEM cliff or b1 downgrade): {chosen_plan:?} ep={ep:?}",
+                );
+                let mut whole_smem = None;
+                product_price(
+                    &req, &chosen_plan, &h100, true, (GemmReads::NONE, Hooks::default()),
+                    DrainMode::default(),
+                    |_, _, launches, _| -> Result<f64, ()> {
+                        whole_smem = Some(launches[0].shared_bytes_cta);
+                        Ok(0.0)
+                    },
+                ).unwrap().expect("whole Hopper price");
+                assert_eq!(
+                    whole_smem,
+                    Some(u64::from(ep.base_offset)),
+                    "H100 4096x4096x{k} Whole TMA must score ring ep.base_offset, not free-slack epilogue SMEM",
                 );
             }
         }
