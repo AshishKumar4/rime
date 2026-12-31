@@ -1024,7 +1024,7 @@ pub fn lower_tiled_schedule(
     if prog
         .op_attachments
         .values()
-        .any(|att| matches!(att, TileOpAttachment::RowProgram { .. }))
+        .any(|att| matches!(att, TileOpAttachment::RowProgram { .. } | TileOpAttachment::RowReduceProgram { .. }))
     {
         return rows::lower_tiled_row_program(prog, target, report);
     }
