@@ -3320,8 +3320,7 @@ mod tests {
             custom_calls: &mut custom_iter,
         };
         writer.add(&mut step, &steps, &mut values).unwrap();
-        drop(writer);
-        assert!(custom_iter.next().is_none(), "both arm FFI instances must be bound");
+        assert_eq!(writer.custom_calls.len(), 0, "both arm FFI instances must be bound");
         let mut graph = dev.gpu.compile(&mut stream, step).unwrap();
         let x_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &0u32.to_le_bytes()).unwrap();
         let out_t = dev.gpu.zeros(&mut stream, BufferDType::U8, &[4]).unwrap();
