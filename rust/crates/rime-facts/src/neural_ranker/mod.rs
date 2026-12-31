@@ -14,7 +14,7 @@
 mod train;
 
 use crate::bounds::{BoundsError, SplitMix64};
-use crate::gbdt::{LaunchFeatureView, RESIDUAL_FEATURE_COUNT};
+use crate::gbdt::{LaunchFeatureView, RESIDUAL_FEATURE_COUNT, sigmoid};
 use crate::nvgpu_lean::NvgpuLeanFacts;
 
 pub(crate) const RMS_EPS: f64 = 1e-6;
@@ -225,17 +225,6 @@ pub(crate) fn checked_ranker_layout(
         w_head_len,
         total_params,
     })
-}
-
-#[inline]
-pub(crate) fn sigmoid(x: f64) -> f64 {
-    if x >= 0.0 {
-        let e = (-x).exp();
-        1.0 / (1.0 + e)
-    } else {
-        let e = x.exp();
-        e / (1.0 + e)
-    }
 }
 
 #[inline]
