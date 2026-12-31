@@ -2122,7 +2122,7 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
             Some(PtxInst::ElectSync { dst, pred, mask: args.operand()? })
         }
         (_, "bar.warp.sync") => Some(PtxInst::BarWarpSync { mask: args.operand()? }),
-        (_, "bar.sync" | "barrier.sync.aligned") => Some(PtxInst::BarSync {
+        (_, "bar.sync") => Some(PtxInst::BarSync {
             id: args.count()?,
             threads: if args.is_empty() { None } else { Some(args.count()?) },
             aligned: true,

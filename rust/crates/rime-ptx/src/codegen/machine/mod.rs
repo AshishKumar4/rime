@@ -5372,8 +5372,8 @@ impl<'a> Machine<'a> {
 
     /// Releases every `bar.sync` whose participants have all arrived.
     ///
-    /// An `.aligned` one (`bar.sync`, `barrier.sync.aligned`) is one instruction that every thread of the block runs
-    /// (PTX ISA, `barrier`), whatever count it has; `barrier.sync` is the one for some of them.
+    /// An `.aligned` one (`bar.sync`, which PTX makes `barrier.sync.aligned`) is one instruction that every thread of the
+    /// block runs (PTX ISA, `barrier`), whatever count it has; `barrier.sync` is the one for some of them.
     fn release_bars(&mut self, c: usize) -> Step<bool> {
         let program = self.program;
         let aligned = |pc: u32| matches!(program.ops[pc as usize].inst, PtxInst::BarSync { aligned: true, .. });
@@ -8141,7 +8141,6 @@ mod tests {
         run(&["bar.sync 0;", "bar.sync 1, 128;", "ret;"]).unwrap();
         run(&some("barrier.sync 1, 64;")).unwrap();
         assert!(run(&some("bar.sync 1, 64;")).is_err(), "two of four warps met at an aligned bar.sync");
-        assert!(run(&some("barrier.sync.aligned 1, 64;")).is_err(), "two of four warps met at barrier.sync.aligned");
         run(&apart("barrier.sync 1;")).unwrap();
         assert!(run(&apart("bar.sync 1;")).is_err(), "the block met at two aligned bar.sync");
     }
