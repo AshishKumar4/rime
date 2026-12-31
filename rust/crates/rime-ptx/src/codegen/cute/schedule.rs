@@ -1962,6 +1962,7 @@ pub fn lower_tiled_schedule(
             ScheduleOp::Product { .. }
             | ScheduleOp::ClusterPeerRelease { .. }
             | ScheduleOp::TmemDealloc { .. }
+            | ScheduleOp::LoopStart { .. }
             | ScheduleOp::LoopEnd { .. } => true,
             ScheduleOp::RingAcquire { ring, slot, for_producer: true, .. }
             | ScheduleOp::RingRelease { ring, slot, for_producer: false, .. } => {
@@ -2623,6 +2624,8 @@ pub fn lower_tiled_schedule(
                             tmem.group,
                             0,
                             n_cols,
+                            0,
+                            None,
                             Some(slice),
                             is_rbs,
                             is_rbs.then_some(rbs_shared_stage_off).flatten(),
@@ -2866,20 +2869,13 @@ pub fn lower_tiled_schedule(
                 let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(acc));
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                 hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
-                let emit_acc_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                let emit_acc_store_with = |body: &mut Vec<String>, value: &str, linear: Option<&str>, depth: Option<usize>| {
                     emit_product_elem_store(
-                        body,
-                        acc_v,
-                        acc_st,
-                        acc_mapped,
-                        drain_mode,
-                        &tiled_ctx,
-                        *m,
-                        *n,
-                        value,
-                        linear,
-                        fallback_accum_depth,
+                        body, acc_v, acc_st, acc_mapped, drain_mode, &tiled_ctx, *m, *n, value, linear, depth,
                     )
+                };
+                let emit_acc_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                    emit_acc_store_with(body, value, linear, fallback_accum_depth)
                 };
                 let emit_k_dot =
                     |body: &mut Vec<String>, row_reg: &str, l_k: &str, l_ke: &str| -> Result<(), ScheduleLowerError> {
@@ -2966,19 +2962,7 @@ pub fn lower_tiled_schedule(
                     }
                     let prod_store_accum = product.store_accum_depth;
                     let emit_prod_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
-                        emit_product_elem_store(
-                            body,
-                            acc_v,
-                            acc_st,
-                            acc_mapped,
-                            drain_mode,
-                            &tiled_ctx,
-                            *m,
-                            *n,
-                            value,
-                            linear,
-                            prod_store_accum,
-                        )
+                        emit_acc_store_with(body, value, linear, prod_store_accum)
                     };
                     let acc_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
                         emit_store_quad_f32(
@@ -3035,9 +3019,11 @@ pub fn lower_tiled_schedule(
                             });
                         }
                     }
-                } else if *cta_group == 2 {
+                } else if *cta_group == 2
+                    && rhs_v.shape.get(usize::from(!transpose_rhs)).copied() == Some(u64::from(*n / 2))
+                {
                     return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: cta_group=2 split-B product requires Blackwell tcgen05 M=128, K%16==0, N%16==0, N<=256 (got M={m}, N={n}, K={k})"
+                        "op {op_idx}: cta_group=2 split-B product requires Blackwell tcgen05 (got M={m}, N={n}, K={k})"
                     )));
                 } else if let (
                     Some(mma_dt),
@@ -4382,6 +4368,10 @@ pub fn lower_tiled_schedule(
                     if let Some(&fl) = fused_by_end.get(&op_idx)
                         && let Some(prod) = products.by_op.get(&fl.product_op)
                     {
+                        let prod_ctx = role_of(schedule.ops[fl.product_op].role());
+                        let prod_guarded = !in_disjoint_role && prod_ctx.is_partial();
+                        let prod_skip = format!("L_FUSED_SKIP_{op_idx}");
+                        emit_role_guard_enter(&mut body, prod_ctx, prod_guarded, &prod_skip);
                         let dst_id = fl.drain_dst_view;
                         let dst_v = view_by_id[&dst_id];
                         let dst_st = view_storage[&dst_id];
@@ -4435,13 +4425,16 @@ pub fn lower_tiled_schedule(
                         prod.emit_fused_drain(
                             &mut body,
                             fl.product_op,
-                            role_ctx,
+                            prod_ctx,
                             emit_fused_store,
                             v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                         )?;
                         if fl.direct_copy_op.is_none() {
                             let smem_writes = filter_mutable_views(&view_storage, &[fl.state_view]);
-                            hazards.record(&mut body, &view_storage, role, &[], &smem_writes);
+                            hazards.record(&mut body, &view_storage, prod_ctx.id, &[], &smem_writes);
+                        }
+                        if prod_guarded {
+                            body.push(format!("{prod_skip}:"));
                         }
                     }
                 }
@@ -7836,22 +7829,22 @@ mod tests {
                 }
             }
         }
-        // Negative split-B witnesses: M=64 (would escape to OOB mma.sync) and N=384 (multi-atom scramble).
-        for (bad_m, bad_n, bad_k) in [(64u64, 64u64, 32u64), (128, 384, 64)] {
+        // Positive 2-CTA split-B witnesses: M=64/CTA (Layout B, 128x64) AND M=128/CTA multi-atom N=384 (256x384)!
+        for (pair_m, pair_n, pair_k) in [(64u64, 64u64, 32u64), (128, 384, 64)] {
             let views = vec![
-                TensorView::row_major(0, ScalarDType::Bf16, vec![bad_m, bad_k], &["m", "k"], MemorySpace::Gmem, false),
-                TensorView::row_major(1, ScalarDType::Bf16, vec![bad_k, bad_n / 2], &["k", "n"], MemorySpace::Gmem, false),
-                TensorView::row_major(2, ScalarDType::F32, vec![bad_m, bad_n], &["m", "n"], MemorySpace::Gmem, true),
-                TensorView::row_major(3, ScalarDType::Bf16, vec![bad_m, bad_k], &["m", "k"], MemorySpace::Smem, false),
-                TensorView::row_major(4, ScalarDType::Bf16, vec![bad_k, bad_n / 2], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(0, ScalarDType::Bf16, vec![pair_m, pair_k], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![pair_k, pair_n / 2], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![pair_m, pair_n], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![pair_m, pair_k], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![pair_k, pair_n / 2], &["k", "n"], MemorySpace::Smem, false),
             ];
             let ops = vec![
-                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: bad_m * bad_k * 2, role: 0, multicast_mask: 0 },
-                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: bad_k * (bad_n / 2) * 2, role: 0, multicast_mask: 0 },
-                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: bad_m as u32, n: bad_n as u32, k: bad_k as u32, cta_group: 2, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: pair_m * pair_k * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: pair_k * (pair_n / 2) * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: pair_m as u32, n: pair_n as u32, k: pair_k as u32, cta_group: 2, role: 0 },
             ];
             let mut sched = KernelSchedule::uniform_single_role(
-                "bad_2cta", KernelFamily::Gemm, LaunchVariant::Main, [2, 1, 1], 128, views, ops,
+                "pair_2cta_ext", KernelFamily::Gemm, LaunchVariant::Main, [2, 1, 1], 128, views, ops,
             );
             sched.cluster = [2, 1, 1];
             sched.cta_group = 2;
@@ -7859,16 +7852,29 @@ mod tests {
                 schedule: sched,
                 grid_remap: GridRemap::Identity,
                 tile_maps: vec![
-                    ViewTileMap { view_id: 0, global_shape: vec![bad_m * 2, bad_k], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: bad_m }] },
-                    ViewTileMap { view_id: 1, global_shape: vec![bad_k, bad_n], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: bad_n / 2 }] },
-                    ViewTileMap { view_id: 2, global_shape: vec![bad_m * 2, bad_n], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: bad_m }] },
+                    ViewTileMap { view_id: 0, global_shape: vec![pair_m * 2, pair_k], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pair_m }] },
+                    ViewTileMap { view_id: 1, global_shape: vec![pair_k, pair_n], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: pair_n / 2 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![pair_m * 2, pair_n], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pair_m }] },
                 ],
                 op_attachments: BTreeMap::new(),
             };
-            assert!(
-                NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).is_err(),
-                "cta_group=2 M={bad_m} N={bad_n} must be rejected cleanly"
-            );
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let (pm, pn, pk) = ((pair_m * 2) as usize, pair_n as usize, pair_k as usize);
+            let a: Vec<f32> = (0..pm * pk).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..pk * pn).map(|i| ((i % 11) as f32 - 5.0) * 0.25).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 128,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; pm * pn * 4]],
+            ).unwrap();
+            let got = read_f32s(&run.buffers[2]);
+            for r in [0usize, pair_m as usize - 1, pair_m as usize, pm - 1] {
+                for c in [0usize, 1, 95, 96, pn / 2 - 1, pn / 2, pn - 1].into_iter().filter(|&c| c < pn) {
+                    let want: f32 = (0..pk).map(|k| a[r * pk + k] * b[k * pn + c]).sum();
+                    assert_eq!(got[r * pn + c], want, "2-CTA ({pair_m}x{pair_n}) at ({r},{c})");
+                }
+            }
         }
 
         // 3. Blackwell TS-form Tcgen05A::Tmem (`P -> TMEM` via tcgen05.st.x8 -> TS `P @ V -> O` -> ReleaseBeforeStore).
