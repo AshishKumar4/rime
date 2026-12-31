@@ -14034,9 +14034,10 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
         ]);
         emit_elected_tma_issue(body, "%p_done", &format!("L_DQ_REDUCE_{tag}"), false, |body| {
             body.extend(["mov.u64 %rd_tmap_dq, tmap_dq;".into(), "cvta.param.u64 %rd_tmap_dq, %rd_tmap_dq;".into()]);
-            let dq_rows = if !skip_bits && !keys_walk {
-                // Recompute the tile origin on the elected TMA lane so `%r_q_head`/`%r_q` stay dead
-                // across softmax/WGMMA and `kv_split` keeps 0 B spill under non-aligned `barrier.sync`.
+            let dq_rows = if kv_split && !skip_bits && !keys_walk {
+                // Recompute the tile origin on the elected TMA lane in `kv_split` (192+ live accum regs)
+                // so `%r_q_head`/`%r_q` stay dead across softmax/WGMMA with 0 B spill under `barrier.sync`,
+                // without adding a GQA divide on non-`kv_split` (`q_split` D=64) TMA commits.
                 emit_tile_origin_order(
                     body,
                     spec,
