@@ -1449,8 +1449,9 @@ pub fn lower_tiled_schedule(
                 _ => {
                     let att = prog.op_attachments.get(&op_idx);
                     ring_only_smem_views.retain(|&vid| {
-                        let (reads, writes) = product::op_touches_view(op, att, vid);
-                        !writes && (!reads || held.contains_key(&vid))
+                        let (r0, w0) = product::op_touches_view(op, vid);
+                        let (r1, w1) = att.map_or((false, false), |a| product::attachment_touches(a, vid));
+                        !(w0 || w1) && (!(r0 || r1) || held.contains_key(&vid))
                     });
                 }
             }
