@@ -915,12 +915,12 @@ fn finish_gmem_order(
         .map(|(i, v)| v.ok_or_else(|| bad_dag(format!("declared output({i}) is unbound"))))
         .collect::<Result<_, _>>()?;
 
-    let gshape_of = |v: &TensorView| -> &[u64] {
+    fn gshape_of<'a>(v: &'a TensorView, tile_maps: &'a [ViewTileMap]) -> &'a [u64] {
         tile_maps
             .iter()
             .find(|t| t.view_id == v.id)
             .map_or(v.shape.as_slice(), |t| t.global_shape.as_slice())
-    };
+    }
     let old = std::mem::take(views);
     let mut by_id: BTreeMap<u32, TensorView> = old.into_iter().map(|v| (v.id, v)).collect();
     for (slot_i, vid) in in_order.into_iter().enumerate() {
@@ -929,10 +929,11 @@ fn finish_gmem_order(
             return Err(bad_dag(format!("view {vid} is not a GMEM input")));
         }
         let decl = &dag.inputs[slot_i];
-        if v.dtype != decl.dtype || gshape_of(&v) != decl.shape.as_slice() {
+        let gs = gshape_of(&v, tile_maps);
+        if v.dtype != decl.dtype || gs != decl.shape.as_slice() {
             return Err(bad_dag(format!(
                 "input {slot_i} declared ({:?}, {:?}) disagrees with bound view ({:?}, {:?})",
-                decl.dtype, decl.shape, v.dtype, gshape_of(&v)
+                decl.dtype, decl.shape, v.dtype, gs
             )));
         }
         views.push(v);
@@ -943,10 +944,11 @@ fn finish_gmem_order(
             return Err(bad_dag(format!("view {vid} is not a GMEM output")));
         }
         let decl = &dag.outputs[slot_i];
-        if v.dtype != decl.dtype || gshape_of(&v) != decl.shape.as_slice() {
+        let gs = gshape_of(&v, tile_maps);
+        if v.dtype != decl.dtype || gs != decl.shape.as_slice() {
             return Err(bad_dag(format!(
                 "output {slot_i} declared ({:?}, {:?}) disagrees with bound view ({:?}, {:?})",
-                decl.dtype, decl.shape, v.dtype, gshape_of(&v)
+                decl.dtype, decl.shape, v.dtype, gs
             )));
         }
         views.push(v);

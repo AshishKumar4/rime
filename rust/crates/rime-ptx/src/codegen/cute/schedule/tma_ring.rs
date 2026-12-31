@@ -523,7 +523,7 @@ impl TmaSchedulePlan {
         if self.uses_tma {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_tma_dst", "%r_tmac0", "%r_tmac1", "%r_tmac2", "%r_tmac3"],
+                &["%r_tma_dst", "%r_tmac0", "%r_tmac1", "%r_tmac2", "%r_tmac3", "%r_tmarow"],
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
         }
@@ -691,53 +691,37 @@ fn emit_tma_atoms(
     mode: TmaCopyMode<'_>,
     tma_reg: &str,
 ) {
-    if vp.row_wise {
-        let row_bytes = vp.num_atoms * vp.atom_bytes;
-        let row_coord_idx = if vp.rank == 4 { 2usize } else { 1usize };
-        let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
-        for row in 0..vp.outer_rows {
-            let r_expr = if row == 0 {
-                row_reg.to_owned()
+    let row_iters = if vp.row_wise { vp.outer_rows } else { 1 };
+    let row_bytes = vp.num_atoms * vp.atom_bytes;
+    let atom_stride = if vp.row_wise { vp.atom_bytes } else { vp.outer_rows * vp.atom_bytes };
+    let row_coord_idx = if vp.rank == 4 { 2usize } else { 1usize };
+    let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
+    for row in 0..row_iters {
+        let r_expr = if row == 0 {
+            row_reg.to_owned()
+        } else {
+            b.push(format!("add.u32 %r_tmarow, {row_reg}, {row};"));
+            "%r_tmarow".to_owned()
+        };
+        for atom in 0..vp.num_atoms {
+            let smem_off = row * row_bytes + atom * atom_stride;
+            let smem_expr = if smem_off == 0 {
+                "%r_tma_dst".to_owned()
             } else {
-                b.push(format!("add.u32 %r_row, {row_reg}, {row};"));
-                "%r_row".to_owned()
+                format!("%r_tma_dst + {smem_off}")
             };
-            for atom in 0..vp.num_atoms {
-                let smem_off = row * row_bytes + atom * vp.atom_bytes;
-                let smem_expr = if smem_off == 0 {
-                    "%r_tma_dst".to_owned()
-                } else {
-                    format!("%r_tma_dst + {smem_off}")
-                };
-                let c0_expr = if atom == 0 {
-                    "%r_tmac0".to_owned()
-                } else {
-                    b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
-                    "%r_tmp".to_owned()
-                };
-                let mut coords: [&str; 4] = [c0_expr.as_str(), "%r_tmac1", "%r_tmac2", "%r_tmac3"];
+            let c0_expr = if atom == 0 {
+                "%r_tmac0".to_owned()
+            } else {
+                b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
+                "%r_tmp".to_owned()
+            };
+            let mut coords: [&str; 4] = [c0_expr.as_str(), "%r_tmac1", "%r_tmac2", "%r_tmac3"];
+            if vp.row_wise {
                 coords[row_coord_idx] = r_expr.as_str();
-                emit_tma_copy(b, vp.rank, mode, &smem_expr, tma_reg, &coords[..usize::from(vp.rank)]);
             }
+            emit_tma_copy(b, vp.rank, mode, &smem_expr, tma_reg, &coords[..usize::from(vp.rank)]);
         }
-        return;
-    }
-    let atom_tile_bytes = vp.outer_rows * vp.atom_bytes;
-    for atom in 0..vp.num_atoms {
-        let smem_off = atom * atom_tile_bytes;
-        let smem_expr = if smem_off == 0 {
-            "%r_tma_dst".to_owned()
-        } else {
-            format!("%r_tma_dst + {smem_off}")
-        };
-        let c0_expr = if atom == 0 {
-            "%r_tmac0".to_owned()
-        } else {
-            b.push(format!("add.u32 %r_tmp, %r_tmac0, {};", atom * vp.atom_elems));
-            "%r_tmp".to_owned()
-        };
-        let coords: [&str; 4] = [c0_expr.as_str(), "%r_tmac1", "%r_tmac2", "%r_tmac3"];
-        emit_tma_copy(b, vp.rank, mode, &smem_expr, tma_reg, &coords[..usize::from(vp.rank)]);
     }
 }
 
@@ -831,18 +815,23 @@ pub(super) fn emit_tma_ring_load(
     } else {
         TmaClusterMode::Local
     };
+    let skip_mc = (!paired && multicast_mask != 0).then(|| format!("L_TMA_MC_SKIP_{op_idx}"));
+    if let Some(ref lbl) = skip_mc {
+        // Elect strictly ONE CTA per multicast recipient set so `complete_tx` is never duplicated.
+        let issuer_rank = multicast_mask.trailing_zeros();
+        body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+        body.push(format!("setp.ne.u32 %p_tma, %r_tmp, {issuer_rank};"));
+        body.push(format!("@%p_tma bra {lbl};"));
+    }
     emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
         if paired {
             b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
-        } else if multicast_mask != 0 {
-            // Elect strictly ONE CTA per multicast recipient set so `complete_tx` is never duplicated.
-            let issuer_rank = multicast_mask.trailing_zeros();
-            b.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
-            b.push(format!("setp.ne.u32 %p_tma, %r_tmp, {issuer_rank};"));
-            b.push(format!("@%p_tma bra {done};"));
         }
         emit_tma_atoms(b, vp, TmaCopyMode::Load { bar: "%r_bar", cluster }, tma_reg);
     });
+    if let Some(lbl) = skip_mc {
+        body.push(format!("{lbl}:"));
+    }
     Ok(())
 }
 
