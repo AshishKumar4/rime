@@ -3720,7 +3720,9 @@ where
             || (!matches!(req.epilogue, GemmEpilogue::Plain) && phase_b_add.is_none())
             || (req.accumulate && phase_b_add.is_none());
         let n_chunks = ep_tile_n / chunk;
-        if !needs_elem_ops && n_chunks >= 2 && chunk <= max_dbuf_chunk {
+        // Unrolled 2-bank double-buffered TMEM drain requires at least one full epilogue tile
+        // width (`req.n >= ep_tile_n`) so trailing chunks are not dead OOB blocks on narrow `N`.
+        if !needs_elem_ops && n_chunks >= 2 && chunk <= max_dbuf_chunk && req.n >= ep_tile_n {
             emit_tcgen05_dbuf_drain(
                 body,
                 ep_tile_n,
@@ -8132,7 +8134,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         }
     } else {
         emit_turn_full(&mut body);
-        if !needs_elem && n_chunks >= 2 && chunk <= 32 {
+        if !needs_elem && n_chunks >= 2 && chunk <= 32 && spec.req.k >= tile_n {
             drain_regs = drain_regs.max(chunk * 2);
             emit_tcgen05_dbuf_drain(
                 &mut body,

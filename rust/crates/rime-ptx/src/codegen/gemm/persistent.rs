@@ -3305,6 +3305,15 @@ fn build_stage4_mma_sync(
     let ring_refills = ring_steps_opt.is_none_or(|kt| kt > eff_ring_stages);
     let total_cp_vecs = cp_n_vecs_a.saturating_add(cp_n_vecs_b);
     let total_x4_steps = k_subtiles.saturating_mul(n_atoms / 2);
+    // Interleaved steady `cp.async` holds copy addresses and temporaries live across the HMMA
+    // fragment loop; require the full peak register footprint to fit without spilling at 255 regs.
+    let interleave_live_regs = n_acc_regs
+        .saturating_add(m_atoms.saturating_mul(4))
+        .saturating_add(4)
+        .saturating_add(swz_hoist_regs)
+        .saturating_add(cp_hoist_regs)
+        .saturating_add(total_cp_vecs.saturating_mul(2))
+        .saturating_add(56);
     let interleave_cp = hoist_cp_async
         && use_x4_loop
         && !is_block_scaled_in
@@ -3314,7 +3323,7 @@ fn build_stage4_mma_sync(
         && ring_refills
         && total_cp_vecs > 0
         && total_x4_steps > 0
-        && swz_hoist_regs.saturating_add(cp_hoist_regs.saturating_add(4)) <= hoist_reg_budget;
+        && interleave_live_regs <= max_regs_per_thread;
     let emit_cp_fast_setup = |body: &mut Vec<String>, k_step: &str, psbase: &str, da_reg: &str, db_reg: &str| {
         body.push(format!("mul.lo.u32 %r_koff, {k_step}, {row_bytes};"));
         body.push("add.u32 %r_lc, %r_koff, %r_cp_lc0;".into());
@@ -3837,8 +3846,8 @@ fn build_stage4_mma_sync(
             stage_stride,
             ("%r_kt", ring_steps_opt),
             "DM",
-            |body, _pk, psbase, _pbar, itag| {
-                let k_step = resolve_k_step(body, "%r_pk");
+            |body, pk, psbase, _pbar, itag| {
+                let k_step = resolve_k_step(body, pk);
                 // Dual-path aligned 16B `cp.async.cg` / naturally aligned scalar fallback (arbitrary K!).
                 if hoist_cp_async {
                     emit_cp_hoisted_stage(body, k_step, psbase, "%r_dst", itag);

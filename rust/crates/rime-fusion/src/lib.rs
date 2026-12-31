@@ -38,15 +38,12 @@ pub(crate) fn dram_bytes_per_sec(facts: NvidiaTargetFacts) -> f64 {
         .unwrap_or(1.5e12)
 }
 
-/// Returns the catalog per-kernel launch overhead (seconds) for `facts.target_sm`:
-/// prefers measured `launch_seconds`, falling back to `step_seconds` (never `kernel_step_seconds`,
-/// which is an intra-kernel scheduler tick rather than a separate kernel launch).
+/// Returns the catalog per-kernel launch overhead (seconds) for `facts.target_sm` from the
+/// shared `rime-ptx::codegen::cost::extra_kernel_launch_seconds` source of truth so eliminating
+/// a standalone kernel launch is priced on the same clock as split-K finish/zero-fill launches.
 pub(crate) fn kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
-    target_for_sm(facts.target_sm)
-        .ok()
-        .and_then(|spec| spec.launch_seconds().or_else(|| spec.step_seconds()))
-        .filter(|&s| s.is_finite() && s > 0.0)
-        .unwrap_or(0.0)
+    let s = rime_ptx::codegen::cost::extra_kernel_launch_seconds(facts);
+    if s.is_finite() && s > 0.0 { s } else { 0.0 }
 }
 
 /// Estimates time saved (seconds) by eliminating `saved_bytes` of DRAM traffic and

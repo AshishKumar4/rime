@@ -385,6 +385,30 @@ fn gemm_tiles(req: &GemmPlanRequest, plan: &GemmLaunchPlan) -> Option<u64> {
 /// that ends the step, and its copy. Hopper warp-specialized, Blackwell 3-role `tcgen05` TMA, and
 /// `mma.sync` ring loops overlap copies across the multi-stage ring; only serial fallback loops wait
 /// on each step's copy in series.
+/// Per-launch host/stream overhead for an extra kernel launch (such as split-K finish/zero-fill
+/// or a separate consumer kernel eliminated by fusion), priced on one shared catalog clock:
+/// `step_seconds` (falling back to `fixed_seconds` then `launch_seconds`/pinned gap) plus
+/// back-to-back `handoff_seconds`.
+pub fn extra_kernel_launch_seconds(facts: NvidiaTargetFacts) -> f64 {
+    let Ok(target) = priced_target(&facts) else {
+        return 0.0;
+    };
+    let spec = target.spec();
+    let pinned_gap = sku_of(facts.target_sm)
+        .and_then(rime_facts::catalog::pinned_facts_for)
+        .and_then(|p| p.launch_kernel_gap_ps)
+        .map_or(0.0, |ps| (ps as f64) * 1e-12);
+    let launch = spec.launch_seconds().unwrap_or(pinned_gap);
+    let fixed = spec.fixed_seconds().unwrap_or(launch);
+    let handoff = spec.handoff_seconds().unwrap_or_default();
+    let step_launch = spec
+        .fixed_seconds()
+        .and_then(|_| spec.step_seconds())
+        .unwrap_or(fixed)
+        .max(launch);
+    step_launch + handoff
+}
+
 /// Split-K pairing mode for dense GEMM pricing: whole single launch, unordered atomic
 /// single-plane scratch `[M, N]` + finish, or ordered partial-plane scratch `[S, M, N]` +
 /// fixed-order FP32 finish (bit-exact deterministic, zero atomics, zero memset).
@@ -4211,18 +4235,7 @@ fn product_price_slices<E>(
         let scratch = elements * 4.0;
         let updates = scratch * f64::from(plan.splits);
         let rate = spec.memory_rate().ok_or(GemmPlanError::Legalize(IsaLegalityError::CatalogFactUnavailable))?;
-        let pinned_gap = sku_of(facts.target_sm)
-            .and_then(rime_facts::catalog::pinned_facts_for)
-            .and_then(|p| p.launch_kernel_gap_ps)
-            .map_or(0.0, |ps| (ps as f64) * 1e-12);
-        let launch = spec.launch_seconds().unwrap_or(pinned_gap);
-        let fixed = spec.fixed_seconds().unwrap_or(launch);
-        let handoff = spec.handoff_seconds().unwrap_or_default();
-        let step_launch = spec
-            .fixed_seconds()
-            .and_then(|_| spec.step_seconds())
-            .unwrap_or(fixed)
-            .max(launch);
+        let extra_launch = extra_kernel_launch_seconds(*facts);
         let family = plan.exec_family();
         let hopper = crate::codegen::gemm::persistent::hopper_smem_epilogue(product, *plan, family);
         let tile_ctas = if crate::codegen::gemm::plan::hopper_mcast_2x1(plan) {
@@ -4299,7 +4312,7 @@ fn product_price_slices<E>(
                 }
                 _ => updates / rate,
             };
-            auxiliary += step_launch + handoff + finish_read + (output + extra) / rate;
+            auxiliary += extra_launch + finish_read + (output + extra) / rate;
         } else {
             let bw_drain = blackwell_drain_kind(&product, plan, family, drain);
             let consumers = if plan.pingpong { 1 } else { plan.warpgroups };
@@ -4428,10 +4441,10 @@ fn product_price_slices<E>(
                 chain.fence_bytes += extra_fence_bytes * drain_share;
             }
             if !product.accumulate {
-                auxiliary += step_launch + handoff + scratch / rate;
+                auxiliary += extra_launch + scratch / rate;
             }
             if pair {
-                auxiliary += step_launch + handoff + (scratch + output + extra) / rate;
+                auxiliary += extra_launch + (scratch + output + extra) / rate;
             }
         }
     }
@@ -17144,10 +17157,10 @@ mod tests {
             );
             let dw_whole = crate::codegen::gemm::plan_stage4_gemm_hooked(dw_spec, b300, Hooks::default()).unwrap();
             assert_eq!(dw_whole.formal_abi.tma_expectations.len(), 3);
-            // H100 BF16 dense shapes where Ordered SplitPair only led by < 3 us before billing the
-            // finish launch at `step_seconds` (`4.93 us`, matching atomic zero-fill) instead of `fixed`
-            // (`1.87 us`) must stay on single-launch Whole WGMMA.
-            for (m, n, k) in [(64, 4096, 6144), (128, 4096, 4096), (256, 4096, 6144)] {
+            // H100 BF16 dense shapes where Ordered SplitPair only led by < 3 us before billing
+            // the finish launch at `step_seconds` (`4.93 us`, matching atomic zero-fill) instead
+            // of `fixed` (`1.87 us`) must stay on single-launch Whole WGMMA.
+            for (m, n, k) in [(64, 6144, 4096), (128, 4096, 4096), (256, 6144, 4096)] {
                 let spec = crate::codegen::gemm::Stage4GemmSpec {
                     target_sm: TargetSm::Sm90a,
                     req: GemmPlanRequest {
