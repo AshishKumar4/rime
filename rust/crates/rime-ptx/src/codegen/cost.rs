@@ -412,6 +412,8 @@ pub(crate) struct DrainMode {
     pub(crate) has_input_scales: bool,
     pub(crate) blocks_was_a_vec16: bool,
     pub(crate) b_tiled_scales: bool,
+    pub(crate) side_f32_count: u8,
+    pub(crate) side_f16_count: u8,
 }
 
 impl DrainMode {
@@ -425,6 +427,11 @@ impl DrainMode {
         pair: PairMode,
     ) -> Self {
         let whole = !pair.is_pair();
+        let (side_f32_count, side_f16_count) = if whole && !scales.has_input_scales() {
+            crate::codegen::gemm::ring::blackwell_hooked_2d_side_counts(hooks.epilogue)
+        } else {
+            (0, 0)
+        };
         Self {
             elem_ops: whole && (scales.has_b_column_scales || hooks.epilogue.is_some()),
             pair,
@@ -434,6 +441,8 @@ impl DrainMode {
             blocks_was_a_vec16: whole
                 && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
             b_tiled_scales: false,
+            side_f32_count,
+            side_f16_count,
         }
     }
 
@@ -446,6 +455,8 @@ impl DrainMode {
             scratch: self.is_pair(),
             elem_ops: self.elem_ops,
             inline_stores: self.inline_stores,
+            side_f32_count: self.side_f32_count,
+            side_f16_count: self.side_f16_count,
         }
     }
 }

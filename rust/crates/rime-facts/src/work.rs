@@ -2702,8 +2702,8 @@ mod tests {
         for (fam, cell) in cal_native.family_cells() {
             assert_eq!(cal_both.family_cells().get(fam), Some(cell));
         }
-        for (pair, cell) in cal_native.pair_cells() {
-            assert_eq!(cal_both.pair_cells().get(pair), Some(cell));
+        for ((sku, fam), cell) in cal_native.pair_cells_iter() {
+            assert_eq!(cal_both.pair_cell(sku, fam), Some(cell));
         }
         assert_eq!(
             cal_both.predict(1e-4, Some("h100"), Some("gemm")).unwrap(),

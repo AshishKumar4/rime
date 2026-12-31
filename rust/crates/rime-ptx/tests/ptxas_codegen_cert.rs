@@ -872,7 +872,7 @@ ptxas: &Path, version: Version) -> Report {
                 AttentionSurface {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
-                    gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 0.5f32.to_bits(), keeps_ungated: true }),
+                    gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 0.5f32.to_bits(), keeps_ungated: true, dtype: ReductionIoDType::Bf16 }),
                     query_prologue: Some(QueryPrologue {
                         norm_eps: Some(1e-6f32.to_bits()),
                         rope: Some(Rope { rotary_dim: hd / 2, interleaved: false, trailing: true, rows: true }),
@@ -886,7 +886,7 @@ ptxas: &Path, version: Version) -> Report {
                 "gated_head",
                 AttentionSurface {
                     heads: 8,
-                    gate: Some(Gate { act: GateAct::Softplus2, per_head: true, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                    gate: Some(Gate { act: GateAct::Softplus2, per_head: true, scale: 1.0f32.to_bits(), keeps_ungated: false, dtype: ReductionIoDType::Bf16 }),
                     query_prologue: Some(QueryPrologue {
                         norm_eps: None,
                         rope: Some(Rope { rotary_dim: hd, interleaved: true, trailing: false, rows: false }),
@@ -1450,7 +1450,7 @@ ptxas: &Path, version: Version) -> Report {
                 AttentionSurface {
                     layout: AttentionLayout::Bshd,
                     heads: 8,
-                    gate: Some(Gate { act: GateAct::Silu, per_head: false, scale: 0.75f32.to_bits(), keeps_ungated: false }),
+                    gate: Some(Gate { act: GateAct::Silu, per_head: false, scale: 0.75f32.to_bits(), keeps_ungated: false, dtype: ReductionIoDType::Bf16 }),
                     dq_only: true,
                     delta: true,
                     ..AttentionSurface::default()
@@ -1460,7 +1460,7 @@ ptxas: &Path, version: Version) -> Report {
                 "delta_gated_head",
                 AttentionSurface {
                     heads: 8,
-                    gate: Some(Gate { act: GateAct::Softplus, per_head: true, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                    gate: Some(Gate { act: GateAct::Softplus, per_head: true, scale: 1.0f32.to_bits(), keeps_ungated: false, dtype: ReductionIoDType::Bf16 }),
                     dq_only: true,
                     delta: true,
                     ..AttentionSurface::default()
@@ -1656,7 +1656,7 @@ ptxas: &Path, version: Version) -> Report {
                     surface: AttentionSurface {
                         layout: AttentionLayout::Bshd,
                         heads: 16,
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head, scale: 1.0f32.to_bits(), keeps_ungated: false }),
+                        gate: Some(Gate { act: GateAct::Sigmoid, per_head, scale: 1.0f32.to_bits(), keeps_ungated: false, dtype: ReductionIoDType::Bf16 }),
                         delta: true,
                         delta_products: false,
                         dq_only: true,
@@ -1678,31 +1678,22 @@ ptxas: &Path, version: Version) -> Report {
             if sm == TargetSm::Sm90a {
                 // Certify Hopper `128x64 st=2` and `128x32 st=3` `D=256` ping-pong forward across surface variants (0 B spill).
                 let base_128 = AttentionSurface { layout: AttentionLayout::Bshd, heads: 8, ..AttentionSurface::default() };
+                let packed_128 = AttentionSurface {
+                    spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
+                    gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true, dtype: ReductionIoDType::Bf16 }),
+                    query_prologue: Some(QueryPrologue {
+                        norm_eps: Some(1e-6f32.to_bits()),
+                        rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
+                        rope_first: false,
+                        keeps: true,
+                    }),
+                    ..base_128
+                };
                 for (tag, bkv, st, softcap, surface) in [
                     ("128x64_st2_plain", 64u32, 2u32, false, base_128),
                     ("128x32_st3_plain", 32, 3, false, base_128),
-                    ("128x64_st2_packed", 64, 2, false, AttentionSurface {
-                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
-                        query_prologue: Some(QueryPrologue {
-                            norm_eps: Some(1e-6f32.to_bits()),
-                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
-                            rope_first: false,
-                            keeps: true,
-                        }),
-                        ..base_128
-                    }),
-                    ("128x32_st3_packed", 32, 3, false, AttentionSurface {
-                        spans: Some(KeySpans { runs: 1, ids: true, bits: false }),
-                        gate: Some(Gate { act: GateAct::Sigmoid, per_head: false, scale: 1.0f32.to_bits(), keeps_ungated: true }),
-                        query_prologue: Some(QueryPrologue {
-                            norm_eps: Some(1e-6f32.to_bits()),
-                            rope: Some(Rope { rotary_dim: 64, interleaved: false, trailing: false, rows: false }),
-                            rope_first: false,
-                            keeps: true,
-                        }),
-                        ..base_128
-                    }),
+                    ("128x64_st2_packed", 64, 2, false, packed_128),
+                    ("128x32_st3_packed", 32, 3, false, packed_128),
                     ("128x64_st2_acc", 64, 2, false, AttentionSurface { accurate: true, ..base_128 }),
                     ("128x64_st2_cap", 64, 2, true, base_128),
                     ("128x64_st2_drop", 64, 2, false, AttentionSurface { dropout: Some(Dropout::of_rate(0.1, true, false)), ..base_128 }),
@@ -5913,13 +5904,34 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
             keeps_probabilities: false, staged_key_bytes: 0, values_in_key: false, makes: GRADIENTS_MADE,
             split_grads: false,
         };
+        let f32_gate = Gate {
+            act: GateAct::Sigmoid,
+            per_head: false,
+            scale: 1.0f32.to_bits(),
+            keeps_ungated: false,
+            dtype: ReductionIoDType::F32,
+        };
         let d_direct = rime_ptx::codegen::attention::decode::emit_flash_decode_direct_ptx_with_options(
             FlashDecodeSpec { target_sm: sm, io_dtype: ReductionIoDType::Bf16, req: dec_req, kv_head_major_pages: true, has_spans: true },
-            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: true, band_bias: Some(bf16_band) },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: true, band_bias: Some(bf16_band), gate: Some(f32_gate) },
             facts,
         )
         .unwrap();
-        check_clean_cubin(&format!("decode_direct_bf16_band_qsnk_{sm:?}"), &d_direct, sm, &d_direct.module.kernels[0].name, ptxas, &scratch, &mut report);
+        check_clean_cubin(&format!("decode_direct_bf16_band_qsnk_f32gate_{sm:?}"), &d_direct, sm, &d_direct.module.kernels[0].name, ptxas, &scratch, &mut report);
+        let d_merge = emit_decode_merge_ptx(DecodeMergeSpec {
+            target_sm: sm,
+            io_dtype: ReductionIoDType::Bf16,
+            splits: 8,
+            value_dim: 128,
+            heads: 24,
+            sinks: Some(Sinks::Query),
+            carried: None,
+            gate: Some(f32_gate),
+            accurate: false,
+            uses_pdl: true,
+        })
+        .unwrap();
+        check_clean_cubin(&format!("decode_merge_bf16_f32gate_{sm:?}"), &d_merge, sm, &d_merge.module.kernels[0].name, ptxas, &scratch, &mut report);
         let d_split = rime_ptx::codegen::attention::decode::emit_flash_decode_split_kv_ptx_with_options(
             FlashDecodeSpec {
                 target_sm: sm,
@@ -5928,7 +5940,7 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
                 kv_head_major_pages: true,
                 has_spans: true,
             },
-            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: false, band_bias: Some(bf16_band) },
+            rime_ptx::codegen::attention::decode::FlashDecodeOptions { query_sinks: false, band_bias: Some(bf16_band), gate: None },
             facts,
         )
         .unwrap();
@@ -5940,14 +5952,14 @@ fn certify_decode(ptxas: &Path, version: Version) -> Report {
             mask: AttentionMask::Full, softcap: false, gqa_ratio: 3, swizzle: SwizzleMode::B128,
             surface: AttentionSurface {
                 layout: AttentionLayout::Bshd, heads: 24, spans: Some(KeySpans { runs: 1, ids: false, bits: false }),
-                sinks: Some(Sinks::Query), bias: Some(bf16_band.into_bias()),
+                sinks: Some(Sinks::Query), bias: Some(bf16_band.into_bias()), gate: Some(f32_gate),
                 cache: Some(KeyCache { pages: Some(Pages { size: 64, head_major: true }), sources: false, partials: false, codes: None }),
                 ..AttentionSurface::default()
             },
             kv_splits: 1, packed_heads: 3,
         })
         .unwrap();
-        check_clean_cubin(&format!("attn_fwd_bf16_band_{sm:?}"), &bf16_band_fwd, sm, &bf16_band_fwd.module.kernels[0].name, ptxas, &scratch, &mut report);
+        check_clean_cubin(&format!("attn_fwd_bf16_band_f32gate_{sm:?}"), &bf16_band_fwd, sm, &bf16_band_fwd.module.kernels[0].name, ptxas, &scratch, &mut report);
     }
     // QSA's selection packed as bits (row 20095), bare and with each query's own run and the documents' ids.
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm120a] {
@@ -6491,6 +6503,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                  gated: true,
                  step_exponents: true,
                  ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_kda",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 query_tape: true,
+                 tapes_only: true,
+                 req: RecurrencePlanRequest { decay: DecayKind::PerKeyDim, key_dim: 128, value_dim: 128, ..tabled(ChunkOutput, false).req },
+                 ..tabled(ChunkOutput, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_per_head",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 tapes_only: true,
+                 ..tabled(ChunkOutput, false)
              })),
             ("rec_s4_chunk_bwd_wy_key_whole_gated_se",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {

@@ -24,6 +24,7 @@ mod index;
 mod math;
 mod param;
 mod sort;
+mod tiled;
 mod transpose;
 mod write;
 
@@ -32,6 +33,7 @@ use rime_facts::TargetSm;
 pub use index::Index;
 pub use param::{parameterize_loops, parameterize_phases};
 pub use sort::{Pass, Sort, passes, passes_for};
+pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loops};
 
 use crate::codegen::abi::{
     AliasRule, CUDA_MAX_GRID_X, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, GridDimRule, ScalarParamRule,

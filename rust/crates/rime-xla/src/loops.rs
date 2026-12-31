@@ -3,8 +3,9 @@
 
 use rime_ptx::codegen::certify::EmitError;
 pub use rime_ptx::codegen::loops::{
-    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, MOST_BUFFERS, Node, Part, Pass, Phases, Sort, Store, Ty,
-    Unary, has_binary, has_reduction, has_unary, parameterize_loops, parameterize_phases,
+    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, LoopsTiledLowerer, MOST_BUFFERS, Node, Part, Pass, Phases,
+    Sort, Store, Ty, Unary, has_binary, has_reduction, has_unary, loops_to_tiled_program, parameterize_loops,
+    parameterize_phases, tiled_program_to_loops,
 };
 use rime_ptx::codegen::ir::GeneratedKernel;
 use rime_ptx::codegen::legalize::NvidiaTargetFacts;
@@ -35,6 +36,15 @@ impl LoopTarget {
     pub fn parallelism(&self) -> Parallelism { self.parallel }
 
     pub fn loops(&self, loops: &Loops) -> Result<EmittedKernel, XlaError> {
+        // Lower eligible Stage 6 tile-loops cleanly through verified `TiledProgram` (`9e7aa6c50`),
+        // emitting vectorized `FoldCache`/block-cooperative PTX via `LoopsTiledLowerer`.
+        if let Some(tiled) = loops_to_tiled_program(loops, &self.facts)
+            .map_err(|why| XlaError::Verification(format!("Stage 6 TiledProgram lift failed: {why}")))?
+            && let Some(kernel) = LoopsTiledLowerer::emit_planned_tiled(&tiled, self.facts, self.parallel)
+                .transpose()
+        {
+            return emitted(kernel, &loops.inputs, &loops.outputs);
+        }
         emitted(rime_ptx::codegen::loops::emit_planned(loops, self.facts, self.parallel), &loops.inputs, &loops.outputs)
     }
 

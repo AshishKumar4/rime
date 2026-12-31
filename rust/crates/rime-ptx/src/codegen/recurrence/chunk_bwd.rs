@@ -110,6 +110,10 @@ pub struct ChunkRecurrenceBwdSpec {
     /// Emit pre-scaled queries `Q * 2^g_q` (masked to the chunk's first document) from
     /// `ChunkFwdO`, or consume them in `ChunkBwdDqDh` alongside `score_tape` and `key_tape`.
     pub query_tape: bool,
+    /// Emit only the score/query tapes (`p_scores`, optional `p_qg`) from `ChunkFwdO`, omitting
+    /// `p_v_new`, `p_h_chunks`, `p_out`, both readout contractions, and value-stripe grid splits.
+    /// Used when rematerializing tapes for backward without recomputing an unused readout.
+    pub tapes_only: bool,
     /// Whether the output's launch weighs each token's own write (`F32 [Hv, Dk]` after the decays, `p_own`;
     /// RWKV6's bonus `u`): its scores' diagonal `S[i, i] = sum_d Q[i, d] own[d] K[i, d]`, undecayed, the place a
     /// readout before the update leaves empty, so `o_i = q_i^T S_{i-1} + (q_i^T diag(own) k_i) v_i`; none
@@ -428,6 +432,7 @@ impl ChunkRecurrenceBwdSpec {
             score_tape: false,
             key_tape: false,
             query_tape: false,
+            tapes_only: false,
             own: false,
             step_decay: false,
             step_exponents: false,
@@ -540,6 +545,13 @@ impl ChunkRecurrenceBwdSpec {
                     RecurrenceKernelKind::ChunkBwdDqDh => self.score_tape && self.key_tape,
                     _ => false,
                 }))
+            && (!self.tapes_only || (matches!(self.req.kind, RecurrenceKernelKind::ChunkOutput)
+                && self.score_tape
+                && !self.wide
+                && !self.own
+                && !self.token_tape
+                && !self.gated
+                && self.req.requested_value_block == 0))
             && (!self.token_tape || matches!(self.req.kind,
                 RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkOutput
                     | RecurrenceKernelKind::ChunkBwdDqDh | RecurrenceKernelKind::ChunkBwdWyKey))
