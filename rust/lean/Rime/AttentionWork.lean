@@ -14,16 +14,19 @@ import Mathlib.Tactic
 The theorems:
 
 - `scores_le_tiled`, `tiled_le`, `forward_macs_gap`, `plan_forward_macs`: full-mask forward coverage and MAC gap;
-- `causal_scores_ge_triangle`, `causal_le`, `plan_causal_forward_macs`: causal forward covers every lower-triangle
-  score and bounds its MACs against `NV.Bounds.Specs.attention` (both tensor-core MACs and MUFU `EX2`);
-- `backward_one_pass_macs_gap`, `backward_two_pass_vs_one_pass`, `plan_backward_macs`: 1-pass (5 contractions:
-  `S, dP, dV, dK, dQ`) vs 2-pass (`BackwardDq` + `Tcgen05PairedKeys64`, 7 contractions) MAC bounds and exact `7/5`
-  recomputation ratio beside NV's floor;
-- `causal_bwd_ge_triangle`, `causal_bwd_le`, `causal_bwd_eq_fwd_square`: KV-stationary causal backward covers every
-  lower-triangle score, satisfies the dual tile bound, and matches forward exactly on aligned square tiles;
-- `band_wave_floor`, `band_cta_wave_floor`, `band_partition_exact_sum`, `remapBand_bounds`, `unmapBand_bounds`,
-  `unmapBand_remapBand`, `remapBand_unmapBand`: exact wave-floor optimality, balance, and bijection of the branchless
-  L2-bounded causal band remap (`surface::balanced_l2_band_partition` / `emit_causal_tile_outer_remap_banded`);
+- `causal_fwd_covers_pair`, `causal_scores_ge_triangle`, `causal_le`, `plan_causal_forward_macs`: causal forward
+  covers every lower-triangle pair `k ≤ q < seq`, bounds its total scores and MACs against `NV.Bounds.Specs.attention`
+  (tensor-core MACs and MUFU `EX2`);
+- `backwardWidth`, `backwardMacs`, `backward_macs_gap`, `backward_two_pass_vs_one_pass`, `plan_backward_macs`:
+  parameterized backward MACs matching `cost.rs` (`split_ctas`, `split_grads`, `makes_kv`, `makes_dq`) beside NV's
+  floor, including the 5-contraction unsplit baseline (`3d + 2dv`), `split_grads` (`3d + 4dv`), and 2-pass
+  (`BackwardDq` + `Tcgen05PairedKeys64`) exact `7/5` unsplit ratio;
+- `causal_bwd_covers_pair`, `causal_bwd_ge_triangle`, `causal_bwd_le`, `causal_bwd_eq_fwd_square`: KV-stationary causal
+  backward covers every lower-triangle pair `k ≤ q < seq`, bounds its total scores, and matches forward on square tiles;
+- `band_wave_floor`, `band_cta_wave_floor`, `band_partition_exact_sum`, `remapBandCpk_bounds`, `unmapBandCpk_bounds`,
+  `unmapBandCpk_remapBandCpk`, `remapBandCpk_unmapBandCpk`: exact wave-floor optimality, balance, and bijection of the
+  branchless L2-bounded causal band remap (`surface::balanced_l2_band_partition` / `emit_causal_tile_outer_remap_banded`,
+  including `cpk ≥ 1`, clipped final band, and `reverse_x`);
 - `attention_schedule_gap`: direct composition of `Rime.Optimality.kernel_gap` with `NV.Bounds.Specs.attention`.
 
 They count what the tiles multiply, not what an emitted kernel issues (a cut tile's masked scores are multiplied too).
@@ -302,7 +305,35 @@ private theorem sum_range_sub_eq (n : ℕ) :
     rw [hshift, ih]
     omega
 
-/-- **A causal forward covers every lower-triangle score** (`seq · (seq + 1) / 2` per head). -/
+private theorem div_lt_of_lt_mul_right {m n d : ℕ} (h : m < n * d) : m / d < n := by
+  have hdm := Nat.div_add_mod' m d
+  by_contra hge
+  have hle : n ≤ m / d := Nat.le_of_not_lt hge
+  have hmul : n * d ≤ m / d * d := Nat.mul_le_mul_right d hle
+  omega
+
+/-- **Pointwise causal forward coverage**: every causal pair `k ≤ q < seq` lies in a walked query tile
+`i = q / bq < tiles seq bq` and a walked key tile `k / bkv < causalKeyTiles seq bq bkv (q / bq)`. -/
+theorem causal_fwd_covers_pair {seq bq bkv q k : ℕ} (hbq : 0 < bq) (hbkv : 0 < bkv)
+    (hkq : k ≤ q) (hq : q < seq) :
+    q / bq < tiles seq bq ∧ k / bkv < causalKeyTiles seq bq bkv (q / bq) := by
+  have hq_tile : q / bq < tiles seq bq :=
+    div_lt_of_lt_mul_right (lt_of_lt_of_le hq (le_tiles_mul seq bq hbq))
+  have hq_lt_top : q < (q / bq + 1) * bq := by
+    have hdm := Nat.div_add_mod' q bq
+    have hmod := Nat.mod_lt q hbq
+    rw [Nat.add_mul, Nat.one_mul]
+    omega
+  have hk_lt_min : k < min seq ((q / bq + 1) * bq) := by
+    rcases le_total seq ((q / bq + 1) * bq) with hle | hle
+    · rw [min_eq_left hle]; omega
+    · rw [min_eq_right hle]; omega
+  have hk_tile : k / bkv < causalKeyTiles seq bq bkv (q / bq) := by
+    unfold causalKeyTiles
+    exact div_lt_of_lt_mul_right (lt_of_lt_of_le hk_lt_min (le_tiles_mul _ bkv hbkv))
+  exact ⟨hq_tile, hk_tile⟩
+
+/-- **A causal forward covers at least the lower-triangle cardinality** (`seq · (seq + 1) / 2` per head). -/
 theorem causal_scores_ge_triangle (heads seq bq bkv : ℕ) (hbq : 0 < bq) (hbkv : 0 < bkv) :
     heads * (seq * (seq + 1) / 2) ≤ causalScores heads seq bq bkv := by
   unfold causalScores
@@ -312,7 +343,9 @@ theorem causal_scores_ge_triangle (heads seq bq bkv : ℕ) (hbq : 0 < bq) (hbkv 
   have htri : seq * (seq + 1) / 2 = ∑ q ∈ Finset.range seq, (q + 1) := by
     have h2 := two_mul_sum_range_succ seq
     omega
-  rw [htri, ← hmin, ← sum_ico_min_range (fun q => q + 1) seq bq (tiles seq bq)]
+  have hpart := sum_ico_min_range (fun q => q + 1) seq bq (tiles seq bq)
+  rw [hmin] at hpart
+  rw [htri, ← hpart]
   have hstep :
       ∑ i ∈ Finset.range (tiles seq bq),
           ∑ q ∈ Finset.Ico (min seq (i * bq)) (min seq ((i + 1) * bq)), (q + 1) ≤
@@ -334,7 +367,7 @@ theorem causal_scores_ge_triangle (heads seq bq bkv : ℕ) (hbq : 0 < bq) (hbkv 
         have htop : min seq ((i + 1) * bq) ≤ (i + 1) * bq := min_le_right _ _
         omega
     have hkeys : min seq ((i + 1) * bq) ≤ bkv * causalKeyTiles seq bq bkv i := by
-      rw [Nat.mul_comm]
+      rw [Nat.mul_comm bkv]
       exact le_tiles_mul (min seq ((i + 1) * bq)) bkv hbkv
     exact hcard.trans (Nat.mul_le_mul hwidth hkeys)
   calc ∑ i ∈ Finset.range (tiles seq bq),
@@ -405,61 +438,87 @@ theorem plan_causal_forward_macs (req : codegen.attention.plan.AttentionPlanRequ
   · rw [hheads, hq]
     exact causal_forward_macs_le a.heads a.seq p.block_q.val p.block_kv.val _ _ _ _
 
-/-- Multiply-adds of a 1-pass attention backward (`S`, `dP`, `dV`, `dK`, `dQ`: `3·d + 2·dv` per score). -/
-def backwardOnePassMacs (heads sq skv bq bkv dcols dvcols : ℕ) : ℕ :=
-  tiledScores heads sq skv bq bkv * (3 * dcols + 2 * dvcols)
+/-- Contraction width per backward score matching `cost.rs`: `splitCtas` copies of `S` (`dcols`),
+`dP` (`dvcols`, doubled when `splitGrads`), optional `dK + dV` (`dcols + (2 if splitGrads else 1) · dvcols`),
+and optional `dQ` (`dcols`). Unsplit 1-pass `(1, false, true, true)` gives `3·dcols + 2·dvcols`;
+split-grads 1-pass `(1, true, true, true)` gives `3·dcols + 4·dvcols`; 2-pass `BackwardDq` `(1, false, false, true)`
+gives `2·dcols + dvcols`; 2-pass `Tcgen05PairedKeys64` `(1, false, true, false)` gives `2·dcols + 2·dvcols`. -/
+def backwardWidth (splitCtas : ℕ) (splitGrads makesKv makesDq : Bool) (dcols dvcols : ℕ) : ℕ :=
+  splitCtas * dcols +
+    dvcols * (if splitGrads then 2 else 1) +
+    (if makesKv then dcols + dvcols * (if splitGrads then 2 else 1) else 0) +
+    (if makesDq then dcols else 0)
 
-/-- Multiply-adds of a 2-pass attention backward (`BackwardDq`: `S, dP, dQ`; `Tcgen05PairedKeys64`/`dKV`:
+/-- Multiply-adds of one backward pass across all tiles (`cost.rs` contraction accounting). -/
+def backwardMacs (heads sq skv bq bkv dcols dvcols splitCtas : ℕ) (splitGrads makesKv makesDq : Bool) : ℕ :=
+  tiledScores heads sq skv bq bkv * backwardWidth splitCtas splitGrads makesKv makesDq dcols dvcols
+
+/-- Multiply-adds of the 5-contraction unsplit 1-pass baseline (`S, dP, dV, dK, dQ`: `3·d + 2·dv`). -/
+def backwardOnePassMacs (heads sq skv bq bkv dcols dvcols : ℕ) : ℕ :=
+  backwardMacs heads sq skv bq bkv dcols dvcols 1 false true true
+
+/-- Multiply-adds of an unsplit 2-pass backward (`BackwardDq`: `S, dP, dQ`; `Tcgen05PairedKeys64`/`dKV`:
 `S, dP, dV, dK`), trading `+2` recomputed contractions (`S, dP`) for zero `dQ` global atomics. -/
 def backwardTwoPassMacs (heads sq skv bq1 bkv1 bq2 bkv2 dcols dvcols : ℕ) : ℕ :=
-  tiledScores heads sq skv bq1 bkv1 * (2 * dcols + dvcols) +
-    tiledScores heads sq skv bq2 bkv2 * (2 * dcols + 2 * dvcols)
+  backwardMacs heads sq skv bq1 bkv1 dcols dvcols 1 false false true +
+    backwardMacs heads sq skv bq2 bkv2 dcols dvcols 1 false true false
 
-/-- **1-pass backward MACs beside NV's forward floor**: ratio `((Sq+bq-1)/Sq)·((Skv+bkv-1)/Skv)·(3d+2dv)/(2·dim)`
-(exact `5/2 = 2.5×` for unpadded `d = dv = dim`). -/
-theorem backward_one_pass_macs_gap (heads sq skv bq bkv dcols dvcols dim : ℕ) :
-    2 * dim * sq * skv * backwardOnePassMacs heads sq skv bq bkv dcols dvcols ≤
-      (sq + bq - 1) * (skv + bkv - 1) * (3 * dcols + 2 * dvcols) * (2 * (heads * (sq * skv)) * dim) := by
-  unfold backwardOnePassMacs
+/-- **Parameterized backward MACs beside NV's forward floor**: ratio
+`((Sq+bq-1)/Sq)·((Skv+bkv-1)/Skv)·backwardWidth/(2·dim)` (`5/2` for unsplit 1-pass, `7/2` for `split_grads` 1-pass). -/
+theorem backward_macs_gap (heads sq skv bq bkv dcols dvcols splitCtas : ℕ)
+    (splitGrads makesKv makesDq : Bool) (dim : ℕ) :
+    2 * dim * sq * skv * backwardMacs heads sq skv bq bkv dcols dvcols splitCtas splitGrads makesKv makesDq ≤
+      (sq + bq - 1) * (skv + bkv - 1) * backwardWidth splitCtas splitGrads makesKv makesDq dcols dvcols *
+        (2 * (heads * (sq * skv)) * dim) := by
+  unfold backwardMacs
   have h := tiled_le heads sq skv bq bkv
-  calc 2 * dim * sq * skv * (tiledScores heads sq skv bq bkv * (3 * dcols + 2 * dvcols))
-      = tiledScores heads sq skv bq bkv * (2 * dim * sq * skv * (3 * dcols + 2 * dvcols)) := by ring
-    _ ≤ heads * (sq + bq - 1) * (skv + bkv - 1) * (2 * dim * sq * skv * (3 * dcols + 2 * dvcols)) :=
+  calc 2 * dim * sq * skv * (tiledScores heads sq skv bq bkv * backwardWidth splitCtas splitGrads makesKv makesDq dcols dvcols)
+      = tiledScores heads sq skv bq bkv * (2 * dim * sq * skv * backwardWidth splitCtas splitGrads makesKv makesDq dcols dvcols) := by ring
+    _ ≤ heads * (sq + bq - 1) * (skv + bkv - 1) * (2 * dim * sq * skv * backwardWidth splitCtas splitGrads makesKv makesDq dcols dvcols) :=
         Nat.mul_le_mul_right _ h
-    _ = (sq + bq - 1) * (skv + bkv - 1) * (3 * dcols + 2 * dvcols) * (2 * (heads * (sq * skv)) * dim) := by
+    _ = (sq + bq - 1) * (skv + bkv - 1) * backwardWidth splitCtas splitGrads makesKv makesDq dcols dvcols * (2 * (heads * (sq * skv)) * dim) := by
         ring
 
-/-- **Exact 2-pass vs 1-pass MAC ratio** (`7 / 5 = 1.4×` when both passes match tiles and `dcols = dvcols`). -/
+/-- **Exact unsplit 2-pass vs 1-pass MAC ratio** (`7 / 5 = 1.4×` when both passes match tiles and `dcols = dvcols`). -/
 theorem backward_two_pass_vs_one_pass (heads sq skv bq bkv d : ℕ) :
     5 * backwardTwoPassMacs heads sq skv bq bkv bq bkv d d =
       7 * backwardOnePassMacs heads sq skv bq bkv d d := by
-  unfold backwardTwoPassMacs backwardOnePassMacs
+  unfold backwardTwoPassMacs backwardOnePassMacs backwardMacs backwardWidth
+  simp only [Bool.false_eq_true, ↓reduceIte]
   ring
 
-/-- **Backward plan MAC certification against `NV.Bounds.Specs.attention`** (`req.kind = .PrefillBackward`). -/
+/-- **Parameterized backward plan MAC certification against `NV.Bounds.Specs.attention`** (`req.kind = .PrefillBackward`),
+deriving `makesKv = req.makes.key_grads` and `makesDq = req.makes.query_grads && (!req.makes.key_grads || req.makes.adds_query_grads)`
+directly from `req.makes` and `req.split_grads` (matching `cost.rs`). -/
 theorem plan_backward_macs (req : codegen.attention.plan.AttentionPlanRequest)
     (facts : codegen.legalize.NvidiaTargetFacts) (p : codegen.attention.plan.AttentionLaunchPlan)
     (hplan : codegen.attention.plan.derive_attention_plan req facts = ok (.Ok p))
     (_hkind : req.kind = .PrefillBackward) (_hmask : req.mask = .Full)
+    (splitCtas : ℕ)
     (np : NV.Core.Params) (a : NV.Bounds.Specs.Attn) (hcausal : a.causal = false)
     (hheads : req.batch.val * req.num_q_heads.val = a.heads) (hq : req.seq_q.val = a.seq)
     (hkv : req.seq_kv.val = a.seq) (_hd : req.head_dim.val = a.dim) (_hv : req.value_dim.val = a.dim) :
+    let makesKv := req.makes.key_grads
+    let makesDq := req.makes.query_grads && (!req.makes.key_grads || req.makes.adds_query_grads)
     0 < p.block_q.val ∧ 0 < p.block_kv.val ∧
       (∃ scope reason,
         (NV.Bounds.Part.macs np a.name a.tensor a.tensorField).term (2 * (a.heads * (a.seq * a.seq)) * a.dim)
           scope reason ∈ (NV.Bounds.Specs.attention np a).terms) ∧
       2 * a.dim * a.seq * a.seq *
-          backwardOnePassMacs (req.batch.val * req.num_q_heads.val) req.seq_q.val req.seq_kv.val
-            p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val ≤
+          backwardMacs (req.batch.val * req.num_q_heads.val) req.seq_q.val req.seq_kv.val
+            p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val splitCtas req.split_grads makesKv makesDq ≤
         (a.seq + p.block_q.val - 1) * (a.seq + p.block_kv.val - 1) *
-          (3 * p.head_dim.val + 2 * p.value_dim.val) * (2 * (a.heads * (a.seq * a.seq)) * a.dim) := by
+          backwardWidth splitCtas req.split_grads makesKv makesDq p.head_dim.val p.value_dim.val *
+          (2 * (a.heads * (a.seq * a.seq)) * a.dim) := by
   have hs := Rime.Ptx.derive_attention_plan_sound req facts
   rw [hplan, WP.spec_ok] at hs
   obtain ⟨_, _, _, hok⟩ := hs
   obtain ⟨_, _, _, _, _, hbq, hbkv, _⟩ := hok
+  dsimp only
   refine ⟨hbq, hbkv, specs_attention_macs np a hcausal, ?_⟩
   rw [hheads, hq, hkv]
-  exact backward_one_pass_macs_gap a.heads a.seq a.seq p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val a.dim
+  exact backward_macs_gap a.heads a.seq a.seq p.block_q.val p.block_kv.val p.head_dim.val p.value_dim.val
+    splitCtas req.split_grads _ _ a.dim
 
 /-- Query tiles walked by key tile `j` in KV-stationary causal backward (`cost::prefill_query_tiles`). -/
 def causalQueryTiles (seq bq bkv j : ℕ) : ℕ := tiles seq bq - (j * bkv) / bq
@@ -468,7 +527,20 @@ def causalQueryTiles (seq bq bkv j : ℕ) : ℕ := tiles seq bq - (j * bkv) / bq
 def causalBwdScores (heads seq bq bkv : ℕ) : ℕ :=
   heads * (bq * bkv * ∑ j ∈ Finset.range (tiles seq bkv), causalQueryTiles seq bq bkv j)
 
-/-- **KV-stationary causal backward covers every lower-triangle score** (`seq · (seq + 1) / 2` per head). -/
+/-- **Pointwise KV-stationary causal backward coverage**: for every causal pair `k ≤ q < seq`, key tile
+`j = k / bkv < tiles seq bkv` walks a query-tile suffix `[(j * bkv) / bq .. tiles seq bq)` of length
+`causalQueryTiles seq bq bkv j` that contains `q / bq`. -/
+theorem causal_bwd_covers_pair {seq bq bkv q k : ℕ} (hbq : 0 < bq) (hbkv : 0 < bkv)
+    (hkq : k ≤ q) (hq : q < seq) :
+    k / bkv < tiles seq bkv ∧ (k / bkv * bkv) / bq ≤ q / bq ∧ q / bq < tiles seq bq := by
+  have hk_tile : k / bkv < tiles seq bkv :=
+    div_lt_of_lt_mul_right (lt_of_lt_of_le (by omega) (le_tiles_mul seq bkv hbkv))
+  have hq_tile : q / bq < tiles seq bq :=
+    div_lt_of_lt_mul_right (lt_of_lt_of_le hq (le_tiles_mul seq bq hbq))
+  have hle : k / bkv * bkv ≤ q := (Nat.div_mul_le_self k bkv).trans hkq
+  exact ⟨hk_tile, Nat.div_le_div_right hle, hq_tile⟩
+
+/-- **KV-stationary causal backward covers at least the lower-triangle cardinality** (`seq · (seq + 1) / 2`). -/
 theorem causal_bwd_ge_triangle (heads seq bq bkv : ℕ) (hbq : 0 < bq) (hbkv : 0 < bkv) :
     heads * (seq * (seq + 1) / 2) ≤ causalBwdScores heads seq bq bkv := by
   unfold causalBwdScores
@@ -479,7 +551,9 @@ theorem causal_bwd_ge_triangle (heads seq bq bkv : ℕ) (hbq : 0 < bq) (hbkv : 0
     rw [sum_range_sub_eq]
     have h2 := two_mul_sum_range_succ seq
     omega
-  rw [htri, ← hmin, ← sum_ico_min_range (fun k => seq - k) seq bkv (tiles seq bkv)]
+  have hpart := sum_ico_min_range (fun k => seq - k) seq bkv (tiles seq bkv)
+  rw [hmin] at hpart
+  rw [htri, ← hpart]
   have hstep :
       ∑ j ∈ Finset.range (tiles seq bkv),
           ∑ k ∈ Finset.Ico (min seq (j * bkv)) (min seq ((j + 1) * bkv)), (seq - k) ≤
@@ -575,13 +649,6 @@ private theorem pack_div {a b d : ℕ} (hb : b < d) : (a * d + b) / d = a := by
 private theorem pack_mod {a b d : ℕ} (hb : b < d) : (a * d + b) % d = b := by
   rw [Nat.mul_comm a d, Nat.mul_add_mod, Nat.mod_eq_of_lt hb]
 
-private theorem div_lt_of_lt_mul_right {m n d : ℕ} (h : m < n * d) : m / d < n := by
-  have hdm := Nat.div_add_mod' m d
-  by_contra hge
-  have hle : n ≤ m / d := Nat.le_of_not_lt hge
-  have hmul : n * d ≤ m / d * d := Nat.mul_le_mul_right d hle
-  omega
-
 /-- Exact tile count on aligned multiples: `tiles (n * b) b = n` for `b > 0`. -/
 theorem tiles_mul_exact (n b : ℕ) (hb : 0 < b) : tiles (n * b) b = n := by
   unfold tiles
@@ -648,199 +715,389 @@ theorem band_partition_exact_sum (kvGroups B : ℕ) (hB : 0 < B) :
   rw [Nat.mul_add, Nat.mul_one, hsub]
   omega
 
-/-- Forward CTA-to-`(tile, copy)` map emitted by `surface::emit_causal_tile_outer_remap_banded`. -/
-def remapBand (T kvGroups B lin : ℕ) : ℕ × ℕ :=
+/-- Forward CTA-to-`(tile, copy)` map matching `surface::emit_causal_tile_outer_remap_banded`
+(arbitrary `cpk ≥ 1`, clipped final band `actualW = min (totalCopies - bandStart) bandW`, and `reverseX`). -/
+def remapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin : ℕ) : ℕ × ℕ :=
+  let kvGroups := tiles totalCopies cpk
   let q := kvGroups / B
   let rem := kvGroups % B
-  let hiW := q + 1
-  let hiCtas := rem * hiW * T
-  if lin < hiCtas then
-    let band := lin / (hiW * T)
-    let remIn := lin % (hiW * T)
-    (remIn / hiW, band * hiW + remIn % hiW)
-  else
-    let adj := lin - hiCtas
-    let band := adj / (q * T)
-    let remIn := adj % (q * T)
-    (remIn / q, rem * hiW + band * q + remIn % q)
-
-/-- Inverse `(tile, copy)`-to-CTA map for `remapBand`. -/
-def unmapBand (T kvGroups B tile copy : ℕ) : ℕ :=
-  let q := kvGroups / B
-  let rem := kvGroups % B
-  let hiW := q + 1
+  let hiW := (q + 1) * cpk
+  let loW := q * cpk
   let hiCopies := rem * hiW
+  let hiCtas := hiCopies * T
+  let (bandStart, bandW, remIn) :=
+    if lin < hiCtas then
+      let band := lin / (hiW * T)
+      (band * hiW, hiW, lin % (hiW * T))
+    else
+      let adj := lin - hiCtas
+      let band := adj / (loW * T)
+      (hiCopies + band * loW, loW, adj % (loW * T))
+  let actualW := min (totalCopies - bandStart) bandW
+  let rawTile := remIn / actualW
+  let copy := bandStart + remIn % actualW
+  let tile := if reverseX then T - 1 - rawTile else rawTile
+  (tile, copy)
+
+/-- Inverse `(tile, copy)`-to-CTA map for `remapBandCpk`. -/
+def unmapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile copy : ℕ) : ℕ :=
+  let kvGroups := tiles totalCopies cpk
+  let q := kvGroups / B
+  let rem := kvGroups % B
+  let hiW := (q + 1) * cpk
+  let loW := q * cpk
+  let hiCopies := rem * hiW
+  let rawTile := if reverseX then T - 1 - tile else tile
   if copy < hiCopies then
     let band := copy / hiW
     let localCopy := copy % hiW
-    band * (hiW * T) + tile * hiW + localCopy
+    band * (hiW * T) + rawTile * hiW + localCopy
   else
     let adjCopy := copy - hiCopies
-    let band := adjCopy / q
-    let localCopy := adjCopy % q
-    rem * hiW * T + band * (q * T) + tile * q + localCopy
+    let band := adjCopy / loW
+    let bandStart := hiCopies + band * loW
+    let actualW := min (totalCopies - bandStart) loW
+    let localCopy := adjCopy % loW
+    hiCopies * T + band * (loW * T) + rawTile * actualW + localCopy
 
-/-- Every CTA index `lin < kvGroups * T` maps into valid `(tile < T, copy < kvGroups)`. -/
-theorem remapBand_bounds (T kvGroups B lin : ℕ)
-    (hT : 0 < T) (hB : 0 < B) (hB_le : B ≤ kvGroups) (hlin : lin < kvGroups * T) :
-    (remapBand T kvGroups B lin).1 < T ∧ (remapBand T kvGroups B lin).2 < kvGroups := by
-  unfold remapBand
-  dsimp only
-  set q := kvGroups / B
-  set rem := kvGroups % B
-  set hiW := q + 1
+private theorem hi_copies_lt_total {totalCopies cpk B : ℕ}
+    (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk) (htot : 0 < totalCopies) :
+    tiles totalCopies cpk % B * ((tiles totalCopies cpk / B + 1) * cpk) < totalCopies := by
+  set G := tiles totalCopies cpk
+  set q := G / B
+  set rem := G % B
   have hq : 0 < q := Nat.div_pos hB_le hB
-  have hhiW : 0 < hiW := by omega
-  have hsum : rem * hiW + (B - rem) * q = kvGroups := band_partition_exact_sum kvGroups B hB
+  have hrem_lt : rem < B := Nat.mod_lt G hB
+  have hsum : rem * (q + 1) + (B - rem) * q = G := band_partition_exact_sum G B hB
+  have hlo_pos : 1 ≤ (B - rem) * q := Nat.mul_pos (by omega) hq
+  have hhi_le : rem * (q + 1) + 1 ≤ G := by omega
+  have hub : G * cpk ≤ totalCopies + cpk - 1 := tiles_mul_le totalCopies cpk
+  have hmul : (rem * (q + 1) + 1) * cpk ≤ G * cpk := Nat.mul_le_mul_right cpk hhi_le
+  have hrew : rem * ((q + 1) * cpk) + cpk = (rem * (q + 1) + 1) * cpk := by ring
+  omega
+
+private theorem rev_lt {T raw : ℕ} (reverseX : Bool) (h : raw < T) :
+    (if reverseX then T - 1 - raw else raw) < T := by
+  cases reverseX <;> simp <;> omega
+
+private theorem rev_invol {T x : ℕ} (reverseX : Bool) (h : x < T) :
+    (if reverseX then T - 1 - (if reverseX then T - 1 - x else x) else (if reverseX then T - 1 - x else x)) = x := by
+  cases reverseX <;> simp <;> omega
+
+/-- Every CTA index `lin < totalCopies * T` maps into valid `(tile < T, copy < totalCopies)`. -/
+theorem remapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin : ℕ)
+    (hT : 0 < T) (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
+    (hlin : lin < totalCopies * T) :
+    (remapBandCpk T totalCopies cpk B reverseX lin).1 < T ∧
+      (remapBandCpk T totalCopies cpk B reverseX lin).2 < totalCopies := by
+  have htot : 0 < totalCopies := by
+    by_contra h0
+    have : totalCopies = 0 := by omega
+    subst this
+    simp at hlin
+  unfold remapBandCpk
+  dsimp only
+  set G := tiles totalCopies cpk
+  set q := G / B
+  set rem := G % B
+  set hiW := (q + 1) * cpk
+  set loW := q * cpk
+  have hq : 0 < q := Nat.div_pos hB_le hB
+  have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
+  have hloW : 0 < loW := Nat.mul_pos hq hcpk
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
   split_ifs with hlt
   · dsimp only
     have hhiT : 0 < hiW * T := Nat.mul_pos hhiW hT
     have hband : lin / (hiW * T) < rem :=
       div_lt_of_lt_mul_right (by simpa [Nat.mul_assoc] using hlt)
+    have hstart_add : lin / (hiW * T) * hiW + hiW ≤ rem * hiW := by
+      have h1 : (lin / (hiW * T) + 1) * hiW ≤ rem * hiW := Nat.mul_le_mul_right hiW hband
+      rw [Nat.add_mul, Nat.one_mul] at h1
+      exact h1
+    have hact : min (totalCopies - lin / (hiW * T) * hiW) hiW = hiW := min_eq_right (by omega)
+    rw [hact]
     have hremIn : lin % (hiW * T) < hiW * T := Nat.mod_lt lin hhiT
-    have htile : lin % (hiW * T) / hiW < T :=
-      div_lt_of_lt_mul_right (by rwa [Nat.mul_comm] at hremIn)
+    have hraw : lin % (hiW * T) / hiW < T :=
+      div_lt_of_lt_mul_right (by rw [Nat.mul_comm T]; exact hremIn)
     have hloc : lin % (hiW * T) % hiW < hiW := Nat.mod_lt _ hhiW
-    have hcopy_hi : lin / (hiW * T) * hiW + lin % (hiW * T) % hiW < rem * hiW := pack_lt hband hloc
-    exact ⟨htile, by omega⟩
+    exact ⟨rev_lt reverseX hraw, by omega⟩
   · dsimp only
-    have hqT : 0 < q * T := Nat.mul_pos hq hT
-    have htot : rem * hiW * T + (B - rem) * (q * T) = kvGroups * T := by
-      have := congrArg (· * T) hsum
-      simpa [Nat.add_mul, Nat.mul_assoc] using this
-    have hadj : lin - rem * hiW * T < (B - rem) * (q * T) := by omega
-    have hband : (lin - rem * hiW * T) / (q * T) < B - rem := div_lt_of_lt_mul_right hadj
-    have hremIn : (lin - rem * hiW * T) % (q * T) < q * T := Nat.mod_lt _ hqT
-    have htile : (lin - rem * hiW * T) % (q * T) / q < T :=
-      div_lt_of_lt_mul_right (by rwa [Nat.mul_comm] at hremIn)
-    have hloc : (lin - rem * hiW * T) % (q * T) % q < q := Nat.mod_lt _ hq
-    have hcopy_lo : (lin - rem * hiW * T) / (q * T) * q + (lin - rem * hiW * T) % (q * T) % q < (B - rem) * q :=
-      pack_lt hband hloc
-    exact ⟨htile, by omega⟩
+    have hloT : 0 < loW * T := Nat.mul_pos hloW hT
+    set adj := lin - rem * hiW * T
+    set band := adj / (loW * T)
+    set remIn := adj % (loW * T)
+    set bandStart := rem * hiW + band * loW
+    set actualW := min (totalCopies - bandStart) loW
+    have hdm : band * (loW * T) + remIn = adj := Nat.div_add_mod' adj (loW * T)
+    have hlin_eq : bandStart * T + remIn = lin := by
+      have hmul : bandStart * T = rem * hiW * T + band * (loW * T) := by
+        dsimp only [bandStart]
+        ring
+      omega
+    have hstart_lt : bandStart < totalCopies := by
+      by_contra hge
+      have : totalCopies * T ≤ bandStart * T := Nat.mul_le_mul_right T (Nat.le_of_not_lt hge)
+      omega
+    have hact_pos : 0 < actualW := by
+      dsimp only [actualW]
+      rcases le_total (totalCopies - bandStart) loW with hle | hle
+      · rw [min_eq_left hle]; omega
+      · rw [min_eq_right hle]; exact hloW
+    have hrem_lo : remIn < loW * T := Nat.mod_lt adj hloT
+    have hrem_tot : remIn < (totalCopies - bandStart) * T := by
+      rw [Nat.sub_mul]
+      omega
+    have hrem_act : remIn < T * actualW := by
+      rw [Nat.mul_comm T actualW]
+      dsimp only [actualW]
+      rcases le_total (totalCopies - bandStart) loW with hle | hle
+      · rw [min_eq_left hle]; exact hrem_tot
+      · rw [min_eq_right hle]; exact hrem_lo
+    have hraw : remIn / actualW < T := div_lt_of_lt_mul_right hrem_act
+    have hloc : remIn % actualW < actualW := Nat.mod_lt remIn hact_pos
+    have hact_le : actualW ≤ totalCopies - bandStart := min_le_left _ _
+    exact ⟨rev_lt reverseX hraw, by omega⟩
 
-/-- Every valid `(tile < T, copy < kvGroups)` maps to a valid CTA index `< kvGroups * T`. -/
-theorem unmapBand_bounds (T kvGroups B tile copy : ℕ)
-    (hT : 0 < T) (hB : 0 < B) (hB_le : B ≤ kvGroups) (htile : tile < T) (hcopy : copy < kvGroups) :
-    unmapBand T kvGroups B tile copy < kvGroups * T := by
-  unfold unmapBand
+/-- Every valid `(tile < T, copy < totalCopies)` maps to a valid CTA index `< totalCopies * T`. -/
+theorem unmapBandCpk_bounds (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile copy : ℕ)
+    (hT : 0 < T) (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
+    (htile : tile < T) (hcopy : copy < totalCopies) :
+    unmapBandCpk T totalCopies cpk B reverseX tile copy < totalCopies * T := by
+  have htot : 0 < totalCopies := Nat.zero_lt_of_lt hcopy
+  unfold unmapBandCpk
   dsimp only
-  set q := kvGroups / B
-  set rem := kvGroups % B
-  set hiW := q + 1
+  set G := tiles totalCopies cpk
+  set q := G / B
+  set rem := G % B
+  set hiW := (q + 1) * cpk
+  set loW := q * cpk
+  set rawTile := if reverseX then T - 1 - tile else tile
+  have hraw : rawTile < T := rev_lt reverseX htile
   have hq : 0 < q := Nat.div_pos hB_le hB
-  have hhiW : 0 < hiW := by omega
-  have hsum : rem * hiW + (B - rem) * q = kvGroups := band_partition_exact_sum kvGroups B hB
-  have htot : rem * hiW * T + (B - rem) * (q * T) = kvGroups * T := by
-    have := congrArg (· * T) hsum
-    simpa [Nat.add_mul, Nat.mul_assoc] using this
+  have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
+  have hloW : 0 < loW := Nat.mul_pos hq hcpk
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
   split_ifs with hlt
   · have hband : copy / hiW < rem := div_lt_of_lt_mul_right hlt
     have hloc : copy % hiW < hiW := Nat.mod_lt copy hhiW
-    have hinner : tile * hiW + copy % hiW < hiW * T := by
+    have hinner : rawTile * hiW + copy % hiW < hiW * T := by
       rw [Nat.mul_comm hiW T]
-      exact pack_lt htile hloc
-    have hlin : copy / hiW * (hiW * T) + (tile * hiW + copy % hiW) < rem * (hiW * T) :=
+      exact pack_lt hraw hloc
+    have hlin : copy / hiW * (hiW * T) + (rawTile * hiW + copy % hiW) < rem * (hiW * T) :=
       pack_lt hband hinner
-    have : rem * (hiW * T) = rem * hiW * T := by ring
+    have hhi_tot : rem * (hiW * T) < totalCopies * T := by
+      have : rem * (hiW * T) = rem * hiW * T := by ring
+      rw [this]
+      exact Nat.mul_lt_mul_of_pos_right hhi_lt hT
     omega
-  · have hadj : copy - rem * hiW < (B - rem) * q := by omega
-    have hband : (copy - rem * hiW) / q < B - rem := div_lt_of_lt_mul_right hadj
-    have hloc : (copy - rem * hiW) % q < q := Nat.mod_lt _ hq
-    have hinner : tile * q + (copy - rem * hiW) % q < q * T := by
-      rw [Nat.mul_comm q T]
-      exact pack_lt htile hloc
-    have hlin : (copy - rem * hiW) / q * (q * T) + (tile * q + (copy - rem * hiW) % q) < (B - rem) * (q * T) :=
-      pack_lt hband hinner
+  · set adjCopy := copy - rem * hiW
+    set band := adjCopy / loW
+    set bandStart := rem * hiW + band * loW
+    set actualW := min (totalCopies - bandStart) loW
+    have hdm : band * loW + adjCopy % loW = adjCopy := Nat.div_add_mod' adjCopy loW
+    have hloc_lo : adjCopy % loW < loW := Nat.mod_lt adjCopy hloW
+    have hloc_tot : adjCopy % loW < totalCopies - bandStart := by
+      dsimp only [bandStart]
+      omega
+    have hloc_act : adjCopy % loW < actualW := by
+      dsimp only [actualW]
+      rcases le_total (totalCopies - bandStart) loW with hle | hle
+      · rw [min_eq_left hle]; exact hloc_tot
+      · rw [min_eq_right hle]; exact hloc_lo
+    have hinner : rawTile * actualW + adjCopy % loW < actualW * T := by
+      rw [Nat.mul_comm actualW T]
+      exact pack_lt hraw hloc_act
+    have hact_le_tot : actualW * T ≤ (totalCopies - bandStart) * T :=
+      Nat.mul_le_mul_right T (min_le_left _ _)
+    have hstart_le : bandStart * T = rem * hiW * T + band * (loW * T) := by
+      dsimp only [bandStart]
+      ring
+    have hsub : (totalCopies - bandStart) * T = totalCopies * T - bandStart * T := Nat.sub_mul _ _ _
+    have hstart_lt : bandStart < totalCopies := by
+      dsimp only [bandStart]
+      omega
+    have : bandStart * T ≤ totalCopies * T := Nat.mul_le_mul_right T (Nat.le_of_lt hstart_lt)
     omega
 
-/-- Left inverse: `unmapBand (remapBand lin) = lin` (proves `remapBand` is injective: zero duplicate CTAs). -/
-theorem unmapBand_remapBand (T kvGroups B lin : ℕ)
-    (hT : 0 < T) (hB : 0 < B) (hB_le : B ≤ kvGroups) (hlin : lin < kvGroups * T) :
-    unmapBand T kvGroups B (remapBand T kvGroups B lin).1 (remapBand T kvGroups B lin).2 = lin := by
-  unfold remapBand
+/-- Left inverse: `unmapBandCpk (remapBandCpk lin) = lin` (zero duplicate CTAs for all `cpk ≥ 1`, clipped final band, `reverseX`). -/
+theorem unmapBandCpk_remapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) (lin : ℕ)
+    (hT : 0 < T) (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
+    (hlin : lin < totalCopies * T) :
+    unmapBandCpk T totalCopies cpk B reverseX
+      (remapBandCpk T totalCopies cpk B reverseX lin).1
+      (remapBandCpk T totalCopies cpk B reverseX lin).2 = lin := by
+  have htot : 0 < totalCopies := by
+    by_contra h0
+    have : totalCopies = 0 := by omega
+    subst this
+    simp at hlin
+  unfold remapBandCpk
   dsimp only
-  set q := kvGroups / B
-  set rem := kvGroups % B
-  set hiW := q + 1
+  set G := tiles totalCopies cpk
+  set q := G / B
+  set rem := G % B
+  set hiW := (q + 1) * cpk
+  set loW := q * cpk
   have hq : 0 < q := Nat.div_pos hB_le hB
-  have hhiW : 0 < hiW := by omega
-  have hsum : rem * hiW + (B - rem) * q = kvGroups := band_partition_exact_sum kvGroups B hB
+  have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
+  have hloW : 0 < loW := Nat.mul_pos hq hcpk
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
   split_ifs with hlt
   · dsimp only
-    unfold unmapBand
+    unfold unmapBandCpk
     dsimp only
-    simp only [show kvGroups / B = q from rfl, show kvGroups % B = rem from rfl, show q + 1 = hiW from rfl]
+    simp only [show tiles totalCopies cpk = G from rfl, show G / B = q from rfl, show G % B = rem from rfl,
+      show (q + 1) * cpk = hiW from rfl, show q * cpk = loW from rfl]
     have hhiT : 0 < hiW * T := Nat.mul_pos hhiW hT
     have hband : lin / (hiW * T) < rem :=
       div_lt_of_lt_mul_right (by simpa [Nat.mul_assoc] using hlt)
+    have hstart_add : lin / (hiW * T) * hiW + hiW ≤ rem * hiW := by
+      have h1 : (lin / (hiW * T) + 1) * hiW ≤ rem * hiW := Nat.mul_le_mul_right hiW hband
+      rw [Nat.add_mul, Nat.one_mul] at h1
+      exact h1
+    have hact : min (totalCopies - lin / (hiW * T) * hiW) hiW = hiW := min_eq_right (by omega)
+    rw [hact]
+    have hremIn : lin % (hiW * T) < hiW * T := Nat.mod_lt lin hhiT
+    have hraw : lin % (hiW * T) / hiW < T :=
+      div_lt_of_lt_mul_right (by rw [Nat.mul_comm T]; exact hremIn)
     have hloc : lin % (hiW * T) % hiW < hiW := Nat.mod_lt _ hhiW
     have hcopy_lt : lin / (hiW * T) * hiW + lin % (hiW * T) % hiW < rem * hiW := pack_lt hband hloc
-    simp only [hcopy_lt, ↓reduceIte]
+    simp only [hcopy_lt, ↓reduceIte, rev_invol reverseX hraw]
     rw [pack_div hloc, pack_mod hloc]
     have h1 := Nat.div_add_mod' (lin % (hiW * T)) hiW
     have h2 := Nat.div_add_mod' lin (hiW * T)
     omega
   · dsimp only
-    unfold unmapBand
+    unfold unmapBandCpk
     dsimp only
-    simp only [show kvGroups / B = q from rfl, show kvGroups % B = rem from rfl, show q + 1 = hiW from rfl]
-    have hcopy_ge : ¬ (rem * hiW + (lin - rem * hiW * T) / (q * T) * q + (lin - rem * hiW * T) % (q * T) % q < rem * hiW) := by
+    simp only [show tiles totalCopies cpk = G from rfl, show G / B = q from rfl, show G % B = rem from rfl,
+      show (q + 1) * cpk = hiW from rfl, show q * cpk = loW from rfl]
+    have hloT : 0 < loW * T := Nat.mul_pos hloW hT
+    set adj := lin - rem * hiW * T
+    set band := adj / (loW * T)
+    set remIn := adj % (loW * T)
+    set bandStart := rem * hiW + band * loW
+    set actualW := min (totalCopies - bandStart) loW
+    have hdm : band * (loW * T) + remIn = adj := Nat.div_add_mod' adj (loW * T)
+    have hlin_eq : bandStart * T + remIn = lin := by
+      have hmul : bandStart * T = rem * hiW * T + band * (loW * T) := by
+        dsimp only [bandStart]
+        ring
       omega
-    simp only [hcopy_ge, ↓reduceIte]
-    have hsub_copy :
-        rem * hiW + (lin - rem * hiW * T) / (q * T) * q + (lin - rem * hiW * T) % (q * T) % q - rem * hiW =
-          (lin - rem * hiW * T) / (q * T) * q + (lin - rem * hiW * T) % (q * T) % q := by omega
-    rw [hsub_copy]
-    have hloc : (lin - rem * hiW * T) % (q * T) % q < q := Nat.mod_lt _ hq
-    rw [pack_div hloc, pack_mod hloc]
-    have h1 := Nat.div_add_mod' ((lin - rem * hiW * T) % (q * T)) q
-    have h2 := Nat.div_add_mod' (lin - rem * hiW * T) (q * T)
+    have hstart_lt : bandStart < totalCopies := by
+      by_contra hge
+      have : totalCopies * T ≤ bandStart * T := Nat.mul_le_mul_right T (Nat.le_of_not_lt hge)
+      omega
+    have hact_pos : 0 < actualW := by
+      dsimp only [actualW]
+      rcases le_total (totalCopies - bandStart) loW with hle | hle
+      · rw [min_eq_left hle]; omega
+      · rw [min_eq_right hle]; exact hloW
+    have hrem_lo : remIn < loW * T := Nat.mod_lt adj hloT
+    have hrem_tot : remIn < (totalCopies - bandStart) * T := by
+      rw [Nat.sub_mul]
+      omega
+    have hrem_act : remIn < T * actualW := by
+      rw [Nat.mul_comm T actualW]
+      dsimp only [actualW]
+      rcases le_total (totalCopies - bandStart) loW with hle | hle
+      · rw [min_eq_left hle]; exact hrem_tot
+      · rw [min_eq_right hle]; exact hrem_lo
+    have hraw : remIn / actualW < T := div_lt_of_lt_mul_right hrem_act
+    have hloc_act : remIn % actualW < actualW := Nat.mod_lt remIn hact_pos
+    have hloc_lo : remIn % actualW < loW := lt_of_lt_of_le hloc_act (min_le_right _ _)
+    have hcopy_ge : ¬ (bandStart + remIn % actualW < rem * hiW) := by
+      dsimp only [bandStart]
+      omega
+    simp only [hcopy_ge, ↓reduceIte, rev_invol reverseX hraw]
+    have hsub_copy : bandStart + remIn % actualW - rem * hiW = band * loW + remIn % actualW := by
+      dsimp only [bandStart]
+      omega
+    rw [hsub_copy, pack_div hloc_lo, pack_mod hloc_lo]
+    have hact_def : min (totalCopies - (rem * hiW + band * loW)) loW = actualW := rfl
+    rw [hact_def]
+    have h1 := Nat.div_add_mod' remIn actualW
+    dsimp only [adj] at hdm
     omega
 
-/-- Right inverse: `remapBand (unmapBand tile copy) = (tile, copy)` (proves `remapBand` is surjective: zero dropped tiles). -/
-theorem remapBand_unmapBand (T kvGroups B tile copy : ℕ)
-    (hT : 0 < T) (hB : 0 < B) (hB_le : B ≤ kvGroups) (htile : tile < T) (hcopy : copy < kvGroups) :
-    remapBand T kvGroups B (unmapBand T kvGroups B tile copy) = (tile, copy) := by
-  unfold unmapBand
+/-- Right inverse: `remapBandCpk (unmapBandCpk tile copy) = (tile, copy)` (zero dropped `(tile, copy)` pairs). -/
+theorem remapBandCpk_unmapBandCpk (T totalCopies cpk B : ℕ) (reverseX : Bool) (tile copy : ℕ)
+    (hT : 0 < T) (hcpk : 0 < cpk) (hB : 0 < B) (hB_le : B ≤ tiles totalCopies cpk)
+    (htile : tile < T) (hcopy : copy < totalCopies) :
+    remapBandCpk T totalCopies cpk B reverseX (unmapBandCpk T totalCopies cpk B reverseX tile copy) = (tile, copy) := by
+  have htot : 0 < totalCopies := Nat.zero_lt_of_lt hcopy
+  unfold unmapBandCpk
   dsimp only
-  set q := kvGroups / B
-  set rem := kvGroups % B
-  set hiW := q + 1
+  set G := tiles totalCopies cpk
+  set q := G / B
+  set rem := G % B
+  set hiW := (q + 1) * cpk
+  set loW := q * cpk
+  set rawTile := if reverseX then T - 1 - tile else tile
+  have hraw : rawTile < T := rev_lt reverseX htile
   have hq : 0 < q := Nat.div_pos hB_le hB
-  have hhiW : 0 < hiW := by omega
+  have hhiW : 0 < hiW := Nat.mul_pos (by omega) hcpk
+  have hloW : 0 < loW := Nat.mul_pos hq hcpk
+  have hhi_lt : rem * hiW < totalCopies := hi_copies_lt_total hcpk hB hB_le htot
   split_ifs with hlt
-  · unfold remapBand
+  · unfold remapBandCpk
     dsimp only
-    simp only [show kvGroups / B = q from rfl, show kvGroups % B = rem from rfl, show q + 1 = hiW from rfl]
+    simp only [show tiles totalCopies cpk = G from rfl, show G / B = q from rfl, show G % B = rem from rfl,
+      show (q + 1) * cpk = hiW from rfl, show q * cpk = loW from rfl]
     have hband : copy / hiW < rem := div_lt_of_lt_mul_right hlt
     have hloc : copy % hiW < hiW := Nat.mod_lt copy hhiW
-    have hinner : tile * hiW + copy % hiW < hiW * T := by
+    have hinner : rawTile * hiW + copy % hiW < hiW * T := by
       rw [Nat.mul_comm hiW T]
-      exact pack_lt htile hloc
-    have hlin_lt : copy / hiW * (hiW * T) + tile * hiW + copy % hiW < rem * hiW * T := by
+      exact pack_lt hraw hloc
+    have hlin_lt : copy / hiW * (hiW * T) + rawTile * hiW + copy % hiW < rem * hiW * T := by
       have h1 := pack_lt hband hinner
       have h2 : rem * (hiW * T) = rem * hiW * T := by ring
       omega
     simp only [hlin_lt, ↓reduceIte]
-    have hassoc : copy / hiW * (hiW * T) + tile * hiW + copy % hiW =
-        copy / hiW * (hiW * T) + (tile * hiW + copy % hiW) := by omega
-    rw [hassoc, pack_div hinner, pack_mod hinner, pack_div hloc, pack_mod hloc, Nat.div_add_mod' copy hiW]
-  · unfold remapBand
+    have hassoc : copy / hiW * (hiW * T) + rawTile * hiW + copy % hiW =
+        copy / hiW * (hiW * T) + (rawTile * hiW + copy % hiW) := by omega
+    rw [hassoc, pack_div hinner, pack_mod hinner]
+    have hstart_add : copy / hiW * hiW + hiW ≤ rem * hiW := by
+      have h1 : (copy / hiW + 1) * hiW ≤ rem * hiW := Nat.mul_le_mul_right hiW hband
+      rw [Nat.add_mul, Nat.one_mul] at h1
+      exact h1
+    have hact : min (totalCopies - copy / hiW * hiW) hiW = hiW := min_eq_right (by omega)
+    rw [hact, pack_div hloc, pack_mod hloc, Nat.div_add_mod' copy hiW]
+    exact Prod.ext (rev_invol reverseX htile) rfl
+  · unfold remapBandCpk
     dsimp only
-    simp only [show kvGroups / B = q from rfl, show kvGroups % B = rem from rfl, show q + 1 = hiW from rfl]
-    have hlin_ge : ¬ (rem * hiW * T + (copy - rem * hiW) / q * (q * T) + tile * q + (copy - rem * hiW) % q < rem * hiW * T) := by
+    simp only [show tiles totalCopies cpk = G from rfl, show G / B = q from rfl, show G % B = rem from rfl,
+      show (q + 1) * cpk = hiW from rfl, show q * cpk = loW from rfl]
+    set adjCopy := copy - rem * hiW
+    set band := adjCopy / loW
+    set bandStart := rem * hiW + band * loW
+    set actualW := min (totalCopies - bandStart) loW
+    have hdm : band * loW + adjCopy % loW = adjCopy := Nat.div_add_mod' adjCopy loW
+    have hloc_lo : adjCopy % loW < loW := Nat.mod_lt adjCopy hloW
+    have hloc_tot : adjCopy % loW < totalCopies - bandStart := by
+      dsimp only [bandStart]
+      omega
+    have hloc_act : adjCopy % loW < actualW := by
+      dsimp only [actualW]
+      rcases le_total (totalCopies - bandStart) loW with hle | hle
+      · rw [min_eq_left hle]; exact hloc_tot
+      · rw [min_eq_right hle]; exact hloc_lo
+    have hinner_act : rawTile * actualW + adjCopy % loW < actualW * T := by
+      rw [Nat.mul_comm actualW T]
+      exact pack_lt hraw hloc_act
+    have hinner_lo : rawTile * actualW + adjCopy % loW < loW * T :=
+      lt_of_lt_of_le hinner_act (Nat.mul_le_mul_right T (min_le_right _ _))
+    have hlin_ge : ¬ (rem * hiW * T + band * (loW * T) + rawTile * actualW + adjCopy % loW < rem * hiW * T) := by
       omega
     simp only [hlin_ge, ↓reduceIte]
     have hsub_lin :
-        rem * hiW * T + (copy - rem * hiW) / q * (q * T) + tile * q + (copy - rem * hiW) % q - rem * hiW * T =
-          (copy - rem * hiW) / q * (q * T) + (tile * q + (copy - rem * hiW) % q) := by omega
-    have hloc : (copy - rem * hiW) % q < q := Nat.mod_lt _ hq
-    have hinner : tile * q + (copy - rem * hiW) % q < q * T := by
-      rw [Nat.mul_comm q T]
-      exact pack_lt htile hloc
-    rw [hsub_lin, pack_div hinner, pack_mod hinner, pack_div hloc, pack_mod hloc]
-    have hdm := Nat.div_add_mod' (copy - rem * hiW) q
-    exact Prod.ext rfl (by omega)
+        rem * hiW * T + band * (loW * T) + rawTile * actualW + adjCopy % loW - rem * hiW * T =
+          band * (loW * T) + (rawTile * actualW + adjCopy % loW) := by omega
+    rw [hsub_lin, pack_div hinner_lo, pack_mod hinner_lo]
+    have hact_eq : min (totalCopies - (rem * hiW + band * loW)) loW = actualW := rfl
+    rw [hact_eq, pack_div hloc_act, pack_mod hloc_act]
+    exact Prod.ext (rev_invol reverseX htile) (by dsimp only [bandStart, adjCopy] at *; omega)
 
 /-- **Whole-schedule `NV.Bounds` attention optimality gap**: any emitted attention kernel priced at `P`
 cycles and measured within `(1 + ε) · P` runs within `(1 + ε) · (P / (NV.Bounds.Specs.attention np a).cycles)`
