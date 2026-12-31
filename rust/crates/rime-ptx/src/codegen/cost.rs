@@ -9205,8 +9205,8 @@ fn row_launch_work(
             };
             let live_regs = if cot_packed > 0 {
                 (48 + opts.cotangent_narrow_out_slots + cot_packed).min(facts.thread_registers)
-            } else if !opts.has_hooks {
-                (spec.ways * 4 + 32).min(gated_read_target_regs(spec, *facts))
+            } else if !opts.has_hooks && plan.threads_per_block <= 512 {
+                gated_read_target_regs(spec, *facts)
             } else {
                 (spec.ways * 4 + 32).min(128)
             };

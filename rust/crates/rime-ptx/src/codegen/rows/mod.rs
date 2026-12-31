@@ -11215,9 +11215,10 @@ mod tests {
         let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let sm86 = NvidiaTargetFacts::for_sm(TargetSm::Sm86).unwrap();
 
-        // 1. GatedRead 256t unhooked targets 4 CTAs/SM (64-reg ceiling, 50% occ on sm103 / 66.7% on sm86).
+        // 1. GatedRead 256t unhooked targets 4 CTAs/SM (64-reg ceiling) except Sm86 bwd+other (3 CTAs/SM, 80 regs).
         for (sm, facts) in [(TargetSm::Sm103a, sm103), (TargetSm::Sm86, sm86)] {
             for (backward, has_other) in [(false, false), (true, false), (true, true)] {
+                let want_ctas = if sm == TargetSm::Sm86 && backward && has_other { 3 } else { 4 };
                 let k = emit_gated_read_ptx_with_facts(
                     GatedReadSpec {
                         target_sm: sm,
@@ -11237,10 +11238,12 @@ mod tests {
                     facts,
                 )
                 .unwrap();
-                assert_eq!(k.module.kernels[0].directives.minnctapersm, Some(4));
+                assert_eq!(k.module.kernels[0].directives.minnctapersm, Some(want_ctas));
             }
-            // 2. MhcStreamMix (MemoryBlend S=4) 256t targets 4 CTAs/SM fwd (64 regs), 3 CTAs/SM bwd (80 regs).
-            for (backward, want_ctas) in [(false, 4u32), (true, 3u32)] {
+            // 2. MhcStreamMix (MemoryBlend S=4) 256t targets 4 CTAs/SM on datacenter fwd (64 regs),
+            //    and 3 CTAs/SM on bwd or 1536-thread SMs (80 regs).
+            for backward in [false, true] {
+                let want_ctas = if !backward && sm == TargetSm::Sm103a { 4 } else { 3 };
                 let k = emit_mhc_stream_mix_ptx_with_options(
                     MhcStreamMixSpec {
                         target_sm: sm,
