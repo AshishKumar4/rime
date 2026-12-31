@@ -92,7 +92,8 @@ theorem sumRange_tiled {V : Type} {ops : ValueOps V} (h : AddMonoidOps ops)
     | succ b ih =>
       simp only [sumRange]
       have hnot : ¬ (a + b < k) := by omega
-      rw [if_neg hnot, ih, h.add_zero]
+      simp only [hnot, ↓reduceIte]
+      rw [ih, h.add_zero]
   have hflat : ∀ n,
       sumRange ops (fun t =>
         sumRange ops (fun j => if t * tileK + j < k then term (t * tileK + j) else ops.zero) tileK) n
@@ -111,8 +112,9 @@ theorem sumRange_tiled {V : Type} {ops : ValueOps V} (h : AddMonoidOps ops)
     induction n with
     | zero => rfl
     | succ n ih =>
-      simp only [sumRange]
-      rw [ih (by omega), if_pos (by omega)]
+      have hlt : n < k := by omega
+      simp only [sumRange, hlt, ↓reduceIte]
+      rw [ih (by omega)]
   exact hmatch k (le_refl k)
 
 /-- Row reduction (`Sum` or `Max`) over a 2D row-major tensor `[rows, cols]`. -/
@@ -337,7 +339,7 @@ theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
     rfl
   | append_singleton init last ih =>
     intro hchain env
-    simp only [List.isEmpty_append, List.isEmpty_cons, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
+    simp only [List.isEmpty_append, List.isEmpty_cons, Bool.and_false, Bool.false_eq_true, ↓reduceDIte,
       List.getLast_append_singleton]
     have hlast := hchain init.length (by simp)
     simp only [List.getElem_append_right (le_refl _), Nat.sub_self, List.getElem_cons_zero] at hlast
@@ -361,7 +363,7 @@ theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
         · exact hc
         · rw [List.getElem_append_left (by omega)] at hc
           exact hc) env
-      simp only [hne, ↓reduceIte] at hih
+      simp only [hne, ↓reduceDIte] at hih
       exact hih
 
 end Rime.Semantics

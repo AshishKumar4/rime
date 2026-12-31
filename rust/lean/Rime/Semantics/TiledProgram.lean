@@ -279,13 +279,13 @@ private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (op : TiledOp 
     · have hex' : ∃ cta ∈ c :: cs, ctaOwns op cta buf idx := by
         rcases hex with ⟨cta, hmem, hown⟩
         exact ⟨cta, List.mem_cons_of_mem c hmem, hown⟩
-      rw [if_pos hex, if_pos hex']
-    · rw [if_neg hex]
+      simp only [hex, hex', ↓reduceIte]
+    · simp only [hex, ↓reduceIte]
       unfold execCta
       by_cases hc : ctaOwns op c buf idx
       · have hcb : ctaOwnsB op c buf idx = true := (ctaOwnsB_eq_true_iff op c buf idx).mpr hc
         have hex' : ∃ cta ∈ c :: cs, ctaOwns op cta buf idx := ⟨c, by simp, hc⟩
-        rw [if_pos hcb, if_pos hex']
+        simp only [hcb, hex', ↓reduceIte]
       · have hcb : ctaOwnsB op c buf idx = false := by
           cases hb : ctaOwnsB op c buf idx with
           | false => rfl
@@ -295,7 +295,7 @@ private theorem foldl_execCta_value {V : Type} (ops : ValueOps V) (op : TiledOp 
           rcases List.mem_cons.mp hmem with rfl | htail
           · exact hc hown
           · exact hex ⟨cta, htail, hown⟩
-        rw [if_neg (by simp [hcb]), if_neg hex']
+        simp only [hcb, Bool.false_eq_true, hex', ↓reduceIte]
 
 /-- Pointwise characterization of `denoteTiledProg`: `(buf, idx)` holds `ctaCompute` iff some
 logical CTA in `[0, gx) × [0, gy) × [0, gz)` owns it, regardless of `gridRemap`! -/
@@ -354,8 +354,10 @@ theorem denoteTiledProg_eval {V : Type} (ops : ValueOps V) (prog : TiledProg V)
       exact hbij
   by_cases h : ∃ lx ly lz, lx < prog.gridX ∧ ly < prog.gridY ∧ lz < prog.gridZ ∧
       ctaOwns prog.op (lx, ly, lz) buf idx
-  · rw [if_pos (hiff.mpr h), if_pos h]
-  · rw [if_neg (fun h' => h (hiff.mp h')), if_neg h]
+  · have h' := hiff.mpr h
+    simp only [h', h, ↓reduceIte]
+  · have h' := fun hm => h (hiff.mp hm)
+    simp only [h', h, ↓reduceIte]
 
 /-- **GridRemap / CTA-Order Invariance Theorem**: Replacing `prog.gridRemap` with ANY other
 `GridRemap` (`Identity`, `SwizzleGroup`, `CausalBandPartition`) produces the EXACT SAME final
