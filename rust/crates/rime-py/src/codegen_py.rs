@@ -3419,31 +3419,29 @@ fn codegen_emit_recurrence_step_ptx<'py>(
     let spec = RecurrenceStepSpec {
         target_sm: parse_target_sm(target_sm)?,
         io_dtype: io,
-        req: RecurrencePlanRequest {
-            kind: if backward {
+        req: build_recurrence_plan_request(
+            if backward {
                 RecurrenceKernelKind::RecurrentBackward
             } else {
                 RecurrenceKernelKind::RecurrentStep
             },
-            dtype: io.to_mma_dtype(),
-            decay: parse_decay_kind_str(decay)?,
+            io,
+            false,
+            decay,
             delta_rule,
             batch,
             seq_len,
             num_heads,
             key_dim,
             value_dim,
-            conv_width: 0,
             has_skip,
             has_state_in,
-            has_state_out: has_state_out.unwrap_or(!backward),
-            has_silu: false,
-            has_bias: false,
+            has_state_out.unwrap_or(!backward),
             accurate,
             uses_pdl,
-            requested_chunk_size: 0,
-            requested_value_block: 0,
-        },
+            0,
+            0,
+        )?,
         has_active,
     };
     let generated = if backward {
@@ -4438,6 +4436,49 @@ fn key_heads_of(key_heads: Option<u32>, num_heads: u32) -> PyResult<u32> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_recurrence_plan_request(
+    kind: RecurrenceKernelKind,
+    io: ReductionIoDType,
+    whole: bool,
+    decay: &str,
+    delta_rule: bool,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    key_dim: u32,
+    value_dim: u32,
+    has_skip: bool,
+    has_state_in: bool,
+    has_state_out: bool,
+    accurate: bool,
+    uses_pdl: bool,
+    requested_chunk_size: u32,
+    requested_value_block: u32,
+) -> PyResult<RecurrencePlanRequest> {
+    Ok(RecurrencePlanRequest {
+        kind,
+        dtype: if whole { MmaDType::Tf32 } else { io.to_mma_dtype() },
+        decay: parse_decay_kind_str(decay)?,
+        delta_rule,
+        batch,
+        seq_len,
+        num_heads,
+        key_dim,
+        value_dim,
+        conv_width: 0,
+        has_skip,
+        has_state_in,
+        has_state_out,
+        has_silu: false,
+        has_bias: false,
+        accurate,
+        uses_pdl,
+        requested_chunk_size,
+        requested_value_block,
+    })
+}
+
 /// Emits chunked GDN/KDA/SSD backward kernel (`stage="dq_dh"` reverse-chunk state adjoint carry,
 /// or `stage="wy_key"` parallel per-chunk `vq=128` held-sum + WY/key backward) over the layer's
 /// `[batch, seq_len, heads, dim]` operands, `num_heads` the values' and `key_heads` the keys' (each read by
@@ -4529,31 +4570,29 @@ fn codegen_emit_recurrence_chunk_bwd_ptx<'py>(
         ..ChunkRecurrenceBwdSpec::plain(
             parse_target_sm(target_sm)?,
             io,
-            RecurrencePlanRequest {
-                kind: if is_wy_key {
+            build_recurrence_plan_request(
+                if is_wy_key {
                     RecurrenceKernelKind::ChunkBwdWyKey
                 } else {
                     RecurrenceKernelKind::ChunkBwdDqDh
                 },
-                dtype: if whole { MmaDType::Tf32 } else { io.to_mma_dtype() },
-                decay: parse_decay_kind_str(decay)?,
+                io,
+                whole,
+                decay,
                 delta_rule,
                 batch,
                 seq_len,
                 num_heads,
                 key_dim,
                 value_dim,
-                conv_width: 0,
-                has_skip: false,
-                has_state_in: false,
+                false,
+                false,
                 has_state_out,
-                has_silu: false,
-                has_bias: false,
                 accurate,
                 uses_pdl,
                 requested_chunk_size,
                 requested_value_block,
-            },
+            )?,
         )
     };
     let generated = if is_wy_key {
@@ -4665,27 +4704,25 @@ fn codegen_emit_recurrence_chunk_fwd_ptx<'py>(
         ..ChunkRecurrenceBwdSpec::plain(
             parse_target_sm(target_sm)?,
             io,
-            RecurrencePlanRequest {
+            build_recurrence_plan_request(
                 kind,
-                dtype: if whole { MmaDType::Tf32 } else { io.to_mma_dtype() },
-                decay: parse_decay_kind_str(decay)?,
+                io,
+                whole,
+                decay,
                 delta_rule,
                 batch,
                 seq_len,
                 num_heads,
                 key_dim,
                 value_dim,
-                conv_width: 0,
-                has_skip: false,
+                false,
                 has_state_in,
                 has_state_out,
-                has_silu: false,
-                has_bias: false,
                 accurate,
                 uses_pdl,
                 requested_chunk_size,
                 requested_value_block,
-            },
+            )?,
         )
     };
     let generated = match stage {

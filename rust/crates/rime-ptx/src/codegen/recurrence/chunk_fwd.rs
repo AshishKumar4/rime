@@ -9064,6 +9064,26 @@ mod tests {
         };
         let c = CHUNK as usize;
         let rcp_ln2 = std::f64::consts::LOG2_E;
+        let linear_spec = |sm: TargetSm, io: ReductionIoDType, req_dtype: MmaDType, kind: RecurrenceKernelKind, t: usize, dk: usize, dv: usize, accurate: bool| {
+            let base = wu_spec(sm, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
+            let mut s = ChunkRecurrenceBwdSpec::plain(
+                sm,
+                io,
+                RecurrencePlanRequest {
+                    kind,
+                    dtype: req_dtype,
+                    delta_rule: false,
+                    batch: 1,
+                    num_heads: 1,
+                    has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
+                    has_state_out: matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh),
+                    accurate,
+                    ..base.req
+                },
+            );
+            s.requested_key_heads = 1;
+            s
+        };
 
         // 1. Steep-decay linear gated scans (`a_t ~ -20.0`, `|g_cum| ~ 1800`) across `F32` and
         //    `BF16 whole=true`, `After`/`Before`/`Apart`, dense & packed+tail (with poisoned
@@ -9156,23 +9176,7 @@ mod tests {
                 let eb = io.element_bytes() as usize;
                 let g_buf = if step_exponents { f32_bytes(&a_in) } else { f32_bytes(&g_cum) };
                 let mk = |kind: RecurrenceKernelKind, gated: bool, st: bool, sd: bool, rd: ChunkReadout| {
-                    let base = wu_spec(sm, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
-                    let mut s = ChunkRecurrenceBwdSpec::plain(
-                        sm,
-                        io,
-                        RecurrencePlanRequest {
-                            kind,
-                            dtype: req_dtype,
-                            delta_rule: false,
-                            batch: 1,
-                            num_heads: 1,
-                            has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
-                            has_state_out: matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh),
-                            accurate,
-                            ..base.req
-                        },
-                    );
-                    s.requested_key_heads = 1;
+                    let mut s = linear_spec(sm, io, req_dtype, kind, t, dk, dv, accurate);
                     s.requested_chunks = if packed { nc as u32 } else { 0 };
                     s.gated = gated;
                     s.score_tape = st;
@@ -9504,23 +9508,7 @@ mod tests {
 
             let req_dtype = if whole { MmaDType::Tf32 } else { MmaDType::Bf16 };
             let mk = |kind: RecurrenceKernelKind, gated: bool, sd: bool| {
-                let base = wu_spec(sm, DecayKind::PerHead, t as u32, dk as u32, dv as u32);
-                let mut s = ChunkRecurrenceBwdSpec::plain(
-                    sm,
-                    ReductionIoDType::Bf16,
-                    RecurrencePlanRequest {
-                        kind,
-                        dtype: req_dtype,
-                        delta_rule: false,
-                        batch: 1,
-                        num_heads: 1,
-                        has_state_in: matches!(kind, RecurrenceKernelKind::ChunkState),
-                        has_state_out: matches!(kind, RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh),
-                        accurate: false,
-                        ..base.req
-                    },
-                );
-                s.requested_key_heads = 1;
+                let mut s = linear_spec(sm, ReductionIoDType::Bf16, req_dtype, kind, t, dk, dv, false);
                 s.gated = gated;
                 s.step_decay = sd;
                 s.step_exponents = true;
@@ -9601,7 +9589,7 @@ mod tests {
             );
         }
 
-        // 5. Varying per-token/per-head `beta[b, t, h]` across grouped heads (`Hk=2, Hv=4`),
+        // 5. Varying per-token/per-head `beta[b, t, h]` across grouped heads (`B=2, Hk=1, Hv=2`),
         //    `BATCH=2`, tail length (`T=70`, 2 chunks), nonzero `h0` & `dh_final`, comparing `O`,
         //    `dQ`, `dK`, and (for `PerHead`) cumulative `dG` against an independent FP64 reference
         //    for BOTH `DecayKind::None` and ordinary `DecayKind::PerHead` (`step_decay=false`,

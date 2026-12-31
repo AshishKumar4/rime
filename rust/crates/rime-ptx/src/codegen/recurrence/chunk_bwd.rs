@@ -55,7 +55,7 @@ use crate::codegen::recurrence::heads::{
     emit_heads, emit_entry_block, emit_entry_element, emit_last_document, emit_launch_chunk, emit_load_chunk,
     emit_one_document_throughout, emit_row_address, emit_slot_block, emit_slot_element, emit_wide_index_bytes, head_state,
     leading_operand, pointer, push_chunk_table,
-    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_output, token_stride, value_head_rows,
+    scalar, slot_states, state_head_bytes, table_tag, token_operand, token_output, token_stride, token_vector, value_head_rows,
 };
 use crate::codegen::recurrence::plan::{
     CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, RecurrenceKernelKind, RecurrencePlanError,
@@ -4901,6 +4901,17 @@ fn emit_step_decay_intra(
                 body.push(format!("mul.lo.u32 %r_j, %r_j, {ranks};"));
             }
         }
+        let emit_raw_dg_scale = |body: &mut Vec<String>, col: &str, ds_val: &str, m_reg: &str| {
+            body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_in;".into());
+            emit_exp2_f32(body, "%f_dg", "%f_dg", req.accurate);
+            body.push(format!("mul.f32 %f_dg, %f_dg, {ds_val};"));
+            if spec.gated {
+                body.push(format!("mad.lo.u32 %r_gptr, {col}, 4, %r_beta_addr;"));
+                body.push(format!("ld.shared.f32 {}, [%r_gptr];", STAGE_F32[2]));
+                body.push(format!("mul.f32 %f_dg, %f_dg, {};", STAGE_F32[2]));
+            }
+            body.push(format!("mul.f32 {m_reg}, {m_reg}, %f_dg;"));
+        };
         let mask_lim = if raw_f32 && apart_ranks.is_some() { "%r_j" } else { "%r_rlim" };
         if raw_f32 && spec.step_exponents {
             // Walk groups 7..=0 to form exact zero-subtraction span sums `span(col, q(row))`,
@@ -4919,27 +4930,20 @@ fn emit_step_decay_intra(
                 for (dc, (m_reg, ds_val, span_reg)) in
                     [(&m0, "%f_qv", STAGE_F32[0]), (&m1, "%f_kv", STAGE_F32[1])].into_iter().enumerate()
                 {
-                    if dc == 0 {
+                    let col = if dc == 0 {
                         body.push(format!("setp.lt.u32 %p_in, %r_dc, {mask_lim};"));
+                        "%r_dc"
                     } else {
                         body.push("add.u32 %r_lc1, %r_dc, 1;".into());
                         body.push(format!("setp.lt.u32 %p_in, %r_lc1, {mask_lim};"));
-                    }
+                        "%r_lc1"
+                    };
                     if documents {
-                        let col = if dc == 0 { "%r_dc" } else { "%r_lc1" };
                         body.push(format!("setp.ge.u32 %p_doc, {col}, %r_dfirst;"));
                         body.push("and.pred %p_in, %p_in, %p_doc;".into());
                     }
-                    body.push(format!("selp.f32 %f_dg, {span_reg}, 0f00000000, %p_in;"));
-                    emit_exp2_f32(body, "%f_dg", "%f_dg", req.accurate);
-                    body.push(format!("mul.f32 %f_dg, %f_dg, {ds_val};"));
-                    if spec.gated {
-                        let col = if dc == 0 { "%r_dc" } else { "%r_lc1" };
-                        body.push(format!("mad.lo.u32 %r_gptr, {col}, 4, %r_beta_addr;"));
-                        body.push(format!("ld.shared.f32 {}, [%r_gptr];", STAGE_F32[2]));
-                        body.push(format!("mul.f32 %f_dg, %f_dg, {};", STAGE_F32[2]));
-                    }
-                    body.push(format!("mul.f32 {m_reg}, {m_reg}, %f_dg;"));
+                    body.push(format!("mov.f32 %f_dg, {span_reg};"));
+                    emit_raw_dg_scale(body, col, ds_val, m_reg);
                     body.push(format!("selp.f32 {m_reg}, {m_reg}, 0f00000000, %p_in;"));
                 }
             }
@@ -4971,29 +4975,21 @@ fn emit_step_decay_intra(
                 for (dc, (m_reg, ds_val, g_col)) in
                     [(&m0, "%f_qv", "%f_gj"), (&m1, "%f_kv", "%f_tmp")].into_iter().enumerate()
                 {
-                    if dc == 0 {
+                    let col = if dc == 0 {
                         body.push(format!("setp.lt.u32 %p_in, %r_dc, {mask_lim};"));
+                        "%r_dc"
                     } else {
                         body.push("add.u32 %r_lc1, %r_dc, 1;".into());
                         body.push(format!("setp.lt.u32 %p_in, %r_lc1, {mask_lim};"));
-                    }
+                        "%r_lc1"
+                    };
                     if raw_f32 {
                         if documents {
-                            let col = if dc == 0 { "%r_dc" } else { "%r_lc1" };
                             body.push(format!("setp.ge.u32 %p_doc, {col}, %r_dfirst;"));
                             body.push("and.pred %p_in, %p_in, %p_doc;".into());
                         }
                         body.push(format!("sub.f32 %f_dg, %f_gi, {g_col};"));
-                        body.push("selp.f32 %f_dg, %f_dg, 0f00000000, %p_in;".into());
-                        emit_exp2_f32(body, "%f_dg", "%f_dg", req.accurate);
-                        body.push(format!("mul.f32 %f_dg, %f_dg, {ds_val};"));
-                        if spec.gated {
-                            let col = if dc == 0 { "%r_dc" } else { "%r_lc1" };
-                            body.push(format!("mad.lo.u32 %r_gptr, {col}, 4, %r_beta_addr;"));
-                            body.push(format!("ld.shared.f32 {}, [%r_gptr];", STAGE_F32[2]));
-                            body.push(format!("mul.f32 %f_dg, %f_dg, {};", STAGE_F32[2]));
-                        }
-                        body.push(format!("mul.f32 {m_reg}, {m_reg}, %f_dg;"));
+                        emit_raw_dg_scale(body, col, ds_val, m_reg);
                     } else {
                         body.push(format!("mul.f32 {m_reg}, {m_reg}, {ds_val};"));
                     }
