@@ -1904,7 +1904,7 @@ mod tests {
             let gpu = &device.gpu;
             let mut stream = gpu.stream().map_err(failed)?;
             let world = gpu.join(&id, &[0, 1], peer.own() as usize).map_err(failed)?;
-            let src = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[peer.own() as u32 + 1, 5]).map_err(failed)?;
+            let src = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[peer.own() + 1, 5]).map_err(failed)?;
             let dst = gpu.zeros(&mut stream, BufferDType::U32, &[2]).map_err(failed)?;
             let mut step = Step::new();
             let (vs, vd) = (step.tensor(&src), step.tensor(&dst));
