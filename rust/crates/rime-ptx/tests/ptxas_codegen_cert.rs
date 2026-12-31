@@ -748,6 +748,25 @@ fn certify_specialized_gemm(ptxas: &Path, version: Version) -> Report {
                 deterministic: false,
             };
             kernels.push(("batched", emit_batched_gemm_ptx(batched).expect("batched")));
+            if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a)
+                && matches!(dtype, MmaDType::Bf16)
+                && !accumulate
+                && matches!(output_dtype, GemmOutputDType::F32)
+            {
+                let syrk_2cta = SyrkSpec { batch: Some(3328), m: 512, k: 2048, ..syrk };
+                kernels.push(("syrk_2cta_coalesced", emit_syrk_ptx(syrk_2cta).expect("syrk_2cta")));
+                let bg_2cta = BatchedGemmSpec {
+                    output_dtype: GemmOutputDType::Bf16,
+                    epilogue: GemmEpilogue::Plain,
+                    batch: 3328,
+                    m: 512,
+                    n: 2048,
+                    k: 512,
+                    b_kn: true,
+                    ..batched
+                };
+                kernels.push(("batched_2cta_128x256_bkn", emit_batched_gemm_ptx(bg_2cta).expect("bg_2cta")));
+            }
         }
         if matches!(target_sm, TargetSm::Sm100a | TargetSm::Sm103a) {
             let facts = NvidiaTargetFacts::for_sm(target_sm).expect("facts");
@@ -4707,6 +4726,36 @@ fn certify_stage4_gemm(ptxas: &Path, version: Version) -> Report {
             &scratch,
             &mut report,
         );
+        if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+            let lce_z = emit_linear_ce_fwd_ptx(LinearCeSpec {
+                target_sm: sm,
+                req: GemmPlanRequest {
+                    kind: GemmKernelKind::LinearCe,
+                    epilogue: GemmEpilogue::Plain,
+                    output_dtype: GemmOutputDType::F32,
+                    m: 2048,
+                    n: 248_320,
+                    k: 2048,
+                    persistent: false,
+                    requested_tile_n: 128,
+                    ..base_req
+                },
+                round_logits: false,
+                emit_best: true,
+                keep_oob_logsumexp: false,
+                store_logits: true,
+            })
+            .unwrap();
+            check_clean_cubin(
+                "gemm_s4_linear_ce_fwd_2cta_store_logits",
+                &lce_z,
+                sm,
+                &lce_z.module.kernels[0].name,
+                ptxas,
+                &scratch,
+                &mut report,
+            );
+        }
 
         let lce_merge = emit_linear_ce_merge_ptx(LinearCeSpec {
             target_sm: sm,
