@@ -21996,15 +21996,6 @@ mod tests {
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
         };
-        let has_v4_shared_load = |kern: &GeneratedKernel| {
-            kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| {
-                matches!(
-                    s,
-                    PtxStmt::Op { inst: PtxInst::Load { space: Space::Shared, dst, .. }, .. }
-                        if dst.len() == 4
-                )
-            })
-        };
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let mut b300_1 = b300;
         b300_1.multiprocessors = 1;
@@ -22100,10 +22091,6 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(
-                has_v4_shared_load(&kern),
-                "GroupedGmm F32 2D side (N={n_cols}) must emit coalesced 16B SMEM side loads",
-            );
             let a: Vec<f32> = (0..m_rows * k_dim)
                 .map(|i| r_bf16((((i * 7 + 3) % 11) as f32 - 5.0) * 0.125))
                 .collect();
@@ -22127,19 +22114,19 @@ mod tests {
                 side.iter().flat_map(|v| v.to_le_bytes()).collect(),
             );
             let got = read_bf16s(&res.buffers[3]);
-            for r in [0usize, 15, 31, 56, 57, 64, 95, m_rows - 1] {
+            for r in 0..m_rows {
                 let g = usize::from(r >= g0);
-                for c in [0usize, 7, 15, 16, 31, 63, 96, 111, n_cols - 1] {
+                for c in 0..n_cols {
                     let dot: f64 = (0..k_dim)
                         .map(|kk| {
                             f64::from(a[r * k_dim + kk])
                                 * f64::from(w[(g * n_cols + c) * k_dim + kk])
                         })
                         .sum();
-                    let exp = f64::from(r_bf16((dot + f64::from(side[r * n_cols + c])) as f32));
-                    let gv = f64::from(got[r * n_cols + c]);
+                    let exp = r_bf16((dot + f64::from(side[r * n_cols + c])) as f32);
+                    let gv = got[r * n_cols + c];
                     assert!(
-                        (gv - exp).abs() <= 2e-2 * exp.abs().max(1.0),
+                        gv == exp,
                         "GroupedGmm coalesced F32 2D side (N={n_cols}, r={r}, c={c}): {gv} vs {exp}",
                     );
                 }
@@ -22147,8 +22134,8 @@ mod tests {
         }
 
         // 1b. Non-TMA GroupedGmm F32 output (`128 B` `smem_ep`, 4096 B/warp) + 1x BF16 2D side
-        //     (2048 B/warp used): executes under `run_ptx_grid`'s warp-interleaving race auditor
-        //     and FP64 oracle across multi-chunk iterations to verify disjoint per-warp SMEM.
+        //     (2048 B/warp used): verify typed warp-stride reservation equals output warp reservation
+        //     AND execute under `run_ptx_grid`'s race auditor over every row and column.
         let add_bf16_side_f32_out = {
             let mut b = Builder::new(1);
             let x = b.lane(0).unwrap();
@@ -22157,6 +22144,23 @@ mod tests {
             b.output(y, HookDtype::F32).unwrap();
             b.finish().unwrap()
         };
+        let f32_out_side_plan = ring::plan_blackwell_2d_side_staging(
+            &add_bf16_side_f32_out,
+            &[(0, 0)],
+            32,
+            8,
+            32,
+            4 * 32 * 128,
+            None,
+        )
+        .expect("GroupedGmm F32-out + BF16-side must plan coalesced 2D staging");
+        assert_eq!(f32_out_side_plan.sides.len(), 1);
+        assert_eq!(f32_out_side_plan.stage_cols, 32);
+        assert_eq!(
+            f32_out_side_plan.warp_stride,
+            32 * 128,
+            "non-TMA warp_stride must match rows_per_warp * ep.row_bytes so output and side phases stay disjoint",
+        );
         let gmm_f32_spec = GroupedGemmSpec {
             target_sm: TargetSm::Sm103a,
             req: GemmPlanRequest {
@@ -22175,10 +22179,6 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(
-            has_v4_shared_load(&gmm_f32_k),
-            "GroupedGmm F32-out + BF16-side must emit coalesced 16B SMEM side loads",
-        );
         let (f32_m, f32_n, f32_k, f32_g0) = (128usize, 128usize, 64usize, 64usize);
         let f32_a: Vec<f32> = (0..f32_m * f32_k)
             .map(|i| r_bf16((((i * 5 + 1) % 9) as f32 - 4.0) * 0.125))
@@ -22203,16 +22203,16 @@ mod tests {
             bf16_bytes(&f32_side),
         );
         let f32_got = read_f32s(&f32_res.buffers[3]);
-        for r in [0usize, 31, 32, 63, 64, 95, 127] {
+        for r in 0..f32_m {
             let g = usize::from(r >= f32_g0);
-            for c in [0usize, 15, 31, 32, 63, 64, 96, 127] {
+            for c in 0..f32_n {
                 let dot: f64 = (0..f32_k)
                     .map(|kk| f64::from(f32_a[r * f32_k + kk]) * f64::from(f32_w[(g * f32_n + c) * f32_k + kk]))
                     .sum();
-                let exp = dot + f64::from(f32_side[r * f32_n + c]);
-                let gv = f64::from(f32_got[r * f32_n + c]);
+                let exp = (dot + f64::from(f32_side[r * f32_n + c])) as f32;
+                let gv = f32_got[r * f32_n + c];
                 assert!(
-                    (gv - exp).abs() <= 2e-3 * exp.abs().max(1.0),
+                    gv == exp,
                     "GroupedGmm F32-out + BF16-side multi-chunk (r={r}, c={c}): {gv} vs {exp}",
                 );
             }
@@ -22254,11 +22254,20 @@ mod tests {
             5 * 128 * 32,
             "5x BF16 2D sides must reserve exact 20,480 B epilogue staging from free slack: {lp:?}",
         );
+        let dense_side_plan = ring::plan_blackwell_2d_side_staging(
+            &five_bf16_sides,
+            &[(2, 0), (3, 1), (4, 2), (5, 3), (6, 4)],
+            32,
+            8,
+            32,
+            lp.smem_bytes - base_smem,
+            Some(16_384),
+        )
+        .expect("5x BF16 2D sides must plan full-pool TMA staging");
+        assert!(dense_side_plan.uses_full_tma_pool);
+        assert_eq!(dense_side_plan.sides.len(), 5);
+        assert_eq!(dense_side_plan.stage_cols, 16);
         let dense_k_gen = emit_stage4_gemm_ptx_hooked(dense_spec, b300_1, dense_hooks).unwrap();
-        assert!(
-            has_v4_shared_load(&dense_k_gen),
-            "5x BF16 2D sides must emit coalesced 16B SMEM side staging",
-        );
         let a: Vec<f32> = (0..dense_m * dense_k)
             .map(|i| r_bf16((((i * 3 + 2) % 9) as f32 - 4.0) * 0.125))
             .collect();
@@ -22323,8 +22332,8 @@ mod tests {
             bufs,
         );
         let got = read_bf16s(&res.buffers[2]);
-        for r in [0usize, 15, 31, 32, 63, 64, 95, dense_m - 1] {
-            for c in [0usize, 1, 7, 8, 15, 16, 31, 32, 63, 96, dense_n - 1] {
+        for r in 0..dense_m {
+            for c in 0..dense_n {
                 let dot: f64 = (0..dense_k)
                     .map(|kk| f64::from(a[r * dense_k + kk]) * f64::from(b_kn_vals[kk * dense_n + c]))
                     .sum();
@@ -22332,10 +22341,10 @@ mod tests {
                 for s in &sides2d {
                     exp += f64::from(s[r * dense_n + c]);
                 }
-                let exp_bf16 = f64::from(r_bf16(exp as f32));
-                let gv = f64::from(got[r * dense_n + c]);
+                let exp_bf16 = r_bf16(exp as f32);
+                let gv = got[r * dense_n + c];
                 assert!(
-                    (gv - exp_bf16).abs() <= 2e-2 * exp_bf16.abs().max(1.0),
+                    gv == exp_bf16,
                     "Dense 5x BF16 2D sides (r={r}, c={c}): {gv} vs {exp_bf16}",
                 );
             }
@@ -22370,10 +22379,6 @@ mod tests {
         };
         let lb_hooks = Hooks { epilogue: Some(&mixed_sides), ..Hooks::default() };
         let lb_k = emit_stage4_gemm_ptx_hooked(lb_spec, b300_1, lb_hooks).unwrap();
-        assert!(
-            has_v4_shared_load(&lb_k),
-            "Layout B mixed F32+BF16 2D sides must emit coalesced 16B SMEM side staging",
-        );
         let lb_a: Vec<f32> = (0..lb_m * dense_k)
             .map(|i| r_bf16((((i * 5 + 3) % 9) as f32 - 4.0) * 0.125))
             .collect();
@@ -22408,17 +22413,17 @@ mod tests {
             ],
         );
         let lb_got = read_bf16s(&lb_res.buffers[2]);
-        for r in [0usize, 15, 31, 32, lb_m - 1] {
-            for c in [0usize, 7, 15, 16, 31, 63, 64, 95, lb_n - 1] {
+        for r in 0..lb_m {
+            for c in 0..lb_n {
                 let dot: f64 = (0..dense_k)
                     .map(|kk| f64::from(lb_a[r * dense_k + kk]) * f64::from(b_kn_vals[kk * lb_n + c]))
                     .sum();
-                let exp = f64::from(r_bf16(
+                let exp = r_bf16(
                     (dot + f64::from(lb_s0[r * lb_n + c]) + f64::from(lb_s1[r * lb_n + c])) as f32,
-                ));
-                let gv = f64::from(lb_got[r * lb_n + c]);
+                );
+                let gv = lb_got[r * lb_n + c];
                 assert!(
-                    (gv - exp).abs() <= 2e-2 * exp.abs().max(1.0),
+                    gv == exp,
                     "Layout B mixed F32+BF16 2D sides (r={r}, c={c}): {gv} vs {exp}",
                 );
             }

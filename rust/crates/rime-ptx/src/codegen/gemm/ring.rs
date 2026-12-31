@@ -1683,7 +1683,7 @@ pub(crate) fn blackwell_2d_side_epilogue_smem(
 
 /// One 2D `Index::ELEMENT` epilogue side staged cooperatively into warp-local SMEM.
 #[derive(Clone, Copy)]
-struct StagedSide {
+pub(super) struct StagedSide {
     side: u8,
     base: u32,
     dtype: crate::codegen::hooks::Dtype,
@@ -1693,14 +1693,14 @@ struct StagedSide {
 
 /// Coalesced warp-cooperative SMEM staging plan for 2D `Index::ELEMENT` (`F32`/`Bf16`/`F16`)
 /// epilogue side operands inside Blackwell `tcgen05` Layout D epilogue warps.
-struct Blackwell2DSidePlan {
-    stage_cols: u32,
-    warp_stride: u32,
-    uses_full_tma_pool: bool,
-    sides: Vec<StagedSide>,
+pub(super) struct Blackwell2DSidePlan {
+    pub(super) stage_cols: u32,
+    pub(super) warp_stride: u32,
+    pub(super) uses_full_tma_pool: bool,
+    pub(super) sides: Vec<StagedSide>,
 }
 
-fn plan_blackwell_2d_side_staging(
+pub(super) fn plan_blackwell_2d_side_staging(
     program: &crate::codegen::hooks::Program,
     vec_sides: &[(u8, u32)],
     chunk: u32,
