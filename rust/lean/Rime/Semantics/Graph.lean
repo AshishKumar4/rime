@@ -328,7 +328,7 @@ theorem partition_milp_contraction_sound {V : Type} (ops : ValueOps V)
     (g0 : RimeGraph V) :
     ∀ (steps : List (VerifiedRewrite V ops))
       (_hchain : ∀ i (hi : i < steps.length),
-        (steps[i]'hi).before = if h0 : i = 0 then g0 else (steps[i - 1]'(by omega)).after),
+        (steps[i]'hi).before = if _h0 : i = 0 then g0 else (steps[i - 1]'(by omega)).after),
       ∀ env,
         denoteGraph ops (if h : steps.isEmpty then g0 else (steps.getLast (by simpa using h)).after) env
           = denoteGraph ops g0 env := by
