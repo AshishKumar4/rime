@@ -7572,7 +7572,7 @@ private theorem epilogue_min_ring_avail_spec
       apply WP.spec_bind hmr
       intro min_ring hmr_lb
       by_cases hgt : max_smem_bytes > min_ring
-      · rw [if_pos hgt]
+      · simp only [hgt, ↓reduceIte]
         have hsub : min_ring.val ≤ max_smem_bytes.val := Nat.le_of_lt hgt
         apply WP.spec_mono (U32.sub_spec hsub)
         intro av hav
@@ -7581,7 +7581,7 @@ private theorem epilogue_min_ring_avail_spec
         have h1024 : 1024 ≤ min_ring.val := hmr_lb.resolve_right hne
         have hmax_u32 : max_smem_bytes.val ≤ U32.max := by scalar_tac
         exact ⟨by omega, fun _ => by omega⟩
-      · rw [if_neg hgt, WP.spec_ok]
+      · simp only [hgt, ↓reduceIte, WP.spec_ok]
         exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
     · simp only [hs0, ↓reduceIte, WP.spec_ok]
       exact ⟨Nat.zero_le _, fun h => absurd h (by decide)⟩
@@ -7687,6 +7687,8 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                 intro ep41 hep41
                 simp only [WP.spec_ok]; intro _; exact ⟨by omega, by omega⟩
             rintro ⟨loaded1, ep4⟩ hfit4
+            dsimp only at hfit4
+            change (if ep4 > 0#u32 then _ else _) ⦃ _ ⦄
             by_cases he4 : ep4 > 0#u32
             · simp only [he4, ↓reduceIte, WP.spec_ok]; exact hfit4
             · simp only [he4, ↓reduceIte]
@@ -8084,30 +8086,30 @@ private theorem blackwell_shallow_2cta_target_stages_spec
           req.scale_mode = .None ∧ cluster_ctas.val = 1 ∧ req.m.val > 0 ∧ req.n.val > 0 ∧ req.k.val > 0 ∧
           (tile_m.val = 64 ∨ tile_m.val = 128) ∧ 1 ≤ tile_n.val ∧ tile_n.val ≤ 128 ∧ 1 ≤ tile_k.val ⦄ := by
     by_cases htm64 : tile_m = 64#u32
-    · rw [if_pos htm64]
+    · rw [ite_eq_left htm64]
       exact hge2_core (Or.inl (by rw [htm64]; rfl))
-    · rw [if_neg htm64]
+    · rw [ite_eq_right htm64]
       by_cases htm128 : tile_m = 128#u32
-      · rw [if_pos htm128]
+      · rw [ite_eq_left htm128]
         exact hge2_core (Or.inr (by rw [htm128]; rfl))
-      · rw [if_neg htm128, WP.spec_ok]; intro h; exact absurd h (by decide)
+      · rw [ite_eq_right htm128, WP.spec_ok]; intro h; exact absurd h (by decide)
   by_cases hkt1 : k_tiles = 1#u32
-  · rw [if_pos hkt1]
+  · rw [ite_eq_left hkt1]
     by_cases htm128 : tile_m = 128#u32
-    · rw [if_pos htm128, WP.spec_ok]
+    · rw [ite_eq_left htm128, WP.spec_ok]
       intro _; exact ⟨hkind', hfam', hsm', hcl1, hm, hn, hk, Or.inr (by rw [htm128]; rfl), htn_pos, htn_le, htk_pos⟩
-    · rw [if_neg htm128]
+    · rw [ite_eq_right htm128]
       apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
       · cases req.kind <;> simp only [WP.spec_ok]
       intro b4 _
       cases b4
-      · rw [if_neg (by decide)]; exact hge2_branch
-      · rw [if_pos rfl]
+      · rw [ite_eq_right (by decide)]; exact hge2_branch
+      · rw [ite_eq_left rfl]
         by_cases htm64 : tile_m = 64#u32
-        · rw [if_pos htm64, WP.spec_ok]
+        · rw [ite_eq_left htm64, WP.spec_ok]
           intro _; exact ⟨hkind', hfam', hsm', hcl1, hm, hn, hk, Or.inl (by rw [htm64]; rfl), htn_pos, htn_le, htk_pos⟩
-        · rw [if_neg htm64]; exact hge2_branch
-  · rw [if_neg hkt1]; exact hge2_branch
+        · rw [ite_eq_right htm64]; exact hge2_branch
+  · rw [ite_eq_right hkt1]; exact hge2_branch
 
 @[step]
 private theorem blackwell_shallow_2cta_fits_spec
@@ -12414,8 +12416,7 @@ private theorem swapped_ab_ring_budget_spec
   · rw [ite_eq_left h0]; exact (WP.spec_ok _).mpr (le_refl max_smem_bytes.val)
   rw [ite_eq_right h0]
   step as ⟨avail, hav_le, hav_fit⟩
-  step as ⟨t, hep_le⟩
-  rcases t with ⟨_, _, ep_res⟩
+  step as ⟨_, _, ep_res, hep_le⟩
   by_cases he0 : ep_res > 0#u32
   · rw [ite_eq_left he0]
     have hadd : ep_res.val + 1024 ≤ U32.max := by
@@ -12537,8 +12538,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
       intro d hd_eq; omega
     · simp only [hgt, ↓reduceIte, WP.spec_ok]; scalar_tac
   intro ep_slack hslack
-  step as ⟨t_ep, hep_le⟩
-  rcases t_ep with ⟨_, _, ep_smem⟩
+  step as ⟨_, _, ep_smem, hep_le⟩
   by_cases hep0 : ep_smem = 0#u32
   · rw [ite_eq_left hep0]; exact (WP.spec_ok _).mpr trivial
   rw [ite_eq_right hep0]
@@ -12758,14 +12758,10 @@ private theorem gemm_try_double_ctas_spec
       have : req.n.val ≤ U32.max := by scalar_tac
       omega
     step as ⟨tiles_n, htn_eq⟩
-    rw [show lift (UScalar.cast .U64 tiles_m) = ok (UScalar.cast .U64 tiles_m) from rfl, bind_ok]
-    rw [show lift (UScalar.cast .U64 tiles_n) = ok (UScalar.cast .U64 tiles_n) from rfl, bind_ok]
     step as ⟨i8, hi8⟩
-    rw [show lift (UScalar.cast .U64 splits) = ok (UScalar.cast .U64 splits) from rfl, bind_ok]
     step as ⟨total, htot⟩
     have hcl_nz : cluster_ctas.val ≠ 0 := by omega
     step as ⟨i10, hi10⟩
-    rw [show lift (UScalar.cast .U64 i10) = ok (UScalar.cast .U64 i10) from rfl, bind_ok]
     by_cases hle : total <= UScalar.cast .U64 i10
     · simp only [hle, ↓reduceIte]
       step as ⟨rtm, htm_r⟩
@@ -13428,15 +13424,15 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
   · cases f <;> rw [WP.spec_ok] <;> constructor <;> intro h <;> first | rfl | cases h
   intro b3 hb3
   cases b3
-  · rw [if_neg (by decide)]
+  · rw [ite_eq_right (by decide)]
     exact hcont (fun hf => by have := hb3.mpr hf; cases this)
-  · rw [if_pos rfl]
+  · rw [ite_eq_left rfl]
     by_cases hcl_gt : cluster_ctas > 1#u32
-    · rw [if_pos hcl_gt]
-      cases hbt : loaded.b_tma
-      · rw [if_neg (by decide)]; exact (WP.spec_ok _).mpr trivial
-      · rw [if_pos rfl]; exact hcont (fun _ _ => hbt)
-    · rw [if_neg hcl_gt]
+    · rw [ite_eq_left hcl_gt]
+      by_cases hbt : loaded.b_tma = true
+      · rw [ite_eq_left hbt]; exact hcont (fun _ _ => hbt)
+      · rw [ite_eq_right hbt]; exact (WP.spec_ok _).mpr trivial
+    · rw [ite_eq_right hcl_gt]
       exact hcont (fun _ h2 => by
         have hle : cluster_ctas.val ≤ 1 := by scalar_tac
         omega)

@@ -27288,6 +27288,43 @@ def codegen.gemm.plan.gemm_tmem
           codegen.gemm.plan.GemmPlanError) residual
   else ok (core.result.Result.Ok (1#u32, 0#u32))
 
+/-- [rime_ptx::codegen::gemm::plan::blackwell_tcgen05_cta_occupancy_tier]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
+def codegen.gemm.plan.blackwell_tcgen05_cta_occupancy_tier
+  (facts : codegen.legalize.NvidiaTargetFacts) (tmem_columns : Std.U32)
+  (smem_bytes : Std.U32) (max_res : Std.U32) :
+  Result Std.U32
+  := do
+  if max_res <= 1#u32
+  then ok 1#u32
+  else
+    if tmem_columns = 0#u32
+    then ok 1#u32
+    else
+      if smem_bytes = 0#u32
+      then ok 1#u32
+      else
+        let o ← lift (U32.checked_div facts.max_tmem_columns tmem_columns)
+        let by_tmem ← match o with
+                        | none => ok 1#u32
+                        | some v => ok v
+        let cta_smem ←
+          lift (core.num.U32.saturating_add smem_bytes
+            facts.reserved_smem_per_cta)
+        let o1 ← lift (U32.checked_div facts.smem_per_sm cta_smem)
+        let by_smem ← match o1 with
+                        | none => ok 1#u32
+                        | some v => ok v
+        let by_hw ← if by_tmem < by_smem
+                      then ok by_tmem
+                      else ok by_smem
+        let tier ← if by_hw < max_res
+                     then ok by_hw
+                     else ok max_res
+        if tier = 0#u32
+        then ok 1#u32
+        else ok tier
+
 /-- [rime_ptx::codegen::gemm::plan::blackwell_epilogue_slack_smem]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.blackwell_epilogue_slack_smem
@@ -27326,20 +27363,8 @@ def codegen.gemm.plan.blackwell_epilogue_slack_smem
               else ok 1#u32
         else ok max_res
       let res_tier ←
-        if max_res1 <= 1#u32
-        then ok 1#u32
-        else
-          do
-          let cta_base ←
-            lift (core.num.U32.saturating_add base_smem
-              facts.reserved_smem_per_cta)
-          let o1 ← lift (U32.checked_div facts.smem_per_sm cta_base)
-          let by_smem ← match o1 with
-                          | none => ok 1#u32
-                          | some v => ok v
-          if by_smem < max_res1
-          then ok by_smem
-          else ok max_res1
+        codegen.gemm.plan.blackwell_tcgen05_cta_occupancy_tier facts
+          tmem_columns base_smem max_res1
       let cap ←
         if res_tier <= 1#u32
         then ok facts.max_smem_bytes
