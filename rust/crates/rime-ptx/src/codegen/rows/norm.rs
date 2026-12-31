@@ -2146,7 +2146,7 @@ pub fn emit_row_norm_bwd_ptx_with_operands(
         true,
         bwd_plan,
         can_single_reg,
-        wpr_bwd_multi.then_some(bwd_plan.warps_per_block),
+        bwd.warp_per_row.then_some(bwd_plan.warps_per_block),
     );
     let io_bytes = spec.io_dtype.element_bytes();
     let out_dtype = ops.out_dtype(spec);

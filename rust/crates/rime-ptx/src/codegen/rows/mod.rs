@@ -11370,6 +11370,19 @@ mod tests {
             k_fwd_64_2048.module.kernels[0].name,
             "64t fwd hint=512 (single_reg) vs 64t fwd hint=2048 (staged) must have distinct entry symbols"
         );
+        // Single-warp (`32t`) weightless WPR backward also specializes on `row_width_hint` (32 vs 64).
+        let wpr1_base = RowNormSpec {
+            has_weight: false,
+            threads_per_block: 32,
+            ..base_rms_spec(TargetSm::Sm103a, ReductionIoDType::Bf16)
+        };
+        let k_wpr1_32 = emit_row_norm_bwd_ptx(RowNormSpec { row_width_hint: 32, ..wpr1_base }).unwrap();
+        let k_wpr1_64 = emit_row_norm_bwd_ptx(RowNormSpec { row_width_hint: 64, ..wpr1_base }).unwrap();
+        assert_ne!(
+            k_wpr1_32.module.kernels[0].name,
+            k_wpr1_64.module.kernels[0].name,
+            "32t single-warp WPR bwd hints 32 vs 64 must have distinct entry symbols"
+        );
         let x: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.07 - 0.5).sin()).collect();
         let dy: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.11 + 0.2).cos()).collect();
         let ds: Vec<f32> = (0..rows * cols).map(|i| ((i as f32) * 0.05).sin() * 0.3).collect();
