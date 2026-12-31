@@ -3100,17 +3100,30 @@ fn build_stage4_mma_sync(
     let cp_n_vecs_b = b_bytes.div_ceil(cp_vec_stride.max(1));
     let a_cp_rem = a_bytes % cp_vec_stride.max(1);
     let b_cp_rem = b_bytes % cp_vec_stride.max(1);
-    // Halve live 64-bit copy-pointer banks (`>= 4` full even vectors) via one hoisted half-tile
-    // byte stride (`%rd_acp_half` / `%rd_bcp_half`), keeping `%rd_a`/`%rd_b` dead in the K-loop
-    // and avoiding carried cursor state across interleaved HMMA steps.
-    let fold_a_ptrs = a_cp_rem == 0 && cp_n_vecs_a >= 4 && cp_n_vecs_a.is_multiple_of(2);
-    let fold_b_ptrs = b_cp_rem == 0 && cp_n_vecs_b >= 4 && cp_n_vecs_b.is_multiple_of(2);
-    let a_ptr_regs = if fold_a_ptrs { cp_n_vecs_a / 2 } else { cp_n_vecs_a };
-    let b_ptr_regs = if fold_b_ptrs { cp_n_vecs_b / 2 } else { cp_n_vecs_b };
+    // Fold live 64-bit copy-pointer banks (`>= 4` full even vectors; quarter-fold `>= 8` B vectors)
+    // via hoisted row-stride offsets (`%rd_acp_half` / `%rd_bcp_half`, shared when identical), and
+    // pack in-bounds flags into `%r_cp_inmask` so Ampere stays within its 7 hardware predicates.
+    let a_fold: u32 =
+        if a_cp_rem == 0 && cp_n_vecs_a >= 4 && cp_n_vecs_a.is_multiple_of(2) { 2 } else { 1 };
+    let b_fold: u32 = if b_cp_rem == 0 && cp_n_vecs_b >= 8 && cp_n_vecs_b.is_multiple_of(4) {
+        4
+    } else if b_cp_rem == 0 && cp_n_vecs_b >= 4 && cp_n_vecs_b.is_multiple_of(2) {
+        2
+    } else {
+        1
+    };
+    let fold_a_ptrs = a_fold > 1;
+    let fold_b_ptrs = b_fold > 1;
+    let a_ptr_regs = cp_n_vecs_a / a_fold;
+    let b_ptr_regs = cp_n_vecs_b / b_fold;
+    let share_b_half = n_minor.is_none() && fold_a_ptrs && fold_b_ptrs && a_ptr_regs == b_ptr_regs;
+    let need_b_half = fold_b_ptrs && !share_b_half;
+    let use_cp_inmask = cp_n_vecs_a.saturating_add(cp_n_vecs_b) <= 32;
     let cp_hoist_regs = 3u32
+        .saturating_add(u32::from(use_cp_inmask))
         .saturating_add(a_ptr_regs.saturating_add(b_ptr_regs).saturating_mul(2))
         .saturating_add(u32::from(fold_a_ptrs) * 2)
-        .saturating_add(u32::from(fold_b_ptrs) * 2)
+        .saturating_add(u32::from(need_b_half) * 2)
         .saturating_add(if n_minor.is_some() { 6 } else { 0 });
     let hoist_cp_async = !uses_tma
         && a_read.is_none()
@@ -3159,10 +3172,10 @@ fn build_stage4_mma_sync(
             body.push(format!("and.b32 %r_sw_bcp0, %r_sw_bcp0, {b_mask};"));
             body.push("xor.b32 %r_sw_bcp0, %r_sw_bcp0, %r_t16;".into());
             body.push(format!("mul.wide.u32 %rd_b_kstep, %r_nb_row, {};", plan.tile_k));
-            if fold_b_ptrs {
+            if need_b_half {
                 body.push(format!("mul.wide.u32 %rd_bcp_half, %r_nb_row, {};", b_ptr_regs * cp_b_rows_per_vec));
             }
-        } else if fold_b_ptrs {
+        } else if need_b_half {
             body.push(format!("mul.wide.u32 %rd_bcp_half, %r_kbytes, {};", b_ptr_regs * cp_rows_per_vec));
         }
         if a_cp_rem > 0 {
@@ -3236,17 +3249,25 @@ fn build_stage4_mma_sync(
         } else {
             body.push("cvt.u64.u32 %rd_ep_off, %r_cp_lc0;".into());
         }
+        if use_cp_inmask {
+            body.push("mov.u32 %r_cp_inmask, 0;".into());
+        }
         for v in 0..cp_n_vecs_a {
             body.push("add.u32 %r_lr, %r_arow, %r_cp_lr0;".into());
             if v > 0 {
                 body.push(format!("add.u32 %r_lr, %r_lr, {};", v * cp_rows_per_vec));
             }
-            body.push(format!("setp.lt.u32 %p_ain{v}, %r_lr, %r_M;"));
+            let pred = if use_cp_inmask { "%p_v".to_string() } else { format!("%p_ain{v}") };
+            body.push(format!("setp.lt.u32 {pred}, %r_lr, %r_M;"));
             if a_cp_rem > 0 && v + 1 == cp_n_vecs_a {
-                body.push(format!("and.pred %p_ain{v}, %p_ain{v}, %p_a_last;"));
+                body.push(format!("and.pred {pred}, {pred}, %p_a_last;"));
+            }
+            if use_cp_inmask {
+                body.push(format!("selp.u32 %r_tmp, {}, 0, {pred};", 1u32 << v));
+                body.push("or.b32 %r_cp_inmask, %r_cp_inmask, %r_tmp;".into());
             }
             if v < a_ptr_regs {
-                body.push(format!("selp.u32 %r_lr, %r_lr, 0, %p_ain{v};"));
+                body.push(format!("selp.u32 %r_lr, %r_lr, 0, {pred};"));
                 body.push(format!("mul.wide.u32 %rd_acp{v}, %r_lr, %r_kbytes;"));
                 body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, %rd_a;"));
                 body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, %rd_ep_off;"));
@@ -3280,12 +3301,17 @@ fn build_stage4_mma_sync(
                 if v > 0 {
                     body.push(format!("add.u32 %r_lr, %r_lr, {};", v * cp_rows_per_vec));
                 }
-                body.push(format!("setp.lt.u32 %p_bin{v}, %r_lr, %r_N;"));
+                let pred = if use_cp_inmask { "%p_v".to_string() } else { format!("%p_bin{v}") };
+                body.push(format!("setp.lt.u32 {pred}, %r_lr, %r_N;"));
                 if b_cp_rem > 0 && v + 1 == cp_n_vecs_b {
-                    body.push(format!("and.pred %p_bin{v}, %p_bin{v}, %p_b_last;"));
+                    body.push(format!("and.pred {pred}, {pred}, %p_b_last;"));
+                }
+                if use_cp_inmask {
+                    body.push(format!("selp.u32 %r_tmp, {}, 0, {pred};", 1u32 << (cp_n_vecs_a + v)));
+                    body.push("or.b32 %r_cp_inmask, %r_cp_inmask, %r_tmp;".into());
                 }
                 if v < b_ptr_regs {
-                    body.push(format!("selp.u32 %r_lr, %r_lr, 0, %p_bin{v};"));
+                    body.push(format!("selp.u32 %r_lr, %r_lr, 0, {pred};"));
                     body.push(format!("mul.wide.u32 %rd_bcp{v}, %r_lr, %r_kbytes;"));
                     body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b;"));
                     body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_ep_off;"));
@@ -3359,6 +3385,7 @@ fn build_stage4_mma_sync(
             body.push(format!("add.u32 {db_reg}, {da_reg}, {a_region};"));
         }
     };
+    let b_half_reg = if share_b_half { "%rd_acp_half" } else { "%rd_bcp_half" };
     let emit_cp_fast_vec = |body: &mut Vec<String>, idx: u32, da_reg: &str, db_reg: &str, tag: &str| {
         if idx < cp_n_vecs_a {
             let v = idx;
@@ -3368,19 +3395,26 @@ fn build_stage4_mma_sync(
             if partial {
                 body.push(format!("@!%p_a_last bra L_CPA_SK_{tag}_{v};"));
             }
-            let base = if fold_a_ptrs && v >= a_ptr_regs { v - a_ptr_regs } else { v };
-            let src = if fold_a_ptrs && v >= a_ptr_regs {
+            let base = v % a_ptr_regs;
+            let q = v / a_ptr_regs;
+            let src = if q == 0 {
+                format!("%rd_acp{base}")
+            } else {
                 body.push(format!("add.u64 %rd_cp_src, %rd_acp{base}, %rd_acp_half;"));
                 "%rd_cp_src".to_string()
-            } else {
-                format!("%rd_acp{base}")
             };
-            body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_ain{v};"));
+            if use_cp_inmask {
+                body.push(format!("and.b32 %r_tmp, %r_cp_inmask, {};", 1u32 << v));
+                body.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
+                body.push("selp.u32 %r_tmp, %r_remk, 0, %p_v;".into());
+            } else {
+                body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_ain{v};"));
+            }
             cute::emit_cp_async(
                 body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
                 &dst, &src, Some("%r_tmp"),
             );
-            if !fold_a_ptrs || v >= a_ptr_regs {
+            if q + 1 == a_fold {
                 body.push(format!("add.u64 %rd_acp{base}, %rd_acp{base}, {row_bytes};"));
             }
             if partial {
@@ -3394,12 +3428,26 @@ fn build_stage4_mma_sync(
             if partial {
                 body.push(format!("@!%p_b_last bra L_CPB_SK_{tag}_{v};"));
             }
-            let base = if fold_b_ptrs && v >= b_ptr_regs { v - b_ptr_regs } else { v };
-            let src = if fold_b_ptrs && v >= b_ptr_regs {
-                body.push(format!("add.u64 %rd_cp_src, %rd_bcp{base}, %rd_bcp_half;"));
-                "%rd_cp_src".to_string()
-            } else {
-                format!("%rd_bcp{base}")
+            let base = v % b_ptr_regs;
+            let q = v / b_ptr_regs;
+            let src = match q {
+                0 => format!("%rd_bcp{base}"),
+                1 => {
+                    body.push(format!("add.u64 %rd_cp_src, %rd_bcp{base}, {b_half_reg};"));
+                    "%rd_cp_src".to_string()
+                }
+                2 => {
+                    body.push(format!("shl.b64 %rd_cp_src, {b_half_reg}, 1;"));
+                    body.push(format!("add.u64 %rd_cp_src, %rd_bcp{base}, %rd_cp_src;"));
+                    "%rd_cp_src".to_string()
+                }
+                3 => {
+                    body.push(format!("shl.b64 %rd_cp_src, {b_half_reg}, 1;"));
+                    body.push(format!("add.u64 %rd_cp_src, %rd_cp_src, {b_half_reg};"));
+                    body.push(format!("add.u64 %rd_cp_src, %rd_bcp{base}, %rd_cp_src;"));
+                    "%rd_cp_src".to_string()
+                }
+                _ => unreachable!("b_fold <= 4"),
             };
             if n_minor.is_some() {
                 if v == 0 {
@@ -3414,16 +3462,22 @@ fn build_stage4_mma_sync(
                     body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
                     &dst, &src, Some("%r_tmp"),
                 );
-                if !fold_b_ptrs || v >= b_ptr_regs {
+                if q + 1 == b_fold {
                     body.push(format!("add.u64 %rd_bcp{base}, %rd_bcp{base}, %rd_b_kstep;"));
                 }
             } else {
-                body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_bin{v};"));
+                if use_cp_inmask {
+                    body.push(format!("and.b32 %r_tmp, %r_cp_inmask, {};", 1u32 << (cp_n_vecs_a + v)));
+                    body.push("setp.ne.u32 %p_v, %r_tmp, 0;".into());
+                    body.push("selp.u32 %r_tmp, %r_remk, 0, %p_v;".into());
+                } else {
+                    body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_bin{v};"));
+                }
                 cute::emit_cp_async(
                     body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
                     &dst, &src, Some("%r_tmp"),
                 );
-                if !fold_b_ptrs || v >= b_ptr_regs {
+                if q + 1 == b_fold {
                     body.push(format!("add.u64 %rd_bcp{base}, %rd_bcp{base}, {row_bytes};"));
                 }
             }
@@ -4500,12 +4554,16 @@ fn build_stage4_mma_sync(
         if b_cp_rem > 0 {
             reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_b_last"]));
         }
-        reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_ain", cp_n_vecs_a));
+        if use_cp_inmask {
+            reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_inmask"]));
+        } else {
+            reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_ain", cp_n_vecs_a));
+        }
         if n_minor.is_some() {
             reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bcol_in"]));
             reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_b_lr0", "%r_cp_b_lc0", "%r_sw_bcp0", "%r_nb_krow"]));
             reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_b_kstep"]));
-        } else {
+        } else if !use_cp_inmask {
             reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_bin", cp_n_vecs_b));
         }
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_lr0", "%r_cp_lc0", "%r_sw_cp0", "%r_cp_db"]));
@@ -4521,7 +4579,7 @@ fn build_stage4_mma_sync(
         if fold_a_ptrs {
             reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_acp_half"]));
         }
-        if fold_b_ptrs {
+        if need_b_half {
             reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_bcp_half"]));
         }
     }
