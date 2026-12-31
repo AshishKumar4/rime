@@ -1126,22 +1126,28 @@ fn build_gemm_chain_program(
         let o_tmem = views.len() as u32;
         views.push(TensorView::row_major(o_tmem, ScalarDType::F32, vec![tm, tn2], &["m", "n"], MemorySpace::Tmem, false));
 
-        let cols_need = checked_tmem_alloc_ncols((tn1 / 2) as u32 + tn2 as u32 + tn1 as u32)
-            .map_err(|e| bad_dag(format!("TMEM alloc overflow: {e}")))?;
+        let cols_stage1 = checked_tmem_alloc_ncols(tn1 as u32)
+            .map_err(|e| bad_dag(format!("TMEM stage-1 alloc overflow: {e}")))?;
+        let cols_stage2 = checked_tmem_alloc_ncols((tn1 / 2) as u32 + tn2 as u32)
+            .map_err(|e| bad_dag(format!("TMEM stage-2 alloc overflow: {e}")))?;
         let h_f32_tmem = views.len() as u32;
         views.push(TensorView::row_major(h_f32_tmem, ScalarDType::F32, vec![tm, tn1], &["m", "n"], MemorySpace::Tmem, false));
 
-        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols_need, cta_group: 1, role: 0 });
+        // Reuse TMEM columns across non-overlapping stage-1 (`h_f32_tmem`) and stage-2
+        // (`h_tmem + o_tmem`) lifetimes so peak TMEM allocation equals `max(tn1, tn1/2 + tn2)`.
+        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols_stage1, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: w1_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: h_f32_tmem, m: tm as u32, n: tn1 as u32, k: tk1 as u32, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: h_f32_tmem, dst: h_f32_s, ring: None, slot: 0, bytes: h_f32_bytes, role: 0, multicast_mask: 0 });
+        ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: cols_stage1, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::Elementwise { inputs: vec![h_f32_s], output: h_cast_s, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
         if let Some(mg) = mid_g_id {
             ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         }
+        ops.push(ScheduleOp::TmemAlloc { alloc_id: 1, columns: cols_stage2, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: h_tmem, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::Product { lhs: h_tmem, rhs: w2_s, acc: o_tmem, m: tm as u32, n: tn2 as u32, k: tn1 as u32, cta_group: 1, role: 0 });
         let drain_op = ops.len();
@@ -1159,7 +1165,7 @@ fn build_gemm_chain_program(
         } else {
             atts.insert(drain_op, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
         }
-        ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: cols_need, cta_group: 1, role: 0 });
+        ops.push(ScheduleOp::TmemDealloc { alloc_id: 1, columns: cols_stage2, cta_group: 1, role: 0 });
     } else {
         let h_partial = views.len() as u32;
         views.push(TensorView::row_major(h_partial, ScalarDType::F32, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
