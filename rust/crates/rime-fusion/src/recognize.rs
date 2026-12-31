@@ -2701,10 +2701,7 @@ fn match_gather_bounds_pred(
     let mut aux = Vec::new();
     let mut inverted = false;
     let mut at_full = true;
-    loop {
-        let Some((nid, _)) = index.producer_of(cur) else {
-            break;
-        };
+    while let Some((nid, _)) = index.producer_of(cur) {
         match &graph.node(nid).op {
             Op::Unary(UnaryOp::Not) => {
                 aux.push(nid);
