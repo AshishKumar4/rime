@@ -715,11 +715,10 @@ fn check_selected_candidates_acyclic(
     for &v_idx in chosen_vars {
         if vars[v_idx].candidate_indices.len() == 1 {
             let ev = &vars[v_idx];
-            let c_idx = ev.candidate_indices[0];
             expanded.push(EffectiveVar {
                 candidate_indices: ev.candidate_indices.clone(),
                 covered_nodes: ev.covered_nodes.clone(),
-                external_operands: candidates[c_idx].external_operands.clone(),
+                external_operands: ev.external_operands.clone(),
                 exact_weight: ev.exact_weight,
                 saved_seconds: ev.saved_seconds,
             });
@@ -1298,6 +1297,25 @@ fn solve_exact_bnb(
     if n == 0 {
         return (ExactSum::new(), Vec::new());
     }
+    // O(n) fast path for a cut-free pure conflict clique (a full-width conflict row covering all
+    // `n` vertices) before materializing O(n^2) pairwise conflict edges.
+    if cuts.is_empty() && node_conflicts.iter().any(|g| g.len() == n) {
+        let mut best_v = 0usize;
+        for lv in 1..n {
+            if exact_gt(&vars[comp_vars[lv]].exact_weight, &vars[comp_vars[best_v]].exact_weight) {
+                best_v = lv;
+            }
+        }
+        let mut best_val = vars[comp_vars[best_v]].exact_weight;
+        let mut best_sel = vec![best_v];
+        if let Some((sv, ssel)) = seed
+            && exact_gt(&sv, &best_val)
+        {
+            best_val = sv;
+            best_sel = ssel;
+        }
+        return (best_val, best_sel);
+    }
 
     let mut conflict_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
     for group in node_conflicts {
@@ -1662,11 +1680,8 @@ fn solve_component(
                         local_cuts,
                         Some((primal_exact, verified.clone())),
                     );
-                    if exact_gt(&exact_val, &primal_exact) {
-                        (exact_sel, true)
-                    } else {
-                        (verified, false)
-                    }
+                    let chosen = if exact_gt(&exact_val, &primal_exact) { exact_sel } else { verified };
+                    (chosen, true)
                 }
             }
             None => (
@@ -2389,6 +2404,9 @@ mod tests {
         let sh = || Shape::new(Dtype::F32, vec![64, 64]);
         let (_, p_res) = g.push_node(Op::Parameter(0), vec![], vec![sh()]);
         let p = p_res[0];
+        // Exact binary dyadic microsecond unit (2^-20 s) so LP dual subtractions are bit-exact
+        // in `ExactSum` and `!rep_hi.used_fallback_exact` genuinely certifies LP optimality.
+        const US: f64 = 1.0 / 1_048_576.0;
 
         let mut cands: Vec<FusedRegionCandidate> = Vec::new();
         let mut expected_selected: Vec<usize> = Vec::new();
@@ -2408,7 +2426,7 @@ mod tests {
                     kind: RegionKind::TileLoop,
                     nodes: vec![na, nc],
                     dead_views: vec![],
-                    saved_seconds: 12.0e-6,
+                    saved_seconds: 12.0 * US,
                     atomic_group: None,
                     external_operands: Some(vec![p, vb[0]]),
                     replacement: None,
@@ -2427,7 +2445,7 @@ mod tests {
                 kind: RegionKind::Template { composite_name: "rime.row_map".into() },
                 nodes: vec![n1, n2],
                 dead_views: vec![],
-                saved_seconds: 5.0e-6,
+                saved_seconds: 5.0 * US,
                 atomic_group: None,
                 external_operands: Some(vec![p, v4[0]]),
                 replacement: None,
@@ -2438,7 +2456,7 @@ mod tests {
                 kind: RegionKind::TileLoop,
                 nodes: vec![n4, n5],
                 dead_views: vec![],
-                saved_seconds: 9.0e-6,
+                saved_seconds: 9.0 * US,
                 atomic_group: None,
                 external_operands: Some(vec![p, v1[0]]),
                 replacement: None,
@@ -2459,7 +2477,7 @@ mod tests {
             kind: RegionKind::Template { composite_name: "rime.row_map".into() },
             nodes: vec![b1, b3],
             dead_views: vec![],
-            saved_seconds: 10.0e-6,
+            saved_seconds: 10.0 * US,
             atomic_group: None,
             external_operands: Some(vec![p, vb2[0]]),
             replacement: None,
@@ -2470,7 +2488,7 @@ mod tests {
             kind: RegionKind::Template { composite_name: "rime.row_map".into() },
             nodes: vec![b2, b4],
             dead_views: vec![],
-            saved_seconds: 1.0e-6,
+            saved_seconds: 1.0 * US,
             atomic_group: None,
             external_operands: Some(vec![p]),
             replacement: None,
@@ -2481,7 +2499,7 @@ mod tests {
             kind: RegionKind::TileLoop,
             nodes: vec![b4],
             dead_views: vec![],
-            saved_seconds: 2.0e-6,
+            saved_seconds: 2.0 * US,
             atomic_group: None,
             external_operands: Some(vec![vb3[0]]),
             replacement: None,
@@ -2499,5 +2517,23 @@ mod tests {
         assert_eq!(rep_hi.cycle_cuts_added, 13, "240 unbreakable self-cycles must be pruned upfront");
         assert_eq!(rep_bb.cycle_cuts_added, 13, "240 unbreakable self-cycles must be pruned upfront");
         assert!(!rep_hi.used_fallback_exact);
+
+        // Missing LP dual certificate on an otherwise optimal primal proposal must report
+        // `used_fallback_exact = true` because exact B&B was invoked to certify optimality.
+        struct NoLpOptimalOracle;
+        impl MilpOracle for NoLpOptimalOracle {
+            fn identity(&self, opts: &[(String, MilpOptionValue)]) -> Result<MilpSolverIdentity, MilpError> {
+                HighsOracle::global().identity(opts)
+            }
+            fn solve(&self, p: &MilpProblem, opts: &[(String, MilpOptionValue)]) -> Result<MilpProposal, MilpError> {
+                HighsOracle::global().solve(p, opts)
+            }
+        }
+        let rep_nolp = select_unified_fusion_regions(&g, &cands, Some(&NoLpOptimalOracle), &[]);
+        assert_eq!(rep_nolp.selected, expected_selected);
+        assert!(
+            rep_nolp.used_fallback_exact,
+            "uncertified primal with missing LP duals must report exact B&B fallback invocation"
+        );
     }
 }
