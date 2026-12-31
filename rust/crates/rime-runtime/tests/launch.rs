@@ -3384,18 +3384,28 @@ fn switch_exhaustive_initializes_workspace_output_across_arms() {
 #[test]
 fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     use cuda_core::{IntoResult, sys};
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct OwnedResource(Arc<AtomicBool>);
+    impl Drop for OwnedResource {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
 
     let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let mut stream = gpu.stream().unwrap();
 
-    // 1. Standalone pure-GPU `captured_external_call` captures once into a child graph inside a
-    //    single monolithic `CUgraphExec` (`has_host_work() == false`), replaying purely on GPU.
+    // 1. Standalone pure-GPU `captured_external_call` captures once into a non-empty child graph
+    //    inside a single monolithic `CUgraphExec` (`has_host_work() == false`), retains callback-
+    //    owned resources through graph destruction, and replays on varying inputs purely on GPU.
     let src = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x33u8; 16]).unwrap();
     let dst = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
     let capture_calls = Arc::new(AtomicUsize::new(0));
+    let resource_dropped = Arc::new(AtomicBool::new(false));
     let calls_cb = Arc::clone(&capture_calls);
+    let owned = OwnedResource(Arc::clone(&resource_dropped));
     let mut step = Step::new();
     let v_src = step.tensor(&src);
     let v_mid = step.workspace(BufferDType::U8, &[16]).unwrap();
@@ -3405,6 +3415,7 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
         &[Some(v_mid)],
         &[],
         Arc::new(move |ctx| {
+            let _keep = &owned;
             calls_cb.fetch_add(1, Ordering::SeqCst);
             let s = ctx.inputs[0].expect("src ptr");
             let m = ctx.outputs[0].expect("mid ptr");
@@ -3418,18 +3429,33 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     assert!(!step.has_host_work(), "captured external call must keep step monolithic without host work");
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1, "callback runs once during graph capture");
+    assert!(
+        !resource_dropped.load(Ordering::SeqCst),
+        "captured callback resources must stay alive while Graph is live"
+    );
+    assert_eq!(
+        dst.to_host::<u8>(&mut stream).unwrap(),
+        [0u8; 16],
+        "compile-time stream capture must record, not execute, the copy"
+    );
 
-    for _ in 0..2 {
-        let mut clear = Step::new();
-        let clear_dst = clear.tensor(&dst);
-        clear.zero(clear_dst).unwrap();
-        let mut clear_graph = gpu.compile(&mut stream, clear).unwrap();
-        stream.replay(&mut clear_graph).unwrap();
+    for byte in [0x33u8, 0x77u8] {
+        let next_src = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[byte; 16]).unwrap();
+        let mut load = Step::new();
+        let (vf, vt, vd) = (load.tensor(&next_src), load.tensor(&src), load.tensor(&dst));
+        load.copy(vf, vt).unwrap();
+        load.zero(vd).unwrap();
+        let mut load_graph = gpu.compile(&mut stream, load).unwrap();
+        stream.replay(&mut load_graph).unwrap();
         stream.replay(&mut graph).unwrap();
         stream.synchronize().unwrap();
-        assert_eq!(dst.to_host::<u8>(&mut stream).unwrap(), [0x33u8; 16]);
+        assert_eq!(dst.to_host::<u8>(&mut stream).unwrap(), [byte; 16]);
     }
     assert_eq!(capture_calls.load(Ordering::SeqCst), 1, "replays execute child graph on GPU without calling host");
+    assert!(
+        !resource_dropped.load(Ordering::SeqCst),
+        "captured callback resources must remain live through all replays"
+    );
 
     // 2. `captured_external_call` inside both arms of native `Step::if_else` remains `Control::Device`
     //    (single monolithic `CUgraphExec` with `CU_GRAPH_COND_TYPE_IF`, zero host callback on replay).
@@ -3461,7 +3487,12 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     assert!(!cstep.has_host_work(), "if_else with captured externals must have no host work");
     let mut cgraph = gpu.compile(&mut stream, cstep).unwrap();
     assert_eq!((arm0_calls.load(Ordering::SeqCst), arm1_calls.load(Ordering::SeqCst)), (1, 1));
-    for (sel_word, want) in [(1u32, [0x5Au8; 16]), (0u32, [0xA5u8; 16])] {
+    assert_eq!(
+        cond_out.to_host::<u8>(&mut stream).unwrap(),
+        [0u8; 16],
+        "compile-time capture of if_else arms must not execute either arm"
+    );
+    for (sel_word, want) in [(1u32, [0x5Au8; 16]), (0u32, [0xA5u8; 16]), (1u32, [0x5Au8; 16])] {
         let src_flag = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[sel_word]).unwrap();
         let mut set = Step::new();
         let (vf, vt) = (set.tensor(&src_flag), set.tensor(&flag));
@@ -3484,6 +3515,11 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
     let err = bad.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())));
     assert!(matches!(err, Err(RuntimeError::Buffers(_))));
 
-    drop((cgraph, graph, cond_out, flag, dst, src, stream, gpu));
+    drop(graph);
+    assert!(
+        resource_dropped.load(Ordering::SeqCst),
+        "captured callback resources must drop once Graph is destroyed"
+    );
+    drop((cgraph, cond_out, flag, dst, src, stream, gpu));
     driver.assert_no_misuse();
 }

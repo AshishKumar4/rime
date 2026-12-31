@@ -536,10 +536,14 @@ pub(crate) struct Run {
     pieces: Vec<Piece>,
     bridge: Option<Bridge>,
     cancel: Option<Cancellation>,
-    /// The graphs NCCL made of its collectives that its own hold copies of, in loops written out, gone after them as
-    /// what NCCL keeps for them may be theirs.
+    /// The graphs NCCL and stream-captured externals made that its own hold copies of, in loops
+    /// written out, gone after them as what NCCL keeps for them may be theirs.
     #[expect(dead_code, reason = "held, for its drop")]
     captured: Vec<Captured>,
+    /// Retained after `executables` and `captured` drop so device resources owned by any
+    /// stream-captured external callback closure outlive the built `CUgraphExec`.
+    #[expect(dead_code, reason = "held, for its drop")]
+    captured_callbacks: Vec<ExternalCall>,
     // Destroy both the executable and all of NCCL's captures first.
     _windows: Vec<Window>,
 }
@@ -1280,6 +1284,7 @@ impl Graph {
             capture: None,
             captured: Vec::new(),
             captured_externals: Vec::new(),
+            captured_callbacks: Vec::new(),
             registrations: Vec::new(),
             windows: Vec::new(),
             control: vec![Control::Device; layout.slots.len()],
@@ -1318,17 +1323,26 @@ impl Graph {
     }
 
     /// Has NCCL and any captured external calls make their parts, and CUDA all of the graph
-    /// unless it has to wait for arguments.
+    /// unless it has to wait for arguments. NCCL capture runs first so a rank-local workspace
+    /// mapping error or external capture failure can never strand peers inside NCCL.
     fn complete(&mut self) -> Result<(), RuntimeError> {
         let mut _ws_lease = None;
-        if let State::Unbuilt(prepared) = &self.state
-            && prepared.frame.has_captured_externals()
-        {
+        let has_captured_externals = match &mut self.state {
+            State::Unbuilt(prepared) => {
+                prepared.capture_collectives()?;
+                prepared.frame.has_captured_externals()
+            }
+            State::Built { .. } => false,
+        };
+        if has_captured_externals {
             // Keep shared VMM workspace pages mapped while stream-capturing external GPU calls.
             _ws_lease = self.lease_workspace()?;
         }
         if let State::Unbuilt(prepared) = &mut self.state {
-            self.waits_for_host = prepared.capture_all(&self.gpu, &self.layout)? == Control::Host;
+            if has_captured_externals {
+                prepared.capture_externals(&self.gpu, &self.layout)?;
+            }
+            self.waits_for_host = prepared.resolve_controls() == Control::Host;
             // SPMD callers coordinate host boundaries before binding.
             if prepared.frame.has_host_work() { return Ok(()); }
         }
@@ -1611,6 +1625,8 @@ struct Prepared {
     captured: Vec<Captured>,
     /// Its stream-captured pure-GPU external calls, in execution order.
     captured_externals: Vec<Captured>,
+    /// Retained closures for `captured_externals` so callback-owned device resources outlive the graph.
+    captured_callbacks: Vec<ExternalCall>,
     registrations: Vec<Registration>,
     windows: Vec<Window>,
     /// Whether each slot is the condition of a loop the host turns: see [`controls`].
@@ -1754,23 +1770,40 @@ impl Prepared {
         bind_all(layout, &self.frame, true, &mut self.works, &mut cursor)
     }
 
-    /// Has NCCL and any stream-captured external calls make their parts of the graph. Nothing
-    /// that could fail comes before NCCL capture, which would leave other ranks waiting in NCCL.
-    fn capture_all(&mut self, gpu: &Gpu, layout: &Layout) -> Result<Control, RuntimeError> {
+    /// Has NCCL make its part of the graph. Nothing that could fail rank-locally comes before it,
+    /// which would leave other ranks waiting for this one in NCCL.
+    fn capture_collectives(&mut self) -> Result<(), RuntimeError> {
         if let Some(capture) = self.capture.take() {
             // SAFETY: the slots are as long as `exchange` in step.rs found them, and the `Graph` this is part of holds
             // them.
             self.captured = unsafe { capture.go() }?;
         }
+        Ok(())
+    }
+
+    /// Stream-captures every pure-GPU external call in execution order and retains its callback
+    /// closure for the lifetime of the built graph.
+    fn capture_externals(&mut self, gpu: &Gpu, layout: &Layout) -> Result<(), RuntimeError> {
         let mut capture_stream: Option<Stream> = None;
         self.captured_externals.clear();
-        capture_externals(gpu, layout, &self.frame, &mut capture_stream, &mut self.captured_externals)?;
-        Ok(controls(
+        self.captured_callbacks.clear();
+        capture_externals(
+            gpu,
+            layout,
+            &self.frame,
+            &mut capture_stream,
+            &mut self.captured_externals,
+            &mut self.captured_callbacks,
+        )
+    }
+
+    fn resolve_controls(&mut self) -> Control {
+        controls(
             &self.frame,
             &mut self.captured.iter(),
             &mut self.captured_externals.iter(),
             &mut self.control,
-        ))
+        )
     }
 
     fn build(self, gpu: &Gpu, layout: &Layout, plan: &StepPlan, cancel: Option<Cancellation>) -> Result<State, RuntimeError> {
@@ -1782,6 +1815,7 @@ impl Prepared {
             sends,
             captured,
             captured_externals,
+            captured_callbacks,
             windows,
             control,
             groups,
@@ -1834,7 +1868,15 @@ impl Prepared {
             unsafe { sys::cuGraphInstantiateWithFlags(&mut executable.launchable, executable.graph, 0) }.result()?;
         }
         Ok(State::Built {
-            executable: Arc::new(Run { executables, pieces, captured, bridge, cancel, _windows: windows }),
+            executable: Arc::new(Run {
+                executables,
+                pieces,
+                captured,
+                captured_callbacks,
+                bridge,
+                cancel,
+                _windows: windows,
+            }),
             uses,
             users,
             dirty: Vec::new(),
@@ -2930,13 +2972,15 @@ fn add_child_graph(
     Ok(Some(added))
 }
 
-/// Stream-captures every `Action::External { capture: true, .. }` in `frame` in execution order.
+/// Stream-captures every `Action::External { capture: true, .. }` in `frame` in execution order
+/// and retains each callback `Arc` in `callbacks` so resources owned by the closure outlive the graph.
 fn capture_externals(
     gpu: &Gpu,
     layout: &Layout,
     frame: &Frame,
     stream: &mut Option<Stream>,
     out: &mut Vec<Captured>,
+    callbacks: &mut Vec<ExternalCall>,
 ) -> Result<(), RuntimeError> {
     for node in &frame.nodes {
         match &node.action {
@@ -2967,11 +3011,12 @@ fn capture_externals(
                     })
                 }?;
                 out.push(captured);
+                callbacks.push(Arc::clone(call));
             }
-            Action::Loop { body, .. } => capture_externals(gpu, layout, body, stream, out)?,
+            Action::Loop { body, .. } => capture_externals(gpu, layout, body, stream, out, callbacks)?,
             Action::Conditional { bodies, .. } => {
                 for body in bodies {
-                    capture_externals(gpu, layout, body, stream, out)?;
+                    capture_externals(gpu, layout, body, stream, out, callbacks)?;
                 }
             }
             _ => {}
