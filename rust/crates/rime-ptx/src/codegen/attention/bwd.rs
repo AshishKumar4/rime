@@ -7878,6 +7878,14 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             format!("ld.shared.u32 %r_kidx, [%r_step_a + {stage_kidx_off}];"),
             "setp.eq.u32 %p_done, %r_kidx, 0xFFFFFFFF;".into(),
             "@%p_done bra L_PK64_ROLE_EXIT;".into(),
+            // Release `act_empty[stage]` as soon as `stage_kidx[stage]` is latched in `%r_kidx`
+            // so Warp 8 can scan ahead and overlap `Q_row[k+2]` TMA behind `stats`/`Q_col` waits.
+            "bar.warp.sync 0xffffffff;".into(),
+            format!("@!%p_l0 bra L_PK64_{tag}_AE_DONE;"),
+            "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_bar, %r_bar, {act_empty_off};"),
+            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
+            format!("L_PK64_{tag}_AE_DONE:"),
             format!("setp.lt.u32 %p_first_round, %r_act_cnt, {pk_stages};"),
             format!("@%p_first_round bra L_PK64_{tag}_GO;"),
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
@@ -7888,15 +7896,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         body.push(format!("L_PK64_{tag}_GO:"));
         emit_tile_origin_order(body, spec, "%r_kidx", ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
         emit_body(body);
-        body.extend([
-            "bar.warp.sync 0xffffffff;".into(),
-            format!("@!%p_l0 bra L_PK64_{tag}_AE_DONE;"),
-            "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
-            format!("add.u32 %r_bar, %r_bar, {act_empty_off};"),
-            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
-            format!("L_PK64_{tag}_AE_DONE:"),
-            "add.u32 %r_act_cnt, %r_act_cnt, 1;".into(),
-        ]);
+        body.push("add.u32 %r_act_cnt, %r_act_cnt, 1;".into());
         emit_kf_advance_ring(body, pk_stages, "%r_stage", "%r_par");
         body.push(format!("bra L_PK64_{tag}_LOOP;"));
     };
@@ -8182,6 +8182,8 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     }
     body.push("L_PK64_COMP_LOOP:".into());
     if pk_sparse_bits {
+        let q_bits_stage_bytes = tile_tokens * 8;
+        let head_mask = if spec.packed_heads == 32 { 0xFFFF_FFFFu32 } else { (1u32 << spec.packed_heads) - 1 };
         body.extend([
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {act_full_off};"),
@@ -8193,6 +8195,53 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             format!("ld.shared.u32 %r_kidx, [%r_step_a + {stage_kidx_off}];"),
             "setp.eq.u32 %p_done, %r_kidx, 0xFFFFFFFF;".into(),
             "@%p_done bra L_PK64_EPILOGUE;".into(),
+            // Latch `q_bits[stage]` into `%r_vm0`/`%p_vm` and release `act_empty[stage]` before
+            // `COMP_ST`/`COMP_S`/`COMP_PE` so Warp 8 can scan and issue `Q_row[k+2]` immediately
+            // when `S_k/dP_k` releases `q_empty[stage]`, overlapping TMA behind softmax.
+            format!("mad.lo.u32 %r_qb_addr, %r_stage, {q_bits_stage_bytes}, %r_smem32;"),
+            format!("add.u32 %r_qb_addr, %r_qb_addr, {q_bits_off};"),
+            format!("mad.lo.u32 %r_qb_addr, %r_half, {}, %r_qb_addr;", half_tokens * 8),
+            "add.u32 %r_qb_addr, %r_qb_addr, %r_kv_woff;".into(),
+            "mov.u32 %r_vm0, 0;".into(),
+        ]);
+        if half_tokens <= 8 {
+            for t in 0..half_tokens {
+                let bits_m = head_mask << (t * spec.packed_heads);
+                body.extend([
+                    format!("ld.shared.u32 %r_vm_t, [%r_qb_addr + {}];", t * 8),
+                    "and.b32 %r_vm_t, %r_vm_t, %r_kv_bit;".into(),
+                    "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
+                    format!("@%p_mask or.b32 %r_vm0, %r_vm0, 0x{bits_m:08X};"),
+                ]);
+            }
+        } else {
+            body.extend([
+                "mov.u32 %r_vm_lo, 0;".into(),
+                format!("mov.u32 %r_vm_hi, 0x{head_mask:08X};"),
+                "L_PK64_SV:".into(),
+                ".pragma \"nounroll\";".into(),
+                "ld.shared.u32 %r_vm_t, [%r_qb_addr];".into(),
+                "and.b32 %r_vm_t, %r_vm_t, %r_kv_bit;".into(),
+                "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
+                "@%p_mask or.b32 %r_vm0, %r_vm0, %r_vm_hi;".into(),
+                "add.u32 %r_qb_addr, %r_qb_addr, 8;".into(),
+                format!("shl.b32 %r_vm_hi, %r_vm_hi, {};", spec.packed_heads),
+                "add.u32 %r_vm_lo, %r_vm_lo, 1;".into(),
+                format!("setp.lt.u32 %p_mask, %r_vm_lo, {half_tokens};"),
+                "@%p_mask bra L_PK64_SV;".into(),
+            ]);
+        }
+        body.extend([
+            "selp.u32 %r_vm0, %r_vm0, 0, %p_in_kv;".into(),
+            "setp.eq.u32 %p_vm, %r_vm0, 0xFFFFFFFF;".into(),
+            "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
+            "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
+            "bar.warp.sync 0xffffffff;".into(),
+            "@!%p_l0 bra L_PK64_COMP_AE_DONE;".into(),
+            "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
+            format!("add.u32 %r_bar, %r_bar, {act_empty_off};"),
+            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
+            "L_PK64_COMP_AE_DONE:".into(),
         ]);
     } else {
         body.extend([
@@ -8232,50 +8281,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into(),
         format!("add.u32 %r_st_addr, %r_st_addr, {stats_off};"),
     ]);
-    if pk_sparse_bits {
-        let q_bits_stage_bytes = tile_tokens * 8;
-        let head_mask = if spec.packed_heads == 32 { 0xFFFF_FFFFu32 } else { (1u32 << spec.packed_heads) - 1 };
-        body.extend([
-            format!("mad.lo.u32 %r_qb_addr, %r_stage, {q_bits_stage_bytes}, %r_smem32;"),
-            format!("add.u32 %r_qb_addr, %r_qb_addr, {q_bits_off};"),
-            format!("mad.lo.u32 %r_qb_addr, %r_half, {}, %r_qb_addr;", half_tokens * 8),
-            "add.u32 %r_qb_addr, %r_qb_addr, %r_kv_woff;".into(),
-            "mov.u32 %r_vm0, 0;".into(),
-        ]);
-        if half_tokens <= 8 {
-            for t in 0..half_tokens {
-                let bits_m = head_mask << (t * spec.packed_heads);
-                body.extend([
-                    format!("ld.shared.u32 %r_vm_t, [%r_qb_addr + {}];", t * 8),
-                    "and.b32 %r_vm_t, %r_vm_t, %r_kv_bit;".into(),
-                    "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
-                    format!("@%p_mask or.b32 %r_vm0, %r_vm0, 0x{bits_m:08X};"),
-                ]);
-            }
-        } else {
-            body.extend([
-                "mov.u32 %r_vm_lo, 0;".into(),
-                format!("mov.u32 %r_vm_hi, 0x{head_mask:08X};"),
-                "L_PK64_SV:".into(),
-                ".pragma \"nounroll\";".into(),
-                "ld.shared.u32 %r_vm_t, [%r_qb_addr];".into(),
-                "and.b32 %r_vm_t, %r_vm_t, %r_kv_bit;".into(),
-                "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
-                "@%p_mask or.b32 %r_vm0, %r_vm0, %r_vm_hi;".into(),
-                "add.u32 %r_qb_addr, %r_qb_addr, 8;".into(),
-                format!("shl.b32 %r_vm_hi, %r_vm_hi, {};", spec.packed_heads),
-                "add.u32 %r_vm_lo, %r_vm_lo, 1;".into(),
-                format!("setp.lt.u32 %p_mask, %r_vm_lo, {half_tokens};"),
-                "@%p_mask bra L_PK64_SV;".into(),
-            ]);
-        }
-        body.extend([
-            "selp.u32 %r_vm0, %r_vm0, 0, %p_in_kv;".into(),
-            "setp.eq.u32 %p_vm, %r_vm0, 0xFFFFFFFF;".into(),
-            "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
-            "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
-        ]);
-    } else {
+    if !pk_sparse_bits {
         emit_kf_64col_vis_mask(&mut body, spec, "%r_q", "%r_q_half", true);
     }
     emit_tmem_ld_issue_at(&mut body, "%r_tmem_s_row", 0, 16, ("%f_s", 0));
@@ -8324,9 +8330,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             "@!%p_l0 bra L_PK64_COMP_ST_KEPT;".into(),
             "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
             format!("add.u32 %r_bar, %r_bar, {stats_empty_off};"),
-            "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
-            "mad.lo.u32 %r_bar, %r_stage, 8, %r_smem32;".into(),
-            format!("add.u32 %r_bar, %r_bar, {act_empty_off};"),
             "mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
             "L_PK64_COMP_ST_KEPT:".into(),
         ]);
