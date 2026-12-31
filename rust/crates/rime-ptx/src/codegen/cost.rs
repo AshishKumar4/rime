@@ -9992,8 +9992,7 @@ fn row_candidate_warps(
     };
     match spec {
         RowPriceSpec::Sinkhorn(_) => (1..=max_warps).collect(),
-        RowPriceSpec::BlockQuantize { spec: bq, prologue, .. } if prologue.has_gather => {
-            let _ = bq;
+        RowPriceSpec::BlockQuantize { prologue, .. } if prologue.has_gather => {
             [4u32, 8].into_iter().filter(|&w| w <= max_warps).collect()
         }
         RowPriceSpec::BlockQuantize { spec: bq, .. } if bq.dual_orientation => vec![4],
@@ -11608,11 +11607,7 @@ mod tests {
         // `RowSums` keep full column-level warp candidates and honest register estimates.
         {
             use crate::codegen::hooks::{Builder, Index};
-            use crate::codegen::rows::tile128_quantize::{
-    BLOCK_QUANT_TILE128_ROW_SMEM_BYTES, BLOCK_QUANT_TILE128_SMEM_BYTES,
-    block_quantize_uses_tile128_params,
-};
-use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
+            use crate::codegen::rows::row_map::{RowMapOut, row_map_price_opts};
             let mut b = Builder::new(0);
             let s0 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();
             let s1 = b.side(HookDtype::Bf16, Index::ELEMENT).unwrap();

@@ -11574,21 +11574,10 @@ mod tests {
 
         // 1. Row-only `[128×128]` tiled MXFP8 (aligned + 2B misaligned fallback).
         let row_spec = BlockQuantizeSpec {
-            target_sm: TargetSm::Sm103a,
-            io_dtype: ReductionIoDType::Bf16,
-            format: BlockQuantFormat::MxFp8,
-            transpose: false,
-            tiled_scales: true,
-            dual_orientation: false,
-            tiled_scales_col: false,
-            batched: false,
-            has_live: false,
-            rounded_to: None,
-            dynamic_tensor_scale: false,
-            fused_gated_swiglu: false,
-            keep_activation: false,
-            accurate: false,
-            uses_pdl: false,
+            target_sm: TargetSm::Sm103a, io_dtype: ReductionIoDType::Bf16, format: BlockQuantFormat::MxFp8,
+            transpose: false, tiled_scales: true, dual_orientation: false, tiled_scales_col: false,
+            batched: false, has_live: false, rounded_to: None, dynamic_tensor_scale: false,
+            fused_gated_swiglu: false, keep_activation: false, accurate: false, uses_pdl: false,
             threads_per_block: 128,
         };
         let row_k = emit_block_quantize_ptx_with_facts(row_spec, facts).unwrap();
