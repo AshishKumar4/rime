@@ -753,8 +753,8 @@ theorem tiledToLoops_sound {V : Type} (ops : ValueOps V) {tp : TiledProg V} {lp 
             have hrm := mul_div_le_and_lt (x := idx) htm
             have hex : ∃ lx ly lz,
                 lx < tp.gridX ∧ ly < tp.gridY ∧ lz < tp.gridZ ∧
-                ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some ib) eps))
-                  (lx, ly, lz) ib idx :=
+                ctaOwns (.rowReduce srcBuf outBuf rows cols tileM (.rmsNorm weightView (some buf) eps))
+                  (lx, ly, lz) buf idx :=
               ⟨idx / tileM, 0, 0, lt_of_lt_of_le (div_lt_ceilDiv hr htm) hgx, hgy, hgz,
                 Or.inr ⟨rfl, hr, hrm.1, hrm.2⟩⟩
             simp only [denoteLoops, hr, and_self, hex, hib_ne, false_and, ↓reduceIte, ctaCompute]
