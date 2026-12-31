@@ -1642,6 +1642,7 @@ pub fn lower_tiled_schedule(
     };
 
     let mut used_hook = false;
+    let mut used_zmr_u64 = false;
     let mut used_softmax = false;
     let mut used_tc_mma = false;
 
@@ -3690,6 +3691,21 @@ pub fn lower_tiled_schedule(
                         ));
                     }
                     let eb = scalar_elem_bytes(out_v.dtype);
+                    let (ptx_ty, val_reg, zero_inst) = match eb {
+                        1 => ("u8", "%r_k", "mov.u32 %r_k, 0;"),
+                        2 => ("b16", "%h_tmp", "mov.b16 %h_tmp, 0;"),
+                        4 => ("u32", "%r_k", "mov.u32 %r_k, 0;"),
+                        8 => {
+                            used_zmr_u64 = true;
+                            ("u64", "%rd_zmr", "mov.u64 %rd_zmr, 0;")
+                        }
+                        _ => {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "ZeroMaskedRows unsupported element width {eb} for {:?}",
+                                out_v.dtype
+                            )));
+                        }
+                    };
                     let cols = u32::try_from(dv.shape[1]).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("ZeroMaskedRows cols exceed u32".into())
                     })?;
@@ -3716,17 +3732,9 @@ pub fn lower_tiled_schedule(
                     consumer_ring_view_off.remove(output);
                     if same_phys {
                         body.push(format!("@%p_tchk bra {l_zdone};"));
-                        match eb {
-                            2 => body.push("mov.b16 %h_tmp, 0;".into()),
-                            1 | 4 => body.push("mov.u32 %r_k, 0;".into()),
-                            _ => unreachable!(),
-                        }
+                        body.push(zero_inst.into());
                     } else {
-                        match eb {
-                            2 => body.push("mov.b16 %h_tmp, 0;".into()),
-                            1 | 4 => body.push("mov.u32 %r_k, 0;".into()),
-                            _ => unreachable!(),
-                        }
+                        body.push(zero_inst.into());
                         body.push(format!("@!%p_tchk bra {l_zskip};"));
                         let (dg, dp) = emit_view_elem_addr(
                             &mut body, dv, dst, src_ring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
@@ -3734,31 +3742,16 @@ pub fn lower_tiled_schedule(
                         let dspace = if dg { "global" } else { "shared" };
                         let daddr = if dg { "%rd_a" } else { "%r_saddr" };
                         let pfx = if dp { "@%p_inb " } else { "" };
-                        match eb {
-                            1 => body.push(format!("{pfx}ld.{dspace}.u8 %r_k, [{daddr}];")),
-                            2 => body.push(format!("{pfx}ld.{dspace}.b16 %h_tmp, [{daddr}];")),
-                            4 => body.push(format!("{pfx}ld.{dspace}.u32 %r_k, [{daddr}];")),
-                            _ => unreachable!(),
-                        }
+                        body.push(format!("{pfx}ld.{dspace}.{ptx_ty} {val_reg}, [{daddr}];"));
                         body.push(format!("{l_zskip}:"));
                     }
                     let (og, op) = emit_view_elem_addr(
                         &mut body, out_v, out_st, None, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
                     )?;
-                    if drain_mode == DrainMode::ReduceAdd {
-                        body.push("mov.b32 %f_acc, %r_k;".into());
-                        emit_store_elem_f32(&mut body, og, op, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, "%f_acc")?;
-                    } else {
-                        let ospace = if og { "global" } else { "shared" };
-                        let oaddr = if og { "%rd_a" } else { "%r_saddr" };
-                        let pfx = if op { "@%p_inb " } else { "" };
-                        match eb {
-                            1 => body.push(format!("{pfx}st.{ospace}.u8 [{oaddr}], %r_k;")),
-                            2 => body.push(format!("{pfx}st.{ospace}.b16 [{oaddr}], %h_tmp;")),
-                            4 => body.push(format!("{pfx}st.{ospace}.u32 [{oaddr}], %r_k;")),
-                            _ => unreachable!(),
-                        }
-                    }
+                    let ospace = if og { "global" } else { "shared" };
+                    let oaddr = if og { "%rd_a" } else { "%r_saddr" };
+                    let pfx = if op { "@%p_inb " } else { "" };
+                    body.push(format!("{pfx}st.{ospace}.{ptx_ty} [{oaddr}], {val_reg};"));
                     if same_phys {
                         body.push(format!("{l_zdone}:"));
                     }
@@ -3922,6 +3915,9 @@ pub fn lower_tiled_schedule(
     if used_hook {
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_group"]));
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_group"]));
+    }
+    if used_zmr_u64 {
+        reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_zmr"]));
     }
     products.registers(&mut reg_decls);
     let raw_kernel = PtxKernel {
@@ -7313,6 +7309,53 @@ mod tests {
                 0, 0, 0, 0,
                 0x3456_789A, 0x0102_0304, -0x1122_3344, 7,
                 0, 0, 0, 0,
+            ]);
+        }
+
+        // 4. 8-byte `F64` `ZeroMaskedRows` (in-place AND out-of-place): exact 64-bit bit-copy
+        //    preserves 53-bit live doubles and zeroes doc-0 `f64::NAN` rows cleanly.
+        {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::F64, vec![4, 2], &["r", "c"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::I32, vec![4], &["r"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F64, vec![4, 2], &["r", "c"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::F64, vec![4, 2], &["r", "c"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::I32, vec![4], &["r"], MemorySpace::Smem, false),
+            ];
+            let ops = vec![
+                ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 64, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 16, role: 0, multicast_mask: 0 },
+                ScheduleOp::elementwise(vec![3, 4], 3, 0),
+                ScheduleOp::elementwise(vec![3, 4], 2, 0),
+            ];
+            let mut prog = TiledProgram::single_tile(KernelSchedule::uniform_single_role(
+                "zmr_f64_exact", KernelFamily::Attention, LaunchVariant::Main, [1; 3], 32, views, ops,
+            ));
+            prog.op_attachments.insert(2, TileOpAttachment::ZeroMaskedRows);
+            prog.op_attachments.insert(3, TileOpAttachment::ZeroMaskedRows);
+            let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
+            audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            let raw_f64 = [
+                1.000_000_000_000_001f64, -std::f64::consts::PI,
+                f64::NAN, f64::INFINITY,
+                std::f64::consts::E, -42.125,
+                f64::NAN, f64::NEG_INFINITY,
+            ];
+            let raw_bytes: Vec<u8> = raw_f64.iter().flat_map(|v| v.to_bits().to_le_bytes()).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 32,
+                lowered.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![raw_bytes, to_i32_bytes(&[1, 0, 2, 0]), vec![0u8; 64]],
+            ).unwrap();
+            let got_bits: Vec<u64> = run.buffers[2]
+                .chunks_exact(8)
+                .map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+                .collect();
+            assert_eq!(got_bits, vec![
+                raw_f64[0].to_bits(), raw_f64[1].to_bits(),
+                0, 0,
+                raw_f64[4].to_bits(), raw_f64[5].to_bits(),
+                0, 0,
             ]);
         }
     }
