@@ -49,8 +49,8 @@ use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::legalize::{IsaLegalityError, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::gated_read::{
-    GATED_READ_TARGET_REGS, GatedReadHooks, GatedReadPriceOpts, GatedReadSpec,
-    gated_read_launch_plan, gated_read_runtime_vec_elems,
+    GatedReadHooks, GatedReadPriceOpts, GatedReadSpec, gated_read_launch_plan,
+    gated_read_runtime_vec_elems, gated_read_target_regs,
 };
 use crate::codegen::rows::hooked::CollapsedHookOut;
 use crate::codegen::rows::norm::{
@@ -71,7 +71,8 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::pointwise::{
     MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, mhc_collapsed_vec_elems,
-    mhc_stream_mix_vec_elems, mixed_sources_est_regs, validate_mixed_sources_plan_with_options,
+    mhc_stream_mix_target_regs, mhc_stream_mix_vec_elems, mixed_sources_est_regs,
+    validate_mixed_sources_plan_with_options,
 };
 use crate::codegen::rows::quantize::{
     BlockQuantizeOptions, RouterGroupScore, RouterOptions, RouterScore,
@@ -412,6 +413,8 @@ pub(crate) struct DrainMode {
     pub(crate) has_input_scales: bool,
     pub(crate) blocks_was_a_vec16: bool,
     pub(crate) b_tiled_scales: bool,
+    pub(crate) side_f32_count: u8,
+    pub(crate) side_f16_count: u8,
 }
 
 impl DrainMode {
@@ -425,6 +428,11 @@ impl DrainMode {
         pair: PairMode,
     ) -> Self {
         let whole = !pair.is_pair();
+        let (side_f32_count, side_f16_count) = if whole && !scales.has_input_scales() {
+            crate::codegen::gemm::ring::blackwell_hooked_2d_side_counts(hooks.epilogue)
+        } else {
+            (0, 0)
+        };
         Self {
             elem_ops: whole && (scales.has_b_column_scales || hooks.epilogue.is_some()),
             pair,
@@ -434,6 +442,8 @@ impl DrainMode {
             blocks_was_a_vec16: whole
                 && crate::codegen::gemm::weight_only::hook_blocks_was_a_vec16(hooks.epilogue),
             b_tiled_scales: false,
+            side_f32_count,
+            side_f16_count,
         }
     }
 
@@ -446,6 +456,8 @@ impl DrainMode {
             scratch: self.is_pair(),
             elem_ops: self.elem_ops,
             inline_stores: self.inline_stores,
+            side_f32_count: self.side_f32_count,
+            side_f16_count: self.side_f16_count,
         }
     }
 }
@@ -8959,7 +8971,12 @@ fn row_launch_work(
                 kernels: 1.0,
                 ..Work::default()
             };
-            let live_regs = if spec.streams <= 4 {
+            let live_regs = if spec.streams <= 4
+                && mhc_stream_mix_vec_elems(spec) > 1
+                && plan.threads_per_block <= 512
+            {
+                mhc_stream_mix_target_regs(spec, *facts)
+            } else if spec.streams <= 4 {
                 spec.streams * 4 + 36
             } else if spec.streams <= 8 {
                 spec.streams * 4 + 32
@@ -9189,7 +9206,7 @@ fn row_launch_work(
             let live_regs = if cot_packed > 0 {
                 (48 + opts.cotangent_narrow_out_slots + cot_packed).min(facts.thread_registers)
             } else if !opts.has_hooks {
-                (spec.ways * 4 + 32).min(GATED_READ_TARGET_REGS)
+                (spec.ways * 4 + 32).min(gated_read_target_regs(spec, *facts))
             } else {
                 (spec.ways * 4 + 32).min(128)
             };

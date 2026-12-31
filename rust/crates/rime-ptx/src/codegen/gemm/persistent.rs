@@ -73,6 +73,54 @@ pub(crate) struct HopperTmaEpilogue {
     pub(crate) tma_dtype: TmaDataType,
 }
 
+impl HopperTmaEpilogue {
+    /// Returns `(batch_subtiles, banks)`: when all subtiles fit in SMEM (`bufs >= subtiles > 1`),
+    /// stages the entire tile in one bank (1 PRE/POST barrier pair + 1 `commit_group`); otherwise
+    /// double-buffers `banks = 2` banks of `bufs / 2` subtiles when `bufs >= 2`, or single-buffers.
+    pub(crate) const fn batch_plan(self) -> (u32, u32) {
+        if self.bufs >= self.subtiles && self.subtiles > 1 {
+            (self.subtiles, 1)
+        } else if self.bufs >= 2 {
+            (self.bufs / 2, 2)
+        } else {
+            (1, 1)
+        }
+    }
+}
+
+/// Expands Hopper dense TMA epilogue staging `bufs` into already-free occupancy-preserving
+/// `slack_smem` (single-shot all `subtiles` or largest even double-buffered batch `2 * batch`)
+/// without altering `plan.rs` stage reservation or resident CTA occupancy.
+pub(crate) fn hopper_epilogue_tma_box_expanded(
+    req: GemmPlanRequest,
+    plan: GemmLaunchPlan,
+    exec_family: NvidiaIsaFamily,
+    slack_smem: u32,
+) -> (u32, u32, u32) {
+    let uses_tma = plan.uses_tma || plan.b_uses_tma;
+    let (atom, base_bufs, base_bytes) = hopper_epilogue_tma_box(
+        req, exec_family, plan.warpgroups, plan.tile_n, slack_smem, uses_tma, plan.persistent,
+    );
+    if atom == 0 || base_bufs == 0 || !req.kind.is_dense() || !uses_tma {
+        return (atom, base_bufs, base_bytes);
+    }
+    let one = plan.warpgroups.saturating_mul(64 * atom);
+    let out_tile_n = if req.epilogue.is_gated_packed() { plan.tile_n / 2 } else { plan.tile_n };
+    let out_elem = req.output_dtype.element_bytes();
+    let subtiles = ((u64::from(out_tile_n) * u64::from(out_elem)) / u64::from(atom)).max(1) as u32;
+    let max_fit = slack_smem / one.max(1);
+    if subtiles > 1 {
+        if max_fit >= subtiles {
+            return (atom, subtiles, one.saturating_mul(subtiles));
+        }
+        if max_fit >= 2 {
+            let bufs = (max_fit / 2) * 2;
+            return (atom, bufs, one.saturating_mul(bufs));
+        }
+    }
+    (atom, base_bufs, base_bytes)
+}
+
 pub(crate) fn hopper_smem_epilogue(
     req: GemmPlanRequest,
     plan: GemmLaunchPlan,
@@ -89,15 +137,8 @@ pub(crate) fn hopper_smem_epilogue(
     if ep_smem == 0 {
         return None;
     }
-    let (atom_bytes, bufs, got_smem) = hopper_epilogue_tma_box(
-        req,
-        exec_family,
-        plan.warpgroups,
-        plan.tile_n,
-        ep_smem,
-        plan.uses_tma || plan.b_uses_tma,
-        plan.persistent,
-    );
+    let (atom_bytes, bufs, got_smem) =
+        hopper_epilogue_tma_box_expanded(req, plan, exec_family, ep_smem);
     if atom_bytes == 0 || bufs == 0 || got_smem > ep_smem {
         return None;
     }
@@ -2070,7 +2111,7 @@ fn build_stage4_hopper_wgmma(
         }
         body.push(format!("add.u32 %r_ep_wg_base, %r_smem, {};", ep.base_offset));
         body.push(format!("mad.lo.u32 %r_ep_wg_base, %r_cwg, {}, %r_ep_wg_base;", ep.bufs * ep.sub_bytes));
-        if tma_ep.is_some() && ep.bufs > 1 {
+        if tma_ep.is_some_and(|t| t.batch_plan().1 > 1) {
             body.push("mov.u32 %r_ep_buf, 0;".into());
         }
         if matches!(req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F16) {
@@ -2438,85 +2479,108 @@ fn build_stage4_hopper_wgmma(
                 && (!matches!(req.epilogue, GemmEpilogue::Plain)
                     || spec.epilogue_scales.has_input_scales()));
         let (r0_smem_off, r1_smem_off) = emit_ep_row_setup(&mut body, ep);
-        for s in 0..ep.subtiles {
-            let g_start = s * ep_groups;
+        let (batch_sz, banks) = ep.batch_plan();
+        let n_batches = ep.subtiles.div_ceil(batch_sz);
+        let emit_wg_tma = |body: &mut Vec<String>, done_label: &str, issue: &dyn Fn(&mut Vec<String>)| {
+            body.push("setp.lt.u32 %p_wg0, %r_twg, 32;".into());
+            body.push(format!("@!%p_wg0 bra {done_label};"));
+            emit_elected_tma_issue(body, "%p_wg0", done_label, true, issue);
+        };
+        for b in 0..n_batches {
+            let s0 = b * batch_sz;
+            let s1 = (s0 + batch_sz).min(ep.subtiles);
+            let len = s1 - s0;
             if needs_elem_ep {
-                for g in g_start..g_start + ep_groups {
-                    let br = g * 4;
-                    for (row_reg, rok, reg_i, coff, tag) in [
-                        ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HTE0_{g}")),
-                        ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HTE1_{g}")),
-                        ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HTE2_{g}")),
-                        ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HTE3_{g}")),
-                    ] {
-                        let reg = format!("%f{reg_i}");
-                        let up = format!("%f{}", reg_i + eff_groups * 4);
-                        body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
-                        body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
-                        body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
-                        body.push(format!("@!%p_store bra {tag};"));
-                        if !is_swiglu {
-                            emit_apply_epilogue_input_scales_f32(
-                                &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                for s in s0..s1 {
+                    let g_start = s * ep_groups;
+                    for g in g_start..g_start + ep_groups {
+                        let br = g * 4;
+                        for (row_reg, rok, reg_i, coff, tag) in [
+                            ("%r_gr0", "%p_r0_ok", br, g * 8, format!("L_HTE0_{g}")),
+                            ("%r_gr0", "%p_r0_ok", br + 1, g * 8 + 1, format!("L_HTE1_{g}")),
+                            ("%r_gr1", "%p_r1_ok", br + 2, g * 8, format!("L_HTE2_{g}")),
+                            ("%r_gr1", "%p_r1_ok", br + 3, g * 8 + 1, format!("L_HTE3_{g}")),
+                        ] {
+                            let reg = format!("%f{reg_i}");
+                            let up = format!("%f{}", reg_i + eff_groups * 4);
+                            body.push(format!("add.u32 %r_gcol, %r_gc0, {coff};"));
+                            body.push("setp.lt.u32 %p_col_ok, %r_gcol, %r_ldo;".into());
+                            body.push(format!("and.pred %p_store, {rok}, %p_col_ok;"));
+                            body.push(format!("@!%p_store bra {tag};"));
+                            if !is_swiglu {
+                                emit_apply_epilogue_input_scales_f32(
+                                    &mut body, &reg, "%r_gcol", spec.epilogue_scales, b_col_ptr,
+                                );
+                            }
+                            let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
+                            let element = Element {
+                                row: row_reg,
+                                col: "%r_gcol",
+                                stored: row_reg,
+                                group: None,
+                                rows: "%r_M",
+                                cols: "%r_ldo",
+                            };
+                            let out = epilogue_element(
+                                &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
+                                res_ptr, acc_in_ptr,
                             );
+                            if out != reg {
+                                body.push(format!("mov.f32 {reg}, {out};"));
+                            }
+                            body.push(format!("{tag}:"));
                         }
-                        let lanes = if is_swiglu { vec![reg.as_str(), up.as_str()] } else { vec![reg.as_str()] };
-                        let element = Element {
-                            row: row_reg,
-                            col: "%r_gcol",
-                            stored: row_reg,
-                            group: None,
-                            rows: "%r_M",
-                            cols: "%r_ldo",
-                        };
-                        let out = epilogue_element(
-                            &mut body, req, spec.round_pre_act, hooked.as_ref(), &lanes, element, None, bias_ptr,
-                            res_ptr, acc_in_ptr,
-                        );
-                        if out != reg {
-                            body.push(format!("mov.f32 {reg}, {out};"));
-                        }
-                        body.push(format!("{tag}:"));
                     }
                 }
             }
-            // Wait until the TMA store that last used this staging buffer finished reading SMEM.
-            let emit_wg_tma = |body: &mut Vec<String>, done_label: &str, issue: &dyn Fn(&mut Vec<String>)| {
-                body.push("setp.lt.u32 %p_wg0, %r_twg, 32;".into());
-                body.push(format!("@!%p_wg0 bra {done_label};"));
-                emit_elected_tma_issue(body, "%p_wg0", done_label, true, issue);
-            };
-            emit_wg_tma(&mut body, &format!("L_EP_WAIT_{s}"), &|body| {
-                body.push(format!("cp.async.bulk.wait_group.read {};", ep.bufs - 1));
+            // Wait until the TMA batch that last used this staging bank finished reading SMEM.
+            emit_wg_tma(&mut body, &format!("L_EP_WAIT_{b}"), &|body| {
+                body.push(format!("cp.async.bulk.wait_group.read {};", banks - 1));
             });
-            emit_wg_bar_sync(&mut body, consumer_wgs, &format!("PRE_{s}"));
-            if ep.bufs > 1 {
-                body.push(format!("mad.lo.u32 %r_ep_src, %r_ep_buf, {}, %r_ep_wg_base;", ep.sub_bytes));
+            emit_wg_bar_sync(&mut body, consumer_wgs, &format!("PRE_{b}"));
+            if banks > 1 {
+                body.push(format!(
+                    "mad.lo.u32 %r_ep_src, %r_ep_buf, {}, %r_ep_wg_base;",
+                    batch_sz * ep.sub_bytes
+                ));
             } else {
                 body.push("mov.u32 %r_ep_src, %r_ep_wg_base;".into());
             }
-            emit_hopper_smem_store_subtile(
-                &mut body,
-                req.output_dtype,
-                ep,
-                s,
-                "%r_ep_src",
-                (r0_smem_off, r1_smem_off),
-            );
-            body.push("fence.proxy.async.shared::cta;".into());
-            emit_wg_bar_sync(&mut body, consumer_wgs, &format!("POST_{s}"));
-            let col_off = s * ep.cols;
-            if col_off == 0 {
-                body.push("mov.u32 %r_ep_col, %r_gc_tile;".into());
-            } else {
-                body.push(format!("add.u32 %r_ep_col, %r_gc_tile, {col_off};"));
+            for k in 0..len {
+                if k > 0 {
+                    body.push(format!("add.u32 %r_ep_src, %r_ep_src, {};", ep.sub_bytes));
+                }
+                emit_hopper_smem_store_subtile(
+                    &mut body,
+                    req.output_dtype,
+                    ep,
+                    s0 + k,
+                    "%r_ep_src",
+                    (r0_smem_off, r1_smem_off),
+                );
             }
-            emit_wg_tma(&mut body, &format!("L_EP_TMA_{s}"), &|body| {
+            body.push("fence.proxy.async.shared::cta;".into());
+            emit_wg_bar_sync(&mut body, consumer_wgs, &format!("POST_{b}"));
+            emit_wg_tma(&mut body, &format!("L_EP_TMA_{b}"), &|body| {
                 let mode = if dense_split_k { TmaCopyMode::ReduceAdd } else { TmaCopyMode::Store };
-                cute::emit_tma_copy(body, 2, mode, "%r_ep_src", "%rd_tmap_out", &["%r_ep_col", "%r_ep_row"]);
+                if len > 1 {
+                    body.push(format!("sub.u32 %r_ep_src, %r_ep_src, {};", (len - 1) * ep.sub_bytes));
+                }
+                for k in 0..len {
+                    if k > 0 {
+                        body.push(format!("add.u32 %r_ep_src, %r_ep_src, {};", ep.sub_bytes));
+                    }
+                    let col_off = (s0 + k) * ep.cols;
+                    if col_off == 0 {
+                        body.push("mov.u32 %r_ep_col, %r_gc_tile;".into());
+                    } else {
+                        body.push(format!("add.u32 %r_ep_col, %r_gc_tile, {col_off};"));
+                    }
+                    cute::emit_tma_copy(body, 2, mode, "%r_ep_src", "%rd_tmap_out", &["%r_ep_col", "%r_ep_row"]);
+                }
                 body.push("cp.async.bulk.commit_group;".into());
             });
-            if ep.bufs > 1 {
+            if banks > 1 {
                 body.push("xor.b32 %r_ep_buf, %r_ep_buf, 1;".into());
             }
         }
@@ -2942,27 +3006,13 @@ fn build_stage4_mma_sync(
     body.push(format!("and.b32 %r_wni, %r_w, {};", warps_n - 1));
     body.push(format!("mul.lo.u32 %r_wm, %r_wmi, {warp_m_bytes};"));
     body.push(format!("mul.lo.u32 %r_wn, %r_wni, {warp_n_bytes};"));
-    if let Some(n_minor) = n_minor {
-        n_minor.emit_lanes(&mut body, "%r_wni");
-    }
-    body.push("and.b32 %r_l0, %r_tid, 15;".into());
-    body.push("and.b32 %r_l1, %r_tid, 16;".into());
-    body.push(format!("mad.lo.u32 %r_la, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_l0, %r_tid, 7;".into());
-    body.push("and.b32 %r_l1, %r_tid, 8;".into());
-    body.push("shl.b32 %r_l1, %r_l1, 1;".into());
-    body.push(format!("mad.lo.u32 %r_lb, %r_l0, {atom_bytes}, %r_l1;"));
-    body.push("and.b32 %r_ln, %r_tid, 31;".into());
-    body.push("shr.u32 %r_grp, %r_ln, 2;".into());
-    body.push("and.b32 %r_lquad, %r_ln, 3;".into());
-    body.push("shl.b32 %r_pr, %r_lquad, 1;".into());
+    super::epilogue::emit_mma_sync_lane_offsets(&mut body, atom_bytes);
     body.push("and.b32 %r_a_lane_hi, %r_lquad, 1;".into());
     body.push("shl.b32 %r_a_lane_hi, %r_a_lane_hi, 3;".into());
 
     let use_b_x4 = !has_step_scales
         && !is_block_scaled_in
         && b_read.is_none()
-        && n_minor.is_none()
         && n_atoms >= 2
         && n_atoms.is_multiple_of(2);
     let min_ctas_per_sm = if a_read.is_none()
@@ -2990,6 +3040,13 @@ fn build_stage4_mma_sync(
     let base_live_regs = n_acc_regs.saturating_add(m_atoms.saturating_mul(4)).saturating_add(24);
     let hoist_reg_budget = max_regs_per_thread.saturating_sub(base_live_regs);
     let use_x4_loop = use_b_x4 && a_read.is_none() && m_atoms <= 4;
+    if let Some(nm) = n_minor {
+        if use_x4_loop {
+            nm.emit_lanes_x4(&mut body, "%r_wni");
+        } else {
+            nm.emit_lanes(&mut body, "%r_wni");
+        }
+    }
     let hoist_swz_a = !uses_tma
         && use_x4_loop
         && row_bytes.is_power_of_two()
@@ -3000,10 +3057,11 @@ fn build_stage4_mma_sync(
     let swz_a_regs = if hoist_swz_a { m_atoms } else { 0 };
     let hoist_swz_b = !uses_tma
         && use_x4_loop
-        && row_bytes.is_power_of_two()
-        && subtiles_per_atom == k_subtiles
-        && k_sub_stride_bytes == 32
-        && matches!(b_row_swz.0, StageLayout::Swizzled { .. })
+        && (n_minor.is_some()
+            || (row_bytes.is_power_of_two()
+                && subtiles_per_atom == k_subtiles
+                && k_sub_stride_bytes == 32
+                && matches!(b_row_swz.0, StageLayout::Swizzled { .. })))
         && swz_a_regs.saturating_add(n_atoms / 2) <= hoist_reg_budget;
     let swz_hoist_regs = swz_a_regs.saturating_add(if hoist_swz_b { n_atoms / 2 } else { 0 });
     if hoist_swz_a {
@@ -3020,35 +3078,49 @@ fn build_stage4_mma_sync(
     if hoist_swz_b {
         for p in 0..(n_atoms / 2) {
             let reg = format!("%r_bswz{p}");
-            body.push(format!("add.u32 {reg}, %r_wn, %r_la;"));
-            let off = p * 16 * atom_bytes;
-            if off > 0 {
-                body.push(format!("add.u32 {reg}, {reg}, {off};"));
+            if let Some(nm) = n_minor {
+                nm.emit_swz_base_x4(&mut body, p, &reg);
+            } else {
+                body.push(format!("add.u32 {reg}, %r_wn, %r_la;"));
+                let off = p * 16 * atom_bytes;
+                if off > 0 {
+                    body.push(format!("add.u32 {reg}, {reg}, {off};"));
+                }
+                emit_mma_sync_row_swizzle(&mut body, &reg, "%r_swz", false, SwizzleMode::None, b_row_swz);
             }
-            emit_mma_sync_row_swizzle(&mut body, &reg, "%r_swz", false, SwizzleMode::None, b_row_swz);
         }
     }
 
     let cp_vec_stride = plan.threads_per_block.saturating_mul(16);
+    let b_cp_row_bytes = n_minor.map_or(row_bytes, NMinorB::row_bytes);
+    let b_cp_layout = n_minor.map_or(b_row_swz.0, NMinorB::layout);
     let cp_rows_per_vec = cp_vec_stride.checked_div(row_bytes).unwrap_or(0);
-    let cp_n_vecs_a = a_bytes.checked_div(cp_vec_stride).unwrap_or(0);
-    let cp_n_vecs_b = b_bytes.checked_div(cp_vec_stride).unwrap_or(0);
-    let cp_hoist_regs = 3u32.saturating_add(cp_n_vecs_a.saturating_add(cp_n_vecs_b).saturating_mul(2));
+    let cp_b_rows_per_vec = cp_vec_stride.checked_div(b_cp_row_bytes).unwrap_or(0);
+    let cp_n_vecs_a = a_bytes.div_ceil(cp_vec_stride.max(1));
+    let cp_n_vecs_b = b_bytes.div_ceil(cp_vec_stride.max(1));
+    let a_cp_rem = a_bytes % cp_vec_stride.max(1);
+    let b_cp_rem = b_bytes % cp_vec_stride.max(1);
+    let cp_hoist_regs = 3u32
+        .saturating_add(cp_n_vecs_a.saturating_add(cp_n_vecs_b).saturating_mul(2))
+        .saturating_add(if n_minor.is_some() { 6 } else { 0 });
     let hoist_cp_async = !uses_tma
         && a_read.is_none()
         && b_read.is_none()
-        && !spec.b_kn
-        && n_minor.is_none()
+        && ((!spec.b_kn && n_minor.is_none()) || n_minor.is_some_and(|nm| nm.aligned))
         && !is_swiglu
         && row_bytes >= 32
         && row_bytes.is_power_of_two()
         && matches!(a_row_swz.0, StageLayout::Swizzled { .. })
-        && a_row_swz == b_row_swz
+        && b_cp_row_bytes >= 32
+        && b_cp_row_bytes.is_power_of_two()
+        && matches!(b_cp_layout, StageLayout::Swizzled { .. })
+        && (n_minor.is_some() || a_row_swz == b_row_swz)
         && a_bytes > 0
         && b_bytes > 0
-        && a_bytes.is_multiple_of(cp_vec_stride)
-        && b_bytes.is_multiple_of(cp_vec_stride)
         && cp_vec_stride.is_multiple_of(8 * row_bytes)
+        && cp_vec_stride.is_multiple_of(8 * b_cp_row_bytes)
+        && a_cp_rem.is_multiple_of(row_bytes)
+        && b_cp_rem.is_multiple_of(b_cp_row_bytes)
         && swz_hoist_regs.saturating_add(cp_hoist_regs) <= hoist_reg_budget;
     if hoist_cp_async {
         let StageLayout::Swizzled { row_shl, byte_mask } = a_row_swz.0 else { unreachable!() };
@@ -3056,6 +3128,10 @@ fn build_stage4_mma_sync(
         body.push("cvt.u32.u64 %r_off, %rd_b;".into());
         body.push("or.b32 %r_tmp, %r_tmp, %r_off;".into());
         body.push("or.b32 %r_tmp, %r_tmp, %r_kbytes;".into());
+        if n_minor.is_some() {
+            body.push("shl.b32 %r_nb_row, %r_N, 1;".into());
+            body.push("or.b32 %r_tmp, %r_tmp, %r_nb_row;".into());
+        }
         body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
         body.push("setp.eq.u32 %p_cp_fast, %r_tmp, 0;".into());
         body.push(format!("shr.u32 %r_cp_lr0, %r_t16, {};", row_bytes.trailing_zeros()));
@@ -3063,6 +3139,21 @@ fn build_stage4_mma_sync(
         body.push(format!("shl.b32 %r_sw_cp0, %r_cp_lr0, {row_shl};"));
         body.push(format!("and.b32 %r_sw_cp0, %r_sw_cp0, {byte_mask};"));
         body.push("xor.b32 %r_sw_cp0, %r_sw_cp0, %r_t16;".into());
+        if n_minor.is_some() {
+            let StageLayout::Swizzled { row_shl: b_shl, byte_mask: b_mask } = b_cp_layout else { unreachable!() };
+            body.push(format!("shr.u32 %r_cp_b_lr0, %r_t16, {};", b_cp_row_bytes.trailing_zeros()));
+            body.push(format!("and.b32 %r_cp_b_lc0, %r_t16, {};", b_cp_row_bytes - 1));
+            body.push(format!("shl.b32 %r_sw_bcp0, %r_cp_b_lr0, {b_shl};"));
+            body.push(format!("and.b32 %r_sw_bcp0, %r_sw_bcp0, {b_mask};"));
+            body.push("xor.b32 %r_sw_bcp0, %r_sw_bcp0, %r_t16;".into());
+            body.push(format!("mul.wide.u32 %rd_b_kstep, %r_nb_row, {};", plan.tile_k));
+        }
+        if a_cp_rem > 0 {
+            body.push(format!("setp.lt.u32 %p_a_last, %r_t16, {a_cp_rem};"));
+        }
+        if b_cp_rem > 0 {
+            body.push(format!("setp.lt.u32 %p_b_last, %r_t16, {b_cp_rem};"));
+        }
     }
 
     let out_tile_n = if is_swiglu { plan.tile_n / 2 } else { plan.tile_n };
@@ -3134,21 +3225,51 @@ fn build_stage4_mma_sync(
                 body.push(format!("add.u32 %r_lr, %r_lr, {};", v * cp_rows_per_vec));
             }
             body.push(format!("setp.lt.u32 %p_ain{v}, %r_lr, %r_M;"));
+            if a_cp_rem > 0 && v + 1 == cp_n_vecs_a {
+                body.push(format!("and.pred %p_ain{v}, %p_ain{v}, %p_a_last;"));
+            }
             body.push(format!("selp.u32 %r_lr, %r_lr, 0, %p_ain{v};"));
             body.push(format!("mul.wide.u32 %rd_acp{v}, %r_lr, %r_kbytes;"));
             body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, %rd_a;"));
             body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, %rd_ep_off;"));
         }
-        for v in 0..cp_n_vecs_b {
-            body.push("add.u32 %r_lr, %r_bcol, %r_cp_lr0;".into());
-            if v > 0 {
-                body.push(format!("add.u32 %r_lr, %r_lr, {};", v * cp_rows_per_vec));
+        if n_minor.is_some() {
+            body.push("shl.b32 %r_nb_col, %r_bcol, 1;".into());
+            body.push("add.u32 %r_nb_col, %r_nb_col, %r_cp_b_lc0;".into());
+            body.push("setp.lt.u32 %p_bcol_in, %r_nb_col, %r_nb_row;".into());
+            body.push("selp.u32 %r_nb_col, %r_nb_col, 0, %p_bcol_in;".into());
+            body.push("cvt.u64.u32 %rd_ep_off, %r_nb_col;".into());
+            if dense_split_k {
+                body.push(format!("mul.lo.u32 %r_nb_krow, %r_kstart, {};", plan.tile_k));
+                body.push("add.u32 %r_nb_krow, %r_nb_krow, %r_cp_b_lr0;".into());
+            } else {
+                body.push("mov.u32 %r_nb_krow, %r_cp_b_lr0;".into());
             }
-            body.push(format!("setp.lt.u32 %p_bin{v}, %r_lr, %r_N;"));
-            body.push(format!("selp.u32 %r_lr, %r_lr, 0, %p_bin{v};"));
-            body.push(format!("mul.wide.u32 %rd_bcp{v}, %r_lr, %r_kbytes;"));
-            body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b;"));
-            body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_ep_off;"));
+            for v in 0..cp_n_vecs_b {
+                if v == 0 {
+                    body.push("mov.u32 %r_lr, %r_nb_krow;".into());
+                } else {
+                    body.push(format!("add.u32 %r_lr, %r_nb_krow, {};", v * cp_b_rows_per_vec));
+                }
+                body.push(format!("mul.wide.u32 %rd_bcp{v}, %r_lr, %r_nb_row;"));
+                body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b;"));
+                body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_ep_off;"));
+            }
+        } else {
+            for v in 0..cp_n_vecs_b {
+                body.push("add.u32 %r_lr, %r_bcol, %r_cp_lr0;".into());
+                if v > 0 {
+                    body.push(format!("add.u32 %r_lr, %r_lr, {};", v * cp_rows_per_vec));
+                }
+                body.push(format!("setp.lt.u32 %p_bin{v}, %r_lr, %r_N;"));
+                if b_cp_rem > 0 && v + 1 == cp_n_vecs_b {
+                    body.push(format!("and.pred %p_bin{v}, %p_bin{v}, %p_b_last;"));
+                }
+                body.push(format!("selp.u32 %r_lr, %r_lr, 0, %p_bin{v};"));
+                body.push(format!("mul.wide.u32 %rd_bcp{v}, %r_lr, %r_kbytes;"));
+                body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b;"));
+                body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_ep_off;"));
+            }
         }
         body.push("L_CP_INIT_DONE:".into());
     }
@@ -3357,7 +3478,13 @@ fn build_stage4_mma_sync(
                         body.push(format!("add.u32 %r_sb_b, {sbase}, {a_region};"));
                     }
                     let emit_load_b_x4 = |body: &mut Vec<String>, ks: u32, p: u32, fb: [&str; 4]| {
-                        if hoist_swz_b {
+                        if let Some(nm) = n_minor {
+                            if hoist_swz_b {
+                                nm.emit_load_hoisted_x4(body, "%r_baddr", &format!("%r_bswz{p}"), "%r_sb_b", ks, fb);
+                            } else {
+                                nm.emit_fragment_x4(body, (sbase, a_region), (ks, p), fb);
+                            }
+                        } else if hoist_swz_b {
                             crate::codegen::gemm::epilogue::emit_mma_sync_load_hoisted_x4(
                                 body, req.dtype, "%r_baddr", &format!("%r_bswz{p}"), "%r_sb_b", ks * k_sub_stride_bytes, &fb,
                             );
@@ -3568,36 +3695,90 @@ fn build_stage4_mma_sync(
                     for v in 0..cp_n_vecs_a {
                         let off = v * cp_vec_stride;
                         let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
+                        let partial = a_cp_rem > 0 && v + 1 == cp_n_vecs_a;
+                        if partial {
+                            body.push(format!("@!%p_a_last bra L_CPA_SK_{itag};"));
+                        }
                         body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_ain{v};"));
                         cute::emit_cp_async(
                             body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
                             &dst, &format!("%rd_acp{v}"), Some("%r_tmp"),
                         );
                         body.push(format!("add.u64 %rd_acp{v}, %rd_acp{v}, {row_bytes};"));
+                        if partial {
+                            body.push(format!("L_CPA_SK_{itag}:"));
+                        }
                     }
-                    body.push(format!("add.u32 %r_dst, %r_dst, {a_region};"));
-                    for v in 0..cp_n_vecs_b {
-                        let off = v * cp_vec_stride;
-                        let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
-                        body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_bin{v};"));
-                        cute::emit_cp_async(
-                            body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
-                            &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
-                        );
-                        body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, {row_bytes};"));
+                    if n_minor.is_some() {
+                        body.push(format!("mul.lo.u32 %r_nb_krow, {k_step}, {};", plan.tile_k));
+                        body.push("add.u32 %r_nb_krow, %r_nb_krow, %r_cp_b_lr0;".into());
+                        body.push(format!("add.u32 %r_dst, {psbase}, %r_sw_bcp0;"));
+                        body.push(format!("add.u32 %r_dst, %r_dst, {a_region};"));
+                        for v in 0..cp_n_vecs_b {
+                            let off = v * cp_vec_stride;
+                            let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
+                            let partial = b_cp_rem > 0 && v + 1 == cp_n_vecs_b;
+                            if partial {
+                                body.push(format!("@!%p_b_last bra L_CPB_SK_{itag};"));
+                            }
+                            if v == 0 {
+                                body.push("setp.lt.u32 %p_k_in, %r_nb_krow, %r_K;".into());
+                            } else {
+                                body.push(format!("add.u32 %r_lr, %r_nb_krow, {};", v * cp_b_rows_per_vec));
+                                body.push("setp.lt.u32 %p_k_in, %r_lr, %r_K;".into());
+                            }
+                            body.push("and.pred %p_k_in, %p_k_in, %p_bcol_in;".into());
+                            body.push("selp.u32 %r_tmp, 16, 0, %p_k_in;".into());
+                            cute::emit_cp_async(
+                                body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
+                                &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
+                            );
+                            body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, %rd_b_kstep;"));
+                            if partial {
+                                body.push(format!("L_CPB_SK_{itag}:"));
+                            }
+                        }
+                        body.push(format!("bra L_CP_DONE_{itag};"));
+                    } else {
+                        body.push(format!("add.u32 %r_dst, %r_dst, {a_region};"));
+                        for v in 0..cp_n_vecs_b {
+                            let off = v * cp_vec_stride;
+                            let dst = if off == 0 { "%r_dst".to_string() } else { format!("%r_dst + {off}") };
+                            let partial = b_cp_rem > 0 && v + 1 == cp_n_vecs_b;
+                            if partial {
+                                body.push(format!("@!%p_b_last bra L_CPB_SK_{itag};"));
+                            }
+                            body.push(format!("selp.u32 %r_tmp, %r_remk, 0, %p_bin{v};"));
+                            cute::emit_cp_async(
+                                body, CopyAtom::CpAsync { bytes: 16, cache_global: true },
+                                &dst, &format!("%rd_bcp{v}"), Some("%r_tmp"),
+                            );
+                            body.push(format!("add.u64 %rd_bcp{v}, %rd_bcp{v}, {row_bytes};"));
+                            if partial {
+                                body.push(format!("L_CPB_SK_{itag}:"));
+                            }
+                        }
+                        body.push(format!("bra L_CP_DONE_{itag};"));
                     }
-                    body.push(format!("bra L_CP_DONE_{itag};"));
                     body.push(format!("L_CP_SLOW_{itag}:"));
                     crate::codegen::gemm::epilogue::emit_stage_rows(
                         body, req.dtype, (plan.tile_m, plan.tile_k), plan.threads_per_block,
                         (psbase, 0), "%rd_a", ("%r_kbytes", "%r_koff"), a_row_src, a_row_swz.0,
                         crate::codegen::gemm::epilogue::Copies::Elements, &format!("MA_{itag}"),
                     );
-                    crate::codegen::gemm::epilogue::emit_stage_rows(
-                        body, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
-                        (psbase, a_region), "%rd_b", ("%r_kbytes", "%r_koff"), b_row_src, b_row_swz.0,
-                        crate::codegen::gemm::epilogue::Copies::Elements, &format!("MB_{itag}"),
-                    );
+                    if let Some(nm) = n_minor {
+                        body.push(format!("mul.lo.u32 %r_kcoord, {k_step}, {};", plan.tile_k));
+                        nm.emit_copy(
+                            body, req.dtype, plan.tile_k, plan.threads_per_block, (psbase, a_region), "%rd_b",
+                            ("%r_N", "%r_bcol"), ("%r_K", "%r_kcoord"), &format!("MB_{itag}"),
+                        );
+                    } else {
+                        crate::codegen::gemm::epilogue::emit_stage_rows(
+                            body, req.dtype, (plan.tile_n, plan.tile_k), plan.threads_per_block,
+                            (psbase, a_region), "%rd_b", ("%r_kbytes", "%r_koff"), b_row_src, b_row_swz.0,
+                            crate::codegen::gemm::epilogue::Copies::Elements, &format!("MB_{itag}"),
+                        );
+                    }
                     body.push(format!("L_CP_DONE_{itag}:"));
                     return;
                 }
@@ -3716,7 +3897,6 @@ fn build_stage4_mma_sync(
         && ep_row_bytes >= 16
         && ep_row_bytes.is_multiple_of(16)
         && mma_sync_smem_v4_ep_n_aligned(ordered_planes, req)
-        && (ep_row_bytes / 16).is_power_of_two()
         && (ep_row_bytes / 16) <= 32
         && (warps_m * warps_n).saturating_mul(ep_warp_slice) <= plan.smem_bytes;
     let smem_split_chunk = (!legacy_params)
@@ -3909,8 +4089,8 @@ fn build_stage4_mma_sync(
             if smem_v4_ep {
                 let eb_shift = ep_elem_bytes.trailing_zeros();
                 let vecs = ep_row_bytes / 16;
-                let v_shift = vecs.trailing_zeros();
                 let rows_per_pass = 32 / vecs;
+                let active_lanes = rows_per_pass * vecs;
                 let passes = 16u32.div_ceil(rows_per_pass);
                 body.push(format!("@!%p_k_in bra L_EPV4_FALL_{mi};"));
                 body.push(format!("mad.lo.u32 %r_dst, %r_w, {ep_warp_slice}, %r_smem;"));
@@ -3937,8 +4117,14 @@ fn build_stage4_mma_sync(
                     }
                 }
                 body.push("bar.warp.sync 0xffffffff;".into());
-                body.push(format!("shr.u32 %r_lr, %r_ln, {v_shift};"));
-                body.push(format!("and.b32 %r_lc, %r_ln, {};", vecs - 1));
+                if vecs.is_power_of_two() {
+                    let v_shift = vecs.trailing_zeros();
+                    body.push(format!("shr.u32 %r_lr, %r_ln, {v_shift};"));
+                    body.push(format!("and.b32 %r_lc, %r_ln, {};", vecs - 1));
+                } else {
+                    body.push(format!("div.u32 %r_lr, %r_ln, {vecs};"));
+                    body.push(format!("rem.u32 %r_lc, %r_ln, {vecs};"));
+                }
                 body.push("shl.b32 %r_st0, %r_lc, 4;".into());
                 body.push(format!("mad.lo.u32 %r_st1, %r_wmi, {warp_m}, %r_arow;"));
                 if mi > 0 {
@@ -3952,7 +4138,11 @@ fn build_stage4_mma_sync(
                     }
                     body.push("add.u32 %r_gcol, %r_st1, %r_tmp;".into());
                     body.push("setp.lt.u32 %p_store, %r_gcol, %r_M;".into());
-                    if rows_per_pass > 16 {
+                    if active_lanes < 32 {
+                        body.push(format!("setp.lt.u32 %p_v, %r_lr, {rows_per_pass};"));
+                        body.push("and.pred %p_store, %p_store, %p_v;".into());
+                    }
+                    if p + 1 == passes && passes * rows_per_pass > 16 {
                         body.push("setp.lt.u32 %p_v, %r_tmp, 16;".into());
                         body.push("and.pred %p_store, %p_store, %p_v;".into());
                     }
@@ -4194,8 +4384,20 @@ fn build_stage4_mma_sync(
     }
     if hoist_cp_async {
         reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_cp_fast"]));
+        if a_cp_rem > 0 {
+            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_a_last"]));
+        }
+        if b_cp_rem > 0 {
+            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_b_last"]));
+        }
         reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_ain", cp_n_vecs_a));
-        reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_bin", cp_n_vecs_b));
+        if n_minor.is_some() {
+            reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_bcol_in"]));
+            reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_b_lr0", "%r_cp_b_lc0", "%r_sw_bcp0", "%r_nb_krow"]));
+            reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_b_kstep"]));
+        } else {
+            reg_decls.push(PtxRegDecl::bank(PtxType::Pred, "%p_bin", cp_n_vecs_b));
+        }
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_cp_lr0", "%r_cp_lc0", "%r_sw_cp0"]));
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_acp", cp_n_vecs_a));
         reg_decls.push(PtxRegDecl::bank(PtxType::U64, "%rd_bcp", cp_n_vecs_b));
@@ -5462,7 +5664,14 @@ fn plan_stage4_gemm_residual2_inner(
             let ep_bytes = if let Some(tma_ep) =
                 blackwell_tma_epilogue(spec, plan, family, hooks, Launch::Whole)
             {
-                tma_ep.bufs.saturating_mul(tma_ep.sub_bytes)
+                let (f32_cnt, f16_cnt) = if spec.epilogue_scales.has_input_scales() {
+                    (0, 0)
+                } else {
+                    super::ring::blackwell_hooked_2d_side_counts(hooks.epilogue)
+                };
+                super::ring::blackwell_2d_side_epilogue_smem(
+                    req, plan, tma_ep, f32_cnt, f16_cnt, ep_slack,
+                )
             } else {
                 blackwell_epilogue_smem_box(req, family, tile_m, tile_n, cta_group, 1, ep_slack, false).2
             };

@@ -1,12 +1,20 @@
 //! Stage 4 Pointwise, SwiGLU (apart & zero-copy packed), LoopRes+/mHC stream norms & mixes,
 //! register/SMEM-checkpointed Sinkhorn, and LoopRes+ MixedSources depth-read PTX emitters.
 
+use rime_schedule::ir::LaunchVariant;
+use rime_schedule::tile_graph::{RowOutputKind, TiledProgram, build_tiled_row_program};
+
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::hooks::Extent;
+use crate::codegen::cute::schedule::rows::{
+    emit_tiled_row_program_kernel, hook_dtype_to_scalar, io_to_hook_dtype, plan_tiled_row_program,
+};
 use crate::codegen::hooks::emit::col_vector_sides;
+use crate::codegen::hooks::{
+    Axis, Binary, Builder, Compare, Dtype, Extent, HookError, Index, Logic, Program, Unary, Value,
+};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -20,275 +28,152 @@ use crate::codegen::rows::hooked::{
     hook_out_io_dtype, hooks_symbol_tag_with_epilogue, validate_collapsed_hooks,
 };
 use crate::codegen::rows::plan::{
-    GateActivation, MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec,
-    RowLaunchPlan, RowSpecError, SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout,
-    SwigluSpec, validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec,
-    validate_mixed_sources_spec, validate_sinkhorn_spec, validate_swiglu_spec,
+    MhcCollapsedNormSpec, MhcStreamMixSpec, MixedSourcesKind, MixedSourcesSpec, RowLaunchPlan,
+    RowSpecError, SinkhornPlan, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
+    validate_mhc_collapsed_spec, validate_mhc_stream_mix_spec, validate_mixed_sources_spec,
+    validate_sinkhorn_spec, validate_swiglu_spec,
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_b32_global_store_from_f32,
-    emit_block_reduce_f32, emit_block_reduce_f32_batch, emit_gate_act_f32, emit_or_aligned_ptr,
-    emit_pack_b32_pair, emit_results_store, emit_round_to_io_f32, emit_row_exit,
-    emit_scalar_load_to_f32, emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32,
-    emit_smem_scalar_store_from_f32, emit_unpack_b32_pair, emit_v2_global_load_to_f32, emit_v2_global_store_from_f32, emit_v4_global_load_to_f32,
-    emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32, emit_v4_smem_store_from_f32,
-    emit_vec_global_load_matching, emit_vec_global_store_matching, finalize_planned_row_kernel,
+    emit_block_reduce_f32, emit_block_reduce_f32_batch, emit_or_aligned_ptr, emit_pack_b32_pair,
+    emit_results_store, emit_round_to_io_f32, emit_row_exit, emit_scalar_load_to_f32,
+    emit_scalar_store_from_f32, emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32,
+    emit_unpack_b32_pair, emit_v2_global_load_to_f32, emit_v2_global_store_from_f32,
+    emit_v4_global_load_to_f32, emit_v4_global_store_from_f32, emit_v4_smem_load_to_f32,
+    emit_v4_smem_store_from_f32, emit_vec_global_load_matching, emit_vec_global_store_matching,
+    finalize_planned_row_kernel,
     finalize_planned_row_kernel_turning, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
     results_per_store, row_legalize_dtype, row_target_min_cta_per_sm,
 };
 
-/// Register target for register-tiled `MhcStreamMix` (`S <= 4`, 50%+ occupancy at 256t).
-pub(crate) const MHC_STREAM_MIX_TARGET_REGS: u32 = 64;
+/// Hardware-derived zero-spill register target for register-tiled `MhcStreamMix` (`S <= 4`):
+/// - Forward 16-bit branch on 2048-thread datacenter SMs (`sm_80..sm_103a`) fits in `64` regs
+///   (`4` CTAs/SM = 50% occ at 256t).
+/// - Backward with `F32` branch carries 8 FP32 branch + 8 FP32 `dbranch` values (`96` regs).
+/// - Backward 16-bit branch, `F32`-branch forward, and 1536-thread SMs (`sm_86`/`sm_89`/`sm_120a`,
+///   where `3` CTAs/SM at 256t already hits 50% occ) target `80` regs (`3` CTAs/SM).
+pub(crate) fn mhc_stream_mix_target_regs(spec: MhcStreamMixSpec, facts: NvidiaTargetFacts) -> u32 {
+    if !spec.backward
+        && spec.branch_dtype != ReductionIoDType::F32
+        && facts.resident_threads >= 2048
+    {
+        64
+    } else if spec.backward && spec.branch_dtype == ReductionIoDType::F32 {
+        96
+    } else {
+        80
+    }
+}
 use crate::codegen::tma::BufferDType;
 
-const G_REGS: [&str; 8] = [
-    "%f_g0", "%f_g1", "%f_g2", "%f_g3", "%f_g4", "%f_g5", "%f_g6", "%f_g7",
-];
-const U_REGS: [&str; 8] = [
-    "%f_u0", "%f_u1", "%f_u2", "%f_u3", "%f_u4", "%f_u5", "%f_u6", "%f_u7",
-];
-const D_REGS: [&str; 8] = [
-    "%f_d0", "%f_d1", "%f_d2", "%f_d3", "%f_d4", "%f_d5", "%f_d6", "%f_d7",
-];
-
-/// Emits `normal(val)`: `tiny <= |val| < inf` into `dst_pred` (overwrites `%f_t0`, `%p_lt_inf`, `%p_ge_tiny`).
-fn emit_is_normal_f32(body: &mut Vec<String>, val: &str, dst_pred: &str) {
-    body.push(format!("abs.f32 %f_t0, {val};"));
-    body.push("setp.lt.f32 %p_lt_inf, %f_t0, 0f7f800000;".into());
-    body.push("setp.ge.f32 %p_ge_tiny, %f_t0, 0f00800000;".into());
-    body.push(format!("and.pred {dst_pred}, %p_lt_inf, %p_ge_tiny;"));
-}
-
-/// Emits `twice_scaled(dy, up, slope)` for accurate SwiGLU gate gradient (normal/keep/join rule
-/// protecting both overflow and subnormal underflow while keeping the original order whenever
-/// `dy * up` is normal or `dy == 0`).
-fn emit_swiglu_dgate(
-    body: &mut Vec<String>,
-    dst: &str,
-    dy: &str,
-    up: &str,
-    slope: &str,
-    accurate: bool,
-) {
-    if accurate {
-        // keep = normal(dy * up) | (dy == 0)
-        body.push(format!("mul.f32 %f_t1, {dy}, {up};"));
-        emit_is_normal_f32(body, "%f_t1", "%p_keep");
-        body.push(format!("setp.eq.f32 %p_p0, {dy}, 0f00000000;"));
-        body.push("or.pred %p_keep, %p_keep, %p_p0;".into());
-        // once = dy * where(keep, up, slope); scales = up * slope
-        body.push(format!("selp.f32 %f_t1, {up}, {slope}, %p_keep;"));
-        body.push(format!("mul.f32 %f_au, {dy}, %f_t1;"));
-        body.push(format!("mul.f32 %f_as, {up}, {slope};"));
-        // join = !normal(once) & (dy != 0) & (normal(scales) | (up == 0))
-        emit_is_normal_f32(body, "%f_au", "%p_once_norm");
-        body.push("not.pred %p_join, %p_once_norm;".into());
-        body.push("not.pred %p_nz, %p_p0;".into());
-        emit_is_normal_f32(body, "%f_as", "%p_sc_norm");
-        body.push(format!("setp.eq.f32 %p_f0, {up}, 0f00000000;"));
-        body.push("or.pred %p_sc_norm, %p_sc_norm, %p_f0;".into());
-        body.push("and.pred %p_join, %p_join, %p_nz;".into());
-        body.push("and.pred %p_join, %p_join, %p_sc_norm;".into());
-        // dst = where(join, dy, once) * where(join, scales, where(keep, slope, up))
-        body.push(format!("selp.f32 %f_t0, {dy}, %f_au, %p_join;"));
-        body.push(format!("selp.f32 %f_t1, {slope}, {up}, %p_keep;"));
-        body.push("selp.f32 %f_t1, %f_as, %f_t1, %p_join;".into());
-        body.push(format!("mul.f32 {dst}, %f_t0, %f_t1;"));
-    } else {
-        body.push(format!("mul.f32 %f_t0, {dy}, {up};"));
-        body.push(format!("mul.f32 {dst}, %f_t0, {slope};"));
-    }
-}
-
-/// Shared per-element SwiGLU forward/backward arithmetic used by both vector bulk and scalar tail.
-fn emit_swiglu_elem(
-    body: &mut Vec<String>,
-    g_reg: &str,
-    u_reg: &str,
-    d_reg: Option<&str>,
-    gate_dtype: ReductionIoDType,
-    mixed: bool,
-    accurate: bool,
-) {
-    if let Some(dy_reg) = d_reg {
-        emit_gate_act_f32(body, g_reg, "%f_act", Some("%f_slope"), GateActivation::Silu, accurate);
-        emit_swiglu_dgate(body, g_reg, dy_reg, u_reg, "%f_slope", accurate);
-        if mixed {
-            emit_round_to_io_f32(body, "%f_act", gate_dtype);
-        }
-        body.push(format!("mul.f32 {u_reg}, {dy_reg}, %f_act;"));
-    } else {
-        emit_gate_act_f32(body, g_reg, "%f_act", None, GateActivation::Silu, accurate);
-        emit_round_to_io_f32(body, "%f_act", gate_dtype);
-        body.push(format!("mul.f32 {g_reg}, %f_act, {u_reg};"));
-    }
-}
-
-/// Emits vectorized Stage 4 SwiGLU kernel (separate `gate`/`up` or zero-copy packed `[R, 2*H]`,
-/// forward or backward, arbitrary non-power-of-2 widths via 128-bit `v4` bulk + scalar tail).
-pub fn emit_swiglu_ptx(spec: SwigluSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
-    emit_swiglu_ptx_with_facts(spec, facts)
-}
-
-fn plan_swiglu_inner(
-    spec: SwigluSpec,
-    facts: NvidiaTargetFacts,
-) -> Result<(RowLaunchPlan, PlannedRowKernel), RowSpecError> {
-    let plan = validate_swiglu_spec(spec, facts)?;
+/// Builds the canonical `hooks::Program` for SwiGLU (apart or zero-copy packed `[R, 2*H]`, forward
+/// or backward, mixed or uniform IO dtypes, fast or range-protected accurate `twice_scaled`).
+fn swiglu_hooks_program(spec: SwigluSpec) -> Result<Program, HookError> {
+    let gate_dt = io_to_hook_dtype(spec.io_dtype);
+    let up_dt = io_to_hook_dtype(spec.up_dtype);
+    let out_dt = io_to_hook_dtype(spec.out_dtype());
     let packed = matches!(spec.layout, SwigluLayout::Packed);
     let mixed = spec.is_mixed();
-    let gate_mask = dtype_bit(io_to_buffer_dtype(spec.io_dtype));
-    let up_mask = dtype_bit(io_to_buffer_dtype(spec.up_dtype));
-    let out_mask = dtype_bit(io_to_buffer_dtype(spec.out_dtype()));
-    let same_as_gate = (!mixed).then_some(0);
-    let d_any = DimConstraint::AnyPos;
-    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_c = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let half_c = DimConstraint::DivArgDim { arg: 0, dim: 1, div: 2 };
-
-    let (params, arg_specs, ret_specs, param_roles, scalar_rules) = match (packed, spec.backward) {
-        (false, false) => (
-            vec![
-                PtxParam { name: "p_gate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_up".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-                PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-            ],
-            vec![
-                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: up_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate },
-            ],
-            vec![FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate }],
-            vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceRet(0), FormalParamRole::ScalarU32, FormalParamRole::ScalarU32],
-            vec![ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDim { arg: 0, dim: 1 }],
-        ),
-        (true, false) => (
-            vec![
-                PtxParam { name: "p_gate_up".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_out".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-                PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-            ],
-            vec![FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(2), d_any, d_any, d_any], same_dtype_as_arg: None }],
-            vec![FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, half_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
-            vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0), FormalParamRole::ScalarU32, FormalParamRole::ScalarU32],
-            vec![ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: 2 }],
-        ),
-        (false, true) => (
-            vec![
-                PtxParam { name: "p_gate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_up".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_dy".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_dgate".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_dup".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-                PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-            ],
-            vec![
-                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: up_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate },
-                FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: same_as_gate },
-            ],
-            vec![
-                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
-                FormalBufferSpec { dtype_mask: up_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(1) },
-            ],
-            vec![
-                FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceArg(2),
-                FormalParamRole::DeviceRet(0), FormalParamRole::DeviceRet(1),
-                FormalParamRole::ScalarU32, FormalParamRole::ScalarU32,
-            ],
-            vec![
-                ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any,
-                ScalarParamRule::Any, ScalarParamRule::Any,
-                ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-            ],
-        ),
-        (true, true) => (
-            vec![
-                PtxParam { name: "p_gate_up".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_dy".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_dgate_up".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-                PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-                PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-            ],
-            vec![
-                FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [d_any, DimConstraint::MultipleOf(2), d_any, d_any, d_any], same_dtype_as_arg: None },
-                FormalBufferSpec { dtype_mask: out_mask, rank: Some(2), dims: [eq_r, half_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
-            ],
-            vec![FormalBufferSpec { dtype_mask: gate_mask, rank: Some(2), dims: [eq_r, eq_c, d_any, d_any, d_any], same_dtype_as_arg: Some(0) }],
-            vec![
-                FormalParamRole::DeviceArg(0), FormalParamRole::DeviceArg(1), FormalParamRole::DeviceRet(0),
-                FormalParamRole::ScalarU32, FormalParamRole::ScalarU32,
-            ],
-            vec![
-                ScalarParamRule::Any, ScalarParamRule::Any, ScalarParamRule::Any,
-                ScalarParamRule::EqArgDim { arg: 0, dim: 0 }, ScalarParamRule::EqArgDiv { arg: 0, dim: 1, div: 2 },
-            ],
-        ),
+    let mut b = Builder::new(0);
+    let (g, u) = if packed {
+        let s0 = b.declare(gate_dt, Index { group: false, row: Axis::EACH, col: Axis::Parts(2) })?;
+        (b.entry(s0, 0)?, b.entry(s0, 1)?)
+    } else {
+        let g = b.side(gate_dt, Index::ELEMENT)?;
+        let u = b.side(up_dt, Index::ELEMENT)?;
+        (g, u)
     };
-
-    let formal_abi = plain_row_abi(PlainRowAbi {
-        param_roles, scalar_rules, arg_specs, ret_specs,
-        threads_per_block: plan.threads_per_block,
-        grid_rules: [GridDimRule::EqArgDim { arg: 0, dim: 0 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: 0,
-    });
-    let legalize_dtype = row_legalize_dtype(spec.io_dtype, &[spec.up_dtype]);
-    let planned = plan_row_kernel(
-        spec.target_sm,
-        legalize_dtype,
-        plan.threads_per_block,
-        plan.min_cta_per_sm,
-        spec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
-    )?;
-    Ok((plan, planned))
+    if !spec.backward {
+        let act_f32 = b.unary(Unary::Silu, g)?;
+        let act = if gate_dt == Dtype::F32 { act_f32 } else { b.round(gate_dt, act_f32)? };
+        let y = b.binary(Binary::Mul, act, u)?;
+        b.output(y, out_dt)?;
+        return b.finish();
+    }
+    let dy = b.side(out_dt, Index::ELEMENT)?;
+    let zero = b.constant(0.0)?;
+    let one = b.constant(1.0)?;
+    let neg_inf = b.constant(f32::NEG_INFINITY)?;
+    let pos_inf = b.constant(f32::INFINITY)?;
+    let is_ninf = b.compare(Compare::Eq, g, neg_inf)?;
+    let is_pinf = b.compare(Compare::Eq, g, pos_inf)?;
+    let sig = b.unary(Unary::Sigmoid, g)?;
+    let act_raw = b.binary(Binary::Mul, g, sig)?;
+    let act_f32 = b.select(is_ninf, zero, act_raw)?;
+    let slope = if spec.accurate {
+        // Accurate `s(x) * (1 + x * s(-x))` with `±inf` guards preventing `inf * 0` NaN.
+        let neg_g = b.unary(Unary::Neg, g)?;
+        let sig_neg = b.unary(Unary::Sigmoid, neg_g)?;
+        let x_sn_raw = b.binary(Binary::Mul, g, sig_neg)?;
+        let x_sn = b.select(is_pinf, zero, x_sn_raw)?;
+        let term = b.binary(Binary::Add, one, x_sn)?;
+        let raw_slope = b.binary(Binary::Mul, sig, term)?;
+        b.select(is_ninf, zero, raw_slope)?
+    } else {
+        let one_m_sig = b.binary(Binary::Sub, one, sig)?;
+        let x_oms = b.binary(Binary::Mul, g, one_m_sig)?;
+        let term = b.binary(Binary::Add, one, x_oms)?;
+        let raw_slope = b.binary(Binary::Mul, sig, term)?;
+        let no_ninf = b.select(is_ninf, zero, raw_slope)?;
+        b.select(is_pinf, one, no_ninf)?
+    };
+    let dgate = if spec.accurate {
+        // Range-protected `twice_scaled(dy, up, slope)` avoiding both overflow and subnormal underflow.
+        let tiny = b.constant_bits(0x0080_0000)?;
+        let is_normal = |b: &mut Builder, v: Value| -> Result<Value, HookError> {
+            let av = b.unary(Unary::Abs, v)?;
+            let lt_inf = b.compare(Compare::Lt, av, pos_inf)?;
+            let ge_tiny = b.compare(Compare::Ge, av, tiny)?;
+            b.logic(Logic::And, lt_inf, ge_tiny)
+        };
+        let dy_u = b.binary(Binary::Mul, dy, u)?;
+        let dy_eq0 = b.compare(Compare::Eq, dy, zero)?;
+        let dy_u_norm = is_normal(&mut b, dy_u)?;
+        let keep = b.logic(Logic::Or, dy_u_norm, dy_eq0)?;
+        let first_rhs = b.select(keep, u, slope)?;
+        let once = b.binary(Binary::Mul, dy, first_rhs)?;
+        let scales = b.binary(Binary::Mul, u, slope)?;
+        let once_norm = is_normal(&mut b, once)?;
+        let once_bad = b.not(once_norm)?;
+        let dy_nz = b.not(dy_eq0)?;
+        let u_eq0 = b.compare(Compare::Eq, u, zero)?;
+        let sc_norm = is_normal(&mut b, scales)?;
+        let sc_ok = b.logic(Logic::Or, sc_norm, u_eq0)?;
+        let j0 = b.logic(Logic::And, once_bad, dy_nz)?;
+        let join = b.logic(Logic::And, j0, sc_ok)?;
+        let lhs = b.select(join, dy, once)?;
+        let rhs_nojoin = b.select(keep, slope, u)?;
+        let rhs = b.select(join, scales, rhs_nojoin)?;
+        b.binary(Binary::Mul, lhs, rhs)?
+    } else {
+        let dy_u = b.binary(Binary::Mul, dy, u)?;
+        b.binary(Binary::Mul, dy_u, slope)?
+    };
+    let act_for_du = if mixed && gate_dt != Dtype::F32 {
+        b.round(gate_dt, act_f32)?
+    } else {
+        act_f32
+    };
+    let dup = b.binary(Binary::Mul, dy, act_for_du)?;
+    b.output(dgate, gate_dt)?;
+    b.output(dup, up_dt)?;
+    b.finish()
 }
 
-/// Plans a Stage 4 SwiGLU kernel without emitting PTX or auditing.
-pub fn plan_swiglu_with_facts(
+fn build_swiglu_tiled_program(
     spec: SwigluSpec,
     facts: NvidiaTargetFacts,
-) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_swiglu_inner(spec, facts).map(|(_, planned)| planned)
-}
-
-pub fn emit_swiglu_ptx_with_facts(
-    spec: SwigluSpec,
-    facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_swiglu_inner(spec, facts)?;
+) -> Result<TiledProgram, RowSpecError> {
+    crate::codegen::cute::schedule::rows::check_row_facts(spec.target_sm, facts)?;
+    let plan = validate_swiglu_spec(spec, facts)?;
+    let program = swiglu_hooks_program(spec).map_err(|_| RowSpecError::InvalidChainConfig)?;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let packed = matches!(spec.layout, SwigluLayout::Packed);
-    let gate_dtype = spec.io_dtype;
-    let up_dtype = spec.up_dtype;
-    let out_dtype = spec.out_dtype();
-    let mixed = spec.is_mixed();
-    let vlen = plan.vec_elems as usize;
     let stride = plan.threads_per_block;
-    let vstep = stride * plan.vec_elems;
-    let uses_4b = gate_dtype.element_bytes() == 4
-        || up_dtype.element_bytes() == 4
-        || out_dtype.element_bytes() == 4;
-    let uses_2b = gate_dtype.element_bytes() == 2
-        || up_dtype.element_bytes() == 2
-        || out_dtype.element_bytes() == 2;
-    let row_off = |dt: ReductionIoDType| {
-        if dt.element_bytes() == 4 { "%rd_row_off4" } else { "%rd_row_off2" }
-    };
-    let col_off = |dt: ReductionIoDType| {
-        if dt.element_bytes() == 4 { "%rd_coff4" } else { "%rd_coff2" }
-    };
-
-    let dtype_tag = if mixed {
-        format!("{}_{}", gate_dtype.tag(), up_dtype.tag())
+    let dtype_tag = if spec.is_mixed() {
+        format!("{}_{}", spec.io_dtype.tag(), spec.up_dtype.tag())
     } else {
-        gate_dtype.tag().to_string()
+        spec.io_dtype.tag().to_string()
     };
     let spec_key = format!(
         "rime_rows_swiglu_{}_{}_{}_t{stride}_{}{}_{}",
@@ -307,232 +192,48 @@ pub fn emit_swiglu_ptx_with_facts(
         ),
         &spec_key,
     );
-
-    let mut body = Vec::with_capacity(256);
-    body.push("// Stage 4 vectorized SwiGLU kernel (128-bit/64-bit bulk + non-power-of-2 tail)".into());
-    if spec.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    if packed {
-        body.push("ld.param.u64 %rd_g, [p_gate_up]; cvta.to.global.u64 %rd_g, %rd_g;".into());
-        if spec.backward {
-            body.push("ld.param.u64 %rd_dy, [p_dy]; cvta.to.global.u64 %rd_dy, %rd_dy;".into());
-            body.push("ld.param.u64 %rd_dg, [p_dgate_up]; cvta.to.global.u64 %rd_dg, %rd_dg;".into());
-        } else {
-            body.push("ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into());
-        }
-    } else {
-        body.push("ld.param.u64 %rd_g, [p_gate]; cvta.to.global.u64 %rd_g, %rd_g;".into());
-        body.push("ld.param.u64 %rd_u, [p_up]; cvta.to.global.u64 %rd_u, %rd_u;".into());
-        if spec.backward {
-            body.push("ld.param.u64 %rd_dy, [p_dy]; cvta.to.global.u64 %rd_dy, %rd_dy;".into());
-            body.push("ld.param.u64 %rd_dg, [p_dgate]; cvta.to.global.u64 %rd_dg, %rd_dg;".into());
-            body.push("ld.param.u64 %rd_du, [p_dup]; cvta.to.global.u64 %rd_du, %rd_du;".into());
-        } else {
-            body.push("ld.param.u64 %rd_out, [p_out]; cvta.to.global.u64 %rd_out, %rd_out;".into());
-        }
-    }
-    body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
-    body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
-    body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-
-    body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
-    if uses_4b {
-        body.push("mul.lo.u64 %rd_row_off4, %rd_row_el, 4;".into());
-    }
-    if uses_2b {
-        body.push("mul.lo.u64 %rd_row_off2, %rd_row_el, 2;".into());
-    }
-    if packed {
-        let elem_bytes = gate_dtype.element_bytes();
-        let ro = row_off(gate_dtype);
-        body.push(format!("mul.wide.u32 %rd_col_bytes, %r_cols, {elem_bytes};"));
-        body.push(format!("shl.b64 %rd_row2_off, {ro}, 1;"));
-        body.push("add.u64 %rd_g_row, %rd_g, %rd_row2_off;".into());
-        body.push("add.u64 %rd_u_row, %rd_g_row, %rd_col_bytes;".into());
-        if spec.backward {
-            body.push(format!("add.u64 %rd_dy_row, %rd_dy, {ro};"));
-            body.push("add.u64 %rd_dg_row, %rd_dg, %rd_row2_off;".into());
-            body.push("add.u64 %rd_du_row, %rd_dg_row, %rd_col_bytes;".into());
-        } else {
-            body.push(format!("add.u64 %rd_out_row, %rd_out, {ro};"));
-        }
-    } else {
-        body.push(format!("add.u64 %rd_g_row, %rd_g, {};", row_off(gate_dtype)));
-        body.push(format!("add.u64 %rd_u_row, %rd_u, {};", row_off(up_dtype)));
-        if spec.backward {
-            body.push(format!("add.u64 %rd_dy_row, %rd_dy, {};", row_off(out_dtype)));
-            body.push(format!("add.u64 %rd_dg_row, %rd_dg, {};", row_off(gate_dtype)));
-            body.push(format!("add.u64 %rd_du_row, %rd_du, {};", row_off(up_dtype)));
-        } else {
-            body.push(format!("add.u64 %rd_out_row, %rd_out, {};", row_off(out_dtype)));
-        }
-    }
-
-    // Per-pointer vector alignment check (16 B for v4 accesses, 8 B for 4x16-bit v2 accesses).
-    let mut ptrs16: Vec<&str> = Vec::new();
-    let mut ptrs8: Vec<&str> = Vec::new();
-    let mut push_ptr = |ptr: &'static str, dt: ReductionIoDType| {
-        if vlen * dt.element_bytes() as usize == 16 {
-            ptrs16.push(ptr);
-        } else {
-            ptrs8.push(ptr);
-        }
+    let input_dtypes: Vec<_> = program
+        .sides()
+        .iter()
+        .map(|s| hook_dtype_to_scalar(s.dtype))
+        .collect();
+    let gate_s = hook_dtype_to_scalar(io_to_hook_dtype(spec.io_dtype));
+    let up_s = hook_dtype_to_scalar(io_to_hook_dtype(spec.up_dtype));
+    let out_s = hook_dtype_to_scalar(io_to_hook_dtype(spec.out_dtype()));
+    let outputs = match (packed, spec.backward) {
+        (false, false) | (true, false) => vec![(out_s, RowOutputKind::Row)],
+        (false, true) => vec![(gate_s, RowOutputKind::Row), (up_s, RowOutputKind::Row)],
+        (true, true) => vec![(gate_s, RowOutputKind::Parted { parts: 2 })],
     };
-    push_ptr("%rd_g_row", gate_dtype);
-    push_ptr("%rd_u_row", up_dtype);
-    if spec.backward {
-        push_ptr("%rd_dy_row", out_dtype);
-        push_ptr("%rd_dg_row", gate_dtype);
-        push_ptr("%rd_du_row", up_dtype);
-    } else {
-        push_ptr("%rd_out_row", out_dtype);
-    }
-    let emit_align_pred = |body: &mut Vec<String>, ptrs: &[&str], or_reg: &str, al_reg: &str, pred: &str, mask: u32| {
-        body.push(format!("mov.b64 {or_reg}, {};", ptrs[0]));
-        for &p in &ptrs[1..] {
-            body.push(format!("or.b64 {or_reg}, {or_reg}, {p};"));
-        }
-        body.push(format!("cvt.u32.u64 {al_reg}, {or_reg}; and.b32 {al_reg}, {al_reg}, {mask};"));
-        body.push(format!("setp.eq.u32 {pred}, {al_reg}, 0;"));
-    };
-    emit_align_pred(&mut body, &ptrs16, "%rd_or", "%r_align", "%p_vec", 15);
-    if !ptrs8.is_empty() {
-        emit_align_pred(&mut body, &ptrs8, "%rd_or8", "%r_align8", "%p_vec8", 7);
-        body.push("and.pred %p_vec, %p_vec, %p_vec8;".into());
-    }
-    let vcol_mask = !(plan.vec_elems - 1);
-    body.push(format!("and.b32 %r_vcol, %r_cols, {vcol_mask:#x};"));
-    body.push("selp.u32 %r_vcol, %r_vcol, 0, %p_vec;".into());
-
-    let emit_vec_load = |body: &mut Vec<String>, dsts: &[&str], row_ptr: &str, dt: ReductionIoDType| {
-        body.push(format!("add.u64 %rd_ptr, {row_ptr}, {};", col_off(dt)));
-        if dsts.len() == 4 && dt.element_bytes() == 2 {
-            emit_v2_global_load_to_f32(body, dsts, "%rd_ptr", dt);
-        } else {
-            emit_v4_global_load_to_f32(body, dsts, "%rd_ptr", dt);
-        }
-    };
-    let emit_vec_store = |body: &mut Vec<String>, row_ptr: &str, srcs: &[&str], dt: ReductionIoDType| {
-        body.push(format!("add.u64 %rd_ptr, {row_ptr}, {};", col_off(dt)));
-        if srcs.len() == 4 && dt.element_bytes() == 2 {
-            emit_v2_global_store_from_f32(body, "%rd_ptr", srcs, dt);
-        } else {
-            emit_v4_global_store_from_f32(body, "%rd_ptr", srcs, dt);
-        }
-    };
-
-    // Vectorized bulk loop (`vlen = 8` for same-dtype 16-bit, `vlen = 4` for F32 / mixed),
-    // using 64-bit column counters so near-u32::MAX rows cannot wrap on start or stride.
-    let vshift = if vlen == 8 { 3 } else { 2 };
-    body.push("cvt.u64.u32 %rd_cols, %r_cols; cvt.u64.u32 %rd_vcol, %r_vcol; cvt.u64.u32 %rd_tid, %r_tid;".into());
-    body.push(format!("shl.b64 %rd_col, %rd_tid, {vshift};"));
-    body.push("L_vec:".into());
-    body.push("setp.ge.u64 %p_done, %rd_col, %rd_vcol; @%p_done bra L_vec_end;".into());
-    if uses_4b {
-        body.push("shl.b64 %rd_coff4, %rd_col, 2;".into());
-    }
-    if uses_2b {
-        body.push("shl.b64 %rd_coff2, %rd_col, 1;".into());
-    }
-    emit_vec_load(&mut body, &G_REGS[..vlen], "%rd_g_row", gate_dtype);
-    emit_vec_load(&mut body, &U_REGS[..vlen], "%rd_u_row", up_dtype);
-    if spec.backward {
-        emit_vec_load(&mut body, &D_REGS[..vlen], "%rd_dy_row", out_dtype);
-        for i in 0..vlen {
-            emit_swiglu_elem(&mut body, G_REGS[i], U_REGS[i], Some(D_REGS[i]), gate_dtype, mixed, spec.accurate);
-        }
-        emit_vec_store(&mut body, "%rd_dg_row", &G_REGS[..vlen], gate_dtype);
-        emit_vec_store(&mut body, "%rd_du_row", &U_REGS[..vlen], up_dtype);
-    } else {
-        for i in 0..vlen {
-            emit_swiglu_elem(&mut body, G_REGS[i], U_REGS[i], None, gate_dtype, mixed, spec.accurate);
-        }
-        emit_vec_store(&mut body, "%rd_out_row", &G_REGS[..vlen], out_dtype);
-    }
-    body.push(format!("add.u64 %rd_col, %rd_col, {vstep};"));
-    body.push("bra L_vec;".into());
-    body.push("L_vec_end:".into());
-
-    // Scalar tail loop for arbitrary non-power-of-2 widths (64-bit counter prevents wrap).
-    body.push("add.u64 %rd_col, %rd_vcol, %rd_tid;".into());
-    body.push("L_tail:".into());
-    body.push("setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_exit;".into());
-    if uses_4b {
-        body.push("shl.b64 %rd_coff4, %rd_col, 2;".into());
-    }
-    if uses_2b {
-        body.push("shl.b64 %rd_coff2, %rd_col, 1;".into());
-    }
-    body.push(format!("add.u64 %rd_ptr, %rd_g_row, {};", col_off(gate_dtype)));
-    emit_scalar_load_to_f32(&mut body, "%f_g0", "%rd_ptr", gate_dtype);
-    body.push(format!("add.u64 %rd_ptr, %rd_u_row, {};", col_off(up_dtype)));
-    emit_scalar_load_to_f32(&mut body, "%f_u0", "%rd_ptr", up_dtype);
-    if spec.backward {
-        body.push(format!("add.u64 %rd_ptr, %rd_dy_row, {};", col_off(out_dtype)));
-        emit_scalar_load_to_f32(&mut body, "%f_d0", "%rd_ptr", out_dtype);
-        emit_swiglu_elem(&mut body, "%f_g0", "%f_u0", Some("%f_d0"), gate_dtype, mixed, spec.accurate);
-        body.push(format!("add.u64 %rd_ptr, %rd_dg_row, {};", col_off(gate_dtype)));
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", gate_dtype);
-        body.push(format!("add.u64 %rd_ptr, %rd_du_row, {};", col_off(up_dtype)));
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_u0", up_dtype);
-    } else {
-        emit_swiglu_elem(&mut body, "%f_g0", "%f_u0", None, gate_dtype, mixed, spec.accurate);
-        body.push(format!("add.u64 %rd_ptr, %rd_out_row, {};", col_off(out_dtype)));
-        emit_scalar_store_from_f32(&mut body, "%rd_ptr", "%f_g0", out_dtype);
-    }
-    body.push(format!("add.u64 %rd_col, %rd_col, {stride};"));
-    body.push("bra L_tail;".into());
-
-    emit_row_exit(&mut body, spec.uses_pdl);
-
-    let reg_decls = vec![
-        PtxRegDecl::named(
-            PtxType::F32,
-            &[
-                "%f_act", "%f_slope", "%f_sig_tmp", "%f_one_m_sig", "%f_au", "%f_as", "%f_t0",
-                "%f_t1", "%f_g0", "%f_g1", "%f_g2", "%f_g3", "%f_g4", "%f_g5", "%f_g6", "%f_g7",
-                "%f_u0", "%f_u1", "%f_u2", "%f_u3", "%f_u4", "%f_u5", "%f_u6", "%f_u7",
-                "%f_d0", "%f_d1", "%f_d2", "%f_d3", "%f_d4", "%f_d5", "%f_d6", "%f_d7",
-            ],
-        ),
-        PtxRegDecl::named(
-            PtxType::U32,
-            &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_vcol", "%r_align", "%r_align8", "%r_cvt"],
-        ),
-        PtxRegDecl::named(
-            PtxType::U64,
-            &[
-                "%rd_g", "%rd_u", "%rd_dy", "%rd_out", "%rd_dg", "%rd_du", "%rd_row_el",
-                "%rd_row_off4", "%rd_row_off2", "%rd_row2_off", "%rd_col_bytes", "%rd_g_row",
-                "%rd_u_row", "%rd_dy_row", "%rd_out_row", "%rd_dg_row", "%rd_du_row", "%rd_or",
-                "%rd_or8", "%rd_cols", "%rd_vcol", "%rd_tid", "%rd_col", "%rd_coff4", "%rd_coff2",
-                "%rd_ptr",
-            ],
-        ),
-        PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1", "%b_vp2", "%b_vp3", "%b_cvt"]),
-        PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
-        PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(
-            PtxType::Pred,
-            &[
-                "%p_oob", "%p_done", "%p_vec", "%p_vec8", "%p_sig_zero", "%p_lt_inf",
-                "%p_ge_tiny", "%p_keep", "%p_p0", "%p_once_norm", "%p_sc_norm", "%p_f0",
-                "%p_nz", "%p_join",
-            ],
-        ),
-    ];
-
-    finalize_planned_row_kernel(
-        Emitter::Swiglu,
-        facts,
-        planned,
-        kernel_name,
-        None,
-        reg_decls,
-        body,
+    let variant = if spec.backward { LaunchVariant::Backward } else { LaunchVariant::Main };
+    build_tiled_row_program(
+        kernel_name, variant, stride, plan.min_cta_per_sm, spec.row_width_hint,
+        spec.accurate, spec.uses_pdl, program.canonical(), &input_dtypes, &outputs, 0,
     )
+    .map_err(|_| RowSpecError::InvalidChainConfig)
+}
+
+/// Emits vectorized Stage 4 SwiGLU kernel through the unified `TiledProgram` row lowerer.
+pub fn emit_swiglu_ptx(spec: SwigluSpec) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let facts = NvidiaTargetFacts::for_sm(spec.target_sm).map_err(RowSpecError::Legalize)?;
+    emit_swiglu_ptx_with_facts(spec, facts)
+}
+
+/// Plans a Stage 4 SwiGLU kernel without emitting PTX or auditing.
+pub fn plan_swiglu_with_facts(
+    spec: SwigluSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    let tiled = build_swiglu_tiled_program(spec, facts)?;
+    plan_tiled_row_program(&tiled, facts)
+}
+
+pub fn emit_swiglu_ptx_with_facts(
+    spec: SwigluSpec,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let tiled = build_swiglu_tiled_program(spec, facts)?;
+    emit_tiled_row_program_kernel(&tiled, Emitter::Swiglu, facts)
 }
 
 /// Emits fused LoopRes+/mHC collapsed-stream RMSNorm kernel (forward or backward):
@@ -2532,7 +2233,7 @@ fn plan_mhc_stream_mix_inner(
         plan.min_cta_per_sm = row_target_min_cta_per_sm(
             plan.threads_per_block,
             smem_bytes,
-            MHC_STREAM_MIX_TARGET_REGS,
+            mhc_stream_mix_target_regs(spec, facts),
             plan.min_cta_per_sm,
             facts,
         );

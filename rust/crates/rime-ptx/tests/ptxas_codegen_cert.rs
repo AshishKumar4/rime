@@ -2662,52 +2662,18 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             (
                 "rows_hc_norm_seam_bwd_bf16_64t",
                 emit_row_norm_bwd_ptx(RowNormSpec {
-                    target_sm: sm,
-                    kind: RowNormKind::RmsNorm,
-                    io_dtype: ReductionIoDType::Bf16,
-                    residual: ResidualMode::Injected,
-                    gate_form: GateForm::None,
-                    gate_activation: GateActivation::Silu,
-                    epilogue: RowNormEpilogue::Plain,
-                    has_weight: true,
-                    has_bias: false,
-                    weight_offset: false,
-                    after_cast: false,
-                    inverse_rounded: false,
-                    weight_first: false,
-                    weight_period: 4,
-                    inject_group_size: 4,
                     has_stream_cotangent: true,
-                    accurate: false,
-                    uses_pdl: pdl,
                     threads_per_block: 64,
-                    row_width_hint: 2048,
+                    ..single_reg_rms
                 })
                 .unwrap(),
             ),
             (
                 "rows_hc_norm_seam_bwd_bf16_256t",
                 emit_row_norm_bwd_ptx(RowNormSpec {
-                    target_sm: sm,
-                    kind: RowNormKind::RmsNorm,
-                    io_dtype: ReductionIoDType::Bf16,
-                    residual: ResidualMode::Injected,
-                    gate_form: GateForm::None,
-                    gate_activation: GateActivation::Silu,
-                    epilogue: RowNormEpilogue::Plain,
-                    has_weight: true,
-                    has_bias: false,
-                    weight_offset: false,
-                    after_cast: false,
-                    inverse_rounded: false,
-                    weight_first: false,
-                    weight_period: 4,
-                    inject_group_size: 4,
                     has_stream_cotangent: true,
-                    accurate: false,
-                    uses_pdl: pdl,
                     threads_per_block: 256,
-                    row_width_hint: 2048,
+                    ..single_reg_rms
                 })
                 .unwrap(),
             ),
@@ -6558,6 +6524,20 @@ fn certify_recurrence_steps(ptxas: &Path, version: Version) -> Report {
                  gated: true,
                  step_exponents: true,
                  ..whole_linear(ChunkOutput, ReductionIoDType::Bf16, false, 256, 64, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_kda",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 query_tape: true,
+                 tapes_only: true,
+                 req: RecurrencePlanRequest { decay: DecayKind::PerKeyDim, key_dim: 128, value_dim: 128, ..tabled(ChunkOutput, false).req },
+                 ..tabled(ChunkOutput, false)
+             })),
+            ("rec_s4_chunk_fwd_o_tapes_only_per_head",
+             emit_recurrence_chunk_fwd_o_ptx(ChunkRecurrenceBwdSpec {
+                 score_tape: true,
+                 tapes_only: true,
+                 ..tabled(ChunkOutput, false)
              })),
             ("rec_s4_chunk_bwd_wy_key_whole_gated_se",
              emit_recurrence_chunk_bwd_wy_key_ptx(ChunkRecurrenceBwdSpec {

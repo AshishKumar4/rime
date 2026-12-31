@@ -19,7 +19,7 @@ use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::emit::col_vector_sides;
 use crate::codegen::hooks::{Extent, Program};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
-use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
@@ -39,8 +39,19 @@ use crate::codegen::rows::primitives::{
     plan_row_kernel, row_legalize_dtype, row_target_min_cta_per_sm,
 };
 
-/// Register target for unhooked vectorized `rime.gated_read` launches (50%+ occupancy at 256t).
-pub(crate) const GATED_READ_TARGET_REGS: u32 = 64;
+/// Hardware-derived register target for unhooked vectorized `rime.gated_read`:
+/// `64` regs (`4` CTAs/SM = 50% occ at 256t) everywhere except Ampere/Ada backward with
+/// `has_other=true` (whose extra base/load pair spills 8 B at 64 regs, so `80` regs = 3 CTAs/SM).
+pub(crate) fn gated_read_target_regs(spec: GatedReadSpec, facts: NvidiaTargetFacts) -> u32 {
+    if spec.backward
+        && spec.has_other
+        && matches!(facts.family, NvidiaIsaFamily::AmpereAdaMmaSync)
+    {
+        80
+    } else {
+        64
+    }
+}
 
 /// Specification for Stage 4 fused `gated_read` (forward or backward).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -241,7 +252,13 @@ pub(crate) fn gated_read_launch_plan(
     let threads = warps * 32;
     let vlen = gated_read_vec_elems(spec, opts, threads, facts);
     let min_cta_per_sm = if !opts.has_hooks && threads <= 512 {
-        row_target_min_cta_per_sm(threads, 0, GATED_READ_TARGET_REGS, plan.min_cta_per_sm, facts)
+        row_target_min_cta_per_sm(
+            threads,
+            0,
+            gated_read_target_regs(spec, facts),
+            plan.min_cta_per_sm,
+            facts,
+        )
     } else {
         plan.min_cta_per_sm
     };

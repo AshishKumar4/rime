@@ -1279,12 +1279,10 @@ pub(crate) const fn row_target_min_cta_per_sm(
     let cta_regs = (threads as u64) * (target_regs as u64);
     let by_regs = ((facts.block_registers as u64) / cta_regs) as u32;
     let by_threads = facts.resident_threads / threads;
-    let cta_smem = (smem_bytes as u64) + (facts.reserved_smem_per_cta as u64);
-    let by_smem = if cta_smem > 0 {
-        ((facts.smem_per_sm as u64) / cta_smem) as u32
-    } else {
-        facts.resident_blocks
-    };
+    let cta_smem = u64::from(smem_bytes) + u64::from(facts.reserved_smem_per_cta);
+    let by_smem = u64::from(facts.smem_per_sm)
+        .checked_div(cta_smem)
+        .map_or(facts.resident_blocks, |n| n as u32);
     let mut target = if by_regs < by_threads { by_regs } else { by_threads };
     if by_smem < target {
         target = by_smem;

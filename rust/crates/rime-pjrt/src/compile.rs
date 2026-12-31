@@ -24,7 +24,7 @@ use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
 use crate::Error;
 use crate::ahead;
-use crate::composed::{for_kernels, narrow_exact_dots};
+use crate::composed::{compact_zero_scatter_adds, fold_batch_summed_dots, for_kernels, narrow_exact_dots};
 use crate::eval::literal;
 use crate::exchange::{Exchange, Kind};
 use crate::fingerprint::fingerprint;
@@ -665,6 +665,23 @@ fn viewable(program: &Program) -> HashSet<Value> {
     args.zip(&program.main().params).filter(on_device).map(|(arg, _)| *arg).collect()
 }
 
+fn main_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<(Value, Value)> {
+    program
+        .main()
+        .params
+        .iter()
+        .enumerate()
+        .filter_map(|(param_idx, param)| {
+            let res_idx = param.alias?;
+            let arg = args[param_idx];
+            let res = results[res_idx];
+            (program.values[arg].bytes() == program.values[res].bytes()
+                && param.space == program.main().spaces[res_idx])
+                .then_some((res, arg))
+        })
+        .collect()
+}
+
 /// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
 /// to the bit (`deterministic`).
 pub(crate) fn finish(
@@ -675,22 +692,37 @@ pub(crate) fn finish(
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
-    if let Some(device) = &target.device {
+    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
+        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
+    let mut winning_tile_groups = HashMap::new();
+    if let (Some(device), Some(loop_target)) = (&target.device, &loops) {
         crate::apart::write_out(&mut local, &viewable)?;
         narrow_exact_dots(&mut local.program);
+        fold_batch_summed_dots(&mut local.program, deterministic);
+        compact_zero_scatter_adds(&mut local.program);
         crate::simplify::simplify(&mut local.program)?;
         if crate::composed::prepare_dots_for_fusion(&mut local.program, device, deterministic)? {
             crate::simplify::simplify(&mut local.program)?;
         }
-        crate::fusion::recognize(&mut local.program, device, deterministic)?;
-        for_kernels(&mut local.program, device, deterministic)?;
-        crate::simplify::simplify(&mut local.program)?;
+        let main_body = &local.program.bodies[local.program.main().body];
+        let pre_aliases = main_aliases_of(&local.program, &main_body.args, &main_body.results);
+        let pre_stacks = stacks::analyze(&local.program);
+        winning_tile_groups = crate::fusion::partition_unified(
+            &mut local.program,
+            device,
+            loop_target.parallelism(),
+            &viewable,
+            &pre_aliases,
+            &pre_stacks.fresh,
+            deterministic,
+        )?;
+        let winning_tile_values: HashSet<Value> = winning_tile_groups.keys().copied().collect();
+        for_kernels(&mut local.program, device, deterministic, &winning_tile_values)?;
+        crate::simplify::simplify_preserving(&mut local.program, &winning_tile_values)?;
     }
     let (mut without, mut declined, mut refused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
     let hosted = crate::spaces::hosted(&local.program)?;
     let mut stacks = stacks::analyze(&local.program);
-    let loops = target.device.as_ref().map(|device| LoopTarget::new(device, target.sku().as_deref()))
-        .transpose().map_err(|why| Error::unimplemented(why.to_string()))?;
     let mut main = frames(
         &mut local,
         &hosted,
@@ -721,25 +753,20 @@ pub(crate) fn finish(
         let parallel = device.parallelism();
         let viewable = &viewable;
         let updated = HashMap::new();
-        let main_aliases: Vec<(Value, Value)> = local
-            .program
-            .main()
-            .params
-            .iter()
-            .enumerate()
-            .filter_map(|(param_idx, param)| {
-                let res_idx = param.alias?;
-                let arg = main.args[param_idx];
-                let res = main.results[res_idx];
-                (local.program.values[arg].bytes() == local.program.values[res].bytes()
-                    && param.space == local.program.main().spaces[res_idx])
-                    .then_some((res, arg))
-            })
-            .collect();
+        let main_aliases = main_aliases_of(&local.program, &main.args, &main.results);
         let program = &mut local.program;
         let constants = crate::flat::constants(program);
         let mut fuser = Fuser {
-            program, parallel, views, constants, viewable, updated, refused, hosted, fresh: &mut stacks.fresh,
+            program,
+            parallel,
+            views,
+            constants,
+            viewable,
+            updated,
+            refused,
+            hosted,
+            fresh: &mut stacks.fresh,
+            winning_group_of: &winning_tile_groups,
         };
         main = fuser.frame(main, &main_aliases);
         if !fuser.refused.is_empty() {

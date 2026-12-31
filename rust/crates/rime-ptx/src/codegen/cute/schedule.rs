@@ -14,6 +14,7 @@
 //!    `audit_kernel_ir`, `abi.validate_self()`, and `verify_ptx_header_matches_abi()`.
 
 mod product;
+pub(crate) mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1009,6 +1010,13 @@ pub fn lower_tiled_schedule(
     let prog = active_prog.as_ref();
     let schedule = &prog.schedule;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
+    if prog
+        .op_attachments
+        .values()
+        .any(|att| matches!(att, TileOpAttachment::RowProgram { .. }))
+    {
+        return rows::lower_tiled_row_program(prog, target, report);
+    }
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
 
