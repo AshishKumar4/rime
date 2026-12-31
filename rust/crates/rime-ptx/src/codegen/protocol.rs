@@ -3268,6 +3268,14 @@ mod tests {
                     .expect("expected cluster full-stage wait before first tcgen05.mma");
                     s.drain(full_wait..full_wait + 2);
                 }),
+                ("a cluster barrier waits with CTA acquire scope", |s| {
+                    let at = all(s, |i| {
+                        matches!(i, PtxInst::MbarTryWait { scope: crate::codegen::inst::Scope::Cluster, .. })
+                    })[0];
+                    if let Some(PtxInst::MbarTryWait { scope, .. }) = inst_mut(&mut s[at]) {
+                        *scope = crate::codegen::inst::Scope::Cta;
+                    }
+                }),
                 ("tensor memory is freed under the peer", |s| drop_last(s, IS_CLUSTER_WAIT)),
             ],
         );
@@ -7294,6 +7302,85 @@ mod tests {
             varying_mask.is_err(),
             "elect.sync with lane-varying member mask must fail"
         );
+        // ITS reconvergence: a loop backedge (`L_PREFILL`), a half-warp branch join
+        // (`emit_terminal_g_row` at dk<128), and an `mbarrier.try_wait` spin all leave warp 0
+        // potentially unconverged and must fail `elect.sync` until `bar.warp.sync 0xffffffff;` is added.
+        let elect_case = |body: String| {
+            handwritten(
+                1,
+                format!(
+                    "ld.param.u64 %rd0, [out];
+                     mov.u32 %r0, %tid.x;
+                     mov.u32 %r1, 0;
+                     mov.f32 %f0, 0f00000000;
+                     {body}
+                     bar.sync 0;
+                     mul.wide.u32 %rd1, %r0, 4;
+                     add.u64 %rd1, %rd0, %rd1;
+                     st.global.f32 [%rd1], %f0;
+                     ret;"
+                ),
+            )
+        };
+        let loop_elect = |sync: &str| {
+            elect_case(format!(
+                "mov.u32 %r2, 0;
+                 L_LOOP: setp.ge.u32 %p1, %r2, 2;
+                 @%p1 bra L_DONE;
+                 setp.lt.u32 %p0, %r0, 32;
+                 @!%p0 bra L_SKIP;
+                 {sync}
+                 elect.sync _|%p0, 0xffffffff;
+                 @!%p0 bra L_SKIP;
+                 st.shared.u32 [%r1], %r2;
+                 L_SKIP: add.u32 %r2, %r2, 1;
+                 bra L_LOOP;
+                 L_DONE:"
+            ))
+        };
+        assert!(loop_elect("").is_err(), "repeated loop elect.sync without bar.warp.sync must fail");
+        assert_eq!(loop_elect("bar.warp.sync 0xffffffff;"), Ok(()));
+
+        let half_warp_join = |sync: &str| {
+            elect_case(format!(
+                "setp.lt.u32 %p0, %r0, 16;
+                 @!%p0 bra L_JOIN;
+                 shl.b32 %r2, %r0, 2;
+                 st.shared.u32 [%r2], %r0;
+                 L_JOIN: setp.lt.u32 %p0, %r0, 32;
+                 @!%p0 bra L_SKIP;
+                 {sync}
+                 elect.sync _|%p0, 0xffffffff;
+                 @!%p0 bra L_SKIP;
+                 st.shared.u32 [%r1 + 256], %r0;
+                 L_SKIP:"
+            ))
+        };
+        assert!(half_warp_join("").is_err(), "half-warp branch join before elect.sync without bar.warp.sync must fail");
+        assert_eq!(half_warp_join("bar.warp.sync 0xffffffff;"), Ok(()));
+
+        let spin_elect = |sync: &str| {
+            elect_case(format!(
+                "setp.eq.u32 %p0, %r0, 0;
+                 @!%p0 bra L_INIT_DONE;
+                 mbarrier.init.shared::cta.b64 [%r1], 1;
+                 L_INIT_DONE: bar.sync 0;
+                 @!%p0 bra L_ARR_DONE;
+                 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r1];
+                 L_ARR_DONE: bar.warp.sync 0xffffffff;
+                 L_SPIN: mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p1, [%r1], 0;
+                 @!%p1 bra L_SPIN;
+                 setp.lt.u32 %p0, %r0, 32;
+                 @!%p0 bra L_SKIP;
+                 {sync}
+                 elect.sync _|%p0, 0xffffffff;
+                 @!%p0 bra L_SKIP;
+                 st.shared.u32 [%r1 + 64], %r0;
+                 L_SKIP:"
+            ))
+        };
+        assert!(spin_elect("").is_err(), "mbarrier.try_wait before elect.sync without bar.warp.sync must fail");
+        assert_eq!(spin_elect("bar.warp.sync 0xffffffff;"), Ok(()));
         // Control: Hopper backward (`backward_of(Sm90a)`) passes `audit_protocol` cleanly with unpredicated
         // `TmaReduceAdd`, `BulkCommit`, and `BulkWait` inside the elected `%p_done` block.
         // Adding the already-true elected predicate `@%p_done` to any of those three instructions alone leaves
@@ -7331,5 +7418,120 @@ mod tests {
                 "per-instruction predicated {label} must be refused by Program::lower: {err}"
             );
         }
+    }
+
+    #[test]
+    fn sm103a_chunk_tma_and_single_stage_protocol_audit_matrix() {
+        use crate::codegen::ir::MmaDType;
+        use crate::codegen::recurrence::chunk_fwd::{
+            emit_recurrence_chunk_fwd_h_ptx, emit_recurrence_chunk_fwd_o_ptx,
+            emit_recurrence_chunk_fwd_wu_ptx, emit_recurrence_chunk_wu_bwd_ptx,
+        };
+        use crate::codegen::recurrence::{
+            ChunkRecurrenceBwdSpec, DecayKind, RecurrenceKernelKind, RecurrencePlanRequest,
+            emit_recurrence_chunk_bwd_dq_dh_ptx,
+        };
+        use crate::codegen::reduction::ReductionIoDType;
+
+        let mk = |kind, decay, delta_rule, (batch, seq_len, hv, hk), (dk, dv), uses_pdl| {
+            let req = RecurrencePlanRequest {
+                kind,
+                dtype: MmaDType::Bf16,
+                decay,
+                delta_rule,
+                batch,
+                seq_len,
+                num_heads: hv,
+                key_dim: dk,
+                value_dim: dv,
+                conv_width: 0,
+                has_skip: false,
+                has_state_in: false,
+                has_state_out: false,
+                has_silu: false,
+                has_bias: false,
+                accurate: false,
+                uses_pdl,
+                requested_chunk_size: 0,
+                requested_value_block: 0,
+            };
+            ChunkRecurrenceBwdSpec {
+                requested_key_heads: hk,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, req)
+            }
+        };
+
+        // 1. Dense `lm-hybrid 4x1024` GDN (`PerHead`, `delta=true`, `uses_pdl={false,true}`),
+        //    including `ChunkBwdDqDh` single-stage `score_tape=true` promotion + 4D TMA.
+        for pdl in [false, true] {
+            let wu = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            assert!(!emit_recurrence_chunk_fwd_wu_ptx(wu).unwrap().formal_abi.tma_expectations.is_empty());
+            assert!(!emit_recurrence_chunk_wu_bwd_ptx(wu).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut h = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+            h.req.has_state_in = true;
+            h.req.has_state_out = true;
+            assert!(!emit_recurrence_chunk_fwd_h_ptx(h).unwrap().formal_abi.tma_expectations.is_empty());
+            for score_tape in [false, true] {
+                let mut o = mk(RecurrenceKernelKind::ChunkOutput, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+                o.score_tape = score_tape;
+                assert!(!emit_recurrence_chunk_fwd_o_ptx(o).unwrap().formal_abi.tma_expectations.is_empty());
+                let mut dq = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), pdl);
+                dq.req.has_state_out = true;
+                dq.score_tape = score_tape;
+                assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq).unwrap().formal_abi.tma_expectations.is_empty());
+            }
+        }
+
+        // 2. Dense `Sm103a` 4D TMA + `step_exponents=true` across all 5 TMA chunked kernels.
+        let mut wu_se = mk(RecurrenceKernelKind::ChunkIntra, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
+        wu_se.step_exponents = true;
+        assert!(!emit_recurrence_chunk_fwd_wu_ptx(wu_se).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut wub_se = wu_se;
+        wub_se.step_decay = true;
+        assert!(!emit_recurrence_chunk_wu_bwd_ptx(wub_se).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut h_se = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
+        h_se.req.has_state_in = true;
+        h_se.req.has_state_out = true;
+        h_se.step_exponents = true;
+        assert!(!emit_recurrence_chunk_fwd_h_ptx(h_se).unwrap().formal_abi.tma_expectations.is_empty());
+        for score_tape in [false, true] {
+            let mut o_se = mk(RecurrenceKernelKind::ChunkOutput, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
+            o_se.step_exponents = true;
+            o_se.score_tape = score_tape;
+            assert!(!emit_recurrence_chunk_fwd_o_ptx(o_se).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut dq_se = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, true, (4, 1024, 16, 8), (128, 128), true);
+            dq_se.req.has_state_out = true;
+            dq_se.step_exponents = true;
+            dq_se.score_tape = score_tape;
+            assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq_se).unwrap().formal_abi.tma_expectations.is_empty());
+        }
+
+        // 3. Dense `Sm103a` `PerKeyDim` `terminal_g=true` at `Dk=64` (half-warp `dk/4=16` load before `elect.sync`) & `Dk=128`.
+        for dk in [64u32, 128] {
+            let mut h_tg = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerKeyDim, true, (2, 256, 8, 8), (dk, 128), true);
+            h_tg.key_tape = true;
+            h_tg.req.has_state_in = true;
+            h_tg.req.has_state_out = true;
+            assert!(!emit_recurrence_chunk_fwd_h_ptx(h_tg).unwrap().formal_abi.tma_expectations.is_empty());
+            let mut dq_tg = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerKeyDim, true, (2, 256, 8, 8), (dk, 128), true);
+            dq_tg.score_tape = true;
+            dq_tg.key_tape = true;
+            dq_tg.query_tape = true;
+            dq_tg.req.has_state_out = true;
+            assert!(!emit_recurrence_chunk_bwd_dq_dh_ptx(dq_tg).unwrap().formal_abi.tma_expectations.is_empty());
+        }
+
+        // 4. Dense `Sm103a` single-stage `Copies::Sync` (`mixed_whole`, `Bf16` IO + `Tf32` MMA).
+        let mut h_sync = mk(RecurrenceKernelKind::ChunkState, DecayKind::PerHead, false, (2, 256, 8, 8), (128, 128), false);
+        h_sync.req.dtype = MmaDType::Tf32;
+        h_sync.gated = true;
+        h_sync.req.has_state_in = true;
+        h_sync.req.has_state_out = true;
+        assert!(emit_recurrence_chunk_fwd_h_ptx(h_sync).unwrap().formal_abi.tma_expectations.is_empty());
+        let mut dq_sync = mk(RecurrenceKernelKind::ChunkBwdDqDh, DecayKind::PerHead, false, (2, 256, 8, 8), (128, 128), false);
+        dq_sync.req.dtype = MmaDType::Tf32;
+        dq_sync.score_tape = true;
+        dq_sync.req.has_state_out = true;
+        assert!(emit_recurrence_chunk_bwd_dq_dh_ptx(dq_sync).unwrap().formal_abi.tma_expectations.is_empty());
     }
 }

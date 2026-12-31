@@ -2393,6 +2393,11 @@ struct Warp {
     clock: Clock,
     /// Observations of only some lanes, until the warp synchronizes.
     partial: Vec<(u32, Clock)>,
+    /// Whether the warp has diverged (non-uniform branch, partial exit/wait, or async `mbarrier.try_wait`
+    /// poll) since its last full-warp convergence (`bar.warp.sync`, `bar.sync`, `barrier.cluster.wait`,
+    /// or full-mask `shfl.sync`/`vote.sync`). Under sm_70+ Independent Thread Scheduling, `elect.sync`
+    /// does not converge a warp and must not run while `unconverged` is true.
+    unconverged: bool,
     /// Time of this warp's next event; advances whenever it publishes its clock.
     now: u32,
     /// Advances at every synchronization of all lanes of the warp.
@@ -2524,6 +2529,7 @@ impl Warp {
             park: [Park::Warp; LANES],
             clock: Clock::default(),
             partial: Vec::new(),
+            unconverged: false,
             now: 1,
             epoch: 1,
             fenced: [0; LANES],
@@ -2720,6 +2726,7 @@ impl Warp {
         }
         self.met = std::array::from_fn(|lane| self.fenced_by(lane, false));
         self.cluster_met = std::array::from_fn(|lane| self.fenced_by(lane, true));
+        self.unconverged = false;
         self.epoch += 1;
     }
 
@@ -2763,6 +2770,10 @@ struct Barrier {
     /// those that some later arrival in it is known to come after, and how many such arrivals there are.
     added: Vec<Did>,
     n_added: u32,
+    /// Whether any arrival or transaction completion on this barrier has `.cluster` or `cta_group::2` scope.
+    cluster_arrivals: bool,
+    /// Whether any `mbarrier.try_wait` waited on this barrier with non-cluster scope (`.acquire.cta`).
+    cta_waited: bool,
 }
 
 struct Tmem {
@@ -3229,6 +3240,7 @@ impl<'a> Machine<'a> {
         if warp.regs.restore(run, &mut warp.arithmetic[run.slot]) {
             if run.meets {
                 warp.meet();
+                warp.unconverged = false;
             }
             #[cfg(test)]
             self.program.reused.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3286,6 +3298,7 @@ impl<'a> Machine<'a> {
             warp.jump(mask & !on, pc + 1);
         }
         warp.jump(on, to);
+        warp.unconverged = true;
         Ok(Went::Apart)
     }
 
@@ -3349,10 +3362,20 @@ impl<'a> Machine<'a> {
                 Ok(true)
             }
             Next::Wait(why) => {
-                self.ctas[c].warps[w].park(on, why);
+                let warp = &mut self.ctas[c].warps[w];
+                if on != warp.own {
+                    warp.unconverged = true;
+                }
+                warp.park(on, why);
                 Ok(on != mask)
             }
-            Next::Moved(_) => Ok(true),
+            Next::Moved(done) => {
+                let warp = &mut self.ctas[c].warps[w];
+                if done != warp.own {
+                    warp.unconverged = true;
+                }
+                Ok(true)
+            }
         }
     }
 
@@ -3387,6 +3410,9 @@ impl<'a> Machine<'a> {
             inst if inst.is_local() => (pc..pc + 1, pc + 1, false),
             _ => return Err(decides("whether this synchronization happens".into())),
         };
+        if matches!(&op.inst, PtxInst::Bra { .. }) && !warp_uniform {
+            self.ctas[c].warps[w].unconverged = true;
+        }
         if loops {
             // One pass stands for all of them only if it assumes nothing of what they change.
             self.forget((c, w), region.clone(), mask, origin.by);
@@ -4577,6 +4603,20 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// Records that barrier `index` receives cluster-scope or `cta_group::2` arrivals and therefore
+    /// requires `.acquire.cluster` on every `mbarrier.try_wait`.
+    fn mark_cluster_barrier(&mut self, index: usize) -> Step<()> {
+        let barrier = &mut self.barriers[index];
+        barrier.cluster_arrivals = true;
+        if barrier.cta_waited {
+            return Err(format!(
+                "the mbarrier at shared byte {} receives cluster/cta_group::2 arrivals and must wait with .acquire.cluster",
+                barrier.at
+            ));
+        }
+        Ok(())
+    }
+
     /// `bytes` delivered to the barrier at `at`, whose current phase then proves the copy finished, and nothing else.
     /// PTX ISA 8.9.1.1 of the complete-tx operation: it "is ordered only with respect to the memory operations performed
     /// by the same asynchronous instruction, and in particular it does not transitively establish ordering with respect
@@ -4584,8 +4624,11 @@ impl<'a> Machine<'a> {
     ///
     /// The manual has it reach the barrier through the generic proxy. The audit still asks for the proxy fence that its
     /// bytes need, after the barrier is made as after any store.
-    fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32) -> Step<Access> {
+    fn deliver(&mut self, c: usize, by: Agent, at: u32, bytes: u32, cluster_scope: bool) -> Step<Access> {
         let index = self.visible_barrier(c, by, at)?;
+        if cluster_scope || c != by.cta {
+            self.mark_cluster_barrier(index)?;
+        }
         let access = self.phase_access(index);
         let mut shows = self.before_now((by.cta, by.warp), 1 << by.lane);
         shows.hear(&self.word_of_operation((by.cta, by.warp), 1 << by.lane));
@@ -5521,6 +5564,8 @@ impl<'a> Machine<'a> {
                         expected_by: None,
                         added: Vec::new(),
                         n_added: 0,
+                        cluster_arrivals: false,
+                        cta_waited: false,
                     });
                     self.ctas[c].barriers.insert(at, index);
                     for word in at as usize / 4..at as usize / 4 + 2 {
@@ -5542,6 +5587,9 @@ impl<'a> Machine<'a> {
                     };
                     let by = self.agent(c, w, lane, Proxy::Generic);
                     let index = self.visible_barrier(cta, by, at)?;
+                    if *scope == Scope::Cluster || cta != c {
+                        self.mark_cluster_barrier(index)?;
+                    }
                     if expect_tx.is_some() {
                         self.note_expected(cta, index, pc);
                     }
@@ -5554,7 +5602,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(Next::Advance)
             }
-            PtxInst::MbarTryWait { pred, addr, parity, .. } => {
+            PtxInst::MbarTryWait { scope, pred, addr, parity } => {
                 let mut through = BTreeMap::<usize, u32>::new();
                 let (mut waiting, mut failed) = (0u32, 0u32);
                 for lane in lanes(mask) {
@@ -5565,6 +5613,15 @@ impl<'a> Machine<'a> {
                     }
                     let by = self.agent(c, w, lane, Proxy::Generic);
                     let index = self.visible_barrier(c, by, at)?;
+                    if *scope != Scope::Cluster {
+                        let barrier = &mut self.barriers[index];
+                        if barrier.cluster_arrivals {
+                            return Err(format!(
+                                "the mbarrier at shared byte {at} receives cluster/cta_group::2 arrivals and must wait with .acquire.cluster"
+                            ));
+                        }
+                        barrier.cta_waited = true;
+                    }
                     if !semantics::has_ended(self.barriers[index].counts.phases, parity as u32) {
                         // The first poll fails and returns; the next one with nothing changed in
                         // between is a spin, which stands still until some phase completes.
@@ -5596,6 +5653,9 @@ impl<'a> Machine<'a> {
                     passed |= mask;
                 }
                 let warp = &mut self.ctas[c].warps[w];
+                // Per-thread asynchronous polling can complete on different iterations across lanes under
+                // hardware timing; require explicit reconvergence before any later `elect.sync`.
+                warp.unconverged = true;
                 warp.advance(passed);
                 warp.park(waiting, Park::Poll);
                 if passed == 0 { Ok(Next::Wait(Park::Poll)) } else { Ok(Next::Moved(passed)) }
@@ -5817,9 +5877,9 @@ impl<'a> Machine<'a> {
                 self.copy_scales((c, w, one_issuer(mask)?), *group, dst, *src)?;
                 Ok(Next::Advance)
             }
-            PtxInst::Tcgen05Commit { bar, peers, .. } => {
+            PtxInst::Tcgen05Commit { group, bar, peers } => {
                 for lane in lanes(mask) {
-                    self.commit_products((c, w, lane), bar, peers.as_ref())?;
+                    self.commit_products((c, w, lane), *group, bar, peers.as_ref())?;
                 }
                 Ok(Next::Advance)
             }
@@ -5840,7 +5900,7 @@ impl<'a> Machine<'a> {
                     let by = self.agent(c, w, lane, Proxy::Async);
                     let peers = if *cluster { 0..self.ctas.len() } else { c..c + 1 };
                     for peer in peers {
-                        let access = self.deliver(peer, by, bar, CLC_RESPONSE_BYTES)?;
+                        let access = self.deliver(peer, by, bar, CLC_RESPONSE_BYTES, *cluster)?;
                         let event = self.events.get(access);
                         self.stand_for((event.comp, event.time), pc, &known);
                         for (at, word) in (to..).step_by(4).zip([response & 0xffff_ffff, response >> 32, 0, 0]) {
@@ -5984,6 +6044,7 @@ impl<'a> Machine<'a> {
         warp.park(on & !done, Park::Warp);
         if done == ALL_LANES && warp.regs.get(reg_of(mask), 0).bits as u32 == ALL_LANES {
             warp.meet();
+            warp.unconverged = false;
         }
         let regs = &mut warp.regs;
         if let Some(value) = regs.same(*src, done) {
@@ -6019,13 +6080,18 @@ impl<'a> Machine<'a> {
         match inst {
             PtxInst::VoteBallot { dst, pred, mask } => {
                 self.full_mask(c, w, mask)?;
-                let regs = &mut self.ctas[c].warps[w].regs;
+                let warp = &mut self.ctas[c].warps[w];
+                warp.unconverged = false;
+                let regs = &mut warp.regs;
                 let out = packed((0..LANES).map(|lane| regs.get(*pred, lane)), 1);
                 regs.fill(*dst, ALL_LANES, out);
                 regs.note_uniform(*dst);
             }
             PtxInst::ElectSync { dst, pred, mask } => {
                 self.full_mask(c, w, mask)?;
+                if self.ctas[c].warps[w].unconverged {
+                    return Err("elect.sync reached without warp convergence (add bar.warp.sync 0xffffffff or bar.sync)".into());
+                }
                 let regs = &mut self.ctas[c].warps[w].regs;
                 if let Some(d) = dst {
                     regs.fill(*d, ALL_LANES, Val::known(0));
@@ -7136,7 +7202,7 @@ impl<'a> Machine<'a> {
             for &piece in &pieces {
                 self.shared_write(target, by, piece, access, None, Val::unknown(pc))?;
             }
-            self.deliver(sig_cta, by, bar_off, eff_shape.bytes())?;
+            self.deliver(sig_cta, by, bar_off, eff_shape.bytes(), cta_group_2 || peers.is_some())?;
         }
         Ok(())
     }
@@ -7424,11 +7490,13 @@ impl<'a> Machine<'a> {
     fn commit_products(
         &mut self,
         place: (usize, usize, usize),
+        group: u32,
         bar: &Addr<u32>,
         peers: Option<&Operand<u32>>,
     ) -> Step<()> {
         let (c, w, lane) = place;
         let at = self.shared_addr(place, bar)?;
+        let is_cluster = group == 2 || peers.is_some();
         let peers = self.cta_mask(place, peers)?;
         let by = self.agent(c, w, lane, Proxy::Async);
         let mut shows = match &self.ctas[c].warps[w].tracked {
@@ -7461,6 +7529,9 @@ impl<'a> Machine<'a> {
         raise(&mut shows.sync, comp, self.ctas[c].warps[w].commits);
         for cta in (0..self.ctas.len()).filter(|cta| peers >> cta & 1 == 1) {
             let index = self.visible_barrier(cta, by, at)?;
+            if is_cluster || cta != c {
+                self.mark_cluster_barrier(index)?;
+            }
             self.arrive(index, &Arrival { count: 1, tx: 0, shows: &shows })?;
         }
         Ok(())
