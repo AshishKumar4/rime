@@ -95,7 +95,8 @@ pub(crate) fn share(
         apply_order(steps, &mut takes, &mut uses, &order);
         overlap_pinned = pinned;
     }
-    let times = Times::of(steps, &is_own, &uses, &takes, &overlap_pinned);
+    let fenced = fenced_waits(steps, &uses.waits);
+    let times = Times::of(steps, &is_own, &uses, &fenced, &takes, &overlap_pinned);
     let mut order = times.order();
     let mut places = vec![0; order.len()];
     order.iter().enumerate().for_each(|(place, nth)| places[*nth] = place);
@@ -180,7 +181,7 @@ pub(crate) fn made(steps: &[Step], tensors: &[Tensor], memory: &[Memory], speeds
     let is_own = |tensor: &usize| matches!(memory[*tensor], Memory::Workspace { .. });
     let accesses = Uses::of(steps, tensors);
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, tensors, speeds)).collect();
-    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &takes, &[]);
+    let Times { early, begins, ends } = Times::of(steps, &is_own, &accesses, &accesses.waits, &takes, &[]);
     let wrote = |tensor: &usize| accesses.wrote(*tensor);
     let mut all = Vec::new();
     for made in (0..steps.len()).filter(|nth| early[*nth]) {
@@ -932,6 +933,36 @@ fn serial_exposed(waits: &[Vec<usize>], links: &[Vec<u32>], takes: &[f64], order
     (makespan - compute_total).max(0.0)
 }
 
+/// Extends `waits` with O(N) epoch fence edges around `Loop`/`Transfer`/`CustomCall`/`Barrier`
+/// so neither overlap scheduling nor `Times::of` ever hoists steps across a fence boundary.
+fn fenced_waits(steps: &[Step], waits: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    let n = steps.len();
+    let mut out = waits.to_vec();
+    let mut last_fence: Option<usize> = None;
+    for (nth, step) in steps.iter().enumerate() {
+        if let Some(f) = last_fence {
+            out[nth].push(f);
+        }
+        if is_schedule_fence(step) {
+            last_fence = Some(nth);
+        }
+    }
+    let mut next_fence: Option<usize> = None;
+    for (nth, step) in steps.iter().enumerate().rev() {
+        if let Some(f) = next_fence {
+            out[f].push(nth);
+        }
+        if is_schedule_fence(step) {
+            next_fence = Some(nth);
+        }
+    }
+    for deps in &mut out {
+        deps.sort_unstable();
+        deps.dedup();
+    }
+    out
+}
+
 /// Overlaps independent compute steps with in-flight collectives inside a monolithic `CUgraphExec`
 /// under `Step::serial_compute()`:
 /// 1. Pulls ready collective producer chains ahead of unrelated compute so collectives launch early.
@@ -957,43 +988,19 @@ fn overlap_compute_with_exchanges(
     if !is_exchange.iter().any(|&e| e) {
         return None;
     }
+    let waits = fenced_waits(steps, &accesses.waits);
     let identity: Vec<usize> = (0..n).collect();
-    let baseline_exposed = serial_exposed(&accesses.waits, &accesses.links, takes, &identity);
+    let baseline_exposed = serial_exposed(&waits, &accesses.links, takes, &identity);
     if baseline_exposed <= 1e-12 {
         return None;
     }
 
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (nth, before) in accesses.waits.iter().enumerate() {
+    let mut indeg = vec![0usize; n];
+    for (nth, before) in waits.iter().enumerate() {
+        indeg[nth] = before.len();
         for &b in before {
             succs[b].push(nth);
-        }
-    }
-    // Keep every step inside its original control-flow / transfer / custom-call / barrier epoch.
-    let mut last_fence: Option<usize> = None;
-    for (nth, step) in steps.iter().enumerate() {
-        if let Some(f) = last_fence {
-            succs[f].push(nth);
-        }
-        if is_schedule_fence(step) {
-            last_fence = Some(nth);
-        }
-    }
-    let mut next_fence: Option<usize> = None;
-    for (nth, step) in steps.iter().enumerate().rev() {
-        if let Some(f) = next_fence {
-            succs[nth].push(f);
-        }
-        if is_schedule_fence(step) {
-            next_fence = Some(nth);
-        }
-    }
-    let mut indeg = vec![0usize; n];
-    for s in &mut succs {
-        s.sort_unstable();
-        s.dedup();
-        for &dst in s.iter() {
-            indeg[dst] += 1;
         }
     }
 
@@ -1043,8 +1050,13 @@ fn overlap_compute_with_exchanges(
     let mut new_peak = 0u64;
 
     while order.len() < n {
-        let nth = if let Some(ex) = ready_exchanges.pop_first() {
-            let dep_ready = accesses.waits[ex].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max);
+        let nth = if let Some(ex) = ready_exchanges
+            .first()
+            .copied()
+            .filter(|&e| live.saturating_add(ws.alloc[e]) <= allowed_peak || ready_compute.is_empty())
+        {
+            ready_exchanges.remove(&ex);
+            let dep_ready = waits[ex].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max);
             let link_ready = accesses.links[ex]
                 .iter()
                 .filter_map(|r| link_clock.get(r).copied())
@@ -1057,9 +1069,7 @@ fn overlap_compute_with_exchanges(
             }
             ex
         } else {
-            let data_ready = |i: usize| {
-                accesses.waits[i].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max)
-            };
+            let data_ready = |i: usize| waits[i].iter().map(|&b| end_time[b]).fold(0.0f64, f64::max);
             let head = *ready_compute.first().expect("DAG has a ready compute step");
             let head_ready = data_ready(head);
             let fits_peak = |i: usize| live.saturating_add(ws.alloc[i]) <= allowed_peak;
@@ -1134,7 +1144,7 @@ fn overlap_compute_with_exchanges(
     if order.len() != n || order.iter().enumerate().all(|(i, &o)| i == o) {
         return None;
     }
-    let new_exposed = serial_exposed(&accesses.waits, &accesses.links, takes, &order);
+    let new_exposed = serial_exposed(&waits, &accesses.links, takes, &order);
     (new_exposed < baseline_exposed - 1e-12 && new_peak <= allowed_peak).then_some((order, overlapped))
 }
 
@@ -1143,10 +1153,10 @@ impl Times {
         steps: &[Step],
         is_own: &dyn Fn(&usize) -> bool,
         accesses: &Uses<'_>,
+        waits: &[Vec<usize>],
         takes: &[f64],
         overlap_pinned: &[bool],
     ) -> Self {
-        let waits = &accesses.waits;
         let wrote = |tensor: &usize| accesses.wrote(*tensor);
         // How much later each could begin than what it waits for lets it, if all that waits for nothing went on at once, and
         // still hold nothing up. Of the steps that take the longest one after the other, that is none.
@@ -1332,7 +1342,7 @@ fn disjoint_exchanges_overlap_and_a_shared_rank_orders_them() {
     let speeds = Speeds::of(&crate::compile::Target::default(), &[]);
     let uses = Uses::of(&steps, &tensors);
     let takes: Vec<f64> = steps.iter().map(|step| seconds(step, &tensors, &speeds)).collect();
-    let times = Times::of(&steps, &|_| false, &uses, &takes, &[]);
+    let times = Times::of(&steps, &|_| false, &uses, &uses.waits, &takes, &[]);
     assert_eq!(times.begins[0], times.begins[1]);
     assert!(times.begins[2] >= times.ends[0] && times.begins[2] >= times.ends[1]);
     assert_eq!(exposed(&steps, &tensors, &speeds).0, times.ends[2]);
@@ -1629,5 +1639,61 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         gemm_k.estimated_seconds.is_some_and(|s| s.is_finite() && s > 0.0),
         "Stage 4 GEMM kernel must retain calibrated plan_seconds(), got {:?}",
         gemm_k.estimated_seconds
+    );
+
+    // 5. Fence epoch & peak-workspace preservation across `Times::of`:
+    //    `[A(0.4)->A2(0.1), Barrier, C(1.0)->B(0.1), D(0.4)]` with `A->A2` and `C->B` each on a
+    //    4 KiB workspace buffer and `C` independent of `Barrier`. Both `overlap_compute_with_exchanges`
+    //    and `Times::of` share `fenced_waits`, so `C` stays after `Barrier` (peak stays 4 KiB,
+    //    not 8 KiB) while `D` overlaps `C` in the post-barrier epoch.
+    let mut ft = vec![
+        mk_sized(4096, false), // 0: external input
+        mk_sized(4096, true),  // 1: A -> A2 (4 KiB workspace)
+        mk_sized(4096, false), // 2: A2 output
+        mk_sized(4096, true),  // 3: C -> B (4 KiB workspace)
+        mk_sized(4096, false), // 4: B output
+        mk_sized(4096, false), // 5: D output
+    ];
+    let mut fm: Vec<Memory> = ft
+        .iter()
+        .map(|t| if t.in_workspace { Memory::Workspace { bytes: 4096, least: 4096 } } else { Memory::Elsewhere })
+        .collect();
+    let mut fsteps = vec![
+        mk_launch("A", comm_s * 0.4, vec![0], vec![1]),
+        mk_launch("A2", comm_s * 0.1, vec![1], vec![2]),
+        Step {
+            action: Action::Barrier,
+            reads: vec![2],
+            writes: Vec::new(),
+            definitions: Vec::new(),
+            assembling: Vec::new(),
+            recomputed: false,
+        },
+        mk_allreduce(0, 3),
+        mk_launch("B", comm_s * 0.1, vec![3], vec![4]),
+        mk_launch("D", comm_s * 0.4, vec![0], vec![5]),
+    ];
+    share(&mut fsteps, None, &mut ft, &mut fm, &speeds, Some(0));
+    let fnames: Vec<&str> = fsteps
+        .iter()
+        .map(|s| match &s.action {
+            Action::Launch(k) => k.name.as_str(),
+            Action::Exchange(..) => "C",
+            Action::Barrier => "Bar",
+            _ => "?",
+        })
+        .collect();
+    assert_eq!(
+        fnames,
+        vec!["A", "A2", "Bar", "C", "D", "B"],
+        "shared fenced_waits must keep C after Barrier while overlapping D behind C"
+    );
+    let fuses = Uses::of(&fsteps, &ft);
+    let is_own_f = |t: &usize| matches!(fm[*t], Memory::Workspace { .. });
+    let fws = WorkspaceTracks::build(fsteps.len(), &is_own_f, &fuses);
+    assert_eq!(
+        fws.peak_live(0..fsteps.len(), &fws.freed_static),
+        4096,
+        "peak workspace must remain 4 KiB (A->A2 and C->B never overlap across Barrier)"
     );
 }

@@ -1333,6 +1333,7 @@ impl Graph {
                 prepared.frame.has_captured_externals()
             }
             State::Built { .. } => false,
+            State::Lost => return Err(RuntimeError::Unbuilt),
         };
         if has_captured_externals {
             // Keep shared VMM workspace pages mapped while stream-capturing external GPU calls.

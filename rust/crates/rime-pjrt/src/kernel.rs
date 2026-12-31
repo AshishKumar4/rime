@@ -1126,8 +1126,7 @@ impl Kernel {
             .map_err(|why| Error::invalid(why.to_string()))?;
         let estimated_seconds = admitted
             .plan_seconds()
-            .ok()
-            .flatten()
+            .map_err(|why| Error::internal(format!("{name}: {why}")))?
             .filter(|s| s.is_finite() && *s > 0.0);
         let gemm_launch = admitted.gemm_launch;
         let plan = match admitted.outcome {
