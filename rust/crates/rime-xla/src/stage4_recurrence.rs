@@ -3845,9 +3845,9 @@ mod tests {
                 assert_eq!(decoded.encode().unwrap(), plan.backend_config);
                 let compiled = compile_planned(&req, &plan);
                 assert!(compiled.tma_descriptors.is_empty(), "{name} whole uses mma.sync/fp32 without TMA");
-                // Non-canonical extra trailer bytes (`0u8`, `4u8`, extra trailing byte) must fail decode.
+                // Non-canonical extra trailer bytes (`0u8`, unused bit `8u8`, extra trailing byte) must fail decode.
                 let base_len = plan.backend_config.len() - 1;
-                for bad_tail in [&[0u8][..], &[4u8][..], &[1u8, 0u8][..]] {
+                for bad_tail in [&[0u8][..], &[8u8][..], &[1u8, 0u8][..]] {
                     let mut bad = plan.backend_config[..base_len].to_vec();
                     bad.extend_from_slice(bad_tail);
                     assert!(Stage4RecurrencePlan::decode(&bad).is_err(), "{name} tail {bad_tail:?} must fail");

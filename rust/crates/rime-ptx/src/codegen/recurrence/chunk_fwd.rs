@@ -7440,7 +7440,6 @@ mod tests {
             // and `tapes_only=true` stream `dk_tile=64` and produce bit-exact `p_scores`.
             if !packed && sm == TargetSm::Sm90a {
                 let s_req = RecurrencePlanRequest {
-                    kind: RecurrenceKernelKind::ChunkOutput,
                     dtype: MmaDType::Tf32,
                     decay: DecayKind::PerHead,
                     delta_rule: true,
@@ -7449,16 +7448,7 @@ mod tests {
                     num_heads: 1,
                     key_dim: 256,
                     value_dim: 64,
-                    conv_width: 0,
-                    has_skip: false,
-                    has_state_in: false,
-                    has_state_out: false,
-                    has_silu: false,
-                    has_bias: false,
-                    accurate: false,
-                    uses_pdl: false,
-                    requested_chunk_size: 64,
-                    requested_value_block: 0,
+                    ..o_tapes_spec.req
                 };
                 let s_full_spec = ChunkRecurrenceBwdSpec {
                     score_tape: true,
