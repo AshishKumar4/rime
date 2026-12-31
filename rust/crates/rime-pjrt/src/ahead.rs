@@ -1444,16 +1444,19 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
     match &step.action {
         Action::Barrier => 0.0,
         Action::Peer(what, _) => {
-            // One rendezvous covers all pieces. The link carries exactly
-            // the nonlocal intervals (Rime.Graph.accepted_distribution).
+            // One rendezvous covers all pieces. Model exact remote payload per rank:
+            // - AllReduce / ReduceScatter read `(ranks - 1)` remote slices of size `written`
+            // - Permute reads up to 1 full remote slice of size `written`
+            // - AllGather / AllToAll read `written * (ranks - 1) / ranks` remote bytes.
             let ranks = what.groups.iter().map(Vec::len).max().unwrap_or(1);
             if ranks == 1 { return all / speeds.memory; }
-            let received = if matches!(what.kind, crate::exchange::Kind::AllReduce(_)) {
-                written * ranks as f64
-            } else {
-                written
+            let payload = match what.kind {
+                crate::exchange::Kind::AllReduce(_) | crate::exchange::Kind::ReduceScatter { .. } => {
+                    written * (ranks - 1) as f64
+                }
+                crate::exchange::Kind::Permute(_) => written,
+                _ => written * Speeds::remote(ranks as f64),
             };
-            let payload = received * Speeds::remote(ranks as f64);
             speeds.start + (payload / speeds.link_rate(&what.groups)).max(all / speeds.memory)
         }
         Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {

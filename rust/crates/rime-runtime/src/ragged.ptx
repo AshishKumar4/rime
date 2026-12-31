@@ -50,16 +50,25 @@
     setp.ne.u32 %p, %per, 0;
     @%p bra INDEXED;
 
-    // Uniform: sender s owns [s * row_bytes, (s + 1) * row_bytes)
-    // on every receiver. A gather reads its one row on every send,
-    // a transpose reads the destination's row.
-    mov.u32 %peer, %ctaid.y;
+    // Uniform:
+    // - operand_rows == 0: Permute (send entire row_bytes to peer `sender` at offset 0).
+    // - operand_rows == 1: AllGather (send row 0 to every peer `ctaid.y` at offset `sender`).
+    // - operand_rows >= 2: AllToAll (send row `ctaid.y` to peer `ctaid.y` at offset `sender`).
     ld.param.u64 %rows, [operand_rows];
+    setp.eq.u64 %p, %rows, 0;
+    @%p bra PERMUTE_UNIFORM;
+    mov.u32 %peer, %ctaid.y;
     setp.eq.u64 %p, %rows, 1;
     cvt.u64.u32 %off, %peer;
     @%p mov.u64 %off, 0;
     ld.param.u32 %u, [sender];
     cvt.u64.u32 %out, %u;
+    bra UNIFORM_STEP;
+PERMUTE_UNIFORM:
+    ld.param.u32 %peer, [sender];
+    mov.u64 %off, 0;
+    mov.u64 %out, 0;
+UNIFORM_STEP:
     mov.u64 %size, 1;
     cvt.u64.u32 %k, %thread;
     mad.wide.u32 %k, %i, %threads, %k;
@@ -410,4 +419,447 @@ REDUCE:
 FINISH:
     st.global.u32 [%out], %value;
     ret;
+}
+
+// Direct NVLink pull-reduce for ReduceScatter and AllReduce between two rime_ragged_barrier
+// rendezvous. Every rank reads peers' published source buffers directly over P2P in fixed peer
+// order (`start_peer` = 0 for AllReduce cross-rank bitwise parity, `own` for ReduceScatter
+// balanced NVLink fan-in), accumulates BF16/F16 in FP32, and writes local destination HBM.
+// op_dtype: low 3 bits = dtype (0=F32, 1=BF16, 2=F16, 3=S32, 4=U32), bits 3..4 = op (0=Sum, 1=Max, 2=Min).
+.visible .entry rime_peer_reduce(
+    .param .u64 destination,
+    .param .u64 table,
+    .param .u64 skip,
+    .param .u32 ranks,
+    .param .u32 start_peer,
+    .param .u64 slice_offset,
+    .param .u64 count,
+    .param .u32 op_dtype
+)
+{
+    .reg .pred %p, %is_sum, %is_max, %is_min, %is_bf16, %is_s32, %is_max_s32, %is_min_s32, %is_max_u32, %is_min_u32;
+    .reg .b16 %h0, %h1;
+    .reg .b32 %ranks, %start, %peer, %k, %od, %dtype, %op, %r_tid, %r_ntid, %r_ctaid, %r_nctaid, %x;
+    .reg .b32 %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7;
+    .reg .b32 %f0, %f1, %f2, %f3, %f4, %f5, %f6, %f7;
+    .reg .b32 %r0, %r1, %r2, %r3;
+    .reg .b64 %dst, %tbl, %slice, %count, %at, %base, %align, %tid_lin, %step, %i, %vec_n, %tail, %off, %t;
+
+    ld.param.u64 %at, [skip];
+    setp.ne.u64 %p, %at, 0;
+    @%p ld.global.u32 %x, [%at];
+    @%p setp.ne.u32 %p, %x, 0;
+    @%p ret;
+
+    ld.param.u32 %ranks, [ranks];
+    setp.eq.u32 %p, %ranks, 0;
+    @%p ret;
+    ld.param.u64 %count, [count];
+    setp.eq.u64 %p, %count, 0;
+    @%p ret;
+
+    ld.param.u64 %dst, [destination];
+    cvta.to.global.u64 %dst, %dst;
+    ld.param.u64 %tbl, [table];
+    cvta.to.global.u64 %tbl, %tbl;
+    ld.param.u32 %start, [start_peer];
+    ld.param.u64 %slice, [slice_offset];
+    ld.param.u32 %od, [op_dtype];
+    and.b32 %dtype, %od, 7;
+    shr.b32 %op, %od, 3;
+    and.b32 %op, %op, 3;
+    setp.eq.u32 %is_sum, %op, 0;
+    setp.eq.u32 %is_max, %op, 1;
+    setp.eq.u32 %is_min, %op, 2;
+
+    mov.u32 %r_tid, %tid.x;
+    mov.u32 %r_ntid, %ntid.x;
+    mov.u32 %r_ctaid, %ctaid.x;
+    mov.u32 %r_nctaid, %nctaid.x;
+    cvt.u64.u32 %tid_lin, %r_tid;
+    mad.wide.u32 %tid_lin, %r_ctaid, %r_ntid, %tid_lin;
+    mul.wide.u32 %step, %r_nctaid, %r_ntid;
+
+    // Check 16-byte alignment across destination, slice_offset, and every peer base address.
+    or.b64 %align, %dst, %slice;
+    mov.u32 %k, 0;
+REDUCE_ALIGN:
+    mul.wide.u32 %t, %k, 8;
+    add.u64 %at, %tbl, %t;
+    ld.global.u64 %base, [%at];
+    or.b64 %align, %align, %base;
+    add.u32 %k, %k, 1;
+    setp.lt.u32 %p, %k, %ranks;
+    @%p bra REDUCE_ALIGN;
+    and.b64 %align, %align, 15;
+
+    setp.eq.u32 %p, %dtype, 0;
+    @%p bra REDUCE_F32;
+    setp.le.u32 %p, %dtype, 2;
+    @%p bra REDUCE_HALF;
+    bra REDUCE_INT32;
+
+REDUCE_F32:
+    mov.u64 %tail, 0;
+    setp.ne.u64 %p, %align, 0;
+    @%p bra REDUCE_F32_SCALAR;
+    shr.u64 %vec_n, %count, 2;
+    shl.b64 %tail, %vec_n, 2;
+    mov.u64 %i, %tid_lin;
+REDUCE_F32_VEC:
+    setp.ge.u64 %p, %i, %vec_n;
+    @%p bra REDUCE_F32_SCALAR;
+    shl.b64 %off, %i, 4;
+    add.u64 %t, %off, %slice;
+    mov.u32 %peer, %start;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.v4.b32 {%a0, %a1, %a2, %a3}, [%at];
+    mov.u32 %k, 1;
+REDUCE_F32_VEC_PEER:
+    setp.ge.u32 %p, %k, %ranks;
+    @%p bra REDUCE_F32_VEC_STORE;
+    add.u32 %peer, %peer, 1;
+    setp.ge.u32 %p, %peer, %ranks;
+    @%p mov.u32 %peer, 0;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.v4.b32 {%f0, %f1, %f2, %f3}, [%at];
+    @%is_sum add.f32 %a0, %a0, %f0;
+    @%is_sum add.f32 %a1, %a1, %f1;
+    @%is_sum add.f32 %a2, %a2, %f2;
+    @%is_sum add.f32 %a3, %a3, %f3;
+    @%is_max max.NaN.f32 %a0, %a0, %f0;
+    @%is_max max.NaN.f32 %a1, %a1, %f1;
+    @%is_max max.NaN.f32 %a2, %a2, %f2;
+    @%is_max max.NaN.f32 %a3, %a3, %f3;
+    @%is_min min.NaN.f32 %a0, %a0, %f0;
+    @%is_min min.NaN.f32 %a1, %a1, %f1;
+    @%is_min min.NaN.f32 %a2, %a2, %f2;
+    @%is_min min.NaN.f32 %a3, %a3, %f3;
+    add.u32 %k, %k, 1;
+    bra REDUCE_F32_VEC_PEER;
+REDUCE_F32_VEC_STORE:
+    add.u64 %at, %dst, %off;
+    st.global.v4.b32 [%at], {%a0, %a1, %a2, %a3};
+    add.u64 %i, %i, %step;
+    bra REDUCE_F32_VEC;
+REDUCE_F32_SCALAR:
+    add.u64 %i, %tail, %tid_lin;
+REDUCE_F32_SCALAR_LOOP:
+    setp.ge.u64 %p, %i, %count;
+    @%p ret;
+    shl.b64 %off, %i, 2;
+    add.u64 %t, %off, %slice;
+    mov.u32 %peer, %start;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.b32 %a0, [%at];
+    mov.u32 %k, 1;
+REDUCE_F32_SCALAR_PEER:
+    setp.ge.u32 %p, %k, %ranks;
+    @%p bra REDUCE_F32_SCALAR_STORE;
+    add.u32 %peer, %peer, 1;
+    setp.ge.u32 %p, %peer, %ranks;
+    @%p mov.u32 %peer, 0;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.b32 %f0, [%at];
+    @%is_sum add.f32 %a0, %a0, %f0;
+    @%is_max max.NaN.f32 %a0, %a0, %f0;
+    @%is_min min.NaN.f32 %a0, %a0, %f0;
+    add.u32 %k, %k, 1;
+    bra REDUCE_F32_SCALAR_PEER;
+REDUCE_F32_SCALAR_STORE:
+    add.u64 %at, %dst, %off;
+    st.global.b32 [%at], %a0;
+    add.u64 %i, %i, %step;
+    bra REDUCE_F32_SCALAR_LOOP;
+
+REDUCE_HALF:
+    setp.eq.u32 %is_bf16, %dtype, 1;
+    mov.u64 %tail, 0;
+    setp.ne.u64 %p, %align, 0;
+    @%p bra REDUCE_HALF_SCALAR;
+    shr.u64 %vec_n, %count, 3;
+    shl.b64 %tail, %vec_n, 3;
+    mov.u64 %i, %tid_lin;
+REDUCE_HALF_VEC:
+    setp.ge.u64 %p, %i, %vec_n;
+    @%p bra REDUCE_HALF_SCALAR;
+    shl.b64 %off, %i, 4;
+    add.u64 %t, %off, %slice;
+    mov.u32 %peer, %start;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.v4.b32 {%r0, %r1, %r2, %r3}, [%at];
+    @!%is_bf16 bra REDUCE_F16_INIT;
+    shl.b32 %a0, %r0, 16;
+    and.b32 %a1, %r0, 0xffff0000;
+    shl.b32 %a2, %r1, 16;
+    and.b32 %a3, %r1, 0xffff0000;
+    shl.b32 %a4, %r2, 16;
+    and.b32 %a5, %r2, 0xffff0000;
+    shl.b32 %a6, %r3, 16;
+    and.b32 %a7, %r3, 0xffff0000;
+    bra REDUCE_HALF_VEC_PEERS;
+REDUCE_F16_INIT:
+    mov.b32 {%h0, %h1}, %r0;
+    cvt.f32.f16 %a0, %h0;
+    cvt.f32.f16 %a1, %h1;
+    mov.b32 {%h0, %h1}, %r1;
+    cvt.f32.f16 %a2, %h0;
+    cvt.f32.f16 %a3, %h1;
+    mov.b32 {%h0, %h1}, %r2;
+    cvt.f32.f16 %a4, %h0;
+    cvt.f32.f16 %a5, %h1;
+    mov.b32 {%h0, %h1}, %r3;
+    cvt.f32.f16 %a6, %h0;
+    cvt.f32.f16 %a7, %h1;
+REDUCE_HALF_VEC_PEERS:
+    mov.u32 %k, 1;
+REDUCE_HALF_VEC_PEER:
+    setp.ge.u32 %p, %k, %ranks;
+    @%p bra REDUCE_HALF_VEC_STORE;
+    add.u32 %peer, %peer, 1;
+    setp.ge.u32 %p, %peer, %ranks;
+    @%p mov.u32 %peer, 0;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.v4.b32 {%r0, %r1, %r2, %r3}, [%at];
+    @!%is_bf16 bra REDUCE_F16_UNPACK;
+    shl.b32 %f0, %r0, 16;
+    and.b32 %f1, %r0, 0xffff0000;
+    shl.b32 %f2, %r1, 16;
+    and.b32 %f3, %r1, 0xffff0000;
+    shl.b32 %f4, %r2, 16;
+    and.b32 %f5, %r2, 0xffff0000;
+    shl.b32 %f6, %r3, 16;
+    and.b32 %f7, %r3, 0xffff0000;
+    bra REDUCE_HALF_VEC_COMBINE;
+REDUCE_F16_UNPACK:
+    mov.b32 {%h0, %h1}, %r0;
+    cvt.f32.f16 %f0, %h0;
+    cvt.f32.f16 %f1, %h1;
+    mov.b32 {%h0, %h1}, %r1;
+    cvt.f32.f16 %f2, %h0;
+    cvt.f32.f16 %f3, %h1;
+    mov.b32 {%h0, %h1}, %r2;
+    cvt.f32.f16 %f4, %h0;
+    cvt.f32.f16 %f5, %h1;
+    mov.b32 {%h0, %h1}, %r3;
+    cvt.f32.f16 %f6, %h0;
+    cvt.f32.f16 %f7, %h1;
+REDUCE_HALF_VEC_COMBINE:
+    @%is_sum add.f32 %a0, %a0, %f0;
+    @%is_sum add.f32 %a1, %a1, %f1;
+    @%is_sum add.f32 %a2, %a2, %f2;
+    @%is_sum add.f32 %a3, %a3, %f3;
+    @%is_sum add.f32 %a4, %a4, %f4;
+    @%is_sum add.f32 %a5, %a5, %f5;
+    @%is_sum add.f32 %a6, %a6, %f6;
+    @%is_sum add.f32 %a7, %a7, %f7;
+    @%is_max max.NaN.f32 %a0, %a0, %f0;
+    @%is_max max.NaN.f32 %a1, %a1, %f1;
+    @%is_max max.NaN.f32 %a2, %a2, %f2;
+    @%is_max max.NaN.f32 %a3, %a3, %f3;
+    @%is_max max.NaN.f32 %a4, %a4, %f4;
+    @%is_max max.NaN.f32 %a5, %a5, %f5;
+    @%is_max max.NaN.f32 %a6, %a6, %f6;
+    @%is_max max.NaN.f32 %a7, %a7, %f7;
+    @%is_min min.NaN.f32 %a0, %a0, %f0;
+    @%is_min min.NaN.f32 %a1, %a1, %f1;
+    @%is_min min.NaN.f32 %a2, %a2, %f2;
+    @%is_min min.NaN.f32 %a3, %a3, %f3;
+    @%is_min min.NaN.f32 %a4, %a4, %f4;
+    @%is_min min.NaN.f32 %a5, %a5, %f5;
+    @%is_min min.NaN.f32 %a6, %a6, %f6;
+    @%is_min min.NaN.f32 %a7, %a7, %f7;
+    add.u32 %k, %k, 1;
+    bra REDUCE_HALF_VEC_PEER;
+REDUCE_HALF_VEC_STORE:
+    @!%is_bf16 bra REDUCE_F16_PACK;
+    cvt.rn.bf16x2.f32 %r0, %a1, %a0;
+    cvt.rn.bf16x2.f32 %r1, %a3, %a2;
+    cvt.rn.bf16x2.f32 %r2, %a5, %a4;
+    cvt.rn.bf16x2.f32 %r3, %a7, %a6;
+    bra REDUCE_HALF_VEC_WRITE;
+REDUCE_F16_PACK:
+    cvt.rn.f16x2.f32 %r0, %a1, %a0;
+    cvt.rn.f16x2.f32 %r1, %a3, %a2;
+    cvt.rn.f16x2.f32 %r2, %a5, %a4;
+    cvt.rn.f16x2.f32 %r3, %a7, %a6;
+REDUCE_HALF_VEC_WRITE:
+    add.u64 %at, %dst, %off;
+    st.global.v4.b32 [%at], {%r0, %r1, %r2, %r3};
+    add.u64 %i, %i, %step;
+    bra REDUCE_HALF_VEC;
+REDUCE_HALF_SCALAR:
+    add.u64 %i, %tail, %tid_lin;
+REDUCE_HALF_SCALAR_LOOP:
+    setp.ge.u64 %p, %i, %count;
+    @%p ret;
+    shl.b64 %off, %i, 1;
+    add.u64 %t, %off, %slice;
+    mov.u32 %peer, %start;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.u16 %h0, [%at];
+    @%is_bf16 cvt.u32.u16 %r0, %h0;
+    @%is_bf16 shl.b32 %a0, %r0, 16;
+    @!%is_bf16 cvt.f32.f16 %a0, %h0;
+    mov.u32 %k, 1;
+REDUCE_HALF_SCALAR_PEER:
+    setp.ge.u32 %p, %k, %ranks;
+    @%p bra REDUCE_HALF_SCALAR_STORE;
+    add.u32 %peer, %peer, 1;
+    setp.ge.u32 %p, %peer, %ranks;
+    @%p mov.u32 %peer, 0;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.u16 %h0, [%at];
+    @%is_bf16 cvt.u32.u16 %r0, %h0;
+    @%is_bf16 shl.b32 %f0, %r0, 16;
+    @!%is_bf16 cvt.f32.f16 %f0, %h0;
+    @%is_sum add.f32 %a0, %a0, %f0;
+    @%is_max max.NaN.f32 %a0, %a0, %f0;
+    @%is_min min.NaN.f32 %a0, %a0, %f0;
+    add.u32 %k, %k, 1;
+    bra REDUCE_HALF_SCALAR_PEER;
+REDUCE_HALF_SCALAR_STORE:
+    @%is_bf16 cvt.rn.bf16.f32 %h0, %a0;
+    @!%is_bf16 cvt.rn.f16.f32 %h0, %a0;
+    add.u64 %at, %dst, %off;
+    st.global.u16 [%at], %h0;
+    add.u64 %i, %i, %step;
+    bra REDUCE_HALF_SCALAR_LOOP;
+
+REDUCE_INT32:
+    setp.eq.u32 %is_s32, %dtype, 3;
+    and.pred %is_max_s32, %is_max, %is_s32;
+    and.pred %is_min_s32, %is_min, %is_s32;
+    not.pred %p, %is_s32;
+    and.pred %is_max_u32, %is_max, %p;
+    and.pred %is_min_u32, %is_min, %p;
+    mov.u64 %tail, 0;
+    setp.ne.u64 %p, %align, 0;
+    @%p bra REDUCE_INT32_SCALAR;
+    shr.u64 %vec_n, %count, 2;
+    shl.b64 %tail, %vec_n, 2;
+    mov.u64 %i, %tid_lin;
+REDUCE_INT32_VEC:
+    setp.ge.u64 %p, %i, %vec_n;
+    @%p bra REDUCE_INT32_SCALAR;
+    shl.b64 %off, %i, 4;
+    add.u64 %t, %off, %slice;
+    mov.u32 %peer, %start;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.v4.b32 {%a0, %a1, %a2, %a3}, [%at];
+    mov.u32 %k, 1;
+REDUCE_INT32_VEC_PEER:
+    setp.ge.u32 %p, %k, %ranks;
+    @%p bra REDUCE_INT32_VEC_STORE;
+    add.u32 %peer, %peer, 1;
+    setp.ge.u32 %p, %peer, %ranks;
+    @%p mov.u32 %peer, 0;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.v4.b32 {%f0, %f1, %f2, %f3}, [%at];
+    @%is_sum add.u32 %a0, %a0, %f0;
+    @%is_sum add.u32 %a1, %a1, %f1;
+    @%is_sum add.u32 %a2, %a2, %f2;
+    @%is_sum add.u32 %a3, %a3, %f3;
+    @%is_max_s32 max.s32 %a0, %a0, %f0;
+    @%is_max_s32 max.s32 %a1, %a1, %f1;
+    @%is_max_s32 max.s32 %a2, %a2, %f2;
+    @%is_max_s32 max.s32 %a3, %a3, %f3;
+    @%is_min_s32 min.s32 %a0, %a0, %f0;
+    @%is_min_s32 min.s32 %a1, %a1, %f1;
+    @%is_min_s32 min.s32 %a2, %a2, %f2;
+    @%is_min_s32 min.s32 %a3, %a3, %f3;
+    @%is_max_u32 max.u32 %a0, %a0, %f0;
+    @%is_max_u32 max.u32 %a1, %a1, %f1;
+    @%is_max_u32 max.u32 %a2, %a2, %f2;
+    @%is_max_u32 max.u32 %a3, %a3, %f3;
+    @%is_min_u32 min.u32 %a0, %a0, %f0;
+    @%is_min_u32 min.u32 %a1, %a1, %f1;
+    @%is_min_u32 min.u32 %a2, %a2, %f2;
+    @%is_min_u32 min.u32 %a3, %a3, %f3;
+    add.u32 %k, %k, 1;
+    bra REDUCE_INT32_VEC_PEER;
+REDUCE_INT32_VEC_STORE:
+    add.u64 %at, %dst, %off;
+    st.global.v4.b32 [%at], {%a0, %a1, %a2, %a3};
+    add.u64 %i, %i, %step;
+    bra REDUCE_INT32_VEC;
+REDUCE_INT32_SCALAR:
+    add.u64 %i, %tail, %tid_lin;
+REDUCE_INT32_SCALAR_LOOP:
+    setp.ge.u64 %p, %i, %count;
+    @%p ret;
+    shl.b64 %off, %i, 2;
+    add.u64 %t, %off, %slice;
+    mov.u32 %peer, %start;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.b32 %a0, [%at];
+    mov.u32 %k, 1;
+REDUCE_INT32_SCALAR_PEER:
+    setp.ge.u32 %p, %k, %ranks;
+    @%p bra REDUCE_INT32_SCALAR_STORE;
+    add.u32 %peer, %peer, 1;
+    setp.ge.u32 %p, %peer, %ranks;
+    @%p mov.u32 %peer, 0;
+    mul.wide.u32 %at, %peer, 8;
+    add.u64 %at, %tbl, %at;
+    ld.global.u64 %base, [%at];
+    cvta.to.global.u64 %base, %base;
+    add.u64 %at, %base, %t;
+    ld.global.b32 %f0, [%at];
+    @%is_sum add.u32 %a0, %a0, %f0;
+    @%is_max_s32 max.s32 %a0, %a0, %f0;
+    @%is_min_s32 min.s32 %a0, %a0, %f0;
+    @%is_max_u32 max.u32 %a0, %a0, %f0;
+    @%is_min_u32 min.u32 %a0, %a0, %f0;
+    add.u32 %k, %k, 1;
+    bra REDUCE_INT32_SCALAR_PEER;
+REDUCE_INT32_SCALAR_STORE:
+    add.u64 %at, %dst, %off;
+    st.global.b32 [%at], %a0;
+    add.u64 %i, %i, %step;
+    bra REDUCE_INT32_SCALAR_LOOP;
 }
