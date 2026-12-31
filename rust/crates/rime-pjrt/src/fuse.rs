@@ -1544,9 +1544,9 @@ impl Fuser<'_> {
                         .collect();
                     Doing::Loop { turns, body: self.frame_in(body, &loop_aliases, splats, splat_consts) }
                 }
-                Doing::Choose { flags, frames } => {
+                Doing::Choose { kind, frames } => {
                     Doing::Choose {
-                        flags,
+                        kind,
                         frames: frames
                             .into_iter()
                             .map(|frame| self.frame_in(frame, &[], splats, splat_consts))

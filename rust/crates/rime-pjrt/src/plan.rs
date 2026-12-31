@@ -362,7 +362,7 @@ fn accumulate_steps<'a>(
                     accumulate_steps(compiled, host_ctx, inner, trips * f64::from(*count), acc);
                 }
             }
-            Action::Loop { until: Until::Choice, steps: arms, .. } => {
+            Action::Loop { until: Until::Choice | Until::Select(_), steps: arms, .. } => {
                 let mut arm_accs = Vec::with_capacity(arms.len());
                 for arm in arms {
                     let mut arm_acc = CostAccum::new();
@@ -897,7 +897,7 @@ fn flatten(
                 let (stacked, complete) = stacks.iter().map(|s| (storage(s.tensor), s.complete)).unzip();
                 let trip_count = match until {
                     Until::Count(n) => Some(*n),
-                    Until::Zero(_) | Until::Choice => None,
+                    Until::Zero(_) | Until::Choice | Until::Select(_) => None,
                 };
                 flat.loops.push(Looped {
                     start,

@@ -3313,3 +3313,58 @@ fn post_placement_graph_pruning_eliminates_redundant_fills_identity_copies_and_d
     drop((overlap_buf, graph2, graph, zero_out, dst, src, stream, gpu));
     driver.assert_no_misuse();
 }
+
+/// `Step::switch_exhaustive` treats a workspace tensor definitely written by every arm as
+/// initialized after the switch node (`rime_graph::check` passes without a pre-zero fill),
+/// shares one workspace envelope across mutually exclusive arms, and runs the selected arm.
+#[test]
+fn switch_exhaustive_initializes_workspace_output_across_arms() {
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let mut stream = gpu.stream().unwrap();
+
+    let sel = gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let a0 = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[11u32, 12]).unwrap();
+    let a1 = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[21u32, 22]).unwrap();
+    let a2 = gpu.from_host(&mut stream, BufferDType::U32, &[2], &[31u32, 32]).unwrap();
+    let out = gpu.zeros(&mut stream, BufferDType::U32, &[2]).unwrap();
+
+    let mut step = Step::new();
+    let [vs, v0, v1, v2, vo] = [&sel, &a0, &a1, &a2, &out].map(|t| step.tensor(t));
+    // Uninitialized workspace tensor: only valid to copy to `vo` after `switch_exhaustive`
+    // because all three arms definitely write all of `ws_res`.
+    let ws_res = step.workspace(BufferDType::U32, &[2]).unwrap();
+    let mut arm0 = |s: &mut Step| {
+        let tmp = s.workspace(BufferDType::U32, &[2])?;
+        s.copy(v0, tmp)?;
+        s.copy(tmp, ws_res)
+    };
+    let mut arm1 = |s: &mut Step| {
+        let tmp = s.workspace(BufferDType::U32, &[2])?;
+        s.copy(v1, tmp)?;
+        s.copy(tmp, ws_res)
+    };
+    let mut arm2 = |s: &mut Step| {
+        let tmp = s.workspace(BufferDType::U32, &[2])?;
+        s.copy(v2, tmp)?;
+        s.copy(tmp, ws_res)
+    };
+    // SAFETY: test only replays `sel` with values in `0..3`.
+    unsafe { step.switch_exhaustive(vs, &mut [&mut arm0, &mut arm1, &mut arm2]).unwrap() };
+    step.copy(ws_res, vo).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+
+    for (idx, want) in [(0u32, [11u32, 12]), (1, [21, 22]), (2, [31, 32])] {
+        let src_sel = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[idx]).unwrap();
+        let mut set = Step::new();
+        let (vf, vt) = (set.tensor(&src_sel), set.tensor(&sel));
+        set.copy(vf, vt).unwrap();
+        let mut set_graph = gpu.compile(&mut stream, set).unwrap();
+        stream.replay(&mut set_graph).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(out.to_host::<u32>(&mut stream).unwrap(), want, "switch_exhaustive idx={idx}");
+    }
+    drop((graph, out, a2, a1, a0, sel, stream, gpu));
+    driver.assert_no_misuse();
+}

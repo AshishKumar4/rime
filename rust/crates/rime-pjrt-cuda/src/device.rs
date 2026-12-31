@@ -1181,6 +1181,50 @@ impl Writer<'_> {
                     let pairs: Vec<(Element, [(usize, Value); 2])> = pairs.collect();
                     self.exchange(step, what, &pairs)?;
                 }
+                Action::Loop { until: Until::Select(sel), steps: arms, .. } => {
+                    self.viewed(step, values, *sel)?;
+                    let Some(sel_val) = values[*sel] else {
+                        return Err(RuntimeError::OutOfScope);
+                    };
+                    let selector = step.view(sel_val, BufferDType::U32, &[1])?;
+                    let values_cell = std::cell::RefCell::new(&mut *values);
+                    let run_arm = |step: &mut Step, arm: &Operation| -> Result<(), RuntimeError> {
+                        let Action::Loop { own, steps: arm_steps, .. } = &arm.action else {
+                            return Err(RuntimeError::OutOfScope);
+                        };
+                        let mut vals = values_cell.borrow_mut();
+                        for tensor in own.iter().filter(|tensor| self.bytes(**tensor) > 0) {
+                            vals[*tensor] = Some(step.workspace(BufferDType::U8, &[self.bytes(*tensor)])?);
+                        }
+                        self.add(step, arm_steps, &mut vals)
+                    };
+                    match arms.as_slice() {
+                        [arm0, arm1] => {
+                            step.if_else(
+                                selector,
+                                |step| run_arm(step, arm1),
+                                |step| run_arm(step, arm0),
+                            )?;
+                        }
+                        _ => {
+                            let mut closures: Vec<_> = arms
+                                .iter()
+                                .map(|arm| {
+                                    let run_arm = &run_arm;
+                                    move |step: &mut Step| run_arm(step, arm)
+                                })
+                                .collect();
+                            let mut refs: Vec<rime_runtime::SwitchArm<'_>> = closures
+                                .iter_mut()
+                                .map(|f| f as rime_runtime::SwitchArm<'_>)
+                                .collect();
+                            // SAFETY: `frames::selector` clamps the `U32[1]` word in `selector` to
+                            // `0..arms.len()` (and multi-rank `AllReduce(Maximum)` preserves `< arms.len()`).
+                            #[allow(unsafe_code)]
+                            unsafe { step.switch_exhaustive(selector, &mut refs)?; }
+                        }
+                    }
+                }
                 Action::Loop { until, own, steps, stacks } => {
                     let flag = if let Until::Zero(flag) = until { values[*flag] } else { None };
                     let stacks: Vec<_> = stacks.iter().filter_map(|s| Some((values[s.tensor]?, s.suffix?))).collect();
@@ -1211,7 +1255,7 @@ impl Writer<'_> {
                             let flag = step.view(flag, BufferDType::U32, &[1])?;
                             step.repeat_while(flag, turn)?;
                         }
-                        (Until::Zero(_), None) => return Err(RuntimeError::OutOfScope),
+                        (Until::Zero(_), None) | (Until::Select(_), _) => return Err(RuntimeError::OutOfScope),
                     }
                 }
                 // What it sends or receives is the first tensor it reads or writes: the others are tokens, of no bytes.
@@ -3148,5 +3192,61 @@ mod tests {
         assert_eq!(checked_row_bytes(&[4, 8], 2), Some(64));
         assert_eq!(checked_row_bytes(&[u64::MAX, 0], 4), Some(0));
         assert_eq!(checked_row_bytes(&[u64::MAX / 2, 4], 2), None);
+    }
+
+    /// Compiles 2-branch (`Step::if_else`), 3-branch (`Step::switch_exhaustive`), and nested
+    /// `stablehlo.case` modules through the full CUDA PJRT backend against the stand-in driver,
+    /// proving offline `Step::with_placement` matches `StepPlan::make` with zero host cuts.
+    #[test]
+    #[ignore = "uses the stand-in driver"]
+    fn native_stage6_cond_and_switch_load_with_offline_placement() {
+        let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
+        let cond_2 = r#""builtin.module"() ({
+          "func.func"() <{function_type = (tensor<i1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "main"}> ({
+          ^bb0(%p: tensor<i1>, %a: tensor<4xf32>, %b: tensor<4xf32>):
+            %r = "stablehlo.case"(%p) ({
+              %t = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }, {
+              %t = "stablehlo.multiply"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }) : (tensor<i1>) -> tensor<4xf32>
+            "func.return"(%r) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let switch_3_nested = r#""builtin.module"() ({
+          "func.func"() <{function_type = (tensor<i32>, tensor<i1>, tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>, sym_name = "main"}> ({
+          ^bb0(%k: tensor<i32>, %p: tensor<i1>, %a: tensor<4xf32>, %b: tensor<4xf32>):
+            %r = "stablehlo.case"(%k) ({
+              %t = "stablehlo.add"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }, {
+              %t = "stablehlo.subtract"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%t) : (tensor<4xf32>) -> ()
+            }, {
+              %n = "stablehlo.case"(%p) ({
+                %u = "stablehlo.negate"(%a) : (tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%u) : (tensor<4xf32>) -> ()
+              }, {
+                %u = "stablehlo.multiply"(%a, %b) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%u) : (tensor<4xf32>) -> ()
+              }) : (tensor<i1>) -> tensor<4xf32>
+              "stablehlo.return"(%n) : (tensor<4xf32>) -> ()
+            }) : (tensor<i32>) -> tensor<4xf32>
+            "func.return"(%r) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        for (label, mlir, want_arms) in [("cond_2", cond_2, 2usize), ("switch_3_nested", switch_3_nested, 3)] {
+            let exec = client
+                .compile(mlir.as_bytes(), &[])
+                .unwrap_or_else(|e| panic!("{label} must compile & load through Step::with_placement: {e}"));
+            assert!(
+                exec.compiled().steps.iter().any(|s| matches!(
+                    s.action,
+                    Action::Loop { until: Until::Select(_), ref steps, .. } if steps.len() == want_arms
+                )),
+                "{label} must lower to {want_arms}-arm Until::Select"
+            );
+        }
     }
 }

@@ -290,7 +290,7 @@ fn rename(step: &mut Step, names: &mut HashMap<usize, usize>, tensors: &mut Vec<
         for stack in stacks {
             remap_tensor(&mut stack.tensor, names, tensors, memory);
         }
-        if let Until::Zero(flag) = until {
+        if let Until::Zero(flag) | Until::Select(flag) = until {
             remap_tensor(flag, names, tensors, memory);
         }
         steps.iter_mut().for_each(|step| rename(step, names, tensors, memory));
@@ -941,7 +941,7 @@ fn seconds(step: &Step, tensors: &[Tensor], speeds: &Speeds) -> f64 {
         Action::Exchange(what, _) if what.groups.iter().any(|group| group.len() > 1) => {
             speeds.start + read.max(written) / speeds.link_rate(&what.groups)
         }
-        Action::Loop { until: Until::Choice, steps, .. } => {
+        Action::Loop { until: Until::Choice | Until::Select(_), steps, .. } => {
             steps.iter().map(|arm| match &arm.action {
                 Action::Loop { steps, .. } => steps.iter().map(|step| seconds(step, tensors, speeds)).sum(),
                 _ => unreachable!("a choice consists of conditional arms"),
