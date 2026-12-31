@@ -72,7 +72,7 @@ jobs:
         run: |
           python3 -m unittest tests/test_rust_duplicates.py tests/test_ci_plan.py tests/test_rime_fs_trace.py
           uvx --python 3.12 --with packaging --with pyyaml pytest -q tests/test_highs_archive.py tests/test_kept_ptxas.py \
-            tests/test_rime_packaging.py tests/test_workflows.py
+            tests/test_kept.py tests/test_rime_packaging.py tests/test_workflows.py
           python3 tools/duplicates.py --base "$BASE"
 
   # Which cells must run: those asked for that passed in no recent run whose tree has the same of all they read, a branch's
@@ -318,6 +318,10 @@ jobs:
     concurrency:
       group: linux-x86_64-${{ matrix.part }}-${{ needs.passed.outputs.lane || github.run_id }}
       queue: max
+    # To read what other runs kept (tools/ci/kept.py).
+    permissions: &reads-artifacts
+      actions: read
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 90
     strategy:
@@ -343,35 +347,23 @@ jobs:
       - name: Set up ptxas environment
         run: python3 tools/ci/setup_env.py --mode test-run
 
-      # A shard's tests are the same from run to run.
-      - name: Restore the audits this shard's kernels passed under the same auditor
-        id: audits
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/dew/audited
-          key: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: rime-audited-${{ needs.rust-test-build.outputs.auditor }}-${{ matrix.share }}-
-
-      - name: Restore what ptxas made of this shard's kernels
-        id: assembled
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/dew/assembled
-          key: rime-assembled-${{ matrix.share }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: rime-assembled-${{ matrix.share }}-
+      - name: Gather the kernels this shard assembled in any run, and those the same auditor passed
+        id: kept
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          AUDITOR: ${{ needs.rust-test-build.outputs.auditor }}
+        run: |
+          cubins=assembled/$(sha256sum "$DEW_PTXAS" | cut -c1-16) audits=audited/$AUDITOR
+          mkdir -p "$RUNNER_TEMP/kept/$cubins" "$RUNNER_TEMP/kept/$audits"
+          printf '%s\n' "PTXAS_KEPT=$RUNNER_TEMP/kept/$cubins" "RIME_AUDITED=$RUNNER_TEMP/kept/$audits" >> "$GITHUB_ENV"
+          python3 tools/ci/kept.py gather "tests ${{ matrix.share }}" "$RUNNER_TEMP/kept" "$cubins" "$audits"
 
       - name: Rust workspace tests
         env:
           RIME_AUDIT: "1"
         run: |
           export KEPT_PTXAS="$DEW_PTXAS" DEW_PTXAS="$PWD/tools/ci/kept_ptxas.sh"
-          PTXAS_KEPT="$HOME/.cache/dew/assembled/$(sha256sum "$KEPT_PTXAS" | cut -c1-16)"
-          export PTXAS_KEPT
-          mkdir -p "$PTXAS_KEPT"
-          touch "$RUNNER_TEMP/began"
-          export RIME_AUDITED="$HOME/.cache/dew/audited"
-          mkdir -p "$RIME_AUDITED"
-          echo "AUDITS=$(ls "$RIME_AUDITED" | wc -l)" >> "$GITHUB_ENV"
           python3 tools/ci/test_bundle.py run \
             --bundle "$RUNNER_TEMP/rust-test-bundle/rust-tests.tar.zst" \
             --target-dir "$RUNNER_TEMP/rust-tests" \
@@ -390,29 +382,20 @@ jobs:
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_devices.py "$plugin"
           "$RUNNER_TEMP/jax/bin/python" rust/crates/rime-pjrt-host/tests/jax_processes.py "$plugin"
 
-      # A module that no run of a week asked for is assembled again if one does.
-      - name: Count the audits and CUBINs it added
-        id: added
+      - name: Pack the kernels it assembled and audited, and those it found kept
+        id: keep
         if: ${{ !cancelled() }}
-        run: |
-          echo "audits=$(($(ls ~/.cache/dew/audited | wc -l) - AUDITS))" | tee -a "$GITHUB_OUTPUT"
-          echo "cubins=$(find ~/.cache/dew/assembled -name cubin -newer "$RUNNER_TEMP/began" | wc -l)" | tee -a "$GITHUB_OUTPUT"
-          find ~/.cache/dew/assembled -mindepth 2 -maxdepth 2 -mtime +7 -exec rm -r {} +
-          du -sh ~/.cache/dew/assembled
+        run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
 
-      - name: Keep its audits
-        if: ${{ !cancelled() && steps.added.outputs.audits > 0 }}
-        uses: actions/cache/save@v4
+      - name: Show it to every run
+        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        uses: actions/upload-artifact@v4
         with:
-          path: ~/.cache/dew/audited
-          key: ${{ steps.audits.outputs.cache-primary-key }}
-
-      - name: Keep its CUBINs
-        if: ${{ !cancelled() && steps.added.outputs.cubins > 0 }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.cache/dew/assembled
-          key: ${{ steps.assembled.outputs.cache-primary-key }}
+          name: ${{ steps.kept.outputs.name }}
+          path: ${{ runner.temp }}/kept.tar.gz
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
 
   # Native manylinux wheels: linux-x86_64 on branch/main when missing, and both linux-x86_64 + linux-aarch64 on release.
   packages:
@@ -889,6 +872,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.passed.outputs.miri_matrix) }}
+    permissions: *reads-artifacts
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -911,23 +895,30 @@ jobs:
           restore-keys: |
             rime-miri-
 
-      - name: Restore crates that already passed Miri
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/dew/miri-passed
-          key: rime-miri-passed-${{ matrix.crates }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            rime-miri-passed-${{ matrix.crates }}-
+      - name: Gather which crates passed Miri in any run
+        id: kept
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/kept.py gather "miri ${{ matrix.crates }}" "$RUNNER_TEMP/kept"
 
       - name: Run Miri
-        run: DEW_MIRI_PASSED="$HOME/.cache/dew/miri-passed" bash tools/miri_checks.sh ${{ matrix.crates }}
+        run: DEW_MIRI_PASSED="$RUNNER_TEMP/kept" bash tools/miri_checks.sh ${{ matrix.crates }}
 
-      - name: Keep crates that passed Miri
-        if: always()
-        uses: actions/cache/save@v4
+      - name: Pack the crates that passed Miri
+        id: keep
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
+
+      - name: Show it to every run
+        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        uses: actions/upload-artifact@v4
         with:
-          path: ~/.cache/dew/miri-passed
-          key: rime-miri-passed-${{ matrix.crates }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: ${{ steps.kept.outputs.name }}
+          path: ${{ runner.temp }}/kept.tar.gz
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
 
       - name: Keep main's Miri toolchain and Cargo registry for every branch
         if: github.ref == 'refs/heads/main' && steps.miri-toolchain.outputs.cache-hit != 'true'
@@ -949,6 +940,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.passed.outputs.kani_matrix) }}
+    permissions: *reads-artifacts
     runs-on: ubuntu-latest
     # Every harness, two at a time, each at its limit below.
     timeout-minutes: 180
@@ -973,14 +965,12 @@ jobs:
 
       # A crate whose harnesses passed is kept by what they check: the crate's own build (tools/rust_inputs.py's
       # `crate-digest`), its features and Kani's version (tools/kani.sh). A run checks again only the crates that moved.
-      # Its own part's alone: GitHub tries every key among a branch's entries before main's, so one for any part found
-      # what another job of the run had just kept, and a new branch checked again all that main had passed.
-      - name: Restore the crates whose harnesses passed
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.cache/dew/kani-passed
-          key: rime-kani-passed-${{ matrix.part }}-${{ github.run_id }}
-          restore-keys: rime-kani-passed-${{ matrix.part }}-
+      - name: Gather the crates whose harnesses passed in any run
+        id: kept
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/ci/kept.py gather "kani ${{ matrix.part }}" "$RUNNER_TEMP/kept"
 
       - name: Run every harness of every crate that moved
         # Four at a time, one a core, those of every crate together: the four dearest of rime-algebra's take 8 of the
@@ -991,7 +981,7 @@ jobs:
           SHARE: ${{ matrix.share }}
         run: |
           set -euo pipefail
-          passed=~/.cache/dew/kani-passed
+          passed=$RUNNER_TEMP/kept
           mkdir -p "$passed"
           # Its store harnesses hash with BLAKE3, whose CPU detection is assembly Kani cannot read.
           features=""
@@ -1017,13 +1007,20 @@ jobs:
             -j "$(nproc)" --output-format=terse -Z unstable-options --harness-timeout 10m "${chosen[@]}"
           touch "${kept[@]}"
 
-      # What an earlier run left there too, where this one is red.
-      - name: Keep the crates whose harnesses passed
-        if: always()
-        uses: actions/cache/save@v4
+      - name: Pack the crates whose harnesses passed
+        id: keep
+        if: ${{ !cancelled() }}
+        run: python3 tools/ci/kept.py keep "$RUNNER_TEMP/kept" "$RUNNER_TEMP/kept.tar.gz"
+
+      - name: Show it to every run
+        if: ${{ !cancelled() && steps.keep.outputs.added > 0 }}
+        uses: actions/upload-artifact@v4
         with:
-          path: ~/.cache/dew/kani-passed
-          key: rime-kani-passed-${{ matrix.part }}-${{ github.run_id }}
+          name: ${{ steps.kept.outputs.name }}
+          path: ${{ runner.temp }}/kept.tar.gz
+          compression-level: 0
+          retention-days: 3
+          overwrite: true
 
       - name: Keep main's Kani and Cargo registry for every branch
         if: github.ref == 'refs/heads/main' && steps.kani-toolchain.outputs.cache-hit != 'true'
