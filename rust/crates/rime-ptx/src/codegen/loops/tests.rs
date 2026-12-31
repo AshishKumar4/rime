@@ -7163,6 +7163,33 @@ fn run_moe_combine_check(
     out
 }
 
+fn count_v4_global_loads(kernel: &GeneratedKernel) -> (usize, usize, usize) {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+    use crate::codegen::ir::PtxType;
+
+    let mut predicated_v4 = 0usize;
+    let mut unpredicated_v4 = 0usize;
+    let mut level0_before_first_v4 = 0usize;
+    for stmt in kernel.module.kernels[0].body.stmts().expect("parsed PTX statements") {
+        if let PtxStmt::Op {
+            guard,
+            inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. },
+        } = stmt
+        {
+            if dst.len() == 4 {
+                if guard.is_some() {
+                    predicated_v4 += 1;
+                } else {
+                    unpredicated_v4 += 1;
+                }
+            } else if dst.len() == 1 && predicated_v4 + unpredicated_v4 == 0 {
+                level0_before_first_v4 += 1;
+            }
+        }
+    }
+    (predicated_v4, unpredicated_v4, level0_before_first_v4)
+}
+
 /// MoE top-k weighted combine (`k = 8`, BF16 `[R, D]` gathered by S32 `[T, 8]` * F32 `[T, 8]`
 /// -> BF16 `[T, D]`):
 /// 1. `unrolled_turns` pre-issues all 4 level-0 index/weight loads across the `AHEAD = 4`
@@ -7173,9 +7200,6 @@ fn run_moe_combine_check(
 ///    and odd-tail (`k = 5`) gathered folds.
 #[test]
 fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
-    use crate::codegen::ir::PtxType;
-
     let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
     let mut small_parallel = Parallelism::of(&facts).expect("sm100a parallelism");
     small_parallel.resident = 1;
@@ -7193,22 +7217,8 @@ fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop()
         let kernel = emit_planned(&loops, facts, small_parallel).expect("emit emulated MoE top-k combine");
 
         for (label, k_gen) in [("wide", &wide_kernel), ("emulated", &kernel)] {
-            let stmts = k_gen.module.kernels[0].body.stmts().expect("parsed PTX statements");
-            let mut vec_expert_loads = 0usize;
-            let mut level0_before_first_expert = 0usize;
-            for stmt in stmts {
-                if let PtxStmt::Op {
-                    inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. },
-                    ..
-                } = stmt
-                {
-                    if dst.len() == 4 {
-                        vec_expert_loads += 1;
-                    } else if dst.len() == 1 && vec_expert_loads == 0 {
-                        level0_before_first_expert += 1;
-                    }
-                }
-            }
+            let (pred_v4, unpred_v4, level0_before_first_expert) = count_v4_global_loads(k_gen);
+            let vec_expert_loads = pred_v4 + unpred_v4;
             assert!(
                 level0_before_first_expert >= 8,
                 "{label} k={k} must burst all 8 level-0 (4 idx + 4 weight) b32 loads before first gathered v4.b32 expert load; saw {level0_before_first_expert}"
@@ -7238,9 +7248,6 @@ fn gathered_topk_weighted_combine_bursts_index_loads_and_elides_dead_tail_loop()
 ///    stays unpredicated and produces exact outputs for both consumers.
 #[test]
 fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmasked_uses() {
-    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
-    use crate::codegen::ir::PtxType;
-
     let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
     let mut small_parallel = Parallelism::of(&facts).expect("sm100a parallelism");
     small_parallel.resident = 1;
@@ -7248,22 +7255,7 @@ fn predicated_gathered_fold_suppresses_sentinel_loads_and_preserves_shared_unmas
     let (rows, tokens, cols, k) = (12u64, 4u64, 64u64, 8u64);
     let loops = build_moe_combine_loops(rows, tokens, cols, k, true);
     let kernel = emit_planned(&loops, facts, small_parallel).expect("emit predicated gathered combine");
-    let mut predicated_v4 = 0usize;
-    let mut unpredicated_v4 = 0usize;
-    for stmt in kernel.module.kernels[0].body.stmts().expect("parsed PTX statements") {
-        if let PtxStmt::Op {
-            guard,
-            inst: PtxInst::Load { space: Space::Global, ty: PtxType::B32, dst, .. },
-        } = stmt
-            && dst.len() == 4
-        {
-            if guard.is_some() {
-                predicated_v4 += 1;
-            } else {
-                unpredicated_v4 += 1;
-            }
-        }
-    }
+    let (predicated_v4, unpredicated_v4, _) = count_v4_global_loads(&kernel);
     assert!(predicated_v4 >= 4, "sentinel-masked gather must emit predicated @%p ld.global.v4.b32, got {predicated_v4}");
     assert_eq!(unpredicated_v4, 0, "sentinel-masked gather must not emit unpredicated v4 expert loads");
 

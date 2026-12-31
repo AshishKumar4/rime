@@ -4373,9 +4373,10 @@ mod tests {
     /// while preserving exact StableHLO clamping for negative, in-bounds, sentinel, and OOB indices.
     #[test]
     fn gather_concat_splat_and_widening_convert_pullback_preserve_clamping() {
-        let mut m = Make::new();
-        let data = m.param(0, Element::Bf16, &[4, 8]);
-        let starts = m.param(0, Element::S32, &[16]);
+        use crate::fuse::tests::Maker;
+        let mut m = Maker::new(98);
+        let data = m.param(Element::Bf16, &[4, 8]);
+        let starts = m.param(Element::S32, &[16]);
         let wide = m.op(0, Op::Convert, &[data], (Element::F32, &[4, 8]));
         let zeros = m.op(
             0,
@@ -4432,9 +4433,9 @@ mod tests {
 
         // Equivalent tail-padding via `Op::Pad { low: [0, 0], interior: [0, 0] }` (`jnp.pad` pattern)
         // must also eliminate the padded copy and pull through widening `Convert`.
-        let mut mp = Make::new();
-        let p_data = mp.param(0, Element::Bf16, &[4, 8]);
-        let p_starts = mp.param(0, Element::S32, &[16]);
+        let mut mp = Maker::new(99);
+        let p_data = mp.param(Element::Bf16, &[4, 8]);
+        let p_starts = mp.param(Element::S32, &[16]);
         let p_wide = mp.op(0, Op::Convert, &[p_data], (Element::F32, &[4, 8]));
         let p_zero = mp.op(
             0,

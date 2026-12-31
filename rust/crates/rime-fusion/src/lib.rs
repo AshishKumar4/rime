@@ -1681,10 +1681,7 @@ where
     {
         let mut seen_states: HashSet<Vec<RepStateKey>> = HashSet::new();
         seen_states.insert(plan_state_key(&current_committed));
-        loop {
-            let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) else {
-                break;
-            };
+        while let Some(mat) = materialize_graph(graph, &current_committed, &current_base_dag) {
             let virt_index = GraphIndex::build(&mat.graph);
             let empty_binds: HashSet<ValueId> = HashSet::new();
             let dep_internal_for_anchor: RefCell<HashMap<NodeId, usize>> =

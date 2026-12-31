@@ -1587,6 +1587,25 @@ impl<'a> Body<'a> {
         Ok(())
     }
 
+    fn init_part_state(&mut self, part: &'a Part, detect_masked_loads: bool) -> Result<(), LoopsError> {
+        self.part = part;
+        self.extents = part.extents();
+        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
+        self.node_uses = node_use_counts(part);
+        self.sincos_paired = paired_sincos(part, &self.node_uses);
+        self.masked_loads = if detect_masked_loads {
+            masked_load_guards(part, &self.node_uses)
+        } else {
+            HashMap::new()
+        };
+        self.counters = vec![String::new(); self.extents.len()];
+        self.known = vec![HashMap::new()];
+        self.fold_cache = None;
+        self.unroll = None;
+        self.warp = None;
+        Ok(())
+    }
+
     /// Persistent grid-stride CTA-aggregated histogram for small-bin `S32`/`U32` `Scatter(Add)`
     /// (`1 <= bins <= MAX_HISTOGRAM_BINS`): accumulates arbitrary integer updates per thread in
     /// registers, warp-reduces via butterfly shuffles, merges 8 warps through dynamic SMEM, and
@@ -1600,20 +1619,10 @@ impl<'a> Body<'a> {
         end: &str,
     ) -> Result<(), LoopsError> {
         let kept = part.dims.len();
-        self.part = part;
-        self.extents = part.extents();
-        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
-        self.node_uses = node_use_counts(part);
-        self.sincos_paired = paired_sincos(part, &self.node_uses);
-        self.masked_loads = masked_load_guards(part, &self.node_uses);
+        self.init_part_state(part, true)?;
         (self.axis, self.folds, self.lanes, self.vectors) = (None, false, 1, false);
         self.stream_lanes = None;
         self.needs = needs_of(part, None, None, 1);
-        self.counters = vec![String::new(); self.extents.len()];
-        self.known = vec![HashMap::new()];
-        self.fold_cache = None;
-        self.unroll = None;
-        self.warp = None;
 
         let store = &part.stores[0];
         let mut accs = Vec::with_capacity(plan.bins as usize);
@@ -1714,23 +1723,13 @@ impl<'a> Body<'a> {
             return Ok(());
         }
         let kept = part.dims.len();
-        self.part = part;
-        self.extents = part.extents();
-        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
-        self.node_uses = node_use_counts(part);
-        self.sincos_paired = paired_sincos(part, &self.node_uses);
-        self.masked_loads = masked_load_guards(part, &self.node_uses);
+        self.init_part_state(part, true)?;
         (self.axis, self.folds) = (shares.axis, shares.folds);
         self.stream_lanes = shares.streaming.map(|grid| grid.lanes);
         self.lanes = shares.lanes;
         self.needs = needs_of(part, shares.axis, Some(0), shares.lanes);
-        self.counters = vec![String::new(); self.extents.len()];
-        self.known = vec![HashMap::new()];
-        self.fold_cache = None;
-        self.unroll = None;
         let along = shares.along(part);
         let mut left = step.to_owned();
-        self.warp = None;
         if shares.group > 1 {
             let group = shares.group;
             let lane = self.index_op("rem", &[step, &group.to_string()]);
@@ -2590,21 +2589,10 @@ impl<'a> Body<'a> {
 
     /// Resets per-part codegen state for a scalar/tiled part without exposing internal field types.
     pub(super) fn begin_tiled_part(&mut self, part: &'a Part) -> Result<(), LoopsError> {
-        self.part = part;
-        self.extents = part.extents();
-        self.types = part.types(&self.loops.inputs, &self.loops.scalars)?;
-        self.node_uses = node_use_counts(part);
-        self.sincos_paired = paired_sincos(part, &self.node_uses);
-        self.axis = None;
-        self.folds = false;
+        self.init_part_state(part, false)?;
+        (self.axis, self.folds, self.vectors, self.lanes) = (None, false, false, 1);
         self.stream_lanes = None;
-        self.vectors = false;
-        self.lanes = 1;
-        self.warp = None;
-        self.fold_cache = None;
         self.needs = needs_of(part, None, Some(0), 1);
-        self.counters = vec![String::new(); self.extents.len()];
-        self.known = vec![HashMap::new()];
         Ok(())
     }
 
