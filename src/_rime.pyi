@@ -2409,6 +2409,8 @@ class ScheduleVerifyPlanDict(TypedDict):
     wave_size: int
     operand_dims: list[list[str]]
     output_dims: list[list[str]]
+    operand_shapes: list[list[int]]
+    output_shapes: list[list[int]]
     launch_seconds: float | None
     quoted_seconds: float | None
     rank_key: float | None

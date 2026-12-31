@@ -425,33 +425,33 @@ fn schedule_verify_and_plan<'py>(
     let sched = &active.schedule;
     let report = verify_schedule(sched, caps)
         .map_err(|failure| val_err(format!("schedule verification failed: {failure:?}")))?;
-    let (operand_dims, output_dims) = if has_tiled_meta {
+    let dims = sched.derive_dims();
+    let global_shapes = if has_tiled_meta {
         validate_schedule_op_contracts_with_attachments(sched, &active.op_attachments)
             .map_err(|e| val_err(format!("schedule op contract invalid: {e}")))?;
         let trep = validate_tiled_program(active.as_ref())
             .map_err(|e| val_err(format!("tiled program invalid: {e}")))?;
-        let mut ops = Vec::new();
-        let mut outs = Vec::new();
-        for v in &sched.views {
-            if v.space != MemorySpace::Gmem {
-                continue;
-            }
-            let shape = trep
-                .global_shapes
-                .get(&v.id)
-                .cloned()
-                .unwrap_or_else(|| v.shape.clone());
-            if v.is_output {
-                outs.push(shape);
-            } else {
-                ops.push(shape);
-            }
-        }
-        (ops, outs)
+        Some(trep.global_shapes)
     } else {
-        let dims = sched.derive_dims();
-        (dims.operand_dims, dims.output_dims)
+        None
     };
+    let mut operand_shapes = Vec::new();
+    let mut output_shapes = Vec::new();
+    for v in &sched.views {
+        if v.space != MemorySpace::Gmem {
+            continue;
+        }
+        let shape = global_shapes
+            .as_ref()
+            .and_then(|m| m.get(&v.id))
+            .cloned()
+            .unwrap_or_else(|| v.shape.clone());
+        if v.is_output {
+            output_shapes.push(shape);
+        } else {
+            operand_shapes.push(shape);
+        }
+    }
     let budget = plan_resources(sched, spec, report.peak_tmem_columns);
     let serial = match serial_consumers {
         Some(c) => {
@@ -491,8 +491,10 @@ fn schedule_verify_and_plan<'py>(
     out.set_item("threads_per_block", budget.threads_per_block)?;
     out.set_item("resident_blocks_per_sm", budget.resident_blocks_per_sm)?;
     out.set_item("wave_size", budget.wave_size)?;
-    out.set_item("operand_dims", operand_dims)?;
-    out.set_item("output_dims", output_dims)?;
+    out.set_item("operand_dims", dims.operand_dims)?;
+    out.set_item("output_dims", dims.output_dims)?;
+    out.set_item("operand_shapes", operand_shapes)?;
+    out.set_item("output_shapes", output_shapes)?;
     out.set_item("launch_seconds", seconds)?;
     out.set_item("quoted_seconds", quoted)?;
     out.set_item("rank_key", rank_key)?;

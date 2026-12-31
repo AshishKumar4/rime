@@ -677,14 +677,7 @@ pub fn validate_tiled_program(prog: &TiledProgram) -> Result<TiledProgramReport,
             }
             _ => {}
         }
-        for vid in reads {
-            if view_by_id
-                .get(&vid)
-                .is_some_and(|v| v.space == MemorySpace::Gmem)
-            {
-                read_gmem_views.insert(vid);
-            }
-        }
+        read_gmem_views.extend(reads);
         for vid in refs {
             if let Some(tm) = map_by_view.get(&vid) {
                 for m in &tm.mappings {
@@ -1519,8 +1512,8 @@ mod tests {
         sk_read.schedule.views.push(TensorView::row_major(
             d_id,
             ScalarDType::F32,
-            vec![4, 4],
-            &["m", "n"],
+            vec![4, 4, 1],
+            &["m", "n", "s"],
             MemorySpace::Gmem,
             true,
         ));
@@ -1533,9 +1526,6 @@ mod tests {
                 TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
             ],
         });
-        sk_read.schedule.views.last_mut().unwrap().shape = vec![4, 4, 1];
-        sk_read.schedule.views.last_mut().unwrap().axis_names = vec!["m".into(), "n".into(), "s".into()];
-        sk_read.schedule.views.last_mut().unwrap().major_to_minor = vec![0, 1, 2];
         sk_read.schedule.ops.push(ScheduleOp::Elementwise {
             inputs: vec![2],
             output: d_id,
