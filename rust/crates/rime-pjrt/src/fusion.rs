@@ -1484,17 +1484,29 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let round_orig = Program::read(round_mlir.as_bytes()).expect("read round witness mlir");
+        let round_read = super::Read::of(&round_orig, round_orig.main().body);
+        let b200_facts = rime_xla::loops::facts(&B200).expect("B200 facts");
+        let round_reps = rime_fusion::tiled_fused::fuse_tiled_regions(
+            &round_read.graph,
+            &rime_fusion::ir::GraphIndex::build(&round_read.graph),
+            b200_facts,
+            &opt_in,
+            &|_| true,
+            &mut HashSet::new(),
+        );
+        assert_eq!(round_reps.len(), 1, "tiled_fused must recognize F16->BF16->F16 chain: {round_reps:?}");
         let mut round_opt = round_orig.clone();
-        super::recognize_with_options(&mut round_opt, &B200, opt_in.clone())
-            .expect("recognize round witness");
+        let splice = round_read.splice(&mut round_opt, &round_reps[0]).expect("splice tiled_fused round");
+        round_opt.bodies[round_read.body].nodes = splice.nodes;
         let round_compiled = compile(round_opt, &Options::default(), &target).expect("compile round witness");
         assert!(
             round_compiled.steps.iter().any(|s| matches!(
                 &s.action,
                 crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
             )),
-            "F16->BF16->Convert(F16)->F16 chain must fuse into rime.tiled_fused with explicit round bf16 hook"
+            "F16->BF16->Convert(F16)->F16 chain must compile into rime.tiled_fused with explicit round bf16 hook"
         );
+        let round_default = compile(round_orig.clone(), &Options::default(), &target).expect("compile default round");
         let round_ref = compile(round_orig, &Options::default(), &Target::default()).expect("compile round ref");
         let mut a_r = vec![0u16; 128 * 64];
         let mut w1_r = vec![0u16; 64 * 64];
@@ -1514,8 +1526,10 @@ mod tests {
             w2_r.iter().flat_map(|v| v.to_le_bytes()).collect(),
         ]];
         let got_r = run(&round_compiled, &r_in);
+        let got_def = run(&round_default, &r_in);
         let want_r = run(&round_ref, &r_in);
         assert_eq!(got_r, want_r, "fused F16->BF16->F16 Convert chain must preserve exact BF16 rounding (1.0, not 1.001953125)");
+        assert_eq!(got_def, want_r, "default Stage 6 path must also preserve exact BF16 rounding");
         let first_f32 = f32::from_le_bytes(got_r[0][0][0..4].try_into().unwrap());
         assert_eq!(first_f32, 1.0f32);
 
