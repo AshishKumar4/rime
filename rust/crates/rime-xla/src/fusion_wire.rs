@@ -5817,7 +5817,7 @@ mod tests {
                     if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" },
                     &att,
                     &opt_in,
-                    bshd,
+                    true,
                     1,
                     &[0],
                 );

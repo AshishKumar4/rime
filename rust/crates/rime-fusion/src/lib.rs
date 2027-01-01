@@ -406,9 +406,14 @@ fn reconcile_component_scores<P>(
     let mut admitted = vec![true; n];
     if use_cost_gate {
         for (ci, sc) in scores.iter().enumerate() {
+            let is_tiled_fused = matches!(
+                &candidates[ci].kind,
+                partition_milp::RegionKind::Template { composite_name }
+                    if composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME
+            );
             let regresses = match sc.exact {
                 Some(e) => !e.is_finite() || e < 0.0,
-                None => sc.product.is_some_and(|p| !p.is_finite() || p < 0.0),
+                None => is_tiled_fused || sc.product.is_some_and(|p| !p.is_finite() || p < 0.0),
             };
             if regresses {
                 admitted[ci] = false;
