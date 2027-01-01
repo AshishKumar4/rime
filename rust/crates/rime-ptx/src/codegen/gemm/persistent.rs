@@ -662,8 +662,8 @@ pub(crate) fn emit_load_b_part(body: &mut Vec<String>, b_parts: u8, tma: bool, n
 }
 
 /// Whether a request takes B in `b_parts` parts (`Stage4GemmSpec::b_parts`): one, a gated pair's two
-/// halves (unscaled or weight-only grouped), or two side-by-side block-scaled grouped banks written
-/// to `[M, 2I]` (`epilogue == Plain`, Blackwell `tcgen05`).
+/// halves (unscaled or weight-only grouped), or two side-by-side block-scaled dense/grouped banks
+/// written to `[M, 2I]` (`epilogue == Plain`, Blackwell `tcgen05`).
 pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bool {
     b_parts == 1
         || (b_parts == 2
@@ -672,12 +672,36 @@ pub(crate) fn parts_taken(b_parts: u8, req: GemmPlanRequest, b_read: bool) -> bo
                 && (matches!(req.scale_mode, GemmScaleMode::None)
                     || (matches!(req.kind, GemmKernelKind::GroupedGmm)
                         && req.scale_mode.is_weight_only())))
-                || (matches!(req.kind, GemmKernelKind::GroupedGmm)
+                || (matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
                     && matches!(req.epilogue, GemmEpilogue::Plain)
                     && matches!(
                         req.scale_mode,
                         GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
                     ))))
+}
+
+/// Shared eligibility rule for two-part plain block-scaled (`b_parts == 2`, `epilogue == Plain`,
+/// `BlockScaledMxFp8 | BlockScaledNvFp4`) kernels across `persistent.rs` (`Dense`) and
+/// `grouped.rs` (`GroupedGmm`): requires Blackwell `tcgen05` with TMA B and each bank width
+/// (`N / 2`) divisible by `plan.tile_n` so every output tile lies strictly in bank 0 or bank 1.
+pub(crate) fn plain_parted_bs_admitted(
+    b_parts: u8,
+    req: GemmPlanRequest,
+    ef: NvidiaIsaFamily,
+    plan: GemmLaunchPlan,
+) -> bool {
+    let is_block_scaled_in = matches!(
+        req.scale_mode,
+        GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+    );
+    if !(is_block_scaled_in && b_parts == 2) {
+        return true;
+    }
+    matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && plan.b_uses_tma
+        && req.n.is_multiple_of(2)
+        && (req.n / 2).is_multiple_of(plan.tile_n)
 }
 
 /// Sets `%r_ldo`, the output's columns, from `%r_N`, the product's: half of them for a gated pair (`gated`), all
@@ -771,6 +795,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     k_reg: &str,
     m_reg: &str,
     n_reg: &str,
+    b_map: &str,
     (up_map, up_rows): (&str, &str),
     bar_reg: &str,
     a_bytes: u32,
@@ -811,14 +836,14 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
         let b_mode = TmaCopyMode::Load { bar: bar_reg, cluster: cl.to_cute() };
         let b_off = atom * b_atom_bytes;
         let segs: &[(u32, &str, &str)] = match swiglu_b_segments {
-            2 => &[(0, n_reg, "%rd_tmap_b"), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
+            2 => &[(0, n_reg, b_map), ((rows_b / 2) * atom_bytes, "%r_bcol_u", up_map)],
             4 => &[
-                (0, n_reg, "%rd_tmap_b"),
+                (0, n_reg, b_map),
                 ((rows_b / 4) * atom_bytes, "%r_bcol_u", up_map),
-                ((rows_b / 2) * atom_bytes, "%r_bcol_g1", "%rd_tmap_b"),
+                ((rows_b / 2) * atom_bytes, "%r_bcol_g1", b_map),
                 ((rows_b / 4) * 3 * atom_bytes, "%r_bcol_u1", up_map),
             ],
-            _ => &[(0, n_reg, "%rd_tmap_b")],
+            _ => &[(0, n_reg, b_map)],
         };
         for &(seg_off, row_r, map) in segs {
             let dst = smem_offset_expr(b_base_reg, b_off + seg_off);
@@ -828,7 +853,7 @@ pub(crate) fn emit_tma_2d_atoms_stage4(
     let emit_b_setup = |body: &mut Vec<String>, k_cur: &str, cl: TmaLoadCluster<'_>| {
         if let Some(b_swz) = b_kn_swz {
             emit_tma_kn_b_atoms(
-                body, dtype, b_swz, tile_k, rows_b, "%rd_tmap_b", b_base_reg, n_reg, k_cur,
+                body, dtype, b_swz, tile_k, rows_b, b_map, b_base_reg, n_reg, k_cur,
                 None, (up_map, up_rows), bar_reg, swiglu_b_segments == 2, cl,
             );
         } else if swiglu_b_segments == 2 {
@@ -1165,6 +1190,14 @@ fn build_stage4_gemm_abi_and_params(
         let b_n = if residual2 {
             let row_mult = if spec.input_tiled_scales { 256u32 } else { 2u32 };
             DimConstraint::MultipleOf(row_mult.max(tma_out_align.map_or(2, |a| a * 2)))
+        } else if parted
+            && matches!(
+                req.scale_mode,
+                GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+            )
+            && !req.epilogue.is_gated_packed()
+        {
+            DimConstraint::MultipleOf(plan.tile_n.max(tma_out_align.unwrap_or(1)))
         } else {
             tma_out_align.map_or(d_any, DimConstraint::MultipleOf)
         };
@@ -1263,6 +1296,11 @@ fn build_stage4_gemm_abi_and_params(
                     }
                 }
             };
+            let sfb_rows = if parted {
+                DimConstraint::EqArgDim { arg: 1, dim: b_n_dim }
+            } else {
+                eq_n
+            };
             let (sfa_rows, sfa_tiles, sfb_rows, sfb_tiles) = if residual2 {
                 (
                     DimConstraint::EqArgDim { arg: 0, dim: 0 },
@@ -1274,20 +1312,40 @@ fn build_stage4_gemm_abi_and_params(
                 (
                     eq_m,
                     DimConstraint::CeilDivArgDim { arg: 0, dim: 0, div: 128 },
-                    eq_n,
+                    sfb_rows,
                     DimConstraint::CeilDivArgDim { arg: 1, dim: b_n_dim, div: 128 },
                 )
             };
             Some([blocks(sfa_rows, sfa_tiles), blocks(sfb_rows, sfb_tiles)])
         }
     };
+    let mut sfb_spec_for_part1: Option<(u8, FormalBufferSpec)> = None;
     for (name, scales) in ["p_sfa", "p_sfb"].into_iter().zip(input_scales.into_iter().flatten()) {
+        let idx = arg_specs.len() as u8;
+        if name == "p_sfb"
+            && parted
+            && matches!(
+                req.scale_mode,
+                GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4
+            )
+            && !req.epilogue.is_gated_packed()
+        {
+            sfb_spec_for_part1 = Some((idx, scales));
+        }
         if launch.multiplies() {
             params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            param_roles.push(FormalParamRole::DeviceArg(idx));
             scalar_rules.push(ScalarParamRule::Any);
         }
         arg_specs.push(scales);
+    }
+    if let Some((sfb0_idx, sfb1_spec)) = sfb_spec_for_part1 {
+        if launch.multiplies() {
+            params.push(PtxParam { name: "p_sfb1".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+            param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
+            scalar_rules.push(ScalarParamRule::Any);
+        }
+        arg_specs.push(FormalBufferSpec { same_dtype_as_arg: Some(sfb0_idx), ..sfb1_spec });
     }
 
     // Optional traced device-buffer epilogue scales (`a_tensor_scale`, `b_tensor_scale`,
@@ -2054,6 +2112,7 @@ fn build_stage4_hopper_wgmma(
             "%r_kcoord",
             "%r_arow",
             "%r_bcol",
+            "%rd_tmap_b",
             tma_up(spec.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
             bar,
             a_bytes,
@@ -4486,6 +4545,7 @@ fn build_stage4_mma_sync(
                 "%r_kcoord",
                 "%r_arow",
                 "%r_bcol",
+                "%rd_tmap_b",
                 tma_up(spec.b_parts, "%rd_tmap_b", "%rd_tmap_b1"),
                 pbar,
                 a_region,
@@ -4748,6 +4808,9 @@ fn plan_dense(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
+        if !plain_parted_bs_admitted(spec.b_parts, spec.req, ef, *plan) {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
         hooks.sums_on(ef, plan, spec.req)?;
         if matches!(
             ef,

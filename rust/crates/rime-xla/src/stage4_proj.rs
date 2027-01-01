@@ -372,20 +372,6 @@ fn activation_bwd_program(
     Ok((prog, outs))
 }
 
-/// Packs two `[M, H]` bank outputs into one contiguous `[M, 2*H]` parted buffer via vectorized
-/// `RowMap` (`RowMapOut::Parted { parts: 2 }`), keeping dense 2-bank projections on XLA ABI v6
-/// with zero `Scratch` TMA.
-fn pack_two_banks_program(out_dtype: ReductionIoDType) -> Result<(Program, Vec<RowMapOut>), String> {
-    let dt = io_to_hook_dtype(out_dtype);
-    let mut b = Builder::new(0);
-    let s0 = b.side(dt, Index::ELEMENT).map_err(|e| e.to_string())?;
-    let s1 = b.side(dt, Index::ELEMENT).map_err(|e| e.to_string())?;
-    b.output(s0, dt).map_err(|e| e.to_string())?;
-    b.output(s1, dt).map_err(|e| e.to_string())?;
-    let prog = b.finish().map_err(|e| e.to_string())?;
-    Ok((prog, vec![RowMapOut::Parted { parts: 2, dtype: dt }]))
-}
-
 fn tensor_desc(dtype: Dtype, dims: Vec<u64>) -> TensorDesc {
     let minor_to_major = row_major_layout(dims.len());
     TensorDesc { dtype, dims, minor_to_major }
@@ -844,10 +830,8 @@ impl Stage4ProjPlan {
         }
     }
 
-    /// Emits a 2-bank forward product `(x @ w0, x @ w1) -> out [M, 2*bank_n]`:
-    /// - grouped (`GroupedGmm`): ONE fused `b_parts = 2` launch;
-    /// - dense (`Dense`): two `b_parts = 1` launches (getting direct 1D bulk TMA block scales)
-    ///   plus one vectorized `RowMap(Parted { parts: 2 })` pack into `out` (zero scratch TMA).
+    /// Emits a fused 2-bank forward product `(x @ w0, x @ w1) -> out [M, 2*bank_n]` in ONE
+    /// `b_parts = 2` launch across both `Dense` and `GroupedGmm` (zero scratch TMA, XLA ABI v6).
     #[allow(clippy::too_many_arguments)]
     fn push_two_bank_fwd_gemm(
         &self,
@@ -861,74 +845,25 @@ impl Stage4ProjPlan {
         offsets_slot: Option<LaunchSlot>,
         out_slot: LaunchSlot,
     ) -> Result<(), String> {
-        if self.grouped {
-            let mut args = vec![x_codes, w0.0, w1.0];
-            if let Some(off) = offsets_slot {
-                args.push(off);
-            }
-            args.extend([x_scales, w0.1, w1.1]);
-            let gemm = self.gemm_plan(
-                fwd_kind,
-                self.m,
-                2 * bank_n,
-                self.k,
-                self.groups,
-                io_to_gemm_out(self.out_dtype),
-                2,
-                false,
-                false,
-            );
-            pipe.launches.push(ProjLaunch {
-                kernel: ProjKernelSpec::Gemm(gemm),
-                args,
-                rets: vec![out_slot],
-                arg_views: Vec::new(),
-                ret_views: Vec::new(),
-                use_pdl: self.uses_pdl,
-            });
-            return Ok(());
+        let mut args = vec![x_codes, w0.0, w1.0];
+        if let Some(off) = offsets_slot {
+            args.push(off);
         }
-        let bank_desc = tensor_desc(
-            io_to_wire_dtype(self.out_dtype),
-            vec![u64::from(self.m), u64::from(bank_n)],
+        args.extend([x_scales, w0.1, w1.1]);
+        let gemm = self.gemm_plan(
+            fwd_kind,
+            self.m,
+            2 * bank_n,
+            self.k,
+            self.groups,
+            io_to_gemm_out(self.out_dtype),
+            2,
+            false,
+            false,
         );
-        let s0 = pipe.alloc_scratch(bank_desc.clone())?;
-        let s1 = pipe.alloc_scratch(bank_desc)?;
-        for ((wc, ws), dst) in [(w0, s0), (w1, s1)] {
-            let gemm = self.gemm_plan(
-                fwd_kind,
-                self.m,
-                bank_n,
-                self.k,
-                1,
-                io_to_gemm_out(self.out_dtype),
-                1,
-                false,
-                false,
-            );
-            pipe.launches.push(ProjLaunch {
-                kernel: ProjKernelSpec::Gemm(gemm),
-                args: vec![x_codes, wc, x_scales, ws],
-                rets: vec![dst],
-                arg_views: Vec::new(),
-                ret_views: Vec::new(),
-                use_pdl: self.uses_pdl,
-            });
-        }
-        let (rm_prog, rm_outs) = pack_two_banks_program(self.out_dtype)?;
         pipe.launches.push(ProjLaunch {
-            kernel: ProjKernelSpec::RowMap(
-                RowMapSpec {
-                    target_sm: self.target_sm,
-                    accurate: self.accurate,
-                    uses_pdl: self.uses_pdl,
-                    threads_per_block: 0,
-                    row_width_hint: bank_n,
-                },
-                rm_prog,
-                rm_outs,
-            ),
-            args: vec![s0, s1],
+            kernel: ProjKernelSpec::Gemm(gemm),
+            args,
             rets: vec![out_slot],
             arg_views: Vec::new(),
             ret_views: Vec::new(),
@@ -3115,8 +3050,8 @@ mod tests {
             ],
             false,
         );
-        // Q(X) + Q(W_gate) + Q(W_up) + Gate_GEMM + Up_GEMM + RowMap(join) + GatedQ(joined) + Q(W_down) + Down_GEMM = 9 launches!
-        assert_eq!(ch_fwd.response.launches.len(), 9);
+        // Q(X) + Q(W_gate) + Q(W_up) + GU_GEMM + GatedQ(joined) + Q(W_down) + Down_GEMM = 7 launches!
+        assert_eq!(ch_fwd.response.launches.len(), 7);
 
         let ch_bwd = plan_and_compile(
             COMPOSITE_PROJ_BWD,

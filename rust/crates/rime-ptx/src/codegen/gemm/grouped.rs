@@ -4308,14 +4308,7 @@ pub fn plan_grouped_gmm_called(
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
-        if is_block_scaled_in
-            && spec.b_parts == 2
-            && (!matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                || !matches!(req.epilogue, GemmEpilogue::Plain)
-                || !plan.b_uses_tma
-                || !req.n.is_multiple_of(2)
-                || !(req.n / 2).is_multiple_of(plan.tile_n))
-        {
+        if !super::persistent::plain_parted_bs_admitted(spec.b_parts, req, ef, *plan) {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         if call.k_parted && !k_parted_supported(spec, *plan, ef, hooks) {
