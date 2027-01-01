@@ -7857,6 +7857,16 @@ fn lower_tiled_schedule_impl(
                 fabi.required_block, fabi.required_cluster, schedule.block, schedule.cluster
             )));
         }
+        if fabi.starts.args.is_empty()
+            && fabi.starts.rets.is_empty()
+            && fabi.starts.scratches.is_empty()
+        {
+            fabi.starts = BufferStarts {
+                args: vec![1; fabi.arg_specs.len()],
+                rets: vec![1; fabi.ret_specs.len()],
+                scratches: vec![1; fabi.scratch_specs.len()],
+            };
+        }
         fabi.ptx_blake3 = compute_ptx_blake3(&ptx_text);
         fabi
     } else {
