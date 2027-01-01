@@ -8,6 +8,7 @@ use rime_graph::placement::{Placement, read, update, write};
 use rime_graph::{Access, AccessKind, Kind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_ptx::dynamic_work::DynamicWorkTables;
 
 use crate::tensor::contract;
 use crate::{Communicator, Kernel, RuntimeError, Scalar, Tensor, nccl};
@@ -52,8 +53,9 @@ pub struct Step {
     /// Whether counted loops (`Until::Turns`) the device would turn are written out turn by turn in the
     /// enclosing graph instead (no `CU_GRAPH_COND_TYPE_WHILE`, no `rime_count`).
     flatten_counted: bool,
-    /// The single optional 4 KiB mapped/pinned [`DynamicWorkHeader`] slot for this step.
+    /// The slot of the step's [`DynamicWorkHeader`](crate::DynamicWorkHeader), if it has one, and the capacities of its tables.
     dynamic_header_slot: Option<usize>,
+    dynamic_tables: DynamicWorkTables,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -576,6 +578,7 @@ impl Step {
             physical_order: false,
             flatten_counted: false,
             dynamic_header_slot: None,
+            dynamic_tables: DynamicWorkTables::default(),
             frames: vec![Frame::new()],
         }
     }
@@ -616,6 +619,10 @@ impl Step {
         self.flatten_counted
     }
 
+    pub(crate) fn dynamic_work_tables(&self) -> DynamicWorkTables {
+        self.dynamic_tables
+    }
+
     /// Reuse placements from a compile-only recording, in postorder.
     /// Graph construction checks both arenas against its actual operations.
     pub fn with_placement(mut self, placement: Vec<Placement>) -> Self {
@@ -644,10 +651,23 @@ impl Step {
         self.last_value(tensor.contract())
     }
 
-    /// Returns the step's single fixed-address 4 KiB mapped/pinned [`DynamicWorkHeader`] buffer
-    /// (`U8[4096]`), allocating its slot on first call. Persistent kernels read dynamic tile/row
-    /// bounds from it and conditionals/loops observe its `U32[1]` fields via [`Self::dynamic_work_field`].
+    /// The step's [`DynamicWorkHeader`](crate::DynamicWorkHeader) (`U8[4096]`, pinned and mapped), its tables holding what the step asked with
+    /// [`Self::dynamic_work_header_with`], if it asked first, else none: kernels read their shape from it, and loops
+    /// and conditionals their words through [`Self::dynamic_work_field`].
     pub fn dynamic_work_header(&mut self) -> Result<Value, RuntimeError> {
+        self.dynamic_work_header_with(self.dynamic_tables)
+    }
+
+    /// [`Self::dynamic_work_header`], with tables beside it of `tables`' capacities: as many as the program's shapes
+    /// need, which the host fills before each replay ([`Stream::replay_with_dynamic_work`](crate::Stream)).
+    pub fn dynamic_work_header_with(&mut self, tables: DynamicWorkTables) -> Result<Value, RuntimeError> {
+        if self.dynamic_header_slot.is_some() && tables != self.dynamic_tables {
+            return Err(RuntimeError::Buffers(format!(
+                "the dynamic work tables are {:?} already, not {tables:?}",
+                self.dynamic_tables
+            )));
+        }
+        self.dynamic_tables = tables;
         let (hdr_contract, hdr_bytes) = contract(
             BufferDType::U8,
             &[rime_ptx::dynamic_work::DYNAMIC_WORK_HEADER_BYTES as u64],
@@ -1557,10 +1577,9 @@ impl Step {
         self.add_loop(condition, Until::Turns(count), start, body, advance)
     }
 
-    /// Runs `body` dynamically on device up to `*limit` (`U32[1]`, e.g. a [`Self::dynamic_work_field`]
-    /// view into `OFF_DECODE_STEPS` or `OFF_LOOP_PASSES`), halting early whenever optional
-    /// `*early_exit` (`U32[1]`) becomes non-zero — inside a single `CU_GRAPH_COND_TYPE_WHILE` node
-    /// with zero host syncs and zero `cuGraphExecNodeSetParams` on replay.
+    /// Runs `body` on device while fewer turns than `*limit` (a `U32[1]`, such as a [`Self::dynamic_work_field`])
+    /// have run and `*early_exit`, where given, is zero: one `CU_GRAPH_COND_TYPE_WHILE` node, which reads both again
+    /// before every turn.
     pub fn repeat_dynamic_count(
         &mut self,
         limit: Value,

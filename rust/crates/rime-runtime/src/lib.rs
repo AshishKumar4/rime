@@ -70,5 +70,5 @@ pub use graph::{Cancellation, Graph, Host, Rendezvous, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
 pub use step::{ExternalCall, ExternalContext, Index, Ragged, Step, SwitchArm, Value};
-pub use stream::{Marker, Stream};
+pub use stream::{DynamicWorkPatch, Marker, Stream};
 pub use tensor::{PinnedReadLease, Tensor};
