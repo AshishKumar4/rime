@@ -12955,7 +12955,7 @@ mod tests {
             let stmts = lowered.kernel.body.stmts().unwrap();
             assert!(lowered.smem_bytes < 56 * 1024, "{target}: dead SMEM accumulators must be elided (got {})", lowered.smem_bytes);
             if target == TargetSm::Sm103a {
-                assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 32)));
+                assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 16)));
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4)));
             } else {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. })));
@@ -15059,9 +15059,8 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::TmemAlloc { alloc_id: 0, columns: tile_n as u32, cta_group: 2, role: 1 },
                 ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
-                // Producer K-loop (role 0, 128t @ 40 regs): rolling TMA `RingCycle`.
+                // Unified rolling TMA `RingCycle` K-loop (split into disjoint producer/consumer roles).
                 ScheduleOp::LoopStart { trip_count_hint: 3, role: 0 },
-                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cluster, slot: 0, phase: 1 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive {
                     barrier: 0, role: 0, scope: Scope::Cluster, slot: 0,
@@ -15070,15 +15069,13 @@ mod tests {
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-                ScheduleOp::LoopEnd { role: 0 },
-                // Consumer K-loop + chunked `TMEM -> GMEM` `B128` TMA store (role 1, 128t @ 232 regs).
-                ScheduleOp::LoopStart { trip_count_hint: 3, role: 1 },
                 ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cluster, slot: 0, phase: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 256, k: 64, cta_group: 2, role: 1 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::LoopEnd { role: 1 },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
                 ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 1 },
@@ -15141,18 +15138,18 @@ mod tests {
                 (3, TileOpAttachment::PersistentTileLoop { tiles_m: 2, tiles_n: 1, group_x: 1, unit_ctas: 2, k_tiles: 3 }),
                 (5, TileOpAttachment::RingCycle { loop_depth: 1 }),
                 (6, TileOpAttachment::RingCycle { loop_depth: 1 }),
-                (7, TileOpAttachment::RingCycle { loop_depth: 1 }),
+                (7, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(1), drain: DrainMode::Store, defer_wait: false }),
                 (8, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(1), drain: DrainMode::Store, defer_wait: false }),
-                (9, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(1), drain: DrainMode::Store, defer_wait: false }),
+                (9, TileOpAttachment::RingCycle { loop_depth: 1 }),
                 (10, TileOpAttachment::RingCycle { loop_depth: 1 }),
-                (13, TileOpAttachment::RingCycle { loop_depth: 1 }),
-                (14, TileOpAttachment::RingCycle { loop_depth: 1 }),
-                (15, TileOpAttachment::ProductAccum {
+                (11, TileOpAttachment::RingCycle { loop_depth: 1 }),
+                (12, TileOpAttachment::ProductAccum {
                     transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
                 }),
-                (16, TileOpAttachment::RingCycle { loop_depth: 1 }),
-                (17, TileOpAttachment::RingCycle { loop_depth: 1 }),
-                (19, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false }),
+                (13, TileOpAttachment::RingCycle { loop_depth: 1 }),
+                (14, TileOpAttachment::RingCycle { loop_depth: 1 }),
+                (15, TileOpAttachment::RingCycle { loop_depth: 1 }),
+                (17, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false }),
             ]);
             let prog = TiledProgram {
                 schedule: sched,
@@ -15238,38 +15235,35 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 2, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 3, role: 0 },
-                // Role 0 (Producer): fills ring 0 (WG0) and ring 1 (WG1) across K=192 (`3` tiles).
+                // Unified rolling TMA `RingCycle` K-loop across Producer (role 0) + WG0 (role 1) + WG1 (role 2).
                 ScheduleOp::LoopStart { trip_count_hint: 3, role: 0 },
-                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 1 },
+                // Ring 0: Producer -> WG0
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 6, ring: Some(0), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 2, dst: 7, ring: Some(0), slot: 0, bytes: bb, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-                ScheduleOp::BarrierWait { barrier: 3, role: 0, scope: Scope::Cta, slot: 0, phase: 1 },
-                ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 },
-                ScheduleOp::BarrierArrive { barrier: 2, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
-                ScheduleOp::AsyncCopy { src: 1, dst: 8, ring: Some(1), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
-                ScheduleOp::AsyncCopy { src: 3, dst: 9, ring: Some(1), slot: 0, bytes: bb, role: 0, multicast_mask: 0 },
-                ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 0 },
-                ScheduleOp::LoopEnd { role: 0 },
-                // Role 1 (WG0): WGMMA K-loop -> `Reg -> GMEM` `stmatrix` TMA store to rows `[0..64)`.
-                ScheduleOp::LoopStart { trip_count_hint: 3, role: 1 },
                 ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
                 ScheduleOp::Product { lhs: 6, rhs: 7, acc: 10, m: 64, n: 64, k: 64, cta_group: 1, role: 1 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::LoopEnd { role: 1 },
-                ScheduleOp::AsyncCopy { src: 10, dst: 4, ring: None, slot: 0, bytes: cb, role: 1, multicast_mask: 0 },
-                // Role 2 (WG1): WGMMA K-loop -> `Reg -> GMEM` `stmatrix` TMA store to rows `[64..128)`.
-                ScheduleOp::LoopStart { trip_count_hint: 3, role: 2 },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                // Ring 1: Producer -> WG1
+                ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 2, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 1, dst: 8, ring: Some(1), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 3, dst: 9, ring: Some(1), slot: 0, bytes: bb, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: false, role: 2 },
                 ScheduleOp::Product { lhs: 8, rhs: 9, acc: 11, m: 64, n: 64, k: 64, cta_group: 1, role: 2 },
                 ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 },
                 ScheduleOp::BarrierArrive { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::LoopEnd { role: 2 },
+                ScheduleOp::BarrierWait { barrier: 3, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
+                // WG0 -> rows `[0..64)`, WG1 -> rows `[64..128)` via `Reg -> GMEM` `stmatrix` TMA store.
+                ScheduleOp::AsyncCopy { src: 10, dst: 4, ring: None, slot: 0, bytes: cb, role: 1, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 11, dst: 5, ring: None, slot: 0, bytes: cb, role: 2, multicast_mask: 0 },
             ];
             let sched = KernelSchedule {
@@ -15332,36 +15326,25 @@ mod tests {
                     mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Const, step: 64 }],
                 },
             ];
-            let op_attachments = BTreeMap::from([
-                (5, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (6, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (7, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (8, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false }),
-                (9, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false }),
-                (10, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (11, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (12, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (13, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (14, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false }),
-                (15, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false }),
-                (16, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (19, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (20, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (21, TileOpAttachment::ProductAccum {
+            let mut op_attachments = BTreeMap::new();
+            for base in [5usize, 16usize] {
+                for off in [0, 1, 4, 5, 6, 8, 9, 10] {
+                    op_attachments.insert(base + off, TileOpAttachment::RingCycle { loop_depth: 0 });
+                }
+                for off in [2, 3] {
+                    op_attachments.insert(base + off, TileOpAttachment::TmaTransfer {
+                        ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false,
+                    });
+                }
+                op_attachments.insert(base + 7, TileOpAttachment::ProductAccum {
                     transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
-                }),
-                (22, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (23, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (25, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false }),
-                (27, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (28, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (29, TileOpAttachment::ProductAccum {
-                    transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
-                }),
-                (30, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (31, TileOpAttachment::RingCycle { loop_depth: 0 }),
-                (33, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false }),
-            ]);
+                });
+            }
+            for idx in [28usize, 29usize] {
+                op_attachments.insert(idx, TileOpAttachment::TmaTransfer {
+                    ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false,
+                });
+            }
             let prog = TiledProgram {
                 schedule: sched,
                 grid_remap: GridRemap::Identity,
@@ -15511,15 +15494,13 @@ mod tests {
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64 * 64 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::LoopEnd { role: 0 },
-                ScheduleOp::LoopStart { trip_count_hint: 2, role: 1 },
                 ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 64, k: 64, cta_group: 1, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::LoopEnd { role: 1 },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 1, multicast_mask: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 1 },
             ];
@@ -15533,8 +15514,8 @@ mod tests {
                 cluster: [1, 1, 1],
                 cta_group: 1,
                 roles: vec![
-                    RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: None },
-                    RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: None },
+                    RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+                    RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(232) },
                 ],
                 views,
                 barriers: vec![
@@ -15555,12 +15536,12 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![128, 64], mappings: vec![] },
                 ],
                 op_attachments: BTreeMap::from([
-                    (8, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
-                    (12, TileOpAttachment::ProductAccum {
+                    (9, TileOpAttachment::ProductAccum {
                         transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
                     }),
-                    (13, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
-                    (14, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                    (10, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                    (11, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                    (13, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
                 ]),
                 physical_layout: None,
             };

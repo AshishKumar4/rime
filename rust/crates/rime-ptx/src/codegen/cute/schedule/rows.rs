@@ -1235,9 +1235,20 @@ fn decode_row_reduce_program(
                 .position(|&id| id == sv)
                 .ok_or(RowSpecError::InvalidChainConfig)?;
             let view = input_views[arg_idx];
-            if view.dtype != hook_dtype_to_scalar(side.dtype)
-                || (view.shape.len() == 1) != (side.index.rank() <= 1)
-            {
+            let index_ok = match view.shape.len() {
+                1 => match view.axes.first().map(String::as_str) {
+                    Some("c") => {
+                        side.index.row == Axis::Broadcast && side.index.col != Axis::Broadcast
+                    }
+                    Some("r") => {
+                        side.index.row != Axis::Broadcast && side.index.col == Axis::Broadcast
+                    }
+                    _ => side.index.rank() <= 1,
+                },
+                2 => side.index.rank() == 2 && !matches!(side.index.col, Axis::Part { .. }),
+                _ => false,
+            };
+            if view.dtype != hook_dtype_to_scalar(side.dtype) || !index_ok {
                 return Err(RowSpecError::InvalidChainConfig);
             }
             match bound_sides[arg_idx] {
