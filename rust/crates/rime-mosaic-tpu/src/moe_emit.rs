@@ -213,34 +213,20 @@ fn emit_zero_ragged_tile_2d(
     live_cols: u64,
 ) {
     let vty = format_mlir_vector(&[rows, cols], dtype);
-    let i32_r_vty = format!("vector<{rows}xi32>");
-    let i32_r1_vty = format!("vector<{rows}x1xi32>");
     let i32_2d_vty = format!("vector<{rows}x{cols}xi32>");
     let i1_2d_vty = format!("vector<{rows}x{cols}xi1>");
     let raw = next_ssa("rg_zraw");
-    let st = next_ssa("rg_zst");
-    let st32 = next_ssa("rg_z32");
-    let r1 = next_ssa("rg_zr1");
-    let r2 = next_ssa("rg_zr2");
+    let _ = writeln!(out, "{indent}{raw} = vector.load {vmem_ssa}[%c0, %c0] : {vmem_ty}, {vty}");
+    let r2 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[rows, cols], 0, "rg_zr2");
     let lim2 = next_ssa("rg_zlm");
     let mut ok = next_ssa("rg_zok");
-    let _ = writeln!(out, "{indent}{raw} = vector.load {vmem_ssa}[%c0, %c0] : {vmem_ty}, {vty}");
-    let _ = writeln!(out, "{indent}{st} = vector.step : vector<{rows}xindex>");
-    let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{rows}xindex> to {i32_r_vty}");
-    let _ = writeln!(out, "{indent}{r1} = vector.shape_cast {st32} : {i32_r_vty} to {i32_r1_vty}");
-    let _ = writeln!(out, "{indent}{r2} = vector.broadcast {r1} : {i32_r1_vty} to {i32_2d_vty}");
     let _ = writeln!(out, "{indent}{lim2} = vector.broadcast {rem_rows_i32} : i32 to {i32_2d_vty}");
     let _ = writeln!(out, "{indent}{ok} = arith.cmpi slt, {r2}, {lim2} : {i32_2d_vty}");
     if live_cols < cols {
-        let cst = next_ssa("rg_cst");
-        let c32 = next_ssa("rg_c32");
-        let c2 = next_ssa("rg_c2");
+        let c2 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[rows, cols], 1, "rg_zc2");
         let clim = next_ssa("rg_clm");
         let cok = next_ssa("rg_cok");
         let both = next_ssa("rg_bth");
-        let _ = writeln!(out, "{indent}{cst} = vector.step : vector<{cols}xindex>");
-        let _ = writeln!(out, "{indent}{c32} = arith.index_cast {cst} : vector<{cols}xindex> to vector<{cols}xi32>");
-        let _ = writeln!(out, "{indent}{c2} = vector.broadcast {c32} : vector<{cols}xi32> to {i32_2d_vty}");
         let _ = writeln!(out, "{indent}{clim} = arith.constant dense<{live_cols}> : {i32_2d_vty}");
         let _ = writeln!(out, "{indent}{cok} = arith.cmpi slt, {c2}, {clim} : {i32_2d_vty}");
         let _ = writeln!(out, "{indent}{both} = arith.andi {ok}, {cok} : {i1_2d_vty}");

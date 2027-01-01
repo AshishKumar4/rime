@@ -1274,37 +1274,22 @@ pub(crate) fn emit_tpu_hook_op(
                     let _ = writeln!(out, "{indent}{b} = arith.constant dense<0> : {i32_vty}");
                     b
                 } else {
-                    let st = next_ssa("hk_rst");
-                    let st32 = next_ssa("hk_rs32");
+                    let io = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &tshape, 0, "hk_rio");
                     let ob = next_ssa("hk_rob");
                     let sum = next_ssa("hk_rsum");
-                    let sc = next_ssa("hk_rsc");
-                    let bc = next_ssa("hk_rbc");
-                    let _ = writeln!(out, "{indent}{st} = vector.step : vector<{tile_r}xindex>");
-                    let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{tile_r}xindex> to vector<{tile_r}xi32>");
-                    let _ = writeln!(out, "{indent}{ob} = vector.broadcast {r_off} : i32 to vector<{tile_r}xi32>");
-                    let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {st32} : vector<{tile_r}xi32>");
-                    let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {sum} : vector<{tile_r}xi32> to vector<{tile_r}x1xi32>");
-                    let _ = writeln!(out, "{indent}{bc} = vector.broadcast {sc} : vector<{tile_r}x1xi32> to {i32_vty}");
-                    bc
+                    let _ = writeln!(out, "{indent}{ob} = vector.broadcast {r_off} : i32 to {i32_vty}");
+                    let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {io} : {i32_vty}");
+                    sum
                 }
             }
             Coordinate::Col => {
-                let st = next_ssa("hk_cst");
-                let st32 = next_ssa("hk_cs32");
+                let col_dim = tshape.len() - 1;
+                let io = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &tshape, col_dim, "hk_cio");
                 let ob = next_ssa("hk_cob");
                 let sum = next_ssa("hk_csum");
-                let _ = writeln!(out, "{indent}{st} = vector.step : vector<{tile_c}xindex>");
-                let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{tile_c}xindex> to vector<{tile_c}xi32>");
-                let _ = writeln!(out, "{indent}{ob} = vector.broadcast {c_off} : i32 to vector<{tile_c}xi32>");
-                let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {st32} : vector<{tile_c}xi32>");
-                if tshape.len() == 1 {
-                    sum
-                } else {
-                    let bc = next_ssa("hk_cbc");
-                    let _ = writeln!(out, "{indent}{bc} = vector.broadcast {sum} : vector<{tile_c}xi32> to {i32_vty}");
-                    bc
-                }
+                let _ = writeln!(out, "{indent}{ob} = vector.broadcast {c_off} : i32 to {i32_vty}");
+                let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {io} : {i32_vty}");
+                sum
             }
         }
     };

@@ -725,6 +725,7 @@ pub(crate) fn emit_zero_inactive_lanes(
     let raw = next_ssa("tl_raw");
     let _ = writeln!(out, "{indent}{raw} = vector.load {vmem_ssa}[{idxs}] : {vmem_ty}, {vty}");
 
+    let i32_nd_vty = format_mlir_vector(vmem_shape, ScalarDType::I32);
     let mut mask_opt: Option<String> = None;
     for (a, (&td, &ld)) in vmem_shape.iter().zip(live_shape).enumerate() {
         if ld >= td {
@@ -732,36 +733,11 @@ pub(crate) fn emit_zero_inactive_lanes(
         }
         let lim = i32::try_from(ld)
             .map_err(|_| TpuLowerError::Lower(format!("tail live dim {ld} exceeds i32")))?;
-        let idx_vty = format!("vector<{td}xindex>");
-        let i32_vty = format!("vector<{td}xi32>");
-        let ok1_vty = format!("vector<{td}xi1>");
-        let st = next_ssa("tl_st");
-        let st32 = next_ssa("tl_s32");
+        let st32 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, vmem_shape, a, "tl_io");
         let c_lim = next_ssa("tl_lm");
-        let ok1 = next_ssa("tl_ok1");
-        let _ = writeln!(out, "{indent}{st} = vector.step : {idx_vty}");
-        let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : {idx_vty} to {i32_vty}");
-        let _ = writeln!(out, "{indent}{c_lim} = arith.constant dense<{lim}> : {i32_vty}");
-        let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {st32}, {c_lim} : {i32_vty}");
-        let ok_nd = if rank == 1 {
-            ok1
-        } else if a + 1 == rank {
-            let bc = next_ssa("tl_bc");
-            let _ = writeln!(out, "{indent}{bc} = vector.broadcast {ok1} : {ok1_vty} to {i1_vty}");
-            bc
-        } else {
-            let mut sh_bc = vec![1u64; rank - a];
-            sh_bc[0] = td;
-            let sh_vty = format!(
-                "vector<{}xi1>",
-                sh_bc.iter().map(u64::to_string).collect::<Vec<_>>().join("x")
-            );
-            let sc = next_ssa("tl_sc");
-            let bc = next_ssa("tl_bc");
-            let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {ok1} : {ok1_vty} to {sh_vty}");
-            let _ = writeln!(out, "{indent}{bc} = vector.broadcast {sc} : {sh_vty} to {i1_vty}");
-            bc
-        };
+        let ok_nd = next_ssa("tl_ok");
+        let _ = writeln!(out, "{indent}{c_lim} = arith.constant dense<{lim}> : {i32_nd_vty}");
+        let _ = writeln!(out, "{indent}{ok_nd} = arith.cmpi slt, {st32}, {c_lim} : {i32_nd_vty}");
         mask_opt = Some(match mask_opt {
             None => ok_nd,
             Some(prev) => {
@@ -3840,6 +3816,35 @@ mod tests {
             .expect("decode Sq=1 lowers cleanly on TPU");
         assert_eq!(dec_art.outputs[0].shape, vec![2, 4, 1, 64]);
         assert_eq!(dec_art.outputs[0].dtype, ScalarDType::Bf16);
+        assert!(!dec_art.mlir_text.contains("vector.step"), "TPU MLIR must never emit vector.step");
+
+        // 3b. Bias-only 384×384 auto-tiled (tile_q=256 ragged tail) causal & non-causal in F32 &
+        //     BF16 across v5e & v6e: must lower via 2D `tpu.iota` with ZERO `vector.step`.
+        for target in [TargetSm::TpuV5e, TargetSm::TpuV6e] {
+            for dtype in [ScalarDType::F32, ScalarDType::Bf16] {
+                for causal in [false, true] {
+                    let mut bcfg = FlashAttentionConfig {
+                        batch: 2, num_q_heads: 4, num_kv_heads: 4, seq_q: 384, seq_kv: 384,
+                        head_dim: 128, tile_q: 0, tile_kv: 0, io_dtype: dtype, out_dtype: dtype,
+                        scale_bits: (1.0f32 / 128.0f32.sqrt()).to_bits(), softcap_bits: 0, causal,
+                        window_left: None, window_right: None, bias: Some((2, 4, dtype)),
+                        mask: None, sinks: SinksKind::None, has_segment_ids: false,
+                        has_q_start: false, lse_log2: false,
+                    };
+                    let (tq, tk) = crate::layout::plan_tpu_bhsd_flash_attention_tiles(bcfg, false, target).unwrap();
+                    bcfg.tile_q = tq;
+                    bcfg.tile_kv = tk;
+                    let bp = build_tiled_bhsd_flash_attention_fwd(
+                        "tpu_bias_only_384", bcfg, MemorySpace::Vmem, 1, GridRemap::Identity,
+                    ).unwrap();
+                    let ba = MosaicTpuLowerer.lower_tiled(&bp, &target).unwrap();
+                    assert!(
+                        !ba.mlir_text.contains("vector.step"),
+                        "bias-only 384x384 ({target:?}, {dtype:?}, causal={causal}) emitted vector.step"
+                    );
+                }
+            }
+        }
 
         // 4. Segmented BHSD FlashAttention fwd + bwd (`tile_q=128 != tile_kv=64`, `seq_kv=256` with
         //    Pass-2 reload): derive staged `q_s`/`do_s`/`k_s`/`v_s` and exact `q_seg_s`/`kv_seg_s`

@@ -7902,7 +7902,7 @@ mod tests {
         // (2) Backward with base-2 LSE (`lse_nat * log2(e)`) reproduces identical `dQ/dK/dV/D` + exact
         //     zero on single-key row 0 and fully-masked row 5.
         {
-            let mut l2_bwd = bwd.clone();
+            let mut l2_bwd = bwd_prog.clone();
             for att in l2_bwd.op_attachments.values_mut() {
                 match att {
                     TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD { lse_log2, .. })
@@ -11324,6 +11324,7 @@ mod tests {
 
     #[test]
     fn tiled_w2_smem_overlay_bulk_wait_subrole_and_gapped_ts_e2e() {
+        use rime_cute::TmaSwizzle;
         use rime_schedule::ir::{BarrierSpec, PrecisionMode, RingSpec, RoleKind, RoleSpec};
         use rime_schedule::physical_layout::{
             PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout,
@@ -11503,8 +11504,8 @@ mod tests {
             let aud = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
             assert!(aud.defects.is_empty(), "delayed bulk wait protocol defects: {:?}", aud.defects);
             let stmts = lowered.kernel.body.stmts().unwrap();
-            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BulkWait { pending: 1, read_only: true }, .. })));
-            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BulkWait { pending: 0, read_only: true }, .. })));
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BulkWait { pending: 1, read: true }, .. })));
+            assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BulkWait { pending: 0, read: true }, .. })));
             let a_in: Vec<f32> = (0..64).map(|i| (i as f32) + 1.0).collect();
             let b_in: Vec<f32> = (0..64).map(|i| (i as f32) * 0.5 - 3.0).collect();
             let ds_in: Vec<f32> = (0..64).map(|i| -(i as f32) * 2.0).collect();
@@ -11581,7 +11582,7 @@ mod tests {
                 ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: cb, role: 5, multicast_mask: 0 },
                 // Role 4 waits until BOTH WG0 and WG1 ack TMEM done
                 ScheduleOp::BarrierWait { barrier: 5, role: 4, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::TmemDealloc { alloc_id: 0, role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 },
             ];
             let sched_512 = KernelSchedule {
                 name: "w2_512t_subrole_detached_mma".into(),
@@ -11726,7 +11727,7 @@ mod tests {
                 ScheduleOp::AsyncCopy { src: 11, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 4, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 10, dst: 12, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 12, dst: 4, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 0, multicast_mask: 0 },
-                ScheduleOp::TmemDealloc { alloc_id: 0, role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
             ];
             let gapped_pt = TmemSlicePlacement {
                 alloc_id: 0,
@@ -11782,7 +11783,7 @@ mod tests {
                 physical_layout: None,
             };
             let low_gap = NvidiaPtxLowerer.lower_tiled(&prog_gap, &TargetSm::Sm103a).expect("two-WG gapped TS-A lowers");
-            let ptx_gap = low_gap.kernel.body.render_lines().join("\n");
+            let ptx_gap = low_gap.kernel.emit_text().expect("emit gapped TS-A PTX");
             for want_off in [0u32, 8, 16, 24, 64, 72, 80, 88] {
                 assert!(
                     ptx_gap.contains(&format!("add.u32 %r_tca, %r_tmem, {want_off};")),
@@ -11839,7 +11840,7 @@ mod tests {
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
                 ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 4, role: 0, multicast_mask: 0 },
-                ScheduleOp::TmemDealloc { alloc_id: 0, role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 2, role: 0 },
             ];
             let mut p_sched = KernelSchedule::uniform_single_role(
                 "w2_paired_2cta_ts_a_k64", KernelFamily::Attention, LaunchVariant::Backward,

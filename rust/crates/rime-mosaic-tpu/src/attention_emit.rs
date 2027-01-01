@@ -61,12 +61,8 @@ fn emit_global_axis_coords_i32(
         .get(&vid)
         .and_then(|s| s.get(axis).copied())
         .unwrap_or(len);
-    let idx_vty = format!("vector<{len}xindex>");
     let i32_vty = format!("vector<{len}xi32>");
-    let step = next_ssa("cstep");
-    let step_i32 = next_ssa("cstep32");
-    let _ = writeln!(out, "{indent}{step} = vector.step : {idx_vty}");
-    let _ = writeln!(out, "{indent}{step_i32} = arith.index_cast {step} : {idx_vty} to {i32_vty}");
+    let step_i32 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[len], 0, "cstep32");
     let coords = if origin_i32 == "%c0_i32" {
         step_i32
     } else {
@@ -74,6 +70,44 @@ fn emit_global_axis_coords_i32(
         let sum = next_ssa("cpos");
         let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {i32_vty}");
         let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {step_i32} : {i32_vty}");
+        sum
+    };
+    Ok((coords, gdim))
+}
+
+/// Emits 2D global tile coordinates `origin + iota(dim)` directly as `vector<m x n x i32>` via
+/// hardware-native `tpu.iota`, avoiding BOTH `vector.step` and 1D `i1` reshapes/broadcasts.
+#[allow(clippy::too_many_arguments)]
+fn emit_global_axis_coords_2d_i32(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    ctx: &TpuCoordCtx<'_>,
+    vid: BufferId,
+    axis: usize,
+    (m, n): (u64, u64),
+    dim: usize,
+) -> Result<(String, u64), TpuLowerError> {
+    let origin_i32 = if let Some(&tm) = ctx.tile_map_by_id.get(&vid) {
+        emit_tpu_axis_offset(out, indent, next_ssa, vid, tm, axis, ctx.grid_coords, ctx.loop_ivs)?
+    } else {
+        "%c0_i32".to_string()
+    };
+    let gdim = ctx
+        .tiled_report
+        .global_shapes
+        .get(&vid)
+        .and_then(|s| s.get(axis).copied())
+        .unwrap_or(if dim == 0 { m } else { n });
+    let i32_2d_vty = format!("vector<{m}x{n}xi32>");
+    let iota = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], dim, "c2io");
+    let coords = if origin_i32 == "%c0_i32" {
+        iota
+    } else {
+        let orig_v = next_ssa("c2orig");
+        let sum = next_ssa("c2pos");
+        let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {i32_2d_vty}");
+        let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {iota} : {i32_2d_vty}");
         sum
     };
     Ok((coords, gdim))
@@ -255,7 +289,7 @@ fn emit_tpu_attention_logits_and_valid(
         || inputs.score_cfg.window_left.is_some()
         || inputs.score_cfg.window_right.is_some();
 
-    let mut q_coords_1d: Option<(String, u64)> = None;
+    let mut q_coords_2d: Option<(String, u64)> = None;
     if let Some((qv, qa)) = inputs.score_cfg.q_bounds_from {
         let gdim = ctx
             .tiled_report
@@ -264,25 +298,21 @@ fn emit_tpu_attention_logits_and_valid(
             .and_then(|s| s.get(qa).copied())
             .unwrap_or(m);
         if need_pos || gdim < m || !gdim.is_multiple_of(m) {
-            let (qc, gd) = emit_global_axis_coords_i32(out, indent, next_ssa, ctx, qv, qa, m)?;
+            let (q2, gd) = emit_global_axis_coords_2d_i32(out, indent, next_ssa, ctx, qv, qa, (m, n), 0)?;
             if gd < m || !gd.is_multiple_of(m) {
                 let lim = i32::try_from(gd)
                     .map_err(|_| TpuLowerError::Lower(format!("Sq {gd} exceeds i32")))?;
                 let lim_v = next_ssa("qlim");
-                let ok1 = next_ssa("qok1");
-                let ok1_2 = next_ssa("qok12");
                 let ok2 = next_ssa("qok2");
-                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_m_vty}");
-                let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {qc}, {lim_v} : {i32_m_vty}");
-                let _ = writeln!(out, "{indent}{ok1_2} = vector.shape_cast {ok1} : vector<{m}xi1> to vector<{m}x1xi1>");
-                let _ = writeln!(out, "{indent}{ok2} = vector.broadcast {ok1_2} : vector<{m}x1xi1> to {mask_vty}");
+                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_2d_vty}");
+                let _ = writeln!(out, "{indent}{ok2} = arith.cmpi slt, {q2}, {lim_v} : {i32_2d_vty}");
                 and_mask(out, next_ssa, &ok2);
             }
-            q_coords_1d = Some((qc, gd));
+            q_coords_2d = Some((q2, gd));
         }
     }
 
-    let mut k_coords_1d: Option<(String, u64)> = None;
+    let mut k_coords_2d: Option<(String, u64)> = None;
     if let Some((kv, ka)) = inputs.kv_bounds_from {
         let gdim = ctx
             .tiled_report
@@ -291,55 +321,39 @@ fn emit_tpu_attention_logits_and_valid(
             .and_then(|s| s.get(ka).copied())
             .unwrap_or(n);
         if need_pos || gdim < n || !gdim.is_multiple_of(n) {
-            let (kc, gd) = emit_global_axis_coords_i32(out, indent, next_ssa, ctx, kv, ka, n)?;
+            let (k2, gd) = emit_global_axis_coords_2d_i32(out, indent, next_ssa, ctx, kv, ka, (m, n), 1)?;
             if gd < n || !gd.is_multiple_of(n) {
                 let lim = i32::try_from(gd)
                     .map_err(|_| TpuLowerError::Lower(format!("Skv {gd} exceeds i32")))?;
                 let lim_v = next_ssa("klim");
-                let ok1 = next_ssa("kok1");
                 let ok2 = next_ssa("kok2");
-                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_n_vty}");
-                let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {kc}, {lim_v} : {i32_n_vty}");
-                let _ = writeln!(out, "{indent}{ok2} = vector.broadcast {ok1} : vector<{n}xi1> to {mask_vty}");
+                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_2d_vty}");
+                let _ = writeln!(out, "{indent}{ok2} = arith.cmpi slt, {k2}, {lim_v} : {i32_2d_vty}");
                 and_mask(out, next_ssa, &ok2);
             }
-            k_coords_1d = Some((kc, gd));
+            k_coords_2d = Some((k2, gd));
         }
     }
 
     if need_pos {
-        let (mut q1, _) = match q_coords_1d {
-            Some(pair) => pair,
-            None => {
-                let st = next_ssa("qst");
-                let st32 = next_ssa("qst32");
-                let _ = writeln!(out, "{indent}{st} = vector.step : vector<{m}xindex>");
-                let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{m}xindex> to {i32_m_vty}");
-                (st32, m)
-            }
+        let mut q2d = match q_coords_2d {
+            Some((q2, _)) => q2,
+            None => crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], 0, "qio2"),
         };
         if let Some((qsv, qsloc)) = inputs.q_start_v {
             let qoff = emit_tpu_load_i32_vec(out, indent, next_ssa, qsv, qsloc, m, "qs_v");
-            let shifted = next_ssa("qpos1");
-            let _ = writeln!(out, "{indent}{shifted} = arith.addi {q1}, {qoff} : {i32_m_vty}");
-            q1 = shifted;
+            let qoff1 = next_ssa("qso1");
+            let qoff2 = next_ssa("qso2");
+            let shifted = next_ssa("qpos2");
+            let _ = writeln!(out, "{indent}{qoff1} = vector.shape_cast {qoff} : {i32_m_vty} to {i32_m1_vty}");
+            let _ = writeln!(out, "{indent}{qoff2} = vector.broadcast {qoff1} : {i32_m1_vty} to {i32_2d_vty}");
+            let _ = writeln!(out, "{indent}{shifted} = arith.addi {q2d}, {qoff2} : {i32_2d_vty}");
+            q2d = shifted;
         }
-        let (k1, _) = match k_coords_1d {
-            Some(pair) => pair,
-            None => {
-                let st = next_ssa("kst");
-                let st32 = next_ssa("kst32");
-                let _ = writeln!(out, "{indent}{st} = vector.step : vector<{n}xindex>");
-                let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{n}xindex> to {i32_n_vty}");
-                (st32, n)
-            }
+        let k2d = match k_coords_2d {
+            Some((k2, _)) => k2,
+            None => crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], 1, "kio2"),
         };
-        let q1_col = next_ssa("qp_c");
-        let q2d = next_ssa("qp_2d");
-        let k2d = next_ssa("kp_2d");
-        let _ = writeln!(out, "{indent}{q1_col} = vector.shape_cast {q1} : {i32_m_vty} to {i32_m1_vty}");
-        let _ = writeln!(out, "{indent}{q2d} = vector.broadcast {q1_col} : {i32_m1_vty} to {i32_2d_vty}");
-        let _ = writeln!(out, "{indent}{k2d} = vector.broadcast {k1} : {i32_n_vty} to {i32_2d_vty}");
 
         if inputs.score_cfg.causal {
             let cm = next_ssa("c_ok");
