@@ -2040,6 +2040,21 @@ pub struct TiledLaunch {
     pub uses_pdl: bool,
 }
 
+fn emit_deferred_sub_wg_wait(
+    body: &mut Vec<String>,
+    op_idx: usize,
+    wait: Option<(u8, u32)>,
+) -> Result<Option<String>, ScheduleLowerError> {
+    wait.map(|(wg, rem)| {
+        let l = format!("L_WGF_SWG_{op_idx}_{wg}");
+        body.push(format!("setp.ne.u32 %p_r0, %r_wg_idx, {wg};"));
+        body.push(format!("@%p_r0 bra {l};"));
+        product::emit_wgmma_wait_flush(body, rem, true)?;
+        Ok(l)
+    })
+    .transpose()
+}
+
 fn emit_tmem_exit_splice(
     body: &mut Vec<String>,
     rel: &mut Vec<String>,
@@ -4681,6 +4696,7 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("{p_skip}:"));
                 }
             }
+            let mut deferred_sub_wg_wait: Option<(u8, u32)> = None;
             if !pending_wgmma_fifo.is_empty() {
                 let raw_att = prog.op_attachment(op_idx);
                 let num_wgs = (span.threads / 128).max(1) as u8;
@@ -4738,8 +4754,15 @@ fn lower_tiled_schedule_impl(
                 if !wg_waits.is_empty() {
                     let uniform = wg_waits.len() == usize::from(num_wgs)
                         && wg_waits.iter().all(|&(_, r, _)| r == wg_waits[0].1);
+                    let fuse_into_op_guard = !uniform
+                        && wg_waits.len() == 1
+                        && op_sub_wg == Some(wg_waits[0].0)
+                        && (products.reg_drain_copies.contains_key(&op_idx)
+                            || products.by_op.contains_key(&op_idx));
                     if uniform {
                         product::emit_wgmma_wait_flush(&mut body, wg_waits[0].1, true)?;
+                    } else if fuse_into_op_guard {
+                        deferred_sub_wg_wait = Some((wg_waits[0].0, wg_waits[0].1));
                     } else {
                         for &(wg, rem, _) in &wg_waits {
                             let l_skip = format!("L_WGF_SWG_{op_idx}_{wg}");
@@ -5793,6 +5816,7 @@ fn lower_tiled_schedule_impl(
                             pairs,
                         )
                     };
+                    let swg_drain_skip = emit_deferred_sub_wg_wait(&mut body, op_idx, deferred_sub_wg_wait)?;
                     emit_fused_product_drain_common(
                         &mut body,
                         (prod, prod_op, role_ctx),
@@ -5802,6 +5826,9 @@ fn lower_tiled_schedule_impl(
                         (&mut arg_starts, &mut ret_starts),
                         wg_pair_ok.then_some(&wg_pair_closure as product::StoreWgmmaRowPairsFn<'_>),
                     )?;
+                    if let Some(l) = swg_drain_skip {
+                        body.push(format!("{l}:"));
+                    }
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -7011,6 +7038,7 @@ fn lower_tiled_schedule_impl(
                             })
                         })
                         .flatten();
+                    let swg_prod_skip = emit_deferred_sub_wg_wait(&mut body, op_idx, deferred_sub_wg_wait)?;
                     product.emit(
                         &mut body,
                         op_idx,
@@ -7024,6 +7052,9 @@ fn lower_tiled_schedule_impl(
                         emit_prod_store,
                         v4_ok.then_some(&acc_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                     )?;
+                    if let Some(l) = swg_prod_skip {
+                        body.push(format!("{l}:"));
+                    }
                     if product.defer_wait {
                         let mut input_views = BTreeSet::new();
                         let mut ring_slots = BTreeSet::new();
