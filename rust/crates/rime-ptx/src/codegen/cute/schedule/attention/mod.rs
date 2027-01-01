@@ -65,13 +65,10 @@ pub(crate) struct TiledAttentionHandles {
     pub(crate) v_tma_view: Option<BufferId>,
     pub(crate) do_tma_view: Option<BufferId>,
     pub(crate) k_region: Option<SmemRegion>,
-    pub(crate) k_dq_region: Option<SmemRegion>,
     pub(crate) v_region: Option<SmemRegion>,
     pub(crate) q_region: Option<SmemRegion>,
     pub(crate) q_col_region: Option<SmemRegion>,
     pub(crate) p_region: Option<SmemRegion>,
-    pub(crate) ds_dq_region: Option<SmemRegion>,
-    pub(crate) o_overlay_region: Option<SmemRegion>,
 }
 
 /// Optional `(q, k, v, do, dq)` view IDs used to derive [`TmaAttentionBoxes`] directly from a
@@ -94,14 +91,10 @@ pub(crate) struct PlannedTiledSchedule {
 /// [`PlannedTiledSchedule`] + `cute::schedule::lower_tiled_schedule`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TiledAttentionKind {
-    BlackwellPair64qBwd {
-        col_stages: u32,
-    },
     BlackwellPk64Bwd {
         pk_stages: u32,
         pk_sparse_bits: bool,
     },
-    BlackwellFwdOverlay,
 }
 
 /// One verified, authoritative `TiledProgram` + resolved `ScheduleAccessPlan` + derived
@@ -300,6 +293,10 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::RingAcquire { ring, slot: 0, phase: 0, for_producer, role });
     }
 
+    pub(crate) fn ring_acquire_phase(&mut self, ring: RingId, phase: u8, for_producer: bool, role: RoleId) {
+        self.ops.push(ScheduleOp::RingAcquire { ring, slot: 0, phase, for_producer, role });
+    }
+
     pub(crate) fn ring_acquire_cycled(&mut self, ring: RingId, for_producer: bool, role: RoleId, depth: u8) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::RingAcquire { ring, slot: 0, phase: 0, for_producer, role });
@@ -328,6 +325,10 @@ impl TiledScheduleBuilder {
 
     pub(crate) fn bar_wait(&mut self, barrier: BarrierId, role: RoleId, scope: Scope) {
         self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 });
+    }
+
+    pub(crate) fn bar_wait_phase(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, phase: u8) {
+        self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase });
     }
 
     pub(crate) fn bar_wait_cycled(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, depth: u8) {
@@ -506,7 +507,9 @@ impl TiledScheduleBuilder {
                 lse_view,
                 d_view,
                 lse_tail_view,
+                ds_dq_view: None,
                 keys_first,
+                turn_mode: 0,
                 p_tmem_slice,
                 ds_tmem_slice,
                 lse_log2: true,
@@ -590,8 +593,44 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Gmem, role });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce_bwd_joint_smem(
+        &mut self,
+        s_view: BufferId,
+        dp_view: BufferId,
+        p_view: BufferId,
+        ds_view: BufferId,
+        stats_view: BufferId,
+        ds_dq_view: Option<BufferId>,
+        turn_mode: u8,
+        role: RoleId,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::Reduce { src: s_view, dst: ds_view, axis: 1, role });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+                dp_view,
+                p_view,
+                lse_view: stats_view,
+                d_view: stats_view,
+                lse_tail_view: None,
+                ds_dq_view,
+                keys_first: true,
+                turn_mode,
+                p_tmem_slice: None,
+                ds_tmem_slice: None,
+                lse_log2: true,
+            }),
+        );
+    }
+
     pub(crate) fn proxy_fence(&mut self, role: RoleId) {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role });
+    }
+
+    pub(crate) fn proxy_fence_scope(&mut self, role: RoleId, scope: Scope) {
+        self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope, role });
     }
 
     pub(crate) fn init_hdr_and_kv(
@@ -766,14 +805,8 @@ pub(crate) fn lower_tiled_attention_kernel(
     spec: &AttentionCodegenSpec,
 ) -> PtxKernel {
     match verified.kind {
-        TiledAttentionKind::BlackwellPair64qBwd { col_stages } => {
-            blackwell_bwd::lower_pair_64q(verified, spec, col_stages)
-        }
         TiledAttentionKind::BlackwellPk64Bwd { pk_stages, pk_sparse_bits } => {
             blackwell_bwd::lower_pk64(verified, spec, pk_stages, pk_sparse_bits)
-        }
-        TiledAttentionKind::BlackwellFwdOverlay => {
-            unreachable!("BlackwellFwdOverlay is lowered inline via emit_blackwell_fwd_p64_f32x2 + Q-overlay epilogue")
         }
     }
 }
@@ -781,13 +814,6 @@ pub(crate) fn lower_tiled_attention_kernel(
 // ================================================================================================
 // 2. Unified `cute::{sync, mma, copy}` Attention Lowering Primitives
 // ================================================================================================
-
-/// Emits a table of CTA mbarrier initializations `[@pred] mbarrier.init.shared::cta.b64 [smem + off], cnt;`.
-pub(crate) fn emit_mbar_init_table(body: &mut Vec<String>, pred: &str, smem_reg: &str, entries: &[(u32, u32)]) {
-    for &(off, cnt) in entries {
-        cute::emit_mbar_init(body, &format!("{smem_reg} + {off}"), &cnt.to_string(), Some(pred));
-    }
-}
 
 /// Emits a spinning `mbarrier.try_wait.parity.acquire.{cta,cluster}` loop via `cute::sync`.
 pub(crate) fn emit_mbar_wait(
@@ -800,22 +826,6 @@ pub(crate) fn emit_mbar_wait(
 ) {
     cute::emit_mbar_try_wait_spin(body, label, wait_pred, bar_reg, parity, scope)
         .expect("CTA/Cluster mbarrier wait");
-}
-
-/// Computes `bar_reg = smem_reg + off` and emits a spinning `mbarrier.try_wait.parity` loop.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_mbar_wait_off(
-    body: &mut Vec<String>,
-    label: &str,
-    wait_pred: &str,
-    smem_reg: &str,
-    off: u32,
-    bar_reg: &str,
-    parity: &str,
-    scope: Scope,
-) {
-    body.push(format!("add.u32 {bar_reg}, {smem_reg}, {off};"));
-    emit_mbar_wait(body, label, wait_pred, bar_reg, parity, scope);
 }
 
 /// Emits PTX 8.6+ directional restricted `async::generic` release + `.relaxed.cluster` arrival onto

@@ -318,6 +318,9 @@ pub(super) struct Product {
     pub(super) tmem_dst: Option<u32>,
     /// Enclosing loop depth when hardware TMEM/WGMMA holds the running accumulator natively.
     pub(super) native_accum_depth: Option<usize>,
+    /// True when an earlier `Product` in the same loop already initialized/accumulated `acc`, so
+    /// this `Product` always accumulates (`%p_acc = true`) even on iteration 0.
+    always_accum: bool,
     /// Enclosing loop depth when accumulation must read-modify-write `acc` on `lp{depth} > 0`.
     pub(super) store_accum_depth: Option<usize>,
     /// True when Hopper WGMMA keeps its `%f_wg*` bank live across loop iterations (zeroed before
@@ -648,7 +651,9 @@ impl Products {
                 result.tcgen_issuer_tid = role_of(role).span.start;
                 if paired {
                     result.uses_cta_group_2 = true;
-                    if ctx.is_partial() {
+                    if ctx.is_partial()
+                        && !(ctx.span.threads == 32 && defer_wait && tmem_dst.is_some())
+                    {
                         result.uses_partial_pair_sync = true;
                     }
                 }
@@ -718,14 +723,20 @@ impl Products {
                 let chunk = tmem_drain_chunk(drain_w, 32);
                 result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(chunk);
             }
-            let (native_accum_depth, store_accum_depth, wgmma_in_place_accum) =
+            let (native_accum_depth, always_accum, store_accum_depth, wgmma_in_place_accum) =
                 if c.accumulate_after_first {
                     if let Some((depth, ls)) = op_loop_info[c.idx] {
+                        let ScheduleOp::Product { acc, .. } = schedule.ops[c.idx] else {
+                            unreachable!()
+                        };
+                        let prior_acc_writer = (ls + 1..c.idx).any(|j| {
+                            matches!(schedule.ops[j], ScheduleOp::Product { acc: pa, .. } if pa == acc)
+                        });
                         let exclusive = loop_product_count.get(&ls).copied().unwrap_or(0) == 1
                             || c.acc_reg_id.is_some();
                         match c.atom.kind {
                             MmaAtomKind::Tcgen05 { .. } if c.tmem_dst.is_some() => {
-                                (Some(depth), None, false)
+                                (Some(depth), prior_acc_writer, None, false)
                             }
                             MmaAtomKind::Wgmma
                                 if exclusive
@@ -733,9 +744,6 @@ impl Products {
                                     && c.m / c.atom.m
                                         <= role_of(schedule.ops[c.idx].role()).span.threads / 128
                                     && {
-                                        let ScheduleOp::Product { acc, .. } = schedule.ops[c.idx] else {
-                                            unreachable!()
-                                        };
                                         let le = loop_end_of.get(&ls).copied().unwrap_or(schedule.ops.len());
                                         (ls + 1..le).all(|j| {
                                             j == c.idx
@@ -760,15 +768,15 @@ impl Products {
                                 if !already_zeroed {
                                     pz.push(c.idx);
                                 }
-                                (Some(depth), None, true)
+                                (Some(depth), prior_acc_writer, None, true)
                             }
-                            _ => (None, Some(depth), false),
+                            _ => (None, false, Some(depth), false),
                         }
                     } else {
-                        (None, None, false)
+                        (None, false, None, false)
                     }
                 } else {
-                    (None, None, false)
+                    (None, false, None, false)
                 };
             result.by_op.insert(
                 c.idx,
@@ -786,6 +794,7 @@ impl Products {
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
                     native_accum_depth,
+                    always_accum,
                     store_accum_depth,
                     wgmma_in_place_accum,
                     defer_wait: c.defer_wait,
@@ -1805,7 +1814,9 @@ impl Product {
                     "add.u32 %r_tcd, %r_tmem, {};",
                     self.tmem_dst.map_or(0, |start| start + d_col)
                 ));
-                if let Some(depth) = self.native_accum_depth {
+                if self.always_accum {
+                    body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+                } else if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
                 } else {
                     body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
@@ -1874,9 +1885,11 @@ impl Product {
                 // single final `%r_tcbar` flush, eliminating intra-loop MMA-on-MMA stalls while
                 // covering all N atoms with one commit.
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
-                if self.cta_group == 2 && ctx.is_partial() {
+                let detached_2cta_issuer =
+                    self.cta_group == 2 && ctx.is_partial() && ctx.span.threads == 32 && self.tmem_dst.is_some();
+                if self.cta_group == 2 && ctx.is_partial() && !detached_2cta_issuer {
                     emit_partial_pair_ready_sync(body, ctx, &format!("{op_idx}"))?;
-                } else {
+                } else if !detached_2cta_issuer {
                     if self.cta_group == 2 {
                         emit_cluster_barrier(body);
                     }

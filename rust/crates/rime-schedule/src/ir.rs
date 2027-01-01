@@ -1518,7 +1518,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         crate::tile_graph::AttentionCopyKind::TmemToSmemXor
                         | crate::tile_graph::AttentionCopyKind::TmemGappedToSmemB128
                         | crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { .. }
-                        | crate::tile_graph::AttentionCopyKind::TmemToGmemDkv { .. } => (*tmem_slice, None),
+                        | crate::tile_graph::AttentionCopyKind::TmemToGmemDkv { .. }
+                        | crate::tile_graph::AttentionCopyKind::TmemPairToGmemDq => (*tmem_slice, None),
                         _ => (None, None),
                     },
                     _ => (None, None),
@@ -1533,12 +1534,17 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 if sv.space == MemorySpace::Tmem
                     && let Some(src_pl) = explicit_tmem.0
                 {
-                    let cols_u64 = match sv.dtype {
+                    let raw_cols = match sv.dtype {
                         ScalarDType::Bf16 | ScalarDType::F16 if sv.shape.len() == 2 && sv.shape[1].is_multiple_of(2) => {
                             sv.shape[1] / 2
                         }
                         ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 if sv.shape.len() == 2 => sv.shape[1],
                         _ => return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id }),
+                    };
+                    let cols_u64 = if schedule.cta_group == 2 && sv.shape[0] == 64 && raw_cols.is_multiple_of(2) {
+                        raw_cols / 2
+                    } else {
+                        raw_cols
                     };
                     let want_cols = u32::try_from(cols_u64).map_err(|_| {
                         ScheduleContractError::TmemLifetimeError {
@@ -2458,6 +2464,12 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     hb.check_write(wv, role, epoch, None)?;
                     consumer_active.remove(&stv);
                     mark_written(stv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                }
+                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint { ds_dq_view: Some(ddv), .. }) = red_att {
+                    let wv = find_view(ddv)?;
+                    hb.check_write(wv, role, epoch, None)?;
+                    consumer_active.remove(&ddv);
+                    mark_written(ddv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                 }
                 match red_att {
                     Some(crate::tile_graph::ReduceKind::OnlineSoftmax {

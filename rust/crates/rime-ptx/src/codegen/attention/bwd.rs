@@ -6084,21 +6084,14 @@ pub(crate) fn emit_kf_stats_bases(body: &mut Vec<String>, spec: &AttentionCodege
 }
 
 /// Stages 64 query rows of negated normalized `LSE`, negated `D`, and (when `spec.keeps_tail()`)
-/// negated `lse_tail` into SMEM (`KF_STATS_STAGE_BYTES` at `stats_off + stage * KF_STATS_STAGE_BYTES`)
-/// cooperatively across a 32-lane loader warp and arrives `stats_full`. Issues both 32-row halves'
-/// independent global loads before normalizing and storing either.
-pub(crate) fn emit_kf_stats_stage_load(
+/// negated `lse_tail` into SMEM starting at `%r_st_addr` (`KF_STATS_STAGE_BYTES` = 768 B:
+/// `LSE@+0`, `D@+256`, `lse_tail@+512`) cooperatively across a 32-lane loader warp.
+pub(crate) fn emit_kf_stats_stage_store(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
-    stats_off: u32,
-    stats_full_off: u32,
-    (q_reg, bh_reg, stage_reg): (&str, &str, &str),
+    (q_reg, bh_reg): (&str, &str),
     tag: &str,
 ) {
-    // For power-of-2 `packed_heads` (`2..=32`), map contiguous lanes across contiguous query tokens
-    // (`t = lane & (tile_tokens - 1)`, `head = h * heads_per_half + (lane >> shift)`) so adjacent
-    // lanes coalesce `[B, Hq, S]` statistics into 1 L2 sector per head (`8x` fewer sectors at GQA=8)
-    // while storing into the exact `t * packed_heads + head` SMEM layout expected by compute WGs.
     let packed_coalesced = spec.packed_heads > 1
         && spec.packed_heads.is_power_of_two()
         && spec.packed_heads <= 32
@@ -6110,7 +6103,6 @@ pub(crate) fn emit_kf_stats_stage_load(
     } else {
         (0, 0, 0, 128)
     };
-    body.push(format!("mad.lo.u32 %r_st_addr, {stage_reg}, {KF_STATS_STAGE_BYTES}, %r_smem32;"));
     if packed_coalesced {
         body.extend([
             format!("and.b32 %r_step_a, %r_lane, {};", co_toks - 1),
@@ -6121,10 +6113,7 @@ pub(crate) fn emit_kf_stats_stage_load(
     } else {
         body.push("shl.b32 %r_step_a, %r_lane, 2;".into());
     }
-    body.extend([
-        "add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into(),
-        format!("add.u32 %r_st_addr, %r_st_addr, {stats_off};"),
-    ]);
+    body.push("add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into());
     let halves: [(u32, &str, &str, &str); 2] = [
         (0, "%f_st_lse", "%f_st_d", "0"),
         (1, "%f_st_lse1", "%f_st_d1", "1"),
@@ -6198,6 +6187,24 @@ pub(crate) fn emit_kf_stats_stage_load(
             ]);
         }
     }
+}
+
+/// Stages 64 query rows of negated normalized `LSE`, negated `D`, and (when `spec.keeps_tail()`)
+/// negated `lse_tail` into SMEM (`KF_STATS_STAGE_BYTES` at `stats_off + stage * KF_STATS_STAGE_BYTES`)
+/// cooperatively across a 32-lane loader warp and arrives `stats_full`.
+pub(crate) fn emit_kf_stats_stage_load(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    stats_off: u32,
+    stats_full_off: u32,
+    (q_reg, bh_reg, stage_reg): (&str, &str, &str),
+    tag: &str,
+) {
+    body.extend([
+        format!("mad.lo.u32 %r_st_addr, {stage_reg}, {KF_STATS_STAGE_BYTES}, %r_smem32;"),
+        format!("add.u32 %r_st_addr, %r_st_addr, {stats_off};"),
+    ]);
+    emit_kf_stats_stage_store(body, spec, (q_reg, bh_reg), tag);
     body.extend([
         "bar.warp.sync 0xffffffff;".into(),
         format!("@!%p_l0 bra L_{tag}_ST_ARR_DONE;"),
@@ -8902,7 +8909,7 @@ fn emit_two_row_gradient_writes_bar_on(
 }
 
 /// Turns `dK` back by its rotations once the CTA's writes of `dK` are done (one row per thread `0..rows`).
-fn emit_key_rope_pullback_rows(
+pub(crate) fn emit_key_rope_pullback_rows(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     has_dk: bool,

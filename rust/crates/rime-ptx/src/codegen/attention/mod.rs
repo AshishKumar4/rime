@@ -8464,30 +8464,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         && spec.surface.gate.is_none_or(|g| {
             !g.per_head && !g.keeps_ungated && g.dtype != crate::codegen::reduction::ReductionIoDType::F32
         });
-    let o_overlay_off = if can_stage_coalesced_o
-        && !shares
-        && consumers * (spec.block_kv + spec.value_dim) <= tmem_columns
-    {
-        let fwd_prog = programs::build_blackwell_fwd_overlay_program(
-            spec.target_sm,
-            consumers,
-            spec.head_cols(),
-            spec.value_dim,
-            spec.block_kv,
-            q_off,
-            q_bytes,
-            split_kv_ring,
-            k_stride,
-            v_stride,
-            kv_stage_stride,
-            k_stages,
-            v_stages,
-            tmem_columns,
-        );
-        fwd_prog.req_offset(fwd_prog.handles.o_overlay_region)
-    } else {
-        q_off
-    };
+    let o_overlay_off = q_off;
     let half_cols = spec.value_dim / 2;
     let half_chunks = o_chunks / 2;
     let co_row_bytes = half_cols * 4;
@@ -19554,10 +19531,26 @@ pub(crate) mod tests {
             if tag == "d256_causal" {
                 let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
-                let mut mutated = crate::codegen::cute::schedule::attention::lower_tiled_attention_kernel(
-                    planned.tiled.as_ref().expect("pair bwd lowers through TiledProgram"),
-                    &planned.normalized_spec,
-                );
+                let pt = planned.tiled_exec.as_ref().expect("pair bwd lowers through lower_tiled_schedule");
+                let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
+                    params: attention_params(&planned.normalized_spec, planned.uses_tma, false),
+                    formal_abi: planned.formal_abi.clone(),
+                    samples: planned.samples.clone(),
+                    view_bindings: pt.view_bindings.clone(),
+                    attention: Some(&planned.normalized_spec),
+                    smem_symbol: Some("smem_buf"),
+                    minnctapersm: pt.minnctapersm,
+                    aux_smem_view: pt.aux_smem_view,
+                };
+                let mut mutated = crate::codegen::cute::schedule::lower_tiled_schedule(
+                    &pt.program,
+                    crate::codegen::cute::schedule::NvidiaLowerTarget {
+                        sm: planned.normalized_spec.target_sm,
+                        interface: Some(iface),
+                    },
+                )
+                .unwrap()
+                .kernel;
                 let mut stmts = mutated.body.stmts().unwrap().to_vec();
                 let mut weakened = 0usize;
                 for stmt in &mut stmts {

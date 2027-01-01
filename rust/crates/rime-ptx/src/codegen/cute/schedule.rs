@@ -145,6 +145,14 @@ pub(crate) enum AttentionViewCoordRole {
     DqPanel { row_offset: u32, col_offset: Option<u32> },
     /// Per-query-row statistics (`LSE`, `D`, `LSE_tail`) read directly via attention surface helpers.
     QueryStats,
+    /// Layout B 2-CTA local 64-row `K_s`/`V_s` tile (`row = %r_kv_base + %r_rank * 64`).
+    PairKeyLocal,
+    /// Layout B 2-CTA 128-row half-D `K_dq` tile (`col = %r_rank * D/2`, two 64-row halves).
+    PairKeyDqCol,
+    /// Layout B 2-CTA 32-row `Q_row`/`dO_row` tile (`row = %r_q + row_offset + %r_rank * half_tokens`).
+    PairQueryRow { row_offset: u32 },
+    /// Layout B 2-CTA 64-row half-D `Q_col`/`dO_col` tile (`row = %r_q + row_offset`, `col = %r_rank * half_cols`).
+    PairQueryCol { row_offset: u32 },
 }
 
 /// External parameter binding for one logical `MemorySpace::Gmem` view in a `TiledProgram`.
@@ -2686,6 +2694,47 @@ fn lower_tiled_schedule_impl(
             }
         }
     }
+    let has_peer_cluster_stores = prog.op_attachments.values().any(|a| {
+        matches!(
+            a.unwrap_sub_wg(),
+            Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+                ds_dq_view: Some(_),
+                ..
+            }))
+        )
+    });
+    // Identify `Scope::Cluster` warp-arrived barriers that use PTX 8.6+ directional restricted
+    // release + `.relaxed.cluster` arrival (zero `MEMBAR.ALL.GPU`), excluding any barrier
+    // preceded by an explicit `ProxyFence { scope: Scope::Cluster }` in the same role (e.g.
+    // `Pair64Q` Turn 1 publishing peer `st.shared::cluster` `ds_dq` writes).
+    let mut restricted_cluster_bars: BTreeSet<u32> = BTreeSet::new();
+    if supports_tmem_ops(target) && cluster_ctas > 1 {
+        let mut cluster_fenced_bars: BTreeSet<u32> = BTreeSet::new();
+        for (_, seg_ops) in &emit_segments {
+            let mut prev_cluster_fence = false;
+            for &oi in seg_ops {
+                match schedule.ops[oi] {
+                    ScheduleOp::ProxyFence { scope: Scope::Cluster, .. } => {
+                        prev_cluster_fence = true;
+                    }
+                    ScheduleOp::BarrierArrive { barrier, scope: Scope::Cluster, .. } => {
+                        if prev_cluster_fence {
+                            cluster_fenced_bars.insert(barrier);
+                        }
+                        prev_cluster_fence = false;
+                    }
+                    _ => {
+                        prev_cluster_fence = false;
+                    }
+                }
+            }
+        }
+        for &bid in warp_arrive_barriers.keys() {
+            if barrier_specs[&bid].scope == Scope::Cluster && !cluster_fenced_bars.contains(&bid) {
+                restricted_cluster_bars.insert(bid);
+            }
+        }
+    }
     // Derive sparse-bits ring & sentinel completion barriers directly from any `LoopDomain { sparse_bits: true }`.
     let mut sparse_k_ring: Option<u32> = None;
     let mut sparse_s_dp_bars: Option<(u32, u32)> = None;
@@ -2861,6 +2910,35 @@ fn lower_tiled_schedule_impl(
                     })
                 )
             }));
+    let uses_pair_bwd = attn_spec.is_some()
+        && schedule.cta_group == 2
+        && prog.op_attachments.values().any(|a| {
+            matches!(
+                a.unwrap_sub_wg(),
+                Some(
+                    TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+                        p_tmem_slice: None,
+                        ds_tmem_slice: None,
+                        ..
+                    }) | TileOpAttachment::AttentionCopy {
+                        kind: rime_schedule::tile_graph::AttentionCopyKind::TmemPairToGmemDq,
+                        ..
+                    }
+                )
+            )
+        });
+    let pair_ds_dq_off: Option<u32> = prog.op_attachments.values().find_map(|a| {
+        if let Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+            ds_dq_view: Some(dv),
+            ..
+        })) = a.unwrap_sub_wg()
+            && let Some(ViewStorage::Smem { offset, .. }) = view_storage.get(dv).copied()
+        {
+            Some(offset)
+        } else {
+            None
+        }
+    });
     let pdl_exit_role = schedule
         .roles
         .iter()
@@ -2994,6 +3072,8 @@ fn lower_tiled_schedule_impl(
                         aspec,
                         total_threads,
                         aux_smem_off.unwrap_or(0),
+                        schedule.cta_group,
+                        products.tcgen_issuer_tid,
                     );
                 }
                 // Level-1 dispatch into 128-thread warpgroup buckets so `setmaxnreg.{dec,inc}`
@@ -3037,13 +3117,43 @@ fn lower_tiled_schedule_impl(
             async_tcgen_empty_bar = None;
             pending_wgmma_fifo.clear();
             if let Some(aspec) = attn_spec {
+                let is_detached_2cta_mma = schedule.cta_group == 2
+                    && products.uses_tcgen
+                    && role_of(rid).span.threads == 32
+                    && role_of(rid).span.start == products.tcgen_issuer_tid;
+                if is_detached_2cta_mma {
+                    has_role_exit_label = true;
+                    body.push(format!("@!%p_leader bra L_ROLE_EXIT_{rid};"));
+                }
                 let role_runs_dq_bwd = op_indices.iter().any(|&oi| {
                     matches!(
                         prog.op_attachment(oi),
                         Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdDsOnly { .. }))
                     )
                 });
+                let role_runs_pair_comp = uses_pair_bwd
+                    && op_indices.iter().any(|&oi| {
+                        matches!(
+                            prog.op_attachment(oi),
+                            Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+                                p_tmem_slice: None,
+                                ds_tmem_slice: None,
+                                ..
+                            }))
+                        )
+                    });
+                let role_runs_pair_dq = uses_pair_bwd
+                    && op_indices.iter().any(|&oi| {
+                        matches!(
+                            prog.op_attachment(oi),
+                            Some(TileOpAttachment::AttentionCopy {
+                                kind: rime_schedule::tile_graph::AttentionCopyKind::TmemPairToGmemDq,
+                                ..
+                            })
+                        )
+                    });
                 let role_runs_128_comp = !uses_hopper_bwd
+                    && !uses_pair_bwd
                     && op_indices.iter().any(|&oi| {
                         matches!(
                             prog.op_attachment(oi),
@@ -3093,6 +3203,12 @@ fn lower_tiled_schedule_impl(
                 });
                 if role_runs_dq_bwd {
                     attention::ops::emit_dq_compute_role_setup(&mut body, aspec, role_of(rid).span.start);
+                }
+                if role_runs_pair_comp {
+                    attention::ops::emit_pair_comp_role_setup(&mut body, aspec, pair_ds_dq_off);
+                }
+                if role_runs_pair_dq {
+                    attention::ops::emit_pair_dq_role_setup(&mut body, aspec);
                 }
                 if role_runs_128_comp {
                     attention::ops::emit_128_comp_role_setup(&mut body, aspec);
@@ -3171,11 +3287,19 @@ fn lower_tiled_schedule_impl(
                     )
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     body.push(format!("xor.b32 %r_bpar{pidx}, %r_bpar{pidx}, 1;"));
+                    if restricted_cluster_bars.contains(&wbar) && supports_tmem_ops(target) {
+                        body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
+                    }
                     if tmem.columns != 0 && supports_tmem_ops(target) {
                         body.push("tcgen05.fence::after_thread_sync;".into());
                     }
                     if tma_plan.uses_tma {
-                        emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                        let pf_scope = if wscope == Scope::Cluster && has_peer_cluster_stores {
+                            Scope::Cluster
+                        } else {
+                            Scope::Cta
+                        };
+                        emit_proxy_fence(&mut body, MemorySpace::Smem, pf_scope)
                             .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     }
                     body.push(format!("{l_rskip}:"));
@@ -3423,10 +3547,19 @@ fn lower_tiled_schedule_impl(
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                 body.push(format!("@!%p_r0 bra {skip};"));
                 let warp_mult = warp_arrive_barriers.get(barrier).copied().unwrap_or(1);
+                let cta_mult = if warp_arrive_barriers.contains_key(barrier)
+                    && bar_spec.scope == Scope::Cluster
+                    && cluster_ctas > 1
+                {
+                    cluster_ctas
+                } else {
+                    1
+                };
                 let sparse_extra = u32::from(sparse_s_dp_bars.is_some_and(|(sb, _)| sb == *barrier));
                 let phys_arrivals = bar_spec
                     .expected_arrivals
                     .saturating_mul(warp_mult)
+                    .saturating_mul(cta_mult)
                     .saturating_add(sparse_extra);
                 if let Some((issuer, false)) = mcast_ring {
                     let leader_cnt = phys_arrivals.checked_mul(cluster_ctas).ok_or_else(|| {
@@ -3552,12 +3685,19 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("setp.ne.u32 %p_r0, %r_wg_idx, {wg};"));
                     body.push(format!("@%p_r0 bra {skip};"));
                 }
+                let is_cluster_warp_arrive = warp_arrive_barriers.contains_key(barrier)
+                    && *scope == Scope::Cluster
+                    && cluster_ctas > 1;
+                let is_restricted_cluster =
+                    is_cluster_warp_arrive && restricted_cluster_bars.contains(barrier);
+                // Any generic-proxy SMEM writer or reader in a TMA kernel must fence its generic
                 // SMEM accesses to the async proxy before lane 0 arrives on an mbarrier, so a
                 // cross-role TMA store (`cp.async.bulk.tensor.global.shared`) or TMA ring refill
                 // observes every generic SMEM store/load across proxies (PTX §9.7.12.4).
                 let role_touched_smem = hazards.writes.get(&role).is_some_and(|s| !s.is_empty())
                     || hazards.reads.get(&role).is_some_and(|s| !s.is_empty());
-                if tma_plan.uses_tma
+                if !is_cluster_warp_arrive
+                    && tma_plan.uses_tma
                     && (role_touched_smem
                         || tma_ring::ring_for_barrier(schedule, *barrier)
                             .is_some_and(|(rid, _, is_full)| !is_full && tma_ring::ring_is_tma(&tma_plan, rid)))
@@ -3579,8 +3719,18 @@ fn lower_tiled_schedule_impl(
                 }
                 body.push(format!("@!%p_r0 bra {skip};"));
                 emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
-                emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
-                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                if is_restricted_cluster {
+                    attention::emit_mbar_arrive_cluster_restricted(&mut body, "%r_bar", "%rd_p_peer");
+                } else if is_cluster_warp_arrive {
+                    body.extend([
+                        "cvt.u64.u32 %rd_p_peer, %r_bar;".into(),
+                        "mapa.shared::cluster.u64 %rd_p_peer, %rd_p_peer, 0;".into(),
+                        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_p_peer];".into(),
+                    ]);
+                } else {
+                    emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                }
                 if let Some(issuer) = mcast_empty_issuer {
                     body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
                     body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
@@ -3705,7 +3855,13 @@ fn lower_tiled_schedule_impl(
                 if paired_tma_full {
                     body.push(format!("{paired_skip}:"));
                 }
-                if access_plan.tcgen_commit_barriers.contains(barrier) && supports_tmem_ops(target) {
+                if restricted_cluster_bars.contains(barrier) && supports_tmem_ops(target) {
+                    body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
+                }
+                if (access_plan.tcgen_commit_barriers.contains(barrier)
+                    || (wait_scope == Scope::Cluster && tmem.columns != 0))
+                    && supports_tmem_ops(target)
+                {
                     body.push("tcgen05.fence::after_thread_sync;".into());
                 }
                 if let Some(aux_off) = aux_smem_off
@@ -3797,6 +3953,9 @@ fn lower_tiled_schedule_impl(
                     )
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     body.push(format!("{l_rskip}:"));
+                    if span.threads > 32 {
+                        emit_role_sync(&mut body, role_ctx)?;
+                    }
                     if sparse_k_ring == Some(*ring)
                         && let Some(aux_off) = aux_smem_off
                     {
@@ -4005,6 +4164,7 @@ fn lower_tiled_schedule_impl(
                         op_sub_wg,
                         view_by_id[src],
                         view_by_id[dst],
+                        schedule.cta_group,
                         src_smem_off,
                         dst_smem_off,
                         dst_ring,
@@ -5320,6 +5480,30 @@ fn lower_tiled_schedule_impl(
                         body.push(format!("@%p_r0 bra {l};"));
                         l
                     });
+                    let pair_smem_dsts = match red_kind {
+                        ReduceKind::SoftmaxBwdJoint {
+                            p_view,
+                            ds_dq_view,
+                            p_tmem_slice: None,
+                            ds_tmem_slice: None,
+                            ..
+                        } => {
+                            let p_off = match view_storage.get(&p_view).copied() {
+                                Some(ViewStorage::Smem { offset, .. }) => offset,
+                                _ => 0,
+                            };
+                            let ds_off = match view_storage.get(dst).copied() {
+                                Some(ViewStorage::Smem { offset, .. }) => offset,
+                                _ => 0,
+                            };
+                            let ds_dq_off = ds_dq_view.and_then(|dv| match view_storage.get(&dv).copied() {
+                                Some(ViewStorage::Smem { offset, .. }) => Some(offset),
+                                _ => None,
+                            });
+                            Some((p_off, ds_off, ds_dq_off))
+                        }
+                        _ => None,
+                    };
                     attention::ops::emit_attention_reduce_bwd(
                         &mut body,
                         aspec,
@@ -5335,6 +5519,7 @@ fn lower_tiled_schedule_impl(
                         lse_ring,
                         lse_tail_ring,
                         d_ring,
+                        pair_smem_dsts,
                         aux_smem_off.unwrap_or(0),
                     )?;
                     if let Some(l) = red_sub_skip {
@@ -7086,6 +7271,7 @@ fn lower_tiled_schedule_impl(
                 body.push("tcgen05.fence::after_thread_sync;".into());
                 if tmem.group == 2 {
                     emit_cluster_barrier(&mut body);
+                    body.push("tcgen05.fence::after_thread_sync;".into());
                 }
                 if role_of(rid).span.start == 0 {
                     body.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
@@ -7221,6 +7407,7 @@ fn lower_tiled_schedule_impl(
             uses_dq_bwd,
             uses_128_bwd,
             uses_hopper_bwd,
+            uses_pair_bwd,
         );
         dedup_reg_decls(&mut reg_decls);
     }
