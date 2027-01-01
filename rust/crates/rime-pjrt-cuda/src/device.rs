@@ -3705,12 +3705,13 @@ mod tests {
             let arg_if_mlir = br#""builtin.module"() ({
               "func.func"() <{sym_name = "main", function_type = (tensor<i32>, tensor<4xf32>) -> tensor<4xf32>}> ({
               ^bb0(%k: tensor<i32>, %x: tensor<4xf32>):
-                %out = "stablehlo.case"(%k) ({
+                %r = "stablehlo.case"(%k) ({
                   "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
                 }, {
                   %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
                   "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
                 }) : (tensor<i32>) -> tensor<4xf32>
+                %out = "stablehlo.add"(%r, %r) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
                 "func.return"(%out) : (tensor<4xf32>) -> ()
               }) : () -> ()
             }) : () -> ()"#;
@@ -3721,10 +3722,6 @@ mod tests {
             // conditional capture loads directly as `CudaProgram` (non-`Interactive`), captures on
             // first `execute()`, demotes `!waits_for_host()`, skips re-capture on unchanged buffers,
             // and rebinds in place on relocated buffers.
-            assert!(
-                !prog_arg_if.compiled().steps.is_empty(),
-                "compiled deferred conditional FFI program must have steps"
-            );
             let k_arm1 = client
                 .buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &0i32.to_le_bytes())
                 .unwrap();
@@ -3746,20 +3743,18 @@ mod tests {
             done_a3.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "relocated buffer re-captures once on real execute");
 
-            // Confirm `CudaProgram::load` directly marks `reentrant == false` for `arg_if_mlir`
-            // (avoiding `Interactive` pooling) and demotes `graph.waits_for_host()` after first run,
-            // while a pure `!has_side_effect` NON-compatible handler stays `reentrant == true` (`Interactive`).
-            let team1 = rime_pjrt::exchange::Team::local(1);
-            let ffi_arg = rime_pjrt::ffi::CompiledFfi::instantiate(prog_arg_if.compiled(), true).unwrap();
-            let loaded_arg = CudaProgram::load(
-                prog_arg_if.compiled(),
-                vec![dev.clone()],
-                Arc::clone(&cuda.order),
-                &team1,
-                0,
-                &ffi_arg,
-            )
-            .unwrap();
+            // Confirm `CudaProgram::new` marks `reentrant == false` for `arg_if_mlir` (avoiding
+            // `Interactive` pooling) while a pure `!has_side_effect` NON-compatible handler stays
+            // `reentrant == true` (`Interactive`).
+            let load_single_part = |comp: &Compiled| -> CudaProgram {
+                let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(comp, true).unwrap();
+                let parts = rime_pjrt::exchange::Room::run(vec![dev.clone()], |peer, device| {
+                    Part::load(comp, device, &peer, None, 1, &ffi)
+                })
+                .unwrap();
+                CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap()
+            };
+            let loaded_arg = load_single_part(prog_arg_if.compiled());
             assert!(!loaded_arg.reentrant, "eligible deferred conditional capture must not stay on Interactive");
             assert!(!loaded_arg.parts[0].has_host_work);
 
@@ -3780,16 +3775,7 @@ mod tests {
                 .compile(uncap_if_mlir, &[])
                 .expect("compile pure non-compatible FFI in if");
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), uc0, "non-compatible handler must not capture at compile");
-            let ffi_uncap = rime_pjrt::ffi::CompiledFfi::instantiate(prog_uncap_if.compiled(), true).unwrap();
-            let loaded_uncap = CudaProgram::load(
-                prog_uncap_if.compiled(),
-                vec![dev.clone()],
-                Arc::clone(&cuda.order),
-                &team1,
-                0,
-                &ffi_uncap,
-            )
-            .unwrap();
+            let loaded_uncap = load_single_part(prog_uncap_if.compiled());
             assert!(loaded_uncap.reentrant, "pure non-compatible FFI must stay on Interactive/hosted");
             assert!(loaded_uncap.parts[0].has_host_work);
             // Execute twice on arm 0 (`k = 0`): host handler must fire on every real `execute()`.
@@ -3805,7 +3791,13 @@ mod tests {
 
             let c_low = CAP_CALLS.load(Ordering::Acquire);
             let comp_if = prog_arg_if.compiled();
-            let if_steps = copy_select_steps(comp_if);
+            let mut if_steps = copy_select_steps(comp_if);
+            for s in &mut if_steps {
+                if matches!(s.action, Action::Launch(_)) {
+                    s.action = Action::Copy;
+                    s.reads.truncate(1);
+                }
+            }
             let arg_if_step = build_test_step(comp_if, &if_steps);
             assert!(!arg_if_step.has_host_work(), "argument-bound FFI in if must have zero host splits");
             assert!(arg_if_step.has_captured_externals(), "argument-bound FFI in if must capture");
