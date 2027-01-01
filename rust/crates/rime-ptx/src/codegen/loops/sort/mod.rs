@@ -148,7 +148,7 @@ pub fn passes_for(
     before: &Loops,
     facts: &NvidiaTargetFacts,
 ) -> Result<Vec<Pass>, LoopsError> {
-    if 2 * of.len() > super::MOST_BUFFERS {
+    if !super::fits_buffer_abi(of.len(), of.len(), 0) {
         return Err(LoopsError::TooLarge);
     }
     let bytes = of.iter().map(|ty| ty.bytes()).sum();

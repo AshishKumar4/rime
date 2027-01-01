@@ -1,7 +1,7 @@
 use rime_graph::{Collective, Event, Kind, Schedule, Turns, last_writer};
 
 use crate::graph::StepPlan;
-use crate::step::{Action, Frame, Node, Route, Slot, Until};
+use crate::step::{Action, ConditionalKind, Frame, Node, Route, Slot, Until};
 use crate::RuntimeError;
 
 /// The collectives of a step in the order its plan keeps them in, and the loops they are in, for the ranks to
@@ -36,6 +36,7 @@ impl Writer<'_> {
     ) -> Result<Vec<Option<usize>>, RuntimeError> {
         let mut firsts = vec![None; frame.nodes.len()];
         let mut loops = plan.loops.iter();
+        let mut branches = plan.branches.iter();
         for (op, node) in frame.nodes.iter().enumerate() {
             match &node.action {
                 Action::Collective {
@@ -103,18 +104,55 @@ impl Writer<'_> {
                             first: self.all_reduce(plan, frame, &firsts, op, flag)?,
                             again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
                         },
-                        Until::DynamicCount { .. } => return Err(RuntimeError::OwnWord),
+                        Until::DynamicCount { limit, early_exit } => {
+                            if body.nodes.iter().any(|n| self.writes_flag(n, limit)) {
+                                return Err(RuntimeError::OwnWord);
+                            }
+                            let limit_ev = self.all_reduce(plan, frame, &firsts, op, limit)?;
+                            match early_exit {
+                                None => Turns::DynamicCount(limit_ev),
+                                Some(early) => {
+                                    let first = self.all_reduce(plan, frame, &firsts, op, early)?;
+                                    let again = self.all_reduce(turn, body, &within, body.nodes.len(), early)?;
+                                    Turns::DynamicWhile { limit: limit_ev, first, again }
+                                }
+                            }
+                        }
                     };
                     self.schedule.events[begin] = Event::Begin(turns);
                     self.schedule.events.push(Event::End);
                 }
-                Action::Conditional { .. }
-                    if node
+                Action::Conditional { selector, kind, bodies, .. } => {
+                    let (_, arm_plans) = branches.next().expect("every conditional has arm plans");
+                    if !node
                         .accesses
                         .iter()
-                        .any(|access| Some(access.tensor) == self.network) =>
-                {
-                    return Err(RuntimeError::OwnWord);
+                        .any(|access| Some(access.tensor) == self.network)
+                    {
+                        continue;
+                    }
+                    let first = self.all_reduce(plan, frame, &firsts, op, *selector)?;
+                    for (arm_idx, (arm_body, arm_plan)) in bodies.iter().zip(arm_plans).enumerate() {
+                        let arm_has_net = arm_body
+                            .nodes
+                            .iter()
+                            .any(|n| n.accesses.iter().any(|a| Some(a.tensor) == self.network));
+                        if !arm_has_net {
+                            continue;
+                        }
+                        // Map each collective-bearing arm to its exact execution predicate:
+                        // `IfElse` arm 0 runs iff `word(first) != 0` (`Turns::If`), `IfElse` arm 1
+                        // runs iff `word(first) == 0` (`Turns::Case { arm: 0 }`), and `Switch` arm
+                        // `k` runs iff `word(first) == k` (`Turns::Case { arm: k }`).
+                        let turns = match (kind, arm_idx) {
+                            (ConditionalKind::IfElse, 0) => Turns::If(first),
+                            (ConditionalKind::IfElse, _) => Turns::Case { first, arm: 0 },
+                            (ConditionalKind::Switch, k) => Turns::Case { first, arm: k as u32 },
+                        };
+                        self.schedule.events.push(Event::Begin(turns));
+                        let _ = self.write(arm_plan, arm_body)?;
+                        self.schedule.events.push(Event::End);
+                    }
                 }
                 _ => {}
             }

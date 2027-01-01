@@ -1696,6 +1696,9 @@ def ranks.same_event
             match turns_b with
             | ranks.Turns.Count count_b => ok (count_a = count_b)
             | ranks.Turns.If _ => ok false
+            | ranks.Turns.Case _ _ => ok false
+            | ranks.Turns.DynamicCount _ => ok false
+            | ranks.Turns.DynamicWhile _ _ _ => ok false
             | ranks.Turns.While _ _ => ok false
           | ranks.Turns.If first_a =>
             match turns_b with
@@ -1704,11 +1707,59 @@ def ranks.same_event
               let i1 ← first_a + 1#usize
               let i2 ← first_b + 1#usize
               ranks.same_meeting state a i1 b i2
+            | ranks.Turns.Case _ _ => ok false
+            | ranks.Turns.DynamicCount _ => ok false
+            | ranks.Turns.DynamicWhile _ _ _ => ok false
+            | ranks.Turns.While _ _ => ok false
+          | ranks.Turns.Case first_a arm_a =>
+            match turns_b with
+            | ranks.Turns.Count _ => ok false
+            | ranks.Turns.If _ => ok false
+            | ranks.Turns.Case first_b arm_b =>
+              if arm_a = arm_b
+              then
+                let i1 ← first_a + 1#usize
+                let i2 ← first_b + 1#usize
+                ranks.same_meeting state a i1 b i2
+              else ok false
+            | ranks.Turns.DynamicCount _ => ok false
+            | ranks.Turns.DynamicWhile _ _ _ => ok false
+            | ranks.Turns.While _ _ => ok false
+          | ranks.Turns.DynamicCount limit_a =>
+            match turns_b with
+            | ranks.Turns.Count _ => ok false
+            | ranks.Turns.If _ => ok false
+            | ranks.Turns.Case _ _ => ok false
+            | ranks.Turns.DynamicCount limit_b =>
+              let i1 ← limit_a + 1#usize
+              let i2 ← limit_b + 1#usize
+              ranks.same_meeting state a i1 b i2
+            | ranks.Turns.DynamicWhile _ _ _ => ok false
+            | ranks.Turns.While _ _ => ok false
+          | ranks.Turns.DynamicWhile limit_a first_a _ =>
+            match turns_b with
+            | ranks.Turns.Count _ => ok false
+            | ranks.Turns.If _ => ok false
+            | ranks.Turns.Case _ _ => ok false
+            | ranks.Turns.DynamicCount _ => ok false
+            | ranks.Turns.DynamicWhile limit_b first_b _ =>
+              let i1 ← limit_a + 1#usize
+              let i2 ← limit_b + 1#usize
+              let b2 ← ranks.same_meeting state a i1 b i2
+              if b2
+              then
+                let i3 ← first_a + 1#usize
+                let i4 ← first_b + 1#usize
+                ranks.same_meeting state a i3 b i4
+              else ok false
             | ranks.Turns.While _ _ => ok false
           | ranks.Turns.While first_a _ =>
             match turns_b with
             | ranks.Turns.Count _ => ok false
             | ranks.Turns.If _ => ok false
+            | ranks.Turns.Case _ _ => ok false
+            | ranks.Turns.DynamicCount _ => ok false
+            | ranks.Turns.DynamicWhile _ _ _ => ok false
             | ranks.Turns.While first_b _ =>
               let i1 ← first_a + 1#usize
               let i2 ← first_b + 1#usize
@@ -1736,10 +1787,26 @@ def ranks.same_event
               match t with
               | ranks.Turns.Count _ => ok true
               | ranks.Turns.If _ => ok true
+              | ranks.Turns.Case _ _ => ok true
+              | ranks.Turns.DynamicCount _ => ok true
+              | ranks.Turns.DynamicWhile _ _ again_a =>
+                match t1 with
+                | ranks.Turns.Count _ => ok true
+                | ranks.Turns.If _ => ok true
+                | ranks.Turns.Case _ _ => ok true
+                | ranks.Turns.DynamicCount _ => ok true
+                | ranks.Turns.DynamicWhile _ _ again_b =>
+                  let i3 ← again_a + 1#usize
+                  let i4 ← again_b + 1#usize
+                  ranks.same_meeting state a i3 b i4
+                | ranks.Turns.While _ _ => ok true
               | ranks.Turns.While _ again_a =>
                 match t1 with
                 | ranks.Turns.Count _ => ok true
                 | ranks.Turns.If _ => ok true
+                | ranks.Turns.Case _ _ => ok true
+                | ranks.Turns.DynamicCount _ => ok true
+                | ranks.Turns.DynamicWhile _ _ _ => ok true
                 | ranks.Turns.While _ again_b =>
                   let i3 ← again_a + 1#usize
                   let i4 ← again_b + 1#usize
@@ -2547,6 +2614,44 @@ def ranks.makes_sense
         then ranks.all_reduces schedule first
         else ok false
       else ok false
+    | ranks.Turns.Case first _ =>
+      if first < event
+      then
+        let i ← Slice.index_usize inside first
+        let i1 ← Slice.index_usize inside event
+        if i = i1
+        then ranks.all_reduces schedule first
+        else ok false
+      else ok false
+    | ranks.Turns.DynamicCount limit =>
+      if limit < event
+      then
+        let i ← Slice.index_usize inside limit
+        let i1 ← Slice.index_usize inside event
+        if i = i1
+        then ranks.all_reduces schedule limit
+        else ok false
+      else ok false
+    | ranks.Turns.DynamicWhile limit first _ =>
+      if limit < event
+      then
+        let i ← Slice.index_usize inside limit
+        let i1 ← Slice.index_usize inside event
+        if i = i1
+        then
+          let b ← ranks.all_reduces schedule limit
+          if b
+          then
+            if first < event
+            then
+              let i2 ← Slice.index_usize inside first
+              if i2 = i1
+              then ranks.all_reduces schedule first
+              else ok false
+            else ok false
+          else ok false
+        else ok false
+      else ok false
     | ranks.Turns.While first _ =>
       if first < event
       then
@@ -2571,6 +2676,16 @@ def ranks.makes_sense
         match t with
         | ranks.Turns.Count _ => ok true
         | ranks.Turns.If _ => ok true
+        | ranks.Turns.Case _ _ => ok true
+        | ranks.Turns.DynamicCount _ => ok true
+        | ranks.Turns.DynamicWhile _ _ again =>
+          if again < event
+          then
+            let i2 ← Slice.index_usize inside again
+            if i2 = i
+            then ranks.all_reduces schedule again
+            else ok false
+          else ok false
         | ranks.Turns.While _ again =>
           if again < event
           then

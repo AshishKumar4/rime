@@ -1621,6 +1621,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
         let mut same_epoch_concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
+        let mut same_epoch_reshapes: HashMap<Value, Value> = HashMap::new();
         let mut slices: HashMap<Value, (Value, Vec<u64>, Vec<u64>)> = HashMap::new();
         let mut pads: HashMap<Value, (Value, Value, Vec<i64>, Vec<u64>)> = HashMap::new();
         let mut duses: HashMap<Value, (Value, Value, Vec<u64>)> = HashMap::new();
@@ -1647,6 +1648,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                 converts.clear();
                 same_bytes.clear();
                 same_epoch_concats.clear();
+                same_epoch_reshapes.clear();
                 slices.clear();
                 pads.clear();
                 rev_defs.clear();
@@ -2636,32 +2638,80 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                     record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
                 }
             }
-            // Flatten single-use nested same-axis `Concatenate` chains (`Concat([Concat(A..), B..])`)
+            // Flatten single-use nested `Concatenate` chains (both direct same-axis chains and
+            // through contiguous leading-1 `Reshape`, e.g. `Concat(dim=1, Reshape([1,A,C], Concat(dim=0,..)))`)
             // in the same barrier epoch so multi-level concat trees materialize once instead of
             // writing and re-reading intermediate concat buffers.
             if let Op::Concatenate { dim } = node.op {
                 let dst = node.results[0];
                 if !program.is_no_fusion(&node) && !hosted.contains(&dst) {
-                    let can_flatten = node.operands.iter().any(|&op| {
-                        total_uses.get(&op) == Some(&1)
-                            && !program.no_fusion.contains(&op)
-                            && !protected.contains(&op)
-                            && !hosted.contains(&op)
-                            && same_epoch_concats.get(&op).is_some_and(|(inner_dim, _)| *inner_dim == dim)
-                    });
-                    if can_flatten {
-                        let mut flat = Vec::with_capacity(node.operands.len());
-                        for &op in &node.operands {
-                            if total_uses.get(&op) == Some(&1)
-                                && !program.no_fusion.contains(&op)
-                                && !protected.contains(&op)
-                                && !hosted.contains(&op)
-                                && let Some((inner_dim, inner_ops)) = same_epoch_concats.get(&op)
-                                && *inner_dim == dim
+                    let outer_dims = program.values[dst].dims.clone();
+                    let outer_lead: u64 = outer_dims[..dim].iter().product();
+                    let outer_tail: u64 = outer_dims[dim + 1..].iter().product();
+                    let single_ok = |v: Value| -> bool {
+                        total_uses.get(&v) == Some(&1)
+                            && !program.no_fusion.contains(&v)
+                            && !protected.contains(&v)
+                            && !hosted.contains(&v)
+                    };
+                    let match_inner = |op: Value| -> Option<(Option<usize>, Vec<Value>)> {
+                        if !single_ok(op) {
+                            return None;
+                        }
+                        if let Some((inner_dim, inner_ops)) = same_epoch_concats.get(&op)
+                            && *inner_dim == dim
+                        {
+                            return Some((None, inner_ops.clone()));
+                        }
+                        if outer_lead == 1
+                            && let Some(&inner) = same_epoch_reshapes.get(&op)
+                            && single_ok(inner)
+                            && program.values[inner].element == program.values[op].element
+                            && let Some((inner_dim, inner_ops)) = same_epoch_concats.get(&inner)
+                        {
+                            let idims = &program.values[inner].dims;
+                            let ilead: u64 = idims[..*inner_dim].iter().product();
+                            let itail: u64 = idims[*inner_dim + 1..].iter().product();
+                            if ilead == 1
+                                && outer_tail > 0
+                                && itail == outer_tail
+                                && program.values[op].dims[dim] == idims[*inner_dim]
                             {
-                                flat.extend_from_slice(inner_ops);
-                            } else {
-                                flat.push(op);
+                                return Some((Some(*inner_dim), inner_ops.clone()));
+                            }
+                        }
+                        None
+                    };
+                    let matched: Vec<_> = node.operands.iter().map(|&op| (op, match_inner(op))).collect();
+                    if matched.iter().any(|(_, m)| m.is_some()) {
+                        let el = program.values[dst].element;
+                        let mut flat = Vec::with_capacity(node.operands.len());
+                        for (op, hit) in matched {
+                            match hit {
+                                Some((None, inner_ops)) => flat.extend(inner_ops),
+                                Some((Some(inner_dim), inner_ops)) => {
+                                    for leaf in inner_ops {
+                                        let mut leaf_dims = outer_dims.clone();
+                                        leaf_dims[dim] = program.values[leaf].dims[inner_dim];
+                                        if program.values[leaf].dims == leaf_dims {
+                                            flat.push(leaf);
+                                        } else {
+                                            let r_val = program.values.len();
+                                            program.values.push(Shape { element: el, dims: leaf_dims });
+                                            let r_node = Node {
+                                                op: Op::Reshape,
+                                                operands: vec![leaf],
+                                                results: vec![r_val],
+                                                captures: Vec::new(),
+                                            };
+                                            mark_order_dependent(&r_node, &mut order_dependent);
+                                            record_order_edges(&r_node, program, &mut pure_operands, &mut barrier_peers);
+                                            kept.push(r_node);
+                                            flat.push(r_val);
+                                        }
+                                    }
+                                }
+                                None => flat.push(op),
                             }
                         }
                         node.operands = flat;
@@ -2870,6 +2920,11 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                 {
                     concats.insert(node.results[0], (dim, node.operands.clone()));
                     same_epoch_concats.insert(node.results[0], (dim, node.operands.clone()));
+                }
+                if let (Op::Reshape, &[src], &[dst]) = (&node.op, &node.operands[..], &node.results[..])
+                    && !hosted.contains(&dst)
+                {
+                    same_epoch_reshapes.insert(dst, src);
                 }
                 if let (Op::Slice { start, stride }, &[src]) = (&node.op, &node.operands[..]) {
                     slices.insert(node.results[0], (src, start.clone(), stride.clone()));

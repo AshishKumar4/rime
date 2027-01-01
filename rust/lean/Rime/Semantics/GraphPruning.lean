@@ -1654,6 +1654,187 @@ theorem masked_bounded_dynamic_reduce_sound {α : Type} (f : α → α → α)
       subst heq
       exact foldPrefix_congr f (k + 1) (fun i hi => by simp [hi]) init
 
+/-! ## 12. Phase 2 Cross-Fence Fusion, Compute/Collective Overlap & Bounded-Dynamic Ops -/
+
+/-- Helper: an independent trailing atomic op commutes past a list of intervening ops. -/
+private theorem execGraph_commute_tail (mid : List AtomicOp) (opB : AtomicOp)
+    (hwM : ∀ op ∈ mid, op.WellBehaved) (hwB : opB.WellBehaved)
+    (h12 : ∀ op ∈ mid, ∀ a, op.Writes a → ¬ opB.Reads a)
+    (h21 : ∀ op ∈ mid, ∀ a, opB.Writes a → ¬ op.Reads a)
+    (hww : ∀ op ∈ mid, ∀ a, op.Writes a → ¬ opB.Writes a)
+    (m : GlobalMem) :
+    execAtomic opB (execGraph mid m) = execGraph mid (execAtomic opB m) := by
+  induction mid generalizing m with
+  | nil => rfl
+  | cons op rest ih =>
+    simp only [execGraph_cons]
+    have hw_op := hwM op List.mem_cons_self
+    have h12_op := h12 op List.mem_cons_self
+    have h21_op := h21 op List.mem_cons_self
+    have hww_op := hww op List.mem_cons_self
+    rw [ih (fun o ho => hwM o (List.mem_cons_of_mem op ho))
+      (fun o ho => h12 o (List.mem_cons_of_mem op ho))
+      (fun o ho => h21 o (List.mem_cons_of_mem op ho))
+      (fun o ho => hww o (List.mem_cons_of_mem op ho)) (execAtomic op m)]
+    rw [atomic_commute hw_op hwB h12_op h21_op hww_op m]
+
+/-- **Cross-Fence Horizontal Fusion Soundness** (`rime-pjrt/src/fuse.rs::beside`): hoisting an
+independent shared-read loop `opB` across an intervening soft-fence segment `mid` to merge with an
+earlier loop `opA` preserves final `GlobalMem` on every byte whenever `opB` has no RAW/WAR/WAW
+conflict with any op in `mid`. -/
+theorem cross_fence_fusion_preserves_mem (opA : AtomicOp) (mid : List AtomicOp) (opB : AtomicOp)
+    (hwM : ∀ op ∈ mid, op.WellBehaved) (hwB : opB.WellBehaved)
+    (h12 : ∀ op ∈ mid, ∀ a, op.Writes a → ¬ opB.Reads a)
+    (h21 : ∀ op ∈ mid, ∀ a, opB.Writes a → ¬ op.Reads a)
+    (hww : ∀ op ∈ mid, ∀ a, op.Writes a → ¬ opB.Writes a)
+    (m : GlobalMem) :
+    execGraph (([opA] ++ mid) ++ [opB]) m = execGraph ([opA, opB] ++ mid) m := by
+  rw [execGraph_append, execGraph_append, execGraph_append, execGraph_cons, execGraph_nil,
+    execGraph_cons, execGraph_nil, execGraph_cons, execGraph_cons, execGraph_nil]
+  exact execGraph_commute_tail mid opB hwM hwB h12 h21 hww (execAtomic opA m)
+
+/-- **Compute/Collective Overlap Equivalence**: running an independent network collective `coll`
+concurrently with / ahead of a sequence of compute ops `compOps` yields the exact same final
+`GlobalMem` on every byte as executing `compOps` then `coll`. -/
+theorem overlap_compute_collective_preserves_mem (compOps : List AtomicOp) (coll : AtomicOp)
+    (hwC : ∀ op ∈ compOps, op.WellBehaved) (hwN : coll.WellBehaved)
+    (h12 : ∀ op ∈ compOps, ∀ a, op.Writes a → ¬ coll.Reads a)
+    (h21 : ∀ op ∈ compOps, ∀ a, coll.Writes a → ¬ op.Reads a)
+    (hww : ∀ op ∈ compOps, ∀ a, op.Writes a → ¬ coll.Writes a)
+    (m : GlobalMem) :
+    execGraph (compOps ++ [coll]) m = execGraph (coll :: compOps) m := by
+  rw [execGraph_append, execGraph_cons, execGraph_nil, execGraph_cons]
+  exact execGraph_commute_tail compOps coll hwC hwN h12 h21 hww m
+
+/-- Clamped dynamic concatenation model matching `rime-pjrt/src/program.rs` `Op::Concatenate`. -/
+def dynConcat {α : Type} (a b : Nat → α) (n1 b1 b2 i : Nat) : α :=
+  if i < n1 then a (min i (b1 - 1)) else b (min (i - n1) (b2 - 1))
+
+/-- **Bounded-Dynamic Concatenate Soundness**: prefix-sum `Select` + clamped `Gather` over
+two bounded arrays (`n1 ≤ b1`, `n2 ≤ b2`) reproduces the exact logical concatenation across
+`0 .. n1 + n2` with zero out-of-bounds or padding reads. -/
+theorem bounded_dynamic_concat_sound {α : Type} (a b : Nat → α)
+    (n1 b1 n2 b2 : Nat) (h1 : n1 ≤ b1) (h2 : n2 ≤ b2) :
+    ∀ i < n1 + n2, dynConcat a b n1 b1 b2 i = if i < n1 then a i else b (i - n1) := by
+  intro i hi
+  unfold dynConcat
+  split
+  · next hlt =>
+    have hle : i ≤ b1 - 1 := by omega
+    rw [Nat.min_eq_left hle]
+  · next hge =>
+    have hle : i - n1 ≤ b2 - 1 := by omega
+    rw [Nat.min_eq_left hle]
+
+/-- Clamped dynamic reverse model matching `rime-pjrt/src/program.rs` `Op::Reverse`. -/
+def dynReverse {α : Type} (a : Nat → α) (n b i : Nat) : α :=
+  a (min (n - 1 - i) (b - 1))
+
+/-- **Bounded-Dynamic Reverse Soundness**: clamped `n - 1 - i` index gather over a bounded array
+(`n ≤ b`) equals the exact logical reversal `a (n - 1 - i)` for every `i < n`. -/
+theorem bounded_dynamic_reverse_sound {α : Type} (a : Nat → α) (n b : Nat) (hle : n ≤ b) :
+    ∀ i < n, dynReverse a n b i = a (n - 1 - i) := by
+  intro i hi
+  unfold dynReverse
+  have hbound : n - 1 - i ≤ b - 1 := by omega
+  rw [Nat.min_eq_left hbound]
+
+/-- Parallel-tree-safe `Pred`-guarded reduction combiner (`rime-pjrt/src/program.rs` `Op::Reduce`
+for arbitrary multi-operand reducers such as `argmax`/`argmin`). -/
+def guardedStep {α : Type} (f : α → α → α) (acc elem : Bool × α) : Bool × α :=
+  (acc.1 || elem.1, if elem.1 then (if acc.1 then f acc.2 elem.2 else elem.2) else acc.2)
+
+/-- **Guarded Combiner Associativity**: whenever `f` is associative, `guardedStep f` is
+associative over `Bool × α` (proving parallel GPU warp/block tree reductions yield identical
+results regardless of where padding lanes fall in the reduction tree). -/
+theorem guardedStep_assoc {α : Type} (f : α → α → α)
+    (hassoc : ∀ x y z, f (f x y) z = f x (f y z)) (a b c : Bool × α) :
+    guardedStep f (guardedStep f a b) c = guardedStep f a (guardedStep f b c) := by
+  rcases a with ⟨va, xa⟩
+  rcases b with ⟨vb, xb⟩
+  rcases c with ⟨vc, xc⟩
+  cases va <;> cases vb <;> cases vc <;> simp [guardedStep, hassoc]
+
+/-- `(false, dummy)` is a left identity of `guardedStep f` on valid elements and preserves
+invalidity when combined with another invalid element (`finalizeGuarded` ignores invalid payloads). -/
+theorem guardedStep_left_id {α : Type} (f : α → α → α) (dummy x : α) :
+    guardedStep f (false, dummy) (true, x) = (true, x) ∧
+    (guardedStep f (false, dummy) (false, x)).1 = false := by
+  exact ⟨rfl, rfl⟩
+
+/-- `(false, dummy)` is a true right identity of `guardedStep f`. -/
+theorem guardedStep_right_id {α : Type} (f : α → α → α) (a : Bool × α) (dummy : α) :
+    guardedStep f a (false, dummy) = a := by
+  rcases a with ⟨va, xa⟩
+  cases va <;> rfl
+
+/-- Post-reduce single application of `init`: if `valid` is true, applies `f init val` once;
+otherwise returns `init` (handles `actual = 0`). -/
+def finalizeGuarded {α : Type} (f : α → α → α) (init : α) (res : Bool × α) : α :=
+  if res.1 then f init res.2 else init
+
+/-- **Guarded Bounded-Dynamic Reduction Soundness (Two-Sided Identity + Single Post-Init)**:
+folding `guardedStep f` over padded bound `0..bound` starting from the true monoid identity
+`(false, init)` and applying `finalizeGuarded f init` once at the end equals
+`foldPrefix f elem actual init` for any associative combiner `f` and all `actual ≤ bound`
+(including `actual = 0` and non-neutral `init`, safe across arbitrary parallel tree splits). -/
+theorem guarded_reduce_arbitrary_combiner_sound {α : Type} (f : α → α → α)
+    (hassoc : ∀ x y z, f (f x y) z = f x (f y z))
+    (elem : Nat → α) (actual bound : Nat) (hle : actual ≤ bound) (init : α) :
+    finalizeGuarded f init
+        (foldPrefix (guardedStep f) (fun i => (decide (i < actual), elem i)) bound (false, init)) =
+      foldPrefix f elem actual init := by
+  have haux : ∀ k, k ≤ bound →
+      foldPrefix (guardedStep f) (fun i => (decide (i < actual), elem i)) k (false, init) =
+        let m := min k actual
+        if hm : m = 0 then (false, init)
+        else (true, foldPrefix f (fun j => elem (j + 1)) (m - 1) (elem 0)) := by
+    intro k
+    induction k with
+    | zero =>
+      intro _
+      simp [foldPrefix]
+    | succ k ih =>
+      intro hk
+      have hk' : k ≤ bound := by omega
+      simp only [foldPrefix]
+      rw [ih hk']
+      by_cases hlt : k < actual
+      · have hmink : min k actual = k := Nat.min_eq_left (by omega)
+        have hminsk : min (k + 1) actual = k + 1 := Nat.min_eq_left (by omega)
+        simp only [hmink, hminsk, hlt, decide_true]
+        cases k with
+        | zero =>
+          simp [guardedStep, foldPrefix]
+        | succ m =>
+          simp [guardedStep, foldPrefix]
+      · have hmink : min k actual = actual := Nat.min_eq_right (by omega)
+        have hminsk : min (k + 1) actual = actual := Nat.min_eq_right (by omega)
+        simp only [hmink, hminsk, hlt, decide_false]
+        split <;> simp [guardedStep]
+  have hfold_shift : ∀ n (a : α),
+      f a (foldPrefix f (fun j => elem (j + 1)) n (elem 0)) =
+        foldPrefix f elem (n + 1) a := by
+    intro n
+    induction n with
+    | zero =>
+      intro a
+      simp [foldPrefix]
+    | succ m ih =>
+      intro a
+      change f a (f (foldPrefix f (fun j => elem (j + 1)) m (elem 0)) (elem (m + 1))) =
+        f (foldPrefix f elem (m + 1) a) (elem (m + 1))
+      rw [← hassoc, ih a]
+  rw [haux bound (Nat.le_refl bound)]
+  have hmin : min bound actual = actual := Nat.min_eq_right hle
+  simp only [hmin]
+  cases actual with
+  | zero =>
+    simp [finalizeGuarded, foldPrefix]
+  | succ m =>
+    simp only [Nat.succ_ne_zero, ↓reduceDIte, Nat.add_sub_cancel, finalizeGuarded]
+    exact hfold_shift m init
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -1703,7 +1884,15 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.prune_copy_known_fill_sound,
     ``Rime.Semantics.GraphPruning.copy_propagates_known_fill_sound,
     ``Rime.Semantics.GraphPruning.dynamic_cta_gated_prefix_sound,
-    ``Rime.Semantics.GraphPruning.masked_bounded_dynamic_reduce_sound ]
+    ``Rime.Semantics.GraphPruning.masked_bounded_dynamic_reduce_sound,
+    ``Rime.Semantics.GraphPruning.cross_fence_fusion_preserves_mem,
+    ``Rime.Semantics.GraphPruning.overlap_compute_collective_preserves_mem,
+    ``Rime.Semantics.GraphPruning.bounded_dynamic_concat_sound,
+    ``Rime.Semantics.GraphPruning.bounded_dynamic_reverse_sound,
+    ``Rime.Semantics.GraphPruning.guardedStep_assoc,
+    ``Rime.Semantics.GraphPruning.guardedStep_left_id,
+    ``Rime.Semantics.GraphPruning.guardedStep_right_id,
+    ``Rime.Semantics.GraphPruning.guarded_reduce_arbitrary_combiner_sound ]
 
 private def allowedPruningAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]

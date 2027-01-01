@@ -33,7 +33,7 @@ use rime_facts::TargetSm;
 use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkBinding};
 
 pub use index::Index;
-pub use param::{parameterize_loops, parameterize_phases};
+pub use param::{parameterize_loops, parameterize_loops_with_extra_inputs, parameterize_phases};
 pub use sort::{Pass, Sort, passes, passes_for};
 pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loops};
 
@@ -97,7 +97,7 @@ pub fn linear_dim0_gate_layout(loops: &Loops, parallel: Parallelism, bound_0: u6
         || loops.parts.len() != 1
         || loops.outputs.is_empty()
         || !loops.in_place.is_empty()
-        || loops.inputs.len() + 1 + loops.outputs.len() + loops.scalars.len() > MOST_BUFFERS
+        || !fits_buffer_abi(loops.inputs.len() + 1, loops.outputs.len(), loops.scalars.len())
     {
         return None;
     }
@@ -187,8 +187,20 @@ const fn threads(steps: u64) -> u64 {
 /// The most threads a block of a loops kernel has, and so a phase of [`Phases`].
 pub const BLOCK: u64 = 256;
 
-/// Inputs and outputs that a kernel can have together: its ABI counts its parameters in a byte.
+/// Maximum inputs or maximum outputs per kernel (`FormalParamRole::DeviceArg(u8)` / `DeviceRet(u8)`).
 pub const MOST_BUFFERS: usize = u8::MAX as usize;
+
+/// Maximum combined `.param` slots (inputs + outputs + scalars) per kernel (matches `MAX_KERNEL_PARAMS`
+/// and CUDA's universal 4,096B parameter space: up to 255 inputs + 255 outputs = 510 buffers).
+pub const MOST_PARAMS: usize = crate::codegen::abi::MAX_KERNEL_PARAMS;
+
+/// Whether `(inputs, outputs, scalars)` fits within the kernel ABI (`<= 255` inputs, `<= 255`
+/// outputs, and `<= MOST_PARAMS` total `.param` slots).
+pub const fn fits_buffer_abi(inputs: usize, outputs: usize, scalars: usize) -> bool {
+    inputs <= MOST_BUFFERS
+        && outputs <= MOST_BUFFERS
+        && inputs.saturating_add(outputs).saturating_add(scalars) <= MOST_PARAMS
+}
 
 /// The type of a number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -1356,7 +1368,7 @@ pub fn emit_planned_with_launch(
         .into());
     }
     let extra_params = usize::from(launch.dynamic_work.is_some());
-    if loops.inputs.len() + extra_params + loops.outputs.len() + loops.scalars.len() > MOST_BUFFERS {
+    if !fits_buffer_abi(loops.inputs.len() + extra_params, loops.outputs.len(), loops.scalars.len()) {
         return Err(LoopsError::TooLarge.into());
     }
     if loops.parts.is_empty() || loops.outputs.is_empty() {
@@ -1557,7 +1569,7 @@ pub fn emit_phases_planned(
     }
     let [inputs, outputs] = simple.buffers();
     let scalars = simple.scalars();
-    if inputs.len() + outputs.len() + scalars.len() > MOST_BUFFERS {
+    if !fits_buffer_abi(inputs.len(), outputs.len(), scalars.len()) {
         return Err(LoopsError::TooLarge.into());
     }
     let written = write::write_phases(&simple, &facts, parallel)?;
@@ -1579,7 +1591,7 @@ pub fn emit_phases_planned(
 /// elements.
 pub fn emit_sort(sort: &Sort, facts: &NvidiaTargetFacts) -> Result<GeneratedKernel, EmitError<LoopsError>> {
     let [inputs, outputs] = sort.buffers()?;
-    if inputs.len() + outputs.len() > MOST_BUFFERS {
+    if !fits_buffer_abi(inputs.len(), outputs.len(), 0) {
         return Err(LoopsError::TooLarge.into());
     }
     let sort::Sorting { written, threads, shared_bytes } = sort::write(sort, facts)?;

@@ -375,6 +375,22 @@ fn verify_dynamic_work_table_bounds(rows: u32, stages: u32, aux: u32, stage_idx:
     assert(a_oob.is_none());
 }
 
+/// Proves the lifted kernel parameter space bound (`<= 255` inputs, `<= 255` outputs, `<= 512`
+/// total `.param` slots) strictly satisfies CUDA's universal 4,096-byte `.param` limit.
+fn verify_kernel_param_space_bounds(inputs: u32, outputs: u32, scalars: u32) {
+    let ok = fits_kernel_param_space(inputs, outputs, scalars);
+    if ok {
+        assert(inputs <= 255 && outputs <= 255);
+        assert(((inputs as nat) + (outputs as nat) + (scalars as nat)) * 8 <= 4096);
+    }
+    let ok_max = fits_kernel_param_space(255, 255, 2);
+    let too_many_in = fits_kernel_param_space(256, 0, 0);
+    let too_many_total = fits_kernel_param_space(255, 255, 3);
+    assert(ok_max);
+    assert(!too_many_in);
+    assert(!too_many_total);
+}
+
 fn main() {}
 
 } // verus!

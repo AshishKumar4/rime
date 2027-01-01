@@ -24,7 +24,10 @@ pub const CUDA_MAX_GRID_Y: u32 = 65_535;
 pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
-const ABI_VERSION: u8 = 5;
+const ABI_VERSION: u8 = 6;
+/// Maximum kernel parameters in `FormalKernelAbi` (matches CUDA's universal 4,096B `.param` space:
+/// up to 255 `DeviceArg(u8)` + 255 `DeviceRet(u8)` + scalars <= 512 slots).
+pub const MAX_KERNEL_PARAMS: usize = 512;
 
 /// Verified Programmatic Dependent Launch (PDL) roles for one CUDA kernel entry point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -681,8 +684,14 @@ impl FormalKernelAbi {
         if self.param_roles.len() != self.scalar_rules.len() {
             return Err("FormalKernelAbi param_roles/scalar_rules length mismatch".into());
         }
+        let max_params = if self.tma_expectations.is_empty() {
+            MAX_KERNEL_PARAMS
+        } else {
+            // `TmaParamExpectation::param_index` is encoded as `u8`.
+            u8::MAX as usize
+        };
         if self.param_roles.is_empty()
-            || self.param_roles.len() > u8::MAX as usize
+            || self.param_roles.len() > max_params
             || self.tma_expectations.len() > u8::MAX as usize
             || self.arg_specs.len() > u8::MAX as usize
             || self.ret_specs.len() > u8::MAX as usize
@@ -1209,7 +1218,7 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             }
         }
     }
-    out.push(abi.param_roles.len() as u8);
+    out.extend_from_slice(&(abi.param_roles.len() as u16).to_le_bytes());
     for (&role, &rule) in abi.param_roles.iter().zip(abi.scalar_rules.iter()) {
         match role {
             FormalParamRole::DeviceArg(i) => {
@@ -1589,7 +1598,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             tag => return Err(format!("unknown GridDimRule tag {tag}")),
         };
     }
-    let n_params = cur.read_u8()? as usize;
+    let n_params = cur.read_u16()? as usize;
     let mut param_roles = Vec::with_capacity(n_params);
     let mut scalar_rules = Vec::with_capacity(n_params);
     for _ in 0..n_params {
@@ -1978,15 +1987,15 @@ pub enum AbiError {
     GridOutOfRange { axis: u8, extent: u64, max: u32 },
     GridSplitsCluster { axis: u8, extent: u64, cluster: u32 },
     /// The rule names a missing dimension, does not divide exactly, or overflows the parameter.
-    ScalarUndefined { param: u8, rule: ScalarParamRule },
+    ScalarUndefined { param: u16, rule: ScalarParamRule },
     /// A caller-chosen scalar is absent or of another type than the parameter.
-    FreeScalarMissing { param: u8, role: FormalParamRole },
+    FreeScalarMissing { param: u16, role: FormalParamRole },
     FreeScalarsUnused { given: u32, used: u32 },
-    BufferMissing { param: u8, role: FormalParamRole },
-    TmaExpectationMissing { param: u8 },
+    BufferMissing { param: u16, role: FormalParamRole },
+    TmaExpectationMissing { param: u16 },
     /// The buffer's rank or dtype has no tensor map of the shape the kernel copies.
-    TmaIncompatible { param: u8, rank: u8, dtype: BufferDType },
-    TmaIllegal { param: u8, error: TmaSpecError },
+    TmaIncompatible { param: u16, rank: u8, dtype: BufferDType },
+    TmaIllegal { param: u16, error: TmaSpecError },
     AliasNotAllowed { arg: u8, ret: u8 },
     AliasMissing { arg: u8, ret: u8 },
     BlockMismatch { got: [u32; 3], expected: [u32; 3] },
@@ -1994,7 +2003,7 @@ pub enum AbiError {
     SmemMismatch { got: u32, expected: u32 },
     GridMismatch { got: [u32; 3], expected: [u32; 3] },
     BindingCount { got: u32, expected: u32 },
-    BindingMismatch { param: u8, role: FormalParamRole },
+    BindingMismatch { param: u16, role: FormalParamRole },
 }
 
 impl std::fmt::Display for AbiError {
@@ -2368,7 +2377,7 @@ fn eval_tma_spec(
     buffer: BufferContract,
     target: TargetSm,
 ) -> Result<TmaTiledSpec, AbiError> {
-    let param = exp.param_index;
+    let param = exp.param_index as u16;
     let incompatible = AbiError::TmaIncompatible {
         param,
         rank: buffer.rank,
@@ -2415,14 +2424,14 @@ fn eval_tma_spec(
 
 fn eval_tma_param(
     abi: &FormalKernelAbi,
-    param: u8,
+    param: u16,
     buffer: BufferContract,
     target: TargetSm,
 ) -> Result<TmaTiledSpec, AbiError> {
     let mut found: Option<FormalTmaExpectation> = None;
     let mut i = 0usize;
     while found.is_none() && i < abi.tma_expectations.len() {
-        if abi.tma_expectations[i].param_index == param {
+        if abi.tma_expectations[i].param_index as u16 == param {
             found = Some(abi.tma_expectations[i]);
         }
         i += 1;
@@ -2444,7 +2453,7 @@ fn eval_param(
 ) -> Result<KernelParamBinding, AbiError> {
     let role = abi.param_roles[param];
     let rule = abi.scalar_rules[param];
-    let param = param as u8;
+    let param = param as u16;
     let missing = AbiError::BufferMissing { param, role };
     match role {
         FormalParamRole::DeviceArg(a) if (a as usize) < args.len() => {
@@ -2681,7 +2690,7 @@ pub fn validate_stage4_launch_against_abi(
     for (param, (&got, &expected)) in bindings.iter().zip(&launch.bindings).enumerate() {
         if !same_binding(got, expected) {
             return Err(AbiError::BindingMismatch {
-                param: param as u8,
+                param: param as u16,
                 role: abi.param_roles[param],
             });
         }
