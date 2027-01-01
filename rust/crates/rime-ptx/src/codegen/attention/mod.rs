@@ -19999,9 +19999,8 @@ pub(crate) mod tests {
                     std::cmp::Ordering::Greater => Some((k - 1, v)),
                 })
                 .collect();
-            match lower_prog(&drop_prod) {
-                Ok(mut_ptx) => assert_ne!(mut_ptx, base_ptx, "{tag}: removing Product must change emitted PTX"),
-                Err(_) => {}
+            if let Ok(mut_ptx) = lower_prog(&drop_prod) {
+                assert_ne!(mut_ptx, base_ptx, "{tag}: removing Product must change emitted PTX");
             }
 
             // Mutation 2: flip `LoopDomain.walk_order` -> must change emitted PTX (except sparse scan on batch>1).

@@ -1089,60 +1089,11 @@ pub(crate) fn blackwell_bwd_keys_first_for(spec: &AttentionCodegenSpec, max_smem
     blackwell_bwd_keys_first_smem(spec.head_cols(), spec.stages, max_smem_bytes)
 }
 
-/// Derived header and tile byte offsets for `Tcgen05KeysFirst` & `Tcgen05PairedKeys64` at `stages >= 2`.
-pub(crate) struct KfHeaderLayout {
-    pub(crate) q_full_off: u32,
-    pub(crate) q_empty_off: u32,
-    pub(crate) q_col_full_off: u32,
-    pub(crate) q_col_empty_off: u32,
-    pub(crate) stats_full_off: u32,
-    pub(crate) stats_empty_off: u32,
-    pub(crate) tmem_slot_off: u32,
-    pub(crate) slots_off: u32,
-    pub(crate) stats_off: u32,
-    pub(crate) hdr_bytes: u32,
-}
-
 /// Per-stage SMEM bytes for `Tcgen05PairedKeys64` query-row statistics:
 /// 64 × F32 `LSE` (`[0..256)`), 64 × F32 `D` (`[256..512)`), and 64 × F32 `lse_tail` (`[512..768)`).
 pub(crate) const KF_STATS_STAGE_BYTES: u32 = 768;
 
-fn kf_smem_header_layout(
-    q_full_off: u32,
-    split_q_col_ring: bool,
-    warp_slots_bytes: u32,
-    stages: u32,
-) -> Option<KfHeaderLayout> {
-    let stage_bar = 8u32.checked_mul(stages)?;
-    let q_empty_off = q_full_off.checked_add(stage_bar)?;
-    let after_q = q_empty_off.checked_add(stage_bar)?;
-    let (q_col_full_off, q_col_empty_off, stats_full_off) = if split_q_col_ring {
-        let qce = after_q.checked_add(stage_bar)?;
-        (after_q, qce, qce.checked_add(stage_bar)?)
-    } else {
-        (after_q, after_q, after_q)
-    };
-    let stats_empty_off = stats_full_off.checked_add(stage_bar)?;
-    let tmem_slot_off = stats_empty_off.checked_add(stage_bar)?;
-    let slots_off = align_up(tmem_slot_off.checked_add(4)?, 8);
-    let stats_off = align_up(slots_off.checked_add(warp_slots_bytes)?, 16);
-    let hdr_bytes = align_up(stats_off.checked_add(stages.checked_mul(KF_STATS_STAGE_BYTES)?)?, 1024);
-    Some(KfHeaderLayout {
-        q_full_off,
-        q_empty_off,
-        q_col_full_off,
-        q_col_empty_off,
-        stats_full_off,
-        stats_empty_off,
-        tmem_slot_off,
-        slots_off,
-        stats_off,
-        hdr_bytes,
-    })
-}
-
-/// Derives exact `total_smem_bytes` for 1-CTA `128Q × 128K` backward (matching `programs.rs`
-/// `PhysicalSmemLayout`, shared across pricing, legalization, ABI, and emission).
+/// Derives `total_smem_bytes` for 1-CTA `128Q × 128K` backward.
 pub(crate) fn blackwell_bwd_keys_first_smem(
     head_cols: u32,
     _stages: u32,
@@ -1151,86 +1102,7 @@ pub(crate) fn blackwell_bwd_keys_first_smem(
     blackwell_bwd_128x128_smem_const(head_cols, max_smem_bytes)
 }
 
-/// Derived header and tile byte offsets for `Tcgen05PairedKeys64` (`cta_group::2`, `M=128`, `64x128`,
-/// `TURNS = 2`, `stages >= 2`): both 3-WG (`384t/CTA`) two-pass `dK+dV` (`D, Dv ∈ {128, 256}`, with
-/// optional sparse-bits metadata + GQA head packing) and 4-WG (`512t/CTA`) fused single-pass `dK+dV+dQ`.
-pub(crate) struct PairedKeys64SmemLayout {
-    pub(crate) hdr: KfHeaderLayout,
-    pub(crate) act_full_off: u32,
-    pub(crate) act_empty_off: u32,
-    pub(crate) stage_kidx_off: u32,
-    pub(crate) q_bits_off: u32,
-    pub(crate) k_off: u32,
-    pub(crate) v_off: u32,
-    pub(crate) p_t_off: u32,
-    pub(crate) q_slots_off: u32,
-    pub(crate) q_col_slots_off: u32,
-    pub(crate) q_row_bytes: u32,
-    pub(crate) half_stage_bytes: u32,
-    pub(crate) total_bytes: u32,
-}
-
-pub(crate) fn paired_keys64_smem_layout(
-    head_cols: u32,
-    value_cols: u32,
-    stages: u32,
-    sparse_bits: bool,
-    tile_tokens: u32,
-    max_smem_bytes: u32,
-) -> Option<PairedKeys64SmemLayout> {
-    if stages < 2 {
-        return None;
-    }
-    let k_bytes = align_up(64u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
-    let v_bytes = align_up(64u32.checked_mul(value_cols)?.checked_mul(2)?, 1024);
-    let q_row_bytes = align_up(32u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
-    let do_row_bytes = align_up(32u32.checked_mul(value_cols)?.checked_mul(2)?, 1024);
-    let half_stage_bytes = q_row_bytes.checked_add(do_row_bytes)?;
-    let (act_full_off, act_empty_off, q_full_base) = if sparse_bits {
-        let af = 64u32;
-        let ae = af.checked_add(8u32.checked_mul(stages)?)?;
-        let qf = ae.checked_add(8u32.checked_mul(stages)?)?;
-        (af, ae, qf)
-    } else {
-        (0, 0, 64)
-    };
-    let mut hdr = kf_smem_header_layout(q_full_base, true, 96, stages)?;
-    let (stage_kidx_off, q_bits_off) = if sparse_bits {
-        let after_stats = hdr.stats_off.checked_add(stages.checked_mul(KF_STATS_STAGE_BYTES)?)?;
-        let sk = align_up(after_stats, 4);
-        let qb = align_up(sk.checked_add(4u32.checked_mul(stages)?)?, 8);
-        let bits_bytes = stages.checked_mul(tile_tokens.checked_mul(8)?)?;
-        hdr.hdr_bytes = align_up(qb.checked_add(bits_bytes)?, 1024);
-        (sk, qb)
-    } else {
-        (0, 0)
-    };
-    let mut sm = SmemStorage::new(1024).ok()?;
-    let _ = sm.tile(1, hdr.hdr_bytes, 1).ok()?;
-    let k_off = sm.tile(1, k_bytes, 1).ok()?;
-    let v_off = sm.tile(1, v_bytes, 1).ok()?;
-    let p_t_off = sm.tile(2, 16_384, 1).ok()?;
-    let q_slots_off = sm.tile(stages, half_stage_bytes, 1).ok()?;
-    let q_col_slots_off = sm.tile(stages, half_stage_bytes, 1).ok()?;
-    let total_bytes = sm.bytes();
-    (total_bytes <= max_smem_bytes).then_some(PairedKeys64SmemLayout {
-        hdr,
-        act_full_off,
-        act_empty_off,
-        stage_kidx_off,
-        q_bits_off,
-        k_off,
-        v_off,
-        p_t_off,
-        q_slots_off,
-        q_col_slots_off,
-        q_row_bytes,
-        half_stage_bytes,
-        total_bytes,
-    })
-}
-
-/// Derives exact `total_smem_bytes` for two-pass `Tcgen05PairedKeys64` (`stages >= 2`).
+/// Derives `total_smem_bytes` for two-pass `Tcgen05PairedKeys64` (`stages >= 2`).
 pub(crate) fn blackwell_bwd_paired_keys64_smem(
     head_cols: u32,
     value_cols: u32,
@@ -1239,10 +1111,30 @@ pub(crate) fn blackwell_bwd_paired_keys64_smem(
     tile_tokens: u32,
     max_smem_bytes: u32,
 ) -> Option<u32> {
-    paired_keys64_smem_layout(
-        head_cols, value_cols, stages, sparse_bits, tile_tokens, max_smem_bytes,
-    )
-    .map(|l| l.total_bytes)
+    if stages < 2 {
+        return None;
+    }
+    let k_bytes = align_up(64u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
+    let v_bytes = align_up(64u32.checked_mul(value_cols)?.checked_mul(2)?, 1024);
+    let q_row_bytes = align_up(32u32.checked_mul(head_cols)?.checked_mul(2)?, 1024);
+    let do_row_bytes = align_up(32u32.checked_mul(value_cols)?.checked_mul(2)?, 1024);
+    let half_stage_bytes = q_row_bytes.checked_add(do_row_bytes)?;
+    let stats_bytes = stages.checked_mul(KF_STATS_STAGE_BYTES)?;
+    let aux_bytes = if sparse_bits {
+        crate::codegen::cute::schedule::attention::ops::Pk64SparseAux::required_bytes(
+            384, stages, tile_tokens,
+        )
+    } else {
+        112
+    };
+    let bar_slots = 3u32.checked_add(stages.checked_mul(4)?)?.checked_add(6)?;
+    let tail_bytes = align_up(aux_bytes.checked_add(bar_slots.checked_mul(8)?)?.checked_add(16)?, 128);
+    let slab_bytes = k_bytes
+        .checked_add(v_bytes)?
+        .checked_add(32_768)?
+        .checked_add(stages.checked_mul(half_stage_bytes)?.checked_mul(2)?)?;
+    let total_bytes = align_up(slab_bytes.checked_add(stats_bytes)?, 128).checked_add(tail_bytes)?;
+    (total_bytes <= max_smem_bytes).then_some(total_bytes)
 }
 
 /// Single source of truth for whether a 2-CTA Blackwell `64x128` backward runs 3-WG (`384t/CTA`)
