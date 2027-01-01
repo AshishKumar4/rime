@@ -444,7 +444,7 @@ pub(crate) fn emit_tpu_chunk_decay(
                     let eg = next_ssa("cd_eg");
                     let _ = writeln!(
                         out,
-                        "{indent}{glast_1} = vector.extract_strided_slice {g_f32} {{offsets = [{c_last}, 0], sizes = [1, {n}], strides = [1, 1]}} : {s_vty} to {row1_vty}"
+                        "{indent}{glast_1} = vector.extract_strided_slice {g_f32} offsets = [{c_last}, 0], sizes = [1, {n}], strides = [1, 1] : {s_vty} to {row1_vty}"
                     );
                     let _ = writeln!(out, "{indent}{glast_2} = vector.broadcast {glast_1} : {row1_vty} to {s_vty}");
                     let _ = writeln!(out, "{indent}{diff} = arith.subf {glast_2}, {g_f32} : {s_vty}");
@@ -497,7 +497,7 @@ pub(crate) fn emit_tpu_chunk_decay(
                     let eg_2 = next_ssa("cd_eg2");
                     let _ = writeln!(
                         out,
-                        "{indent}{glast_1} = vector.extract_strided_slice {g_f32} {{offsets = [{c_last}, 0], sizes = [1, {m}], strides = [1, 1]}} : {g_vty} to {row1_vty}"
+                        "{indent}{glast_1} = vector.extract_strided_slice {g_f32} offsets = [{c_last}, 0], sizes = [1, {m}], strides = [1, 1] : {g_vty} to {row1_vty}"
                     );
                     let _ = writeln!(out, "{indent}{glast_c} = vector.shape_cast {glast_1} : {row1_vty} to {m1_vty}");
                     let _ = writeln!(out, "{indent}{eg_c} = {exp_op} {glast_c} : {m1_vty}");
@@ -605,9 +605,9 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             let qb = next_ssa("pk_qbl");
             let kb = next_ssa("pk_kbl");
             let gb = next_ssa("pk_gbl");
-            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} {{offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1]}} : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} {{offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1]}} : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} {{offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1]}} : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
             q_blks.push(qb);
             k_blks.push(kb);
             g_blks.push(gb);
@@ -622,7 +622,7 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
         let dg_q = next_ssa("pk_dgq");
         let eg_q = next_ssa("pk_egq");
         let q_dec = next_ssa("pk_qdc");
-        let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} {{offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}");
+        let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
         let _ = writeln!(out, "{indent}{gp2} = vector.broadcast {gp1} : {row1_dk_vty} to {bd_vty}");
         let _ = writeln!(out, "{indent}{dg_q} = arith.subf {ga}, {gp2} : {bd_vty}");
         let _ = writeln!(out, "{indent}{eg_q} = {exp_op} {dg_q} : {bd_vty}");
@@ -678,9 +678,9 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             let rsum = next_ssa("pk_rs");
             let rsum1 = next_ssa("pk_rs1");
             let ins_r = next_ssa("pk_ir");
-            let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} {{offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}");
+            let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
             let _ = writeln!(out, "{indent}{qr2} = vector.broadcast {qr1} : {row1_dk_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} {{offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}");
+            let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
             let _ = writeln!(out, "{indent}{gr2} = vector.broadcast {gr1} : {row1_dk_vty} to {bd_vty}");
             let _ = writeln!(out, "{indent}{r_const} = arith.constant dense<{r}> : {bd_i32_vty}");
             let _ = writeln!(out, "{indent}{ok} = arith.cmpi {cmp_diag}, {dr2}, {r_const} : {bd_i32_vty}");
@@ -811,9 +811,9 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let qb = next_ssa("pkg_qbl");
             let kb = next_ssa("pkg_kbl");
             let gb = next_ssa("pkg_gbl");
-            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} {{offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1]}} : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} {{offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1]}} : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} {{offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1]}} : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
             q_blks.push(qb);
             k_blks.push(kb);
             g_blks.push(gb);
@@ -828,7 +828,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
         let dg_q = next_ssa("pkg_dgq");
         let eg_q = next_ssa("pkg_egq");
         let q_dec = next_ssa("pkg_qdc");
-        let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} {{offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}");
+        let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
         let _ = writeln!(out, "{indent}{gp2} = vector.broadcast {gp1} : {row1_dk_vty} to {bd_vty}");
         let _ = writeln!(out, "{indent}{dg_q} = arith.subf {ga}, {gp2} : {bd_vty}");
         let _ = writeln!(out, "{indent}{eg_q} = {exp_op} {dg_q} : {bd_vty}");
@@ -846,7 +846,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let dkj_sum = next_ssa("pkg_dkj");
             let _ = writeln!(
                 out,
-                "{indent}{ds_ab} = vector.extract_strided_slice {ds_all} {{offsets = [{}, {}], sizes = [{b}, {b}], strides = [1, 1]}} : {cc_vty} to {bb_vty}",
+                "{indent}{ds_ab} = vector.extract_strided_slice {ds_all} offsets = [{}, {}], sizes = [{b}, {b}], strides = [1, 1] : {cc_vty} to {bb_vty}",
                 a * b,
                 j * b
             );
@@ -882,7 +882,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let s = next_ssa("pkg_daa");
             let _ = writeln!(
                 out,
-                "{indent}{s} = vector.extract_strided_slice {ds_all} {{offsets = [{}, {}], sizes = [{b}, {b}], strides = [1, 1]}} : {cc_vty} to {bb_vty}",
+                "{indent}{s} = vector.extract_strided_slice {ds_all} offsets = [{}, {}], sizes = [{b}, {b}], strides = [1, 1] : {cc_vty} to {bb_vty}",
                 a * b,
                 a * b
             );
@@ -914,12 +914,12 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let dq_ins = next_ssa("pkg_dqi");
             let dk_inc = next_ssa("pkg_dki");
             let dk_sum = next_ssa("pkg_dks");
-            let _ = writeln!(out, "{indent}{dsr1} = vector.extract_strided_slice {ds_aa} {{offsets = [{r}, 0], sizes = [1, {b}], strides = [1, 1]}} : {bb_vty} to {row1_b_vty}");
+            let _ = writeln!(out, "{indent}{dsr1} = vector.extract_strided_slice {ds_aa} offsets = [{r}, 0], sizes = [1, {b}], strides = [1, 1] : {bb_vty} to {row1_b_vty}");
             let _ = writeln!(out, "{indent}{dsr_c} = vector.shape_cast {dsr1} : {row1_b_vty} to {b1_vty}");
             let _ = writeln!(out, "{indent}{dsr_2} = vector.broadcast {dsr_c} : {b1_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} {{offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}");
+            let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
             let _ = writeln!(out, "{indent}{qr2} = vector.broadcast {qr1} : {row1_dk_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} {{offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}");
+            let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
             let _ = writeln!(out, "{indent}{gr2} = vector.broadcast {gr1} : {row1_dk_vty} to {bd_vty}");
             let _ = writeln!(out, "{indent}{r_const} = arith.constant dense<{r}> : {bd_i32_vty}");
             let _ = writeln!(out, "{indent}{ok} = arith.cmpi {cmp_diag}, {dr2}, {r_const} : {bd_i32_vty}");
@@ -931,7 +931,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let _ = writeln!(out, "{indent}{dq_terms} = arith.mulf {w_m}, {ka} : {bd_vty}");
             let _ = writeln!(out, "{indent}{dq_r} = vector.multi_reduction <add>, {dq_terms}, {z_dk} [0] : {bd_vty} to {dk_f32_vty}");
             let _ = writeln!(out, "{indent}{dq_r1} = vector.shape_cast {dq_r} : {dk_f32_vty} to {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{dq_old1} = vector.extract_strided_slice {} {{offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1]}} : {bd_vty} to {row1_dk_vty}", dq_blks[a as usize]);
+            let _ = writeln!(out, "{indent}{dq_old1} = vector.extract_strided_slice {} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}", dq_blks[a as usize]);
             let _ = writeln!(out, "{indent}{dq_new1} = arith.addf {dq_old1}, {dq_r1} : {row1_dk_vty}");
             let _ = writeln!(out, "{indent}{dq_ins} = vector.insert_strided_slice {dq_new1}, {} {{offsets = [{r}, 0], strides = [1, 1]}} : {row1_dk_vty} into {bd_vty}", dq_blks[a as usize]);
             dq_blks[a as usize] = dq_ins;
@@ -1108,7 +1108,7 @@ pub(crate) fn emit_tpu_terminal_grad_accum(
         let new_1 = next_ssa("tg_n1");
         let ins = next_ssa("tg_ins");
         let _ = writeln!(out, "{indent}{t_1} = vector.shape_cast {term_dk} : {dk_vty} to {row1_vty}");
-        let _ = writeln!(out, "{indent}{old_1} = vector.extract_strided_slice {dg_in} {{offsets = [{c_last}, 0], sizes = [1, {dk}], strides = [1, 1]}} : {cd_vty} to {row1_vty}");
+        let _ = writeln!(out, "{indent}{old_1} = vector.extract_strided_slice {dg_in} offsets = [{c_last}, 0], sizes = [1, {dk}], strides = [1, 1] : {cd_vty} to {row1_vty}");
         let _ = writeln!(out, "{indent}{new_1} = arith.addf {old_1}, {t_1} : {row1_vty}");
         let _ = writeln!(out, "{indent}{ins} = vector.insert_strided_slice {new_1}, {dg_in} {{offsets = [{c_last}, 0], strides = [1, 1]}} : {row1_vty} into {cd_vty}");
         ins
@@ -1263,8 +1263,8 @@ pub(crate) fn emit_tpu_qk_norm_rope(
         let r1 = next_ssa("qkr_r1");
         let p0 = next_ssa("qkr_p0");
         let p1 = next_ssa("qkr_p1");
-        let _ = writeln!(out, "{indent}{x0} = vector.extract_strided_slice {y} {{offsets = [0, 0], sizes = [{c}, {half}], strides = [1, 1]}} : {cd_vty} to {ch_vty}");
-        let _ = writeln!(out, "{indent}{x1} = vector.extract_strided_slice {y} {{offsets = [0, {half}], sizes = [{c}, {half}], strides = [1, 1]}} : {cd_vty} to {ch_vty}");
+        let _ = writeln!(out, "{indent}{x0} = vector.extract_strided_slice {y} offsets = [0, 0], sizes = [{c}, {half}], strides = [1, 1] : {cd_vty} to {ch_vty}");
+        let _ = writeln!(out, "{indent}{x1} = vector.extract_strided_slice {y} offsets = [0, {half}], sizes = [{c}, {half}], strides = [1, 1] : {cd_vty} to {ch_vty}");
         let _ = writeln!(out, "{indent}{a0} = arith.mulf {x0}, {cos_f} : {ch_vty}");
         let _ = writeln!(out, "{indent}{b0} = arith.mulf {x1}, {sin_f} : {ch_vty}");
         let _ = writeln!(out, "{indent}{r0} = arith.subf {a0}, {b0} : {ch_vty}");
