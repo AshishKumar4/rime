@@ -521,20 +521,7 @@ pub fn plan_splitk_gemv_hooked(
         },
         GridDimRule::Fixed(splits),
     ];
-    let (params, formal_abi) = ab.finish((threads, 1, grid, 0), false, Vec::new());
-
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family: plan.family,
-        b_kn_swz: None,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
 /// Emits Stage 4 skinny-M / decode Split-K GEMV under explicit [`NvidiaTargetFacts`].
@@ -1604,20 +1591,7 @@ pub fn plan_splitk_gemv_merge_with_facts(
         GridDimRule::EqArgDim { arg: 0, dim: 0 },
         GridDimRule::Fixed(1),
     ];
-    let (params, formal_abi) = ab.finish((threads, 1, grid, 0), false, Vec::new());
-
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family: plan.family,
-        b_kn_swz: None,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
 /// Emits the companion Split-K GEMV reduction kernel under explicit [`NvidiaTargetFacts`].

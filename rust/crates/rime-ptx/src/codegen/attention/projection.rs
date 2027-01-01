@@ -11,7 +11,7 @@ use crate::codegen::tma::tma_atom_loop_registers;
 use crate::codegen::attention::{self as attn, AttentionCodegenSpec, AttentionMask, PlannedAttentionKernel, attention_params, surface::{self, Side}};
 use super::programs::PlannedTiledSchedule;
 use super::bwd::{
-    BwdSkipSmem, bwd_blackwell_f32_regs, bwd_tma_u64_regs, bwd_uses_fast_vis,
+    BwdSkipSmem, LN2_F32_HEX, bwd_blackwell_f32_regs, bwd_tma_u64_regs, bwd_uses_fast_vis,
     dq_causal_l2_band, emit_blackwell_tmem_grad_out, emit_build_tile_vis_mask,
     emit_bwd_col_vis, emit_bwd_dq_q_origin, emit_bwd_kv_grid_and_heads, emit_bwd_tma_params,
     emit_d_row_load, emit_d_rows_base, emit_dq_base, emit_gradient_bases, emit_gradient_row,
@@ -456,7 +456,7 @@ fn emit_hopper_fa3_role_setup(
     emit_output_only_setup(body, spec);
 }
 
-fn emit_dq_query_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, done_lbl: &str) {
+pub(super) fn emit_dq_query_row_stats_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec, done_lbl: &str) {
     let qrow_dq = if spec.packed_heads > 1 {
         body.push("mov.u32 %r_q_row_base, %r_q;".into());
         surface::emit_query_row(body, spec, "0", "%r_local_q")

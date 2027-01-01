@@ -3,9 +3,9 @@
 
 use rime_schedule::ir::{LaunchVariant, ScalarDType};
 use rime_schedule::tile_graph::{
-    RowInputAxis, RowOutputKind, RowPersistentReduceConfig, RowReduceMode, RowReduceProgramConfig,
+    RowInputAxis, RowOutputKind, RowPersistentReduceConfig, RowReduceMode,
     RowReduceStats, TiledProgram, build_tiled_row_persistent_reduce_program,
-    build_tiled_row_program, build_tiled_row_reduce_program,
+    build_tiled_row_program,
 };
 
 use crate::codegen::abi::{
@@ -545,18 +545,6 @@ pub fn plan_mhc_collapsed_norm_hooked(
     plan_mhc_collapsed_norm_with_options(spec, MhcCollapsedOptions::default(), hooks, facts)
 }
 
-fn hook_side_input_axis(index: Index) -> RowInputAxis {
-    if index.rank() <= 1 {
-        if index.row != Axis::Broadcast && index.col == Axis::Broadcast {
-            RowInputAxis::Row1D
-        } else {
-            RowInputAxis::Col1D
-        }
-    } else {
-        RowInputAxis::Elem2D
-    }
-}
-
 fn mhc_collapsed_kernel_name(
     spec: MhcCollapsedNormSpec,
     opts: MhcCollapsedOptions,
@@ -654,7 +642,7 @@ fn build_mhc_collapsed_fwd_tiled_program(
                 .map_err(|_| RowSpecError::InvalidChainConfig)?;
             fp_sides.push((sid, None));
             pre_side_indices.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), hook_side_input_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
         let raw_outs = pre_b
             .inline_program(fp, &[], &fp_sides)
@@ -806,7 +794,7 @@ fn build_mhc_collapsed_fwd_tiled_program(
                 .map_err(|_| RowSpecError::InvalidChainConfig)?;
             ep_sides.push((sid, None));
             post_side_indices.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), hook_side_input_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
         post_b
             .inline_program(ep, &[y_pre], &ep_sides)
@@ -844,35 +832,12 @@ fn build_mhc_collapsed_fwd_tiled_program(
     let smem_bytes = reduce_scratch_bytes + stage_cap_elems * 4;
     let name = mhc_collapsed_kernel_name(spec, opts, hooks, plan.threads_per_block);
 
-    build_tiled_row_reduce_program(RowReduceProgramConfig {
-        name,
-        variant: LaunchVariant::Main,
-        block_threads: plan.threads_per_block,
-        min_cta_per_sm: plan.min_cta_per_sm,
-        row_width_hint: spec.row_width_hint,
-        accurate: spec.accurate,
-        uses_pdl: spec.uses_pdl,
-        reduce: RowReduceMode::RmsNorm { eps_bits: 0 },
-        pre_program: pre_prog.canonical(),
-        pre_side_indices,
-        post_program: post_prog.canonical(),
-        post_side_indices,
-        inputs,
-        output_dtypes: vec![
-            hook_dtype_to_scalar(out_dt),
-            hook_dtype_to_scalar(io_dt),
-            rime_schedule::ir::ScalarDType::F32,
-        ],
-        aux_sources: vec![(false, 1)],
-        stage_cap_elems,
-        smem_bytes,
-        runtime_eps: true,
-        stat_outputs: RowReduceStats::Primary,
-        warp_per_row: false,
-        precomputed_sum_index: None,
-        fp8_scale_output: false,
-    })
-    .map_err(|_| RowSpecError::InvalidChainConfig)
+    crate::codegen::cute::schedule::rows::row_reduction(
+        plan, (name, spec.row_width_hint, spec.accurate, spec.uses_pdl), RowReduceMode::RmsNorm { eps_bits: 0 },
+        [(pre_prog.canonical(), pre_side_indices), (post_prog.canonical(), post_side_indices)],
+        (inputs, vec![hook_dtype_to_scalar(out_dt), hook_dtype_to_scalar(io_dt), rime_schedule::ir::ScalarDType::F32], vec![(false, 1)]),
+        (stage_cap_elems, smem_bytes, false), (true, RowReduceStats::Primary, None, false),
+    )
 }
 
 fn build_mhc_collapsed_bwd_tiled_program(
@@ -963,21 +928,21 @@ fn build_mhc_collapsed_bwd_tiled_program(
     if let Some(fp) = hooks.formed {
         for side in fp.sides() {
             formed_side_args.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), hook_side_input_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
     }
     let mut cot_side_args = Vec::new();
     if let Some((cp, _)) = hooks.cotangent {
         for side in cp.sides() {
             cot_side_args.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), hook_side_input_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
     }
     let mut ep_side_args = Vec::new();
     if let Some(ep) = hooks.epilogue {
         for side in ep.sides() {
             ep_side_args.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), hook_side_input_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
     }
 

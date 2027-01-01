@@ -1075,7 +1075,7 @@ pub(crate) fn blackwell_bwd_paired_keys64_smem(
     let half_stage_bytes = q_row_bytes.checked_add(do_row_bytes)?;
     let stats_bytes = stages.checked_mul(KF_STATS_STAGE_BYTES)?;
     let aux_bytes = if sparse_bits {
-        crate::codegen::cute::schedule::softmax::Pk64SparseAux::required_bytes(
+        crate::codegen::cute::schedule::fragment::SparseIndexRing::required_bytes(
             384, stages, tile_tokens,
         )
     } else {
@@ -5686,7 +5686,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     emit_softcap_constants(&mut body, spec);
     emit_f16_ds_init(&mut body, spec);
     emit_tcgen05_local_row_map(&mut body, spec.block_q, "%r_tid", "%r_warp", "%r_local_q", "%p_active_q", "%r_lane");
-    crate::codegen::cute::schedule::softmax::emit_dq_query_row_stats_load(&mut body, spec, "L_DQ_ROW_LOADED");
+    super::projection::emit_dq_query_row_stats_load(&mut body, spec, "L_DQ_ROW_LOADED");
     emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "DQ");
     surface::emit_row_terms(&mut body, spec, "0");
     if rows {

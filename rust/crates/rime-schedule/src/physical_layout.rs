@@ -201,6 +201,9 @@ fn op_smem_regions(
                 push_unique(&mut writes, SmemRegion::Ring(*rid));
             } else {
                 add_w(*dst);
+                if let Some(second) = att.and_then(TileOpAttachment::second_panel) {
+                    add_w(second);
+                }
             }
         }
         ScheduleOp::Product { lhs, rhs, acc, .. } => {

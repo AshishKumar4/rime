@@ -1056,6 +1056,18 @@ fn emit_step_exponents_warp_scan(
 /// cumulative base-2 log decays (`F32 [B, T, Hv]`, a key dimension's `[B, T, Hv, Dk]`); its results `W [B, T, Hv,
 /// Dk]`, `U [B, T, Hv, Dv]` and each chunk's inverse `T = (I + A)^-1`, its rows the chunk's tokens' (`[B, T, Hv, C]`,
 /// which the backward reads), in the tokens' dtype.
+fn emit_wy_coordinates(body: &mut Vec<String>, spec: ChunkRecurrenceBwdSpec, c: u32) {
+    emit_chunk_tid_prologue(body, spec, c);
+    body.extend([
+        "mov.u32 %r_cidx, %ctaid.x;".into(),
+        "mov.u32 %r_bh, %ctaid.y;".into(),
+        "setp.ge.u32 %p_oob, %r_bh, %r_BH;".into(),
+        "@%p_oob bra L_EXIT;".into(),
+        "setp.ge.u32 %p_oob, %r_cidx, %r_NC;".into(),
+        "@%p_oob bra L_EXIT;".into(),
+    ]);
+}
+
 pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     spec: ChunkRecurrenceBwdSpec,
     facts: NvidiaTargetFacts,
@@ -1089,15 +1101,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
     if matches!(req.decay, DecayKind::PerHead) || (!uses_tma && by_key) {
         emit_load_global_ptr(&mut body, "%rd_g", "p_g");
     }
-    emit_chunk_tid_prologue(&mut body, spec, c);
-    body.extend([
-        "mov.u32 %r_cidx, %ctaid.x;".into(),
-        "mov.u32 %r_bh, %ctaid.y;".into(),
-        "setp.ge.u32 %p_oob, %r_bh, %r_BH;".into(),
-        "@%p_oob bra L_EXIT;".into(),
-        "setp.ge.u32 %p_oob, %r_cidx, %r_NC;".into(),
-        "@%p_oob bra L_EXIT;".into(),
-    ]);
+    emit_wy_coordinates(&mut body, spec, c);
     let g_bytes = if by_key { u64::from(dk) * 4 } else { 4 };
     let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
     let mut columns = vec![("%rd_beta", "%r_h", 4u64), ("%rd_w", "%r_h", dk_b), ("%rd_u", "%r_h", dv_b), ("%rd_a", "%r_h", u64::from(c) * 2)];
@@ -3681,15 +3685,7 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
     if spec.reads {
         emit_load_global_ptr(&mut body, "%rd_dr", "p_dr");
     }
-    emit_chunk_tid_prologue(&mut body, spec, c);
-    body.extend([
-        "mov.u32 %r_cidx, %ctaid.x;".into(),
-        "mov.u32 %r_bh, %ctaid.y;".into(),
-        "setp.ge.u32 %p_oob, %r_bh, %r_BH;".into(),
-        "@%p_oob bra L_EXIT;".into(),
-        "setp.ge.u32 %p_oob, %r_cidx, %r_NC;".into(),
-        "@%p_oob bra L_EXIT;".into(),
-    ]);
+    emit_wy_coordinates(&mut body, spec, c);
     let (dk_b, dv_b) = (u64::from(dk) * 2, u64::from(dv) * 2);
     let mut columns = vec![("%rd_beta", "%r_h", 4u64), ("%rd_dk", "%r_h", dk_b), ("%rd_dv", "%r_h", dv_b), ("%rd_dbeta", "%r_h", 4)];
     if !uses_tma {

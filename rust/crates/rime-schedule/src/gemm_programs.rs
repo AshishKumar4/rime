@@ -247,8 +247,7 @@ fn push_products(
 }
 
 fn dense_b_layout(
-    n: u64,
-    k: u64,
+    [n, k]: [u64; 2],
     local_n: u64,
     tn64: u64,
     tk64: u64,
@@ -787,7 +786,7 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
     };
     let local_n = tn64 / u64::from(cg);
     let local_m = u64::from(local_rows);
-    let (b_gshape, b_tshape, b_names, b_maps) = dense_b_layout(n, k, local_n, tn64, tk64, k_depth, cfg.b_kn, cta_group);
+    let (b_gshape, b_tshape, b_names, b_maps) = dense_b_layout([n, k], local_n, tn64, tk64, k_depth, cfg.b_kn, cta_group);
     let mut tile_maps = dense_tile_maps(cfg.dims, (local_m, tn64, tk64), k_depth, (b_gshape, b_maps));
     let rows = if matches!(cfg.distribution, Distribution::Alternating { .. }) { local_m / 2 } else { local_m };
     let a_bytes = cfg.dtype.byte_size_of(rows * tk64);
@@ -1016,7 +1015,7 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
         ops.push(ScheduleOp::BarrierInit { barrier: 2, role: 0 });
         ops.push(ScheduleOp::BarrierInit { barrier: 3, role: 0 });
     }
-    ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: cta_group, role: 1 });
+    ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group, role: 1 });
     let mut op_attachments = BTreeMap::new();
     let push_cycled_0 = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
         atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
@@ -1054,7 +1053,7 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
                 rhs: 4,
                 acc: 5,
                 mnk: [local_rows, cfg.tile_n, cfg.tile_k],
-                cta_group: cta_group,
+                cta_group,
                 transpose_lhs: false,
                 transpose_rhs: !cfg.b_kn,
             }],
@@ -1084,7 +1083,7 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
     if cta_group == 2 {
         ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: ep_role });
     }
-    ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: cta_group, role: ep_role });
+    ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group, role: ep_role });
 
     finish_gemm_program(
         cfg.name,

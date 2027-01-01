@@ -3,9 +3,9 @@
 
 use rime_schedule::ir::{LaunchVariant, ScalarDType};
 use rime_schedule::tile_graph::{
-    RowInputAxis, RowOutputKind, RowPersistentReduceConfig, RowReduceMode, RowReduceProgramConfig,
+    RowInputAxis, RowOutputKind, RowPersistentReduceConfig, RowReduceMode,
     RowReduceStats, TiledProgram, build_tiled_row_persistent_reduce_program,
-    build_tiled_row_reduce_program,
+
 };
 
 use crate::codegen::certify::EmitError;
@@ -666,16 +666,15 @@ pub fn emit_row_norm_fwd_ptx(spec: RowNormSpec) -> Result<GeneratedKernel, EmitE
     emit_row_norm_fwd_ptx_with_operands(spec, RowNormOperands::default(), facts)
 }
 
-fn norm_hook_side_axis(index: Index) -> RowInputAxis {
-    if index.rank() <= 1 {
-        if index.row != Axis::Broadcast && index.col == Axis::Broadcast {
-            RowInputAxis::Row1D
-        } else {
-            RowInputAxis::Col1D
-        }
-    } else {
-        RowInputAxis::Elem2D
-    }
+fn norm_affine_inputs(
+    inputs: &mut Vec<(ScalarDType, RowInputAxis)>, spec: RowNormSpec, dtype: HookDtype, bias: bool,
+) -> [Option<usize>; 2] {
+    let axis = if spec.weight_period == 1 { RowInputAxis::Col1D } else { RowInputAxis::Elem2D };
+    [spec.has_weight, bias].map(|enabled| enabled.then(|| {
+        let idx = inputs.len();
+        inputs.push((hook_dtype_to_scalar(dtype), axis));
+        idx
+    }))
 }
 
 fn build_row_norm_fwd_tiled_program(
@@ -719,21 +718,7 @@ fn build_row_norm_fwd_tiled_program(
     // `[x, (w), (b), (branch), (inject), (gate), (total), (epilogue_sides...)]`.
     let mut inputs: Vec<(ScalarDType, RowInputAxis)> = Vec::new();
     inputs.push((hook_dtype_to_scalar(io_dt), RowInputAxis::Elem2D));
-    let wb_axis = if spec.weight_period == 1 {
-        RowInputAxis::Col1D
-    } else {
-        RowInputAxis::Elem2D
-    };
-    let w_arg = spec.has_weight.then(|| {
-        let idx = inputs.len();
-        inputs.push((hook_dtype_to_scalar(w_dt), wb_axis));
-        idx
-    });
-    let b_arg = spec.has_bias.then(|| {
-        let idx = inputs.len();
-        inputs.push((hook_dtype_to_scalar(w_dt), wb_axis));
-        idx
-    });
+    let [w_arg, b_arg] = norm_affine_inputs(&mut inputs, spec, w_dt, spec.has_bias);
     let branch_arg = has_stream.then(|| {
         let idx = inputs.len();
         inputs.push((hook_dtype_to_scalar(br_dt), RowInputAxis::Elem2D));
@@ -875,7 +860,7 @@ fn build_row_norm_fwd_tiled_program(
                     let sid = b.declare(side.dtype, side.index)?;
                     ep_sides.push((sid, None));
                     post_side_indices.push(inputs.len());
-                    inputs.push((hook_dtype_to_scalar(side.dtype), norm_hook_side_axis(side.index)));
+                    inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
                 }
                 cur = b.inline_program(ep, &[cur], &ep_sides)?[0];
             }
@@ -898,7 +883,7 @@ fn build_row_norm_fwd_tiled_program(
     let mut output_dtypes: Vec<ScalarDType> = Vec::new();
     if !is_stats_only {
         output_dtypes.push(if is_fp8 {
-            ScalarDType::F8E4M3Fn
+            ScalarDType::F8E4M3
         } else {
             hook_dtype_to_scalar(out_dt)
         });
@@ -949,31 +934,12 @@ fn build_row_norm_fwd_tiled_program(
         RowReduceMode::RmsNorm { eps_bits: 0 }
     };
 
-    build_tiled_row_reduce_program(RowReduceProgramConfig {
-        name: kernel_name,
-        variant: LaunchVariant::Main,
-        block_threads: plan.threads_per_block,
-        min_cta_per_sm: plan.min_cta_per_sm,
-        row_width_hint: spec.row_width_hint,
-        accurate: spec.accurate,
-        uses_pdl: spec.uses_pdl,
-        reduce,
-        pre_program: pre_prog.canonical(),
-        pre_side_indices,
-        post_program,
-        post_side_indices,
-        inputs,
-        output_dtypes,
-        aux_sources,
-        stage_cap_elems,
-        smem_bytes,
-        runtime_eps: true,
-        stat_outputs,
-        warp_per_row,
-        precomputed_sum_index: total_arg,
-        fp8_scale_output: is_fp8,
-    })
-    .map_err(|_| RowSpecError::InvalidChainConfig)
+    crate::codegen::cute::schedule::rows::row_reduction(
+        plan, (kernel_name, spec.row_width_hint, spec.accurate, spec.uses_pdl), reduce,
+        [(pre_prog.canonical(), pre_side_indices), (post_program, post_side_indices)],
+        (inputs, output_dtypes, aux_sources),
+        (stage_cap_elems, smem_bytes, warp_per_row), (true, stat_outputs, total_arg, is_fp8),
+    )
 }
 
 /// Plans a Stage 4 forward row-norm kernel (hardware plan + ISA legality + [`FormalKernelAbi`])
@@ -1140,21 +1106,7 @@ fn build_row_norm_bwd_tiled_program(
         inputs.push((ScalarDType::F32, RowInputAxis::Row1D));
         idx
     });
-    let wb_axis = if spec.weight_period == 1 {
-        RowInputAxis::Col1D
-    } else {
-        RowInputAxis::Elem2D
-    };
-    let w_arg = spec.has_weight.then(|| {
-        let idx = inputs.len();
-        inputs.push((hook_dtype_to_scalar(w_dt), wb_axis));
-        idx
-    });
-    let b_arg = has_ep_bias.then(|| {
-        let idx = inputs.len();
-        inputs.push((hook_dtype_to_scalar(w_dt), wb_axis));
-        idx
-    });
+    let [w_arg, b_arg] = norm_affine_inputs(&mut inputs, spec, w_dt, has_ep_bias);
     let gate_arg = is_gated.then(|| {
         let idx = inputs.len();
         inputs.push((hook_dtype_to_scalar(g_dt), RowInputAxis::Elem2D));
@@ -1174,14 +1126,14 @@ fn build_row_norm_bwd_tiled_program(
     if let Some(ep) = ops.epilogue_hook {
         for side in ep.sides() {
             ep_side_arg_indices.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), norm_hook_side_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
     }
     let mut cot_side_arg_indices = Vec::new();
     if let Some(cot) = ops.cotangent_hook {
         for side in cot.sides() {
             cot_side_arg_indices.push(inputs.len());
-            inputs.push((hook_dtype_to_scalar(side.dtype), norm_hook_side_axis(side.index)));
+            inputs.push((hook_dtype_to_scalar(side.dtype), crate::codegen::cute::schedule::rows::hook_side_input_axis(side.index)));
         }
     }
 

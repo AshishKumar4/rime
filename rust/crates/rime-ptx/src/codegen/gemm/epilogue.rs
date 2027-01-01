@@ -1690,6 +1690,15 @@ pub struct PlannedGemmKernel {
 }
 
 impl PlannedGemmKernel {
+    pub(crate) fn auxiliary(
+        target_sm: TargetSm, isa_plan: LegalizedIsaPlan, plan: GemmLaunchPlan, kernel_name: String,
+        abi: (Vec<PtxParam>, FormalKernelAbi),
+    ) -> Self {
+        let threads_per_block = abi.1.required_block[0];
+        let kernel = Self::for_plan(target_sm, isa_plan, plan, plan.family, None, kernel_name, abi);
+        Self { tmem_columns: 0, threads_per_block, ..kernel }
+    }
+
     pub(crate) fn for_plan(
         target_sm: TargetSm,
         isa_plan: LegalizedIsaPlan,
@@ -4739,11 +4748,7 @@ pub(crate) fn emit_hopper_step_scale_promote(
             format!("setp.lt.u32 %p_col_ok, {col_reg}, {col_lim};"),
             format!("@!%p_col_ok bra {lbl};"),
         ]);
-        let col = if matches!(mode, StepPromoteMode::Tgmm) {
-            col_reg
-        } else {
-            emit_step_scale_column(body, col_reg, tiled)
-        };
+        let col = emit_step_scale_column(body, col_reg, tiled && !matches!(mode, StepPromoteMode::Tgmm));
         if let Some(sfb_k) = sfb_row_base {
             body.extend([
                 format!("mul.wide.u32 %rd_ep_off, {col}, 4;"),
@@ -5379,6 +5384,12 @@ pub(crate) fn emit_fragment_gated_prepass(
     }
 }
 
+pub(crate) fn keep_fragment_value(body: &mut Vec<String>, out: &str, reg: &str, _: &str, _: &str, _: &str) {
+    if out != reg {
+        body.push(format!("mov.f32 {reg}, {out};"));
+    }
+}
+
 /// Shared 4-element `(r0, r0+1, r1, r1+1)` register-fragment epilogue loop across Hopper WGMMA
 /// Table 139 and `mma.sync` `m16n8` (Dense, GMM, and TGMM). Calls `finish_elem(body, &out, reg,
 /// rreg, sreg, &tag)` inside each valid element guard (`mov.f32 reg, out` for SMEM/TMA staging or
@@ -5386,12 +5397,8 @@ pub(crate) fn emit_fragment_gated_prepass(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_fragment_elem_quad<F>(
     body: &mut Vec<String>,
-    req: GemmPlanRequest,
-    scales: GemmEpilogueScales,
-    round_pre_act: bool,
-    hooked: Option<&Hooked<'_>>,
-    is_gated: bool,
-    gated_prepass_done: bool,
+    (req, scales, round_pre_act, hooked): (GemmPlanRequest, GemmEpilogueScales, bool, Option<&Hooked<'_>>),
+    (is_gated, gated_prepass_done): (bool, bool),
     (br, up_delta, g_col_base): (u32, u32, u32),
     (s0, s1, cbase_reg, col_lim_reg, rows_reg, cols_reg, group_reg): (
         &str,

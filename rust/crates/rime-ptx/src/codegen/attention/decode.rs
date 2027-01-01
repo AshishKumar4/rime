@@ -263,6 +263,18 @@ pub fn emit_flash_decode_direct_ptx_with_options(
 
 /// Shared emission-free planner for both `DecodeSplitKv` (`is_direct = false`) and
 /// `DecodeDirect` (`is_direct = true`).
+fn decode_request(
+    target_sm: TargetSm, io_dtype: ReductionIoDType, threads: u32,
+    stages: u32, smem_bytes: u32, tmem_columns: u32, uses_pdl: bool,
+) -> IsaRequest {
+    IsaRequest {
+        target_sm, mma_dtype: io_dtype.to_mma_dtype(), tile_m: 16, tile_n: 8, tile_k: 16,
+        stages, smem_bytes, tmem_columns, threads_per_block: threads, cluster_ctas: 1,
+        allow_nonportable_cluster: false, uses_tma: false, uses_mma: false, uses_cta_group_2: false,
+        uses_clc: false, uses_pdl,
+    }
+}
+
 fn plan_flash_decode_core(
     spec: FlashDecodeSpec,
     opts: FlashDecodeOptions,
@@ -424,24 +436,7 @@ fn plan_flash_decode_core(
         Vec::new(),
     );
 
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: plan.stages,
-        smem_bytes: plan.smem_bytes,
-        tmem_columns: plan.tmem_columns,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: req.uses_pdl,
-    };
+    let legalize_req = decode_request(spec.target_sm, spec.io_dtype, threads, plan.stages, plan.smem_bytes, plan.tmem_columns, req.uses_pdl);
     let isa_plan = legalize_attention_request(legalize_req, facts)?;
     Ok(PlannedAttentionKernel {
         target_sm: spec.target_sm,
@@ -1992,24 +1987,7 @@ pub fn plan_decode_merge_with_facts(
         false,
         Vec::new(),
     );
-    let legalize_req = IsaRequest {
-        target_sm: spec.target_sm,
-        mma_dtype: spec.io_dtype.to_mma_dtype(),
-        tile_m: 16,
-        tile_n: 8,
-        tile_k: 16,
-        stages: 1,
-        smem_bytes,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        cluster_ctas: 1,
-        allow_nonportable_cluster: false,
-        uses_tma: false,
-        uses_mma: false,
-        uses_cta_group_2: false,
-        uses_clc: false,
-        uses_pdl: spec.uses_pdl,
-    };
+    let legalize_req = decode_request(spec.target_sm, spec.io_dtype, threads, 1, smem_bytes, 0, spec.uses_pdl);
     let isa_plan = legalize_attention_request(legalize_req, facts)?;
     let launch_plan = AttentionLaunchPlan {
         family: facts.family,

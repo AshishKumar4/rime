@@ -2962,12 +2962,43 @@ mod tests {
             .collect()
     }
 
-    #[test]
-    fn a_hopper_tile_of_128_rows_asked_for_is_one_tile_both_warpgroups_multiply_behavioral_ptx_eval() {
+    fn check_dense_kn(kernel: &GeneratedKernel, m: usize, n: usize, k: usize) {
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
+            bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
         };
         use crate::codegen::tma::BufferDType;
+        let draw = |count: usize, salt: usize| -> Vec<f32> {
+            (0..count)
+                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
+                .collect()
+        };
+        let (a, b) = (draw(m * k, 1), draw(k * n, 2));
+        let (mu, nu, ku) = (m as u64, n as u64, k as u64);
+        let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, ku, nu)];
+        let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
+            .unwrap_or_else(|error| panic!("{error:?}"))
+            .grid();
+        let params = bind_dense_gemm_params(kernel, m, n, k, n, true, 4);
+        let res = run_ptx_grid(
+            &kernel.ptx_text,
+            [grid[0], grid[1]],
+            kernel.threads_per_block,
+            kernel.smem_bytes,
+            &params,
+            vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+        );
+        let out = read_f32s(&res.buffers[2]);
+        for r in 0..m {
+            for c in 0..n {
+                let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[i * n + c])).sum();
+                let got = f64::from(out[r * n + c]);
+                assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hopper_tile_of_128_rows_asked_for_is_one_tile_both_warpgroups_multiply_behavioral_ptx_eval() {
 
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         facts.multiprocessors = 2;
@@ -2995,34 +3026,7 @@ mod tests {
             round_pre_act: false,
         };
         let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
-        let draw = |count: usize, salt: usize| -> Vec<f32> {
-            (0..count)
-                .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
-                .collect()
-        };
-        let (a, b) = (draw(m * k, 1), draw(k * n, 2));
-        let (mu, nu, ku) = (m as u64, n as u64, k as u64);
-        let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, ku, nu)];
-        let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
-            .unwrap_or_else(|error| panic!("{error:?}"))
-            .grid();
-        let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
-        let res = run_ptx_grid(
-            &kernel.ptx_text,
-            [grid[0], grid[1]],
-            kernel.threads_per_block,
-            kernel.smem_bytes,
-            &params,
-            vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
-        );
-        let out = read_f32s(&res.buffers[2]);
-        for r in 0..m {
-            for c in 0..n {
-                let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[i * n + c])).sum();
-                let got = f64::from(out[r * n + c]);
-                assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "({r}, {c}): {got} != {want}");
-            }
-        }
+        check_dense_kn(&kernel, m, n, k);
     }
 
     #[test]
@@ -3032,10 +3036,6 @@ mod tests {
         // ring of three slots and seven steps (the last part of one), across tiles a CTA takes in turn: ping-pong tiles
         // of 64 rows (its own tile), and tiles of 128 both consumer warpgroups multiply (asked for), on B N-minor.
         // Every product is exact past the tails of M, N and K.
-        use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
-        };
-        use crate::codegen::tma::BufferDType;
 
         let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         facts.multiprocessors = 2;
@@ -3065,34 +3065,7 @@ mod tests {
                 round_pre_act: false,
             };
             let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
-            let draw = |count: usize, salt: usize| -> Vec<f32> {
-                (0..count)
-                    .map(|i| bf16_to_f32(f32_to_bf16((((i * (2 * salt + 1) + salt) % 13) as f32 - 6.0) * 0.125)))
-                    .collect()
-            };
-            let (a, b) = (draw(m * k, 1), draw(k * n, 2));
-            let (mu, nu, ku) = (m as u64, n as u64, k as u64);
-            let args = [buf2(BufferDType::Bf16, mu, ku), buf2(BufferDType::Bf16, ku, nu)];
-            let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
-                .unwrap_or_else(|error| panic!("{error:?}"))
-                .grid();
-            let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
-            let res = run_ptx_grid(
-                &kernel.ptx_text,
-                [grid[0], grid[1]],
-                kernel.threads_per_block,
-                kernel.smem_bytes,
-                &params,
-                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
-            );
-            let out = read_f32s(&res.buffers[2]);
-            for r in 0..m {
-                for c in 0..n {
-                    let want: f64 = (0..k).map(|i| f64::from(a[r * k + i]) * f64::from(b[i * n + c])).sum();
-                    let got = f64::from(out[r * n + c]);
-                    assert!((got - want).abs() <= 1e-4 * want.abs().max(1.0), "{asked} ({r}, {c}): {got} != {want}");
-                }
-            }
+            check_dense_kn(&kernel, m, n, k);
         }
     }
 
@@ -10204,7 +10177,6 @@ mod tests {
                 .unwrap()
                 .grid();
             let params = bind_dense_gemm_params(&kernel, m, n, k, n, b_kn, out_eb);
-                .collect();
             let res = run_ptx_grid(
                 &kernel.ptx_text,
                 [grid[0], grid[1]],
@@ -12527,7 +12499,7 @@ mod tests {
         sample_cols: &[usize],
     ) {
         use crate::codegen::machine::launch::{
-            ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
+            bf16_bytes, bf16_to_f32, f32_to_bf16, read_bf16s, read_f32s, run_ptx_grid,
         };
 
         let draw = |rows: usize, cols: usize, salt: usize| -> Vec<f32> {
@@ -13016,41 +12988,25 @@ mod tests {
             &emit_stage4_gemm_ptx_with_facts(dense_spec, facts).unwrap(),
         );
 
-        let gmm_spec = GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
+        let gmm_spec = test_grouped_spec(sm, GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
                 groups: 4,
                 ..dense_spec.req
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+            });
         assert_planned_gemm_matches_emitted(
             "grouped_gmm",
             &plan_grouped_gmm_with_facts(gmm_spec, facts).unwrap(),
             &emit_grouped_gmm_ptx_with_facts(gmm_spec, facts).unwrap(),
         );
 
-        let tgmm_spec = GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
+        let tgmm_spec = test_grouped_spec(sm, GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 output_dtype: GemmOutputDType::F32,
                 epilogue: GemmEpilogue::Plain,
                 groups: 4,
                 requested_splits: 2,
                 ..dense_spec.req
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+            });
         assert_planned_gemm_matches_emitted(
             "grouped_tgmm",
             &plan_grouped_tgmm_with_facts(tgmm_spec, facts).unwrap(),
@@ -13937,7 +13893,7 @@ mod tests {
                 .map(|r| if r == 5 { -1 } else if r == 129 { gm_src as i32 + 3 } else { ((r * 13 + 7) % gm_src) as i32 })
                 .collect();
             let a_param = if expect_g4 {
-                ("tmap_a", tma2d(0, gm_src, gk, &g4_gmm_k.formal_abi.tma_expectations[0]))
+                ("tmap_a", tma_in_bound(&g4_gmm_k, 0, 0, gm_src as u32, gk as u32, 2))
             } else {
                 ("p_a", ParamVal::Buf(0))
             };
@@ -14597,8 +14553,8 @@ mod tests {
             Stage4GemmSpec, emit_stage4_gemm_ptx_hooked, plan_stage4_gemm_hooked,
         };
         use crate::codegen::gemm::plan::{
-            GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest,
-            GemmScaleMode,
+            GemmKernelKind, GemmOutputDType, GemmPlanRequest,
+
         };
         let sm80 = NvidiaTargetFacts::for_sm(TargetSm::Sm80).unwrap();
         let (packing, prog) = nvfp4_natural(false);
@@ -19296,9 +19252,7 @@ mod tests {
 
         // 1. CM02 ranking: 128-group native NVFP4 decode shapes select 3D-TMA 256-thread W-as-A
         //    skinny tiles (`tile_m < 128`) and deep rings on single-wave `M=8` batches.
-        let bs_bare = GroupedGemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: GemmPlanRequest {
+        let bs_bare = test_grouped_spec(TargetSm::Sm103a, GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
                 dtype: MmaDType::NvFp4,
                 scale_mode: GemmScaleMode::BlockScaledNvFp4,
@@ -19310,13 +19264,7 @@ mod tests {
                 uses_pdl: false,
                 requested_splits: 1,
                 ..base_stage4_req()
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+            });
         let bare_plan = plan_grouped_gmm_with_facts(bs_bare, b300_full)
             .unwrap()
             .launch_plan
@@ -20007,9 +19955,7 @@ mod tests {
         let x: Vec<f32> = (0..m_tok * k_dim)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 5 + 1) % 11) as f32 - 5.0) * 0.0625)))
             .collect();
-        let spec = GroupedGemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: GemmPlanRequest {
+        let spec = test_grouped_spec(TargetSm::Sm103a, GemmPlanRequest {
                 kind: GemmKernelKind::GroupedTgmm,
                 dtype: MmaDType::Bf16,
                 output_dtype: GemmOutputDType::F32,
@@ -20024,13 +19970,7 @@ mod tests {
                 requested_stages: 2,
                 requested_splits: 1,
                 ..base_stage4_req()
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+            });
         let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).unwrap();
         assert_eq!(kern.formal_abi.required_cluster, [2, 1, 1]);
         {
@@ -22763,9 +22703,7 @@ mod tests {
         //    scratch reuse (`slice[0..32]`) never clobbers the peer in-flight TMEM bank.
         let (gm, gn, gk, gg) = (132usize, 256usize, 64usize, 2usize);
         let g_bounds = [0i32, 67, 132];
-        let gmm_spec = GroupedGemmSpec {
-            target_sm: TargetSm::Sm103a,
-            req: GemmPlanRequest {
+        let gmm_spec = test_grouped_spec(TargetSm::Sm103a, GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
                 output_dtype: GemmOutputDType::F32,
                 m: gm as u32,
@@ -22774,13 +22712,7 @@ mod tests {
                 groups: gg as u32,
                 accumulate: true,
                 ..base_req
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+            });
         let gmm_k = emit_grouped_gmm_ptx_called(gmm_spec, b300, GroupedCall::default()).unwrap();
         let gmm_stmts = gmm_k.module.kernels[0].body.stmts().unwrap();
         assert!(
@@ -22955,9 +22887,7 @@ mod tests {
         b.output(y, HookDtype::Bf16).unwrap();
         let scale_a = b.finish().unwrap();
 
-        let make_spec = |sm: TargetSm, gather_mode: GemmGatherMode, m_out: u32, n: u32, k: u32| GroupedGemmSpec {
-            target_sm: sm,
-            req: GemmPlanRequest {
+        let make_spec = |sm: TargetSm, gather_mode: GemmGatherMode, m_out: u32, n: u32, k: u32| test_grouped_spec(sm, GemmPlanRequest {
                 kind: GemmKernelKind::GroupedGmm,
                 gather_mode,
                 m: m_out,
@@ -22966,13 +22896,7 @@ mod tests {
                 groups: 2,
                 uses_pdl: false,
                 ..base_stage4_req()
-            },
-            b_kn: false,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
+            });
 
         let sm103_1 = NvidiaTargetFacts {
             multiprocessors: 1,
@@ -23139,9 +23063,7 @@ mod tests {
         let sm = TargetSm::Sm103a;
         let facts = NvidiaTargetFacts::for_sm(sm).unwrap();
         let mk_kp_spec = |dtype: MmaDType, m: u32, n: u32, k: u32, groups: u32, tile_k: u32| {
-            GroupedGemmSpec {
-                target_sm: sm,
-                req: GemmPlanRequest {
+            test_grouped_spec(sm, GemmPlanRequest {
                     kind: GemmKernelKind::GroupedGmm,
                     dtype,
                     output_dtype: GemmOutputDType::F32,
@@ -23157,13 +23079,7 @@ mod tests {
                     requested_stages: 2,
                     requested_splits: 1,
                     ..base_stage4_req()
-                },
-                b_kn: false,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            }
+                })
         };
         let (m, n, k_half, g) = (160u32, 128u32, 128u32, 4u32);
         let bank_g = 6u32;

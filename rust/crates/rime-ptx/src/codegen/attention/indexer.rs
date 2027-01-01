@@ -1912,21 +1912,6 @@ fn emit_ws_indexer_mma_loop(
             emit_ws_q_empty(body, lay, q_refills, "%r_h", lay.head_iters, &format!("L_{pfx}_Q_KEPT"), false);
             after_head(body);
         }
-        if lay.head_iters > 1 {
-            body.push("add.u32 %r_h, %r_h, 1;".into());
-            emit_stage_flip(body);
-            if is_blackwell {
-                body.extend([
-                    "xor.b32 %r_sb, %r_sb, 1;".into(),
-                    "setp.eq.u32 %p_pf, %r_sb, 0;".into(),
-                    "@%p_pf xor.b32 %r_spar, %r_spar, 1;".into(),
-                ]);
-            }
-            body.extend([
-                format!("setp.lt.u32 %p_loop, %r_h, {};", lay.head_iters),
-                format!("@%p_loop bra L_{pfx}_H;"),
-            ]);
-        }
     } else {
         body.extend(["mov.u32 %r_step, 0;".into(), format!("L_{pfx}_H:")]);
         before_head(body);
@@ -1961,20 +1946,23 @@ fn emit_ws_indexer_mma_loop(
             format!("@%p_loop bra L_{pfx}_D;"),
         ]);
         after_head(body);
-        if lay.head_iters > 1 {
-            body.push("add.u32 %r_h, %r_h, 1;".into());
-            if is_blackwell {
-                body.extend([
-                    "xor.b32 %r_sb, %r_sb, 1;".into(),
-                    "setp.eq.u32 %p_pf, %r_sb, 0;".into(),
-                    "@%p_pf xor.b32 %r_spar, %r_spar, 1;".into(),
-                ]);
-            }
+    }
+    if lay.head_iters > 1 {
+        body.push("add.u32 %r_h, %r_h, 1;".into());
+        if lay.k_resident {
+            emit_stage_flip(body);
+        }
+        if is_blackwell {
             body.extend([
-                format!("setp.lt.u32 %p_loop, %r_h, {};", lay.head_iters),
-                format!("@%p_loop bra L_{pfx}_H;"),
+                "xor.b32 %r_sb, %r_sb, 1;".into(),
+                "setp.eq.u32 %p_pf, %r_sb, 0;".into(),
+                "@%p_pf xor.b32 %r_spar, %r_spar, 1;".into(),
             ]);
         }
+        body.extend([
+            format!("setp.lt.u32 %p_loop, %r_h, {};", lay.head_iters),
+            format!("@%p_loop bra L_{pfx}_H;"),
+        ]);
     }
 }
 

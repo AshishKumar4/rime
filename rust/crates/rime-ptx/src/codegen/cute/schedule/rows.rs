@@ -20,19 +20,19 @@ use rime_schedule::tile_graph::{
 use rime_schedule::verify::VerifiedReport;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule,
+    DimConstraint, GridDimRule, ScalarParamRule,
     dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::hooks::emit::{
     Run, Site, col_vector_entries, defect, emit_load_col_entry_vec_aligned, emit_side_addr,
-    emit_where_preloaded_entries, held_over, held_over_with_invariant_lanes,
+    emit_where_preloaded_entries, held_over_with_invariant_lanes,
 };
 use crate::codegen::hooks::{
     Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Side, buffer_dtype, operands,
-    side_spec, side_specs,
+    side_spec,
 };
-use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
+use crate::codegen::ir::{GeneratedKernel, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
@@ -44,9 +44,9 @@ use crate::codegen::rows::hooked::{
 };
 use crate::codegen::rows::plan::{ROW_CONTROL_REGISTERS, RowSpecError};
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_batch,
+    PlannedRowKernel, ReduceOp, emit_block_reduce_f32, emit_block_reduce_f32_batch,
     emit_or_aligned_ptr, emit_warp_prefix_reduce_f32, emit_warp_reduce_f32,
-    finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi, plan_row_kernel,
+    finalize_planned_row_kernel, io_to_buffer_dtype, emit_row_exit, plan_row_kernel,
 };
 use crate::codegen::rows::row_map::{
     RowMapOut, row_map_price_opts, row_map_smem_bytes, row_map_vec_width_and_regs,
@@ -101,6 +101,19 @@ const fn scalar_to_io_dtype(dt: ScalarDType) -> Result<ReductionIoDType, RowSpec
 }
 
 /// Converts a `RowMapOut` descriptor to its device-agnostic `RowOutputKind`.
+pub(crate) fn hook_side_input_axis(index: Index) -> rime_schedule::tile_graph::RowInputAxis {
+    use rime_schedule::tile_graph::RowInputAxis;
+    if index.rank() <= 1 {
+        if index.row != Axis::Broadcast && index.col == Axis::Broadcast {
+            RowInputAxis::Row1D
+        } else {
+            RowInputAxis::Col1D
+        }
+    } else {
+        RowInputAxis::Elem2D
+    }
+}
+
 pub(crate) const fn row_map_out_to_kind(out: RowMapOut) -> RowOutputKind {
     match out {
         RowMapOut::Row(_) => RowOutputKind::Row,
@@ -221,27 +234,61 @@ fn extent_scalar_rule(ext: Extent) -> ScalarParamRule {
     }
 }
 
-fn append_row_shape_params(
-    params: &mut Vec<PtxParam>,
-    param_roles: &mut Vec<FormalParamRole>,
-    scalar_rules: &mut Vec<ScalarParamRule>,
-    rows_ext: Extent,
-    cols_ext: Extent,
-) -> GridDimRule {
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([extent_scalar_rule(rows_ext), extent_scalar_rule(cols_ext)]);
-    if rows_ext.div == 1 {
-        GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
-    } else {
-        GridDimRule::CeilDivArgDim {
-            arg: rows_ext.arg,
-            dim: rows_ext.dim,
-            div: u32::from(rows_ext.div),
-            mul: 1,
+fn checked_output(
+    prog: &TiledProgram,
+    out_vid: rime_schedule::ir::BufferId,
+    kind: RowOutputKind,
+    offset: usize,
+    program: &Program,
+    single: Option<&Program>,
+) -> Result<(usize, Dtype), RowSpecError> {
+    let count = match kind {
+        RowOutputKind::Row | RowOutputKind::RowSumScalar | RowOutputKind::ColPartial { .. } => 1,
+        RowOutputKind::Parted { parts } => usize::from(parts),
+        RowOutputKind::RowSums { count } => usize::from(count),
+    };
+    let dt = program.outputs().get(offset).ok_or(RowSpecError::InvalidChainConfig)?.dtype;
+    for p in std::iter::once(program).chain(single) {
+        let slice = p.outputs().get(offset..offset + count).ok_or(RowSpecError::InvalidChainConfig)?;
+        if slice.is_empty() || slice.iter().any(|o| o.dtype != dt) {
+            return Err(RowSpecError::InvalidChainConfig);
         }
     }
+    let view = prog.schedule.views.iter().find(|v| v.id == out_vid).ok_or(RowSpecError::InvalidChainConfig)?;
+    if view.space != rime_schedule::ir::MemorySpace::Gmem || !view.is_output || view.dtype != hook_dtype_to_scalar(dt) {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    Ok((count, dt))
+}
+
+fn map_row_sides(
+    inputs: &[rime_schedule::ir::BufferId],
+    views: &[&rime_schedule::ir::TensorView],
+    bound: &mut [Option<Side>],
+    ids: &[rime_schedule::ir::BufferId],
+    program: &Program,
+    allow_parts: bool,
+) -> Result<Vec<usize>, RowSpecError> {
+    ids.iter().zip(program.sides()).map(|(&id, &side)| {
+        let idx = inputs.iter().position(|&v| v == id).ok_or(RowSpecError::InvalidChainConfig)?;
+        let view = views[idx];
+        let valid = match view.shape.len() {
+            1 => match view.dim_names.first().map(String::as_str) {
+                Some("c") => side.index.row == Axis::Broadcast && side.index.col != Axis::Broadcast,
+                Some("r") => side.index.row != Axis::Broadcast && side.index.col == Axis::Broadcast,
+                _ => side.index.rank() <= 1,
+            },
+            2 => side.index.rank() == 2 && !matches!(side.index.col, Axis::Part { .. }),
+            _ => false,
+        };
+        if view.dtype != hook_dtype_to_scalar(side.dtype) || (!allow_parts && !valid)
+            || bound[idx].is_some_and(|prev| prev != side)
+        {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        bound[idx] = Some(side);
+        Ok(idx)
+    }).collect()
 }
 
 fn decode_row_program(
@@ -287,31 +334,7 @@ fn decode_row_program(
         if !seen_views.insert(out_vid) {
             return Err(RowSpecError::InvalidChainConfig);
         }
-        let count = match kind {
-            RowOutputKind::Row | RowOutputKind::RowSumScalar => 1usize,
-            RowOutputKind::Parted { parts } => usize::from(parts),
-            RowOutputKind::RowSums { count } => usize::from(count),
-            RowOutputKind::ColPartial { .. } => return Err(RowSpecError::InvalidChainConfig),
-        };
-        if count == 0 {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
-        let Some(slice) = hooks_prog.outputs().get(offset..offset + count) else {
-            return Err(RowSpecError::InvalidChainConfig);
-        };
-        let dt = slice[0].dtype;
-        if slice.iter().any(|o| o.dtype != dt) {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
-        let Some(view) = prog.schedule.views.iter().find(|v| v.id == out_vid) else {
-            return Err(RowSpecError::InvalidChainConfig);
-        };
-        if view.space != rime_schedule::ir::MemorySpace::Gmem
-            || !view.is_output
-            || view.dtype != hook_dtype_to_scalar(dt)
-        {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
+        let (count, dt) = checked_output(prog, out_vid, kind, offset, &hooks_prog, None)?;
         match kind {
             RowOutputKind::Row => outputs.push(RowMapOut::Row(dt)),
             RowOutputKind::Parted { parts } => outputs.push(RowMapOut::Parted { parts, dtype: dt }),
@@ -397,135 +420,132 @@ fn side_slice_anchors(sides: &[Side]) -> Result<(RowAnchor, RowAnchor), RowSpecE
     Ok((row_anchor, col_anchor))
 }
 
-fn row_program_anchors(program: &Program) -> Result<(RowAnchor, RowAnchor), RowSpecError> {
-    side_slice_anchors(program.sides())
+/// Hook lanes, launch geometry and ABI order of a multi-pass row reduction.
+type RowInputs = Vec<(rime_schedule::ir::ScalarDType, rime_schedule::tile_graph::RowInputAxis)>;
+
+pub(crate) fn row_reduction(
+    plan: crate::codegen::rows::plan::RowLaunchPlan,
+    (name, row_width_hint, accurate, uses_pdl): (String, u32, bool, bool),
+    reduce: RowReduceMode,
+    [(pre_program, pre_side_indices), (post_program, post_side_indices)]: [(String, Vec<usize>); 2],
+    (inputs, output_dtypes, aux_sources): (RowInputs, Vec<rime_schedule::ir::ScalarDType>, Vec<(bool, u16)>),
+    (stage_cap_elems, smem_bytes, warp_per_row): (u32, u32, bool),
+    (runtime_eps, stat_outputs, precomputed_sum_index, fp8_scale_output): (bool, RowReduceStats, Option<usize>, bool),
+) -> Result<TiledProgram, RowSpecError> {
+    use rime_schedule::tile_graph::{RowReduceProgramConfig, build_tiled_row_reduce_program};
+    build_tiled_row_reduce_program(RowReduceProgramConfig {
+        name, variant: rime_schedule::ir::LaunchVariant::Main, block_threads: plan.threads_per_block,
+        min_cta_per_sm: plan.min_cta_per_sm, row_width_hint, accurate, uses_pdl,
+        reduce, pre_program, pre_side_indices, post_program, post_side_indices,
+        inputs, output_dtypes, aux_sources, stage_cap_elems, smem_bytes, runtime_eps,
+        stat_outputs, warp_per_row, precomputed_sum_index, fp8_scale_output,
+    }).map_err(|_| RowSpecError::InvalidChainConfig)
+}
+
+struct RowLaunch {
+    threads: u32,
+    min_cta: u32,
+    dtype: ReductionIoDType,
+    uses_pdl: bool,
+    smem: u32,
+    rows_per_block: u32,
+    eps: bool,
+    alias_rows: bool,
+}
+
+impl RowLaunch {
+    fn plan(
+        self,
+        sides: &[Side],
+        outputs: impl Iterator<Item = (RowOutputKind, crate::codegen::tma::BufferDType)>,
+        facts: NvidiaTargetFacts,
+    ) -> Result<PlannedRowKernel, RowSpecError> {
+        let (ra, ca) = side_slice_anchors(sides)?;
+        let extent = |(idx, dim, div): RowAnchor| {
+            u8::try_from(idx).map(|arg| Extent::divided(arg, dim, div)).map_err(|_| RowSpecError::InvalidChainConfig)
+        };
+        let (rows, cols) = (extent(ra)?, extent(ca)?);
+        let any = DimConstraint::AnyPos;
+        let mut abi = super::builder::KernelAbiBuilder::default();
+        for (i, side) in sides.iter().enumerate() {
+            let mut spec = side_spec(side, rows, cols, any).ok_or(RowSpecError::InvalidChainConfig)?;
+            for (idx, dim, div) in [ra, ca] {
+                if idx == i {
+                    spec.dims[usize::from(dim)] = if div == 1 { any } else { DimConstraint::MultipleOf(div.into()) };
+                }
+            }
+            abi.push_device_arg(format!("p_hook_s{i}"), spec);
+        }
+        let mut partial = None;
+        for (i, (kind, dtype)) in outputs.enumerate() {
+            let idx = u8::try_from(i).map_err(|_| RowSpecError::InvalidChainConfig)?;
+            let (mut r, mut c) = (rows.whole(), Some(cols.whole()));
+            let mut parts = None;
+            match kind {
+                RowOutputKind::Row => parts = Some(1),
+                RowOutputKind::Parted { parts: n } => {
+                    parts = Some(n);
+                    c = Some(cols.parts(n).ok_or(RowSpecError::InvalidChainConfig)?);
+                }
+                RowOutputKind::RowSums { count } => c = Some(DimConstraint::Fixed(count.into())),
+                RowOutputKind::RowSumScalar => c = None,
+                RowOutputKind::ColPartial { period } => {
+                    r = match partial {
+                        Some(ret) => DimConstraint::EqRetDim { ret, dim: 0 },
+                        None => {
+                            partial = Some(idx);
+                            if period == 1 { any } else { DimConstraint::MultipleOf(period) }
+                        }
+                    };
+                }
+            }
+            let mask = dtype_bit(dtype);
+            let buf = match c {
+                Some(c) => super::builder::buf_spec_2d(mask, r, c),
+                None => super::builder::buf_spec_1d(mask, r),
+            };
+            abi.push_ret(format!("p_hook_o{i}"), buf);
+            if self.alias_rows && let Some(parts) = parts {
+                for (arg, side) in sides.iter().enumerate() {
+                    let same = match (parts, side.index.col) {
+                        (1, Axis::Block(1)) => true,
+                        (n, Axis::Part { count, .. } | Axis::Parts(count)) => n > 1 && count == n,
+                        _ => false,
+                    };
+                    if side.index.row == Axis::Block(1) && same && buffer_dtype(side.dtype) == dtype {
+                        abi.alias(arg as u8, idx, false);
+                    }
+                }
+            }
+        }
+        abi.push_scalar_u32("p_rows", extent_scalar_rule(rows));
+        abi.push_scalar_u32("p_cols", extent_scalar_rule(cols));
+        if self.eps {
+            abi.push_scalar_f32("p_eps", ScalarParamRule::Any);
+        }
+        check_param_budget(abi.params.len())?;
+        let div = u32::from(rows.div) * self.rows_per_block;
+        let x = match partial {
+            Some(ret) => GridDimRule::EqRetDim { ret, dim: 0 },
+            None if div == 1 => GridDimRule::EqArgDim { arg: rows.arg, dim: rows.dim },
+            None => GridDimRule::CeilDivArgDim { arg: rows.arg, dim: rows.dim, div, mul: 1 },
+        };
+        let (params, formal_abi) = abi.build_abi(self.threads, [x, GridDimRule::Fixed(1), GridDimRule::Fixed(1)], self.smem);
+        plan_row_kernel(facts.target_sm, self.dtype, self.threads, self.min_cta, self.uses_pdl, facts, params, formal_abi)
+    }
 }
 
 fn plan_decoded_row_program(
     dec: &DecodedRowProgram,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    let program = &dec.hooks_prog;
-    let ((r_idx, r_dim, r_div), (c_idx, c_dim, c_div)) = row_program_anchors(program)?;
-    let r_arg = u8::try_from(r_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let c_arg = u8::try_from(c_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let rows_ext = Extent::divided(r_arg, r_dim, r_div);
-    let cols_ext = Extent::divided(c_arg, c_dim, c_div);
-
-    let mut side_specs = side_specs(program, rows_ext, cols_ext, DimConstraint::AnyPos)
-        .ok_or(RowSpecError::InvalidChainConfig)?;
-    side_specs[r_idx].dims[usize::from(r_dim)] = if r_div == 1 {
-        DimConstraint::AnyPos
-    } else {
-        DimConstraint::MultipleOf(u32::from(r_div))
+    let launch = RowLaunch {
+        threads: dec.threads, min_cta: dec.min_cta_per_sm, dtype: row_program_legalize_dtype(&dec.hooks_prog),
+        uses_pdl: dec.uses_pdl, smem: row_map_smem_bytes(dec.total_rowsums, dec.warps, facts.max_smem_bytes)?,
+        rows_per_block: 1, eps: false, alias_rows: true,
     };
-    side_specs[c_idx].dims[usize::from(c_dim)] = if c_div == 1 {
-        DimConstraint::AnyPos
-    } else {
-        DimConstraint::MultipleOf(u32::from(c_div))
-    };
-
-    let mut params = Vec::with_capacity(side_specs.len() + dec.outputs.len() + 2);
-    let mut param_roles = Vec::with_capacity(side_specs.len() + dec.outputs.len() + 2);
-    let mut scalar_rules = Vec::with_capacity(side_specs.len() + dec.outputs.len() + 2);
-    let mut arg_specs = Vec::with_capacity(side_specs.len());
-    for (idx, buf) in side_specs.into_iter().enumerate() {
-        let arg_idx = u8::try_from(idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        params.push(PtxParam {
-            name: format!("p_hook_s{idx}"),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceArg(arg_idx));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(buf);
-    }
-
-    let mut ret_specs = Vec::with_capacity(dec.outputs.len());
-    let mut allowed_aliases = Vec::new();
-    for (out_idx, &out) in dec.outputs.iter().enumerate() {
-        let ret_idx = u8::try_from(out_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        params.push(PtxParam {
-            name: format!("p_hook_o{out_idx}"),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceRet(ret_idx));
-        scalar_rules.push(ScalarParamRule::Any);
-        let mut dims = [DimConstraint::AnyPos; 5];
-        dims[0] = rows_ext.whole();
-        let rank = match out {
-            RowMapOut::Row(_) => {
-                dims[1] = cols_ext.whole();
-                2
-            }
-            RowMapOut::Parted { parts, .. } => {
-                dims[1] = cols_ext
-                    .parts(parts)
-                    .ok_or(RowSpecError::InvalidChainConfig)?;
-                2
-            }
-            RowMapOut::RowSums { count, .. } => {
-                dims[1] = DimConstraint::Fixed(u64::from(count));
-                2
-            }
-            RowMapOut::RowSumScalar(_) => 1,
-        };
-        let ret_spec = FormalBufferSpec {
-            dtype_mask: dtype_bit(buffer_dtype(out.dtype())),
-            rank: Some(rank),
-            dims,
-            same_dtype_as_arg: None,
-        };
-        if out.row_sum_count().is_none() {
-            let expected_parts = match out {
-                RowMapOut::Row(_) => 1u16,
-                RowMapOut::Parted { parts, .. } => parts,
-                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => unreachable!(),
-            };
-            for (arg_i, side) in program.sides().iter().enumerate() {
-                let same_geom = matches!(side.index.row, Axis::Block(1))
-                    && match (expected_parts, side.index.col) {
-                        (1, Axis::Block(1)) => true,
-                        (p, Axis::Part { count, .. } | Axis::Parts(count)) if p > 1 && count == p => true,
-                        _ => false,
-                    };
-                if same_geom
-                    && side.dtype == out.dtype()
-                    && let Ok(arg_u8) = u8::try_from(arg_i)
-                {
-                    allowed_aliases.push(AliasRule {
-                        arg_index: arg_u8,
-                        ret_index: ret_idx,
-                        required: false,
-                    });
-                }
-            }
-        }
-        ret_specs.push(ret_spec);
-    }
-
-    let grid0 = append_row_shape_params(&mut params, &mut param_roles, &mut scalar_rules, rows_ext, cols_ext);
-    check_param_budget(params.len())?;
-    let smem_bytes = row_map_smem_bytes(dec.total_rowsums, dec.warps, facts.max_smem_bytes)?;
-    let mut formal_abi = plain_row_abi(PlainRowAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads_per_block: dec.threads,
-        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes,
-    });
-    formal_abi.allowed_aliases = allowed_aliases;
-    plan_row_kernel(
-        facts.target_sm,
-        row_program_legalize_dtype(program),
-        dec.threads,
-        dec.min_cta_per_sm,
-        dec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
-    )
+    let outputs = dec.outputs.iter().map(|&o| (row_map_out_to_kind(o), buffer_dtype(o.dtype())));
+    launch.plan(dec.hooks_prog.sides(), outputs, facts)
 }
 
 /// Plans a `TileOpAttachment::RowProgram` without emitting PTX or auditing.
@@ -626,13 +646,12 @@ fn emit_col_elem_idx(body: &mut Vec<String>, e: u32) {
     }
 }
 
-fn emit_row_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
-    body.push("L_exit:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+fn finish_row(
+    emitter: Emitter, facts: NvidiaTargetFacts, planned: PlannedRowKernel, prog: &TiledProgram,
+    regs: Vec<PtxRegDecl>, body: Vec<String>,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    let symbol = (planned.formal_abi.smem_bytes > 0).then(|| "smem_row".into());
+    finalize_planned_row_kernel(emitter, facts, planned, prog.schedule.name.clone(), symbol, regs, body)
 }
 
 fn run_hook_program_at(
@@ -1164,7 +1183,7 @@ fn emit_verified_row_program_kernel(
         emit_store_rowsum_outputs(&mut body, &rowsums, "%r_tid", "rm_rs");
     }
 
-    emit_row_pdl_exit(&mut body, dec.uses_pdl);
+    emit_row_exit(&mut body, dec.uses_pdl);
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -1222,15 +1241,7 @@ fn emit_verified_row_program_kernel(
         reg_decls.push(PtxRegDecl::bank(PtxType::F32, "%f_rs", total_rowsums as u32));
     }
 
-    finalize_planned_row_kernel(
-        emitter,
-        facts,
-        planned,
-        prog.schedule.name.clone(),
-        uses_smem.then(|| "smem_row".into()),
-        reg_decls,
-        body,
-    )
+    finish_row(emitter, facts, planned, prog, reg_decls, body)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1285,10 +1296,7 @@ fn decode_row_reduce_program(
         warp_per_row,
         precomputed_sum_view,
         fp8_scale_output,
-        accurate,
-        uses_pdl,
-        min_cta_per_sm,
-        row_width_hint,
+        accurate, uses_pdl, min_cta_per_sm, row_width_hint,
     }) = prog.op_attachment(0)
     else {
         return Err(RowSpecError::InvalidChainConfig);
@@ -1332,39 +1340,7 @@ fn decode_row_reduce_program(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut bound_sides: Vec<Option<Side>> = vec![None; op_inputs.len()];
-    let mut map_sides = |side_views: &[rime_schedule::ir::BufferId], hprog: &Program| -> Result<Vec<usize>, RowSpecError> {
-        let mut mapped = Vec::with_capacity(side_views.len());
-        for (&sv, &side) in side_views.iter().zip(hprog.sides()) {
-            let arg_idx = op_inputs
-                .iter()
-                .position(|&id| id == sv)
-                .ok_or(RowSpecError::InvalidChainConfig)?;
-            let view = input_views[arg_idx];
-            let index_ok = match view.shape.len() {
-                1 => match view.dim_names.first().map(String::as_str) {
-                    Some("c") => {
-                        side.index.row == Axis::Broadcast && side.index.col != Axis::Broadcast
-                    }
-                    Some("r") => {
-                        side.index.row != Axis::Broadcast && side.index.col == Axis::Broadcast
-                    }
-                    _ => side.index.rank() <= 1,
-                },
-                2 => side.index.rank() == 2 && !matches!(side.index.col, Axis::Part { .. }),
-                _ => false,
-            };
-            if view.dtype != hook_dtype_to_scalar(side.dtype) || !index_ok {
-                return Err(RowSpecError::InvalidChainConfig);
-            }
-            match bound_sides[arg_idx] {
-                None => bound_sides[arg_idx] = Some(side),
-                Some(prev) if prev == side => {}
-                Some(_) => return Err(RowSpecError::InvalidChainConfig),
-            }
-            mapped.push(arg_idx);
-        }
-        Ok(mapped)
-    };
+    let mut map_sides = |ids: &[u32], p: &Program| map_row_sides(op_inputs, &input_views, &mut bound_sides, ids, p, false);
     let pre_side_args = map_sides(pre_side_views, &pre_prog)?;
     let post_side_args = match &post_prog {
         Some(p) => map_sides(post_side_views, p)?,
@@ -1425,7 +1401,7 @@ fn decode_row_reduce_program(
                 .outputs()[0]
                 .dtype;
             if *fp8_scale_output {
-                if view.dtype != ScalarDType::F8E4M3Fn || p_out_dt != Dtype::F32 {
+                if view.dtype != ScalarDType::F8E4M3 || p_out_dt != Dtype::F32 {
                     return Err(RowSpecError::InvalidChainConfig);
                 }
                 row_outputs.push(RowOutStorage::Fp8E4M3);
@@ -1597,130 +1573,25 @@ fn emit_store_rowsum_outputs(
     }
 }
 
-fn push_row_input_arg_specs(
-    input_sides: &[Side],
-    rows_ext: Extent,
-    cols_ext: Extent,
-    r_anchor: RowAnchor,
-    c_anchor: RowAnchor,
-    params: &mut Vec<PtxParam>,
-    param_roles: &mut Vec<FormalParamRole>,
-    scalar_rules: &mut Vec<ScalarParamRule>,
-    arg_specs: &mut Vec<FormalBufferSpec>,
-) -> Result<(), RowSpecError> {
-    let (r_idx, r_dim, r_div) = r_anchor;
-    let (c_idx, c_dim, c_div) = c_anchor;
-    let d_any = DimConstraint::AnyPos;
-    for (idx, side) in input_sides.iter().enumerate() {
-        let arg_u8 = u8::try_from(idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        params.push(PtxParam { name: format!("p_hook_s{idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        let mut spec = side_spec(side, rows_ext, cols_ext, d_any)
-            .ok_or(RowSpecError::InvalidChainConfig)?;
-        if idx == r_idx {
-            spec.dims[usize::from(r_dim)] = if r_div == 1 { d_any } else { DimConstraint::MultipleOf(u32::from(r_div)) };
-        }
-        if idx == c_idx {
-            spec.dims[usize::from(c_dim)] = if c_div == 1 { d_any } else { DimConstraint::MultipleOf(u32::from(c_div)) };
-        }
-        arg_specs.push(spec);
-    }
-    Ok(())
-}
-
 fn plan_decoded_row_reduce_program(
     dec: &DecodedRowReduceProgram,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    let (r_anchor, c_anchor) = side_slice_anchors(&dec.input_sides)?;
-    let (r_idx, r_dim, r_div) = r_anchor;
-    let (c_idx, c_dim, c_div) = c_anchor;
-    let r_arg = u8::try_from(r_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let c_arg = u8::try_from(c_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let rows_ext = Extent::divided(r_arg, r_dim, r_div);
-    let cols_ext = Extent::divided(c_arg, c_dim, c_div);
-    let d_any = DimConstraint::AnyPos;
-    let eq_r = rows_ext.whole();
-    let eq_c = cols_ext.whole();
-
-    let scalar_row_outs = dec.stat_outputs.count() + usize::from(dec.fp8_scale_output);
-    let total_outs = dec.row_outputs.len() + scalar_row_outs;
-    let mut params = Vec::with_capacity(dec.input_sides.len() + total_outs + 4);
-    let mut param_roles = Vec::with_capacity(params.capacity());
-    let mut scalar_rules = Vec::with_capacity(params.capacity());
-    let mut arg_specs = Vec::with_capacity(dec.input_sides.len());
-    push_row_input_arg_specs(
-        &dec.input_sides,
-        rows_ext,
-        cols_ext,
-        r_anchor,
-        c_anchor,
-        &mut params,
-        &mut param_roles,
-        &mut scalar_rules,
-        &mut arg_specs,
-    )?;
-    let mut ret_specs = Vec::with_capacity(total_outs);
-    for (out_idx, &storage) in dec.row_outputs.iter().enumerate() {
-        let ret_u8 = u8::try_from(out_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        params.push(PtxParam { name: format!("p_hook_o{out_idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        let buf_dt = match storage {
+    use crate::codegen::tma::BufferDType;
+    let rows = dec.row_outputs.iter().map(|&storage| {
+        let dtype = match storage {
             RowOutStorage::Io(dt) => io_to_buffer_dtype(dt),
-            RowOutStorage::Fp8E4M3 => crate::codegen::tma::BufferDType::F8E4M3Fn,
+            RowOutStorage::Fp8E4M3 => BufferDType::F8E4M3Fn,
         };
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(buf_dt),
-            rank: Some(2),
-            dims: [eq_r, eq_c, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
-    }
-    for s_off in 0..scalar_row_outs {
-        let stat_idx = dec.row_outputs.len() + s_off;
-        let ret_u8 = u8::try_from(stat_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        params.push(PtxParam { name: format!("p_hook_o{stat_idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        ret_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(crate::codegen::tma::BufferDType::F32),
-            rank: Some(1),
-            dims: [eq_r, d_any, d_any, d_any, d_any],
-            same_dtype_as_arg: None,
-        });
-    }
-    let mut grid0 = append_row_shape_params(&mut params, &mut param_roles, &mut scalar_rules, rows_ext, cols_ext);
-    if dec.warp_per_row && dec.warps > 1 {
-        let div = dec.warps.saturating_mul(u32::from(r_div));
-        grid0 = GridDimRule::CeilDivArgDim { arg: r_arg, dim: r_dim, div, mul: 1 };
-    }
-    if dec.runtime_eps {
-        params.push(PtxParam { name: "p_eps".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
-        param_roles.push(FormalParamRole::ScalarF32);
-        scalar_rules.push(ScalarParamRule::Any);
-    }
-    check_param_budget(params.len())?;
-    let formal_abi = plain_row_abi(PlainRowAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads_per_block: dec.threads,
-        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: dec.total_smem_bytes,
+        (RowOutputKind::Row, dtype)
     });
-    plan_row_kernel(
-        facts.target_sm,
-        dec.legalize_dtype,
-        dec.threads,
-        dec.min_cta_per_sm,
-        dec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
-    )
+    let stats = std::iter::repeat_n((RowOutputKind::RowSumScalar, BufferDType::F32),
+        dec.stat_outputs.count() + usize::from(dec.fp8_scale_output));
+    RowLaunch {
+        threads: dec.threads, min_cta: dec.min_cta_per_sm, dtype: dec.legalize_dtype,
+        uses_pdl: dec.uses_pdl, smem: dec.total_smem_bytes,
+        rows_per_block: if dec.warp_per_row { dec.warps } else { 1 }, eps: dec.runtime_eps, alias_rows: false,
+    }.plan(&dec.input_sides, rows.chain(stats), facts)
 }
 
 /// Plans a `TileOpAttachment::RowReduceProgram` without emitting PTX or auditing.
@@ -2516,7 +2387,7 @@ fn emit_verified_row_reduce_program_kernel(
         }
     }
 
-    emit_row_pdl_exit(&mut body, dec.uses_pdl);
+    emit_row_exit(&mut body, dec.uses_pdl);
 
     let mut u64_regs: Vec<String> = vec![
         "%rd_cols", "%rd_row_el", "%rd_al", "%rd_vlim", "%rd_c", "%rd_k", "%rd_col", "%rd_tmp",
@@ -2608,15 +2479,7 @@ fn emit_verified_row_reduce_program_kernel(
         .collect();
     push_pack_out_reg_decls_indexed(&mut reg_decls, &pack_dts, false);
 
-    finalize_planned_row_kernel(
-        emitter,
-        facts,
-        planned,
-        prog.schedule.name.clone(),
-        uses_smem.then(|| "smem_row".into()),
-        reg_decls,
-        body,
-    )
+    finish_row(emitter, facts, planned, prog, reg_decls, body)
 }
 
 #[derive(Clone, Copy)]
@@ -2695,10 +2558,7 @@ fn decode_row_persistent_reduce_program(
         single_reg_eligible,
         single_reg_col_align,
         wpr_multi_elems,
-        accurate,
-        uses_pdl,
-        min_cta_per_sm,
-        row_width_hint,
+        accurate, uses_pdl, min_cta_per_sm, row_width_hint,
     }) = prog.op_attachment(0)
     else {
         return Err(RowSpecError::InvalidChainConfig);
@@ -2740,26 +2600,7 @@ fn decode_row_persistent_reduce_program(
     let mut seen_views = std::collections::BTreeSet::new();
     let input_views = collect_unique_gmem_input_views(prog, op_inputs, &mut seen_views)?;
     let mut bound_sides: Vec<Option<Side>> = vec![None; op_inputs.len()];
-    let mut map_sides = |side_views: &[rime_schedule::ir::BufferId], hprog: &Program| -> Result<Vec<usize>, RowSpecError> {
-        let mut mapped = Vec::with_capacity(side_views.len());
-        for (&sv, &side) in side_views.iter().zip(hprog.sides()) {
-            let arg_idx = op_inputs
-                .iter()
-                .position(|&id| id == sv)
-                .ok_or(RowSpecError::InvalidChainConfig)?;
-            let view = input_views[arg_idx];
-            if view.dtype != hook_dtype_to_scalar(side.dtype) {
-                return Err(RowSpecError::InvalidChainConfig);
-            }
-            match bound_sides[arg_idx] {
-                None => bound_sides[arg_idx] = Some(side),
-                Some(prev) if prev == side => {}
-                Some(_) => return Err(RowSpecError::InvalidChainConfig),
-            }
-            mapped.push(arg_idx);
-        }
-        Ok(mapped)
-    };
+    let mut map_sides = |ids: &[u32], p: &Program| map_row_sides(op_inputs, &input_views, &mut bound_sides, ids, p, true);
     let pass1_side_args = match &pass1_prog {
         Some(p) => map_sides(pass1_side_views, p)?,
         None => Vec::new(),
@@ -2780,38 +2621,7 @@ fn decode_row_persistent_reduce_program(
         if !seen_views.insert(out_vid) {
             return Err(RowSpecError::InvalidChainConfig);
         }
-        let count = match kind {
-            RowOutputKind::Row | RowOutputKind::RowSumScalar | RowOutputKind::ColPartial { .. } => 1usize,
-            RowOutputKind::Parted { parts } => usize::from(parts),
-            RowOutputKind::RowSums { count } => usize::from(count),
-        };
-        if count == 0 {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
-        let Some(slice) = pass2_prog.outputs().get(offset..offset + count) else {
-            return Err(RowSpecError::InvalidChainConfig);
-        };
-        let dt = slice[0].dtype;
-        if slice.iter().any(|o| o.dtype != dt) {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
-        if let Some(sr) = &sr_pass2_prog {
-            let Some(sr_slice) = sr.outputs().get(offset..offset + count) else {
-                return Err(RowSpecError::InvalidChainConfig);
-            };
-            if sr_slice.iter().any(|o| o.dtype != dt) {
-                return Err(RowSpecError::InvalidChainConfig);
-            }
-        }
-        let Some(view) = prog.schedule.views.iter().find(|v| v.id == out_vid) else {
-            return Err(RowSpecError::InvalidChainConfig);
-        };
-        if view.space != rime_schedule::ir::MemorySpace::Gmem
-            || !view.is_output
-            || view.dtype != hook_dtype_to_scalar(dt)
-        {
-            return Err(RowSpecError::InvalidChainConfig);
-        }
+        let (count, dt) = checked_output(prog, out_vid, kind, offset, &pass2_prog, sr_pass2_prog.as_ref())?;
         match kind {
             RowOutputKind::Row => outputs.push(PersistentOutDesc::Row(dt)),
             RowOutputKind::Parted { parts } => outputs.push(PersistentOutDesc::Parted { parts, dtype: dt }),
@@ -2917,109 +2727,20 @@ fn plan_decoded_row_persistent_reduce(
     dec: &DecodedRowPersistentReduce,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    let (r_anchor, c_anchor) = side_slice_anchors(&dec.input_sides)?;
-    let (r_idx, r_dim, r_div) = r_anchor;
-    let (c_idx, c_dim, c_div) = c_anchor;
-    let r_arg = u8::try_from(r_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let c_arg = u8::try_from(c_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    let rows_ext = Extent::divided(r_arg, r_dim, r_div);
-    let cols_ext = Extent::divided(c_arg, c_dim, c_div);
-    let d_any = DimConstraint::AnyPos;
-    let eq_r = rows_ext.whole();
-    let eq_c = cols_ext.whole();
-
-    let mut params = Vec::with_capacity(dec.input_sides.len() + dec.outputs.len() + 2);
-    let mut param_roles = Vec::with_capacity(params.capacity());
-    let mut scalar_rules = Vec::with_capacity(params.capacity());
-    let mut arg_specs = Vec::with_capacity(dec.input_sides.len());
-    push_row_input_arg_specs(
-        &dec.input_sides,
-        rows_ext,
-        cols_ext,
-        r_anchor,
-        c_anchor,
-        &mut params,
-        &mut param_roles,
-        &mut scalar_rules,
-        &mut arg_specs,
-    )?;
-
-    let mut ret_specs = Vec::with_capacity(dec.outputs.len());
-    let mut first_partial_ret: Option<u8> = None;
-    for (out_idx, &out) in dec.outputs.iter().enumerate() {
-        let ret_u8 = u8::try_from(out_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        params.push(PtxParam { name: format!("p_hook_o{out_idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(ret_u8));
-        scalar_rules.push(ScalarParamRule::Any);
-        let mask = dtype_bit(buffer_dtype(out.dtype()));
-        let spec = match out {
-            PersistentOutDesc::Row(_) => FormalBufferSpec {
-                dtype_mask: mask,
-                rank: Some(2),
-                dims: [eq_r, eq_c, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-            PersistentOutDesc::Parted { parts, .. } => FormalBufferSpec {
-                dtype_mask: mask,
-                rank: Some(2),
-                dims: [eq_r, cols_ext.parts(parts).ok_or(RowSpecError::InvalidChainConfig)?, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-            PersistentOutDesc::RowSums { count, .. } => FormalBufferSpec {
-                dtype_mask: mask,
-                rank: Some(2),
-                dims: [eq_r, DimConstraint::Fixed(u64::from(count)), d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-            PersistentOutDesc::RowSumScalar(_) => FormalBufferSpec {
-                dtype_mask: mask,
-                rank: Some(1),
-                dims: [eq_r, d_any, d_any, d_any, d_any],
-                same_dtype_as_arg: None,
-            },
-            PersistentOutDesc::ColPartial { period } => {
-                let dim0 = match first_partial_ret {
-                    Some(prev) => DimConstraint::EqRetDim { ret: prev, dim: 0 },
-                    None => {
-                        first_partial_ret = Some(ret_u8);
-                        if period == 1 { d_any } else { DimConstraint::MultipleOf(period) }
-                    }
-                };
-                FormalBufferSpec {
-                    dtype_mask: mask,
-                    rank: Some(2),
-                    dims: [dim0, eq_c, d_any, d_any, d_any],
-                    same_dtype_as_arg: None,
-                }
-            }
+    let outputs = dec.outputs.iter().map(|&out| {
+        let kind = match out {
+            PersistentOutDesc::Row(_) => RowOutputKind::Row,
+            PersistentOutDesc::RowSumScalar(_) => RowOutputKind::RowSumScalar,
+            PersistentOutDesc::RowSums { count, .. } => RowOutputKind::RowSums { count },
+            PersistentOutDesc::Parted { parts, .. } => RowOutputKind::Parted { parts },
+            PersistentOutDesc::ColPartial { period } => RowOutputKind::ColPartial { period },
         };
-        ret_specs.push(spec);
-    }
-
-    let mut grid0 = append_row_shape_params(&mut params, &mut param_roles, &mut scalar_rules, rows_ext, cols_ext);
-    if let Some(ret_idx) = first_partial_ret {
-        grid0 = GridDimRule::EqRetDim { ret: ret_idx, dim: 0 };
-    }
-    check_param_budget(params.len())?;
-    let formal_abi = plain_row_abi(PlainRowAbi {
-        param_roles,
-        scalar_rules,
-        arg_specs,
-        ret_specs,
-        threads_per_block: dec.threads,
-        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
-        smem_bytes: dec.total_smem_bytes,
+        (kind, buffer_dtype(out.dtype()))
     });
-    plan_row_kernel(
-        facts.target_sm,
-        dec.legalize_dtype,
-        dec.threads,
-        dec.min_cta_per_sm,
-        dec.uses_pdl,
-        facts,
-        params,
-        formal_abi,
-    )
+    RowLaunch {
+        threads: dec.threads, min_cta: dec.min_cta_per_sm, dtype: dec.legalize_dtype,
+        uses_pdl: dec.uses_pdl, smem: dec.total_smem_bytes, rows_per_block: 1, eps: false, alias_rows: false,
+    }.plan(&dec.input_sides, outputs, facts)
 }
 
 /// Plans a `TileOpAttachment::RowPersistentReduce` without emitting PTX or auditing.
@@ -3634,36 +3355,28 @@ fn emit_verified_row_persistent_reduce_kernel(
 
     let chunk_cfg = RowChunkLoop { row_stride, lane_reg, vlen, uses_coff2, uses_coff4 };
 
+    let single_row = |body: &mut Vec<String>, program: &Program, side_refs: &[&str], plan: &VecSidePlan, reg_prefix: &str| {
+        if vlen > 1 {
+            let (mut c2, mut c4) = (false, false);
+            emit_hoist_vec_side_ptrs(body, VecSideHoist {
+                program, side_refs, plan, reg_prefix, row_reg: "%r_row", vlen, accurate: dec.accurate,
+            }, &mut c2, &mut c4);
+        }
+        body.push("mov.u64 %rd_c, %rd_sr_c; cvt.u32.u64 %r_col, %rd_c;".into());
+        if vlen > 1 && uses_coff2 {
+            body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
+        }
+        if vlen > 1 && uses_coff4 {
+            body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
+        }
+    };
+
     let emit_drain_packed_at_elem = |body: &mut Vec<String>, e: u32, always_vec: bool, tag: &str| {
         let mut cursor = 0usize;
         for (out_idx, &out) in dec.outputs.iter().enumerate() {
             match out {
-                PersistentOutDesc::Row(_) if can_vec_p2 => {
-                    let info = pack_slots[cursor];
-                    if (e + 1).is_multiple_of(info.drain_elems) {
-                        let eb = info.dt.element_bytes();
-                        let coff = if eb == 2 { "%rd_coff2" } else { "%rd_coff4" };
-                        let off = (e + 1 - info.drain_elems) * eb;
-                        body.push(format!("add.u64 %rd_ptr, %rd_hkor{out_idx}, {coff};"));
-                        if off > 0 {
-                            body.push(format!("add.u64 %rd_ptr, %rd_ptr, {off};"));
-                        }
-                        let pfx = format!("%r_ho{cursor}_");
-                        if always_vec {
-                            emit_vec_store_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
-                        } else {
-                            let lsc = format!("L_{tag}_osc_{out_idx}_{e}");
-                            let ldn = format!("L_{tag}_odn_{out_idx}_{e}");
-                            body.push(format!("@!%p_ovec bra {lsc};"));
-                            emit_vec_store_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
-                            body.push(format!("bra {ldn}; {lsc}:"));
-                            emit_scalar_store_packed_b32(body, "%rd_ptr", &pfx, info.drain_elems, info.dt);
-                            body.push(format!("{ldn}:"));
-                        }
-                    }
-                    cursor += 1;
-                }
-                PersistentOutDesc::Parted { parts, .. } if can_vec_p2 => {
+                PersistentOutDesc::Row(_) | PersistentOutDesc::Parted { .. } if can_vec_p2 => {
+                    let parts = match out { PersistentOutDesc::Parted { parts, .. } => parts, _ => 1 };
                     let info = pack_slots[cursor];
                     if (e + 1).is_multiple_of(info.drain_elems) {
                         let eb = info.dt.element_bytes();
@@ -3784,30 +3497,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         if use_single_reg {
             body.push("@!%p_single bra L_P1_GEN;".into());
             body.push("@!%p_active bra L_P1_RED;".into());
-            if vlen > 1 {
-                let (mut dummy_c2, mut dummy_c4) = (false, false);
-                emit_hoist_vec_side_ptrs(
-                    &mut body,
-                    VecSideHoist {
-                        program: p1_prog,
-                        side_refs: &p1_side_refs,
-                        plan: &p1_sr_plan,
-                        reg_prefix: "%rd_p1sr_vr",
-                        row_reg: "%r_row",
-                        vlen,
-                        accurate: dec.accurate,
-                    },
-                    &mut dummy_c2,
-                    &mut dummy_c4,
-                );
-            }
-            body.push("mov.u64 %rd_c, %rd_sr_c; cvt.u32.u64 %r_col, %rd_c;".into());
-            if vlen > 1 && uses_coff2 {
-                body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
-            }
-            if vlen > 1 && uses_coff4 {
-                body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
-            }
+            single_row(&mut body, p1_prog, &p1_side_refs, &p1_sr_plan, "%rd_p1sr_vr");
             for e in 0..vlen {
                 emit_col_elem_idx(&mut body, e);
                 if vlen > 1 {
@@ -3837,6 +3527,13 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.push("L_P1_GEN:".into());
         }
 
+        let scalar_reduce = |body: &mut Vec<String>| {
+            let outs = run_prog(body, p1_prog, &p1_side_refs, &["%f_cols", "%f_inv_cols"], "%r_row",
+                "%r_col", &|i| !p1_held[i] && p1_red_needed[i], &[], 0);
+            for (i, value) in outs.iter().take(usize::from(dec.num_row_reds)).enumerate() {
+                body.push(format!("add.f32 %f_acc{i}, %f_acc{i}, {value};"));
+            }
+        };
         if can_vec_p1 && !wpr_multi {
             let mut dummy_c2 = false;
             let mut dummy_c4 = false;
@@ -3861,21 +3558,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.push("@!%p_vec mov.u64 %rd_vlim, 0;".into());
             emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
                 if lanes == 1 {
-                    let outs = run_prog(
-                        body,
-                        p1_prog,
-                        &p1_side_refs,
-                        &["%f_cols", "%f_inv_cols"],
-                        "%r_row",
-                        "%r_col",
-                        &|i| !p1_held[i] && p1_red_needed[i],
-                        &[],
-                        0,
-                    );
-                    body.push(format!("add.f32 %f_acc0, %f_acc0, {};", outs[0]));
-                    if dec.num_row_reds == 2 {
-                        body.push(format!("add.f32 %f_acc1, %f_acc1, {};", outs[1]));
-                    }
+                    scalar_reduce(body);
                 } else {
                     for e in 0..vlen {
                         emit_col_elem_idx(body, e);
@@ -3902,21 +3585,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             body.push(format!("cvt.u64.u32 %rd_col, {lane_reg};"));
             body.push("L_P1_SC: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_P1_RED;".into());
             body.push("cvt.u32.u64 %r_col, %rd_col;".into());
-            let outs = run_prog(
-                &mut body,
-                p1_prog,
-                &p1_side_refs,
-                &["%f_cols", "%f_inv_cols"],
-                "%r_row",
-                "%r_col",
-                &|i| !p1_held[i] && p1_red_needed[i],
-                &[],
-                0,
-            );
-            body.push(format!("add.f32 %f_acc0, %f_acc0, {};", outs[0]));
-            if dec.num_row_reds == 2 {
-                body.push(format!("add.f32 %f_acc1, %f_acc1, {};", outs[1]));
-            }
+            scalar_reduce(&mut body);
             body.push(format!("add.u64 %rd_col, %rd_col, {row_stride}; bra L_P1_SC;"));
         }
         body.push("L_P1_RED:".into());
@@ -3971,30 +3640,7 @@ fn emit_verified_row_persistent_reduce_kernel(
                 "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
             ));
         }
-        if vlen > 1 {
-            let (mut dummy_c2, mut dummy_c4) = (false, false);
-            emit_hoist_vec_side_ptrs(
-                &mut body,
-                VecSideHoist {
-                    program: sr_p2,
-                    side_refs: &sr_side_refs,
-                    plan: &sr_p2_plan,
-                    reg_prefix: "%rd_p2sr_vr",
-                    row_reg: "%r_row",
-                    vlen,
-                    accurate: dec.accurate,
-                },
-                &mut dummy_c2,
-                &mut dummy_c4,
-            );
-        }
-        body.push("mov.u64 %rd_c, %rd_sr_c; cvt.u32.u64 %r_col, %rd_c;".into());
-        if vlen > 1 && uses_coff2 {
-            body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
-        }
-        if vlen > 1 && uses_coff4 {
-            body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
-        }
+        single_row(&mut body, sr_p2, &sr_side_refs, &sr_p2_plan, "%rd_p2sr_vr");
         for e in 0..vlen {
             emit_col_elem_idx(&mut body, e);
             if vlen > 1 {
@@ -4060,6 +3706,10 @@ fn emit_verified_row_persistent_reduce_kernel(
             0,
         );
     }
+    let scalar_output = |body: &mut Vec<String>, tag: &str| {
+        let values = run_prog(body, &dec.pass2_prog, &p2_side_refs, &p2_lanes, "%r_row", "%r_col", &|i| !p2_held[i], &[], 0);
+        emit_scalar_p2_outs(body, &values, tag);
+    };
     if can_vec_p2 && !wpr_multi {
         let mut dummy_c2 = false;
         let mut dummy_c4 = false;
@@ -4108,18 +3758,7 @@ fn emit_verified_row_persistent_reduce_kernel(
 
         emit_row_reduce_chunks(&mut body, "P2", chunk_cfg, false, |body, lanes| {
             if lanes == 1 {
-                let out_regs = run_prog(
-                    body,
-                    &dec.pass2_prog,
-                    &p2_side_refs,
-                    &p2_lanes,
-                    "%r_row",
-                    "%r_col",
-                    &|i| !p2_held[i],
-                    &[],
-                    0,
-                );
-                emit_scalar_p2_outs(body, &out_regs, "p2s");
+                scalar_output(body, "p2s");
             } else {
                 for e in 0..vlen {
                     emit_col_elem_idx(body, e);
@@ -4189,18 +3828,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push(format!("cvt.u64.u32 %rd_col, {lane_reg};"));
         body.push("L_P2_SC: setp.ge.u64 %p_done, %rd_col, %rd_cols; @%p_done bra L_P2_END;".into());
         body.push("cvt.u32.u64 %r_col, %rd_col;".into());
-        let out_regs = run_prog(
-            &mut body,
-            &dec.pass2_prog,
-            &p2_side_refs,
-            &p2_lanes,
-            "%r_row",
-            "%r_col",
-            &|i| !p2_held[i],
-            &[],
-            0,
-        );
-        emit_scalar_p2_outs(&mut body, &out_regs, "p2o");
+        scalar_output(&mut body, "p2o");
         body.push(format!("add.u64 %rd_col, %rd_col, {row_stride}; bra L_P2_SC;"));
         body.push("L_P2_END:".into());
     }
@@ -4322,7 +3950,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         }
     }
 
-    emit_row_pdl_exit(&mut body, dec.uses_pdl);
+    emit_row_exit(&mut body, dec.uses_pdl);
 
     let mut u32s: Vec<String> = vec![
         "%r_rows", "%r_cols", "%r_row", "%r_cta", "%r_ncta", "%r_tid", "%r_lane", "%r_warp",
@@ -4435,15 +4063,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         .collect();
     push_pack_out_reg_decls_indexed(&mut reg_decls, &pack_indexed, true);
 
-    finalize_planned_row_kernel(
-        emitter,
-        facts,
-        planned,
-        prog.schedule.name.clone(),
-        uses_smem.then(|| "smem_row".into()),
-        reg_decls,
-        body,
-    )
+    finish_row(emitter, facts, planned, prog, reg_decls, body)
 }
 
 /// Lowers an already-verified `TileOpAttachment::RowProgram`, `RowReduceProgram`, or

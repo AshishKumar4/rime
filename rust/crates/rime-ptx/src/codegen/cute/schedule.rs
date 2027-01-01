@@ -5760,6 +5760,10 @@ fn lower_tiled_schedule_impl(
                         .saturating_mul(warp_mult)
                         .saturating_mul(cta_mult)
                 };
+                // Publishing the accepted coordinate and retiring the product
+                // are independent arrivals on the same generation. The sentinel
+                // supplies both because no product is issued on that path.
+                let base_arr = base_arr + u32::from(handoff.is_some_and(|(_, [ready, _])| ready == *barrier));
                 if let Some((issuer, false, peer_sliced)) = mcast_ring {
                     let leader_cnt = base_arr.checked_mul(cluster_ctas).ok_or_else(|| {
                         ScheduleLowerError::UnsupportedFeature("multicast empty_barrier arrival count overflow".into())
@@ -6662,7 +6666,9 @@ fn lower_tiled_schedule_impl(
                     copy_exec_kinds.insert(op_idx, CopyExecKind::VectorizedTmem);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     let smem_reads = filter_mutable_views(&view_storage, std::slice::from_ref(src));
-                    let smem_writes = filter_mutable_views(&view_storage, std::slice::from_ref(dst));
+                    let mut writes = Vec::new();
+                    prog.visit_writes(op_idx, |id, _| writes.push(id));
+                    let smem_writes = filter_mutable_views(&view_storage, &writes);
                     hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                     let ac_sub_skip = op_sub_wg.map(|wg| {
                         let l = format!("L_AC_SWG_{lbl_id}");
@@ -6697,15 +6703,12 @@ fn lower_tiled_schedule_impl(
                         };
                         (off, None)
                     };
-                    let panel1_smem_off = match map {
-                        rime_schedule::tile_graph::FragmentMap::SplitRows { second: panel1_dst } => {
-                            match view_storage.get(&panel1_dst).copied() {
-                                Some(ViewStorage::Smem { offset, .. }) => Some(offset),
-                                _ => None,
-                            }
+                    let panel1_smem_off = op_att.and_then(TileOpAttachment::second_panel).and_then(|id| {
+                        match view_storage[&id] {
+                            ViewStorage::Smem { offset, .. } => Some(offset),
+                            _ => None,
                         }
-                        _ => None,
-                    };
+                    });
                     let tmem_sl = tmem.slices.get(&op_idx);
                     fragment::emit_copy(
                         &mut body,
@@ -7897,7 +7900,7 @@ fn lower_tiled_schedule_impl(
                 let (transpose_lhs, transpose_rhs, acc_after_first, _) =
                     product::product_attachment_flags(&prog.op_attachments, op_idx);
                 let fallback_accum_depth = if acc_after_first {
-                    active_loops.last().map(|&(_, d, _, _)| d as usize)
+                    active_loops.last().map(|l| l.1 as usize)
                 } else {
                     None
                 };
@@ -8168,7 +8171,7 @@ fn lower_tiled_schedule_impl(
                         {
                             let mut piped = false;
                             if product.acc_reg_bank.is_none()
-                                && let Some(&(_, _, cur_trips, _)) = active_loops.last()
+                                && let Some(&(_, _, cur_trips, ..)) = active_loops.last()
                                 && cur_trips > 1
                                 && let Some(&rel_idx) = op_indices.get(seg_pos + 1)
                                 && let Some(&arr_idx) = op_indices.get(seg_pos + 2)
@@ -8927,7 +8930,7 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("{l_me}:"));
                     body.push("mov.f32 %f_a, 0fFF800000;".into());
                     body.push("mov.f32 %f_l, 0f00000000;".into());
-                    if let Some(&(_, depth, _, _)) = active_loops.last() {
+                    if let Some(&(_, depth, ..)) = active_loops.last() {
                         let l_init = format!("L_SM_INIT_{op_idx}");
                         body.push(format!("setp.eq.u64 %p_first, %rd_lp{depth}, 0;"));
                         body.push(format!("@%p_first bra {l_init};"));

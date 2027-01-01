@@ -1540,13 +1540,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     ),
                     _ => (None, None),
                 };
-                let second_panel = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
-                    Some(crate::tile_graph::TileOpAttachment::FragmentCopy {
-                        map: crate::tile_graph::FragmentMap::SplitRows { second: panel1_dst },
-                        ..
-                    }) => Some(*panel1_dst),
-                    _ => None,
-                };
+                let second_panel = attachments.get(&op_idx).and_then(crate::tile_graph::TileOpAttachment::second_panel);
                 if sv.space == MemorySpace::Tmem
                     && let Some(src_pl) = explicit_tmem.0
                 {

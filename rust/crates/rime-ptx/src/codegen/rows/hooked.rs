@@ -12,7 +12,7 @@ use crate::codegen::abi::{
 use crate::codegen::hooks::emit::{
     Site, defect, emit_load_col_side_vec, emit_store, emit_stored_address, emit_where_preloaded,
 };
-use crate::codegen::hooks::{Axis, Dtype, Extent, Program};
+use crate::codegen::hooks::{Dtype, Extent, Program};
 use crate::codegen::ir::{PtxParam, PtxParamKind, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::reduction::ReductionIoDType;
@@ -685,6 +685,7 @@ mod tests {
     use rime_facts::TargetSm;
 
     use super::*;
+    use crate::codegen::rows::tests::{row_params, run_pos_grid};
     use crate::codegen::abi::validate_stage4_launch_against_abi;
     use crate::codegen::hooks::{Binary, Builder, Index};
     use crate::codegen::machine::launch::{
@@ -1038,33 +1039,7 @@ mod tests {
 
         // Buffers: 0=pre, 1=dy, 2=msq, 3=w, 4=dread, 5=branch, 6=rates, 7=prev,
         //          8=dpre, 9=dw, 10=out_parted, 11=out_row, 12=out_rowsums.
-        let bwd_vals = [
-            ParamVal::Buf(0),
-            ParamVal::Buf(1),
-            ParamVal::Buf(2),
-            ParamVal::Buf(3),
-            ParamVal::Buf(4),
-            // formed sides: branch, (rate_0, prev_0), (rate_1, prev_1), (rate_2, prev_2)
-            ParamVal::Buf(5),
-            ParamVal::Buf(6),
-            ParamVal::Buf(7),
-            ParamVal::Buf(6),
-            ParamVal::Buf(7),
-            ParamVal::Buf(6),
-            ParamVal::Buf(7),
-            // cotangent sides: branch, rate_0, rate_1, rate_2
-            ParamVal::Buf(5),
-            ParamVal::Buf(6),
-            ParamVal::Buf(6),
-            ParamVal::Buf(6),
-            ParamVal::Buf(8),
-            ParamVal::Buf(9),
-            ParamVal::Buf(10),
-            ParamVal::Buf(11),
-            ParamVal::Buf(12),
-            ParamVal::U32(rows as u32),
-            ParamVal::U32(cols as u32),
-        ];
+        let bwd_vals = row_params(&[0, 1, 2, 3, 4, 5, 6, 7, 6, 7, 6, 7, 5, 6, 6, 6, 8, 9, 10, 11, 12], rows as u32, cols as u32, &[]);
         let bwd_params: Vec<(&str, ParamVal)> = bwd_k.module.kernels[0]
             .params
             .iter()
@@ -1281,23 +1256,9 @@ mod tests {
         let mem: Vec<f32> = (0..rows * 2 * cols)
             .map(|i| round_bf16((((i * 17 + 5) % 29) as f32 - 14.0) * 0.0625))
             .collect();
-        let kp = &fwd_k.module.kernels[0].params;
-        let res = run_ptx_grid(
-            &fwd_k.ptx_text,
-            [rows as u32, 1],
-            fwd_k.threads_per_block,
-            fwd_k.smem_bytes,
-            &[
-                (kp[0].name.as_str(), ParamVal::Buf(0)),
-                (kp[1].name.as_str(), ParamVal::Buf(1)),
-                (kp[2].name.as_str(), ParamVal::Buf(1)),
-                (kp[3].name.as_str(), ParamVal::Buf(2)),
-                (kp[4].name.as_str(), ParamVal::Buf(3)),
-                (kp[5].name.as_str(), ParamVal::Buf(4)),
-                (kp[6].name.as_str(), ParamVal::U32(rows as u32)),
-                (kp[7].name.as_str(), ParamVal::U32(cols as u32)),
-                (kp[8].name.as_str(), ParamVal::U32(1e-6f32.to_bits())),
-            ],
+        let res = run_pos_grid(
+            &fwd_k, [rows as u32, 1],
+            &row_params(&[0, 1, 1, 2, 3, 4], rows as u32, cols as u32, &[ParamVal::U32(1e-6f32.to_bits())]),
             vec![
                 f32_bytes(&pre),
                 bf16_bytes(&mem),
@@ -1394,22 +1355,9 @@ mod tests {
         let side: Vec<f32> = (0..rows * 2 * cols)
             .map(|i| round_bf16((((i * 13 + 3) % 31) as f32 - 15.0) * 0.0625))
             .collect();
-        let kp = &fwd_k.module.kernels[0].params;
-        let res = run_ptx_grid(
-            &fwd_k.ptx_text,
-            [rows as u32, 1],
-            fwd_k.threads_per_block,
-            fwd_k.smem_bytes,
-            &[
-                (kp[0].name.as_str(), ParamVal::Buf(0)),
-                (kp[1].name.as_str(), ParamVal::Buf(1)),
-                (kp[2].name.as_str(), ParamVal::Buf(2)),
-                (kp[3].name.as_str(), ParamVal::Buf(3)),
-                (kp[4].name.as_str(), ParamVal::Buf(4)),
-                (kp[5].name.as_str(), ParamVal::U32(rows as u32)),
-                (kp[6].name.as_str(), ParamVal::U32(cols as u32)),
-                (kp[7].name.as_str(), ParamVal::U32(1e-6f32.to_bits())),
-            ],
+        let res = run_pos_grid(
+            &fwd_k, [rows as u32, 1],
+            &row_params(&[0, 1, 2, 3, 4], rows as u32, cols as u32, &[ParamVal::U32(1e-6f32.to_bits())]),
             vec![
                 f32_bytes(&pre),
                 bf16_bytes(&side),
@@ -1463,22 +1411,9 @@ mod tests {
             facts,
         )
         .unwrap();
-        let kp = &fwd_k.module.kernels[0].params;
-        let fwd_res = run_ptx_grid(
-            &fwd_k.ptx_text,
-            [1, 1],
-            fwd_k.threads_per_block,
-            fwd_k.smem_bytes,
-            &[
-                (kp[0].name.as_str(), ParamVal::Buf(0)),
-                (kp[1].name.as_str(), ParamVal::Buf(1)),
-                (kp[2].name.as_str(), ParamVal::Buf(2)),
-                (kp[3].name.as_str(), ParamVal::Buf(3)),
-                (kp[4].name.as_str(), ParamVal::Buf(4)),
-                (kp[5].name.as_str(), ParamVal::U32(1)),
-                (kp[6].name.as_str(), ParamVal::U32(4)),
-                (kp[7].name.as_str(), ParamVal::U32(0.0f32.to_bits())),
-            ],
+        let fwd_res = run_pos_grid(
+            &fwd_k, [1, 1],
+            &row_params(&[0, 1, 2, 3, 4], 1, 4, &[ParamVal::U32(0.0f32.to_bits())]),
             vec![
                 f32_bytes(&[1.0]),
                 f32_bytes(&[1.0625; 4]),

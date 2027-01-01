@@ -442,6 +442,21 @@ fn emit_store_summary(
 }
 
 /// Blackwell DC (`sm_100a`/`sm_103a`) `tcgen05` + TMEM zero-shuffle 1-thread-per-row `LinearCe`.
+fn lce_tiled_prologue(staging: &Staging<'_>, spec: LinearCeSpec, plan: GemmLaunchPlan) -> Vec<String> {
+    let req = spec.req;
+    let mut body = Vec::with_capacity(420);
+    if req.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    staging.emit_operand(&mut body, 0, "a");
+    staging.emit_operand(&mut body, 1, "b");
+    emit_lce_common_params(&mut body, spec, plan.tile_k);
+    staging.emit_setup(&mut body);
+
+    body.push("mov.u32 %r_tid, %tid.x;".into());
+    body
+}
+
 fn emit_lce_common_params(body: &mut Vec<String>, spec: LinearCeSpec, tile_k: u32) {
     body.extend([
         "ld.param.u64 %rd_tgt, [p_targets];".into(),
@@ -595,17 +610,7 @@ fn build_linear_ce_blackwell(
         |rows: u32, ks: u32| tma_atom_subtile_offset(rows, atom_bytes, k_sub_stride_bytes, ks);
     let tile_n = plan.tile_n;
 
-    let mut body = Vec::with_capacity(420);
-    body.push("// Stage 4 Blackwell tcgen05 + TMEM zero-shuffle vocab-tiled LinearCe".into());
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    staging.emit_operand(&mut body, 0, "a");
-    staging.emit_operand(&mut body, 1, "b");
-    emit_lce_common_params(&mut body, spec, plan.tile_k);
-    staging.emit_setup(&mut body);
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
+    let mut body = lce_tiled_prologue(&staging, spec, plan);
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
     emit_lce_swizzled_tile_coords(&mut body);
     staging.emit_ring_start(&mut body, plan);
@@ -964,17 +969,7 @@ fn build_linear_ce_hopper(
     let n_acc_regs = plan.tile_n / 2;
     let n_groups = plan.tile_n / 8;
 
-    let mut body = Vec::with_capacity(420);
-    body.push("// Stage 4 Hopper warp-specialized WGMMA + 4-lane shuffle vocab-tiled LinearCe".into());
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    staging.emit_operand(&mut body, 0, "a");
-    staging.emit_operand(&mut body, 1, "b");
-    emit_lce_common_params(&mut body, spec, plan.tile_k);
-    staging.emit_setup(&mut body);
-
-    body.push("mov.u32 %r_tid, %tid.x;".into());
+    let mut body = lce_tiled_prologue(&staging, spec, plan);
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
@@ -1701,20 +1696,7 @@ pub fn plan_linear_ce_merge_with_facts(
         ("p_v", ScalarParamRule::Fixed(req.n)),
     ]);
     let grid = [GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)];
-    let (params, formal_abi) = ab.finish((threads, 1, grid, 0), false, Vec::new());
-
-    Ok(PlannedGemmKernel {
-        target_sm: spec.target_sm,
-        isa_plan,
-        launch_plan: Some(plan),
-        exec_family: plan.family,
-        b_kn_swz: None,
-        tmem_columns: 0,
-        threads_per_block: threads,
-        formal_abi,
-        kernel_name,
-        params,
-    })
+    Ok(PlannedGemmKernel::auxiliary(spec.target_sm, isa_plan, plan, kernel_name, ab.build_abi(threads, grid, 0)))
 }
 
 /// Emits `linear_ce_merge` under explicit [`NvidiaTargetFacts`].

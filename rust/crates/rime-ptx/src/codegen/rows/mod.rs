@@ -118,7 +118,15 @@ mod tests {
         TargetSm::Sm120a,
     ];
 
-    fn run_pos_grid(
+    pub(super) fn row_params(
+        buffers: &[usize], rows: u32, cols: u32, tail: &[ParamVal],
+    ) -> Vec<ParamVal> {
+        buffers.iter().copied().map(ParamVal::Buf)
+            .chain([ParamVal::U32(rows), ParamVal::U32(cols)])
+            .chain(tail.iter().cloned()).collect()
+    }
+
+    pub(super) fn run_pos_grid(
         g: &crate::codegen::ir::GeneratedKernel,
         grid: [u32; 2],
         vals: &[ParamVal],
@@ -1037,8 +1045,8 @@ mod tests {
         })
         .unwrap();
         let alt: Vec<f32> = (0..d).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
-        let ln_res = run_row_abi(
-            &ln_bwd,
+        let run_layer_norm = |kernel: &crate::codegen::ir::GeneratedKernel| run_row_abi(
+            kernel,
             [1, 1],
             &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
             &[ParamVal::Buf(5), ParamVal::Buf(6)],
@@ -1054,6 +1062,7 @@ mod tests {
                 vec![0u8; d * 4],
             ],
         );
+        let ln_res = run_layer_norm(&ln_bwd);
         let dx = read_bf16s(&ln_res.buffers[5]);
         let dw = read_f32s(&ln_res.buffers[6]);
         let expected_dx = (1.0f64 / 1.001f64.sqrt()) * (1.0 - 1.0 / 1.001);
@@ -1083,23 +1092,7 @@ mod tests {
             ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
-        let ln_ir_res = run_row_abi(
-            &ln_ir_bwd,
-            [1, 1],
-            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
-            &[ParamVal::Buf(5), ParamVal::Buf(6)],
-            &[1, d as u32],
-            &[],
-            vec![
-                bf16_bytes(&alt),
-                bf16_bytes(&alt),
-                f32_bytes(&[0.0]),
-                f32_bytes(&[1.001]),
-                bf16_bytes(&vec![1.0; d]),
-                vec![0u8; d * 2],
-                vec![0u8; d * 4],
-            ],
-        );
+        let ln_ir_res = run_layer_norm(&ln_ir_bwd);
         let dx_ir = read_bf16s(&ln_ir_res.buffers[5]);
         let dw_ir = read_f32s(&ln_ir_res.buffers[6]);
         let expected_dx_ir = 1.0f64 - 1.001f64.powf(-1.5);
@@ -3490,15 +3483,7 @@ mod tests {
         let mb_fres = run_pos_grid(
             &mb_fwd,
             [1, 1],
-            &[
-                ParamVal::Buf(0),
-                ParamVal::Buf(1),
-                ParamVal::Buf(2),
-                ParamVal::Buf(3),
-                ParamVal::Buf(4),
-                ParamVal::U32(1),
-                ParamVal::U32(cols as u32),
-            ],
+            &row_params(&[0, 1, 2, 3, 4], 1, cols as u32, &[]),
             vec![
                 bf16_bytes(&lanes),
                 f32_bytes(&mix_mat),
@@ -3533,15 +3518,7 @@ mod tests {
         let mb_bres = run_pos_grid(
             &mb_bwd,
             [1, 1],
-            &[
-                ParamVal::Buf(0),
-                ParamVal::Buf(1),
-                ParamVal::Buf(2),
-                ParamVal::Buf(3),
-                ParamVal::Buf(4),
-                ParamVal::U32(1),
-                ParamVal::U32(cols as u32),
-            ],
+            &row_params(&[0, 1, 2, 3, 4], 1, cols as u32, &[]),
             vec![
                 bf16_bytes(&dout),
                 f32_bytes(&mix_mat),
@@ -4165,27 +4142,13 @@ mod tests {
             let plain_res = run_pos_grid(
                 &plain_gr,
                 [gr_rows as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::U32(gr_rows as u32),
-                    ParamVal::U32(gr_cols as u32),
-                ],
+                &row_params(&[0, 1, 2], gr_rows as u32, gr_cols as u32, &[]),
                 vec![up_bytes.clone(), mat_y_bytes.clone(), vec![0u8; out_bytes]],
             );
             let fused_res = run_pos_grid(
                 &fused_gr,
                 [gr_rows as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::U32(gr_rows as u32),
-                    ParamVal::U32(gr_cols as u32),
-                ],
+                &row_params(&[0, 1, 2, 3, 4], gr_rows as u32, gr_cols as u32, &[]),
                 vec![
                     up_bytes,
                     bf16_bytes(&gr_x),
@@ -4232,16 +4195,7 @@ mod tests {
             let plain_bwd_res = run_pos_grid(
                 &plain_bwd,
                 [gr_rows as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::Buf(5),
-                    ParamVal::U32(gr_rows as u32),
-                    ParamVal::U32(gr_cols as u32),
-                ],
+                &row_params(&[0, 1, 2, 3, 4, 5], gr_rows as u32, gr_cols as u32, &[]),
                 vec![
                     up_bwd_bytes.clone(),
                     mat_y_bytes.clone(),
@@ -4254,18 +4208,7 @@ mod tests {
             let fused_bwd_res = run_pos_grid(
                 &fused_bwd,
                 [gr_rows as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::Buf(5),
-                    ParamVal::Buf(6),
-                    ParamVal::Buf(7),
-                    ParamVal::U32(gr_rows as u32),
-                    ParamVal::U32(gr_cols as u32),
-                ],
+                &row_params(&[0, 1, 2, 3, 4, 5, 6, 7], gr_rows as u32, gr_cols as u32, &[]),
                 vec![
                     up_bwd_bytes,
                     bf16_bytes(&gr_x),
@@ -5036,18 +4979,7 @@ mod tests {
         let mhc_f_res = run_pos_grid(
             &k_mhc_f,
             [rows as u32, 1],
-            &[
-                ParamVal::Buf(0),
-                ParamVal::Buf(1),
-                ParamVal::Buf(2),
-                ParamVal::Buf(3),
-                ParamVal::Buf(4),
-                ParamVal::Buf(5),
-                ParamVal::Buf(6),
-                ParamVal::U32(rows as u32),
-                ParamVal::U32(cols as u32),
-                ParamVal::F32(eps),
-            ],
+            &row_params(&[0, 1, 2, 3, 4, 5, 6], rows as u32, cols as u32, &[ParamVal::F32(eps)]),
             vec![
                 bf16_bytes(&st_vals),
                 f32_bytes(&pre_vals),
@@ -6489,16 +6421,7 @@ mod tests {
         let sm_res = run_pos_grid(
             &k_sm,
             [sm_rows as u32, 1],
-            &[
-                ParamVal::Buf(0),
-                ParamVal::Buf(1),
-                ParamVal::Buf(2),
-                ParamVal::Buf(3),
-                ParamVal::Buf(4),
-                ParamVal::Buf(5),
-                ParamVal::U32(sm_rows as u32),
-                ParamVal::U32(sm_cols as u32),
-            ],
+            &row_params(&[0, 1, 2, 3, 4, 5], sm_rows as u32, sm_cols as u32, &[]),
             vec![
                 bf16_bytes(&sm_in),
                 f32_bytes(&sm_mix),
@@ -6711,17 +6634,7 @@ mod tests {
             let rf = run_pos_grid(
                 &kf,
                 [rows as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::Buf(5),
-                    ParamVal::U32(rows as u32),
-                    ParamVal::U32(cols as u32),
-                    ParamVal::F32(eps),
-                ],
+                &row_params(&[0, 1, 2, 3, 4, 5], rows as u32, cols as u32, &[ParamVal::F32(eps)]),
                 vec![
                     bf16_bytes(&streams),
                     f32_bytes(&pre),
@@ -6920,17 +6833,7 @@ mod tests {
             let rf = run_pos_grid(
                 &kf,
                 [1, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::Buf(5),
-                    ParamVal::U32(1),
-                    ParamVal::U32(cols as u32),
-                    ParamVal::F32(0.0),
-                ],
+                &row_params(&[0, 1, 2, 3, 4, 5], 1, cols as u32, &[ParamVal::F32(0.0)]),
                 vec![
                     f32_bytes(&[3.0; 4]),
                     f32_bytes(&[1.0]),
@@ -7651,40 +7554,34 @@ mod tests {
                 let mut args: Vec<ParamVal> = Vec::new();
                 let mut rets: Vec<ParamVal> = Vec::new();
                 let mut bufs: Vec<Vec<u8>> = Vec::new();
-                let mut add_arg = |data: Vec<u8>, off: usize| -> usize {
+                let mut bind = |bindings: &mut Vec<ParamVal>, data: Vec<u8>, off: usize| {
                     let idx = bufs.len();
                     bufs.push(data);
-                    args.push(if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) });
+                    bindings.push(if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) });
                     idx
                 };
-                let mut add_ret = |data: Vec<u8>, off: usize| -> usize {
-                    let idx = bufs.len();
-                    bufs.push(data);
-                    rets.push(if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) });
-                    idx
-                };
-                add_arg(x_b.clone(), 0);
-                add_arg(dy_b.clone(), 0);
+                bind(&mut args, x_b.clone(), 0);
+                bind(&mut args, dy_b.clone(), 0);
                 if is_ln {
-                    add_arg(f32_bytes(&mean), 0);
-                    add_arg(f32_bytes(&msq), 0);
+                    bind(&mut args, f32_bytes(&mean), 0);
+                    bind(&mut args, f32_bytes(&msq), 0);
                 } else {
-                    add_arg(f32_bytes(&msq), 0);
+                    bind(&mut args, f32_bytes(&msq), 0);
                 }
-                add_arg(w_b.clone(), 0);
+                bind(&mut args, w_b.clone(), 0);
                 if is_gated {
-                    add_arg(g_b.clone(), 0);
+                    bind(&mut args, g_b.clone(), 0);
                 }
-                add_arg(dres_b.clone(), 0);
+                bind(&mut args, dres_b.clone(), 0);
                 if two_out {
-                    add_arg(rsc_b.clone(), 0);
+                    bind(&mut args, rsc_b.clone(), 0);
                 }
-                let dx_idx = (!omit_dx).then(|| add_ret(vec![0xFFu8; rows * cols * 2], 0));
-                let dg_idx = is_gated.then(|| add_ret(vec![0xFFu8; rows * cols * 2], 0));
-                let dw_idx = add_ret(vec![0xFFu8; (ctas as usize) * cols * 4], 0);
-                let db_idx = is_ln.then(|| add_ret(vec![0xFFu8; (ctas as usize) * cols * 4], 0));
-                let hko0_idx = add_ret(vec![0xFFu8; hko_pad + rows * cols * 2], hko_pad);
-                let hko1_idx = two_out.then(|| add_ret(vec![0xFFu8; rows * cols * 4], 0));
+                let dx_idx = (!omit_dx).then(|| bind(&mut rets, vec![0xFFu8; rows * cols * 2], 0));
+                let dg_idx = is_gated.then(|| bind(&mut rets, vec![0xFFu8; rows * cols * 2], 0));
+                let dw_idx = bind(&mut rets, vec![0xFFu8; (ctas as usize) * cols * 4], 0);
+                let db_idx = is_ln.then(|| bind(&mut rets, vec![0xFFu8; (ctas as usize) * cols * 4], 0));
+                let hko0_idx = bind(&mut rets, vec![0xFFu8; hko_pad + rows * cols * 2], hko_pad);
+                let hko1_idx = two_out.then(|| bind(&mut rets, vec![0xFFu8; rows * cols * 4], 0));
                 let res = run_row_abi(&k, [ctas, 1], &args, &rets, &[rows as u32, cols as u32], &[], bufs);
                 (res, hko_pad, dx_idx, dg_idx, dw_idx, db_idx, hko0_idx, hko1_idx)
             };
@@ -8093,13 +7990,7 @@ mod tests {
                 let vec_fwd = run_pos_grid(
                     &fwd,
                     [rows as u32, 1],
-                    &[
-                        ParamVal::Buf(0),
-                        ParamVal::Buf(1),
-                        ParamVal::Buf(2),
-                        ParamVal::U32(rows as u32),
-                        ParamVal::U32(cols as u32),
-                    ],
+                    &row_params(&[0, 1, 2], rows as u32, cols as u32, &[]),
                     vec![up_b.clone(), st_b.clone(), vec![0u8; out_len]],
                 );
                 let sca_fwd = run_pos_grid(
@@ -10346,16 +10237,7 @@ mod tests {
         let res5 = run_pos_grid(
             &k_fwd,
             [1, 1],
-            &[
-                ParamVal::Buf(0),
-                ParamVal::Buf(1),
-                ParamVal::Buf(2),
-                ParamVal::Buf(3),
-                ParamVal::Buf(4),
-                ParamVal::Buf(5),
-                ParamVal::U32(1),
-                ParamVal::U32(5),
-            ],
+            &row_params(&[0, 1, 2, 3, 4, 5], 1, 5, &[]),
             vec![
                 f32_bytes(&lanes5),
                 f32_bytes(&[1.0f32, 0.0, 0.0, 1.0]),
@@ -10679,15 +10561,7 @@ mod tests {
             let fwd_res = run_pos_grid(
                 &k_fwd_tr,
                 [r_cnt as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::U32(r_cnt as u32),
-                    ParamVal::U32(pg_cols as u32),
-                ],
+                &row_params(&[0, 1, 2, 3, 4], r_cnt as u32, pg_cols as u32, &[]),
                 vec![
                     to_bytes(&lanes_in, io_dt),
                     f32_bytes(&mix_arg),
@@ -10735,19 +10609,7 @@ mod tests {
             let bwd_res = run_pos_grid(
                 &k_bwd_pg,
                 [r_cnt as u32, 1],
-                &[
-                    ParamVal::Buf(0),
-                    ParamVal::Buf(1),
-                    ParamVal::Buf(2),
-                    ParamVal::Buf(3),
-                    ParamVal::Buf(4),
-                    ParamVal::Buf(5),
-                    ParamVal::Buf(6),
-                    ParamVal::Buf(7),
-                    ParamVal::Buf(8),
-                    ParamVal::U32(r_cnt as u32),
-                    ParamVal::U32(pg_cols as u32),
-                ],
+                &row_params(&[0, 1, 2, 3, 4, 5, 6, 7, 8], r_cnt as u32, pg_cols as u32, &[]),
                 vec![
                     to_bytes(&dout, io_dt),
                     f32_bytes(&mix_arg),

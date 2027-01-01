@@ -38,15 +38,6 @@ pub(crate) struct KernelAbiBuilder {
     pub allowed_aliases: Vec<AliasRule>,
 }
 
-pub(crate) const fn tile_swizzle(row_bytes: u32) -> SwizzleMode {
-    match crate::codegen::tma::optimal_swizzle_for_inner_bytes(row_bytes as u64) {
-        crate::codegen::tma::TmaSwizzle::B128 => SwizzleMode::B128,
-        crate::codegen::tma::TmaSwizzle::B64 => SwizzleMode::B64,
-        crate::codegen::tma::TmaSwizzle::B32 => SwizzleMode::B32,
-        _ => SwizzleMode::None,
-    }
-}
-
 pub(crate) fn buf_spec(dtype_mask: u16, rank: u8, dims: [DimConstraint; 5]) -> FormalBufferSpec {
     FormalBufferSpec { dtype_mask, rank: Some(rank), dims, same_dtype_as_arg: None }
 }

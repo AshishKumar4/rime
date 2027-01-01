@@ -55,7 +55,7 @@ fn tma_k_align_for(dtype: MmaDType) -> u32 {
 }
 
 pub(super) fn input_swizzles(dtype: ScalarDType, columns: [u32; 2]) -> [SwizzleMode; 2] {
-    columns.map(|n| crate::codegen::cute::schedule::builder::tile_swizzle(dtype.byte_size_of(n.into()) as u32))
+    columns.map(|n| crate::codegen::tma::tile_swizzle(dtype.byte_size_of(n.into()) as u32))
 }
 
 pub(super) fn mma_to_scalar(dt: MmaDType) -> Result<ScalarDType, GemmPlanError> {

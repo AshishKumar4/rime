@@ -58,7 +58,6 @@ use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl,
-    PtxType,
 };
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::legalize::{

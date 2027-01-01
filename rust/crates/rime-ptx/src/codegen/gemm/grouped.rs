@@ -973,6 +973,69 @@ fn emit_gmm_group_tile_walk<FG, FT>(
     ]);
 }
 
+fn emit_group_inputs(
+    body: &mut Vec<String>,
+    spec: GroupedGemmSpec,
+    call: GroupedCall<'_>,
+    a_uses_tma: bool,
+    w_uses_tma: bool,
+) {
+    let req = spec.req;
+    if req.uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    emit_load_tma_or_ptr(body, a_uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", "p_a"));
+    emit_load_tma_or_ptr(body, w_uses_tma, ("%rd_tmap_w", "tmap_w"), ("%rd_w", "p_w"));
+    emit_load_b_part(body, spec.b_parts, w_uses_tma, "w");
+    emit_load_global_ptr(body, "%rd_off", "p_offsets");
+    emit_load_first(body, call.bank_group());
+    emit_load_scatter(body, call.scatter);
+    if req.scale_mode.is_weight_only() {
+        emit_load_global_ptr(body, "%rd_sfb_all", "p_sfb");
+    } else if matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8 | GemmScaleMode::BlockScaledNvFp4) {
+        emit_load_global_ptrs(body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb_all", "p_sfb")]);
+    } else if req.scale_mode.is_per_step() {
+        emit_load_global_ptrs(body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb", "p_sfb")]);
+    }
+    if matches!(req.gather_mode, GemmGatherMode::GatheredRows) {
+        emit_load_global_ptr(body, "%rd_gath", "p_gather");
+    }
+    if req.epilogue.has_bias() {
+        emit_load_global_ptr(body, "%rd_bias_all", "p_bias");
+    }
+    emit_load_epilogue_scales(body, spec.epilogue_scales, true);
+    if req.epilogue.has_residual() {
+        emit_load_global_ptr(body, "%rd_res", "p_residual");
+    }
+    if req.accumulate {
+        emit_load_global_ptr(body, "%rd_acc_in", "p_acc_in");
+    }
+    emit_load_global_ptr(body, "%rd_out", "p_out");
+    call.hooks.loads(body);
+    emit_load_u32_params(
+        body,
+        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_src", "p_m_src"), ("%r_M_out", "p_m_out")],
+    );
+    emit_gated_rows(body, req.epilogue.is_gated_packed(), spec.b_parts);
+    emit_step_scale_row(body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
+    emit_kbytes_from_k(body, req.dtype, "%r_K", "%r_kbytes");
+}
+
+fn emit_group_grad_inputs(body: &mut Vec<String>, spec: GroupedGemmSpec, hooks: Hooks<'_>, gathers: [bool; 2]) {
+    emit_load_tgmm_gathers(body, gathers);
+    emit_load_epilogue_scales(body, spec.epilogue_scales, true);
+    if spec.req.accumulate {
+        emit_load_global_ptr(body, "%rd_acc_in", "p_acc_in");
+    }
+    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
+    hooks.loads(body);
+    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
+    emit_load_u32_params(
+        body,
+        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_tok", "p_m_tok"), ("%r_M_src", "p_m_src")],
+    );
+}
+
 /// Hopper (`sm_90a`) warp-specialized `setmaxnreg` + 3D TMA `W[G, N, K]` + 2D TMA / gathered
 /// producer `A` + `wgmma.mma_async` MoE grouped GEMM (`gmm`).
 fn build_gmm_hopper(
@@ -1085,42 +1148,7 @@ fn build_gmm_hopper(
     let out_tile_n = if is_gated { tile_n / 2 } else { tile_n };
 
     let mut body = Vec::with_capacity(480);
-    body.push("// Stage 4 Hopper warp-specialized WGMMA + 3D TMA MoE grouped GEMM (gmm)".into());
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    emit_load_tma_or_ptr(&mut body, a_uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", "p_a"));
-    emit_load_tma_or_ptr(&mut body, b_uses_tma, ("%rd_tmap_w", "tmap_w"), ("%rd_w", "p_w"));
-    emit_load_b_part(&mut body, spec.b_parts, b_uses_tma, "w");
-    emit_load_global_ptr(&mut body, "%rd_off", "p_offsets");
-    emit_load_first(&mut body, bg);
-    emit_load_scatter(&mut body, call.scatter);
-    if has_gather {
-        emit_load_global_ptr(&mut body, "%rd_gath", "p_gather");
-    }
-    if req.epilogue.has_bias() {
-        emit_load_global_ptr(&mut body, "%rd_bias_all", "p_bias");
-    }
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.epilogue.has_residual() {
-        emit_load_global_ptr(&mut body, "%rd_res", "p_residual");
-    }
-    if req.accumulate {
-        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
-    }
-    emit_load_global_ptr(&mut body, "%rd_out", "p_out");
-    hooks.loads(&mut body);
-    emit_load_u32_params(
-        &mut body,
-        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_src", "p_m_src")],
-    );
-    if has_step_scales {
-        emit_load_global_ptrs(&mut body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb", "p_sfb")]);
-    }
-    body.push("ld.param.u32 %r_M_out, [p_m_out];".into());
-    emit_gated_rows(&mut body, is_gated, spec.b_parts);
-    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
-    emit_kbytes_from_k(&mut body, req.dtype, "%r_K", "%r_kbytes");
+    emit_group_inputs(&mut body, spec, call, a_uses_tma, b_uses_tma);
     if !b_uses_tma {
         // Its matrices a W's rows apart as they lie, read through a program or not (a bank's alike).
         let w_row = match hooks.b {
@@ -1454,22 +1482,11 @@ fn build_gmm_hopper(
                     } else if needs_elem_ep {
                         for g in g_start..g_start + ep_groups {
                             emit_fragment_elem_quad(
-                                body,
-                                req,
-                                spec.epilogue_scales,
-                                spec.round_pre_act,
-                                hooked.as_ref(),
-                                is_gated,
-                                true,
+                                body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_gated, true),
                                 (g * 4, eff_groups * 4, g * 8),
                                 (s0, s1, "%r_gc0", "%r_ldo", "%r_M_out", "%r_ldo", Some("%r_g")),
-                                (bias_ptr, res_ptr, phase_a_acc, b_col_ptr),
-                                &format!("L_HGV_{g}_"),
-                                |body, out, reg, _, _, _| {
-                                    if out != reg {
-                                        body.push(format!("mov.f32 {reg}, {out};"));
-                                    }
-                                },
+                                (bias_ptr, res_ptr, phase_a_acc, b_col_ptr), &format!("L_HGV_{g}_"),
+                                super::epilogue::keep_fragment_value,
                             );
                         }
                     }
@@ -1493,17 +1510,10 @@ fn build_gmm_hopper(
                 let col_lim = if is_gated { "%r_ldo" } else { "%r_N" };
                 for g in 0..eff_groups {
                     emit_fragment_elem_quad(
-                        body,
-                        req,
-                        spec.epilogue_scales,
-                        spec.round_pre_act,
-                        hooked.as_ref(),
-                        is_gated,
-                        false,
+                        body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_gated, false),
                         (g * 4, eff_groups * 4, g * 8),
                         (s0, s1, "%r_gc0", col_lim, "%r_M_out", "%r_ldo", Some("%r_g")),
-                        (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr),
-                        &format!("L_HGE_{g}_"),
+                        (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_HGE_{g}_"),
                         |body, out, _, _, sreg, _| {
                             emit_epilogue_store_f32(body, out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
                         },
@@ -1753,44 +1763,7 @@ fn build_gmm_mma_sync(
 
     let mut body = Vec::with_capacity(440);
     let mut rings = Vec::new();
-    body.push("// Stage 4 Ampere/Ada/SM120 MoE ragged grouped GEMM (gmm)".into());
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    emit_load_tma_or_ptr(&mut body, a_uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", "p_a"));
-    emit_load_tma_or_ptr(&mut body, w_uses_tma, ("%rd_tmap_w", "tmap_w"), ("%rd_w", "p_w"));
-    emit_load_b_part(&mut body, spec.b_parts, w_uses_tma, "w");
-    emit_load_global_ptr(&mut body, "%rd_off", "p_offsets");
-    emit_load_first(&mut body, bg);
-    emit_load_scatter(&mut body, call.scatter);
-    if is_block_scaled_in {
-        emit_load_global_ptrs(&mut body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb_all", "p_sfb")]);
-    }
-    if has_step_scales {
-        emit_load_global_ptrs(&mut body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb", "p_sfb")]);
-    }
-    if has_gather {
-        emit_load_global_ptr(&mut body, "%rd_gath", "p_gather");
-    }
-    if req.epilogue.has_bias() {
-        emit_load_global_ptr(&mut body, "%rd_bias_all", "p_bias");
-    }
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.epilogue.has_residual() {
-        emit_load_global_ptr(&mut body, "%rd_res", "p_residual");
-    }
-    if req.accumulate {
-        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
-    }
-    emit_load_global_ptr(&mut body, "%rd_out", "p_out");
-    hooks.loads(&mut body);
-    emit_load_u32_params(
-        &mut body,
-        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_src", "p_m_src"), ("%r_M_out", "p_m_out")],
-    );
-    emit_gated_rows(&mut body, is_gated, spec.b_parts);
-    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
-    emit_kbytes_from_k(&mut body, req.dtype, "%r_K", "%r_kbytes");
+    emit_group_inputs(&mut body, spec, call, a_uses_tma, w_uses_tma);
     if !w_uses_tma {
         // Its matrices a W's rows apart as they lie, read through a program or not (a bank's alike).
         let w_row = match hooks.b {
@@ -2230,17 +2203,10 @@ fn build_gmm_mma_sync(
                 let s1 = emit_scattered_row(body, call.scatter, "%r_gr1", Some("%p_r1_ok"), "%r_sr1");
                 for ni in 0..eff_atoms {
                     emit_fragment_elem_quad(
-                        body,
-                        req,
-                        spec.epilogue_scales,
-                        spec.round_pre_act,
-                        hooked.as_ref(),
-                        is_gated,
-                        false,
+                        body, (req, spec.epilogue_scales, spec.round_pre_act, hooked.as_ref()), (is_gated, false),
                         ((mi * n_atoms + ni) * 4, eff_atoms * 4, ni * 8),
                         (s0, s1, "%r_cbase", col_lim, "%r_M_out", "%r_ldo", Some("%r_g")),
-                        (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr),
-                        &format!("L_GM_{mi}_{ni}_"),
+                        (bias_ptr, res_ptr, acc_in_ptr, b_col_ptr), &format!("L_GM_{mi}_{ni}_"),
                         |body, out, _, _, sreg, _| {
                             emit_epilogue_store_f32(body, out, req.output_dtype, "%rd_out", sreg, "%r_gcol", "%r_ldo");
                         },
@@ -2628,40 +2594,7 @@ fn build_gmm_weight_only(
 
     let mut body = Vec::with_capacity(512);
     let mut rings = Vec::new();
-    body.push(format!(
-        "// Stage 4 Skinny BLOCK_M=16 weight-only grouped GEMM ({})",
-        req.scale_mode.tag()
-    ));
-    if req.uses_pdl {
-        body.push("griddepcontrol.wait;".into());
-    }
-    emit_load_global_ptrs(&mut body, &[("%rd_a", "p_a"), ("%rd_w", "p_w"), ("%rd_off", "p_offsets")]);
-    emit_load_first(&mut body, bg);
-    emit_load_scatter(&mut body, call.scatter);
-    emit_load_global_ptr(&mut body, "%rd_sfb_all", "p_sfb");
-    if has_gather {
-        emit_load_global_ptr(&mut body, "%rd_gath", "p_gather");
-    }
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.epilogue.has_bias() {
-        emit_load_global_ptr(&mut body, "%rd_bias_all", "p_bias");
-    }
-    if req.epilogue.has_residual() {
-        emit_load_global_ptr(&mut body, "%rd_res", "p_residual");
-    }
-    if req.accumulate {
-        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
-    }
-    emit_load_global_ptr(&mut body, "%rd_out", "p_out");
-    hooks.loads(&mut body);
-    emit_load_u32_params(
-        &mut body,
-        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_src", "p_m_src"), ("%r_M_out", "p_m_out")],
-    );
-
-    emit_gated_rows(&mut body, is_gated, spec.b_parts);
-    emit_step_scale_row(&mut body, spec.input_tiled_scales && spec.req.scale_mode.is_per_step());
-    body.push("shl.b32 %r_kbytes, %r_K, 1;".into());
+    emit_group_inputs(&mut body, spec, call, false, false);
     if is_nvfp4 {
         body.push("shr.u32 %r_wkbytes, %r_K, 1;".into());
         body.push("shr.u32 %r_kblks, %r_K, 4;".into());
@@ -5069,18 +5002,7 @@ fn build_tgmm_hopper(
     }
     emit_load_tgmm_operands(&mut body, loads);
     emit_load_global_ptr(&mut body, "%rd_off", "p_offsets");
-    emit_load_tgmm_gathers(&mut body, gathers);
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.accumulate {
-        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
-    }
-    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
-    hooks.loads(&mut body);
-    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
-    emit_load_u32_params(
-        &mut body,
-        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_tok", "p_m_tok"), ("%r_M_src", "p_m_src")],
-    );
+    emit_group_grad_inputs(&mut body, spec, hooks, gathers);
     if has_step_scales {
         emit_load_global_ptrs(&mut body, &[("%rd_sfa", "p_sfa"), ("%rd_sfb", "p_sfb")]);
     }
@@ -5348,22 +5270,11 @@ fn build_tgmm_hopper(
                 } else if needs_elem_ep {
                     for g in g_start..g_start + ep_groups {
                         emit_fragment_elem_quad(
-                            body,
-                            req,
-                            spec.epilogue_scales,
-                            false,
-                            hooked.as_ref(),
-                            false,
-                            false,
+                            body, (req, spec.epilogue_scales, false, hooked.as_ref()), (false, false),
                             (g * 4, 0, g * 8),
                             ("%r_gr0", "%r_gr1", "%r_cbase", "%r_K", "%r_N", "%r_K", Some("%r_g")),
-                            (None, None, scalar_acc.then_some("%rd_acc_g"), b_col_ptr),
-                            &format!("L_HTE_{g}_"),
-                            |body, out, reg, _, _, _| {
-                                if out != reg {
-                                    body.push(format!("mov.f32 {reg}, {out};"));
-                                }
-                            },
+                            (None, None, scalar_acc.then_some("%rd_acc_g"), b_col_ptr), &format!("L_HTE_{g}_"),
+                            super::epilogue::keep_fragment_value,
                         );
                     }
                 }
@@ -5390,17 +5301,10 @@ fn build_tgmm_hopper(
         } else {
             for g in 0..n_groups {
                 emit_fragment_elem_quad(
-                    body,
-                    req,
-                    spec.epilogue_scales,
-                    false,
-                    hooked.as_ref(),
-                    false,
-                    false,
+                    body, (req, spec.epilogue_scales, false, hooked.as_ref()), (false, false),
                     (g * 4, 0, g * 8),
                     ("%r_gr0", "%r_gr1", "%r_cbase", "%r_K", "%r_N", "%r_K", Some("%r_g")),
-                    (None, None, None, b_col_ptr),
-                    &format!("L_HTE_{g}_"),
+                    (None, None, None, b_col_ptr), &format!("L_HTE_{g}_"),
                     |body, out, _, rreg, _, tag| {
                         emit_tgmm_store_elem(
                             body, out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, tag,
@@ -5605,18 +5509,7 @@ fn build_tgmm_mma_sync(
         body.push("griddepcontrol.wait;".into());
     }
     emit_load_global_ptrs(&mut body, &[("%rd_dy", "p_dy"), ("%rd_x", "p_x"), ("%rd_off", "p_offsets")]);
-    emit_load_tgmm_gathers(&mut body, gathers);
-    emit_load_epilogue_scales(&mut body, spec.epilogue_scales, true);
-    if req.accumulate {
-        emit_load_global_ptr(&mut body, "%rd_acc_in", "p_acc_in");
-    }
-    body.push("ld.param.u64 %rd_dw, [p_dw];".into());
-    hooks.loads(&mut body);
-    body.push("cvta.to.global.u64 %rd_dw, %rd_dw;".into());
-    emit_load_u32_params(
-        &mut body,
-        &[("%r_G", "p_groups"), ("%r_N", "p_n"), ("%r_K", "p_k"), ("%r_M_tok", "p_m_tok"), ("%r_M_src", "p_m_src")],
-    );
+    emit_group_grad_inputs(&mut body, spec, hooks, gathers);
 
     emit_tgmm_grid_setup(&mut body, out_eb, tile_m, tile_n, splits);
 
@@ -5797,17 +5690,10 @@ fn build_tgmm_mma_sync(
             ]);
             for ni in 0..n_atoms {
                 emit_fragment_elem_quad(
-                    &mut body,
-                    req,
-                    spec.epilogue_scales,
-                    false,
-                    hooked.as_ref(),
-                    false,
-                    false,
+                    &mut body, (req, spec.epilogue_scales, false, hooked.as_ref()), (false, false),
                     ((mi * n_atoms + ni) * 4, 0, ni * 8),
                     ("%r_gr0", "%r_gr1", "%r_cbase", "%r_K", "%r_N", "%r_K", Some("%r_g")),
-                    (None, None, None, b_col_ptr),
-                    &format!("L_TE_{mi}_{ni}_"),
+                    (None, None, None, b_col_ptr), &format!("L_TE_{mi}_{ni}_"),
                     |body, out, _, rreg, _, tag| {
                         emit_tgmm_store_elem(
                             body, out, rreg, "%r_gcol", req.output_dtype, req.accumulate, splits, tag,

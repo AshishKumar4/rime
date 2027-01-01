@@ -1061,7 +1061,7 @@ pub fn derive_tcgen05_halves_swizzle(dtype: MmaDType, extent: u32) -> SwizzleMod
         Some(v) => v,
         None => return SwizzleMode::None,
     };
-    crate::codegen::cute::schedule::builder::tile_swizzle(half_bytes)
+    crate::codegen::tma::select_swizzle!(half_bytes, SwizzleMode)
 }
 
 /// Derives the widest legal TMA swizzle mode matching `k_row_bytes` on TMA families (`None` on Ampere/Ada).
@@ -1076,7 +1076,7 @@ pub fn derive_gemm_swizzle(family: NvidiaIsaFamily, dtype: MmaDType, tile_k: u32
     if matches!(family, NvidiaIsaFamily::BlackwellConsumerMmaTma) && dtype.is_block_scaled_fp4() {
         return SwizzleMode::None;
     }
-    crate::codegen::cute::schedule::builder::tile_swizzle(k_row_bytes)
+    crate::codegen::tma::select_swizzle!(k_row_bytes, SwizzleMode)
 }
 
 /// Tile-aware GEMM TMA swizzle derivation honoring `Tcgen05Rings64` `halves_swizzle` for 64-row

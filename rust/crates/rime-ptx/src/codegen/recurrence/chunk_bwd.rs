@@ -668,7 +668,8 @@ fn push_table_role(
     }
 }
 
-pub(super) use crate::codegen::cute::schedule::builder::{emit_load_global_ptr, tile_swizzle};
+pub(super) use crate::codegen::cute::schedule::builder::emit_load_global_ptr;
+pub(super) use crate::codegen::tma::tile_swizzle;
 
 /// Physical atom width in bytes for a Hopper swizzled SMEM tile.
 pub(super) const fn tile_atom_bytes(row_bytes: u32) -> u32 {
