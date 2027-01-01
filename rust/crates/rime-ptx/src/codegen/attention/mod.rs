@@ -8157,18 +8157,26 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.b64 %rd_rsum1, {%f_row_sum, %f_row_sum};".into(),
         ]);
         crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
+        if skip_dead_warps {
+            body.push("L_SM_WAIT_O:".into());
+        }
         if several || carried {
             if several {
-                body.push(format!("@%p_first_kv bra {};", if carried { "L_SM_RS_GO" } else { "L_SM_NO_RESCALE" }));
-                wait_prev_o(&mut body, "SM_O_RS");
+                body.push(format!("@%p_first_kv bra {};", if carried { "L_SM_RS_GO" } else { "L_SM_H0_SYNC" }));
+                wait_prev_o(&mut body, "SM_O");
                 body.push("tcgen05.fence::after_thread_sync;".into());
                 if carried {
                     body.push("L_SM_RS_GO:".into());
                 }
             }
-            body.push("@!%p_rescale bra L_SM_NO_RESCALE;".into());
+            if skip_dead_warps {
+                body.push("@!%p_warp_active bra L_SM_H0_SYNC;".into());
+            }
+            body.push("@!%p_rescale bra L_SM_H0_SYNC;".into());
             emit_tmem_rescale(&mut body, use_x32);
-            body.push("L_SM_NO_RESCALE:".into());
+            body.push("L_SM_H0_SYNC:".into());
+        } else if skip_dead_warps {
+            body.push("L_SM_H0_SYNC:".into());
         }
         if split_p_pub {
             crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
@@ -8179,12 +8187,17 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "mad.lo.u32 %r_bar, %r_b, 8, %r_ph0bar;".into(),
             ]);
             arrive_on_leader(&mut body, "%r_bar");
+            body.push("L_SM_H0_DONE:".into());
+            if skip_dead_warps {
+                body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
+            }
             body.extend([
-                "L_SM_H0_DONE:".into(),
                 "mov.b64 %rd_tmp2, {%f_tmp, %f_tmp};".into(),
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
             crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
+        } else if skip_dead_warps {
+            body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
         }
         body.extend([
             "add.rn.f32x2 %rd_rsum0, %rd_rsum0, %rd_rsum1;".into(),
@@ -8192,33 +8205,16 @@ fn build_blackwell_tcgen05_attn_kernel(
             "add.f32 %f_row_sum, %f_row_sum, %f_rsum1;".into(),
         ]);
         crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
+        body.push("tcgen05.fence::before_thread_sync;".into());
+        if skip_dead_warps {
+            body.push("L_SM_FULL_SYNC:".into());
+        }
         body.extend([
-            "tcgen05.fence::before_thread_sync;".into(),
             "bar.warp.sync 0xffffffff;".into(),
             "@!%p_l0 bra L_SM_ARRIVED;".into(),
             "mad.lo.u32 %r_bar, %r_b, 8, %r_pbar;".into(),
         ]);
         arrive_on_leader(&mut body, "%r_bar");
-        body.push("bra L_SM_ARRIVED;".into());
-        if skip_dead_warps {
-            body.push("L_SM_WAIT_O:".into());
-            if several {
-                body.push("@%p_first_kv bra L_SM_DEAD_ARR;".into());
-                wait_prev_o(&mut body, "SM_O_DEAD");
-                body.push("L_SM_DEAD_ARR:".into());
-            }
-            body.extend([
-                "bar.warp.sync 0xffffffff;".into(),
-                "@!%p_l0 bra L_SM_SKIP_FMA;".into(),
-            ]);
-            if split_p_pub {
-                body.push("mad.lo.u32 %r_bar, %r_b, 8, %r_ph0bar;".into());
-                arrive_on_leader(&mut body, "%r_bar");
-            }
-            body.push("mad.lo.u32 %r_bar, %r_b, 8, %r_pbar;".into());
-            arrive_on_leader(&mut body, "%r_bar");
-            body.push("bra L_SM_SKIP_FMA;".into());
-        }
     } else {
         if in_regs {
             for chunk in 0..chunks {

@@ -459,6 +459,11 @@ pub(crate) fn build_blackwell_pair_64q_bwd_program(
         b.gmem(ScalarDType::Bf16, vec![128, hd], &["k", "hd"], false),
         b.gmem(ScalarDType::Bf16, vec![64, dv], &["k", "dv"], false),
     );
+    let (dk_g, dv_g, dq_g) = (
+        b.gmem(ScalarDType::F32, vec![64, d], &["k", "d"], true),
+        b.gmem(ScalarDType::F32, vec![64, dv], &["k", "dv"], true),
+        b.gmem(ScalarDType::F32, vec![64, d], &["q", "d"], true),
+    );
     let (q_row_g, do_row_g, q_col_g, do_col_g) = (
         b.gmem(ScalarDType::Bf16, vec![32, d], &["q", "d"], false),
         b.gmem(ScalarDType::Bf16, vec![32, dv], &["q", "dv"], false),
@@ -543,6 +548,9 @@ pub(crate) fn build_blackwell_pair_64q_bwd_program(
     b.bar_arrive(b_dq_empty, r_wg1, Scope::Cluster, 0);
     b.bar_wait(b_dq_empty, r_mma, Scope::Cluster);
     b.loop_end(r_wg0);
+    b.gmem_store(dq_g, r_wg1);
+    b.gmem_store(dk_g, r_wg0);
+    b.gmem_store(dv_g, r_wg0);
     b.cluster_peer_release(r_wg0);
     b.tmem_dealloc(r_wg0, 512);
 
@@ -619,6 +627,10 @@ pub(crate) fn build_blackwell_pk64_bwd_program(
         b.gmem(ScalarDType::Bf16, vec![64, d], &["k", "d"], false),
         b.gmem(ScalarDType::Bf16, vec![64, dv], &["k", "dv"], false),
     );
+    let (dk_g, dv_g) = (
+        b.gmem(ScalarDType::F32, vec![64, d], &["k", "d"], true),
+        b.gmem(ScalarDType::F32, vec![64, dv], &["k", "dv"], true),
+    );
     let (q_row_g, do_row_g, q_col_g, do_col_g) = (
         b.gmem(ScalarDType::Bf16, vec![32, d], &["q", "d"], false),
         b.gmem(ScalarDType::Bf16, vec![32, dv], &["q", "dv"], false),
@@ -684,6 +696,8 @@ pub(crate) fn build_blackwell_pk64_bwd_program(
         (t_dk, t_dv, t_s0, t_dp0),
     );
     b.loop_end(r_wg0);
+    b.gmem_store(dk_g, r_wg0);
+    b.gmem_store(dv_g, r_wg0);
     b.cluster_peer_release(r_wg0);
     b.tmem_dealloc(r_wg0, tmem_cols);
 
@@ -834,6 +848,8 @@ pub(crate) fn build_hopper_fa3_bwd_program(
     );
     emit_hopper_dq_tma_handoff(&mut b, (dq_s, dq_g, dq_bytes), (r_wg1, r_tdq, r_wg1), (b_dq_full, b_dq_empty));
     b.loop_end(r_wg1);
+    b.gmem_store(dv_g, r_wg1);
+    b.gmem_store(dk_g, r_wg2);
 
     let k_off = hdr_bytes;
     let v_off = k_off + 2 * kv_half_bytes;
@@ -885,6 +901,10 @@ pub(crate) fn build_hopper_fa3_d256_bwd_program(spec: &AttentionCodegenSpec) -> 
         b.gmem(ScalarDType::Bf16, vec![64, 256], &["k", "d"], false),
         b.gmem(ScalarDType::Bf16, vec![64, 256], &["q", "d"], false),
         b.gmem(ScalarDType::Bf16, vec![64, 256], &["q", "d"], false),
+    );
+    let (dk_g, dv_g) = (
+        b.gmem(ScalarDType::F32, vec![64, 256], &["k", "d"], true),
+        b.gmem(ScalarDType::F32, vec![64, 256], &["k", "d"], true),
     );
     let hdr_s = b.smem(ScalarDType::U32, vec![hdr_bytes / 4], &["hdr"]);
     let (k_s, v_s, q_s, do_s) = (
@@ -943,6 +963,8 @@ pub(crate) fn build_hopper_fa3_d256_bwd_program(spec: &AttentionCodegenSpec) -> 
         emit_hopper_dq_tma_handoff(&mut b, (dq_s, dq_g, 32_768), (r_wg2, r_tdq, r_wg1), (b_dq1_full, b_dq1_empty));
     }
     b.loop_end(r_wg1);
+    b.gmem_store(dv_g, r_wg1);
+    b.gmem_store(dk_g, r_wg2);
 
     let (k_off, v_off, q_slots_off) = (hdr_bytes, hdr_bytes + kv_bytes, hdr_bytes + 2 * kv_bytes);
     let overlay_off = q_slots_off + 2 * stage_stride;

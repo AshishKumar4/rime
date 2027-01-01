@@ -332,6 +332,10 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Smem, role });
     }
 
+    pub(crate) fn gmem_store(&mut self, dst: BufferId, role: RoleId) {
+        self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Gmem, role });
+    }
+
     pub(crate) fn proxy_fence(&mut self, role: RoleId) {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role });
     }
