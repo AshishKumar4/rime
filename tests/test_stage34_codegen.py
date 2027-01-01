@@ -2080,7 +2080,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                                 0, 0, dt_name, sku, 1.0 / (128.0 ** 0.5),
                                 out_dtype=dt_name, causal=causal_flag, bias=(2, 4, dt_name),
                             )
-                            assert "vector.step" not in res_bo["mlir"]
+                            assert "vector.step" not in res_bo["mlir_text"]
                             bo_out = as_kernel(res_bo, ctx)
                             assert [v.shape for v in bo_out] == [(2, 4, 384, 128), (2, 4, 384)]
                             assert [v.dtype for v in bo_out] == [jdt, jax.numpy.float32]
