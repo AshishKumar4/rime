@@ -2102,8 +2102,9 @@ mod tests {
                                                                 let ok_k = doc.as_ref().is_none_or(|dd| dd[gj] == dd[p]);
                                                                 let dq = if ok_q { g[gi * dk + d] - g[p * dk + d] } else { 0.0 };
                                                                 let dkv = if ok_k { g[p * dk + d] - g[gj * dk + d] } else { 0.0 };
-                                                                let eq = (apply_exp(dq, *base2) as f32) as f64;
-                                                                let ek = (apply_exp(dkv, *base2) as f32) as f64;
+                                                                let eq = apply_exp(dq, *base2);
+                                                                let ek = apply_exp(dkv, *base2);
+                                                                assert!((eq as f32).is_finite() && (ek as f32).is_finite(), "PerKeyIntraScores f32 exp overflow at ({gi},{gj},{d})");
                                                                 let qd = if ok_q { q[gi * dk + d] * sc * bf * eq } else { 0.0 };
                                                                 let kd = if ok_k { k[gj * dk + d] * ek } else { 0.0 };
                                                                 assert!(qd.is_finite() && kd.is_finite(), "PerKeyIntraScores non-finite qd/kd at ({gi},{gj},{d})");
@@ -2124,7 +2125,8 @@ mod tests {
                                                             let mut dot = 0.0;
                                                             for d in 0..dk {
                                                                 let diff = if ok { g[gi * dk + d] - g[gj * dk + d] } else { 0.0 };
-                                                                let eg = (apply_exp(diff, *base2) as f32) as f64;
+                                                                let eg = apply_exp(diff, *base2);
+                                                                assert!((eg as f32).is_finite(), "PerKeyIntraScores diag f32 exp overflow at ({gi},{gj},{d})");
                                                                 let term = if ok { q[gi * dk + d] * sc * bf * k[gj * dk + d] * eg } else { 0.0 };
                                                                 assert!(term.is_finite(), "PerKeyIntraScores diag non-finite at ({gi},{gj},{d})");
                                                                 dot += term;
@@ -2177,8 +2179,8 @@ mod tests {
                                                         let dsv = if ok { ds[gi * c + gj] * sc * bf } else { 0.0 };
                                                         for d in 0..dk {
                                                             let diff = if ok { g[gi * dk + d] - g[gj * dk + d] } else { 0.0 };
-                                                            let eg = (apply_exp(diff, *base2) as f32) as f64;
-                                                            assert!(eg.is_finite(), "PerKeyIntraGrad non-finite eg at ({gi},{gj},{d})");
+                                                            let eg = apply_exp(diff, *base2);
+                                                            assert!((eg as f32).is_finite(), "PerKeyIntraGrad f32 exp overflow at ({gi},{gj},{d})");
                                                             if ok {
                                                                 dq[gi * dk + d] += dsv * k[gj * dk + d] * eg;
                                                                 dko[gj * dk + d] += dsv * q[gi * dk + d] * eg;
