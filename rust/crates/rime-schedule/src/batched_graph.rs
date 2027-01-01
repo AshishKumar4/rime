@@ -149,25 +149,28 @@ impl BatchedChunkRecurrenceConfig {
     }
 }
 
-fn resolve_recurrence_use_rings(
-    ring_stages: u32,
+fn resolve_recurrence_rings_and_bounds(
+    cfg: &BatchedChunkRecurrenceConfig,
     num_chunks: u64,
-    seq_len: u64,
     c64: u64,
     stage_space: MemorySpace,
-) -> Result<bool, TiledProgramError> {
-    if ring_stages <= 1 {
-        return Ok(false);
-    }
-    if stage_space != MemorySpace::Vmem || num_chunks < 2 || !seq_len.is_multiple_of(c64) {
+    q_g: BufferId,
+) -> Result<(bool, Option<(BufferId, usize)>, StagedRingBuilder), TiledProgramError> {
+    let use_rings = if cfg.ring_stages <= 1 {
+        false
+    } else if stage_space != MemorySpace::Vmem || num_chunks < 2 || !cfg.seq_len.is_multiple_of(c64) {
         return Err(TiledProgramError::InvalidGlobalShape {
             view: 0,
             detail: format!(
-                "pinned ring_stages={ring_stages} requires Vmem staging, >=2 chunks, and seq_len ({seq_len}) divisible by chunk_size ({c64})"
+                "pinned ring_stages={} requires Vmem staging, >=2 chunks, and seq_len ({}) divisible by chunk_size ({c64})",
+                cfg.ring_stages, cfg.seq_len
             ),
         });
-    }
-    Ok(true)
+    } else {
+        true
+    };
+    let seq_bounds_from = (!cfg.seq_len.is_multiple_of(c64)).then_some((q_g, if cfg.bthd { 1 } else { 2 }));
+    Ok((use_rings, seq_bounds_from, StagedRingBuilder::new()))
 }
 
 fn head_source(is_k_head: bool, gqa_group: u32) -> TileIndexSource {
@@ -778,10 +781,8 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     };
     let k_dec_s = views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
 
-    let use_rings = resolve_recurrence_use_rings(cfg.ring_stages, num_chunks, t, c64, stage_space)?;
-    let seq_axis = if cfg.bthd { 1 } else { 2 };
-    let seq_bounds_from = (!t.is_multiple_of(c64)).then_some((q_g, seq_axis));
-    let mut rb = StagedRingBuilder::new();
+    let (use_rings, seq_bounds_from, mut rb) =
+        resolve_recurrence_rings_and_bounds(&cfg, num_chunks, c64, stage_space, q_g)?;
     if use_rings {
         rb.add_ring(&views, q_g, q_in_s, cfg.ring_stages);
         rb.add_ring(&views, k_g, k_in_s, cfg.ring_stages);
@@ -1105,10 +1106,8 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         .then(|| views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false));
     let dbeta_s = cfg.has_beta.then(|| views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false));
 
-    let use_rings = resolve_recurrence_use_rings(cfg.ring_stages, num_chunks, t, c64, stage_space)?;
-    let seq_axis = if cfg.bthd { 1 } else { 2 };
-    let seq_bounds_from = (!t.is_multiple_of(c64)).then_some((q_g, seq_axis));
-    let mut rb = StagedRingBuilder::new();
+    let (use_rings, seq_bounds_from, mut rb) =
+        resolve_recurrence_rings_and_bounds(&cfg, num_chunks, c64, stage_space, q_g)?;
     if use_rings {
         rb.add_ring(&views, q_g, q_s, cfg.ring_stages);
         rb.add_ring(&views, k_g, k_s, cfg.ring_stages);
@@ -1719,16 +1718,13 @@ mod tests {
                             ScheduleOp::AsyncCopy { src, dst, .. } => {
                                 let sv = views[src];
                                 let dv = views[dst];
-                                if sv.space == MemorySpace::Gmem && dv.space != MemorySpace::Gmem {
-                                    let gsh = gshape_of(*src);
+                                let visit_gflat = |gmem_id: BufferId, mut f: impl FnMut(usize, usize)| {
+                                    let gsh = gshape_of(gmem_id);
                                     let gst = strides(&gsh);
-                                    let tsh: Vec<usize> = sv.shape.iter().map(|&d| d as usize).collect();
+                                    let tsh: Vec<usize> = views[&gmem_id].shape.iter().map(|&d| d as usize).collect();
                                     let tst = strides(&tsh);
-                                    let offs = origins_for(*src, grid, &loops);
-                                    let n = numel(&tsh);
-                                    let mut out = vec![0.0; n];
-                                    let src_buf = &gmem[src];
-                                    for (flat, slot) in out.iter_mut().enumerate().take(n) {
+                                    let offs = origins_for(gmem_id, grid, &loops);
+                                    for flat in 0..numel(&tsh) {
                                         let mut rem = flat;
                                         let mut gflat = 0usize;
                                         let mut in_b = true;
@@ -1743,42 +1739,23 @@ mod tests {
                                             gflat += gc * gst[ax];
                                         }
                                         if in_b {
-                                            *slot = src_buf[gflat];
+                                            f(flat, gflat);
                                         }
                                     }
+                                };
+                                if sv.space == MemorySpace::Gmem && dv.space != MemorySpace::Gmem {
+                                    let n = numel(&sv.shape.iter().map(|&d| d as usize).collect::<Vec<_>>());
+                                    let mut out = vec![0.0; n];
+                                    let src_buf = &gmem[src];
+                                    visit_gflat(*src, |flat, gflat| out[flat] = src_buf[gflat]);
                                     locals.insert(*dst, out);
                                 } else if sv.space != MemorySpace::Gmem && dv.space == MemorySpace::Gmem {
-                                    let gsh = gshape_of(*dst);
-                                    let gst = strides(&gsh);
-                                    let tsh: Vec<usize> = dv.shape.iter().map(|&d| d as usize).collect();
-                                    let tst = strides(&tsh);
-                                    let offs = origins_for(*dst, grid, &loops);
-                                    let n = numel(&tsh);
                                     let radd = matches!(att, Some(TileOpAttachment::Drain(DrainMode::ReduceAdd)));
                                     let src_buf = &locals[src];
                                     let dst_buf = gmem.get_mut(dst).unwrap();
-                                    for (flat, &val) in src_buf.iter().enumerate().take(n) {
-                                        let mut rem = flat;
-                                        let mut gflat = 0usize;
-                                        let mut in_b = true;
-                                        for ax in 0..tsh.len() {
-                                            let coord = rem / tst[ax];
-                                            rem %= tst[ax];
-                                            let gc = offs[ax] + coord;
-                                            if gc >= gsh[ax] {
-                                                in_b = false;
-                                                break;
-                                            }
-                                            gflat += gc * gst[ax];
-                                        }
-                                        if in_b {
-                                            if radd {
-                                                dst_buf[gflat] += val;
-                                            } else {
-                                                dst_buf[gflat] = val;
-                                            }
-                                        }
-                                    }
+                                    visit_gflat(*dst, |flat, gflat| {
+                                        if radd { dst_buf[gflat] += src_buf[flat]; } else { dst_buf[gflat] = src_buf[flat]; }
+                                    });
                                 } else {
                                     let v = locals[src].clone();
                                     locals.insert(*dst, v);
@@ -2140,25 +2117,15 @@ mod tests {
                                         locals.insert(*dst, out);
                                     }
                                     ReduceKind::PerKeyIntraGrad {
-                                        dk_view,
-                                        q_view,
-                                        k_view,
-                                        g_view,
-                                        beta_view,
-                                        starts_view,
-                                        scale_bits,
-                                        strict,
-                                        base2,
+                                        dk_view, q_view, k_view, g_view, beta_view, starts_view,
+                                        scale_bits, strict, base2,
                                     } => {
                                         let (c, dk) = (dv.shape[0] as usize, dv.shape[1] as usize);
-                                        let sc = f32::from_bits(*scale_bits) as f64;
-                                        let ds = &locals[src];
-                                        let q = &locals[q_view];
-                                        let k = &locals[k_view];
-                                        let g = &locals[g_view];
-                                        let beta = beta_view.map(|id| &locals[&id]);
-                                        let doc = doc_ids_of(*starts_view, c, &locals);
-                                        let b = 16.min(c);
+                                        let (sc, ds, q, k, g) = (
+                                            f32::from_bits(*scale_bits) as f64,
+                                            &locals[src], &locals[q_view], &locals[k_view], &locals[g_view],
+                                        );
+                                        let (beta, doc, b) = (beta_view.map(|id| &locals[&id]), doc_ids_of(*starts_view, c, &locals), 16.min(c));
                                         let nb = c / b;
                                         let mut dq = vec![0.0; c * dk];
                                         let mut dko = vec![0.0; c * dk];
