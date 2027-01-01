@@ -498,10 +498,6 @@ fn emit_hfa3_phase2(
             }
         }
     }
-    if unpack_p {
-        // Retire `RS dV` (which ran concurrently behind Phase 2 ALU) before overwriting `%r_p` with `dS`.
-        cute::emit_wgmma_wait(body, 0);
-    }
     for qb in 0..(block_q / 16) {
         let (r0, r1) = (qb * 8, qb * 8 + 4);
         let d0 = qb * 4;
@@ -806,7 +802,8 @@ pub(super) fn lower_fa3_d64_d128(
     });
     emit_hfa3_phase1(&mut body, spec, ex2, "%r_kv_wg_base", false);
     emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (head_cols, block_q), SwizzleMode::B128, "%r_do_addr", "%r_p", "%f_dv", true);
-    cute::emit_wgmma_wait(&mut body, 1);
+    // Retire `dP^T` and `RS dV` before reading/reusing `%r_p` (PTX §9.7.14.5.12 RS-A hazard rule).
+    cute::emit_wgmma_wait(&mut body, 0);
     body.extend([
         format!("mad.lo.u32 %r_ds_slot, %r_st_stage, {}, %r_smem32;", lay.ds_bytes),
         format!("add.u32 %r_ds_slot, %r_ds_slot, {};", lay.ds_off),
