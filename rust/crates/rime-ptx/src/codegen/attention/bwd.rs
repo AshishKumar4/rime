@@ -31,10 +31,12 @@ pub(crate) fn blackwell_ws_dq_cfg(
     cfg: BlackwellBwdCfg,
     softcap: bool,
     ws_dq_disallowed: bool,
+    most_tiles: u32,
     max_smem_bytes: u32,
 ) -> Option<(u32, u32)> {
     if !matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !cfg.walks_keys
+        || most_tiles < 3
         || cfg.delta
         || !matches!(cfg.dtype, MmaDType::Bf16)
         || !matches!(cfg.swizzle, SwizzleMode::B128)
@@ -68,6 +70,7 @@ pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u
         BlackwellBwdCfg::from_spec(spec, family),
         spec.softcap,
         blackwell_ws_dq_surface_disallowed(&spec.surface),
+        spec.most_tiles(),
         max_smem_bytes,
     )
 }

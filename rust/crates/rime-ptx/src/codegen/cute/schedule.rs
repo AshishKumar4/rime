@@ -4210,7 +4210,7 @@ fn lower_tiled_schedule_impl(
                     body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
                 }
                 if (access_plan.tcgen_commit_barriers.contains(barrier)
-                    || (wait_scope == Scope::Cluster && tmem.columns != 0))
+                    || (!is_tma_bar && tmem.columns != 0))
                     && supports_tmem_ops(target)
                 {
                     body.push("tcgen05.fence::after_thread_sync;".into());

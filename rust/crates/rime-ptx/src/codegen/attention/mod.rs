@@ -19921,7 +19921,7 @@ pub(crate) mod tests {
             value_dim: d,
             stages: st,
             cluster_ctas: ctas,
-            allow_nonportable_cluster: false,
+            allow_nonportable_cluster: cg2,
             uses_cta_group_2: cg2,
             uses_pdl: false,
             mask: AttentionMask::Causal,

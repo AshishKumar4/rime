@@ -192,7 +192,7 @@ pub(crate) fn emit_pair_comp_role_setup(
     pk_sparse_bits: bool,
 ) {
     emit_pair_64q_comp_setup(body, spec);
-    body.push("mov.u32 %r_wg_idx, %r_turn;".into());
+    body.push("shr.u32 %r_wg_idx, %r_warp, 2;".into());
     if let Some(off) = ds_dq_off {
         body.extend([
             "mad.lo.u32 %r_ds_dq_local, %r_rank, 8192, %r_smem;".into(),

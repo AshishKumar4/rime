@@ -8683,6 +8683,13 @@ fn attention_launch_entries_with_grid_and_balance(
                     bw_cfg,
                     req.softcap,
                     surface.has_ws_dq_disallowed || req.has_sinks,
+                    crate::codegen::attention::max_walked_tiles_for_mask(
+                        walks_keys,
+                        req.mask,
+                        tile_tokens,
+                        plan.block_kv,
+                        1,
+                    ),
                     facts.max_smem_bytes,
                 );
                 let h_fa3_d256_smem = is_hopper_fa3_d256_bwd(req, plan, walks_keys, surface)
