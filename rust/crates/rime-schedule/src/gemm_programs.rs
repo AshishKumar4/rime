@@ -1202,12 +1202,22 @@ pub fn build_tiled_batched_gemm_program(
         a_z_src
     };
     let mut c_view = TensorView::row_major(2, cfg.out_dtype, vec![1, tm64, tn64], &["b", "m", "n"], MemorySpace::Gmem, true);
+    let k_major_only = matches!(cfg.dtype, ScalarDType::F8E4M3 | ScalarDType::F8E5M2 | ScalarDType::F32)
+        && cfg.stage_space == MemorySpace::Smem;
+    let mut a_smem = TensorView::row_major(3, cfg.dtype, a_s, &a_sn, cfg.stage_space, false);
+    if k_major_only && cfg.a_km {
+        a_smem.major_to_minor = vec![1, 0];
+    }
+    let mut b_smem = TensorView::row_major(4, cfg.dtype, b_s, &b_sn, cfg.stage_space, false);
+    if k_major_only && cfg.b_kn {
+        b_smem.major_to_minor = vec![1, 0];
+    }
     let mut views = vec![
         TensorView::row_major(0, cfg.dtype, a_g, &a_gn, MemorySpace::Gmem, false),
         TensorView::row_major(1, cfg.dtype, b_g, &b_gn, MemorySpace::Gmem, false),
         c_view.clone(),
-        TensorView::row_major(3, cfg.dtype, a_s, &a_sn, cfg.stage_space, false),
-        TensorView::row_major(4, cfg.dtype, b_s, &b_sn, cfg.stage_space, false),
+        a_smem,
+        b_smem,
         TensorView::row_major(5, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false),
         TensorView::row_major(6, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false),
         TensorView::row_major(7, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false),

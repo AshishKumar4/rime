@@ -2686,13 +2686,18 @@ mod tests {
                 (0..batch * n * k_len).map(|i| r_bf16((((i * 7 + 1) % 11) as f32 - 5.0) * 0.0625)).collect(),
             )
         };
-        for k in [k_plan, 128usize] {
+        for (k, expect_split) in [(k_plan, true), (256usize, true), (128usize, false)] {
             let kspec = BatchedGemmSpec { k: k as u32, ..spec };
+            let kp = plan_batched_gemm_with_facts(kspec, facts).unwrap().launch_plan.unwrap();
+            assert_eq!(kp.splits > 1, expect_split, "K={k} split-K mismatch: {kp:?}");
             let gk = emit_batched_gemm_ptx_with_facts(kspec, facts).unwrap();
-            assert!(
-                gk.ptx_text.contains("red.global.add") || gk.ptx_text.contains("cp.reduce.async.bulk.tensor"),
-                "split-K K={k} must emit global or TMA reduce-add"
-            );
+            if expect_split {
+                assert!(
+                    gk.ptx_text.contains("red.global.add.v4.f32")
+                        || gk.ptx_text.contains("cp.reduce.async.bulk.tensor"),
+                    "split-K K={k} must emit vectorized global or TMA reduce-add"
+                );
+            }
             let (a, b) = make_ab(k);
             let res = run_abi_kernel(
                 &gk,

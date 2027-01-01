@@ -2702,22 +2702,23 @@ pub fn lower_tiled_schedule(
         tag: String,
         input_views: BTreeSet<BufferId>,
         ring_slots: BTreeSet<(u32, u32)>,
-        acc_view: BufferId,
+        acc_views: BTreeSet<BufferId>,
     }
     struct PendingWgmma {
         input_views: BTreeSet<BufferId>,
         ring_slots: BTreeSet<(u32, u32)>,
-        acc_view: BufferId,
+        acc_views: BTreeSet<BufferId>,
     }
     let conflicts_pending = |input_views: &BTreeSet<BufferId>,
                              ring_slots: &BTreeSet<(u32, u32)>,
-                             acc_view: BufferId,
+                             acc_views: &BTreeSet<BufferId>,
                              op: &ScheduleOp,
                              att: Option<&TileOpAttachment>|
      -> bool {
         let att_hit = |v: BufferId| -> (bool, bool) {
             att.map_or((false, false), |a| product::attachment_touches(a, v))
         };
+        let touches_acc = |v: BufferId| acc_views.contains(&v);
         match op {
             ScheduleOp::Product { .. }
             | ScheduleOp::ClusterPeerRelease { .. }
@@ -2729,31 +2730,31 @@ pub fn lower_tiled_schedule(
                 ring_slots.contains(&(*ring, *slot))
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, .. } => {
-                *src == acc_view
-                    || *dst == acc_view
+                touches_acc(*src)
+                    || touches_acc(*dst)
                     || input_views.contains(dst)
                     || ring.is_some_and(|r| ring_slots.contains(&(r, *slot)))
             }
-            ScheduleOp::GenericStore { dst, .. } => *dst == acc_view || input_views.contains(dst),
+            ScheduleOp::GenericStore { dst, .. } => touches_acc(*dst) || input_views.contains(dst),
             ScheduleOp::Reduce { src, dst, .. } => {
-                *src == acc_view
-                    || *dst == acc_view
+                touches_acc(*src)
+                    || touches_acc(*dst)
                     || input_views.contains(dst)
-                    || att_hit(acc_view) != (false, false)
+                    || acc_views.iter().any(|&v| att_hit(v) != (false, false))
                     || input_views.iter().any(|&v| att_hit(v).1)
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {
-                *state == acc_view
-                    || *input == acc_view
-                    || *output == acc_view
+                touches_acc(*state)
+                    || touches_acc(*input)
+                    || touches_acc(*output)
                     || input_views.contains(state)
                     || input_views.contains(output)
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
-                inputs.contains(&acc_view)
-                    || *output == acc_view
+                inputs.iter().any(|&v| touches_acc(v))
+                    || touches_acc(*output)
                     || input_views.contains(output)
-                    || att_hit(acc_view) != (false, false)
+                    || acc_views.iter().any(|&v| att_hit(v) != (false, false))
                     || input_views.iter().any(|&v| att_hit(v).1)
             }
             _ => false,
@@ -2868,11 +2869,10 @@ pub fn lower_tiled_schedule(
             let tcgen_needs_flush = pending_tcgen_wait.as_ref().is_some_and(|p| match op {
                 ScheduleOp::LoopEnd { .. } => !p.ring_slots.is_empty() || !p.input_views.is_empty(),
                 ScheduleOp::Product { lhs, rhs, acc, .. }
-                    if *acc == p.acc_view
-                        && *lhs != p.acc_view
-                        && *rhs != p.acc_view
-                        && p.ring_slots.is_empty()
-                        && p.input_views.is_empty()
+                    if !p.acc_views.contains(lhs)
+                        && !p.acc_views.contains(rhs)
+                        && (!p.acc_views.contains(acc)
+                            || (p.ring_slots.is_empty() && p.input_views.is_empty()))
                         && role == p.role_ctx.id
                         && products.by_op.get(&op_idx).is_some_and(|np| {
                             np.defer_wait
@@ -2882,7 +2882,7 @@ pub fn lower_tiled_schedule(
                 {
                     false
                 }
-                _ => conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx)),
+                _ => conflicts_pending(&p.input_views, &p.ring_slots, &p.acc_views, op, prog.op_attachments.get(&op_idx)),
             });
             if tcgen_needs_flush {
                 let p = pending_tcgen_wait.take().unwrap();
@@ -2895,7 +2895,7 @@ pub fn lower_tiled_schedule(
                 }
             }
             if let Some(ref p) = pending_wgmma_wait
-                && conflicts_pending(&p.input_views, &p.ring_slots, p.acc_view, op, prog.op_attachments.get(&op_idx))
+                && conflicts_pending(&p.input_views, &p.ring_slots, &p.acc_views, op, prog.op_attachments.get(&op_idx))
             {
                 pending_wgmma_wait = None;
                 product::emit_wgmma_wait_flush(&mut body, 0)?;
@@ -4378,21 +4378,28 @@ pub fn lower_tiled_schedule(
                         if matches!(product.atom.kind, rime_cute::MmaAtomKind::Tcgen05 { .. })
                             && (product.tmem_dst.is_some() || in_fused_loop)
                         {
-                            pending_tcgen_wait = Some(PendingTcgen {
-                                cta_group: product.cta_group,
-                                role_ctx,
-                                tag: format!("{op_idx}"),
-                                input_views,
-                                ring_slots,
-                                acc_view: *acc,
-                            });
+                            if let Some(ref mut prev) = pending_tcgen_wait {
+                                prev.tag = format!("{op_idx}");
+                                prev.input_views.extend(input_views);
+                                prev.ring_slots.extend(ring_slots);
+                                prev.acc_views.insert(*acc);
+                            } else {
+                                pending_tcgen_wait = Some(PendingTcgen {
+                                    cta_group: product.cta_group,
+                                    role_ctx,
+                                    tag: format!("{op_idx}"),
+                                    input_views,
+                                    ring_slots,
+                                    acc_views: BTreeSet::from([*acc]),
+                                });
+                            }
                         } else if matches!(product.atom.kind, rime_cute::MmaAtomKind::Wgmma)
                             && in_fused_loop
                         {
                             pending_wgmma_wait = Some(PendingWgmma {
                                 input_views,
                                 ring_slots,
-                                acc_view: *acc,
+                                acc_views: BTreeSet::from([*acc]),
                             });
                         }
                     }

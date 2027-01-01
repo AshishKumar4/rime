@@ -620,7 +620,8 @@ impl Products {
             let atom = if target == TargetSm::Sm90a
                 && cta_group == 1
                 && !a_is_tmem
-                && !(matches!(dtype, MmaDType::Tf32) && (a_mn || b_mn))
+                && !(matches!(dtype, MmaDType::Tf32 | MmaDType::F8E4M3 | MmaDType::F8E5M2)
+                    && (a_mn || b_mn))
                 && m.is_multiple_of(64)
                 && ctx.span.start.is_multiple_of(128)
                 && ctx.span.threads.is_multiple_of(128)

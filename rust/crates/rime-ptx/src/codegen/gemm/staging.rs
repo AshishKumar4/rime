@@ -2146,12 +2146,9 @@ enum Settle {
 pub(crate) struct Staging<'a> {
     dtype: MmaDType,
     tile_k: u32,
-    /// Registers with K, optional `(M, a_row)` where A lies M-minor, and optional N (plus default
-    /// `b_col` register) where B lies N-minor.
+    /// Registers with K and optional N where B lies N-minor.
     k: &'a str,
-    m: Option<(&'a str, &'a str)>,
     n: Option<&'a str>,
-    n_col: Option<&'a str>,
     stages: u32,
     /// Whether TMA loads the other operand. It may only once the products have read the stage, and the rows of a step
     /// are fetched right after that. If all operands are fetched, that only takes a raw slot whose rows have moved on.
@@ -2180,9 +2177,7 @@ impl<'a> Staging<'a> {
             dtype,
             tile_k,
             k,
-            m: None,
             n,
-            n_col: None,
             stages,
             beside_tma,
             raw,
@@ -2195,19 +2190,6 @@ impl<'a> Staging<'a> {
     /// Configures how many producer threads run settle (`HOPPER_SETTLE_THREADS` on Hopper warps 1..3).
     pub(crate) fn with_settle_threads(mut self, settle_threads: u32) -> Self {
         self.settle_threads = settle_threads;
-        self
-    }
-
-    /// Configures `(m_dim, a_row)` registers when an M-minor A (`[B, K, M]`) is staged.
-    pub(crate) fn with_m_minor(mut self, m_dim: &'a str, a_row: &'a str) -> Self {
-        self.m = Some((m_dim, a_row));
-        self
-    }
-
-    /// Overrides the starting column register for N-minor B when fetched through [`emit_split_ring`]
-    /// or [`emit_producer`].
-    pub(crate) fn with_n_col(mut self, b_col: &'a str) -> Self {
-        self.n_col = Some(b_col);
         self
     }
 
@@ -2489,9 +2471,6 @@ impl<'a> Staging<'a> {
             }
         };
         stride("%r_sg_kstride", self.k);
-        if let Some((m, _)) = self.m {
-            stride("%r_sg_mstride", m);
-        }
         if let Some(n) = self.n {
             stride("%r_sg_nstride", n);
         }
@@ -2530,14 +2509,8 @@ impl<'a> Staging<'a> {
     ) {
         let row_bytes = self.dtype.checked_tile_bytes(self.tile_k).unwrap_or(0);
         body.push(format!("mul.lo.u32 %r_sg_kfirst, {step}, {row_bytes};"));
-        if self.m.is_some() || self.n.is_some() {
-            body.push(format!("mul.lo.u32 %r_sg_krow, {step}, {};", self.tile_k));
-        }
-        if let Some((_, a_row)) = self.m {
-            body.push(format!("mul.lo.u32 %r_sg_mfirst, {a_row}, {};", self.elem_bytes()));
-        }
         if self.n.is_some() {
-            let b_col = self.n_col.unwrap_or(b_col);
+            body.push(format!("mul.lo.u32 %r_sg_krow, {step}, {};", self.tile_k));
             body.push(format!("mul.lo.u32 %r_sg_nfirst, {b_col}, {};", self.elem_bytes()));
             body.push(format!("mad.lo.u32 %r_sg_nfirst_u, {half}, {}, %r_sg_nfirst;", self.elem_bytes()));
         }
