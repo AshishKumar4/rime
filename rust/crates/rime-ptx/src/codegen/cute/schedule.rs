@@ -4579,8 +4579,8 @@ pub fn lower_tiled_schedule(
                                     "TMEM -> GMEM TmaTransfer missing SMEM staging allocation".into(),
                                 )
                             })?;
-                            let binding = access_plan.tmem_bindings[&op_idx];
                             let slice = &tmem.slices[&op_idx];
+                            let n_cols = view_by_id[src].shape[1] as u32;
                             let tma_reg = format!("%rd_buf{param_reg_idx}");
                             let wait_pos = tma_ring::emit_tmem_tma_store(
                                 &mut body,
@@ -4591,7 +4591,7 @@ pub fn lower_tiled_schedule(
                                 &tma_reg,
                                 vp,
                                 view_by_id[dst].dtype,
-                                binding.cols,
+                                n_cols,
                                 slice,
                                 stage_off,
                                 buf_cnt,
@@ -4959,9 +4959,8 @@ pub fn lower_tiled_schedule(
                             }
                             None
                         };
-                        let binding = access_plan.tmem_bindings[&op_idx];
                         let slice = &tmem.slices[&op_idx];
-                        let n_cols = binding.cols;
+                        let n_cols = src_v.shape[1] as u32;
                         let dst_col_major = is_col_major_2d(dst_v);
                         let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
                         let v4_ok = (slice.gaps.is_empty() || is_rbs)
@@ -7046,9 +7045,8 @@ pub fn lower_tiled_schedule(
                         }
                         // Pop the unused scalar loop header (`L_EW_{op_idx}` + `setp`/`bra`).
                         body.truncate(body.len() - 3);
-                        let binding = access_plan.tmem_bindings[&op_idx];
                         let slice = &tmem.slices[&op_idx];
-                        let n_cols = binding.cols;
+                        let n_cols = pv.shape[1] as u32;
                         let hook_guarded = tiled_report.views_needing_tail_bounds.contains(output);
                         let rank = out_v.shape.len();
                         let rows_lit = global_rows.to_string();

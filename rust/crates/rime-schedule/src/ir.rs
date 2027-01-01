@@ -1566,9 +1566,16 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     None
                 };
                 if av.space == MemorySpace::Tmem {
+                    // Blackwell Layout B (`cta_group == 2, local_m == 64`) packs both halves of
+                    // `N` into the upper and lower 64-row banks of `N / 2` physical TMEM columns.
+                    let phys_cols = if *cta_group == 2 && *m == 64 && n.is_multiple_of(2) {
+                        *n / 2
+                    } else {
+                        *n
+                    };
                     let binding = if let Some(&existing) = tmem_view_owner.get(acc)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
-                        && existing.cols == *n
+                        && existing.cols == phys_cols
                     {
                         existing
                     } else {
@@ -1583,16 +1590,16 @@ pub fn validate_schedule_op_contracts_with_attachments(
                                 detail: format!("missing live TmemAlloc {alloc_id}"),
                             })?;
                         let col_offset = *next_col;
-                        if col_offset.saturating_add(*n) > *ncols {
+                        if col_offset.saturating_add(phys_cols) > *ncols {
                             return Err(ScheduleContractError::TmemLifetimeError {
                                 detail: format!(
                                     "Product TMEM view {acc} needs [{col_offset}..{}) > TmemAlloc({alloc_id}) {ncols}",
-                                    col_offset.saturating_add(*n)
+                                    col_offset.saturating_add(phys_cols)
                                 ),
                             });
                         }
-                        *next_col = col_offset + *n;
-                        let b = TmemSliceBinding { alloc_id, col_offset, cols: *n };
+                        *next_col = col_offset + phys_cols;
+                        let b = TmemSliceBinding { alloc_id, col_offset, cols: phys_cols };
                         tmem_view_owner.insert(*acc, b);
                         b
                     };
