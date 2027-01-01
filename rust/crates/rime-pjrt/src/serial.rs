@@ -26,7 +26,8 @@ use crate::kernel::{Code, Kernel, KernelCost, Launch};
 use crate::number::Element;
 use crate::program::{
     Along, Binary, Body, Compare, Composite, CustomCall, CustomConfig, DimExpr, DimOp, Dot, DynamicInput, FfiAttr,
-    Function, Gather, Grouped, Literal, Node, Op, Origin, Param, Program, Scatter, Setting, Shape, Space, Unary,
+    Function, Gather, Grouped, Literal, Node, Op, Origin, OutputDim, Param, Program, Scatter, Setting, Shape, Space,
+    Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -699,9 +700,13 @@ variants!(DimOp {
     6 => ExtentMax(a, b),
 });
 fields!(DimExpr { nodes, root });
+variants!(OutputDim {
+    0 => Host(expr),
+    1 => DeviceResult(result_idx),
+});
 fields!(Program {
     name, values, functions, main, bodies, replicas, partitions, origins, no_fusion, links,
-    dynamic_inputs, output_dims, dynamic_dim0,
+    dynamic_inputs, output_dims, hidden_dim_outputs, dynamic_dim0,
 });
 fields!(Shape { element, dims });
 fields!(Function { name, body, params, results, spaces });

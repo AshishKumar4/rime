@@ -750,6 +750,8 @@ struct Part {
     code_bytes: usize,
     /// Per-stage active-CTA evaluators patched into `DynamicWorkHeader` on each replay.
     stage_tiles: Vec<StageTilesPlan>,
+    /// Pre-allocated scratch for zero-allocation derived-gate `DimExpr` evaluation (`> 64` nodes).
+    eval_scratch: Mutex<Vec<i64>>,
     /// Monotonic replay sequence number written into `DynamicWorkHeader::step_seq`.
     step_seq: AtomicU64,
 }
@@ -1161,6 +1163,7 @@ impl Part {
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
+        let max_nodes = compiled.stage_tiles.iter().map(|p| p.expr.nodes.len()).max().unwrap_or(0);
         Ok(Self {
             device,
             has_host_work,
@@ -1171,6 +1174,7 @@ impl Part {
             given,
             code_bytes,
             stage_tiles: compiled.stage_tiles.clone(),
+            eval_scratch: Mutex::new(vec![0i64; max_nodes]),
             step_seq: AtomicU64::new(0),
             watch: None,
         })
@@ -1795,10 +1799,13 @@ impl Part {
                 patch.header.step_seq = self.step_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 patch.header.active_rows = run.dynamic_extents.first().copied().unwrap_or(0);
                 let mut max_tiles = 0u32;
-                for (slot, plan) in patch.stages.iter_mut().zip(&self.stage_tiles) {
-                    let tiles = plan.eval(&run.dynamic_extents);
-                    *slot = tiles;
-                    max_tiles = max_tiles.max(tiles);
+                if !self.stage_tiles.is_empty() {
+                    let mut scratch = lock(&self.eval_scratch);
+                    for (slot, plan) in patch.stages.iter_mut().zip(&self.stage_tiles) {
+                        let tiles = plan.eval_with_scratch(&run.dynamic_extents, &mut scratch);
+                        *slot = tiles;
+                        max_tiles = max_tiles.max(tiles);
+                    }
                 }
                 patch.header.num_tiles_x = max_tiles;
                 let n_aux = patch.aux.len().min(run.dynamic_extents.len());
@@ -2157,7 +2164,8 @@ mod tests {
                 let part = Part {
                     device, has_host_work: preview || fail, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
-                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(), step_seq: AtomicU64::new(0),
+                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(),
+                    eval_scratch: Mutex::default(), step_seq: AtomicU64::new(0),
                 };
                 Ok((part, total))
             }).unwrap();
@@ -2275,6 +2283,7 @@ mod tests {
                 given: Vec::new(),
                 code_bytes: 0,
                 stage_tiles: Vec::new(),
+                eval_scratch: Mutex::default(),
                 step_seq: AtomicU64::new(0),
             };
             Ok((part, dst))
@@ -4411,5 +4420,64 @@ mod tests {
         assert_eq!(outs[0].shape().dims, vec![16, 64]);
         assert_eq!(outs[0].unpadded_dims(), &[3, 64], "chained CUDA pad_prefix must preserve logical actual=3");
         assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
+
+        // Derived-gate (`min(n, 32)`) fixed-buffer CUDA replay: verifies preallocated `StageTiles`
+        // header/table storage + zero-alloc `eval_with_scratch` + `build_count == 1` + `rebind_count == 0`.
+        let derived_mlir = r#""builtin.module"() ({
+          "func.func"() <{
+            function_type = (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<64, ?>>,
+            sym_name = "main"
+          }> ({
+          ^bb0(%x: tensor<?x64xf32, #stablehlo.bounds<64, ?>>):
+            %n = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<i32>
+            %cap = "stablehlo.constant"() <{value = dense<32> : tensor<i32>}> : () -> tensor<i32>
+            %m = "stablehlo.minimum"(%n, %cap) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+            %d = "stablehlo.set_dimension_size"(%x, %m) <{dimension = 0 : i64}> : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<i32>) -> tensor<?x64xf32, #stablehlo.bounds<64, ?>>
+            %y = "stablehlo.add"(%d, %d) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<64, ?>>
+            "func.return"(%y) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let derived_c = Arc::new(
+            rime_pjrt::compile::compile(
+                rime_pjrt::program::Program::read(derived_mlir.as_bytes()).expect("parse derived"),
+                &rime_pjrt::options::Options::default(),
+                cuda.target(),
+            )
+            .expect("compile derived cuda"),
+        );
+        assert_eq!(derived_c.stage_tiles.len(), 1);
+        let d_ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&derived_c, true).expect("derived ffi");
+        let d_parts = rime_pjrt::exchange::Room::run(vec![Arc::clone(&cuda.devices[0])], |peer, device| {
+            Part::load(&derived_c, device, &peer, None, 1, &d_ffi)
+        })
+        .expect("load derived Part");
+        let d_prog = CudaProgram::new(d_parts, Arc::clone(&cuda.order), false).expect("build derived CudaProgram");
+        let d_in = cuda.allocate(0, Space::Device, 64 * 64 * 4).expect("alloc d_in");
+        let d_out = cuda.allocate(0, Space::Device, 64 * 64 * 4).expect("alloc d_out");
+        for (idx, (actual, want_tiles)) in [(8u32, 1u32), (32, 2), (64, 2)].into_iter().enumerate() {
+            let evs = d_prog
+                .run(
+                    vec![Run {
+                        inputs: vec![Arc::clone(&d_in)],
+                        outputs: vec![Arc::clone(&d_out)],
+                        after: Vec::new(),
+                        transfers: None,
+                        context: None,
+                        run_id: (idx + 10) as i64,
+                        dynamic_extents: vec![actual],
+                    }],
+                    Invocation::default(),
+                )
+                .expect("replay derived fixed-buffer");
+            for ev in evs {
+                ev.wait().expect("wait derived replay");
+            }
+            let g = lock(d_prog.parts[0].graph.as_ref().expect("derived graph"));
+            assert_eq!(g.build_count(), 1);
+            assert_eq!(g.rebind_count(), 0);
+            let (_, stages, aux) = g.dynamic_work_tables_snapshot().expect("derived tables");
+            assert_eq!(stages, &[want_tiles], "min({actual}, 32) must clamp stage_tiles to {want_tiles}");
+            assert_eq!(aux, &[actual]);
+        }
     }
 }

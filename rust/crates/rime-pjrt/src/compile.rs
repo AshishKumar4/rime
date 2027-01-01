@@ -484,15 +484,23 @@ pub struct StageTilesPlan {
 impl StageTilesPlan {
     /// Active CTAs needed to cover rows `0..expr.eval(dynamic_extents).min(bound_0)`.
     pub fn eval(&self, dynamic_extents: &[u32]) -> u32 {
-        let gate = rime_ptx::codegen::loops::LinearDim0Gate {
+        self.gate().active_ctas(self.expr.eval(dynamic_extents))
+    }
+
+    /// Zero-allocation active-CTA evaluation reusing caller-provided `scratch` for `> 64`-node DAGs.
+    pub fn eval_with_scratch(&self, dynamic_extents: &[u32], scratch: &mut Vec<i64>) -> u32 {
+        self.gate().active_ctas(self.expr.eval_with_scratch(dynamic_extents, scratch))
+    }
+
+    const fn gate(&self) -> rime_ptx::codegen::loops::LinearDim0Gate {
+        rime_ptx::codegen::loops::LinearDim0Gate {
             bound_0: self.bound_0,
             units_per_row: self.units_per_row,
             dim0_lanes: self.dim0_lanes,
             threads_per_group: self.threads_per_group,
             block_threads: self.block_threads,
             max_grid: self.max_grid,
-        };
-        gate.active_ctas(self.expr.eval(dynamic_extents))
+        }
     }
 }
 
@@ -2823,6 +2831,11 @@ fn footprint(tensors: &[Tensor], memory: &[Memory], workspace: u64) -> u64 {
 }
 
 impl Compiled {
+    /// Number of user-visible `main` outputs (excluding trailing hidden `S32` dynamic-dim results).
+    pub fn user_outputs(&self) -> usize {
+        self.results.len().saturating_sub(self.program.hidden_dim_outputs)
+    }
+
     /// A sharded computation can be entirely local on every rank.
     /// Only actual exchanges need a distributed submission order.
     pub fn communicates(&self) -> bool {

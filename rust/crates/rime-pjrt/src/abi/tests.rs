@@ -4261,5 +4261,46 @@ fn pjrt_c_api_bounded_dynamic_unpadded_and_dynamic_dims() {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: in_buf }));
     }
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+
+    // Direct `If` data-dependent dynamic output resolved lazily via `PJRT_Buffer_UnpaddedDimensions`.
+    let if_mlir = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<?xf32, #stablehlo.bounds<12>>) -> tensor<?xf32, #stablehlo.bounds<12>>,
+        sym_name = "main"
+      }> ({
+      ^bb0(%v: tensor<?xf32, #stablehlo.bounds<12>>):
+        %len = "stablehlo.get_dimension_size"(%v) <{dimension = 0 : i64}> : (tensor<?xf32, #stablehlo.bounds<12>>) -> tensor<i32>
+        %mid = "stablehlo.constant"() <{value = dense<4> : tensor<i32>}> : () -> tensor<i32>
+        %lo = "stablehlo.constant"() <{value = dense<3> : tensor<i32>}> : () -> tensor<i32>
+        %hi = "stablehlo.constant"() <{value = dense<7> : tensor<i32>}> : () -> tensor<i32>
+        %small = "stablehlo.compare"(%len, %mid) <{comparison_direction = #stablehlo<comparison_direction LT>}> : (tensor<i32>, tensor<i32>) -> tensor<i1>
+        %out = "stablehlo.if"(%small) ({
+          %dbl = "stablehlo.add"(%v, %v) : (tensor<?xf32, #stablehlo.bounds<12>>, tensor<?xf32, #stablehlo.bounds<12>>) -> tensor<?xf32, #stablehlo.bounds<12>>
+          %a = "stablehlo.set_dimension_size"(%dbl, %lo) <{dimension = 0 : i64}> : (tensor<?xf32, #stablehlo.bounds<12>>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<12>>
+          "stablehlo.return"(%a) : (tensor<?xf32, #stablehlo.bounds<12>>) -> ()
+        }, {
+          %b = "stablehlo.set_dimension_size"(%v, %hi) <{dimension = 0 : i64}> : (tensor<?xf32, #stablehlo.bounds<12>>, tensor<i32>) -> tensor<?xf32, #stablehlo.bounds<12>>
+          "stablehlo.return"(%b) : (tensor<?xf32, #stablehlo.bounds<12>>) -> ()
+        }) : (tensor<i1>) -> tensor<?xf32, #stablehlo.bounds<12>>
+        "func.return"(%out) : (tensor<?xf32, #stablehlo.bounds<12>>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let if_prog = mlir_program(if_mlir);
+    let if_loaded = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const if_prog })).executable;
+    for (in_len, want_len, want_val) in [(2i64, 3i64, 6.0f32), (8, 7, 3.0)] {
+        let vals = vec![3.0f32; in_len as usize];
+        let in_buf = buffer(client, &vals, &[in_len], &[]);
+        let mut options = PJRT_ExecuteOptions {
+            struct_size: size_of::<PJRT_ExecuteOptions>(),
+            ..unsafe { std::mem::zeroed() }
+        };
+        let out_buf = run(if_loaded, &raw mut options, in_buf);
+        let unpad_args = get!(Buffer_UnpaddedDimensions(PJRT_Buffer_UnpaddedDimensions_Args { buffer: out_buf }));
+        assert_eq!(list(unpad_args.unpadded_dims, unpad_args.num_dims), &[want_len]);
+        assert_eq!(values(out_buf)[0], want_val);
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: out_buf }));
+        get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: in_buf }));
+    }
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: if_loaded }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }

@@ -142,9 +142,29 @@ impl DimExpr {
     }
 
     /// Evaluates this extent DAG on the host against `dynamic_extents` using exact typed integer
-    /// wrapping/truncating arithmetic matching device execution.
+    /// wrapping/truncating arithmetic matching device execution (stack-allocated for `<= 64` nodes).
     pub fn eval(&self, dynamic_extents: &[u32]) -> u64 {
-        let mut vals = vec![0i64; self.nodes.len()];
+        let mut stack = [0i64; 64];
+        if self.nodes.len() <= stack.len() {
+            return self.eval_into(dynamic_extents, &mut stack[..self.nodes.len()]);
+        }
+        let mut heap = vec![0i64; self.nodes.len()];
+        self.eval_into(dynamic_extents, &mut heap)
+    }
+
+    /// Zero-allocation evaluation reusing caller-provided `scratch` storage for arbitrary DAG sizes.
+    pub fn eval_with_scratch(&self, dynamic_extents: &[u32], scratch: &mut Vec<i64>) -> u64 {
+        let mut stack = [0i64; 64];
+        if self.nodes.len() <= stack.len() {
+            return self.eval_into(dynamic_extents, &mut stack[..self.nodes.len()]);
+        }
+        if scratch.len() < self.nodes.len() {
+            scratch.resize(self.nodes.len(), 0);
+        }
+        self.eval_into(dynamic_extents, &mut scratch[..self.nodes.len()])
+    }
+
+    fn eval_into(&self, dynamic_extents: &[u32], vals: &mut [i64]) -> u64 {
         for (i, op) in self.nodes.iter().enumerate() {
             vals[i] = match *op {
                 DimOp::Input(slot) => i64::from(dynamic_extents.get(slot).copied().unwrap_or(0) as i32),
@@ -210,6 +230,16 @@ impl DimExpr {
     }
 }
 
+/// How a bounded-dynamic dimension of a `main` output is resolved at execution time.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum OutputDim {
+    /// Host-evaluable from input `dynamic_extents` before launch (zero device sync).
+    Host(DimExpr),
+    /// Device-computed `S32` scalar appended as a hidden trailing `main` result at `result_idx`
+    /// (for data-dependent dynamic sizes produced by `Case`/`If`/`While`).
+    DeviceResult(usize),
+}
+
 /// The number of a value, in [`Program::values`].
 pub type Value = usize;
 
@@ -233,9 +263,11 @@ pub struct Program {
     pub links: Vec<(Vec<u32>, f64)>,
     /// Bounded-dynamic input dimensions of `main`, in `(param, dim)` order.
     pub dynamic_inputs: Vec<DynamicInput>,
-    /// Host-evaluable dynamic dimension expressions per `main` output (`output_dims[out][dim]`);
+    /// Dynamic dimension resolvers per user `main` output (`output_dims[out][dim]`);
     /// empty when no `main` output carries a dynamic dimension.
-    pub output_dims: Vec<Vec<Option<DimExpr>>>,
+    pub output_dims: Vec<Vec<Option<OutputDim>>>,
+    /// Count of hidden trailing `S32` scalar results appended to `main` for `OutputDim::DeviceResult`.
+    pub hidden_dim_outputs: usize,
     /// Values whose outermost dimension (`dim 0`) is bounded-dynamic with a host-evaluable extent,
     /// used to gate linear row-major `Loops` launches on `DynamicWorkHeader` stage tiles.
     pub dynamic_dim0: BTreeMap<Value, DimExpr>,
@@ -756,6 +788,7 @@ impl Program {
             links: self.links.clone(),
             dynamic_inputs: self.dynamic_inputs.clone(),
             output_dims: self.output_dims.clone(),
+            hidden_dim_outputs: self.hidden_dim_outputs,
             dynamic_dim0: BTreeMap::new(),
         }
     }
@@ -1039,8 +1072,10 @@ impl Builder {
             self.fill(body, block, scalar_combiner)?;
         }
         let main_results = self.bodies[self.functions[main].body].results.clone();
-        let mut output_dims: Vec<Vec<Option<DimExpr>>> = Vec::with_capacity(main_results.len());
+        let mut output_dims: Vec<Vec<Option<OutputDim>>> = Vec::with_capacity(main_results.len());
         let mut any_dyn_out = false;
+        let mut hidden_dim_outputs = 0usize;
+        let mut hidden_map: HashMap<Value, usize> = HashMap::new();
         for &res in &main_results {
             let rank = self.values[res].dims.len();
             let mut per_dim = vec![None; rank];
@@ -1053,12 +1088,31 @@ impl Builder {
                             "dynamic result dimension has no tracked size value",
                         ));
                     };
-                    let Some(&expr_id) = self.host_exprs.get(&size_val) else {
-                        return Err(Error::unimplemented(
-                            "dynamic result dimension must be host-evaluable from input extents",
-                        ));
-                    };
-                    *slot = Some(self.extract_dim_expr(expr_id));
+                    if let Some(&expr_id) = self.host_exprs.get(&size_val) {
+                        *slot = Some(OutputDim::Host(self.extract_dim_expr(expr_id)));
+                    } else {
+                        let s32_val = if self.values[size_val] == Shape::scalar(Element::S32) {
+                            size_val
+                        } else {
+                            let cast = self.fresh_value(Shape::scalar(Element::S32));
+                            self.bodies[main_body].nodes.push(Node {
+                                op: Op::Convert,
+                                operands: vec![size_val],
+                                results: vec![cast],
+                                captures: Vec::new(),
+                            });
+                            cast
+                        };
+                        let result_idx = *hidden_map.entry(s32_val).or_insert_with(|| {
+                            let idx = self.bodies[main_body].results.len();
+                            self.bodies[main_body].results.push(s32_val);
+                            self.functions[main].spaces.push(Space::Device);
+                            self.functions[main].results.push(None);
+                            hidden_dim_outputs += 1;
+                            idx
+                        });
+                        *slot = Some(OutputDim::DeviceResult(result_idx));
+                    }
                     any_dyn_out = true;
                 }
             }
@@ -1120,6 +1174,7 @@ impl Builder {
             links,
             dynamic_inputs: self.dynamic_inputs,
             output_dims,
+            hidden_dim_outputs,
             dynamic_dim0,
         };
         lower_device_transfers(&mut program, &self.device_transfers, &mut self.maps, &mut self.roundtrip_manuals)?;
@@ -1515,6 +1570,16 @@ impl Builder {
             res
         }
         go(self, root_id, param_exprs, &mut memo)
+    }
+
+    fn emit_s32_binary(&mut self, op: Binary, lhs: Value, rhs: Value, out: &mut Vec<Node>) -> Value {
+        let res = self.fresh_value(Shape::scalar(Element::S32));
+        out.push(Node { op: Op::Binary(op), operands: vec![lhs, rhs], results: vec![res], captures: Vec::new() });
+        if let (Some(&a), Some(&b)) = (self.host_exprs.get(&lhs), self.host_exprs.get(&rhs)) {
+            let id = self.intern_dim_op(DimOp::Binary { op, lhs: a, rhs: b, element: Element::S32 });
+            self.host_exprs.insert(res, id);
+        }
+        res
     }
 
     fn emit_s32_const(&mut self, value: i64, out: &mut Vec<Node>) -> Value {
@@ -4881,7 +4946,11 @@ impl Builder {
                 let dims = dims.clone();
                 let (src, res) = (node.operands[0], node.results[0]);
                 let mut prefix = Vec::new();
-                let out_rank = self.values[res].dims.len();
+                let out_dims = self.values[res].dims.clone();
+                let out_rank = out_dims.len();
+                let out_is_dyn: Vec<bool> = (0..out_rank)
+                    .map(|d| self.val_dynamic.get(res).and_then(|f| f.get(d)).copied().unwrap_or(false))
+                    .collect();
                 let mut out_sizes: Vec<Option<Value>> = vec![None; out_rank];
                 if let Some(sv) = shape_vec {
                     let Some(elems) = self.shape_vec_elems_of(sv) else {
@@ -4893,10 +4962,9 @@ impl Builder {
                         if d >= out_rank {
                             break;
                         }
-                        let is_dyn = self.val_dynamic.get(res).and_then(|f| f.get(d)).copied().unwrap_or(false);
                         let sz = match elem {
                             ShapeElem::Dynamic(v) => Some(self.ensure_s32(v, &mut prefix)),
-                            ShapeElem::Static(c) if is_dyn => Some(self.emit_s32_const(c, &mut prefix)),
+                            ShapeElem::Static(c) if out_is_dyn[d] => Some(self.emit_s32_const(c, &mut prefix)),
                             ShapeElem::Static(_) => None,
                         };
                         out_sizes[d] = sz;
@@ -4907,12 +4975,22 @@ impl Builder {
                 let in_sh = self.values[src].clone();
                 for (in_d, &out_d) in dims.iter().enumerate() {
                     let Some(&in_sz) = self.dim_sizes.get(&(src, in_d)) else { continue };
-                    let out_sz_opt = out_sizes[out_d];
-                    let same_size = out_sz_opt.is_some_and(|os| {
+                    let same_size = if let Some(os) = out_sizes[out_d] {
                         os == in_sz
                             || (self.host_exprs.contains_key(&os)
                                 && self.host_exprs.get(&os) == self.host_exprs.get(&in_sz))
-                    });
+                    } else if !out_is_dyn[out_d] {
+                        // Destination axis is static `out_dims[out_d]`: only provably non-expanding
+                        // if `in_sz` is known constant equal to `out_dims[out_d]`.
+                        self.host_exprs.get(&in_sz).is_some_and(|&id| {
+                            matches!(
+                                self.dim_dag.get(id),
+                                Some(DimOp::Const { value, .. }) if *value == out_dims[out_d] as i64
+                            )
+                        })
+                    } else {
+                        false
+                    };
                     if in_sh.dims[in_d] > 1
                         && !known_nonexpanding.contains(&(in_d as i64))
                         && !same_size
@@ -4953,7 +5031,8 @@ impl Builder {
                         });
                         cur_src = sel;
                     }
-                    if out_sizes[out_d].is_none() {
+                    // Never propagate a dynamic input extent onto a static destination axis.
+                    if out_is_dyn[out_d] && out_sizes[out_d].is_none() {
                         out_sizes[out_d] = Some(in_sz);
                     }
                 }
@@ -4986,6 +5065,7 @@ impl Builder {
                     .collect();
                 let in_dims = self.values[src].dims.clone();
                 let out_dims = self.values[res].dims.clone();
+                let elem_ty = self.values[src].element;
                 let mut prefix = Vec::new();
                 let mut sv_elems: Option<Vec<ShapeElem>> = None;
                 if let Some(sv) = shape_vec {
@@ -5002,57 +5082,52 @@ impl Builder {
                         ShapeElem::Static(c) => b.emit_s32_const(c, prefix),
                     })
                 };
-                if in_dyn.is_empty() {
-                    // Static source -> dynamic result: only sound if every dynamic output dim
-                    // matches its padded static bound (no silent truncation/repacking).
-                    for &od in &out_dyn {
-                        let bound = out_dims[od] as i64;
-                        if let Some(elems) = &sv_elems {
-                            match elems.get(od).copied() {
-                                Some(ShapeElem::Static(c)) if c == bound => {
-                                    let cval = self.emit_s32_const(c, &mut prefix);
-                                    self.dim_sizes.insert((res, od), cval);
+                if in_dyn.is_empty() && sv_elems.is_none() && !out_dyn.is_empty() {
+                    return Err(Error::unimplemented(
+                        "reshape of static tensor into dynamic result without matching shape",
+                    ));
+                }
+                // Case A (zero-copy): 1-to-1 matching dynamic axes at identical padded strides AND
+                // provably identical runtime extents on every dynamic axis (so no padding gap moves).
+                let out_dyn_resolved: Vec<Option<Value>> =
+                    out_dyn.iter().map(|&od| resolve_sv(self, od, &mut prefix)).collect();
+                let same_logical_layout = !in_dyn.is_empty()
+                    && in_dyn.len() == out_dyn.len()
+                    && in_dyn.iter().zip(out_dyn.iter().zip(&out_dyn_resolved)).all(
+                        |(&(id, in_sz), (&od, &out_sv))| {
+                            let lead_in: u64 = in_dims[..id].iter().product();
+                            let lead_out: u64 = out_dims[..od].iter().product();
+                            let tail_in: u64 = in_dims[id + 1..].iter().product();
+                            let tail_out: u64 = out_dims[od + 1..].iter().product();
+                            let extents_match = match out_sv {
+                                None => true,
+                                Some(os) => {
+                                    os == in_sz
+                                        || (self.host_exprs.contains_key(&os)
+                                            && self.host_exprs.get(&os) == self.host_exprs.get(&in_sz))
                                 }
-                                _ => {
-                                    return Err(Error::unimplemented(
-                                        "dynamic_reshape of static tensor to smaller dynamic extent",
-                                    ));
-                                }
-                            }
-                        } else {
-                            return Err(Error::unimplemented(
-                                "reshape of static tensor into dynamic result without matching shape",
-                            ));
-                        }
+                            };
+                            in_dims[id] == out_dims[od]
+                                && lead_in == lead_out
+                                && tail_in == tail_out
+                                && extents_match
+                        },
+                    );
+                if same_logical_layout {
+                    for (&(_, sz), (&od, &out_sv)) in in_dyn.iter().zip(out_dyn.iter().zip(&out_dyn_resolved)) {
+                        self.dim_sizes.insert((res, od), out_sv.unwrap_or(sz));
                     }
                     prefix.push(node);
                     return Ok(prefix);
                 }
-                // Case A: 1-to-1 matching dynamic axes at identical leading/trailing strides.
-                let same_strides = in_dyn.len() == out_dyn.len()
-                    && in_dyn.iter().zip(&out_dyn).all(|(&(id, _), &od)| {
-                        let lead_in: u64 = in_dims[..id].iter().product();
-                        let lead_out: u64 = out_dims[..od].iter().product();
-                        let tail_in: u64 = in_dims[id + 1..].iter().product();
-                        let tail_out: u64 = out_dims[od + 1..].iter().product();
-                        in_dims[id] == out_dims[od] && lead_in == lead_out && tail_in == tail_out
-                    });
-                if same_strides {
-                    for (&(_, sz), &od) in in_dyn.iter().zip(&out_dyn) {
-                        let out_sz = resolve_sv(self, od, &mut prefix).unwrap_or(sz);
-                        self.dim_sizes.insert((res, od), out_sz);
-                    }
-                    prefix.push(node);
-                    return Ok(prefix);
-                }
-                // Case B: single outermost dynamic axis `0 -> 0` (active elements form an identical
-                // contiguous row-major prefix `[0 .. actual_in * tail_in)` == `[0 .. actual_out * tail_out)`).
+                // Case B (zero-copy): single outermost dynamic axis `0 -> 0` (active elements form an
+                // identical contiguous row-major prefix `[0 .. actual_in * tail_in)` == `[0 .. actual_out * tail_out)`).
                 if let &[(0, in_sz)] = in_dyn.as_slice()
                     && out_dyn.as_slice() == [0]
                 {
                     let tail_in: u64 = in_dims[1..].iter().product();
                     let tail_out: u64 = out_dims[1..].iter().product();
-                    let out_sz = if let Some(sv_sz) = resolve_sv(self, 0, &mut prefix) {
+                    let out_sz = if let Some(sv_sz) = out_dyn_resolved[0] {
                         sv_sz
                     } else if tail_in == tail_out {
                         in_sz
@@ -5060,47 +5135,232 @@ impl Builder {
                         let in_s32 = self.ensure_s32(in_sz, &mut prefix);
                         let mul_c = self.emit_s32_const(tail_in as i64, &mut prefix);
                         let div_c = self.emit_s32_const(tail_out as i64, &mut prefix);
-                        let prod = self.fresh_value(Shape::scalar(Element::S32));
-                        prefix.push(Node {
-                            op: Op::Binary(Binary::Multiply),
-                            operands: vec![in_s32, mul_c],
-                            results: vec![prod],
-                            captures: Vec::new(),
-                        });
-                        if let (Some(&a), Some(&b)) = (self.host_exprs.get(&in_s32), self.host_exprs.get(&mul_c)) {
-                            let id = self.intern_dim_op(DimOp::Binary {
-                                op: Binary::Multiply,
-                                lhs: a,
-                                rhs: b,
-                                element: Element::S32,
-                            });
-                            self.host_exprs.insert(prod, id);
-                        }
-                        let quot = self.fresh_value(Shape::scalar(Element::S32));
-                        prefix.push(Node {
-                            op: Op::Binary(Binary::Divide),
-                            operands: vec![prod, div_c],
-                            results: vec![quot],
-                            captures: Vec::new(),
-                        });
-                        if let (Some(&a), Some(&b)) = (self.host_exprs.get(&prod), self.host_exprs.get(&div_c)) {
-                            let id = self.intern_dim_op(DimOp::Binary {
-                                op: Binary::Divide,
-                                lhs: a,
-                                rhs: b,
-                                element: Element::S32,
-                            });
-                            self.host_exprs.insert(quot, id);
-                        }
-                        quot
+                        let prod = self.emit_s32_binary(Binary::Multiply, in_s32, mul_c, &mut prefix);
+                        self.emit_s32_binary(Binary::Divide, prod, div_c, &mut prefix)
                     };
                     self.dim_sizes.insert((res, 0), out_sz);
                     prefix.push(node);
                     return Ok(prefix);
                 }
-                Err(Error::unimplemented(
-                    "reshape across bounded-dynamic dimension changes padded storage layout",
-                ))
+                // Case C (general logical-stride reindexing via 1D Gather): maps every output logical
+                // coordinate through logical strides into `src`'s padded storage so inter-row padding
+                // is never read as data (e.g. `[2, 4] -> [4, 2]` inside padded `[8, 8]`).
+                let mut in_logical = Vec::with_capacity(in_dims.len());
+                for (d, &bound) in in_dims.iter().enumerate() {
+                    let sz = if let Some(&s) = self.dim_sizes.get(&(src, d)) {
+                        self.ensure_s32(s, &mut prefix)
+                    } else {
+                        self.emit_s32_const(bound as i64, &mut prefix)
+                    };
+                    in_logical.push(sz);
+                }
+                let mut out_logical = Vec::with_capacity(out_dims.len());
+                for (d, &bound) in out_dims.iter().enumerate() {
+                    let is_dyn = out_flags.get(d).copied().unwrap_or(false);
+                    let sz = if let Some(sv_sz) = resolve_sv(self, d, &mut prefix) {
+                        sv_sz
+                    } else if !is_dyn {
+                        self.emit_s32_const(bound as i64, &mut prefix)
+                    } else if out_dyn.len() == 1 {
+                        // Derive single unknown dynamic output dim as `prod(in_logical) / static_out_prod`.
+                        let mut prod = self.emit_s32_const(1, &mut prefix);
+                        for &isz in &in_logical {
+                            prod = self.emit_s32_binary(Binary::Multiply, prod, isz, &mut prefix);
+                        }
+                        let other_prod: u64 = out_dims
+                            .iter()
+                            .enumerate()
+                            .filter(|&(k, _)| k != d)
+                            .map(|(_, &v)| v)
+                            .product();
+                        let div_c = self.emit_s32_const(other_prod.max(1) as i64, &mut prefix);
+                        self.emit_s32_binary(Binary::Divide, prod, div_c, &mut prefix)
+                    } else {
+                        return Err(Error::unimplemented(
+                            "reshape with multiple unknown dynamic output extents",
+                        ));
+                    };
+                    if is_dyn {
+                        self.dim_sizes.insert((res, d), sz);
+                    }
+                    out_logical.push(sz);
+                }
+                let in_total: u64 = in_dims.iter().product();
+                let out_total: u64 = out_dims.iter().product();
+                if in_total == 0 || out_total == 0 {
+                    prefix.push(node);
+                    return Ok(prefix);
+                }
+                let idx_shape = Shape { element: Element::S32, dims: out_dims.clone() };
+                let bcast_s32 = |b: &mut Self, scalar: Value, prefix: &mut Vec<Node>| -> Value {
+                    if out_dims.is_empty() {
+                        return scalar;
+                    }
+                    let v = b.fresh_value(idx_shape.clone());
+                    prefix.push(Node {
+                        op: Op::Broadcast { dims: Vec::new() },
+                        operands: vec![scalar],
+                        results: vec![v],
+                        captures: Vec::new(),
+                    });
+                    v
+                };
+                // 1. Output logical flat index `((o_0 * O_1 + o_1) * O_2 + o_2) ...`.
+                let mut flat = if out_dims.is_empty() {
+                    self.emit_s32_const(0, &mut prefix)
+                } else {
+                    let i0 = self.fresh_value(idx_shape.clone());
+                    prefix.push(Node {
+                        op: Op::Iota { dim: 0 },
+                        operands: Vec::new(),
+                        results: vec![i0],
+                        captures: Vec::new(),
+                    });
+                    let mut acc = i0;
+                    for (d, &o_sz) in out_logical.iter().enumerate().skip(1) {
+                        let o_b = bcast_s32(self, o_sz, &mut prefix);
+                        let mul = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Multiply),
+                            operands: vec![acc, o_b],
+                            results: vec![mul],
+                            captures: Vec::new(),
+                        });
+                        let id_v = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Iota { dim: d },
+                            operands: Vec::new(),
+                            results: vec![id_v],
+                            captures: Vec::new(),
+                        });
+                        let sum = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Add),
+                            operands: vec![mul, id_v],
+                            results: vec![sum],
+                            captures: Vec::new(),
+                        });
+                        acc = sum;
+                    }
+                    acc
+                };
+                // 2. Decompose `flat` into input logical coords and accumulate padded input offset.
+                let mut in_strides = vec![1u64; in_dims.len()];
+                for d in (0..in_dims.len().saturating_sub(1)).rev() {
+                    in_strides[d] = in_strides[d + 1] * in_dims[d + 1];
+                }
+                let one_s = self.emit_s32_const(1, &mut prefix);
+                let one_t = bcast_s32(self, one_s, &mut prefix);
+                let mut padded_off: Option<Value> = None;
+                for d in (0..in_dims.len()).rev() {
+                    let coord = if d == 0 {
+                        flat
+                    } else {
+                        let i_b = bcast_s32(self, in_logical[d], &mut prefix);
+                        let safe_d = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Maximum),
+                            operands: vec![i_b, one_t],
+                            results: vec![safe_d],
+                            captures: Vec::new(),
+                        });
+                        let q = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Divide),
+                            operands: vec![flat, safe_d],
+                            results: vec![q],
+                            captures: Vec::new(),
+                        });
+                        let qm = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Multiply),
+                            operands: vec![q, safe_d],
+                            results: vec![qm],
+                            captures: Vec::new(),
+                        });
+                        let r = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Subtract),
+                            operands: vec![flat, qm],
+                            results: vec![r],
+                            captures: Vec::new(),
+                        });
+                        flat = q;
+                        r
+                    };
+                    let term = if in_strides[d] == 1 {
+                        coord
+                    } else {
+                        let sc = self.emit_s32_const(in_strides[d] as i64, &mut prefix);
+                        let sb = bcast_s32(self, sc, &mut prefix);
+                        let t = self.fresh_value(idx_shape.clone());
+                        prefix.push(Node {
+                            op: Op::Binary(Binary::Multiply),
+                            operands: vec![coord, sb],
+                            results: vec![t],
+                            captures: Vec::new(),
+                        });
+                        t
+                    };
+                    padded_off = Some(match padded_off {
+                        None => term,
+                        Some(prev) => {
+                            let s = self.fresh_value(idx_shape.clone());
+                            prefix.push(Node {
+                                op: Op::Binary(Binary::Add),
+                                operands: vec![prev, term],
+                                results: vec![s],
+                                captures: Vec::new(),
+                            });
+                            s
+                        }
+                    });
+                }
+                let raw_off = padded_off.unwrap_or_else(|| {
+                    let z = self.emit_s32_const(0, &mut prefix);
+                    bcast_s32(self, z, &mut prefix)
+                });
+                let zero_s = self.emit_s32_const(0, &mut prefix);
+                let zero_t = bcast_s32(self, zero_s, &mut prefix);
+                let max_s = self.emit_s32_const((in_total - 1) as i64, &mut prefix);
+                let max_t = bcast_s32(self, max_s, &mut prefix);
+                let clamped_lo = self.fresh_value(idx_shape.clone());
+                prefix.push(Node {
+                    op: Op::Binary(Binary::Maximum),
+                    operands: vec![raw_off, zero_t],
+                    results: vec![clamped_lo],
+                    captures: Vec::new(),
+                });
+                let clamped = self.fresh_value(idx_shape);
+                prefix.push(Node {
+                    op: Op::Binary(Binary::Minimum),
+                    operands: vec![clamped_lo, max_t],
+                    results: vec![clamped],
+                    captures: Vec::new(),
+                });
+                // 3. Flatten `src` to 1D `[in_total]` and gather into `res`.
+                let flat_src = if in_dims.len() == 1 {
+                    src
+                } else {
+                    let v = self.fresh_value(Shape { element: elem_ty, dims: vec![in_total] });
+                    prefix.push(Node {
+                        op: Op::Reshape,
+                        operands: vec![src],
+                        results: vec![v],
+                        captures: Vec::new(),
+                    });
+                    v
+                };
+                prefix.push(Node {
+                    op: Op::Gather(Gather {
+                        from: vec![Along { start: Some(0), at: None, size: 1 }],
+                        starts: (0..out_dims.len()).map(Some).collect(),
+                    }),
+                    operands: vec![flat_src, clamped],
+                    results: vec![res],
+                    captures: Vec::new(),
+                });
+                Ok(prefix)
             }
             Op::Slice { start, stride } => {
                 let (src, res) = (node.operands[0], node.results[0]);
