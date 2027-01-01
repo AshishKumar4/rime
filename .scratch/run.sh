@@ -85,36 +85,36 @@ for sku, topo in (("v5e", "v5e:2x2"), ("v6e", "v6e:2x2")):
                 f"dew_tpu_flash_fwd_{sku}_{dt}_c{int(causal)}", 2, 4, 4, 384, 384, 128, 0, 0,
                 dt, sku, 1.0 / (128.0 ** 0.5), out_dtype=dt, causal=causal, bias=(2, 4, dt),
             )))
-    # 2. Full 12-point BHSD FlashAttention fwd + bwd (both natural & lse_log2)
+    # 2. Full 12-point BHSD FlashAttention fwd + bwd (both natural & lse_log2, 128-lane aligned 384x256 with ragged Q tail on v6e!)
     for l2 in (False, True):
         cases.append((f"bhsd_12pt_fwd_{sku}_l2{int(l2)}", topo, rime.schedule_lower_tpu_bhsd_flash_attention_fwd(
-            f"fa12_fwd_{sku}_{int(l2)}", 2, 4, 2, 192, 160, 128, 0, 0, "bf16", sku, 0.08838835,
+            f"fa12_fwd_{sku}_{int(l2)}", 2, 4, 2, 384, 256, 128, 0, 0, "bf16", sku, 0.08838835,
             out_dtype="bf16", softcap=30.0, causal=True, window_left=63, window_right=0,
             bias=(1, 4, "bf16"), mask=(2, 1, "i8"), sinks="per_head", has_segment_ids=True, has_q_start=True, lse_log2=l2,
         )))
         cases.append((f"bhsd_12pt_bwd_{sku}_l2{int(l2)}", topo, rime.schedule_lower_tpu_bhsd_flash_attention_bwd(
-            f"fa12_bwd_{sku}_{int(l2)}", 2, 4, 2, 192, 160, 128, 0, 0, "bf16", sku, 0.08838835,
+            f"fa12_bwd_{sku}_{int(l2)}", 2, 4, 2, 384, 256, 128, 0, 0, "bf16", sku, 0.08838835,
             out_dtype="bf16", softcap=30.0, causal=True, window_left=63, window_right=0,
             bias=(1, 4, "bf16"), mask=(2, 1, "i8"), sinks="per_query", has_segment_ids=True, has_q_start=True, lse_log2=l2,
         )))
-    # 3. Native TPU GDN (PerHead), KDA (PerKeyDim), SSD recurrences (fwd + bwd)
+    # 3. Native TPU GDN (PerHead + B=2 starts + QkNormRope + GatedRmsNorm), KDA (PerKeyDim), SSD recurrences (fwd + bwd)
     for tag, decay, delta, beta, starts, ep, pr in [
         ("gdn", "per_head", True, True, True, "silu", "l2"),
         ("kda", "per_key", True, True, False, None, None),
         ("ssd", "per_head", False, False, False, None, None),
     ]:
         cases.append((f"{tag}_fwd_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_fwd(
-            f"tpu_{tag}_fwd_{sku}", 1, 2, 2, 256, 64, 64, "bf16", sku,
-            chunk_size=64, decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
+            f"tpu_{tag}_fwd_{sku}", 2, 2, 2, 256, 64, 64, "bf16", sku,
+            chunk_size=0, decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
             epilogue_norm=ep, prologue_norm=pr, prologue_has_rope=(pr is not None),
         )))
         cases.append((f"{tag}_bwd_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_bwd(
-            f"tpu_{tag}_bwd_{sku}", 1, 2, 2, 256, 64, 64, "bf16", sku,
-            chunk_size=64, decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
+            f"tpu_{tag}_bwd_{sku}", 2, 2, 2, 256, 64, 64, "bf16", sku,
+            chunk_size=0, decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
         )))
         cases.append((f"{tag}_bwd_cum_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_bwd(
-            f"tpu_{tag}_bwd_cum_{sku}", 1, 2, 2, 256, 64, 64, "bf16", sku,
-            chunk_size=64, decay=decay, delta_rule=delta, has_beta=beta,
+            f"tpu_{tag}_bwd_cum_{sku}", 2, 2, 2, 256, 64, 64, "bf16", sku,
+            chunk_size=0, decay=decay, delta_rule=delta, has_beta=beta,
             input_is_cumsum=True, base2=True,
         )))
     # 4. Native TPU dynamic ragged MoE GMM (with fused SiLU hook!) & TGMM
