@@ -673,7 +673,7 @@ impl Products {
                 && let Some(grid) = choose_mma_sync_warp_grid(ctx.span.threads / 32, m, n)
             {
                 ms_grid = Some(grid);
-                MmaAtom::mma_sync(operand, 16, 8, 16)
+                MmaAtom::mma_sync(operand)
             } else {
                 continue;
             };
