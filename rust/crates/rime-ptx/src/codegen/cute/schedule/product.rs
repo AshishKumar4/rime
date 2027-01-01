@@ -361,6 +361,9 @@ pub(super) fn attachment_touches(att: &TileOpAttachment, vid: BufferId) -> (bool
             outputs.contains(&vid),
         ),
         TileOpAttachment::BlockQuant2d128 { outputs, .. } => (false, outputs.contains(&vid)),
+        TileOpAttachment::Drain(DrainMode::SymmetricMirror { acc_in: Some(av), .. }) => {
+            (*av == vid, false)
+        }
         _ => (false, false),
     }
 }

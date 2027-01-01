@@ -417,9 +417,10 @@ pub enum DrainMode {
     /// Double-buffered TMEM/reg drain releasing stage before writing global memory.
     ReleaseBeforeStore,
     /// Upper-triangle symmetric store (`SYRK`): lower-triangle tiles (`nt < mt`) skip compute and
-    /// upper-triangle tiles mirror `C[row, col]` into `C[col, row]` for `row < col`. When
-    /// `self_operand` is true, LHS and RHS GMEM views bind the same single input operand.
-    SymmetricMirror { accumulate: bool, self_operand: bool },
+    /// upper-triangle tiles mirror `C[row, col]` into `C[col, row]` for `row < col`. Optional
+    /// `acc_in` accumulates a GMEM input buffer before mirroring; when `self_operand` is true,
+    /// LHS and RHS GMEM views bind the same single input operand.
+    SymmetricMirror { acc_in: Option<BufferId>, self_operand: bool },
 }
 
 /// Logical per-output layout & reduction mode for [`TileOpAttachment::RowProgram`].
@@ -2028,7 +2029,7 @@ pub fn validate_tiled_program_with_access_plan(
                         });
                     }
                     reduce_add_outputs.insert(dst);
-                } else if matches!(mode, DrainMode::SymmetricMirror { .. }) {
+                } else if let DrainMode::SymmetricMirror { acc_in, .. } = *mode {
                     let Some(dv) = sched.views.iter().find(|v| v.id == dst) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -2040,6 +2041,20 @@ pub fn validate_tiled_program_with_access_plan(
                             op_idx: *op_idx,
                             detail: format!("DrainMode::SymmetricMirror requires GMEM output view {dst}"),
                         });
+                    }
+                    if let Some(av_id) = acc_in {
+                        let Some(av) = sched.views.iter().find(|v| v.id == av_id) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SymmetricMirror unknown acc_in view {av_id}"),
+                            });
+                        };
+                        if av.space != MemorySpace::Gmem || av.is_output || av.dtype != dv.dtype {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SymmetricMirror acc_in view {av_id} must be non-output GMEM matching output dtype"),
+                            });
+                        }
                     }
                     let Some(tm) = prog.tile_maps.iter().find(|m| m.view_id == dst) else {
                         return Err(TiledProgramError::InvalidAttachment {

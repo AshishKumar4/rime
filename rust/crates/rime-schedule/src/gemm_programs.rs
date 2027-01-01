@@ -237,7 +237,7 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
     op_attachments.insert(
         drain_idx,
         TileOpAttachment::Drain(DrainMode::SymmetricMirror {
-            accumulate: cfg.accumulate,
+            acc_in: cfg.accumulate.then_some(8),
             self_operand: true,
         }),
     );
@@ -253,6 +253,246 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
         tile_maps,
         op_attachments,
     )
+}
+
+/// Configuration for a warp-specialized multi-stage TMA `RingCycle` SYRK [`TiledProgram`]
+/// targeting Blackwell (`use_tmem = true`, `tcgen05` explicit TMEM + peeled `ReleaseBeforeStore`
+/// mirror drain) or Hopper (`use_tmem = false`, `WGMMA` in-place register accumulation).
+#[derive(Debug, Clone)]
+pub struct SyrkPipelinedConfig {
+    pub name: String,
+    pub batch: Option<u32>,
+    pub m: u64,
+    pub k: u64,
+    pub tile: u32,
+    pub tile_k: u32,
+    pub stages: u32,
+    pub dtype: ScalarDType,
+    pub out_dtype: ScalarDType,
+    pub a_km: bool,
+    pub accumulate: bool,
+    pub use_tmem: bool,
+    pub consumer_threads: u32,
+    pub consumer_regs: u32,
+}
+
+/// Builds a verified warp-specialized multi-stage TMA `RingCycle` [`TiledProgram`] for 2D or 3D
+/// symmetric rank-K update (`rime.syrk`) with single-TMA self-operand aliasing, upper-triangle
+/// early exit (`bx < by`), and direct TMEM/WGMMA -> GMEM [`DrainMode::SymmetricMirror`] drain.
+pub fn build_tiled_syrk_pipelined_program(
+    cfg: SyrkPipelinedConfig,
+) -> Result<TiledProgram, TiledProgramError> {
+    if cfg.batch == Some(0) || cfg.stages < 2 || cfg.tile == 0 || cfg.tile_k == 0 || cfg.k == 0 {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "SyrkPipelined requires positive batch/tile/tile_k/k and stages >= 2".into(),
+        });
+    }
+    let (t64, tk64) = (u64::from(cfg.tile), u64::from(cfg.tile_k));
+    let g_side = ceil_u32(cfg.m, t64, 0, "SyrkPipelined M")?;
+    let k_tiles = cfg.k.div_ceil(tk64);
+    let batched = cfg.batch.is_some();
+    let gz = cfg.batch.unwrap_or(1);
+    let b64 = u64::from(gz);
+    let a_bytes = cfg.dtype.byte_size_of(t64 * tk64);
+    let stage_bytes = 2 * a_bytes.next_multiple_of(128);
+    let out_bytes = cfg.out_dtype.byte_size_of(t64 * t64);
+    let tmem_cols = cfg.tile.next_power_of_two().clamp(32, 512);
+
+    let mk_a_spec = |grid_axis: GridAxis| {
+        if batched {
+            if cfg.a_km {
+                (
+                    vec![1, tk64, t64],
+                    vec![tk64, t64],
+                    ["b", "k", "m"],
+                    ["k", "m"],
+                    vec![b64, cfg.k, cfg.m],
+                    vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+                        TileDimMap { axis: 2, source: TileIndexSource::Grid(grid_axis), step: t64 },
+                    ],
+                )
+            } else {
+                (
+                    vec![1, t64, tk64],
+                    vec![t64, tk64],
+                    ["b", "m", "k"],
+                    ["m", "k"],
+                    vec![b64, cfg.m, cfg.k],
+                    vec![
+                        TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                        TileDimMap { axis: 1, source: TileIndexSource::Grid(grid_axis), step: t64 },
+                        TileDimMap { axis: 2, source: TileIndexSource::Loop(0), step: tk64 },
+                    ],
+                )
+            }
+        } else if cfg.a_km {
+            (
+                vec![tk64, t64],
+                vec![tk64, t64],
+                ["k", "m", ""],
+                ["k", "m"],
+                vec![cfg.k, cfg.m],
+                vec![
+                    TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 },
+                    TileDimMap { axis: 1, source: TileIndexSource::Grid(grid_axis), step: t64 },
+                ],
+            )
+        } else {
+            (
+                vec![t64, tk64],
+                vec![t64, tk64],
+                ["m", "k", ""],
+                ["m", "k"],
+                vec![cfg.m, cfg.k],
+                vec![
+                    TileDimMap { axis: 0, source: TileIndexSource::Grid(grid_axis), step: t64 },
+                    TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+                ],
+            )
+        }
+    };
+    let (al_g, al_s, al_gn, al_sn, al_gs, al_maps) = mk_a_spec(GridAxis::Y);
+    let (ar_g, ar_s, ar_gn, ar_sn, ar_gs, ar_maps) = mk_a_spec(GridAxis::X);
+    let (c_g, c_gn, c_gs, c_maps) = if batched {
+        (
+            vec![1, t64, t64],
+            &["b", "m", "n"][..],
+            vec![b64, cfg.m, cfg.m],
+            vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: t64 },
+                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::X), step: t64 },
+            ],
+        )
+    } else {
+        (
+            vec![t64, t64],
+            &["m", "n"][..],
+            vec![cfg.m, cfg.m],
+            vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: t64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: t64 },
+            ],
+        )
+    };
+    let gn_len = if batched { 3 } else { 2 };
+
+    let mut al_smem = TensorView::row_major(3, cfg.dtype, al_s, &al_sn, MemorySpace::Smem, false);
+    al_smem.swizzle = SwizzleMode::B128;
+    let mut ar_smem = TensorView::row_major(4, cfg.dtype, ar_s, &ar_sn, MemorySpace::Smem, false);
+    ar_smem.swizzle = SwizzleMode::B128;
+    let acc_space = if cfg.use_tmem { MemorySpace::Tmem } else { MemorySpace::Smem };
+
+    let mut views = vec![
+        TensorView::row_major(0, cfg.dtype, al_g, &al_gn[..gn_len], MemorySpace::Gmem, false),
+        TensorView::row_major(1, cfg.dtype, ar_g, &ar_gn[..gn_len], MemorySpace::Gmem, false),
+        TensorView::row_major(2, cfg.out_dtype, c_g.clone(), c_gn, MemorySpace::Gmem, true),
+        al_smem,
+        ar_smem,
+        TensorView::row_major(5, ScalarDType::F32, vec![t64, t64], &["m", "n"], acc_space, false),
+    ];
+    let mut tile_maps = vec![
+        ViewTileMap { view_id: 0, global_shape: al_gs, mappings: al_maps },
+        ViewTileMap { view_id: 1, global_shape: ar_gs, mappings: ar_maps },
+        ViewTileMap { view_id: 2, global_shape: c_gs.clone(), mappings: c_maps.clone() },
+    ];
+    let acc_in = if cfg.accumulate {
+        views.push(TensorView::row_major(6, cfg.out_dtype, c_g, c_gn, MemorySpace::Gmem, false));
+        tile_maps.push(ViewTileMap { view_id: 6, global_shape: c_gs, mappings: c_maps });
+        Some(6u32)
+    } else {
+        None
+    };
+
+    let barriers = vec![
+        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+    ];
+    let rings = vec![RingSpec {
+        id: 0,
+        space: MemorySpace::Smem,
+        stages: cfg.stages,
+        bytes_per_stage: stage_bytes,
+        full_barrier: 0,
+        empty_barrier: 1,
+        producer_role: 0,
+        consumer_role: 1,
+    }];
+    let roles = vec![
+        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: cfg.consumer_threads, reg_target: Some(cfg.consumer_regs) },
+    ];
+
+    let mut ops = vec![
+        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+    ];
+    if cfg.use_tmem {
+        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
+    }
+    let mut op_attachments = BTreeMap::new();
+    let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
+        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
+        ops.push(op);
+    };
+    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 2 * a_bytes, masked_drain: false });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
+
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 });
+    op_attachments.insert(
+        ops.len(),
+        TileOpAttachment::ProductAccum {
+            transpose_lhs: cfg.a_km,
+            transpose_rhs: !cfg.a_km,
+            accumulate_after_first: true,
+            defer_wait: true,
+        },
+    );
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: cfg.tile, n: cfg.tile, k: cfg.tile_k, cta_group: 1, role: 1 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
+
+    let drain_idx = ops.len();
+    ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: out_bytes, role: 1, multicast_mask: 0 });
+    op_attachments.insert(
+        drain_idx,
+        TileOpAttachment::Drain(DrainMode::SymmetricMirror { acc_in, self_operand: true }),
+    );
+    if cfg.use_tmem {
+        ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
+    }
+
+    let schedule = KernelSchedule {
+        name: cfg.name,
+        family: KernelFamily::Gemm,
+        variant: LaunchVariant::Main,
+        precision: PrecisionMode::FastDefault,
+        grid: [g_side, g_side, gz],
+        block: [128 + cfg.consumer_threads, 1, 1],
+        cluster: [1, 1, 1],
+        cta_group: 1,
+        roles,
+        views,
+        barriers,
+        rings,
+        ops,
+        requires_gradient_barrier: false,
+    };
+    let prog = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments };
+    crate::tile_graph::validate_tiled_program(&prog)?;
+    Ok(prog)
 }
 
 // =================================================================================================
@@ -1232,6 +1472,25 @@ mod tests {
             verify_all(&syrk, TargetSm::Sm103a);
             verify_all(&syrk, TargetSm::Sm80);
         }
+        // 1b. Pipelined Blackwell TMEM + Hopper WGMMA SYRK (`stages=3`, single TMA self-operand)
+        let syrk_bw = build_tiled_syrk_pipelined_program(SyrkPipelinedConfig {
+            name: "test_syrk_bw_pipe".into(),
+            batch: Some(2),
+            m: 256,
+            k: 192,
+            tile: 128,
+            tile_k: 64,
+            stages: 3,
+            dtype: ScalarDType::Bf16,
+            out_dtype: ScalarDType::F32,
+            a_km: false,
+            accumulate: true,
+            use_tmem: true,
+            consumer_threads: 128,
+            consumer_regs: 200,
+        })
+        .expect("build_tiled_syrk_pipelined_program bw");
+        verify_all(&syrk_bw, TargetSm::Sm103a);
 
         // 2. Chained / QKV shared-X multi-output GEMM with independent widths + bias
         let chained = build_tiled_chained_gemm_program(ChainedGemmTiledConfig {

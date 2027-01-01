@@ -1887,7 +1887,7 @@ mod tests {
                 kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
                     s,
                     crate::codegen::inst::PtxStmt::Op {
-                        inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 16, cache_global: true },
+                        inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 16, cache_global: true, .. },
                         ..
                     }
                 )),
