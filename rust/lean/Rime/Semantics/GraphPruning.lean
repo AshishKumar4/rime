@@ -1298,6 +1298,251 @@ theorem stage6_captured_pruned_scheduled_refines_outcome
   · intro _ _ ⟨_, hdone, _⟩
     cases hdone
 
+/-! ## 10. Physical-Interval Relaxation, Counted Flattening & Dynamic Work -/
+
+private theorem listBefore_mem_right {α : Type} {xs : List α} {a b : α} (h : ListBefore xs a b) : b ∈ xs := by
+  rcases h with ⟨pre, mid, post, rfl⟩
+  simp
+
+private theorem listBefore_cons_iff {α : Type} {x a b : α} {rest : List α} :
+    ListBefore (x :: rest) a b ↔ (a = x ∧ b ∈ rest) ∨ ListBefore rest a b := by
+  constructor
+  · rintro ⟨pre, mid, post, heq⟩
+    cases pre with
+    | nil =>
+      simp only [List.nil_append, List.cons_append, List.cons.injEq] at heq
+      obtain ⟨rfl, rfl⟩ := heq
+      exact Or.inl ⟨rfl, by simp⟩
+    | cons p pre =>
+      simp only [List.cons_append, List.cons.injEq] at heq
+      obtain ⟨-, rfl⟩ := heq
+      exact Or.inr ⟨pre, mid, post, rfl⟩
+  · rintro (⟨rfl, hb⟩ | ⟨pre, mid, post, rfl⟩)
+    · exact listBefore_cons_right hb
+    · exact ⟨x :: pre, mid, post, by simp⟩
+
+/-- In a list without repeats, coming before is transitive. -/
+private theorem listBefore_trans {α : Type} {xs : List α} {a b c : α} (hnd : xs.Nodup)
+    (h1 : ListBefore xs a b) (h2 : ListBefore xs b c) : ListBefore xs a c := by
+  induction xs with
+  | nil =>
+    rcases h1 with ⟨pre, mid, post, heq⟩
+    simp at heq
+  | cons x rest ih =>
+    have hx : x ∉ rest := (List.nodup_cons.mp hnd).1
+    rw [listBefore_cons_iff] at h1 h2 ⊢
+    rcases h1 with ⟨rfl, hb⟩ | h1
+    · rcases h2 with ⟨rfl, _⟩ | h2
+      · exact absurd hb hx
+      · exact Or.inl ⟨rfl, listBefore_mem_right h2⟩
+    · rcases h2 with ⟨rfl, _⟩ | h2
+      · exact absurd (listBefore_mem_right h1) hx
+      · exact Or.inr (ih (List.nodup_cons.mp hnd).2 h1 h2)
+
+/-- The edges `E` a graph has between operations of `ref`, by their IDs. -/
+def EmittedIn (E : Nat → Nat → Prop) (ref : List (Nat × AtomicOp)) (i j : Nat) : Prop :=
+  E i j ∧ (∃ a ∈ ref, a.1 = i) ∧ (∃ b ∈ ref, b.1 = j)
+
+/-- A schedule that keeps each emitted edge keeps every path of them. -/
+theorem respects_emitted_paths {E : Nat → Nat → Prop} {ref sched : List (Nat × AtomicOp)}
+    (hsched_dist : DistinctIds sched)
+    (hresp : ∀ a b, a ∈ ref → b ∈ ref → E a.1 b.1 → ListBefore sched a b) :
+    ∀ a b, a ∈ ref → b ∈ ref → Relation.TransGen (EmittedIn E ref) a.1 b.1 → ListBefore sched a b := by
+  have hnd : sched.Nodup := hsched_dist.imp fun h hab => h (congrArg Prod.fst hab)
+  have key : ∀ i j, Relation.TransGen (EmittedIn E ref) i j →
+      ∀ a b, a ∈ ref → b ∈ ref → a.1 = i → b.1 = j → ListBefore sched a b := by
+    intro i j h
+    induction h with
+    | single hij =>
+      intro a b ha hb hai hbj
+      exact hresp a b ha hb (by rw [hai, hbj]; exact hij.1)
+    | tail _ hjk ih =>
+      intro a c ha hc hai hck
+      obtain ⟨hE, ⟨b, hb, hbj⟩, -⟩ := hjk
+      exact listBefore_trans hnd (ih a b ha hb hai hbj) (hresp b c hb hc (by rw [hbj, hck]; exact hE))
+  exact fun a b ha hb h => key _ _ h a b ha hb rfl rfl
+
+/-- **Physical-Interval Token Relaxation Soundness** (`rime-runtime/src/graph.rs::compute_physical_waits`,
+`Step::serial_placement`): `E` is the edges the graph has, each operation waiting for the last writer of each byte
+it touches and, where it writes, for every reader since. Those alone do not order every conflicting pair (three
+writes to one byte are the edges `0 → 1` and `1 → 2`, not `0 → 2`); their paths do. When every conflicting pair of
+`ref` is joined by a path of them, ANY schedule keeping each edge leaves the bit-exact final `GlobalMem` of `ref`,
+and any two distinct operations no path joins are race-free and commute bit-for-bit. That the runtime's edges have
+such paths is its obligation (tested on the stand-in driver's journalled edges), not proved here. -/
+theorem physical_waits_relaxes_synthetic_token {E : Nat → Nat → Prop}
+    {ref sched : List (Nat × AtomicOp)}
+    (hcomp : WaitComplete (Relation.TransGen (EmittedIn E ref)) ref)
+    (href_dist : DistinctIds ref)
+    (hsched_dist : DistinctIds sched)
+    (hsame : ∀ e, e ∈ sched ↔ e ∈ ref)
+    (hresp : ∀ a b, a ∈ ref → b ∈ ref → E a.1 b.1 → ListBefore sched a b)
+    (hw : ∀ e ∈ ref, e.2.WellBehaved) :
+    (∀ m, execGraph (sched.map Prod.snd) m = execGraph (ref.map Prod.snd) m) ∧
+    (∀ a b, a ∈ ref → b ∈ ref → a ≠ b →
+      ¬ Relation.TransGen (EmittedIn E ref) a.1 b.1 → ¬ Relation.TransGen (EmittedIn E ref) b.1 a.1 →
+      Indep a.2 b.2 ∧ ∀ m, execAtomic b.2 (execAtomic a.2 m) = execAtomic a.2 (execAtomic b.2 m)) :=
+  ⟨fun m => wait_respecting_schedule_preserves_mem hcomp href_dist hsched_dist hsame
+      (respects_emitted_paths hsched_dist hresp) hw m,
+   fun _ _ ha hb hne hnab hnba => concurrent_frontier_race_free hcomp hw ha hb hne hnab hnba⟩
+
+/-- Iterated sequential execution of a loop body for `n` turns. -/
+noncomputable def execIter : Nat → List AtomicOp → GlobalMem → GlobalMem
+  | 0, _, m => m
+  | n + 1, body, m => execIter n body (execGraph body m)
+
+/-- Flattened unrolling of a counted loop `n` times into straight-line graph ops
+(`Step::flatten_counted_loops`). -/
+def flattenIter : Nat → List AtomicOp → List AtomicOp
+  | 0, _ => []
+  | n + 1, body => body ++ flattenIter n body
+
+/-- **Counted-Loop Flattening Soundness** (`Step::flatten_counted_loops` / `Control::Written`):
+Flattening an `n`-turn counted loop into `flattenIter n body` directly in the parent `CUgraph`
+preserves exact final `GlobalMem` on EVERY byte for ALL `n : Nat`. -/
+theorem counted_loop_flatten_sound (n : Nat) (body : List AtomicOp) (m : GlobalMem) :
+    execGraph (flattenIter n body) m = execIter n body m := by
+  induction n generalizing m with
+  | zero => rfl
+  | succ n ih =>
+    simp only [flattenIter, execIter, execGraph_append]
+    exact ih (execGraph body m)
+
+/-- **Dead Counter-Seed Pruning Under Flattened Counted Loops**: when a counted loop's counter
+fill writes only into frame-private `CounterPriv` disjoint from `Observable` and unread by `body`
+and `post`, pruning the counter fill + flattening `n` turns preserves EVERY `Observable` byte. -/
+theorem counted_loop_flatten_prunes_counter_sound (n : Nat)
+    (counterSeed : AtomicOp) (body post : List AtomicOp)
+    (CounterPriv Observable : Nat → Prop)
+    (hdisj : ∀ a, Observable a → ¬ CounterPriv a)
+    (hw_seed : counterSeed.WellBehaved)
+    (hseed_priv : ∀ a, counterSeed.Writes a → CounterPriv a)
+    (hw_body : ∀ op ∈ body, op.WellBehaved)
+    (hnoRead_body : ∀ op ∈ body, ∀ a, CounterPriv a → ¬ op.Reads a)
+    (hw_post : ∀ op ∈ post, op.WellBehaved)
+    (hnoRead_post : ∀ op ∈ post, ∀ a, CounterPriv a → ¬ op.Reads a)
+    (m : GlobalMem) :
+    ∀ a, Observable a →
+      execGraph post (execIter n body (execAtomic counterSeed m)) a =
+        execGraph (flattenIter n body ++ post) m a := by
+  intro a hobs
+  rw [execGraph_append, counted_loop_flatten_sound]
+  have hag0 : ∀ x, ¬ CounterPriv x → execAtomic counterSeed m x = m x := fun x hnx =>
+    execAtomic_frame hw_seed m (fun hw => hnx (hseed_priv x hw))
+  have hag_iter : ∀ k (m1 m2 : GlobalMem),
+      (∀ x, ¬ CounterPriv x → m1 x = m2 x) →
+      ∀ x, ¬ CounterPriv x → execIter k body m1 x = execIter k body m2 x := by
+    intro k
+    induction k with
+    | zero => intro _ _ h; exact h
+    | succ k ih =>
+      intro m1 m2 h
+      exact ih (execGraph body m1) (execGraph body m2)
+        (execGraph_agrees_outside hw_body hnoRead_body h)
+  exact execGraph_agrees_outside hw_post hnoRead_post
+    (hag_iter n (execAtomic counterSeed m) m hag0) a (hdisj a hobs)
+
+/-- A segment leaves every byte none of its ops writes as it was. -/
+theorem execGraph_frame {ops : List AtomicOp} (hw : ∀ op ∈ ops, op.WellBehaved) {a : Nat}
+    (hnot : ∀ op ∈ ops, ¬ op.Writes a) (m : GlobalMem) : execGraph ops m a = m a := by
+  induction ops generalizing m with
+  | nil => rfl
+  | cons op rest ih =>
+    rw [execGraph_cons, ih (fun o ho => hw o (List.mem_cons_of_mem op ho))
+      (fun o ho => hnot o (List.mem_cons_of_mem op ho)) (execAtomic op m)]
+    exact execAtomic_frame (hw op List.mem_cons_self) m (hnot op List.mem_cons_self)
+
+/-- Two memories that agree on `k` bytes from `addr` read the same little-endian number there. -/
+theorem readLeNat_congr {m1 m2 : GlobalMem} : ∀ (k addr : Nat),
+    (∀ i < k, m1 (addr + i) = m2 (addr + i)) → readLeNat m1 addr k = readLeNat m2 addr k
+  | 0, _, _ => rfl
+  | k + 1, addr, h => by
+    have h0 : m1 addr = m2 addr := by simpa using h 0 (by omega)
+    have hrest := readLeNat_congr (m1 := m1) (m2 := m2) k (addr + 1) fun i hi => by
+      have hi' := h (i + 1) (by omega)
+      rwa [show addr + (i + 1) = addr + 1 + i by omega] at hi'
+    simp only [readLeNat, h0, hrest]
+
+/-- A `U32` word no op of a segment writes reads the same after it. -/
+theorem readU32_of_unwritten {ops : List AtomicOp} (hw : ∀ op ∈ ops, op.WellBehaved) {addr : Nat}
+    (hnot : ∀ op ∈ ops, ∀ i < 4, ¬ op.Writes (addr + i)) (m : GlobalMem) :
+    readU32 (execGraph ops m) addr = readU32 m addr := by
+  unfold readU32
+  exact readLeNat_congr 4 addr fun i hi => execGraph_frame hw (fun op hop => hnot op hop i hi) m
+
+/-- The device-side dynamic-count loop (`Step::repeat_dynamic_count`: one `CU_GRAPH_COND_TYPE_WHILE`
+node whose condition `rime_dyn_count` in `conditions.ptx` sets): before turn `i` it reads the live
+`limit` and `earlyExit` words again from memory (the mapped `DynamicWorkHeader` the host patched before
+the replay), and runs `body` while `i < limit` and `earlyExit = 0`. `fuel` bounds the unfolding. -/
+noncomputable def execDynWhile (limitAddr earlyAddr : Nat) (body : List AtomicOp) :
+    Nat → Nat → GlobalMem → GlobalMem
+  | 0, _, m => m
+  | fuel + 1, i, m =>
+    if i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0 then
+      execDynWhile limitAddr earlyAddr body fuel (i + 1) (execGraph body m)
+    else m
+
+/-- While `body` writes neither header word, the device loop from turn `i` runs exactly the turns
+`limit - i` the header held when it began, or none when `earlyExit` was set. -/
+theorem execDynWhile_eq (limitAddr earlyAddr : Nat) (body : List AtomicOp)
+    (hw : ∀ op ∈ body, op.WellBehaved)
+    (hlim : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (limitAddr + i))
+    (hearly : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (earlyAddr + i)) :
+    ∀ (fuel i : Nat) (m : GlobalMem), readU32 m limitAddr ≤ i + fuel →
+      execDynWhile limitAddr earlyAddr body fuel i m =
+        if readU32 m earlyAddr = 0 then execIter (readU32 m limitAddr - i) body m else m := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro i m hle
+    have h0 : readU32 m limitAddr - i = 0 := by omega
+    simp only [execDynWhile, h0, execIter, ite_self]
+  | succ fuel ih =>
+    intro i m hle
+    have hL := readU32_of_unwritten hw hlim m
+    have hE := readU32_of_unwritten hw hearly m
+    simp only [execDynWhile]
+    by_cases hz : readU32 m earlyAddr = 0
+    · by_cases hi : i < readU32 m limitAddr
+      · have hc : i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0 := And.intro hi hz
+        have hle' : readU32 (execGraph body m) limitAddr ≤ i + 1 + fuel := by omega
+        rw [ite_eq_left hc, ih (i + 1) (execGraph body m) hle', hL, hE, ite_eq_left hz, ite_eq_left hz]
+        have hstep : readU32 m limitAddr - i = (readU32 m limitAddr - (i + 1)) + 1 := by omega
+        rw [hstep]
+        rfl
+      · have hc : ¬ (i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0) := fun h => hi h.1
+        have h0 : readU32 m limitAddr - i = 0 := by omega
+        rw [ite_eq_right hc, ite_eq_left hz, h0]
+        rfl
+    · have hc : ¬ (i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0) := fun h => hz h.2
+      rw [ite_eq_right hc, ite_eq_right hz]
+
+/-- A turn that sets the early-exit word ends the device loop there: whatever it leaves is the loop's memory, the
+`limit` still ahead notwithstanding (`rime_dyn_count` reads the word again before every turn). -/
+theorem execDynWhile_stops_after_early_exit (limitAddr earlyAddr : Nat) (body : List AtomicOp) (fuel i : Nat)
+    (m : GlobalMem) (hturn : i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0)
+    (hexit : readU32 (execGraph body m) earlyAddr ≠ 0) :
+    execDynWhile limitAddr earlyAddr body (fuel + 1) i m = execGraph body m := by
+  rw [execDynWhile, ite_eq_left hturn]
+  cases fuel with
+  | zero => rfl
+  | succ fuel =>
+    rw [execDynWhile, ite_eq_right fun h => hexit h.2]
+
+/-- **Shape-Polymorphic `DynamicWorkHeader` In-Place Replay Soundness**: one compiled monolithic
+graph whose dynamic loop reads its trip count and early exit from the header the host patched before
+the replay leaves exactly the memory of the graph specialized to that shape, its `limit` turns written
+out (`flattenIter`, one graph per shape), or of no turn when `earlyExit` is set: no per-shape graph
+is needed, whatever `limit` the header holds. This is of a body that writes neither word; one whose turn
+sets the early exit stops after it (`execDynWhile_stops_after_early_exit`). -/
+theorem dynamic_work_header_replay_sound (limitAddr earlyAddr : Nat) (body : List AtomicOp)
+    (hw : ∀ op ∈ body, op.WellBehaved)
+    (hlim : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (limitAddr + i))
+    (hearly : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (earlyAddr + i)) (m : GlobalMem) :
+    execDynWhile limitAddr earlyAddr body (readU32 m limitAddr) 0 m =
+      if readU32 m earlyAddr = 0 then execGraph (flattenIter (readU32 m limitAddr) body) m else m := by
+  rw [execDynWhile_eq limitAddr earlyAddr body hw hlim hearly (readU32 m limitAddr) 0 m (by omega),
+    Nat.sub_zero, counted_loop_flatten_sound]
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -1334,7 +1579,16 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.captured_external_call_writes_subset,
     ``Rime.Semantics.GraphPruning.captured_external_call_commutes_indep,
     ``Rime.Semantics.GraphPruning.captured_external_call_scratch_sound,
-    ``Rime.Semantics.GraphPruning.stage6_captured_pruned_scheduled_refines_outcome ]
+    ``Rime.Semantics.GraphPruning.stage6_captured_pruned_scheduled_refines_outcome,
+    ``Rime.Semantics.GraphPruning.respects_emitted_paths,
+    ``Rime.Semantics.GraphPruning.physical_waits_relaxes_synthetic_token,
+    ``Rime.Semantics.GraphPruning.counted_loop_flatten_sound,
+    ``Rime.Semantics.GraphPruning.counted_loop_flatten_prunes_counter_sound,
+    ``Rime.Semantics.GraphPruning.execGraph_frame,
+    ``Rime.Semantics.GraphPruning.readU32_of_unwritten,
+    ``Rime.Semantics.GraphPruning.execDynWhile_eq,
+    ``Rime.Semantics.GraphPruning.execDynWhile_stops_after_early_exit,
+    ``Rime.Semantics.GraphPruning.dynamic_work_header_replay_sound ]
 
 private def allowedPruningAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]

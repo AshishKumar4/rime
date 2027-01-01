@@ -81,6 +81,8 @@ struct Node {
     Graph* child = nullptr;
     // A collective's: comes to the other ranks, and returns what says whether they are done.
     std::function<Op()> meet;
+    // Its number in the journal, where graphs' edges are journalled (`stand_in_journal_edges`).
+    uint64_t number = 0;
 };
 struct Comm;
 struct Graph {
@@ -119,6 +121,9 @@ std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
+// Whether each node added to a graph is journalled, numbered, with the nodes it waits for.
+bool journalling_edges = false;
+uint64_t nodes_journalled = 0;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
 thread_local bool refusing_node_updates = false;
@@ -320,6 +325,13 @@ std::function<void(Shape)> launch(CUfunction handle, Shape grid, Shape block, un
         if (symbol == "rime_count") {
             uint32_t count = ++*parameter<uint32_t*>(params[1]);
             *parameter<uint32_t*>(params[0]) = count < parameter<uint32_t>(params[2]);
+        } else if (symbol == "rime_dyn_count") {
+            uint32_t count = ++*parameter<uint32_t*>(params[1]);
+            uint32_t limit = *parameter<uint32_t*>(params[2]);
+            auto* early = parameter<uint32_t*>(params[3]);
+            auto* stop = parameter<uint32_t*>(params[4]);
+            bool halted = (early && *early != 0) || (stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) != 0);
+            *parameter<uint32_t*>(params[0]) = (!halted && count < limit) ? 1u : 0u;
         } else if (symbol == "rime_test") {
             auto* stop = parameter<uint32_t*>(params[2]);
             *parameter<uint32_t*>(params[0]) =
@@ -590,6 +602,12 @@ void stand_in_refuse_launches(int refuse) {
 void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
+}
+// Journals each node added to a graph from now on as `node N NAME` (a kernel's function, or its type), then
+// `edge M N` for each node M it waits for.
+void stand_in_journal_edges(int journal_them) {
+    Guard guard(lock);
+    journalling_edges = journal_them;
 }
 void stand_in_refuse_allocs(int mask) {
     refusing_allocs.store(mask, std::memory_order_release);
@@ -925,8 +943,13 @@ CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
     Guard guard(lock);
     if (refusing_allocs.load(std::memory_order_acquire) & 2) return CUDA_ERROR_OUT_OF_MEMORY;
     note("pin ", bytes);
-    *host = std::malloc(bytes == 0 ? 1 : bytes);
-    return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, 64, bytes == 0 ? 64 : bytes) != 0) {
+        *host = nullptr;
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    *host = ptr;
+    return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemHostGetDevicePointer(CUdeviceptr* address, void* host, unsigned int) {
     *address = reinterpret_cast<CUdeviceptr>(host);
@@ -1162,6 +1185,15 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             break;
         }
         default: return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if (journalling_edges) {
+        node->number = ++nodes_journalled;
+        if (node->type == CU_GRAPH_NODE_TYPE_KERNEL) {
+            note("node ", node->number, " ", reinterpret_cast<Function*>(node->function)->name);
+        } else {
+            note("node ", node->number, " type-", int(node->type));
+        }
+        for (Node* first : node->waits) note("edge ", first->number, " ", node->number);
     }
     of(graph)->nodes.push_back(node);
     *out = reinterpret_cast<CUgraphNode>(node);

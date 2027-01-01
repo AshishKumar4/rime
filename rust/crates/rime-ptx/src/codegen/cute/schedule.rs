@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
+use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkBinding};
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
     ScheduleAccessPlan, ScheduleLowerer, ScheduleOp, Scope, TargetCapabilities, TensorView,
@@ -1387,10 +1388,49 @@ pub fn lower_tiled_schedule(
     program: &TiledProgram,
     target: TargetSm,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
+    lower_tiled_schedule_with(program, target, TiledLaunch::default())
+}
+
+/// How a lowered [`TiledProgram`] launches, beside what it computes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TiledLaunch {
+    /// Gates idle CTAs against a word of the step's mapped [`DynamicWorkHeader`]: a trailing read-only
+    /// `U8[4096]` (64-byte aligned) argument, whose word the CTAs of a whole cluster compare at entry,
+    /// before any `tcgen05.alloc`, `mbarrier.init`, cluster barrier or `setmaxnreg`.
+    ///
+    /// [`DynamicWorkHeader`]: rime_schedule::dynamic_work::DynamicWorkHeader
+    pub dynamic_work: Option<DynamicWorkBinding>,
+    /// Programmatic Dependent Launch: every CTA waits for the grids it depends on
+    /// (`griddepcontrol.wait`) before its first memory access, and lets its dependents launch as it
+    /// finishes (`griddepcontrol.launch_dependents`), so a CUDA graph's programmatic edge overlaps
+    /// their launch with this kernel's tail.
+    pub uses_pdl: bool,
+}
+
+/// Lowers `program` as [`lower_tiled_schedule`] does, launched as `launch` says.
+pub fn lower_tiled_schedule_with(
+    program: &TiledProgram,
+    target: TargetSm,
+    launch: TiledLaunch,
+) -> Result<LoweredSchedule, ScheduleLowerError> {
+    let TiledLaunch { dynamic_work, uses_pdl } = launch;
+    if let Some(binding) = dynamic_work
+        && !binding.is_valid()
+    {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "invalid DynamicWorkBinding tile_limit_offset {} (must be 4B-aligned within {} bytes)",
+            binding.tile_limit_offset, DYNAMIC_WORK_HEADER_BYTES
+        )));
+    }
     let ptx_version = ptx_version_for_target(target)?;
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
     let caps = TargetCapabilities::from_target_spec(&spec);
+    if uses_pdl && !spec.architecture().legality.dependent_launch {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "Programmatic Dependent Launch needs a target that launches dependents (sm_90+), not {target}"
+        )));
+    }
     let mut active_prog = program
         .normalize_zero_trip_loops()
         .map_err(ScheduleLowerError::Verify)?;
@@ -1405,6 +1445,23 @@ pub fn lower_tiled_schedule(
         .values()
         .any(|att| matches!(att, TileOpAttachment::RowProgram { .. } | TileOpAttachment::RowReduceProgram { .. }))
     {
+        if dynamic_work.is_some() {
+            return Err(ScheduleLowerError::UnsupportedFeature(
+                "DynamicWorkBinding is not supported on RowProgram/RowReduceProgram lowering".into(),
+            ));
+        }
+        // A row program carries its own `uses_pdl`; the launch's asks for it too.
+        if uses_pdl {
+            let mut pdl = prog.clone();
+            for att in pdl.op_attachments.values_mut() {
+                if let TileOpAttachment::RowProgram { uses_pdl, .. }
+                | TileOpAttachment::RowReduceProgram { uses_pdl, .. } = att
+                {
+                    *uses_pdl = true;
+                }
+            }
+            return rows::lower_tiled_row_program(&pdl, target, report);
+        }
         return rows::lower_tiled_row_program(prog, target, report);
     }
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
@@ -1734,6 +1791,37 @@ pub fn lower_tiled_schedule(
         }
     }
 
+    if dynamic_work.is_some() {
+        let arg_idx = u8::try_from(arg_specs.len()).map_err(|_| {
+            ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into())
+        })?;
+        u8::try_from(params.len())
+            .map_err(|_| ScheduleLowerError::UnsupportedFeature("parameter count exceeds 255".into()))?;
+        params.push(PtxParam {
+            name: "p_dyn_hdr".into(),
+            kind: PtxParamKind::Scalar(PtxType::U64),
+        });
+        param_roles.push(FormalParamRole::DeviceArg(arg_idx));
+        scalar_rules.push(ScalarParamRule::Any);
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::U8),
+            rank: Some(1),
+            dims: [
+                DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        });
+        arg_starts.push(64);
+    }
+
+    // A CTA the dynamic-work gate sends away writes none of its tiles, so no result is written whole: each starts at
+    // zeros, but one that is an operand's buffer, which keeps that operand's bytes where the gate left them (and so
+    // must be it).
+    let gated = dynamic_work.is_some();
     let mut allowed_aliases = Vec::with_capacity(ret_alias_pairs.len());
     for (in_id, ret_idx) in ret_alias_pairs {
         let Some(&arg_idx) = arg_id_to_slot.get(&in_id) else {
@@ -1744,8 +1832,14 @@ pub fn lower_tiled_schedule(
         allowed_aliases.push(AliasRule {
             arg_index: arg_idx,
             ret_index: ret_idx,
-            required: false,
+            required: gated,
         });
+    }
+    if gated {
+        let rets = u8::try_from(ret_specs.len())
+            .map_err(|_| ScheduleLowerError::UnsupportedFeature("output count exceeds 255".into()))?;
+        zeroed_ret_indices =
+            (0..rets).filter(|ret| !allowed_aliases.iter().any(|rule| rule.ret_index == *ret)).collect();
     }
 
     // Pack each producer fill's sorted view set (`BTreeSet<BufferId>`) at 16B alignment and size
@@ -2083,6 +2177,35 @@ pub fn lower_tiled_schedule(
 
     // 3. Emit PTX body.
     let mut body: Vec<String> = Vec::new();
+    // Before any memory access of this kernel's, the header's too (a word of it a grid before this one may have
+    // written): what the grids it depends on wrote is visible from here.
+    if uses_pdl {
+        body.push("griddepcontrol.wait;".into());
+    }
+    if let Some(binding) = dynamic_work {
+        // Cluster-uniform idle-CTA early exit before any TMEM allocation, cluster barrier, or
+        // `setmaxnreg` directive so paired 2-CTA clusters never deadlock on partial exits.
+        body.push("mov.u32 %r_tmp, %ctaid.x;".into());
+        let cx = schedule.cluster[0];
+        if cx > 1 {
+            if cx.is_power_of_two() {
+                body.push(format!("and.b32 %r_tmp, %r_tmp, {};", !(cx - 1)));
+            } else {
+                body.push(format!("div.u32 %r_tmp, %r_tmp, {cx};"));
+                body.push(format!("mul.lo.u32 %r_tmp, %r_tmp, {cx};"));
+            }
+        }
+        body.push("ld.param.u64 %rd_a, [p_dyn_hdr];".into());
+        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
+        if binding.tile_limit_offset > 0 {
+            body.push(format!("add.u64 %rd_a, %rd_a, {};", binding.tile_limit_offset));
+        }
+        body.push("ld.global.u32 %r_off, [%rd_a];".into());
+        body.push("setp.lt.u32 %p_done, %r_tmp, %r_off;".into());
+        body.push("@%p_done bra L_DYN_ACTIVE;".into());
+        body.push("ret;".into());
+        body.push("L_DYN_ACTIVE:".into());
+    }
     if schedule.block[1] == 1 && schedule.block[2] == 1 {
         body.push("mov.u32 %r_tid, %tid.x;".into());
     } else {
@@ -6056,6 +6179,9 @@ pub fn lower_tiled_schedule(
                     body.push(format!("L_TMEM_FREED_{rid}:"));
                 }
             }
+            if uses_pdl {
+                body.push("griddepcontrol.launch_dependents;".into());
+            }
             body.push("ret;".into());
         }
     }
@@ -6066,6 +6192,10 @@ pub fn lower_tiled_schedule(
             body.push("@!%p_r0 bra L_TMEM_FREED;".into());
             emit_tmem_dealloc(&mut body, tmem.group, "%r_tmem", tmem.columns, None);
             body.push("L_TMEM_FREED:".into());
+        }
+        // Every thread's work is done: the dependents may launch.
+        if uses_pdl {
+            body.push("griddepcontrol.launch_dependents;".into());
         }
         body.push("ret;".into());
     }
@@ -12498,6 +12628,107 @@ mod tests {
             for i in 0..64 {
                 assert!((r1_got[i] - r1_in[i] * std::f32::consts::LN_2).abs() < 1e-5, "rank-1 RowScale[{i}]");
             }
+        }
+    }
+
+    #[test]
+    fn dynamic_work_binding_gates_idle_ctas_and_preserves_cluster_uniformity() {
+        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader};
+        use rime_schedule::tile_graph::TileDimMap;
+
+        // A copy of 128 elements, a tile of 32 a CTA, four CTAs in clusters of `cluster_x`.
+        let program = |cluster_x: u32| {
+            let mut schedule = KernelSchedule::uniform_single_role(
+                format!("sched_dynamic_work_cx{cluster_x}"),
+                KernelFamily::Reduction,
+                LaunchVariant::Main,
+                [4, 1, 1],
+                32,
+                vec![
+                    TensorView::row_major(0, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, false),
+                    TensorView::row_major(1, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, true),
+                ],
+                vec![ScheduleOp::elementwise(vec![0], 1, 0)],
+            );
+            schedule.cluster = [cluster_x, 1, 1];
+            let tiles = |view_id| ViewTileMap {
+                view_id,
+                global_shape: vec![128],
+                mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 32 }],
+            };
+            TiledProgram {
+                schedule,
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![tiles(0), tiles(1)],
+                op_attachments: BTreeMap::new(),
+                physical_layout: None,
+            }
+        };
+        let x: Vec<f32> = (1..=128).map(|i| i as f32).collect();
+        // One active tile: alone, only CTA 0 copies; in clusters of two, CTA 1 runs beside it (cluster 0
+        // runs whole) while cluster 1 leaves whole, so no CTA of a pair waits at a cluster barrier or a
+        // `cta_group::2` allocation for one that left. Three active tiles round up to both clusters.
+        for (cluster_x, active, copied) in [(1u32, 1u32, 32usize), (2, 1, 64), (2, 3, 128), (1, 0, 0)] {
+            let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: true };
+            let lowered =
+                lower_tiled_schedule_with(&program(cluster_x), TargetSm::Sm100a, launch).expect("dynamic work lowering");
+            // Its CTAs wait for the grids before them before reading the header, and let their dependents launch
+            // at the end: a programmatic edge's producer and consumer both.
+            let roles = crate::codegen::abi::ptx_entry_pdl_roles(&lowered.ptx_text, &lowered.kernel.name);
+            assert!(roles.producer && roles.consumer, "{roles:?}");
+            // The header is the trailing argument: 4 KiB of bytes, 64-byte aligned. The CTAs the gate sends away
+            // write none of the result, so it starts at zeros.
+            assert_eq!(lowered.abi.arg_specs.len(), 2);
+            assert_eq!(lowered.abi.starts.args[1], 64);
+            assert_eq!(lowered.abi.zeroed_ret_indices, vec![0]);
+            // A replay of all four tiles, then one of `active` on the same result: as the runtime does before every
+            // launch (`Step::launch`), the results the ABI has start at zeros are zeroed, so the second leaves
+            // none of the first's tiles behind.
+            let mut result = vec![0xa5u8; 128 * 4];
+            for (tiles, copied) in [(4, 128), (active, copied)] {
+                for &ret in &lowered.abi.zeroed_ret_indices {
+                    assert_eq!(ret, 0);
+                    result.fill(0);
+                }
+                let mut header = DynamicWorkHeader::new();
+                header.num_tiles_x = tiles;
+                let out = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    lowered.kernel.body.stmts().expect("parse dynamic work kernel"),
+                    None,
+                    [4, 1, 1],
+                    [cluster_x, 1, 1],
+                    32,
+                    lowered.smem_bytes,
+                    &buffer_params(["p_arg_0", "p_ret_0", "p_dyn_hdr"]),
+                    vec![to_f32_bytes(&x), result, header.to_le_bytes().to_vec()],
+                )
+                .expect("run dynamic work kernel");
+                result = out.buffers[1].clone();
+                for (i, &v) in read_f32s(&result).iter().enumerate() {
+                    let want = if i < copied { x[i] } else { 0.0 };
+                    assert_eq!(v, want, "cluster_x={cluster_x} tiles={tiles} element {i}");
+                }
+            }
+        }
+        // In place, the result keeps its operand's bytes where the gate leaves them, so it must be the operand's
+        // buffer, and nothing zeroes it.
+        let mut in_place = program(1);
+        in_place.schedule.views[1].aliased_input = Some(0);
+        let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: false };
+        let lowered = lower_tiled_schedule_with(&in_place, TargetSm::Sm100a, launch).expect("in-place dynamic work");
+        assert_eq!(lowered.abi.allowed_aliases, vec![AliasRule { arg_index: 0, ret_index: 0, required: true }]);
+        assert!(lowered.abi.zeroed_ret_indices.is_empty());
+        // An offset outside the header, or not a word's, lowers nothing; nor does a launch of dependents on a
+        // target that has none.
+        let invalid = DynamicWorkBinding { tile_limit_offset: 4095 };
+        for (target, launch) in [
+            (TargetSm::Sm100a, TiledLaunch { dynamic_work: Some(invalid), uses_pdl: false }),
+            (TargetSm::Sm80, TiledLaunch { dynamic_work: None, uses_pdl: true }),
+        ] {
+            assert!(matches!(
+                lower_tiled_schedule_with(&program(1), target, launch),
+                Err(ScheduleLowerError::UnsupportedFeature(_))
+            ));
         }
     }
 }

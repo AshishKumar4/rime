@@ -16,6 +16,10 @@ rime-graph = { path = "../rime-graph" }
 rime-ptx = { path = "../rime-ptx" }
 thiserror = "2.0"
 
+[dev-dependencies]
+# Tiled programs the tests lower, gated by the dynamic-work header.
+rime-schedule = { path = "../rime-schedule" }
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }

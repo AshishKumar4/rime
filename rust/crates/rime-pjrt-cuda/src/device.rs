@@ -1021,7 +1021,10 @@ impl Part {
         let mut stream = device.gpu.stream().map_err(failed)?;
         let placements = compiled.schedule.for_rank(peer.own())
             .ok_or_else(|| Error::invalid("the program has no placement for this device"))?;
-        let mut step = Step::new().serial_compute().with_placement(placements.to_vec());
+        let mut step = Step::new()
+            .serial_placement()
+            .flatten_counted_loops()
+            .with_placement(placements.to_vec());
         let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
         let bytes = |tensor: usize| compiled.tensors[tensor].shape.bytes() as u64;
         let mut given = Vec::new();

@@ -169,6 +169,11 @@ impl Driver {
         self.refuse(b"stand_in_refuse_events", refuse);
     }
 
+    /// Has each node added to a graph journalled, numbered, with the nodes it waits for.
+    fn journal_edges(&self, journal_them: bool) {
+        self.set(b"stand_in_journal_edges", journal_them.into());
+    }
+
     fn refuse(&self, function: &[u8], refuse: bool) {
         self.set(function, refuse.into());
     }
@@ -4145,5 +4150,271 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
 
     drop(graph4);
     drop((two_mod, graph3, loop_out, graph2, out_y, copy_x, out_x, y2, y1, x2, x1, graph, sink, a2, a1, other_stream, stream, gpu));
+    driver.assert_no_misuse();
+}
+
+/// The graph `journal` holds nodes of (`Driver::journal_edges`): each node's number and name, in order, and whether
+/// one waits, by any path, for another.
+struct Journalled {
+    nodes: Vec<(u64, String)>,
+    edges: Vec<(u64, u64)>,
+}
+
+impl Journalled {
+    fn of(journal: &[String]) -> Self {
+        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+        for line in journal {
+            let words: Vec<&str> = line.split(' ').collect();
+            match words[..] {
+                ["node", number, name] => nodes.push((number.parse().unwrap(), name.to_owned())),
+                ["edge", first, then] => edges.push((first.parse().unwrap(), then.parse().unwrap())),
+                _ => {}
+            }
+        }
+        Self { nodes, edges }
+    }
+
+    /// The numbers of the nodes named `name`, in order.
+    fn named(&self, name: &str) -> Vec<u64> {
+        self.nodes.iter().filter(|(_, named)| named == name).map(|(number, _)| *number).collect()
+    }
+
+    /// Whether `then` waits, by any path, for `first`.
+    fn after(&self, first: u64, then: u64) -> bool {
+        let mut open = vec![then];
+        let mut seen = Vec::new();
+        while let Some(node) = open.pop() {
+            for &(before, after) in &self.edges {
+                if after == node && !seen.contains(&before) {
+                    if before == first {
+                        return true;
+                    }
+                    seen.push(before);
+                    open.push(before);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the nodes numbered `a` and `b` are ordered either way.
+    fn ordered(&self, a: u64, b: u64) -> bool {
+        self.after(a, b) || self.after(b, a)
+    }
+}
+
+/// One graph for a whole step, whatever shape each replay has:
+/// 1. Under [`Step::serial_placement`] operations wait only for those whose bytes they touch, views', partial fills'
+///    and all: disjoint views of one tensor are unordered, overlapping ones ordered, and [`Step::serial_compute`]
+///    still orders every one after the last.
+/// 2. [`Step::flatten_counted_loops`] writes a counted loop's turns out into the graph: no conditional turns, no
+///    `rime_count` launches, and the counter's fill, which nothing reads then, pruned.
+/// 3. A [`DynamicWorkHeader`](rime_runtime::DynamicWorkHeader)'s trip count, early exit and branch are patched in place
+///    before each replay through [`Stream::replay_with_dynamic_work`]: no node is set again and, while no replay reads
+///    the header, nothing is uploaded; one still in flight has the next patch ordered after it on the stream.
+/// 4. A kernel whose CTAs the header gates writes only the tiles it is given, so its result is zeroed before every
+///    launch, even where it is workspace that a copy reads whole and nothing else writes.
+#[test]
+fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch() {
+    use rime_ptx::codegen::cute::{TiledLaunch, lower_tiled_schedule_with};
+    use rime_ptx::codegen::loops::{Binary, Buffer as LoopBuffer, Index as LoopIndex, Loops, Node as LoopNode};
+    use rime_ptx::codegen::loops::{Part as LoopPart, Store as LoopStore, Ty as LoopTy};
+    use rime_runtime::dynamic_work::{DynamicWorkBinding, OFF_BRANCH_SELECTOR, OFF_DECODE_STEPS, OFF_EARLY_EXIT_FLAG};
+    use rime_schedule::ir::{KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, ScalarDType, ScheduleOp};
+    use rime_schedule::ir::TensorView;
+    use rime_schedule::tile_graph::{GridAxis, GridRemap, TileDimMap, TileIndexSource, TiledProgram, ViewTileMap};
+
+    let mut driver = Driver::take();
+    let gpu = Gpu::open(0).unwrap();
+    let (mut stream, stream_handle) = driver.stream(&gpu);
+    let norm = rmsnorm(TARGET, ReductionIoDType::F32, 64);
+    let norm_k = load(&gpu, &norm);
+
+    // 1. Two launches writing halves of one tensor, or overlapping quarters, and two fills of its halves.
+    let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let whole = gpu.zeros(&mut stream, BufferDType::F32, &[2, 128]).unwrap();
+    let s1 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    let s2 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
+    driver.journal_edges(true);
+    let ordering = |step: Step, starts: [u64; 2], stream: &mut Stream, driver: &mut Driver| {
+        let mut step = step;
+        let [vx, vwhole, vs1, vs2] = [&x, &whole, &s1, &s2].map(|t| step.tensor(t));
+        let [first, second] = starts.map(|at| step.within(vwhole, at, BufferDType::F32, &[2, 64]).unwrap());
+        step.launch(&norm_k, &[vx], &[first, vs1], &[EPS]).unwrap();
+        step.launch(&norm_k, &[vx], &[second, vs2], &[EPS]).unwrap();
+        step.zero_part(vwhole, 0, 512).unwrap();
+        step.zero_part(vwhole, 512, 512).unwrap();
+        let mark = driver.journal().len();
+        let mut graph = gpu.compile(stream, step).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        let journalled = Journalled::of(&driver.journal()[mark..]);
+        let launches = journalled.named(&norm.symbol);
+        // `CU_GRAPH_NODE_TYPE_MEMSET`.
+        let fills = journalled.named("type-2");
+        assert_eq!((launches.len(), fills.len()), (2, 2), "{:?}", journalled.nodes);
+        (journalled.ordered(launches[0], launches[1]), journalled.ordered(fills[0], fills[1]), graph)
+    };
+    // Halves: unordered launches, unordered fills; overlapping quarters: ordered launches.
+    let (launches, fills, halves) = ordering(Step::new().serial_placement(), [0, 512], &mut stream, &mut driver);
+    assert_eq!((launches, fills), (false, false));
+    let (launches, _, overlapping) = ordering(Step::new().serial_placement(), [0, 256], &mut stream, &mut driver);
+    assert!(launches);
+    let (launches, fills, serial) = ordering(Step::new().serial_compute(), [0, 512], &mut stream, &mut driver);
+    assert_eq!((launches, fills), (true, true));
+    // The last of the two asked holds.
+    let step = Step::new().serial_placement().serial_compute();
+    let (launches, fills, reserialized) = ordering(step, [0, 512], &mut stream, &mut driver);
+    assert_eq!((launches, fills), (true, true));
+    // A fill of no bytes between two copies through `b` touches nothing: the second copy still waits for the first.
+    let [a, b, c] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap());
+    let mut step = Step::new().serial_placement();
+    let [va, vb, vc] = [&a, &b, &c].map(|t| step.tensor(t));
+    step.copy(va, vb).unwrap();
+    step.zero_part(vb, 0, 0).unwrap();
+    step.copy(vb, vc).unwrap();
+    let mark = driver.journal().len();
+    let mut copies = gpu.compile(&mut stream, step).unwrap();
+    stream.replay(&mut copies).unwrap();
+    stream.synchronize().unwrap();
+    let journalled = Journalled::of(&driver.journal()[mark..]);
+    // `CU_GRAPH_NODE_TYPE_MEMCPY`.
+    let &[first, second] = &journalled.named("type-1")[..] else { panic!("two copies: {:?}", journalled.nodes) };
+    assert!(journalled.after(first, second), "{:?} {:?}", journalled.nodes, journalled.edges);
+    driver.journal_edges(false);
+
+    // 2. Four turns written out.
+    let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let mark = driver.journal().len();
+    let mut step = Step::new().serial_placement().flatten_counted_loops();
+    let [vx, vy, vs1] = [&x, &y, &s1].map(|t| step.tensor(t));
+    step.copy(vx, vy).unwrap();
+    step.repeat(4, |body| {
+        let tmp = body.workspace(BufferDType::F32, &[2, 64])?;
+        body.launch(&norm_k, &[vy], &[tmp, vs1], &[EPS])?;
+        body.copy(tmp, vy)
+    })
+    .unwrap();
+    let mut flat = gpu.compile(&mut stream, step).unwrap();
+    assert!(!flat.waits_for_host());
+    stream.replay(&mut flat).unwrap();
+    stream.synchronize().unwrap();
+    let journal = &driver.journal()[mark..];
+    assert!(!journal.iter().any(|line| line == "turn"), "{journal:?}");
+    assert!(!journal.iter().any(|line| line.contains("rime_count")), "{journal:?}");
+    assert!(!journal.iter().any(|line| line.starts_with("memset ")), "{journal:?}");
+    let launched = journal.iter().filter(|line| line.starts_with(&format!("launch {} ", norm.symbol))).count();
+    assert_eq!(launched, 4);
+
+    // 3. A loop of as many turns as the header says, unless it says to stop, then one of two `loops` kernels.
+    let adding = |constant: f32| {
+        let part = LoopPart {
+            dims: vec![64],
+            nodes: vec![
+                LoopNode::Load { input: 0, at: LoopIndex::dim(0) },
+                LoopNode::Const(LoopTy::F32, u64::from(constant.to_bits())),
+                LoopNode::Binary(Binary::Add, 0, 1),
+            ],
+            fold: None,
+            stores: vec![LoopStore::new(0, LoopIndex::dim(0), 2)],
+        };
+        let loops = Loops {
+            inputs: vec![LoopBuffer { ty: LoopTy::F32, count: 64 }],
+            outputs: vec![LoopBuffer { ty: LoopTy::F32, count: 64 }],
+            parts: vec![part],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        rime_ptx::codegen::loops::emit(&loops, TARGET).unwrap()
+    };
+    let (one, two) = (adding(1.0), adding(2.0));
+    assert_ne!(one.symbol, two.symbol);
+    let (one_k, two_k) = (load(&gpu, &one), load(&gpu, &two));
+    let lx = gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap();
+    let ly = gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap();
+    let mut step = Step::new();
+    let header = step.dynamic_work_header().unwrap();
+    let [limit, early, selector] = [OFF_DECODE_STEPS, OFF_EARLY_EXIT_FLAG, OFF_BRANCH_SELECTOR]
+        .map(|offset| step.dynamic_work_field(header, u64::from(offset)).unwrap());
+    let [vx, vy, vs1, vlx, vly] = [&x, &y, &s1, &lx, &ly].map(|t| step.tensor(t));
+    step.repeat_dynamic_count(limit, Some(early), |body| body.launch(&norm_k, &[vx], &[vy, vs1], &[EPS]))
+        .unwrap();
+    let mut first = |arm: &mut Step| arm.launch(&one_k, &[vlx], &[vly], &[]);
+    let mut second = |arm: &mut Step| arm.launch(&two_k, &[vlx], &[vly], &[]);
+    step.switch(selector, &mut [&mut first, &mut second]).unwrap();
+    let mut dynamic = gpu.compile(&mut stream, step).unwrap();
+    assert!(!dynamic.waits_for_host());
+    let patched = |header: &mut rime_runtime::DynamicWorkHeader, (turns, stop, branch): (u32, u32, u32)| {
+        header.decode_steps = turns;
+        header.early_exit_flag = stop;
+        header.branch_selector = branch;
+    };
+    // Turns taken and whether the second branch ran, for each header.
+    for (shape, want) in [((1, 0, 0), (1, false)), ((4, 0, 1), (4, true)), ((5, 1, 0), (0, false)), ((2, 0, 1), (2, true))] {
+        let mark = driver.journal().len();
+        stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, shape)).unwrap();
+        stream.synchronize().unwrap();
+        let journal = &driver.journal()[mark..];
+        assert!(!journal.iter().any(|line| line.starts_with("set-node ") || line.starts_with("upload ")), "{journal:?}");
+        let turns = journal.iter().filter(|line| *line == "turn").count();
+        let second_ran = journal.iter().any(|line| line.starts_with(&format!("launch {} ", two.symbol)));
+        assert_eq!((turns, second_ran), want, "{shape:?}");
+    }
+    // A replay held in flight reads its own header: the next one's patch is an upload ordered after it.
+    let mark = driver.journal().len();
+    driver.hold(stream_handle);
+    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, (3, 0, 0))).unwrap();
+    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, (1, 0, 1))).unwrap();
+    driver.finish(stream_handle);
+    stream.synchronize().unwrap();
+    let journal = &driver.journal()[mark..];
+    assert!(!journal.iter().any(|line| line.starts_with("set-node ")), "{journal:?}");
+    assert_eq!(journal.iter().filter(|line| line.starts_with("upload ")).count(), 1, "{journal:?}");
+    assert_eq!(journal.iter().filter(|line| *line == "turn").count(), 4, "{journal:?}");
+
+    // 4. A copy of 128 elements in four tiles the header gates, into workspace a copy then reads whole.
+    let views = [(0, false), (1, true)]
+        .map(|(id, written)| TensorView::row_major(id, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, written));
+    let copy = ScheduleOp::elementwise(vec![0], 1, 0);
+    let (family, variant) = (KernelFamily::Reduction, LaunchVariant::Main);
+    let schedule =
+        KernelSchedule::uniform_single_role("rime_gated_copy", family, variant, [4, 1, 1], 32, views.to_vec(), vec![copy]);
+    let tiles = |view_id| ViewTileMap {
+        view_id,
+        global_shape: vec![128],
+        mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 32 }],
+    };
+    let program = TiledProgram {
+        schedule,
+        grid_remap: GridRemap::Identity,
+        tile_maps: vec![tiles(0), tiles(1)],
+        op_attachments: Default::default(),
+        physical_layout: None,
+    };
+    let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: false };
+    let gated = lower_tiled_schedule_with(&program, TARGET, launch).unwrap();
+    // SAFETY: rime-ptx lowered the PTX and its ABI together.
+    let gated_k = unsafe { Kernel::load_ptx(&gpu, &gated.ptx_text, &gated.kernel.name, &gated.abi, TARGET) }.unwrap();
+    let source = gpu.zeros(&mut stream, BufferDType::F32, &[128]).unwrap();
+    let copied = gpu.zeros(&mut stream, BufferDType::F32, &[128]).unwrap();
+    let mut step = Step::new().serial_placement();
+    let header = step.dynamic_work_header().unwrap();
+    let [vsource, vcopied] = [&source, &copied].map(|t| step.tensor(t));
+    let staged = step.workspace(BufferDType::F32, &[128]).unwrap();
+    step.launch(&gated_k, &[vsource, header], &[staged], &[]).unwrap();
+    step.copy(staged, vcopied).unwrap();
+    let mut gated_graph = gpu.compile(&mut stream, step).unwrap();
+    for tiles in [4, 1, 0] {
+        let mark = driver.journal().len();
+        stream.replay_with_dynamic_work(&mut gated_graph, &[], None, |header| header.num_tiles_x = tiles).unwrap();
+        stream.synchronize().unwrap();
+        let journal = &driver.journal()[mark..];
+        let zeroed = journal.iter().position(|line| line.starts_with("memset ") && line.contains(" 0 512 "));
+        let launched = journal.iter().position(|line| line.starts_with(&format!("launch {} ", gated.kernel.name)));
+        assert!(matches!((zeroed, launched), (Some(z), Some(l)) if z < l), "{tiles} tiles: {journal:?}");
+    }
+
+    drop((gated_graph, gated_k, copied, source, dynamic, two_k, one_k, ly, lx, flat, y, serial, overlapping, halves));
+    drop((copies, c, b, a, reserialized, s2, s1, whole, x, norm_k, stream, gpu));
     driver.assert_no_misuse();
 }

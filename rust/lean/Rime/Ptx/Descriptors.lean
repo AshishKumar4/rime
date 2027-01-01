@@ -197,7 +197,8 @@ private theorem decode_fields (d : Std.U64) (start_addr lbo sbo : Std.U32) (base
   unfold NV.Async.Wgmma.Desc.decode descOf
   rw [f 0 14 (by decide), f 16 14 (by decide), f 32 14 (by decide), f 49 3 (by decide), f 62 2 (by decide), hcode]
   simp only [NV.Async.Wgmma.Desc.mk.injEq, Nat.shiftLeft_eq]
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  -- The fields in order, the last (`absLbo`) `false` in both: `wgmma` reads no absolute leading address.
+  refine ⟨?_, ?_, ?_, ?_, ?_, trivial⟩
   · rw [hd]; omega
   · rw [hd]; omega
   · rw [hd]; omega
@@ -677,6 +678,29 @@ theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
   · simp [hone, hb, hi8, hi7']
     rcases Nat.mod_two_eq_zero_or_one (d.val / 65536) with h | h <;> simp [h]
 
+/-- Every result `x` succeeds with satisfies `p`; irreducible, so that only the lemmas below take it apart. -/
+@[irreducible] private def OkThen {ε α : Type} (p : α → Prop) (x : Except ε α) : Prop := ∀ a, x = .ok a → p a
+
+private theorem okThen_pure {ε α : Type} {p : α → Prop} {a : α} (h : p a) : OkThen p (pure a : Except ε α) := by
+  unfold OkThen
+  intro b hb
+  cases Except.ok.inj hb
+  exact h
+
+private theorem okThen_throw_bind {ε α β : Type} {p : β → Prop} {e : ε} {f : α → Except ε β} :
+    OkThen p (throw e >>= f) := by
+  unfold OkThen
+  intro b hb
+  cases hb
+
+private theorem okThen_ite {ε α : Type} {p : α → Prop} {c : Prop} [Decidable c] {x y : Except ε α}
+    (hx : OkThen p x) (hy : OkThen p y) : OkThen p (if c then x else y) := by
+  by_cases hc : c
+  · rw [ite_eq_left hc]
+    exact hx
+  · rw [ite_eq_right hc]
+    exact hy
+
 /-- What nvgpu-lean's `IDesc.decodeScaled` makes of a block-scaled kind's instruction descriptor it accepts: M from bits
 27 and 28 in 128-row units, and N and the majors where `IDesc.decode` reads them. -/
 private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} {idesc : NV.Async.Tcgen05.IDesc}
@@ -684,19 +708,24 @@ private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} 
     idesc.m = d / 2 ^ 27 % 4 * 128 ∧ idesc.n = (NV.Async.Tcgen05.IDesc.decode d).n ∧
       idesc.transA = (NV.Async.Tcgen05.IDesc.decode d).transA ∧
       idesc.transB = (NV.Async.Tcgen05.IDesc.decode d).transB := by
-  unfold NV.Async.Tcgen05.IDesc.decodeScaled at h
-  -- The do block's join points inlined, `cases` rules out every refusal, which throws; each success returns the
-  -- descriptor its fields build.
-  dsimp only at h
-  repeat' split at h
-  all_goals
-    first
-    | (cases h; done)
-    | (cases h
-       refine ⟨?_, rfl, rfl, rfl⟩
-       show ((d >>> 27) % 2 ^ 2) <<< 7 = d / 2 ^ 27 % 4 * 128
-       rw [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
-       omega)
+  have hm : ((d >>> 27) % 2 ^ 2) <<< 7 = d / 2 ^ 27 % 4 * 128 := by omega
+  -- Every path through the do block either throws or returns the descriptor its fields build, whatever the
+  -- conditions, the scale-factor type and the K-of-96 count (`k96`) it takes on the way: peel it branch by branch.
+  have hok : OkThen (fun r : NV.Async.Tcgen05.IDesc × NV.Async.Tcgen05.ScaleForm =>
+      r.1.m = d / 2 ^ 27 % 4 * 128 ∧ r.1.n = (NV.Async.Tcgen05.IDesc.decode d).n ∧
+        r.1.transA = (NV.Async.Tcgen05.IDesc.decode d).transA ∧
+        r.1.transB = (NV.Async.Tcgen05.IDesc.decode d).transB)
+      (NV.Async.Tcgen05.IDesc.decodeScaled kind vec d) := by
+    unfold NV.Async.Tcgen05.IDesc.decodeScaled
+    dsimp only
+    repeat' (first
+      | exact ⟨hm, rfl, rfl, rfl⟩
+      | apply okThen_ite
+      | apply okThen_throw_bind
+      | apply okThen_pure
+      | split)
+  unfold OkThen at hok
+  exact hok _ h
 
 /-- The audit reads M, N and the majors of a `tcgen05.mma` instruction descriptor as nvgpu-lean does: as
 `IDesc.decode` reads them, and for the block-scaled kinds as every descriptor `IDesc.decodeScaled` accepts gives them. -/

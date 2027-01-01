@@ -47,6 +47,13 @@ pub struct Step {
     /// reuse across data-independent compute launches while keeping collectives and transfers concurrent.
     compute: Option<usize>,
     serial_compute: bool,
+    /// Whether the graph orders compute operations only by the bytes they touch ([`Self::serial_placement`]).
+    physical_order: bool,
+    /// Whether counted loops (`Until::Turns`) the device would turn are written out turn by turn in the
+    /// enclosing graph instead (no `CU_GRAPH_COND_TYPE_WHILE`, no `rime_count`).
+    flatten_counted: bool,
+    /// The single optional 4 KiB mapped/pinned [`DynamicWorkHeader`] slot for this step.
+    dynamic_header_slot: Option<usize>,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -77,6 +84,8 @@ pub(crate) struct Slot {
     /// What each run has to give for it, if it is an argument. They are numbered in the order of the slots.
     /// Its declared type and the strongest alignment needed by typed loads.
     pub(crate) argument: Option<(BufferContract, BufferDType)>,
+    /// Fixed-address 4 KiB mapped/pinned dynamic state header owned by the compiled [`Graph`].
+    pub(crate) dynamic_header: bool,
     /// The frame it lives in.
     pub(crate) frame: u64,
     /// The slot whose bytes it is from the byte that says on, where it is a view of that one ([`Step::within`]).
@@ -247,6 +256,14 @@ pub(crate) enum Action {
         condition: usize,
         counter: usize,
         limit: u32,
+    },
+    /// Adds one to `counter`, loads live limit from `limit` (and optional `early_exit` flag),
+    /// and sets `condition` to `1` while `counter < *limit && !early_exit && !stop`.
+    DynCount {
+        condition: usize,
+        counter: usize,
+        limit: usize,
+        early_exit: Option<usize>,
     },
     /// Sets `condition` to the word in `flag`.
     Test {
@@ -475,6 +492,12 @@ pub(crate) enum Until {
     Zero(usize),
     /// Execute once if the word in this slot is non-zero (`CU_GRAPH_COND_TYPE_IF`, `size = 1`).
     OnceIf(usize),
+    /// Until a counter reaches the live `u32` word at `limit` (or optional `early_exit` is non-zero),
+    /// driven on device by `rime_dyn_count` inside `CU_GRAPH_COND_TYPE_WHILE`.
+    DynamicCount {
+        limit: usize,
+        early_exit: Option<usize>,
+    },
 }
 
 /// The buffers of a collective, as slots, with the element type and count to ask NCCL for.
@@ -550,6 +573,9 @@ impl Step {
             network: None,
             compute: None,
             serial_compute: false,
+            physical_order: false,
+            flatten_counted: false,
+            dynamic_header_slot: None,
             frames: vec![Frame::new()],
         }
     }
@@ -558,7 +584,36 @@ impl Step {
     /// token while leaving collectives, host transfers, and barriers concurrent.
     pub fn serial_compute(mut self) -> Self {
         self.serial_compute = true;
+        self.physical_order = false;
         self
+    }
+
+    /// Writes counted loops ([`repeat`](Self::repeat)) out turn by turn in the enclosing graph wherever the device
+    /// would turn them: each turn's launches follow the last's by ordinary (or programmatic) edges, with no
+    /// `CU_GRAPH_COND_TYPE_WHILE` node, `rime_count` launch or counter fill. The graph holds as many launches as
+    /// the replay runs.
+    pub fn flatten_counted_loops(mut self) -> Self {
+        self.flatten_counted = true;
+        self
+    }
+
+    /// Plans as [`Self::serial_compute`] does, each launch, fill, copy and local row land placed as though it ran after
+    /// the one before, so that workspace is reused as a serial run would; but the graph orders them only as the bytes
+    /// each touches where the plan placed it need (and by the step's real tokens): operations that touch none of each
+    /// other's bytes run at once. Of it and [`Self::serial_compute`], the one called last holds.
+    pub fn serial_placement(mut self) -> Self {
+        self.serial_compute = true;
+        self.physical_order = true;
+        self
+    }
+
+    /// The zero-byte token that orders the compute operations of [`Self::serial_placement`]'s plan but not its graph.
+    pub(crate) fn placement_token(&self) -> Option<usize> {
+        self.compute.filter(|_| self.physical_order)
+    }
+
+    pub(crate) fn should_flatten_counted(&self) -> bool {
+        self.flatten_counted
     }
 
     /// Reuse placements from a compile-only recording, in postorder.
@@ -581,11 +636,57 @@ impl Step {
             least: bytes,
             tensor: Some(tensor.clone()),
             argument: None,
+            dynamic_header: false,
             // Usable everywhere, loops included.
             frame: self.id(),
             within: None,
         });
         self.last_value(tensor.contract())
+    }
+
+    /// Returns the step's single fixed-address 4 KiB mapped/pinned [`DynamicWorkHeader`] buffer
+    /// (`U8[4096]`), allocating its slot on first call. Persistent kernels read dynamic tile/row
+    /// bounds from it and conditionals/loops observe its `U32[1]` fields via [`Self::dynamic_work_field`].
+    pub fn dynamic_work_header(&mut self) -> Result<Value, RuntimeError> {
+        let (hdr_contract, hdr_bytes) = contract(
+            BufferDType::U8,
+            &[rime_ptx::dynamic_work::DYNAMIC_WORK_HEADER_BYTES as u64],
+        )?;
+        if let Some(slot) = self.dynamic_header_slot {
+            return Ok(Value {
+                step: self.id(),
+                slot,
+                contract: hdr_contract,
+            });
+        }
+        let bytes = hdr_bytes as u64;
+        self.slots.push(Slot {
+            bytes,
+            least: bytes,
+            tensor: None,
+            argument: None,
+            dynamic_header: true,
+            frame: self.id(),
+            within: None,
+        });
+        let slot = self.slots.len() - 1;
+        self.dynamic_header_slot = Some(slot);
+        Ok(self.last_value(hdr_contract))
+    }
+
+    /// Views the `U32[1]` word of [`Self::dynamic_work_header`] at `byte_offset` (e.g. `OFF_DECODE_STEPS`,
+    /// `OFF_LOOP_PASSES`, `OFF_BRANCH_SELECTOR`, `OFF_EARLY_EXIT_FLAG`): the flag or limit of a loop or conditional.
+    /// The header's words lie where a word may, not where a tensor does.
+    pub fn dynamic_work_field(
+        &mut self,
+        header: Value,
+        byte_offset: u64,
+    ) -> Result<Value, RuntimeError> {
+        let (_, slots) = self.operands(&[header])?;
+        if !self.slots[slots[0]].dynamic_header {
+            return Err(RuntimeError::OutOfScope);
+        }
+        self.view_from(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
     }
 
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
@@ -603,6 +704,7 @@ impl Step {
             least: bytes as u64,
             tensor: None,
             argument: Some((contract, dtype)),
+            dynamic_header: false,
             frame: self.id(),
             within: None,
         });
@@ -639,11 +741,16 @@ impl Step {
     /// `value`, so that whatever else reads or writes `value` waits for it as it would for `value`, and the memory
     /// lives as long. It starts where any tensor may ([`rime_graph::ALIGN`]), and lies within `value`.
     pub fn within(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        self.view_from(value, from, dtype, dims, rime_graph::ALIGN)
+    }
+
+    /// The view [`Self::within`] makes, from a multiple of `align`.
+    fn view_from(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64], align: u64) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[value])?;
         let (contract, bytes) = contract(dtype, dims)?;
         let whole = &self.slots[slots[0]];
         let inside = from.checked_add(bytes as u64).is_some_and(|end| end <= whole.bytes);
-        if !inside || !from.is_multiple_of(rime_graph::ALIGN) {
+        if !inside || !from.is_multiple_of(align) {
             let of = whole.bytes;
             return Err(RuntimeError::Buffers(format!("a view of {bytes} bytes from byte {from} of {of}")));
         }
@@ -652,7 +759,7 @@ impl Step {
         self.slots[of].check_view(at, dtype)?;
         let frame = self.slots[of].frame;
         let bytes = bytes as u64;
-        self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, frame, within: Some((of, at)) });
+        self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, dynamic_header: false, frame, within: Some((of, at)) });
         Ok(self.last_value(contract))
     }
 
@@ -1101,6 +1208,7 @@ impl Step {
             least: 0,
             tensor: None,
             argument: None,
+            dynamic_header: false,
             frame: self.id(),
             within: None,
         });
@@ -1404,7 +1512,7 @@ impl Step {
                     match *until {
                         Until::Zero(flag) => *until = Until::OnceIf(flag),
                         Until::OnceIf(_) => {}
-                        Until::Turns(_) => return Err(RuntimeError::OutOfScope),
+                        Until::Turns(_) | Until::DynamicCount { .. } => return Err(RuntimeError::OutOfScope),
                     }
                     definite.push(outside(body, &self.slots, true));
                     last = Some(node);
@@ -1447,6 +1555,50 @@ impl Step {
             advance(step);
         };
         self.add_loop(condition, Until::Turns(count), start, body, advance)
+    }
+
+    /// Runs `body` dynamically on device up to `*limit` (`U32[1]`, e.g. a [`Self::dynamic_work_field`]
+    /// view into `OFF_DECODE_STEPS` or `OFF_LOOP_PASSES`), halting early whenever optional
+    /// `*early_exit` (`U32[1]`) becomes non-zero — inside a single `CU_GRAPH_COND_TYPE_WHILE` node
+    /// with zero host syncs and zero `cuGraphExecNodeSetParams` on replay.
+    pub fn repeat_dynamic_count(
+        &mut self,
+        limit: Value,
+        early_exit: Option<Value>,
+        body: impl FnOnce(&mut Self) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let limit_slot = self.flag_slot(limit)?;
+        let early_slot = early_exit.map(|v| self.flag_slot(v)).transpose()?;
+        let condition = self.place(0);
+        let counter = self.place(size_of::<u32>() as u64);
+        let advance = |step: &mut Self| {
+            let mut accesses = vec![write(condition), update(counter), read(limit_slot)];
+            if let Some(es) = early_slot {
+                accesses.push(read(es));
+            }
+            let action = Action::DynCount {
+                condition,
+                counter,
+                limit: limit_slot,
+                early_exit: early_slot,
+            };
+            step.push(accesses, action);
+        };
+        let start = |step: &mut Self| {
+            // One below zero, so the first increment yields turn index 0 (< limit).
+            step.push(
+                vec![write(counter)],
+                Action::Fill { slot: counter, byte: 0xff, span: None },
+            );
+            advance(step);
+        };
+        self.add_loop(
+            condition,
+            Until::DynamicCount { limit: limit_slot, early_exit: early_slot },
+            start,
+            body,
+            advance,
+        )
     }
 
     /// Begins assembling complete stacks across the next `1 + remaining` write-only in-place
@@ -1723,6 +1875,7 @@ impl Step {
             least: bytes,
             tensor: None,
             argument: None,
+            dynamic_header: false,
             frame,
             within: None,
         });
