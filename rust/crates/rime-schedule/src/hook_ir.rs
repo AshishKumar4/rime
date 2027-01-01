@@ -1121,12 +1121,14 @@ impl Builder {
                     self.select(remapped[p.index()], remapped[a.index()], remapped[b.index()])?
                 }
                 Node::Round(dt, a) => self.round(dt, remapped[a.index()])?,
-                Node::RowSum(a) => self.row_sum(remapped[a.index()])?,
             };
             remapped.push(v);
         }
         let mut outs = Vec::with_capacity(sub.outputs().len());
         for out in sub.outputs() {
+            if out.summed.is_some() {
+                return Err(HookError::KindMismatch);
+            }
             let v = remapped[out.value.index()];
             let rounded = if out.dtype.kind() == Kind::F32 && out.dtype != Dtype::F32 {
                 self.round(out.dtype, v)?

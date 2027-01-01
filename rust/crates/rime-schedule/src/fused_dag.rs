@@ -14,9 +14,7 @@ use crate::ir::{
     KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, ScalarDType, ScheduleOp, Scope,
     TargetCapabilities, TensorView,
 };
-use crate::physical_layout::{
-    PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, resolve_physical_smem_layout,
-};
+use crate::physical_layout::{PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember};
 use crate::plan::checked_tmem_alloc_ncols;
 use crate::tile_graph::{
     ChunkDecayMode, DrainMode, FlashAttentionConfig, GridAxis, GridRemap, ReduceKind,
@@ -2217,14 +2215,18 @@ fn build_attention_gemm_program(
                 ],
                 compact_tail_packing: true,
             };
-            let resolved = resolve_physical_smem_layout(
+            let plan = crate::ir::validate_schedule_op_contracts_with_attachments_and_layout(
                 &prog.schedule,
                 &prog.op_attachments,
                 Some(&layout),
+                None,
             )
-            .map_err(|e| bad_dag(format!("Attention -> Gemm overlay invalid: {e}")))?;
+            .map_err(|e| bad_dag(format!("Attention -> Gemm overlay invalid: {e:?}")))?;
+            let phys_bytes = plan
+                .physical_smem_bytes
+                .ok_or_else(|| bad_dag("Attention -> Gemm overlay missing resolved physical bytes"))?;
             // Reserve 256 B headroom for Blackwell TMEM-address / control cells emitted by lowering.
-            let needed = resolved.total_smem_bytes.saturating_add(256);
+            let needed = phys_bytes.saturating_add(256);
             smallest_smem = smallest_smem.min(needed);
             if needed <= caps.max_smem_bytes {
                 prog.physical_layout = Some(layout);

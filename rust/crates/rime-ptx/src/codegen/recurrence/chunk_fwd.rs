@@ -3724,13 +3724,15 @@ pub fn derive_chunk_wu_bwd_layout(
 /// `Dk = Dv = 128` (`112,640 B <= 115,200 B` on B200/B300 and `<= 115,712 B` on H100).
 fn derive_chunk_wu_bwd_layout_for(
     facts: NvidiaTargetFacts,
-    dtype: MmaDType,
-    decay: DecayKind,
-    key_dim: u32,
-    value_dim: u32,
-    reads: bool,
+    spec: ChunkRecurrenceBwdSpec,
 ) -> Result<ChunkWuBwdLayout, RecurrencePlanError> {
+    let req = spec.req;
+    let (dtype, decay, key_dim, value_dim, reads) =
+        (req.dtype, req.decay, req.key_dim, req.value_dim, spec.reads);
     let mut layout = derive_chunk_wu_bwd_layout(decay, key_dim, value_dim, reads)?;
+    let smem_cta_tier = |bytes: u32| -> u32 {
+        facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
+    };
     let col_bytes = 48 * CHUNK * 4;
     let half_smem = (facts.smem_per_sm / 2).saturating_sub(facts.reserved_smem_per_cta);
     let next_bytes = layout.total_bytes.saturating_add(col_bytes);
@@ -3743,6 +3745,24 @@ fn derive_chunk_wu_bwd_layout_for(
     {
         layout.col_off = layout.total_bytes;
         layout.total_bytes = next_bytes;
+    }
+    // On TMA launches where keeping `T` (`p_a`, 8 KiB) disjoint from `kg_off` fits in the exact
+    // same per-SM CTA occupancy tier (e.g. B300/B200/H100 `PerHead` `Dk=Dv=128`: `100,352 -> 108,544 B`,
+    // still 2 CTAs/SM), load `T` inside `INIT` TMA phase 0 and eliminate the blocking mid-kernel `T` TMA stall.
+    let dk_pad = align_up(key_dim, CHUNK);
+    let t_bytes = CHUNK * CHUNK * 2;
+    if uses_chunk_tma(facts.family, spec)
+        && decay != DecayKind::PerKeyDim
+        && layout.t_off < layout.kg_off + CHUNK * dk_pad * 2
+    {
+        let with_t = layout.total_bytes.saturating_add(t_bytes);
+        if with_t <= facts.max_smem_bytes && smem_cta_tier(with_t) >= smem_cta_tier(layout.total_bytes) {
+            layout.t_off = layout.total_bytes;
+            if decay != DecayKind::PerHead {
+                layout.ts_off = layout.t_off;
+            }
+            layout.total_bytes = with_t;
+        }
     }
     Ok(layout)
 }
@@ -3762,7 +3782,7 @@ fn plan_chunk_wu_bwd_internal(
     let facts = super::chunk_facts(facts)?;
     check_chunk_request(spec, facts, ChunkStage::WuBwd)?;
     let req = spec.req;
-    let layout = derive_chunk_wu_bwd_layout_for(facts, req.dtype, req.decay, req.key_dim, req.value_dim, spec.reads)?;
+    let layout = derive_chunk_wu_bwd_layout_for(facts, spec)?;
     if layout.total_bytes > facts.max_smem_bytes {
         return Err(RecurrencePlanError::SmemBudgetExceeded);
     }
@@ -4308,9 +4328,21 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
             let values = slice_byte_offset(off, c, dv * 2, true, core_matrix, 2);
             emit_rec_bwd_tc_mma_ss(body, (family, core_matrix), SLICE, dtype, false, n, c, tile, 0, c, c * 2, true, "%r_du_addr", values, c, dv * 2, true, false, false);
             let tag = format!("DV_V4_{off}");
-            let scratch = (off + n == dv).then_some(("%r_du_addr", tag.as_str(), true));
+            // Final slice drains coalesced via retired `%r_du_addr`; earlier `n <= 64` slices
+            // drain coalesced via the dead upper 8 KiB of `%r_f2_addr` (`[8192..16384)`).
+            let uses_f2_hi = off + n < dv && n <= 64;
+            let scratch = if off + n == dv {
+                Some(("%r_du_addr", tag.as_str(), true))
+            } else if uses_f2_hi {
+                body.push("add.u32 %r_aptr, %r_f2_addr, 8192;".into());
+                Some(("%r_aptr", tag.as_str(), false))
+            } else {
+                None
+            };
             emit_store_product(body, family, (dtype, spec.io_dtype), n, off, dv, token_stride(hv, dv), ProductOutput::Narrow, scratch);
-            if off + n < dv || keys_after_du || by_key {
+            if (off + n < dv && (!uses_f2_hi || off + n + product_columns(family, dtype, dv - (off + n)) < dv))
+                || (off + n == dv && (keys_after_du || by_key))
+            {
                 body.push("bar.sync 0;".into());
             }
             off += n;
@@ -4549,7 +4581,12 @@ pub fn emit_recurrence_chunk_wu_bwd_ptx_with_facts(
         ];
         let mut used_f1_scratch = false;
         let mut store_dk = |body: &mut Vec<String>, tag: &str| {
-            let scratch = if n <= 128 {
+            let scratch = if n <= 64 && !spec.reads && off == 64 && dk_pad == 128 {
+                // Slice 0 drained into `%r_f1_addr + [0..8192)`, so slice 1 (`off == 64`) drains
+                // into disjoint `[8192..16384)` with zero pre-barrier.
+                body.push("add.u32 %r_aptr, %r_f1_addr, 8192;".into());
+                Some(("%r_aptr", tag, false))
+            } else if n <= 128 {
                 let pre = used_f1_scratch || off > 0;
                 used_f1_scratch = true;
                 Some(("%r_f1_addr", tag, pre))
