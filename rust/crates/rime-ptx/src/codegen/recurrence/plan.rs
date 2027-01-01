@@ -1422,8 +1422,8 @@ fn plan_chunk_bwd_mode(
     })
 }
 
-/// Exact SMEM byte layout for single-launch multi-token SMEM-resident `RecurrentStepStaged`
-/// (`19341`): holds reduction scratch, Q/K/G/V/out vectors, optional causal conv history
+/// Exact SMEM byte layout for single-launch multi-token SMEM-resident `RecurrentStepStaged`:
+/// holds reduction scratch, Q/K/G/V/out vectors, optional causal conv history
 /// (`[K-1, 2*Dk + Dv]`), and persistent recurrent state (`[Dk, Dv]`) in SMEM across all `S` tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StagedStepSmemLayout {

@@ -44,8 +44,10 @@ pub(crate) enum Copies<'a> {
     Tma { bars: &'a str, bar: &'a str },
     /// Elected TMA loads paired with ordinary per-thread scalar loads (e.g. tiny 256 B `[B, T, Hv]`
     /// vectors whose stride cannot satisfy 16-byte TMA alignment). `load` runs on all threads and
-    /// wraps its TMA issue in `emit_elected_tma_issue`; `bar.sync 0` publishes the scalar writes.
-    TmaWithScalar { bars: &'a str, bar: &'a str },
+    /// wraps its TMA issue in `emit_elected_tma_issue`; when `async_scalar` is true, the scalar
+    /// loads issue `cp.async` (committed per ring step and drained via `cp.async.wait_group` beside
+    /// the mbarrier wait), eliminating synchronous HBM refill stalls.
+    TmaWithScalar { bars: &'a str, bar: &'a str, async_scalar: bool },
     /// Every thread issues `cp.async`. `tensor_cores` read the stages through the asynchronous proxy.
     CpAsync { tensor_cores: bool },
     /// Every thread fills the stage with synchronous global loads and shared stores (`stages == 1`,
@@ -113,7 +115,7 @@ impl StepRing<'_> {
 
     fn emit_stage(&self, body: &mut Vec<String>, copies: Copies<'_>) {
         self.emit_stage_address(body);
-        if let Copies::Tma { bars, bar } | Copies::TmaWithScalar { bars, bar } = copies {
+        if let Copies::Tma { bars, bar } | Copies::TmaWithScalar { bars, bar, .. } = copies {
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push(format!("add.u32 {bar}, {bars}, %r_boff;"));
         }
@@ -134,7 +136,7 @@ impl StepRing<'_> {
             issue(body);
             body.push(format!("{done}:"));
         }
-        if matches!(copies, Copies::CpAsync { .. }) {
+        if matches!(copies, Copies::CpAsync { .. } | Copies::TmaWithScalar { async_scalar: true, .. }) {
             // Also where there was nothing to load, so that a count of groups is a count of steps.
             body.push("cp.async.commit_group;".into());
         }
@@ -145,7 +147,7 @@ impl StepRing<'_> {
     fn emit_refill(&self, body: &mut Vec<String>, copies: Copies<'_>, load: EmitLoad<'_>, tag: &str) {
         if self.refills {
             self.emit_load(body, copies, load, &format!("NEXT{tag}"));
-        } else if matches!(copies, Copies::CpAsync { .. }) {
+        } else if matches!(copies, Copies::CpAsync { .. } | Copies::TmaWithScalar { async_scalar: true, .. }) {
             // Each step waits for all groups but the last ones, so each still adds one.
             body.push("cp.async.commit_group;".into());
         }
@@ -402,8 +404,11 @@ fn emit_ring_walk(
     ring.emit_stage(body, copies);
     match copies {
         Copies::Tma { bar, .. } => emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", Scope::Cta),
-        Copies::TmaWithScalar { bar, .. } => {
+        Copies::TmaWithScalar { bar, async_scalar, .. } => {
             emit_spin(body, &format!("L_SPIN_LOADED{tag}"), bar, "%r_par", Scope::Cta);
+            if async_scalar {
+                body.push(format!("cp.async.wait_group {};", pending_groups(ring.stages - 1)));
+            }
             emit_bar_sync(body, 0);
         }
         Copies::CpAsync { tensor_cores } => {
