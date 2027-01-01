@@ -1056,21 +1056,29 @@ fn emit_tpu_pure_hook_node(
     Ok(pair)
 }
 
-/// Evaluates an inline side-free, coordinate-free, 1-lane F32 canonical `HookProgram` directly on
-/// an in-register `vector<...xf32>` accumulator, sharing ONE `hook_ir` emitter across all TPU ops.
+/// Evaluates an inline 1-lane F32 canonical `HookProgram` directly on an in-register
+/// `vector<...xf32>` accumulator with optional pre-loaded/broadcast F32 `side_vecs`, enforcing the
+/// shared TPU hook contract (`outputs[0].summed.is_none()`, matching side count, and exact
+/// `outputs[0].dtype` rounding when the hook narrows below `F32`).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_tpu_inline_f32_hook(
     out: &mut String,
     indent: &str,
     next_ssa: &mut dyn FnMut(&str) -> String,
     acc_ssa: String,
+    side_vecs: &[String],
     tshape: &[u64],
     program_canonical: &str,
 ) -> Result<String, TpuLowerError> {
     let hprog = HookProgram::parse(program_canonical)
         .map_err(|e| TpuLowerError::Lower(format!("invalid inline TPU hook program: {e}")))?;
-    if !hprog.sides().is_empty() || hprog.lanes() != 1 || hprog.outputs().len() != 1 {
+    if hprog.lanes() != 1
+        || hprog.outputs().len() != 1
+        || hprog.outputs()[0].summed.is_some()
+        || hprog.sides().len() != side_vecs.len()
+    {
         return Err(TpuLowerError::Lower(
-            "inline TPU epilogue hook requires 1-lane side-free 1-output HookProgram".into(),
+            "inline TPU epilogue hook requires 1 lane, 1 unsummarized output, and matching side count".into(),
         ));
     }
     if hprog.lane_kind(0) != Kind::F32 {
@@ -1086,17 +1094,49 @@ pub(crate) fn emit_tpu_inline_f32_hook(
     for &node in hprog.nodes() {
         let pair = match node {
             Node::Lane(0) => (acc_ssa.clone(), Kind::F32),
+            Node::Side(si) => {
+                let s = side_vecs.get(si as usize).ok_or_else(|| {
+                    TpuLowerError::Lower(format!("inline TPU hook missing side operand {si}"))
+                })?;
+                (s.clone(), Kind::F32)
+            }
             other => emit_tpu_pure_hook_node(
                 out, indent, next_ssa, other, &vals, tshape, &f32_vty, &i32_vty, &i1_vty,
             )?,
         };
         vals.push(pair);
     }
-    let (res, kind) = &vals[hprog.outputs()[0].value.index()];
+    let out_desc = &hprog.outputs()[0];
+    let (res, kind) = &vals[out_desc.value.index()];
     if *kind != Kind::F32 {
         return Err(TpuLowerError::Lower("inline TPU epilogue hook output must be F32".into()));
     }
-    Ok(res.clone())
+    // Honor declared hook output dtype rounding (e.g. BF16 identity hook on an F32 accumulator
+    // must round through BF16 before widening back to F32).
+    let round_dt = match out_desc.dtype {
+        rime_schedule::hook_ir::Dtype::F32 => None,
+        rime_schedule::hook_ir::Dtype::Bf16 => Some(ScalarDType::Bf16),
+        rime_schedule::hook_ir::Dtype::F16 => Some(ScalarDType::F16),
+        rime_schedule::hook_ir::Dtype::F8E4M3 => Some(ScalarDType::F8E4M3),
+        rime_schedule::hook_ir::Dtype::F8E5M2 => Some(ScalarDType::F8E5M2),
+        other => {
+            return Err(TpuLowerError::Lower(format!(
+                "inline TPU epilogue hook unsupported output dtype {other:?}"
+            )));
+        }
+    };
+    if let Some(dt) = round_dt {
+        let mid_vty = format_mlir_vector(tshape, dt);
+        let to_mid = crate::mlir::scalar_cast_op(ScalarDType::F32, dt)?;
+        let to_f32 = crate::mlir::scalar_cast_op(dt, ScalarDType::F32)?;
+        let m = next_ssa("hk_rnd");
+        let back = next_ssa("hk_f32");
+        let _ = writeln!(out, "{indent}{m} = {to_mid} {res} : {f32_vty} to {mid_vty}");
+        let _ = writeln!(out, "{indent}{back} = {to_f32} {m} : {mid_vty} to {f32_vty}");
+        Ok(back)
+    } else {
+        Ok(res.clone())
+    }
 }
 
 /// Emits complete Mosaic TPU MLIR lowering for one `ScheduleOp::Elementwise` carrying

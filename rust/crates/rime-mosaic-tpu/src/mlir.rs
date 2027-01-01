@@ -1406,25 +1406,71 @@ fn emit_tpu_rms_norm_bwd(
     Ok(())
 }
 
+/// Computes dynamic `(valid_rows, last_live)` `i32` bounds for ragged final recurrence chunks
+/// (`gdim % chunk_len != 0`) from `seq_bounds_from`, returning `(None, None)` when exact.
+#[allow(clippy::too_many_arguments)]
+fn emit_chunk_valid_and_last_live(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    seq_bounds_from: Option<(BufferId, usize)>,
+    chunk_len: u64,
+    tile_map_by_id: &BTreeMap<BufferId, &ViewTileMap>,
+    tiled_report: &TiledProgramReport,
+    grid_coords: &[String; 3],
+    loop_ivs: &[(String, u64)],
+) -> Result<(Option<String>, Option<String>), TpuLowerError> {
+    let Some((bv, ba)) = seq_bounds_from else {
+        return Ok((None, None));
+    };
+    let gdim = tiled_report
+        .global_shapes
+        .get(&bv)
+        .and_then(|s| s.get(ba).copied())
+        .unwrap_or(chunk_len);
+    if gdim.is_multiple_of(chunk_len) {
+        return Ok((None, None));
+    }
+    let origin = if let Some(&tm) = tile_map_by_id.get(&bv) {
+        emit_tpu_axis_offset(out, indent, next_ssa, bv, tm, ba, grid_coords, loop_ivs)?
+    } else {
+        "%c0_i32".into()
+    };
+    let c_gdim = next_ssa("sb_gd");
+    let c_clen = next_ssa("sb_cl");
+    let c_one = next_ssa("sb_1");
+    let rem = next_ssa("sb_rm");
+    let valid = next_ssa("sb_vl");
+    let last = next_ssa("sb_ls");
+    let _ = writeln!(out, "{indent}{c_gdim} = arith.constant {gdim} : i32");
+    let _ = writeln!(out, "{indent}{c_clen} = arith.constant {chunk_len} : i32");
+    let _ = writeln!(out, "{indent}{c_one} = arith.constant 1 : i32");
+    let _ = writeln!(out, "{indent}{rem} = arith.subi {c_gdim}, {origin} : i32");
+    let _ = writeln!(out, "{indent}{valid} = arith.minsi {rem}, {c_clen} : i32");
+    let _ = writeln!(out, "{indent}{last} = arith.subi {valid}, {c_one} : i32");
+    Ok((Some(valid), Some(last)))
+}
+
 /// Matches a single-level `LoopStart..LoopEnd` carrying 2-stage `RingCycle` producer-prefix ->
 /// consumer-body DMA double-buffering so `mlir.rs` can lower it as an unrolled `step 2` ping-pong
-/// pipeline overlapping `slot 1` HBM loads with `slot 0` MXU compute.
+/// pipeline overlapping `slot 1` HBM loads with `slot 0` MXU compute. Explicitly rejects
+/// `RingCycle` rings with `stages != 2` rather than silently pinning slots 0/1.
 fn try_match_pipelined_ring_loop(
     prog: &TiledProgram,
     l_start: usize,
     cur_depth: usize,
-) -> Option<(usize, u64, std::ops::Range<usize>, std::ops::Range<usize>)> {
+) -> Result<Option<(usize, u64, std::ops::Range<usize>, std::ops::Range<usize>)>, TpuLowerError> {
     let ops = &prog.schedule.ops;
     let ScheduleOp::LoopStart { trip_count_hint: trips, .. } = ops[l_start] else {
-        return None;
+        return Ok(None);
     };
     if trips == 0 {
-        return None;
+        return Ok(None);
     }
     let mut l_end = None;
     for (idx, op) in ops.iter().enumerate().skip(l_start + 1) {
         match op {
-            ScheduleOp::LoopStart { .. } => return None,
+            ScheduleOp::LoopStart { .. } => return Ok(None),
             ScheduleOp::LoopEnd { .. } => {
                 l_end = Some(idx);
                 break;
@@ -1432,26 +1478,36 @@ fn try_match_pipelined_ring_loop(
             _ => {}
         }
     }
-    let l_end = l_end?;
+    let Some(l_end) = l_end else {
+        return Ok(None);
+    };
     let mut has_ring_cycle = false;
-    for idx in l_start + 1..l_end {
+    for (idx, op) in ops.iter().enumerate().take(l_end).skip(l_start + 1) {
         if let Some(TileOpAttachment::RingCycle { loop_depth }) = prog.op_attachments.get(&idx) {
             if usize::from(*loop_depth) != cur_depth {
-                return None;
+                return Ok(None);
             }
             has_ring_cycle = true;
+            let ring_id = match op {
+                ScheduleOp::RingAcquire { ring, .. }
+                | ScheduleOp::RingRelease { ring, .. }
+                | ScheduleOp::AsyncCopy { ring: Some(ring), .. } => Some(*ring),
+                _ => None,
+            };
+            if let Some(rid) = ring_id
+                && let Some(r) = prog.schedule.rings.iter().find(|r| r.id == rid)
+                && r.stages != 2
+            {
+                return Err(TpuLowerError::Lower(format!(
+                    "Mosaic TPU RingCycle supports exact 2-stage rings, got ring {rid} stages={}",
+                    r.stages
+                )));
+            }
         }
     }
     if !has_ring_cycle {
-        return None;
+        return Ok(None);
     }
-    for r in &prog.schedule.rings {
-        if r.stages < 2 {
-            return None;
-        }
-    }
-    // Split body into producer-prefix (all `RingAcquire(prod) | BarrierArrive | AsyncCopy(ring: Some) | RingRelease(prod)`)
-    // and consumer+compute suffix.
     let mut split = l_start + 1;
     while split < l_end {
         let is_prod = matches!(
@@ -1470,9 +1526,8 @@ fn try_match_pipelined_ring_loop(
         split += 1;
     }
     if split == l_start + 1 || split == l_end {
-        return None;
+        return Ok(None);
     }
-    // Verify no additional producer ring copies appear inside the consumer suffix.
     for op in &ops[split..l_end] {
         if matches!(
             op,
@@ -1480,10 +1535,10 @@ fn try_match_pipelined_ring_loop(
                 | ScheduleOp::RingRelease { for_producer: true, .. }
                 | ScheduleOp::AsyncCopy { ring: Some(_), .. }
         ) {
-            return None;
+            return Ok(None);
         }
     }
-    Some((l_end, trips, l_start + 1..split, split..l_end))
+    Ok(Some((l_end, trips, l_start + 1..split, split..l_end)))
 }
 
 struct TpuEmitCtx<'a> {
@@ -2117,16 +2172,32 @@ impl TpuEmitState {
                         }
                         return Ok(());
                     }
-                    if let ReduceKind::ChunkDecay { g_view, starts_view, scale_bits, mode, base2 } = red_kind {
+                    if let ReduceKind::ChunkDecay {
+                        g_view,
+                        starts_view,
+                        seq_bounds_from,
+                        scale_bits,
+                        mode,
+                        base2,
+                    } = red_kind
+                    {
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
                         let dst_loc = ctx.view_ssa[dst].clone();
                         let g_loc = g_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
                         let st_loc = starts_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
+                        let chunk_len = g_view
+                            .map(|id| ctx.view_by_id[&id].shape[0])
+                            .unwrap_or(src_v.shape[0]);
+                        let (valid_rows, last_live) = emit_chunk_valid_and_last_live(
+                            &mut self.out, indent, &mut next_ssa, seq_bounds_from, chunk_len,
+                            ctx.tile_map_by_id, ctx.tiled_report, ctx.grid_coords, &self.loop_ivs,
+                        )?;
                         emit_tpu_chunk_decay(
                             &mut self.out, indent, &mut next_ssa, src_v, dst_v,
                             g_view.zip(g_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             starts_view.zip(st_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             &src_loc, &dst_loc, scale_bits, mode, base2,
+                            valid_rows.as_deref(), last_live.as_deref(),
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         return Ok(());
@@ -2207,7 +2278,7 @@ impl TpuEmitState {
                         return Ok(());
                     }
                     if let ReduceKind::TerminalGradAccum {
-                        k_view, dk_inter_view, h_dec_view, dh_next_view, starts_view,
+                        k_view, dk_inter_view, h_dec_view, dh_next_view, starts_view, seq_bounds_from,
                     } = red_kind
                     {
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
@@ -2217,12 +2288,18 @@ impl TpuEmitState {
                         let h_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, h_dec_view);
                         let dh_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, dh_next_view);
                         let st_loc = starts_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
+                        let chunk_len = ctx.view_by_id[&k_view].shape[0];
+                        let (_, last_live) = emit_chunk_valid_and_last_live(
+                            &mut self.out, indent, &mut next_ssa, seq_bounds_from, chunk_len,
+                            ctx.tile_map_by_id, ctx.tiled_report, ctx.grid_coords, &self.loop_ivs,
+                        )?;
                         emit_tpu_terminal_grad_accum(
                             &mut self.out, indent, &mut next_ssa, src_v, dst_v,
                             ctx.view_by_id[&k_view], ctx.view_by_id[&dk_inter_view],
                             ctx.view_by_id[&h_dec_view], ctx.view_by_id[&dh_next_view],
                             starts_view.zip(st_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             &src_loc, &dst_loc, &k_loc, &dk_loc, &h_loc, &dh_loc,
+                            last_live.as_deref(),
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         return Ok(());
@@ -2775,6 +2852,10 @@ pub fn lower_tiled_tpu_schedule(
             fn_params.push(format!("{ssa}: {ty}"));
             scratch_operands += 1;
         }
+        for ss in &rg.side_scratches {
+            fn_params.push(format!("{}: {}", ss.ssa, ss.ty));
+            scratch_operands += 1;
+        }
         for sem in rg.dmas_lhs.iter().chain(&rg.dmas_rhs).chain(std::iter::once(&rg.sync_sem)) {
             fn_params.push(format!("{sem}: {DMA_SEM_TY}"));
             scratch_operands += 1;
@@ -2934,7 +3015,7 @@ pub fn lower_tiled_tpu_schedule(
             ScheduleOp::LoopStart { trip_count_hint, .. } => {
                 let cur_lp_depth = st.loop_ivs.len();
                 if let Some((l_end, trips, prod_range, cons_range)) =
-                    try_match_pipelined_ring_loop(prog, op_idx, cur_lp_depth)
+                    try_match_pipelined_ring_loop(prog, op_idx, cur_lp_depth)?
                 {
                     let even_trips = (trips / 2) * 2;
                     let has_odd = !trips.is_multiple_of(2);
@@ -4367,5 +4448,113 @@ mod tests {
                 }
             }
         }
+
+        // 4. Shared fwd/bwd tape chunk size on v5e (`Dk=Dv=384, T=256, emit_chunk_states=true`),
+        //    `input_is_cumsum=true` explicit `chunk_size` guard, ragged `T=192 C=128` SSD, packed
+        //    KDA `starts=true`, F32 `out_dtype` bwd `dO` ABI, ragged `M=257` MoE GMM/TGMM, bound
+        //    `Index::COL` side + BF16 rounding hook on F32 TGMM, and `RingCycle` stages != 2 refusal.
+        let big_v5e = BatchedChunkRecurrenceConfig {
+            batch: 1, num_k_heads: 2, num_v_heads: 2, seq_len: 256, key_dim: 384, value_dim: 384,
+            chunk_size: 0, ring_stages: 0, emit_chunk_states: true, epilogue_norm: None,
+            prologue_qknorm_rope: None, has_starts: false, ..gdn_base
+        };
+        let (c_fwd, _) = plan_tpu_chunk_recurrence_tiles(big_v5e, false, TargetSm::TpuV5e).unwrap();
+        let (c_bwd, _) = plan_tpu_chunk_recurrence_tiles(big_v5e, true, TargetSm::TpuV5e).unwrap();
+        assert_eq!(c_fwd, c_bwd, "v5e BF16 Dk=Dv=384 fwd tape & bwd must agree on one shared C");
+        assert!(
+            plan_tpu_chunk_recurrence_tiles(
+                BatchedChunkRecurrenceConfig { input_is_cumsum: true, chunk_size: 0, ..big_v5e },
+                false,
+                TargetSm::TpuV6e,
+            )
+            .is_err(),
+            "input_is_cumsum=true with auto chunk_size=0 must be rejected"
+        );
+
+        let rag_ssd = BatchedChunkRecurrenceConfig {
+            batch: 1, num_k_heads: 2, num_v_heads: 2, seq_len: 192, chunk_size: 128,
+            key_dim: 64, value_dim: 64, decay: DecayAxis::PerHead, delta_rule: false,
+            has_beta: false, input_is_cumsum: true, has_starts: false, ring_stages: 1,
+            epilogue_norm: None, prologue_qknorm_rope: None, out_dtype: ScalarDType::F32, ..gdn_base
+        };
+        let rag_f = build_tiled_batched_chunk_recurrence_fwd("rag_ssd_f", rag_ssd, MemorySpace::Vmem, 1).unwrap();
+        let rag_b = build_tiled_batched_chunk_recurrence_bwd("rag_ssd_b", rag_ssd, MemorySpace::Vmem, 1).unwrap();
+        let rag_fa = MosaicTpuLowerer.lower_tiled(&rag_f, &TargetSm::TpuV6e).unwrap();
+        let rag_ba = MosaicTpuLowerer.lower_tiled(&rag_b, &TargetSm::TpuV6e).unwrap();
+        assert_eq!(rag_fa.outputs[0].dtype, ScalarDType::F32);
+        assert_eq!(rag_ba.inputs[3].dtype, ScalarDType::F32, "bwd dO must match out_dtype=F32");
+
+        let pk_kda = BatchedChunkRecurrenceConfig {
+            batch: 1, num_k_heads: 2, num_v_heads: 2, seq_len: 128, chunk_size: 128,
+            key_dim: 64, value_dim: 64, decay: DecayAxis::PerKeyDim, delta_rule: true,
+            has_beta: true, has_starts: true, ring_stages: 1, epilogue_norm: None,
+            prologue_qknorm_rope: None, ..gdn_base
+        };
+        MosaicTpuLowerer
+            .lower_tiled(
+                &build_tiled_batched_chunk_recurrence_fwd("pk_kda_tpu_f", pk_kda, MemorySpace::Vmem, 1).unwrap(),
+                &TargetSm::TpuV6e,
+            )
+            .unwrap();
+        MosaicTpuLowerer
+            .lower_tiled(
+                &build_tiled_batched_chunk_recurrence_bwd("pk_kda_tpu_b", pk_kda, MemorySpace::Vmem, 1).unwrap(),
+                &TargetSm::TpuV6e,
+            )
+            .unwrap();
+
+        let mut hb_col = rime_schedule::hook_ir::Builder::new(1);
+        let l0 = hb_col.lane(0).unwrap();
+        let s0 = hb_col.side(rime_schedule::hook_ir::Dtype::F32, rime_schedule::hook_ir::Index::COL).unwrap();
+        let added = hb_col.binary(rime_schedule::hook_ir::Binary::Add, l0, s0).unwrap();
+        hb_col.output(added, rime_schedule::hook_ir::Dtype::Bf16).unwrap();
+        let col_bias_canon = hb_col.finish().unwrap().canonical();
+
+        for is_tgmm in [false, true] {
+            let mut rcfg = RaggedGroupedGemmConfig {
+                num_experts: 4,
+                total_tokens: 257,
+                k: 200,
+                n: 300,
+                tile_m: 0,
+                tile_n: 0,
+                tile_k: 0,
+                io_dtype: ScalarDType::Bf16,
+                out_dtype: if is_tgmm { ScalarDType::F32 } else { ScalarDType::Bf16 },
+                is_tgmm,
+                transpose_b: false,
+                epilogue_hook: Some(if is_tgmm { silu_canon.clone() } else { col_bias_canon.clone() }),
+                hook_sides: if is_tgmm { Vec::new() } else { vec![(ScalarDType::F32, vec![300])] },
+            };
+            let (tm, tn, tk) = plan_tpu_ragged_grouped_gemm_tiles(&rcfg, TargetSm::TpuV6e).unwrap();
+            rcfg.tile_m = tm;
+            rcfg.tile_n = tn;
+            rcfg.tile_k = tk;
+            let prog = build_tiled_ragged_grouped_gemm_program("tpu_rag_m257", rcfg, 1).unwrap();
+            let art = MosaicTpuLowerer.lower_tiled(&prog, &TargetSm::TpuV6e).unwrap();
+            if is_tgmm {
+                // F32 TGMM with Bf16-output hook must round through bf16 before widening back to f32.
+                assert!(art.mlir_text.contains("arith.truncf") && art.mlir_text.contains("arith.extf"));
+            } else {
+                assert_eq!(art.inputs.len(), 4, "GMM with PerCol bias side must expose 4 inputs");
+            }
+        }
+
+        // Unsupported 3-stage RingCycle on TPU must error explicitly (never silently drop pipelining).
+        let mut ring3 = build_tiled_batched_chunk_recurrence_fwd(
+            "tpu_ring3_err",
+            BatchedChunkRecurrenceConfig {
+                chunk_size: 64, ring_stages: 2, epilogue_norm: None, prologue_qknorm_rope: None,
+                has_starts: false, ..gdn_base
+            },
+            MemorySpace::Vmem,
+            1,
+        )
+        .unwrap();
+        ring3.schedule.rings[0].stages = 3;
+        assert!(
+            MosaicTpuLowerer.lower_tiled(&ring3, &TargetSm::TpuV6e).is_err(),
+            "TPU RingCycle with stages=3 must fail explicitly"
+        );
     }
 }

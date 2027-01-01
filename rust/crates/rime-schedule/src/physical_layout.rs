@@ -1,19 +1,23 @@
-//! Optional physical shared-memory overlay placement and explicit TMEM slice layouts for
+//! Optional physical shared-memory overlay placement, explicit TMEM slice layouts, and
+//! unconditional 2-lap async-read / `TcgenCommit` completion verification for
 //! [`crate::tile_graph::TiledProgram`].
 //!
-//! Keeps Aeneas-extracted `KernelSchedule`, `RoleSpec`, and `verify.rs` untouched while enabling:
-//! - Partial-overlap SMEM overlay slabs (`SmemOverlaySlab`) verified by exact 2-lap loop-unrolled
-//!   inter-role happens-before async-read lifetime analysis (including deferred TMA bulk stores
-//!   retired via `TmaBulkWait`, deferred MMA operand reads, active ring stages, and cross-role
-//!   barrier synchronization).
+//! Keeps Aeneas-extracted `KernelSchedule`, `RoleSpec`, and `verify.rs` untouched while enforcing:
+//! - Partial-overlap SMEM overlay slabs (`SmemOverlaySlab`) with physical byte-interval ownership
+//!   (catching same-role stale reads after overlapping writes as well as inter-role hazards).
+//! - Unconditional deferred TMA bulk store (`TmaTransfer.defer_wait` + `TmaBulkWait`, strictly
+//!   one queue entry per PTX commit) and deferred MMA / `TcgenCommit` completion-barrier safety
+//!   (binding each `TcgenCommit` to issuer role, `cta_group`, cluster `multicast_mask`, and
+//!   downstream `BarrierWait` before any TMEM drain or overlapping SMEM reuse).
 //! - Explicit TMEM sub-column slice placements (`TmemSlicePlacement`) and gapped half-K layouts
 //!   (`TmemColumnLayout::GappedHalfK`) separating logical column width from physical footprint.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
-    BarrierId, BufferId, KernelSchedule, MemorySpace, RingId, RoleId, ScheduleContractError,
-    ScheduleOp, TargetCapabilities, TensorView, merge_hb,
+    BarrierId, BufferId, KernelSchedule, MemorySpace, RingId, RoleId, ScheduleAccessPlan,
+    ScheduleContractError, ScheduleOp, Scope, TargetCapabilities, TensorView, TmemSliceBinding,
+    merge_hb,
 };
 use crate::tile_graph::TileOpAttachment;
 
@@ -22,10 +26,8 @@ use crate::tile_graph::TileOpAttachment;
 pub enum SmemRegion {
     /// Ordinary non-ring SMEM [`TensorView`].
     View(BufferId),
-    /// Entire SMEM [`crate::ir::RingSpec`] (`stages * bytes_per_stage`).
+    /// Entire SMEM [`crate::ir::RingSpec`] (`stages * aligned_stage_bytes`).
     Ring(RingId),
-    /// Specific view sub-region inside a ring stage (`(RingId, BufferId)`).
-    RingView(RingId, BufferId),
 }
 
 /// One placed member inside a [`SmemOverlaySlab`] at `[slab_base + byte_offset .. +extent)`,
@@ -111,6 +113,7 @@ pub struct TmemSlicePlacement {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct ResolvedPhysicalSmem {
     pub smem_slab_offsets: BTreeMap<SmemRegion, u64>,
+    pub smem_slab_extents: BTreeMap<SmemRegion, u64>,
     pub smem_slab_total_bytes: u64,
     pub physical_smem_bytes: u64,
 }
@@ -162,7 +165,7 @@ fn expand_two_lap_trace(ops: &[ScheduleOp]) -> Vec<usize> {
     trace
 }
 
-/// Collects `(read_regions, write_regions)` touched by `op` and its optional attachment.
+/// Collects deduplicated `(read_regions, write_regions)` touched by `op` and its attachment.
 fn op_smem_regions(
     op: &ScheduleOp,
     att: Option<&TileOpAttachment>,
@@ -171,19 +174,23 @@ fn op_smem_regions(
 ) -> (Vec<SmemRegion>, Vec<SmemRegion>) {
     let mut reads = Vec::new();
     let mut writes = Vec::new();
+    let mut push_unique = |list: &mut Vec<SmemRegion>, reg: SmemRegion| {
+        if !list.contains(&reg) {
+            list.push(reg);
+        }
+    };
     let mut add_r = |vid: BufferId| {
         if smem_views.contains(&vid) {
-            if let Some(&rid) = ring_by_view_in_slot.get(&vid) {
-                reads.push(SmemRegion::Ring(rid));
-                reads.push(SmemRegion::RingView(rid, vid));
-            } else {
-                reads.push(SmemRegion::View(vid));
-            }
+            let reg = match ring_by_view_in_slot.get(&vid) {
+                Some(&rid) => SmemRegion::Ring(rid),
+                None => SmemRegion::View(vid),
+            };
+            push_unique(&mut reads, reg);
         }
     };
     let mut add_w = |vid: BufferId| {
         if smem_views.contains(&vid) {
-            writes.push(SmemRegion::View(vid));
+            push_unique(&mut writes, SmemRegion::View(vid));
         }
     };
     match op {
@@ -191,10 +198,7 @@ fn op_smem_regions(
         ScheduleOp::AsyncCopy { src, dst, ring, .. } => {
             add_r(*src);
             if let Some(rid) = ring {
-                writes.push(SmemRegion::Ring(*rid));
-                if smem_views.contains(dst) {
-                    writes.push(SmemRegion::RingView(*rid, *dst));
-                }
+                push_unique(&mut writes, SmemRegion::Ring(*rid));
             } else {
                 add_w(*dst);
             }
@@ -227,19 +231,45 @@ fn op_smem_regions(
             add_w(*output);
         }
         ScheduleOp::RingAcquire { ring, for_producer: true, .. } => {
-            writes.push(SmemRegion::Ring(*ring));
+            push_unique(&mut writes, SmemRegion::Ring(*ring));
         }
         _ => {}
     }
     (reads, writes)
 }
 
-/// Validates [`PhysicalSmemLayout`], proves non-overlapping lifetimes across all overlapping byte
-/// ranges (including deferred async TMA bulk reads, deferred MMA reads, cross-role barriers, and
-/// loop backedges), and resolves physical SMEM offsets and total capacity.
+#[derive(Debug, Clone)]
+struct PendingMmaRecord {
+    smem_reads: Vec<SmemRegion>,
+    lhs_tmem: Option<TmemSliceBinding>,
+    acc_tmem: Option<TmemSliceBinding>,
+}
+
+/// Returns whether a schedule has any async-read / deferred-completion attachment requiring the
+/// 2-lap lifetime verifier even without explicit SMEM overlay slabs.
+pub(crate) fn schedule_needs_async_lifetime_check(
+    attachments: &BTreeMap<usize, TileOpAttachment>,
+) -> bool {
+    attachments.values().any(|att| {
+        matches!(
+            att,
+            TileOpAttachment::TmaTransfer { defer_wait: true, .. }
+                | TileOpAttachment::TmaBulkWait { .. }
+                | TileOpAttachment::TcgenCommit { .. }
+                | TileOpAttachment::ProductAccum { defer_wait: true, .. }
+                | TileOpAttachment::TmemSliceSpec { product_flags: Some((_, _, _, true)), .. }
+        )
+    })
+}
+
+/// Validates optional [`PhysicalSmemLayout`], proves non-overlapping lifetimes across all
+/// overlapping byte ranges (both same-role and inter-role), enforces unconditional deferred TMA
+/// bulk-store (`TmaBulkWait`) and `TcgenCommit` barrier-completion safety, and resolves physical
+/// SMEM offsets, extents, and total capacity.
 pub(crate) fn verify_and_resolve_physical_smem_layout(
     schedule: &KernelSchedule,
     attachments: &BTreeMap<usize, TileOpAttachment>,
+    access_plan: &ScheduleAccessPlan,
     layout: &PhysicalSmemLayout,
     caps: Option<TargetCapabilities>,
 ) -> Result<ResolvedPhysicalSmem, ScheduleContractError> {
@@ -256,6 +286,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
 
     // 1. Validate slab structure, member extents, alignment, and assign physical slab offsets.
     let mut slab_offsets: BTreeMap<SmemRegion, u64> = BTreeMap::new();
+    let mut slab_extents: BTreeMap<SmemRegion, u64> = BTreeMap::new();
     let mut covered_views: BTreeSet<BufferId> = BTreeSet::new();
     let mut covered_rings: BTreeSet<RingId> = BTreeSet::new();
     let mut overlaps: BTreeMap<SmemRegion, BTreeSet<SmemRegion>> = BTreeMap::new();
@@ -305,24 +336,13 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         )));
                     }
                     covered_rings.insert(rid);
-                    r.bytes_per_stage
+                    let aligned_stage = r
+                        .bytes_per_stage
+                        .checked_next_multiple_of(16)
+                        .ok_or_else(|| conflict("ring stage alignment overflow"))?;
+                    aligned_stage
                         .checked_mul(u64::from(r.stages))
                         .ok_or_else(|| conflict("ring byte size overflow"))?
-                }
-                SmemRegion::RingView(rid, vid) => {
-                    let Some(r) = ring_by_id.get(&rid) else {
-                        return Err(ScheduleContractError::UnknownRing(rid));
-                    };
-                    let Some(v) = view_by_id.get(&vid) else {
-                        return Err(ScheduleContractError::UnknownView(vid));
-                    };
-                    if r.space != MemorySpace::Smem || v.space != MemorySpace::Smem {
-                        return Err(conflict(format!(
-                            "slab {:?} RingView({rid},{vid}) must both be Smem",
-                            slab.name
-                        )));
-                    }
-                    v.checked_bytes().ok_or_else(|| conflict("ring view byte size overflow"))?
                 }
             };
             if m.extent < min_bytes {
@@ -345,6 +365,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                     m.region
                 )));
             }
+            slab_extents.insert(m.region, m.extent);
         }
         // Record every distinct pair of byte-overlapping members within this slab.
         for (i, a) in slab.members.iter().enumerate() {
@@ -399,7 +420,8 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         if r.space == MemorySpace::Smem && !covered_rings.contains(&r.id) {
             let rb = r
                 .bytes_per_stage
-                .checked_mul(u64::from(r.stages))
+                .checked_next_multiple_of(16)
+                .and_then(|s| s.checked_mul(u64::from(r.stages)))
                 .ok_or_else(|| conflict("non-slab ring size overflow"))?;
             total_phys = total_phys
                 .checked_add(rb)
@@ -426,8 +448,9 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         )));
     }
 
-    // 2. Exact 2-lap loop-unrolled inter-role happens-before async-read lifetime proof.
-    if !overlaps.is_empty() {
+    // 2. Unconditional 2-lap loop-unrolled physical-byte ownership, deferred TMA bulk-store,
+    //    and `TcgenCommit` completion-barrier safety verification.
+    if !overlaps.is_empty() || schedule_needs_async_lifetime_check(attachments) {
         let mut role_hb: BTreeMap<RoleId, BTreeMap<RoleId, usize>> = if schedule.roles.is_empty() {
             [(0, BTreeMap::new())].into_iter().collect()
         } else {
@@ -443,12 +466,34 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
             ring_by_full_bar.insert(r.full_barrier, r.id);
         }
 
-        // Async reads currently in flight: deferred TMA bulk stores (`bulk_q[role]`) and deferred
-        // MMA SMEM operand reads (`mma_in_flight[role]`).
-        let mut bulk_q: BTreeMap<RoleId, VecDeque<SmemRegion>> = BTreeMap::new();
-        let mut mma_in_flight: BTreeMap<RoleId, Vec<Vec<SmemRegion>>> = BTreeMap::new();
+        // One queue entry per PTX `cp.async.bulk.commit_group` (holding all regions touched by
+        // that single transfer).
+        let mut bulk_q: BTreeMap<RoleId, VecDeque<Vec<SmemRegion>>> = BTreeMap::new();
+        // Hardware-faithful `tcgen05.mma` + `tcgen05.commit` completion tracking:
+        // each deferred `Product` instance gets a unique `mma_id` in `all_mmas`; back-to-back
+        // `TcgenCommit` ops (multi-WG fan-out) bind the SAME `mma_id`s to multiple barriers so
+        // waiting on ANY barrier covering `mma_id` retires that `mma_id` for the waiting role.
+        let mut all_mmas: BTreeMap<u64, PendingMmaRecord> = BTreeMap::new();
+        let mut uncommitted_mma: BTreeMap<RoleId, Vec<u64>> = BTreeMap::new();
+        let mut fanout_mma: BTreeMap<RoleId, Vec<u64>> = BTreeMap::new();
+        let mut active_committed_mmas: BTreeSet<u64> = BTreeSet::new();
+        let mut committed_by_bar: BTreeMap<(BarrierId, u32), Vec<u64>> = BTreeMap::new();
+        let mut role_awaited_mmas: BTreeMap<RoleId, BTreeSet<u64>> = BTreeMap::new();
+        let mut bar_awaited_mmas: BTreeMap<(BarrierId, u32), BTreeSet<u64>> = BTreeMap::new();
+        let mut next_mma_id: u64 = 1;
+        let mut tcgen_issuer_role: Option<RoleId> = None;
+
+        // Physical byte ownership: tracks regions invalidated by an overlapping write (catches
+        // same-role `write A -> write overlapping B -> read stale A`).
+        let mut stale_regions: BTreeSet<SmemRegion> = BTreeSet::new();
         let mut last_write: BTreeMap<SmemRegion, (RoleId, usize)> = BTreeMap::new();
         let mut last_read_done: BTreeMap<SmemRegion, BTreeMap<RoleId, usize>> = BTreeMap::new();
+
+        let cluster_ctas = schedule
+            .cluster
+            .iter()
+            .try_fold(1u32, |a, &d| a.checked_mul(d))
+            .unwrap_or(1);
 
         let trace = expand_two_lap_trace(&schedule.ops);
         for (step, &op_idx) in trace.iter().enumerate() {
@@ -458,12 +503,14 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
             let role = op.role();
             role_hb.entry(role).or_default().insert(role, tick);
 
-            // Helper: check whether `other` has any incomplete async read or unordered write/read.
             let check_write_against = |target: SmemRegion,
                                        w_role: RoleId,
                                        role_hb: &BTreeMap<RoleId, BTreeMap<RoleId, usize>>,
-                                       bulk_q: &BTreeMap<RoleId, VecDeque<SmemRegion>>,
-                                       mma_in_flight: &BTreeMap<RoleId, Vec<Vec<SmemRegion>>>,
+                                       bulk_q: &BTreeMap<RoleId, VecDeque<Vec<SmemRegion>>>,
+                                       all_mmas: &BTreeMap<u64, PendingMmaRecord>,
+                                       uncommitted_mma: &BTreeMap<RoleId, Vec<u64>>,
+                                       active_committed_mmas: &BTreeSet<u64>,
+                                       role_awaited_mmas: &BTreeMap<RoleId, BTreeSet<u64>>,
                                        ring_active_slots: &BTreeMap<(RingId, u32), bool>,
                                        last_write: &BTreeMap<SmemRegion, (RoleId, usize)>,
                                        last_read_done: &BTreeMap<SmemRegion, BTreeMap<RoleId, usize>>|
@@ -472,22 +519,30 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 let sees = |r: RoleId, t: usize| -> bool {
                     r == w_role || my_clk.and_then(|m| m.get(&r).copied()).unwrap_or(0) >= t
                 };
-                // Check incomplete asynchronous reads on BOTH `target` itself (e.g. loop-wrap
-                // overwrite of an unretired `dQ` panel) and every overlapping slab member.
+                let awaited = role_awaited_mmas.get(&w_role);
                 for checked in std::iter::once(target)
                     .chain(overlaps.get(&target).into_iter().flatten().copied())
                 {
                     for (&br, q) in bulk_q {
-                        if q.iter().any(|&r| r == checked) {
+                        if q.iter().any(|regs| regs.contains(&checked)) {
                             return Err(conflict(format!(
                                 "op {op_idx} (role {w_role}) writes {target:?} while {checked:?} has unretired TMA bulk read in role {br}"
                             )));
                         }
                     }
-                    for (&mr, list) in mma_in_flight {
-                        if list.iter().any(|v| v.contains(&checked)) {
+                    for (&mr, ids) in uncommitted_mma {
+                        if ids.iter().any(|id| all_mmas[id].smem_reads.contains(&checked)) {
                             return Err(conflict(format!(
-                                "op {op_idx} (role {w_role}) writes {target:?} while {checked:?} has incomplete deferred MMA read in role {mr}"
+                                "op {op_idx} (role {w_role}) writes {target:?} while {checked:?} has uncommitted deferred MMA read in role {mr}"
+                            )));
+                        }
+                    }
+                    for &mid in active_committed_mmas {
+                        if all_mmas[&mid].smem_reads.contains(&checked)
+                            && !awaited.is_some_and(|s| s.contains(&mid))
+                        {
+                            return Err(conflict(format!(
+                                "op {op_idx} (role {w_role}) writes {target:?} before waiting on TcgenCommit completion for deferred MMA #{mid} reading {checked:?}"
                             )));
                         }
                     }
@@ -496,7 +551,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                     return Ok(());
                 };
                 for &other in others {
-                    if let SmemRegion::Ring(rid) | SmemRegion::RingView(rid, _) = other
+                    if let SmemRegion::Ring(rid) = other
                         && ring_active_slots.iter().any(|(&(r, _), &live)| r == rid && live)
                     {
                         return Err(conflict(format!(
@@ -525,9 +580,15 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
 
             let check_read_against = |src_reg: SmemRegion,
                                       r_role: RoleId,
+                                      stale_regions: &BTreeSet<SmemRegion>,
                                       role_hb: &BTreeMap<RoleId, BTreeMap<RoleId, usize>>,
                                       last_write: &BTreeMap<SmemRegion, (RoleId, usize)>|
              -> Result<(), ScheduleContractError> {
+                if stale_regions.contains(&src_reg) {
+                    return Err(conflict(format!(
+                        "op {op_idx} (role {r_role}) reads {src_reg:?} after overlapping physical SMEM bytes were overwritten"
+                    )));
+                }
                 let Some(others) = overlaps.get(&src_reg) else {
                     return Ok(());
                 };
@@ -547,13 +608,77 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 Ok(())
             };
 
-            // Handle synchronization, async read retirement, and ring ownership updates.
+            // Check that any TMEM access does not race an uncommitted cross-role deferred MMA or
+            // an explicitly committed-but-unawaited `TcgenCommit` MMA on overlapping TMEM columns.
+            let check_tmem_completion = |binding: TmemSliceBinding,
+                                         is_write: bool,
+                                         t_role: RoleId,
+                                         all_mmas: &BTreeMap<u64, PendingMmaRecord>,
+                                         uncommitted_mma: &BTreeMap<RoleId, Vec<u64>>,
+                                         active_committed_mmas: &BTreeSet<u64>,
+                                         role_awaited_mmas: &BTreeMap<RoleId, BTreeSet<u64>>|
+             -> Result<(), ScheduleContractError> {
+                for (&mr, ids) in uncommitted_mma {
+                    if mr == t_role {
+                        continue;
+                    }
+                    for &mid in ids {
+                        let rec = &all_mmas[&mid];
+                        let hits_acc = rec.acc_tmem.is_some_and(|b| b.overlaps_physical(binding));
+                        let hits_lhs = is_write && rec.lhs_tmem.is_some_and(|b| b.overlaps_physical(binding));
+                        if hits_acc || hits_lhs {
+                            return Err(ScheduleContractError::TmemLifetimeError {
+                                detail: format!(
+                                    "op {op_idx} (role {t_role}) accesses TMEM alloc {} [{:?}..+{}) concurrently with uncommitted deferred MMA #{mid} in role {mr}",
+                                    binding.alloc_id, binding.col_offset, binding.cols
+                                ),
+                            });
+                        }
+                    }
+                }
+                let awaited = role_awaited_mmas.get(&t_role);
+                for &mid in active_committed_mmas {
+                    if awaited.is_some_and(|s| s.contains(&mid)) {
+                        continue;
+                    }
+                    let rec = &all_mmas[&mid];
+                    let hits_acc = rec.acc_tmem.is_some_and(|b| b.overlaps_physical(binding));
+                    let hits_lhs = is_write && rec.lhs_tmem.is_some_and(|b| b.overlaps_physical(binding));
+                    if hits_acc || hits_lhs {
+                        return Err(ScheduleContractError::TmemLifetimeError {
+                            detail: format!(
+                                "op {op_idx} (role {t_role}) accesses TMEM alloc {} [{:?}..+{}) before BarrierWait on TcgenCommit completion for deferred MMA #{mid}",
+                                binding.alloc_id, binding.col_offset, binding.cols
+                            ),
+                        });
+                    }
+                }
+                Ok(())
+            };
+
+            if let Some(&tb) = access_plan.tmem_bindings.get(&op_idx) {
+                let is_tmem_write = matches!(op, ScheduleOp::Product { .. })
+                    || matches!(op, ScheduleOp::AsyncCopy { dst, .. } if view_by_id.get(dst).is_some_and(|v| v.space == MemorySpace::Tmem));
+                check_tmem_completion(
+                    tb, is_tmem_write, role, &all_mmas, &uncommitted_mma,
+                    &active_committed_mmas, &role_awaited_mmas,
+                )?;
+            }
+            if let Some(&lb) = access_plan.tmem_lhs_bindings.get(&op_idx) {
+                check_tmem_completion(
+                    lb, false, role, &all_mmas, &uncommitted_mma,
+                    &active_committed_mmas, &role_awaited_mmas,
+                )?;
+            }
+
+            // Handle synchronization, async read retirement, `TcgenCommit`, and ring ownership.
             match op {
                 ScheduleOp::BarrierInit { .. }
                 | ScheduleOp::RematBarrier { .. }
                 | ScheduleOp::TmemAlloc { .. }
                 | ScheduleOp::TmemDealloc { .. } => {
                     let mut merged = BTreeMap::new();
+                    let mut merged_gens = BTreeSet::new();
                     for (&r, m) in &role_hb {
                         merge_hb(&mut merged, m);
                         let e = merged.entry(r).or_insert(0);
@@ -561,34 +686,100 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                             *e = tick;
                         }
                     }
+                    for gs in role_awaited_mmas.values() {
+                        merged_gens.extend(gs.iter().copied());
+                    }
                     for m in role_hb.values_mut() {
                         *m = merged.clone();
+                    }
+                    for r in role_hb.keys().copied() {
+                        role_awaited_mmas.entry(r).or_default().extend(merged_gens.iter().copied());
                     }
                 }
                 ScheduleOp::ProxyFence { .. } => {
                     if let Some(TileOpAttachment::TmaBulkWait { read_remaining }) = att {
                         let q = bulk_q.entry(role).or_default();
                         while q.len() > usize::from(*read_remaining) {
-                            if let Some(reg) = q.pop_front() {
-                                last_read_done.entry(reg).or_default().insert(role, tick);
+                            if let Some(regs) = q.pop_front() {
+                                for reg in regs {
+                                    last_read_done.entry(reg).or_default().insert(role, tick);
+                                }
                             }
                         }
                     }
                 }
-                ScheduleOp::BarrierArrive { barrier, slot, .. } => {
-                    // `TcgenCommit` retires preceding deferred MMA operand reads in this issuer role
-                    // into the signaled barrier clock.
-                    if matches!(att, Some(TileOpAttachment::TcgenCommit { .. }))
-                        && let Some(batches) = mma_in_flight.remove(&role)
-                    {
-                        for regs in batches {
-                            for reg in regs {
-                                last_read_done.entry(reg).or_default().insert(role, tick);
+                ScheduleOp::BarrierArrive { barrier, scope, slot, .. } => {
+                    if let Some(&TileOpAttachment::TcgenCommit { cta_group: cg_ov, multicast_mask }) = att {
+                        let eff_cg = if cg_ov == 0 { schedule.cta_group } else { cg_ov };
+                        if eff_cg != schedule.cta_group {
+                            return Err(conflict(format!(
+                                "TcgenCommit op {op_idx} cta_group={eff_cg} does not match schedule cta_group={}",
+                                schedule.cta_group
+                            )));
+                        }
+                        if eff_cg == 2 {
+                            if cluster_ctas < 2 {
+                                return Err(conflict(format!(
+                                    "TcgenCommit op {op_idx} cta_group=2 requires cluster >= 2 CTAs"
+                                )));
+                            }
+                            if *scope != Scope::Cluster {
+                                return Err(conflict(format!(
+                                    "TcgenCommit op {op_idx} cta_group=2 requires Scope::Cluster barrier"
+                                )));
+                            }
+                            if multicast_mask != 0 && (multicast_mask & 0b11) != 0b11 {
+                                return Err(conflict(format!(
+                                    "TcgenCommit op {op_idx} cta_group=2 multicast_mask 0x{multicast_mask:x} must cover both paired ranks (0b11)"
+                                )));
+                            }
+                        }
+                        if multicast_mask != 0 {
+                            if *scope != Scope::Cluster {
+                                return Err(conflict(format!(
+                                    "TcgenCommit op {op_idx} non-zero multicast_mask requires Scope::Cluster"
+                                )));
+                            }
+                            if cluster_ctas < 16 && (u32::from(multicast_mask) >> cluster_ctas) != 0 {
+                                return Err(conflict(format!(
+                                    "TcgenCommit op {op_idx} multicast_mask 0x{multicast_mask:x} exceeds cluster size {cluster_ctas}"
+                                )));
+                            }
+                        }
+                        if let Some(iss) = tcgen_issuer_role
+                            && iss != role
+                        {
+                            return Err(conflict(format!(
+                                "TcgenCommit op {op_idx} role {role} does not match deferred MMA issuer role {iss}"
+                            )));
+                        }
+                        let ids = if let Some(new_ids) = uncommitted_mma.remove(&role)
+                            && !new_ids.is_empty()
+                        {
+                            fanout_mma.insert(role, new_ids.clone());
+                            new_ids
+                        } else if let Some(prev_ids) = fanout_mma.get(&role)
+                            && !prev_ids.is_empty()
+                        {
+                            prev_ids.clone()
+                        } else {
+                            return Err(conflict(format!(
+                                "TcgenCommit op {op_idx} (role {role}) has no pending deferred MMA to commit"
+                            )));
+                        };
+                        let slot_entry = committed_by_bar.entry((*barrier, *slot)).or_default();
+                        for mid in ids {
+                            active_committed_mmas.insert(mid);
+                            if !slot_entry.contains(&mid) {
+                                slot_entry.push(mid);
                             }
                         }
                     }
                     let snap = role_hb.get(&role).cloned().unwrap_or_default();
                     merge_hb(bar_hb.entry((*barrier, *slot)).or_default(), &snap);
+                    if let Some(gs) = role_awaited_mmas.get(&role).cloned() {
+                        bar_awaited_mmas.entry((*barrier, *slot)).or_default().extend(gs);
+                    }
                     if let Some(&rid) = ring_by_full_bar.get(barrier) {
                         merge_hb(ring_full_hb.entry((rid, *slot)).or_default(), &snap);
                     }
@@ -596,6 +787,18 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 ScheduleOp::BarrierWait { barrier, slot, .. } => {
                     if let Some(snap) = bar_hb.get(&(*barrier, *slot)).cloned() {
                         merge_hb(role_hb.entry(role).or_default(), &snap);
+                    }
+                    if let Some(gs) = bar_awaited_mmas.get(&(*barrier, *slot)).cloned() {
+                        role_awaited_mmas.entry(role).or_default().extend(gs);
+                    }
+                    if let Some(ids) = committed_by_bar.get(&(*barrier, *slot)) {
+                        let awaited = role_awaited_mmas.entry(role).or_default();
+                        for &mid in ids {
+                            awaited.insert(mid);
+                            for &reg in &all_mmas[&mid].smem_reads {
+                                last_read_done.entry(reg).or_default().insert(role, tick);
+                            }
+                        }
                     }
                 }
                 ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
@@ -605,13 +808,22 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                             role,
                             &role_hb,
                             &bulk_q,
-                            &mma_in_flight,
+                            &all_mmas,
+                            &uncommitted_mma,
+                            &active_committed_mmas,
+                            &role_awaited_mmas,
                             &ring_active_slots,
                             &last_write,
                             &last_read_done,
                         )?;
                         ring_active_slots.insert((*ring, *slot), true);
                         ring_slot_views.entry((*ring, *slot)).or_default().clear();
+                        stale_regions.remove(&SmemRegion::Ring(*ring));
+                        if let Some(others) = overlaps.get(&SmemRegion::Ring(*ring)) {
+                            for &o in others {
+                                stale_regions.insert(o);
+                            }
+                        }
                         last_write.insert(SmemRegion::Ring(*ring), (role, tick));
                     } else {
                         if let Some(snap) = ring_full_hb.get(&(*ring, *slot)).cloned() {
@@ -637,19 +849,17 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         if let Some(vids) = ring_slot_views.get(&(*ring, *slot)) {
                             for &v in vids {
                                 ring_view_holder.remove(&v);
-                                last_read_done
-                                    .entry(SmemRegion::RingView(*ring, v))
-                                    .or_default()
-                                    .insert(role, tick);
                             }
                         }
                     }
                 }
                 ScheduleOp::LoopEnd { .. } => {
-                    // Flush any un-committed deferred MMA batches on loop exit (matching `schedule.rs`).
-                    if let Some(batches) = mma_in_flight.remove(&role) {
-                        for regs in batches {
-                            for reg in regs {
+                    // Uncommitted deferred MMAs auto-flush at loop exit in `schedule.rs` (whereas
+                    // `TcgenCommit`-bound MMAs stay in `active_committed_mmas` until explicitly awaited).
+                    fanout_mma.remove(&role);
+                    if let Some(ids) = uncommitted_mma.remove(&role) {
+                        for mid in ids {
+                            for &reg in &all_mmas[&mid].smem_reads {
                                 last_read_done.entry(reg).or_default().insert(role, tick);
                             }
                         }
@@ -686,28 +896,51 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
 
             let (reads, writes) = op_smem_regions(op, att, &smem_views, &ring_view_holder);
             for &r in &reads {
-                check_read_against(r, role, &role_hb, &last_write)?;
+                check_read_against(r, role, &stale_regions, &role_hb, &last_write)?;
             }
             for &w in &writes {
                 check_write_against(
-                    w, role, &role_hb, &bulk_q, &mma_in_flight, &ring_active_slots, &last_write,
-                    &last_read_done,
+                    w, role, &role_hb, &bulk_q, &all_mmas, &uncommitted_mma,
+                    &active_committed_mmas, &role_awaited_mmas,
+                    &ring_active_slots, &last_write, &last_read_done,
                 )?;
             }
             if is_deferred_tma_store {
-                for &r in &reads {
-                    bulk_q.entry(role).or_default().push_back(r);
-                }
+                // Strictly ONE queue record per PTX `cp.async.bulk.commit_group`.
+                bulk_q.entry(role).or_default().push_back(reads.clone());
             } else if is_deferred_mma {
-                if !reads.is_empty() {
-                    mma_in_flight.entry(role).or_default().push(reads.clone());
+                if let Some(prev) = tcgen_issuer_role
+                    && prev != role
+                {
+                    return Err(conflict(format!(
+                        "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
+                    )));
                 }
+                tcgen_issuer_role = Some(role);
+                fanout_mma.remove(&role);
+                let mid = next_mma_id;
+                next_mma_id += 1;
+                all_mmas.insert(
+                    mid,
+                    PendingMmaRecord {
+                        smem_reads: reads.clone(),
+                        lhs_tmem: access_plan.tmem_lhs_bindings.get(&op_idx).copied(),
+                        acc_tmem: access_plan.tmem_bindings.get(&op_idx).copied(),
+                    },
+                );
+                uncommitted_mma.entry(role).or_default().push(mid);
             } else {
                 for &r in &reads {
                     last_read_done.entry(r).or_default().insert(role, tick);
                 }
             }
             for &w in &writes {
+                stale_regions.remove(&w);
+                if let Some(others) = overlaps.get(&w) {
+                    for &o in others {
+                        stale_regions.insert(o);
+                    }
+                }
                 last_write.insert(w, (role, tick));
             }
         }
@@ -715,6 +948,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
 
     Ok(ResolvedPhysicalSmem {
         smem_slab_offsets: slab_offsets,
+        smem_slab_extents: slab_extents,
         smem_slab_total_bytes: slab_cursor,
         physical_smem_bytes: total_phys,
     })

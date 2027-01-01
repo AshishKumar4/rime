@@ -745,6 +745,8 @@ pub struct ScheduleAccessPlan {
     pub tcgen_commit_barriers: std::collections::BTreeSet<BarrierId>,
     /// Resolved physical SMEM byte offsets for overlay slab members (when `PhysicalSmemLayout` is set).
     pub smem_slab_offsets: std::collections::BTreeMap<crate::physical_layout::SmemRegion, u64>,
+    /// Resolved physical SMEM byte extents for overlay slab members (verified against aligned ring/view sizes).
+    pub smem_slab_extents: std::collections::BTreeMap<crate::physical_layout::SmemRegion, u64>,
     /// Total aligned byte extent of the physical SMEM overlay slab pack region.
     pub smem_slab_total_bytes: u64,
     /// Total checked physical SMEM extent (slabs + non-slab views + non-slab rings) when
@@ -788,6 +790,8 @@ struct InterRoleHb {
     ring_hb: std::collections::BTreeMap<(RingId, u32), std::collections::BTreeMap<RoleId, usize>>,
     last_write: std::collections::BTreeMap<BufferId, (RoleId, usize)>,
     reads: std::collections::BTreeMap<BufferId, std::collections::BTreeMap<RoleId, usize>>,
+    tmem_last_write: std::collections::BTreeMap<(u32, u32), (RoleId, usize)>,
+    tmem_reads: std::collections::BTreeMap<(u32, u32), std::collections::BTreeMap<RoleId, usize>>,
 }
 
 impl InterRoleHb {
@@ -807,6 +811,8 @@ impl InterRoleHb {
             ring_hb: std::collections::BTreeMap::new(),
             last_write: std::collections::BTreeMap::new(),
             reads: std::collections::BTreeMap::new(),
+            tmem_last_write: std::collections::BTreeMap::new(),
+            tmem_reads: std::collections::BTreeMap::new(),
         }
     }
 
@@ -854,6 +860,76 @@ impl InterRoleHb {
     fn clear_view(&mut self, vid: BufferId) {
         self.last_write.remove(&vid);
         self.reads.remove(&vid);
+    }
+
+    fn clear_tmem_alloc(&mut self, alloc_id: u32) {
+        self.tmem_last_write.retain(|&(a, _), _| a != alloc_id);
+        self.tmem_reads.retain(|&(a, _), _| a != alloc_id);
+    }
+
+    fn check_tmem_read(
+        &mut self,
+        binding: TmemSliceBinding,
+        view_id: BufferId,
+        reader: RoleId,
+        epoch: usize,
+    ) -> Result<(), ScheduleContractError> {
+        for c in 0..binding.cols {
+            let key = (binding.alloc_id, binding.physical_col(c));
+            if let Some(&(writer, w_epoch)) = self.tmem_last_write.get(&key)
+                && writer != reader
+                && self.role_hb.get(&reader).and_then(|m| m.get(&writer)).copied().unwrap_or(0) < w_epoch
+            {
+                return Err(ScheduleContractError::InterRoleDataRace {
+                    view: view_id,
+                    writer_role: writer,
+                    reader_role: reader,
+                });
+            }
+            self.tmem_reads.entry(key).or_default().insert(reader, epoch);
+        }
+        Ok(())
+    }
+
+    fn check_tmem_write(
+        &mut self,
+        binding: TmemSliceBinding,
+        view_id: BufferId,
+        writer: RoleId,
+        epoch: usize,
+    ) -> Result<(), ScheduleContractError> {
+        for c in 0..binding.cols {
+            let key = (binding.alloc_id, binding.physical_col(c));
+            if let Some(&(prev_w, w_epoch)) = self.tmem_last_write.get(&key)
+                && prev_w != writer
+                && self.role_hb.get(&writer).and_then(|m| m.get(&prev_w)).copied().unwrap_or(0) < w_epoch
+            {
+                return Err(ScheduleContractError::InterRoleDataRace {
+                    view: view_id,
+                    writer_role: prev_w,
+                    reader_role: writer,
+                });
+            }
+            if let Some(rd_map) = self.tmem_reads.get(&key) {
+                for (&rd_role, &rd_epoch) in rd_map {
+                    if rd_role != writer
+                        && self.role_hb.get(&writer).and_then(|m| m.get(&rd_role)).copied().unwrap_or(0) < rd_epoch
+                    {
+                        return Err(ScheduleContractError::InterRoleDataRace {
+                            view: view_id,
+                            writer_role: writer,
+                            reader_role: rd_role,
+                        });
+                    }
+                }
+            }
+        }
+        for c in 0..binding.cols {
+            let key = (binding.alloc_id, binding.physical_col(c));
+            self.tmem_last_write.insert(key, (writer, epoch));
+            self.tmem_reads.remove(&key);
+        }
+        Ok(())
     }
 
     fn check_read(
@@ -1072,18 +1148,63 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
     let mut tmem_view_owner: std::collections::BTreeMap<BufferId, TmemSliceBinding> =
         std::collections::BTreeMap::new();
     // Tracks per-allocation initialized physical TMEM columns (`alloc_id -> phys_col -> writer view`)
-    // so multi-WG disjoint `STTM` sub-column writes can feed one gapped TS `Product` or `LDTM`.
+    // for BOTH explicit and implicit TMEM writes so implicit allocation respects explicit column
+    // ranges and overwrites invalidate stale view bindings.
     let mut tmem_init_cols: std::collections::BTreeMap<
         TmemAllocId,
         std::collections::BTreeMap<u32, BufferId>,
     > = std::collections::BTreeMap::new();
-    let record_tmem_cols = |init_cols: &mut std::collections::BTreeMap<TmemAllocId, std::collections::BTreeMap<u32, BufferId>>,
-                            b: TmemSliceBinding,
-                            vid: BufferId| {
-        let map = init_cols.entry(b.alloc_id).or_default();
-        for c in 0..b.cols {
-            map.insert(b.physical_col(c), vid);
+    let alloc_free_tmem_cols = |alloc_id: TmemAllocId,
+                                ncols: u32,
+                                cols: u32,
+                                init_cols: &std::collections::BTreeMap<TmemAllocId, std::collections::BTreeMap<u32, BufferId>>,
+                                label: &str|
+     -> Result<u32, ScheduleContractError> {
+        let occupied = init_cols.get(&alloc_id);
+        let mut run = 0u32;
+        for c in 0..ncols {
+            if occupied.is_some_and(|m| m.contains_key(&c)) {
+                run = 0;
+            } else {
+                run += 1;
+                if run == cols {
+                    return Ok(c + 1 - cols);
+                }
+            }
         }
+        Err(ScheduleContractError::TmemLifetimeError {
+            detail: format!("{label} needs {cols} contiguous free TMEM cols in TmemAlloc({alloc_id}, {ncols})"),
+        })
+    };
+    let commit_tmem_write = |init_cols: &mut std::collections::BTreeMap<TmemAllocId, std::collections::BTreeMap<u32, BufferId>>,
+                             tmem_owner: &mut std::collections::BTreeMap<BufferId, TmemSliceBinding>,
+                             init_set: &mut std::collections::BTreeSet<BufferId>,
+                             uncond_set: &mut std::collections::BTreeSet<BufferId>,
+                             live_allocs: &mut std::collections::BTreeMap<TmemAllocId, (u32, u32)>,
+                             binding: TmemSliceBinding,
+                             vid: BufferId| {
+        let stale: Vec<BufferId> = tmem_owner
+            .iter()
+            .filter_map(|(&old_vid, &old_b)| {
+                (old_vid != vid && old_b.overlaps_physical(binding)).then_some(old_vid)
+            })
+            .collect();
+        for old_vid in stale {
+            tmem_owner.remove(&old_vid);
+            init_set.remove(&old_vid);
+            uncond_set.remove(&old_vid);
+        }
+        let col_map = init_cols.entry(binding.alloc_id).or_default();
+        let mut max_end = 0u32;
+        for c in 0..binding.cols {
+            let pc = binding.physical_col(c);
+            col_map.insert(pc, vid);
+            max_end = max_end.max(pc + 1);
+        }
+        if let Some((_, next_col)) = live_allocs.get_mut(&binding.alloc_id) {
+            *next_col = (*next_col).max(max_end);
+        }
+        tmem_owner.insert(vid, binding);
     };
     let validate_explicit_tmem_placement = |live: &std::collections::BTreeMap<TmemAllocId, (u32, u32)>,
                                             pl: crate::physical_layout::TmemSlicePlacement,
@@ -1370,6 +1491,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 live_tmem_allocs.remove(alloc_id);
                 live_tmem_order.retain(|&id| id != *alloc_id);
                 tmem_init_cols.remove(alloc_id);
+                hb.clear_tmem_alloc(*alloc_id);
                 let dead: Vec<BufferId> = tmem_view_owner
                     .iter()
                     .filter_map(|(&vid, b)| (b.alloc_id == *alloc_id).then_some(vid))
@@ -1422,6 +1544,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     for wvid in writers {
                         hb.check_read(&consumer_active, find_view(wvid)?, role, epoch)?;
                     }
+                    hb.check_tmem_read(b, sv.id, role, epoch)?;
                 } else {
                     check_readable(&initialized, &consumer_active, sv, "AsyncCopy src")?;
                     hb.check_read(&consumer_active, sv, role, epoch)?;
@@ -1446,11 +1569,13 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             &live_tmem_allocs, src_pl, cols_u64 as u32, false, "AsyncCopy TMEM drain src",
                         )?
                     } else {
-                        tmem_view_owner.get(src).copied().ok_or_else(|| {
+                        let b = tmem_view_owner.get(src).copied().ok_or_else(|| {
                             ScheduleContractError::TmemLifetimeError {
                                 detail: format!("TMEM drain src({}) has no live TmemAlloc binding", sv.id),
                             }
-                        })?
+                        })?;
+                        hb.check_tmem_read(b, sv.id, role, epoch)?;
+                        b
                     };
                     plan.tmem_bindings.insert(op_idx, binding);
                 } else if dv.space == MemorySpace::Tmem {
@@ -1477,11 +1602,9 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         }
                     })?;
                     let binding = if let Some(dst_pl) = explicit_tmem.1 {
-                        let b = validate_explicit_tmem_placement(
+                        validate_explicit_tmem_placement(
                             &live_tmem_allocs, dst_pl, cols, false, "AsyncCopy TMEM stage dst",
-                        )?;
-                        tmem_view_owner.insert(*dst, b);
-                        b
+                        )?
                     } else if let Some(&existing) = tmem_view_owner.get(dst)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
                         && existing.cols == cols
@@ -1493,26 +1616,21 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                                 detail: "AsyncCopy into TMEM requires a live TmemAlloc".into(),
                             }
                         })?;
-                        let (ncols, next_col) = live_tmem_allocs
-                            .get_mut(&alloc_id)
+                        let &(ncols, _) = live_tmem_allocs
+                            .get(&alloc_id)
                             .ok_or_else(|| ScheduleContractError::TmemLifetimeError {
                                 detail: format!("missing live TmemAlloc {alloc_id}"),
                             })?;
-                        let col_offset = *next_col;
-                        if col_offset.saturating_add(cols) > *ncols {
-                            return Err(ScheduleContractError::TmemLifetimeError {
-                                detail: format!(
-                                    "AsyncCopy TMEM view {dst} needs [{col_offset}..{}) > TmemAlloc({alloc_id}) {ncols}",
-                                    col_offset.saturating_add(cols)
-                                ),
-                            });
-                        }
-                        *next_col = col_offset + cols;
-                        let b = TmemSliceBinding { alloc_id, col_offset, cols, gapped_half_k: None };
-                        tmem_view_owner.insert(*dst, b);
-                        b
+                        let col_offset = alloc_free_tmem_cols(
+                            alloc_id, ncols, cols, &tmem_init_cols, &format!("AsyncCopy TMEM view {dst}"),
+                        )?;
+                        TmemSliceBinding { alloc_id, col_offset, cols, gapped_half_k: None }
                     };
-                    record_tmem_cols(&mut tmem_init_cols, binding, *dst);
+                    hb.check_tmem_write(binding, *dst, role, epoch)?;
+                    commit_tmem_write(
+                        &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
+                        &mut live_tmem_allocs, binding, *dst,
+                    );
                     plan.tmem_bindings.insert(op_idx, binding);
                 } else if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
                     return Err(ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: *bytes });
@@ -1738,6 +1856,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         }
                         b
                     };
+                    hb.check_tmem_read(b, lv.id, role, epoch)?;
                     plan.tmem_lhs_bindings.insert(op_idx, b);
                     Some(b)
                 } else {
@@ -1750,11 +1869,9 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                                 detail: "Product TMEM accumulator requires Contiguous column layout".into(),
                             });
                         }
-                        let b = validate_explicit_tmem_placement(
+                        validate_explicit_tmem_placement(
                             &live_tmem_allocs, dst_pl, *n, false, "Product TMEM acc",
-                        )?;
-                        tmem_view_owner.insert(*acc, b);
-                        b
+                        )?
                     } else if let Some(&existing) = tmem_view_owner.get(acc)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
                         && existing.cols == *n
@@ -1766,24 +1883,15 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                                 detail: "Product TMEM accumulator requires a live TmemAlloc".into(),
                             }
                         })?;
-                        let (ncols, next_col) = live_tmem_allocs
-                            .get_mut(&alloc_id)
+                        let &(ncols, _) = live_tmem_allocs
+                            .get(&alloc_id)
                             .ok_or_else(|| ScheduleContractError::TmemLifetimeError {
                                 detail: format!("missing live TmemAlloc {alloc_id}"),
                             })?;
-                        let col_offset = *next_col;
-                        if col_offset.saturating_add(*n) > *ncols {
-                            return Err(ScheduleContractError::TmemLifetimeError {
-                                detail: format!(
-                                    "Product TMEM view {acc} needs [{col_offset}..{}) > TmemAlloc({alloc_id}) {ncols}",
-                                    col_offset.saturating_add(*n)
-                                ),
-                            });
-                        }
-                        *next_col = col_offset + *n;
-                        let b = TmemSliceBinding { alloc_id, col_offset, cols: *n, gapped_half_k: None };
-                        tmem_view_owner.insert(*acc, b);
-                        b
+                        let col_offset = alloc_free_tmem_cols(
+                            alloc_id, ncols, *n, &tmem_init_cols, &format!("Product TMEM view {acc}"),
+                        )?;
+                        TmemSliceBinding { alloc_id, col_offset, cols: *n, gapped_half_k: None }
                     };
                     if let Some(lb) = lhs_tmem_binding
                         && lb.overlaps_physical(binding)
@@ -1794,7 +1902,11 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             input: *lhs,
                         });
                     }
-                    record_tmem_cols(&mut tmem_init_cols, binding, *acc);
+                    hb.check_tmem_write(binding, *acc, role, epoch)?;
+                    commit_tmem_write(
+                        &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
+                        &mut live_tmem_allocs, binding, *acc,
+                    );
                     plan.tmem_bindings.insert(op_idx, binding);
                 }
                 hb.check_write(av, role, epoch, None)?;
@@ -2419,13 +2531,20 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
             }
         }
     }
-    if let Some(phys) = physical_layout {
+    if physical_layout.is_some()
+        || crate::physical_layout::schedule_needs_async_lifetime_check(attachments)
+    {
+        let default_phys = crate::physical_layout::PhysicalSmemLayout::default();
+        let phys = physical_layout.unwrap_or(&default_phys);
         let resolved = crate::physical_layout::verify_and_resolve_physical_smem_layout(
-            schedule, attachments, phys, caps,
+            schedule, attachments, &plan, phys, caps,
         )?;
-        plan.smem_slab_offsets = resolved.smem_slab_offsets;
-        plan.smem_slab_total_bytes = resolved.smem_slab_total_bytes;
-        plan.physical_smem_bytes = Some(resolved.physical_smem_bytes);
+        if physical_layout.is_some() {
+            plan.smem_slab_offsets = resolved.smem_slab_offsets;
+            plan.smem_slab_extents = resolved.smem_slab_extents;
+            plan.smem_slab_total_bytes = resolved.smem_slab_total_bytes;
+            plan.physical_smem_bytes = Some(resolved.physical_smem_bytes);
+        }
     }
     Ok(plan)
 }

@@ -261,6 +261,10 @@ pub enum ReduceKind {
         /// Optional staged `[C]` I32 packed-document start flags (`starts[i] != 0` resets state &
         /// breaks cross-document intra-chunk visibility).
         starts_view: Option<BufferId>,
+        /// Optional `(gmem_view_id, seq_axis)` tracking live chunk length `min(C, T - chunk_start)`
+        /// on ragged final chunks (`T % C != 0`), so terminal decay reads `g[last_live]` rather
+        /// than zero-padded `g[C - 1]`.
+        seq_bounds_from: Option<(BufferId, usize)>,
         scale_bits: u32,
         mode: ChunkDecayMode,
         /// `false` = natural-log `exp(g)` (generic tiled recurrence), `true` = base-2 `2^g`
@@ -313,14 +317,15 @@ pub enum ReduceKind {
         add_to_dst: bool,
         per_col: bool,
     },
-    /// Adds terminal-row (`C - 1`) decay gradients from `K * dK_inter` (summed across chunk rows)
-    /// and `H_dec * dH_next` (summed across state columns) onto `src -> dst` (`[C]` or `[C, Dk]`).
+    /// Adds terminal-row (`last_live`, or `C - 1` on full chunks) decay gradients from `K * dK_inter`
+    /// (summed across chunk rows) and `H_dec * dH_next` (summed across state columns) onto `src -> dst`.
     TerminalGradAccum {
         k_view: BufferId,
         dk_inter_view: BufferId,
         h_dec_view: BufferId,
         dh_next_view: BufferId,
         starts_view: Option<BufferId>,
+        seq_bounds_from: Option<(BufferId, usize)>,
     },
     /// Fused gated RMSNorm epilogue (`Y = (X * rsqrt(mean(X^2) + eps) * weight?) * act(gate)`).
     GatedRmsNorm {
@@ -491,7 +496,7 @@ impl ReduceKind {
                 visit(dk_view, false)?;
             }
             Self::RowDotSum { rhs_view, .. } => read(rhs_view)?,
-            Self::TerminalGradAccum { k_view, dk_inter_view, h_dec_view, dh_next_view, starts_view } => {
+            Self::TerminalGradAccum { k_view, dk_inter_view, h_dec_view, dh_next_view, starts_view, .. } => {
                 for id in [k_view, dk_inter_view, h_dec_view, dh_next_view]
                     .into_iter()
                     .chain(starts_view)
@@ -1696,11 +1701,26 @@ pub fn validate_tiled_program_with_access_plan(
                 } else if let ReduceKind::ChunkDecay {
                     g_view,
                     starts_view,
+                    seq_bounds_from,
                     scale_bits,
                     mode,
                     base2: _,
                 } = *kind
                 {
+                    if let Some((bv, ba)) = seq_bounds_from {
+                        let Some(bview) = sched.views.iter().find(|v| v.id == bv) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("ChunkDecay unknown seq_bounds_from view {bv}"),
+                            });
+                        };
+                        if ba >= bview.rank() {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("ChunkDecay seq_bounds_from axis {ba} out of range for rank {}", bview.rank()),
+                            });
+                        }
+                    }
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -2018,8 +2038,23 @@ pub fn validate_tiled_program_with_access_plan(
                     h_dec_view,
                     dh_next_view,
                     starts_view,
+                    seq_bounds_from,
                 } = *kind
                 {
+                    if let Some((bv, ba)) = seq_bounds_from {
+                        let Some(bview) = sched.views.iter().find(|v| v.id == bv) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TerminalGradAccum unknown seq_bounds_from view {bv}"),
+                            });
+                        };
+                        if ba >= bview.rank() {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TerminalGradAccum seq_bounds_from axis {ba} out of range for rank {}", bview.rank()),
+                            });
+                        }
+                    }
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -2304,15 +2339,48 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
                 match *op {
-                    ScheduleOp::AsyncCopy { .. } => {
+                    ScheduleOp::AsyncCopy { src: s_vid, dst: d_vid, .. } => {
                         if product_flags.is_some() {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
                                 detail: "TmemSliceSpec product_flags applies only to ScheduleOp::Product".into(),
                             });
                         }
+                        if src.is_some()
+                            && !sched.views.iter().any(|v| v.id == s_vid && v.space == MemorySpace::Tmem)
+                        {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TmemSliceSpec src placement requires Tmem view, got view {s_vid}"),
+                            });
+                        }
+                        if dst.is_some()
+                            && !sched.views.iter().any(|v| v.id == d_vid && v.space == MemorySpace::Tmem)
+                        {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TmemSliceSpec dst placement requires Tmem view, got view {d_vid}"),
+                            });
+                        }
                     }
-                    ScheduleOp::Product { .. } => {}
+                    ScheduleOp::Product { lhs, acc, .. } => {
+                        if src.is_some()
+                            && !sched.views.iter().any(|v| v.id == lhs && v.space == MemorySpace::Tmem)
+                        {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TmemSliceSpec src placement requires Tmem lhs view, got view {lhs}"),
+                            });
+                        }
+                        if dst.is_some()
+                            && !sched.views.iter().any(|v| v.id == acc && v.space == MemorySpace::Tmem)
+                        {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("TmemSliceSpec dst placement requires Tmem acc view, got view {acc}"),
+                            });
+                        }
+                    }
                     _ => {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -3649,6 +3717,7 @@ fn push_decay(
         TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
             g_view,
             starts_view: None,
+            seq_bounds_from: None,
             scale_bits,
             mode,
             base2: false,
@@ -6324,6 +6393,7 @@ mod provenance {
                             }
                             TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
                                 g_view: Some(gv_id),
+                                seq_bounds_from: None,
                                 ..
                             }) => {
                                 if let Some(g_ids) = state.get(&rt.read_loc(*gv_id)) {
