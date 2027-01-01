@@ -51,4 +51,5 @@ pub enum Emitter {
     Loops,
     Sort,
     PackedBits,
+    TiledFused,
 }

@@ -596,6 +596,10 @@ spelled! {
 spelled! {
     /// What memory that others change at the same time is combined with.
     RedOp {
+        AddBf16 = "add.noftz.bf16",
+        AddBf16x2 = "add.noftz.bf16x2",
+        AddF16 = "add.noftz.f16",
+        AddF16x2 = "add.noftz.f16x2",
         AddF32 = "add.f32",
         AddF64 = "add.f64",
         AddU32 = "add.u32",
@@ -620,8 +624,9 @@ spelled! {
 impl RedOp {
     pub const fn bytes(self) -> u32 {
         match self {
-            Self::AddF32 | Self::AddU32 | Self::AndB32 | Self::MaxS32 | Self::MaxU32 | Self::MinS32 | Self::MinU32
-            | Self::OrB32 | Self::XorB32 => 4,
+            Self::AddBf16 | Self::AddF16 => 2,
+            Self::AddBf16x2 | Self::AddF16x2 | Self::AddF32 | Self::AddU32 | Self::AndB32 | Self::MaxS32
+            | Self::MaxU32 | Self::MinS32 | Self::MinU32 | Self::OrB32 | Self::XorB32 => 4,
             Self::AddF64 | Self::AddU64 | Self::AndB64 | Self::MaxS64 | Self::MaxU64 | Self::MinS64 | Self::MinU64
             | Self::OrB64 | Self::XorB64 => 8,
         }
@@ -677,7 +682,7 @@ pub enum PtxInst<R = Reg> {
     AtomSharedAddU32 { dst: R, addr: Addr<R>, src: Operand<R> },
     /// `atom.global.cas`: where memory is `old` it becomes `new`, and what was there is in `dst`.
     AtomGlobalCas { ty: PtxType, dst: R, addr: Addr<R>, old: Operand<R>, new: Operand<R> },
-    /// Vectors are only of `AddF32`.
+    /// Vectors are supported for `AddF32` (`v2`/`v4`) and `sm_90+` `AddBf16x2` / `AddF16x2` (`v2`/`v4`).
     RedGlobal { op: RedOp, addr: Addr<R>, src: Vec<Operand<R>> },
     /// `atom.{relaxed,acq_rel}.gpu.global.add.u32`: adds `src` to the word, and what was there is in `dst`.
     AtomGlobalAddU32 { order: MemOrder, dst: R, addr: Addr<R>, src: Operand<R> },
@@ -1269,6 +1274,24 @@ fn vector_modifier(lanes: usize) -> &'static str {
 }
 
 impl<R> PtxInst<R> {
+    /// Whether this instruction performs an unordered floating-point or CAS global reduction
+    /// whose rounding can vary across runs under non-deterministic thread scheduling.
+    pub const fn is_unordered_float_atomic(&self) -> bool {
+        matches!(
+            self,
+            Self::RedGlobal {
+                op: RedOp::AddBf16
+                    | RedOp::AddBf16x2
+                    | RedOp::AddF16
+                    | RedOp::AddF16x2
+                    | RedOp::AddF32
+                    | RedOp::AddF64,
+                ..
+            } | Self::TmaReduceAdd { .. }
+                | Self::AtomGlobalCas { .. }
+        )
+    }
+
     /// The exact PTX opcode with all its modifiers.
     pub fn opcode(&self) -> String {
         match self {
@@ -1286,6 +1309,12 @@ impl<R> PtxInst<R> {
             Self::AtomGlobalCas { ty, .. } => format!("atom.global.cas{}", ty.as_ptx()),
             Self::RedGlobal { op: RedOp::AddF32, src, .. } => {
                 format!("red.global.add.{}f32", vector_modifier(src.len()))
+            }
+            Self::RedGlobal { op: RedOp::AddBf16x2, src, .. } => {
+                format!("red.global.add.noftz.{}bf16x2", vector_modifier(src.len()))
+            }
+            Self::RedGlobal { op: RedOp::AddF16x2, src, .. } => {
+                format!("red.global.add.noftz.{}f16x2", vector_modifier(src.len()))
             }
             Self::RedGlobal { op, .. } => format!("red.global.{}", op.text()),
             Self::AtomGlobalAddU32 { order, .. } => format!("atom.{}.gpu.global.add.u32", order.text()),
@@ -2124,6 +2153,18 @@ fn parse_inst(opcode: &str, args: &mut Args) -> Option<PtxInst> {
         }
         (_, "red.global.add.v4.f32") => {
             Some(PtxInst::RedGlobal { op: RedOp::AddF32, addr: args.addr()?, src: args.lanes(4)? })
+        }
+        (_, "red.global.add.noftz.v2.bf16x2") => {
+            Some(PtxInst::RedGlobal { op: RedOp::AddBf16x2, addr: args.addr()?, src: args.lanes(2)? })
+        }
+        (_, "red.global.add.noftz.v4.bf16x2") => {
+            Some(PtxInst::RedGlobal { op: RedOp::AddBf16x2, addr: args.addr()?, src: args.lanes(4)? })
+        }
+        (_, "red.global.add.noftz.v2.f16x2") => {
+            Some(PtxInst::RedGlobal { op: RedOp::AddF16x2, addr: args.addr()?, src: args.lanes(2)? })
+        }
+        (_, "red.global.add.noftz.v4.f16x2") => {
+            Some(PtxInst::RedGlobal { op: RedOp::AddF16x2, addr: args.addr()?, src: args.lanes(4)? })
         }
         ("red", _) => {
             let op = RedOp::from_text(opcode.strip_prefix("red.global.")?)?;

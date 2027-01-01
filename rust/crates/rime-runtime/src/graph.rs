@@ -1129,6 +1129,13 @@ impl Graph {
                     }
                     return Err(err);
                 }
+                // For single-rank steps (no SPMD cut synchronization), now that deferred
+                // argument-bound FFI calls are captured, re-resolve controls so pure-GPU FFI
+                // calls inside `IF`/`SWITCH`/`WHILE` run inside one monolithic `Control::Device`
+                // CUDA graph without host splits.
+                if !prepared.spmd && !prepared.arg_external_indices.is_empty() {
+                    self.waits_for_host = prepared.resolve_controls() == Control::Host;
+                }
                 self.build()?;
             }
             State::Built { executable, uses, users, dirty, rebuild } => {
@@ -1162,8 +1169,13 @@ impl Graph {
                                 .iter()
                                 .map(|(ext_idx, _)| (*ext_idx, prepared.captured_externals[*ext_idx].clone()))
                                 .collect();
+                            let saved_control = prepared.control.clone();
+                            let saved_waits = self.waits_for_host;
                             for (ext_idx, cap) in new_captures {
                                 prepared.captured_externals[ext_idx] = Some(cap);
+                            }
+                            if !prepared.spmd {
+                                self.waits_for_host = prepared.resolve_controls() == Control::Host;
                             }
                             let rebuilt = prepared.bind(&self.layout, true).and_then(|()| {
                                 prepared.build_state(
@@ -1182,6 +1194,8 @@ impl Graph {
                                     dirty.clear();
                                 }
                                 Err(err) => {
+                                    prepared.control = saved_control;
+                                    self.waits_for_host = saved_waits;
                                     for (ext_idx, prev) in saved {
                                         prepared.captured_externals[ext_idx] = prev;
                                     }
@@ -1244,6 +1258,7 @@ impl Graph {
         stream: &mut Stream,
         planned: PlannedStep,
         may_host: bool,
+        spmd: bool,
     ) -> Result<(Self, Schedule), RuntimeError> {
         let PlannedStep { slots, frame, plan, schedule, communicators, .. } = planned;
         let collective = !schedule.events.is_empty();
@@ -1365,6 +1380,7 @@ impl Graph {
             windows: Arc::new(Vec::new()),
             control: vec![Control::Device; layout.slots.len()],
             may_host,
+            spmd,
             groups: Vec::new(),
             first: Some(Executable::new(context)?),
         };
@@ -1451,6 +1467,7 @@ impl Graph {
         let mut plans = Vec::with_capacity(graphs.len());
         for graph in graphs {
             let State::Unbuilt(plan) = &mut graph.state else { return Err(RuntimeError::Unbuilt) };
+            plan.spmd = true;
             plans.push(plan.as_mut());
         }
         coordinate(&mut plans)
@@ -1462,6 +1479,7 @@ impl Graph {
         &mut self, rank: usize, local: &[u32], mut exchange: impl FnMut(&[u8]) -> std::io::Result<Vec<Vec<u8>>>,
     ) -> Result<(), RuntimeError> {
         let State::Unbuilt(plan) = &mut self.state else { return Err(RuntimeError::Unbuilt) };
+        plan.spmd = true;
         let mine = contacts(plan);
         let mut message = Vec::new();
         for group in &mine {
@@ -1505,7 +1523,7 @@ impl Graph {
                 return Err(RuntimeError::Alone);
             }
             let may_host = planned.may_host;
-            let (mut graph, _) = Self::allocate(gpu, stream, planned, may_host)?;
+            let (mut graph, _) = Self::allocate(gpu, stream, planned, may_host, false)?;
             graph.complete()?;
             return Ok(graph);
         };
@@ -1537,7 +1555,7 @@ impl Graph {
         rime_graph::agree(&schedules)?;
         // NCCL may wait for the other ranks as soon as it is asked for a collective. Complete all
         // rank-local storage/kernel allocation and confirm every rank succeeded before capture.
-        let allocated = Self::allocate(gpu, stream, planned, agreed_may_host);
+        let allocated = Self::allocate(gpu, stream, planned, agreed_may_host, true);
         let ready = all_well(exchange, if allocated.is_ok() { b"ready" } else { b"" });
         let (mut graph, schedule) = allocated?;
         ready?;
@@ -1605,6 +1623,8 @@ enum Patch {
         last_outputs: Vec<Option<u64>>,
         /// Complete topology fingerprint (nodes, kernel functions, edges) of the embedded child graph.
         last_topology: ChildTopology,
+        /// Whether the embedded child graph captured a host callback or event node.
+        last_calls_host: bool,
         /// Additional unrolled sibling child-graph nodes sharing this logical external call.
         extra_nodes: Vec<(usize, sys::CUgraphNode)>,
     },
@@ -1764,12 +1784,12 @@ fn rebind(
     };
     for prep in &prepared_externals {
         let (nth, node, patch) = &uses[prep.use_idx];
-        let Patch::CapturedExternal { last_topology, extra_nodes, .. } = patch else {
+        let Patch::CapturedExternal { last_topology, last_calls_host, extra_nodes, .. } = patch else {
             unreachable!("prepared external references a CapturedExternal patch");
         };
-        // Detect empty<->non-empty, node-count, node-type, or nested child-graph topology changes
-        // upfront before invoking `cuGraphExecChildGraphNodeSetParams`.
-        if prep.captured.topology != *last_topology {
+        // Detect empty<->non-empty, node-count, node-type, nested child-graph topology, or
+        // host-callback capability changes upfront before invoking `cuGraphExecChildGraphNodeSetParams`.
+        if prep.captured.topology != *last_topology || prep.captured.calls_host != *last_calls_host {
             poison_externals(uses, &prepared_externals);
             let changed = prepared_externals
                 .into_iter()
@@ -1816,10 +1836,11 @@ fn rebind(
     }
     let mut updated = Vec::with_capacity(prepared_externals.len());
     for prep in prepared_externals {
-        if let Patch::CapturedExternal { last_inputs, last_outputs, last_topology, .. } = &mut uses[prep.use_idx].2 {
+        if let Patch::CapturedExternal { last_inputs, last_outputs, last_topology, last_calls_host, .. } = &mut uses[prep.use_idx].2 {
             *last_inputs = prep.inputs;
             *last_outputs = prep.outputs;
             *last_topology = prep.captured.topology.clone();
+            *last_calls_host = prep.captured.calls_host;
         }
         updated.push((prep.ext_idx, prep.captured));
     }
@@ -1895,6 +1916,8 @@ struct Prepared {
     control: Vec<Control>,
     /// Pre-agreed across SPMD ranks: whether this rank (or any peer) may promote to `Control::Host`.
     may_host: bool,
+    /// Whether this graph was compiled with multi-rank SPMD cut agreement (`compile_among`).
+    spmd: bool,
     groups: Boundaries,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
     /// itself. Of a run with loops the host turns, the others are made as it is built.
@@ -2617,6 +2640,7 @@ impl Builder<'_> {
                             let last_inputs = reads.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
                             let last_outputs = writes.iter().map(|s| s.map(|id| self.layout.addresses[id])).collect();
                             let last_topology = self.captured_externals[ext_idx].topology.clone();
+                            let last_calls_host = self.captured_externals[ext_idx].calls_host;
                             self.remember(
                                 node,
                                 added.unwrap_or(null_mut()),
@@ -2628,6 +2652,7 @@ impl Builder<'_> {
                                     last_inputs,
                                     last_outputs,
                                     last_topology,
+                                    last_calls_host,
                                     extra_nodes: Vec::new(),
                                 },
                             );
@@ -3536,7 +3561,7 @@ fn controls(
                 match captured_externals.next().expect("each captured external has a capture") {
                     Some(capture) if capture.calls_host => Control::Written,
                     Some(_) => Control::Device,
-                    // Argument-bound captures outside dynamic control defer until first `give()`.
+                    // Argument-bound captures defer until first `give()`.
                     None => Control::Written,
                 }
             }
