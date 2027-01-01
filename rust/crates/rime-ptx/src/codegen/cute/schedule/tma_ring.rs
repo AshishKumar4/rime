@@ -42,6 +42,10 @@ pub(super) struct TmaViewPlan {
     /// so the descriptor and issue loop emit row-wise `[1, atom_elems]` transfers preserving exact
     /// row-major SMEM row strides instead of atom-major layout.
     pub(super) row_wise: bool,
+    /// True for Blackwell 4-CTA `2×2` `cta_group::2` peer-sliced A-multicast (`cluster=[2,2,1]`,
+    /// `multicast_mask=0x5`): each N-pair (`npeer = rank >> 1`) loads its disjoint `outer_rows`
+    /// half of the `2 * outer_rows`-row atom plane and multicasts it across both pairs.
+    pub(super) paired_a_mcast: bool,
 }
 
 impl TmaViewPlan {
@@ -102,6 +106,8 @@ pub(super) struct TmaSchedulePlan {
     pub(super) tma_rings: BTreeSet<u32>,
     /// Multicast full-cluster masks keyed by ring ID (`cta_group == 1`, `cluster_ctas > 1`).
     pub(super) multicast_rings: BTreeMap<u32, u16>,
+    /// Rings using Blackwell 4-CTA `2×2` `cta_group::2` peer-sliced A-multicast (`cluster=[2,2,1]`).
+    pub(super) paired_a_mcast_rings: BTreeSet<u32>,
     pub(super) uses_tma: bool,
     pub(super) uses_ring_cycle: bool,
     /// Single-chunk SMEM staging bytes for direct `Tmem -> Gmem` chunked TMA stores (0 if none).
@@ -272,43 +278,70 @@ impl TmaSchedulePlan {
                     "TmaTransfer requires ScheduleOp::AsyncCopy".into(),
                 ));
             };
+            let mut is_paired_a_mcast = false;
             if multicast_mask != 0 {
                 let cluster_ctas = sched.cluster[0]
                     .saturating_mul(sched.cluster[1])
                     .saturating_mul(sched.cluster[2]);
                 if sched.cta_group == 2 {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: TmaTransfer does not combine cta_group=2 with non-zero multicast_mask ({multicast_mask:#x})"
-                    )));
+                    if sched.cluster == [2, 2, 1] && multicast_mask == 0x5 {
+                        let Some(rid) = ring else {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "op {op_idx}: paired 2x2 A-multicast TMA requires a GMEM -> SMEM ring"
+                            )));
+                        };
+                        if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
+                            && tm.mappings.iter().any(|m| {
+                                matches!(
+                                    m.source,
+                                    TileIndexSource::Grid(GridAxis::Y)
+                                        | TileIndexSource::GridDiv { axis: GridAxis::Y, .. }
+                                        | TileIndexSource::GridMod { axis: GridAxis::Y, .. }
+                                )
+                            })
+                        {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "op {op_idx}: paired 2x2 A-multicast view {src} must not vary across cluster Y"
+                            )));
+                        }
+                        plan.paired_a_mcast_rings.insert(rid);
+                        is_paired_a_mcast = true;
+                    } else {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: TmaTransfer does not combine cta_group=2 with multicast_mask ({multicast_mask:#x}) on cluster {:?}",
+                            sched.cluster
+                        )));
+                    }
+                } else {
+                    let full_mask = (1u32.checked_shl(cluster_ctas).unwrap_or(0)).saturating_sub(1);
+                    if cluster_ctas <= 1 || u32::from(multicast_mask) != full_mask {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast_mask ({multicast_mask:#x}) must cover full cluster ({full_mask:#x}, cluster_ctas={cluster_ctas})"
+                        )));
+                    }
+                    // All cluster CTAs receiving a multicast tile must share the same global origin
+                    // under the schedule's actual `GridRemap`.
+                    if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
+                        && multicast_origin_varies(sched, prog.grid_remap, tm)
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
+                        )));
+                    }
+                    let Some(rid) = ring else {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast TMA requires a GMEM -> SMEM ring"
+                        )));
+                    };
+                    if let Some(&prev_mask) = plan.multicast_rings.get(&rid)
+                        && prev_mask != multicast_mask
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: ring {rid} has conflicting multicast masks ({prev_mask:#x} vs {multicast_mask:#x})"
+                        )));
+                    }
+                    plan.multicast_rings.insert(rid, multicast_mask);
                 }
-                let full_mask = (1u32.checked_shl(cluster_ctas).unwrap_or(0)).saturating_sub(1);
-                if cluster_ctas <= 1 || u32::from(multicast_mask) != full_mask {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: multicast_mask ({multicast_mask:#x}) must cover full cluster ({full_mask:#x}, cluster_ctas={cluster_ctas})"
-                    )));
-                }
-                // All cluster CTAs receiving a multicast tile must share the same global origin
-                // under the schedule's actual `GridRemap`.
-                if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
-                    && multicast_origin_varies(sched, prog.grid_remap, tm)
-                {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
-                    )));
-                }
-                let Some(rid) = ring else {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: multicast TMA requires a GMEM -> SMEM ring"
-                    )));
-                };
-                if let Some(&prev_mask) = plan.multicast_rings.get(&rid)
-                    && prev_mask != multicast_mask
-                {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: ring {rid} has conflicting multicast masks ({prev_mask:#x} vs {multicast_mask:#x})"
-                    )));
-                }
-                plan.multicast_rings.insert(rid, multicast_mask);
             }
             let sv = view_by_id[&src];
             let dv = view_by_id[&dst];
@@ -424,6 +457,16 @@ impl TmaSchedulePlan {
             let outer_rows = u32::try_from(outer_u64).map_err(|_| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer outer box exceeds u32".into())
             })?;
+            let outer_rows = if is_paired_a_mcast {
+                if !outer_rows.is_multiple_of(2) || outer_rows < 2 {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: paired 2x2 A-multicast requires even outer_rows, got {outer_rows}"
+                    )));
+                }
+                outer_rows / 2
+            } else {
+                outer_rows
+            };
             let inner_elems = u32::try_from(inner_u64).map_err(|_| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer inner box exceeds u32".into())
             })?;
@@ -496,6 +539,7 @@ impl TmaSchedulePlan {
                 num_atoms,
                 atom_elems,
                 row_wise,
+                paired_a_mcast: is_paired_a_mcast,
             };
             // Validate descriptor contract eagerly so unsupported ranks/boxes fail cleanly.
             let _ = vp.expectation(0)?;
@@ -716,7 +760,7 @@ impl TmaSchedulePlan {
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
         }
-        if !self.multicast_rings.is_empty() {
+        if !self.multicast_rings.is_empty() || !self.paired_a_mcast_rings.is_empty() {
             regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_tmamc"]));
         }
         if self.tmem_tma_stage_bytes > 0 {
@@ -956,7 +1000,8 @@ fn emit_tma_atoms(
 ) {
     let row_iters = if vp.row_wise { vp.outer_rows } else { 1 };
     let row_bytes = vp.num_atoms * vp.atom_bytes;
-    let atom_stride = if vp.row_wise { vp.atom_bytes } else { vp.outer_rows * vp.atom_bytes };
+    let plane_rows = if vp.paired_a_mcast { vp.outer_rows * 2 } else { vp.outer_rows };
+    let atom_stride = if vp.row_wise { vp.atom_bytes } else { plane_rows * vp.atom_bytes };
     let row_coord_idx = if vp.rank == 4 { 2usize } else { 1usize };
     let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
     for row in 0..row_iters {
@@ -1074,7 +1119,20 @@ pub(super) fn emit_tma_ring_load(
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
     let done = format!("L_TMA_LD_DONE_{op_idx}");
     let paired = cta_group == 2;
-    let cluster = if paired {
+    let cluster = if paired && vp.paired_a_mcast {
+        // Peer-sliced 4-CTA `2×2` `cta_group::2` A-multicast: each N-pair (`npeer = rank >> 1`)
+        // loads its disjoint `outer_rows` half of A and multicasts to `0x5 << (rank & 1)`.
+        body.push("shr.u32 %r_tmp, %r_crank, 1;".into());
+        body.push(format!("mad.lo.u32 %r_tmac1, %r_tmp, {}, %r_tmac1;", vp.outer_rows));
+        body.push(format!(
+            "mad.lo.u32 %r_tma_dst, %r_tmp, {}, %r_tma_dst;",
+            vp.outer_rows * vp.atom_bytes
+        ));
+        body.push("mov.u32 %r_tmp, 5;".into());
+        body.push("shl.b32 %r_tmp, %r_tmp, %r_cpeer;".into());
+        body.push("cvt.u16.u32 %rh_tmamc, %r_tmp;".into());
+        TmaClusterMode::Paired2CtaMulticast("%rh_tmamc")
+    } else if paired {
         TmaClusterMode::Paired2Cta
     } else if multicast_mask != 0 {
         body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));

@@ -1676,6 +1676,14 @@ fn commit_role_cp_async(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct TmemRingInfo {
+    stages: u32,
+    turn_cols: u32,
+    full_barrier: u32,
+    empty_barrier: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn emit_tmem_drain_completion(
     body: &mut Vec<String>,
@@ -2585,12 +2593,6 @@ pub fn lower_tiled_schedule(
     }
 
     #[derive(Clone, Copy)]
-    struct TmemRingInfo {
-        stages: u32,
-        turn_cols: u32,
-        full_barrier: u32,
-        empty_barrier: u32,
-    }
     let mut ring_smem: BTreeMap<u32, (u32, u32, u32, u32)> = BTreeMap::new();
     let mut tmem_rings: BTreeMap<u32, TmemRingInfo> = BTreeMap::new();
     let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
@@ -3820,6 +3822,8 @@ pub fn lower_tiled_schedule(
                 body.push(format!("@!%p_r0 bra {skip};"));
                 let is_paired_tmem_empty = schedule.cta_group == 2
                     && tmem_rings.values().any(|tr| tr.empty_barrier == *barrier);
+                let is_paired_a_mcast_empty = tma_ring::ring_for_barrier(schedule, *barrier)
+                    .is_some_and(|(rid, _, is_full)| !is_full && tma_plan.paired_a_mcast_rings.contains(&rid));
                 if let Some((issuer, false)) = mcast_ring {
                     let leader_cnt = bar_spec.expected_arrivals.checked_mul(cluster_ctas).ok_or_else(|| {
                         ScheduleLowerError::UnsupportedFeature("multicast empty_barrier arrival count overflow".into())
@@ -3831,6 +3835,13 @@ pub fn lower_tiled_schedule(
                         body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
                         emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), Some("%p_tma"));
                         emit_mbar_init(&mut body, "%r_bar", &bar_spec.expected_arrivals.to_string(), Some("!%p_tma"));
+                    }
+                } else if is_paired_a_mcast_empty {
+                    let peer_cnt = bar_spec.expected_arrivals.saturating_mul(2);
+                    for s in 0..slots {
+                        let off = base_off + s * 8;
+                        body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
+                        emit_mbar_init(&mut body, "%r_bar", &peer_cnt.to_string(), None);
                     }
                 } else if is_paired_tmem_empty {
                     let leader_cnt = bar_spec.expected_arrivals.saturating_mul(2);
@@ -3885,6 +3896,9 @@ pub fn lower_tiled_schedule(
                 let mcast_empty_issuer = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
                     (!is_full).then(|| tma_plan.ring_multicast_issuer(rid)).flatten()
                 });
+                let paired_a_mcast_empty_mask = tma_ring::ring_for_barrier(schedule, *barrier)
+                    .filter(|&(rid, _, is_full)| !is_full && tma_plan.paired_a_mcast_rings.contains(&rid))
+                    .map(|_| 0x000fu16);
                 // Asynchronous MMA -> Epilogue handoff on a `MemorySpace::Tmem` ring's `full_barrier`:
                 // issue ONE multicast `tcgen05.commit` onto `tmem_full[turn]` and immediately start
                 // the next wave without stalling MMA on the epilogue.
@@ -3894,7 +3908,7 @@ pub fn lower_tiled_schedule(
                 {
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
-                    product::emit_tcgen_empty_commit(&mut body, p.cta_group, &format!("TF_{op_idx}"), None);
+                    product::emit_tcgen_empty_commit(&mut body, p.cta_group, &format!("TF_{op_idx}"), None, None);
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -3906,7 +3920,13 @@ pub fn lower_tiled_schedule(
                     async_tcgen_empty_bar = None;
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
-                    product::emit_tcgen_empty_commit(&mut body, tc_group, &format!("{op_idx}"), mcast_empty_issuer);
+                    product::emit_tcgen_empty_commit(
+                        &mut body,
+                        tc_group,
+                        &format!("{op_idx}"),
+                        mcast_empty_issuer,
+                        paired_a_mcast_empty_mask,
+                    );
                     if guarded {
                         body.push(format!("{skip}:"));
                     }
@@ -7551,22 +7571,25 @@ pub fn lower_tiled_schedule(
                         body.push(format!("@!%p_mma bra L_LPE_{id};"));
                         body.push("tcgen05.fence::after_thread_sync;".into());
                     }
-                    let resident_workers = schedule.grid[0] / unit_ctas;
+                    let cx_unit = schedule.cluster[0].max(1);
+                    let cy_unit = schedule.cluster[1].max(1);
+                    let x_stride = if cy_unit > 1 { cx_unit } else { unit_ctas };
+                    let resident_workers = schedule.grid[0] / x_stride;
                     let total_tiles = u64::from(tiles_m).saturating_mul(u64::from(tiles_n));
                     let total_tiles_u32 = u32::try_from(total_tiles).map_err(|_| {
                         ScheduleLowerError::UnsupportedFeature("PersistentTileLoop total_tiles exceeds u32".into())
                     })?;
                     // Compute worker ID, cluster peer rank, and this worker's exact total K-steps.
                     body.push("mov.u32 %r_tmp, %ctaid.x;".into());
-                    if unit_ctas == 1 {
+                    if x_stride == 1 {
                         body.push("mov.u32 %r_pwid, %r_tmp;".into());
                         body.push("mov.u32 %r_ppeer, 0;".into());
-                    } else if unit_ctas.is_power_of_two() {
-                        body.push(format!("shr.u32 %r_pwid, %r_tmp, {};", unit_ctas.trailing_zeros()));
-                        body.push(format!("and.b32 %r_ppeer, %r_tmp, {};", unit_ctas - 1));
+                    } else if x_stride.is_power_of_two() {
+                        body.push(format!("shr.u32 %r_pwid, %r_tmp, {};", x_stride.trailing_zeros()));
+                        body.push(format!("and.b32 %r_ppeer, %r_tmp, {};", x_stride - 1));
                     } else {
-                        body.push(format!("div.u32 %r_pwid, %r_tmp, {unit_ctas};"));
-                        body.push(format!("rem.u32 %r_ppeer, %r_tmp, {unit_ctas};"));
+                        body.push(format!("div.u32 %r_pwid, %r_tmp, {x_stride};"));
+                        body.push(format!("rem.u32 %r_ppeer, %r_tmp, {x_stride};"));
                     }
                     let l_pzero = format!("L_PZ_{id}");
                     body.push("mov.u32 %r_psteps, 0;".into());
@@ -7607,8 +7630,12 @@ pub fn lower_tiled_schedule(
                         body.push("mov.u32 %r_bx, %r_tmp;".into());
                         body.push("mov.u32 %r_by, 0;".into());
                     }
-                    if unit_ctas > 1 {
-                        body.push(format!("mad.lo.u32 %r_bx, %r_bx, {unit_ctas}, %r_ppeer;"));
+                    if x_stride > 1 {
+                        body.push(format!("mad.lo.u32 %r_bx, %r_bx, {x_stride}, %r_ppeer;"));
+                    }
+                    if cy_unit > 1 {
+                        body.push("mov.u32 %r_tmp, %ctaid.y;".into());
+                        body.push(format!("mad.lo.u32 %r_by, %r_by, {cy_unit}, %r_tmp;"));
                     }
                     body.push("mov.u32 %r_bz, 0;".into());
                     active_loops.push((id, depth as u32, trips, async_kind));
@@ -14202,6 +14229,77 @@ mod tests {
                 for c in [0usize, 63, 127, 128, 191, 255] {
                     let want: f32 = (0..128).map(|kk| la[r * 128 + kk] * lb[kk * 256 + c]).sum();
                     assert_eq!(lgot[r * 256 + c], want, "direct Layout B mismatch at ({r},{c})");
+                }
+            }
+
+            // 6. Blackwell 4-CTA `2×2` `cta_group::2` peer-sliced A-multicast (`cluster=[2,2,1]`)
+            //    with 2-turn persistent TMEM (`256×128`, 2 waves -> 4-CTA multicast A + per-pair B).
+            let mc_prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
+                name: "e2e_bw_2x2_mcast_a_2turn_pers".into(),
+                m: 512,
+                n: 256,
+                k: 128,
+                local_m: 128,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 2,
+                cta_group: 2,
+                cluster_x: 4,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                use_tma_store: true,
+                b_kn: true,
+                grid_remap: GridRemap::Identity,
+                persistent_workers: Some(1),
+            })
+            .expect("build 2x2 A-multicast 2-turn persistent");
+            assert_eq!(mc_prog.schedule.cluster, [2, 2, 1]);
+            let mc_low = NvidiaPtxLowerer
+                .lower_tiled(&mc_prog, &TargetSm::Sm100a)
+                .expect("lower 2x2 A-multicast 2-turn persistent");
+            let mc_aud = audit_protocol(
+                &mc_low.kernel,
+                &mc_low.abi,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap(),
+                0,
+            )
+            .expect("audit 2x2 A-multicast 2-turn persistent");
+            assert!(mc_aud.defects.is_empty(), "2x2 A-multicast defects: {:?}", mc_aud.defects);
+            let ma: Vec<f32> = (0..512 * 128).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let mb: Vec<f32> = (0..128 * 256).map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25).collect();
+            let mc_a_box_rows = mc_low.abi.tma_expectations[0].box_dim[1];
+            assert_eq!(mc_a_box_rows, 64, "2x2 peer-sliced A TMA box_rows must be local_m/2");
+            let mc_c_box_rows = mc_low.abi.tma_expectations[2].box_dim[1];
+            let tma_ma = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 0, rows: 512, cols: 128, box_rows: mc_a_box_rows, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_mb = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 1, rows: 128, cols: 256, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_mc = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 2, rows: 512, cols: 256, box_rows: mc_c_box_rows, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let mrun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                mc_low.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                mc_prog.schedule.grid,
+                mc_prog.schedule.cluster,
+                256,
+                mc_low.smem_bytes,
+                &[("tma_arg_0", tma_ma), ("tma_arg_1", tma_mb), ("tma_ret_0", tma_mc)],
+                vec![bf16_bytes(&ma), bf16_bytes(&mb), vec![0u8; 512 * 256 * 2]],
+            )
+            .expect("run 2x2 A-multicast 2-turn persistent");
+            for r in [0usize, 63, 64, 127, 128, 255, 256, 384, 511] {
+                for c in [0usize, 63, 127, 128, 191, 255] {
+                    let dot: f32 = (0..128).map(|kk| ma[r * 128 + kk] * mb[kk * 256 + c]).sum();
+                    let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
+                    let idx = (r * 256 + c) * 2;
+                    let got_bits = u16::from_le_bytes([mrun.buffers[2][idx], mrun.buffers[2][idx + 1]]);
+                    assert_eq!(got_bits, want_bits, "2x2 A-multicast mismatch at ({r},{c})");
                 }
             }
         }

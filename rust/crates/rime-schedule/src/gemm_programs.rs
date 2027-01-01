@@ -1725,12 +1725,16 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let local_n = u64::from(cfg.tile_n / cg);
     let tn64 = u64::from(cfg.tile_n);
     let tk64 = u64::from(cfg.tile_k);
+    let bw_a_peers = if cfg.cta_group == 2 && cfg.cluster_x == 4 { 2u32 } else { 1u32 };
+    let cx_phys = if bw_a_peers == 2 { 2u32 } else { cfg.cluster_x };
     let gx_raw = ceil_u32(cfg.m, local_m, 0, "BlackwellWideGemm M")?;
-    // Round grid.x up to cluster_x multiple so every cluster is full.
-    let gx = gx_raw.div_ceil(cfg.cluster_x) * cfg.cluster_x;
-    let gx_units = gx / cfg.cluster_x;
-    let gy = ceil_u32(cfg.n, tn64, 1, "BlackwellWideGemm N")?;
-    let total_units = u64::from(gx_units).saturating_mul(u64::from(gy));
+    // Round grid axes up to physical cluster multiples so every cluster is full.
+    let gx = gx_raw.div_ceil(cx_phys) * cx_phys;
+    let gx_units = gx / cx_phys;
+    let gy_raw = ceil_u32(cfg.n, tn64, 1, "BlackwellWideGemm N")?;
+    let gy = gy_raw.div_ceil(bw_a_peers) * bw_a_peers;
+    let gy_units = gy / bw_a_peers;
+    let total_units = u64::from(gx_units).saturating_mul(u64::from(gy_units));
     let pers_workers = cfg
         .persistent_workers
         .filter(|&w| w > 0 && u64::from(w) < total_units);
@@ -1897,9 +1901,9 @@ pub fn build_tiled_blackwell_dense_gemm_program(
             ops.len(),
             TileOpAttachment::PersistentTileLoop {
                 tiles_m: gx_units,
-                tiles_n: gy,
+                tiles_n: gy_units,
                 group_x,
-                unit_ctas: cfg.cluster_x,
+                unit_ctas: cx_phys * bw_a_peers,
                 k_tiles,
             },
         );
@@ -1913,11 +1917,12 @@ pub fn build_tiled_blackwell_dense_gemm_program(
             ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 1 },
         );
     }
+    let a_mcast_mask = if bw_a_peers == 2 { 0x5u16 } else { 0u16 };
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: full_scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
     op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
-    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: a_mcast_mask });
     op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
@@ -2009,7 +2014,9 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: ep_role });
 
     let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
-        ([workers * cfg.cluster_x, 1, 1], GridRemap::Identity)
+        ([workers * cx_phys, bw_a_peers, 1], GridRemap::Identity)
+    } else if bw_a_peers == 2 {
+        ([gx, gy, 1], GridRemap::Identity)
     } else {
         ([gx, gy, 1], cfg.grid_remap)
     };
@@ -2020,7 +2027,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         precision: PrecisionMode::FastDefault,
         grid: launch_grid,
         block: [256, 1, 1],
-        cluster: [cfg.cluster_x, 1, 1],
+        cluster: [cx_phys, bw_a_peers, 1],
         cta_group: cfg.cta_group,
         roles,
         views,

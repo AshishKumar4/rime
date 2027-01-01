@@ -1862,10 +1862,14 @@ pub(super) fn emit_tcgen_empty_commit(
     cta_group: u8,
     tag: &str,
     mcast_issuer: Option<u32>,
+    fixed_mcast_mask: Option<u16>,
 ) {
     let done = format!("L_TCEMPTY_{tag}");
     body.push(format!("@!%p_mma bra {done};"));
-    if let Some(issuer) = mcast_issuer {
+    if let Some(mask) = fixed_mcast_mask {
+        body.push(format!("mov.u16 %rh_tmamc, {mask};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", Some("%rh_tmamc"));
+    } else if let Some(issuer) = mcast_issuer {
         // Single multicast `tcgen05.commit` with `(1 << rank) | (1 << issuer)` credits both this
         // CTA's local `empty_barrier` and the multicast issuer's `empty_barrier` in one instruction
         // (on `rank == issuer`, the mask reduces to `1 << issuer`, crediting once).
