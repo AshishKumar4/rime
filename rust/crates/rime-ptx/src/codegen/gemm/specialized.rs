@@ -379,17 +379,28 @@ fn prepare_syrk_tiled(
     let prog = if use_pipelined {
         let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let k_tiles = spec.k.div_ceil(tile_k).max(1);
-        let eff_stages = plan.stages.min(k_tiles).max(1);
         let consumer_threads = if use_tmem {
             128
         } else {
             ((tile / 64).max(1) * 128).min(256)
         };
-        let half_room = (u64::from(facts.smem_per_sm) / 2).saturating_sub(u64::from(facts.reserved_smem_per_cta));
-        let stage_bytes = 2 * dtype.byte_size_of(u64::from(tile) * u64::from(tile_k)).next_multiple_of(128);
+        let half_room = (u64::from(facts.smem_per_sm) / 2)
+            .saturating_sub(u64::from(facts.reserved_smem_per_cta));
+        let stage_bytes =
+            2 * dtype.byte_size_of(u64::from(tile) * u64::from(tile_k)).next_multiple_of(128);
+        let max_half_stages = if use_tmem && tile <= 128 && stage_bytes > 0 {
+            (half_room.saturating_sub(256) / stage_bytes) as u32
+        } else {
+            0
+        };
+        let eff_stages = if max_half_stages >= 2 {
+            plan.stages.min(k_tiles).min(max_half_stages).max(1)
+        } else {
+            plan.stages.min(k_tiles).max(1)
+        };
         let fits_half = use_tmem
             && tile <= 128
-            && stage_bytes * u64::from(eff_stages) + 128 <= half_room;
+            && stage_bytes * u64::from(eff_stages) + 256 <= half_room;
         let consumer_regs = if use_tmem {
             if fits_half { 216 } else { 256 }
         } else if consumer_threads == 256 {
@@ -1074,9 +1085,19 @@ fn prepare_batched_gemm_tiled(
             )
             && (plan.splits <= 1 || spec.output_dtype == GemmOutputDType::F32);
         let tma_store_smem = if use_tma_store { 16_384u64 } else { 0 };
+        let max_half_stages = if use_tmem && plan.tile_n <= 256 && stage_bytes > 0 {
+            (half_room.saturating_sub(tma_store_smem + 256) / stage_bytes) as u32
+        } else {
+            0
+        };
+        let eff_stages = if max_half_stages >= 2 {
+            eff_stages.min(max_half_stages)
+        } else {
+            eff_stages
+        };
         let fits_half = use_tmem
             && plan.tile_n <= 256
-            && stage_bytes * u64::from(eff_stages) + tma_store_smem + 128 <= half_room;
+            && stage_bytes * u64::from(eff_stages) + tma_store_smem + 256 <= half_room;
         let consumer_regs = if use_tmem {
             if fits_half { 216 } else { 256 }
         } else if consumer_threads == 256 {

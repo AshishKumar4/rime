@@ -10,17 +10,20 @@ use super::{
     emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d, supports_tmem_ops,
 };
 use crate::codegen::cute::{
-    CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Collector,
-    Tcgen05Kind, Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
-    emit_mma_sync_atom, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld,
-    emit_tcgen05_mma, emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence,
-    emit_wgmma_wait, encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type,
-    smem_desc_template, swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
+    CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
+    Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix, emit_mma_sync_atom,
+    emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
+    emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
+    encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
+    swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
 };
 use crate::codegen::ir::{
     MmaDType, encode_tcgen05_smem_desc_b128_atom32b, swizzle_mn_major_b128_atom32b_lbo_sbo,
 };
 use crate::codegen::tma::emit_swizzle;
+
+pub(super) type StoreWgmmaRowPairsFn<'a> =
+    &'a dyn Fn(&mut Vec<String>, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
 
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
@@ -1928,6 +1931,7 @@ impl Product {
         rbs_smem_off: Option<u32>,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
+        store_wgmma_row_pairs: Option<StoreWgmmaRowPairsFn<'_>>,
     ) -> Result<Option<usize>, ScheduleLowerError> {
         if matches!(self.atom.kind, MmaAtomKind::Tcgen05 { .. }) {
             let layout_b_delta = (self.cta_group == 2 && self.m == 64).then_some(self.n / 2);
@@ -1970,12 +1974,27 @@ impl Product {
                     body.push(format!("setp.ne.u32 %p_done, %r_wg, {};", tile % groups));
                     body.push(format!("@%p_done bra L_WGF_DONE_{op_idx}_{tile};"));
                 }
-                for reg in 0..wgmma_accum_regs(self.atom) {
-                    let r = row + 8 * (reg / 2 % 2);
-                    let c = reg % 2 + 8 * (reg / 4);
-                    body.push(format!("add.u32 %r_row, %r_wrow, {r};"));
-                    body.push(format!("add.u32 %r_col, %r_wcol, {c};"));
-                    store(body, &format!("{bank}{reg}"), None)?;
+                if let Some(row_pairs_fn) = store_wgmma_row_pairs {
+                    let n_groups = wgmma_accum_regs(self.atom) / 4;
+                    for half in 0..2u32 {
+                        let pairs: Vec<(String, String)> = (0..n_groups)
+                            .map(|g| {
+                                (
+                                    format!("{bank}{}", 4 * g + half * 2),
+                                    format!("{bank}{}", 4 * g + half * 2 + 1),
+                                )
+                            })
+                            .collect();
+                        row_pairs_fn(body, row + half * 8, &pairs)?;
+                    }
+                } else {
+                    for reg in 0..wgmma_accum_regs(self.atom) {
+                        let r = row + 8 * (reg / 2 % 2);
+                        let c = reg % 2 + 8 * (reg / 4);
+                        body.push(format!("add.u32 %r_row, %r_wrow, {r};"));
+                        body.push(format!("add.u32 %r_col, %r_wcol, {c};"));
+                        store(body, &format!("{bank}{reg}"), None)?;
+                    }
                 }
                 if groups != 1 {
                     body.push(format!("L_WGF_DONE_{op_idx}_{tile}:"));
@@ -2333,13 +2352,6 @@ impl Product {
                                 last_idesc = Some(idesc);
                             }
                             body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
-                            let collector = if ai == 0 {
-                                Tcgen05Collector::AFill
-                            } else if ai + 1 < n_cnt {
-                                Tcgen05Collector::AUse
-                            } else {
-                                Tcgen05Collector::ALastUse
-                            };
                             emit_tcgen05_mma(
                                 body,
                                 tiled,
@@ -2352,7 +2364,7 @@ impl Product {
                                     acc_pred: "%p_acc",
                                     scale_tmem: None,
                                     kind: tc_kind,
-                                    collector: Some(collector),
+                                    collector: None,
                                 },
                             );
                         },

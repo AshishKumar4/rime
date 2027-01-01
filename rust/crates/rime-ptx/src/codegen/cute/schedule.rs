@@ -1325,6 +1325,96 @@ fn emit_product_elem_store(
     }
 }
 
+fn can_wgmma_2d_pair_store(
+    dst_v: &TensorView,
+    dst_st: ViewStorage,
+    drain_mode: DrainMode,
+    tile_map: Option<&ViewTileMap>,
+) -> bool {
+    let ViewStorage::Gmem { .. } = dst_st else {
+        return false;
+    };
+    if drain_mode != DrainMode::Store
+        || dst_v.shape.len() != 2
+        || dst_v.major_to_minor != [0, 1]
+        || !matches!(dst_v.dtype, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
+    {
+        return false;
+    }
+    tile_map.is_some_and(|tm| {
+        tm.global_shape.len() == 2
+            && tm.global_shape[1].is_multiple_of(2)
+            && tm.mappings.iter().all(|m| m.axis != 1 || m.step.is_multiple_of(2))
+    })
+}
+
+fn emit_wgmma_2d_row_pair_stores(
+    body: &mut Vec<String>,
+    dst_v: &TensorView,
+    param_reg_idx: usize,
+    tm: &ViewTileMap,
+    needs_tail: bool,
+    active_loop_trips: &[u64],
+    row_off: u32,
+    pairs: &[(String, String)],
+) -> Result<(), ScheduleLowerError> {
+    let g_rows = tm.global_shape[0];
+    let g_cols = tm.global_shape[1];
+    let eb = u64::from(scalar_elem_bytes(dst_v.dtype));
+    if row_off == 0 {
+        body.push("cvt.u64.u32 %rd_lcoord, %r_wrow;".into());
+    } else {
+        body.push(format!("add.u32 %r_row, %r_wrow, {row_off};"));
+        body.push("cvt.u64.u32 %rd_lcoord, %r_row;".into());
+    }
+    emit_tile_axis_terms(body, tm, 0, "%rd_lcoord", active_loop_trips)?;
+    let l_skip = format!("L_WGRP_SKIP_{}", body.len());
+    if needs_tail {
+        body.push(format!("setp.ge.u64 %p_tchk, %rd_lcoord, {g_rows};"));
+        body.push(format!("@%p_tchk bra {l_skip};"));
+    }
+    body.push("cvt.u64.u32 %rd_gidx, %r_wcol;".into());
+    emit_tile_axis_terms(body, tm, 1, "%rd_gidx", active_loop_trips)?;
+    body.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {g_cols}, %rd_gidx;"));
+    body.push(format!("mul.lo.u64 %rd_off, %rd_off, {eb};"));
+    body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
+    let col_stride_bytes = 8 * eb;
+    for (g, (r0, r1)) in pairs.iter().enumerate() {
+        if g > 0 {
+            body.push(format!("add.u64 %rd_a, %rd_a, {col_stride_bytes};"));
+        }
+        let pfx = if needs_tail {
+            if g == 0 {
+                body.push(format!("setp.lt.u64 %p_inb, %rd_gidx, {g_cols};"));
+            } else {
+                body.push(format!("add.u64 %rd_tmp, %rd_gidx, {};", g * 8));
+                body.push(format!("setp.lt.u64 %p_inb, %rd_tmp, {g_cols};"));
+            }
+            "@%p_inb "
+        } else {
+            ""
+        };
+        match dst_v.dtype {
+            ScalarDType::Bf16 => {
+                body.push(format!("cvt.rn.bf16x2.f32 %b_tst0, {r1}, {r0};"));
+                body.push(format!("{pfx}st.global.b32 [%rd_a], %b_tst0;"));
+            }
+            ScalarDType::F16 => {
+                body.push(format!("cvt.rn.f16x2.f32 %b_tst0, {r1}, {r0};"));
+                body.push(format!("{pfx}st.global.b32 [%rd_a], %b_tst0;"));
+            }
+            ScalarDType::F32 => {
+                body.push(format!("{pfx}st.global.v2.f32 [%rd_a], {{{r0}, {r1}}};"));
+            }
+            _ => unreachable!(),
+        }
+    }
+    if needs_tail {
+        body.push(format!("{l_skip}:"));
+    }
+    Ok(())
+}
+
 fn can_v4_f32_store(
     dst_v: &TensorView,
     dst_st: ViewStorage,
@@ -2259,14 +2349,29 @@ pub fn lower_tiled_schedule(
         }
     }
 
+    let static_wait_bars: BTreeSet<(u32, u32)> = schedule
+        .ops
+        .iter()
+        .enumerate()
+        .filter_map(|(i, op)| match *op {
+            ScheduleOp::BarrierWait { barrier, slot, .. }
+                if tma_ring::op_ring_cycle_depth(prog, i).is_none() =>
+            {
+                Some((barrier, slot))
+            }
+            _ => None,
+        })
+        .collect();
     let mut barrier_offsets: BTreeMap<u32, u32> = BTreeMap::new();
     let mut barrier_parity_reg: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut total_bar_slots = 0u32;
     for bar in &schedule.barriers {
         let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
         for s in 0..slots {
-            let pidx = barrier_parity_reg.len();
-            barrier_parity_reg.insert((bar.id, s), pidx);
+            if static_wait_bars.contains(&(bar.id, s)) {
+                let pidx = barrier_parity_reg.len();
+                barrier_parity_reg.insert((bar.id, s), pidx);
+            }
         }
         total_bar_slots = total_bar_slots.saturating_add(slots);
     }
@@ -3021,8 +3126,9 @@ pub fn lower_tiled_schedule(
                     tma_plan.ring_multicast_issuer(rid).map(|iss| (iss, is_full))
                 });
                 for s in 0..slots {
-                    let pidx = barrier_parity_reg[&(*barrier, s)];
-                    body.push(format!("mov.u32 %r_bpar{pidx}, 0;"));
+                    if let Some(&pidx) = barrier_parity_reg.get(&(*barrier, s)) {
+                        body.push(format!("mov.u32 %r_bpar{pidx}, 0;"));
+                    }
                 }
                 body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                 body.push(format!("@!%p_r0 bra {skip};"));
@@ -3475,6 +3581,39 @@ pub fn lower_tiled_schedule(
                         )
                     };
                     let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
+                    let wg_pair_ok = matches!(prod.atom.kind, rime_cute::MmaAtomKind::Wgmma)
+                        && can_wgmma_2d_pair_store(
+                            dst_v,
+                            dst_st,
+                            drain_mode,
+                            tile_map_by_id.get(&dst_id).copied(),
+                        );
+                    if wg_pair_ok {
+                        if matches!(dst_v.dtype, ScalarDType::Bf16 | ScalarDType::F16) {
+                            max_tmem_st_regs = max_tmem_st_regs.max(1);
+                        }
+                        if let ViewStorage::Gmem { is_output, slot_idx, .. } = dst_st {
+                            let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
+                            let align = if dst_v.dtype == ScalarDType::F32 { 8 } else { 4 };
+                            let cur = &mut starts[usize::from(slot_idx)];
+                            *cur = (*cur).max(align);
+                        }
+                    }
+                    let wg_pair_closure = |b: &mut Vec<String>, row_off: u32, pairs: &[(String, String)]| {
+                        let ViewStorage::Gmem { param_reg_idx, .. } = dst_st else {
+                            unreachable!()
+                        };
+                        emit_wgmma_2d_row_pair_stores(
+                            b,
+                            dst_v,
+                            param_reg_idx,
+                            tile_map_by_id[&dst_id],
+                            tiled_report.views_needing_tail_bounds.contains(&dst_id),
+                            &active_loop_trips,
+                            row_off,
+                            pairs,
+                        )
+                    };
                     let _ = prod.emit_fused_drain(
                         &mut body,
                         prod_op,
@@ -3483,6 +3622,7 @@ pub fn lower_tiled_schedule(
                         rbs_shared_stage_off,
                         emit_fused_store,
                         v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                        wg_pair_ok.then_some(&wg_pair_closure as product::StoreWgmmaRowPairsFn<'_>),
                     )?;
                     if guarded {
                         body.push(format!("{skip}:"));
@@ -6785,6 +6925,7 @@ pub fn lower_tiled_schedule(
                                 rbs_shared_stage_off,
                                 emit_fused_store,
                                 v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                                None,
                             )?;
                             let smem_writes = filter_mutable_views(&view_storage, &[fl.state_view]);
                             hazards.record(&mut body, &view_storage, prod_ctx.id, &[], &smem_writes);
