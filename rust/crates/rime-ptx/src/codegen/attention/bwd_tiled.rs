@@ -250,7 +250,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         }],
         compact_tail_packing: true,
     };
-    let mut prog = TiledProgram {
+    let prog = TiledProgram {
         schedule: KernelSchedule {
             name: format!("bwd_128x128_d{head_cols}"),
             family: KernelFamily::Attention,
@@ -1331,7 +1331,7 @@ pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u
     };
     let head_cols = spec.head_cols();
     if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || spec.direction != AttentionDirection::BackwardDq
+        || spec.direction != attn::AttentionDirection::BackwardDq
         || !matches!(spec.dtype, MmaDType::Bf16)
         || !matches!(spec.swizzle, SwizzleMode::B128)
         || spec.block_q != 128
@@ -1498,7 +1498,7 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         }],
         compact_tail_packing: true,
     };
-    let mut prog = TiledProgram {
+    let prog = TiledProgram {
         schedule: KernelSchedule {
             name: format!("dq_ws_d{head_cols}"),
             family: KernelFamily::Attention,
