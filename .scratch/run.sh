@@ -30,14 +30,14 @@ echo "=== 4. targeted crate tests + rime-runtime/test.sh ==="
 timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-fusion --lib > .scratch/out/test_fusion.log 2>&1 || { tail -n 60 .scratch/out/test_fusion.log; exit 1; }
 echo "PASS rime-fusion"
 
-timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-xla --lib \
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-xla --lib -- \
   stage4_tiled_fused:: stage5_rewrite_admits_and_compiles_tiled_fused_cross_template_chains \
   stage5_rewrite_threads_real_plan_seconds_into_competing_gemm_chain \
   schema::tests:: boundary_fusion_e2e:: \
   > .scratch/out/test_xla.log 2>&1 || { tail -n 60 .scratch/out/test_xla.log; exit 1; }
 echo "PASS rime-xla"
 
-timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib \
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib -- \
   stage6_recognizes_compiles_and_runs_tiled_fused_gemm_chain_with_exact_parity \
   overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_cm02_seconds \
   sm90_plus_bf16_scatter_add_stays_native_without_f32_widening_or_workspace \
@@ -46,7 +46,7 @@ timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib 
   > .scratch/out/test_pjrt.log 2>&1 || { tail -n 60 .scratch/out/test_pjrt.log; exit 1; }
 echo "PASS rime-pjrt"
 
-timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-ptx --lib \
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-ptx --lib -- \
   sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics \
   tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e \
   > .scratch/out/test_ptx.log 2>&1 || { tail -n 60 .scratch/out/test_ptx.log; exit 1; }
