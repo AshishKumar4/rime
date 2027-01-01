@@ -20,6 +20,8 @@
 //!
 //! Pure safe Rust (`#![forbid(unsafe_code)]`), zero stubs, zero forward-code fallback.
 
+#[path = "bwd_hopper_tiled.rs"]
+mod hopper_tiled;
 #[path = "bwd_tiled.rs"]
 mod tiled;
 
@@ -11356,6 +11358,11 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     threads: u32,
     allocated_smem: u32,
 ) -> PtxKernel {
+    if threads == 384
+        && let Some(eff_stages) = hopper_tiled::hopper_fa3_bwd_for(spec, allocated_smem)
+    {
+        return hopper_tiled::build_hopper_fa3_bwd_kernel(spec, eff_stages);
+    }
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let wide = wide_heads(spec.dtype, head_cols, value_cols);
     let keys_walk = spec.walks_keys();
