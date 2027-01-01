@@ -17446,8 +17446,7 @@ mod tests {
                     bref[r * bn + c] = s;
                 }
             }
-            use crate::codegen::abi::FormalParamRole;
-            use crate::codegen::tma::{BufferContract, BufferDType};
+            use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
             let a_tmap = tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2);
             let b_tmap = if b_kn {
                 tma_in_bound(&bkern, 1, 1, bk as u32, bn as u32, 2)
@@ -17460,42 +17459,34 @@ mod tests {
                     dtype: BufferDType::Bf16,
                     dims: [bm as u64, bk as u64, 0, 0, 0],
                     rank: 2,
-                    align_bytes: 128,
                 },
                 BufferContract {
                     dtype: BufferDType::Bf16,
                     dims: if b_kn { [bk as u64, bn as u64, 0, 0, 0] } else { [bn as u64, bk as u64, 0, 0, 0] },
                     rank: 2,
-                    align_bytes: 128,
                 },
             ];
             let b_rets = [BufferContract {
                 dtype: BufferDType::Bf16,
                 dims: [bm as u64, bn as u64, 0, 0, 0],
                 rank: 2,
-                align_bytes: 128,
             }];
             let cert_launch = bkern
                 .formal_abi
                 .eval_launch(TargetSm::Sm103a, &b_args, &b_rets, &[], None)
                 .unwrap_or_else(|e| panic!("{label}: eval_launch failed: {e:?}"));
             let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
-            for (p, role) in bkern.module.kernels[0]
+            for (p, binding) in bkern.module.kernels[0]
                 .params
                 .iter()
-                .zip(&bkern.formal_abi.param_roles)
+                .zip(cert_launch.bindings())
             {
-                let val = match *role {
-                    FormalParamRole::TmaInput(0) => a_tmap.clone(),
-                    FormalParamRole::TmaInput(1) => b_tmap.clone(),
-                    FormalParamRole::TmaOutput(0) => o_tmap.clone(),
-                    FormalParamRole::ScalarDim { arg: 0, dim: 0 } => ParamVal::U32(bm as u32),
-                    FormalParamRole::ScalarDim { arg: 0, dim: 1 } => ParamVal::U32(bk as u32),
-                    FormalParamRole::ScalarDim { arg: 1, dim } => {
-                        let v = if (dim == 1) == b_kn { bn } else { bk };
-                        ParamVal::U32(v as u32)
-                    }
-                    other => panic!("{label}: unexpected param role {other:?} for {}", p.name),
+                let val = match *binding {
+                    KernelParamBinding::TmaInput { arg_index: 0, .. } => a_tmap.clone(),
+                    KernelParamBinding::TmaInput { arg_index: 1, .. } => b_tmap.clone(),
+                    KernelParamBinding::TmaOutput { ret_index: 0, .. } => o_tmap.clone(),
+                    KernelParamBinding::ScalarU32(v) => ParamVal::U32(v),
+                    other => panic!("{label}: unexpected param binding {other:?} for {}", p.name),
                 };
                 bparams.push((p.name.as_str(), val));
             }
