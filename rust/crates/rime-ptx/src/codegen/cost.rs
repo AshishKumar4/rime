@@ -3471,7 +3471,7 @@ fn gemm_work_slices(
                                 &op_work,
                                 StagedProducerParams {
                                     cta_threads: plan.threads_per_block,
-                                    copier_threads: 32,
+                                    copier_threads: if a.tma != b.tma { 64 } else { 32 },
                                     copier_ilp: f64::from(per_piece),
                                     l1_stall_ops: op_l1,
                                     cold_l2_rounds: op_cold_l2,

@@ -5101,7 +5101,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
             let rows_per_iter = threads / row_pieces;
             let gcd8 = 1u32 << rows_per_iter.trailing_zeros().min(3);
             let unroll = 8 / gcd8;
-            let unroll_swz = unroll <= 4 && tile_k.is_multiple_of(rows_per_iter * unroll);
+            let unroll_swz = unroll <= 8 && tile_k.is_multiple_of(rows_per_iter * unroll);
             if row_pieces.is_power_of_two() {
                 body.push(format!("shr.u32 %r_mc_row, %r_tid, {};", row_pieces.trailing_zeros()));
                 body.push(format!("and.b32 %r_mc_ck, %r_tid, {};", row_pieces - 1));
@@ -5464,6 +5464,7 @@ pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 7] {
             &[
                 "%r_mc_i", "%r_mc_row", "%r_mc_ck", "%r_mc_tok", "%r_mc_col", "%r_mc_dst", "%r_mc_at", "%r_mc_n",
                 "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3",
+                "%r_mc_w4", "%r_mc_w5", "%r_mc_w6", "%r_mc_w7",
             ],
         ),
         PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src", "%rd_mc_ep"]),
