@@ -948,33 +948,29 @@ mod probe {
                 println!("  {n:6} {:9.3} {med:10.3} {small:5} {k}", moved / 1073741824.0);
             }
             println!("BIG ZEROS AND COPIES:\n{}", out.lines().take(40).collect::<Vec<_>>().join("\n"));
-            // The first WHILE body with a ragged exchange, step by step: what each reads and writes.
-            fn first_ragged<'a>(steps: &'a [Step]) -> Option<&'a [Step]> {
-                for s in steps {
-                    if let Action::Loop { until: Until::Zero(_), steps: body, .. } = &s.action {
-                        if body.iter().any(|b| matches!(&b.action, Action::Exchange(x, _) if format!("{:?}", x.kind).contains("Ragged"))) {
-                            return Some(body);
-                        }
-                    }
-                    if let Action::Loop { steps: body, .. } = &s.action {
-                        if let Some(found) = first_ragged(body) {
-                            return Some(found);
-                        }
-                    }
-                }
-                None
+            // The heaviest `loops` launches at the top: bytes, what they read and write, and who reads what they write.
+            let mut heavy: Vec<(f64, usize)> = c.steps.iter().enumerate().filter_map(|(i, s)| match &s.action {
+                Action::Launch(k) if k.name == "loops" => Some((s.reads.iter().chain(&s.writes).map(|t| c.tensors[*t].shape.bytes() as f64).sum(), i)),
+                _ => None,
+            }).collect();
+            heavy.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let show = |ts: &[usize]| ts.iter().map(|t| {
+                let root = Tensor::root(&c.tensors, *t);
+                let sh = &c.tensors[*t].shape;
+                let origin = c.tensors[root].origin.as_ref().and_then(|o| o.name.clone()).unwrap_or_default();
+                let origin: String = origin.chars().rev().take(40).collect::<String>().chars().rev().collect();
+                format!("t{root}:{:?}{:?}<{origin}>", sh.element, sh.dims)
+            }).collect::<Vec<_>>().join(" ");
+            println!("HEAVIEST TOP LOOPS:");
+            for (bytes, i) in heavy.iter().take(40) {
+                let s = &c.steps[*i];
+                let before = c.steps[..*i].iter().rev().find(|p| p.writes.iter().any(|w| s.reads.contains(w))).map(label).unwrap_or_default();
+                let after = c.steps[*i + 1..].iter().find(|n| n.reads.iter().any(|r| s.writes.contains(r))).map(label).unwrap_or_default();
+                println!("  {:7.3} GiB #{i} after[{before}] then[{after}] R[{}] W[{}]", bytes / 1073741824.0, show(&s.reads), show(&s.writes));
             }
-            if let Some(body) = first_ragged(&c.steps) {
-                println!("RAGGED WHILE BODY ({} steps):", body.len());
-                let show = |ts: &[usize]| ts.iter().map(|t| {
-                    let root = Tensor::root(&c.tensors, *t);
-                    let sh = &c.tensors[*t].shape;
-                    format!("t{root}{}:{:?}{:?}", if root != *t { "v" } else { "" }, sh.element, sh.dims)
-                }).collect::<Vec<_>>().join(" ");
-                for (i, s) in body.iter().enumerate() {
-                    println!("  {i:3} {:40} R[{}] W[{}]", label(s), show(&s.reads), show(&s.writes));
-                }
-            }
+            let total: f64 = heavy.iter().map(|h| h.0).sum();
+            let top40: f64 = heavy.iter().take(40).map(|h| h.0).sum();
+            println!("top loops total {:.1} GiB, heaviest 40 {:.1} GiB", total / 1073741824.0, top40 / 1073741824.0);
             nth += 1;
         }
     }
