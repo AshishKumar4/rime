@@ -2063,6 +2063,7 @@ pub struct HopperPingPongGemmConfig {
     /// `1` (single CTA) or `2` (2-CTA cluster B-multicast).
     pub cluster_x: u32,
     pub shared_epilogue_bank: bool,
+    pub use_tma_store: bool,
     pub dtype: ScalarDType,
     pub out_dtype: ScalarDType,
     pub b_kn: bool,
@@ -2237,10 +2238,12 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         BarrierSpec { id: 0, scope, expected_arrivals: 1, track_tx_bytes: true },
         BarrierSpec { id: 1, scope, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-        BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 4, scope, expected_arrivals: 1, track_tx_bytes: true },
         BarrierSpec { id: 5, scope, expected_arrivals: 1, track_tx_bytes: false },
     ];
+    if cfg.shared_epilogue_bank {
+        barriers.push(BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
+    }
     if pers_workers.is_some() {
         barriers.push(BarrierSpec { id: 6, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
     }
@@ -2277,10 +2280,12 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         ScheduleOp::BarrierInit { barrier: 0, role: 0 },
         ScheduleOp::BarrierInit { barrier: 1, role: 0 },
         ScheduleOp::BarrierInit { barrier: 2, role: 0 },
-        ScheduleOp::BarrierInit { barrier: 3, role: 0 },
         ScheduleOp::BarrierInit { barrier: 4, role: 0 },
         ScheduleOp::BarrierInit { barrier: 5, role: 0 },
     ];
+    if cfg.shared_epilogue_bank {
+        ops.push(ScheduleOp::BarrierInit { barrier: 3, role: 0 });
+    }
     if pers_workers.is_some() {
         ops.push(ScheduleOp::BarrierInit { barrier: 6, role: 0 });
     }
@@ -2336,11 +2341,18 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 1 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    let c_drain_0 = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 9, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
-    ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    if cfg.use_tma_store {
+        op_attachments.insert(c_drain_0, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
+    }
+    if cfg.shared_epilogue_bank {
+        ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    }
     // Turn 1 (WG1, rows [64..128)) waits MMA order barrier 2, executes register-accumulated WGMMA
-    // K-loop on Ring 1 overlapped with WG0's GMEM drain, waits EPI barrier 3, releases WG0 onto the
-    // next wave via barrier 6, and overlaps WG1's drain with WG0's next wave's WGMMA K-loop!
+    // K-loop on Ring 1 overlapped with WG0's GMEM drain, optionally waits EPI barrier 3 when
+    // sharing one epilogue bank, releases WG0 onto the next wave via barrier 6, and overlaps WG1's
+    // drain with WG0's next wave's WGMMA K-loop!
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 });
@@ -2366,12 +2378,18 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 5, role: 2, scope, slot: 0, tx_bytes: 0, masked_drain: false });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 5, role: 0, scope, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 2 });
-    ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
+    if cfg.shared_epilogue_bank {
+        ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
+    }
     if pers_workers.is_some() {
         ops.push(ScheduleOp::BarrierArrive { barrier: 6, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
         ops.push(ScheduleOp::BarrierWait { barrier: 6, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
     }
+    let c_drain_1 = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 10, dst: 8, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
+    if cfg.use_tma_store {
+        op_attachments.insert(c_drain_1, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
+    }
     if pers_workers.is_some() {
         ops.push(ScheduleOp::LoopEnd { role: 0 });
     }
@@ -2624,7 +2642,8 @@ mod tests {
                 tile_k: 64,
                 stages: 6,
                 cluster_x: 2,
-                shared_epilogue_bank: true,
+                shared_epilogue_bank: false,
+                use_tma_store: true,
                 dtype: ScalarDType::Bf16,
                 out_dtype: ScalarDType::Bf16,
                 b_kn: true,

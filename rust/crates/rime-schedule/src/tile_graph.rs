@@ -1990,11 +1990,11 @@ pub fn validate_tiled_program_with_access_plan(
                             });
                         }
                     }
-                    (MemorySpace::Smem | MemorySpace::Tmem, MemorySpace::Gmem) => {
+                    (MemorySpace::Smem | MemorySpace::Tmem | MemorySpace::Reg, MemorySpace::Gmem) => {
                         if ring.is_some() || *drain == DrainMode::ReleaseBeforeStore {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: "TmaTransfer SMEM/TMEM->GMEM store requires ring=None and Store|ReduceAdd".into(),
+                                detail: "TmaTransfer SMEM/TMEM/Reg->GMEM store requires ring=None and Store|ReduceAdd".into(),
                             });
                         }
                         if *drain == DrainMode::ReduceAdd {

@@ -2778,6 +2778,39 @@ pub fn lower_tiled_schedule(
         None
     };
 
+    let mut reg_tma_stage: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    if tma_plan.reg_tma_stage_bytes > 0 && !tma_plan.reg_tma_roles.is_empty() {
+        let rem = smem.bytes() % 1024;
+        if rem != 0 {
+            smem.tile(1, 1024 - rem, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: u64::from(smem.bytes()).saturating_add(u64::from(1024 - rem)),
+                limit: caps.max_smem_bytes,
+            })?;
+        }
+        let single = tma_plan.reg_tma_stage_bytes;
+        let n_roles = tma_plan.reg_tma_roles.len() as u64;
+        let tail_reserve = u64::from(total_bar_slots) * 8 + 128;
+        let half_smem_room = (caps.max_smem_bytes / 2).saturating_sub(1024);
+        let fits_half_1 = u64::from(smem.bytes())
+            .saturating_add(n_roles * u64::from(single))
+            .saturating_add(tail_reserve)
+            <= half_smem_room;
+        let fits_2 = {
+            let need = u64::from(smem.bytes())
+                .saturating_add(n_roles * u64::from(single) * 2)
+                .saturating_add(tail_reserve);
+            need <= caps.max_smem_bytes && (!fits_half_1 || need <= half_smem_room)
+        };
+        let bufs = if tma_plan.reg_tma_multi_atom && fits_2 { 2u32 } else { 1u32 };
+        for &rid in &tma_plan.reg_tma_roles {
+            let off = smem.tile(bufs, single, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: u64::from(smem.bytes()).saturating_add(u64::from(bufs) * u64::from(single)),
+                limit: caps.max_smem_bytes,
+            })?;
+            reg_tma_stage.insert(rid, (off, bufs));
+        }
+    }
+
     if total_bar_slots > 0 && supports_mbarrier_parity(target) {
         let base_bar_off = smem
             .tile(total_bar_slots, 8, 1)
@@ -4431,6 +4464,39 @@ pub fn lower_tiled_schedule(
                 {
                     let dst_v = view_by_id[&dst_id];
                     let dst_st = view_storage[&dst_id];
+                    if let (
+                        Some(TileOpAttachment::TmaTransfer { drain, .. }),
+                        ViewStorage::Tma { param_reg_idx, .. },
+                    ) = (prog.op_attachments.get(&op_idx), dst_st)
+                    {
+                        let vp = &tma_plan.views[&dst_id];
+                        let &(stage_off, buf_cnt) = reg_tma_stage.get(&role).ok_or_else(|| {
+                            ScheduleLowerError::UnsupportedFeature(
+                                "Reg -> GMEM TmaTransfer missing SMEM staging allocation".into(),
+                            )
+                        })?;
+                        let tma_reg = format!("%rd_buf{param_reg_idx}");
+                        emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                        tma_ring::emit_wgmma_reg_tma_store(
+                            &mut body,
+                            role_ctx,
+                            op_idx,
+                            prod.atom.n,
+                            &tma_reg,
+                            vp,
+                            dst_v.dtype,
+                            prod.n,
+                            stage_off,
+                            buf_cnt,
+                            tile_map_by_id.get(&dst_id).copied(),
+                            &active_loop_trips,
+                            *drain,
+                        )?;
+                        if guarded {
+                            body.push(format!("{skip}:"));
+                        }
+                        continue;
+                    }
                     let dst_mapped = tile_map_by_id.contains_key(&dst_id);
                     let drain_mode = match prog.op_attachments.get(&op_idx) {
                         Some(TileOpAttachment::Drain(m)) => *m,
@@ -14012,15 +14078,16 @@ mod tests {
             use rime_schedule::gemm_programs::{
                 HopperPingPongGemmConfig, build_tiled_hopper_pingpong_gemm_program,
             };
-            for (cluster_x, hm, hn, hk, pers) in [
-                (1u32, 128usize, 64usize, 192usize, None),
-                (2u32, 256usize, 64usize, 192usize, None),
-                (2u32, 512usize, 128usize, 128usize, Some(2u32)),
+            for (cluster_x, hm, hn, hk, pers, use_tma_store, out_dt) in [
+                (1u32, 128usize, 64usize, 192usize, None, false, ScalarDType::F32),
+                (2u32, 256usize, 64usize, 192usize, None, true, ScalarDType::Bf16),
+                (2u32, 512usize, 128usize, 128usize, Some(2u32), true, ScalarDType::Bf16),
             ] {
                 let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
                     name: format!(
-                        "e2e_hopper_pingpong_cl{cluster_x}_{}",
-                        if pers.is_some() { "p2" } else { "1w" }
+                        "e2e_hopper_pingpong_cl{cluster_x}_{}_{}",
+                        if pers.is_some() { "p2" } else { "1w" },
+                        if use_tma_store { "tma" } else { "dir" }
                     ),
                     m: hm as u64,
                     n: hn as u64,
@@ -14029,9 +14096,10 @@ mod tests {
                     tile_k: 64,
                     stages: 4,
                     cluster_x,
-                    shared_epilogue_bank: true,
+                    shared_epilogue_bank: !use_tma_store,
+                    use_tma_store,
                     dtype: ScalarDType::Bf16,
-                    out_dtype: ScalarDType::F32,
+                    out_dtype: out_dt,
                     b_kn: true,
                     grid_remap: GridRemap::Identity,
                     persistent_workers: pers,
@@ -14040,7 +14108,8 @@ mod tests {
                 let hlow = NvidiaPtxLowerer
                     .lower_tiled(&hprog, &TargetSm::Sm90a)
                     .expect("lower Hopper Ping-Pong");
-                assert_eq!(hlow.abi.tma_expectations.len(), 2, "Ping-Pong must bind 2 TMAs (shared A + B)");
+                let want_tmas = if use_tma_store { 3 } else { 2 };
+                assert_eq!(hlow.abi.tma_expectations.len(), want_tmas, "Ping-Pong TMA count mismatch");
                 assert_eq!(hlow.abi.ret_specs.len(), 1, "Ping-Pong must expose 1 shared output C");
                 let haud = audit_protocol(
                     &hlow.kernel,
@@ -14074,6 +14143,22 @@ mod tests {
                     }),
                     TmaSwizzle::B128,
                 );
+                let (out_param, out_buf) = if use_tma_store {
+                    let tma_hc = ParamVal::Swizzled(
+                        Box::new(ParamVal::Tma2d {
+                            buf: 2,
+                            rows: hm as u32,
+                            cols: hn as u32,
+                            box_rows: 64,
+                            box_cols: 64,
+                            elem_bytes: 2,
+                        }),
+                        TmaSwizzle::B128,
+                    );
+                    (("tma_ret_0", tma_hc), vec![0u8; hm * hn * 2])
+                } else {
+                    (("p_ret_0", ParamVal::Buf(2)), vec![0u8; hm * hn * 4])
+                };
                 let hrun = crate::codegen::machine::launch::try_run_ptx_stmts(
                     hlow.kernel.body.stmts().unwrap(),
                     Some("smem_sched"),
@@ -14084,16 +14169,23 @@ mod tests {
                     &[
                         ("tma_arg_0", tma_ha),
                         ("tma_arg_1", tma_hb),
-                        ("p_ret_0", ParamVal::Buf(2)),
+                        out_param,
                     ],
-                    vec![bf16_bytes(&ha), bf16_bytes(&hb), vec![0u8; hm * hn * 4]],
+                    vec![bf16_bytes(&ha), bf16_bytes(&hb), out_buf],
                 )
                 .expect("run Hopper Ping-Pong");
-                let hgot = read_f32s(&hrun.buffers[2]);
                 for r in [0usize, 63, 64, 127, hm - 1] {
                     for c in [0usize, 31, 63] {
                         let want: f32 = (0..hk).map(|kk| ha[r * hk + kk] * hb[kk * hn + c]).sum();
-                        assert_eq!(hgot[r * hn + c], want, "Hopper Ping-Pong cl={cluster_x} mismatch at ({r},{c})");
+                        if use_tma_store {
+                            let want_bits = (want.to_bits().wrapping_add(0x7fff + ((want.to_bits() >> 16) & 1)) >> 16) as u16;
+                            let idx = (r * hn + c) * 2;
+                            let got_bits = u16::from_le_bytes([hrun.buffers[2][idx], hrun.buffers[2][idx + 1]]);
+                            assert_eq!(got_bits, want_bits, "Hopper Ping-Pong TMA cl={cluster_x} mismatch at ({r},{c})");
+                        } else {
+                            let hgot = read_f32s(&hrun.buffers[2]);
+                            assert_eq!(hgot[r * hn + c], want, "Hopper Ping-Pong cl={cluster_x} mismatch at ({r},{c})");
+                        }
                     }
                 }
             }
