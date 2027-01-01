@@ -20,7 +20,7 @@ use rime_fusion::tiled_fused::{decode_dag_hex, target_capabilities_for};
 #[cfg(not(miri))]
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::certify::{EmitError, certify_kernel};
-use rime_ptx::codegen::cute::{CopyExecKind, LoweredSchedule, ProductExecKind, lower_tiled_schedule};
+use rime_ptx::codegen::cute::{CopyExecKind, LoweredSchedule, ProductExecKind, TiledLaunch, lower_tiled_schedule_with};
 use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::legalize::{LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::ratchet::Emitter;
@@ -99,14 +99,15 @@ fn slot_matches_desc(dtype: ScalarDType, shape: &[u64], desc: &TensorDesc) -> bo
         )
 }
 
-fn kernel_symbol_for_dag(dag: &TiledFusedDag) -> String {
+/// The entry of `dag`'s kernel: the DAG's digest, and whether it launches dependents programmatically, whose PTX differs.
+fn kernel_symbol_for_dag(dag: &TiledFusedDag, uses_pdl: bool) -> String {
     let digest = blake3_domain(b"rime.tiled_fused.sym.v1", &dag.encode());
     let mut hex = String::with_capacity(12);
     for &b in &digest[..6] {
         use std::fmt::Write;
         let _ = write!(hex, "{b:02x}");
     }
-    format!("rime_tiled_fused_{hex}")
+    format!("rime_tiled_fused_{hex}{}", if uses_pdl { "_pdl" } else { "" })
 }
 
 #[cfg(not(miri))]
@@ -116,6 +117,7 @@ struct LoweredCacheKey {
     target_sm: TargetSm,
     max_smem_bytes: u32,
     sm_count: u32,
+    uses_pdl: bool,
 }
 
 type LoweredTiledFused = Arc<(TiledProgram, LoweredSchedule)>;
@@ -129,13 +131,14 @@ static LOWERED_CACHE: LazyLock<Cache<LoweredCacheKey, LoweredTiledFused, ()>> =
 fn build_and_lower_tiled_fused(
     dag: &TiledFusedDag,
     facts: NvidiaTargetFacts,
+    uses_pdl: bool,
 ) -> Result<LoweredTiledFused, String> {
     let build = || -> Result<LoweredTiledFused, String> {
         let caps = target_capabilities_for(facts)
             .ok_or_else(|| format!("target capabilities unavailable for {}", facts.target_sm))?;
-        let sym = kernel_symbol_for_dag(dag);
+        let sym = kernel_symbol_for_dag(dag, uses_pdl);
         let prog = build_tiled_fused_program(&sym, dag, &caps).map_err(|e| format!("{e:?}"))?;
-        let lowered = lower_tiled_schedule(&prog, facts.target_sm)
+        let lowered = lower_tiled_schedule_with(&prog, facts.target_sm, TiledLaunch { dynamic_work: None, uses_pdl })
             .map_err(|e| format!("lower failed: {e:?}"))?;
         Ok(Arc::new((prog, lowered)))
     };
@@ -146,6 +149,7 @@ fn build_and_lower_tiled_fused(
             target_sm: facts.target_sm,
             max_smem_bytes: facts.max_smem_bytes,
             sm_count: facts.multiprocessors,
+            uses_pdl,
         };
         LOWERED_CACHE.get_or_try_build(cache_key, build)
     }
@@ -638,7 +642,7 @@ pub fn tiled_fused_flops(plan: &Stage4TiledFusedPlan) -> Result<(f64, f64), XlaE
     let model_flops = ms + mf8 + mt32;
     let facts = device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let built = build_and_lower_tiled_fused(&plan.dag, facts)
+    let built = build_and_lower_tiled_fused(&plan.dag, facts, plan.uses_pdl)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
     let sw = scheduled_work(&plan.dag, &built.0, &built.1, facts);
     let hardware_flops =
@@ -744,11 +748,6 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
     if let Err(why) = attrs.ensure_empty() {
         return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: {why}")));
     }
-    if uses_pdl {
-        return Ok(PlanResult::declined(format!(
-            "{COMPOSITE_TILED_FUSED}: uses_pdl=true requires griddepcontrol lowering"
-        )));
-    }
     if dag_hex.is_empty() {
         return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: missing dag_hex")));
     }
@@ -805,7 +804,7 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         Ok(f) => f,
         Err(why) => return Ok(PlanResult::declined(why)),
     };
-    let built = match build_and_lower_tiled_fused(&dag, facts) {
+    let built = match build_and_lower_tiled_fused(&dag, facts, uses_pdl) {
         Ok(b) => b,
         Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: {why}"))),
     };
@@ -865,16 +864,10 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
 /// + `lower_tiled_schedule` + `certify_kernel` pipeline.
 pub fn compile_stage4_tiled_fused_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4TiledFusedPlan::decode(&req.backend_config)?;
-    if plan.uses_pdl {
-        return Err(emission_failure(
-            COMPOSITE_TILED_FUSED,
-            EmitError::Plan("uses_pdl=true requires griddepcontrol lowering".into()),
-        ));
-    }
     let target_sm = check_compile_target(req, plan.target_sm, COMPOSITE_TILED_FUSED)?;
     let facts = device_facts(target_sm, plan.max_smem_bytes, plan.sm_count)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let built = build_and_lower_tiled_fused(&plan.dag, facts)
+    let built = build_and_lower_tiled_fused(&plan.dag, facts, plan.uses_pdl)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
     let (prog, lowered) = (&built.0, &built.1);
     let warp_group_threads = if facts.family == NvidiaIsaFamily::HopperWgmmaTma { 128 } else { 32 };
@@ -906,7 +899,7 @@ pub fn compile_stage4_tiled_fused_kernel(req: &CompileKernelRequest) -> Result<C
         lowered.abi.clone(),
     )
     .map_err(|err| emission_failure(COMPOSITE_TILED_FUSED, emit_reason(err)))?;
-    finalize_stage4_compile(req, target_sm, emitted, &[], false, COMPOSITE_TILED_FUSED)
+    finalize_stage4_compile(req, target_sm, emitted, &[], plan.uses_pdl, COMPOSITE_TILED_FUSED)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -1126,7 +1119,7 @@ mod tests {
                 .expect("describe f32 tiled_fused");
             assert_eq!(desc.arithmetic, Some("f32"), "scalar F32 tiled_fused must not be labeled tf32");
             let b300_facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
-            let built_f32 = build_and_lower_tiled_fused(&f32_dag, b300_facts).unwrap();
+            let built_f32 = build_and_lower_tiled_fused(&f32_dag, b300_facts, false).unwrap();
             assert!(
                 built_f32.1.product_exec_kinds.values().all(|&k| k == ProductExecKind::ScalarFma),
                 "F32 RowReduce->Gemm must record ScalarFma per product: {:?}",
@@ -1188,7 +1181,7 @@ mod tests {
                 BridgeSpace::Smem,
             );
             mix_dag.bridges[0].placement = BridgePlacement::OnChipOnly;
-            let built_mix = build_and_lower_tiled_fused(&mix_dag, b300_facts).unwrap();
+            let built_mix = build_and_lower_tiled_fused(&mix_dag, b300_facts, false).unwrap();
             let has_tc = built_mix
                 .1
                 .product_exec_kinds
@@ -1263,6 +1256,33 @@ mod tests {
             let comp = compile_planned(&req, &plan);
             assert_eq!(comp.launches.len(), 1);
             assert_eq!(comp.launches[0].zeroed_output_indices, vec![0], "multi-head Attention->Gemm must zero Y");
+
+            // Its LSE escaping too (the base-2 log `rime.attention` exports, `lse_log2`), as a training step
+            // keeps it for the backward pass: a second result, `[B, Hq, Sq]` in both layouts.
+            let mut lse_dag = dag.clone();
+            if let FusedStageKind::Attention { lse_log2, .. } = &mut lse_dag.stages[0].kind {
+                *lse_log2 = true;
+            }
+            lse_dag.stages[0].result_dtypes.push(ScalarDType::F32);
+            lse_dag.stages[0].result_shapes.push(vec![2, 4, 64]);
+            lse_dag.outputs.push(FusedOutputSlot {
+                source: FusedValueRef::StageOutput { stage: 0, output: 1 },
+                dtype: ScalarDType::F32,
+                shape: vec![2, 4, 64],
+                escapes: true,
+            });
+            let lse_req = make_req(
+                b300,
+                &lse_dag,
+                req.operands.clone(),
+                vec![td(Dtype::F32, &[128, 64]), td(Dtype::F32, &[2, 4, 64])],
+            );
+            let PlanOutcome::Accepted(lse_plan) = plan_region(&lse_req).unwrap() else {
+                panic!("Attention->Gemm exporting its LSE (bshd={bshd}) must admit");
+            };
+            let lse_comp = compile_planned(&lse_req, &lse_plan);
+            assert_eq!(lse_comp.launches.len(), 1);
+            assert_eq!(lse_comp.launches[0].zeroed_output_indices, vec![0], "Y alone is accumulated across heads");
         }
 
         // 4. Production GQA `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay, W_o] -> [Y, scores, qg]`)
@@ -1352,7 +1372,8 @@ mod tests {
             };
             assert!(matches!(plan_region(&bad_req).unwrap(), PlanOutcome::Declined(_)));
 
-            // 5. `uses_pdl=true` must decline until `cute/schedule.rs` emits `griddepcontrol`.
+            // 5. `uses_pdl=true` launches dependents programmatically: the kernel waits for the grids before it
+            //    and lets its dependents launch as it ends, under its own entry (its PTX differs).
             let mut pdl_req = make_req(
                 b300,
                 &mk_gemm_chain(128, 64),
@@ -1360,10 +1381,17 @@ mod tests {
                 vec![td(Dtype::F32, &[128, 64])],
             );
             pdl_req.attrs.push(("uses_pdl".into(), AttrValue::Bool(true)));
-            assert!(
-                matches!(plan_region(&pdl_req).unwrap(), PlanOutcome::Declined(_)),
-                "uses_pdl=true must be declined without griddepcontrol lowering"
-            );
+            let PlanOutcome::Accepted(pdl_plan) = plan_region(&pdl_req).unwrap() else {
+                panic!("uses_pdl=true Gemm chain must admit");
+            };
+            let pdl = compile_planned(&pdl_req, &pdl_plan);
+            let [pdl_launch] = &pdl.launches[..] else { panic!("one launch: {:?}", pdl.launches) };
+            assert!(pdl_launch.use_pdl && pdl_launch.entry_symbol.ends_with("_pdl"), "{}", pdl_launch.entry_symbol);
+            let crate::wire::CompiledKernelPayload::Ptx(ptx) = &pdl_launch.payload else {
+                panic!("PTX payload");
+            };
+            let roles = rime_ptx::codegen::abi::ptx_entry_pdl_roles(ptx, &pdl_launch.entry_symbol);
+            assert!(roles.producer && roles.consumer, "{roles:?}");
 
             // 6. Schedule-walked pricing + `tiled_fused_flops` accuracy:
             //    - `Gemm1(BF16) -> Gemm2(BF16 -> F32)` classifies BOTH products as BF16 (`tf32_flops == 0.0`).
@@ -1371,7 +1399,7 @@ mod tests {
             //    - Replicated `N2=512` (`gy=8`) yields `hardware_flops > model_flops` (exact 8× Gemm1).
             let facts_b300 = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let dag_ord = mk_gemm_chain(256, 512);
-            let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300).unwrap();
+            let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300, false).unwrap();
             let sw_ord = scheduled_work(&dag_ord, &prog_ord.0, &prog_ord.1, facts_b300);
             assert_eq!(sw_ord.tf32_flops, 0.0, "BF16 handoff into F32-output Gemm2 must never price as TF32");
             let dag_perm = fused_dag_2stage(
@@ -1383,7 +1411,7 @@ mod tests {
                 ],
                 BridgeSpace::Auto,
             );
-            let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300).unwrap();
+            let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300, false).unwrap();
             let sw_perm = scheduled_work(&dag_perm, &prog_perm.0, &prog_perm.1, facts_b300);
             assert_eq!(sw_ord.l2_bytes, sw_perm.l2_bytes, "scheduled_work L2 must be invariant to ExternalInput order");
             assert_eq!(sw_ord.std_flops, sw_perm.std_flops);

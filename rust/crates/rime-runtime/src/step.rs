@@ -47,8 +47,8 @@ pub struct Step {
     /// reuse across data-independent compute launches while keeping collectives and transfers concurrent.
     compute: Option<usize>,
     serial_compute: bool,
-    /// When enabled, compact statically counted loops (`Until::Turns`) flatten directly into the
-    /// parent `CUgraph` instead of emitting `CU_GRAPH_COND_TYPE_WHILE` + 1-thread `rime_count`.
+    /// Whether counted loops (`Until::Turns`) the device would turn are written out turn by turn in the
+    /// enclosing graph instead (no `CU_GRAPH_COND_TYPE_WHILE`, no `rime_count`).
     flatten_counted: bool,
     /// The single optional 4 KiB mapped/pinned [`DynamicWorkHeader`] slot for this step.
     dynamic_header_slot: Option<usize>,
@@ -584,8 +584,10 @@ impl Step {
         self
     }
 
-    /// Flatten compact statically counted loops (`repeat`) directly into the parent `CUgraph`
-    /// instead of emitting `CU_GRAPH_COND_TYPE_WHILE` + `rime_count` + counter memsets.
+    /// Writes counted loops ([`repeat`](Self::repeat)) out turn by turn in the enclosing graph wherever the device
+    /// would turn them: each turn's launches follow the last's by ordinary (or programmatic) edges, with no
+    /// `CU_GRAPH_COND_TYPE_WHILE` node, `rime_count` launch or counter fill. The graph holds as many launches as
+    /// the replay runs.
     pub fn flatten_counted_loops(mut self) -> Self {
         self.flatten_counted = true;
         self

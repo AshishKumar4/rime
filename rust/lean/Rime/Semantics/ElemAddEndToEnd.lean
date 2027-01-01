@@ -104,16 +104,22 @@ private theorem slice_eq_wordBytes (w : UInt32) : slice w = NV.wordBytes w := by
   have hlen : (NV.wordBytes w).length = 4 := by simp [NV.wordBytes]
   simp [List.extract, hlen]
 
+/-- Two decided conditions both hold exactly when a third does. -/
+private theorem decide_and_eq_decide {p q r : Prop} [Decidable p] [Decidable q] [Decidable r] (h : p ∧ q ↔ r) :
+    (decide p && decide q) = decide r := by
+  by_cases hp : p <;> by_cases hq : q <;> by_cases hr : r <;> simp_all
+
 private theorem coversAt_entry_iff (w : Nat → UInt32) (k t j : Nat) (hj : j < 4) :
     coversAt (entry w k) ⟨.global, 0, 0x102000 + 4 * t + j⟩ = decide (k = t) := by
-  simp only [coversAt, entry, beq_self_eq_true, Bool.true_and]
-  -- Both sides as propositions: the write's four bytes hold byte `4 * t + j` exactly when `k = t`.
-  rw [Bool.eq_iff_iff]
-  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  -- Same space and owner; the write's four bytes hold byte `4 * t + j` exactly when `k = t`.
+  show (decide (0x102000 + 4 * k ≤ 0x102000 + 4 * t + j) && decide (0x102000 + 4 * t + j < 0x102000 + 4 * k + 4)) =
+    decide (k = t)
+  apply decide_and_eq_decide
   constructor
   · intro h
     omega
   · intro h
+    subst h
     exact ⟨by omega, by omega⟩
 
 private theorem list_find?_map_entry (w : Nat → UInt32) (t j : Nat) (hj : j < 4) :
