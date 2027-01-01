@@ -364,7 +364,7 @@ pub fn derive_conv1d_layout(
             while cand >= mult.max(128) {
                 if cand.is_multiple_of(mult)
                     && let Some((smem, ctas, active)) = occ_t(cand)
-                    && (active > best_active || (!backward && active == best_active && cand < best_t))
+                    && (active > best_active || (active == best_active && cand < best_t))
                 {
                     best_t = cand;
                     best_smem = smem;
@@ -377,9 +377,10 @@ pub fn derive_conv1d_layout(
         Some(ConvVecPlan { sums, threads: best_t, smem_bytes: best_smem, resident: best_ctas, active: best_active })
     };
     let target_active = u64::from((facts.resident_threads / 2).max(1));
-    let vec = if can_vec8 {
+    let min_occ_vec = if can_vec8 { 4u32 } else { 2u32 };
+    let vec = if can_vec8 || (backward && !streamed && spec.io_dtype.element_bytes() == 2) {
         let best_wl = fitting(warp_budget)
-            .filter(|&v| v >= 4 && warp_local(v))
+            .filter(|&v| v >= min_occ_vec && warp_local(v))
             .max_by_key(|&v| (best_threads_for_vec(v).map_or(0, |p| p.active).min(target_active), v));
         best_wl
             .or_else(|| fitting(warp_budget).find(|&vec| warp_local(vec)))

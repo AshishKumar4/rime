@@ -194,6 +194,34 @@ pub const fn row_norm_fwd_warp_per_row(spec: RowNormSpec, opts: RowNormPriceOpts
         && matches!(spec.epilogue, RowNormEpilogue::Plain | RowNormEpilogue::StatsOnly)
 }
 
+/// Derives single-register multi-warp CTA occupancy cap bounded by registers, thread share,
+/// per-CTA SMEM reservation, and resident block slots (shared between forward and backward).
+const fn norm_single_reg_min_cta(
+    threads: u32,
+    total_smem_bytes: u32,
+    reg_budget: u32,
+    high_occ: bool,
+    cur_min_cta: u32,
+    facts: NvidiaTargetFacts,
+) -> u32 {
+    let smem_cta = total_smem_bytes.saturating_add(facts.reserved_smem_per_cta);
+    let max_by_smem = if smem_cta > 0 { facts.smem_per_sm / smem_cta } else { 32 };
+    let max_by_regs = facts.block_registers / (threads * reg_budget);
+    let max_by_threads = if high_occ {
+        (facts.resident_threads * 3 / 4) / threads
+    } else {
+        (facts.resident_threads / 2) / threads
+    };
+    let mut target = if max_by_regs < max_by_threads { max_by_regs } else { max_by_threads };
+    if max_by_smem < target {
+        target = max_by_smem;
+    }
+    if facts.resident_blocks < target {
+        target = facts.resident_blocks;
+    }
+    if target > cur_min_cta { target } else { cur_min_cta }
+}
+
 /// Single source of truth for forward row-norm launch geometry, SMEM staging, and single-register
 /// fast-path eligibility shared across pricing (`codegen::cost`), ABI planning, and PTX emission.
 pub const fn derive_row_norm_fwd_plan(
@@ -246,6 +274,23 @@ pub const fn derive_row_norm_fwd_plan(
         plan.launch.stage_smem_bytes = 0;
         plan.launch.total_smem_bytes = plan.launch.reduce_scratch_bytes;
         plan.launch.cache_tier = RowCacheTier::Streaming;
+        if single_reg && plan.launch.threads_per_block >= 128 && plan.launch.threads_per_block <= 512 {
+            let plain_rms = matches!(spec.kind, RowNormKind::RmsNorm)
+                && !opts.has_epilogue_hook
+                && !spec.gate_form.is_gated()
+                && !spec.has_bias
+                && !spec.accurate;
+            let reg_budget = if plain_rms { 48u32 } else { 64u32 };
+            let high_occ = plain_rms || (!opts.has_epilogue_hook && !spec.gate_form.is_gated());
+            plan.launch.min_cta_per_sm = norm_single_reg_min_cta(
+                plan.launch.threads_per_block,
+                plan.launch.total_smem_bytes,
+                reg_budget,
+                high_occ,
+                plan.launch.min_cta_per_sm,
+                facts,
+            );
+        }
     }
     Ok(plan)
 }
@@ -340,13 +385,45 @@ pub const fn derive_row_norm_bwd_plan(
         );
     }
     let single_reg_col_align = norm_single_reg_col_align(spec);
-    Ok(RowNormBwdPlan {
+    let mut plan = RowNormBwdPlan {
         launch,
         wpr_multi_elems,
         warp_per_row,
         single_reg_eligible,
         single_reg_col_align,
-    })
+    };
+    if wpr_multi_elems.is_none()
+        && matches!(spec.kind, RowNormKind::RmsNorm)
+        && !spec.gate_form.is_gated()
+        && !spec.has_bias
+        && plan.launch.threads_per_block >= 128
+        && plan.single_reg_at_cols(spec, spec.row_width_hint)
+        && !(opts.has_cotangent_hook
+            && opts.cotangent_vec_outs != 1
+            && plan.launch.threads_per_block >= 512)
+    {
+        let plain_bwd = !opts.has_cotangent_hook
+            && !spec.has_bias
+            && !spec.accurate
+            && !spec.has_stream_cotangent
+            && matches!(spec.residual, ResidualMode::None);
+        let reg_budget = if opts.has_cotangent_hook {
+            96
+        } else if plain_bwd {
+            48
+        } else {
+            64
+        };
+        plan.launch.min_cta_per_sm = norm_single_reg_min_cta(
+            plan.launch.threads_per_block,
+            plan.launch.total_smem_bytes,
+            reg_budget,
+            plain_bwd,
+            plan.launch.min_cta_per_sm,
+            facts,
+        );
+    }
+    Ok(plan)
 }
 
 impl RowNormPriceOpts {

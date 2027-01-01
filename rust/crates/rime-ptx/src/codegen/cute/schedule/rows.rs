@@ -712,7 +712,14 @@ fn emit_verified_row_program_kernel(
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum VecSlotDest {
+        Packed(usize, ReductionIoDType),
+        RowSum(usize),
+    }
     let mut slot_dts: Vec<ReductionIoDType> = Vec::new();
+    let mut vec_slot_dests: Vec<VecSlotDest> = Vec::new();
+    let mut vec_out_indices: Vec<usize> = Vec::new();
     let mut uses_coff2 = false;
     let mut uses_coff4 = false;
     if can_vec {
@@ -740,7 +747,15 @@ fn emit_verified_row_program_kernel(
             &mut uses_coff4,
         );
 
+        let mut rs_slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
+            if let RowMapOut::RowSums { count, .. } = out {
+                for _ in 0..count {
+                    vec_slot_dests.push(VecSlotDest::RowSum(rs_slot));
+                    rs_slot += 1;
+                }
+                continue;
+            }
             let dt = hook_out_io_dtype(out.dtype()).expect("vectorized row program output");
             let eb = dt.element_bytes();
             if eb == 2 {
@@ -750,7 +765,9 @@ fn emit_verified_row_program_kernel(
             }
             let row_mult = match out {
                 RowMapOut::Row(_) => {
+                    let pack_slot = slot_dts.len();
                     slot_dts.push(dt);
+                    vec_slot_dests.push(VecSlotDest::Packed(pack_slot, dt));
                     eb
                 }
                 RowMapOut::Parted { parts, .. } => {
@@ -758,12 +775,15 @@ fn emit_verified_row_program_kernel(
                         has_parted_gt1 = true;
                     }
                     for _ in 0..parts {
+                        let pack_slot = slot_dts.len();
                         slot_dts.push(dt);
+                        vec_slot_dests.push(VecSlotDest::Packed(pack_slot, dt));
                     }
                     u32::from(parts) * eb
                 }
-                RowMapOut::RowSums { .. } => unreachable!("total_rowsums == 0"),
+                RowMapOut::RowSums { .. } => unreachable!(),
             };
+            vec_out_indices.push(out_idx);
             body.push(format!(
                 "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
             ));
@@ -805,8 +825,15 @@ fn emit_verified_row_program_kernel(
                 &vec_entries,
                 e,
             );
-            for (slot_idx, (&dt, hreg)) in slot_dts.iter().zip(&out_regs).enumerate() {
-                emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
+            for (&dest, hreg) in vec_slot_dests.iter().zip(&out_regs) {
+                match dest {
+                    VecSlotDest::Packed(pack_slot, dt) => {
+                        emit_pack_hook_out_elem(&mut body, pack_slot, dt, e, hreg);
+                    }
+                    VecSlotDest::RowSum(rs_idx) => {
+                        body.push(format!("add.f32 %f_rs{rs_idx}, %f_rs{rs_idx}, {hreg};"));
+                    }
+                }
             }
         }
         let mut cursor = 0usize;
@@ -835,7 +862,7 @@ fn emit_verified_row_program_kernel(
                     }
                     cursor += usize::from(parts);
                 }
-                RowMapOut::RowSums { .. } => unreachable!("total_rowsums == 0"),
+                RowMapOut::RowSums { .. } => {}
             }
         }
         body.push(format!(
@@ -990,7 +1017,7 @@ fn emit_verified_row_program_kernel(
         for k in 0..vec_entries.len() {
             u64_vec.push(format!("%rd_hkvr{k}"));
         }
-        for out_idx in 0..outputs.len() {
+        for &out_idx in &vec_out_indices {
             u64_vec.push(format!("%rd_hkor{out_idx}"));
         }
         let u64_refs: Vec<&str> = u64_vec.iter().map(String::as_str).collect();

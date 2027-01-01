@@ -825,7 +825,13 @@ pub(super) fn emit_tma_4d_load(
 
 /// Replicates row `%r_valid - 1` of a TMA-loaded F32 `G[CHUNK, dk]` tile into rows `%r_valid..CHUNK`
 /// on partial tail chunks (`T % 64 != 0`), preserving `Tail::Last` semantics with zero cost on full chunks.
-pub(super) fn emit_g_tma_tail_fixup(body: &mut Vec<String>, dk: u32, threads: u32, tag: &str) {
+pub(super) fn emit_g_tma_tail_fixup(
+    body: &mut Vec<String>,
+    dk: u32,
+    threads: u32,
+    async_mma: bool,
+    tag: &str,
+) {
     body.push(format!("setp.eq.u32 %p_in, %r_valid, {CHUNK};"));
     body.push(format!("@%p_in bra L_GTAIL_{tag};"));
     body.push("sub.u32 %r_last, %r_valid, 1;".into());
@@ -839,7 +845,9 @@ pub(super) fn emit_g_tma_tail_fixup(body: &mut Vec<String>, dk: u32, threads: u3
         body.push("st.shared.v4.f32 [%r_saddr], {%f_sg0, %f_sg1, %f_sg2, %f_sg3};".into());
         body.push(format!("L_GT_SKIP_{tag}:"));
     });
-    body.push("fence.proxy.async.shared::cta;".into());
+    if async_mma {
+        body.push("fence.proxy.async.shared::cta;".into());
+    }
     body.push("bar.sync 0;".into());
     body.push(format!("L_GTAIL_{tag}:"));
 }
@@ -1535,6 +1543,7 @@ pub(super) const COPY_PRED: [&str; 2] = ["%p_cp_done", "%p_cp_row"];
 /// exponents repeat the last row, so no decay runs past the tail.
 #[derive(Clone, Copy)]
 pub(super) enum Tail {
+    None,
     Zeros(&'static str),
     Last(&'static str),
 }
@@ -1596,7 +1605,7 @@ pub(super) fn emit_copy_rows(
                 body.push(format!("min.u32 %r_lr_src, %r_lr, {last};"));
                 "%r_lr_src"
             }
-            Tail::Zeros(_) => "%r_lr",
+            Tail::None | Tail::Zeros(_) => "%r_lr",
         };
         let src_size = if let Tail::Zeros(valid) = tail {
             body.push(format!("setp.lt.u32 %p_in, %r_lr, {valid};"));
@@ -2848,6 +2857,74 @@ pub(super) fn derive_dq_dh_layout(
             split_tiles = Some((hi_off, lo_off));
         }
     }
+    // Promote dense 16-bit reverse walks beyond 2 stages (up to 4) whenever free SMEM permits
+    // deeper TMA/cp.async pipelining without increasing SM wave count (e.g., 1 CTA/SM underfilled
+    // grids where `B*Hv*(Dv/bv) <= SMs`). Relocate persistent buffers before the contiguous ring so
+    // `StepRing.stage_stride = layout.total_bytes - layout.g_off == stage_span` holds for every stage.
+    if !striped
+        && !is_tf32
+        && !g_in_header
+        && plan.stages == 2
+        && spec.is_none_or(|s| s.requested_chunks == 0)
+    {
+        let stage_end = if staged_s { layout.dh_f32_off } else { layout.s_off };
+        let stage_span = stage_end.saturating_sub(layout.g_off);
+        let persistent_bytes = layout.total_bytes.saturating_sub(stage_end);
+        if stage_span > 0
+            && stage_span == plan.smem_bytes.saturating_sub(layout.total_bytes)
+            && let Some(base_grid) = super::state_grid(
+                facts,
+                plan.threads_per_block,
+                plan.smem_bytes,
+                plan.tmem_columns,
+                blocks,
+                (req.key_dim, bv, 32),
+            )
+        {
+            for cand_stages in (3..=4u32).rev() {
+                let ring_off = layout.g_off.saturating_add(persistent_bytes);
+                let cand_smem = ring_off.saturating_add(stage_span.saturating_mul(cand_stages));
+                if cand_smem <= facts.max_smem_bytes
+                    && let Some(cand_grid) = super::state_grid(
+                        facts,
+                        plan.threads_per_block,
+                        cand_smem,
+                        plan.tmem_columns,
+                        blocks,
+                        (req.key_dim, bv, 32),
+                    )
+                    && cand_grid.waves <= base_grid.waves
+                    && cand_grid.work <= base_grid.work
+                {
+                    if !staged_s {
+                        layout.s_off -= stage_span;
+                    }
+                    layout.dh_f32_off -= stage_span;
+                    layout.dh_16_off -= stage_span;
+                    if let Some((hi, lo)) = split_tiles.as_mut() {
+                        *hi -= stage_span;
+                        *lo -= stage_span;
+                    }
+                    layout.g_off += persistent_bytes;
+                    layout.q_off += persistent_bytes;
+                    layout.k_off += persistent_bytes;
+                    layout.do_off += persistent_bytes;
+                    if staged_w {
+                        layout.w_off += persistent_bytes;
+                    } else {
+                        layout.w_off = layout.s_off;
+                    }
+                    if staged_s {
+                        layout.s_off += persistent_bytes;
+                    }
+                    layout.total_bytes = layout.g_off + stage_span;
+                    plan.stages = cand_stages;
+                    plan.smem_bytes = cand_smem;
+                    break;
+                }
+            }
+        }
+    }
     let v_fastest = ChunkRecurrenceBwdSpec::dq_dh_v_fastest_req(req);
     Ok((layout, DqDhExtra { staged_w, staged_s, split_tiles, g_in_header, v_fastest, striped }))
 }
@@ -2934,7 +3011,7 @@ fn plan_chunk_bwd_dq_dh_internal(
     let DqDhExtra { staged_w, staged_s, split_tiles, g_in_header, v_fastest, striped } = extra;
 
     let spec_key = format!(
-        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_rec_cbwd_dqdh_{}_{}_{}_c{}_dk{}_dv{}_bv{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.io_dtype.tag(),
         if req.delta_rule { "delta" } else { "lin" },
         decay_tag(req.decay),
@@ -2942,6 +3019,7 @@ fn plan_chunk_bwd_dq_dh_internal(
         dk,
         dv,
         bv,
+        if plan.stages > 2 { format!("_s{}", plan.stages) } else { String::new() },
         if striped { "_sk" } else { "" },
         if layout.g_off == 0 { "_nh" } else { "" },
         if !g_in_header && layout.q_off == layout.g_off + 256 { "_cg" } else { "" },
@@ -3352,6 +3430,25 @@ pub fn emit_scaled_query_adjoint(
     // Copies the operands of a chunk (`emit_load_chunk`: its tokens `%r_valid_ld`, fewer than `C` in a tail, and
     // its last): `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
     let sync_ring = !uses_tma && spec.mixed_whole() && plan.stages == 1;
+    let copies = if sync_ring {
+        Copies::Sync
+    } else if !uses_tma {
+        Copies::CpAsync { tensor_cores: core_matrix }
+    } else if matches!(req.decay, DecayKind::PerHead) || terminal_g {
+        Copies::TmaWithScalar { bars: "%r_bars", bar: "%r_fbar" }
+    } else {
+        Copies::Tma { bars: "%r_bars", bar: "%r_fbar" }
+    };
+    // Overlap coalesced `dH_chunks` global stores (`537 MB`) AFTER `emit_shared_ring` releases the
+    // ring slot and issues the next chunk's TMA load whenever `%r_dh16_addr` stays untouched across
+    // `step()` (`staged_w || !req.delta_rule`) and `TmaWithScalar` guarantees `bar.sync 0` before
+    // the next chunk's `carry.publish`.
+    let defer_dh_store = matches!(copies, Copies::TmaWithScalar { .. })
+        && spec.requested_chunks == 0
+        && !forked
+        && !striped_dk
+        && coalesce_tape
+        && (staged_w || !req.delta_rule);
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         reversed(body, step, "%r_load");
         let load_per_head_g = |body: &mut Vec<String>, async_copy: bool| {
@@ -3515,7 +3612,7 @@ pub fn emit_scaled_query_adjoint(
         // leaves the state's gradient as it is, its slice of the tape zero (step 1).
         emit_chunk_span(body, spec, c, "%r_cidx", "%r_valid", "%rd_cidx");
         if uses_tma && by_threads && !terminal_g {
-            emit_g_tma_tail_fixup(body, dk, threads, "CBD");
+            emit_g_tma_tail_fixup(body, dk, threads, async_mma, "CBD");
         }
         if spec.requested_chunks > 0 {
             // A gap in the table has no token span. It only owns a zero slice
@@ -3561,7 +3658,7 @@ pub fn emit_scaled_query_adjoint(
         if !coalesce_tape {
             emit_dhc_c(body);
         }
-        carry.publish(body, spec);
+        carry.publish(body, spec, false);
 
         // The query, key and carry have read their last exponents. A one-stage walk
         // can use those bytes for dO. Each delayed copy reads this chunk's token span.
@@ -3779,10 +3876,12 @@ pub fn emit_scaled_query_adjoint(
                 body.push("fence.proxy.async.shared::cta;".into());
             }
             body.push("bar.sync 0;".into());
-            if coalesce_tape {
-                emit_dhc_c(body);
+            if !defer_dh_store {
+                if coalesce_tape {
+                    emit_dhc_c(body);
+                }
+                carry.store_tape_coalesced(body, spec, "%rd_dhc_c", "%r_dh16_addr", threads, "DH_V4");
             }
-            carry.store_tape_coalesced(body, spec, "%rd_dhc_c", "%r_dh16_addr", threads, "DH_V4");
 
             // The tape already consumed the terminal decay. The readout
             // used Q and K unscaled, so only now can they change in place. A head's decay of a key's write is its row's,
@@ -4056,16 +4155,13 @@ pub fn emit_scaled_query_adjoint(
         body.push(format!("mul.wide.u32 %rd_do_v, %r_voff, {io_eb};"));
         body.push("add.u64 %rd_do_v, %rd_do_v, %rd_do;".into());
     }
-    let copies = if sync_ring {
-        Copies::Sync
-    } else if !uses_tma {
-        Copies::CpAsync { tensor_cores: core_matrix }
-    } else if matches!(req.decay, DecayKind::PerHead) || terminal_g {
-        Copies::TmaWithScalar { bars: "%r_bars", bar: "%r_fbar" }
-    } else {
-        Copies::Tma { bars: "%r_bars", bar: "%r_fbar" }
+    let store_dh = |body: &mut Vec<String>| {
+        if defer_dh_store {
+            emit_dhc_c(body);
+            carry.store_tape_coalesced(body, spec, "%rd_dhc_c", "%r_dh16_addr", threads, "DH_V4");
+        }
     };
-    emit_shared_ring(&mut body, ring, copies, "L_CHUNK_END", &load, &step, &|_| {});
+    emit_shared_ring(&mut body, ring, copies, "L_CHUNK_END", &load, &step, &store_dh);
     body.push("L_CHUNK_END:".into());
 
     // Store final `dH_0[bh, :, v_off..]` to `p_dh0` (a forked call's slots took their gradients as they went).
@@ -5554,11 +5650,12 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // their full widths.
     let mut slice_widths = Vec::new();
     let mut product = |body: &mut Vec<String>, dst: &str, sign: SmemAccumMode, adjoint: bool, columns: u32,
-                   (a, b, spill): (&str, &str, &str)| {
+                   (a, b, spill): (&str, &str, &str), sync_after: bool| {
         let resident = if adjoint && pairs.shared() < columns { c.min(columns) } else { columns };
         let span = product_columns(family, req.dtype, resident);
         for offset in (0..columns).step_by(span as usize) {
             let n = (columns - offset).min(span);
+            let is_last = offset + n >= columns;
             slice_widths.push(n);
             let (a, b, start, b_rows) = if !adjoint {
                 let slice = slice_byte_offset(offset, columns, vq * eb, false, core_matrix, eb);
@@ -5583,14 +5680,18 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             if single && matches!(sign, SmemAccumMode::Sub) {
                 use super::chunk_fwd::{ProductOutput, emit_store_product};
                 let tag = format!("DW_V4_{offset}");
-                let scratch = (io_eb == 2 && n == dk).then_some((a, tag.as_str()));
+                let scratch = (io_eb == 2 && n == dk).then_some((a, tag.as_str(), true));
                 emit_store_product(body, family, (req.dtype, spec.io_dtype), n, offset, dk, token_stride(hv, width), ProductOutput::Negated, scratch);
-                body.push("bar.sync 0;".into());
+                if !is_last || sync_after {
+                    body.push("bar.sync 0;".into());
+                }
             } else {
                 emit_drain_tc_to_smem_f32(
                     body, family, req.dtype, n, dst, 0, offset, columns, (!single).then_some(sign), swizzled_f32,
                 );
-                body.push("bar.sync 0;".into());
+                if !is_last || sync_after {
+                    body.push("bar.sync 0;".into());
+                }
             }
         }
     };
@@ -5639,7 +5740,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             head(&mut body, hv, "%r_h", width, io_eb, &["dw"]);
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
-        product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", ""));
+        product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", ""), true);
         if async_v {
             // The new values replace the value adjoint, which the product has read, while the next one runs.
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
@@ -5653,7 +5754,9 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     } else if !prefetch {
         tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     }
-    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", ""));
+    // When `async_v` runs `arrived` immediately after `dQ`, `arrived` already runs `bar.sync 0`;
+    // when `!prefetch`, `tokens` writes `%r_sb_addr` (`H_c`) so keep the sync before overwriting it.
+    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", ""), !async_v);
     if async_v {
         arrived(&mut body, 0);
     } else if !hoist_v {
@@ -5662,14 +5765,17 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     if striped {
         body.push("@!%p_first_stripe bra L_DS_HELD;".into());
     }
-    product(&mut body, "%r_ds_addr", SmemAccumMode::Add, false, c, (output, values, ""));
+    // `%r_ds_addr` is disjoint from `V_new`, `dH`, and `%r_dk_addr`, and `dK` runs `bar.sync 0`
+    // before `L_VLOOP_END`, so `dS` needs no trailing barrier when `dH` does not overwrite `output`.
+    let ds_sync_after = !prefetch && pairs.shared() < dk;
+    product(&mut body, "%r_ds_addr", SmemAccumMode::Add, false, c, (output, values, ""), ds_sync_after);
     if striped {
         body.push("L_DS_HELD:".into());
     }
     // A retired stage holds dH's later tiles: `sb_off` (`H_c`, retired after `dQ`) when prefetching so
     // `do_off` remains invariant across stripes, or `output` (`sa_off`) when staging sequentially.
     let spill = if prefetch { "%r_sb_addr" } else { output };
-    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", spill));
+    product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", spill), true);
     body.push(format!("add.u32 %r_voff, %r_voff, {vq};"));
     body.push("bra L_VLOOP;".into());
     body.push("L_VLOOP_END:".into());
@@ -5874,6 +5980,8 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         }
         // Tensor-core `dQ[64, dk] += dS[64, 64] @ K_c[64, dk]` (`b_mn = true`!)
         // and `dK[64, dk] += dS^T[64, 64] @ Q_c[64, dk]` (`a_mn = true, b_mn = true`!).
+        // `%r_dq_addr` and `%r_dk_addr` are disjoint and all MMA inputs are read-only, so one
+        // barrier after the entire loop suffices.
         let mut d_o = 0u32;
         while d_o < dk {
             let nt = product_columns(family, req.dtype, dk - d_o);
@@ -5881,12 +5989,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             let kq_sl = slice_byte_offset(d_o, c, dk * eb, true, core_matrix, eb);
             emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, false, "%r_sb_addr", kq_sl, c, dk * eb, true, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dq_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
-            body.push("bar.sync 0;".into());
             emit_rec_bwd_tc_mma_ss(&mut body, (family, core_matrix), SLICE, req.dtype, req.accurate, nt, c, "%r_ds_addr", 0, c, c * eb, true, "%r_sa_addr", kq_sl, c, dk * eb, true, false, false);
             emit_drain_tc_to_smem_f32(&mut body, family, req.dtype, nt, "%r_dk_addr", 0, d_o, dk, Some(SmemAccumMode::Add), swizzled_f32);
-            body.push("bar.sync 0;".into());
             d_o += nt;
         }
+        body.push("bar.sync 0;".into());
     }
 
     if decays && !spec.step_decay {
