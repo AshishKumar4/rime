@@ -1000,17 +1000,17 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
 
     let wy_fwd = cfg.delta_rule.then(|| alloc_wy_forward_views(&mut views, cfg.io_dtype, c64, dk, dv, stage_space, true));
     let wy_bwd = cfg.delta_rule.then(|| {
-        let mut f_cd = |d, n| views.add(ScalarDType::F32, vec![c64, d], &["c", n], stage_space, false);
-        let mut i_cd = |d, n| views.add(cfg.io_dtype, vec![c64, d], &["c", n], stage_space, false);
-        let mut f_cc = || views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false);
-        let da_dec_s = views.add(cfg.io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false);
+        let mut add = |dt, r, c, nr, nc| views.add(dt, vec![r, c], &[nr, nc], stage_space, false);
+        let (f, i) = (ScalarDType::F32, cfg.io_dtype);
         (
-            f_cd(dk, "dk"), i_cd(dk, "dk"), // dw_pos_s, dw_cast_s
-            f_cd(dk, "dk"), i_cd(dk, "dk"), // dkg_s, dkg_cast_s
-            f_cd(dv, "dv"), i_cd(dv, "dv"), // dvb_s, dvb_cast_s
-            f_cc(), f_cc(), f_cc(), da_dec_s, // da1_s, da2_s, da_sum_s, da_dec_s
-            f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"),
-            views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false), // dh_wy_s
+            add(f, c64, dk, "c", "dk"), add(i, c64, dk, "c", "dk"), // dw_pos_s, dw_cast_s
+            add(f, c64, dk, "c", "dk"), add(i, c64, dk, "c", "dk"), // dkg_s, dkg_cast_s
+            add(f, c64, dv, "c", "dv"), add(i, c64, dv, "c", "dv"), // dvb_s, dvb_cast_s
+            add(f, c64, c64, "c", "c2"), add(f, c64, c64, "c", "c2"),
+            add(f, c64, c64, "c", "c2"), add(i, c64, c64, "c", "c2"), // da1..da_dec
+            add(f, c64, dk, "c", "dk"), add(f, c64, dk, "c", "dk"), add(f, c64, dk, "c", "dk"),
+            add(f, c64, dk, "c", "dk"), add(f, c64, dk, "c", "dk"), add(f, c64, dk, "c", "dk"),
+            add(f, dk, dv, "dk", "dv"), // dh_wy_s
         )
     });
     let ssd_v_scaled_s = (!cfg.delta_rule && cfg.has_beta)
