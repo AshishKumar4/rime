@@ -158,8 +158,8 @@ impl DynamicWorkHeader {
         };
         put_u32(self.version);
         put_u32(self.flags);
-        out[cursor..cursor + 8].copy_from_slice(&self.step_seq.to_le_bytes());
-        cursor += 8;
+        put_u32(self.step_seq as u32);
+        put_u32((self.step_seq >> 32) as u32);
         put_u32(self.active_rows);
         put_u32(self.num_tiles_x);
         put_u32(self.num_tiles_y);
