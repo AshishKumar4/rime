@@ -324,6 +324,10 @@ pub(super) struct Product {
     /// `LoopStart` via `pre_zero_loops`).
     pub(super) wgmma_in_place_accum: bool,
     pub(super) defer_wait: bool,
+    /// Optional single-WG restriction inside a multi-WG role (`TileOpAttachment::SubWg`).
+    pub(super) sub_wg: Option<u8>,
+    /// True when a multi-WG role (`groups > 1`) partitions `N` across WGs (`m == 64`).
+    n_split_across_groups: bool,
 }
 
 /// Typed direct-operand read/write check for a [`ScheduleOp`].
@@ -343,6 +347,9 @@ pub(super) fn op_touches_view(op: &ScheduleOp, vid: BufferId) -> (bool, bool) {
 
 /// Typed read/write check for auxiliary views referenced by a [`TileOpAttachment`].
 pub(super) fn attachment_touches(att: &TileOpAttachment, vid: BufferId) -> (bool, bool) {
+    let Some(att) = att.unwrap_sub_wg() else {
+        return (false, false);
+    };
     match att {
         TileOpAttachment::Reduce(kind) => {
             let (mut r, mut w) = (false, false);
@@ -377,7 +384,7 @@ pub(super) fn product_attachment_flags(
     attachments: &BTreeMap<usize, TileOpAttachment>,
     op_idx: usize,
 ) -> (bool, bool, bool, bool) {
-    match attachments.get(&op_idx) {
+    match attachments.get(&op_idx).and_then(TileOpAttachment::unwrap_sub_wg) {
         Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
             (*transpose_lhs, *transpose_rhs, false, false)
         }
@@ -470,6 +477,8 @@ impl Products {
             n: u32,
             a_is_reg: bool,
             acc_reg_id: Option<BufferId>,
+            sub_wg: Option<u8>,
+            n_split_across_groups: bool,
             a_tmem_cols: Option<Vec<u32>>,
             tmem_dst: Option<u32>,
             accumulate_after_first: bool,
@@ -543,6 +552,8 @@ impl Products {
             let mut tmem_dst = None;
             let mut a_tmem_cols: Option<Vec<u32>> = None;
             let mut acc_reg_id = None;
+            let sub_wg = attachments.get(&idx).and_then(TileOpAttachment::sub_wg);
+            let mut n_split_across_groups = false;
 
             let atom = if target == TargetSm::Sm90a
                 && cta_group == 1
@@ -552,15 +563,18 @@ impl Products {
                 && ctx.span.start.is_multiple_of(128)
                 && ctx.span.threads.is_multiple_of(128)
             {
-                let width = (1..=(n / 8).min(256 / 8))
+                let groups = if sub_wg.is_some() { 1 } else { ctx.span.threads / 128 };
+                n_split_across_groups = groups > 1 && m == 64 && n.is_multiple_of(groups * 8);
+                let eff_n = if n_split_across_groups { n / groups } else { n };
+                let width = (1..=(eff_n / 8).min(256 / 8))
                     .rev()
                     .map(|v| v * 8)
-                    .find(|&w| n.is_multiple_of(w))
+                    .find(|&w| eff_n.is_multiple_of(w))
                     .unwrap();
                 if out.space == MemorySpace::Reg {
                     acc_reg_id = Some(acc);
                     let entry = result.reg_f32_banks.entry(acc).or_insert(0);
-                    *entry = (*entry).max(n / 2);
+                    *entry = (*entry).max(eff_n / 2);
                 }
                 if a_is_reg {
                     let entry = result.reg_b32_banks.entry(lhs).or_insert(0);
@@ -671,6 +685,8 @@ impl Products {
                 n,
                 a_is_reg,
                 acc_reg_id,
+                sub_wg,
+                n_split_across_groups,
                 a_tmem_cols,
                 tmem_dst,
                 accumulate_after_first: acc_after_first,
@@ -723,6 +739,11 @@ impl Products {
                                         let le = loop_end_of.get(&ls).copied().unwrap_or(schedule.ops.len());
                                         (ls + 1..le).all(|j| {
                                             j == c.idx
+                                                || (c.sub_wg.is_some()
+                                                    && attachments
+                                                        .get(&j)
+                                                        .and_then(TileOpAttachment::sub_wg)
+                                                        .is_some_and(|w| Some(w) != c.sub_wg))
                                                 || (!op_touches_view(&schedule.ops[j], acc).1
                                                     && !attachments
                                                         .get(&j)
@@ -730,7 +751,15 @@ impl Products {
                                         })
                                     } =>
                             {
-                                result.pre_zero_loops.entry(ls).or_default().push(c.idx);
+                                let pz = result.pre_zero_loops.entry(ls).or_default();
+                                let already_zeroed = c.acc_reg_id.is_some_and(|acc_id| {
+                                    pz.iter().any(|&prev_idx| {
+                                        matches!(schedule.ops[prev_idx], ScheduleOp::Product { acc: pa, .. } if pa == acc_id)
+                                    })
+                                });
+                                if !already_zeroed {
+                                    pz.push(c.idx);
+                                }
                                 (Some(depth), None, true)
                             }
                             _ => (None, Some(depth), false),
@@ -760,6 +789,8 @@ impl Products {
                     store_accum_depth,
                     wgmma_in_place_accum,
                     defer_wait: c.defer_wait,
+                    sub_wg: c.sub_wg,
+                    n_split_across_groups: c.n_split_across_groups,
                 },
             );
         }
@@ -1669,7 +1700,10 @@ impl Product {
     pub(super) fn emit_pre_loop_zero(&self, body: &mut Vec<String>) {
         if matches!(self.atom.kind, MmaAtomKind::Wgmma) {
             let (bank, total_regs) = match self.acc_reg_bank {
-                Some(ref rb) => (rb.clone(), self.n / 2),
+                Some(ref rb) => (
+                    rb.clone(),
+                    if self.n_split_across_groups { self.atom.n / 2 } else { self.n / 2 },
+                ),
                 None => (format!("%f_wg{}_", self.atom.n), wgmma_accum_regs(self.atom)),
             };
             for reg in 0..total_regs {
@@ -1916,6 +1950,119 @@ impl Product {
         }
 
         let keep_in_regs = self.acc_reg_bank.is_some();
+        let groups = ctx.span.threads / self.atom.threads();
+        let emit_wgmma_kloop = |body: &mut Vec<String>,
+                                row: u32,
+                                b_col: u32,
+                                bank: &str,
+                                acc_off: u32| {
+            emit_wgmma_fence(body);
+            if let Some(ref a_reg_bank) = self.a_reg_bank {
+                let b_offs: Vec<(u32, u32)> = (0..self.k)
+                    .step_by(self.atom.k as usize)
+                    .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
+                    .collect();
+                emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
+                    let scale_d = i != 0 || self.wgmma_in_place_accum;
+                    let r0 = format!("{a_reg_bank}{}", i * 4);
+                    let r1 = format!("{a_reg_bank}{}", i * 4 + 1);
+                    let r2 = format!("{a_reg_bank}{}", i * 4 + 2);
+                    let r3 = format!("{a_reg_bank}{}", i * 4 + 3);
+                    emit_wgmma_atom(
+                        body,
+                        self.atom,
+                        self.dtype,
+                        WgmmaA::Regs([&r0, &r1, &r2, &r3]),
+                        b,
+                        bank,
+                        acc_off,
+                        scale_d,
+                        false,
+                        bm,
+                    );
+                });
+            } else {
+                let a_mat = self.a_smem.expect("SS WGMMA requires SMEM A");
+                let offs: Vec<(u32, u32)> = (0..self.k)
+                    .step_by(self.atom.k as usize)
+                    .map(|k| (a_base + a_mat.offset(am, row, k), b_base + self.b.offset(bm, b_col, k)))
+                    .collect();
+                emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
+                    let scale_d = i != 0 || self.wgmma_in_place_accum;
+                    emit_wgmma_atom(
+                        body,
+                        self.atom,
+                        self.dtype,
+                        WgmmaA::SmemDesc(a),
+                        b,
+                        bank,
+                        acc_off,
+                        scale_d,
+                        am,
+                        bm,
+                    );
+                });
+            }
+            emit_wgmma_commit(body);
+        };
+
+        if let Some(wg) = self.sub_wg {
+            let bank = self
+                .acc_reg_bank
+                .clone()
+                .unwrap_or_else(|| format!("%f_wg{}_", self.atom.n));
+            emit_role_local_tid(body, ctx.span, "%r_i");
+            body.push("shr.u32 %r_wg, %r_i, 7;".into());
+            body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg};"));
+            body.push(format!("@%p_done bra L_WG_SUB_{op_idx};"));
+            for column in (0..self.n).step_by(self.atom.n as usize) {
+                let acc_off = if keep_in_regs { column / 2 } else { 0 };
+                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, acc_off);
+                if !self.defer_wait {
+                    emit_wgmma_wait(body, 0);
+                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::Emit)?;
+                }
+            }
+            body.push(format!("L_WG_SUB_{op_idx}:"));
+            return Ok(());
+        }
+
+        if self.n_split_across_groups && keep_in_regs {
+            let n_per_wg = self.n / groups;
+            let bank = self.acc_reg_bank.as_deref().expect("keep_in_regs");
+            emit_role_local_tid(body, ctx.span, "%r_i");
+            body.push("shr.u32 %r_wg, %r_i, 7;".into());
+            for wg_g in 0..groups {
+                body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg_g};"));
+                body.push(format!("@%p_done bra L_WGN_DONE_{op_idx}_{wg_g};"));
+                for sub_col in (0..n_per_wg).step_by(self.atom.n as usize) {
+                    let b_col = (wg_g * n_per_wg + sub_col) / b_col_div;
+                    emit_wgmma_kloop(body, 0, b_col, bank, sub_col / 2);
+                    if !self.defer_wait {
+                        emit_wgmma_wait(body, 0);
+                        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                            .map_err(ScheduleLowerError::Emit)?;
+                    }
+                }
+                body.push(format!("L_WGN_DONE_{op_idx}_{wg_g}:"));
+            }
+            return Ok(());
+        }
+
+        if self.a_reg_bank.is_some() && keep_in_regs && self.m == groups * self.atom.m {
+            let bank = self.acc_reg_bank.as_deref().expect("keep_in_regs");
+            for column in (0..self.n).step_by(self.atom.n as usize) {
+                emit_wgmma_kloop(body, 0, column / b_col_div, bank, column / 2);
+                if !self.defer_wait {
+                    emit_wgmma_wait(body, 0);
+                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::Emit)?;
+                }
+            }
+            return Ok(());
+        }
+
         for column in (0..self.n).step_by(self.atom.n as usize) {
             let tag = format!("{op_idx}_{column}");
             let b_col = column / b_col_div;
@@ -1929,61 +2076,13 @@ impl Product {
             if !in_fused_loop && !keep_in_regs {
                 emit_wgmma_lane_coords(body);
             }
-            let groups = ctx.span.threads / self.atom.threads();
             for tile in 0..self.m / self.atom.m {
                 let row = tile * self.atom.m;
                 if groups != 1 {
                     body.push(format!("setp.ne.u32 %p_done, %r_wg, {};", tile % groups));
                     body.push(format!("@%p_done bra L_WG_DONE_{tag}_{tile};"));
                 }
-                emit_wgmma_fence(body);
-                if let Some(ref a_reg_bank) = self.a_reg_bank {
-                    let b_offs: Vec<(u32, u32)> = (0..self.k)
-                        .step_by(self.atom.k as usize)
-                        .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
-                        .collect();
-                    emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
-                        let scale_d = i != 0 || self.wgmma_in_place_accum;
-                        let r0 = format!("{a_reg_bank}{}", i * 4);
-                        let r1 = format!("{a_reg_bank}{}", i * 4 + 1);
-                        let r2 = format!("{a_reg_bank}{}", i * 4 + 2);
-                        let r3 = format!("{a_reg_bank}{}", i * 4 + 3);
-                        emit_wgmma_atom(
-                            body,
-                            self.atom,
-                            self.dtype,
-                            WgmmaA::Regs([&r0, &r1, &r2, &r3]),
-                            b,
-                            &bank,
-                            acc_off,
-                            scale_d,
-                            false,
-                            bm,
-                        );
-                    });
-                } else {
-                    let a_mat = self.a_smem.expect("SS WGMMA requires SMEM A");
-                    let offs: Vec<(u32, u32)> = (0..self.k)
-                        .step_by(self.atom.k as usize)
-                        .map(|k| (a_base + a_mat.offset(am, row, k), b_base + self.b.offset(bm, b_col, k)))
-                        .collect();
-                    emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
-                        let scale_d = i != 0 || self.wgmma_in_place_accum;
-                        emit_wgmma_atom(
-                            body,
-                            self.atom,
-                            self.dtype,
-                            WgmmaA::SmemDesc(a),
-                            b,
-                            &bank,
-                            acc_off,
-                            scale_d,
-                            am,
-                            bm,
-                        );
-                    });
-                }
-                emit_wgmma_commit(body);
+                emit_wgmma_kloop(body, row, b_col, &bank, acc_off);
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)

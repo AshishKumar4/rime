@@ -1104,12 +1104,14 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
         std::collections::BTreeSet::new();
     for (&op_idx, att) in attachments {
         if matches!(
-            att,
-            crate::tile_graph::TileOpAttachment::Drain(crate::tile_graph::DrainMode::ReduceAdd)
-                | crate::tile_graph::TileOpAttachment::TmaTransfer {
-                    drain: crate::tile_graph::DrainMode::ReduceAdd,
-                    ..
-                }
+            att.unwrap_sub_wg(),
+            Some(
+                crate::tile_graph::TileOpAttachment::Drain(crate::tile_graph::DrainMode::ReduceAdd)
+                    | crate::tile_graph::TileOpAttachment::TmaTransfer {
+                        drain: crate::tile_graph::DrainMode::ReduceAdd,
+                        ..
+                    }
+            )
         ) && let Some(op) = schedule.ops.get(op_idx)
         {
             match *op {
@@ -1377,7 +1379,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
             }
             ScheduleOp::BarrierArrive { barrier, slot, .. } => {
                 if matches!(
-                    attachments.get(&op_idx),
+                    attachments.get(&op_idx).and_then(|a| a.unwrap_sub_wg()),
                     Some(crate::tile_graph::TileOpAttachment::TcgenCommit { .. })
                 ) {
                     plan.tcgen_commit_barriers.insert(*barrier);
@@ -1509,7 +1511,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
-                let explicit_tmem = match attachments.get(&op_idx) {
+                let explicit_tmem = match attachments.get(&op_idx).and_then(|a| a.unwrap_sub_wg()) {
                     Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src: es, dst: ed, .. }) => (*es, *ed),
                     Some(crate::tile_graph::TileOpAttachment::AttentionCopy { kind, tmem_slice }) => match kind {
                         crate::tile_graph::AttentionCopyKind::SmemB128ToTmem => (None, *tmem_slice),
@@ -1521,7 +1523,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     },
                     _ => (None, None),
                 };
-                let dq_panel1_dst = match attachments.get(&op_idx) {
+                let dq_panel1_dst = match attachments.get(&op_idx).and_then(|a| a.unwrap_sub_wg()) {
                     Some(crate::tile_graph::TileOpAttachment::AttentionCopy {
                         kind: crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { panel1_dst },
                         ..
@@ -1789,7 +1791,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 if acc_root == canonical_root(*rhs) {
                     return Err(ScheduleContractError::AliasConflict { op: "Product", output: *acc, input: *rhs });
                 }
-                let explicit_tmem = match attachments.get(&op_idx) {
+                let explicit_tmem = match attachments.get(&op_idx).and_then(|a| a.unwrap_sub_wg()) {
                     Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src, dst, .. }) => (*src, *dst),
                     _ => (None, None),
                 };
@@ -1800,7 +1802,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 check_readable(&initialized, &consumer_active, rv, "Product rhs")?;
                 hb.check_read(&consumer_active, rv, role, epoch)?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
-                let (tl, tr) = match attachments.get(&op_idx) {
+                let (tl, tr) = match attachments.get(&op_idx).and_then(|a| a.unwrap_sub_wg()) {
                     Some(
                         crate::tile_graph::TileOpAttachment::Product {
                             transpose_lhs,
@@ -1968,7 +1970,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         op: "Reduce", detail: format!("axis {axis} out of range for rank {}", sv.shape.len()),
                     });
                 }
-                let red_att = match attachments.get(&op_idx) {
+                let red_att = match attachments.get(&op_idx).and_then(|a| a.unwrap_sub_wg()) {
                     Some(crate::tile_graph::TileOpAttachment::Reduce(k)) => Some(*k),
                     _ => None,
                 };

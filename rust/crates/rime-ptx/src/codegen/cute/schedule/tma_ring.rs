@@ -577,7 +577,7 @@ impl TmaSchedulePlan {
                     | ScheduleOp::AsyncCopy { ring: Some(ring), slot, .. } => {
                         let inherits_attn_copy = matches!(op, ScheduleOp::AsyncCopy { .. })
                             && matches!(
-                                prog.op_attachments.get(&op_idx),
+                                prog.op_attachment(op_idx),
                                 Some(TileOpAttachment::AttentionCopy { .. })
                             );
                         endpoints.entry(*ring).or_default().push(RingEndpoint {
@@ -1042,7 +1042,7 @@ pub(super) fn ring_is_tma(plan: &TmaSchedulePlan, ring: u32) -> bool {
 
 /// Resolves the `RingCycle` loop depth attached to `op_idx` (from `RingCycle` or `TmaTransfer`).
 pub(super) fn op_ring_cycle_depth(prog: &TiledProgram, op_idx: usize) -> Option<u8> {
-    match prog.op_attachments.get(&op_idx) {
+    match prog.op_attachment(op_idx) {
         Some(TileOpAttachment::RingCycle { loop_depth }) => Some(*loop_depth),
         Some(TileOpAttachment::TmaTransfer { ring_cycle_depth, .. }) => *ring_cycle_depth,
         _ => None,

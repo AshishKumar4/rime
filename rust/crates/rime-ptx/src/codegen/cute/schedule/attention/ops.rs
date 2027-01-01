@@ -5,7 +5,8 @@
 //! every control-flow edge, barrier, ring cursor, SMEM offset, and TMEM column comes directly from
 //! the verified `TiledProgram` walked by `lower_tiled_schedule`.
 
-use rime_schedule::ir::{RoleKind, Scope};
+use rime_cute::CopyAtom;
+use rime_schedule::ir::{BufferId, RoleKind, ScalarDType, Scope, TensorView};
 use rime_schedule::tile_graph::{
     AttentionCopyKind, AttentionStatsKind, LoopDomain, LoopWalkOrder, ReduceKind,
 };
@@ -215,7 +216,7 @@ pub(crate) fn emit_128_dsdq_role_setup(body: &mut Vec<String>) {
     ]);
 }
 
-/// Emits per-role base pointer loads for the 32t stats stager role (`Warp 15`).
+/// Emits per-role base pointer loads for the 32t stats stager role.
 pub(crate) fn emit_128_stats_role_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
     body.extend([
         "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
@@ -228,6 +229,79 @@ pub(crate) fn emit_128_stats_role_setup(body: &mut Vec<String>, spec: &Attention
             "ld.param.u64 %rd_lse_tail, [ptr_lse_tail];".into(),
             "cvta.to.global.u64 %rd_lse_tail, %rd_lse_tail;".into(),
         ]);
+    }
+}
+
+/// Emits per-role constant & WGMMA fragment coordinate setup for Hopper FA3 consumer roles
+/// (`D ∈ {64, 128, 256}`, 256 threads = WG0 + WG1).
+pub(crate) fn emit_hopper_fa3_role_setup(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    span_start: u32,
+    has_sub_wg: bool,
+) {
+    if span_start == 0 {
+        body.push("shr.u32 %r_wg_idx, %r_tid, 7;".into());
+    } else {
+        body.extend([
+            format!("sub.u32 %r_step_a, %r_tid, {span_start};"),
+            "shr.u32 %r_wg_idx, %r_step_a, 7;".into(),
+        ]);
+    }
+    body.extend([
+        "and.b32 %r_h_wrow, %r_warp, 3;".into(),
+        "shr.u32 %r_group, %r_lane, 2;".into(),
+        "and.b32 %r_col_lane, %r_lane, 3;".into(),
+        "mad.lo.u32 %r_local_k, %r_h_wrow, 16, %r_group;".into(),
+        if !has_sub_wg && spec.block_kv == 128 {
+            "mad.lo.u32 %r_kv_wg_base, %r_wg_idx, 64, %r_kv_base;".into()
+        } else {
+            "mov.u32 %r_kv_wg_base, %r_kv_base;".into()
+        },
+        "add.u32 %r_kv_tok0, %r_kv_wg_base, %r_local_k;".into(),
+        "add.u32 %r_kv_tok1, %r_kv_tok0, 8;".into(),
+        if !has_sub_wg && spec.block_q == 128 {
+            "mad.lo.u32 %r_local_q, %r_wg_idx, 64, %r_local_k;".into()
+        } else {
+            "mov.u32 %r_local_q, %r_local_k;".into()
+        },
+        "ld.param.f32 %f_scale, [scale_log2e];".into(),
+        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
+        // `stmatrix.m8n8.x4.trans` B128 lane offset `%r_stm_base` for `[block_q, 64_k]`.
+        "shr.u32 %r_stm_q, %r_lane, 4;".into(),
+        "shl.b32 %r_stm_q, %r_stm_q, 3;".into(),
+        "and.b32 %r_step_a, %r_lane, 7;".into(),
+        "or.b32 %r_stm_q, %r_stm_q, %r_step_a;".into(),
+        "shr.u32 %r_stm_k, %r_lane, 3;".into(),
+        "and.b32 %r_stm_k, %r_stm_k, 1;".into(),
+        "shl.b32 %r_stm_k, %r_stm_k, 4;".into(),
+        "shl.b32 %r_step_a, %r_h_wrow, 5;".into(),
+        "or.b32 %r_stm_k, %r_stm_k, %r_step_a;".into(),
+        "and.b32 %r_step_a, %r_stm_q, 7;".into(),
+        "shl.b32 %r_step_a, %r_step_a, 4;".into(),
+        "xor.b32 %r_stm_k, %r_stm_k, %r_step_a;".into(),
+        "shl.b32 %r_stm_base, %r_stm_q, 7;".into(),
+        "add.u32 %r_stm_base, %r_stm_base, %r_stm_k;".into(),
+        "shl.b32 %r_q_col_off, %r_col_lane, 3;".into(),
+    ]);
+    if has_sub_wg {
+        // Bank-conflict-free FP32 `p_f32_buf[64, 64]` XOR lane offset.
+        body.extend([
+            "shl.b32 %r_pf_rel, %r_local_k, 8;".into(),
+            "and.b32 %r_step_a, %r_local_k, 7;".into(),
+            "shl.b32 %r_step_a, %r_step_a, 5;".into(),
+            "shl.b32 %r_step_b, %r_col_lane, 3;".into(),
+            "or.b32 %r_step_a, %r_step_a, %r_step_b;".into(),
+            "or.b32 %r_pf_rel, %r_pf_rel, %r_step_a;".into(),
+        ]);
+    }
+    if spec.surface.output_only {
+        body.push("setp.le.u32 %p_kv_le1, %r_seq_kv, 1;".into());
+        if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask()
+            && window_size >= 2
+        {
+            body.push(format!("add.u32 %r_sg_cut, %r_seq_kv, {};", window_size - 1));
+        }
     }
 }
 
@@ -571,6 +645,7 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_tma_reduce_panel(
     op_idx: usize,
     param_name: &str,
     row_offset: u32,
+    col_offset: Option<u32>,
     vp: &TmaViewPlan,
     smem_src_off: u32,
     defer_wait: bool,
@@ -586,6 +661,10 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_tma_reduce_panel(
     };
     emit_elected_tma_issue(body, "%p_tma", &done, single_warp, |b| {
         emit_tma_desc(b, "%rd_tma_tmp", param_name);
+        let col_reg = col_offset.map(|c| {
+            b.push(format!("mov.u32 %r_dq_col_off, {c};"));
+            "%r_dq_col_off"
+        });
         emit_tma_tile_atoms_offset(
             b,
             MmaDType::Tf32,
@@ -594,8 +673,8 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_tma_reduce_panel(
             (vp.outer_rows, vp.outer_rows, vp.outer_rows),
             "%r_tma_dst",
             "%rd_tma_tmp",
-            None,
-            &format!("P{op_idx}"),
+            col_reg,
+            "%r_tma_col",
             surface::tile_rows(spec, row_reg, "%r_bid_bh", "%r_q_head"),
             TmaCopy::ReduceAdd,
         );
@@ -615,6 +694,9 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_copy(
     kind: AttentionCopyKind,
     op_idx: usize,
     role_ctx: RoleCtx,
+    sub_wg: Option<u8>,
+    src_v: &TensorView,
+    dst_v: &TensorView,
     src_smem_off: Option<u32>,
     dst_smem_off: Option<u32>,
     dst_ring: Option<RingBinding>,
@@ -742,8 +824,9 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_copy(
                 AttentionStatsKind::LseTail => "%rd_lse_tail",
                 AttentionStatsKind::Delta => "%rd_drow_base",
             };
+            let chunks = spec.block_q / 32;
             let static_off = dst_ring.map_or(dst_smem_off.unwrap_or(0), |rb| rb.static_off);
-            for chunk in 0..4u32 {
+            for chunk in 0..chunks {
                 body.push("add.u32 %r_q_tok, %r_q, %r_lane;".into());
                 if chunk > 0 {
                     body.push(format!("add.u32 %r_q_tok, %r_q_tok, {};", chunk * 32));
@@ -760,7 +843,7 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_copy(
                     format!("L_ST_{op_idx}_SK_{chunk}:"),
                 ]);
             }
-            for chunk in 0..4u32 {
+            for chunk in 0..chunks {
                 if st_kind == AttentionStatsKind::Lse {
                     emit_normalize_lse(body, &format!("%f_st_v{chunk}"), "%p_m2");
                 }
@@ -779,7 +862,7 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_copy(
                 body.push(format!("add.u32 %r_st_addr, %r_smem, {static_off};"));
             }
             body.push("add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into());
-            for chunk in 0..4u32 {
+            for chunk in 0..chunks {
                 body.push(format!("st.shared.f32 [%r_st_addr + {}], %f_st_v{chunk};", chunk * 128));
             }
             Ok(())
@@ -889,22 +972,209 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_copy(
             body.push(format!("{skip_wg1}:"));
             Ok(())
         }
-        AttentionCopyKind::RegToSmemStMatrixTrans | AttentionCopyKind::RegToSmemB128Dq => {
-            Err(ScheduleLowerError::UnsupportedFeature(format!(
-                "op {op_idx}: Hopper {kind:?} fragment lowering arrives in Step 4"
-            )))
+        AttentionCopyKind::RegToSmemStMatrixTrans => {
+            let block_q = spec.block_q;
+            let src_bank = format!("%r_rv{}_", src_v.id);
+            let static_off = dst_ring.map_or(dst_smem_off.unwrap_or(0), |rb| rb.static_off);
+            if let Some(rb) = dst_ring
+                && rb.dyn_cycle.is_some()
+            {
+                emit_ring_stage_offset(body, rb, "%r_rstage");
+                body.extend([
+                    format!("add.u32 %r_ds_addr, %r_rstage, {static_off};"),
+                    "add.u32 %r_ds_addr, %r_ds_addr, %r_smem;".into(),
+                ]);
+            } else {
+                body.push(format!("add.u32 %r_ds_addr, %r_smem, {static_off};"));
+            }
+            if role_ctx.span.threads == 256 && sub_wg.is_none() {
+                body.push(format!("mad.lo.u32 %r_ds_addr, %r_wg_idx, {}, %r_ds_addr;", block_q * 128));
+            }
+            for qb in 0..(block_q / 16) {
+                let d0 = qb * 4;
+                let (s0, s1, s2, s3) = (
+                    format!("{src_bank}{d0}"),
+                    format!("{src_bank}{}", d0 + 1),
+                    format!("{src_bank}{}", d0 + 2),
+                    format!("{src_bank}{}", d0 + 3),
+                );
+                if qb == 0 {
+                    body.push("add.u32 %r_p_off, %r_ds_addr, %r_stm_base;".into());
+                } else {
+                    body.extend([
+                        format!("add.u32 %r_p_off, %r_stm_base, {};", qb * 2048),
+                        "add.u32 %r_p_off, %r_ds_addr, %r_p_off;".into(),
+                    ]);
+                }
+                cute::emit_stmatrix(
+                    body,
+                    CopyAtom::StMatrix { matrices: 4, transpose: true },
+                    "%r_p_off",
+                    &[&s0, &s1, &s2, &s3],
+                );
+            }
+            Ok(())
+        }
+        AttentionCopyKind::RegToSmemB128Dq => {
+            let dst_off = dst_smem_off.ok_or_else(|| {
+                ScheduleLowerError::Emit("RegToSmemB128Dq requires SMEM dst offset".into())
+            })?;
+            let src_bank = format!("%f_rv{}_", src_v.id);
+            let dst_rows = dst_v.shape[0] as u32;
+            let dst_cols = dst_v.shape[1] as u32;
+            body.extend([
+                "fence.proxy.async.shared::cta;".into(),
+                format!("add.u32 %r_dq_addr, %r_smem, {dst_off};"),
+            ]);
+            if sub_wg.is_some() {
+                tc::emit_hopper_b128_dq_stage_slice(
+                    body, &src_bank, "%r_dq_addr", dst_rows, 0, dst_cols, 0, false, false,
+                );
+            } else if dst_rows == 64 && dst_cols == 128 && role_ctx.span.threads == 256 {
+                let l_wg2 = format!("L_HDQ_WG2_{op_idx}");
+                let l_done = format!("L_HDQ_DONE_{op_idx}");
+                body.extend([
+                    "setp.eq.u32 %p_done, %r_wg_idx, 0;".into(),
+                    format!("@!%p_done bra {l_wg2};"),
+                ]);
+                tc::emit_hopper_b128_dq_stage_slice(
+                    body, &src_bank, "%r_dq_addr", 64, 0, 64, 0, false, false,
+                );
+                body.extend([format!("bra {l_done};"), format!("{l_wg2}:")]);
+                tc::emit_hopper_b128_dq_stage_slice(
+                    body, &src_bank, "%r_dq_addr", 64, 64, 64, 0, false, false,
+                );
+                body.push(format!("{l_done}:"));
+            } else {
+                tc::emit_hopper_b128_dq_stage_slice(
+                    body, &src_bank, "%r_dq_addr", dst_rows, 0, dst_cols, 0, false, false,
+                );
+            }
+            Ok(())
+        }
+        AttentionCopyKind::RegP32ToSmemXor => {
+            let dst_off = dst_smem_off.ok_or_else(|| {
+                ScheduleLowerError::Emit("RegP32ToSmemXor requires SMEM dst offset".into())
+            })?;
+            let src_bank = format!("%f_rv{}_", src_v.id);
+            body.push(format!("add.u32 %r_dq_addr, %r_smem, {dst_off};"));
+            for g in 0..8u32 {
+                let r0 = g * 4;
+                if g == 0 {
+                    body.push("add.u32 %r_p_off, %r_dq_addr, %r_pf_rel;".into());
+                } else {
+                    body.extend([
+                        format!("xor.b32 %r_step_a, %r_pf_rel, {};", g * 32),
+                        "add.u32 %r_p_off, %r_dq_addr, %r_step_a;".into(),
+                    ]);
+                }
+                body.extend([
+                    format!("st.shared.v2.f32 [%r_p_off], {{{src_bank}{r0}, {src_bank}{}}};", r0 + 1),
+                    format!("st.shared.v2.f32 [%r_p_off + 2048], {{{src_bank}{}, {src_bank}{}}};", r0 + 2, r0 + 3),
+                ]);
+            }
+            Ok(())
+        }
+        AttentionCopyKind::SmemXorToRegP32 => {
+            let src_off = src_smem_off.ok_or_else(|| {
+                ScheduleLowerError::Emit("SmemXorToRegP32 requires SMEM src offset".into())
+            })?;
+            let dst_bank = format!("%f_rv{}_", dst_v.id);
+            body.push(format!("add.u32 %r_dq_addr, %r_smem, {src_off};"));
+            for g in 0..8u32 {
+                let r0 = g * 4;
+                if g == 0 {
+                    body.push("add.u32 %r_p_off, %r_dq_addr, %r_pf_rel;".into());
+                } else {
+                    body.extend([
+                        format!("xor.b32 %r_step_a, %r_pf_rel, {};", g * 32),
+                        "add.u32 %r_p_off, %r_dq_addr, %r_step_a;".into(),
+                    ]);
+                }
+                body.extend([
+                    format!("ld.shared.v2.f32 {{{dst_bank}{r0}, {dst_bank}{}}}, [%r_p_off];", r0 + 1),
+                    format!("ld.shared.v2.f32 {{{dst_bank}{}, {dst_bank}{}}}, [%r_p_off + 2048];", r0 + 2, r0 + 3),
+                ]);
+            }
+            Ok(())
+        }
+        AttentionCopyKind::RegToGmemDkv { is_v } => {
+            let src_bank = format!("%f_rv{}_", src_v.id);
+            let atomic_dkv = spec.bwd_gqa_splits() > 1;
+            let skip_zero = format!("L_HDKV_Z_{op_idx}");
+            if atomic_dkv {
+                body.extend([
+                    "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
+                    format!("@%p_done bra {skip_zero};"),
+                ]);
+            }
+            emit_gradient_bases(body, spec);
+            let (base_reg, dim, tag) = if is_v {
+                ("%rd_dv_base", spec.value_dim, format!("HFA3_DV_{op_idx}"))
+            } else {
+                ("%rd_dk_base", spec.head_dim, format!("HFA3_DK_{op_idx}"))
+            };
+            emit_two_row_matrix_write_regs(
+                body,
+                spec,
+                Side::Key,
+                (dim, 0, head_cols / 8),
+                base_reg,
+                ("%r_bid_kv", "%r_kv_head"),
+                ("%r_seq_kv", "%r_kv_tok0"),
+                |i| format!("{src_bank}{i}"),
+                atomic_dkv,
+                &tag,
+            );
+            if atomic_dkv {
+                body.push(format!("{skip_zero}:"));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Emits whole-tile unmasked predicate `%p_whole` for a Hopper 64-key × `block_q`-query fragment.
+fn emit_hopper_whole_tile_pred(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    body.extend([
+        "add.u32 %r_step_a, %r_kv_wg_base, 63;".into(),
+        "setp.lt.u32 %p_whole, %r_step_a, %r_seq_kv;".into(),
+        format!("add.u32 %r_step_b, %r_q, {};", spec.block_q - 1),
+        "setp.lt.u32 %p_m2, %r_step_b, %r_seq_q;".into(),
+        "and.pred %p_whole, %p_whole, %p_m2;".into(),
+    ]);
+    match spec.walk_mask() {
+        AttentionMask::Full => {}
+        AttentionMask::Causal => {
+            body.extend([
+                "setp.le.u32 %p_m2, %r_step_a, %r_q;".into(),
+                "and.pred %p_whole, %p_whole, %p_m2;".into(),
+            ]);
+        }
+        AttentionMask::SlidingWindow { window_size } => {
+            body.extend([
+                "setp.le.u32 %p_m2, %r_step_a, %r_q;".into(),
+                "and.pred %p_whole, %p_whole, %p_m2;".into(),
+                format!("add.u32 %r_step_a, %r_kv_wg_base, {window_size};"),
+                "setp.lt.u32 %p_m2, %r_step_b, %r_step_a;".into(),
+                "and.pred %p_whole, %p_whole, %p_m2;".into(),
+            ]);
         }
     }
 }
 
 /// Lowers ONE `ScheduleOp::Reduce` carrying `SoftmaxBwdDsOnly`, `SoftmaxBwdProbs`,
-/// `SoftmaxBwdFromProbs`, or `SoftmaxBwdJoint` directly on verified TMEM + SMEM ring slices.
+/// `SoftmaxBwdFromProbs`, or `SoftmaxBwdJoint` directly on verified TMEM or Hopper Reg fragments.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::codegen::cute::schedule) fn emit_attention_reduce_bwd(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     kind: ReduceKind,
     op_idx: usize,
+    src_v: &TensorView,
+    dst_v: &TensorView,
+    p_view_info: Option<(BufferId, ScalarDType)>,
+    keep_f32_p_in_src: bool,
     s_slice: Option<&TmemSlice>,
     aux_slice: Option<&TmemSlice>,
     dst_slice: Option<&TmemSlice>,
@@ -1046,6 +1316,221 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_reduce_bwd(
                 cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_s_row", &r_p32_ref);
             }
             cute::emit_tcgen05_wait_st(body);
+            Ok(())
+        }
+        ReduceKind::SoftmaxBwdProbs { keys_first: true, .. } if s_slice.is_none() => {
+            let block_q = spec.block_q;
+            let s_groups = block_q / 8;
+            let s_regs = s_groups * 4;
+            let s_bank = format!("%f_rv{}_", src_v.id);
+            let p_bank = format!("%r_rv{}_", dst_v.id);
+            let emit_hopper_stats_addr =
+                |body: &mut Vec<String>, dst_reg: &str, info: Option<(u32, Option<RingBinding>)>| {
+                    let (static_off, rb) = info.unwrap_or((0, None));
+                    if let Some(binding) = rb
+                        && binding.dyn_cycle.is_some()
+                    {
+                        emit_ring_stage_offset(body, binding, "%r_rstage");
+                        body.extend([
+                            format!("add.u32 {dst_reg}, %r_rstage, {};", binding.static_off),
+                            format!("add.u32 {dst_reg}, {dst_reg}, %r_smem;"),
+                        ]);
+                    } else {
+                        let eff = rb.map_or(static_off, |b| b.static_off);
+                        body.push(format!("add.u32 {dst_reg}, %r_smem, {eff};"));
+                    }
+                    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_q_col_off;"));
+                };
+            emit_hopper_stats_addr(body, "%r_lse_addr", lse_ring);
+            if spec.keeps_tail() {
+                emit_hopper_stats_addr(body, "%r_lt_addr", lse_tail_ring);
+            }
+            let emit_body = |body: &mut Vec<String>, masked: bool| {
+                for g in 0..s_groups {
+                    let r0 = g * 4;
+                    let off = g * 32;
+                    body.push(format!("ld.shared.v2.f32 {{%f_l0, %f_l1}}, [%r_lse_addr + {off}];"));
+                    if spec.keeps_tail() {
+                        body.push(format!("ld.shared.v2.f32 {{%f_lt0, %f_lt1}}, [%r_lt_addr + {off}];"));
+                    }
+                    for (i, lse_r, lt_r, k_reg, col_d) in [
+                        (r0, "%f_l0", "%f_lt0", "%r_kv_tok0", 0u32),
+                        (r0 + 1, "%f_l1", "%f_lt1", "%r_kv_tok0", 1),
+                        (r0 + 2, "%f_l0", "%f_lt0", "%r_kv_tok1", 0),
+                        (r0 + 3, "%f_l1", "%f_lt1", "%r_kv_tok1", 1),
+                    ] {
+                        body.push(format!("fma.rn.f32 {s_bank}{i}, {s_bank}{i}, %f_scale, {lse_r};"));
+                        if spec.keeps_tail() {
+                            body.push(format!("add.f32 {s_bank}{i}, {s_bank}{i}, {lt_r};"));
+                        }
+                        body.push(format!("{ex2} {s_bank}{i}, {s_bank}{i};"));
+                        if masked {
+                            body.extend([
+                                "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
+                                "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
+                                format!("setp.lt.u32 %p_mask, {k_reg}, %r_seq_kv;"),
+                                "setp.lt.u32 %p_m2, %r_q_tok, %r_seq_q;".into(),
+                                "and.pred %p_mask, %p_mask, %p_m2;".into(),
+                            ]);
+                            match spec.walk_mask() {
+                                AttentionMask::Full => {}
+                                AttentionMask::Causal => {
+                                    body.extend([
+                                        format!("setp.le.u32 %p_m2, {k_reg}, %r_q_tok;"),
+                                        "and.pred %p_mask, %p_mask, %p_m2;".into(),
+                                    ]);
+                                }
+                                AttentionMask::SlidingWindow { window_size } => {
+                                    body.extend([
+                                        format!("setp.le.u32 %p_m2, {k_reg}, %r_q_tok;"),
+                                        "and.pred %p_mask, %p_mask, %p_m2;".into(),
+                                        format!("sub.u32 %r_step_a, %r_q_tok, {k_reg};"),
+                                        format!("setp.lt.u32 %p_m2, %r_step_a, {window_size};"),
+                                        "and.pred %p_mask, %p_mask, %p_m2;".into(),
+                                    ]);
+                                }
+                            }
+                            body.push(format!("selp.f32 {s_bank}{i}, {s_bank}{i}, 0f00000000, %p_mask;"));
+                        }
+                    }
+                }
+            };
+            let l_mask = format!("L_HP1_MASK_{op_idx}");
+            let l_pack = format!("L_HP1_PACK_{op_idx}");
+            emit_hopper_whole_tile_pred(body, spec);
+            body.push(format!("@!%p_whole bra {l_mask};"));
+            emit_body(body, false);
+            body.extend([format!("bra {l_pack};"), format!("{l_mask}:")]);
+            emit_body(body, true);
+            body.push(format!("{l_pack}:"));
+            for qb in 0..(block_q / 16) {
+                let (r0, r1) = (qb * 8, qb * 8 + 4);
+                let p0 = qb * 4;
+                body.extend([
+                    format!("cvt.rn.bf16x2.f32 {p_bank}{p0}, {s_bank}{}, {s_bank}{r0};", r0 + 1),
+                    format!("cvt.rn.bf16x2.f32 {p_bank}{}, {s_bank}{}, {s_bank}{};", p0 + 1, r0 + 3, r0 + 2),
+                    format!("cvt.rn.bf16x2.f32 {p_bank}{}, {s_bank}{}, {s_bank}{r1};", p0 + 2, r1 + 1),
+                    format!("cvt.rn.bf16x2.f32 {p_bank}{}, {s_bank}{}, {s_bank}{};", p0 + 3, r1 + 3, r1 + 2),
+                ]);
+            }
+            if keep_f32_p_in_src {
+                for i in 0..s_regs {
+                    body.push(format!("mul.f32 {s_bank}{i}, {s_bank}{i}, %f_scale_ln;"));
+                }
+            }
+            Ok(())
+        }
+        ReduceKind::SoftmaxBwdFromProbs { keys_first: true, .. } if s_slice.is_none() => {
+            let block_q = spec.block_q;
+            let s_groups = block_q / 8;
+            let dp_bank = format!("%f_rv{}_", src_v.id);
+            let dst_bank = format!("%r_rv{}_", dst_v.id);
+            let (p_vid, p_dt) = p_view_info.ok_or_else(|| {
+                ScheduleLowerError::Emit("Hopper SoftmaxBwdFromProbs requires p_view".into())
+            })?;
+            let unpack_p = p_dt != ScalarDType::F32;
+            let p_bank = if unpack_p {
+                format!("%r_rv{p_vid}_")
+            } else {
+                format!("%f_rv{p_vid}_")
+            };
+            let (static_off, rb) = d_ring.unwrap_or((0, None));
+            if let Some(binding) = rb
+                && binding.dyn_cycle.is_some()
+            {
+                emit_ring_stage_offset(body, binding, "%r_rstage");
+                body.extend([
+                    format!("add.u32 %r_d_addr, %r_rstage, {};", binding.static_off),
+                    "add.u32 %r_d_addr, %r_d_addr, %r_smem;".into(),
+                ]);
+            } else {
+                let eff = rb.map_or(static_off, |b| b.static_off);
+                body.push(format!("add.u32 %r_d_addr, %r_smem, {eff};"));
+            }
+            body.push("add.u32 %r_d_addr, %r_d_addr, %r_q_col_off;".into());
+            if spec.surface.output_only && !unpack_p {
+                emit_hopper_whole_tile_pred(body, spec);
+            }
+            for g in 0..s_groups {
+                let r0 = g * 4;
+                let off = g * 32;
+                body.push(format!("ld.shared.v2.f32 {{%f_l0, %f_l1}}, [%r_d_addr + {off}];"));
+                for (pair_idx, (i0, i1)) in [(r0, r0 + 1), (r0 + 2, r0 + 3)].into_iter().enumerate() {
+                    if unpack_p {
+                        let pr = 2 * g + pair_idx as u32;
+                        body.extend([
+                            format!("shl.b32 %r_step_a, {p_bank}{pr}, 16;"),
+                            "mov.b32 %f_lt0, %r_step_a;".into(),
+                            format!("and.b32 %r_step_b, {p_bank}{pr}, 0xffff0000;"),
+                            "mov.b32 %f_lt1, %r_step_b;".into(),
+                        ]);
+                    }
+                    for (i, d_r, p_reg, col_d) in [
+                        (i0, "%f_l0", "%f_lt0", 0u32),
+                        (i1, "%f_l1", "%f_lt1", 1u32),
+                    ] {
+                        body.push(format!("add.f32 {dp_bank}{i}, {dp_bank}{i}, {d_r};"));
+                        if spec.surface.output_only {
+                            let skip = format!("L_HP2_SG_{op_idx}_{g}_{i}");
+                            body.push(format!("@%p_whole bra {skip};"));
+                            match spec.walk_mask() {
+                                AttentionMask::Full => body.push(format!("@%p_kv_le1 mov.f32 {dp_bank}{i}, 0f00000000;")),
+                                AttentionMask::Causal => {
+                                    body.extend([
+                                        "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                        format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
+                                        "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
+                                        "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
+                                        "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
+                                        format!("@%p_m2 mov.f32 {dp_bank}{i}, 0f00000000;"),
+                                    ]);
+                                }
+                                AttentionMask::SlidingWindow { window_size: 1 } => {
+                                    body.push(format!("mov.f32 {dp_bank}{i}, 0f00000000;"));
+                                }
+                                AttentionMask::SlidingWindow { .. } => {
+                                    body.extend([
+                                        "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                        format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
+                                        "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
+                                        "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
+                                        "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
+                                        "setp.ge.u32 %p_mask, %r_q_tok, %r_sg_cut;".into(),
+                                        "or.pred %p_m2, %p_m2, %p_mask;".into(),
+                                        format!("@%p_m2 mov.f32 {dp_bank}{i}, 0f00000000;"),
+                                    ]);
+                                }
+                            }
+                            body.push(format!("{skip}:"));
+                        }
+                        if unpack_p {
+                            body.extend([
+                                format!("setp.eq.f32 %p_m2, {p_reg}, 0f00000000;"),
+                                format!("mul.f32 {p_reg}, {p_reg}, %f_scale_ln;"),
+                                format!("mul.f32 {dp_bank}{i}, {p_reg}, {dp_bank}{i};"),
+                                format!("selp.f32 {dp_bank}{i}, 0f00000000, {dp_bank}{i}, %p_m2;"),
+                            ]);
+                        } else {
+                            body.extend([
+                                format!("setp.eq.f32 %p_m2, {p_bank}{i}, 0f00000000;"),
+                                format!("mul.f32 {dp_bank}{i}, {p_bank}{i}, {dp_bank}{i};"),
+                                format!("selp.f32 {dp_bank}{i}, 0f00000000, {dp_bank}{i}, %p_m2;"),
+                            ]);
+                        }
+                    }
+                }
+            }
+            for qb in 0..(block_q / 16) {
+                let (r0, r1) = (qb * 8, qb * 8 + 4);
+                let d0 = qb * 4;
+                body.extend([
+                    format!("cvt.rn.bf16x2.f32 {dst_bank}{d0}, {dp_bank}{}, {dp_bank}{r0};", r0 + 1),
+                    format!("cvt.rn.bf16x2.f32 {dst_bank}{}, {dp_bank}{}, {dp_bank}{};", d0 + 1, r0 + 3, r0 + 2),
+                    format!("cvt.rn.bf16x2.f32 {dst_bank}{}, {dp_bank}{}, {dp_bank}{r1};", d0 + 2, r1 + 1),
+                    format!("cvt.rn.bf16x2.f32 {dst_bank}{}, {dp_bank}{}, {dp_bank}{};", d0 + 3, r1 + 3, r1 + 2),
+                ]);
+            }
             Ok(())
         }
         ReduceKind::SoftmaxBwdProbs { keys_first: true, .. } => {
@@ -1335,17 +1820,55 @@ pub(crate) fn append_attention_registers(
     spec: &AttentionCodegenSpec,
     uses_dq_bwd: bool,
     uses_128_bwd: bool,
+    uses_hopper_bwd: bool,
 ) {
     let dq_causal_remap = spec.direction == attn::AttentionDirection::BackwardDq
         && spec.walk_mask() == AttentionMask::Causal
         && spec.surface.spans.is_none();
     let (_, kf_causal_remap, _) = kf_loop_mode(spec);
-    let causal_remap = if uses_128_bwd { kf_causal_remap } else { dq_causal_remap };
-    let row_tags: &[&str] = if uses_128_bwd { &[] } else { &["0"] };
+    let causal_remap = if uses_128_bwd || uses_hopper_bwd { kf_causal_remap } else { dq_causal_remap };
+    let row_tags: &[&str] = if uses_128_bwd || uses_hopper_bwd { &[] } else { &["0"] };
     reg_decls.extend(surface::surface_registers(spec, row_tags));
     reg_decls.extend(tma_atom_loop_registers());
     reg_decls.extend(surface::causal_grid_remap_registers(causal_remap));
-    if uses_128_bwd {
+    if uses_hopper_bwd {
+        let mut preds = vec![
+            "%p_l0", "%p_in_q", "%p_in_row", "%p_whole", "%p_mask", "%p_m2", "%p_dq_odd", "%p_cyc",
+        ];
+        if spec.surface.output_only {
+            preds.push("%p_kv_le1");
+        }
+        let mut u32s = vec![
+            "%r_warp", "%r_lane", "%r_wg_idx", "%r_h_wrow", "%r_group", "%r_col_lane", "%r_smem32",
+            "%r_seq_q", "%r_seq_kv", "%r_bid_kv_blk", "%r_bid_kv", "%r_bid_bh", "%r_kv_base",
+            "%r_kv_wg_base", "%r_local_k", "%r_local_q", "%r_kv_tok0", "%r_kv_tok1", "%r_q",
+            "%r_q0", "%r_q_end", "%r_q_lim", "%r_q_tiles", "%r_q_tok", "%r_cyc_off", "%r_cyc_tmp",
+            "%r_tiles", "%r_kidx", "%r_ds_addr", "%r_dq_addr", "%r_st_addr", "%r_lse_addr",
+            "%r_lt_addr", "%r_d_addr", "%r_dq_col_off", "%r_tma_col", "%r_pf_rel", "%r_stm_q",
+            "%r_stm_k", "%r_stm_base", "%r_q_col_off", "%r_p_off", "%r_step_a", "%r_step_b",
+            "%r_dq_line0", "%r_dq_l0", "%r_dq_y", "%r_dq_y1", "%r_dq_at", "%r_col_base",
+            "%r_row_cur", "%r_col_cur",
+        ];
+        if spec.surface.output_only
+            && matches!(spec.walk_mask(), AttentionMask::SlidingWindow { window_size } if window_size >= 2)
+        {
+            u32s.push("%r_sg_cut");
+        }
+        reg_decls.extend([
+            PtxRegDecl::named(PtxType::Pred, &preds),
+            PtxRegDecl::named(PtxType::U32, &u32s),
+            bwd_tma_u64_regs(&["%rd_tma_tmp", "%rd_out"]),
+            PtxRegDecl::bank(PtxType::F32, "%f_st_v", spec.block_q / 32),
+            PtxRegDecl::named(
+                PtxType::F32,
+                &[
+                    "%f_scale", "%f_scale_ln", "%f_l0", "%f_l1", "%f_lt0", "%f_lt1",
+                    "%f_dq_s0", "%f_dq_s1", "%f_dq_add0", "%f_dq_add1", "%f_ds_scale",
+                ],
+            ),
+        ]);
+    }
+    if uses_128_bwd && !uses_hopper_bwd {
         let mut preds = vec![
             "%p_l0", "%p_acc_kv", "%p_in_q", "%p_in_kv", "%p_is_wg1", "%p_vm", "%p_mask",
             "%p_m2", "%p_cyc",

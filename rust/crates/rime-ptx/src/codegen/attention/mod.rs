@@ -1556,7 +1556,7 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts);
+    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts, smem_bytes);
     let tiled = if tiled_exec.is_some() {
         None
     } else {
@@ -1609,8 +1609,9 @@ pub fn emit_attention_ptx_with_facts(
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
     let mut kernel = if let Some(pt) = planned.tiled_exec.as_ref() {
+        let tma_dq = pt.view_bindings.values().any(|b| b.is_tma && b.param_name == "tmap_dq");
         let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
-            params: attention_params(spec, planned.uses_tma, false),
+            params: attention_params(spec, planned.uses_tma, tma_dq),
             formal_abi: planned.formal_abi.clone(),
             samples: planned.samples.clone(),
             view_bindings: pt.view_bindings.clone(),

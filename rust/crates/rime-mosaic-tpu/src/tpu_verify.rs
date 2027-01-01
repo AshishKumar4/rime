@@ -286,6 +286,7 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::TmemSliceSpec { .. } => Some("TileOpAttachment::TmemSliceSpec"),
             TileOpAttachment::AttentionCopy { .. } => Some("TileOpAttachment::AttentionCopy"),
             TileOpAttachment::LoopReuseWait { .. } => Some("TileOpAttachment::LoopReuseWait"),
+            TileOpAttachment::SubWg { .. } => Some("TileOpAttachment::SubWg"),
             TileOpAttachment::LoopDomain(d) if d.runtime_bounded => {
                 Some("TileOpAttachment::LoopDomain(runtime_bounded)")
             }

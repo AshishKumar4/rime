@@ -12,7 +12,6 @@
 //!   `ScheduleAccessPlan` via `cute::{sync, mma, copy}`.
 
 mod blackwell_bwd;
-mod hopper_bwd;
 pub(crate) mod ops;
 
 pub(crate) use blackwell_bwd::lower_blackwell_general_dq_kernel;
@@ -65,16 +64,13 @@ pub(crate) struct TiledAttentionHandles {
     pub(crate) k_tma_view: Option<BufferId>,
     pub(crate) v_tma_view: Option<BufferId>,
     pub(crate) do_tma_view: Option<BufferId>,
-    pub(crate) dq_tma_view: Option<BufferId>,
     pub(crate) k_region: Option<SmemRegion>,
     pub(crate) k_dq_region: Option<SmemRegion>,
     pub(crate) v_region: Option<SmemRegion>,
     pub(crate) q_region: Option<SmemRegion>,
     pub(crate) q_col_region: Option<SmemRegion>,
     pub(crate) p_region: Option<SmemRegion>,
-    pub(crate) ds_region: Option<SmemRegion>,
     pub(crate) ds_dq_region: Option<SmemRegion>,
-    pub(crate) dq_region: Option<SmemRegion>,
     pub(crate) o_overlay_region: Option<SmemRegion>,
 }
 
@@ -104,12 +100,6 @@ pub(crate) enum TiledAttentionKind {
     BlackwellPk64Bwd {
         pk_stages: u32,
         pk_sparse_bits: bool,
-    },
-    HopperFa3Bwd {
-        eff_stages: u32,
-    },
-    HopperFa3D256Bwd {
-        adds_dq: bool,
     },
     BlackwellFwdOverlay,
 }
@@ -222,6 +212,12 @@ impl TiledScheduleBuilder {
     pub(crate) fn tmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
         let id = self.views.len() as BufferId;
         self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Tmem, false));
+        id
+    }
+
+    pub(crate) fn reg(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
+        let id = self.views.len() as BufferId;
+        self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Reg, false));
         id
     }
 
@@ -553,6 +549,39 @@ impl TiledScheduleBuilder {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn product_accum(
+        &mut self,
+        lhs: BufferId,
+        rhs: BufferId,
+        acc: BufferId,
+        (m, n, k): (u32, u32, u32),
+        role: RoleId,
+        transpose_lhs: bool,
+        transpose_rhs: bool,
+        accumulate_after_first: bool,
+        defer_wait: bool,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::Product { lhs, rhs, acc, m, n, k, cta_group: self.cta_group, role });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::ProductAccum {
+                transpose_lhs,
+                transpose_rhs,
+                accumulate_after_first,
+                defer_wait,
+            },
+        );
+    }
+
+    /// Restricts the most recently pushed schedule op to warpgroup `wg` inside a multi-WG role.
+    pub(crate) fn sub_wg_last(&mut self, wg: u8) {
+        let idx = self.ops.len().checked_sub(1).expect("sub_wg_last requires a prior op");
+        let prev = self.atts.remove(&idx).map(Box::new);
+        self.atts.insert(idx, TileOpAttachment::SubWg { wg, inner: prev });
+    }
+
     pub(crate) fn generic_store(&mut self, dst: BufferId, role: RoleId) {
         self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Smem, role });
     }
@@ -716,7 +745,7 @@ impl TiledScheduleBuilder {
             k_rows: view_rows(handles.k_tma_view),
             v_rows: view_rows(handles.v_tma_view),
             do_rows: view_rows(handles.do_tma_view),
-            dq_rows: view_rows(handles.dq_tma_view),
+            dq_rows: None,
         };
         VerifiedAttentionProgram {
             kind,
@@ -742,12 +771,6 @@ pub(crate) fn lower_tiled_attention_kernel(
         }
         TiledAttentionKind::BlackwellPk64Bwd { pk_stages, pk_sparse_bits } => {
             blackwell_bwd::lower_pk64(verified, spec, pk_stages, pk_sparse_bits)
-        }
-        TiledAttentionKind::HopperFa3Bwd { eff_stages } => {
-            hopper_bwd::lower_fa3_d64_d128(verified, spec, eff_stages)
-        }
-        TiledAttentionKind::HopperFa3D256Bwd { adds_dq } => {
-            hopper_bwd::lower_fa3_d256(verified, spec, adds_dq)
         }
         TiledAttentionKind::BlackwellFwdOverlay => {
             unreachable!("BlackwellFwdOverlay is lowered inline via emit_blackwell_fwd_p64_f32x2 + Q-overlay epilogue")
@@ -793,13 +816,6 @@ pub(crate) fn emit_mbar_wait_off(
 ) {
     body.push(format!("add.u32 {bar_reg}, {smem_reg}, {off};"));
     emit_mbar_wait(body, label, wait_pred, bar_reg, parity, scope);
-}
-
-/// Converges a warp and arrives once on CTA mbarrier `smem_reg + off` from lane 0 (`pred_l0`).
-pub(crate) fn emit_mbar_arrive_warp(body: &mut Vec<String>, pred_l0: &str, smem_reg: &str, off: u32) {
-    cute::emit_warp_sync(body, u32::MAX);
-    cute::emit_mbar_arrive(body, &format!("{smem_reg} + {off}"), Scope::Cta, None, Some(pred_l0))
-        .expect("CTA mbarrier arrive");
 }
 
 /// Emits PTX 8.6+ directional restricted `async::generic` release + `.relaxed.cluster` arrival onto

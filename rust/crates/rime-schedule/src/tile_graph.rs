@@ -720,6 +720,12 @@ pub enum AttentionCopyKind {
     RegToSmemStMatrixTrans,
     /// Hopper bank-conflict-free B128 FP32 `dQ` fragment staging into SMEM for TMA ReduceAdd.
     RegToSmemB128Dq,
+    /// Hopper FP32 `P` register fragment -> bank-conflict-free XOR SMEM (`D=256` WG1 -> WG2 handoff).
+    RegP32ToSmemXor,
+    /// Hopper bank-conflict-free XOR SMEM -> FP32 `P` register fragment (`D=256` WG2 consumer).
+    SmemXorToRegP32,
+    /// Hopper WGMMA FP32 `dK`/`dV` register fragment -> GMEM (`st.global` or `atom.global.add`).
+    RegToGmemDkv { is_v: bool },
 }
 
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
@@ -843,6 +849,30 @@ pub enum TileOpAttachment {
         min_cta_per_sm: u32,
         row_width_hint: u32,
     },
+    /// Restricts execution of an op inside a multi-warpgroup role (`threads >= 256`) to a single
+    /// 128-thread warpgroup index (`wg`), optionally wrapping another [`TileOpAttachment`].
+    SubWg {
+        wg: u8,
+        inner: Option<Box<TileOpAttachment>>,
+    },
+}
+
+impl TileOpAttachment {
+    /// Returns the optional warpgroup index restricting this op inside a multi-WG role.
+    pub fn sub_wg(&self) -> Option<u8> {
+        match self {
+            Self::SubWg { wg, .. } => Some(*wg),
+            _ => None,
+        }
+    }
+
+    /// Unwraps [`Self::SubWg`] to the underlying semantic attachment (`None` for a bare WG guard).
+    pub fn unwrap_sub_wg(&self) -> Option<&Self> {
+        match self {
+            Self::SubWg { inner, .. } => inner.as_deref(),
+            other => Some(other),
+        }
+    }
 }
 
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
@@ -877,10 +907,20 @@ impl TiledProgram {
         self
     }
 
+    /// Returns the optional warpgroup index restricting `ops[idx]` inside a multi-WG role.
+    pub fn op_sub_wg(&self, idx: usize) -> Option<u8> {
+        self.op_attachments.get(&idx).and_then(TileOpAttachment::sub_wg)
+    }
+
+    /// Returns the semantic attachment on `ops[idx]`, unwrapping any [`TileOpAttachment::SubWg`].
+    pub fn op_attachment(&self, idx: usize) -> Option<&TileOpAttachment> {
+        self.op_attachments.get(&idx).and_then(TileOpAttachment::unwrap_sub_wg)
+    }
+
     // A reduction can expose more than its named destination. Track all writes
     // for output ownership, including scan carry and auxiliary statistics.
     fn visit_writes(&self, idx: usize, mut write: impl FnMut(BufferId, DrainMode)) {
-        let attachment = self.op_attachments.get(&idx);
+        let attachment = self.op_attachment(idx);
         let mode = match attachment {
             Some(TileOpAttachment::Drain(mode)) | Some(TileOpAttachment::TmaTransfer { drain: mode, .. }) => *mode,
             _ => DrainMode::Store,
@@ -1424,12 +1464,37 @@ pub fn validate_tiled_program_with_access_plan(
     // Validate op attachments & identify `ReduceAdd`-accumulated output views.
     let mut reduce_add_outputs: BTreeSet<BufferId> = BTreeSet::new();
     let mut non_reduce_add_outputs: BTreeSet<BufferId> = BTreeSet::new();
-    for (op_idx, att) in &prog.op_attachments {
+    for (op_idx, raw_att) in &prog.op_attachments {
         let Some(op) = sched.ops.get(*op_idx) else {
             return Err(TiledProgramError::InvalidAttachment {
                 op_idx: *op_idx,
                 detail: "op index out of range".into(),
             });
+        };
+        if let Some(wg) = raw_att.sub_wg() {
+            let role_threads = sched
+                .roles
+                .iter()
+                .find(|r| r.id == op.role())
+                .map_or(sched.block[0], |r| r.threads);
+            if !role_threads.is_multiple_of(128) || u32::from(wg) >= role_threads / 128 {
+                return Err(TiledProgramError::InvalidAttachment {
+                    op_idx: *op_idx,
+                    detail: format!(
+                        "SubWg wg={wg} out of range for role {} with {role_threads} threads",
+                        op.role()
+                    ),
+                });
+            }
+            if matches!(raw_att.unwrap_sub_wg(), Some(TileOpAttachment::SubWg { .. })) {
+                return Err(TiledProgramError::InvalidAttachment {
+                    op_idx: *op_idx,
+                    detail: "nested SubWg attachments are not allowed".into(),
+                });
+            }
+        }
+        let Some(att) = raw_att.unwrap_sub_wg() else {
+            continue;
         };
         match att {
             TileOpAttachment::Reduce(kind) => {
@@ -2930,8 +2995,16 @@ pub fn validate_tiled_program_with_access_plan(
                     AttentionCopyKind::SmemXorToGmem => {
                         sv.space == MemorySpace::Smem && dv.space == MemorySpace::Gmem && dv.is_output
                     }
-                    AttentionCopyKind::RegToSmemStMatrixTrans | AttentionCopyKind::RegToSmemB128Dq => {
+                    AttentionCopyKind::RegToSmemStMatrixTrans
+                    | AttentionCopyKind::RegToSmemB128Dq
+                    | AttentionCopyKind::RegP32ToSmemXor => {
                         sv.space == MemorySpace::Reg && dv.space == MemorySpace::Smem
+                    }
+                    AttentionCopyKind::SmemXorToRegP32 => {
+                        sv.space == MemorySpace::Smem && dv.space == MemorySpace::Reg
+                    }
+                    AttentionCopyKind::RegToGmemDkv { .. } => {
+                        sv.space == MemorySpace::Reg && dv.space == MemorySpace::Gmem && dv.is_output
                     }
                 };
                 if !spaces_ok {
@@ -3073,6 +3146,7 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
+            TileOpAttachment::SubWg { .. } => unreachable!("unwrapped above"),
         }
     }
 
@@ -3182,7 +3256,7 @@ pub fn validate_tiled_program_with_access_plan(
             ScheduleOp::Reduce { src, dst, .. } => {
                 refs.extend([*src, *dst]);
                 reads.push(*src);
-                if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&op_idx) {
+                if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachment(op_idx) {
                     kind.visit_auxiliary_views(|id, is_read| {
                         refs.push(id);
                         if is_read {
@@ -3219,7 +3293,7 @@ pub fn validate_tiled_program_with_access_plan(
                 refs.extend(inputs.iter().copied());
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
-                match prog.op_attachments.get(&op_idx) {
+                match prog.op_attachment(op_idx) {
                     Some(TileOpAttachment::RowProgram { outputs, .. }) => {
                         for &(oid, _) in outputs {
                             if oid != *output {
@@ -6615,7 +6689,7 @@ mod provenance {
                 ScheduleOp::Reduce { dst, .. } => {
                     rt.active_cons.remove(dst);
                     sum.set_strong(ProvLoc::Base(*dst), BTreeSet::new(), BTreeSet::new(), gself(*dst));
-                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&op_idx) {
+                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachment(op_idx) {
                         match *kind {
                             ReduceKind::OnlineSoftmax { p_view, sum_view, .. } => {
                                 rt.active_cons.remove(&p_view);

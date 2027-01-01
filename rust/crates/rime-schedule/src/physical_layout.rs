@@ -250,6 +250,9 @@ struct PendingMmaRecord {
     smem_reads: Vec<SmemRegion>,
     lhs_tmem: Option<TmemSliceBinding>,
     acc_tmem: Option<TmemSliceBinding>,
+    /// Register-resident WGMMA accumulator (`MemorySpace::Reg`); retired automatically when the
+    /// same role reads `acc_view` (mirroring `cute::schedule`'s `pending_wgmma_fifo`).
+    reg_acc: Option<BufferId>,
 }
 
 /// Returns whether a schedule has any async-read / deferred-completion attachment requiring the
@@ -257,14 +260,16 @@ struct PendingMmaRecord {
 pub(crate) fn schedule_needs_async_lifetime_check(
     attachments: &BTreeMap<usize, TileOpAttachment>,
 ) -> bool {
-    attachments.values().any(|att| {
+    attachments.values().any(|raw| {
         matches!(
-            att,
-            TileOpAttachment::TmaTransfer { defer_wait: true, .. }
-                | TileOpAttachment::TmaBulkWait { .. }
-                | TileOpAttachment::TcgenCommit { .. }
-                | TileOpAttachment::ProductAccum { defer_wait: true, .. }
-                | TileOpAttachment::TmemSliceSpec { product_flags: Some((_, _, _, true)), .. }
+            raw.unwrap_sub_wg(),
+            Some(
+                TileOpAttachment::TmaTransfer { defer_wait: true, .. }
+                    | TileOpAttachment::TmaBulkWait { .. }
+                    | TileOpAttachment::TcgenCommit { .. }
+                    | TileOpAttachment::ProductAccum { defer_wait: true, .. }
+                    | TileOpAttachment::TmemSliceSpec { product_flags: Some((_, _, _, true)), .. }
+            )
         )
     })
 }
@@ -515,9 +520,34 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         for (step, &op_idx) in trace.iter().enumerate() {
             let tick = step + 1;
             let op = &schedule.ops[op_idx];
-            let att = attachments.get(&op_idx);
+            let att = attachments.get(&op_idx).and_then(TileOpAttachment::unwrap_sub_wg);
             let role = op.role();
             role_hb.entry(role).or_default().insert(role, tick);
+            // Mirror `cute::schedule`'s same-role Hopper WGMMA FIFO: reading a register-resident
+            // accumulator (`MemorySpace::Reg`) retires that deferred WGMMA and its SMEM reads.
+            if let Some(ids) = uncommitted_mma.get_mut(&role) {
+                let mut retired = Vec::new();
+                let mut kept = Vec::with_capacity(ids.len());
+                for mid in ids.drain(..) {
+                    let hit = all_mmas[&mid].reg_acc.is_some_and(|av| match op {
+                        ScheduleOp::AsyncCopy { src, .. } | ScheduleOp::Reduce { src, .. } => *src == av,
+                        ScheduleOp::Product { lhs, rhs, .. } => *lhs == av || *rhs == av,
+                        ScheduleOp::Elementwise { inputs, .. } => inputs.contains(&av),
+                        _ => false,
+                    });
+                    if hit {
+                        retired.push(mid);
+                    } else {
+                        kept.push(mid);
+                    }
+                }
+                *ids = kept;
+                for mid in retired {
+                    for &reg in &all_mmas[&mid].smem_reads {
+                        last_read_done.entry(reg).or_default().insert(role, tick);
+                    }
+                }
+            }
 
             let check_write_against = |target: SmemRegion,
                                        w_role: RoleId,
@@ -854,6 +884,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                     smem_reads: vec![ring_reg],
                                     lhs_tmem: None,
                                     acc_tmem: None,
+                                    reg_acc: None,
                                 },
                             );
                             active_committed_mmas.insert(ring_mid);
@@ -1013,14 +1044,24 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 // Strictly ONE queue record per PTX `cp.async.bulk.commit_group`.
                 bulk_q.entry(role).or_default().push_back(reads.clone());
             } else if is_deferred_mma {
-                if let Some(prev) = tcgen_issuer_role
-                    && prev != role
-                {
-                    return Err(conflict(format!(
-                        "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
-                    )));
+                let reg_acc = match op {
+                    ScheduleOp::Product { acc, .. }
+                        if view_by_id.get(acc).is_some_and(|v| v.space == MemorySpace::Reg) =>
+                    {
+                        Some(*acc)
+                    }
+                    _ => None,
+                };
+                if reg_acc.is_none() {
+                    if let Some(prev) = tcgen_issuer_role
+                        && prev != role
+                    {
+                        return Err(conflict(format!(
+                            "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
+                        )));
+                    }
+                    tcgen_issuer_role = Some(role);
                 }
-                tcgen_issuer_role = Some(role);
                 fanout_mma.remove(&role);
                 let mid = next_mma_id;
                 next_mma_id += 1;
@@ -1030,6 +1071,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         smem_reads: reads.clone(),
                         lhs_tmem: access_plan.tmem_lhs_bindings.get(&op_idx).copied(),
                         acc_tmem: access_plan.tmem_bindings.get(&op_idx).copied(),
+                        reg_acc,
                     },
                 );
                 uncommitted_mma.entry(role).or_default().push(mid);
