@@ -12,18 +12,20 @@ use rime_schedule::tile_graph::{
     DrainMode, GridAxis, TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
 };
 
-use super::product::Products;
+use super::product::{Products, TmemSlice, tcgen_split_b_drain_segments};
 use super::{
-    RoleCtx, ScheduleLowerError, emit_role_guard_enter, emit_role_sync, scalar_elem_bytes,
+    RoleCtx, ScheduleLowerError, emit_role_guard_enter, emit_role_local_tid, emit_role_sync,
+    scalar_elem_bytes,
 };
 use crate::codegen::abi::{
     FormalTmaExpectation, derive_expected_head_tma_spec, derive_expected_tma_spec_with_dtype,
     swizzle_mode_to_tma_swizzle,
 };
 use crate::codegen::cute::copy::{TmaClusterMode, TmaCopyMode, emit_tma_copy};
+use crate::codegen::cute::mma::{Tcgen05LdShape, emit_tcgen05_ld, emit_tcgen05_wait_ld};
 use crate::codegen::cute::sync::{emit_elected_region, emit_mbar_arrive, emit_proxy_fence};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode};
-use crate::codegen::tma::{TmaDataType, select_inner_box_swizzle_with_override};
+use crate::codegen::tma::{TmaDataType, emit_tma_swizzle, select_inner_box_swizzle_with_override};
 
 /// Derived hardware TMA descriptor contract for one GMEM view bound via `TmaTransfer`.
 #[derive(Debug, Clone)]
@@ -101,6 +103,12 @@ pub(super) struct TmaSchedulePlan {
     pub(super) multicast_rings: BTreeMap<u32, u16>,
     pub(super) uses_tma: bool,
     pub(super) uses_ring_cycle: bool,
+    /// Single-chunk SMEM staging bytes for direct `Tmem -> Gmem` chunked TMA stores (0 if none).
+    pub(super) tmem_tma_stage_bytes: u32,
+    /// Whether any `Tmem -> Gmem` TMA store has multiple atoms (eligible for 2× double-buffering).
+    pub(super) tmem_tma_multi_atom: bool,
+    /// Maximum `atom_elems` loaded per `tcgen05.ld` chunk across `Tmem -> Gmem` TMA stores.
+    pub(super) tmem_tma_max_chunk_cols: u32,
 }
 
 /// Checks with zero allocations and no grid-size cap whether any cluster in `sched.grid` contains
@@ -273,7 +281,7 @@ impl TmaSchedulePlan {
             }
             let sv = view_by_id[&src];
             let dv = view_by_id[&dst];
-            let (gmem_v, smem_v) = match (sv.space, dv.space) {
+            let (gmem_v, smem_v, is_tmem_store) = match (sv.space, dv.space) {
                 (MemorySpace::Gmem, MemorySpace::Smem) => {
                     let Some(rid) = ring else {
                         return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -289,33 +297,58 @@ impl TmaSchedulePlan {
                         )));
                     }
                     plan.tma_rings.insert(rid);
-                    (sv, dv)
+                    (sv, dv, false)
                 }
-                (MemorySpace::Smem, MemorySpace::Gmem) => (dv, sv),
+                (MemorySpace::Smem, MemorySpace::Gmem) => (dv, sv, false),
+                (MemorySpace::Tmem, MemorySpace::Gmem) => {
+                    if ring.is_some() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: TMEM -> GMEM TmaTransfer does not take a ring"
+                        )));
+                    }
+                    if sv.dtype != ScalarDType::F32
+                        || !matches!(dv.dtype, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: TMEM -> GMEM TmaTransfer requires F32 TMEM -> F32/Bf16/F16 GMEM"
+                        )));
+                    }
+                    (dv, sv, true)
+                }
                 _ => {
                     return Err(ScheduleLowerError::UnsupportedFeature(
-                        "TmaTransfer requires GMEM <-> SMEM AsyncCopy".into(),
+                        "TmaTransfer requires GMEM <-> SMEM or TMEM -> GMEM AsyncCopy".into(),
                     ));
                 }
             };
-            if bytes != gmem_v.bytes() || smem_v.bytes() != gmem_v.bytes() {
-                return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "op {op_idx}: TmaTransfer bytes ({bytes}) must match full view size (gmem {}, smem {})",
-                    gmem_v.bytes(),
-                    smem_v.bytes()
-                )));
-            }
-            if gmem_v.dtype != smem_v.dtype {
-                return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "TmaTransfer view {} dtype {:?} != SMEM view {} dtype {:?}",
-                    gmem_v.id, gmem_v.dtype, smem_v.id, smem_v.dtype
-                )));
+            if is_tmem_store {
+                if bytes != gmem_v.bytes() {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: TMEM TmaTransfer bytes ({bytes}) must match GMEM view bytes ({})",
+                        gmem_v.bytes()
+                    )));
+                }
+            } else {
+                if bytes != gmem_v.bytes() || smem_v.bytes() != gmem_v.bytes() {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: TmaTransfer bytes ({bytes}) must match full view size (gmem {}, smem {})",
+                        gmem_v.bytes(),
+                        smem_v.bytes()
+                    )));
+                }
+                if gmem_v.dtype != smem_v.dtype {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "TmaTransfer view {} dtype {:?} != SMEM view {} dtype {:?}",
+                        gmem_v.id, gmem_v.dtype, smem_v.id, smem_v.dtype
+                    )));
+                }
             }
             let rank = gmem_v.rank();
-            if !(2..=4).contains(&rank) {
+            if !(2..=4).contains(&rank) || (is_tmem_store && rank == 4) {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "TmaTransfer view {} requires rank 2..=4, got {rank}",
-                    gmem_v.id
+                    "TmaTransfer view {} requires rank {}, got {rank}",
+                    gmem_v.id,
+                    if is_tmem_store { "2..=3" } else { "2..=4" }
                 )));
             }
             if !gmem_v.major_to_minor.iter().copied().eq(0..rank as u32)
@@ -346,6 +379,12 @@ impl TmaSchedulePlan {
                 }
                 _ => unreachable!(),
             };
+            if is_tmem_store && (outer_u64 != 128 || smem_v.shape != [128, inner_u64]) {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "op {op_idx}: TMEM -> GMEM TmaTransfer requires [128, N] TMEM view matching GMEM tile, got {:?}",
+                    smem_v.shape
+                )));
+            }
             let outer_rows = u32::try_from(outer_u64).map_err(|_| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer outer box exceeds u32".into())
             })?;
@@ -362,12 +401,24 @@ impl TmaSchedulePlan {
                     "TmaTransfer inner row bytes {row_bytes} must be positive multiple of 16"
                 )));
             }
-            // Match consumer `Matrix::swizzle` strictly: only swizzle when a native `Product`
-            // consumes `smem_v` with that exact `Matrix`, else emit unswizzled `SwizzleMode::None`
-            // so fallback `mma.sync`/scalar/store readers see the exact physical layout.
-            let swizzle = products
-                .matrix_swizzle_for_view(sched, smem_v.id)
-                .unwrap_or(SwizzleMode::None);
+            // Match consumer `Matrix::swizzle` strictly for GMEM <-> SMEM transfers; for direct
+            // chunked `TMEM -> GMEM` TMA stores, choose the widest bank-conflict-free TMA swizzle
+            // dividing `row_bytes` (e.g. `B128` -> 16 KiB staging per chunk for BF16/F16/F32).
+            let swizzle = if is_tmem_store {
+                if row_bytes.is_multiple_of(128) {
+                    SwizzleMode::B128
+                } else if row_bytes.is_multiple_of(64) {
+                    SwizzleMode::B64
+                } else if row_bytes.is_multiple_of(32) {
+                    SwizzleMode::B32
+                } else {
+                    SwizzleMode::None
+                }
+            } else {
+                products
+                    .matrix_swizzle_for_view(sched, smem_v.id)
+                    .unwrap_or(SwizzleMode::None)
+            };
             // Derive atom width and subtile count from the exact same descriptor selector used by
             // `FormalTmaExpectation` (`abi.rs::derive_expected_tma_spec_with_dtype`), preventing
             // any descriptor/emitter box mismatch (e.g. unswizzled F32 [8, 64] stays 1×64).
@@ -384,7 +435,20 @@ impl TmaSchedulePlan {
             let atom_bytes = atom_elems.checked_mul(elem_bytes).ok_or_else(|| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer atom bytes overflow".into())
             })?;
-            let row_wise = swizzle == SwizzleMode::None && num_atoms > 1;
+            if is_tmem_store {
+                if !atom_elems.is_power_of_two() || atom_elems > 64 || !atom_bytes.is_multiple_of(16) {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: TMEM -> GMEM TmaTransfer atom ({atom_elems} elems, {atom_bytes} B) unsupported"
+                    )));
+                }
+                let chunk_bytes = outer_rows.checked_mul(atom_bytes).ok_or_else(|| {
+                    ScheduleLowerError::UnsupportedFeature("TMEM TMA chunk bytes overflow".into())
+                })?;
+                plan.tmem_tma_stage_bytes = plan.tmem_tma_stage_bytes.max(chunk_bytes);
+                plan.tmem_tma_multi_atom |= num_atoms > 1;
+                plan.tmem_tma_max_chunk_cols = plan.tmem_tma_max_chunk_cols.max(atom_elems);
+            }
+            let row_wise = !is_tmem_store && swizzle == SwizzleMode::None && num_atoms > 1;
             let vp = TmaViewPlan {
                 rank: rank as u8,
                 inner_elems,
@@ -617,6 +681,13 @@ impl TmaSchedulePlan {
         }
         if !self.multicast_rings.is_empty() {
             regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_tmamc"]));
+        }
+        if self.tmem_tma_stage_bytes > 0 {
+            regs.push(PtxRegDecl::named(
+                PtxType::B32,
+                &["%b_tmast0", "%b_tmast1", "%b_tmast2", "%b_tmast3"],
+            ));
+            regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tmac0_cur"]));
         }
     }
 }
@@ -987,6 +1058,165 @@ pub(super) fn emit_tma_store(
     });
     emit_role_sync(body, role_ctx)?;
     Ok(())
+}
+
+/// Emits chunked, bank-conflict-free swizzled hardware TMA `Tmem -> Gmem` bulk store (or
+/// `ReduceAdd`), staging one `vp.outer_rows × vp.atom_bytes` chunk (`16 KiB` for `B128`,
+/// double-buffered `32 KiB` when `buf_cnt == 2`) per `tcgen05.ld.x{32,64}` wave.
+/// Returns the body insertion index right after the final `tcgen05.wait::ld` so the caller can
+/// splice terminal `tcgen05.dealloc` before the final TMA store (`OverlapRule::ReleaseBeforeStore`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_tmem_tma_store(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    op_idx: usize,
+    cta_group: u8,
+    tma_reg: &str,
+    vp: &TmaViewPlan,
+    dst_dtype: ScalarDType,
+    n_cols: u32,
+    slice: &TmemSlice,
+    stage_off: u32,
+    buf_cnt: u32,
+    tile_map: Option<&ViewTileMap>,
+    active_loop_trips: &[u64],
+    drain_mode: DrainMode,
+) -> Result<Option<usize>, ScheduleLowerError> {
+    if !slice.gaps.is_empty() {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "chunked TMEM -> GMEM TmaTransfer requires contiguous TMEM slice".into(),
+        ));
+    }
+    if role_ctx.span.threads != 128 || !role_ctx.span.start.is_multiple_of(128) {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "TMEM -> GMEM TmaTransfer requires a 128-thread warpgroup-aligned role".into(),
+        ));
+    }
+    let segments = if cta_group == 2 && n_cols > 256 {
+        tcgen_split_b_drain_segments(n_cols)
+    } else {
+        vec![(0u32, 0u32, n_cols)]
+    };
+    let mut atoms: Vec<(u32, u32)> = Vec::new();
+    for (tmem_off, out_col, seg_w) in segments {
+        if !seg_w.is_multiple_of(vp.atom_elems) {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "TMEM TMA segment width {seg_w} not divisible by atom_elems {}",
+                vp.atom_elems
+            )));
+        }
+        let mut sub = 0u32;
+        while sub < seg_w {
+            atoms.push((tmem_off + sub, out_col + sub));
+            sub += vp.atom_elems;
+        }
+    }
+    if atoms.is_empty() {
+        return Ok(None);
+    }
+    emit_role_local_tid(body, role_ctx.span, "%r_i");
+    body.push("shr.u32 %r_row, %r_i, 5;".into());
+    body.push("shl.b32 %r_off, %r_row, 21;".into());
+    body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+    if slice.start != 0 {
+        body.push(format!("add.u32 %r_off, %r_off, {};", slice.start));
+    }
+    emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
+
+    let chunk_bytes = vp.outer_rows * vp.atom_bytes;
+    let vecs = vp.atom_bytes / 16;
+    let reg_names: Vec<String> = (0..vp.atom_elems).map(|j| format!("%f_tld{j}")).collect();
+    let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
+    let mode = if drain_mode == DrainMode::ReduceAdd {
+        TmaCopyMode::ReduceAdd
+    } else {
+        TmaCopyMode::Store
+    };
+    let mut last_tmem_wait: Option<usize> = None;
+
+    for (ai, &(tmem_col, out_col)) in atoms.iter().enumerate() {
+        let ai_u32 = ai as u32;
+        if ai_u32 >= buf_cnt {
+            let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}");
+            emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
+                b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
+            });
+            emit_role_sync(body, role_ctx)?;
+        }
+        if tmem_col == 0 {
+            emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_off");
+        } else {
+            body.push(format!("add.u32 %r_idx, %r_off, {tmem_col};"));
+            emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_idx");
+        }
+        emit_tcgen05_wait_ld(body);
+        last_tmem_wait = Some(body.len());
+
+        let buf_slot = ai_u32 % buf_cnt;
+        body.push(format!("add.u32 %r_tma_dst, %r_smem, {};", stage_off + buf_slot * chunk_bytes));
+        for g in 0..vecs {
+            body.push(format!("mad.lo.u32 %r_saddr, %r_i, {}, {};", vp.atom_bytes, g * 16));
+            emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
+            body.push("add.u32 %r_saddr, %r_saddr, %r_tma_dst;".into());
+            match dst_dtype {
+                ScalarDType::Bf16 | ScalarDType::F16 => {
+                    let cvt = if dst_dtype == ScalarDType::Bf16 {
+                        "cvt.rn.bf16x2.f32"
+                    } else {
+                        "cvt.rn.f16x2.f32"
+                    };
+                    let base = (g * 8) as usize;
+                    for p in 0..4usize {
+                        body.push(format!(
+                            "{cvt} %b_tmast{p}, {}, {};",
+                            reg_refs[base + 2 * p + 1],
+                            reg_refs[base + 2 * p]
+                        ));
+                    }
+                    body.push(
+                        "st.shared.v4.b32 [%r_saddr], {%b_tmast0, %b_tmast1, %b_tmast2, %b_tmast3};"
+                            .into(),
+                    );
+                }
+                ScalarDType::F32 => {
+                    let base = (g * 4) as usize;
+                    body.push(format!(
+                        "st.shared.v4.f32 [%r_saddr], {{{}, {}, {}, {}}};",
+                        reg_refs[base],
+                        reg_refs[base + 1],
+                        reg_refs[base + 2],
+                        reg_refs[base + 3]
+                    ));
+                }
+                other => {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "TMEM -> GMEM TmaTransfer unsupported output dtype {other:?}"
+                    )));
+                }
+            }
+        }
+        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        emit_role_sync(body, role_ctx)?;
+        let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}");
+        emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
+            let c0 = if out_col == 0 {
+                "%r_tmac0"
+            } else {
+                b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
+                "%r_tmac0_cur"
+            };
+            let coords = [c0, "%r_tmac1", "%r_tmac2"];
+            emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
+            b.push("cp.async.bulk.commit_group;".into());
+        });
+    }
+    let fdone = format!("L_TMEM_TMA_F_{op_idx}");
+    emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
+        b.push("cp.async.bulk.wait_group.read 0;".into());
+    });
+    emit_role_sync(body, role_ctx)?;
+    Ok(last_tmem_wait)
 }
 
 /// Checks whether a `KernelSchedule` uses any `TmaTransfer` op on `ring`.

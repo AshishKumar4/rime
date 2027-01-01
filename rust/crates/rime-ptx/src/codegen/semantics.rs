@@ -700,13 +700,22 @@ pub struct Matrix {
     /// When `true` (PTX 8.8+ `sm_103a` absolute LBO mode, descriptor bit 52 = 1), `leading` holds
     /// the absolute SMEM base of the second 128-byte SW128 panel crossed when `start % span + k * bytes >= span`.
     pub abs_lbo: bool,
+    /// When `true` (`tcgen05` descriptor bits 61..63 == 1), uses 128-byte swizzling with 32-byte
+    /// atomicity (`Swizzle::B128_ATOM32B`, 4-line K atoms; PTX ISA §9.7.18.10.1 Table 67).
+    pub atom32b: bool,
 }
 
 /// Where element `k` of row `row` of A, or of a column of B, is. An element has so many `bytes`, and those next to each
 /// other are of one row, or of one `k` if the operand is not `by_row`.
 pub const fn operand_address(of: Matrix, bytes: u32, by_row: bool, row: u32, k: u32) -> u32 {
-    let Matrix { start, leading, stride, first_line, swizzle, abs_lbo } = of;
+    let Matrix { start, leading, stride, first_line, swizzle, abs_lbo, atom32b } = of;
     let (span, in_chunk) = (swizzle.span(), 16 / bytes);
+    let before = 128 * ((8 - first_line % 8) % 8);
+    if !by_row && atom32b {
+        let in_line = 128 / bytes;
+        let at = row % in_line * bytes + row / in_line * leading + k % 4 * 128 + k / 4 * stride;
+        return rime_cute::Swizzle::B128_ATOM32B.apply(start + at + before) - before;
+    }
     if abs_lbo && by_row && span > 0 {
         let start_in_panel = start % span;
         let panel0 = start - start_in_panel;
@@ -717,7 +726,6 @@ pub const fn operand_address(of: Matrix, bytes: u32, by_row: bool, row: u32, k: 
             (leading, col_byte - span)
         };
         let at = row % 8 * span + row / 8 * stride + in_panel;
-        let before = 128 * ((8 - first_line % 8) % 8);
         return swizzle.apply(base + at + before) - before;
     }
     let at = if by_row && span == 0 {
@@ -731,7 +739,6 @@ pub const fn operand_address(of: Matrix, bytes: u32, by_row: bool, row: u32, k: 
         row % in_line * bytes + row / in_line * leading + k % 8 * span + k / 8 * stride
     };
     // The swizzle counts lines from so many before where it starts.
-    let before = 128 * ((8 - first_line % 8) % 8);
     swizzle.apply(start + at + before) - before
 }
 
@@ -1141,7 +1148,7 @@ mod tests {
         assert_eq!((tmem_lane(5 << 16 | 7), tmem_column(5 << 16 | 7)), (5, 7));
         // A box of 64 rows as wide as its pattern is an operand, by its rows and by its columns.
         for (swizzle, span) in [(Swizzle::B32, 32), (Swizzle::B64, 64), (Swizzle::B128, 128)] {
-            let of = Matrix { start: 2048, leading: 64 * span, stride: 8 * span, first_line: 0, swizzle, abs_lbo: false };
+            let of = Matrix { start: 2048, leading: 64 * span, stride: 8 * span, first_line: 0, swizzle, abs_lbo: false, atom32b: false };
             for (row, k) in (0..64).flat_map(|row| (0..span / 2).map(move |k| (row, k))) {
                 let own = box_address(swizzle, 2048, row, span, 2 * k);
                 assert_eq!([operand_address(of, 2, true, row, k), operand_address(of, 2, false, k, row)], [own; 2]);
@@ -1152,8 +1159,17 @@ mod tests {
             // The next atom is after all 64 rows.
             assert_eq!(operand_address(of, 2, false, span / 2, 3), box_address(swizzle, 2048 + 64 * span, 3, span, 0));
         }
+        // `B128_ATOM32B` MN-major TF32 (4-line K atoms, 32B swizzle chunks, SBO = 512, LBO = tile_k * 128).
+        {
+            let of = Matrix { start: 2048, leading: 32 * 128, stride: 4 * 128, first_line: 0, swizzle: Swizzle::B128, abs_lbo: false, atom32b: true };
+            for (mn, k) in (0..64u32).flat_map(|mn| (0..8u32).map(move |k| (mn, k))) {
+                let atom = mn / 32;
+                let unswz = 2048 + atom * 32 * 128 + k * 128 + (mn % 32) * 4;
+                assert_eq!(operand_address(of, 4, false, mn, k), rime_cute::Swizzle::B128_ATOM32B.apply(unswz));
+            }
+        }
         // Without a pattern, each 16 bytes of 8 rows lie together: elements of 2 bytes, every one at its own place.
-        let of = Matrix { start: 512, leading: 128, stride: 256, first_line: 0, swizzle: Swizzle::None, abs_lbo: false };
+        let of = Matrix { start: 512, leading: 128, stride: 256, first_line: 0, swizzle: Swizzle::None, abs_lbo: false, atom32b: false };
         for by_row in [true, false] {
             let mut all: Vec<u32> = (0..256).map(|nth| operand_address(of, 2, by_row, nth / 16, nth % 16)).collect();
             assert_eq!(all[1], if by_row { 514 } else { 512 + 16 });

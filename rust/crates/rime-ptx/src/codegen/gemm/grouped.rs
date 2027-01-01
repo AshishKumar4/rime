@@ -73,7 +73,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Initializes per-warpgroup Hopper epilogue SMEM base and `stmatrix`/row offsets.
 fn emit_hopper_ep_smem_base(
@@ -4602,6 +4602,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
     (read_a, read_b): (Option<StagedRead<'a>>, Option<StagedRead<'a>>),
     first: (&'a str, &'a str),
 ) -> [(MnRows, MnCopy<'a>, char); 2] {
+    let atom32b = matches!(req.dtype, MmaDType::Tf32);
     [
         (a, MnCopy {
             src: "%rd_dy",
@@ -4611,6 +4612,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
             first: first.0,
             columns: columns.0,
             swizzle: a.swizzle,
+            atom32b,
             at: 0,
             aligned: gemm_row_stride_tma_aligned(req.dtype, req.n),
             row_align: mn_row_byte_align(req.dtype, req.n),
@@ -4623,6 +4625,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
             first: first.1,
             columns: columns.1,
             swizzle: b.swizzle,
+            atom32b,
             at: a_bytes,
             aligned: gemm_row_stride_tma_aligned(req.dtype, req.k),
             row_align: mn_row_byte_align(req.dtype, req.k),
@@ -5031,6 +5034,8 @@ pub(crate) struct MnCopy<'a> {
     pub(crate) first: &'a str,
     pub(crate) columns: u32,
     pub(crate) swizzle: SwizzleMode,
+    /// When `true`, swizzles with `Swizzle::B128_ATOM32B` (PTX ISA §9.7.18.10.1 for MN-major TF32).
+    pub(crate) atom32b: bool,
     /// Its first byte in the stage.
     pub(crate) at: u32,
     /// Whether its rows lie whole 16-byte pieces apart (`gemm_row_stride_tma_aligned` of its columns a row).
@@ -5090,6 +5095,11 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     let load_bytes = stored.map_or(elem_bytes, |dt| dt.map_or(1, Dtype::bytes));
     let per_piece = 16 / elem_bytes;
     let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
+    let swz_functor = if op.atom32b {
+        rime_cute::Swizzle::B128_ATOM32B
+    } else {
+        op.swizzle.swizzle()
+    };
     let cp_bytes = asynchronous.then(|| op.cp_async_bytes()).flatten();
     if let Some(copy_bytes) = cp_bytes {
         let copy_elems = copy_bytes / elem_bytes;
@@ -5181,7 +5191,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                             body.push(format!("add.u32 %r_mc_dst, %r_mc_row, {};", u * rows_per_iter));
                             body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_dst, {atom}, %r_mc_n;"));
                         }
-                        emit_tma_swizzle(body, &dst_reg, "%r_mc_dst", op.swizzle);
+                        emit_swizzle(body, &dst_reg, "%r_mc_dst", swz_functor);
                         body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_mc_at;"));
                     }
                     let step_rows = unroll * rows_per_iter;
@@ -5214,7 +5224,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                         body.push(format!("L_MC_{ptag}:"));
                     }
                     body.push("mov.u32 %r_mc_dst, %r_mc_w0;".into());
-                    emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_col", op.swizzle);
+                    emit_swizzle(body, "%r_mc_dst", "%r_mc_col", swz_functor);
                     body.push("add.u32 %r_mc_dst, %r_mc_dst, %r_mc_at;".into());
                     body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
                     body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
@@ -5268,7 +5278,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     body.push(format!("shr.u32 %r_mc_at, %r_mc_dst, {};", atom.trailing_zeros()));
     body.push(format!("and.b32 %r_mc_dst, %r_mc_dst, {};", atom - 1));
     body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_row, {atom}, %r_mc_dst;"));
-    emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_n", op.swizzle);
+    emit_swizzle(body, "%r_mc_dst", "%r_mc_n", swz_functor);
     body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_at, {}, %r_mc_dst;", tile_k * atom));
     body.push(format!("add.u32 %r_mc_dst, %r_mc_dst, {stage};"));
     if op.at > 0 {

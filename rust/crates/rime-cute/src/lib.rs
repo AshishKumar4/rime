@@ -28,6 +28,7 @@ pub use subbyte::{
 };
 pub use swizzle::{
     ComposedLayout, SmemMatrixDesc, Swizzle, SwizzleMode, TmaSwizzle, box_address,
-    decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc, encode_tcgen05_smem_desc_abs,
-    swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
+    encode_tcgen05_smem_desc_abs, encode_tcgen05_smem_desc_b128_atom32b, swizzle_lbo_sbo,
+    swizzle_mn_major_b128_atom32b_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };

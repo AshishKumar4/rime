@@ -61,7 +61,8 @@ use crate::codegen::gemm::staging::{
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
     core_matrix_lbo_sbo, emit_tcgen05_local_row_map, encode_tcgen05_smem_desc,
-    encode_tcgen05_smem_desc_abs, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_smem_desc_abs, encode_tcgen05_smem_desc_b128_atom32b, swizzle_lbo_sbo,
+    swizzle_mn_major_b128_atom32b_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::sync_check::{
@@ -7228,8 +7229,13 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // Each operand's descriptor, and the bytes of a row of each one's MN-major atoms: `tile_k` rows of an atom's
     // columns each, its atoms `tile_k` rows apart (LBO) and its 8-row groups 8 rows (SBO).
     let mn_desc = |rows: MnRows| {
-        let (lbo, sbo) = swizzle_mn_major_lbo_sbo(rows.swizzle, tile_k);
-        encode_tcgen05_smem_desc(0, lbo, sbo, 0, rows.swizzle)
+        if matches!(req.dtype, MmaDType::Tf32) {
+            let (lbo, sbo) = swizzle_mn_major_b128_atom32b_lbo_sbo(tile_k);
+            encode_tcgen05_smem_desc_b128_atom32b(0, lbo, sbo, 0)
+        } else {
+            let (lbo, sbo) = swizzle_mn_major_lbo_sbo(rows.swizzle, tile_k);
+            encode_tcgen05_smem_desc(0, lbo, sbo, 0, rows.swizzle)
+        }
     };
     let (desc_a, desc_b) = mn_major.map_or((desc_tile, desc_tile), |(a, b)| (mn_desc(a), mn_desc(b)));
     // The operands of MN-major rows TMA does not load, each one an aux warp's to copy, every lane of it arriving on a

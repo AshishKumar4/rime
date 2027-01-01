@@ -1540,10 +1540,11 @@ pub fn lower_tiled_schedule(
     let mut tmem = TmemPlan::new(
         schedule, &access_plan, report.peak_tmem_columns, caps.max_tmem_columns, total_threads,
     )?;
-    let products = product::Products::plan(
+    let mut products = product::Products::plan(
         schedule, &prog.op_attachments, target, role_of, &view_by_id, &tmem,
     );
     let tma_plan = tma_ring::TmaSchedulePlan::plan(prog, &access_plan, caps, &view_by_id, &products)?;
+    products.max_tmem_drain_regs = products.max_tmem_drain_regs.max(tma_plan.tmem_tma_max_chunk_cols);
     if products.scratch_columns != 0 {
         report.peak_tmem_columns = products.scratch_columns;
         tmem.columns = checked_tmem_alloc_ncols(products.scratch_columns)
@@ -1967,6 +1968,37 @@ pub fn lower_tiled_schedule(
         }
         total_bar_slots = total_bar_slots.saturating_add(slots);
     }
+    // Reserve 1024B-aligned chunked staging for `Tmem -> Gmem` TMA stores (2× double-buffered
+    // when multi-atom and SMEM allows, else 1× single-chunk e.g. 16 KiB for B128).
+    let tmem_tma_stage: Option<(u32, u32)> = if tma_plan.tmem_tma_stage_bytes > 0 {
+        let rem = smem.bytes() % 1024;
+        if rem != 0 {
+            smem.tile(1, 1024 - rem, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+                needed: u64::from(smem.bytes()).saturating_add(u64::from(1024 - rem)),
+                limit: caps.max_smem_bytes,
+            })?;
+        }
+        let single = tma_plan.tmem_tma_stage_bytes;
+        let tail_reserve = u64::from(total_bar_slots) * 8 + 128;
+        let bufs = if tma_plan.tmem_tma_multi_atom
+            && u64::from(smem.bytes())
+                .saturating_add(u64::from(single) * 2)
+                .saturating_add(tail_reserve)
+                <= caps.max_smem_bytes
+        {
+            2u32
+        } else {
+            1u32
+        };
+        let off = smem.tile(bufs, single, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+            needed: u64::from(smem.bytes()).saturating_add(u64::from(bufs) * u64::from(single)),
+            limit: caps.max_smem_bytes,
+        })?;
+        Some((off, bufs))
+    } else {
+        None
+    };
+
     if total_bar_slots > 0 && supports_mbarrier_parity(target) {
         let base_bar_off = smem
             .tile(total_bar_slots, 8, 1)
@@ -3085,9 +3117,41 @@ pub fn lower_tiled_schedule(
                                 *drain,
                             )?;
                         }
+                        (ViewStorage::Tmem, ViewStorage::Tma { param_reg_idx, .. }) => {
+                            let vp = &tma_plan.views[dst];
+                            let (stage_off, buf_cnt) = tmem_tma_stage.ok_or_else(|| {
+                                ScheduleLowerError::UnsupportedFeature(
+                                    "TMEM -> GMEM TmaTransfer missing SMEM staging allocation".into(),
+                                )
+                            })?;
+                            let binding = access_plan.tmem_bindings[&op_idx];
+                            let slice = &tmem.slices[&op_idx];
+                            let tma_reg = format!("%rd_buf{param_reg_idx}");
+                            let wait_pos = tma_ring::emit_tmem_tma_store(
+                                &mut body,
+                                role_ctx,
+                                op_idx,
+                                tmem.group,
+                                &tma_reg,
+                                vp,
+                                view_by_id[dst].dtype,
+                                binding.cols,
+                                slice,
+                                stage_off,
+                                buf_cnt,
+                                tile_map_by_id.get(dst).copied(),
+                                &active_loop_trips,
+                                *drain,
+                            )?;
+                            if active_loops.is_empty() && wait_pos.is_some() {
+                                seg_last_tmem_wait = wait_pos;
+                            } else {
+                                seg_last_tmem_wait = None;
+                            }
+                        }
                         _ => {
                             return Err(ScheduleLowerError::UnsupportedFeature(
-                                "TmaTransfer requires TMA<->SMEM endpoints".into(),
+                                "TmaTransfer requires TMA<->SMEM or TMEM->TMA endpoints".into(),
                             ));
                         }
                     }
@@ -11295,6 +11359,8 @@ mod tests {
                 cta_group: 2,
                 cluster_x: 2,
                 dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::F32,
+                use_tma_store: false,
                 b_kn: true,
                 grid_remap: GridRemap::Identity,
             })
@@ -11373,6 +11439,83 @@ mod tests {
                         want,
                         "Blackwell 2-CTA 256x{tile_n} mismatch at ({r}, {c})"
                     );
+                }
+            }
+        }
+
+        // 1b. Chunked bank-conflict-free `B128` hardware 2D TMA Store (`Tmem F32 -> Gmem Bf16`) on
+        //     2-CTA wide-N `256×384`: zero LSU global stores, 16/32 KiB SMEM staging, terminal
+        //     `ReleaseBeforeStore` TMEM splice, zero `audit_protocol` defects, bit-exact BF16 output.
+        {
+            let (m, n, k) = (256usize, 384usize, 192usize);
+            let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
+                name: "e2e_bw_2cta_256x384_tma_store_bf16".into(),
+                m: m as u64,
+                n: n as u64,
+                k: k as u64,
+                local_m: 128,
+                tile_n: 384,
+                tile_k: 64,
+                stages: 2,
+                cta_group: 2,
+                cluster_x: 2,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                use_tma_store: true,
+                b_kn: true,
+                grid_remap: GridRemap::Identity,
+            })
+            .expect("build_tiled_blackwell_dense_gemm_program tma_store");
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(&prog, &TargetSm::Sm103a)
+                .expect("lower Blackwell wide-N 2-CTA BF16 TMA Store");
+            assert_eq!(lowered.abi.tma_expectations.len(), 3, "expected A, B, and C TMA descriptors");
+            assert_eq!(lowered.abi.tma_expectations[2].swizzle, TmaSwizzle::B128);
+            let audited = audit_protocol(
+                &lowered.kernel,
+                &lowered.abi,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+                0,
+            )
+            .expect("audit_protocol wide-N 2-CTA BF16 TMA Store");
+            assert!(
+                audited.defects.is_empty(),
+                "wide-N 256x384 BF16 TMA Store overlap defects: {:?}",
+                audited.defects
+            );
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| (((i * 3 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let tma_a = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_b = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 1, rows: k as u32, cols: n as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_c = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 2, rows: m as u32, cols: n as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                [2, 1, 1],
+                [2, 1, 1],
+                256,
+                lowered.smem_bytes,
+                &[("tma_arg_0", tma_a), ("tma_arg_1", tma_b), ("tma_ret_0", tma_c)],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+            )
+            .expect("run Blackwell wide-N 2-CTA BF16 TMA Store");
+            let got = &run.buffers[2];
+            for r in [0usize, 63, 127, 128, 191, 255] {
+                for c in [0usize, 1, 63, 64, 127, 128, 191, 192, 255, 256, 319, 320, 383] {
+                    let want_f32: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                    let want_bits = (want_f32.to_bits().wrapping_add(0x7fff + ((want_f32.to_bits() >> 16) & 1)) >> 16) as u16;
+                    let idx = (r * n + c) * 2;
+                    let got_bits = u16::from_le_bytes([got[idx], got[idx + 1]]);
+                    assert_eq!(got_bits, want_bits, "256x384 BF16 TMA Store mismatch at ({r}, {c})");
                 }
             }
         }

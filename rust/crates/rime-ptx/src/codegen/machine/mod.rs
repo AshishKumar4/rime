@@ -7664,13 +7664,30 @@ impl<'a> Machine<'a> {
         };
         let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
         let Product { rows: m, columns: n, k, bits, by_row } = Product::of(*kind, idesc)?;
+        let check_tc_desc = |desc: u64, is_k_major: bool| -> Step<Matrix> {
+            let mode3 = (desc >> 61) & 0x7;
+            if matches!(mode3, 3 | 5 | 7) {
+                return Err(format!("tcgen05.mma: invalid 3-bit swizzling mode {mode3}"));
+            }
+            let mat = matrix(desc);
+            if mat.atom32b && is_k_major {
+                return Err("tcgen05.mma: K-major operand with B128_ATOM32B is unsupported".into());
+            }
+            if matches!(kind, Tcgen05Kind::Tf32) && !is_k_major && !mat.atom32b {
+                return Err(
+                    "tcgen05.mma.kind::tf32 MN-major operand requires B128_ATOM32B swizzling (PTX ISA §9.7.18.10.1)"
+                        .into(),
+                );
+            }
+            Ok(mat)
+        };
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let mut spans = match a {
-            Ok(desc) => matrix_spans(matrix(desc), (m / group, k), bits, by_row[0]),
+            Ok(desc) => matrix_spans(check_tc_desc(desc, by_row[0])?, (m / group, k), bits, by_row[0]),
             Err(_) => Vec::new(),
         };
-        spans.extend(matrix_spans(matrix(b), (n / group, k), bits, by_row[1]));
+        spans.extend(matrix_spans(check_tc_desc(b, by_row[1])?, (n / group, k), bits, by_row[1]));
         // A in tensor memory holds the 32 bytes of K a product consumes in 8 columns of D's lanes.
         let a_tmem = match a {
             Err(at) => Some(self.shared_addr(place, at)?),
@@ -7989,14 +8006,19 @@ impl Product {
     }
 }
 
-/// What a matrix descriptor says, as nvgpu-lean reads it ([`decode_smem_matrix_desc`]).
+/// What a matrix descriptor says, as nvgpu-lean reads it ([`decode_smem_matrix_desc`] + `Tcgen05.sdesc`).
 fn matrix(desc: u64) -> Matrix {
     let of = decode_smem_matrix_desc(desc);
-    let swizzle = match of.swizzle {
-        SwizzleMode::None => Swizzle::None,
-        SwizzleMode::B32 => Swizzle::B32,
-        SwizzleMode::B64 => Swizzle::B64,
-        SwizzleMode::B128 => Swizzle::B128,
+    let atom32b = ((desc >> 61) & 0x7) == 1;
+    let swizzle = if atom32b {
+        Swizzle::B128
+    } else {
+        match of.swizzle {
+            SwizzleMode::None => Swizzle::None,
+            SwizzleMode::B32 => Swizzle::B32,
+            SwizzleMode::B64 => Swizzle::B64,
+            SwizzleMode::B128 => Swizzle::B128,
+        }
     };
     Matrix {
         start: of.start,
@@ -8005,11 +8027,13 @@ fn matrix(desc: u64) -> Matrix {
         first_line: of.base_offset.into(),
         swizzle,
         abs_lbo: (desc >> 52) & 1 != 0,
+        atom32b,
     }
 }
 
 /// The shared-memory `(start, bytes)` spans that the `rows` rows of an operand cover, `k` elements of `bits` bits each.
-/// Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole number of those.
+/// Swizzling permutes bytes only inside 8 rows of one atom (or 4 K-lines for MN-major `B128_ATOM32B`),
+/// so each span is a whole number of those.
 fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> Vec<(u32, u32)> {
     let width = of.swizzle.span().max(16);
     if of.abs_lbo && by_row {
@@ -8032,19 +8056,20 @@ fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> V
         }
         return spans;
     }
-    // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a
-    // swizzle, and along the rows with one.
+    // From an atom of a row to the next, and from 8 rows (or 4 K-lines for `B128_ATOM32B`) to the next:
+    // the leading offset is the step along K without a swizzle, and along the rows with one.
     let is_plain = of.swizzle == Swizzle::None;
+    let block_lines = if !by_row && of.atom32b { 4 } else { 8 };
     let (along, down) = if !by_row && is_plain { (of.stride, of.leading) } else { (of.leading, of.stride) };
     let (lines, line_bytes) = if by_row { (rows, k * bits / 8) } else { (k, rows * bits / 8) };
     let start = of.start / width * width;
     let mut spans = Vec::new();
     for column in 0..line_bytes.div_ceil(width) {
-        for block in 0..lines.div_ceil(8) {
+        for block in 0..lines.div_ceil(block_lines) {
             let at = start + column * along + block * down;
             match spans.last_mut() {
-                Some((from, bytes)) if *from + *bytes == at => *bytes += 8 * width,
-                _ => spans.push((at, 8 * width)),
+                Some((from, bytes)) if *from + *bytes == at => *bytes += block_lines * width,
+                _ => spans.push((at, block_lines * width)),
             }
         }
     }

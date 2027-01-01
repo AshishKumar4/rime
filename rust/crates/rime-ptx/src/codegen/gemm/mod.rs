@@ -1869,8 +1869,9 @@ mod tests {
             }
         }
 
-        // Blackwell TF32 TGMM uses MN-major `SwizzleMode::None` 16B-atom `cp.async.cg` staging
-        // instead of 64-thread scalar transpose (`TgmmLoads::Transposed`), executing bit-exact.
+        // Blackwell TF32 TGMM uses MN-major `B128_ATOM32B` (PTX ISA §9.7.18.10.1, bits 61..63 = 1)
+        // 16B `cp.async.cg` staging instead of 64-thread scalar transpose (`TgmmLoads::Transposed`),
+        // verified by both `audit_protocol` (which rejects non-atom32b transposed TF32) and exact eval.
         {
             let (n, k) = (128usize, 128usize);
             let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
@@ -1883,6 +1884,10 @@ mod tests {
             let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).expect("Sm103a TF32 MN-major TGMM");
             let name = &kern.module.kernels[0].name;
             assert!(name.starts_with("rime_tgmm_tf32_"), "expected tf32 tgmm symbol, got {name}");
+            assert!(
+                kern.formal_abi.tma_expectations.is_empty(),
+                "Sm103a TF32 B128_ATOM32B TGMM must not emit unsupported XLA TMA descriptors"
+            );
             assert!(
                 kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
                     s,

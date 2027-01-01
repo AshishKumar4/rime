@@ -932,6 +932,9 @@ pub struct BlackwellWideGemmConfig {
     pub cta_group: u8,
     pub cluster_x: u32,
     pub dtype: ScalarDType,
+    pub out_dtype: ScalarDType,
+    /// When `true`, drains TMEM via chunked bank-conflict-free `B128` hardware 2D TMA Store.
+    pub use_tma_store: bool,
     pub b_kn: bool,
     pub grid_remap: GridRemap,
 }
@@ -976,7 +979,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let b_bytes = cfg.dtype.byte_size_of(local_n * tk64);
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let tmem_cols = cfg.tile_n.next_power_of_two().clamp(32, 512);
-    let c_bytes = ScalarDType::F32.byte_size_of(local_m * tn64);
+    let c_bytes = cfg.out_dtype.byte_size_of(local_m * tn64);
     let full_scope = if cfg.cta_group == 2 { Scope::Cluster } else { Scope::Cta };
 
     let mut a_smem = TensorView::row_major(3, cfg.dtype, vec![local_m, tk64], &["m", "k"], MemorySpace::Smem, false);
@@ -1015,7 +1018,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let views = vec![
         TensorView::row_major(0, cfg.dtype, vec![local_m, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(1, cfg.dtype, b_tshape, &b_names, MemorySpace::Gmem, false),
-        TensorView::row_major(2, ScalarDType::F32, vec![local_m, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(2, cfg.out_dtype, vec![local_m, tn64], &["m", "n"], MemorySpace::Gmem, true),
         a_smem,
         b_smem,
         TensorView::row_major(5, ScalarDType::F32, vec![local_m, tn64], &["m", "n"], MemorySpace::Tmem, false),
@@ -1105,7 +1108,9 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     let drain_idx = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
-    if cfg.tile_n <= 128 {
+    if cfg.use_tma_store {
+        op_attachments.insert(drain_idx, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
+    } else if cfg.tile_n <= 128 {
         op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
     }
     if cfg.cta_group == 2 {
@@ -1539,7 +1544,7 @@ mod tests {
         verify_all(&batched, TargetSm::Sm103a);
 
         // 4. Blackwell 2-CTA wide-N (`256×384` st=5 = 200 KiB, `256×512` st=4 = 192 KiB, `256×192` st=7 = 196 KiB)
-        for (tile_n, stages) in [(384u32, 5u32), (512, 4), (192, 7)] {
+        for (tile_n, stages, use_tma_store) in [(384u32, 5u32, true), (512, 4, true), (192, 7, false)] {
             let bw = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
                 name: format!("test_bw_2cta_256x{tile_n}_s{stages}"),
                 m: 4096,
@@ -1552,6 +1557,8 @@ mod tests {
                 cta_group: 2,
                 cluster_x: 2,
                 dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                use_tma_store,
                 b_kn: true,
                 grid_remap: GridRemap::SwizzleGroup { group_x: 4 },
             })

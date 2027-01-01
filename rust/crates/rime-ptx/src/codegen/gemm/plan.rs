@@ -2752,14 +2752,15 @@ fn tgmm_mn_atom_swizzle(
     dtype: MmaDType,
     columns: u32,
 ) -> Option<SwizzleMode> {
-    // Blackwell `tcgen05.mma.kind::tf32` supports MN-major `SwizzleMode::None` (16B core matrices,
-    // LBO = 128, SBO = tile_k * 16), letting TF32 TGMM stage via 64-thread 16B `cp.async.cg`
-    // instead of falling back to 64-thread scalar transpose (`TgmmLoads::Transposed`).
-    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(dtype, MmaDType::Tf32)
-        && gemm_row_stride_tma_aligned(dtype, columns)
-    {
-        return Some(SwizzleMode::None);
+    // PTX ISA §9.7.18.10.1 requires 128-byte swizzling with 32-byte atomicity (`B128_ATOM32B`)
+    // for transposed (MN-major) TF32 in `tcgen05` (each atom = 128 B = 32 TF32 elements).
+    // Narrower or non-32-aligned tiles cleanly fall back to `TgmmLoads::Transposed`.
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && matches!(dtype, MmaDType::Tf32) {
+        return if columns >= 32 && columns.is_multiple_of(32) {
+            Some(SwizzleMode::B128)
+        } else {
+            None
+        };
     }
     match gemm_n_minor_swizzle(family, dtype, columns, SwizzleMode::B128) {
         Some(swizzle) if gemm_tma_swizzle_legal(family, dtype, columns, swizzle) => Some(swizzle),
@@ -2998,11 +2999,17 @@ fn gemm_loaded_rows(
                 let gathers = tgmm_gathers(req.gather_mode);
                 let g_a = gathers[0];
                 let g_b = gathers[1];
+                // XLA `StreamExecutor TmaDescriptor` does not encode `TmaSwizzle::B128Atom32B`
+                // (`stage4_bridge.rs:966`), so Blackwell TF32 MN-major stages via 16B `cp.async.cg`.
+                let tf32_atom32b = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                    && matches!(req.dtype, MmaDType::Tf32);
                 GemmRows {
                     a_tma: rows.a_tma
+                        && !tf32_atom32b
                         && !matches!(a_swz, SwizzleMode::None)
                         && (!g_a || tgmm_gather4_ok(exec_family, a_swz, tile_k)),
                     b_tma: rows.b_tma
+                        && !tf32_atom32b
                         && !matches!(b_swz, SwizzleMode::None)
                         && (!g_b || tgmm_gather4_ok(exec_family, b_swz, tile_k)),
                     ..rows
