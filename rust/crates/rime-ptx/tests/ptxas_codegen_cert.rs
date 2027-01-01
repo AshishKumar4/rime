@@ -7732,6 +7732,130 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 build_tiled_fused_program("cert_fused_chunk_o_gemm", &fused_chunk_dag, &caps).expect("fused chunk_o"),
             ];
             sm_progs.push(if sm == TargetSm::Sm90a { ws_hopper.clone() } else { ws_blackwell.clone() });
+            if matches!(sm, TargetSm::Sm100a | TargetSm::Sm103a) {
+                use rime_schedule::ir::{BarrierSpec, PrecisionMode, RingSpec, RoleKind, RoleSpec};
+                use rime_schedule::physical_layout::{
+                    PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember,
+                    TmemColumnLayout, TmemSlicePlacement,
+                };
+                use rime_schedule::tile_graph::{DrainMode, TileOpAttachment, TiledProgram, ViewTileMap};
+                let rm = |id, dt, r: u64, c: u64, sp, out| TensorView::row_major(id, dt, vec![r, c], &["r", "c"], sp, out);
+                let cp = |s, d, ring, b, role| ScheduleOp::AsyncCopy { src: s, dst: d, ring, slot: 0, bytes: b, role, multicast_mask: 0 };
+                let bar = |id, tx| BarrierSpec { id, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: tx };
+                let arr = |b, role, tx| ScheduleOp::BarrierArrive { barrier: b, role, scope: Scope::Cta, slot: 0, tx_bytes: tx, masked_drain: false };
+                let wait = |b, role| ScheduleOp::BarrierWait { barrier: b, role, scope: Scope::Cta, slot: 0, phase: 0 };
+
+                // (a) 512t (144/144/144/80) per-warp sub-role control WG + detached 32t MMA + TcgenCommit + SMEM overlay
+                let (ab, bb, cb) = (128u64 * 64 * 2, 64u64 * 64 * 2, 128u64 * 64 * 4);
+                let mut roles_512: Vec<RoleSpec> = (0..3u32)
+                    .map(|id| RoleSpec { id, kind: RoleKind::Consumer, threads: 128, reg_target: Some(144) })
+                    .collect();
+                roles_512.extend((3..7u32).map(|id| RoleSpec {
+                    id, kind: if id == 4 { RoleKind::Consumer } else { RoleKind::Producer }, threads: 32, reg_target: Some(80),
+                }));
+                let tma_st = TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false };
+                sm_progs.push(TiledProgram {
+                    schedule: KernelSchedule {
+                        name: "cert_w2_512t_subrole_detached_mma".into(),
+                        family: KernelFamily::Gemm, variant: LaunchVariant::Main, precision: PrecisionMode::FastDefault,
+                        grid: [1; 3], block: [512, 1, 1], cluster: [1; 3], cta_group: 1, roles: roles_512,
+                        views: vec![
+                            rm(0, ScalarDType::Bf16, 128, 64, MemorySpace::Gmem, false),
+                            rm(1, ScalarDType::Bf16, 64, 64, MemorySpace::Gmem, false),
+                            rm(2, ScalarDType::F32, 128, 64, MemorySpace::Gmem, true),
+                            rm(3, ScalarDType::Bf16, 128, 64, MemorySpace::Smem, false),
+                            rm(4, ScalarDType::Bf16, 64, 64, MemorySpace::Smem, false),
+                            rm(5, ScalarDType::F32, 128, 64, MemorySpace::Tmem, false),
+                            rm(6, ScalarDType::F32, 128, 64, MemorySpace::Smem, false),
+                        ],
+                        barriers: vec![bar(0, true), bar(1, false), bar(2, false), bar(3, false)],
+                        rings: vec![RingSpec {
+                            id: 0, space: MemorySpace::Smem, stages: 1, bytes_per_stage: (ab + bb).next_multiple_of(128),
+                            full_barrier: 0, empty_barrier: 1, producer_role: 3, consumer_role: 4,
+                        }],
+                        ops: vec![
+                            ScheduleOp::BarrierInit { barrier: 0, role: 0 }, ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                            ScheduleOp::BarrierInit { barrier: 2, role: 0 }, ScheduleOp::BarrierInit { barrier: 3, role: 0 },
+                            ScheduleOp::TmemAlloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 },
+                            ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 3 },
+                            arr(0, 3, ab + bb), cp(0, 3, Some(0), ab, 3), cp(1, 4, Some(0), bb, 3),
+                            ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 3 },
+                            wait(0, 4), ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 4 },
+                            ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 64, k: 64, cta_group: 1, role: 4 },
+                            arr(2, 4, 0), ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 4 },
+                            wait(2, 0), cp(5, 6, None, cb, 0), arr(3, 0, 0), wait(3, 5), cp(6, 2, None, cb, 5),
+                            ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 },
+                        ],
+                        requires_gradient_barrier: false,
+                    },
+                    grid_remap: GridRemap::Identity,
+                    tile_maps: vec![
+                        ViewTileMap { view_id: 0, global_shape: vec![128, 64], mappings: vec![] },
+                        ViewTileMap { view_id: 1, global_shape: vec![64, 64], mappings: vec![] },
+                        ViewTileMap { view_id: 2, global_shape: vec![128, 64], mappings: vec![] },
+                    ],
+                    op_attachments: BTreeMap::from([
+                        (7, tma_st.clone()), (8, tma_st.clone()),
+                        (12, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true }),
+                        (13, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                        (19, tma_st),
+                    ]),
+                    physical_layout: Some(PhysicalSmemLayout {
+                        slabs: vec![SmemOverlaySlab {
+                            name: "c_stage".into(), align_bytes: 128,
+                            members: vec![SmemSlabMember { region: SmemRegion::View(6), byte_offset: 0, extent: cb }],
+                        }],
+                        compact_tail_packing: true,
+                    }),
+                });
+
+                // (b) Two-WG gapped half-K TS-A (`0,8,16,24,64,72,80,88`) + ReleaseBeforeStore
+                let gapped_pt = TmemSlicePlacement { alloc_id: 0, physical_base: 0, logical_columns: 64, layout: TmemColumnLayout::GappedHalfK { half_cols: 32, stride: 64 } };
+                let contig = |base, cols| TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: TmemColumnLayout::Contiguous };
+                sm_progs.push(TiledProgram {
+                    schedule: KernelSchedule {
+                        name: "cert_w2_two_wg_gapped_ts_a".into(),
+                        family: KernelFamily::Attention, variant: LaunchVariant::Backward, precision: PrecisionMode::FastDefault,
+                        grid: [1; 3], block: [256, 1, 1], cluster: [1; 3], cta_group: 1,
+                        roles: vec![
+                            RoleSpec { id: 0, kind: RoleKind::Consumer, threads: 128, reg_target: None },
+                            RoleSpec { id: 1, kind: RoleKind::Producer, threads: 128, reg_target: None },
+                        ],
+                        views: vec![
+                            rm(0, ScalarDType::Bf16, 128, 64, MemorySpace::Gmem, false),
+                            rm(1, ScalarDType::Bf16, 128, 64, MemorySpace::Gmem, false),
+                            rm(2, ScalarDType::Bf16, 128, 128, MemorySpace::Gmem, false),
+                            rm(3, ScalarDType::F32, 128, 128, MemorySpace::Gmem, true),
+                            rm(4, ScalarDType::Bf16, 128, 64, MemorySpace::Smem, false),
+                            rm(5, ScalarDType::Bf16, 128, 64, MemorySpace::Smem, false),
+                            rm(6, ScalarDType::Bf16, 128, 128, MemorySpace::Smem, false),
+                            rm(7, ScalarDType::Bf16, 128, 64, MemorySpace::Tmem, false),
+                            rm(8, ScalarDType::Bf16, 128, 64, MemorySpace::Tmem, false),
+                            rm(9, ScalarDType::Bf16, 128, 128, MemorySpace::Tmem, false),
+                            rm(10, ScalarDType::F32, 128, 128, MemorySpace::Tmem, false),
+                        ],
+                        barriers: vec![bar(0, false)], rings: Vec::new(),
+                        ops: vec![
+                            ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                            ScheduleOp::TmemAlloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
+                            cp(0, 4, None, 16384, 0), cp(2, 6, None, 32768, 0), cp(4, 7, None, 16384, 0),
+                            cp(1, 5, None, 16384, 1), cp(5, 8, None, 16384, 1), arr(0, 1, 0), wait(0, 0),
+                            ScheduleOp::Product { lhs: 9, rhs: 6, acc: 10, m: 128, n: 128, k: 128, cta_group: 1, role: 0 },
+                            cp(10, 3, None, 65536, 0),
+                            ScheduleOp::TmemDealloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
+                        ],
+                        requires_gradient_barrier: false,
+                    },
+                    grid_remap: GridRemap::Identity, tile_maps: Vec::new(),
+                    op_attachments: BTreeMap::from([
+                        (4, TileOpAttachment::TmemSliceSpec { src: None, dst: Some(contig(0, 32)), product_flags: None }),
+                        (6, TileOpAttachment::TmemSliceSpec { src: None, dst: Some(contig(64, 32)), product_flags: None }),
+                        (9, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: Some(contig(128, 128)), product_flags: None }),
+                        (10, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
+                    ]),
+                    physical_layout: None,
+                });
+            }
             for prog in &sm_progs {
                 cert_tiled_on(prog, sm);
             }

@@ -158,7 +158,11 @@ pub(crate) fn emit_tpu_chunk_cumsum(
     let cc_f32_vty = format_mlir_vector(&[c, c], ScalarDType::F32);
 
     let mut x = emit_tpu_load_f32_vec(out, indent, next_ssa, src_v, src_loc, "cs_in")?;
-    if base2 {
+    // Forward (`!reverse`) with `base2`: scale raw natural-log decay `g_raw` by `LOG2_E` so
+    // downstream `math.exp2(g_cum)` computes exact `exp(cumsum(g_raw))`. Backward (`reverse`)
+    // receives natural-log adjoints `dL/d(g_cum_nat)`, so the reverse suffix sum is UNSCALED
+    // (`LN_2 * LOG2_E == 1.0`).
+    if base2 && !reverse {
         let l2e_bits = std::f32::consts::LOG2_E.to_bits();
         let xvty = format_mlir_vector(&src_v.shape, ScalarDType::F32);
         let ls = next_ssa("cs_l2s");
@@ -321,6 +325,22 @@ pub(crate) fn emit_tpu_chunk_decay(
     mode: ChunkDecayMode,
     base2: bool,
 ) -> Result<(), TpuLowerError> {
+    if mode == ChunkDecayMode::RowScale && g_v.is_none() && starts_v.is_none() {
+        let vty = format_mlir_vector(&src_v.shape, ScalarDType::F32);
+        let s_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, src_v, src_loc, "cd_s")?;
+        let res = if scale_bits == 1.0f32.to_bits() {
+            s_f32
+        } else {
+            let sc_s = next_ssa("cd_scs");
+            let sc_v = next_ssa("cd_scv");
+            let sc = next_ssa("cd_scaled");
+            let _ = writeln!(out, "{indent}{sc_s} = arith.constant 0x{scale_bits:08X} : f32");
+            let _ = writeln!(out, "{indent}{sc_v} = vector.broadcast {sc_s} : f32 to {vty}");
+            let _ = writeln!(out, "{indent}{sc} = arith.mulf {s_f32}, {sc_v} : {vty}");
+            sc
+        };
+        return emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, res, "cd_cvt");
+    }
     let exp_op = if base2 { "math.exp2" } else { "math.exp" };
     let (m, n) = (src_v.shape[0], src_v.shape[1]);
     let s_vty = format_mlir_vector(&[m, n], ScalarDType::F32);

@@ -2797,15 +2797,7 @@ def schedule_lower_tpu_chunk_gdn_bwd(
     base2: bool = True,
     input_is_cumsum: bool = False,
     has_beta: bool = True,
-    has_initial_state: bool = False,
-    emit_chunk_states: bool = False,
     has_starts: bool = False,
-    epilogue_norm: str | None = None,
-    epilogue_eps: float = 1e-6,
-    epilogue_has_weight: bool = True,
-    prologue_norm: str | None = None,
-    prologue_eps: float = 1e-6,
-    prologue_has_rope: bool = False,
     ring_stages: int = 0,
 ) -> TpuLoweredScheduleDict: ...
 def schedule_lower_tpu_ragged_gmm(
