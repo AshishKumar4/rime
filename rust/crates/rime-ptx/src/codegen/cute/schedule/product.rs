@@ -6,8 +6,9 @@ use super::{
     BTreeMap, BTreeSet, BufferId, DrainMode, KernelSchedule, MemorySpace, PtxRegDecl, PtxType,
     RoleCtx, ScalarDType, ScheduleLowerError, ScheduleOp, Scope, TargetSm, TensorView,
     TileOpAttachment, TmemPlan, TmemSlice, ViewStorage, emit_cluster_barrier,
-    emit_fence_mbarrier_init_cluster, emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence,
-    emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d, supports_tmem_ops,
+    emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_init, emit_mbar_try_wait_spin,
+    emit_proxy_fence, emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d,
+    supports_tmem_ops,
 };
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
@@ -183,17 +184,7 @@ impl Matrix {
     }
 }
 
-// A tile may also feed a warp-level product. Use the same physical layout for
-// both paths, including the swizzled address of the second element in a transposed pair.
-pub(super) fn emit_pair(
-    body: &mut Vec<String>,
-    storage: ViewStorage,
-    base: u32,
-    dyn_reg: Option<&str>,
-    packed: bool,
-    row_bytes: u32,
-    dst: &str,
-) {
+fn emit_pair_smem_addr_lo(body: &mut Vec<String>, storage: ViewStorage, base: u32, dyn_reg: Option<&str>) {
     body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
     if let Some(matrix) = storage.matrix() {
         matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
@@ -206,21 +197,62 @@ pub(super) fn emit_pair(
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
     }
+}
+
+fn emit_pair_smem_addr_hi(
+    body: &mut Vec<String>,
+    storage: ViewStorage,
+    base: u32,
+    dyn_reg: Option<&str>,
+    row_bytes: u32,
+) {
+    match storage.matrix() {
+        Some(matrix) if matrix.swizzle != SwizzleMode::None => {
+            body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
+            matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
+        }
+        Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
+        None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
+    }
+}
+
+// A tile may also feed a warp-level product. Use the same physical layout for
+// both paths, including the swizzled address of the second element in a transposed pair.
+pub(super) fn emit_pair(
+    body: &mut Vec<String>,
+    storage: ViewStorage,
+    base: u32,
+    dyn_reg: Option<&str>,
+    packed: bool,
+    row_bytes: u32,
+    dst: &str,
+) {
+    emit_pair_smem_addr_lo(body, storage, base, dyn_reg);
     if packed {
         body.push(format!("ld.shared.b32 {dst}, [%r_saddr];"));
     } else {
         body.push("ld.shared.b16 %h_lo, [%r_saddr];".into());
-        match storage.matrix() {
-            Some(matrix) if matrix.swizzle != SwizzleMode::None => {
-                body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
-                matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
-            }
-            Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
-            None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
-        }
+        emit_pair_smem_addr_hi(body, storage, base, dyn_reg, row_bytes);
         body.push("ld.shared.b16 %h_hi, [%r_saddr];".into());
         body.push(format!("mov.b32 {dst}, {{%h_lo, %h_hi}};"));
     }
+}
+
+/// Mirror of [`emit_pair`] for column-major packed 16-bit (`BF16`/`F16`) SMEM stores from a
+/// 32-bit TMEM `tcgen05.ld` word (`lo` at `(row, 2*col)`, `hi` at `(row, 2*col + 1)`).
+pub(super) fn emit_pair_store(
+    body: &mut Vec<String>,
+    storage: ViewStorage,
+    base: u32,
+    dyn_reg: Option<&str>,
+    row_bytes: u32,
+    src: &str,
+) {
+    body.push(format!("mov.b32 {{%h_lo, %h_hi}}, {src};"));
+    emit_pair_smem_addr_lo(body, storage, base, dyn_reg);
+    body.push("st.shared.b16 [%r_saddr], %h_lo;".into());
+    emit_pair_smem_addr_hi(body, storage, base, dyn_reg, row_bytes);
+    body.push("st.shared.b16 [%r_saddr], %h_hi;".into());
 }
 
 impl ViewStorage {
@@ -282,6 +314,9 @@ pub(super) struct Products {
     pub(super) uses_tcgen: bool,
     pub(super) uses_cta_group_2: bool,
     pub(super) uses_ts_tmem: bool,
+    /// True when a `cta_group == 2` paired MMA executes inside a partial role and needs a
+    /// role-scoped pair-ready mbarrier (`%r_tcpeer`) before leader issue.
+    pub(super) uses_partial_pair_sync: bool,
     /// Thread ID (`span.start`) of the consumer role issuing `tcgen05` products (`0` for uniform).
     pub(super) tcgen_issuer_tid: u32,
     pub(super) max_tmem_drain_regs: u32,
@@ -310,7 +345,9 @@ pub(super) struct Product {
     k: u32,
     pub(super) n: u32,
     a_smem: Option<Matrix>,
-    pub(super) a_tmem_src: Option<u32>,
+    /// Per-K-step physical TMEM start column for Blackwell TS-form (`lhs` in TMEM), resolved
+    /// through `TmemSlice::physical_col` to preserve gapped half-K layouts (`P^T: 0,8,16,24,64..`).
+    pub(super) a_tmem_cols: Option<Vec<u32>>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
     /// True when `acc` lives in `MemorySpace::Reg` (explicit register accumulator drained by a
@@ -415,6 +452,10 @@ pub(super) fn product_attachment_flags(
             accumulate_after_first,
             defer_wait,
         }) => (*transpose_lhs, *transpose_rhs, *accumulate_after_first, *defer_wait),
+        Some(TileOpAttachment::TmemSliceSpec {
+            product_flags: Some((tl, tr, acc, defer)),
+            ..
+        }) => (*tl, *tr, *acc, *defer),
         _ => (false, false, false, false),
     }
 }
@@ -527,7 +568,7 @@ impl Products {
             m: u32,
             k: u32,
             n: u32,
-            a_tmem_src: Option<u32>,
+            a_tmem_cols: Option<Vec<u32>>,
             tmem_dst: Option<u32>,
             ms_grid: Option<(u32, u32)>,
             accumulate_after_first: bool,
@@ -622,7 +663,7 @@ impl Products {
 
             let operand = mma_operand_type(dtype);
             let mut tmem_dst = None;
-            let mut a_tmem_src = None;
+            let mut a_tmem_cols: Option<Vec<u32>> = None;
             let mut ms_grid = None;
 
             let tmem_mma_only = out.space == MemorySpace::Tmem && defer_wait;
@@ -648,15 +689,14 @@ impl Products {
                     .unwrap();
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
             } else if supports_tmem_ops(target)
-                && (!ctx.is_partial()
-                    || ((ctx.span.start.is_multiple_of(128)
-                        || (tmem_mma_only && ctx.span.start.is_multiple_of(32)))
-                        && (cta_group == 1 || paired_tma_ws)))
                 && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
-                && (ctx.span.threads == 128
-                    || (tmem_mma_only
-                        && ctx.span.threads >= 32
-                        && ctx.span.threads.is_multiple_of(32)))
+                && ((ctx.span.threads == 128
+                    && ctx.span.start.is_multiple_of(128)
+                    && (!ctx.is_partial() || cta_group == 1 || paired_tma_ws || tmem.slices.contains_key(&idx)))
+                    || (ctx.span.threads >= 32
+                        && ctx.span.threads.is_multiple_of(32)
+                        && ctx.span.start.is_multiple_of(32)
+                        && (tmem_mma_only || (ctx.span.threads == 32 && tmem.slices.contains_key(&idx)))))
                 && (m == 128 || m == 64)
                 && cta_group == schedule.cta_group
             {
@@ -688,15 +728,28 @@ impl Products {
                     continue;
                 };
                 let width = n_atoms[0].1;
+                let atom_k = dtype.tcgen05_k();
                 if a_is_tmem {
                     if a_mn || layout_b || m == 64 {
                         continue;
                     }
                     let Some(lhs_slice) = tmem.lhs_slices.get(&idx) else { continue };
-                    if !lhs_slice.gaps.is_empty() {
+                    let k_cols_step = atom_k / 2;
+                    let mut cols = Vec::with_capacity((k / atom_k) as usize);
+                    let mut atoms_ok = true;
+                    for i in 0..(k / atom_k) {
+                        let c0 = i * k_cols_step;
+                        let p0 = lhs_slice.physical_col(c0);
+                        if (1..k_cols_step).any(|j| lhs_slice.physical_col(c0 + j) != p0 + j) {
+                            atoms_ok = false;
+                            break;
+                        }
+                        cols.push(p0);
+                    }
+                    if !atoms_ok {
                         continue;
                     }
-                    a_tmem_src = Some(lhs_slice.start);
+                    a_tmem_cols = Some(cols);
                 }
                 if let Some(slice) = tmem.slices.get(&idx) {
                     // Explicit TMEM accumulators support 1-CTA (Layout D M=128 & Layout F M=64),
@@ -718,12 +771,15 @@ impl Products {
                 result.tcgen_issuer_tid = role_of(role).span.start;
                 if paired {
                     result.uses_cta_group_2 = true;
+                    if ctx.is_partial() {
+                        result.uses_partial_pair_sync = true;
+                    }
                 }
                 if a_is_tmem {
                     result.uses_ts_tmem = true;
                 }
                 let atom_m = if paired { m * 2 } else { m };
-                MmaAtom::tcgen05(operand, cta_group, atom_m, width, dtype.tcgen05_k(), false)
+                MmaAtom::tcgen05(operand, cta_group, atom_m, width, atom_k, false)
             } else if cta_group == 1
                 && !a_is_tmem
                 && matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
@@ -780,7 +836,7 @@ impl Products {
                 m,
                 k,
                 n,
-                a_tmem_src,
+                a_tmem_cols,
                 tmem_dst,
                 ms_grid,
                 accumulate_after_first: acc_after_first,
@@ -799,7 +855,7 @@ impl Products {
 
         for c in cands {
             let _ = (c.a_align_cap, c.b_align_cap);
-            let a_smem = c.a_tmem_src.is_none().then(|| matrices[&c.lhs]);
+            let a_smem = c.a_tmem_cols.is_none().then(|| matrices[&c.lhs]);
             let b_mat = matrices[&c.rhs];
             if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) && c.tmem_dst.is_none() {
                 let drain_w = if c.cta_group == 2 && (c.m == 64 || c.atom.n < c.n) {
@@ -895,7 +951,7 @@ impl Products {
                     k: c.k,
                     n: c.n,
                     a_smem,
-                    a_tmem_src: c.a_tmem_src,
+                    a_tmem_cols: c.a_tmem_cols,
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
                     reg_dst,
@@ -913,10 +969,16 @@ impl Products {
         // `n_cols > 128`) for explicit `AsyncCopy(Tmem -> Smem/Gmem)` and `Elementwise(Hook)` TMEM drains.
         for (op_idx, op) in schedule.ops.iter().enumerate() {
             let tmem_src = match op {
-                ScheduleOp::AsyncCopy { src, .. } if views[src].space == MemorySpace::Tmem => Some(*src),
+                ScheduleOp::AsyncCopy { src, .. }
+                    if views[src].space == MemorySpace::Tmem && views[src].dtype == ScalarDType::F32 =>
+                {
+                    Some(*src)
+                }
                 ScheduleOp::Elementwise { inputs, .. }
                     if matches!(attachments.get(&op_idx), Some(TileOpAttachment::Hook { .. }))
-                        && inputs.first().is_some_and(|id| views[id].space == MemorySpace::Tmem) =>
+                        && inputs
+                            .first()
+                            .is_some_and(|id| views[id].space == MemorySpace::Tmem && views[id].dtype == ScalarDType::F32) =>
                 {
                     inputs.first().copied()
                 }
@@ -978,7 +1040,7 @@ impl Products {
                 if let Some(prod) = result.by_op.get_mut(&p_idx)
                     && prod.defer_wait
                     && prod.native_accum_depth.is_some()
-                    && prod.a_tmem_src.is_none()
+                    && prod.a_tmem_cols.is_none()
                     && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
                 {
                     prod.hoist_tmem_sync = true;
@@ -1354,6 +1416,10 @@ impl Products {
                 regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_mcast"]));
                 regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_leader"]));
             }
+            if self.uses_partial_pair_sync {
+                regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tcpeer", "%r_tcpeer_p"]));
+                regs.push(PtxRegDecl::named(PtxType::U64, &["%rd_tcpeer"]));
+            }
         }
         if self.max_tmem_drain_regs > 1 {
             regs.push(PtxRegDecl::bank(PtxType::F32, "%f_tld", self.max_tmem_drain_regs));
@@ -1381,7 +1447,13 @@ impl Products {
             body.push("cvt.u16.u32 %rh_mcast, %r_cmask;".into());
             body.push("and.pred %p_mma, %p_tcwait, %p_leader;".into());
             emit_mbar_init(body, "%r_tcbar", "1", Some("%p_r0"));
+            if self.uses_partial_pair_sync {
+                body.push("add.u32 %r_tcpeer, %r_tcbar, 8;".into());
+                body.push("mov.u32 %r_tcpeer_p, 0;".into());
+                emit_mbar_init(body, "%r_tcpeer", "2", Some("%p_r0"));
+            }
             emit_fence_mbarrier_init_cluster(body);
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish cluster barriers");
             emit_cluster_barrier(body);
         } else {
             body.push("mov.pred %p_mma, %p_tcwait;".into());
@@ -1391,9 +1463,42 @@ impl Products {
     }
 }
 
-/// Role-scoped TMEM synchronization barrier: uses named `emit_role_sync` inside a warp-specialized
-/// partial role (avoiding CTA-wide `bar.sync 0` / cluster-barrier deadlock with producer warps),
-/// else whole CTA/cluster.
+/// Role-scoped peer-ready handshake for partial-role `cta_group == 2` paired MMA: both CTAs'
+/// active role fence generic SMEM/STTM writes to async/tcgen proxies, synchronize locally, and
+/// arrive on the pair leader's `%r_tcpeer` mbarrier (count 2) so rank 0 never issues paired MMA
+/// before rank 1 finishes its SMEM/STTM operand staging.
+fn emit_partial_pair_ready_sync(
+    body: &mut Vec<String>,
+    ctx: RoleCtx,
+    tag: &str,
+) -> Result<(), ScheduleLowerError> {
+    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+    emit_tmem_role_sync(body, 2, ctx)?;
+    let l_peer = format!("L_PREADY_PEER_{tag}");
+    let l_wait = format!("L_PREADY_WAIT_{tag}");
+    let l_done = format!("L_PREADY_DONE_{tag}");
+    body.push(format!("@!%p_tcwait bra {l_done};"));
+    body.push(format!("@!%p_leader bra {l_peer};"));
+    emit_mbar_arrive(body, "%r_tcpeer", Scope::Cta, None, None)
+        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+    emit_mbar_try_wait_spin(body, &l_wait, "%p_done", "%r_tcpeer", "%r_tcpeer_p", Scope::Cluster)
+        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+    body.push("xor.b32 %r_tcpeer_p, %r_tcpeer_p, 1;".into());
+    body.push("tcgen05.fence::after_thread_sync;".into());
+    body.push(format!("bra {l_done};"));
+    body.push(format!("{l_peer}:"));
+    body.push("cvt.u64.u32 %rd_tcpeer, %r_tcpeer;".into());
+    body.push("mapa.shared::cluster.u64 %rd_tcpeer, %rd_tcpeer, %r_clrank;".into());
+    emit_mbar_arrive(body, "%rd_tcpeer", Scope::Cluster, None, None)
+        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+    body.push(format!("{l_done}:"));
+    Ok(())
+}
+
+/// Role-scoped TMEM synchronization barrier: uses named `emit_role_sync` (warp sync for 32t
+/// sub-roles, counted `barrier.sync` for 128t WGs) inside ANY partial role — avoiding CTA-wide
+/// `bar.sync 0` or cluster-wide barriers inside a detached 32t MMA issuer or 128t consumer WG.
 pub(super) fn emit_tmem_role_sync(
     body: &mut Vec<String>,
     cta_group: u8,
@@ -1851,6 +1956,27 @@ pub(super) fn emit_tmem_drain_vec(
         emit_tmem_role_sync(body, cta_group, ctx)?;
     }
     Ok(last_wait_pos)
+}
+
+/// Emits an explicit Blackwell `tcgen05.commit` onto `%r_bar` on the same elected MMA issuer lane
+/// (`%p_mma`), supporting local (`cta_group=1`), paired 2-CTA (`cta_group=2` -> `%rh_mcast`), or
+/// explicit cluster multicast bitmask (`multicast_mask != 0`).
+pub(super) fn emit_tcgen_commit_bar(
+    body: &mut Vec<String>,
+    cta_group: u8,
+    tag: &str,
+    multicast_mask: u16,
+) {
+    let done = format!("L_TCCOM_{tag}");
+    body.push(format!("@!%p_mma bra {done};"));
+    if multicast_mask != 0 {
+        body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", Some("%rh_tmamc"));
+    } else {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    }
+    body.push(format!("{done}:"));
 }
 
 /// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
@@ -2324,17 +2450,18 @@ impl Product {
                 } else {
                     body.push("setp.ne.u32 %p_acc, %r_smem, %r_smem;".into());
                 }
-                if let Some(a_tmem_start) = self.a_tmem_src {
+                if let Some(ref a_tmem_cols) = self.a_tmem_cols {
+                    // TS-form: A resides in TMEM (`8` contiguous physical columns per K16 step,
+                    // preserving inter-half gaps via `TmemSlice::physical_col`).
                     let b_offs: Vec<(u32, u32)> = (0..self.k)
                         .step_by(self.atom.k as usize)
                         .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
                         .collect();
-                    let k_cols_step = (self.atom.k * self.b.elem_bytes) / 4;
                     emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
                         }
-                        let a_col = a_tmem_start + i * k_cols_step;
+                        let a_col = a_tmem_cols[i as usize];
                         body.push(format!("add.u32 %r_tca, %r_tmem, {a_col};"));
                         emit_tcgen05_mma(
                             body,
@@ -2382,23 +2509,27 @@ impl Product {
             };
 
             if defer_here {
-                // Deferred TMEM product: defer `tcgen05.commit` until either an async ring
-                // `empty_barrier` release or the single final `%r_tcbar` flush, eliminating
-                // intra-loop MMA-on-MMA stalls while covering ALL N atoms (including unequal
-                // `256 + 128` wide-N) with one commit.
-                if self.cta_group == 2 && !ctx.is_partial() {
-                    emit_cluster_barrier(body);
-                }
+                // Deferred TMEM product: defer `tcgen05.commit` until either an explicit
+                // `TcgenCommit` barrier arrival, an async ring `empty_barrier` release, or the
+                // single final `%r_tcbar` flush, eliminating intra-loop MMA-on-MMA stalls while
+                // covering ALL N atoms (including unequal `256 + 128` wide-N) with one commit.
                 if !self.hoist_tmem_sync {
-                    if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
-                        emit_tmem_role_sync(body, self.cta_group, ctx)?;
+                    if self.cta_group == 2 && ctx.is_partial() {
+                        emit_partial_pair_ready_sync(body, ctx, &format!("{op_idx}"))?;
                     } else {
-                        body.push("tcgen05.fence::after_thread_sync;".into());
+                        if self.cta_group == 2 {
+                            emit_cluster_barrier(body);
+                        }
+                        if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
+                            emit_tmem_role_sync(body, self.cta_group, ctx)?;
+                        } else {
+                            body.push("tcgen05.fence::after_thread_sync;".into());
+                        }
                     }
                 }
                 let issue_done_lbl = format!("L_MMA_ISSUE_DONE_{op_idx}");
                 body.push(format!("@!%p_mma bra {issue_done_lbl};"));
-                if n_atoms.len() > 1 && self.a_tmem_src.is_none() {
+                if n_atoms.len() > 1 && self.a_tmem_cols.is_none() {
                     // Interleave K-subtiles outside N-atoms so Blackwell's A-collector buffer
                     // (`AFill -> AUse* -> ALastUse`) reuses each SMEM K-subtile of A across all
                     // N-atoms, halving A SMEM read bandwidth on wide-N `256×384` and `256×512`.
@@ -2487,13 +2618,17 @@ impl Product {
             } else {
                 for &(column, atom_n) in &n_atoms {
                     let tag = format!("{op_idx}_{column}");
-                    if self.cta_group == 2 && !ctx.is_partial() {
-                        emit_cluster_barrier(body);
-                    }
-                    if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
-                        emit_tmem_role_sync(body, self.cta_group, ctx)?;
+                    if self.cta_group == 2 && ctx.is_partial() {
+                        emit_partial_pair_ready_sync(body, ctx, &tag)?;
                     } else {
-                        body.push("tcgen05.fence::after_thread_sync;".into());
+                        if self.cta_group == 2 {
+                            emit_cluster_barrier(body);
+                        }
+                        if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
+                            emit_tmem_role_sync(body, self.cta_group, ctx)?;
+                        } else {
+                            body.push("tcgen05.fence::after_thread_sync;".into());
+                        }
                     }
                     let issue_done_lbl = format!("L_MMA_ISSUE_DONE_{tag}");
                     body.push(format!("@!%p_mma bra {issue_done_lbl};"));

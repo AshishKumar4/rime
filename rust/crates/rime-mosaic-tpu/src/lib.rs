@@ -9,11 +9,14 @@ mod attention_emit;
 mod hook_emit;
 pub mod layout;
 pub mod mlir;
+mod moe_emit;
+mod recurrence_emit;
 pub mod tpu_verify;
 
 pub use layout::{
-    BlockSpecDesc, TpuTileLayout, derive_tpu_block_spec, derive_tpu_tile_layout,
-    plan_tpu_bhsd_flash_attention_tiles,
+    BlockSpecDesc, TpuTileLayout, derive_tpu_block_spec, derive_tpu_block_spec_for_program,
+    derive_tpu_tile_layout, plan_tpu_bhsd_flash_attention_tiles,
+    plan_tpu_chunk_recurrence_tiles, plan_tpu_ragged_grouped_gemm_tiles,
 };
 pub use mlir::{
     HbmBuffer, MosaicTpuLowerer, TpuLowerError, TpuLoweredArtifact, audit_mosaic_mlir, compute_mlir_blake3,

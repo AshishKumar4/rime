@@ -39,16 +39,18 @@ pub(crate) struct TpuSoftmaxBwdGradViews<'a> {
     pub dbias: Option<(&'a TensorView, &'a (String, String))>,
 }
 
-/// Emits a 1D `vector<len x i32>` containing global coordinates `origin + [0, 1, ..., len - 1]`
-/// along `(gmem_view_id, axis)`, returning `(coords_1d_i32, global_dim)`.
-fn emit_global_axis_coords_i32(
+/// Emits N-D (`1D` or `2D`) global tile coordinates `origin + iota(iota_dim)` as `vector<...xi32>`
+/// via hardware-native `tpu.iota` (2D) or inline constant (1D), returning `(coords_i32, global_dim)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_global_axis_coords_nd_i32(
     out: &mut String,
     indent: &str,
     next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     vid: BufferId,
     axis: usize,
-    len: u64,
+    shape: &[u64],
+    iota_dim: usize,
 ) -> Result<(String, u64), TpuLowerError> {
     let origin_i32 = if let Some(&tm) = ctx.tile_map_by_id.get(&vid) {
         emit_tpu_axis_offset(out, indent, next_ssa, vid, tm, axis, ctx.grid_coords, ctx.loop_ivs)?
@@ -60,23 +62,47 @@ fn emit_global_axis_coords_i32(
         .global_shapes
         .get(&vid)
         .and_then(|s| s.get(axis).copied())
-        .unwrap_or(len);
-    let idx_vty = format!("vector<{len}xindex>");
-    let i32_vty = format!("vector<{len}xi32>");
-    let step = next_ssa("cstep");
-    let step_i32 = next_ssa("cstep32");
-    let _ = writeln!(out, "{indent}{step} = vector.step : {idx_vty}");
-    let _ = writeln!(out, "{indent}{step_i32} = arith.index_cast {step} : {idx_vty} to {i32_vty}");
+        .unwrap_or(shape[iota_dim]);
+    let vty = format_mlir_vector(shape, ScalarDType::I32);
+    let iota = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, shape, iota_dim, "cgio");
     let coords = if origin_i32 == "%c0_i32" {
-        step_i32
+        iota
     } else {
-        let orig_v = next_ssa("corig");
-        let sum = next_ssa("cpos");
-        let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {i32_vty}");
-        let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {step_i32} : {i32_vty}");
+        let orig_v = next_ssa("cgorig");
+        let sum = next_ssa("cgpos");
+        let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {vty}");
+        let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {iota} : {vty}");
         sum
     };
     Ok((coords, gdim))
+}
+
+/// Emits a 1D `vector<len x i32>` containing global coordinates `origin + [0, 1, ..., len - 1]`.
+fn emit_global_axis_coords_i32(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    ctx: &TpuCoordCtx<'_>,
+    vid: BufferId,
+    axis: usize,
+    len: u64,
+) -> Result<(String, u64), TpuLowerError> {
+    emit_global_axis_coords_nd_i32(out, indent, next_ssa, ctx, vid, axis, &[len], 0)
+}
+
+/// Emits 2D global tile coordinates `origin + iota(dim)` directly as `vector<m x n x i32>`.
+#[allow(clippy::too_many_arguments)]
+fn emit_global_axis_coords_2d_i32(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    ctx: &TpuCoordCtx<'_>,
+    vid: BufferId,
+    axis: usize,
+    (m, n): (u64, u64),
+    dim: usize,
+) -> Result<(String, u64), TpuLowerError> {
+    emit_global_axis_coords_nd_i32(out, indent, next_ssa, ctx, vid, axis, &[m, n], dim)
 }
 
 /// Emits 1D `vector<m x i1>` in-bounds mask `q_global < Sq` when `q_bounds_from` has a ragged tail.
@@ -255,7 +281,7 @@ fn emit_tpu_attention_logits_and_valid(
         || inputs.score_cfg.window_left.is_some()
         || inputs.score_cfg.window_right.is_some();
 
-    let mut q_coords_1d: Option<(String, u64)> = None;
+    let mut q_coords_2d: Option<(String, u64)> = None;
     if let Some((qv, qa)) = inputs.score_cfg.q_bounds_from {
         let gdim = ctx
             .tiled_report
@@ -264,25 +290,21 @@ fn emit_tpu_attention_logits_and_valid(
             .and_then(|s| s.get(qa).copied())
             .unwrap_or(m);
         if need_pos || gdim < m || !gdim.is_multiple_of(m) {
-            let (qc, gd) = emit_global_axis_coords_i32(out, indent, next_ssa, ctx, qv, qa, m)?;
+            let (q2, gd) = emit_global_axis_coords_2d_i32(out, indent, next_ssa, ctx, qv, qa, (m, n), 0)?;
             if gd < m || !gd.is_multiple_of(m) {
                 let lim = i32::try_from(gd)
                     .map_err(|_| TpuLowerError::Lower(format!("Sq {gd} exceeds i32")))?;
                 let lim_v = next_ssa("qlim");
-                let ok1 = next_ssa("qok1");
-                let ok1_2 = next_ssa("qok12");
                 let ok2 = next_ssa("qok2");
-                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_m_vty}");
-                let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {qc}, {lim_v} : {i32_m_vty}");
-                let _ = writeln!(out, "{indent}{ok1_2} = vector.shape_cast {ok1} : vector<{m}xi1> to vector<{m}x1xi1>");
-                let _ = writeln!(out, "{indent}{ok2} = vector.broadcast {ok1_2} : vector<{m}x1xi1> to {mask_vty}");
+                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_2d_vty}");
+                let _ = writeln!(out, "{indent}{ok2} = arith.cmpi slt, {q2}, {lim_v} : {i32_2d_vty}");
                 and_mask(out, next_ssa, &ok2);
             }
-            q_coords_1d = Some((qc, gd));
+            q_coords_2d = Some((q2, gd));
         }
     }
 
-    let mut k_coords_1d: Option<(String, u64)> = None;
+    let mut k_coords_2d: Option<(String, u64)> = None;
     if let Some((kv, ka)) = inputs.kv_bounds_from {
         let gdim = ctx
             .tiled_report
@@ -291,55 +313,39 @@ fn emit_tpu_attention_logits_and_valid(
             .and_then(|s| s.get(ka).copied())
             .unwrap_or(n);
         if need_pos || gdim < n || !gdim.is_multiple_of(n) {
-            let (kc, gd) = emit_global_axis_coords_i32(out, indent, next_ssa, ctx, kv, ka, n)?;
+            let (k2, gd) = emit_global_axis_coords_2d_i32(out, indent, next_ssa, ctx, kv, ka, (m, n), 1)?;
             if gd < n || !gd.is_multiple_of(n) {
                 let lim = i32::try_from(gd)
                     .map_err(|_| TpuLowerError::Lower(format!("Skv {gd} exceeds i32")))?;
                 let lim_v = next_ssa("klim");
-                let ok1 = next_ssa("kok1");
                 let ok2 = next_ssa("kok2");
-                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_n_vty}");
-                let _ = writeln!(out, "{indent}{ok1} = arith.cmpi slt, {kc}, {lim_v} : {i32_n_vty}");
-                let _ = writeln!(out, "{indent}{ok2} = vector.broadcast {ok1} : vector<{n}xi1> to {mask_vty}");
+                let _ = writeln!(out, "{indent}{lim_v} = arith.constant dense<{lim}> : {i32_2d_vty}");
+                let _ = writeln!(out, "{indent}{ok2} = arith.cmpi slt, {k2}, {lim_v} : {i32_2d_vty}");
                 and_mask(out, next_ssa, &ok2);
             }
-            k_coords_1d = Some((kc, gd));
+            k_coords_2d = Some((k2, gd));
         }
     }
 
     if need_pos {
-        let (mut q1, _) = match q_coords_1d {
-            Some(pair) => pair,
-            None => {
-                let st = next_ssa("qst");
-                let st32 = next_ssa("qst32");
-                let _ = writeln!(out, "{indent}{st} = vector.step : vector<{m}xindex>");
-                let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{m}xindex> to {i32_m_vty}");
-                (st32, m)
-            }
+        let mut q2d = match q_coords_2d {
+            Some((q2, _)) => q2,
+            None => crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], 0, "qio2"),
         };
         if let Some((qsv, qsloc)) = inputs.q_start_v {
             let qoff = emit_tpu_load_i32_vec(out, indent, next_ssa, qsv, qsloc, m, "qs_v");
-            let shifted = next_ssa("qpos1");
-            let _ = writeln!(out, "{indent}{shifted} = arith.addi {q1}, {qoff} : {i32_m_vty}");
-            q1 = shifted;
+            let qoff1 = next_ssa("qso1");
+            let qoff2 = next_ssa("qso2");
+            let shifted = next_ssa("qpos2");
+            let _ = writeln!(out, "{indent}{qoff1} = vector.shape_cast {qoff} : {i32_m_vty} to {i32_m1_vty}");
+            let _ = writeln!(out, "{indent}{qoff2} = vector.broadcast {qoff1} : {i32_m1_vty} to {i32_2d_vty}");
+            let _ = writeln!(out, "{indent}{shifted} = arith.addi {q2d}, {qoff2} : {i32_2d_vty}");
+            q2d = shifted;
         }
-        let (k1, _) = match k_coords_1d {
-            Some(pair) => pair,
-            None => {
-                let st = next_ssa("kst");
-                let st32 = next_ssa("kst32");
-                let _ = writeln!(out, "{indent}{st} = vector.step : vector<{n}xindex>");
-                let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{n}xindex> to {i32_n_vty}");
-                (st32, n)
-            }
+        let k2d = match k_coords_2d {
+            Some((k2, _)) => k2,
+            None => crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], 1, "kio2"),
         };
-        let q1_col = next_ssa("qp_c");
-        let q2d = next_ssa("qp_2d");
-        let k2d = next_ssa("kp_2d");
-        let _ = writeln!(out, "{indent}{q1_col} = vector.shape_cast {q1} : {i32_m_vty} to {i32_m1_vty}");
-        let _ = writeln!(out, "{indent}{q2d} = vector.broadcast {q1_col} : {i32_m1_vty} to {i32_2d_vty}");
-        let _ = writeln!(out, "{indent}{k2d} = vector.broadcast {k1} : {i32_n_vty} to {i32_2d_vty}");
 
         if inputs.score_cfg.causal {
             let cm = next_ssa("c_ok");
@@ -541,6 +547,7 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
     lse_v: &TensorView,
     sinks_v: Option<(&TensorView, &(String, String))>,
     q_bounds_from: Option<(BufferId, usize)>,
+    lse_log2: bool,
     acc_loc: &(String, String),
     o_loc: &(String, String),
     m_loc: &(String, String),
@@ -652,10 +659,20 @@ pub(crate) fn emit_tpu_flash_softmax_finalize(
     let _ = writeln!(out, "{indent}{scale2d} = vector.broadcast {scale1} : {m1_vty} to {o_f32_vty}");
     let _ = writeln!(out, "{indent}{o_val} = arith.mulf {acc_f32}, {scale2d} : {o_f32_vty}");
     let _ = writeln!(out, "{indent}{log2_l} = math.log2 {l_safe} : {m_vty}");
-    let _ = writeln!(out, "{indent}{ln2_s} = arith.constant 0x{ln2_bits:08X} : f32");
-    let _ = writeln!(out, "{indent}{ln2_m} = vector.broadcast {ln2_s} : f32 to {m_vty}");
-    let _ = writeln!(out, "{indent}{ln_l} = arith.mulf {log2_l}, {ln2_m} : {m_vty}");
-    let _ = writeln!(out, "{indent}{lse_raw} = arith.addf {m_final}, {ln_l} : {m_vty}");
+    if lse_log2 {
+        let l2e_s = next_ssa("fn_fl2s");
+        let l2e_m = next_ssa("fn_fl2m");
+        let m_l2 = next_ssa("fn_ml2");
+        let _ = writeln!(out, "{indent}{l2e_s} = arith.constant 0x{log2e_bits:08X} : f32");
+        let _ = writeln!(out, "{indent}{l2e_m} = vector.broadcast {l2e_s} : f32 to {m_vty}");
+        let _ = writeln!(out, "{indent}{m_l2} = arith.mulf {m_final}, {l2e_m} : {m_vty}");
+        let _ = writeln!(out, "{indent}{lse_raw} = arith.addf {m_l2}, {log2_l} : {m_vty}");
+    } else {
+        let _ = writeln!(out, "{indent}{ln2_s} = arith.constant 0x{ln2_bits:08X} : f32");
+        let _ = writeln!(out, "{indent}{ln2_m} = vector.broadcast {ln2_s} : f32 to {m_vty}");
+        let _ = writeln!(out, "{indent}{ln_l} = arith.mulf {log2_l}, {ln2_m} : {m_vty}");
+        let _ = writeln!(out, "{indent}{lse_raw} = arith.addf {m_final}, {ln_l} : {m_vty}");
+    }
     let _ = writeln!(out, "{indent}{lse_val} = arith.select {has_key}, {lse_raw}, {ninf_m} : {m_i1_vty}, {m_vty}");
 
     emit_tpu_store_f32_vec(out, indent, next_ssa, o_v, o_loc, o_val, "fn_ocvt")?;
@@ -681,6 +698,7 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
     sinks_v: Option<(&TensorView, &(String, String))>,
     dsinks_v: Option<(&TensorView, &(String, String))>,
     q_bounds_from: Option<(BufferId, usize)>,
+    lse_log2: bool,
     d_loc: &(String, String),
     vis_total_loc: &(String, String),
     lse_loc: &(String, String),
@@ -744,9 +762,16 @@ pub(crate) fn emit_tpu_flash_softmax_sink_bwd(
             let dsk_row = next_ssa("skb_dsk");
             let _ = writeln!(out, "{indent}{l2e_s} = arith.constant 0x{log2e_bits:08X} : f32");
             let _ = writeln!(out, "{indent}{l2e_m} = vector.broadcast {l2e_s} : f32 to {m_vty}");
-            let _ = writeln!(out, "{indent}{diff} = arith.subf {sk_v}, {lse_f32} : {m_vty}");
-            let _ = writeln!(out, "{indent}{sdiff} = arith.select {sk_ok}, {diff}, {z_m} : {m_i1_vty}, {m_vty}");
-            let _ = writeln!(out, "{indent}{dl2} = arith.mulf {sdiff}, {l2e_m} : {m_vty}");
+            if lse_log2 {
+                let sk_l2 = next_ssa("skb_skl2");
+                let _ = writeln!(out, "{indent}{sk_l2} = arith.mulf {sk_v}, {l2e_m} : {m_vty}");
+                let _ = writeln!(out, "{indent}{diff} = arith.subf {sk_l2}, {lse_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{dl2} = arith.select {sk_ok}, {diff}, {z_m} : {m_i1_vty}, {m_vty}");
+            } else {
+                let _ = writeln!(out, "{indent}{diff} = arith.subf {sk_v}, {lse_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{sdiff} = arith.select {sk_ok}, {diff}, {z_m} : {m_i1_vty}, {m_vty}");
+                let _ = writeln!(out, "{indent}{dl2} = arith.mulf {sdiff}, {l2e_m} : {m_vty}");
+            }
             let _ = writeln!(out, "{indent}{praw} = math.exp2 {dl2} : {m_vty}");
             let _ = writeln!(out, "{indent}{psk} = arith.select {sk_ok}, {praw}, {z_m} : {m_i1_vty}, {m_vty}");
             let _ = writeln!(out, "{indent}{neg_d} = arith.negf {d_f32} : {m_vty}");
@@ -787,6 +812,7 @@ pub(crate) fn emit_tpu_softmax_bwd(
     score_inputs: &TpuScoreInputs<'_>,
     vis_v: Option<(&TensorView, &(String, String))>,
     grad_views: Option<TpuSoftmaxBwdGradViews<'_>>,
+    lse_log2: bool,
     src_loc: &(String, String),
     dst_loc: &(String, String),
     dp_loc: &(String, String),
@@ -829,9 +855,16 @@ pub(crate) fn emit_tpu_softmax_bwd(
     let raw_p = next_ssa("sb_rawp");
     let mut p_f32 = next_ssa("sb_p");
     let safe_dp = next_ssa("sb_sdp");
-    let _ = writeln!(out, "{indent}{diff} = arith.subf {}, {lse_2d} : {s_vty}", ev.logits);
-    let _ = writeln!(out, "{indent}{safe_diff} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
-    let _ = writeln!(out, "{indent}{diff_l2} = arith.mulf {safe_diff}, {l2e_v} : {s_vty}");
+    if lse_log2 {
+        let log_l2 = next_ssa("sb_ll2");
+        let _ = writeln!(out, "{indent}{log_l2} = arith.mulf {}, {l2e_v} : {s_vty}", ev.logits);
+        let _ = writeln!(out, "{indent}{diff} = arith.subf {log_l2}, {lse_2d} : {s_vty}");
+        let _ = writeln!(out, "{indent}{diff_l2} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
+    } else {
+        let _ = writeln!(out, "{indent}{diff} = arith.subf {}, {lse_2d} : {s_vty}", ev.logits);
+        let _ = writeln!(out, "{indent}{safe_diff} = arith.select {valid}, {diff}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
+        let _ = writeln!(out, "{indent}{diff_l2} = arith.mulf {safe_diff}, {l2e_v} : {s_vty}");
+    }
     let _ = writeln!(out, "{indent}{raw_p} = math.exp2 {diff_l2} : {s_vty}");
     let _ = writeln!(out, "{indent}{p_f32} = arith.select {valid}, {raw_p}, {} : {mask_vty}, {s_vty}", ev.zero_2d);
     let _ = writeln!(out, "{indent}{safe_dp} = arith.select {valid}, {dp_f32}, {} : {mask_vty}, {s_vty}", ev.zero_2d);

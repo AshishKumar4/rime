@@ -503,6 +503,7 @@ fn try_lift_elementwise_to_tiled(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::new(),
+        physical_layout: None,
     };
     if verify_schedule(&tp.schedule, caps).is_err() {
         return Ok(None);
@@ -639,6 +640,7 @@ fn try_lift_row_reduce_to_tiled(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::new(),
+        physical_layout: None,
     };
     if verify_schedule(&tp.schedule, caps).is_err() {
         return Ok(None);
@@ -1648,6 +1650,7 @@ mod tests {
             tile_maps: Vec::new(),
             op_attachments: rn_att,
             shared_backing: BTreeMap::new(),
+            physical_layout: None,
         };
         assert!(
             tiled_program_to_loops(&rn_prog).expect("fast-path check rmsnorm").is_some(),
@@ -1753,6 +1756,7 @@ mod tests {
                 tile_maps,
                 op_attachments,
                 shared_backing: BTreeMap::new(),
+                physical_layout: None,
             }
         };
         let make_2d_map = |view_id: u32, global_shape: Vec<u64>, a0: GridAxis, s0: u64, a1: GridAxis, s1: u64| {

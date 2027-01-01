@@ -446,9 +446,9 @@ pub fn build_tiled_syrk_pipelined_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 2 * a_bytes, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
 
@@ -937,10 +937,10 @@ pub fn build_tiled_chained_gemm_pipelined_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: tx_total, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: x_gmem, dst: x_smem, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
     for p in 0..p_cnt {
-        op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+        op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
         ops.push(ScheduleOp::AsyncCopy { src: w_gmems[p], dst: w_smems[p], ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
     }
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
@@ -1052,6 +1052,7 @@ pub fn build_tiled_chained_gemm_pipelined_program(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::new(),
+        physical_layout: None,
     };
     crate::tile_graph::validate_tiled_program(&prog)?;
     Ok(prog)
@@ -1570,9 +1571,9 @@ pub fn build_tiled_batched_gemm_pipelined_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles_per_split, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
 
@@ -1625,7 +1626,7 @@ pub fn build_tiled_batched_gemm_pipelined_program(
             if cfg.use_tma_store && cfg.use_tmem && cfg.tile_m == 128 {
                 op_attachments.insert(
                     drain_idx,
-                    TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: drain_mode },
+                    TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: drain_mode, defer_wait: false },
                 );
             } else if atomic_split {
                 op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReduceAdd));
@@ -1660,6 +1661,7 @@ pub fn build_tiled_batched_gemm_pipelined_program(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::new(),
+        physical_layout: None,
     };
     crate::tile_graph::validate_tiled_program(&prog)?;
     Ok(prog)
@@ -1921,9 +1923,9 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: full_scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: a_mcast_mask });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
 
@@ -1981,7 +1983,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let drain_idx = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: ep_role, multicast_mask: 0 });
     if cfg.use_tma_store {
-        op_attachments.insert(drain_idx, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
+        op_attachments.insert(drain_idx, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false });
     } else if cfg.tile_n <= 128 && pers_workers.is_none() {
         op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
     }
@@ -2042,6 +2044,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::new(),
+        physical_layout: None,
     };
     crate::tile_graph::validate_tiled_program(&prog)?;
     Ok(prog)
@@ -2319,9 +2322,9 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: b_mcast });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 0, role: 1, scope, slot: 0, phase: 0 });
@@ -2344,7 +2347,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     let c_drain_0 = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 9, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
     if cfg.use_tma_store {
-        op_attachments.insert(c_drain_0, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
+        op_attachments.insert(c_drain_0, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false });
     }
     if cfg.shared_epilogue_bank {
         ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
@@ -2357,9 +2360,9 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 4, role: 0, scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 7, dst: 5, ring: Some(1), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 6, ring: Some(1), slot: 0, bytes: b_bytes, role: 0, multicast_mask: b_mcast });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 4, role: 2, scope, slot: 0, phase: 0 });
@@ -2388,7 +2391,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     let c_drain_1 = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 10, dst: 8, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
     if cfg.use_tma_store {
-        op_attachments.insert(c_drain_1, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
+        op_attachments.insert(c_drain_1, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false });
     }
     if pers_workers.is_some() {
         ops.push(ScheduleOp::LoopEnd { role: 0 });
@@ -2421,6 +2424,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::from([(7, 0), (8, 2)]),
+        physical_layout: None,
     };
     crate::tile_graph::validate_tiled_program(&prog)?;
     Ok(prog)

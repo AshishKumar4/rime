@@ -281,8 +281,10 @@ def _open_child_dir_nofollow_unix(parent_fd: int, name: str, *, create: bool = F
     except FileNotFoundError:
         if not create:
             raise
+    # The umask governs a directory made here, as it does `os.makedirs`: a node's shared mirror (DEW_RUST_KEPT)
+    # is a group's, whose evictor must unlink what a task publishes into it.
     try:
-        os.mkdir(name, 0o755, dir_fd=parent_fd)
+        os.mkdir(name, 0o777, dir_fd=parent_fd)
     except FileExistsError:
         pass
     return os.open(name, flags, dir_fd=parent_fd)

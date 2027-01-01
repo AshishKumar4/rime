@@ -128,6 +128,7 @@ pub(super) struct TmaSchedulePlan {
     pub(super) persistent_k_tiles: u64,
     /// Number of non-power-of-two SMEM rings using zero-div running `(%r_rs{i}, %r_rp{i})` cursors.
     pub(super) tracked_ring_cursors: usize,
+    pub(super) uses_explicit_mcast: bool,
 }
 
 impl TmaSchedulePlan {
@@ -262,6 +263,12 @@ impl TmaSchedulePlan {
         for (&op_idx, att) in &prog.op_attachments {
             if let TileOpAttachment::PersistentTileLoop { k_tiles, .. } = att {
                 plan.persistent_k_tiles = *k_tiles;
+            }
+            if matches!(att, TileOpAttachment::TmaBulkWait { .. }) {
+                plan.uses_tma = true;
+            }
+            if matches!(att, TileOpAttachment::TcgenCommit { multicast_mask, .. } if *multicast_mask != 0) {
+                plan.uses_explicit_mcast = true;
             }
             if matches!(
                 att,
@@ -804,7 +811,7 @@ impl TmaSchedulePlan {
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
         }
-        if !self.multicast_rings.is_empty() || !self.paired_a_mcast_rings.is_empty() {
+        if !self.multicast_rings.is_empty() || !self.paired_a_mcast_rings.is_empty() || self.uses_explicit_mcast {
             regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_tmamc"]));
         }
         if self.tmem_tma_stage_bytes > 0 || self.reg_tma_stage_bytes > 0 {
@@ -1211,6 +1218,8 @@ pub(super) fn emit_tma_ring_load(
 }
 
 /// Emits hardware TMA `Smem -> Gmem` bulk store or `ReduceAdd` via [`emit_tma_copy`].
+/// When `defer_wait` is `true`, commits the bulk group without waiting so multiple independent
+/// panels overlap until retired by [`emit_tma_bulk_wait`] on the same issuing elected lane.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tma_store(
     body: &mut Vec<String>,
@@ -1223,6 +1232,7 @@ pub(super) fn emit_tma_store(
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     drain_mode: DrainMode,
+    defer_wait: bool,
 ) -> Result<(), ScheduleLowerError> {
     let _ = swizzle_mode_to_tma_swizzle(vp.swizzle);
     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
@@ -1249,7 +1259,28 @@ pub(super) fn emit_tma_store(
     emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
         emit_tma_atoms(b, vp, mode, tma_reg);
         b.push("cp.async.bulk.commit_group;".into());
-        b.push("cp.async.bulk.wait_group.read 0;".into());
+        if !defer_wait {
+            b.push("cp.async.bulk.wait_group.read 0;".into());
+        }
+    });
+    if !defer_wait {
+        emit_role_sync(body, role_ctx)?;
+    }
+    Ok(())
+}
+
+/// Executes `cp.async.bulk.wait_group.read {read_remaining};` on the same issuing elected lane as
+/// preceding deferred [`emit_tma_store`] calls, then synchronizes `role_ctx` so subsequent source
+/// panel releases observe completion.
+pub(super) fn emit_tma_bulk_wait(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    op_idx: usize,
+    read_remaining: u8,
+) -> Result<(), ScheduleLowerError> {
+    let done = format!("L_TMA_BW_DONE_{op_idx}");
+    emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
+        b.push(format!("cp.async.bulk.wait_group.read {read_remaining};"));
     });
     emit_role_sync(body, role_ctx)?;
     Ok(())
