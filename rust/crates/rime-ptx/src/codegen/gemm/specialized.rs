@@ -160,9 +160,9 @@ fn specialized_threads_per_block(plan: &GemmLaunchPlan) -> u32 {
     }
 }
 
-/// Builds a canonical `rime-hooks` epilogue program and its side operand specs for 3D Batched GEMM
-/// (`Bias`, `ResidualAdd`, `BiasResidualAdd`, `Silu`, `Gelu`, `ReluSq`, and/or `accumulate`).
-#[allow(clippy::type_complexity)]
+type BatchedEpilogueHook = (String, Vec<(ScalarDType, Vec<u64>, bool)>);
+
+/// Builds a `rime-hooks` epilogue program and its side operand specs for 3D Batched GEMM.
 fn build_batched_epilogue_hook(
     epilogue: GemmEpilogue,
     output_dtype: GemmOutputDType,
@@ -170,7 +170,7 @@ fn build_batched_epilogue_hook(
     batch: u64,
     m: u64,
     n: u64,
-) -> Result<Option<(String, Vec<(ScalarDType, Vec<u64>, bool)>)>, EmitError<GemmPlanError>> {
+) -> Result<Option<BatchedEpilogueHook>, EmitError<GemmPlanError>> {
     if matches!(epilogue, GemmEpilogue::Plain) && !accumulate {
         return Ok(None);
     }

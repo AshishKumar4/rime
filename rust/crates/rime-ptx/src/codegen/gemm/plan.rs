@@ -2494,8 +2494,8 @@ pub(crate) fn finished_splits(req: GemmPlanRequest, plan: GemmLaunchPlan, facts:
     finished_parts(outputs, steps, output_steps, blackwell_max_active_clusters(facts.multiprocessors, plan.cluster_ctas)) > 1
 }
 
-/// Whether a grouped `mma.sync` GEMM's copies run in a warpgroup of their own beside the one that multiplies: its
-/// `cp.async` ring then streams a CTA's tiles one after another, never draining between them (row 19773).
+/// Whether a grouped `mma.sync` GEMM runs its `cp.async` copies in a dedicated warpgroup
+/// beside the math warpgroup so its ring streams tiles without inter-tile drains.
 pub const fn copies_beside(req: GemmPlanRequest, exec_family: NvidiaIsaFamily) -> bool {
     matches!(exec_family, NvidiaIsaFamily::AmpereAdaMmaSync)
         && matches!(req.kind, GemmKernelKind::GroupedGmm)

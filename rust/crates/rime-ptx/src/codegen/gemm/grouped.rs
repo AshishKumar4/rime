@@ -4324,9 +4324,7 @@ pub fn plan_grouped_gmm_called(
         }
         hooks.sums_on(ef, plan, req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-        // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
-        // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
-        // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
+        // Single-warpgroup `cp.async` rings drain between tiles, which fails protocol audit on deep packed stages.
         let own_ring = matches!(ef, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
             && !plan.b_uses_tma
             && plan.threads_per_block < 256;
@@ -4957,12 +4955,9 @@ pub(crate) fn emit_tgmm_transpose_stage(
 }
 
 /// How a `tgmm`'s operands reach its stages: loaded by TMA K-major, as block-scaled codes lie transposed (`KMajor`);
-/// each a `[tile_k, columns]` box of its rows MN-major (`MnMajor`, `a`'s atoms `dY`'s and `b`'s `X`'s), which both
-/// tensor cores' descriptors read untransposed, loaded by TMA where its rows lie (`MnRows::tma`) and else copied as
-/// they lie by the staging threads (rows a table gathers, rows not whole 16-byte pieces apart:
-/// `emit_tgmm_mn_rows_copy`); or copied through a transpose by the staging threads (`Transposed`): rows a program
-/// reads (`tgmm_reads`), or a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's
-/// step of 64 rows waited on 64 threads' scalar loads in turn, 0.16% of its tensor cores' rate (row 20063).
+/// `[tile_k, columns]` MN-major boxes (`MnMajor`, read untransposed by tensor-core descriptors),
+/// loaded via TMA (`MnRows::tma`) or staged verbatim (`emit_tgmm_mn_rows_copy`), or staged through
+/// a transpose (`Transposed`) for hooked operands or dtypes without MN-major descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TgmmLoads {
     KMajor,

@@ -3632,10 +3632,7 @@ mod tests {
 
     #[test]
     fn a_grouped_composite_of_blockwise_fp8_steps_binds_its_scales_on_hopper_and_blackwell() {
-        // Row 19717 through XLA: `rime.grouped_gmm` of E4M3 rows a table gathers (`[384]` of 512) by a bank's
-        // matrices from `first` (8 of 10), each 128-deep step scaled by its rows' (`[K / 128, M_src]`, operand 3)
-        // and its matrix's columns' (`[bank, K / 128, N]`, operand 4), the table operand 5, `first` operand 6;
-        // and `rime.grouped_tgmm`'s kernel gradient, its steps 128 rows (`[M / 128, N]`, `[M / 128, K]`).
+        // Blockwise FP8 grouped GMM (`GatheredRows`, banked `first`) and grouped TGMM scale bindings.
         let h100 = target(9, 0, true, 232_448, 132, 8);
         let b300 = target(10, 3, true, 232_448, 148, 8);
         for tgt in [h100, b300] {
@@ -3901,8 +3898,7 @@ mod tests {
         assert!(tgmm_det.zeroed_output_indices.is_empty());
         assert_eq!(dec_tgmm_det.encode().unwrap(), tgmm_det_plan.backend_config);
 
-        // Its tokens gathered too (`gathered_both`, row 20075): the call's rows its token table's 16384 entries
-        // into dY's own 6000 rows, X's steps by their own table into its 8192.
+        // Dual-gathered TGMM (`gathered_both`): separate gather tables for dY [6000, 128] and X [8192, 128].
         let both_ops = vec![
             tensor(Dtype::Bf16, &[6_000, 128], false),  // dY's own rows [M_a, N]
             tensor(Dtype::Bf16, &[8_192, 128], false),  // X [M_src, K]
@@ -4038,8 +4034,7 @@ mod tests {
         assert_ne!(wnv.entry_symbol, wmx.entry_symbol);
         assert_eq!(dec_wnv.encode().unwrap(), wnv_plan.backend_config);
 
-        // Previously declined small-tile shapes (`2048x256x12 g=1`, `384x512x768 g=3`) are now
-        // natively admitted with `[G, N, K]` F32 outputs via in-kernel Split-K reduction.
+        // Small-tile shapes (`2048x256x12 g=1`, `384x512x768 g=3`) admit `[G, N, K]` F32 outputs via Split-K.
         for (m_tok, n_dim, k_dim, groups) in [(2048u64, 256u64, 12u64, 1u64), (384, 512, 768, 3)] {
             let (small_plan, small_tgmm) = plan_and_compile(
                 COMPOSITE_GROUPED_TGMM,

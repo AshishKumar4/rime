@@ -889,22 +889,27 @@ impl TmaSchedulePlan {
     }
 }
 
-/// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)` from enclosing loop `%rd_lp{depth}`
-/// (plus `outer_k_tiles * %rd_lp0` when enclosed in a `PersistentTileLoop`):
-/// - `idx = outer_k_tiles * %rd_lp0 + %rd_lp{depth} + offset`
-/// - `%r_rslot = idx % stages` (bitmask when power of two)
-/// - `%r_rpar  = ((idx / stages) ^ phase_xor) & 1` (shift when power of two)
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_ring_cursor(
-    body: &mut Vec<String>,
-    loop_depth: u8,
-    offset: u32,
-    stages: u32,
-    phase_xor: u32,
-    sub_lap: u32,
-    outer_k_tiles: u64,
-    tracked_cursor: Option<usize>,
-) {
+pub(super) struct RingCursorSpec {
+    pub loop_depth: u8,
+    pub offset: u32,
+    pub stages: u32,
+    pub phase_xor: u32,
+    pub sub_lap: u32,
+    pub outer_k_tiles: u64,
+    pub tracked_cursor: Option<usize>,
+}
+
+/// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)`.
+pub(super) fn emit_ring_cursor(body: &mut Vec<String>, spec: RingCursorSpec) {
+    let RingCursorSpec {
+        loop_depth,
+        offset,
+        stages,
+        phase_xor,
+        sub_lap,
+        outer_k_tiles,
+        tracked_cursor,
+    } = spec;
     // Fast zero-div running induction path for non-power-of-two SMEM rings (`stages = 3, 5, 6, 7`):
     // eliminates 3..7 integer `div.u32`/`rem.u32` pairs per K-step on both Producer and Consumer.
     if let Some(ci) = tracked_cursor
@@ -970,7 +975,18 @@ pub(super) fn emit_ring_stage_offset(
     dst_reg: &str,
 ) {
     if let Some((depth, stages, bps, outer_k, tracked)) = binding.dyn_cycle {
-        emit_ring_cursor(body, depth, binding.slot, stages, 0, 0, outer_k, tracked);
+        emit_ring_cursor(
+            body,
+            RingCursorSpec {
+                loop_depth: depth,
+                offset: binding.slot,
+                stages,
+                phase_xor: 0,
+                sub_lap: 0,
+                outer_k_tiles: outer_k,
+                tracked_cursor: tracked,
+            },
+        );
         body.push(format!("mul.lo.u32 {dst_reg}, %r_rslot, {bps};"));
     } else {
         body.push(format!("mov.u32 {dst_reg}, 0;"));
@@ -1170,7 +1186,18 @@ pub(super) fn emit_tma_expect_tx_arrive(
     let done = format!("L_TMA_TX_DONE_{op_idx}");
     emit_role_guard_enter(body, role_ctx, guarded, &skip);
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles, tracked_cursor);
+        emit_ring_cursor(
+            body,
+            RingCursorSpec {
+                loop_depth: depth,
+                offset: static_slot,
+                stages,
+                phase_xor: 0,
+                sub_lap: 0,
+                outer_k_tiles,
+                tracked_cursor,
+            },
+        );
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -1226,7 +1253,18 @@ pub(super) fn emit_tma_ring_load(
     cta_group: u8,
 ) -> Result<(), ScheduleLowerError> {
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles, tracked_cursor);
+        emit_ring_cursor(
+            body,
+            RingCursorSpec {
+                loop_depth: depth,
+                offset: static_slot,
+                stages,
+                phase_xor: 0,
+                sub_lap: 0,
+                outer_k_tiles,
+                tracked_cursor,
+            },
+        );
         body.push(format!("mad.lo.u32 %r_tma_dst, %r_rslot, {bps}, {};", ring_base + view_base_in_stage));
         body.push("add.u32 %r_tma_dst, %r_tma_dst, %r_smem;".into());
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
@@ -1412,31 +1450,44 @@ fn tma_store_mode_and_bounds(
 }
 
 /// Emits chunked, bank-conflict-free swizzled hardware TMA `Tmem -> Gmem` bulk store (or
-/// `ReduceAdd`), staging one `vp.outer_rows × vp.atom_bytes` chunk (`16 KiB` for `B128`,
-/// double-buffered `32 KiB` when `buf_cnt == 2`) per `tcgen05.ld.x{32,64}` wave.
-/// Returns `(last_tmem_wait, overlap_waves)`: `last_tmem_wait` is the body insertion index right
-/// after the final `tcgen05.wait::ld` for `ReleaseBeforeStore` splicing; when `overlap_waves` is
-/// `true`, the final TMA store stays in flight across persistent waves and the caller must invoke
-/// [`emit_tmem_tma_exit_drain`] once after the enclosing persistent loop exits.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct TmemTmaStoreSpec<'a> {
+    pub cta_group: u8,
+    pub tmem_rows: u32,
+    pub tma_reg: &'a str,
+    pub vp: &'a TmaViewPlan,
+    pub dst_dtype: ScalarDType,
+    pub n_cols: u32,
+    pub slice: &'a TmemSlice,
+    pub stage_off: u32,
+    pub buf_cnt: u32,
+    pub tmem_turn_reg: Option<&'a str>,
+    pub tile_map: Option<&'a ViewTileMap>,
+    pub active_loop_trips: &'a [u64],
+    pub drain_mode: DrainMode,
+}
+
+/// Emits chunked `TMEM -> SMEM -> GMEM` hardware TMA store (`Store` or `ReduceAdd`).
 pub(super) fn emit_tmem_tma_store(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
     op_idx: usize,
-    cta_group: u8,
-    tmem_rows: u32,
-    tma_reg: &str,
-    vp: &TmaViewPlan,
-    dst_dtype: ScalarDType,
-    n_cols: u32,
-    slice: &TmemSlice,
-    stage_off: u32,
-    buf_cnt: u32,
-    tmem_turn_reg: Option<&str>,
-    tile_map: Option<&ViewTileMap>,
-    active_loop_trips: &[u64],
-    drain_mode: DrainMode,
+    spec: TmemTmaStoreSpec<'_>,
 ) -> Result<(Option<usize>, bool), ScheduleLowerError> {
+    let TmemTmaStoreSpec {
+        cta_group,
+        tmem_rows,
+        tma_reg,
+        vp,
+        dst_dtype,
+        n_cols,
+        slice,
+        stage_off,
+        buf_cnt,
+        tmem_turn_reg,
+        tile_map,
+        active_loop_trips,
+        drain_mode,
+    } = spec;
     if !slice.gaps.is_empty() {
         return Err(ScheduleLowerError::UnsupportedFeature(
             "chunked TMEM -> GMEM TmaTransfer requires contiguous TMEM slice".into(),
@@ -1752,27 +1803,42 @@ pub(super) fn emit_tmem_tma_exit_drain(
     Ok(())
 }
 
-/// Emits Hopper WGMMA (`64 × N`) `stmatrix.m8n8.x{2,4}` (BF16/F16) / swizzled `st.shared.v2.f32`
-/// (F32) + double-buffered hardware 2D/3D TMA store directly from `%f_wg{atom_n}_*` Table 139
-/// accumulator registers.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct WgmmaRegTmaStoreSpec<'a> {
+    pub wg_bar_ids: (u32, u32),
+    pub atom_n: u32,
+    pub tma_reg: &'a str,
+    pub vp: &'a TmaViewPlan,
+    pub dst_dtype: ScalarDType,
+    pub n_cols: u32,
+    pub stage_off: u32,
+    pub buf_cnt: u32,
+    pub cluster_gt1: bool,
+    pub tile_map: Option<&'a ViewTileMap>,
+    pub active_loop_trips: &'a [u64],
+    pub drain_mode: DrainMode,
+}
+
+/// Emits Hopper WGMMA (`64 × N`) `stmatrix` / swizzled `st.shared.v2.f32` + TMA store.
 pub(super) fn emit_wgmma_reg_tma_store(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
-    wg_bar_ids: (u32, u32),
     op_idx: usize,
-    atom_n: u32,
-    tma_reg: &str,
-    vp: &TmaViewPlan,
-    dst_dtype: ScalarDType,
-    n_cols: u32,
-    stage_off: u32,
-    buf_cnt: u32,
-    cluster_gt1: bool,
-    tile_map: Option<&ViewTileMap>,
-    active_loop_trips: &[u64],
-    drain_mode: DrainMode,
+    spec: WgmmaRegTmaStoreSpec<'_>,
 ) -> Result<(), ScheduleLowerError> {
+    let WgmmaRegTmaStoreSpec {
+        wg_bar_ids,
+        atom_n,
+        tma_reg,
+        vp,
+        dst_dtype,
+        n_cols,
+        stage_off,
+        buf_cnt,
+        cluster_gt1,
+        tile_map,
+        active_loop_trips,
+        drain_mode,
+    } = spec;
     if !matches!(role_ctx.span.threads, 128 | 256) || !role_ctx.span.start.is_multiple_of(128) {
         return Err(ScheduleLowerError::UnsupportedFeature(
             "Reg -> GMEM TmaTransfer requires a 128- or 256-thread warpgroup-aligned role".into(),

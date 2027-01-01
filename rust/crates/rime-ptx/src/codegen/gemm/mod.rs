@@ -1747,10 +1747,7 @@ mod tests {
 
     #[test]
     fn a_tgmm_loads_each_operand_as_it_can_behavioral_ptx_eval() {
-        // Row 20208: a `tgmm`'s operand whose rows TMA cannot load as they lie (`X` 12 columns, 24 bytes a row; `dY`
-        // 100, 200 bytes; rows a table gathers) is copied as it lies into its MN-major atoms by the staging threads
-        // (an element at a time, or a 16-byte `cp.async` a piece), beside the other that TMA loads: every group's
-        // `dY^T X` is exact past ragged bounds, an empty group, a table's entry naming no row, the operands' last
+        // Mixed TMA + staging-thread MN-major TGMM (`X` 12 cols, `dY` 100 cols, gathered rows).
         // columns and a split of a group's rows, on Blackwell (one CTA and a pair) and on Hopper.
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
@@ -2043,10 +2040,7 @@ mod tests {
 
     #[test]
     fn a_blackwell_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
-        // Row 20063: an unscaled `tgmm` whose rows `dY [T, N]` and `X [T, K]` lie whole 16-byte pieces apart loads
-        // them by TMA as they lie (`TgmmLoads::MnMajor`: its tensor maps' boxes `tile_k` rows deep), and each step's
-        // rows past its part of the group are zeroed: every group's `dY^T X` is exact past ragged bounds, an empty
-        // group, the operand's last row and a split of a group's rows, over one atom of `X` and two of `dY`, on one
+        // Unscaled Blackwell MN-major TMA TGMM with per-step tail zeroing past ragged group bounds.
         // CTA and on a pair (a cluster of two, each loading its half of the tile's columns).
         assert_mn_major_tgmm_cases(
             TargetSm::Sm100a,
@@ -3132,9 +3126,7 @@ mod tests {
 
     #[test]
     fn a_hopper_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
-        // Row 20063 on Hopper: a `tgmm`'s rows loaded by TMA as they lie and read by `wgmma` transposed, each step's
-        // rows past its part zeroed by its threads: every group's `dY^T X` exact past ragged bounds, an empty group,
-        // the operand's last row and a split of a group's rows.
+        // Hopper MN-major TMA TGMM with transposed WGMMA reads and per-step tail zeroing.
         assert_mn_major_tgmm_cases(TargetSm::Sm90a, "Hopper", &[(128, 64, 1), (128, 128, 2)]);
     }
 
@@ -6980,9 +6972,7 @@ mod tests {
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid};
         use crate::codegen::tma::BufferDType;
 
-        // acc + sum_e w[row, e] * t[e, col] (row 20045: a row's knot weights and the columns' tables, each side's
-        // six entries one buffer read entry by entry, `Node::Entry`), in FP32 in the epilogue, on Ampere's mma.sync
-        // stages, Hopper's consumer and Blackwell's tcgen05 ring.
+        // Epilogue `acc + sum_e w[row, e] * t[e, col]` via multi-entry side buffers (`Node::Entry`).
         let entries = 6u16;
         let mut b = Builder::new(1);
         let mut sum = b.lane(0).unwrap();
@@ -7904,9 +7894,7 @@ mod tests {
 
     #[test]
     fn an_ampere_n_minor_b_copied_as_it_lies_and_read_across_its_rows_behavioral_ptx_eval() {
-        // Row 20047: an `mma.sync` stage of an N-minor bf16 B is its rows as they lie, copied 16 bytes at a time
-        // (or element by element where its rows lie unaligned) and read by `ldmatrix.trans`: each product is
-        // A times B, past every tail of K, of N and of a group.
+        // Ampere N-minor bf16 B staged via `cp.async` and read by `ldmatrix.trans` across K/N/group tails.
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
         };
@@ -8661,10 +8649,7 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
         };
 
-        // Row 20075: each group's `dW[g] = A^T X` over its rows, A's rows its tokens' (`dY`'s rows a table names,
-        // `GatheredRows`; X's too, `GatheredBoth`), each element of A made by its program where it has one (its own
-        // row's scale times it plus its column's shift, rounded to bf16) as its threads stage it: a table's
-        // negative entry reads no row, the middle group none, on Ada's mma.sync, Hopper's wgmma and Blackwell's
+        // Grouped TGMM (`GatheredRows` and `GatheredBoth`) with hooked A prologue across Ada/Hopper/Blackwell.
         // tcgen05 kernel gradients.
         let mut b = Builder::new(1);
         let lane = b.lane(0).unwrap();
@@ -9939,10 +9924,7 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid,
         };
 
-        // Row 19640 on a routed product: each group's rows scaled per depth by their stream's inverse RMS (a
-        // [rows, 4] side in 64-deep blocks) times the norm's weight, through the A program, on the wgmma staging
-        // (sm90), the tcgen05 ring's (sm100) and the mma.sync fragments (sm80). Where the tensor cores read staged
-        // rows as TMA's, TMA still loads the matrices beside A's program; `mma.sync` stages both.
+        // Routed GEMM with per-depth inverse-RMS A prologue across Ampere, Hopper, and Blackwell.
         let streams = 4usize;
         let rms = {
             let mut b = Builder::new(1);
@@ -10509,9 +10491,7 @@ mod tests {
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
-        // Row 19717: a blockwise FP8 recipe's kernel gradient, each group's rows whole 128-row steps, each step's
-        // sums scaled by its output rows' scales (`[M / 128, N]`) and its columns' (`[M / 128, K]`), on Hopper's
-        // consumer, Ada's mma.sync stages and Blackwell's tcgen05 ring.
+        // Blockwise FP8 grouped TGMM (`128`-row steps, row and column scales) across Ada, Hopper, and Blackwell.
         let base = base_stage4_req();
         let (m_tok, n, k, groups) = (384u32, 16u32, 24u32, 2u32);
         let steps = (m_tok / 128) as usize;
@@ -10605,10 +10585,7 @@ mod tests {
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
-        // Row 19717: a routed product of E4M3 rows and matrices, each 128-deep step's sums scaled by its rows'
-        // scales (`[K / 128, M_src]`) and each matrix's columns' (`[G, K / 128, N]`, or one each 128 columns,
-        // `[G, K / 128, ceil(N / 128)]`: blockwise FP8's 128×128 weight blocks, `input_tiled_scales`), on Hopper's
-        // consumer, Ada's mma.sync stages and Blackwell's tcgen05 epilogue.
+        // Blockwise FP8 routed GMM (`128`-deep steps, row + column/tiled scales) across Ada, Hopper, and Blackwell.
         let base = base_stage4_req();
         let (m_out, n, k, groups) = (24u32, 16u32, 256u32, 2u32);
         let steps = (k / 128) as usize;
@@ -10716,10 +10693,7 @@ mod tests {
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
-        // Row 19717's blockwise FP8 steps over rows a table gathers from 20 source rows (one -1, one `M_src`: rows
-        // no source holds, whose A the copies zero and whose row scales are read nowhere) by a bank's matrices from
-        // `first` = 1: each group's column scales its bank matrix's (`sfb[first + g]`), on Hopper's consumer,
-        // Ada's mma.sync stages and Blackwell's tcgen05 epilogue.
+        // Blockwise FP8 gathered-rows GMM with out-of-range indices and banked `first = 1` across Ada/Hopper/Blackwell.
         let base = base_stage4_req();
         let (m_src, m_out, n, k, groups, bank) = (20u32, 24u32, 16u32, 256u32, 2u32, 3u32);
         let steps = (k / 128) as usize;
@@ -14138,7 +14112,7 @@ mod tests {
             }
         }
 
-        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`, Row 20390 R12) + B128 wide-K:
+        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`) + B128 wide-K:
         //    (a) 2-CTA `GroupedGmm` `GatheredRows`: `tile_k = 64` (`num_atoms = 1`) uses overlapped
         //        `.tile::gather4.cta_group::2` eliminating aux stager & `pfull_bars` relay, while
         //        `tile_k = 256` (`num_atoms = 4`) uses parallel B128 `cp.async.cg` staging
@@ -14452,7 +14426,7 @@ mod tests {
             }
         }
 
-        // 6. R6 `blackwell_can_pair` lifts the >=256 wall down to >=129 (M=192 pairs 2-CTA; M=128 stays 1-CTA).
+        // 6. `blackwell_can_pair` pairs `M >= 129` (`M = 192` pairs 2-CTA; `M = 128` stays 1-CTA).
         let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let p_m192 = derive_gemm_plan(base_req(GemmKernelKind::Dense, 192, 4096, 4096, 1), b300_full).unwrap();
         let p_m128 = derive_gemm_plan(base_req(GemmKernelKind::Dense, 128, 4096, 4096, 1), b300_full).unwrap();

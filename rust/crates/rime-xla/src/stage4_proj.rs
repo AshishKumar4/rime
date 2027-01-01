@@ -39,8 +39,8 @@ use rime_ptx::codegen::rows::{
 use crate::compile::{CompiledKernel, LaunchSlot};
 use crate::plan::PlanResult;
 use crate::stage4_bridge::{
-    AttrMap, Stage4SlotInput, Stage4SlotPlan, check_compile_target, check_plan_target,
-    device_facts, emission_failure, emit_reason, finalize_stage4_compile_slots,
+    AttrMap, Stage4SlotFinalizeSpec, Stage4SlotInput, Stage4SlotPlan, check_compile_target,
+    check_plan_target, device_facts, emission_failure, emit_reason, finalize_stage4_compile_slots,
     finalize_stage4_plan_slots, pack_flags_u16, positive_u32_dim, read_plan_header,
     row_major_layout, wire_dtype_to_io_dtype, wire_enum, write_plan_header, write_wire,
 };
@@ -477,10 +477,24 @@ pub struct Stage4ProjPlan {
     pub standalone_scratch_tma: bool,
 }
 
+type SlotPair = (LaunchSlot, LaunchSlot);
+type DualQuantSlots = (Option<SlotPair>, Option<SlotPair>);
+
+struct ProjGemmSpec {
+    kind: GemmKernelKind,
+    m: u32,
+    n: u32,
+    k: u32,
+    output_dtype: GemmOutputDType,
+    b_parts: u8,
+    accumulate: bool,
+    has_tscales: bool,
+}
+
 enum ProjKernelSpec {
     BlockQuantize(BlockQuantizeSpec, BlockQuantizePlanOpts),
     RowMap(RowMapSpec, Program, Vec<RowMapOut>),
-    Gemm(Stage4GemmPlan),
+    Gemm(Box<Stage4GemmPlan>),
 }
 
 struct ProjLaunch {
@@ -661,30 +675,19 @@ impl Stage4ProjPlan {
         }
     }
 
-    fn gemm_plan(
-        &self,
-        kind: GemmKernelKind,
-        m: u32,
-        n: u32,
-        k: u32,
-        groups: u32,
-        output_dtype: GemmOutputDType,
-        b_parts: u8,
-        accumulate: bool,
-        has_tscales: bool,
-    ) -> Stage4GemmPlan {
+    fn gemm_plan(&self, spec: ProjGemmSpec) -> Box<Stage4GemmPlan> {
         let req = GemmPlanRequest {
-            kind,
+            kind: spec.kind,
             dtype: self.recipe.gemm_mma_dtype(),
-            output_dtype,
+            output_dtype: spec.output_dtype,
             epilogue: GemmEpilogue::Plain,
             scale_mode: self.recipe.gemm_scale_mode(),
             gather_mode: GemmGatherMode::None,
-            m,
-            n,
-            k,
-            groups,
-            accumulate,
+            m: spec.m,
+            n: spec.n,
+            k: spec.k,
+            groups: self.groups,
+            accumulate: spec.accumulate,
             tiled_scales: false,
             persistent: true,
             uses_pdl: self.uses_pdl,
@@ -702,40 +705,34 @@ impl Stage4ProjPlan {
             self.max_smem_bytes,
             self.sm_count,
         );
-        plan.b_parts = b_parts;
+        plan.b_parts = spec.b_parts;
         plan.input_tiled_scales = true;
         plan.epilogue_scales = GemmEpilogueScales {
-            has_a_tensor_scale: has_tscales,
-            has_b_tensor_scale: has_tscales,
+            has_a_tensor_scale: spec.has_tscales,
+            has_b_tensor_scale: spec.has_tscales,
             has_b_column_scales: false,
             has_out_tensor_scale_buf: false,
         };
-        plan
+        Box::new(plan)
     }
 
-    /// Pushes quantization launch(es) for a 2D activation/cotangent tensor `[rows, cols]`:
-    /// emits ONE single-read `dual_orientation` launch for `mxfp8` when both row and column
-    /// orientations are needed, else separate single-orientation launch(es).
-    #[allow(clippy::too_many_arguments)]
+    /// Pushes quantization launch(es) for a 2D activation/cotangent tensor `[rows, cols]`.
     fn push_quant_2d(
         &self,
         pipe: &mut ProjPipeline,
         src: LaunchSlot,
         src_dtype: ReductionIoDType,
         tscale: Option<LaunchSlot>,
-        need_row: bool,
-        need_col: bool,
-        row_out: Option<(LaunchSlot, LaunchSlot)>,
-        col_out: Option<(LaunchSlot, LaunchSlot)>,
+        (row_out, col_out): DualQuantSlots,
     ) {
         let mut bq_args = vec![src];
         if let Some(ts) = tscale {
             bq_args.push(ts);
         }
         let sgb = self.recipe.act_scale_group_blocks();
-        if need_row && need_col && matches!(self.recipe, ProjRecipe::MxFp8) {
-            let (rc, rs) = row_out.expect("row output");
-            let (cc, cs) = col_out.expect("col output");
+        if let (Some((rc, rs)), Some((cc, cs))) = (row_out, col_out)
+            && matches!(self.recipe, ProjRecipe::MxFp8)
+        {
             let spec = self.bq_spec(src_dtype, false, true, false, None);
             pipe.launches.push(ProjLaunch {
                 kernel: ProjKernelSpec::BlockQuantize(spec, BlockQuantizePlanOpts::default()),
@@ -747,8 +744,7 @@ impl Stage4ProjPlan {
             });
             return;
         }
-        if need_row {
-            let (rc, rs) = row_out.expect("row output");
+        if let Some((rc, rs)) = row_out {
             let spec = self.bq_spec(src_dtype, false, false, false, None);
             let opts = BlockQuantizePlanOpts { scale_group_blocks: sgb, ..Default::default() };
             pipe.launches.push(ProjLaunch {
@@ -760,8 +756,7 @@ impl Stage4ProjPlan {
                 use_pdl: self.uses_pdl,
             });
         }
-        if need_col {
-            let (cc, cs) = col_out.expect("col output");
+        if let Some((cc, cs)) = col_out {
             let spec = self.bq_spec(src_dtype, true, false, false, None);
             let opts = BlockQuantizePlanOpts { scale_group_blocks: sgb, ..Default::default() };
             pipe.launches.push(ProjLaunch {
@@ -778,20 +773,16 @@ impl Stage4ProjPlan {
     /// Pushes quantization launch(es) for a weight bank `[G?, rows, cols]` (`rows=K, cols=N_p`):
     /// - `k_major` (`transpose=true`, `[G?, cols, rows]`) feeds the forward GEMM;
     /// - `w_major` (`transpose=false`, `[G?, rows, cols]`) feeds the backward `dX` GEMM.
+    ///
     /// Uses single-read `dual_orientation=true` for both `mxfp8` and `blockwise_fp8` (`block_2d_128`).
-    #[allow(clippy::too_many_arguments)]
     fn push_quant_weight(
         &self,
         pipe: &mut ProjPipeline,
         src: LaunchSlot,
         src_dtype: ReductionIoDType,
-        rows: u32,
-        cols: u32,
+        (rows, cols): (u32, u32),
         tscale: Option<LaunchSlot>,
-        need_k_major: bool,
-        need_w_major: bool,
-        k_out: Option<(LaunchSlot, LaunchSlot)>,
-        w_out: Option<(LaunchSlot, LaunchSlot)>,
+        (k_out, w_out): DualQuantSlots,
     ) {
         let mut bq_args = vec![src];
         if let Some(ts) = tscale {
@@ -804,9 +795,9 @@ impl Stage4ProjPlan {
         let is_2d = matches!(self.recipe, ProjRecipe::BlockwiseFp8);
         let opts = BlockQuantizePlanOpts { block_2d_128: is_2d, ..Default::default() };
 
-        if need_k_major && need_w_major && matches!(self.recipe, ProjRecipe::MxFp8 | ProjRecipe::BlockwiseFp8) {
-            let (kc, ks) = k_out.expect("k-major weight output");
-            let (wc, ws) = w_out.expect("w-major weight output");
+        if let (Some((kc, ks)), Some((wc, ws))) = (k_out, w_out)
+            && matches!(self.recipe, ProjRecipe::MxFp8 | ProjRecipe::BlockwiseFp8)
+        {
             let spec = self.bq_spec(src_dtype, false, true, grouped, self.rounded_to);
             // Dual outputs are `(codes_r=w_major, scales_r=w_scales, codes_c=k_major, scales_c=k_scales)`.
             pipe.launches.push(ProjLaunch {
@@ -819,8 +810,7 @@ impl Stage4ProjPlan {
             });
             return;
         }
-        if need_k_major {
-            let (kc, ks) = k_out.expect("k-major weight output");
+        if let Some((kc, ks)) = k_out {
             let spec = self.bq_spec(src_dtype, true, false, grouped, self.rounded_to);
             pipe.launches.push(ProjLaunch {
                 kernel: ProjKernelSpec::BlockQuantize(spec, opts.clone()),
@@ -831,8 +821,7 @@ impl Stage4ProjPlan {
                 use_pdl: self.uses_pdl,
             });
         }
-        if need_w_major {
-            let (wc, ws) = w_out.expect("w-major weight output");
+        if let Some((wc, ws)) = w_out {
             let spec = self.bq_spec(src_dtype, false, false, grouped, self.rounded_to);
             pipe.launches.push(ProjLaunch {
                 kernel: ProjKernelSpec::BlockQuantize(spec, opts),
@@ -845,37 +834,32 @@ impl Stage4ProjPlan {
         }
     }
 
-    /// Emits a fused 2-bank forward product `(x @ w0, x @ w1) -> out [M, 2*bank_n]` in ONE
-    /// `b_parts = 2` launch across both `Dense` and `GroupedGmm` (zero scratch TMA, XLA ABI v6).
-    #[allow(clippy::too_many_arguments)]
+    /// Emits a fused 2-bank forward product `(x @ w0, x @ w1) -> out [M, 2*bank_n]` in one
+    /// `b_parts = 2` launch across `Dense` and `GroupedGmm`.
     fn push_two_bank_fwd_gemm(
         &self,
         pipe: &mut ProjPipeline,
-        fwd_kind: GemmKernelKind,
-        bank_n: u32,
-        x_codes: LaunchSlot,
-        x_scales: LaunchSlot,
-        w0: (LaunchSlot, LaunchSlot),
-        w1: (LaunchSlot, LaunchSlot),
+        (fwd_kind, bank_n): (GemmKernelKind, u32),
+        x: SlotPair,
+        (w0, w1): (SlotPair, SlotPair),
         offsets_slot: Option<LaunchSlot>,
         out_slot: LaunchSlot,
     ) -> Result<(), String> {
-        let mut args = vec![x_codes, w0.0, w1.0];
+        let mut args = vec![x.0, w0.0, w1.0];
         if let Some(off) = offsets_slot {
             args.push(off);
         }
-        args.extend([x_scales, w0.1, w1.1]);
-        let gemm = self.gemm_plan(
-            fwd_kind,
-            self.m,
-            2 * bank_n,
-            self.k,
-            self.groups,
-            io_to_gemm_out(self.out_dtype),
-            2,
-            false,
-            false,
-        );
+        args.extend([x.1, w0.1, w1.1]);
+        let gemm = self.gemm_plan(ProjGemmSpec {
+            kind: fwd_kind,
+            m: self.m,
+            n: 2 * bank_n,
+            k: self.k,
+            output_dtype: io_to_gemm_out(self.out_dtype),
+            b_parts: 2,
+            accumulate: false,
+            has_tscales: false,
+        });
         pipe.launches.push(ProjLaunch {
             kernel: ProjKernelSpec::Gemm(gemm),
             args,
@@ -980,47 +964,33 @@ impl Stage4ProjPlan {
                     x_slot,
                     self.io_dtype,
                     x_ts,
-                    true,
-                    self.save_codes,
-                    Some((x_codes, x_scales)),
-                    x_t_pair,
+                    (Some((x_codes, x_scales)), x_t_pair),
                 );
                 self.push_quant_weight(
                     &mut pipe,
                     w0_slot,
                     self.grad_dtype,
-                    self.k,
-                    bank_n,
+                    (self.k, bank_n),
                     w0_ts,
-                    true,
-                    self.save_codes,
-                    Some((w0_codes, w0_scales)),
-                    w0_w_pair,
+                    (Some((w0_codes, w0_scales)), w0_w_pair),
                 );
                 if let (Some(w1_op), Some((w1_kc, w1_ks, w1_w))) = (w1_slot, w1_saved) {
                     self.push_quant_weight(
                         &mut pipe,
                         w1_op,
                         self.grad_dtype_up,
-                        self.k,
-                        bank_n,
+                        (self.k, bank_n),
                         None,
-                        true,
-                        self.save_codes,
-                        Some((w1_kc, w1_ks)),
-                        w1_w,
+                        (Some((w1_kc, w1_ks)), w1_w),
                     );
                 }
 
                 if let Some((w1_kc, w1_ks, _)) = w1_saved {
                     self.push_two_bank_fwd_gemm(
                         &mut pipe,
-                        fwd_kind,
-                        bank_n,
-                        x_codes,
-                        x_scales,
-                        (w0_codes, w0_scales),
-                        (w1_kc, w1_ks),
+                        (fwd_kind, bank_n),
+                        (x_codes, x_scales),
+                        ((w0_codes, w0_scales), (w1_kc, w1_ks)),
                         offsets_slot,
                         y_slot,
                     )?;
@@ -1035,17 +1005,16 @@ impl Stage4ProjPlan {
                         gemm_args.push(a_ts);
                         gemm_args.push(b_ts);
                     }
-                    let gemm = self.gemm_plan(
-                        fwd_kind,
-                        self.m,
-                        self.n,
-                        self.k,
-                        self.groups,
-                        io_to_gemm_out(self.out_dtype),
-                        1,
-                        false,
-                        is_nv,
-                    );
+                    let gemm = self.gemm_plan(ProjGemmSpec {
+                        kind: fwd_kind,
+                        m: self.m,
+                        n: self.n,
+                        k: self.k,
+                        output_dtype: io_to_gemm_out(self.out_dtype),
+                        b_parts: 1,
+                        accumulate: false,
+                        has_tscales: is_nv,
+                    });
                     pipe.launches.push(ProjLaunch {
                         kernel: ProjKernelSpec::Gemm(gemm),
                         args: gemm_args,
@@ -1140,45 +1109,31 @@ impl Stage4ProjPlan {
                     x_slot,
                     self.io_dtype,
                     None,
-                    true,
-                    self.save_codes,
-                    Some((x_codes, x_scales)),
-                    x_t_pair,
+                    (Some((x_codes, x_scales)), x_t_pair),
                 );
                 self.push_quant_weight(
                     &mut pipe,
                     wg_slot,
                     self.grad_dtype,
-                    self.k,
-                    h,
+                    (self.k, h),
                     None,
-                    true,
-                    self.save_codes,
-                    Some((wg_codes, wg_scales)),
-                    wg_w_pair,
+                    (Some((wg_codes, wg_scales)), wg_w_pair),
                 );
                 self.push_quant_weight(
                     &mut pipe,
                     wu_slot,
                     self.grad_dtype_up,
-                    self.k,
-                    h,
+                    (self.k, h),
                     None,
-                    true,
-                    self.save_codes,
-                    Some((wu_codes, wu_scales)),
-                    wu_w_pair,
+                    (Some((wu_codes, wu_scales)), wu_w_pair),
                 );
 
                 // Gate + Up joined product -> `joined [M, 2*H]`.
                 self.push_two_bank_fwd_gemm(
                     &mut pipe,
-                    fwd_kind,
-                    h,
-                    x_codes,
-                    x_scales,
-                    (wg_codes, wg_scales),
-                    (wu_codes, wu_scales),
+                    (fwd_kind, h),
+                    (x_codes, x_scales),
+                    ((wg_codes, wg_scales), (wu_codes, wu_scales)),
                     offsets_slot,
                     joined_slot,
                 )?;
@@ -1210,13 +1165,9 @@ impl Stage4ProjPlan {
                     &mut pipe,
                     wd_slot,
                     self.grad_dtype_down,
-                    h,
-                    self.n_down,
+                    (h, self.n_down),
                     None,
-                    true,
-                    self.save_codes,
-                    Some((wd_codes, wd_scales)),
-                    wd_w_pair,
+                    (Some((wd_codes, wd_scales)), wd_w_pair),
                 );
 
                 // Down product (`hidden @ w_down -> y`).
@@ -1225,17 +1176,16 @@ impl Stage4ProjPlan {
                     dn_args.push(off);
                 }
                 dn_args.extend([h_scales, wd_scales]);
-                let dn_gemm = self.gemm_plan(
-                    fwd_kind,
-                    self.m,
-                    self.n_down,
-                    h,
-                    self.groups,
-                    io_to_gemm_out(self.out_dtype),
-                    1,
-                    false,
-                    false,
-                );
+                let dn_gemm = self.gemm_plan(ProjGemmSpec {
+                    kind: fwd_kind,
+                    m: self.m,
+                    n: self.n_down,
+                    k: h,
+                    output_dtype: io_to_gemm_out(self.out_dtype),
+                    b_parts: 1,
+                    accumulate: false,
+                    has_tscales: false,
+                });
                 pipe.launches.push(ProjLaunch {
                     kernel: ProjKernelSpec::Gemm(dn_gemm),
                     args: dn_args,
@@ -1346,17 +1296,16 @@ impl Stage4ProjPlan {
                         args.push(a_ts);
                         args.push(b_ts);
                     }
-                    let g0 = self.gemm_plan(
-                        fwd_kind,
-                        self.m,
-                        self.k,
-                        bank_n,
-                        self.groups,
-                        io_to_gemm_out(self.io_dtype),
-                        1,
-                        false,
-                        is_nv,
-                    );
+                    let g0 = self.gemm_plan(ProjGemmSpec {
+                        kind: fwd_kind,
+                        m: self.m,
+                        n: self.k,
+                        k: bank_n,
+                        output_dtype: io_to_gemm_out(self.io_dtype),
+                        b_parts: 1,
+                        accumulate: false,
+                        has_tscales: is_nv,
+                    });
                     pipe.launches.push(ProjLaunch {
                         kernel: ProjKernelSpec::Gemm(g0),
                         args,
@@ -1371,17 +1320,16 @@ impl Stage4ProjPlan {
                             args1.push(off);
                         }
                         args1.extend([d1s, w1s, dx_res]);
-                        let g1 = self.gemm_plan(
-                            fwd_kind,
-                            self.m,
-                            self.k,
-                            bank_n,
-                            self.groups,
-                            io_to_gemm_out(self.io_dtype),
-                            1,
-                            true,
-                            false,
-                        );
+                        let g1 = self.gemm_plan(ProjGemmSpec {
+                            kind: fwd_kind,
+                            m: self.m,
+                            n: self.k,
+                            k: bank_n,
+                            output_dtype: io_to_gemm_out(self.io_dtype),
+                            b_parts: 1,
+                            accumulate: true,
+                            has_tscales: false,
+                        });
                         pipe.launches.push(ProjLaunch {
                             kernel: ProjKernelSpec::Gemm(g1),
                             args: args1,
@@ -1521,10 +1469,7 @@ impl Stage4ProjPlan {
                     dy_slot,
                     self.out_dtype,
                     None,
-                    need_first,
-                    self.want_dw_down,
-                    dy_r,
-                    dy_c,
+                    (dy_r, dy_c),
                 );
 
                 // 2. Down `dW_down` via `mx_quantize.gated(..., transpose=true)` (or `kept`).
@@ -1537,10 +1482,7 @@ impl Stage4ProjPlan {
                             ks,
                             self.out_dtype,
                             None,
-                            false,
-                            true,
-                            None,
-                            Some((ht_c, ht_s)),
+                            (None, Some((ht_c, ht_s))),
                         );
                     } else {
                         let act_prog = activation_fwd_program(self.activation, self.out_dtype)?;
@@ -1570,17 +1512,16 @@ impl Stage4ProjPlan {
                     } else {
                         (h, self.n_down, self.m)
                     };
-                    let g = self.gemm_plan(
-                        dw_kind,
-                        gm,
-                        gn,
-                        gk,
-                        self.groups,
-                        io_to_gemm_out(self.grad_dtype_down),
-                        1,
-                        false,
-                        false,
-                    );
+                    let g = self.gemm_plan(ProjGemmSpec {
+                        kind: dw_kind,
+                        m: gm,
+                        n: gn,
+                        k: gk,
+                        output_dtype: io_to_gemm_out(self.grad_dtype_down),
+                        b_parts: 1,
+                        accumulate: false,
+                        has_tscales: false,
+                    });
                     pipe.launches.push(ProjLaunch {
                         kernel: ProjKernelSpec::Gemm(g),
                         args: dn_dw_args,
@@ -1602,17 +1543,16 @@ impl Stage4ProjPlan {
                         dact_args.push(off);
                     }
                     dact_args.extend([dys, wds]);
-                    let dact_g = self.gemm_plan(
-                        fwd_kind,
-                        self.m,
-                        h,
-                        self.n_down,
-                        self.groups,
-                        io_to_gemm_out(self.out_dtype),
-                        1,
-                        false,
-                        false,
-                    );
+                    let dact_g = self.gemm_plan(ProjGemmSpec {
+                        kind: fwd_kind,
+                        m: self.m,
+                        n: h,
+                        k: self.n_down,
+                        output_dtype: io_to_gemm_out(self.out_dtype),
+                        b_parts: 1,
+                        accumulate: false,
+                        has_tscales: false,
+                    });
                     pipe.launches.push(ProjLaunch {
                         kernel: ProjKernelSpec::Gemm(dact_g),
                         args: dact_args,
@@ -1690,10 +1630,7 @@ impl Stage4ProjPlan {
                             dg,
                             self.out_dtype,
                             None,
-                            self.want_dx,
-                            self.want_dw,
-                            r_out,
-                            c_out,
+                            (r_out, c_out),
                         );
                         (r_out, c_out)
                     } else {
@@ -1721,10 +1658,7 @@ impl Stage4ProjPlan {
                             du,
                             self.out_dtype,
                             None,
-                            self.want_dx,
-                            self.want_dw_up,
-                            r_out,
-                            c_out,
+                            (r_out, c_out),
                         );
                         (r_out, c_out)
                     } else {
@@ -1739,17 +1673,16 @@ impl Stage4ProjPlan {
                             a0.push(off);
                         }
                         a0.extend([dgs, wgs]);
-                        let g0 = self.gemm_plan(
-                            fwd_kind,
-                            self.m,
-                            self.k,
-                            h,
-                            self.groups,
-                            io_to_gemm_out(self.io_dtype),
-                            1,
-                            false,
-                            false,
-                        );
+                        let g0 = self.gemm_plan(ProjGemmSpec {
+                            kind: fwd_kind,
+                            m: self.m,
+                            n: self.k,
+                            k: h,
+                            output_dtype: io_to_gemm_out(self.io_dtype),
+                            b_parts: 1,
+                            accumulate: false,
+                            has_tscales: false,
+                        });
                         pipe.launches.push(ProjLaunch {
                             kernel: ProjKernelSpec::Gemm(g0),
                             args: a0,
@@ -1763,17 +1696,16 @@ impl Stage4ProjPlan {
                             a1.push(off);
                         }
                         a1.extend([dus, wus, dx_res]);
-                        let g1 = self.gemm_plan(
-                            fwd_kind,
-                            self.m,
-                            self.k,
-                            h,
-                            self.groups,
-                            io_to_gemm_out(self.io_dtype),
-                            1,
-                            true,
-                            false,
-                        );
+                        let g1 = self.gemm_plan(ProjGemmSpec {
+                            kind: fwd_kind,
+                            m: self.m,
+                            n: self.k,
+                            k: h,
+                            output_dtype: io_to_gemm_out(self.io_dtype),
+                            b_parts: 1,
+                            accumulate: true,
+                            has_tscales: false,
+                        });
                         pipe.launches.push(ProjLaunch {
                             kernel: ProjKernelSpec::Gemm(g1),
                             args: a1,
@@ -1924,11 +1856,11 @@ impl Stage4ProjPlan {
         &self,
         pipe: &mut ProjPipeline,
         raw_dy: Option<LaunchSlot>,
-        pre: (Option<(LaunchSlot, LaunchSlot)>, Option<(LaunchSlot, LaunchSlot)>),
+        pre: DualQuantSlots,
         bank_n: u32,
         ts_slot: Option<LaunchSlot>,
         need: (bool, bool),
-    ) -> Result<(Option<(LaunchSlot, LaunchSlot)>, Option<(LaunchSlot, LaunchSlot)>), String> {
+    ) -> Result<DualQuantSlots, String> {
         let Some(raw) = raw_dy else {
             return Ok(pre);
         };
@@ -1949,7 +1881,7 @@ impl Stage4ProjPlan {
         } else {
             None
         };
-        self.push_quant_2d(pipe, raw, self.out_dtype, ts_slot, need_r, need_c, r_out, c_out);
+        self.push_quant_2d(pipe, raw, self.out_dtype, ts_slot, (r_out, c_out));
         Ok((r_out, c_out))
     }
 
@@ -1968,17 +1900,16 @@ impl Stage4ProjPlan {
         } else {
             (self.k, inp.n_width, self.m)
         };
-        let g = self.gemm_plan(
-            inp.dw_kind,
-            gm,
-            gn,
-            gk,
-            self.groups,
-            io_to_gemm_out(inp.gdtype),
-            1,
-            false,
-            inp.is_nv,
-        );
+        let g = self.gemm_plan(ProjGemmSpec {
+            kind: inp.dw_kind,
+            m: gm,
+            n: gn,
+            k: gk,
+            output_dtype: io_to_gemm_out(inp.gdtype),
+            b_parts: 1,
+            accumulate: false,
+            has_tscales: inp.is_nv,
+        });
         pipe.launches.push(ProjLaunch {
             kernel: ProjKernelSpec::Gemm(g),
             args,
@@ -2615,17 +2546,19 @@ pub(crate) fn plan_stage4_proj_composite_detailed(
     finalize_stage4_plan_slots(
         req,
         target_sm,
-        Vec::new(),
-        pipe.scratch_buffers,
-        &pipe.scratch_tensors,
-        &pipe.inferred_results,
-        &slot_plans,
-        &[],
-        backend_config,
-        b"rime.xla.plan.stage4_proj.v1",
-        plan.composite_name(),
-        results_optional,
-        allow_scratch_tma,
+        Stage4SlotFinalizeSpec {
+            output_aliases: Vec::new(),
+            scratch_buffers: pipe.scratch_buffers,
+            scratch_tensors: &pipe.scratch_tensors,
+            inferred_results: &pipe.inferred_results,
+            launch_plans: &slot_plans,
+            launch_price_overrides: &[],
+            backend_config,
+            digest_domain: b"rime.xla.plan.stage4_proj.v1",
+            composite_name: plan.composite_name(),
+            results_optional,
+            allow_scratch_tma,
+        },
     )
 }
 

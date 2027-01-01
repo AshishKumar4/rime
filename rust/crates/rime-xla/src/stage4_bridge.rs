@@ -1152,45 +1152,64 @@ pub(crate) fn certify_xla_launch_mapped(
     certify_xla_launch_slots(
         abi,
         target_sm,
-        composite_operands,
-        composite_results,
-        composite_aliases,
-        &arg_slots,
-        &ret_slots,
-        &[],
-        &[],
-        scratch_bindings,
-        scratch_buffers,
-        &[],
-        free_scalars,
+        &CompositeSlotCtx {
+            operands: composite_operands,
+            results: composite_results,
+            aliases: composite_aliases,
+            scratch_buffers,
+            scratch_tensors: &[],
+        },
+        &LaunchSlotBindings {
+            arg_slots: &arg_slots,
+            ret_slots: &ret_slots,
+            arg_views: &[],
+            ret_views: &[],
+            scratch_bindings,
+            free_scalars,
+        },
         require_finalized_layout,
         false,
         family_label,
     )
 }
 
-/// Unified launch certifier supporting [`LaunchSlot::Operand`], previously written
-/// [`LaunchSlot::Result`] (including `TmaInput` under XLA ABI v6), and whole-buffer
-/// [`LaunchSlot::Scratch`] (including `TmaInput`/`TmaOutput` when `allow_scratch_tma` is true).
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct CompositeSlotCtx<'a> {
+    pub operands: &'a [TensorDesc],
+    pub results: &'a [TensorDesc],
+    pub aliases: &'a [OutputAlias],
+    pub scratch_buffers: &'a [ScratchBufferSpec],
+    pub scratch_tensors: &'a [Option<TensorDesc>],
+}
+
+pub(crate) struct LaunchSlotBindings<'a> {
+    pub arg_slots: &'a [LaunchSlot],
+    pub ret_slots: &'a [LaunchSlot],
+    pub arg_views: &'a [Option<TensorDesc>],
+    pub ret_views: &'a [Option<TensorDesc>],
+    pub scratch_bindings: &'a [(u32, u64)],
+    pub free_scalars: &'a [KernelParamBinding],
+}
+
+/// Certifies one launch over composite `Operand`, written `Result`, and `Scratch` slots.
 pub(crate) fn certify_xla_launch_slots(
     abi: &FormalKernelAbi,
     target_sm: TargetSm,
-    composite_operands: &[TensorDesc],
-    composite_results: &[TensorDesc],
-    composite_aliases: &[OutputAlias],
-    arg_slots: &[LaunchSlot],
-    ret_slots: &[LaunchSlot],
-    arg_views: &[Option<TensorDesc>],
-    ret_views: &[Option<TensorDesc>],
-    scratch_bindings: &[(u32, u64)],
-    scratch_buffers: &[ScratchBufferSpec],
-    scratch_tensors: &[Option<TensorDesc>],
-    free_scalars: &[KernelParamBinding],
+    comp: &CompositeSlotCtx<'_>,
+    bind: &LaunchSlotBindings<'_>,
     require_finalized_layout: bool,
     allow_scratch_tma: bool,
     family_label: &str,
 ) -> Result<XlaLaunch, XlaError> {
+    let (composite_operands, composite_results, composite_aliases, scratch_buffers, scratch_tensors) =
+        (comp.operands, comp.results, comp.aliases, comp.scratch_buffers, comp.scratch_tensors);
+    let (arg_slots, ret_slots, arg_views, ret_views, scratch_bindings, free_scalars) = (
+        bind.arg_slots,
+        bind.ret_slots,
+        bind.arg_views,
+        bind.ret_views,
+        bind.scratch_bindings,
+        bind.free_scalars,
+    );
     if scratch_bindings.len() != abi.scratch_specs.len() {
         return Err(XlaError::Verification(format!(
             "{family_label} supplied {} scratch bindings for {} scratch_specs",
@@ -1969,17 +1988,21 @@ fn validate_stage4_slot_sequence(
         let evaluated = certify_xla_launch_slots(
             stage.formal_abi,
             target_sm,
-            composite_operands,
-            composite_results,
-            composite_aliases,
-            stage.args,
-            stage.rets,
-            stage.arg_views,
-            stage.ret_views,
-            stage.scratch_bindings,
-            scratch_buffers,
-            scratch_tensors,
-            stage.free_scalars,
+            &CompositeSlotCtx {
+                operands: composite_operands,
+                results: composite_results,
+                aliases: composite_aliases,
+                scratch_buffers,
+                scratch_tensors,
+            },
+            &LaunchSlotBindings {
+                arg_slots: stage.args,
+                ret_slots: stage.rets,
+                arg_views: stage.arg_views,
+                ret_views: stage.ret_views,
+                scratch_bindings: stage.scratch_bindings,
+                free_scalars: stage.free_scalars,
+            },
             require_finalized_layout,
             allow_scratch_tma,
             composite_name,
@@ -2025,15 +2048,17 @@ fn validate_stage4_slot_sequence(
     Ok(evaluated_all)
 }
 
-/// Resolves one result dimension's provenance directly from `FormalKernelAbi::ret_specs`,
-/// mapping local kernel operand indices back to composite operand indices (transitively through
-/// earlier launches' `Result`/`Scratch` dimensions when chained).
+struct RetDimProvenanceCtx<'a> {
+    abi: &'a FormalKernelAbi,
+    arg_slots: &'a [LaunchSlot],
+    composite_operands: &'a [TensorDesc],
+    prior_results: &'a OutputDims,
+    prior_scratch: &'a OutputDims,
+}
+
+/// Resolves one result dimension's provenance from `FormalKernelAbi::ret_specs`.
 fn resolve_ret_dim_provenance_slots(
-    abi: &FormalKernelAbi,
-    arg_slots: &[LaunchSlot],
-    composite_operands: &[TensorDesc],
-    prior_results: &OutputDims,
-    prior_scratch: &OutputDims,
+    ctx: &RetDimProvenanceCtx<'_>,
     ret_idx: usize,
     dim_idx: usize,
     visiting: &mut Vec<(usize, usize)>,
@@ -2041,7 +2066,7 @@ fn resolve_ret_dim_provenance_slots(
     if visiting.contains(&(ret_idx, dim_idx)) {
         return None;
     }
-    let spec = abi.ret_specs.get(ret_idx)?;
+    let spec = ctx.abi.ret_specs.get(ret_idx)?;
     let rank = usize::from(spec.rank?);
     if dim_idx >= rank || dim_idx >= spec.dims.len() {
         return None;
@@ -2058,21 +2083,23 @@ fn resolve_ret_dim_provenance_slots(
         | DimConstraint::MultipleOfArgDim { arg, dim }
         | DimConstraint::LogicalCeilDivArgDim { arg, dim, .. } => {
             let axis = usize::from(dim);
-            match *arg_slots.get(usize::from(arg))? {
+            match *ctx.arg_slots.get(usize::from(arg))? {
                 LaunchSlot::Operand(comp_op) => {
                     let comp_op = comp_op as usize;
-                    let op_desc = composite_operands.get(comp_op)?;
+                    let op_desc = ctx.composite_operands.get(comp_op)?;
                     if axis >= op_desc.dims.len() {
                         return None;
                     }
                     Some(vec![(comp_op, axis)])
                 }
-                LaunchSlot::Result(comp_res) => prior_results
+                LaunchSlot::Result(comp_res) => ctx
+                    .prior_results
                     .get(comp_res as usize)?
                     .as_ref()?
                     .get(axis)?
                     .clone(),
-                LaunchSlot::Scratch(comp_s) => prior_scratch
+                LaunchSlot::Scratch(comp_s) => ctx
+                    .prior_scratch
                     .get(comp_s as usize)?
                     .as_ref()?
                     .get(axis)?
@@ -2083,11 +2110,7 @@ fn resolve_ret_dim_provenance_slots(
         DimConstraint::EqRetDim { ret, dim } => {
             visiting.push((ret_idx, dim_idx));
             let resolved = resolve_ret_dim_provenance_slots(
-                abi,
-                arg_slots,
-                composite_operands,
-                prior_results,
-                prior_scratch,
+                ctx,
                 usize::from(ret),
                 usize::from(dim),
                 visiting,
@@ -2103,9 +2126,7 @@ fn resolve_ret_dim_provenance_slots(
     }
 }
 
-/// Derives Dew's `OUTPUT_DIMS` provenance directly from each planned launch's
-/// `FormalKernelAbi::ret_specs`. Aliased results keep their own `ret_spec`; outputs without a
-/// kernel `ret_spec` or with `rank == None` read as `None` (unknown).
+/// Derives `OUTPUT_DIMS` provenance from each planned launch's `FormalKernelAbi::ret_specs`.
 pub(crate) fn derive_output_dims_from_slots(
     launch_plans: &[Stage4SlotPlan<'_>],
     num_results: usize,
@@ -2118,6 +2139,13 @@ pub(crate) fn derive_output_dims_from_slots(
     for stage in launch_plans {
         let mut new_results = Vec::new();
         let mut new_scratch = Vec::new();
+        let prov_ctx = RetDimProvenanceCtx {
+            abi: stage.formal_abi,
+            arg_slots: stage.args,
+            composite_operands,
+            prior_results: &out,
+            prior_scratch: &scratch_dims,
+        };
         for (local_ret, &ret_slot) in stage.rets.iter().enumerate() {
             let Some(spec) = stage.formal_abi.ret_specs.get(local_ret) else {
                 continue;
@@ -2128,11 +2156,7 @@ pub(crate) fn derive_output_dims_from_slots(
                 for d in 0..rank {
                     visiting.clear();
                     dims.push(resolve_ret_dim_provenance_slots(
-                        stage.formal_abi,
-                        stage.args,
-                        composite_operands,
-                        &out,
-                        &scratch_dims,
+                        &prov_ctx,
                         local_ret,
                         d,
                         &mut visiting,
@@ -2433,38 +2457,55 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
     finalize_stage4_plan_slots(
         req,
         target_sm,
+        Stage4SlotFinalizeSpec {
+            output_aliases,
+            scratch_buffers,
+            scratch_tensors: &[],
+            inferred_results: &[],
+            launch_plans: &slot_plans,
+            launch_price_overrides,
+            backend_config,
+            digest_domain,
+            composite_name,
+            results_optional,
+            allow_scratch_tma: false,
+        },
+    )
+}
+
+pub(crate) struct Stage4SlotFinalizeSpec<'a> {
+    pub output_aliases: Vec<OutputAlias>,
+    pub scratch_buffers: Vec<ScratchBufferSpec>,
+    pub scratch_tensors: &'a [Option<TensorDesc>],
+    pub inferred_results: &'a [TensorDesc],
+    pub launch_plans: &'a [Stage4SlotPlan<'a>],
+    pub launch_price_overrides: &'a [Option<f64>],
+    pub backend_config: Vec<u8>,
+    pub digest_domain: &'a [u8],
+    pub composite_name: &'a str,
+    pub results_optional: bool,
+    pub allow_scratch_tma: bool,
+}
+
+/// Multi-launch plan finalizer supporting inter-launch `Result` and `Scratch` slot handoffs.
+pub(crate) fn finalize_stage4_plan_slots(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    spec: Stage4SlotFinalizeSpec<'_>,
+) -> Result<PlanResult, XlaError> {
+    let Stage4SlotFinalizeSpec {
         output_aliases,
         scratch_buffers,
-        &[],
-        &[],
-        &slot_plans,
+        scratch_tensors,
+        inferred_results,
+        launch_plans,
         launch_price_overrides,
         backend_config,
         digest_domain,
         composite_name,
         results_optional,
-        false,
-    )
-}
-
-/// Generalized multi-launch plan finalizer supporting inter-launch `Result` and `Scratch` slot
-/// handoffs, sharing the exact same certification and scratch-liveness validator as compile.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn finalize_stage4_plan_slots(
-    req: &RegionPlanRequest,
-    target_sm: TargetSm,
-    output_aliases: Vec<OutputAlias>,
-    scratch_buffers: Vec<ScratchBufferSpec>,
-    scratch_tensors: &[Option<TensorDesc>],
-    inferred_results: &[TensorDesc],
-    launch_plans: &[Stage4SlotPlan<'_>],
-    launch_price_overrides: &[Option<f64>],
-    backend_config: Vec<u8>,
-    digest_domain: &[u8],
-    composite_name: &str,
-    results_optional: bool,
-    allow_scratch_tma: bool,
-) -> Result<PlanResult, XlaError> {
+        allow_scratch_tma,
+    } = spec;
     if results_optional && req.results.is_empty() {
         if let Err(err) = validate_stage4_operands_only_slots(
             req.target.smem_per_block_optin,

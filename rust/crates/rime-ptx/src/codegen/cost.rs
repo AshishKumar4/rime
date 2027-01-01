@@ -5672,14 +5672,7 @@ fn rank_dense_gemm_tiles_pass(
     finish: Option<(GemmPlanRequest, bool)>,
     part_rows_only: bool,
 ) -> Result<RankedPass, GemmPlanError> {
-    // A TMA family's stage holds whole rows of its widest swizzle (128 bytes) where K holds one: narrower rows lie in
-    // a narrower swizzle, or none, which TMA fills and the tensor cores read in more and narrower pieces a step than
-    // the price counts, so it prices every K tile alike and a tie kept the narrowest. A tile of part rows ranks after
-    // every tile of whole ones: an H100 ran 128 x 256 tiles at K tiles of 16 and 32 at 0.56 and 0.93 of its rate at 64,
-    // and 64-row products at 48 (96-byte rows) at 0.67 of their rate at 128 (row 19609). An N-minor B whose stage rows
-    // lie in a 32-byte swizzle, or none, ranks after those whose rows lie in 64 bytes or more: an H100 ran 2112 x 6144 x
-    // 4096 at 128 x 208 (416-byte rows) at 0.66 of the rate of 128 x 200 with B K-minor, and 192- and 320-row products of
-    // 6144 columns at 64 x 144 and 128 x 144 at 0.52 and 0.70 of the price's rate, where rows of 64 bytes ran at it.
+    // Prefer full 128B swizzle rows (`red_k >= row_k`) and >= 64B N-minor B rows before narrower swizzles.
     let row_k = 1024 / req.dtype.element_bits();
     let red_k = if matches!(req.kind, GemmKernelKind::GroupedTgmm) {
         req.m.div_ceil(req.groups.max(1))
@@ -11277,9 +11270,8 @@ mod tests {
         );
     }
 
-    /// A staged operand's rows pass through its raw slot as they lie (`GemmReads`): a B read through a program from
-    /// 4-bit codes, eight to a word, moves and reads a quarter of the bytes of one stored in bf16 (row 20330), while
-    /// its stage holds the product's type either way.
+    /// Staged operands carry their raw storage bytes (`GemmReads`), so packed 4-bit codes price at
+    /// 1/4 the traffic of bf16 while staging into the product's MMA dtype.
     #[test]
     fn a_staged_operand_moves_through_its_raw_slot_as_it_lies() {
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();

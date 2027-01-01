@@ -863,20 +863,13 @@ fn emit_store_elem_f32(
     Ok(())
 }
 
-/// Emits one symmetric upper-triangle + mirrored lower-triangle GMEM store for
-/// [`DrainMode::SymmetricMirror`] (`C[b?, r, c] = val (+ acc_in[b?, r, c])` when `r <= c`, and
-/// `C[b?, c, r] = val (+ acc_in[b?, c, r])` when `r < c`).
-/// When `direct_rc` is `Some((row_reg, col_reg))`, reads local `(row, col)` directly without
-/// reconstructing/dividing a linearized index.
-#[allow(clippy::too_many_arguments)]
+/// Emits symmetric upper-triangle + mirrored lower-triangle GMEM store for `SymmetricMirror`.
 fn emit_symmetric_mirror_store_f32(
     body: &mut Vec<String>,
-    dst_v: &TensorView,
-    dst_st: ViewStorage,
+    (dst_v, dst_st): (&TensorView, ViewStorage),
     acc_in: Option<(&TensorView, ViewStorage)>,
     tiled: &TiledAddrCtx<'_>,
-    logical_idx_reg: &str,
-    direct_rc: Option<(&str, &str)>,
+    (logical_idx_reg, direct_rc): (&str, Option<(&str, &str)>),
     val_reg: &str,
     tag: &str,
 ) -> Result<(), ScheduleLowerError> {
@@ -1418,18 +1411,17 @@ fn emit_store_quad_f32(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_cp_async_mapped_matrix_copy(
     body: &mut Vec<String>,
     label_tag: &str,
     span_threads: u32,
-    src_v: &TensorView,
-    src_st: ViewStorage,
-    dst_v: &TensorView,
-    dst_st: ViewStorage,
-    dst_ring_view_base: Option<tma_ring::RingBinding>,
-    src_byte_off: u32,
-    dst_view_byte_off: u32,
+    (src_v, src_st, src_byte_off): (&TensorView, ViewStorage, u32),
+    (dst_v, dst_st, dst_ring_view_base, dst_view_byte_off): (
+        &TensorView,
+        ViewStorage,
+        Option<tma_ring::RingBinding>,
+        u32,
+    ),
     copy_bytes: u32,
     tiled_ctx: &TiledAddrCtx<'_>,
 ) -> Result<(), ScheduleLowerError> {
@@ -1576,7 +1568,7 @@ fn emit_product_elem_store(
             ("%r_idx", Some(("%r_row", "%r_col")))
         };
         return emit_symmetric_mirror_store_f32(
-            body, dst_v, dst_st, acc_in_view, tiled_ctx, index, direct_rc, value, &format!("PR_{}_{}", dst_v.id, body.len()),
+            body, (dst_v, dst_st), acc_in_view, tiled_ctx, (index, direct_rc), value, &format!("PR_{}_{}", dst_v.id, body.len()),
         );
     }
     if dst_mapped || drain_mode == DrainMode::ReduceAdd {
@@ -2079,18 +2071,14 @@ fn emit_mapped_elem_copy_loop(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn emit_tmem_drain_completion(
     body: &mut Vec<String>,
     env: &TmemDrainCompletionEnv<'_>,
     (seg_pos, op_idx): (usize, usize),
     role_ctx: RoleCtx,
     ring_outer_k: impl Fn(u8) -> u64,
-    in_loop: bool,
-    wait_pos: Option<usize>,
-    record_last_wait: bool,
-    spliced_tmem_empty_arrives: &mut BTreeSet<usize>,
-    seg_last_tmem_wait: &mut Option<usize>,
+    (in_loop, wait_pos, record_last_wait): (bool, Option<usize>, bool),
+    (spliced_tmem_empty_arrives, seg_last_tmem_wait): (&mut BTreeSet<usize>, &mut Option<usize>),
 ) -> Result<(), ScheduleLowerError> {
     let (prog, schedule, op_indices, tmem_rings, barrier_offsets, tmem_peer_bar_off) = (
         env.prog, env.schedule, env.op_indices, env.tmem_rings, env.barrier_offsets, env.tmem_peer_bar_off,
@@ -2186,7 +2174,18 @@ fn emit_mbar_slot_addr(
     dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
 ) {
     if let Some((depth, stages, outer_k, tracked)) = dyn_cycle {
-        tma_ring::emit_ring_cursor(body, depth, slot, stages, 0, 0, outer_k, tracked);
+        tma_ring::emit_ring_cursor(
+            body,
+            tma_ring::RingCursorSpec {
+                loop_depth: depth,
+                offset: slot,
+                stages,
+                phase_xor: 0,
+                sub_lap: 0,
+                outer_k_tiles: outer_k,
+                tracked_cursor: tracked,
+            },
+        );
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -2194,19 +2193,23 @@ fn emit_mbar_slot_addr(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct DeferredArrivalBar {
+    base_off: u32,
+    slot: u32,
+    dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
+    scope: Scope,
+}
+
 fn flush_deferred_ring_arrivals(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
     guarded: bool,
     skip_label: &str,
     count: u32,
-    bar_base_off: u32,
-    fslot: u32,
-    dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
-    scope: Scope,
+    target: DeferredArrivalBar,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
+    let DeferredArrivalBar { base_off: bar_base_off, slot: fslot, dyn_cycle, scope } = target;
     if count == 0 {
         return Ok(());
     }
@@ -4953,10 +4956,12 @@ pub fn lower_tiled_schedule(
                         p_guarded,
                         &format!("L_FLUSH_ARR_{op_idx}"),
                         count,
-                        barrier_offsets[&bar],
-                        fslot,
-                        flush_dyn,
-                        bar_spec.scope,
+                        DeferredArrivalBar {
+                            base_off: barrier_offsets[&bar],
+                            slot: fslot,
+                            dyn_cycle: flush_dyn,
+                            scope: bar_spec.scope,
+                        },
                         &mut hazards,
                     )?;
                 }
@@ -5042,11 +5047,29 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_rskip bra {l_rskip};"));
                         }
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, 1, stages, u32::from(*phase), 1, outer_k, tracked,
+                            &mut body,
+                            tma_ring::RingCursorSpec {
+                                loop_depth: depth,
+                                offset: 1,
+                                stages,
+                                phase_xor: u32::from(*phase),
+                                sub_lap: 1,
+                                outer_k_tiles: outer_k,
+                                tracked_cursor: tracked,
+                            },
                         );
                     } else {
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, *slot, stages, u32::from(*phase), 0, outer_k, tracked,
+                            &mut body,
+                            tma_ring::RingCursorSpec {
+                                loop_depth: depth,
+                                offset: *slot,
+                                stages,
+                                phase_xor: u32::from(*phase),
+                                sub_lap: 0,
+                                outer_k_tiles: outer_k,
+                                tracked_cursor: tracked,
+                            },
                         );
                     }
                     body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
@@ -5162,7 +5185,16 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_rskip bra {l_rskip};"));
                         }
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, wslot, stages, u32::from(wphase), 1, outer_k, tracked,
+                            &mut body,
+                            tma_ring::RingCursorSpec {
+                                loop_depth: depth,
+                                offset: wslot,
+                                stages,
+                                phase_xor: u32::from(wphase),
+                                sub_lap: 1,
+                                outer_k_tiles: outer_k,
+                                tracked_cursor: tracked,
+                            },
                         );
                         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
                         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
@@ -5187,7 +5219,16 @@ pub fn lower_tiled_schedule(
                 if let Some(&tr) = tmem_rings.get(ring) {
                     if let Some(depth) = tma_ring::op_ring_cycle_depth(prog, op_idx) {
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, *slot, tr.stages, 0, 0, ring_outer_k(depth), None,
+                            &mut body,
+                            tma_ring::RingCursorSpec {
+                                loop_depth: depth,
+                                offset: *slot,
+                                stages: tr.stages,
+                                phase_xor: 0,
+                                sub_lap: 0,
+                                outer_k_tiles: ring_outer_k(depth),
+                                tracked_cursor: None,
+                            },
                         );
                         body.push(format!("mul.lo.u32 %r_tmem_turn, %r_rslot, {};", tr.turn_cols));
                     } else {
@@ -5288,10 +5329,12 @@ pub fn lower_tiled_schedule(
                             !in_disjoint_role && prod_ctx.is_partial(),
                             &format!("L_REL_ARR_{op_idx}"),
                             count,
-                            barrier_offsets[&bar],
-                            fslot,
-                            rel_dyn,
-                            bar_spec.scope,
+                            DeferredArrivalBar {
+                                base_off: barrier_offsets[&bar],
+                                slot: fslot,
+                                dyn_cycle: rel_dyn,
+                                scope: bar_spec.scope,
+                            },
                             &mut hazards,
                         )?;
                     }
@@ -5358,19 +5401,21 @@ pub fn lower_tiled_schedule(
                         tma_ring::emit_wgmma_reg_tma_store(
                             &mut body,
                             role_ctx,
-                            (wg_bar0, wg_bar1),
                             op_idx,
-                            prod.atom.n,
-                            &tma_reg,
-                            vp,
-                            dst_v.dtype,
-                            prod.n,
-                            stage_off,
-                            buf_cnt,
-                            cluster_ctas > 1,
-                            tile_map_by_id.get(&dst_id).copied(),
-                            &active_loop_trips,
-                            *drain,
+                            tma_ring::WgmmaRegTmaStoreSpec {
+                                wg_bar_ids: (wg_bar0, wg_bar1),
+                                atom_n: prod.atom.n,
+                                tma_reg: &tma_reg,
+                                vp,
+                                dst_dtype: dst_v.dtype,
+                                n_cols: prod.n,
+                                stage_off,
+                                buf_cnt,
+                                cluster_gt1: cluster_ctas > 1,
+                                tile_map: tile_map_by_id.get(&dst_id).copied(),
+                                active_loop_trips: &active_loop_trips,
+                                drain_mode: *drain,
+                            },
                         )?;
                         if active_loop_trips.len() == 1 && buf_cnt >= 2 {
                             pending_reg_tma_exit_drain =
@@ -5513,28 +5558,34 @@ pub fn lower_tiled_schedule(
                                 &mut body,
                                 role_ctx,
                                 op_idx,
-                                tmem.group,
-                                view_by_id[src].shape[0] as u32,
-                                &tma_reg,
-                                vp,
-                                view_by_id[dst].dtype,
-                                n_cols,
-                                slice,
-                                stage_off,
-                                buf_cnt,
-                                active_tmem_turn_reg,
-                                tile_map_by_id.get(dst).copied(),
-                                &active_loop_trips,
-                                *drain,
+                                tma_ring::TmemTmaStoreSpec {
+                                    cta_group: tmem.group,
+                                    tmem_rows: view_by_id[src].shape[0] as u32,
+                                    tma_reg: &tma_reg,
+                                    vp,
+                                    dst_dtype: view_by_id[dst].dtype,
+                                    n_cols,
+                                    slice,
+                                    stage_off,
+                                    buf_cnt,
+                                    tmem_turn_reg: active_tmem_turn_reg,
+                                    tile_map: tile_map_by_id.get(dst).copied(),
+                                    active_loop_trips: &active_loop_trips,
+                                    drain_mode: *drain,
+                                },
                             )?;
                             if overlap_waves {
                                 pending_tmem_tma_exit_drain =
                                     Some((role_ctx, active_loops.len(), op_idx));
                             }
                             emit_tmem_drain_completion(
-                                &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
-                                !active_loops.is_empty(), wait_pos, true,
-                                &mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait,
+                                &mut body,
+                                &td_env,
+                                (seg_pos, op_idx),
+                                role_ctx,
+                                ring_outer_k,
+                                (!active_loops.is_empty(), wait_pos, true),
+                                (&mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait),
                             )?;
                         }
                         _ => {
@@ -5639,13 +5690,8 @@ pub fn lower_tiled_schedule(
                             &mut body,
                             &format!("{op_idx}"),
                             span.threads,
-                            src_v,
-                            src_st,
-                            dst_v,
-                            dst_st,
-                            dst_ring_view_base,
-                            src_byte_off,
-                            dst_view_byte_off,
+                            (src_v, src_st, src_byte_off),
+                            (dst_v, dst_st, dst_ring_view_base, dst_view_byte_off),
                             copy_bytes,
                             &tiled_ctx,
                         )?;
@@ -5665,7 +5711,7 @@ pub fn lower_tiled_schedule(
                             &mut body, (&l_cp, &l_cpe), (elems, src_byte_off / src_eb, span.threads),
                             (src_v, src_st, src_ring), &tiled_ctx, |b| {
                                 emit_symmetric_mirror_store_f32(
-                                    b, dst_v, dst_st, acc_pair, &tiled_ctx, "%r_i", None, "%f_a", &format!("CP_{op_idx}"),
+                                    b, (dst_v, dst_st), acc_pair, &tiled_ctx, ("%r_i", None), "%f_a", &format!("CP_{op_idx}"),
                                 )
                             },
                         )?;
@@ -5957,7 +6003,7 @@ pub fn lower_tiled_schedule(
                             if let DrainMode::SymmetricMirror { acc_in, .. } = drain_mode {
                                 let acc_pair = acc_in.map(|id| (view_by_id[&id], view_storage[&id]));
                                 emit_symmetric_mirror_store_f32(
-                                    b, dst_v, dst_st, acc_pair, &tiled_ctx, "%r_idx", Some(("%r_row", "%r_col")), reg, &format!("TM_{op_idx}_{}", b.len()),
+                                    b, (dst_v, dst_st), acc_pair, &tiled_ctx, ("%r_idx", Some(("%r_row", "%r_col"))), reg, &format!("TM_{op_idx}_{}", b.len()),
                                 )
                             } else if dst_mapped || drain_mode == DrainMode::ReduceAdd {
                                 b.push(format!("mad.lo.u32 %r_idx, %r_row, {n_cols}, %r_col;"));
@@ -6035,9 +6081,13 @@ pub fn lower_tiled_schedule(
                             )?;
                         }
                         emit_tmem_drain_completion(
-                            &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
-                            !active_loops.is_empty(), drain_wait, matches!(dst_st, ViewStorage::Gmem { .. }),
-                            &mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait,
+                            &mut body,
+                            &td_env,
+                            (seg_pos, op_idx),
+                            role_ctx,
+                            ring_outer_k,
+                            (!active_loops.is_empty(), drain_wait, matches!(dst_st, ViewStorage::Gmem { .. })),
+                            (&mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait),
                         )?;
                     }
                     (ViewStorage::Smem { offset: src_off, .. }, ViewStorage::Tmem) => {
@@ -8236,9 +8286,13 @@ pub fn lower_tiled_schedule(
                             (vec_len == Some(8)).then_some(&store_oct_hook as product::StoreOctFn<'_>),
                         )?;
                         emit_tmem_drain_completion(
-                            &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
-                            !active_loops.is_empty(), wait_pos, matches!(out_st, ViewStorage::Gmem { .. }),
-                            &mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait,
+                            &mut body,
+                            &td_env,
+                            (seg_pos, op_idx),
+                            role_ctx,
+                            ring_outer_k,
+                            (!active_loops.is_empty(), wait_pos, matches!(out_st, ViewStorage::Gmem { .. })),
+                            (&mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait),
                         )?;
                         if guarded {
                             body.push(format!("{skip}:"));
@@ -8405,7 +8459,7 @@ pub fn lower_tiled_schedule(
                     let acc_pair = acc_in.map(|id| (view_by_id[&id], view_storage[&id]));
                     consumer_ring_view_off.remove(output);
                     emit_symmetric_mirror_store_f32(
-                        &mut body, out_v, out_st, acc_pair, &tiled_ctx, "%r_i", None, "%f_acc", &format!("EW_{op_idx}"),
+                        &mut body, (out_v, out_st), acc_pair, &tiled_ctx, ("%r_i", None), "%f_acc", &format!("EW_{op_idx}"),
                     )?;
                 } else if matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::RaggedGroupedGemm { .. })) {
                     return Err(ScheduleLowerError::UnsupportedFeature(
@@ -8626,13 +8680,13 @@ pub fn lower_tiled_schedule(
                             &mut body,
                             &format!("ACP0_{id}_{}", c.op_idx),
                             span.threads,
-                            view_by_id[&c.src],
-                            view_storage[&c.src],
-                            view_by_id[&c.dst],
-                            view_storage[&c.dst],
-                            Some(tma_ring::RingBinding::static_only(acp.base_off + c.stage_off)),
-                            0,
-                            0,
+                            (view_by_id[&c.src], view_storage[&c.src], 0),
+                            (
+                                view_by_id[&c.dst],
+                                view_storage[&c.dst],
+                                Some(tma_ring::RingBinding::static_only(acp.base_off + c.stage_off)),
+                                0,
+                            ),
                             c.bytes,
                             &loop_tiled_ctx,
                         )?;
@@ -8658,13 +8712,8 @@ pub fn lower_tiled_schedule(
                             &mut body,
                             &format!("ACPN_{id}_{}", c.op_idx),
                             span.threads,
-                            view_by_id[&c.src],
-                            view_storage[&c.src],
-                            view_by_id[&c.dst],
-                            view_storage[&c.dst],
-                            Some(dyn_bind),
-                            0,
-                            0,
+                            (view_by_id[&c.src], view_storage[&c.src], 0),
+                            (view_by_id[&c.dst], view_storage[&c.dst], Some(dyn_bind), 0),
                             c.bytes,
                             &loop_tiled_ctx,
                         )?;
