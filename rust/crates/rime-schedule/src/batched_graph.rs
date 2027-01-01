@@ -424,11 +424,11 @@ fn emit_wy_or_ssd_v_eff(
     if let Some(wf) = wy_fwd {
         push_reduce(
             ops, atts, k_s, wf.k_beta, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         push_reduce(
             ops, atts, v_s, wf.v_beta, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         if cfg.decay == DecayAxis::PerKeyDim {
             push_reduce(
@@ -482,7 +482,7 @@ fn emit_wy_or_ssd_v_eff(
     } else if let Some(vs_scaled) = ssd_v_scaled_s {
         push_reduce(
             ops, atts, v_s, vs_scaled, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         vs_scaled
     } else {
@@ -1325,7 +1325,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         push_binop(&mut ops, &mut atts, dkg_dec_s, dkb_a_s, dkb_tot_s, ElementwiseBinOp::Add);
         push_reduce(
             &mut ops, &mut atts, dkb_tot_s, dk_beta_scaled_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         push_binop(&mut ops, &mut atts, dk_a_s, dk_beta_scaled_s, dk_wy_s, ElementwiseBinOp::Add);
         push_binop(&mut ops, &mut atts, dk_base_s, dk_wy_s, dk_final_s, ElementwiseBinOp::Add);
@@ -1333,7 +1333,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         // dV = dvb * beta; dbeta = sum_d(dkb_tot * K) + sum_d(dvb * V)
         push_reduce(
             &mut ops, &mut atts, dvb_s, dv_out_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         if let Some(dbs) = dbeta_s {
             push_reduce(&mut ops, &mut atts, dkb_tot_s, dbs, 1, ReduceKind::RowDotSum { rhs_view: k_s, scale_bits: one_bits, add_to_dst: false, per_col: false });
@@ -1352,7 +1352,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         if let Some(dbs) = dbeta_s {
             push_reduce(
                 &mut ops, &mut atts, dv_new_f32_s, dv_out_s, 1,
-                ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+                ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
             );
             push_reduce(&mut ops, &mut atts, dv_new_f32_s, dbs, 1, ReduceKind::RowDotSum { rhs_view: v_s, scale_bits: one_bits, add_to_dst: false, per_col: false });
         } else {
