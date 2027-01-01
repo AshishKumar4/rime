@@ -442,6 +442,16 @@ fn emit_load_as_f32(
             body.push(format!("ld.{space}.b16 %h_tmp, [{addr_reg}];"));
             body.push(format!("cvt.f32.f16 {dst_f32}, %h_tmp;"));
         }
+        ScalarDType::F8E4M3 => {
+            crate::codegen::hooks::emit::emit_load_in(
+                body, space, crate::codegen::hooks::Dtype::F8E4M3, addr_reg, dst_f32,
+            );
+        }
+        ScalarDType::F8E5M2 => {
+            crate::codegen::hooks::emit::emit_load_in(
+                body, space, crate::codegen::hooks::Dtype::F8E5M2, addr_reg, dst_f32,
+            );
+        }
         other => {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "numeric compute load does not support {other:?}"
@@ -468,6 +478,12 @@ fn emit_store_from_f32(
         ScalarDType::F16 => {
             body.push(format!("cvt.rn.f16.f32 %h_tmp, {src_f32};"));
             body.push(format!("st.{space}.b16 [{addr_reg}], %h_tmp;"));
+        }
+        ScalarDType::F8E4M3 => {
+            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h_tmp, {src_f32}, {src_f32};"));
+            body.push("mov.b32 %hkw0, {%h_tmp, %h_tmp};".into());
+            body.push("and.b32 %r_tmp, %hkw0, 255;".into());
+            body.push(format!("st.{space}.u8 [{addr_reg}], %r_tmp;"));
         }
         other => {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -707,6 +723,18 @@ fn emit_load_elem_f32_default(
                 body.push(format!("@!%p_inb mov.f32 {dst_f32}, {default_f32_lit};"));
             }
         }
+        ScalarDType::F8E4M3 | ScalarDType::F8E5M2 => {
+            let hdt = if dtype == ScalarDType::F8E4M3 {
+                crate::codegen::hooks::Dtype::F8E4M3
+            } else {
+                crate::codegen::hooks::Dtype::F8E5M2
+            };
+            let l_sk = format!("L_FP8_LD_{}", body.len());
+            body.push(format!("mov.f32 {dst_f32}, {default_f32_lit};"));
+            body.push(format!("@!%p_inb bra {l_sk};"));
+            crate::codegen::hooks::emit::emit_load_in(body, space, hdt, addr_reg, dst_f32);
+            body.push(format!("{l_sk}:"));
+        }
         other => {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "tiled guarded load does not support {other:?}"
@@ -748,6 +776,12 @@ fn emit_store_elem_f32(
         ScalarDType::F16 => {
             body.push(format!("cvt.rn.f16.f32 %h_tmp, {src_f32};"));
             body.push(format!("{pfx}st.{space}.b16 [{addr_reg}], %h_tmp;"));
+        }
+        ScalarDType::F8E4M3 => {
+            body.push(format!("cvt.rn.satfinite.e4m3x2.f32 %h_tmp, {src_f32}, {src_f32};"));
+            body.push("mov.b32 %hkw0, {%h_tmp, %h_tmp};".into());
+            body.push("and.b32 %r_tmp, %hkw0, 255;".into());
+            body.push(format!("{pfx}st.{space}.u8 [{addr_reg}], %r_tmp;"));
         }
         other => {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -1980,7 +2014,18 @@ pub fn lower_tiled_schedule(
         }
         let single = tma_plan.tmem_tma_stage_bytes;
         let tail_reserve = u64::from(total_bar_slots) * 8 + 128;
+        let half_smem_room = (caps.max_smem_bytes / 2).saturating_sub(1024);
+        let fits_half_1 = u64::from(smem.bytes())
+            .saturating_add(u64::from(single))
+            .saturating_add(tail_reserve)
+            <= half_smem_room;
+        let fits_half_2 = u64::from(smem.bytes())
+            .saturating_add(u64::from(single) * 2)
+            .saturating_add(tail_reserve)
+            <= half_smem_room;
+        // Never trade away 2 CTAs/SM half-SMEM occupancy for a second TMA epilogue buffer.
         let bufs = if tma_plan.tmem_tma_multi_atom
+            && (!fits_half_1 || fits_half_2)
             && u64::from(smem.bytes())
                 .saturating_add(u64::from(single) * 2)
                 .saturating_add(tail_reserve)
@@ -3591,6 +3636,7 @@ pub fn lower_tiled_schedule(
                                     None,
                                     &store_scalar,
                                     v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                                    None,
                                 )?;
                             }
                         } else {
@@ -3609,6 +3655,7 @@ pub fn lower_tiled_schedule(
                                 is_rbs.then_some(rbs_shared_stage_off).flatten(),
                                 store_scalar,
                                 v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                                None,
                             )?;
                         }
                         if active_loops.is_empty()
@@ -5639,6 +5686,177 @@ pub fn lower_tiled_schedule(
                             }
                             Ok(())
                         };
+                        let hook_out_dt = crate::codegen::hooks::Dtype::from_buffer(scalar_dtype_to_buffer(out_v.dtype));
+                        let vec_len: Option<u32> = if matches!(out_st, ViewStorage::Gmem { .. })
+                            && drain_mode == DrainMode::Store
+                            && out_v.major_to_minor.iter().copied().eq(0..rank as u32)
+                            && tile_map_by_id.contains_key(output)
+                        {
+                            match out_v.dtype {
+                                ScalarDType::F32 if n_cols.is_multiple_of(4) && global_cols.is_multiple_of(4) => Some(4),
+                                ScalarDType::Bf16 | ScalarDType::F16 if n_cols.is_multiple_of(8) && global_cols.is_multiple_of(8) => Some(8),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(vl) = vec_len
+                            && let ViewStorage::Gmem { is_output, slot_idx, .. } = out_st
+                        {
+                            let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
+                            let cur = &mut starts[usize::from(slot_idx)];
+                            *cur = (*cur).max(16);
+                            let _ = vl;
+                        }
+                        let preloaded_sides: Vec<(u8, u32)> = vec_len
+                            .map(|vl| crate::codegen::hooks::emit::col_vector_sides(&hprog, vl))
+                            .unwrap_or_default();
+                        let emit_tmem_hook_vec = |b: &mut Vec<String>, regs: &[&str]| -> Result<(), ScheduleLowerError> {
+                            let vl = regs.len() as u32;
+                            let tag = format!("TMHKV_{op_idx}_{}", b.len());
+                            let l_skip = format!("L_{tag}_SKIP");
+                            let l_fb = format!("L_{tag}_FB");
+                            let l_end = format!("L_{tag}_END");
+                            let mut group_stride = 1u64;
+                            for axis in (0..rank).rev() {
+                                let is_col = axis + 1 == rank;
+                                let is_row = axis + 2 == rank;
+                                let (dst_u32, wide) = if is_col {
+                                    ("%r_lrem", "%rd_gidx")
+                                } else if is_row {
+                                    ("%r_lcoord", "%rd_lcoord")
+                                } else {
+                                    ("%r_tmp", "%rd_group")
+                                };
+                                if is_col {
+                                    b.push("cvt.u64.u32 %rd_gidx, %r_col;".into());
+                                } else if is_row {
+                                    b.push("cvt.u64.u32 %rd_lcoord, %r_row;".into());
+                                } else {
+                                    b.push("mov.u64 %rd_group, 0;".into());
+                                }
+                                if let Some(&tm) = tile_map_by_id.get(output) {
+                                    emit_tile_axis_terms(b, tm, axis, wide, tiled_ctx.active_loop_trips)?;
+                                    if hook_guarded {
+                                        b.push(format!("setp.ge.u64 %p_tchk, {wide}, {};", gshape[axis]));
+                                        b.push(format!("@%p_tchk bra {l_skip};"));
+                                    }
+                                }
+                                b.push(format!("cvt.u32.u64 {dst_u32}, {wide};"));
+                                if !is_col && !is_row {
+                                    if axis + 3 == rank {
+                                        b.push("mov.u32 %r_group, %r_tmp;".into());
+                                    } else {
+                                        b.push(format!("mad.lo.u32 %r_group, %r_tmp, {group_stride}, %r_group;"));
+                                    }
+                                    group_stride = group_stride.saturating_mul(gshape[axis]);
+                                }
+                            }
+                            let base_site = crate::codegen::hooks::emit::Site {
+                                lanes: &[regs[0]],
+                                row: "%r_lcoord",
+                                col: "%r_lrem",
+                                group: groups.map(|_| "%r_group"),
+                                rows: &rows_lit,
+                                cols: &cols_lit,
+                                sides: &side_refs,
+                                accurate: schedule.precision == PrecisionMode::Accurate,
+                            };
+                            for &(side, base_slot) in &preloaded_sides {
+                                crate::codegen::hooks::emit::emit_load_col_side_vec(
+                                    b,
+                                    &hprog,
+                                    &base_site,
+                                    side,
+                                    vl,
+                                    base_slot,
+                                    &format!("{tag}_S{side}"),
+                                );
+                            }
+                            let mut out_regs = Vec::with_capacity(regs.len());
+                            for (e, &reg) in regs.iter().enumerate() {
+                                let e_u32 = e as u32;
+                                let col_reg = if e == 0 {
+                                    "%r_lrem".to_owned()
+                                } else {
+                                    b.push(format!("add.u32 %r_tmp, %r_lrem, {e_u32};"));
+                                    "%r_tmp".to_owned()
+                                };
+                                let esite = crate::codegen::hooks::emit::Site {
+                                    lanes: &[reg],
+                                    row: "%r_lcoord",
+                                    col: &col_reg,
+                                    group: groups.map(|_| "%r_group"),
+                                    rows: &rows_lit,
+                                    cols: &cols_lit,
+                                    sides: &side_refs,
+                                    accurate: schedule.precision == PrecisionMode::Accurate,
+                                };
+                                let outs = crate::codegen::hooks::emit::emit_where_preloaded(
+                                    b,
+                                    &hprog,
+                                    &esite,
+                                    |_| true,
+                                    &preloaded_sides,
+                                    e_u32,
+                                )
+                                .map_err(|err| ScheduleLowerError::Emit(err.to_string()))?;
+                                let dst_r = format!("%f_tld{e}");
+                                // Capture hook output into a distinct F32 reg (`%f_tld` is already free for <=e).
+                                b.push(format!("mov.f32 {dst_r}, {};", outs[0]));
+                                out_regs.push(dst_r);
+                            }
+                            b.push(format!("mad.lo.u32 %r_idx, %r_row, {n_cols}, %r_col;"));
+                            let (_, _) = emit_view_elem_addr(
+                                b, out_v, out_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            // Guard 16B alignment on global output address (falls back to scalar if unaligned).
+                            b.push("cvt.u32.u64 %r_tmp, %rd_a;".into());
+                            b.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+                            b.push("setp.ne.u32 %p_tchk, %r_tmp, 0;".into());
+                            b.push(format!("@%p_tchk bra {l_fb};"));
+                            match out_v.dtype {
+                                ScalarDType::F32 => {
+                                    b.push(format!(
+                                        "st.global.v4.f32 [%rd_a], {{{}, {}, {}, {}}};",
+                                        out_regs[0], out_regs[1], out_regs[2], out_regs[3]
+                                    ));
+                                }
+                                ScalarDType::Bf16 | ScalarDType::F16 => {
+                                    let cvt = if out_v.dtype == ScalarDType::Bf16 {
+                                        "cvt.rn.bf16x2.f32"
+                                    } else {
+                                        "cvt.rn.f16x2.f32"
+                                    };
+                                    for p in 0..4usize {
+                                        b.push(format!(
+                                            "{cvt} %hkw{p}, {}, {};",
+                                            out_regs[2 * p + 1],
+                                            out_regs[2 * p]
+                                        ));
+                                    }
+                                    b.push("st.global.v4.b32 [%rd_a], {%hkw0, %hkw1, %hkw2, %hkw3};".into());
+                                }
+                                _ => unreachable!(),
+                            }
+                            b.push(format!("bra {l_end};"));
+                            b.push(format!("{l_fb}:"));
+                            let eb = u64::from(scalar_elem_bytes(out_v.dtype));
+                            for (e, r) in out_regs.iter().enumerate() {
+                                if e > 0 {
+                                    b.push(format!("add.u64 %rd_a, %rd_a, {eb};"));
+                                }
+                                emit_store_from_f32(b, true, "%rd_a", out_v.dtype, r)?;
+                            }
+                            b.push(format!("{l_end}:"));
+                            if hook_guarded {
+                                b.push(format!("{l_skip}:"));
+                            }
+                            let _ = hook_out_dt;
+                            Ok(())
+                        };
+                        let store_quad_hook = |b: &mut Vec<String>, regs: [&str; 4], _: u32| emit_tmem_hook_vec(b, &regs);
+                        let store_oct_hook = |b: &mut Vec<String>, regs: [&str; 8], _: u32| emit_tmem_hook_vec(b, &regs);
                         consumer_ring_view_off.remove(output);
                         let wait_pos = product::emit_tmem_drain_vec(
                             &mut body,
@@ -5654,7 +5872,8 @@ pub fn lower_tiled_schedule(
                             false,
                             None,
                             store_tmem_hook,
-                            None,
+                            (vec_len == Some(4)).then_some(&store_quad_hook as product::StoreQuadFn<'_>),
+                            (vec_len == Some(8)).then_some(&store_oct_hook as product::StoreOctFn<'_>),
                         )?;
                         if active_loops.is_empty() && matches!(out_st, ViewStorage::Gmem { .. }) && wait_pos.is_some() {
                             seg_last_tmem_wait = wait_pos;
@@ -6221,7 +6440,9 @@ pub fn lower_tiled_schedule(
         reg_decls,
         body: body.into(),
     };
-    let kernel = if used_hook {
+    let kernel = if used_hook
+        || schedule.views.iter().any(|v| matches!(v.dtype, ScalarDType::F8E4M3 | ScalarDType::F8E5M2))
+    {
         crate::codegen::hooks::emit::declared(raw_kernel).map_err(ScheduleLowerError::Emit)?
     } else {
         raw_kernel
@@ -11670,10 +11891,14 @@ mod tests {
             tile_m: 64,
             tile_n: 64,
             tile_k: 64,
+            splits: 1,
+            ordered_partials: false,
             dtype: ScalarDType::Bf16,
             out_dtype: ScalarDType::F32,
             a_km: false,
             b_kn: true,
+            epilogue_hook: None,
+            hook_sides: Vec::new(),
             stage_space: MemorySpace::Smem,
             block_threads: 128,
             grid_remap: GridRemap::Identity,

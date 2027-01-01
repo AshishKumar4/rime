@@ -18696,18 +18696,31 @@ mod tests {
                 .collect();
             let a_exp = bkern.formal_abi.tma_expectations[0];
             let b_exp = bkern.formal_abi.tma_expectations[1];
+            let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
+            for (pi, (param, role)) in bkern.module.kernels[0].params.iter().zip(&bkern.formal_abi.param_roles).enumerate() {
+                let pv = match *role {
+                    FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle),
+                    FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle),
+                    FormalParamRole::TmaOutput(0) => {
+                        let c_exp = bkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == pi).unwrap();
+                        ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 2, batches: batch as u32, rows: bm as u32, cols: bn as u32, box_rows: c_exp.box_dim[1], box_cols: c_exp.box_dim[0], elem_bytes: 2 }), c_exp.swizzle)
+                    }
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(2),
+                    other => panic!("unexpected batched param role {other:?}"),
+                };
+                bparams.push((param.name.as_str(), pv));
+            }
+            let bgrid = [
+                match bkern.formal_abi.grid_rules[0] { GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
+                match bkern.formal_abi.grid_rules[1] { GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
+                batch as u32,
+            ];
             let bres = run_ptx_grid_3d(
                 &bkern.ptx_text,
-                [bn.div_ceil(bplan.tile_n as usize) as u32, bm.div_ceil(bplan.tile_m as usize) as u32, batch as u32],
+                bgrid,
                 bkern.threads_per_block,
                 bkern.smem_bytes,
-                &[
-                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle)),
-                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle)),
-                    ("p_out", ParamVal::Buf(2)),
-                    ("p_batch", ParamVal::U32(batch as u32)), ("p_m", ParamVal::U32(bm as u32)),
-                    ("p_n", ParamVal::U32(bn as u32)), ("p_k", ParamVal::U32(bk as u32)),
-                ],
+                &bparams,
                 vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; batch * bm * bn * 2]],
             );
             let bgot = read_bf16s(&bres.buffers[2]);
@@ -21453,18 +21466,27 @@ mod tests {
             let bb: Vec<f32> = (0..batch * bn * bk).map(|i| r_bf16((((i * 7 + 5) % 11) as f32 - 5.0) * 0.0625)).collect();
             let bres_in: Vec<f32> = (0..batch * bm * bn).map(|i| r_bf16((((i * 5 + 1) % 15) as f32 - 7.0) * 0.125)).collect();
             let (ae, be) = (bkern.formal_abi.tma_expectations[0], bkern.formal_abi.tma_expectations[1]);
+            let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
+            for (param, role) in bkern.module.kernels[0].params.iter().zip(&bkern.formal_abi.param_roles) {
+                let pv = match *role {
+                    FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle),
+                    FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle),
+                    FormalParamRole::DeviceArg(2) => ParamVal::Buf(2),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(3),
+                    other => panic!("unexpected batched residual param role {other:?}"),
+                };
+                bparams.push((param.name.as_str(), pv));
+            }
+            let bgrid = [
+                match bkern.formal_abi.grid_rules[0] { GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
+                match bkern.formal_abi.grid_rules[1] { GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
+                batch as u32,
+            ];
             let out = run_ptx_grid_3d(
                 &bkern.ptx_text,
-                [bn.div_ceil(bplan.tile_n as usize) as u32, bm.div_ceil(bplan.tile_m as usize) as u32, batch as u32],
+                bgrid,
                 bkern.threads_per_block, bkern.smem_bytes,
-                &[
-                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle)),
-                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle)),
-                    ("p_residual", ParamVal::Buf(2)),
-                    ("p_out", ParamVal::Buf(3)),
-                    ("p_batch", ParamVal::U32(batch as u32)), ("p_m", ParamVal::U32(bm as u32)),
-                    ("p_n", ParamVal::U32(bn as u32)), ("p_k", ParamVal::U32(bk as u32)),
-                ],
+                &bparams,
                 vec![bf16_bytes(&ba), bf16_bytes(&bb), bf16_bytes(&bres_in), vec![0x55u8; batch * bm * bn * 2]],
             );
             let bgot = read_bf16s(&out.buffers[3]);

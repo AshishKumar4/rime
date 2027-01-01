@@ -1324,6 +1324,10 @@ pub(super) fn emit_tmem_role_sync(
 pub(super) type StoreQuadFn<'a> =
     &'a dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>;
 
+/// Callback emitting one 16-byte vectorized `st.global.v4.b32` store for 8 16-bit columns.
+pub(super) type StoreOctFn<'a> =
+    &'a dyn Fn(&mut Vec<String>, [&str; 8], u32) -> Result<(), ScheduleLowerError>;
+
 /// Emits a vectorized `tcgen05.ld.sync.aligned.32x32b.x{rep}.b32` drain of `n_cols` FP32 columns
 /// starting at TMEM column `tmem_col_start` (or fragmented `slice`) into `store`.
 /// When `release_before_store` is true:
@@ -1347,6 +1351,7 @@ pub(super) fn emit_tmem_drain_vec(
     rbs_smem_off: Option<u32>,
     store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
     store_quad: Option<StoreQuadFn<'_>>,
+    store_oct: Option<StoreOctFn<'_>>,
 ) -> Result<Option<usize>, ScheduleLowerError> {
     if release_before_store && cta_group == 2 && ctx.is_partial() {
         return Err(ScheduleLowerError::UnsupportedFeature(
@@ -1648,6 +1653,26 @@ pub(super) fn emit_tmem_drain_vec(
                 }
             };
             let mut j = 0u32;
+            if let Some(oct_fn) = store_oct {
+                while j + 8 <= chunk {
+                    emit_col(body, col_base + j);
+                    oct_fn(
+                        body,
+                        [
+                            refs[j as usize],
+                            refs[j as usize + 1],
+                            refs[j as usize + 2],
+                            refs[j as usize + 3],
+                            refs[j as usize + 4],
+                            refs[j as usize + 5],
+                            refs[j as usize + 6],
+                            refs[j as usize + 7],
+                        ],
+                        0,
+                    )?;
+                    j += 8;
+                }
+            }
             if let Some(quad_fn) = store_quad {
                 while j + 4 <= chunk {
                     emit_col(body, col_base + j);
@@ -1895,6 +1920,7 @@ impl Product {
                 rbs_smem_off,
                 |b, reg, _| store(b, reg, None),
                 store_quad,
+                None,
             )?;
             if !release_before_store {
                 emit_tmem_role_sync(body, self.cta_group, ctx)?;
@@ -2149,7 +2175,7 @@ impl Product {
                 if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
                 } else {
-                    body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
+                    body.push("setp.ne.u32 %p_acc, 0, 0;".into());
                 }
                 if let Some(a_tmem_start) = self.a_tmem_src {
                     let b_offs: Vec<(u32, u32)> = (0..self.k)
@@ -2159,7 +2185,7 @@ impl Product {
                     let k_cols_step = (self.atom.k * self.b.elem_bytes) / 4;
                     emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
                         if i == 1 {
-                            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+                            body.push("setp.eq.u32 %p_acc, 0, 0;".into());
                         }
                         let a_col = a_tmem_start + i * k_cols_step;
                         body.push(format!("add.u32 %r_tca, %r_tmem, {a_col};"));
@@ -2187,7 +2213,7 @@ impl Product {
                         .collect();
                     emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
-                            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+                            body.push("setp.eq.u32 %p_acc, 0, 0;".into());
                         }
                         emit_tcgen05_mma(
                             body,
@@ -2346,6 +2372,7 @@ impl Product {
                                     None,
                                     |b, reg, _| store(b, reg, None),
                                     store_quad,
+                                    None,
                                 )
                                 .map(|_| ())
                             };
