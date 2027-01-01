@@ -11760,7 +11760,9 @@ mod tests {
                     product_flags: None,
                 }),
                 (9, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: Some(acc_128), product_flags: None }),
+                (10, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
                 (11, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: Some(acc_128), product_flags: None }),
+                (12, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
                 (13, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: None, product_flags: None }),
             ]);
             let sched_gap = KernelSchedule {
@@ -11869,6 +11871,7 @@ mod tests {
                 (4, TileOpAttachment::TmemSliceSpec { src: None, dst: Some(ds_384), product_flags: None }),
                 (5, TileOpAttachment::TmemSliceSpec { src: Some(ds_384), dst: Some(dq_0), product_flags: Some((false, false, false, true)) }),
                 (6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 0 }),
+                (8, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
             ]);
             let p_prog = TiledProgram {
                 schedule: p_sched,
