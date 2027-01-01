@@ -1025,28 +1025,177 @@ const TILED_FUSED_ATTRS: &[AttrSpec] = &[
     opt_bool("uses_pdl", false),
 ];
 
-macro_rules! decode_kv_operands {
-    ($($extra:expr),* $(,)?) => {
-        &[
-            req_slot("q"),
-            req_slot("k"),
-            opt_slot("v", "values != key"),
-            opt_slot("span_starts", "spans"),
-            opt_slot("span_ends", "spans"),
-            opt_slot("query_ids", "spans && ids"),
-            opt_slot("key_ids", "spans && ids"),
-            opt_slot("key_bits", "spans && bits"),
-            req_slot("kv_lens"),
-            opt_slot("page_table", "page_size > 0"),
-            opt_slot("sources", "sources"),
-            opt_slot("key_code_scales", "codes != none"),
-            opt_slot("value_code_scales", "codes != none"),
-            $($extra,)*
-            opt_slot("query_norm", "query_norm"),
-            opt_slot("query_cos", "rope != none && query_rope != false"),
-            opt_slot("query_sin", "rope != none && query_rope != false"),
-        ]
+/// Canonical operand slot kind shared by `rime.attention_decode_direct`,
+/// `rime.attention_decode_split_kv`, and both Stage 4 decode planners (`stage4_attention` and
+/// `stage4_families::decode_forward_call`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DecodeOperandSlot {
+    Q,
+    K,
+    V,
+    SpanStarts,
+    SpanEnds,
+    QueryIds,
+    KeyIds,
+    KeyBits,
+    KvLens,
+    PageTable,
+    Sources,
+    KeyCodeScales,
+    ValueCodeScales,
+    Bias,
+    BiasK,
+    BandOrigin,
+    Sinks,
+    CarriedM,
+    CarriedL,
+    CarriedAcc,
+    Gate,
+    QueryNorm,
+    QueryCos,
+    QuerySin,
+}
+
+macro_rules! define_decode_operand_slots {
+    (
+        prefix: [ $( ($pk:ident, $ps:expr) ),* $(,)? ],
+        direct_only: [ $( ($dk:ident, $ds:expr) ),* $(,)? ],
+        suffix: [ $( ($sk:ident, $ss:expr) ),* $(,)? ] $(,)?
+    ) => {
+        const DECODE_ORDERED_SLOTS: &[(DecodeOperandSlot, bool)] = &[
+            $( (DecodeOperandSlot::$pk, false), )*
+            $( (DecodeOperandSlot::$dk, true), )*
+            $( (DecodeOperandSlot::$sk, false), )*
+        ];
+        const DECODE_SPLIT_KV_OPERANDS: &[SlotSpec] = &[
+            $( $ps, )*
+            $( $ss, )*
+        ];
+        const DECODE_DIRECT_OPERANDS: &[SlotSpec] = &[
+            $( $ps, )*
+            $( $ds, )*
+            $( $ss, )*
+        ];
     };
+}
+
+define_decode_operand_slots!(
+    prefix: [
+        (Q, req_slot("q")),
+        (K, req_slot("k")),
+        (V, opt_slot("v", "values != key")),
+        (SpanStarts, opt_slot("span_starts", "spans")),
+        (SpanEnds, opt_slot("span_ends", "spans")),
+        (QueryIds, opt_slot("query_ids", "spans && ids")),
+        (KeyIds, opt_slot("key_ids", "spans && ids")),
+        (KeyBits, opt_slot("key_bits", "spans && bits")),
+        (KvLens, req_slot("kv_lens")),
+        (PageTable, opt_slot("page_table", "page_size > 0")),
+        (Sources, opt_slot("sources", "sources")),
+        (KeyCodeScales, opt_slot("key_code_scales", "codes != none")),
+        (ValueCodeScales, opt_slot("value_code_scales", "codes != none")),
+        (Bias, opt_slot("bias", "bias != none")),
+        (BiasK, opt_slot("bias_k", "bias == separable")),
+        (BandOrigin, opt_slot("band_origin", "bias == band")),
+    ],
+    direct_only: [
+        (Sinks, opt_slot("sinks", "sinks != none || has_sinks")),
+        (CarriedM, opt_slot("carried_m", "initial != none")),
+        (CarriedL, opt_slot("carried_l", "initial != none")),
+        (CarriedAcc, opt_slot("carried_acc", "initial == carried_values")),
+        (Gate, opt_slot("gate", "gate != none")),
+    ],
+    suffix: [
+        (QueryNorm, opt_slot("query_norm", "query_norm")),
+        (QueryCos, opt_slot("query_cos", "rope != none && query_rope != false")),
+        (QuerySin, opt_slot("query_sin", "rope != none && query_rope != false")),
+    ],
+);
+
+/// Feature presence flags driving [`DecodeOperandLayout::resolve`] across both decode planners.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecodeOperandFlags {
+    pub is_direct: bool,
+    pub values_in_key: bool,
+    pub has_spans: bool,
+    pub span_ids: bool,
+    pub span_bits: bool,
+    pub has_page_table: bool,
+    pub has_sources: bool,
+    pub has_codes: bool,
+    pub bias_terms: usize,
+    pub has_band_origin: bool,
+    pub has_sinks: bool,
+    pub carried_values: Option<bool>,
+    pub has_gate: bool,
+    pub has_query_norm: bool,
+    pub has_query_rope: bool,
+}
+
+/// Resolved operand offsets for `rime.attention_decode_direct` and `rime.attention_decode_split_kv`,
+/// derived from [`DECODE_ORDERED_SLOTS`] so schema slots and both planners cannot drift.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DecodeOperandLayout {
+    pub spans_at: usize,
+    pub spans_end: usize,
+    pub kv_lens_at: usize,
+    pub table_at: usize,
+    pub bias_at: usize,
+    pub bias_end: usize,
+    pub gate_at: usize,
+    pub prologue_at: usize,
+    pub count: usize,
+}
+
+impl DecodeOperandLayout {
+    pub(crate) fn resolve(flags: DecodeOperandFlags) -> Self {
+        let mut out = Self::default();
+        for &(slot, direct_only) in DECODE_ORDERED_SLOTS {
+            match slot {
+                DecodeOperandSlot::SpanStarts => out.spans_at = out.count,
+                DecodeOperandSlot::KvLens => {
+                    out.spans_end = out.count;
+                    out.kv_lens_at = out.count;
+                }
+                DecodeOperandSlot::PageTable => out.table_at = out.count,
+                DecodeOperandSlot::Bias => out.bias_at = out.count,
+                DecodeOperandSlot::Sinks => out.bias_end = out.count,
+                DecodeOperandSlot::Gate => out.gate_at = out.count,
+                DecodeOperandSlot::QueryNorm => out.prologue_at = out.count,
+                _ => {}
+            }
+            if direct_only && !flags.is_direct {
+                continue;
+            }
+            let present = match slot {
+                DecodeOperandSlot::Q | DecodeOperandSlot::K | DecodeOperandSlot::KvLens => true,
+                DecodeOperandSlot::V => !flags.values_in_key,
+                DecodeOperandSlot::SpanStarts | DecodeOperandSlot::SpanEnds => flags.has_spans,
+                DecodeOperandSlot::QueryIds | DecodeOperandSlot::KeyIds => {
+                    flags.has_spans && flags.span_ids
+                }
+                DecodeOperandSlot::KeyBits => flags.has_spans && flags.span_bits,
+                DecodeOperandSlot::PageTable => flags.has_page_table,
+                DecodeOperandSlot::Sources => flags.has_sources,
+                DecodeOperandSlot::KeyCodeScales | DecodeOperandSlot::ValueCodeScales => {
+                    flags.has_codes
+                }
+                DecodeOperandSlot::Bias => flags.bias_terms >= 1,
+                DecodeOperandSlot::BiasK => flags.bias_terms >= 2,
+                DecodeOperandSlot::BandOrigin => flags.has_band_origin,
+                DecodeOperandSlot::Sinks => flags.has_sinks,
+                DecodeOperandSlot::CarriedM | DecodeOperandSlot::CarriedL => {
+                    flags.carried_values.is_some()
+                }
+                DecodeOperandSlot::CarriedAcc => flags.carried_values == Some(true),
+                DecodeOperandSlot::Gate => flags.has_gate,
+                DecodeOperandSlot::QueryNorm => flags.has_query_norm,
+                DecodeOperandSlot::QueryCos | DecodeOperandSlot::QuerySin => flags.has_query_rope,
+            };
+            out.count += usize::from(present);
+        }
+        out
+    }
 }
 
 /// Complete catalog of every `rime.*` composite lowered by `librime_xla.so`.
@@ -1408,7 +1557,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
         attrs: ATTENTION_DECODE_SPLIT_ATTRS,
-        operands: decode_kv_operands!(),
+        operands: DECODE_SPLIT_KV_OPERANDS,
         results: &[req_slot("partial_o"), req_slot("partial_lse")],
     },
     CompositeSchema {
@@ -1432,13 +1581,7 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         family: CompositeFamily::AttentionDecodeQsa,
         version: COMPOSITE_VERSION,
         attrs: ATTENTION_DECODE_DIRECT_ATTRS,
-        operands: decode_kv_operands!(
-            opt_slot("sinks", "sinks != none || has_sinks"),
-            opt_slot("carried_m", "initial != none"),
-            opt_slot("carried_l", "initial != none"),
-            opt_slot("carried_acc", "initial == carried_values"),
-            opt_slot("gate", "gate != none"),
-        ),
+        operands: DECODE_DIRECT_OPERANDS,
         // A decode keeps neither the ungated output nor its prologued queries (`stage4_families::decode_on_forward`).
         results: &[req_slot("out"), req_slot("lse")],
     },
@@ -2434,6 +2577,73 @@ mod tests {
             ],
             vec![td(Dtype::F32, &[4, 128])],
         );
+        // 5. Direct and split decode with `bias="band"` match `xla_composite_schema()` across both
+        // vector (`RXA4`) and tensor-core (`RXF4`) decode planners (Row 21721).
+        check_admitted(
+            COMPOSITE_ATTENTION_DECODE_DIRECT,
+            vec![
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("page_size".into(), AttrValue::I64(16)),
+                ("spans".into(), AttrValue::Bool(true)),
+                ("bias".into(), AttrValue::Str("band".into())),
+                ("sinks".into(), AttrValue::Str("head".into())),
+                ("gate".into(), AttrValue::Str("sigmoid".into())),
+            ],
+            vec![
+                td(Dtype::Bf16, &[2, 1, 8, 64]),
+                td(Dtype::Bf16, &[16, 16, 2, 64]),
+                td(Dtype::Bf16, &[16, 16, 2, 64]),
+                td(Dtype::S32, &[2, 1]),
+                td(Dtype::S32, &[2, 1]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::S32, &[2, 8]),
+                td(Dtype::F32, &[2, 8, 1, 32]),
+                td(Dtype::S32, &[2, 1]),
+                td(Dtype::F32, &[8]),
+                td(Dtype::Bf16, &[2, 1, 8, 64]),
+            ],
+            vec![td(Dtype::Bf16, &[2, 1, 8, 64]), td(Dtype::F32, &[2, 8, 1])],
+        );
+        check_admitted(
+            COMPOSITE_ATTENTION_DECODE_SPLIT_KV,
+            vec![
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("page_size".into(), AttrValue::I64(16)),
+                ("bias".into(), AttrValue::Str("band".into())),
+                ("requested_splits".into(), AttrValue::I64(4)),
+            ],
+            vec![
+                td(Dtype::Bf16, &[2, 1, 8, 64]),
+                td(Dtype::Bf16, &[16, 16, 2, 64]),
+                td(Dtype::Bf16, &[16, 16, 2, 64]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::S32, &[2, 8]),
+                td(Dtype::F32, &[2, 8, 1, 32]),
+                td(Dtype::S32, &[2, 1]),
+            ],
+            vec![td(Dtype::F32, &[16, 1, 4, 64]), td(Dtype::F32, &[16, 1, 4])],
+        );
+        // Multi-query direct decode (`seq_q > 1`) with `bias="band"` routes to `decode_on_forward` (`RXF4`).
+        check_admitted(
+            COMPOSITE_ATTENTION_DECODE_DIRECT,
+            vec![
+                ("mask".into(), AttrValue::Str("causal".into())),
+                ("scale".into(), AttrValue::F64(0.125)),
+                ("bias".into(), AttrValue::Str("band".into())),
+            ],
+            vec![
+                td(Dtype::Bf16, &[2, 4, 8, 64]),
+                td(Dtype::Bf16, &[2, 128, 2, 64]),
+                td(Dtype::Bf16, &[2, 128, 2, 64]),
+                td(Dtype::S32, &[2]),
+                td(Dtype::F32, &[2, 8, 4, 32]),
+                td(Dtype::S32, &[2, 4]),
+            ],
+            vec![td(Dtype::Bf16, &[2, 4, 8, 64]), td(Dtype::F32, &[2, 8, 4])],
+        );
+
         // `rime.mhc_stream_mix` forward, backward dx-only, and backward with `emit_param_grads=true`
         // (5 operands `[dout, mix, rate, lanes, branch]`, 4 results `[dlanes, dbranch, dmix, drate]`).
         let mhc_attrs = |bwd: bool, pg: bool, tr: bool| {

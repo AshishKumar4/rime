@@ -376,6 +376,9 @@ pub(super) struct Product {
     pub(super) a_tmem_cols: Option<Vec<u32>>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
+    /// Enclosing loop depth when a non-accumulating TMEM product alternates across 2 ping-pong
+    /// 64-column score/dP turn slots (`tmem_dst + (lp{depth} & 1) * 64`).
+    pub(super) dyn_tmem_turn_depth: Option<u8>,
     /// True when `acc` lives in `MemorySpace::Reg` (explicit register accumulator drained by a
     /// subsequent `AsyncCopy(reg -> gmem)` after loop exit / order barriers).
     pub(super) reg_dst: bool,
@@ -1145,6 +1148,19 @@ impl Products {
                     }
                 }
             }
+            let dyn_tmem_turn_depth = if c.tmem_dst.is_some()
+                && native_accum_depth.is_none()
+                && !always_accum
+                && let Some((depth, ls)) = op_loop_info[c.idx]
+                && matches!(
+                    attachments.get(&ls).and_then(TileOpAttachment::unwrap_wrappers),
+                    Some(TileOpAttachment::LoopDomain(d)) if d.ping_pong_wgs
+                )
+            {
+                u8::try_from(depth).ok()
+            } else {
+                None
+            };
             result.by_op.insert(
                 c.idx,
                 Product {
@@ -1160,6 +1176,7 @@ impl Products {
                     a_tmem_cols: c.a_tmem_cols,
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
+                    dyn_tmem_turn_depth,
                     reg_dst,
                     native_accum_depth,
                     always_accum,
@@ -2867,7 +2884,14 @@ impl Product {
                 (tiled, idesc, self.tmem_dst.map_or(0, |start| start + column))
             };
             let emit_tcgen_tcd = |body: &mut Vec<String>, base_col: u32| {
-                if let Some(tr) = tmem_turn_reg {
+                if let Some(depth) = self.dyn_tmem_turn_depth {
+                    body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
+                    body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                    body.push("mad.lo.u32 %r_tcd, %r_tmp, 64, %r_tmem;".into());
+                    if base_col != 0 {
+                        body.push(format!("add.u32 %r_tcd, %r_tcd, {base_col};"));
+                    }
+                } else if let Some(tr) = tmem_turn_reg {
                     body.push(format!("add.u32 %r_tcd, %r_tmem, {tr};"));
                     if base_col != 0 {
                         body.push(format!("add.u32 %r_tcd, %r_tcd, {base_col};"));

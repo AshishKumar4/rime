@@ -769,6 +769,9 @@ pub struct ScheduleAccessPlan {
     /// Live TMEM slice binding for `ScheduleOp::Product::lhs` when `lhs` resides in
     /// `MemorySpace::Tmem` (Blackwell `tcgen05.mma` TS-form).
     pub tmem_lhs_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
+    /// Live TMEM slice binding for an auxiliary TMEM input on `ScheduleOp::Reduce` (e.g., `dp_view`
+    /// in `SoftmaxBwdDsOnly` or `p_view` in `SoftmaxBwdFromProbs`).
+    pub tmem_aux_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
     /// Authoritative publication site (`op_idx` of either an early `BarrierWait` or
     /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
     /// `(barrier_id, slot, arrival_count, producer_role)`.
@@ -1542,7 +1545,23 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 let dv = find_view(*dst)?;
                 let explicit_tmem = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
                     Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src: es, dst: ed, .. }) => (*es, *ed),
+                    Some(crate::tile_graph::TileOpAttachment::AttentionCopy { kind, tmem_slice }) => match kind {
+                        crate::tile_graph::AttentionCopyKind::SmemB128ToTmem => (None, *tmem_slice),
+                        crate::tile_graph::AttentionCopyKind::TmemToSmemXor
+                        | crate::tile_graph::AttentionCopyKind::TmemGappedToSmemB128
+                        | crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { .. }
+                        | crate::tile_graph::AttentionCopyKind::TmemToGmemDkv { .. }
+                        | crate::tile_graph::AttentionCopyKind::TmemPairToGmemDq => (*tmem_slice, None),
+                        _ => (None, None),
+                    },
                     _ => (None, None),
+                };
+                let dq_panel1_dst = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
+                    Some(crate::tile_graph::TileOpAttachment::AttentionCopy {
+                        kind: crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { panel1_dst },
+                        ..
+                    }) => Some(*panel1_dst),
+                    _ => None,
                 };
                 if sv.space == MemorySpace::Tmem
                     && let Some(src_pl) = explicit_tmem.0
@@ -1590,7 +1609,19 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 }
                 check_writable(dv, "AsyncCopy dst")?;
                 if sv.space == MemorySpace::Tmem {
-                    let shape_ok = sv.shape == dv.shape
+                    let split_panel_ok = if let Some(p1_id) = dq_panel1_dst {
+                        let p1v = find_view(p1_id)?;
+                        check_writable(p1v, "AsyncCopy panel1_dst")?;
+                        sv.shape.len() == 2
+                            && dv.shape.len() == 2
+                            && p1v.shape == dv.shape
+                            && sv.shape[0] == dv.shape[0] * 2
+                            && sv.shape[1] == dv.shape[1]
+                    } else {
+                        false
+                    };
+                    let shape_ok = split_panel_ok
+                        || sv.shape == dv.shape
                         || (sv.shape.len() == 2
                             && dv.shape.len() == 3
                             && dv.shape[0] == 1
@@ -1603,6 +1634,12 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         return Err(ScheduleContractError::CopyExtentMismatch {
                             src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
                         });
+                    }
+                    if let Some(p1_id) = dq_panel1_dst {
+                        let p1v = find_view(p1_id)?;
+                        hb.check_write(p1v, role, epoch, None)?;
+                        consumer_active.remove(&p1_id);
+                        mark_written(p1_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     let binding = if let Some(src_pl) = explicit_tmem.0 {
                         let raw_cols = match sv.dtype {
@@ -1995,6 +2032,10 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     red_att,
                     Some(
                         crate::tile_graph::ReduceKind::SoftmaxBwdGrad { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdProbs { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { .. }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { .. }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd { .. }
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
@@ -2332,7 +2373,11 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         }
                     }
                     Some(
-                        k @ (crate::tile_graph::ReduceKind::ChunkCumsum { .. }
+                        k @ (crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }
+                        | crate::tile_graph::ReduceKind::SoftmaxBwdProbs { .. }
+                        | crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. }
+                        | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { .. }
+                        | crate::tile_graph::ReduceKind::ChunkCumsum { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
                         | crate::tile_graph::ReduceKind::RowDotSum { .. }
@@ -2379,9 +2424,99 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     hb.check_tmem_read(sb, sv.id, role, epoch)?;
                     plan.tmem_lhs_bindings.insert(op_idx, sb);
                 }
+                if let Some(aux_tmem_r) = match red_att {
+                    Some(
+                        crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { dp_view, .. }
+                        | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { dp_view, .. },
+                    ) => Some(dp_view),
+                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { p_view, .. }) => Some(p_view),
+                    _ => None,
+                } && let Some(&ab) = tmem_view_owner.get(&aux_tmem_r)
+                {
+                    hb.check_tmem_read(ab, aux_tmem_r, role, epoch)?;
+                    plan.tmem_aux_bindings.insert(op_idx, ab);
+                }
+                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint {
+                    p_view,
+                    p_tmem_slice,
+                    ..
+                }) = red_att
+                {
+                    let pv = find_view(p_view)?;
+                    check_writable(pv, "SoftmaxBwdJoint p_view")?;
+                    if pv.space == MemorySpace::Tmem
+                        && let Some(p_pl) = p_tmem_slice
+                    {
+                        let p_want = match pv.dtype {
+                            ScalarDType::Bf16 | ScalarDType::F16 if pv.shape.last().is_some_and(|c| c.is_multiple_of(2)) => {
+                                (*pv.shape.last().unwrap() / 2) as u32
+                            }
+                            _ => *pv.shape.last().unwrap_or(&0) as u32,
+                        };
+                        let pb = validate_explicit_tmem_placement(
+                            &live_tmem_allocs,
+                            p_pl,
+                            p_want,
+                            matches!(pv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
+                            "Reduce SoftmaxBwdJoint p_view",
+                        )?;
+                        hb.check_tmem_write(pb, p_view, role, epoch)?;
+                        commit_tmem_write(
+                            &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
+                            &mut live_tmem_allocs, pb, p_view,
+                        );
+                    }
+                    hb.check_write(pv, role, epoch, None)?;
+                    consumer_active.remove(&p_view);
+                    mark_written(p_view, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                }
+                if dv.space == MemorySpace::Tmem {
+                    let explicit_dst = match red_att {
+                        Some(
+                            crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { dst_tmem_slice, .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdProbs { dst_tmem_slice, .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { dst_tmem_slice, .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { ds_tmem_slice: dst_tmem_slice, .. },
+                        ) => dst_tmem_slice,
+                        _ => None,
+                    };
+                    let want_cols = match dv.dtype {
+                        ScalarDType::Bf16 | ScalarDType::F16 if dv.shape.last().is_some_and(|c| c.is_multiple_of(2)) => {
+                            (*dv.shape.last().unwrap() / 2) as u32
+                        }
+                        _ => *dv.shape.last().unwrap_or(&0) as u32,
+                    };
+                    if let Some(dst_pl) = explicit_dst {
+                        let b = validate_explicit_tmem_placement(
+                            &live_tmem_allocs,
+                            dst_pl,
+                            want_cols,
+                            matches!(dv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
+                            "Reduce TMEM dst",
+                        )?;
+                        hb.check_tmem_write(b, *dst, role, epoch)?;
+                        commit_tmem_write(
+                            &mut tmem_init_cols, &mut tmem_view_owner, &mut initialized, &mut uncond_initialized,
+                            &mut live_tmem_allocs, b, *dst,
+                        );
+                        plan.tmem_bindings.insert(op_idx, b);
+                    }
+                }
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { smem_trans_view: Some(stv), .. }) = red_att {
+                    let wv = find_view(stv)?;
+                    hb.check_write(wv, role, epoch, None)?;
+                    consumer_active.remove(&stv);
+                    mark_written(stv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                }
+                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint { ds_dq_view: Some(ddv), .. }) = red_att {
+                    let wv = find_view(ddv)?;
+                    hb.check_write(wv, role, epoch, None)?;
+                    consumer_active.remove(&ddv);
+                    mark_written(ddv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
+                }
                 match red_att {
                     Some(crate::tile_graph::ReduceKind::OnlineSoftmax {
                         p_view,
