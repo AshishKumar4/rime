@@ -228,7 +228,7 @@ use crate::codegen::legalize::NvidiaIsaFamily;
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode, align_up,
     emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::prefetch::{
     Copies, Emit, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,

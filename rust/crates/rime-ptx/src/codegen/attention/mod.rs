@@ -1515,7 +1515,6 @@ pub fn plan_attention_with_facts(
             normalized_spec,
             samples,
             tiled_exec: None,
-            tiled: None,
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
@@ -19934,10 +19933,10 @@ pub(crate) mod tests {
             packed_heads: 1,
         };
         let dense = AttentionSurface { heads: 4, ..AttentionSurface::default() };
-        let two_pass_dkv = AttentionSurface { heads: 4, query_grads: false, ..AttentionSurface::default() };
+        let two_pass_dkv = AttentionSurface { heads: 4, separate_dq: true, ..AttentionSurface::default() };
         let sparse_dkv = AttentionSurface {
             heads: 4,
-            query_grads: false,
+            separate_dq: true,
             spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
             ..AttentionSurface::default()
         };
@@ -19978,7 +19977,7 @@ pub(crate) mod tests {
                         interface: Some(iface),
                     },
                 )
-                .map(|out| out.kernel.body.lines().unwrap().join("\n"))
+                .map(|out| format!("{:?}", out.kernel.body.stmts().unwrap()))
             };
             let base_ptx = lower_prog(&pt.program).unwrap_or_else(|e| panic!("{tag}: baseline lower failed: {e}"));
 
