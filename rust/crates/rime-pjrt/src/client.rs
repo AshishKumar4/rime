@@ -54,6 +54,24 @@ pub trait Backend: Send + Sync {
     ) -> Result<(Arc<dyn Memory>, Event), Error> {
         through_host(self, memory, (device, space), after)
     }
+    /// Allocates `padded_bytes` in `(device, space)`, copies the leading `active_bytes` from
+    /// `memory` once `after` completes, and zeroes `[active_bytes..padded_bytes)`. GPU backends
+    /// override this with an async device-to-device copy + memset without host synchronization.
+    fn pad_prefix(
+        &self,
+        memory: &Arc<dyn Memory>,
+        active_bytes: usize,
+        padded_bytes: usize,
+        (device, space): (i64, Space),
+        after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        after.wait()?;
+        let mut padded = crate::eval::zeroed(padded_bytes)?;
+        if active_bytes > 0 {
+            memory.read(0, &mut padded[..active_bytes])?;
+        }
+        self.allocate_from_host(device, space, &padded)
+    }
     /// Makes `compiled` ready to run on as many devices as it is for.
     fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error>;
     /// The bytes of a device's memory (`place`: the device and which of its memories) from an address on (`span`: it and
@@ -2118,7 +2136,7 @@ impl Executable {
         let spaces = &main.spaces;
         let dyn_inputs = &self.compiled.program.dynamic_inputs;
         let mut dynamic_extents = vec![vec![0u32; dyn_inputs.len()]; self.local.len()];
-        let mut needs_pad: Vec<Option<usize>> = vec![None; args.len()];
+        let mut needs_pad: Vec<Option<(usize, usize)>> = vec![None; args.len()];
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
             let rank_idx = nth / inputs.len();
@@ -2138,58 +2156,70 @@ impl Executable {
                     arg.device, wanted.dims, wanted.element
                 )));
             }
+            let unpadded = arg.unpadded_dims();
+            let param_dyn_axes: Vec<(usize, usize, u64)> = dyn_inputs
+                .iter()
+                .enumerate()
+                .filter(|(_, di)| di.param == own)
+                .map(|(slot, di)| (slot, di.dim, di.bound))
+                .collect();
+            let static_axes_match = arg.shape.element == wanted.element
+                && arg.shape.dims.len() == wanted.dims.len()
+                && (0..wanted.dims.len()).all(|d| {
+                    param_dyn_axes.iter().any(|&(_, dim, _)| dim == d)
+                        || (arg.shape.dims[d] == wanted.dims[d] && unpadded[d] == wanted.dims[d])
+                });
+            if !static_axes_match {
+                let Shape { element, dims } = &arg.shape;
+                return Err(Error::invalid(format!(
+                    "argument {own} is {dims:?} (logical {unpadded:?}) {element} on device {}, and the program takes {:?} {} on device {device}",
+                    arg.device, wanted.dims, wanted.element
+                )));
+            }
             if arg.shape == *wanted {
-                for (slot, di) in dyn_inputs.iter().enumerate() {
-                    if di.param != own {
-                        continue;
-                    }
-                    let actual = arg.unpadded_dims()[di.dim];
-                    if actual > di.bound {
+                for &(slot, dim, bound) in &param_dyn_axes {
+                    let actual = unpadded[dim];
+                    if actual > bound {
                         return Err(Error::invalid(format!(
-                            "argument {own} dim {} extent {actual} exceeds compiled bound {}",
-                            di.dim, di.bound
+                            "argument {own} dim {dim} extent {actual} exceeds compiled bound {bound}"
                         )));
                     }
                     dynamic_extents[rank_idx][slot] = u32::try_from(actual).map_err(|_| {
-                        Error::invalid(format!("argument {own} dynamic dim {} extent {actual} overflows u32", di.dim))
+                        Error::invalid(format!("argument {own} dynamic dim {dim} extent {actual} overflows u32"))
                     })?;
                 }
-            } else {
-                // Tightly-sized outermost-dynamic buffer: accept when only dim 0 is dynamic on
-                // this parameter, actual <= bound, trailing dims match, and argument is not aliased.
-                let mut dim0_slot = None;
-                let mut other_dyn = false;
-                for (slot, di) in dyn_inputs.iter().enumerate() {
-                    if di.param == own {
-                        if di.dim == 0 && dim0_slot.is_none() {
-                            dim0_slot = Some((slot, di.bound));
-                        } else {
-                            other_dyn = true;
-                        }
-                    }
-                }
-                let tight_ok = !other_dyn
-                    && aliases[own].is_none()
-                    && dim0_slot.is_some_and(|(_, bound)| {
-                        arg.shape.element == wanted.element
-                            && arg.shape.dims.len() == wanted.dims.len()
-                            && !arg.shape.dims.is_empty()
-                            && arg.shape.dims[0] <= bound
-                            && arg.shape.dims[1..] == wanted.dims[1..]
-                    });
-                if let (true, Some((slot, _))) = (tight_ok, dim0_slot) {
-                    let actual = arg.shape.dims[0];
-                    dynamic_extents[rank_idx][slot] = u32::try_from(actual).map_err(|_| {
-                        Error::invalid(format!("argument {own} dynamic dim 0 extent {actual} overflows u32"))
-                    })?;
-                    needs_pad[nth] = Some(wanted.bytes());
-                } else {
-                    let Shape { element, dims } = &arg.shape;
+            } else if let &[(slot, 0, bound)] = param_dyn_axes.as_slice()
+                && aliases[own].is_none()
+            {
+                // Repack outermost-dynamic buffer from its logical unpadded dim 0 (whether tightly
+                // allocated or chained from a differently-bounded dynamic buffer) so padding bytes
+                // past `actual` are never promoted or read.
+                let actual = unpadded[0];
+                if actual > bound || actual > arg.shape.dims[0] {
                     return Err(Error::invalid(format!(
-                        "argument {own} is {dims:?} {element} on device {}, and the program takes {:?} {} on device {device}",
-                        arg.device, wanted.dims, wanted.element
+                        "argument {own} dim 0 logical extent {actual} exceeds bound {bound} or storage {}",
+                        arg.shape.dims[0]
                     )));
                 }
+                dynamic_extents[rank_idx][slot] = u32::try_from(actual).map_err(|_| {
+                    Error::invalid(format!("argument {own} dynamic dim 0 extent {actual} overflows u32"))
+                })?;
+                let row_elems = wanted.dims[1..]
+                    .iter()
+                    .try_fold(1usize, |acc, &d| acc.checked_mul(usize::try_from(d).ok()?))
+                    .ok_or_else(|| Error::invalid("argument row size overflows"))?;
+                let active_bytes = usize::try_from(actual)
+                    .ok()
+                    .and_then(|a| a.checked_mul(row_elems))
+                    .and_then(|e| e.checked_mul(wanted.element.bytes()))
+                    .ok_or_else(|| Error::invalid("argument active prefix byte size overflows"))?;
+                needs_pad[nth] = Some((active_bytes, wanted.bytes()));
+            } else {
+                let Shape { element, dims } = &arg.shape;
+                return Err(Error::invalid(format!(
+                    "argument {own} is {dims:?} (logical {unpadded:?}) {element} on device {}, and the program takes {:?} {} on device {device}",
+                    arg.device, wanted.dims, wanted.element
+                )));
             }
         }
         let output_dyn_meta: OutputDynMeta = if self.compiled.program.output_dims.is_empty() {
@@ -2373,7 +2403,7 @@ impl Executable {
         run_id: i64,
         pending_gates: Vec<Event>,
         dynamic_extents: Vec<Vec<u32>>,
-        needs_pad: Vec<Option<usize>>,
+        needs_pad: Vec<Option<(usize, usize)>>,
         output_dyn_meta: OutputDynMeta,
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let Compiled { inputs, results: shapes, .. } = &*self.compiled;
@@ -2516,7 +2546,7 @@ struct DeferredJob {
     invocation: Invocation,
     run_id: i64,
     dynamic_extents: Vec<Vec<u32>>,
-    needs_pad: Vec<Option<usize>>,
+    needs_pad: Vec<Option<(usize, usize)>>,
     out_fulfills: Vec<Vec<AliasFulfill>>,
     done_events: Vec<Event>,
 }
@@ -2637,23 +2667,17 @@ fn pad_tight_inputs(
     backend: &Arc<dyn Backend>,
     local: &[i64],
     inputs_len: usize,
-    needs_pad: Vec<Option<usize>>,
+    needs_pad: Vec<Option<(usize, usize)>>,
     memory: &mut [Arc<dyn Memory>],
     arg_meta: &mut [(Space, Event)],
 ) -> Result<(), Error> {
-    for (nth, padded_bytes) in needs_pad.into_iter().enumerate() {
-        let Some(padded_bytes) = padded_bytes else {
+    for (nth, pad_span) in needs_pad.into_iter().enumerate() {
+        let Some((active_bytes, padded_bytes)) = pad_span else {
             continue;
         };
         let device = local[nth / inputs_len];
         let (space, ref ready) = arg_meta[nth];
-        ready.wait()?;
-        let mut padded = crate::eval::zeroed(padded_bytes)?;
-        let tight_len = memory[nth].len();
-        if tight_len > 0 {
-            memory[nth].read(0, &mut padded[..tight_len])?;
-        }
-        let (new_mem, new_ev) = backend.allocate_from_host(device, space, &padded)?;
+        let (new_mem, new_ev) = backend.pad_prefix(&memory[nth], active_bytes, padded_bytes, (device, space), ready)?;
         memory[nth] = new_mem;
         arg_meta[nth].1 = new_ev;
     }

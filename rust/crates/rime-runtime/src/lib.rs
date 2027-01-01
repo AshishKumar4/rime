@@ -56,6 +56,7 @@ mod workspace;
 
 pub use cuda_core;
 pub use rime_graph;
+pub use rime_ptx::codegen::abi::{PdlRoles, ptx_entry_pdl_roles};
 pub use rime_ptx::codegen::tma::{BufferContract, BufferDType};
 pub use rime_ptx::dynamic_work::{self, DynamicWorkBinding, DynamicWorkHeader};
 
@@ -66,7 +67,7 @@ pub use error::RuntimeError;
 pub use gpu::{
     CHILD_GRAPH_MOVE_CUDA_VERSION, Gpu, PoolHeld, Staging, WorkspaceMemory, driver_version,
 };
-pub use graph::{Cancellation, Graph, Host, Rendezvous, StepPlan};
+pub use graph::{Cancellation, DynamicWorkBytes, Graph, Host, Rendezvous, StepPlan};
 pub use kernel::{Kernel, Launch, Scalar};
 pub use nccl::CommunicatorId;
 pub use step::{ExternalCall, ExternalContext, Index, Ragged, Step, SwitchArm, Value};

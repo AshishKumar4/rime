@@ -475,6 +475,43 @@ impl Backend for Cuda {
         Ok((copy, ready))
     }
 
+    fn pad_prefix(
+        &self, memory: &Arc<dyn Memory>, active_bytes: usize, padded_bytes: usize,
+        (device, space): (i64, Space), after: &Event,
+    ) -> Result<(Arc<dyn Memory>, Event), Error> {
+        let target = self.device(device)?;
+        if padded_bytes == 0 {
+            return Ok((self.allocate(device, space, 0)?, after.clone()));
+        }
+        let Some(from) = memory
+            .as_any()
+            .downcast_ref::<CudaMemory>()
+            .filter(|m| Arc::ptr_eq(&m.device, target))
+        else {
+            after.wait()?;
+            let mut padded = vec![0u8; padded_bytes];
+            if active_bytes > 0 {
+                memory.read(0, &mut padded[..active_bytes])?;
+            }
+            return self.allocate_from_host(device, space, &padded);
+        };
+        let dst = self.allocate(device, space, padded_bytes)?;
+        let into = dst
+            .as_any()
+            .downcast_ref::<CudaMemory>()
+            .and_then(|dst| dst.tensor.as_ref())
+            .ok_or_else(|| Error::internal("padded device allocation has no tensor"))?;
+        let mut work = lock(&target.work);
+        match &from.tensor {
+            Some(src_tensor) => src_tensor
+                .copy_prefix_zero_tail(&mut work, into, active_bytes)
+                .map_err(failed)?,
+            None => into.copy_prefix_zero_tail(&mut work, into, 0).map_err(failed)?,
+        }
+        let ready = target.end_of(&mut work, std::slice::from_ref(after), None)?;
+        Ok((dst, ready))
+    }
+
     fn load(&self, compiled: Arc<Compiled>, team: Team) -> Result<Arc<dyn Loaded>, Error> {
         let devices = team.local_devices().map(|device| self.device(device).cloned()).collect::<Result<_, _>>()?;
         let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true)?;
@@ -1061,7 +1098,12 @@ impl Part {
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
             if let Some(Constant::DynamicDim(slot)) = &compiled.tensors[tensor].constant {
-                *value = Some(step.dynamic_work_aux_field(*slot as u32, BufferDType::S32).map_err(failed)?);
+                let dtype = if compiled.tensors[tensor].shape.element == Element::U32 {
+                    BufferDType::U32
+                } else {
+                    BufferDType::S32
+                };
+                *value = Some(step.dynamic_work_aux_field(*slot as u32, dtype).map_err(failed)?);
             } else if let Some(Constant::StageTiles(stage)) = &compiled.tensors[tensor].constant {
                 *value = Some(step.dynamic_work_stage_field(*stage as u32).map_err(failed)?);
             } else if let Some(content) = compiled.tensors[tensor].content(peer.own(), compiled.program.partitions)? {
@@ -1749,17 +1791,16 @@ impl Part {
             let host = through.as_ref().map(|through| through as &dyn Host);
             let error = |why| through.as_ref().and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why));
             let has_dynamic = graph.dynamic_work_header().is_some();
-            let stage_vals: Vec<u32> = if has_dynamic {
-                self.stage_tiles.iter().map(|s| s.eval(&run.dynamic_extents)).collect()
-            } else {
-                Vec::new()
-            };
             let fill_patch = |patch: &mut DynamicWorkPatch<'_>| {
                 patch.header.step_seq = self.step_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 patch.header.active_rows = run.dynamic_extents.first().copied().unwrap_or(0);
-                patch.header.num_tiles_x = stage_vals.iter().copied().max().unwrap_or(0);
-                let n_stages = patch.stages.len().min(stage_vals.len());
-                patch.stages[..n_stages].copy_from_slice(&stage_vals[..n_stages]);
+                let mut max_tiles = 0u32;
+                for (slot, plan) in patch.stages.iter_mut().zip(&self.stage_tiles) {
+                    let tiles = plan.eval(&run.dynamic_extents);
+                    *slot = tiles;
+                    max_tiles = max_tiles.max(tiles);
+                }
+                patch.header.num_tiles_x = max_tiles;
                 let n_aux = patch.aux.len().min(run.dynamic_extents.len());
                 patch.aux[..n_aux].copy_from_slice(&run.dynamic_extents[..n_aux]);
             };
@@ -4104,55 +4145,271 @@ mod tests {
         }
     }
 
-    /// Compiles a bounded-dynamic StableHLO module ONCE on the stand-in CUDA driver and replays
-    /// the single monolithic graph across multiple dynamic batch sizes (`actual = 8, 32, 64`) via
-    /// `DynamicWorkHeader` O(1) header+table patching without graph duplication.
+    /// Compiles a bounded-dynamic StableHLO module ONCE on the stand-in CUDA driver and verifies:
+    /// 1. Deduplicated `StageTilesPlan` + PDL roles on `sm_90+` gated `Loops` kernels.
+    /// 2. Live `DynamicWorkHeader` + `stage_tiles` + `aux` snapshots update across nonzero replays
+    ///    (`actual = 8 -> 32 -> 64`) on reused fixed-address buffers with ZERO `set-node` calls and
+    ///    ZERO graph duplication, plus async device-side `pad_prefix` on cross-bound chaining
+    ///    (`bound=8, actual=3` -> `bound=16`) with zero host `download` sync.
     #[test]
     #[ignore = "uses the stand-in driver"]
     fn bounded_dynamic_single_graph_replays_across_shapes_without_duplication() {
-        let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
+        let cuda = Arc::new(Cuda::open().expect("open cuda"));
+        // Two sequential gated dim-0 loops separated by an optimization_barrier (forcing 2 launches
+        // of identical dynamic shape [?<=64, 64] that deduplicate to 1 `StageTilesPlan` and emit a
+        // PDL edge on Hopper/Blackwell) plus a dynamic reduction.
+        // Two sequential bounded-dynamic stages with DIFFERENT shapes/grids (`[?<=64, 64]` and
+        // `[?<=64, 64, 2]`), proving device-side `DynamicWorkGate::Linear` derivation requires ZERO
+        // per-stage `StageTilesPlan` host entries (`stage_tiles.is_empty()`), emits PDL edges on
+        // `sm_90+`, and replays with O(1) fixed-address `aux[0]` updates and zero node rebinds.
         let mlir = r#""builtin.module"() ({
           "func.func"() <{
-            function_type = (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<64xf32>),
+            function_type = (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> (tensor<?x64x2xf32, #stablehlo.bounds<64, ?, ?>>, tensor<64xf32>),
             sym_name = "main"
           }> ({
           ^bb0(%x: tensor<?x64xf32, #stablehlo.bounds<64, ?>>):
             %zero = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+            %two = "stablehlo.constant"() <{value = dense<2.0> : tensor<f32>}> : () -> tensor<f32>
+            %two_b = "stablehlo.broadcast_in_dim"(%two) <{broadcast_dimensions = array<i64>}> : (tensor<f32>) -> tensor<64x64x2xf32>
             %y = "stablehlo.add"(%x, %x) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<64, ?>>
+            %b = "stablehlo.optimization_barrier"(%y) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<64, ?>>
+            %wide = "stablehlo.broadcast_in_dim"(%b) <{broadcast_dimensions = array<i64: 0, 1>}> : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<?x64x2xf32, #stablehlo.bounds<64, ?, ?>>
+            %z = "stablehlo.multiply"(%wide, %two_b) : (tensor<?x64x2xf32, #stablehlo.bounds<64, ?, ?>>, tensor<64x64x2xf32>) -> tensor<?x64x2xf32, #stablehlo.bounds<64, ?, ?>>
             %s = "stablehlo.reduce"(%x, %zero) <{dimensions = array<i64: 0>}> ({
-            ^bb1(%a: tensor<f32>, %b: tensor<f32>):
-              %r = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+            ^bb1(%a: tensor<f32>, %c: tensor<f32>):
+              %r = "stablehlo.add"(%a, %c) : (tensor<f32>, tensor<f32>) -> tensor<f32>
               "stablehlo.return"(%r) : (tensor<f32>) -> ()
             }) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<f32>) -> tensor<64xf32>
-            "func.return"(%y, %s) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<64xf32>) -> ()
+            "func.return"(%z, %s) : (tensor<?x64x2xf32, #stablehlo.bounds<64, ?, ?>>, tensor<64xf32>) -> ()
           }) : () -> ()
         }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-        let exec = client.compile(mlir.as_bytes(), &[]).expect("compile bounded-dynamic on cuda");
-        assert_eq!(exec.compiled().program.dynamic_inputs.len(), 1);
-        assert!(
-            !exec.compiled().stage_tiles.is_empty(),
-            "bounded-dynamic dim-0 elementwise loop must carry StageTilesPlan CTA gate"
+
+        let compiled = Arc::new(
+            rime_pjrt::compile::compile(
+                rime_pjrt::program::Program::read(mlir.as_bytes()).expect("parse mlir"),
+                &rime_pjrt::options::Options::default(),
+                cuda.target(),
+            )
+            .expect("compile bounded-dynamic on cuda"),
         );
-        assert!(exec.compiled().stage_tiles[0].eval(&[16]) < exec.compiled().stage_tiles[0].eval(&[64]));
-        let zero_bytes = vec![0u8; 64 * 64 * 4];
-        for actual in [8u64, 32, 64] {
-            let bx = client
-                .buffer_with_dynamic_dims(
-                    0,
-                    Space::Device,
-                    Shape { element: Element::F32, dims: vec![64, 64] },
-                    vec![actual, 64],
-                    vec![0],
-                    &zero_bytes,
-                )
-                .expect("make bounded-dynamic buffer");
-            let (outs, ev) = exec.execute(&[&bx], &[], &[]).expect("replay bounded-dynamic graph").pop().unwrap();
-            ev.wait().expect("wait replay");
-            assert_eq!(outs[0].shape().dims, vec![64, 64]);
-            assert_eq!(outs[0].unpadded_dims(), &[actual, 64]);
-            assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
-            assert_eq!(outs[1].unpadded_dims(), &[64]);
-            assert!(outs[1].dynamic_dim_indices().is_empty());
+        assert_eq!(compiled.program.dynamic_inputs.len(), 1);
+        assert!(
+            compiled.stage_tiles.is_empty(),
+            "direct dynamic-dim gated stages must derive CTAs on device with 0 StageTilesPlan slots, got {}",
+            compiled.stage_tiles.len()
+        );
+        let linear_gated_count = compiled
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(k),
+                _ => None,
+            })
+            .flat_map(|k| &k.launches)
+            .filter(|l| l.code.ptx.contains("p_dyn_extent"))
+            .count();
+        assert!(
+            linear_gated_count >= 2,
+            "both distinct-shape stages must emit device-side p_dyn_extent gating, got {linear_gated_count}"
+        );
+        let our_syms: HashSet<String> = compiled
+            .steps
+            .iter()
+            .filter_map(|s| match &s.action {
+                Action::Launch(k) => Some(k),
+                _ => None,
+            })
+            .flat_map(|k| &k.launches)
+            .map(|l| l.code.symbol.clone())
+            .collect();
+        if cuda.target().device.is_some_and(|d| d.sm_major >= 9) {
+            let pdl_kernels = compiled
+                .steps
+                .iter()
+                .filter_map(|s| match &s.action {
+                    Action::Launch(k) => Some(k),
+                    _ => None,
+                })
+                .flat_map(|k| &k.launches)
+                .filter(|l| {
+                    let roles = rime_runtime::ptx_entry_pdl_roles(&l.code.ptx, &l.code.symbol);
+                    roles.producer && roles.consumer
+                })
+                .count();
+            assert!(pdl_kernels >= 2, "sm_90+ gated loops must emit PDL producer+consumer roles");
         }
+
+        // Helper reading the stand-in driver's journal via `dlsym` to verify live driver counters.
+        let read_journal = || -> Vec<String> {
+            use std::ffi::{c_char, c_void};
+            #[allow(unsafe_code)]
+            unsafe extern "C" {
+                fn dlopen(filename: *const c_char, flags: std::ffi::c_int) -> *mut c_void;
+                fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+            }
+            type JournalFn = unsafe extern "C" fn(*mut c_char, usize) -> usize;
+            #[allow(unsafe_code)]
+            // SAFETY: stand-in `libcuda.so.1` exports `stand_in_journal` for test verification.
+            unsafe {
+                let handle = dlopen(c"libcuda.so.1".as_ptr(), 1 /* RTLD_LAZY */);
+                assert!(!handle.is_null(), "stand-in libcuda.so.1 must be loaded");
+                let sym = dlsym(handle, c"stand_in_journal".as_ptr());
+                assert!(!sym.is_null(), "stand_in_journal symbol must exist");
+                let f: JournalFn = std::mem::transmute(sym);
+                let mut buf = vec![0u8; 64 * 1024];
+                let need = f(buf.as_mut_ptr().cast(), buf.len());
+                if need > buf.len() {
+                    buf.resize(need, 0);
+                    let _ = f(buf.as_mut_ptr().cast(), buf.len());
+                }
+                buf.truncate(need);
+                String::from_utf8_lossy(&buf).lines().map(str::to_owned).collect()
+            }
+        };
+
+        // Load directly into `CudaProgram` so we can inspect the live `Graph`'s dynamic header/tables
+        // and verify fixed-address replays across `actual = 8 -> 32 -> 64` with nonzero changing data.
+        let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true).expect("ffi");
+        let dev = Arc::clone(&cuda.devices[0]);
+        let parts = rime_pjrt::exchange::Room::run(vec![dev], |peer, device| {
+            Part::load(&compiled, device, &peer, None, 1, &ffi)
+        })
+        .expect("load Part");
+        let prog = CudaProgram::new(parts, Arc::clone(&cuda.order), false).expect("build CudaProgram");
+        let in_mem = cuda.allocate(0, Space::Device, 64 * 64 * 4).expect("alloc in");
+        let out0_mem = cuda.allocate(0, Space::Device, 64 * 128 * 4).expect("alloc out0");
+        let out1_mem = cuda.allocate(0, Space::Device, 64 * 4).expect("alloc out1");
+        let part = &prog.parts[0];
+        let mut prev_hdr_addr = 0u64;
+        for (step_idx, actual) in [8u32, 32, 64].into_iter().enumerate() {
+            let data: Vec<u8> = (0..64 * 64)
+                .flat_map(|i| (((i + step_idx) % 17) as f32 + 1.0).to_le_bytes())
+                .collect();
+            in_mem.write(&data).expect("upload nonzero input").wait().expect("wait upload");
+            let _ = read_journal();
+            let run = Run {
+                inputs: vec![Arc::clone(&in_mem)],
+                outputs: vec![Arc::clone(&out0_mem), Arc::clone(&out1_mem)],
+                after: Vec::new(),
+                transfers: None,
+                context: None,
+                run_id: (step_idx + 1) as i64,
+                dynamic_extents: vec![actual],
+            };
+            let events = prog.run(vec![run], Invocation::default()).expect("replay fixed-address dynamic graph");
+            for ev in events {
+                ev.wait().expect("wait replay");
+            }
+            let journal = read_journal();
+            if step_idx == 0 && cuda.target().device.is_some_and(|d| d.sm_major >= 9) {
+                assert!(
+                    journal
+                        .iter()
+                        .any(|l| l.starts_with("pdl-edge ") && our_syms.iter().any(|s| l.contains(s))),
+                    "first build on sm_90+ must record PDL programmatic edge between gated loops: {journal:?}"
+                );
+            }
+            let launched_ours = journal
+                .iter()
+                .filter(|l| l.starts_with("launch ") && our_syms.iter().any(|s| l.contains(s)))
+                .count();
+            assert!(
+                launched_ours >= 2,
+                "replay {step_idx} must execute our gated kernels on stand-in driver, saw {launched_ours}"
+            );
+            let graph = lock(part.graph.as_ref().expect("live graph"));
+            // Per-graph exact counters (immune to parallel tests): 1 build total, 0 rebinds across
+            // all 3 shapes (`actual = 8 -> 32 -> 64`) on fixed-address buffers!
+            assert_eq!(graph.build_count(), 1, "single monolithic graph must never be duplicated");
+            assert_eq!(graph.rebind_count(), 0, "fixed-address dynamic replay must perform zero node rebinds");
+            let (hdr_addr, tbl_addr) = graph.dynamic_work_addresses().expect("dynamic work addresses");
+            assert!(tbl_addr.is_some());
+            if step_idx == 0 {
+                prev_hdr_addr = hdr_addr;
+            } else {
+                assert_eq!(hdr_addr, prev_hdr_addr, "header address must stay fixed across replays");
+            }
+            let hdr = graph.dynamic_work_header().expect("dynamic header");
+            assert_eq!(hdr.step_seq, (step_idx + 1) as u64);
+            assert_eq!(hdr.active_rows, actual);
+            let (_, stages, aux) = graph.dynamic_work_tables_snapshot().expect("tables snapshot");
+            assert!(stages.is_empty(), "device-side linear gating must use 0 per-stage slots, got {stages:?}");
+            assert_eq!(aux, &[actual], "live aux[0] must hold actual={actual}");
+            // Verify live pinned table bytes contain exactly one 4-byte word (`aux[0] == actual`).
+            let (_, tbl_bytes) = graph.read_dynamic_work_bytes().expect("read pinned").expect("present");
+            let tbl_bytes = tbl_bytes.expect("table bytes");
+            assert_eq!(tbl_bytes, actual.to_le_bytes(), "O(1) table must be 4 bytes for 1 dynamic dim");
+        }
+        // Moving input buffer triggers exactly 1 in-place rebind without duplicating the graph.
+        let moved_in = cuda.allocate(0, Space::Device, 64 * 64 * 4).expect("alloc moved in");
+        let events = prog
+            .run(
+                vec![Run {
+                    inputs: vec![Arc::clone(&moved_in)],
+                    outputs: vec![Arc::clone(&out0_mem), Arc::clone(&out1_mem)],
+                    after: Vec::new(),
+                    transfers: None,
+                    context: None,
+                    run_id: 4,
+                    dynamic_extents: vec![16],
+                }],
+                Invocation::default(),
+            )
+            .expect("replay moved-address dynamic graph");
+        for ev in events {
+            ev.wait().expect("wait moved replay");
+        }
+        {
+            let graph = lock(part.graph.as_ref().expect("live graph"));
+            assert_eq!(graph.build_count(), 1, "moved buffer must still reuse the single graph");
+            assert_eq!(graph.rebind_count(), 1, "moved buffer must record exactly 1 rebind");
+            let (_, stages, aux) = graph.dynamic_work_tables_snapshot().expect("tables snapshot");
+            assert!(stages.is_empty());
+            assert_eq!(aux, &[16]);
+        }
+
+        // Cross-bound chaining (`bound=8, actual=3` -> `bound=16`) through `Client::execute`:
+        // verifies async device-side `Cuda::pad_prefix` preserves `actual = 3` with zero host
+        // `download` of the source device buffer.
+        let client = Client::new(Box::new(Cuda::open().expect("open cuda client")));
+        let exec_b16 = client
+            .compile(
+                r#""builtin.module"() ({
+                  "func.func"() <{
+                    function_type = (tensor<?x64xf32, #stablehlo.bounds<16, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<16, ?>>,
+                    sym_name = "main"
+                  }> ({
+                  ^bb0(%x: tensor<?x64xf32, #stablehlo.bounds<16, ?>>):
+                    %y = "stablehlo.add"(%x, %x) : (tensor<?x64xf32, #stablehlo.bounds<16, ?>>, tensor<?x64xf32, #stablehlo.bounds<16, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<16, ?>>
+                    "func.return"(%y) : (tensor<?x64xf32, #stablehlo.bounds<16, ?>>) -> ()
+                  }) : () -> ()
+                }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#
+                    .as_bytes(),
+                &[],
+            )
+            .expect("compile bound-16 cuda exec");
+        let nonzero_b8: Vec<u8> = (0..8 * 64).flat_map(|i| ((i as f32) + 1.0).to_le_bytes()).collect();
+        let chained_buf = client
+            .buffer_with_dynamic_dims(
+                0,
+                Space::Device,
+                Shape { element: Element::F32, dims: vec![8, 64] },
+                vec![3, 64],
+                vec![0],
+                &nonzero_b8,
+            )
+            .expect("create bound-8/actual-3 buffer");
+        let src_addr = chained_buf.address().expect("chained src addr");
+        let _ = read_journal();
+        let (outs, ev) = exec_b16.execute(&[&chained_buf], &[], &[]).expect("execute chained cuda").pop().unwrap();
+        ev.wait().expect("wait chained cuda");
+        let pad_journal = read_journal();
+        assert!(
+            !pad_journal.iter().any(|l| l.starts_with(&format!("download {src_addr} "))),
+            "chained CUDA pad_prefix must not download source to host: {pad_journal:?}"
+        );
+        assert_eq!(outs[0].shape().dims, vec![16, 64]);
+        assert_eq!(outs[0].unpadded_dims(), &[3, 64], "chained CUDA pad_prefix must preserve logical actual=3");
+        assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
     }
 }

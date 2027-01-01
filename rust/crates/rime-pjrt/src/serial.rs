@@ -25,8 +25,8 @@ use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, KernelCost, Launch};
 use crate::number::Element;
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, CustomCall, CustomConfig, DimExpr, Dot, DynamicInput, FfiAttr, Function,
-    Gather, Grouped, Literal, Node, Op, Origin, Param, Program, Scatter, Setting, Shape, Space, Unary,
+    Along, Binary, Body, Compare, Composite, CustomCall, CustomConfig, DimExpr, DimOp, Dot, DynamicInput, FfiAttr,
+    Function, Gather, Grouped, Literal, Node, Op, Origin, Param, Program, Scatter, Setting, Shape, Space, Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -689,16 +689,16 @@ fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
 fields!(DynamicInput { param, dim, bound });
-variants!(DimExpr {
+variants!(DimOp {
     0 => Input(slot),
-    1 => Const(value),
-    2 => Add(a, b),
-    3 => Sub(a, b),
-    4 => Mul(a, b),
-    5 => Div(a, b),
-    6 => Min(a, b),
-    7 => Max(a, b),
+    1 => Const { value, element },
+    2 => Param(idx),
+    3 => Convert { src, element },
+    4 => Binary { op, lhs, rhs, element },
+    5 => Clamp { lo, x, hi, element },
+    6 => ExtentMax(a, b),
 });
+fields!(DimExpr { nodes, root });
 fields!(Program {
     name, values, functions, main, bodies, replicas, partitions, origins, no_fusion, links,
     dynamic_inputs, output_dims, dynamic_dim0,

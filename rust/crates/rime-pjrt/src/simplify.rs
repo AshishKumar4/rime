@@ -2996,10 +2996,24 @@ pub(crate) fn propagate_same_origins(program: &mut Program, same: &HashMap<Value
         if root == from {
             continue;
         }
-        if let Some(expr) = program.dynamic_dim0.get(&from).cloned()
-            && program.values[from].dims.first() == program.values[root].dims.first()
-        {
-            program.dynamic_dim0.entry(root).or_insert(expr);
+        // Demand union for dynamic-dim0 gating: when `from` aliases `root` (via CSE or view
+        // forwarding), `root` must execute enough active rows to satisfy BOTH `root` and `from`.
+        // If `from` is static full-bound (absent from `dynamic_dim0`) or has a different dim 0,
+        // `root` must run all `bound_0` rows (remove from `dynamic_dim0`); if both are dynamic
+        // with matching dim 0, join via `DimExpr::extent_max`.
+        if !program.dynamic_dim0.is_empty() {
+            let compatible_dim0 = program.values[from].dims.first() == program.values[root].dims.first();
+            match (program.dynamic_dim0.get(&root).cloned(), program.dynamic_dim0.get(&from).cloned()) {
+                (Some(re), Some(fe)) if compatible_dim0 => {
+                    if re != fe {
+                        program.dynamic_dim0.insert(root, crate::program::DimExpr::extent_max(&re, &fe));
+                    }
+                }
+                (Some(_), _) => {
+                    program.dynamic_dim0.remove(&root);
+                }
+                (None, _) => {}
+            }
         }
         let Some(names) = program.origins.get(&from).map(|o| o.names.clone()) else {
             continue;

@@ -242,6 +242,40 @@ impl Tensor {
         })
     }
 
+    /// Puts a copy of the leading `active_bytes` of `self` into `into` and asynchronously zeroes
+    /// the remaining `into.len() - active_bytes` tail on `stream`, without synchronizing the host.
+    pub fn copy_prefix_zero_tail(
+        &self,
+        stream: &mut Stream,
+        into: &Tensor,
+        active_bytes: usize,
+    ) -> Result<(), RuntimeError> {
+        let src_bytes = self.storage.len_bytes();
+        let dst_bytes = into.storage.len_bytes();
+        if active_bytes > src_bytes || active_bytes > dst_bytes {
+            return Err(RuntimeError::Buffers(format!(
+                "copy_prefix_zero_tail active_bytes={active_bytes} exceeds src={src_bytes} or dst={dst_bytes}"
+            )));
+        }
+        let (from, to) = (self.storage.cu_deviceptr(), into.storage.cu_deviceptr());
+        if active_bytes > 0 && from != to {
+            crate::graph::apart((from, active_bytes as u64), (to, dst_bytes as u64))?;
+        }
+        let tail = dst_bytes - active_bytes;
+        let buffers = [(&self.storage, false), (&into.storage, true)];
+        stream.submit(self.storage.context(), buffers, (), |raw| {
+            if active_bytes > 0 && from != to {
+                // SAFETY: `active_bytes <= src_bytes` and `<= dst_bytes`; disjoint buffers are leased.
+                unsafe { sys::cuMemcpyDtoDAsync_v2(to, from, active_bytes, raw.cu_stream()) }.result()?;
+            }
+            if tail > 0 {
+                // SAFETY: `to + active_bytes` through `to + dst_bytes` lies inside leased `into`.
+                unsafe { memset_d8_async(to + active_bytes as u64, 0, tail, raw) }?;
+            }
+            Ok::<(), DriverError>(())
+        })
+    }
+
     pub(crate) fn zero(&self, stream: &mut Stream) -> Result<(), RuntimeError> {
         let (address, bytes) = (self.storage.cu_deviceptr(), self.storage.len_bytes());
         stream.submit(

@@ -4457,14 +4457,18 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
         .filter(|line| line.starts_with(&format!("memset {} ", address(&s1))))
         .count();
     assert_eq!(s1_fills, 4, "1 pre-loop + 3 aux[199]-driven loop turns: {journal:?}");
-    let (memory, tables) = tabled.dynamic_work_memory().unwrap();
-    let tables = tables.unwrap();
-    let word = |tensor: &Tensor, at: usize, len: usize| tensor.try_lease_pinned_read(at, len).unwrap().unwrap().as_slice().to_vec();
-    assert_eq!(word(memory, OFF_ROW_KV_TABLE as usize, 8), address(tables).to_le_bytes());
-    assert_eq!(word(memory, OFF_ROW_KV_CAPACITY as usize, 4), 300u32.to_le_bytes());
-    assert_eq!(word(tables, 299 * 12, 12), [7u32, 8, 9].map(u32::to_le_bytes).concat());
-    assert_eq!(word(tables, 300 * 12 + 69 * 4, 4), 5u32.to_le_bytes());
-    assert_eq!(word(tables, 300 * 12 + 70 * 4 + 199 * 4, 4), 3u32.to_le_bytes());
+    let (_, tables_addr) = tabled.dynamic_work_addresses().unwrap();
+    let tables_addr = tables_addr.unwrap();
+    let (hdr_bytes, tbl_bytes) = tabled.read_dynamic_work_bytes().unwrap().unwrap();
+    let tbl_bytes = tbl_bytes.unwrap();
+    fn slice(buf: &[u8], at: usize, len: usize) -> &[u8] {
+        &buf[at..at + len]
+    }
+    assert_eq!(slice(&hdr_bytes, OFF_ROW_KV_TABLE as usize, 8), tables_addr.to_le_bytes());
+    assert_eq!(slice(&hdr_bytes, OFF_ROW_KV_CAPACITY as usize, 4), 300u32.to_le_bytes());
+    assert_eq!(slice(&tbl_bytes, 299 * 12, 12), [7u32, 8, 9].map(u32::to_le_bytes).concat());
+    assert_eq!(slice(&tbl_bytes, 300 * 12 + 69 * 4, 4), 5u32.to_le_bytes());
+    assert_eq!(slice(&tbl_bytes, 300 * 12 + 70 * 4 + 199 * 4, 4), 3u32.to_le_bytes());
     for refused in [
         (|work: &mut rime_runtime::DynamicWorkPatch<'_>| work.header.kv_active_slots = 301) as fn(&mut rime_runtime::DynamicWorkPatch<'_>),
         |work| work.header.row_kv_table += 12,

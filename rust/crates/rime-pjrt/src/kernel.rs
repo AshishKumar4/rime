@@ -308,7 +308,9 @@ impl TryFrom<EmittedKernel> for Launch {
 pub enum Plain {
     Loops(Loops),
     /// [`Loops`] compiled with a trailing `U32[1]` `p_dyn_limit` CTA gate for bounded-dynamic work.
-    GatedLoops(Loops),
+    /// Dynamic-work-gated `Loops` kernel: `Some(gate)` reads `p_dyn_extent` (`aux[slot]`) and
+    /// derives active CTAs on device; `None` reads a precomputed `StageTiles` word (`p_dyn_limit`).
+    GatedLoops(Loops, Option<rime_ptx::codegen::loops::LinearDim0Gate>),
     Phases(Phases),
     Sort(Sort),
 }
@@ -912,9 +914,15 @@ impl Kernel {
     pub(crate) fn for_plain(plain: &Plain, device: &DeviceTarget, target: &LoopTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", target.loops(loops), loops.in_place.clone()),
-            Plain::GatedLoops(loops) => {
+            Plain::GatedLoops(loops, linear) => {
                 let facts = rime_xla::loops::facts(device).map_err(|why| Error::internal(why.to_string()))?;
-                let launch = LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: false };
+                let launch = LoopsLaunch {
+                    dynamic_work: Some(match linear {
+                        Some(gate) => DynamicWorkGate::Linear(*gate),
+                        None => DynamicWorkGate::Word,
+                    }),
+                    uses_pdl: device.sm_major >= 9,
+                };
                 let kernel = rime_ptx::codegen::loops::emit_planned_with_launch(
                     loops,
                     facts,
@@ -956,7 +964,7 @@ impl Kernel {
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
         let turns = match plain {
-            Plain::Loops(loops) | Plain::GatedLoops(loops) => loops.turns(),
+            Plain::Loops(loops) | Plain::GatedLoops(loops, _) => loops.turns(),
             Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
             Plain::Sort(_) => 0.0,
         };
@@ -1273,7 +1281,7 @@ fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
     };
     updates.iter().filter_map(|&(out, input)| {
         let read = match plain {
-            Plain::Loops(loops) | Plain::GatedLoops(loops) => loads(loops, input) || combines(loops, out),
+            Plain::Loops(loops) | Plain::GatedLoops(loops, _) => loads(loops, input) || combines(loops, out),
             Plain::Phases(phases) => {
                 let (start, index) = phases.given(input)?;
                 loads(&phases.phases[start], index) || phases.phases.iter().enumerate().skip(start).any(|(i, loops)| {

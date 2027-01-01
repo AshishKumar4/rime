@@ -41,13 +41,17 @@ pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loop
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DynamicWorkGate {
     /// Gate `ctaid.x` against a 4-byte-aligned word inside the 4 KiB [`DynamicWorkHeader`]
-    /// (`p_dyn_hdr`, `U8[4096]`), matching `cute/schedule.rs`'s locked `p_dyn_hdr` ABI.
+    /// (`p_dyn_hdr`, `U32[1024]`), matching `cute/schedule.rs`'s locked `p_dyn_hdr` ABI.
     ///
     /// [`DynamicWorkHeader`]: rime_schedule::dynamic_work::DynamicWorkHeader
     Header(DynamicWorkBinding),
     /// Gate `ctaid.x` against a trailing `U32[1]` word (`p_dyn_limit`), such as a runtime view
-    /// into `DynamicWorkHeader::stage_tiles_table[slot]` for unlimited per-stage tile counts.
+    /// into `DynamicWorkHeader::stage_tiles_table[slot]` for derived per-stage tile counts.
     Word,
+    /// Gate `ctaid.x` against a trailing `U32[1]` active logical extent (`p_dyn_extent`), deriving
+    /// the stage's exact active CTA count on device via [`LinearDim0Gate`] (`O(1)` host work
+    /// independent of stage count).
+    Linear(LinearDim0Gate),
 }
 
 /// Optional dynamic-work CTA gating and Programmatic Dependent Launch (`PDL`) roles for
@@ -60,7 +64,7 @@ pub struct LoopsLaunch {
 
 /// Exact runtime active-CTA layout for a single-part non-folding row-major [`Loops`] kernel whose
 /// outermost dimension (`part.dims[0]`) is bounded-dynamic (`0 <= actual_0 <= bound_0`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LinearDim0Gate {
     pub bound_0: u64,
     pub units_per_row: u64,
@@ -128,6 +132,7 @@ pub fn linear_dim0_gate_layout(loops: &Loops, parallel: Parallelism, bound_0: u6
     }
     let block_threads = threads(steps);
     let max_grid = u32::try_from(steps.div_ceil(block_threads)).ok().filter(|&g| g <= CUDA_MAX_GRID_X)?;
+    (max_grid as u64).checked_mul(block_threads)?;
     if bound_0 == 1 {
         return Some(LinearDim0Gate {
             bound_0: 1,
@@ -144,11 +149,13 @@ pub fn linear_dim0_gate_layout(loops: &Loops, parallel: Parallelism, bound_0: u6
     }
     let units_per_row = sim_dim0 / bound_0;
     let dim0_lanes = if sh.axis == Some(0) { sh.lanes.max(1) } else { 1 };
+    sim_dim0.checked_add(dim0_lanes - 1)?;
     let dim0_groups = sim_dim0.div_ceil(dim0_lanes);
     if dim0_groups == 0 || !sh.threads.is_multiple_of(dim0_groups) {
         return None;
     }
     let threads_per_group = sh.threads / dim0_groups;
+    units_per_row.checked_mul(threads_per_group)?;
     Some(LinearDim0Gate {
         bound_0,
         units_per_row,
@@ -1637,7 +1644,7 @@ fn certified(
                 }),
                 same_dtype_as_arg: None,
             },
-            DynamicWorkGate::Word => FormalBufferSpec {
+            DynamicWorkGate::Word | DynamicWorkGate::Linear(_) => FormalBufferSpec {
                 dtype_mask: dtype_bit(BufferDType::U32),
                 rank: Some(1),
                 dims: std::array::from_fn(|dim| if dim == 0 { DimConstraint::Fixed(1) } else { DimConstraint::AnyPos }),

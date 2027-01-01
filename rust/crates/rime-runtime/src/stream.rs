@@ -21,12 +21,8 @@ pub struct DynamicWorkPatch<'a> {
 
 struct PreparedDynamicWork {
     header: crate::DynamicWorkHeader,
-    rows: Vec<crate::dynamic_work::RowKv>,
-    stages: Vec<u32>,
-    aux: Vec<u32>,
     header_changed: bool,
     tables_changed: bool,
-    memory: (Tensor, Option<Tensor>),
 }
 
 /// A queue of work on one device, run in the order it is put there.
@@ -186,12 +182,14 @@ impl Stream {
     ) -> Result<PreparedDynamicWork, RuntimeError> {
         let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
         let mut header = *work.header;
-        let (mut rows, mut stages, mut aux) = (work.rows.clone(), work.stages.clone(), work.aux.clone());
+        work.scratch_rows.copy_from_slice(&work.rows);
+        work.scratch_stages.copy_from_slice(&work.stages);
+        work.scratch_aux.copy_from_slice(&work.aux);
         patch(&mut DynamicWorkPatch {
             header: &mut header,
-            rows: &mut rows,
-            stages: &mut stages,
-            aux: &mut aux,
+            rows: &mut work.scratch_rows,
+            stages: &mut work.scratch_stages,
+            aux: &mut work.scratch_aux,
         });
         if header.tables() != work.header.tables() || !header.validate() {
             return Err(RuntimeError::Buffers(format!(
@@ -199,18 +197,11 @@ impl Stream {
             )));
         }
         let header_changed = header != *work.header || work.written;
-        let tables_changed =
-            rows != work.rows || stages != work.stages || aux != work.aux || work.tables_written;
-        let memory = (work.memory.clone(), work.tables.clone());
-        Ok(PreparedDynamicWork {
-            header,
-            rows,
-            stages,
-            aux,
-            header_changed,
-            tables_changed,
-            memory,
-        })
+        let tables_changed = work.scratch_rows != work.rows
+            || work.scratch_stages != work.stages
+            || work.scratch_aux != work.aux
+            || work.tables_written;
+        Ok(PreparedDynamicWork { header, header_changed, tables_changed })
     }
 
     fn apply_dynamic_work(
@@ -219,6 +210,7 @@ impl Stream {
         prepared: PreparedDynamicWork,
     ) -> Result<(), RuntimeError> {
         self.release_finished()?;
+        let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
         let mut write = |tensor: &Tensor, bytes: &[u8]| -> Result<(), RuntimeError> {
             if !tensor.try_write_pinned_direct(bytes)? {
                 self.upload(tensor, bytes)?;
@@ -226,14 +218,23 @@ impl Stream {
             Ok(())
         };
         if prepared.header_changed {
-            write(&prepared.memory.0, &prepared.header.to_le_bytes())?;
+            write(&work.memory, &prepared.header.to_le_bytes())?;
         }
-        if let Some(tables) = prepared.memory.1.as_ref().filter(|_| prepared.tables_changed) {
-            write(tables, &crate::graph::table_bytes(&prepared.rows, &prepared.stages, &prepared.aux))?;
+        if prepared.tables_changed
+            && let Some(tables) = work.tables.as_ref()
+        {
+            crate::graph::write_table_bytes(
+                &work.scratch_rows,
+                &work.scratch_stages,
+                &work.scratch_aux,
+                &mut work.table_bytes_buf,
+            );
+            write(tables, &work.table_bytes_buf)?;
         }
-        let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
-        (*work.header, work.rows, work.stages, work.aux) =
-            (prepared.header, prepared.rows, prepared.stages, prepared.aux);
+        *work.header = prepared.header;
+        std::mem::swap(&mut work.rows, &mut work.scratch_rows);
+        std::mem::swap(&mut work.stages, &mut work.scratch_stages);
+        std::mem::swap(&mut work.aux, &mut work.scratch_aux);
         Ok(())
     }
 

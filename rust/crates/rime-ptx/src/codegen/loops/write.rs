@@ -1400,6 +1400,7 @@ impl<'a> Body<'a> {
             let dyn_name = match gate {
                 DynamicWorkGate::Header(_) => "p_dyn_hdr",
                 DynamicWorkGate::Word => "p_dyn_limit",
+                DynamicWorkGate::Linear(_) => "p_dyn_extent",
             };
             params.push(dyn_name.to_owned());
             let cta = out.reg(Bank::B32);
@@ -1407,17 +1408,72 @@ impl<'a> Body<'a> {
             let raw_hdr = out.reg(Bank::B64);
             out.put(format!("ld.param.u64 {raw_hdr}, [{dyn_name}];"));
             let mut hdr = out.op(Bank::B64, "cvta.to.global.u64", &[&raw_hdr]);
-            if let DynamicWorkGate::Header(binding) = gate
-                && binding.tile_limit_offset > 0
-            {
-                hdr = out.op(Bank::B64, "add.u64", &[&hdr, &binding.tile_limit_offset.to_string()]);
-            }
-            let limit = out.reg(Bank::B32);
-            out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
-            let active = out.reg(Bank::Pred);
-            out.put(format!("setp.lt.u32 {active}, {cta}, {limit};"));
+            let active = match gate {
+                DynamicWorkGate::Header(binding) => {
+                    if binding.tile_limit_offset > 0 {
+                        hdr = out.op(Bank::B64, "add.u64", &[&hdr, &binding.tile_limit_offset.to_string()]);
+                    }
+                    let limit = out.reg(Bank::B32);
+                    out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
+                    let p = out.reg(Bank::Pred);
+                    out.put(format!("setp.lt.u32 {p}, {cta}, {limit};"));
+                    p
+                }
+                DynamicWorkGate::Word => {
+                    let limit = out.reg(Bank::B32);
+                    out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
+                    let p = out.reg(Bank::Pred);
+                    out.put(format!("setp.lt.u32 {p}, {cta}, {limit};"));
+                    p
+                }
+                DynamicWorkGate::Linear(g) => {
+                    let raw_ext = out.reg(Bank::B32);
+                    out.put(format!("ld.global.u32 {raw_ext}, [{hdr}];"));
+                    let ext = out.op(Bank::B64, "cvt.u64.u32", &[&raw_ext]);
+                    let rows = out.op(Bank::B64, "min.u64", &[&ext, &g.bound_0.to_string()]);
+                    let active_threads = if g.dim0_lanes <= 1 {
+                        let per_row = g.units_per_row * g.threads_per_group;
+                        if per_row == 1 {
+                            rows
+                        } else {
+                            out.op(Bank::B64, "mul.lo.u64", &[&rows, &per_row.to_string()])
+                        }
+                    } else {
+                        let units = if g.units_per_row == 1 {
+                            rows
+                        } else {
+                            out.op(Bank::B64, "mul.lo.u64", &[&rows, &g.units_per_row.to_string()])
+                        };
+                        let ceil_num = out.op(Bank::B64, "add.u64", &[&units, &(g.dim0_lanes - 1).to_string()]);
+                        let groups = if g.dim0_lanes.is_power_of_two() {
+                            out.op(
+                                Bank::B64,
+                                "shr.u64",
+                                &[&ceil_num, &g.dim0_lanes.trailing_zeros().to_string()],
+                            )
+                        } else {
+                            out.op(Bank::B64, "div.u64", &[&ceil_num, &g.dim0_lanes.to_string()])
+                        };
+                        if g.threads_per_group == 1 {
+                            groups
+                        } else {
+                            out.op(Bank::B64, "mul.lo.u64", &[&groups, &g.threads_per_group.to_string()])
+                        }
+                    };
+                    let cta64 = out.op(Bank::B64, "cvt.u64.u32", &[&cta]);
+                    let cta_thread = if g.block_threads == 1 {
+                        cta64
+                    } else {
+                        out.op(Bank::B64, "mul.lo.u64", &[&cta64, &g.block_threads.to_string()])
+                    };
+                    out.op(Bank::Pred, "setp.lt.u64", &[&cta_thread, &active_threads])
+                }
+            };
             let active_lbl = out.label();
             out.put(format!("@{active} bra {active_lbl};"));
+            if launch.uses_pdl {
+                out.put("griddepcontrol.launch_dependents;".into());
+            }
             out.put("ret;".into());
             out.put(format!("{active_lbl}:"));
         }

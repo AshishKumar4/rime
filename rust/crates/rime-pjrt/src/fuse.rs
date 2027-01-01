@@ -3705,26 +3705,7 @@ fn beside(
             };
 
             let mut chosen: Option<(usize, Option<Work>)> = None;
-            // For shrinking loops (e.g. parallel Stage 1/2 folds in global grad norm) inside a
-            // contiguous loops-only run, check the latest open slot at exact `(next_epoch, next_depth)`
-            // in O(1) while keeping cumulative intermediate write bytes bounded by one read pass.
-            if shrinking
-                && hoist_zeros.is_empty()
-                && let Some(buckets) = index.open_in_run.get(&(next_epoch, next_depth))
-            {
-                let run_min = min_at.max(loops_run_start);
-                let mut depth_merge = RevMerge::new();
-                for (_, set) in buckets.range(disjoint_free..) {
-                    depth_merge.push_range(Some(set), run_min);
-                }
-                if let Some(at) = depth_merge.next_max()
-                    && joined[at].int_write_bytes.saturating_add(next_int_write_bytes) <= next_read_bytes
-                {
-                    chosen = try_slot(at);
-                }
-            }
-
-            if chosen.is_none() && !unique_reads.is_empty() {
+            if !unique_reads.is_empty() {
                 // Prioritize legal same-epoch open slots that share the most read bytes with
                 // `next` so sibling kernels sharing large activations/moments fuse into one read
                 // pass before unrelated kernels consume the `MOST_BUFFERS` budget.
@@ -3736,7 +3717,7 @@ fn beside(
                     }
                     if let Some(buckets) = index.shared_by_free.get(&(next_epoch, r)) {
                         for (_, set) in buckets.range(need_writes..) {
-                            for &at in set.range(min_at..).rev().take(8) {
+                            for &at in set.range(min_at..) {
                                 *shared_scores.entry(at).or_default() += r_bytes;
                             }
                         }
@@ -3752,6 +3733,26 @@ fn beside(
                             break;
                         }
                     }
+                }
+            }
+
+            // For shrinking loops (e.g. parallel Stage 1/2 folds in global grad norm) inside a
+            // contiguous loops-only run, check the latest open slot at exact `(next_epoch, next_depth)`
+            // in O(1) while keeping cumulative intermediate write bytes bounded by one read pass.
+            if chosen.is_none()
+                && shrinking
+                && hoist_zeros.is_empty()
+                && let Some(buckets) = index.open_in_run.get(&(next_epoch, next_depth))
+            {
+                let run_min = min_at.max(loops_run_start);
+                let mut depth_merge = RevMerge::new();
+                for (_, set) in buckets.range(disjoint_free..) {
+                    depth_merge.push_range(Some(set), run_min);
+                }
+                if let Some(at) = depth_merge.next_max()
+                    && joined[at].int_write_bytes.saturating_add(next_int_write_bytes) <= next_read_bytes
+                {
+                    chosen = try_slot(at);
                 }
             }
 
@@ -3915,53 +3916,23 @@ fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> W
     }
 }
 
-/// Whether loops of `before` and `next` together have no more buffers than one kernel may,
-/// matching [`join`]'s exact in-place isolation and non-updated read deduplication.
-fn fit_beside(before: &Work, next: &Work) -> bool {
-    let (Doing::Loops(mine), Doing::Loops(theirs)) = (&before.doing, &next.doing) else {
-        let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
-        return before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
-    };
-    let mut kept_apart: Vec<usize> = mine.in_place.iter().map(|(_, input)| *input).collect();
-    let theirs_updated: Vec<usize> = theirs.in_place.iter().map(|(_, input)| *input).collect();
-    let mut total_reads = before.reads.len();
-    let mut added: Vec<(usize, Value)> = Vec::new();
-    for (nth, &value) in next.reads.iter().enumerate() {
+/// Shared read-slot merger for [`fit_beside`] and [`join`]: isolates inputs updated in place
+/// while deduplicating non-updated reads into the earliest matching slot.
+fn merge_beside_reads(
+    before_reads: &[Value],
+    before_updated: &[(usize, usize)],
+    next_reads: &[Value],
+    next_updated: &[(usize, usize)],
+) -> (Vec<Value>, Vec<usize>) {
+    let mut kept_apart: Vec<usize> = before_updated.iter().map(|(_, input)| *input).collect();
+    let theirs_updated: Vec<usize> = next_updated.iter().map(|(_, input)| *input).collect();
+    let mut reads = before_reads.to_vec();
+    let mut inputs = Vec::with_capacity(next_reads.len());
+    for (nth, &value) in next_reads.iter().enumerate() {
         let apart = theirs_updated.contains(&nth);
-        let shared = !apart
-            && (before
-                .reads
-                .iter()
-                .enumerate()
-                .any(|(at, &v)| v == value && !kept_apart.contains(&at))
-                || added.iter().any(|&(at, v)| v == value && !kept_apart.contains(&at)));
-        if !shared {
-            let at = total_reads;
-            total_reads += 1;
-            added.push((at, value));
-            if apart {
-                kept_apart.push(at);
-            }
-        }
-    }
-    total_reads + before.writes.len() + next.writes.len() <= MOST_BUFFERS
-}
-
-/// The loops of `before` and of `next`, which waits for nothing of it, in one kernel.
-fn join(before: Work, next: Work) -> Work {
-    let (Doing::Loops(mine), Doing::Loops(theirs)) = (before.doing, next.doing) else {
-        unreachable!("only loops are joined")
-    };
-    // An input that loops update is theirs alone: one that also reads the value as it was before has it as another.
-    let updated = |loops: &Loops| -> Vec<usize> { loops.in_place.iter().map(|(_, input)| *input).collect() };
-    let (theirs_updated, mut kept_apart) = (updated(&theirs), updated(&mine));
-    let mut reads = before.reads;
-    let mut inputs = Vec::with_capacity(next.reads.len());
-    for (nth, value) in next.reads.iter().enumerate() {
-        let apart = theirs_updated.contains(&nth);
-        let shared = (!apart).then(|| (0..reads.len()).find(|at| reads[*at] == *value && !kept_apart.contains(at)));
+        let shared = (!apart).then(|| (0..reads.len()).find(|at| reads[*at] == value && !kept_apart.contains(at)));
         let at = shared.flatten().unwrap_or_else(|| {
-            reads.push(*value);
+            reads.push(value);
             reads.len() - 1
         });
         if apart {
@@ -3969,6 +3940,25 @@ fn join(before: Work, next: Work) -> Work {
         }
         inputs.push(at);
     }
+    (reads, inputs)
+}
+
+/// Whether loops of `before` and `next` together have no more buffers than one kernel may.
+fn fit_beside(before: &Work, next: &Work) -> bool {
+    let (Doing::Loops(mine), Doing::Loops(theirs)) = (&before.doing, &next.doing) else {
+        let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
+        return before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+    };
+    let (reads, _) = merge_beside_reads(&before.reads, &mine.in_place, &next.reads, &theirs.in_place);
+    reads.len() + before.writes.len() + next.writes.len() <= MOST_BUFFERS
+}
+
+/// The loops of `before` and of `next`, which waits for nothing of it, in one kernel.
+fn join(before: Work, next: Work) -> Work {
+    let (Doing::Loops(mine), Doing::Loops(theirs)) = (before.doing, next.doing) else {
+        unreachable!("only loops are joined")
+    };
+    let (reads, inputs) = merge_beside_reads(&before.reads, &mine.in_place, &next.reads, &theirs.in_place);
     let writes = [before.writes, next.writes].concat();
     Work {
         reads,
