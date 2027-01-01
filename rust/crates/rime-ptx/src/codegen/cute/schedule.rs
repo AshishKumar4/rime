@@ -543,6 +543,11 @@ fn emit_tile_axis_terms(
                 body.push("cvt.u64.u32 %rd_tmp, %r_tmp;".into());
                 body.push(format!("mad.lo.u64 {dst_coord}, %rd_tmp, {}, {dst_coord};", m.step));
             }
+            TileIndexSource::Const => {
+                if m.step != 0 {
+                    body.push(format!("add.u64 {dst_coord}, {dst_coord}, {};", m.step));
+                }
+            }
             TileIndexSource::Loop(depth) => {
                 body.push(format!("mad.lo.u64 {dst_coord}, %rd_lp{depth}, {}, {dst_coord};", m.step));
             }
@@ -11465,19 +11470,19 @@ mod tests {
                 [1; 3],
                 64,
                 clow.smem_bytes,
-                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_arg_3", "p_arg_4", "p_ret_1"]),
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_ret_0", "p_ret_1"]),
                 vec![
                     bf16_bytes(&cx),
                     bf16_bytes(&cw0),
-                    to_f32_bytes(&cb0),
-                    vec![0u8; cm * cn0 * 4],
                     bf16_bytes(&cw1),
+                    to_f32_bytes(&cb0),
                     to_f32_bytes(&cb1),
+                    vec![0u8; cm * cn0 * 4],
                     vec![0u8; cm * cn1 * 4],
                 ],
             )
             .expect("run ChainedGemm unequal bias");
-            let cy0 = read_f32s(&crun.buffers[3]);
+            let cy0 = read_f32s(&crun.buffers[5]);
             let cy1 = read_f32s(&crun.buffers[6]);
             for r in 0..cm {
                 for c in 0..cn0 {

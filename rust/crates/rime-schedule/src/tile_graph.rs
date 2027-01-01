@@ -106,6 +106,9 @@ pub enum TileIndexSource {
     /// Modulo logical grid coordinate `grid[axis] % modulus` (`modulus >= 2`), e.g. 2-CTA
     /// cluster peer rank `bx % 2` selecting CTA 0 vs CTA 1 split-B halves across multi-pair grids.
     GridMod { axis: GridAxis, modulus: u32 },
+    /// Constant tile-origin offset `step` along the axis (e.g. second alternating 64-row warpgroup
+    /// in Hopper 128-row ping-pong at `Grid(X) * 128 + Const * 64`).
+    Const,
     /// Loop induction variable at nesting depth `depth` (`0` = outermost loop).
     Loop(u32),
     /// Reversed loop induction variable `trips - 1 - iv` at nesting depth `depth` (reverse scans / BPTT).
@@ -116,7 +119,7 @@ impl TileIndexSource {
     /// Returns the loop depth for [`Self::Loop`] or [`Self::LoopReverse`], or `None` for grid axes.
     pub const fn loop_depth(self) -> Option<u32> {
         match self {
-            Self::Grid(_) | Self::GridDiv { .. } | Self::GridMod { .. } => None,
+            Self::Grid(_) | Self::GridDiv { .. } | Self::GridMod { .. } | Self::Const => None,
             Self::Loop(d) | Self::LoopReverse(d) => Some(d),
         }
     }
@@ -2509,6 +2512,7 @@ pub fn validate_tiled_program_with_access_plan(
             let mut grid_div_steps: BTreeMap<(GridAxis, u32), u64> = BTreeMap::new();
             let mut grid_mod_steps: BTreeMap<(GridAxis, u32), u64> = BTreeMap::new();
             let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            let mut const_off = 0u64;
             for m in tm.mappings.iter().filter(|m| m.axis == axis) {
                 match m.source {
                     TileIndexSource::Grid(ga) | TileIndexSource::GridDiv { axis: ga, div: 1 } => {
@@ -2532,6 +2536,14 @@ pub fn validate_tiled_program_with_access_plan(
                             detail: "combined GridMod tile step overflows u64".into(),
                         })?;
                     }
+                    TileIndexSource::Const => {
+                        const_off = const_off.checked_add(m.step).ok_or_else(|| {
+                            TiledProgramError::InvalidTileDimMap {
+                                view: tm.view_id,
+                                detail: "combined Const tile offset overflows u64".into(),
+                            }
+                        })?;
+                    }
                     TileIndexSource::Loop(d) => {
                         let e = loop_steps.entry(d).or_insert((0, 0));
                         e.0 = e.0.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
@@ -2548,7 +2560,6 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
-            let mut const_off = 0u64;
             let mut terms: Vec<(NormIndexSource, u64, u64)> = Vec::new();
             for (ga, step) in grid_steps {
                 let extent = u64::from(sched.grid[ga.index()]);

@@ -720,6 +720,11 @@ fn emit_tma_axis_coord(
                 }
                 body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
             }
+            TileIndexSource::Const => {
+                if step != 0 {
+                    body.push(format!("add.u32 {dst_u32}, {dst_u32}, {step};"));
+                }
+            }
             TileIndexSource::Loop(depth) => {
                 body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
                 body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));

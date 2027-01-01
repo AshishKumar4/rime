@@ -89,6 +89,9 @@ fn derive_view_tail_axes(
                     TileIndexSource::GridMod { axis: ga, modulus } => {
                         *grid_mod_steps.entry((ga.index(), modulus)).or_insert(0) += m.step;
                     }
+                    TileIndexSource::Const => {
+                        max_origin = max_origin.saturating_add(m.step);
+                    }
                     TileIndexSource::Loop(d) => {
                         loop_steps.entry(d).or_insert((0, 0)).0 += m.step;
                     }

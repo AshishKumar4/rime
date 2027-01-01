@@ -319,6 +319,8 @@ pub fn build_tiled_chained_gemm_program(
             TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
         ],
     });
+    // Match `COMPOSITE_CHAINED_GEMM` operand order: `[X, W_0..W_{P-1}, bias_0..bias_{P-1}]`
+    // followed by outputs `[Y_0..Y_{P-1}]`.
     let mut w_gmems = Vec::with_capacity(p_cnt);
     let mut b_gmems = Vec::with_capacity(p_cnt);
     let mut y_gmems = Vec::with_capacity(p_cnt);
@@ -333,7 +335,9 @@ pub fn build_tiled_chained_gemm_program(
             ],
         });
         w_gmems.push(w);
-        if cfg.has_bias {
+    }
+    if cfg.has_bias {
+        for &np in &cfg.n_dims {
             let b = add_view(ScalarDType::F32, vec![tn64], &["n"], MemorySpace::Gmem, false);
             tile_maps.push(ViewTileMap {
                 view_id: b,
@@ -346,6 +350,8 @@ pub fn build_tiled_chained_gemm_program(
             });
             b_gmems.push(b);
         }
+    }
+    for &np in &cfg.n_dims {
         let y = add_view(cfg.out_dtype, vec![tm64, tn64], &["m", "n"], MemorySpace::Gmem, true);
         tile_maps.push(ViewTileMap {
             view_id: y,

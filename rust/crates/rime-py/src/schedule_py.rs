@@ -967,6 +967,7 @@ fn parse_tile_maps(obj: &Bound<'_, PyAny>) -> PyResult<Vec<ViewTileMap>> {
                     };
                     TileIndexSource::GridMod { axis, modulus: req(md, "modulus")?.extract()? }
                 }
+                "const" => TileIndexSource::Const,
                 "loop" => TileIndexSource::Loop(req(md, "depth")?.extract()?),
                 "loop_reverse" => TileIndexSource::LoopReverse(req(md, "depth")?.extract()?),
                 other => return Err(val_err(format!("unknown TileIndexSource {other:?}"))),

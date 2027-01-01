@@ -607,6 +607,11 @@ pub(crate) fn emit_tpu_axis_offset(
                 let _ = writeln!(out, "{indent}{r} = arith.remui {}, {c_mod} : i32", grid_coords[ga.index()]);
                 r
             }
+            TileIndexSource::Const => {
+                let c_one = next_ssa("const_one");
+                let _ = writeln!(out, "{indent}{c_one} = arith.constant 1 : i32");
+                c_one
+            }
             TileIndexSource::Loop(depth) => {
                 let (iv, _) = loop_ivs.get(depth as usize).ok_or_else(|| {
                     TpuLowerError::Lower(format!(
