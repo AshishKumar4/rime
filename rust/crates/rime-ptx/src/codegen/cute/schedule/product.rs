@@ -24,7 +24,7 @@ use crate::codegen::ir::{
 use crate::codegen::tma::emit_swizzle;
 
 pub(super) type StoreWgmmaRowPairsFn<'a> =
-    &'a dyn Fn(&mut Vec<String>, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
+    &'a dyn Fn(&mut Vec<String>, u32, u32, &[(String, String)]) -> Result<(), ScheduleLowerError>;
 
 const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     while b != 0 {
@@ -114,6 +114,10 @@ impl Matrix {
     }
 
     fn descriptor(self, mn_major: bool, tensor_memory: bool) -> u64 {
+        debug_assert!(
+            !self.atom32b || (tensor_memory && mn_major),
+            "B128_ATOM32B is only legal for MN-major tcgen05 operands"
+        );
         if self.atom32b && tensor_memory && mn_major {
             let (leading, stride) = swizzle_mn_major_b128_atom32b_lbo_sbo(self.rows);
             return encode_tcgen05_smem_desc_b128_atom32b(0, leading, stride, 0);
@@ -609,6 +613,8 @@ impl Products {
             defer_wait: bool,
             a_align_cap: u32,
             b_align_cap: u32,
+            a_needs_atom32b: bool,
+            b_needs_atom32b: bool,
         }
 
         let mut op_loop_info: Vec<Option<(usize, usize)>> = vec![None; schedule.ops.len()];
@@ -675,8 +681,6 @@ impl Products {
             })
             .collect();
         let mut cands = Vec::new();
-        let mut view_align_cap: BTreeMap<BufferId, u32> = BTreeMap::new();
-        let mut view_atom32b: BTreeSet<BufferId> = BTreeSet::new();
         let mut result = Self::default();
 
         for (idx, op) in schedule.ops.iter().enumerate() {
@@ -737,6 +741,8 @@ impl Products {
                     || (tmem_mma_only && ctx.span.start.is_multiple_of(32)))
                 && (a_is_tmem || tma_ring_views.contains(&lhs))
                 && tma_ring_views.contains(&rhs);
+            let mut a_needs_atom32b = false;
+            let mut b_needs_atom32b = false;
             let atom = if target == TargetSm::Sm90a
                 && cta_group == 1
                 && !a_is_tmem
@@ -748,8 +754,18 @@ impl Products {
                 && ctx.span.threads.is_multiple_of(128)
             {
                 let groups = if sub_wg.is_some() { 1 } else { ctx.span.threads / 128 };
+                if a_is_reg && m != groups * 64 {
+                    continue;
+                }
                 n_split_across_groups = groups > 1 && m == 64 && n.is_multiple_of(groups * 8);
                 let eff_n = if n_split_across_groups { n / groups } else { n };
+                let m_tiles_per_wg = if sub_wg.is_some() {
+                    m / 64
+                } else if n_split_across_groups {
+                    1
+                } else {
+                    (m / 64).div_ceil(groups)
+                };
                 let width = (1..=(eff_n / 8).min(256 / 8))
                     .rev()
                     .map(|v| v * 8)
@@ -760,6 +776,8 @@ impl Products {
                     && (a_is_reg
                         || sub_wg.is_some()
                         || n_split_across_groups
+                        || m_tiles_per_wg > 1
+                        || eff_n > width
                         || !acc_after_first
                         || op_loop_info[idx].is_some_and(|(_, ls)| {
                             loop_product_count.get(&(ls, role)).copied().unwrap_or(0) > 1
@@ -767,7 +785,7 @@ impl Products {
                 if use_per_view_reg_bank {
                     acc_reg_id = Some(acc);
                     let entry = result.reg_f32_banks.entry(acc).or_insert(0);
-                    *entry = (*entry).max(eff_n / 2);
+                    *entry = (*entry).max(m_tiles_per_wg * (eff_n / 2));
                 }
                 if a_is_reg {
                     let entry = result.reg_b32_banks.entry(lhs).or_insert(0);
@@ -796,7 +814,9 @@ impl Products {
                 if !rhs_split_ok {
                     continue;
                 }
-                // PTX ISA §9.7.18.10.1 requires `B128_ATOM32B` (32-elem / 128B atoms) for MN-major TF32.
+                // PTX ISA §9.7.18.10.1 requires `B128_ATOM32B` (32-elem / 128B atoms) for MN-major TF32,
+                // which is illegal for K-major operands: reject single-view self-products with conflicting
+                // orientations (e.g. row-major TF32 `X @ X` where LHS is K-major and RHS is MN-major).
                 if matches!(dtype, MmaDType::Tf32) {
                     if a_mn && (a_is_tmem || tma_ring_views.contains(&lhs) || !m.is_multiple_of(32)) {
                         continue;
@@ -805,12 +825,11 @@ impl Products {
                     if b_mn && (tma_ring_views.contains(&rhs) || !bn_local.is_multiple_of(32)) {
                         continue;
                     }
-                    if a_mn {
-                        view_atom32b.insert(lhs);
+                    if !a_is_tmem && lhs == rhs && a_mn != b_mn {
+                        continue;
                     }
-                    if b_mn {
-                        view_atom32b.insert(rhs);
-                    }
+                    a_needs_atom32b = a_mn;
+                    b_needs_atom32b = b_mn;
                 }
                 let Some(n_atoms) = tcgen_n_atoms(n, paired) else {
                     continue;
@@ -873,6 +892,7 @@ impl Products {
             } else if cta_group == 1
                 && !a_is_tmem
                 && !a_is_reg
+                && sub_wg.is_none()
                 && matches!(dtype, MmaDType::Bf16 | MmaDType::F16)
                 && m >= 16
                 && m.is_multiple_of(16)
@@ -910,12 +930,6 @@ impl Products {
             };
             let b_step_n = if cta_group == 2 { min_atom_n / 2 } else { min_atom_n };
             let b_align_cap = if !is_ms && b_mn && n > atom.n { b_step_n * elem_b } else { 128 };
-            if !a_is_tmem && !a_is_reg {
-                let cap = view_align_cap.entry(lhs).or_insert(128);
-                *cap = gcd_u32(*cap, a_align_cap);
-            }
-            let cap = view_align_cap.entry(rhs).or_insert(128);
-            *cap = gcd_u32(*cap, b_align_cap);
 
             cands.push(Cand {
                 idx,
@@ -938,7 +952,82 @@ impl Products {
                 defer_wait,
                 a_align_cap,
                 b_align_cap,
+                a_needs_atom32b,
+                b_needs_atom32b,
             });
+        }
+
+        // Resolve cross-product `B128_ATOM32B` layout conflicts: if a single SMEM view is required
+        // as `B128_ATOM32B` by one product and as standard swizzle (K-major / non-TF32) by another,
+        // drop the conflicting `atom32b` product(s) so the view keeps one consistent layout.
+        let mut req_atom32b: BTreeSet<BufferId> = BTreeSet::new();
+        let mut req_std_swiz: BTreeSet<BufferId> = BTreeSet::new();
+        for c in &cands {
+            if c.a_tmem_cols.is_none() && !c.a_is_reg {
+                if c.a_needs_atom32b {
+                    req_atom32b.insert(c.lhs);
+                } else {
+                    req_std_swiz.insert(c.lhs);
+                }
+            }
+            if c.b_needs_atom32b {
+                req_atom32b.insert(c.rhs);
+            } else {
+                req_std_swiz.insert(c.rhs);
+            }
+        }
+        let conflicted_atom32b: BTreeSet<BufferId> =
+            req_atom32b.intersection(&req_std_swiz).copied().collect();
+        if !conflicted_atom32b.is_empty() {
+            cands.retain(|c| {
+                !(c.a_needs_atom32b && conflicted_atom32b.contains(&c.lhs))
+                    && !(c.b_needs_atom32b && conflicted_atom32b.contains(&c.rhs))
+            });
+        }
+        // Recompute tcgen flags and SMEM view layouts strictly from surviving candidates.
+        let mut view_align_cap: BTreeMap<BufferId, u32> = BTreeMap::new();
+        let mut view_atom32b: BTreeSet<BufferId> = BTreeSet::new();
+        result.uses_tcgen = false;
+        result.tcgen_issuer_tid = 0;
+        result.uses_cta_group_2 = false;
+        result.uses_partial_pair_sync = false;
+        result.uses_ts_tmem = false;
+        result.scratch_columns = 0;
+        for c in &cands {
+            if c.a_tmem_cols.is_none() && !c.a_is_reg {
+                let cap = view_align_cap.entry(c.lhs).or_insert(128);
+                *cap = gcd_u32(*cap, c.a_align_cap);
+                if c.a_needs_atom32b {
+                    view_atom32b.insert(c.lhs);
+                }
+            }
+            let cap = view_align_cap.entry(c.rhs).or_insert(128);
+            *cap = gcd_u32(*cap, c.b_align_cap);
+            if c.b_needs_atom32b {
+                view_atom32b.insert(c.rhs);
+            }
+            if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) {
+                let ctx = role_of(schedule.ops[c.idx].role());
+                let paired = c.cta_group == 2;
+                let layout_b = paired && c.m == 64;
+                result.uses_tcgen = true;
+                result.tcgen_issuer_tid = ctx.span.start;
+                if paired {
+                    result.uses_cta_group_2 = true;
+                    if ctx.is_partial()
+                        && !(ctx.span.threads == 32 && c.defer_wait && c.tmem_dst.is_some())
+                    {
+                        result.uses_partial_pair_sync = true;
+                    }
+                }
+                if c.a_tmem_cols.is_some() {
+                    result.uses_ts_tmem = true;
+                }
+                if c.tmem_dst.is_none() {
+                    let scratch_w = if layout_b { c.atom.n / 2 } else { c.atom.n };
+                    result.scratch_columns = result.scratch_columns.max(scratch_w);
+                }
+            }
         }
 
         let mut matrices: BTreeMap<BufferId, Matrix> = BTreeMap::new();
@@ -999,9 +1088,12 @@ impl Products {
                             }
                             MmaAtomKind::Wgmma
                                 if exclusive
-                                    && (c.atom.n == c.n || c.acc_reg_id.is_some())
-                                    && c.m / c.atom.m
-                                        <= role_of(schedule.ops[c.idx].role()).span.threads / 128
+                                    && (c.acc_reg_id.is_some()
+                                        || (c.atom.n == c.n
+                                            && c.sub_wg.is_none()
+                                            && !c.n_split_across_groups
+                                            && c.m / c.atom.m
+                                                <= role_of(schedule.ops[c.idx].role()).span.threads / 128))
                                     && acc_untouched_in_loop(ls) =>
                             {
                                 let pz = result.pre_zero_loops.entry(ls).or_default();
@@ -1150,17 +1242,20 @@ impl Products {
         };
         for (l_start, l_end) in inner_loops {
             let tmem_ops: Vec<usize> = (l_start + 1..l_end).filter(|&j| op_touches_tmem(j)).collect();
-            if tmem_ops.len() == 1 {
-                let p_idx = tmem_ops[0];
-                if let Some(prod) = result.by_op.get_mut(&p_idx)
-                    && prod.defer_wait
-                    && prod.native_accum_depth.is_some()
-                    && prod.a_tmem_cols.is_none()
-                    && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
-                {
-                    prod.hoist_tmem_sync = true;
-                    result.pre_loop_tmem_sync.entry(l_start).or_default().push(p_idx);
+            if !tmem_ops.is_empty()
+                && tmem_ops.iter().all(|&p_idx| {
+                    result.by_op.get(&p_idx).is_some_and(|prod| {
+                        prod.defer_wait
+                            && prod.native_accum_depth.is_some()
+                            && prod.a_tmem_cols.is_none()
+                            && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
+                    })
+                })
+            {
+                for &p_idx in &tmem_ops {
+                    result.by_op.get_mut(&p_idx).unwrap().hoist_tmem_sync = true;
                 }
+                result.pre_loop_tmem_sync.entry(l_start).or_default().push(tmem_ops[0]);
             }
         }
         result
@@ -1284,7 +1379,11 @@ impl Products {
                     && prod.store_accum_depth.is_none()
                     && match prod.atom.kind {
                         MmaAtomKind::Tcgen05 { .. } => true,
-                        MmaAtomKind::Wgmma => prod.m / prod.atom.m <= ctx.span.threads / 128,
+                        MmaAtomKind::Wgmma => {
+                            prod.sub_wg.is_none()
+                                && !prod.n_split_across_groups
+                                && prod.m / prod.atom.m <= ctx.span.threads / 128
+                        }
                         MmaAtomKind::MmaSync => prod.ms_grid.is_some(),
                     };
                 if !fits_in_place {
@@ -1661,6 +1760,32 @@ pub(super) const fn paired_tmem_drain_geometry(
     }
 }
 
+fn emit_tmem_drain_base(body: &mut Vec<String>, tmem_turn_reg: Option<&str>, tmem_start: u32) {
+    body.push("shr.u32 %r_row, %r_i, 5;".into());
+    body.push("shl.b32 %r_off, %r_row, 21;".into());
+    body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+    if let Some(tr) = tmem_turn_reg {
+        body.push(format!("add.u32 %r_off, %r_off, {tr};"));
+    }
+    if tmem_start != 0 {
+        body.push(format!("add.u32 %r_off, %r_off, {tmem_start};"));
+    }
+}
+
+fn emit_tmem_drain_row(body: &mut Vec<String>, layout_f: bool, is_layout_b: bool) {
+    if layout_f {
+        // Layout F (`cta_group == 1, M == 64`): warps 0..3 lanes 0..15 hold rows `warp*16 + lane`.
+        body.push("shr.u32 %r_row, %r_i, 5;".into());
+        body.push("shl.b32 %r_row, %r_row, 4;".into());
+        body.push("and.b32 %r_tmp, %r_i, 15;".into());
+        body.push("or.b32 %r_row, %r_row, %r_tmp;".into());
+    } else if is_layout_b {
+        body.push("and.b32 %r_row, %r_i, 63;".into());
+    } else {
+        body.push("mov.u32 %r_row, %r_i;".into());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tmem_drain_vec(
     body: &mut Vec<String>,
@@ -1676,6 +1801,7 @@ pub(super) fn emit_tmem_drain_vec(
     slice: Option<&TmemSlice>,
     release_before_store: bool,
     rbs_smem_off: Option<u32>,
+    rbs_segments: Option<&[(u32, u32, u32)]>,
     store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
     store_quad: Option<StoreQuadFn<'_>>,
     store_oct: Option<StoreOctFn<'_>>,
@@ -1712,16 +1838,8 @@ pub(super) fn emit_tmem_drain_vec(
             body.push(format!("bra L_TDR1_{tag};"));
             body.push(format!("L_TDR1E_{tag}:"));
         } else {
-            let tmem_start = slice.map_or(0, |s| s.start);
-            body.push("shr.u32 %r_row, %r_i, 5;".into());
-            body.push("shl.b32 %r_off, %r_row, 21;".into());
-            body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
-            if let Some(tr) = tmem_turn_reg {
-                body.push(format!("add.u32 %r_off, %r_off, {tr};"));
-            }
-            if tmem_start != 0 {
-                body.push(format!("add.u32 %r_off, %r_off, {tmem_start};"));
-            }
+            let tmem_start = slice.map_or(tmem_col_offset, |s| s.start + tmem_col_offset);
+            emit_tmem_drain_base(body, tmem_turn_reg, tmem_start);
             let chunk = tmem_drain_chunk(n_cols, 64);
             let reg_names: Vec<String> = (0..chunk)
                 .map(|j| if chunk == 1 { "%f_acc".into() } else { format!("%f_tld{j}") })
@@ -1765,36 +1883,57 @@ pub(super) fn emit_tmem_drain_vec(
         }
         // Phase 2: Release TMEM strictly BEFORE any destination store.
         emit_tmem_role_sync(body, cta_group, ctx)?;
-        // Phase 3: Drain staged SMEM into destination.
-        if layout_b_half1_delta.is_some() {
-            body.push("and.b32 %r_row, %r_i, 63;".into());
-        } else {
-            body.push("mov.u32 %r_row, %r_i;".into());
+        // Phase 3: Drain staged SMEM into destination using shared Layout F / Layout B / split-B geometry.
+        emit_tmem_drain_row(body, layout_f, layout_b_half1_delta.is_some());
+        let skip_lf = layout_f.then(|| format!("L_TDR2_LF_{tag}"));
+        if let Some(ref lbl) = skip_lf {
+            body.push("and.b32 %r_tmp, %r_i, 31;".into());
+            body.push("setp.ge.u32 %p_done, %r_tmp, 16;".into());
+            body.push(format!("@%p_done bra {lbl};"));
         }
-        body.push("mov.u32 %r_tcidx, 0;".into());
-        body.push(format!("L_TDR2_{tag}:"));
-        body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_tcidx;"));
-        body.push("shl.b32 %r_saddr, %r_saddr, 2;".into());
-        if stage_off != 0 {
-            body.push(format!("add.u32 %r_saddr, %r_saddr, {stage_off};"));
+        let default_seg = [(0u32, col_base, n_cols)];
+        let drain_segs = rbs_segments.unwrap_or(&default_seg);
+        for (si, &(src_col_off, dst_col_base, seg_w)) in drain_segs.iter().enumerate() {
+            let seg_lbl = if drain_segs.len() == 1 {
+                format!("L_TDR2_{tag}")
+            } else {
+                format!("L_TDR2_{tag}_S{si}")
+            };
+            body.push("mov.u32 %r_tcidx, 0;".into());
+            body.push(format!("{seg_lbl}:"));
+            if src_col_off == 0 {
+                body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_tcidx;"));
+            } else {
+                body.push(format!("add.u32 %r_col, %r_tcidx, {src_col_off};"));
+                body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_col;"));
+            }
+            body.push("shl.b32 %r_saddr, %r_saddr, 2;".into());
+            if stage_off != 0 {
+                body.push(format!("add.u32 %r_saddr, %r_saddr, {stage_off};"));
+            }
+            body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
+            let emit_rbs_col = |body: &mut Vec<String>| emit_tmem_tcidx_col(body, layout_b_half1_delta, dst_col_base);
+            if let Some(quad_fn) = store_quad
+                && seg_w.is_multiple_of(4)
+                && n_cols.is_multiple_of(4)
+                && src_col_off.is_multiple_of(4)
+            {
+                body.push("ld.shared.v4.f32 {%f_tld0, %f_tld1, %f_tld2, %f_tld3}, [%r_saddr];".into());
+                emit_rbs_col(body);
+                quad_fn(body, ["%f_tld0", "%f_tld1", "%f_tld2", "%f_tld3"], 0)?;
+                body.push("add.u32 %r_tcidx, %r_tcidx, 4;".into());
+            } else {
+                body.push("ld.shared.f32 %f_acc, [%r_saddr];".into());
+                emit_rbs_col(body);
+                store_scalar(body, "%f_acc", 0)?;
+                body.push("add.u32 %r_tcidx, %r_tcidx, 1;".into());
+            }
+            body.push(format!("setp.lt.u32 %p_done, %r_tcidx, {seg_w};"));
+            body.push(format!("@%p_done bra {seg_lbl};"));
         }
-        body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
-        let emit_rbs_col = |body: &mut Vec<String>| emit_tmem_tcidx_col(body, layout_b_half1_delta, col_base);
-        if let Some(quad_fn) = store_quad
-            && n_cols.is_multiple_of(4)
-        {
-            body.push("ld.shared.v4.f32 {%f_tld0, %f_tld1, %f_tld2, %f_tld3}, [%r_saddr];".into());
-            emit_rbs_col(body);
-            quad_fn(body, ["%f_tld0", "%f_tld1", "%f_tld2", "%f_tld3"], 0)?;
-            body.push("add.u32 %r_tcidx, %r_tcidx, 4;".into());
-        } else {
-            body.push("ld.shared.f32 %f_acc, [%r_saddr];".into());
-            emit_rbs_col(body);
-            store_scalar(body, "%f_acc", 0)?;
-            body.push("add.u32 %r_tcidx, %r_tcidx, 1;".into());
+        if let Some(lbl) = skip_lf {
+            body.push(format!("{lbl}:"));
         }
-        body.push(format!("setp.lt.u32 %p_done, %r_tcidx, {n_cols};"));
-        body.push(format!("@%p_done bra L_TDR2_{tag};"));
         return Ok(None);
     }
 
@@ -1869,25 +2008,8 @@ pub(super) fn emit_tmem_drain_vec(
     }
 
     let tmem_start = slice.map_or(tmem_col_offset, |s| s.start + tmem_col_offset);
-    body.push("shr.u32 %r_row, %r_i, 5;".into());
-    body.push("shl.b32 %r_off, %r_row, 21;".into());
-    body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
-    if let Some(tr) = tmem_turn_reg {
-        body.push(format!("add.u32 %r_off, %r_off, {tr};"));
-    }
-    if tmem_start != 0 {
-        body.push(format!("add.u32 %r_off, %r_off, {tmem_start};"));
-    }
-    if layout_f {
-        // Layout F (`cta_group == 1, M == 64`): warps 0..3 lanes 0..15 hold rows `warp*16 + lane`.
-        body.push("shl.b32 %r_row, %r_row, 4;".into());
-        body.push("and.b32 %r_tmp, %r_i, 15;".into());
-        body.push("or.b32 %r_row, %r_row, %r_tmp;".into());
-    } else if layout_b_half1_delta.is_some() {
-        body.push("and.b32 %r_row, %r_i, 63;".into());
-    } else {
-        body.push("mov.u32 %r_row, %r_i;".into());
-    }
+    emit_tmem_drain_base(body, tmem_turn_reg, tmem_start);
+    emit_tmem_drain_row(body, layout_f, layout_b_half1_delta.is_some());
 
     if release_before_store && n_cols <= 128 {
         let chunks = release_before_store_chunks(n_cols);
@@ -2183,16 +2305,101 @@ fn emit_wgmma_lane_coords(body: &mut Vec<String>) {
     body.push("shl.b32 %r_wcol, %r_wcol, 1;".into());
 }
 
+#[derive(Clone, Copy, Debug)]
+struct WgmmaSlice {
+    wg: Option<u32>,
+    row: u32,
+    col: u32,
+    acc_off: u32,
+}
+
+fn emit_wgmma_wg_groups(
+    body: &mut Vec<String>,
+    slices: &[WgmmaSlice],
+    done_prefix: &str,
+    mut emit_group: impl FnMut(&mut Vec<String>, usize, &[WgmmaSlice]) -> Result<(), ScheduleLowerError>,
+) -> Result<(), ScheduleLowerError> {
+    let mut si = 0usize;
+    while si < slices.len() {
+        let guard_wg = slices[si].wg;
+        let group_end = slices[si..]
+            .iter()
+            .position(|s| s.wg != guard_wg)
+            .map_or(slices.len(), |off| si + off);
+        if let Some(wg) = guard_wg {
+            body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg};"));
+            body.push(format!("@%p_done bra {done_prefix}_{si};"));
+        }
+        emit_group(body, si, &slices[si..group_end])?;
+        if guard_wg.is_some() {
+            body.push(format!("{done_prefix}_{si}:"));
+        }
+        si = group_end;
+    }
+    Ok(())
+}
+
 impl Product {
+    /// Complete `(wg, row, col, acc_off)` geometry shared identically by Hopper WGMMA pre-zero,
+    /// issue, wait, and drain across single-WG, cooperative 2-WG, `SubWg`, `n_split_across_groups`,
+    /// multi-M-tile, and multi-N-atom configurations.
+    fn wgmma_slices(&self, ctx: RoleCtx) -> Vec<WgmmaSlice> {
+        let groups = ctx.span.threads / self.atom.threads();
+        let keep_in_rv_bank = self.acc_reg_bank.is_some();
+        let mut slices = Vec::new();
+        if let Some(wg) = self.sub_wg {
+            let wg = u32::from(wg);
+            for mt in 0..self.m / self.atom.m {
+                for col in (0..self.n).step_by(self.atom.n as usize) {
+                    let acc_off = if keep_in_rv_bank { (mt * self.n + col) / 2 } else { 0 };
+                    slices.push(WgmmaSlice { wg: Some(wg), row: mt * self.atom.m, col, acc_off });
+                }
+            }
+        } else if self.n_split_across_groups {
+            let n_per_wg = self.n / groups;
+            for wg_g in 0..groups {
+                for sub_col in (0..n_per_wg).step_by(self.atom.n as usize) {
+                    let acc_off = if keep_in_rv_bank { sub_col / 2 } else { 0 };
+                    slices.push(WgmmaSlice {
+                        wg: Some(wg_g),
+                        row: 0,
+                        col: wg_g * n_per_wg + sub_col,
+                        acc_off,
+                    });
+                }
+            }
+        } else {
+            for tile in 0..self.m / self.atom.m {
+                let wg = (groups > 1).then_some(tile % groups);
+                let local_mt = tile / groups;
+                for col in (0..self.n).step_by(self.atom.n as usize) {
+                    let acc_off = if keep_in_rv_bank { (local_mt * self.n + col) / 2 } else { 0 };
+                    slices.push(WgmmaSlice { wg, row: tile * self.atom.m, col, acc_off });
+                }
+            }
+        }
+        slices
+    }
+
+    fn wgmma_bank_regs(&self, ctx: RoleCtx) -> u32 {
+        let groups = if self.sub_wg.is_some() { 1 } else { ctx.span.threads / self.atom.threads() };
+        let eff_n = if self.n_split_across_groups { self.n / groups } else { self.n };
+        let m_tiles_per_wg = if self.sub_wg.is_some() {
+            self.m / self.atom.m
+        } else if self.n_split_across_groups {
+            1
+        } else {
+            (self.m / self.atom.m).div_ceil(groups)
+        };
+        m_tiles_per_wg * (eff_n / 2)
+    }
+
     /// Zeroes Hopper WGMMA `%f_wg*` / `%f_rv*` or Ampere/Ada/SM120 `mma.sync` `%f_ms_*` accumulator
     /// registers once before a fused K-loop.
-    pub(super) fn emit_pre_loop_zero(&self, body: &mut Vec<String>) {
+    pub(super) fn emit_pre_loop_zero(&self, body: &mut Vec<String>, ctx: RoleCtx) {
         if matches!(self.atom.kind, MmaAtomKind::Wgmma) {
             let (bank, total_regs) = match self.acc_reg_bank {
-                Some(ref rb) => (
-                    rb.clone(),
-                    if self.n_split_across_groups { self.atom.n / 2 } else { self.n / 2 },
-                ),
+                Some(ref rb) => (rb.clone(), self.wgmma_bank_regs(ctx)),
                 None => (format!("%f_wg{}_", self.atom.n), wgmma_accum_regs(self.atom)),
             };
             for reg in 0..total_regs {
@@ -2297,6 +2504,7 @@ impl Product {
                 None,
                 release_before_store,
                 rbs_smem_off,
+                None,
                 |b, reg, _| store(b, reg, None),
                 store_quad,
                 None,
@@ -2314,40 +2522,34 @@ impl Product {
             emit_role_local_tid(body, ctx.span, "%r_i");
             body.push("shr.u32 %r_wg, %r_i, 7;".into());
             emit_wgmma_lane_coords(body);
-            let groups = if self.sub_wg.is_some() { 1 } else { ctx.span.threads / self.atom.threads() };
-            for tile in 0..self.m / self.atom.m {
-                let row = tile * self.atom.m;
-                let guard_wg = self.sub_wg.map(u32::from).or_else(|| (groups != 1).then_some(tile % groups));
-                if let Some(wg) = guard_wg {
-                    body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg};"));
-                    body.push(format!("@%p_done bra L_WGF_DONE_{op_idx}_{tile};"));
-                }
-                if let Some(row_pairs_fn) = store_wgmma_row_pairs {
-                    let n_groups = wgmma_accum_regs(self.atom) / 4;
-                    for half in 0..2u32 {
-                        let pairs: Vec<(String, String)> = (0..n_groups)
-                            .map(|g| {
-                                (
-                                    format!("{bank}{}", 4 * g + half * 2),
-                                    format!("{bank}{}", 4 * g + half * 2 + 1),
-                                )
-                            })
-                            .collect();
-                        row_pairs_fn(body, row + half * 8, &pairs)?;
-                    }
-                } else {
-                    for reg in 0..wgmma_accum_regs(self.atom) {
-                        let r = row + 8 * (reg / 2 % 2);
-                        let c = reg % 2 + 8 * (reg / 4);
-                        body.push(format!("add.u32 %r_row, %r_wrow, {r};"));
-                        body.push(format!("add.u32 %r_col, %r_wcol, {c};"));
-                        store(body, &format!("{bank}{reg}"), None)?;
+            let slices = self.wgmma_slices(ctx);
+            emit_wgmma_wg_groups(body, &slices, &format!("L_WGF_DONE_{op_idx}"), |body, _, grp| {
+                for s in grp {
+                    if let Some(row_pairs_fn) = store_wgmma_row_pairs {
+                        let n_groups = wgmma_accum_regs(self.atom) / 4;
+                        for half in 0..2u32 {
+                            let pairs: Vec<(String, String)> = (0..n_groups)
+                                .map(|g| {
+                                    (
+                                        format!("{bank}{}", s.acc_off + 4 * g + half * 2),
+                                        format!("{bank}{}", s.acc_off + 4 * g + half * 2 + 1),
+                                    )
+                                })
+                                .collect();
+                            row_pairs_fn(body, s.row + half * 8, s.col, &pairs)?;
+                        }
+                    } else {
+                        for reg in 0..wgmma_accum_regs(self.atom) {
+                            let r = s.row + 8 * (reg / 2 % 2);
+                            let c = s.col + reg % 2 + 8 * (reg / 4);
+                            body.push(format!("add.u32 %r_row, %r_wrow, {r};"));
+                            body.push(format!("add.u32 %r_col, %r_wcol, {c};"));
+                            store(body, &format!("{bank}{}", s.acc_off + reg), None)?;
+                        }
                     }
                 }
-                if guard_wg.is_some() {
-                    body.push(format!("L_WGF_DONE_{op_idx}_{tile}:"));
-                }
-            }
+                Ok(())
+            })?;
             Ok(None)
         }
     }
@@ -2746,6 +2948,7 @@ impl Product {
                                     None,
                                     false,
                                     None,
+                                    None,
                                     |b, reg, _| store(b, reg, None),
                                     store_quad,
                                     None,
@@ -2826,54 +3029,55 @@ impl Product {
             emit_wgmma_commit(body);
         };
 
-        if let Some(wg) = self.sub_wg {
-            let bank = self
-                .acc_reg_bank
-                .clone()
-                .unwrap_or_else(|| format!("%f_wg{}_", self.atom.n));
+        let bank = self
+            .acc_reg_bank
+            .clone()
+            .unwrap_or_else(|| format!("%f_wg{}_", self.atom.n));
+
+        if self.sub_wg.is_none()
+            && !self.n_split_across_groups
+            && self.a_reg_bank.is_some()
+            && keep_in_rv_bank
+            && self.m == groups * self.atom.m
+        {
+            for column in (0..self.n).step_by(self.atom.n as usize) {
+                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, column / 2, a_extra_reg);
+                if !self.defer_wait {
+                    emit_wgmma_wait(body, 0);
+                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::Emit)?;
+                }
+            }
+            return Ok(());
+        }
+
+        let uniform_wg_stride = (self.sub_wg.is_none()
+            && !self.n_split_across_groups
+            && skip_wg_drain
+            && groups == 2
+            && self.m == 2 * self.atom.m)
+            .then(|| {
+                let a_mat = self.a_smem?;
+                let stride = a_mat.offset(am, self.atom.m, 0).checked_sub(a_mat.offset(am, 0, 0))?;
+                (0..self.k)
+                    .step_by(self.atom.k as usize)
+                    .all(|k| a_mat.offset(am, self.atom.m, k) == a_mat.offset(am, 0, k) + stride)
+                    .then_some(stride)
+            })
+            .flatten();
+        if let Some(stride) = uniform_wg_stride {
+            // Branchless 2-WG cooperative WGMMA: fold `%r_wg * stride` into A's SMEM base so
+            // both warpgroups execute ONE compact WGMMA body without duplicating instructions.
             emit_role_local_tid(body, ctx.span, "%r_i");
             body.push("shr.u32 %r_wg, %r_i, 7;".into());
-            body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg};"));
-            body.push(format!("@%p_done bra L_WG_SUB_{op_idx};"));
+            if let Some(ex) = a_extra_reg {
+                body.push(format!("mad.lo.u32 %r_row, %r_wg, {stride}, {ex};"));
+            } else {
+                body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
+            }
             for column in (0..self.n).step_by(self.atom.n as usize) {
                 let acc_off = if keep_in_rv_bank { column / 2 } else { 0 };
-                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, acc_off, a_extra_reg);
-                if !self.defer_wait {
-                    emit_wgmma_wait(body, 0);
-                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-                        .map_err(ScheduleLowerError::Emit)?;
-                }
-            }
-            body.push(format!("L_WG_SUB_{op_idx}:"));
-            return Ok(());
-        }
-
-        if self.n_split_across_groups && keep_in_rv_bank {
-            let n_per_wg = self.n / groups;
-            let bank = self.acc_reg_bank.as_deref().expect("keep_in_rv_bank");
-            emit_role_local_tid(body, ctx.span, "%r_i");
-            body.push("shr.u32 %r_wg, %r_i, 7;".into());
-            for wg_g in 0..groups {
-                body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg_g};"));
-                body.push(format!("@%p_done bra L_WGN_DONE_{op_idx}_{wg_g};"));
-                for sub_col in (0..n_per_wg).step_by(self.atom.n as usize) {
-                    let b_col = (wg_g * n_per_wg + sub_col) / b_col_div;
-                    emit_wgmma_kloop(body, 0, b_col, bank, sub_col / 2, a_extra_reg);
-                    if !self.defer_wait {
-                        emit_wgmma_wait(body, 0);
-                        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-                            .map_err(ScheduleLowerError::Emit)?;
-                    }
-                }
-                body.push(format!("L_WGN_DONE_{op_idx}_{wg_g}:"));
-            }
-            return Ok(());
-        }
-
-        if self.a_reg_bank.is_some() && keep_in_rv_bank && self.m == groups * self.atom.m {
-            let bank = self.acc_reg_bank.as_deref().expect("keep_in_rv_bank");
-            for column in (0..self.n).step_by(self.atom.n as usize) {
-                emit_wgmma_kloop(body, 0, column / b_col_div, bank, column / 2, a_extra_reg);
+                emit_wgmma_kloop(body, 0, column / b_col_div, &bank, acc_off, Some("%r_row"));
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
@@ -2883,53 +3087,16 @@ impl Product {
             return Ok(());
         }
 
-        for column in (0..self.n).step_by(self.atom.n as usize) {
-            let tag = format!("{op_idx}_{column}");
-            let b_col = column / b_col_div;
-            let n = self.atom.n;
-            let (bank, acc_off) = match self.acc_reg_bank {
-                Some(ref rb) => (rb.clone(), column / 2),
-                None => (format!("%f_wg{n}_"), 0u32),
-            };
-            emit_role_local_tid(body, ctx.span, "%r_i");
-            body.push("shr.u32 %r_wg, %r_i, 7;".into());
-            if !skip_wg_drain {
-                emit_wgmma_lane_coords(body);
-            }
-            let uniform_wg_stride = self.a_smem.and_then(|a_mat| {
-                let stride = (groups == 2 && self.m == 2 * self.atom.m)
-                    .then(|| a_mat.offset(am, self.atom.m, 0).checked_sub(a_mat.offset(am, 0, 0)))
-                    .flatten()?;
-                (skip_wg_drain
-                    && (0..self.k)
-                        .step_by(self.atom.k as usize)
-                        .all(|k| a_mat.offset(am, self.atom.m, k) == a_mat.offset(am, 0, k) + stride))
-                .then_some(stride)
-            });
-            if let Some(stride) = uniform_wg_stride {
-                // Branchless 2-WG cooperative WGMMA: fold `%r_wg * stride` into A's SMEM base so
-                // both warpgroups execute ONE compact WGMMA body without duplicating instructions.
-                if let Some(ex) = a_extra_reg {
-                    body.push(format!("mad.lo.u32 %r_row, %r_wg, {stride}, {ex};"));
-                } else {
-                    body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
-                }
-                emit_wgmma_kloop(body, 0, b_col, &bank, acc_off, Some("%r_row"));
+        let slices = self.wgmma_slices(ctx);
+        emit_role_local_tid(body, ctx.span, "%r_i");
+        body.push("shr.u32 %r_wg, %r_i, 7;".into());
+        if !skip_wg_drain {
+            emit_wgmma_lane_coords(body);
+        }
+        emit_wgmma_wg_groups(body, &slices, &format!("L_WG_DONE_{op_idx}"), |body, si, grp| {
+            for (k_i, s) in grp.iter().enumerate() {
+                emit_wgmma_kloop(body, s.row, s.col / b_col_div, &bank, s.acc_off, a_extra_reg);
                 if !self.defer_wait {
-                    emit_wgmma_wait(body, 0);
-                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-                        .map_err(ScheduleLowerError::Emit)?;
-                }
-                continue;
-            }
-            for tile in 0..self.m / self.atom.m {
-                let row = tile * self.atom.m;
-                if groups != 1 {
-                    body.push(format!("setp.ne.u32 %p_done, %r_wg, {};", tile % groups));
-                    body.push(format!("@%p_done bra L_WG_DONE_{tag}_{tile};"));
-                }
-                emit_wgmma_kloop(body, row, b_col, &bank, acc_off, a_extra_reg);
-                if !(self.defer_wait && skip_wg_drain) && !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
                         .map_err(ScheduleLowerError::Emit)?;
@@ -2942,24 +3109,21 @@ impl Product {
                     }
                     if let Some((d, trips)) = final_iter_drain {
                         body.push(format!("setp.ne.u64 %p_done, %rd_lp{d}, {};", trips - 1));
-                        body.push(format!("@%p_done bra L_WG_SKIP_DR_{tag}_{tile};"));
+                        body.push(format!("@%p_done bra L_WG_SKIP_DR_{op_idx}_{si}_{k_i};"));
                     }
                     for reg in 0..wgmma_accum_regs(self.atom) {
-                        let r = row + 8 * (reg / 2 % 2);
-                        let c = column + reg % 2 + 8 * (reg / 4);
+                        let r = s.row + 8 * (reg / 2 % 2);
+                        let c = s.col + reg % 2 + 8 * (reg / 4);
                         body.push(format!("add.u32 %r_row, %r_wrow, {r};"));
                         body.push(format!("add.u32 %r_col, %r_wcol, {c};"));
-                        store(body, &format!("{bank}{reg}"), None)?;
+                        store(body, &format!("{bank}{}", s.acc_off + reg), None)?;
                     }
                     if final_iter_drain.is_some() {
-                        body.push(format!("L_WG_SKIP_DR_{tag}_{tile}:"));
+                        body.push(format!("L_WG_SKIP_DR_{op_idx}_{si}_{k_i}:"));
                     }
                 }
-                if groups != 1 {
-                    body.push(format!("L_WG_DONE_{tag}_{tile}:"));
-                }
             }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 }

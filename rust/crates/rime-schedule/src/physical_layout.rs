@@ -245,8 +245,10 @@ struct PendingMmaRecord {
     lhs_tmem: Option<TmemSliceBinding>,
     acc_tmem: Option<TmemSliceBinding>,
     /// Register-resident WGMMA accumulator (`MemorySpace::Reg`); retired automatically when the
-    /// same role reads `acc_view` (mirroring `cute::schedule`'s `pending_wgmma_fifo`).
+    /// matching sub-WG(s) of the same role read `acc_view` (mirroring `cute::schedule`'s `pending_wgmma_fifo`).
     reg_acc: Option<BufferId>,
+    /// Bitmask of participating sub-WGs still holding an unretired deferred WGMMA.
+    wg_mask: u8,
 }
 
 /// Returns whether a schedule has any async-read / deferred-completion attachment requiring the
@@ -511,15 +513,29 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
             .try_fold(1u32, |a, &d| a.checked_mul(d))
             .unwrap_or(1);
 
+        let role_all_wgs_mask = |r: RoleId| -> u8 {
+            let role_threads = schedule
+                .roles
+                .iter()
+                .find(|rs| rs.id == r)
+                .map_or(schedule.block[0], |rs| rs.threads);
+            let nw = (role_threads / 128).max(1) as u8;
+            if nw >= 8 { u8::MAX } else { (1u8 << nw) - 1 }
+        };
+
         let trace = expand_two_lap_trace(&schedule.ops);
         for (step, &op_idx) in trace.iter().enumerate() {
             let tick = step + 1;
             let op = &schedule.ops[op_idx];
-            let att = attachments.get(&op_idx).and_then(TileOpAttachment::unwrap_wrappers);
+            let raw_att = attachments.get(&op_idx);
+            let op_sub_wg = raw_att.and_then(TileOpAttachment::sub_wg);
+            let att = raw_att.and_then(TileOpAttachment::unwrap_wrappers);
             let role = op.role();
+            let op_wg_mask = op_sub_wg.map_or_else(|| role_all_wgs_mask(role), |w| 1u8 << w);
             role_hb.entry(role).or_default().insert(role, tick);
             // Mirror `cute::schedule`'s same-role Hopper WGMMA FIFO: reading a register-resident
-            // accumulator (`MemorySpace::Reg`) retires that deferred WGMMA and its SMEM reads.
+            // accumulator (`MemorySpace::Reg`) retires ONLY matching sub-WG bits and retires the
+            // record's SMEM reads once every participating WG has drained it.
             if let Some(ids) = uncommitted_mma.get_mut(&role) {
                 let mut retired = Vec::new();
                 let mut kept = Vec::with_capacity(ids.len());
@@ -530,8 +546,14 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         ScheduleOp::Elementwise { inputs, .. } => inputs.contains(&av),
                         _ => false,
                     });
-                    if hit {
-                        retired.push(mid);
+                    if hit && (all_mmas[&mid].wg_mask & op_wg_mask) != 0 {
+                        let rec = all_mmas.get_mut(&mid).unwrap();
+                        rec.wg_mask &= !op_wg_mask;
+                        if rec.wg_mask == 0 {
+                            retired.push(mid);
+                        } else {
+                            kept.push(mid);
+                        }
                     } else {
                         kept.push(mid);
                     }
@@ -886,6 +908,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                     lhs_tmem: None,
                                     acc_tmem: None,
                                     reg_acc: None,
+                                    wg_mask: 0,
                                 },
                             );
                             active_committed_mmas.insert(ring_mid);
@@ -999,14 +1022,38 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                     }
                 }
                 ScheduleOp::LoopEnd { .. } => {
-                    // Uncommitted deferred MMAs auto-flush at loop exit in `schedule.rs` (whereas
-                    // `TcgenCommit`-bound MMAs stay in `active_committed_mmas` until explicitly awaited).
-                    fanout_mma.remove(&role);
-                    if let Some(ids) = uncommitted_mma.remove(&role) {
-                        for mid in ids {
-                            for &reg in &all_mmas[&mid].smem_reads {
-                                last_read_done.entry(reg).or_default().insert(role, tick);
+                    // Mirror `schedule.rs`: uncommitted WGMMA entries (`reg_acc.is_some()`) always
+                    // flush at `LoopEnd`, and a role's uncommitted TMEM entries flush iff any
+                    // pending TMEM MMA in that role still holds unretired SMEM reads (keeping
+                    // TMEM-only entries whose SMEM rings were already handed off to `empty_barrier`
+                    // pending across `LoopEnd` for post-loop `TcgenCommit` or TMEM ring handoff).
+                    let mma_roles: Vec<RoleId> = uncommitted_mma.keys().copied().collect();
+                    for mr in mma_roles {
+                        let flush_tmem = uncommitted_mma[&mr].iter().any(|mid| {
+                            let rec = &all_mmas[mid];
+                            rec.reg_acc.is_none() && !rec.smem_reads.is_empty()
+                        });
+                        let mut flushed_any = false;
+                        if let Some(ids) = uncommitted_mma.get_mut(&mr) {
+                            let mut kept = Vec::new();
+                            for mid in ids.drain(..) {
+                                if all_mmas[&mid].reg_acc.is_some() || flush_tmem {
+                                    flushed_any = true;
+                                    for &reg in &all_mmas[&mid].smem_reads {
+                                        last_read_done.entry(reg).or_default().insert(mr, tick);
+                                    }
+                                } else {
+                                    kept.push(mid);
+                                }
                             }
+                            if kept.is_empty() {
+                                uncommitted_mma.remove(&mr);
+                            } else {
+                                *ids = kept;
+                            }
+                        }
+                        if flushed_any {
+                            fanout_mma.remove(&mr);
                         }
                     }
                 }
@@ -1086,6 +1133,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         lhs_tmem: access_plan.tmem_lhs_bindings.get(&op_idx).copied(),
                         acc_tmem: access_plan.tmem_bindings.get(&op_idx).copied(),
                         reg_acc,
+                        wg_mask: if reg_acc.is_some() { op_wg_mask } else { 0 },
                     },
                 );
                 for &r in &reads {

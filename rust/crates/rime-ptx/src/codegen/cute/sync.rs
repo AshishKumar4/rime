@@ -172,19 +172,23 @@ pub fn emit_cluster_peer_mbar_arrive_reg_relaxed(
     emit_cluster_peer_mbar_arrive_raw(body, local_bar_u32, peer_rank_u32, peer_u64_tmp, true);
 }
 
-/// PTX 8.6+ directional restricted cluster release + `.relaxed.cluster` arrival onto cluster
-/// rank 0's `local_bar_u32` (avoids full `MEMBAR.ALL.GPU` flush on Blackwell clusters).
+/// PTX 8.6+ directional restricted cluster release + `.relaxed.cluster` arrival fanning out across
+/// every CTA rank `0..cluster_ctas` (`local_bar_u32`), avoiding full `MEMBAR.ALL.GPU` flushes on
+/// Blackwell clusters while crediting every waiting peer rank.
 pub fn emit_mbar_arrive_cluster_restricted(
     body: &mut Vec<String>,
     local_bar_u32: &str,
     peer_u64_tmp: &str,
+    cluster_ctas: u32,
 ) {
-    body.extend([
-        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;".into(),
-        format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"),
-        format!("mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, 0;"),
-        format!("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"),
-    ]);
+    body.push("fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;".into());
+    for dst_rank in 0..cluster_ctas.max(1) {
+        body.extend([
+            format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"),
+            format!("mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, {dst_rank};"),
+            format!("mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"),
+        ]);
+    }
 }
 
 /// Emits a parity spin-wait loop on a CTA-local mbarrier (`shared::cta`) with `cta` or `cluster`

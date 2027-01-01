@@ -1096,7 +1096,7 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.semantics.column_scale, proof := `Rime.Ptx.Semantics.column_scale_refines
     domain := "every TMEM scale base (lane < 128, col < 512), row < 128 and column < 512: exact (lane, col) coordinates and NV.Async.Tcgen05.sfbByte" },
   { entry := `rime_ptx.codegen.semantics.operand_address, proof := `Rime.Ptx.Semantics.operand_address_refines
-    domain := "every standard descriptor (abs_lbo=false, atom32b=false, start/leading/stride < 2^20), 1/2/4-byte InType, swizzle, orientation and coordinates row, k < 1024: NV.Async.Wgmma.Desc.addrOf" },
+    domain := "every standard descriptor (abs_lbo=false, start/leading/stride < 2^20) with atom32b=false in K/MN-major or atom32b=true (B128_ATOM32B) in MN-major, 1/2/4-byte InType, swizzle, and coordinates row, k < 1024: NV.Async.Wgmma.Desc.addrOf" },
   { entry := `rime_ptx.codegen.semantics.has_ended, proof := `Rime.Ptx.Semantics.has_ended_refines
     domain := "every phase count and 1-bit parity: NV.PTX.MBarrier.parityDone" },
   { entry := `rime_ptx.codegen.semantics.arrive, proof := `Rime.Ptx.Semantics.arrive_refines
@@ -1408,6 +1408,9 @@ def guarantees : List Guarantee := [
     proof := `Rime.Schedule.verify_protocol_trace_sound
     domain := "every RingLtsConfig and ProtocolAction trace: panic-free; Ok ends in a reachable terminal state"
     runs := [`rime_schedule.protocol.is_terminal] },
+  { entry := `rime_schedule.ir.KernelSchedule.is_ring_only_smem_view,
+    proof := `Rime.Schedule.is_ring_only_smem_view_spec
+    domain := "every KernelSchedule and view_id: panic-free exact characterization returning true iff view_id is written by at least one ring-backed AsyncCopy and never written directly by any op" },
   { entry := `rime_schedule.verify.verify_schedule,
     proof := `Rime.Schedule.verify_schedule_sound
     domain := "every KernelSchedule and TargetCapabilities: Ok report certifies valid geometry, SMEM & peak TMEM bounds, positive outputs, gradient remat barrier, ValidBarriers, ValidRings, exact per-slot arrival/tx/phase/wait-before-consume BarrierTraceOk & BarrierSlotBounds, and ExitBarrierClean (balanced scopes, zero pending arrivals/tx, zero unreleased slots, zero leaked TMEM)"

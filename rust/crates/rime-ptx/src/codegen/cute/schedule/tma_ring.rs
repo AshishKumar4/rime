@@ -1477,6 +1477,7 @@ pub(super) struct TmemTmaStoreSpec<'a> {
     pub tile_map: Option<&'a ViewTileMap>,
     pub active_loop_trips: &'a [u64],
     pub drain_mode: DrainMode,
+    pub allow_overlap_waves: bool,
 }
 
 /// Emits chunked `TMEM -> SMEM -> GMEM` hardware TMA store (`Store` or `ReduceAdd`).
@@ -1500,6 +1501,7 @@ pub(super) fn emit_tmem_tma_store(
         tile_map,
         active_loop_trips,
         drain_mode,
+        allow_overlap_waves,
     } = spec;
     if !slice.gaps.is_empty() {
         return Err(ScheduleLowerError::UnsupportedFeature(
@@ -1655,7 +1657,8 @@ pub(super) fn emit_tmem_tma_store(
     };
     let dual_4warp = row_passes == 2 && buf_cnt >= 3;
     let total_issues = (atoms.len() as u32) * row_passes;
-    let overlap_waves = active_loop_trips.len() == 1
+    let overlap_waves = allow_overlap_waves
+        && active_loop_trips.len() == 1
         && ((dual_4warp && buf_cnt >= 3) || (!dual_4warp && buf_cnt >= 2));
     let dynamic_slot_wrap = overlap_waves && !total_issues.is_multiple_of(buf_cnt);
 
@@ -1829,15 +1832,17 @@ pub(super) struct WgmmaRegTmaStoreSpec<'a> {
     pub tile_map: Option<&'a ViewTileMap>,
     pub active_loop_trips: &'a [u64],
     pub drain_mode: DrainMode,
+    pub allow_overlap_waves: bool,
 }
 
 /// Emits Hopper WGMMA (`64 × N`) `stmatrix` / swizzled `st.shared.v2.f32` + TMA store.
+/// Returns `true` iff persistent wave-overlap left in-flight TMA stores needing a loop-exit drain.
 pub(super) fn emit_wgmma_reg_tma_store(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
     op_idx: usize,
     spec: WgmmaRegTmaStoreSpec<'_>,
-) -> Result<(), ScheduleLowerError> {
+) -> Result<bool, ScheduleLowerError> {
     let WgmmaRegTmaStoreSpec {
         wg_bar_ids,
         atom_n,
@@ -1851,6 +1856,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
         tile_map,
         active_loop_trips,
         drain_mode,
+        allow_overlap_waves,
     } = spec;
     if !matches!(role_ctx.span.threads, 128 | 256) || !role_ctx.span.start.is_multiple_of(128) {
         return Err(ScheduleLowerError::UnsupportedFeature(
@@ -1956,7 +1962,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
     }
 
     let ep_groups = vp.atom_elems / 8;
-    let overlap_waves = active_loop_trips.len() == 1 && buf_cnt >= 2;
+    let overlap_waves = allow_overlap_waves && active_loop_trips.len() == 1 && buf_cnt >= 2;
     let dynamic_slot_wrap = overlap_waves && !vp.num_atoms.is_multiple_of(buf_cnt);
     for ai in 0..vp.num_atoms {
         if ai >= buf_cnt || overlap_waves {
@@ -2090,7 +2096,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
             b.push("cp.async.bulk.wait_group 0;".into());
         });
     }
-    Ok(())
+    Ok(overlap_waves)
 }
 
 /// Emits final `cp.async.bulk.wait_group 0;` once after an enclosing persistent loop exits so

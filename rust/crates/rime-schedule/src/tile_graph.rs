@@ -1056,6 +1056,7 @@ pub fn verify_work_partition(partition: &WorkPartition) -> Result<(), String> {
         let mut epilogue_owners = 0u32;
         let expected_c = slices.len() as u32;
         let mut seen_slots = BTreeSet::new();
+        let mut tile_split_id: Option<u32> = None;
         for &s in slices.iter() {
             if s.k_start != cursor {
                 return Err(format!(
@@ -1077,13 +1078,30 @@ pub fn verify_work_partition(partition: &WorkPartition) -> Result<(), String> {
                 epilogue_owners += 1;
             }
             if expected_c > 1 {
-                if s.split_tile_id == u32::MAX {
-                    return Err(format!("split tile {idx} missing split_tile_id"));
+                if s.split_tile_id == u32::MAX || s.split_tile_id >= partition.split_tile_count {
+                    return Err(format!(
+                        "split tile {idx} invalid split_tile_id {} (split_tile_count={})",
+                        s.split_tile_id, partition.split_tile_count
+                    ));
                 }
-                seen_split_ids.insert(s.split_tile_id);
+                match tile_split_id {
+                    None => tile_split_id = Some(s.split_tile_id),
+                    Some(prev) if prev != s.split_tile_id => {
+                        return Err(format!(
+                            "split tile {idx} mismatched contributor split_tile_id {} != {prev}",
+                            s.split_tile_id
+                        ));
+                    }
+                    Some(_) => {}
+                }
             } else if s.split_tile_id != u32::MAX {
                 return Err(format!("unsplit tile {idx} allocated scratch split_tile_id"));
             }
+        }
+        if let Some(id) = tile_split_id
+            && !seen_split_ids.insert(id)
+        {
+            return Err(format!("duplicate split_tile_id {id} assigned to multiple split tiles"));
         }
         if cursor != partition.k_steps {
             return Err(format!("tile {idx} ended at {cursor} != k_steps {}", partition.k_steps));
@@ -1139,13 +1157,12 @@ pub fn persistent_work_candidates(
         }
     }
     if total_tiles < resident_workers {
-        let max_splits = (resident_workers / total_tiles)
-            .min(k_steps / min_k)
-            .min(16);
+        let max_splits = (resident_workers / total_tiles).min(k_steps / min_k);
         let mut s = 2u32;
         while s <= max_splits {
             out.push(WorkPartitionMode::EqualSplitK { splits: s });
-            s *= 2;
+            let Some(next) = s.checked_mul(2) else { break };
+            s = next;
         }
     }
     out
@@ -3316,14 +3333,30 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
             }
-            TileOpAttachment::LoopReuseWait { before_view, .. } => {
-                if !matches!(op, ScheduleOp::BarrierWait { .. })
+            TileOpAttachment::LoopReuseWait { loop_depth, before_view } => {
+                if !matches!(op, ScheduleOp::BarrierWait { slot: 0, .. })
                     || !sched.views.iter().any(|v| v.id == *before_view)
                 {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
                         detail: format!(
-                            "LoopReuseWait requires ScheduleOp::BarrierWait and valid before_view {before_view}"
+                            "LoopReuseWait requires ScheduleOp::BarrierWait with slot == 0 and valid before_view {before_view}"
+                        ),
+                    });
+                }
+                let mut depth = 0usize;
+                for prev in &sched.ops[..*op_idx] {
+                    match prev {
+                        ScheduleOp::LoopStart { .. } => depth += 1,
+                        ScheduleOp::LoopEnd { .. } => depth = depth.saturating_sub(1),
+                        _ => {}
+                    }
+                }
+                if usize::from(*loop_depth) >= depth {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "LoopReuseWait loop_depth {loop_depth} exceeds enclosing loop depth {depth}"
                         ),
                     });
                 }
@@ -8484,5 +8517,261 @@ mod tests {
         let sk = derive_work_partition(1, 16, 96, 74, WorkPartitionMode::EqualSplitK { splits: 4 }).unwrap();
         assert_eq!(sk.split_tile_count, 16);
         assert_eq!(sk.longest_worker_steps, 24);
+
+        // Uncapped EqualSplitK: high-SM / deep-K skinny shapes are bounded purely by hardware
+        // workers and k_steps/min_k, never by a static cap of 16.
+        let deep_skinny = persistent_work_candidates(1, 2, 128, 128, 2);
+        assert!(deep_skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 32 }));
+        assert!(deep_skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 64 }));
+
+        // `verify_work_partition` must enforce a bijection from split tiles to `0..split_tile_count`
+        // with identical `split_tile_id` across every contributor of each tile.
+        let mut swapped = sk.clone();
+        let mut c0 = None;
+        let mut c1 = None;
+        for (wi, w) in swapped.workers.iter().enumerate() {
+            for (si, s) in w.iter().enumerate() {
+                if s.group == 0 && s.logical_tile == 0 && c0.is_none() {
+                    c0 = Some((wi, si));
+                } else if s.group == 0 && s.logical_tile == 1 && c1.is_none() {
+                    c1 = Some((wi, si));
+                }
+            }
+        }
+        let ((w0, s0), (w1, s1)) = (c0.unwrap(), c1.unwrap());
+        let id0 = swapped.workers[w0][s0].split_tile_id;
+        let id1 = swapped.workers[w1][s1].split_tile_id;
+        swapped.workers[w0][s0].split_tile_id = id1;
+        swapped.workers[w1][s1].split_tile_id = id0;
+        assert!(
+            verify_work_partition(&swapped).is_err(),
+            "swapping split_tile_id on one contributor across two split tiles must be rejected"
+        );
+
+        let mut oob = sk.clone();
+        for w in &mut oob.workers {
+            for s in w {
+                if s.group == 0 && s.logical_tile == 0 {
+                    s.split_tile_id = oob.split_tile_count;
+                }
+            }
+        }
+        assert!(
+            verify_work_partition(&oob).is_err(),
+            "out-of-range split_tile_id >= split_tile_count must be rejected"
+        );
+    }
+
+    #[test]
+    fn physical_layout_sub_wg_retirement_loop_end_tmem_and_reuse_wait_validation() {
+        use crate::ir::{RingSpec, validate_schedule_op_contracts_with_attachments_and_layout};
+        use crate::physical_layout::{
+            PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember,
+            TmemColumnLayout, TmemSlicePlacement,
+        };
+        let check_phys = |p: &TiledProgram| {
+            validate_schedule_op_contracts_with_attachments_and_layout(
+                &p.schedule,
+                &p.op_attachments,
+                p.physical_layout.as_ref(),
+                None,
+            )
+        };
+
+        // 1. SubWg WGMMA retirement: WG0 reading its own reg_acc must NOT retire WG1's deferred
+        //    WGMMA on an overlapping SMEM slab.
+        let mk_swg_prog = |include_wg1_drain: bool| {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![64, 64], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![64, 64], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![64, 64], &["m", "n"], MemorySpace::Reg, false),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![64, 64], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::F32, vec![64, 64], &["m", "n"], MemorySpace::Gmem, true),
+            ];
+            let mut ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Smem, role: 0 },
+                ScheduleOp::GenericStore { dst: 1, space: MemorySpace::Smem, role: 0 },
+                ScheduleOp::Product { lhs: 0, rhs: 1, acc: 2, m: 64, n: 64, k: 64, cta_group: 1, role: 0 },
+                ScheduleOp::Product { lhs: 0, rhs: 1, acc: 2, m: 64, n: 64, k: 64, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 2, dst: 4, ring: None, slot: 0, bytes: 16384, role: 0, multicast_mask: 0 },
+            ];
+            let mut atts = BTreeMap::from([
+                (3, TileOpAttachment::SubWg {
+                    wg: 0,
+                    inner: Some(Box::new(TileOpAttachment::ProductAccum {
+                        transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true,
+                    })),
+                }),
+                (4, TileOpAttachment::SubWg {
+                    wg: 1,
+                    inner: Some(Box::new(TileOpAttachment::ProductAccum {
+                        transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true,
+                    })),
+                }),
+                (5, TileOpAttachment::SubWg { wg: 0, inner: None }),
+            ]);
+            if include_wg1_drain {
+                let d_idx = ops.len();
+                ops.push(ScheduleOp::AsyncCopy { src: 2, dst: 4, ring: None, slot: 0, bytes: 16384, role: 0, multicast_mask: 0 });
+                atts.insert(d_idx, TileOpAttachment::SubWg { wg: 1, inner: None });
+            }
+            ops.push(ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+            ops.push(ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
+            // Cross-role overwrite of overlapping view 3 (aliases view 0) tests whether WG1's MMA retired!
+            ops.push(ScheduleOp::GenericStore { dst: 3, space: MemorySpace::Smem, role: 1 });
+            let mut sched = KernelSchedule::uniform_single_role(
+                "swg_retire", KernelFamily::Gemm, LaunchVariant::Main, [1, 1, 1], 288, views, ops,
+            );
+            sched.roles = vec![
+                RoleSpec { id: 0, kind: RoleKind::Consumer, threads: 256, reg_target: None },
+                RoleSpec { id: 1, kind: RoleKind::Producer, threads: 32, reg_target: None },
+            ];
+            sched.barriers = vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }];
+            let layout = PhysicalSmemLayout {
+                slabs: vec![SmemOverlaySlab {
+                    name: "s0".into(),
+                    align_bytes: 128,
+                    members: vec![
+                        SmemSlabMember { region: SmemRegion::View(0), byte_offset: 0, extent: 8192 },
+                        SmemSlabMember { region: SmemRegion::View(3), byte_offset: 0, extent: 8192 },
+                    ],
+                }],
+                compact_tail_packing: false,
+            };
+            TiledProgram {
+                schedule: sched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: Vec::new(),
+                op_attachments: atts,
+                physical_layout: Some(layout),
+            }
+        };
+        let swg_bad = mk_swg_prog(false);
+        assert!(
+            check_phys(&swg_bad).is_err(),
+            "WG0 drain must NOT retire WG1's uncommitted deferred WGMMA"
+        );
+        let swg_good = mk_swg_prog(true);
+        check_phys(&swg_good)
+            .expect("once both WG0 and WG1 drain their reg_acc, overlapping slab write succeeds");
+
+        // 2. Blackwell LoopEnd TMEM retention: after SMEM ring empty_barrier handoff, LoopEnd
+        //    must retain uncommitted TMEM MMA so post-loop TcgenCommit succeeds AND omitting
+        //    TcgenCommit is still caught as a TMEM race.
+        let mk_loop_tmem = |with_post_commit: bool| {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![64, 64], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![64, 64], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Tmem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Gmem, true),
+            ];
+            let mut ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 2, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, for_producer: true, phase: 0, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 2, ring: Some(0), slot: 0, bytes: 16384, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 3, ring: Some(0), slot: 0, bytes: 8192, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 24576, masked_drain: false },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, for_producer: false, phase: 0, role: 1 },
+                ScheduleOp::Product { lhs: 2, rhs: 3, acc: 4, m: 128, n: 64, k: 64, cta_group: 1, role: 1 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::LoopEnd { role: 1 },
+            ];
+            let tmem_sl = TmemSlicePlacement {
+                alloc_id: 0, physical_base: 0, logical_columns: 64, layout: TmemColumnLayout::Contiguous,
+            };
+            let mut atts = BTreeMap::from([
+                (12, TileOpAttachment::TmemSliceSpec {
+                    src: None, dst: Some(tmem_sl), product_flags: Some((false, false, true, true)),
+                }),
+            ]);
+            if with_post_commit {
+                let c_idx = ops.len();
+                ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+                ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
+                atts.insert(c_idx, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
+            }
+            let d_idx = ops.len();
+            ops.push(ScheduleOp::AsyncCopy { src: 4, dst: 5, ring: None, slot: 0, bytes: 32768, role: 0, multicast_mask: 0 });
+            ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 });
+            atts.insert(d_idx, TileOpAttachment::TmemSliceSpec { src: Some(tmem_sl), dst: None, product_flags: None });
+            let mut sched = KernelSchedule::uniform_single_role(
+                "loop_end_tmem_ret", KernelFamily::Gemm, LaunchVariant::Main, [1, 1, 1], 160, views, ops,
+            );
+            sched.roles = vec![
+                RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: None },
+                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 32, reg_target: None },
+            ];
+            sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            sched.rings = vec![RingSpec {
+                id: 0, stages: 1, bytes_per_stage: 24576, space: MemorySpace::Smem,
+                full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 1,
+            }];
+            TiledProgram {
+                schedule: sched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: Vec::new(),
+                op_attachments: atts,
+                physical_layout: None,
+            }
+        };
+        let lt_good = mk_loop_tmem(true);
+        check_phys(&lt_good)
+            .expect("post-LoopEnd TcgenCommit after empty_barrier ring handoff must be accepted");
+        let lt_bad = mk_loop_tmem(false);
+        assert!(
+            check_phys(&lt_bad).is_err(),
+            "omitting post-LoopEnd TcgenCommit before cross-role TMEM drain must be rejected"
+        );
+
+        // 3. LoopReuseWait must reject non-zero slot and out-of-range loop_depth.
+        let rw_views = vec![
+            TensorView::row_major(0, ScalarDType::F32, vec![32], &["i"], MemorySpace::Smem, false),
+            TensorView::row_major(1, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, true),
+        ];
+        let mut rw_sched = KernelSchedule::uniform_single_role(
+            "bad_reuse_wait", KernelFamily::Reduction, LaunchVariant::Main, [1, 1, 1], 32, rw_views,
+            vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::GenericStore { dst: 0, space: MemorySpace::Smem, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 1, phase: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 128, role: 0, multicast_mask: 0 },
+            ],
+        );
+        rw_sched.barriers = vec![BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false }];
+        let bad_slot = TiledProgram {
+            schedule: rw_sched.clone(),
+            grid_remap: GridRemap::Identity,
+            tile_maps: Vec::new(),
+            op_attachments: BTreeMap::from([(4, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 0 })]),
+            physical_layout: None,
+        };
+        assert!(validate_tiled_program(&bad_slot).is_err(), "LoopReuseWait with slot != 0 must be rejected");
+        if let ScheduleOp::BarrierArrive { slot, .. } = &mut rw_sched.ops[3] { *slot = 0; }
+        if let ScheduleOp::BarrierWait { slot, .. } = &mut rw_sched.ops[4] { *slot = 0; }
+        let bad_depth = TiledProgram {
+            schedule: rw_sched,
+            grid_remap: GridRemap::Identity,
+            tile_maps: Vec::new(),
+            op_attachments: BTreeMap::from([(4, TileOpAttachment::LoopReuseWait { loop_depth: 1, before_view: 0 })]),
+            physical_layout: None,
+        };
+        assert!(validate_tiled_program(&bad_depth).is_err(), "LoopReuseWait with loop_depth >= enclosing must be rejected");
     }
 }

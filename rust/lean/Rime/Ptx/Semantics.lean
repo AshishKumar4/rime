@@ -2216,10 +2216,59 @@ private theorem swizzle_apply_ge_mul128 (mode : rime_ptx.rime_cute.swizzle.Swizz
   have : m ≤ x / 128 := (Nat.le_div_iff_mul_le (by decide)).mpr (by omega)
   omega
 
+private theorem swizzle_b128_atom32b_apply_u32 (x : Std.U32) :
+    rime_ptx.rime_cute.swizzle.Swizzle.apply rime_ptx.rime_cute.swizzle.Swizzle.B128_ATOM32B x ⦃ y =>
+      y.val = NV.Async.Swizzle.b128Atom32.apply x.val ⦄ := by
+  have hx32 : x.val < 2 ^ 32 := by scalar_tac
+  have hx64 : (UScalar.cast .U64 x).val = x.val := by
+    rw [UScalar.cast_val_eq]; exact Nat.mod_eq_of_lt (by simp only [UScalarTy.numBits]; omega)
+  unfold rime_ptx.rime_cute.swizzle.Swizzle.apply rime_ptx.rime_cute.swizzle.Swizzle.apply_u64
+    rime_ptx.rime_cute.swizzle.Swizzle.B128_ATOM32B
+  simp only [NV.Async.Swizzle.apply, bind_ok, lift, show (2#u8 = 0#u8) ↔ False by decide, ↓reduceIte]
+  step as ⟨i, hi⟩; step as ⟨mask, hmask⟩; step as ⟨i1, hi1⟩; step as ⟨i2, hi2⟩; step as ⟨i3, hi3⟩
+  rw [UScalar.cast_val_eq, UScalar.val_xor, hx64]
+  have hhi : ((i2 &&& mask).val) = (x.val >>> 7) &&& 3 := by
+    rw [UScalar.val_and, hi2, hx64, hmask, hi, hi1]; simp [U64.size, U64.numBits, UScalarTy.numBits]
+  have h3 : i3.val = ((x.val >>> 7) &&& 3) <<< 5 := by
+    rw [hi3, hhi]; apply Nat.mod_eq_of_lt
+    have : (x.val >>> 7) &&& 3 ≤ 3 := Nat.and_le_right
+    rw [Nat.shiftLeft_eq]; simp only [U64.size, U64.numBits, UScalarTy.numBits]; omega
+  rw [h3]; apply Nat.mod_eq_of_lt
+  have h1 : (((x.val >>> 7) &&& 3) <<< 5) < 2 ^ 32 := by
+    rw [Nat.shiftLeft_eq]; have : (x.val >>> 7) &&& 3 ≤ 3 := Nat.and_le_right; omega
+  simpa [UScalarTy.numBits] using Nat.xor_lt_two_pow hx32 h1
+
+private theorem swizzle_b128_atom32b_ge_mul128 (x m : ℕ) (hm : 128 * m ≤ x) :
+    128 * m ≤ NV.Async.Swizzle.b128Atom32.apply x := by
+  have hdiv : (NV.Async.Swizzle.b128Atom32.apply x) / 128 = x / 128 := by
+    simp only [NV.Async.Swizzle.apply]
+    apply Nat.eq_of_testBit_eq
+    intro i
+    rw [show (128 : Nat) = 2 ^ 7 from rfl, Nat.testBit_div_two_pow, Nat.testBit_div_two_pow]
+    show (x ^^^ (((x >>> 7) &&& 3) <<< 5)).testBit (i + 7) = x.testBit (i + 7)
+    rw [Nat.testBit_xor, Nat.testBit_shiftLeft]
+    have hge5 : 5 ≤ i + 7 := by omega
+    simp only [hge5, decide_true, Bool.true_and, Nat.testBit_and]
+    have hzero : Nat.testBit 3 (i + 7 - 5) = false := by
+      apply Nat.testBit_lt_two_pow
+      have : 2 ^ 2 ≤ 2 ^ (i + 7 - 5) := Nat.pow_le_pow_right (by norm_num) (by omega)
+      omega
+    rw [hzero, Bool.and_false, Bool.xor_false]
+  have := Nat.div_mul_le_self (NV.Async.Swizzle.b128Atom32.apply x) 128
+  rw [hdiv] at this
+  have : m ≤ x / 128 := (Nat.le_div_iff_mul_le (by decide)).mpr (by omega)
+  omega
+
+private theorem swizzle_mode_span_ok (sw : rime_ptx.rime_cute.swizzle.SwizzleMode) :
+    rime_ptx.rime_cute.swizzle.SwizzleMode.span sw ⦃ _ => True ⦄ := by
+  cases sw <;> simp [rime_ptx.rime_cute.swizzle.SwizzleMode.span,
+    rime_ptx.rime_cute.swizzle.SwizzleMode.bytes, WP.spec_ok]
+
 /-- Rime's `Matrix` as nvgpu-lean's `NV.Async.Wgmma.Desc`. -/
 def nvMatrix (m : codegen.semantics.Matrix) : NV.Async.Wgmma.Desc :=
   { start := m.start.val, lbo := m.leading.val, sbo := m.stride.val,
-    baseOffset := m.first_line.val, swizzle := nvSwizzlePtx m.swizzle }
+    baseOffset := m.first_line.val,
+    swizzle := if m.atom32b then .b128Atom32 else nvSwizzlePtx m.swizzle }
 
 private theorem operand_address_tail (sw : rime_ptx.rime_cute.swizzle.SwizzleMode)
     (start first_line before at_ : Std.U32)
@@ -2243,6 +2292,33 @@ private theorem operand_address_tail (sw : rime_ptx.rime_cute.swizzle.SwizzleMod
   apply WP.spec_mono (UScalar.sub_spec (x := i5) (y := before) hge)
   intro r hr
   simp only [hr.1, hi5, hi4, hi3, hbef]
+
+private theorem operand_address_b128_atom32b_tail
+    (start first_line before at_ : Std.U32)
+    (hbef : before.val = 128 * ((8 - first_line.val % 8) % 8))
+    (hfit : start.val + at_.val + 896 < 2 ^ 32) :
+    (do
+      let i13 ← start + at_
+      let i14 ← i13 + before
+      let i15 ← rime_ptx.rime_cute.swizzle.Swizzle.apply rime_ptx.rime_cute.swizzle.Swizzle.B128_ATOM32B i14
+      i15 - before) ⦃ r =>
+      let shift := 128 * ((8 - first_line.val % 8) % 8)
+      r.val = NV.Async.Swizzle.b128Atom32.apply (start.val + at_.val + shift) - shift ⦄ := by
+  have hbef_le : before.val ≤ 896 := by rw [hbef]; omega
+  have hmax : UScalar.max .U32 = 2 ^ 32 - 1 := by simp [U32.max, U32.numBits]
+  apply WP.spec_bind (UScalar.add_spec (x := start) (y := at_) (by rw [hmax]; omega))
+  intro i13 hi13
+  apply WP.spec_bind (UScalar.add_spec (x := i13) (y := before) (by rw [hmax, hi13]; omega))
+  intro i14 hi14
+  apply WP.spec_bind (swizzle_b128_atom32b_apply_u32 i14)
+  intro i15 hi15
+  have hge : before.val ≤ i15.val := by
+    rw [hi15, hbef]
+    exact swizzle_b128_atom32b_ge_mul128 i14.val _ (by omega)
+  apply WP.spec_mono (UScalar.sub_spec (x := i15) (y := before) hge)
+  intro r hr
+  dsimp only
+  rw [hr.1, hi15, hi14, hi13, hbef]
 
 private theorem u32_two_dim_spec (a d1 m1 s1 b d2 m2 s2 : Std.U32)
     (ha : a.val < 1024) (hb : b.val < 1024) (hd1 : 0 < d1.val) (hd2 : 0 < d2.val)
@@ -2293,11 +2369,12 @@ private theorem u32_k_swizzled_spec (a m1 s1 b m2 : Std.U32)
   apply WP.spec_mono (UScalar.add_spec (x := i4) (y := i5) (by rw [hi4, hi1, hi3, hi5]; omega))
   intro r hr; rw [hr, hi4, hi1, hi3, hi5, hi, hi2, h8]
 
-/-- `operand_address` (standard descriptor mode, `abs_lbo = false`, `atom32b = false`) is nvgpu-lean's
+/-- `operand_address` (standard descriptor mode `abs_lbo = false`, covering both `atom32b = false`
+in K/MN-major and `atom32b = true` in MN-major `B128_ATOM32B`) is nvgpu-lean's
 `NV.Async.Wgmma.Desc.addrOf` for every 1-, 2- or 4-byte `wgmma`/`tcgen05` element type and every swizzle mode. -/
 theorem operand_address_refines (of : codegen.semantics.Matrix) (t : NV.Async.Wgmma.InType)
     (bytes : Std.U32) (by_row : Bool) (row k : Std.U32)
-    (habs : of.abs_lbo = false) (hatom : of.atom32b = false)
+    (habs : of.abs_lbo = false) (hatom : of.atom32b = true → by_row = false)
     (hbits : t.bits = 8 ∨ t.bits = 16 ∨ t.bits = 32)
     (hbytes : bytes.val = t.bits / 8)
     (hstart : of.start.val < 2 ^ 20) (hlead : of.leading.val < 2 ^ 20) (hstride : of.stride.val < 2 ^ 20)
@@ -2308,8 +2385,8 @@ theorem operand_address_refines (of : codegen.semantics.Matrix) (t : NV.Async.Wg
   have hbytes_pos : 0 < bytes.val := by rcases hesz with h | h | h <;> omega
   have hbytes_le : bytes.val ≤ 4 := by rcases hesz with h | h | h <;> omega
   rcases of with ⟨start, leading, stride, first_line, swizzle, abs_lbo, atom32b⟩
-  subst habs; subst hatom
-  dsimp only at hstart hlead hstride
+  subst habs
+  dsimp only at hstart hlead hstride hatom
   have h_rs : row.val * stride.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hrow hstride
   have h_rl : row.val * leading.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hrow hlead
   have h_ks : k.val * stride.val < 2 ^ 30 := by simpa [show (1024 : Nat) * 2 ^ 20 = 2 ^ 30 by decide] using Nat.mul_lt_mul'' hk hstride
@@ -2319,6 +2396,41 @@ theorem operand_address_refines (of : codegen.semantics.Matrix) (t : NV.Async.Wg
   have h_k8l : k.val / 8 * leading.val ≤ k.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
   have h_kb : k.val * bytes.val < 4096 := by rcases hesz with h | h | h <;> (rw [h]; omega)
   have h_rb : row.val * bytes.val < 4096 := by rcases hesz with h | h | h <;> (rw [h]; omega)
+  cases atom32b
+  case true =>
+    have hbr : by_row = false := hatom rfl
+    subst hbr
+    unfold codegen.semantics.operand_address NV.Async.Wgmma.Desc.addrOf nvMatrix
+    dsimp only
+    apply WP.spec_bind (swizzle_mode_span_ok swizzle); intro _ _
+    apply WP.spec_bind (U32.div_spec (x := 16#u32) (y := bytes) (by omega)); intro _ _
+    step as ⟨i_fl, hi_fl⟩
+    step as ⟨i_fl1, hi_fl1⟩
+    step as ⟨i_fl2, hi_fl2⟩
+    step as ⟨before, hbefore⟩
+    have hbef : before.val = 128 * ((8 - first_line.val % 8) % 8) := by omega
+    have hbef_le : before.val ≤ 896 := by rw [hbef]; omega
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    apply WP.spec_bind (U32.div_spec (x := 128#u32) (y := bytes) (by omega)); intro inl hinl
+    have hinlv : inl.val = 128 / bytes.val := hinl
+    have hinl_pos : 0 < inl.val := by rw [hinlv]; rcases hesz with h | h | h <;> rw [h] <;> decide
+    apply WP.spec_bind (u32_two_dim_spec row inl bytes leading k 4#u32 128#u32 stride hrow hk hinl_pos (by decide) (by omega) (by decide) hlead hstride)
+    intro at_ hat
+    change at_.val = row.val % inl.val * bytes.val + row.val / inl.val * leading.val + k.val % 4 * 128 + k.val / 4 * stride.val at hat
+    have h_mod : row.val % inl.val * bytes.val ≤ row.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
+    have h_div : row.val / inl.val * leading.val ≤ row.val * leading.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+    have h_k4s : k.val / 4 * stride.val ≤ k.val * stride.val := Nat.mul_le_mul_right _ (Nat.div_le_self _ _)
+    apply WP.spec_mono (operand_address_b128_atom32b_tail start first_line before at_ hbef (by omega))
+    intro r hr
+    rw [hr]
+    rw [show NV.Async.Swizzle.b128Atom32.span = 128 from rfl,
+      show (128 == 0) = false from rfl,
+      show (NV.Async.Swizzle.b128Atom32 == NV.Async.Swizzle.b128Atom32) = true from rfl,
+      if_neg Bool.false_ne_true, if_pos rfl]
+    congr 1; congr 1
+    rw [← hbytes, hat, hinlv]
+    rcases hesz with h | h | h <;> (rw [h]; norm_num; omega)
+  case false =>
   unfold codegen.semantics.operand_address NV.Async.Wgmma.Desc.addrOf nvMatrix
   dsimp only
   cases swizzle <;>

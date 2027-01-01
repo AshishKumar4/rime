@@ -638,63 +638,177 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
     cases tv.dtype <;> simp only [ir.ScalarDType.bits, lift, bind_ok] <;>
       (cases U64.checked_mul elems _ <;> dsimp only <;> first | simp only [WP.spec_ok] | step as ⟨_, _⟩)
 
-@[step] private theorem is_ring_only_smem_view_spec (schedule : ir.KernelSchedule) (view_id : Std.U32) :
-    ir.KernelSchedule.is_ring_only_smem_view schedule view_id ⦃ _ => True ⦄ := by
+/-- `op` writes `view_id` via a ring-backed `AsyncCopy`. -/
+def OpWritesViewViaRing (op : ir.ScheduleOp) (view_id : Std.U32) : Prop :=
+  match op with
+  | .AsyncCopy _ dst (some _) _ _ _ _ => dst = view_id
+  | _ => False
+
+/-- `op` writes `view_id` directly (not via a ring-backed `AsyncCopy`). -/
+def OpWritesViewDirect (op : ir.ScheduleOp) (view_id : Std.U32) : Prop :=
+  match op with
+  | .AsyncCopy _ dst none _ _ _ _ => dst = view_id
+  | .GenericStore dst _ _ => dst = view_id
+  | .Product _ _ acc _ _ _ _ _ => acc = view_id
+  | .Reduce _ dst _ _ => dst = view_id
+  | .ScanStep state _ output _ => state = view_id ∨ output = view_id
+  | .Elementwise _ output _ _ _ => output = view_id
+  | _ => False
+
+/-- Exact semantic characterization of a ring-only SMEM view: written by at least one
+ring-backed `AsyncCopy`, and never written directly by any op in `schedule.ops`. -/
+def IsRingOnlySmemView (schedule : ir.KernelSchedule) (view_id : Std.U32) : Prop :=
+  (∃ i, i < schedule.ops.length ∧ OpWritesViewViaRing (schedule.ops.val[i]!) view_id) ∧
+  (∀ i, i < schedule.ops.length → ¬ OpWritesViewDirect (schedule.ops.val[i]!) view_id)
+
+private def RingOnlyInv (schedule : ir.KernelSchedule) (view_id : Std.U32)
+    (st : Bool × Std.Usize) : Prop :=
+  st.2.val ≤ schedule.ops.length ∧
+  (st.1 = true ↔ ∃ j, j < st.2.val ∧ OpWritesViewViaRing (schedule.ops.val[j]!) view_id) ∧
+  (∀ j, j < st.2.val → ¬ OpWritesViewDirect (schedule.ops.val[j]!) view_id)
+
+private theorem ring_only_direct_false {schedule : ir.KernelSchedule} {view_id : Std.U32} {k : ℕ}
+    (hk : k < schedule.ops.length) (hd : OpWritesViewDirect (schedule.ops.val[k]!) view_id) :
+    (false = true) ↔ IsRingOnlySmemView schedule view_id :=
+  ⟨fun h => Bool.noConfusion h, fun ⟨_, hno⟩ => absurd hd (hno k hk)⟩
+
+private theorem ring_only_step_keep {schedule : ir.KernelSchedule} {view_id : Std.U32}
+    {rw : Bool} {oi oi1 : Std.Usize} (holt : oi.val < schedule.ops.length)
+    (hoi1 : oi1.val = oi.val + 1)
+    (hrw : rw = true ↔ ∃ j, j < oi.val ∧ OpWritesViewViaRing (schedule.ops.val[j]!) view_id)
+    (hnd : ∀ j, j < oi.val → ¬ OpWritesViewDirect (schedule.ops.val[j]!) view_id)
+    (hnr : ¬ OpWritesViewViaRing (schedule.ops.val[oi.val]!) view_id)
+    (hnd_cur : ¬ OpWritesViewDirect (schedule.ops.val[oi.val]!) view_id) :
+    RingOnlyInv schedule view_id (rw, oi1) ∧
+    schedule.ops.length - oi1.val < schedule.ops.length - oi.val := by
+  unfold RingOnlyInv
+  dsimp only
+  refine ⟨⟨by omega, ?_, ?_⟩, by omega⟩
+  · constructor
+    · intro h
+      obtain ⟨j, hj, hring⟩ := hrw.mp h
+      exact ⟨j, by omega, hring⟩
+    · rintro ⟨j, hj, hring⟩
+      by_cases hjeq : j = oi.val
+      · subst hjeq; exact absurd hring hnr
+      · exact hrw.mpr ⟨j, by omega, hring⟩
+  · intro j hj
+    by_cases hjeq : j = oi.val
+    · subst hjeq; exact hnd_cur
+    · exact hnd j (by omega)
+
+private theorem ring_only_step_set {schedule : ir.KernelSchedule} {view_id : Std.U32}
+    {oi oi1 : Std.Usize} (holt : oi.val < schedule.ops.length)
+    (hoi1 : oi1.val = oi.val + 1)
+    (hnd : ∀ j, j < oi.val → ¬ OpWritesViewDirect (schedule.ops.val[j]!) view_id)
+    (hr_cur : OpWritesViewViaRing (schedule.ops.val[oi.val]!) view_id)
+    (hnd_cur : ¬ OpWritesViewDirect (schedule.ops.val[oi.val]!) view_id) :
+    RingOnlyInv schedule view_id (true, oi1) ∧
+    schedule.ops.length - oi1.val < schedule.ops.length - oi.val := by
+  unfold RingOnlyInv
+  dsimp only
+  refine ⟨⟨by omega, ⟨fun _ => ⟨oi.val, by omega, hr_cur⟩, fun _ => rfl⟩, ?_⟩, by omega⟩
+  intro j hj
+  by_cases hjeq : j = oi.val
+  · subst hjeq; exact hnd_cur
+  · exact hnd j (by omega)
+
+/-- Exact soundness and completeness of `KernelSchedule::is_ring_only_smem_view`:
+panic-free, returning `true` iff `view_id` is written by at least one ring-backed `AsyncCopy`
+and never written directly by any op in `schedule.ops`. -/
+@[step] theorem is_ring_only_smem_view_spec (schedule : ir.KernelSchedule) (view_id : Std.U32) :
+    ir.KernelSchedule.is_ring_only_smem_view schedule view_id ⦃ b =>
+      b = true ↔ IsRingOnlySmemView schedule view_id ⦄ := by
   unfold ir.KernelSchedule.is_ring_only_smem_view ir.KernelSchedule.is_ring_only_smem_view_loop
   apply loop.spec_decr_nat
     (fun (st : Bool × Std.Usize) => schedule.ops.length - st.2.val)
-    (fun st => st.2.val ≤ schedule.ops.length)
-  · rintro ⟨rw, oi⟩ hole
+    (RingOnlyInv schedule view_id)
+  · rintro ⟨rw, oi⟩ ⟨hole, hrw, hnd⟩
     unfold ir.KernelSchedule.is_ring_only_smem_view_loop.body
-    dsimp only at hole ⊢
+    dsimp only at hole hrw hnd ⊢
     split
     · rename_i hlt
       have holt : oi.val < schedule.ops.length := by
         simp only [alloc.vec.Vec.len, alloc.vec.Vec.length] at hlt ⊢; scalar_tac
-      step as ⟨so, _⟩
+      apply WP.spec_bind (vec_index_v schedule.ops oi holt)
+      intro so hso
+      have hbang : schedule.ops.val[oi.val]! = so := by
+        rw [getElem!_pos schedule.ops.val oi.val holt, ← hso]
       cases so with
       | AsyncCopy _ dst ring _ _ _ _ =>
         by_cases hd : dst = view_id
         · simp only [hd, ↓reduceIte]
           cases ring with
-          | none => simp [Option.isSome_none, WP.spec_ok]
+          | none =>
+            simp only [core.option.Option.is_some, Option.isSome_none]
+            rw [if_neg Bool.false_ne_true, WP.spec_ok]
+            exact ring_only_direct_false holt (by rw [hbang]; exact hd)
           | some _ =>
-            simp only [Option.isSome_some, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩; scalar_tac
+            simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte]
+            step as ⟨oi1, hoi1⟩
+            exact ring_only_step_set holt hoi1 hnd (by rw [hbang]; exact hd) (by rw [hbang]; exact id)
         · simp only [hd, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩; scalar_tac
+          step as ⟨oi1, hoi1⟩
+          have hnr : ¬ OpWritesViewViaRing (schedule.ops.val[oi.val]!) view_id := by
+            rw [hbang]; cases ring <;> simp [OpWritesViewViaRing, hd]
+          have hnd_cur : ¬ OpWritesViewDirect (schedule.ops.val[oi.val]!) view_id := by
+            rw [hbang]; cases ring <;> simp [OpWritesViewDirect, hd]
+          exact ring_only_step_keep holt hoi1 hrw hnd hnr hnd_cur
       | ScanStep state _ output _ =>
         by_cases h1 : state = view_id
         · simp only [h1, ↓reduceIte, WP.spec_ok]
+          exact ring_only_direct_false holt (by rw [hbang]; exact Or.inl h1)
         · simp only [h1, ↓reduceIte]
           by_cases h2 : output = view_id
           · simp only [h2, ↓reduceIte, WP.spec_ok]
+            exact ring_only_direct_false holt (by rw [hbang]; exact Or.inr h2)
           · simp only [h2, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩; scalar_tac
+            step as ⟨oi1, hoi1⟩
+            exact ring_only_step_keep holt hoi1 hrw hnd (by rw [hbang]; exact id) (by rw [hbang]; simp [OpWritesViewDirect, h1, h2])
       | GenericStore dst _ _ =>
         by_cases h : dst = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
+          exact ring_only_direct_false holt (by rw [hbang]; exact h)
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩; scalar_tac
+          step as ⟨oi1, hoi1⟩
+          exact ring_only_step_keep holt hoi1 hrw hnd (by rw [hbang]; exact id) (by rw [hbang]; exact h)
       | Product _ _ acc _ _ _ _ _ =>
         by_cases h : acc = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
+          exact ring_only_direct_false holt (by rw [hbang]; exact h)
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩; scalar_tac
+          step as ⟨oi1, hoi1⟩
+          exact ring_only_step_keep holt hoi1 hrw hnd (by rw [hbang]; exact id) (by rw [hbang]; exact h)
       | Reduce _ dst _ _ =>
         by_cases h : dst = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
+          exact ring_only_direct_false holt (by rw [hbang]; exact h)
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩; scalar_tac
+          step as ⟨oi1, hoi1⟩
+          exact ring_only_step_keep holt hoi1 hrw hnd (by rw [hbang]; exact id) (by rw [hbang]; exact h)
       | Elementwise _ output _ _ _ =>
         by_cases h : output = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
+          exact ring_only_direct_false holt (by rw [hbang]; exact h)
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩; scalar_tac
+          step as ⟨oi1, hoi1⟩
+          exact ring_only_step_keep holt hoi1 hrw hnd (by rw [hbang]; exact id) (by rw [hbang]; exact h)
       | _ =>
-        step as ⟨oi1, hoi1⟩; scalar_tac
-    · simp [WP.spec_ok]
-  · exact Nat.zero_le _
+        step as ⟨oi1, hoi1⟩
+        exact ring_only_step_keep holt hoi1 hrw hnd (by rw [hbang]; exact id) (by rw [hbang]; exact id)
+    · rename_i hge
+      have hlen : oi.val = schedule.ops.length := by
+        have h1 : schedule.ops.length ≤ oi.val := by
+          simp only [alloc.vec.Vec.len, alloc.vec.Vec.length] at hge ⊢; scalar_tac
+        omega
+      simp only [WP.spec_ok]
+      rw [hlen] at hrw hnd
+      exact ⟨fun h => ⟨hrw.mp h, hnd⟩, fun ⟨hr, _⟩ => hrw.mpr hr⟩
+  · unfold RingOnlyInv
+    dsimp only
+    have h0 : (0#usize : Std.Usize).val = 0 := rfl
+    rw [h0]
+    exact ⟨Nat.zero_le _, ⟨fun h => Bool.noConfusion h, fun ⟨_, hj, _⟩ => by omega⟩, fun _ hj => by omega⟩
 
 @[step] private theorem checked_total_smem_bytes_spec (schedule : ir.KernelSchedule) :
     ir.KernelSchedule.checked_total_smem_bytes schedule ⦃ _ => True ⦄ := by
