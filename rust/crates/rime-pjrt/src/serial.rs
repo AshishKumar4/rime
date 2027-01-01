@@ -947,7 +947,34 @@ mod probe {
                 let small = each.iter().filter(|b| **b < 1048576.0).count();
                 println!("  {n:6} {:9.3} {med:10.3} {small:5} {k}", moved / 1073741824.0);
             }
-            println!("BIG ZEROS AND COPIES:\n{}", out.lines().take(120).collect::<Vec<_>>().join("\n"));
+            println!("BIG ZEROS AND COPIES:\n{}", out.lines().take(40).collect::<Vec<_>>().join("\n"));
+            // The first WHILE body with a ragged exchange, step by step: what each reads and writes.
+            fn first_ragged<'a>(steps: &'a [Step]) -> Option<&'a [Step]> {
+                for s in steps {
+                    if let Action::Loop { until: Until::Zero(_), steps: body, .. } = &s.action {
+                        if body.iter().any(|b| matches!(&b.action, Action::Exchange(x, _) if format!("{:?}", x.kind).contains("Ragged"))) {
+                            return Some(body);
+                        }
+                    }
+                    if let Action::Loop { steps: body, .. } = &s.action {
+                        if let Some(found) = first_ragged(body) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            if let Some(body) = first_ragged(&c.steps) {
+                println!("RAGGED WHILE BODY ({} steps):", body.len());
+                let show = |ts: &[usize]| ts.iter().map(|t| {
+                    let root = Tensor::root(&c.tensors, *t);
+                    let sh = &c.tensors[*t].shape;
+                    format!("t{root}{}:{:?}{:?}", if root != *t { "v" } else { "" }, sh.element, sh.dims)
+                }).collect::<Vec<_>>().join(" ");
+                for (i, s) in body.iter().enumerate() {
+                    println!("  {i:3} {:40} R[{}] W[{}]", label(s), show(&s.reads), show(&s.writes));
+                }
+            }
             nth += 1;
         }
     }
