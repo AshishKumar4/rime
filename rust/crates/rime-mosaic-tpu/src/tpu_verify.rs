@@ -287,8 +287,8 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::AttentionCopy { .. } => Some("TileOpAttachment::AttentionCopy"),
             TileOpAttachment::LoopReuseWait { .. } => Some("TileOpAttachment::LoopReuseWait"),
             TileOpAttachment::SubWg { .. } => Some("TileOpAttachment::SubWg"),
-            TileOpAttachment::LoopDomain(d) if d.runtime_bounded => {
-                Some("TileOpAttachment::LoopDomain(runtime_bounded)")
+            TileOpAttachment::LoopDomain(d) if d.runtime_bounded || d.ping_pong_wgs => {
+                Some("TileOpAttachment::LoopDomain(runtime_bounded|ping_pong_wgs)")
             }
             TileOpAttachment::Reduce(
                 rime_schedule::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }

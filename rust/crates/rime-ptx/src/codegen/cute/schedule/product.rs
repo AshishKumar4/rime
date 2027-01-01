@@ -316,6 +316,9 @@ pub(super) struct Product {
     pub(super) a_tmem_cols: Option<Vec<u32>>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
+    /// Enclosing loop depth when a non-accumulating TMEM product alternates across 2 ping-pong
+    /// 64-column score/dP turn slots (`tmem_dst + (lp{depth} & 1) * 64`).
+    pub(super) dyn_tmem_turn_depth: Option<u8>,
     /// Enclosing loop depth when hardware TMEM/WGMMA holds the running accumulator natively.
     pub(super) native_accum_depth: Option<usize>,
     /// True when an earlier `Product` in the same loop already initialized/accumulated `acc`, so
@@ -778,6 +781,19 @@ impl Products {
                 } else {
                     (None, false, None, false)
                 };
+            let dyn_tmem_turn_depth = if c.tmem_dst.is_some()
+                && native_accum_depth.is_none()
+                && !always_accum
+                && let Some((depth, ls)) = op_loop_info[c.idx]
+                && matches!(
+                    attachments.get(&ls).and_then(TileOpAttachment::unwrap_sub_wg),
+                    Some(TileOpAttachment::LoopDomain(d)) if d.ping_pong_wgs
+                )
+            {
+                Some(depth as u8)
+            } else {
+                None
+            };
             result.by_op.insert(
                 c.idx,
                 Product {
@@ -793,6 +809,7 @@ impl Products {
                     a_tmem_cols: c.a_tmem_cols,
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
+                    dyn_tmem_turn_depth,
                     native_accum_depth,
                     always_accum,
                     store_accum_depth,
@@ -1810,10 +1827,17 @@ impl Product {
             let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32| {
                 let b_col = column / b_col_div;
                 let d_col = if self.cta_group == 2 && self.m == 64 { column / 2 } else { column };
-                body.push(format!(
-                    "add.u32 %r_tcd, %r_tmem, {};",
-                    self.tmem_dst.map_or(0, |start| start + d_col)
-                ));
+                let base_col = self.tmem_dst.map_or(0, |start| start + d_col);
+                if let Some(depth) = self.dyn_tmem_turn_depth {
+                    body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
+                    body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                    body.push("mad.lo.u32 %r_tcd, %r_tmp, 64, %r_tmem;".into());
+                    if base_col > 0 {
+                        body.push(format!("add.u32 %r_tcd, %r_tcd, {base_col};"));
+                    }
+                } else {
+                    body.push(format!("add.u32 %r_tcd, %r_tmem, {base_col};"));
+                }
                 if self.always_accum {
                     body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
                 } else if let Some(depth) = self.native_accum_depth {
