@@ -17446,6 +17446,8 @@ mod tests {
                     bref[r * bn + c] = s;
                 }
             }
+            use crate::codegen::abi::FormalParamRole;
+            use crate::codegen::tma::{BufferContract, BufferDType};
             let a_tmap = tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2);
             let b_tmap = if b_kn {
                 tma_in_bound(&bkern, 1, 1, bk as u32, bn as u32, 2)
@@ -17499,7 +17501,7 @@ mod tests {
             }
             let bres = run_ptx_grid(
                 &bkern.ptx_text,
-                [cert_launch.grid[0], cert_launch.grid[1]],
+                [cert_launch.grid()[0], cert_launch.grid()[1]],
                 bkern.threads_per_block,
                 bkern.smem_bytes,
                 &bparams,
