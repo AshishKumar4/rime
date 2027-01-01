@@ -280,8 +280,10 @@ pub fn verify_tiled_tpu_program(
         if let Some(op) = match att {
             TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
-            TileOpAttachment::RingCycle { .. } => Some("TileOpAttachment::RingCycle"),
             TileOpAttachment::TmaTransfer { .. } => Some("TileOpAttachment::TmaTransfer"),
+            TileOpAttachment::TmaBulkWait { .. } => Some("TileOpAttachment::TmaBulkWait"),
+            TileOpAttachment::TcgenCommit { .. } => Some("TileOpAttachment::TcgenCommit"),
+            TileOpAttachment::TmemSliceSpec { .. } => Some("TileOpAttachment::TmemSliceSpec"),
             _ => None,
         } {
             return Err(TpuVerifyError::UnsupportedOp { op });
@@ -358,7 +360,13 @@ pub fn verify_tiled_tpu_program(
                 require_vmem(*output)?;
             }
             ScheduleOp::Elementwise { inputs, output, .. }
-                if !matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::Hook { .. })) =>
+                if !matches!(
+                    prog.op_attachments.get(&op_idx),
+                    Some(
+                        TileOpAttachment::Hook { .. }
+                            | TileOpAttachment::RaggedGroupedGemm { .. }
+                    )
+                ) =>
             {
                 for &inp in inputs {
                     require_vmem(inp)?;
@@ -424,10 +432,15 @@ pub fn verify_tiled_tpu_program(
             });
         }
     }
-    // Validate every attached canonical Hook op's arity, output/side dtypes, and expected shapes.
+    // Validate every attached canonical Hook op (both standalone `TileOpAttachment::Hook` and
+    // `TileOpAttachment::RaggedGroupedGemm` epilogue hooks) through ONE shared contract.
     for (&op_idx, att) in &prog.op_attachments {
-        let TileOpAttachment::Hook { program_canonical } = att else {
-            continue;
+        let (program_canonical, prim_idx, side_start, require_exact_out_dt) = match att {
+            TileOpAttachment::Hook { program_canonical } => (program_canonical.as_str(), 0usize, 1usize, true),
+            TileOpAttachment::RaggedGroupedGemm { epilogue_hook: Some(program_canonical), .. } => {
+                (program_canonical.as_str(), 0usize, 3usize, false)
+            }
+            _ => continue,
         };
         let ScheduleOp::Elementwise { inputs, output, .. } = &sched.ops[op_idx] else {
             continue;
@@ -435,16 +448,17 @@ pub fn verify_tiled_tpu_program(
         let hprog = HookProgram::parse(program_canonical).map_err(|_| {
             TpuVerifyError::UnsupportedOp { op: "invalid TileOpAttachment::Hook program" }
         })?;
+        let side_inputs = inputs.get(side_start..).unwrap_or(&[]);
         if hprog.lanes() != 1
             || hprog.outputs().len() != 1
             || hprog.outputs()[0].summed.is_some()
-            || inputs.len() != 1 + hprog.sides().len()
+            || side_inputs.len() != hprog.sides().len()
         {
             return Err(TpuVerifyError::UnsupportedOp {
                 op: "TileOpAttachment::Hook requires 1 lane, 1 unsummarized output, and matching side count on TPU",
             });
         }
-        let prim_v = sched.views.iter().find(|v| v.id == inputs[0]).expect("verified input view");
+        let prim_v = sched.views.iter().find(|v| v.id == inputs[prim_idx]).expect("verified input view");
         let prim_ok = match hprog.lane_kind(0) {
             HookKind::F32 => matches!(
                 prim_v.dtype,
@@ -468,7 +482,7 @@ pub fn verify_tiled_tpu_program(
             });
         }
         let out_v = sched.views.iter().find(|v| v.id == *output).expect("verified output view");
-        if !hook_dtype_matches_scalar(hprog.outputs()[0].dtype, out_v.dtype) {
+        if require_exact_out_dt && !hook_dtype_matches_scalar(hprog.outputs()[0].dtype, out_v.dtype) {
             return Err(TpuVerifyError::UnsupportedDtype {
                 view_id: out_v.id,
                 dtype: out_v.dtype,
@@ -489,7 +503,7 @@ pub fn verify_tiled_tpu_program(
                 });
             }
         };
-        for (&sv_id, side) in inputs[1..].iter().zip(hprog.sides()) {
+        for (&sv_id, side) in side_inputs.iter().zip(hprog.sides()) {
             let sv = sched.views.iter().find(|v| v.id == sv_id).expect("verified side view");
             if !hook_dtype_matches_scalar(side.dtype, sv.dtype) {
                 return Err(TpuVerifyError::UnsupportedDtype {
