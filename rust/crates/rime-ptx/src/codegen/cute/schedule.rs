@@ -3361,7 +3361,11 @@ pub fn lower_tiled_schedule(
             emits_setmaxnreg = true;
             min_ctas_per_sm = Some(target_ctas);
         }
-    } else if supports_tmem_ops(target) && half_smem_tmem_ok && tmem.columns > 0 {
+    } else if supports_tmem_ops(target)
+        && half_smem_tmem_ok
+        && tmem.columns > 0
+        && products.max_tmem_drain_regs.saturating_add(40) <= 65_536 / (2 * total_threads.max(1))
+    {
         min_ctas_per_sm = Some(2);
     }
 
