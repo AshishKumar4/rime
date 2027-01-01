@@ -9347,7 +9347,7 @@ fn lower_tiled_schedule_impl(
                             && tma_ring::ring_for_barrier(schedule, obar).is_none()
                             && !tmem_rings.values().any(|tr| tr.full_barrier == obar || tr.empty_barrier == obar)
                         {
-                            let ord_skip = format!("L_WGP_ORD_{next_idx}");
+                            let ord_skip = format!("L_WGP_ORD_{next_idx}_{id}");
                             emit_role_sync(&mut body, role_ctx)?;
                             body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                             body.push(format!("@!%p_r0 bra {ord_skip};"));
@@ -9357,7 +9357,7 @@ fn lower_tiled_schedule_impl(
                             body.push(format!("{ord_skip}:"));
                             spliced_tmem_empty_arrives.insert(next_idx);
                         }
-                        let wgp_end = format!("L_WGP_END_{op_idx}");
+                        let wgp_end = format!("L_WGP_END_{op_idx}_{id}");
                         product::emit_wgmma_wait_flush(&mut body, 0, !p.is_tma_ring)?;
                         emit_wgmma_prev_empty_arrive(&mut body, &p, role_ctx, &wgp_end)?;
                         body.push(format!("{wgp_end}:"));
@@ -9373,7 +9373,7 @@ fn lower_tiled_schedule_impl(
                     {
                         let prod_ctx = role_of(schedule.ops[fl.product_op].role());
                         let prod_guarded = !in_disjoint_role && prod_ctx.is_partial();
-                        let prod_skip = format!("L_FUSED_SKIP_{op_idx}");
+                        let prod_skip = format!("L_FUSED_SKIP_{op_idx}_{id}");
                         emit_role_guard_enter(&mut body, prod_ctx, prod_guarded, &prod_skip);
                         // Flush any loop-carried deferred `tcgen05` / `wgmma` product right at the
                         // loop exit label BEFORE `emit_fused_drain` reads TMEM/accumulator state
