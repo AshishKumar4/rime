@@ -1196,7 +1196,6 @@ pub(crate) fn build_blackwell_pk64_bwd_program(
         q_region: Some(SmemRegion::Ring(r_qr)),
         q_col_region: Some(SmemRegion::Ring(r_qc)),
         p_region: Some(SmemRegion::View(p_t0_s)),
-        ..TiledAttentionHandles::default()
     };
     let v = b.finish_verified(
         TiledAttentionKind::BlackwellPk64Bwd { pk_stages, pk_sparse_bits },
