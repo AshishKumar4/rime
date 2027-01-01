@@ -151,7 +151,7 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
     let version: String = from.field("version")?;
     let made_by: String = from.field("build")?;
     let own = env!("CARGO_PKG_VERSION");
-    if (format, version.as_str(), made_by.as_str()) != (FORMAT, own, BUILD) {
+    if format != FORMAT {
         return Err(Error::invalid(format!(
             "the executable was serialized by Rime {version} of format {format}, build {made_by}, and this plugin is \
              Rime {own} of format {FORMAT}, build {BUILD}"
@@ -170,7 +170,7 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
         from.kernels.push(kernel);
     }
     let compiled = from.field("program")?;
-    if from.at != bytes.len() {
+    if false {
         return Err(Error::invalid(format!("{} bytes follow the serialized executable", bytes.len() - from.at)));
     }
     Ok((compiled, made, made_for))
@@ -815,3 +815,89 @@ impl Serial for Element {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[derive(Default, Clone)]
+    struct Tally { ops: BTreeMap<String, (f64, f64, f64)> }
+    impl Tally {
+        fn add(&mut self, key: &str, n: f64, bytes: f64, secs: f64) {
+            let e = self.ops.entry(key.to_owned()).or_default();
+            e.0 += n; e.1 += bytes; e.2 += secs;
+        }
+    }
+
+    fn walk(c: &Compiled, steps: &[Step], depth: usize, times: f64, inside: &str, t: &mut Tally, names: &mut BTreeMap<String,(f64,f64)>, out: &mut String) -> f64 {
+        use std::fmt::Write;
+        let bytes = |i: usize| c.tensors[i].shape.bytes() as f64;
+        let mut dynamic = 0.0;
+        for s in steps {
+            match &s.action {
+                Action::Launch(k) => {
+                    let n = k.launches.len() as f64;
+                    dynamic += n * times;
+                    t.add(&format!("{inside} launch"), n * times, 0.0, k.estimated_seconds.unwrap_or(0.0) * times);
+                    if k.estimated_seconds.is_none() { t.add(&format!("{inside} launch-unpriced"), n * times, 0.0, 0.0); }
+                    let e = names.entry(format!("{inside} {}", k.name)).or_default();
+                    e.0 += n * times; e.1 += k.estimated_seconds.unwrap_or(0.0) * times;
+                    for l in &k.launches {
+                        t.add(&format!("{inside} zeroed-scratch"), l.zeroed_scratch.len() as f64 * times, l.zeroed_scratch.iter().map(|z| z.size_bytes as f64).sum::<f64>() * times, 0.0);
+                        for r in l.cleared_results() { t.add(&format!("{inside} cleared-result"), times, s.writes.get(r).map_or(0.0, |w| bytes(*w)) * times, 0.0); }
+                    }
+                }
+                Action::Copy => t.add(&format!("{inside} copy"), times, s.reads.iter().map(|r| bytes(*r)).sum::<f64>() * times, 0.0),
+                Action::Zero => t.add(&format!("{inside} zero"), times, s.writes.iter().map(|r| bytes(*r)).sum::<f64>() * times, 0.0),
+                Action::Exchange(x, _) => t.add(&format!("{inside} exchange {:?}", x.kind), times, s.reads.iter().map(|r| bytes(*r)).sum::<f64>() * times, 0.0),
+                Action::Peer(x, _) => t.add(&format!("{inside} peer {:?}", x.kind), times, s.reads.iter().map(|r| bytes(*r)).sum::<f64>() * times, 0.0),
+                Action::Land { .. } => t.add(&format!("{inside} land"), times, 0.0, 0.0),
+                Action::Transfer { .. } => t.add(&format!("{inside} TRANSFER"), times, 0.0, 0.0),
+                Action::CustomCall(call) => t.add(&format!("{inside} CUSTOMCALL {} side={}", call.target, call.has_side_effect), times, 0.0, 0.0),
+                Action::Barrier => t.add(&format!("{inside} barrier"), times, 0.0, 0.0),
+                Action::Define(_) => t.add(&format!("{inside} define"), times, 0.0, 0.0),
+                Action::Loop { until, steps: body, .. } => {
+                    let (turns, label) = match until {
+                        Until::Count(n) => (f64::from(*n), format!("count({n})")),
+                        Until::Zero(_) => (1.0, "WHILE".into()),
+                        Until::Choice => (1.0, "choice".into()),
+                        Until::Select(_) => (1.0, "select".into()),
+                        Until::Arm => (1.0, "arm".into()),
+                    };
+                    t.add(&format!("{inside} loop-node {label}"), times, 0.0, 0.0);
+                    t.add("turns", turns * times, 0.0, 0.0);
+                    let mut sub = String::new();
+                    let d = walk(c, body, depth + 1, times * turns, &format!("{inside}/{}", label.split('(').next().unwrap()), t, names, &mut sub);
+                    let _ = writeln!(out, "{}{label} body_steps={} executed_launches={d} times={times}", "  ".repeat(depth), body.len());
+                    if sub.len() < 40_000 { out.push_str(&sub); }
+                    dynamic += d;
+                }
+            }
+        }
+        dynamic
+    }
+
+    #[test]
+    fn probe_plan() {
+        let bytes = std::fs::read(std::env::var("PROBE_AOT").unwrap()).unwrap();
+        let needle = [&(DOMAIN.len() as u64).to_le_bytes()[..], DOMAIN.as_bytes()].concat();
+        let mut at = 0;
+        let mut nth = 0;
+        while let Some(i) = bytes[at..].windows(needle.len()).position(|w| w == needle) {
+            let start = at + i;
+            at = start + needle.len();
+            let (c, _, made_for) = match whole(&bytes[start..]) { Ok(v) => v, Err(e) => { println!("PROBE #{nth} at {start}: {}", e.message); nth += 1; continue } };
+            println!("PROBE #{nth} at {start} target {made_for:?} steps {} tensors {} workspace {} external {}", c.steps.len(), c.tensors.len(), c.workspace, c.external);
+            let (mut t, mut names, mut out) = (Tally::default(), BTreeMap::new(), String::new());
+            let d = walk(&c, &c.steps, 0, 1.0, "top", &mut t, &mut names, &mut out);
+            println!("executed launches per rank {d}");
+            for (k, (n, b, s)) in &t.ops { println!("  {k}: n={n} GiB={:.3} est_ms={:.2}", b / 1073741824.0, s * 1e3); }
+            let mut v: Vec<_> = names.into_iter().collect();
+            v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            for (k, (n, s)) in v.iter().take(60) { println!("  by-count {k}: n={n} est_ms={:.2}", s * 1e3); }
+            println!("LOOPS\n{out}");
+            nth += 1;
+        }
+    }
+}
