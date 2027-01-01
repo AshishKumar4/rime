@@ -1478,7 +1478,11 @@ mod tests {
         //    tokens `0..64` must read `H[0] = 0` (`Y = 0`) and tokens `64..128` must read
         //    `H[1] = I` (`Y = 1`), matching standalone `rime.recurrence_chunk_o + Gemm` bit-for-bit.
         let mk_chunk_o_mlir = |no_fusion_dot: bool| {
-            let dot_attr = if no_fusion_dot { " {rime_no_fusion = \"1\"}" } else { "" };
+            let dot_attr = if no_fusion_dot {
+                " {mhlo.frontend_attributes = {rime_no_fusion = \"1\"}}"
+            } else {
+                ""
+            };
             format!(
                 r#""builtin.module"() ({{
               "func.func"() <{{sym_name = "main", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>, tensor<64x64xbf16>) -> tensor<128x64xf32>}}> ({{

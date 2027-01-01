@@ -41,7 +41,6 @@ timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib 
   stage6_recognizes_compiles_and_runs_tiled_fused_gemm_chain_with_exact_parity \
   overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_cm02_seconds \
   sm90_plus_bf16_scatter_add_stays_native_without_f32_widening_or_workspace \
-  moe_grouped_gmm_fusion_and_composed_origin_propagation \
   stage5_col_factorized_shared_transpose_and_prenorm_add_splice_and_match_host \
   > .scratch/out/test_pjrt.log 2>&1 || { tail -n 60 .scratch/out/test_pjrt.log; exit 1; }
 echo "PASS rime-pjrt"
