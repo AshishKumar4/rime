@@ -1579,8 +1579,12 @@ fn run_single_round(
         }
         let (exact_s, fallback_s) =
             region_saved_seconds(graph, index, target, &[&rep], &[], quote_rep, quote_baseline);
-        let product_s = (from_product && rep.estimated_saved_seconds.is_finite())
-            .then_some(rep.estimated_saved_seconds);
+        // `product_fusion` skips its cost model and leaves `estimated_saved_seconds == 0.0` when
+        // `use_cost_gate == false`; only treat it as a component clock when `use_cost_gate` ran.
+        let product_s = (from_product
+            && options.use_cost_gate
+            && rep.estimated_saved_seconds.is_finite())
+        .then_some(rep.estimated_saved_seconds);
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
