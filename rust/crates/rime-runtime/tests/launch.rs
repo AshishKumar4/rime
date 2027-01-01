@@ -4352,7 +4352,7 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     // Turns taken and whether the second branch ran, for each header.
     for (shape, want) in [((1, 0, 0), (1, false)), ((4, 0, 1), (4, true)), ((5, 1, 0), (0, false)), ((2, 0, 1), (2, true))] {
         let mark = driver.journal().len();
-        stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, shape)).unwrap();
+        stream.replay_with_dynamic_work(&mut dynamic, &[], None, |work| patched(work.header, shape)).unwrap();
         stream.synchronize().unwrap();
         let journal = &driver.journal()[mark..];
         assert!(!journal.iter().any(|line| line.starts_with("set-node ") || line.starts_with("upload ")), "{journal:?}");
@@ -4363,8 +4363,8 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     // A replay held in flight reads its own header: the next one's patch is an upload ordered after it.
     let mark = driver.journal().len();
     driver.hold(stream_handle);
-    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, (3, 0, 0))).unwrap();
-    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, (1, 0, 1))).unwrap();
+    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |work| patched(work.header, (3, 0, 0))).unwrap();
+    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |work| patched(work.header, (1, 0, 1))).unwrap();
     driver.finish(stream_handle);
     stream.synchronize().unwrap();
     let journal = &driver.journal()[mark..];
@@ -4406,7 +4406,7 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     let mut gated_graph = gpu.compile(&mut stream, step).unwrap();
     for tiles in [4, 1, 0] {
         let mark = driver.journal().len();
-        stream.replay_with_dynamic_work(&mut gated_graph, &[], None, |header| header.num_tiles_x = tiles).unwrap();
+        stream.replay_with_dynamic_work(&mut gated_graph, &[], None, |work| work.header.num_tiles_x = tiles).unwrap();
         stream.synchronize().unwrap();
         let journal = &driver.journal()[mark..];
         let zeroed = journal.iter().position(|line| line.starts_with("memset ") && line.contains(" 0 512 "));
@@ -4414,7 +4414,44 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
         assert!(matches!((zeroed, launched), (Some(z), Some(l)) if z < l), "{tiles} tiles: {journal:?}");
     }
 
-    drop((gated_graph, gated_k, copied, source, dynamic, two_k, one_k, ly, lx, flat, y, serial, overlapping, halves));
+    // 5. Tables beside the header, as long as the step asks (past any fixed count): the host fills them before a
+    //    replay, the header says where they are and how long, and a header that says otherwise is refused.
+    use rime_runtime::dynamic_work::{DynamicWorkTables, OFF_ROW_KV_CAPACITY, OFF_ROW_KV_TABLE, RowKv};
+    let capacity = DynamicWorkTables { rows: 300, stages: 70, aux: 200 };
+    let mut step = Step::new();
+    let header = step.dynamic_work_header_with(capacity).unwrap();
+    assert!(step.dynamic_work_header_with(DynamicWorkTables { rows: 1, ..capacity }).is_err());
+    let limit = step.dynamic_work_field(header, u64::from(OFF_DECODE_STEPS)).unwrap();
+    let vs1 = step.tensor(&s1);
+    step.repeat_dynamic_count(limit, None, |body| body.zero(vs1)).unwrap();
+    let mut tabled = gpu.compile(&mut stream, step).unwrap();
+    let row = RowKv { reads: 7, start: 8, page_offset: 9 };
+    stream
+        .replay_with_dynamic_work(&mut tabled, &[], None, |work| {
+            work.header.kv_active_slots = 300;
+            work.rows[299] = row;
+            work.stages[69] = 5;
+            work.aux[199] = 3;
+        })
+        .unwrap();
+    stream.synchronize().unwrap();
+    let (memory, tables) = tabled.dynamic_work_memory().unwrap();
+    let tables = tables.unwrap();
+    let word = |tensor: &Tensor, at: usize, len: usize| tensor.try_lease_pinned_read(at, len).unwrap().unwrap().as_slice().to_vec();
+    assert_eq!(word(memory, OFF_ROW_KV_TABLE as usize, 8), address(tables).to_le_bytes());
+    assert_eq!(word(memory, OFF_ROW_KV_CAPACITY as usize, 4), 300u32.to_le_bytes());
+    assert_eq!(word(tables, 299 * 12, 12), [7u32, 8, 9].map(u32::to_le_bytes).concat());
+    assert_eq!(word(tables, 300 * 12 + 69 * 4, 4), 5u32.to_le_bytes());
+    assert_eq!(word(tables, 300 * 12 + 70 * 4 + 199 * 4, 4), 3u32.to_le_bytes());
+    for refused in [
+        (|work: &mut rime_runtime::DynamicWorkPatch<'_>| work.header.kv_active_slots = 301) as fn(&mut rime_runtime::DynamicWorkPatch<'_>),
+        |work| work.header.row_kv_table += 12,
+    ] {
+        assert!(stream.replay_with_dynamic_work(&mut tabled, &[], None, refused).is_err());
+    }
+
+    drop((tabled, gated_graph, gated_k, copied, source, dynamic, two_k, one_k, ly, lx, flat, y, serial, overlapping));
+    drop(halves);
     drop((copies, c, b, a, reserialized, s2, s1, whole, x, norm_k, stream, gpu));
     driver.assert_no_misuse();
 }

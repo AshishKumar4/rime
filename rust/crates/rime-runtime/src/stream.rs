@@ -10,6 +10,15 @@ use crate::graph::{Host, Hosted, Rendezvous};
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError, Tensor};
 
+/// What [`Stream::replay_with_dynamic_work`] lets a replay change: its header, and the entries of its tables, whose
+/// lengths are the capacities the step asked for ([`Step::dynamic_work_header_with`](crate::Step)).
+pub struct DynamicWorkPatch<'a> {
+    pub header: &'a mut crate::DynamicWorkHeader,
+    pub rows: &'a mut [crate::dynamic_work::RowKv],
+    pub stages: &'a mut [u32],
+    pub aux: &'a mut [u32],
+}
+
 /// A queue of work on one device, run in the order it is put there.
 ///
 /// Every submission borrows the stream mutably, so one submission is never split by another, and
@@ -161,39 +170,46 @@ impl Stream {
         self.submit_given(graph, executable, ws_lease, arguments, host)
     }
 
-    /// Replays `graph` after `patch` changes its [`DynamicWorkHeader`](crate::DynamicWorkHeader): no node is set
-    /// again. Where no replay still reads the header, the host writes its mapped memory directly; otherwise the new
-    /// header is uploaded on the stream, after the replays before it.
+    /// Replays `graph` after `patch` changes its [`DynamicWorkHeader`](crate::DynamicWorkHeader) and tables: no node
+    /// is set again. Where no replay still reads them, the host writes their mapped memory directly; otherwise what
+    /// changed is uploaded on the stream, after the replays before it. The tables stay where the step placed them.
     pub fn replay_with_dynamic_work(
         &mut self,
         graph: &mut Graph,
         arguments: &[&Tensor],
         host: Option<&dyn Host>,
-        patch: impl FnOnce(&mut crate::DynamicWorkHeader),
+        patch: impl FnOnce(&mut DynamicWorkPatch<'_>),
     ) -> Result<(), RuntimeError> {
         if graph.context() != self.raw.context() {
             return Err(INVALID_CONTEXT.into());
         }
         graph.check_communicators()?;
-        let current = *graph.dynamic_work_header().ok_or(RuntimeError::OutOfScope)?;
-        let mut next = current;
-        patch(&mut next);
-        if !next.validate() {
-            return Err(RuntimeError::Buffers("invalid DynamicWorkHeader state".into()));
+        let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
+        let mut header = *work.header;
+        let (mut rows, mut stages, mut aux) = (work.rows.clone(), work.stages.clone(), work.aux.clone());
+        patch(&mut DynamicWorkPatch { header: &mut header, rows: &mut rows, stages: &mut stages, aux: &mut aux });
+        if header.tables() != work.header.tables() || !header.validate() {
+            return Err(RuntimeError::Buffers(format!("a dynamic work header kernels cannot read: {header:?}")));
         }
+        let header_changed = header != *work.header || work.written;
+        let tables_changed = rows != work.rows || stages != work.stages || aux != work.aux;
+        let memory = (work.memory.clone(), work.tables.clone());
         let (executable, ws_lease) = graph.give(arguments)?;
         self.release_finished()?;
-        if next != current || graph.dynamic_header_device_written() {
-            let bytes = next.to_le_bytes();
-            let hdr = graph
-                .dynamic_header_tensor()
-                .expect("dynamic_work_header verified above")
-                .clone();
-            if !hdr.try_write_pinned_direct(&bytes)? {
-                self.upload(&hdr, &bytes)?;
+        let mut write = |tensor: &Tensor, bytes: &[u8]| -> Result<(), RuntimeError> {
+            if !tensor.try_write_pinned_direct(bytes)? {
+                self.upload(tensor, bytes)?;
             }
-            graph.commit_dynamic_work_shadow(next);
+            Ok(())
+        };
+        if header_changed {
+            write(&memory.0, &header.to_le_bytes())?;
         }
+        if let Some(tables) = memory.1.as_ref().filter(|_| tables_changed) {
+            write(tables, &crate::graph::table_bytes(&rows, &stages, &aux))?;
+        }
+        let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
+        (*work.header, work.rows, work.stages, work.aux) = (header, rows, stages, aux);
         self.submit_given(graph, executable, ws_lease, arguments, host)
     }
 
