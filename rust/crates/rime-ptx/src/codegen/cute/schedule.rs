@@ -3725,7 +3725,12 @@ pub fn lower_tiled_schedule(
                 if !ok || !any_role_op {
                     continue;
                 }
-                if seen_tma_ld && !seen_tcgen && !seen_wgmma && role_of(r.id).span.threads >= 32 {
+                if seen_tma_ld
+                    && !seen_tcgen
+                    && !seen_wgmma
+                    && role_of(r.id).span.threads >= 32
+                    && role_of(r.id).span.start.is_multiple_of(32)
+                {
                     pure_async_role_loops.insert((ls, r.id), AsyncLoopKind::TmaProducer);
                 } else if seen_tcgen
                     && !seen_tma_ld
@@ -3967,6 +3972,8 @@ pub fn lower_tiled_schedule(
 
     for (seg_idx, (seg_role, op_indices)) in emit_segments.into_iter().enumerate() {
         let mut seg_last_tmem_wait: Option<usize> = None;
+        let mut pending_bar_init_cluster = false;
+        let mut pending_reg_tma_exit_drain: Option<(RoleCtx, usize, usize)> = None;
         let in_disjoint_role = seg_role.is_some();
         if let Some(rid) = seg_role {
             if seg_idx == 1 {
@@ -4302,19 +4309,26 @@ pub fn lower_tiled_schedule(
                 body.push(format!("{skip}:"));
                 let paired_ring_bar = schedule.cta_group == 2
                     && tma_ring::ring_for_barrier(schedule, *barrier).is_some();
-                if (bar_spec.scope == Scope::Cluster || mcast_ring.is_some() || paired_ring_bar)
-                    && cluster_ctas > 1
-                {
-                    emit_fence_mbarrier_init_cluster(&mut body);
-                    emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
-                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                    emit_cluster_barrier(&mut body);
-                } else {
-                    emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
-                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                    emit_bar_sync(&mut body, 0);
+                let needs_cluster = (bar_spec.scope == Scope::Cluster || mcast_ring.is_some() || paired_ring_bar)
+                    && cluster_ctas > 1;
+                pending_bar_init_cluster |= needs_cluster;
+                let next_is_bar_init = op_indices
+                    .get(seg_pos + 1)
+                    .is_some_and(|&next_idx| matches!(schedule.ops[next_idx], ScheduleOp::BarrierInit { .. }));
+                if !next_is_bar_init {
+                    if pending_bar_init_cluster {
+                        emit_fence_mbarrier_init_cluster(&mut body);
+                        emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                        emit_cluster_barrier(&mut body);
+                    } else {
+                        emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
+                            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                        emit_bar_sync(&mut body, 0);
+                    }
+                    pending_bar_init_cluster = false;
+                    hazards.clear_all();
                 }
-                hazards.clear_all();
             }
             ScheduleOp::BarrierArrive { barrier, scope, slot, tx_bytes, .. } => {
                 if !supports_mbarrier_parity(target) {
@@ -4425,10 +4439,15 @@ pub fn lower_tiled_schedule(
                 if let Some((rid, stages, true)) = tma_ring::ring_for_barrier(schedule, *barrier)
                     && tma_ring::ring_is_tma(&tma_plan, rid)
                 {
+                    let single_lane_tma = in_disjoint_role
+                        && active_loops
+                            .iter()
+                            .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer));
                     tma_ring::emit_tma_expect_tx_arrive(
                         &mut body,
                         role_ctx,
                         guarded,
+                        single_lane_tma,
                         op_idx,
                         barrier_offsets[barrier],
                         *slot,
@@ -4624,17 +4643,8 @@ pub fn lower_tiled_schedule(
                     let outer_k = ring_outer_k(depth);
                     let tracked = tracked_ring_idx.get(&rid).copied();
                     if !is_full {
-                        // In a pure-async TMA producer loop, only lane 0 issues TMA loads, so
-                        // skipping `mbarrier.try_wait` on lanes 1..31 avoids 31 redundant SMEM
-                        // mbarrier reads per K-step while keeping Warp 0 converged at TMA issue.
-                        if in_disjoint_role
-                            && active_loops
-                                .iter()
-                                .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer))
-                        {
-                            body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
-                            body.push(format!("@!%p_r0 bra {l_rskip};"));
-                        }
+                        // In a pure-async TMA producer loop, single-lane `elect.sync` already
+                        // elected lane 0 at loop entry so zero per-step thread-ID checks are needed.
                         // Lookahead producer empty-barrier wait: only wait when next iteration
                         // (`step + 1`) will reuse a slot (`stages <= step + 1 < total_steps`).
                         if persistent_k_tiles > 0 && depth > 0 {
@@ -5000,6 +5010,10 @@ pub fn lower_tiled_schedule(
                             &active_loop_trips,
                             *drain,
                         )?;
+                        if !active_loop_trips.is_empty() && buf_cnt >= 2 {
+                            pending_reg_tma_exit_drain =
+                                Some((role_ctx, active_loops.len(), op_idx));
+                        }
                         if guarded {
                             body.push(format!("{skip}:"));
                         }
@@ -5107,9 +5121,14 @@ pub fn lower_tiled_schedule(
                             let d_base = ring_copy_phys_view_base[&op_idx];
                             let vp = &tma_plan.views[src];
                             let tma_reg = format!("%rd_buf{param_reg_idx}");
+                            let single_lane_tma = in_disjoint_role
+                                && active_loops
+                                    .iter()
+                                    .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer));
                             tma_ring::emit_tma_ring_load(
                                 &mut body,
                                 role_ctx,
+                                single_lane_tma,
                                 op_idx,
                                 &tma_reg,
                                 vp,
@@ -8284,6 +8303,8 @@ pub fn lower_tiled_schedule(
                     if async_kind == Some(AsyncLoopKind::TmaProducer) && !already_warp0_guarded {
                         body.push(format!("setp.ge.u32 %p_done, %r_tid, {};", span.start + 32));
                         body.push(format!("@%p_done bra L_LPE_{id};"));
+                        body.push("elect.sync _|%p_done, 0xffffffff;".into());
+                        body.push(format!("@!%p_done bra L_LPE_{id};"));
                     } else if async_kind == Some(AsyncLoopKind::TcgenConsumer) && !already_mma_guarded {
                         body.push(format!("@!%p_mma bra L_LPE_{id};"));
                         body.push("tcgen05.fence::after_thread_sync;".into());
@@ -8468,6 +8489,8 @@ pub fn lower_tiled_schedule(
                 if async_kind == Some(AsyncLoopKind::TmaProducer) && !already_warp0_guarded {
                     body.push(format!("setp.ge.u32 %p_done, %r_tid, {};", span.start + 32));
                     body.push(format!("@%p_done bra L_LPE_{id};"));
+                    body.push("elect.sync _|%p_done, 0xffffffff;".into());
+                    body.push(format!("@!%p_done bra L_LPE_{id};"));
                 } else if async_kind == Some(AsyncLoopKind::TcgenConsumer) && !already_mma_guarded {
                     body.push(format!("@!%p_mma bra L_LPE_{id};"));
                 }
@@ -8519,6 +8542,16 @@ pub fn lower_tiled_schedule(
                     body.push(format!("add.u64 %rd_lp{depth}, %rd_lp{depth}, 1;"));
                     body.push(format!("bra L_LP_{id};"));
                     body.push(format!("L_LPE_{id}:"));
+                    if let Some((drain_ctx, drain_depth, drain_op)) = pending_reg_tma_exit_drain
+                        && drain_depth == active_loops.len() + 1
+                    {
+                        pending_reg_tma_exit_drain = None;
+                        tma_ring::emit_wgmma_reg_tma_exit_drain(
+                            &mut body,
+                            drain_ctx,
+                            &format!("{drain_op}_{id}"),
+                        );
+                    }
                     if pending_wgmma_ring_pipe
                         .as_ref()
                         .is_some_and(|p| p.loop_depth == active_loops.len() + 1)

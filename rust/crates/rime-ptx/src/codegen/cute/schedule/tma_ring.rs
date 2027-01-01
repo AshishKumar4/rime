@@ -1154,6 +1154,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
     guarded: bool,
+    already_elected: bool,
     op_idx: usize,
     bar_base_off: u32,
     static_slot: u32,
@@ -1177,7 +1178,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     }
     let total_tx = if paired { tx_bytes * 2 } else { tx_bytes };
     let mut arrive_err: Option<String> = None;
-    emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
+    let mut do_arrive = |b: &mut Vec<String>| {
         let res = if paired {
             emit_mbar_arrive(b, "%r_bar", Scope::Cta, Some(&total_tx.to_string()), Some("%p_leader"))
         } else {
@@ -1186,7 +1187,12 @@ pub(super) fn emit_tma_expect_tx_arrive(
         if let Err(e) = res {
             arrive_err = Some(e);
         }
-    });
+    };
+    if already_elected {
+        do_arrive(body);
+    } else {
+        emit_tma_elected(body, role_ctx, "%p_tma", &done, do_arrive);
+    }
     if let Some(e) = arrive_err {
         return Err(ScheduleLowerError::UnsupportedFeature(e));
     }
@@ -1201,6 +1207,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
 pub(super) fn emit_tma_ring_load(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
+    already_elected: bool,
     op_idx: usize,
     tma_reg: &str,
     vp: &TmaViewPlan,
@@ -1292,12 +1299,17 @@ pub(super) fn emit_tma_ring_load(
         body.push(format!("setp.ne.u32 %p_tma, %r_tmp, {issuer_rank};"));
         body.push(format!("@%p_tma bra {lbl};"));
     }
-    emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
+    let do_load = |b: &mut Vec<String>| {
         if paired {
             b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
         }
         emit_tma_atoms(b, vp, TmaCopyMode::Load { bar: "%r_bar", cluster }, tma_reg);
-    });
+    };
+    if already_elected {
+        do_load(body);
+    } else {
+        emit_tma_elected(body, role_ctx, "%p_tma", &done, do_load);
+    }
     if let Some(lbl) = skip_mc {
         body.push(format!("{lbl}:"));
     }
@@ -1787,8 +1799,9 @@ pub(super) fn emit_wgmma_reg_tma_store(
     }
 
     let ep_groups = vp.atom_elems / 8;
+    let overlap_waves = !active_loop_trips.is_empty() && buf_cnt >= 2;
     for ai in 0..vp.num_atoms {
-        if ai >= buf_cnt {
+        if ai >= buf_cnt || overlap_waves {
             let wdone = format!("L_REG_TMA_W_{op_idx}_{ai}");
             emit_wg_elected(body, &wdone, &|b| {
                 b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
@@ -1891,12 +1904,34 @@ pub(super) fn emit_wgmma_reg_tma_store(
             b.push("cp.async.bulk.commit_group;".into());
         });
     }
-    let fdone = format!("L_REG_TMA_F_{op_idx}");
-    emit_wg_elected(body, &fdone, &|b| {
-        b.push("cp.async.bulk.wait_group.read 0;".into());
-    });
-    emit_wg_sync(body, "F")?;
+    if !overlap_waves {
+        let fdone = format!("L_REG_TMA_F_{op_idx}");
+        emit_wg_elected(body, &fdone, &|b| {
+            b.push("cp.async.bulk.wait_group 0;".into());
+        });
+    }
     Ok(())
+}
+
+/// Emits final `cp.async.bulk.wait_group 0;` once after an enclosing persistent loop exits so
+/// in-flight per-WG `Reg -> GMEM` TMA stores overlap across waves without blocking wave transitions.
+pub(super) fn emit_wgmma_reg_tma_exit_drain(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    tag: &str,
+) {
+    let done_lbl = format!("L_REG_TMA_EXIT_{tag}");
+    if role_ctx.span.threads == 256 && role_ctx.span.start.is_multiple_of(128) {
+        emit_role_local_tid(body, role_ctx.span, "%r_i");
+        body.push("and.b32 %r_i, %r_i, 127;".into());
+        emit_elected_region(body, "%p_tma", &done_lbl, false, "%r_i", |b| {
+            b.push("cp.async.bulk.wait_group 0;".into());
+        });
+    } else {
+        emit_tma_elected(body, role_ctx, "%p_tma", &done_lbl, |b| {
+            b.push("cp.async.bulk.wait_group 0;".into());
+        });
+    }
 }
 
 /// Checks whether a `KernelSchedule` uses any `TmaTransfer` op on `ring`.
