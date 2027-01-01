@@ -3424,6 +3424,42 @@ pub fn lower_tiled_schedule(
         tma_plan.tracked_ring_cursors = tracked_ring_idx.len();
     }
 
+    // Hoist `RingCycle` producer `empty_barrier` waits to their matching `RingAcquire(for_producer)`
+    // (`cur >= stages` pre-issue wait instead of trailing lookahead `cur + 1 >= stages && cur + 1 < limit`),
+    // eliminating cross-ring stalls (e.g. Hopper Ping-Pong Ring 0 -> Ring 1) and saving 3+ ops/step.
+    let mut pre_issue_empty_wait: BTreeMap<usize, (u32, Scope, u32, u8)> = BTreeMap::new();
+    let mut hoisted_empty_waits: BTreeSet<usize> = BTreeSet::new();
+    if supports_mbarrier_parity(target) && tma_plan.uses_ring_cycle {
+        let mut lstack: Vec<usize> = Vec::new();
+        let mut acq_by_loop_ring: BTreeMap<(usize, u32, u32), usize> = BTreeMap::new();
+        for (i, op) in schedule.ops.iter().enumerate() {
+            match *op {
+                ScheduleOp::LoopStart { .. } => lstack.push(i),
+                ScheduleOp::LoopEnd { .. } => {
+                    let _ = lstack.pop();
+                }
+                ScheduleOp::RingAcquire { ring, for_producer: true, role, .. } => {
+                    if let Some(d) = tma_ring::op_ring_cycle_depth(prog, i)
+                        && let Some(&ls) = lstack.get(usize::from(d))
+                    {
+                        acq_by_loop_ring.insert((ls, ring, role), i);
+                    }
+                }
+                ScheduleOp::BarrierWait { barrier, scope, slot, phase, role } => {
+                    if let Some(d) = tma_ring::op_ring_cycle_depth(prog, i)
+                        && let Some((rid, _, false)) = tma_ring::ring_for_barrier(schedule, barrier)
+                        && let Some(&ls) = lstack.get(usize::from(d))
+                        && let Some(&acq_idx) = acq_by_loop_ring.get(&(ls, rid, role))
+                    {
+                        pre_issue_empty_wait.insert(acq_idx, (barrier, scope, slot, phase));
+                        hoisted_empty_waits.insert(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     let mut max_loop_depth = 0usize;
     let mut active_loops: Vec<(usize, u32, u64, Option<AsyncLoopKind>)> = Vec::new();
     let mut active_loop_trips: Vec<u64> = Vec::new();
@@ -3850,6 +3886,9 @@ pub fn lower_tiled_schedule(
                 body.push(format!("{skip}:"));
             }
             ScheduleOp::BarrierWait { barrier, scope, slot, phase, .. } => {
+                if hoisted_empty_waits.contains(&op_idx) {
+                    continue;
+                }
                 if !supports_mbarrier_parity(target) {
                     emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
@@ -4056,6 +4095,68 @@ pub fn lower_tiled_schedule(
                 for_producer,
                 ..
             } => {
+                if *for_producer
+                    && let Some(&(wbar, wscope, wslot, wphase)) = pre_issue_empty_wait.get(&op_idx)
+                    && let Some(depth) = tma_ring::op_ring_cycle_depth(prog, op_idx)
+                {
+                    let stages = ring_specs[ring].stages;
+                    let bar_base = barrier_offsets[&wbar];
+                    let is_tmem_ring_empty = tmem_rings.contains_key(ring);
+                    let is_mcast_ring_bar = tma_plan.ring_multicast_issuer(*ring).is_some();
+                    let is_paired_ring_bar = schedule.cta_group == 2;
+                    let wait_scope = if is_mcast_ring_bar || is_paired_ring_bar {
+                        Scope::Cluster
+                    } else {
+                        wscope
+                    };
+                    let pre_skip = format!("L_PREG_SKIP_{op_idx}");
+                    let l_rskip = format!("L_PREWAIT_SKIP_{op_idx}");
+                    let outer_k = ring_outer_k(depth);
+                    let tracked = tracked_ring_idx.get(ring).copied();
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &pre_skip);
+                    if in_disjoint_role
+                        && !is_tmem_ring_empty
+                        && active_loops
+                            .iter()
+                            .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer))
+                    {
+                        body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
+                        body.push(format!("@!%p_r0 bra {l_rskip};"));
+                    }
+                    if persistent_k_tiles > 0 && depth > 0 {
+                        body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{depth};"));
+                        body.push("cvt.u32.u64 %r_rpar, %rd_lp0;".into());
+                        body.push(format!(
+                            "mad.lo.u32 %r_rcur, %r_rpar, {persistent_k_tiles}, %r_rcur;"
+                        ));
+                        body.push(format!("setp.lt.u32 %p_rskip, %r_rcur, {stages};"));
+                        body.push(format!("@%p_rskip bra {l_rskip};"));
+                    } else {
+                        body.push(format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {stages};"));
+                        body.push(format!("@%p_rskip bra {l_rskip};"));
+                    }
+                    tma_ring::emit_ring_cursor(
+                        &mut body, depth, wslot, stages, u32::from(wphase), 1, outer_k, tracked,
+                    );
+                    body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
+                    body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
+                    emit_mbar_try_wait_spin(
+                        &mut body,
+                        &format!("L_PREWAIT_{op_idx}"),
+                        "%p_wait",
+                        "%r_bar",
+                        "%r_rpar",
+                        wait_scope,
+                    )
+                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                    if is_tmem_ring_empty {
+                        body.push("tcgen05.fence::after_thread_sync;".into());
+                    }
+                    body.push(format!("{l_rskip}:"));
+                    if guarded {
+                        body.push(format!("{pre_skip}:"));
+                    }
+                }
                 if let Some(&tr) = tmem_rings.get(ring) {
                     if let Some(depth) = tma_ring::op_ring_cycle_depth(prog, op_idx) {
                         tma_ring::emit_ring_cursor(

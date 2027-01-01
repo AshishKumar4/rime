@@ -761,10 +761,11 @@ pub(super) fn emit_ring_cursor(
         && stages > 1
         && !stages.is_power_of_two()
     {
-        if offset == 0 && sub_lap == 0 {
+        if offset == 0 {
             body.push(format!("mov.u32 %r_rslot, %r_rs{ci};"));
-            if phase_xor != 0 {
-                body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, {phase_xor};"));
+            let flip = (phase_xor ^ (sub_lap & 1)) & 1;
+            if flip != 0 {
+                body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, {flip};"));
             } else {
                 body.push(format!("mov.u32 %r_rpar, %r_rp{ci};"));
             }
