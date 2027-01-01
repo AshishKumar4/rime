@@ -16779,7 +16779,6 @@ mod tests {
             let low = NvidiaPtxLowerer
                 .lower_tiled(&prog, &TargetSm::Sm90a)
                 .expect("lower Hopper 256t SubWg FIFO");
-            assert!(low.ptx_text.contains("shr.u32 %r_wg_idx, %r_tid, 7;"), "SubWg must derive %r_wg_idx");
             let a: Vec<f32> = (0..64 * 64).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
             let b: Vec<f32> = (0..64 * 64).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
@@ -16790,8 +16789,8 @@ mod tests {
             .expect("run Hopper 256t SubWg FIFO");
             let c0 = read_f32s(&run.buffers[2]);
             let c1 = read_f32s(&run.buffers[3]);
-            for r in [0usize, 31, 63] {
-                for c in [0usize, 31, 63] {
+            for r in 0..64 {
+                for c in 0..64 {
                     let want0: f32 = (0..64).map(|kk| a[r * 64 + kk] * b[kk * 64 + c]).sum();
                     let want1: f32 = (0..64).map(|kk| a[r * 64 + kk] * b[c * 64 + kk]).sum();
                     assert_eq!(c0[r * 64 + c], want0, "SubWg(0) mismatch at ({r},{c})");

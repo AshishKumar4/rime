@@ -107,7 +107,8 @@ pub struct FragmentStep {
     pub b_bank: usize,
 }
 
-pub fn product_fragments(tile: rime_cute::TiledMma, panel: u32) -> impl Iterator<Item = FragmentStep> {
+pub fn product_fragments(tile: rime_cute::TiledMma, panel: std::num::NonZeroU32) -> impl Iterator<Item = FragmentStep> {
+    let panel = panel.get();
     let [_, n, k] = tile.val_reps;
     (0..k).flat_map(move |step| {
         (0..n).step_by(panel as usize).map(move |first_n| (step, first_n))
@@ -7941,6 +7942,29 @@ mod tests {
         BarrierSpec, KernelFamily, LaunchVariant, PrecisionMode, RoleKind, RoleSpec, ScalarDType,
         Scope, TensorView,
     };
+
+    #[test]
+    fn fragments_cover_each_k_and_n_atom_once_without_clobbering_live_inputs() {
+        use rime_cute::{MmaAtom, MmaOperandType, TiledMma};
+        let atom = MmaAtom::mma_sync(MmaOperandType::Bf16);
+        for (n, k, width) in [(1, 3, 2), (5, 4, 2), (6, 3, 3), (8, 2, 8)] {
+            let tile = TiledMma::new(atom, [4, 1, 1], [1, n, k]).unwrap();
+            let mut counts = vec![0u32; (n * k) as usize];
+            let mut prior: Option<FragmentStep> = None;
+            for step in product_fragments(tile, std::num::NonZeroU32::new(width).unwrap()) {
+                if let Some(prev) = prior {
+                    assert_eq!(prev.a_bank == step.a_bank, prev.k == step.k);
+                    assert_ne!(prev.b_bank, step.b_bank);
+                }
+                assert!(step.count <= width && step.first_n + step.count <= n);
+                for col in step.first_n..step.first_n + step.count {
+                    counts[(step.k * n + col) as usize] += 1;
+                }
+                prior = Some(step);
+            }
+            assert!(counts.into_iter().all(|count| count == 1));
+        }
+    }
 
     #[test]
     fn grid_remaps_are_exact_bijections_across_irregular_grids() {

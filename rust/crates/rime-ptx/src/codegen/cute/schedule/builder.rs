@@ -852,8 +852,11 @@ impl TiledScheduleBuilder {
         loop_depth: u8,
         before_view: BufferId,
     ) {
+        let earlier = self.ops.iter().filter(|op| matches!(op,
+            ScheduleOp::BarrierWait { barrier: b, role: r, slot: 0, .. } if *r == role && *b == barrier
+        )).count();
         self.push_att(
-            ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 },
+            ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: (earlier & 1) as u8 },
             TileOpAttachment::LoopReuseWait { loop_depth, before_view },
         );
     }

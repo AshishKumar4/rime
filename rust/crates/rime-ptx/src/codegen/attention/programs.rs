@@ -533,7 +533,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
         (
             b.ring(1, u64::from(sz.do_col_bytes), b_doc1_f, b_dv1_d, r_ld_col, r_mma),
             b.ring(1, u64::from(sz.q_col_bytes), b_qc1_f, b_dk1_d, r_ld_col, r_mma),
-            b_doc1_f, b_dv1_d, b_qc1_f, b_dk1_d,
+            b_dv1_d, b_dk1_d,
         )
     });
     let r_st0 = b.ring(1, stats_bytes, b_st0_full, b_st0_empty, r_st, r_comp);
@@ -547,18 +547,18 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
     b.consume(r_kv_held, Fixed(0));
 
     b.loop_start_domain(r_comp, 2, LoopDomain { walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
-    for (r_qr, _, q_rg, q_rs, do_rg, do_rs) in [
-        (r_qr0, b_qr0_full, q_row0_g, q_row0_s, do_row0_g, do_row0_s),
-        (r_qr1, b_qr1_full, q_row1_g, q_row1_s, do_row1_g, do_row1_s),
+    for (r_qr, q_rg, q_rs, do_rg, do_rs) in [
+        (r_qr0, q_row0_g, q_row0_s, do_row0_g, do_row0_s),
+        (r_qr1, q_row1_g, q_row1_s, do_row1_g, do_row1_s),
     ] {
         b.fill(r_qr, Cycling(0), &[(q_rg, q_rs, None), (do_rg, do_rs, None)]);
     }
     b.fill(r_st0, Cycling(0), &[(stats_g, st0_s, Some(FragmentMap::InterleaveRows { offset: 0 }))]);
     b.fill(r_st1, Cycling(0), &[(stats_g, st1_s, Some(FragmentMap::InterleaveRows { offset: 64 }))]);
 
-    for (r_qr, _, b_qr_e, b_sf, q_rs, do_rs, t_s, t_dp, s_off) in [
-        (r_qr0, b_qr0_full, b_qr0_empty, b_s0_full, q_row0_s, do_row0_s, t_s0, t_dp0, s0_off),
-        (r_qr1, b_qr1_full, b_qr1_empty, b_s1_full, q_row1_s, do_row1_s, t_s1, t_dp1, s1_off),
+    for (r_qr, b_qr_e, b_sf, q_rs, do_rs, t_s, t_dp, s_off) in [
+        (r_qr0, b_qr0_empty, b_s0_full, q_row0_s, do_row0_s, t_s0, t_dp0, s0_off),
+        (r_qr1, b_qr1_empty, b_s1_full, q_row1_s, do_row1_s, t_s1, t_dp1, s1_off),
     ] {
         b.consume(r_qr, Cycling(0));
         b.tmem_product((k_s, q_rs, t_s), (64, 64, head_cols), r_mma, (None, contig(s_off, 32)), (false, true, false, true));
@@ -568,29 +568,45 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
         b.tcgen_commit(b_sf, r_mma, Scope::Cluster, 0);
     }
 
-    b.consume(r_st0, Cycling(0));
-    b.bar_wait(b_s0_full, r_comp, Scope::Cluster);
-    b.reduce(t_s0, ds_t0_s, 0, r_comp, ReduceKind::SoftmaxPullback {
-        probability: ProbabilityInput::Recompute {
-            gradient: t_dp0, stats: LogNormalizer { value: st0_s, residual: None },
-            save: Some(ProbabilityStore { view: p_t0_s, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(0) }),
-        },
-        d_view: st0_s, dst_tmem_slice: None,
-    });
-    b.bar_arrive(b_p0_full, r_comp, Scope::Cluster, 0);
-    b.release(r_st0, Cycling(0));
-    b.bar_arrive_cycled(b_st0_empty, r_comp, Scope::Cta, 0, 0);
+    let normalize_turn = |b: &mut TiledScheduleBuilder, turn: usize| {
+        let (stats, st, ready, score, grad, prob, ds, full, empty) = [
+            (r_st0, st0_s, b_s0_full, t_s0, t_dp0, p_t0_s, ds_t0_s, b_p0_full, b_st0_empty),
+            (r_st1, st1_s, b_s1_full, t_s1, t_dp1, p_t1_s, ds_t1_s, b_p1_full, b_st1_empty),
+        ][turn];
+        b.consume(stats, Cycling(0));
+        b.bar_wait(ready, r_comp, Scope::Cluster);
+        if turn != 0 && sz.col_stages == 1 {
+            b.bar_wait(b_p0_empty, r_comp, Scope::Cluster);
+            b.proxy_fence(r_comp);
+        }
+        b.reduce(score, ds, 0, r_comp, ReduceKind::SoftmaxPullback {
+            probability: ProbabilityInput::Recompute {
+                gradient: grad, stats: LogNormalizer { value: st, residual: None },
+                save: Some(ProbabilityStore {
+                    view: prob, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(turn as u8),
+                }),
+            },
+            d_view: st, dst_tmem_slice: None,
+        });
+        if turn != 0 {
+            b.proxy_fence_scope(r_comp, Scope::Cluster);
+        }
+        b.bar_arrive(full, r_comp, Scope::Cluster, 0);
+        b.release(stats, Cycling(0));
+        b.bar_arrive_cycled(empty, r_comp, Scope::Cta, 0, 0);
+    };
+    normalize_turn(&mut b, 0);
 
     let emit_pair_dkv_turn = |b: &mut TiledScheduleBuilder,
                               (b_pf, b_pe): (BarrierId, BarrierId),
                               (p_ts, ds_ts): (BufferId, BufferId),
-                              (r_doc, b_doc_f, b_dv_d, do_cs): (RingId, BarrierId, BarrierId, BufferId),
-                              (r_qc, b_qc_f, b_dk_d, q_cs): (RingId, BarrierId, BarrierId, BufferId),
+                              (r_doc, b_dv_d, do_cs): (RingId, BarrierId, BufferId),
+                              (r_qc, b_dk_d, q_cs): (RingId, BarrierId, BufferId),
                               phase: Option<u8>| {
         b.bar_wait(b_pf, r_mma, Scope::Cluster);
-        for (ring, _, bd, lhs, rhs, dst, cols, tmem_dst) in [
-            (r_doc, b_doc_f, b_dv_d, p_ts, do_cs, t_dv, value_cols, contig(dv_off, sz.half_dv)),
-            (r_qc, b_qc_f, b_dk_d, ds_ts, q_cs, t_dk, head_cols, contig(0, sz.half_d)),
+        for (ring, bd, lhs, rhs, dst, cols, tmem_dst) in [
+            (r_doc, b_dv_d, p_ts, do_cs, t_dv, value_cols, contig(dv_off, sz.half_dv)),
+            (r_qc, b_dk_d, ds_ts, q_cs, t_dk, head_cols, contig(0, sz.half_d)),
         ] {
             let slot = phase.map_or(Cycling(0), Fixed);
             b.consume(ring, slot);
@@ -600,53 +616,35 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
         }
         b.tcgen_commit(b_pe, r_mma, Scope::Cluster, 0);
     };
-    let emit_turn1_comp = |b: &mut TiledScheduleBuilder, wait_p0_overlay: bool| {
-        b.consume(r_st1, Cycling(0));
-        b.bar_wait(b_s1_full, r_comp, Scope::Cluster);
-        if wait_p0_overlay {
-            b.bar_wait(b_p0_empty, r_comp, Scope::Cluster);
-            b.proxy_fence(r_comp);
-        }
-        b.reduce(t_s1, ds_t1_s, 0, r_comp, ReduceKind::SoftmaxPullback {
-        probability: ProbabilityInput::Recompute {
-            gradient: t_dp1, stats: LogNormalizer { value: st1_s, residual: None },
-            save: Some(ProbabilityStore { view: p_t1_s, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(1) }),
-        },
-        d_view: st1_s, dst_tmem_slice: None,
-    });
-        b.proxy_fence_scope(r_comp, Scope::Cluster);
-        b.bar_arrive(b_p1_full, r_comp, Scope::Cluster, 0);
-        b.release(r_st1, Cycling(0));
-        b.bar_arrive_cycled(b_st1_empty, r_comp, Scope::Cta, 0, 0);
-    };
-
-    if let (Some((q_col1_s, do_col1_s)), Some((r_doc1, r_qc1, b_doc1_f, b_dv1_d, b_qc1_f, b_dk1_d))) = (col1_views, col1_rings) {
-        for (r_doc, _, d_g, d_s, r_qc, _, q_g, q_s) in [
-            (r_doc0, b_doc0_full, do_col0_g, do_col0_s, r_qc0, b_qc0_full, q_col0_g, q_col0_s),
-            (r_doc1, b_doc1_f, do_col1_g, do_col1_s, r_qc1, b_qc1_f, q_col1_g, q_col1_s),
+    if let (Some((q_col1_s, do_col1_s)), Some((r_doc1, r_qc1, b_dv1_d, b_dk1_d))) = (col1_views, col1_rings) {
+        for (r_doc, d_g, d_s, r_qc, q_g, q_s) in [
+            (r_doc0, do_col0_g, do_col0_s, r_qc0, q_col0_g, q_col0_s),
+            (r_doc1, do_col1_g, do_col1_s, r_qc1, q_col1_g, q_col1_s),
         ] {
             b.fill(r_doc, Cycling(0), &[(d_g, d_s, None)]);
             b.fill(r_qc, Cycling(0), &[(q_g, q_s, None)]);
         }
-        emit_pair_dkv_turn(&mut b, (b_p0_full, b_p0_empty), (p_t0_s, ds_t0_s), (r_doc0, b_doc0_full, b_dv0_done, do_col0_s), (r_qc0, b_qc0_full, b_dk0_done, q_col0_s), None);
-        emit_turn1_comp(&mut b, false);
-        emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc1, b_doc1_f, b_dv1_d, do_col1_s), (r_qc1, b_qc1_f, b_dk1_d, q_col1_s), None);
+        emit_pair_dkv_turn(&mut b, (b_p0_full, b_p0_empty), (p_t0_s, ds_t0_s), (r_doc0, b_dv0_done, do_col0_s), (r_qc0, b_dk0_done, q_col0_s), None);
+        normalize_turn(&mut b, 1);
+        emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc1, b_dv1_d, do_col1_s), (r_qc1, b_dk1_d, q_col1_s), None);
         b.bar_wait_reuse(b_p0_empty, r_comp, Scope::Cluster, 0, p_t0_s);
         b.bar_wait_reuse(b_p1_empty, r_comp, Scope::Cluster, 0, p_t1_s);
         wait_cycled_all(&mut b, &[(b_dv0_done, r_ld_col, Scope::Cluster), (b_dk0_done, r_ld_col, Scope::Cluster), (b_dv1_d, r_ld_col, Scope::Cluster), (b_dk1_d, r_ld_col, Scope::Cluster)]);
     } else {
         b.fill(r_doc0, Fixed(0), &[(do_col0_g, do_col0_s, None)]);
         b.fill(r_qc0, Fixed(0), &[(q_col0_g, q_col0_s, None)]);
-        emit_pair_dkv_turn(&mut b, (b_p0_full, b_p0_empty), (p_t0_s, ds_t0_s), (r_doc0, b_doc0_full, b_dv0_done, do_col0_s), (r_qc0, b_qc0_full, b_dk0_done, q_col0_s), Some(0));
+        emit_pair_dkv_turn(&mut b, (b_p0_full, b_p0_empty), (p_t0_s, ds_t0_s), (r_doc0, b_dv0_done, do_col0_s), (r_qc0, b_dk0_done, q_col0_s), Some(0));
         b.bar_wait_phase(b_dv0_done, r_ld_col, Scope::Cluster, 0);
         b.fill(r_doc0, Fixed(1), &[(do_col1_g, do_col0_s, None)]);
         b.bar_wait_phase(b_dk0_done, r_ld_col, Scope::Cluster, 0);
         b.fill(r_qc0, Fixed(1), &[(q_col1_g, q_col0_s, None)]);
-        emit_turn1_comp(&mut b, true);
-        emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc0, b_doc0_full, b_dv0_done, do_col0_s), (r_qc0, b_qc0_full, b_dk0_done, q_col0_s), Some(1));
+        normalize_turn(&mut b, 1);
+        emit_pair_dkv_turn(&mut b, (b_p1_full, b_p1_empty), (p_t1_s, ds_t1_s), (r_doc0, b_dv0_done, do_col0_s), (r_qc0, b_dk0_done, q_col0_s), Some(1));
         b.bar_wait_reuse(b_p1_empty, r_comp, Scope::Cluster, 0, p_t0_s);
-        b.bar_wait_phase(b_dv0_done, r_ld_col, Scope::Cluster, 1);
-        b.bar_wait_phase(b_dk0_done, r_ld_col, Scope::Cluster, 1);
+        // Retire each column as its own next writer reaches it. The
+        // two subpanels reuse one pair of barriers in phase order.
+        b.bar_wait_reuse(b_dv0_done, r_ld_col, Scope::Cluster, 0, do_col0_s);
+        b.bar_wait_reuse(b_dk0_done, r_ld_col, Scope::Cluster, 0, q_col0_s);
     }
 
     b.tmem_product((ds_dq_s, k_dq_s, t_dq), (64, head_cols, 128), r_mma, (None, contig(dq_off, sz.half_d)), (true, false, false, true));

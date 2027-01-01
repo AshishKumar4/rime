@@ -2196,7 +2196,7 @@ pub(super) fn emit_chunk_product(
                 );
             };
             crate::codegen::cute::mma::emit_fragment_pipeline(
-                body, tiled, 2,
+                body, tiled, const { std::num::NonZeroU32::new(2).unwrap() },
                 |body, step| {
                     let (ks, g) = (step.k, step.first_n);
                     if g == 0 {
@@ -4515,8 +4515,7 @@ impl StatePairs {
             // suffix for a lane's registers. Stream it when the two fp32
             // operands would not fit in flight together. Keep the suffix
             // unrolled so each packet has its own packed registers.
-            let streamed = shared && self.shared() < self.keys
-                && self.groups() * self.values * 2 / self.lanes > self.registers;
+            let streamed = shared && self.groups() * self.values * 2 / self.lanes > self.registers;
             if streamed {
                 body.push("mov.u32 %r_lc, %r_vi;".into());
                 body.push(format!("L_STATE_PAIR_{group}:"));

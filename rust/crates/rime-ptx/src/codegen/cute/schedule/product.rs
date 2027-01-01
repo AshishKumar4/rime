@@ -2827,7 +2827,7 @@ impl Product {
             let tile = TiledMma::new(self.atom, [wm, wn, 1], [m_atoms, n_atoms, k_subtiles])
                 .expect("validated warp grid");
             crate::codegen::cute::mma::emit_fragment_pipeline(
-                body, tile, n_atoms,
+                body, tile, std::num::NonZeroU32::new(n_atoms).expect("nonempty matrix tile"),
                 |body, step| emit_load_ks(body, step.k, step.a_bank as u32),
                 |body, step| {
                     let a: Vec<String> = (0..m_atoms * 4).map(|i| format!("%r_msa{}_{i}", step.a_bank)).collect();

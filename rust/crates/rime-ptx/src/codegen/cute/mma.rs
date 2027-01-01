@@ -311,7 +311,7 @@ pub fn emit_mma_sync_warp_tile<'a>(
 pub(crate) fn emit_fragment_pipeline(
     body: &mut Vec<String>,
     tile: TiledMma,
-    panel: u32,
+    panel: std::num::NonZeroU32,
     load: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
     issue: impl Fn(&mut Vec<String>, rime_schedule::tile_graph::FragmentStep),
 ) {

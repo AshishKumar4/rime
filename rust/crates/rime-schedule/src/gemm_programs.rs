@@ -846,7 +846,6 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
             },
         ]);
 
-        let stages_per_ring = cfg.stages / 2;
         let mut barriers = vec![
             BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
             BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
@@ -861,8 +860,8 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
             barriers.push(BarrierSpec { id: 6, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
         }
         let rings = vec![
-            RingSpec { id: 0, space: MemorySpace::Smem, stages: stages_per_ring, bytes_per_stage: stage_bytes, full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 1 },
-            RingSpec { id: 1, space: MemorySpace::Smem, stages: stages_per_ring, bytes_per_stage: stage_bytes, full_barrier: 4, empty_barrier: 5, producer_role: 0, consumer_role: 2 },
+            RingSpec { id: 0, space: MemorySpace::Smem, stages: cfg.stages.div_ceil(2), bytes_per_stage: stage_bytes, full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 1 },
+            RingSpec { id: 1, space: MemorySpace::Smem, stages: cfg.stages / 2, bytes_per_stage: stage_bytes, full_barrier: 4, empty_barrier: 5, producer_role: 0, consumer_role: 2 },
         ];
         let roles = vec![
             RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
@@ -1240,6 +1239,17 @@ mod tests {
             })
             .expect("cluster product");
             verify_all(&hop, TargetSm::Sm90a);
+            // Exercise the full three-turn handoff that exceeds the old
+            // construction-time exploration bound. Derive the protocol
+            // from the generated schedule, including its cluster scope.
+            let ring = &hop.schedule.rings[0];
+            let cfg = PingPongConfig {
+                stages: hop.schedule.rings.iter().map(|r| r.stages).sum(), in_flight: 1,
+                cluster_ctas: hop.schedule.cluster[0], peer_sliced_b: true,
+                private_epi_banks: true, tx_bytes_per_step: ring.bytes_per_stage,
+            };
+            crate::protocol::model_check_ping_pong(cfg, &[4, 4, 4], usize::MAX)
+                .expect("the alternating products exhaust the whole reachable frontier");
         }
 
         // 6. Hopper 2-CTA clustered 2-WG cooperative (`256×256 st=4`, `256×192 st=5`, shared B,
