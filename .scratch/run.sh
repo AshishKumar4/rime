@@ -5,7 +5,7 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="d5ca11ede"
-HEAD_SHA="c15eb3ce4"
+HEAD_SHA="d9e44a5dc"
 BOOKED="${NVGPU_LEAN_WORKERS:-16}"
 if [ "$BOOKED" -ge 28 ]; then
   WORKERS_PER_JOB=4
