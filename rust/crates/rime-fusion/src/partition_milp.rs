@@ -2721,7 +2721,7 @@ mod tests {
                     kind: RegionKind::Template { composite_name: "rime.tiled_fused".into() },
                     nodes: vec![nid, layer_nodes[i + 1]],
                     dead_views: vec![],
-                    saved_seconds: if i % 5 == 0 { 2.75 } else { 1.8 },
+                    saved_seconds: if i % 5 == 0 { 2.8 } else { 1.8 },
                     atomic_group: None,
                     external_operands: None,
                     replacement: None,

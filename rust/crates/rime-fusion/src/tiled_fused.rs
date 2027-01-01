@@ -733,7 +733,7 @@ fn match_composite_slot0<'a>(
 
 struct ParsedAttentionAttrs {
     bshd: bool,
-    scale_f32: f32,
+    scale_f32: Option<f32>,
     causal: bool,
     window_left: Option<u32>,
     softcap_bits: u32,
@@ -880,7 +880,6 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
     if !dir_ok {
         return None;
     }
-    let scale_f32 = scale_f32?;
     let (causal, window_left) = match mask? {
         "full" => {
             if window_size.is_some_and(|w| w != 0) {
@@ -1019,6 +1018,12 @@ fn try_fuse_attention_gemm(
     {
         return None;
     }
+    let scale_f32 = parsed
+        .scale_f32
+        .unwrap_or_else(|| 1.0 / (head_dim as f32).sqrt());
+    if !scale_f32.is_finite() || scale_f32 <= 0.0 {
+        return None;
+    }
     let eff_deterministic = ctx.options.deterministic || parsed.deterministic;
     let eff_accurate = ctx.options.accurate || parsed.accurate;
     replaced.push(att_id);
@@ -1065,7 +1070,7 @@ fn try_fuse_attention_gemm(
                     heads_kv: u32::try_from(heads_kv).ok()?,
                     head_dim: u32::try_from(head_dim).ok()?,
                     value_dim: u32::try_from(value_dim).ok()?,
-                    scale_bits: parsed.scale_f32.to_bits(),
+                    scale_bits: scale_f32.to_bits(),
                     causal: parsed.causal,
                     softcap_bits: parsed.softcap_bits,
                     window_left: parsed.window_left,
