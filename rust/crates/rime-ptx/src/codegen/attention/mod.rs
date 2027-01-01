@@ -935,6 +935,12 @@ impl AttentionCodegenSpec {
                     res.smem_bytes = asym_smem;
                 }
             }
+        } else if is_bwd
+            && matches!(family, NvidiaIsaFamily::HopperWgmmaTma)
+            && let Some(h256_smem) = bwd::hopper_fa3_d256_smem_for(self, facts.max_smem_bytes)
+        {
+            res.smem_bytes = h256_smem;
+            res.threads_per_block = 384;
         }
         if self.persistent_decode() {
             // 4 softmax warps (WG0) + 4 dedicated producer/MMA warps (WG1: Q, K, V, MMA) with zero warp divergence.

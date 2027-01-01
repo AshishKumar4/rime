@@ -263,6 +263,21 @@ impl TiledScheduleBuilder {
         self.tma_load(v.0, v.1, None, v.2, load_role);
     }
 
+    pub(super) fn tma_ring_load_pair(
+        &mut self,
+        ring: RingId,
+        full_bar: BarrierId,
+        role: RoleId,
+        q: (BufferId, BufferId, u64),
+        do_t: (BufferId, BufferId, u64),
+    ) {
+        self.ring_acquire(ring, true, role);
+        self.bar_arrive(full_bar, role, Scope::Cta, q.2 + do_t.2);
+        self.tma_load(q.0, q.1, Some(ring), q.2, role);
+        self.tma_load(do_t.0, do_t.1, Some(ring), do_t.2, role);
+        self.ring_release(ring, true, role);
+    }
+
     /// Formally verifies this schedule and its physical SMEM overlay slab through
     /// `TiledProgram::prepare_access`, returning exact verified byte offsets.
     pub(super) fn verify_slab(

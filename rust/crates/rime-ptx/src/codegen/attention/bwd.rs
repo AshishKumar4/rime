@@ -27,6 +27,7 @@ mod pair_tiled;
 #[path = "bwd_tiled.rs"]
 mod tiled;
 
+pub(crate) use hopper_tiled::{hopper_fa3_d256_smem, hopper_fa3_d256_smem_for};
 pub(crate) use pair_tiled::{blackwell_pair_64q_smem, blackwell_pair_64q_smem_for};
 pub(super) use pair_tiled::build_blackwell_pair_attn_bwd_kernel;
 pub(crate) use tiled::{blackwell_ws_dq_cfg, blackwell_ws_dq_for, blackwell_ws_dq_surface_disallowed};
@@ -10390,10 +10391,13 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     threads: u32,
     allocated_smem: u32,
 ) -> PtxKernel {
-    if threads == 384
-        && let Some(eff_stages) = hopper_tiled::hopper_fa3_bwd_for(spec, allocated_smem)
-    {
-        return hopper_tiled::build_hopper_fa3_bwd_kernel(spec, eff_stages);
+    if threads == 384 {
+        if let Some(eff_stages) = hopper_tiled::hopper_fa3_bwd_for(spec, allocated_smem) {
+            return hopper_tiled::build_hopper_fa3_bwd_kernel(spec, eff_stages);
+        }
+        if hopper_tiled::hopper_fa3_d256_smem_for(spec, allocated_smem).is_some() {
+            return hopper_tiled::build_hopper_fa3_d256_bwd_kernel(spec);
+        }
     }
     let (head_cols, value_cols) = (spec.head_cols(), spec.value_cols());
     let wide = wide_heads(spec.dtype, head_cols, value_cols);

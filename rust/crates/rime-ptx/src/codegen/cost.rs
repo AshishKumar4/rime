@@ -7421,6 +7421,33 @@ fn charge_bwd_global_reduction(work: &mut Work, route: BwdGlobalReduction, bytes
     }
 }
 
+fn is_hopper_fa3_d256_bwd(
+    req: &AttentionPlanRequest,
+    plan: &AttentionLaunchPlan,
+    walks_keys: bool,
+    surface: AttentionCostSurface,
+) -> bool {
+    !walks_keys
+        && plan.family == NvidiaIsaFamily::HopperWgmmaTma
+        && plan.block_q == 64
+        && plan.block_kv == 64
+        && plan.head_dim == 256
+        && plan.value_dim == 256
+        && plan.stages >= 2
+        && req.dtype == MmaDType::Bf16
+        && plan.swizzle == SwizzleMode::B128
+        && req.makes.key_grads
+        && !req.makes.delta_of_output
+        && !req.split_grads
+        && !req.makes.bias_grads
+        && !surface.has_spans
+        && !surface.has_dropout
+        && !surface.has_fill
+        && !req.softcap
+        && !surface.has_keys_first_disallowed
+        && surface.packed_heads <= 1
+}
+
 fn bwd_split_bf16_128(req: &AttentionPlanRequest, plan: &AttentionLaunchPlan, walks_keys: bool) -> bool {
     crate::codegen::attention::plan::split_bf16_128_bwd(
         plan.family,
@@ -7949,9 +7976,10 @@ fn backward_attention_work_with_grid_waves(
                 2.0 * stage_bytes + p_stage_bytes + 4.0 * q_stage + dk_q_read + 2.0 * do_stage + dv_do_read
             } else {
                 // Key-stationary single-pass (`BackwardDkvDq`): `q_split` (`block_q == 128`) splits query rows
-                // across its 2 WGs so `S`/`dP` reads `Q + dO` once total, while `dK`/`dV` (`makes.key_grads`)
-                // reads all query rows in every WG (column-split over `eff_dk_cols`/`eff_dv_cols` when `wide`).
-                let s_dp_reads = (if plan.block_q == 128 { 1.0 } else { consumers }) * stage_bytes;
+                // across its 2 WGs so `S`/`dP` reads `Q + dO` once total, and Hopper `D=256` FA3 (`64×64 st>=2`)
+                // splits `S^T` (WG 1) vs `dP^T` (WG 2) so each reads once total too.
+                let hopper_fa3_d256 = is_hopper_fa3_d256_bwd(req, plan, false, surface);
+                let s_dp_reads = (if plan.block_q == 128 || hopper_fa3_d256 { 1.0 } else { consumers }) * stage_bytes;
                 let dkv_reads = if !makes.key_grads {
                     0.0
                 } else if wide {
@@ -8420,6 +8448,14 @@ fn attention_launch_entries_with_grid_and_balance(
                     surface.has_ws_dq_disallowed || req.has_sinks,
                     facts.max_smem_bytes,
                 );
+                let h_fa3_d256_smem = is_hopper_fa3_d256_bwd(req, plan, walks_keys, surface)
+                    .then(|| {
+                        crate::codegen::attention::bwd::hopper_fa3_d256_smem(
+                            req.makes.adds_query_grads,
+                            facts.max_smem_bytes,
+                        )
+                    })
+                    .flatten();
                 let (final_tmem, final_smem, eff_threads, asym_flag) = if let Some(kf_smem) = bw_kf_smem {
                     (512, kf_smem, 512, false)
                 } else if let Some(pk64_smem) = bw_pk64_smem {
@@ -8433,6 +8469,8 @@ fn attention_launch_entries_with_grid_and_balance(
                         facts.max_smem_bytes,
                     );
                     (pair_smem.map_or(base_tmem, |_| 512), pair_smem.unwrap_or(plan.smem_bytes), 384, false)
+                } else if let Some(h256_smem) = h_fa3_d256_smem {
+                    (base_tmem, h256_smem, 384, false)
                 } else {
                     let ft = crate::codegen::attention::blackwell_bwd_wide_tmem(
                         plan.family,
