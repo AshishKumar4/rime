@@ -105,7 +105,28 @@ pub(crate) fn plan_ragged_gemm_scratches(
         let acc_ty = account(&acc_sh, ScalarDType::F32)?;
         let out_ty = account(&acc_sh, ov.dtype)?;
         let rem_m = av.shape[0] % tm;
+        let k_total = av.shape[1];
+        let n_total = if *is_tgmm {
+            bv.shape[1]
+        } else if *transpose_b {
+            bv.shape[1]
+        } else {
+            bv.shape[2]
+        };
+        let rem_k = k_total % tk;
+        let rem_n = n_total % tn;
+        let lanes = u64::from(caps.vreg_lanes);
+        if (rem_k > 0 && !rem_k.is_multiple_of(lanes)) || (rem_n > 0 && !rem_n.is_multiple_of(lanes)) {
+            return Err(TpuLowerError::Lower(format!(
+                "TPU RaggedGroupedGemm K/N tail ({rem_k}/{rem_n}) must be divisible by {lanes} lanes"
+            )));
+        }
         let sub_m_tail = rem_m > 0 && !rem_m.is_multiple_of(u64::from(caps.vreg_sublanes));
+        if sub_m_tail && (rem_k > 0 || rem_n > 0) {
+            return Err(TpuLowerError::Lower(
+                "TPU RaggedGroupedGemm simultaneous sub-sublane M tail and K/N tail is unsupported".into(),
+            ));
+        }
         let lhs_m_tail = if sub_m_tail {
             Some((format!("%rg_lt_{op_idx}"), account(&[rem_m, tk], av.dtype)?))
         } else {

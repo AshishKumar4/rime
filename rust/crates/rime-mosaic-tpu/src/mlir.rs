@@ -4734,8 +4734,8 @@ mod tests {
             let mut rcfg = RaggedGroupedGemmConfig {
                 num_experts: 4,
                 total_tokens: 257,
-                k: 200,
-                n: 300,
+                k: 256,
+                n: 256,
                 tile_m: 0,
                 tile_n: 0,
                 tile_k: 0,
@@ -4744,7 +4744,7 @@ mod tests {
                 is_tgmm,
                 transpose_b: false,
                 epilogue_hook: Some(if is_tgmm { silu_canon.clone() } else { col_bias_canon.clone() }),
-                hook_sides: if is_tgmm { Vec::new() } else { vec![(ScalarDType::F32, vec![300])] },
+                hook_sides: if is_tgmm { Vec::new() } else { vec![(ScalarDType::F32, vec![256])] },
             };
             let (tm, tn, tk) = plan_tpu_ragged_grouped_gemm_tiles(&rcfg, TargetSm::TpuV6e).unwrap();
             rcfg.tile_m = tm;
@@ -4759,6 +4759,16 @@ mod tests {
                 assert_eq!(art.inputs.len(), 4, "GMM with PerCol bias side must expose 4 inputs");
             }
         }
+        // Simultaneous sub-sublane M tail + non-lane K/N tail (`M=257, K=200, N=300`) must reject
+        // cleanly instead of emitting an unaligned `[1, 44]` VMEM slice.
+        let bad_double_tail = RaggedGroupedGemmConfig {
+            num_experts: 4, total_tokens: 257, k: 200, n: 300,
+            tile_m: 256, tile_n: 256, tile_k: 256,
+            io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16,
+            is_tgmm: false, transpose_b: false, epilogue_hook: None, hook_sides: Vec::new(),
+        };
+        let bad_dt_prog = build_tiled_ragged_grouped_gemm_program("tpu_bad_dtail", bad_double_tail, 1).unwrap();
+        assert!(MosaicTpuLowerer.lower_tiled(&bad_dt_prog, &TargetSm::TpuV6e).is_err());
 
         // Unsupported 3-stage RingCycle on TPU must error explicitly (never silently drop pipelining).
         let mut ring3 = build_tiled_batched_chunk_recurrence_fwd(
