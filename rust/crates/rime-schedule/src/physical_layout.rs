@@ -846,6 +846,21 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                             active_committed_mmas.insert(ring_mid);
                             committed_by_bar.entry((*barrier, *slot)).or_default().push(ring_mid);
                         }
+                    } else if *tx_bytes == 0
+                        && let Some(&rid) = ring_by_full_bar.get(barrier)
+                        && ring_by_id.get(&rid).is_some_and(|r| r.space == MemorySpace::Tmem)
+                        && let Some(ids) = uncommitted_mma.remove(&role)
+                        && !ids.is_empty()
+                    {
+                        // Mirror `schedule.rs` automatic `tcgen05.commit` handoff onto a TMEM
+                        // ring's `full_barrier`: transfer deferred MMA ownership to `(full_barrier, slot)`.
+                        let slot_entry = committed_by_bar.entry((*barrier, *slot)).or_default();
+                        for mid in ids {
+                            active_committed_mmas.insert(mid);
+                            if !slot_entry.contains(&mid) {
+                                slot_entry.push(mid);
+                            }
+                        }
                     }
                     let snap = role_hb.get(&role).cloned().unwrap_or_default();
                     merge_hb(bar_hb.entry((*barrier, *slot)).or_default(), &snap);
