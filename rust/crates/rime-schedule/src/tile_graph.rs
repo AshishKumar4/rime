@@ -584,6 +584,11 @@ pub enum RowReduceMode {
     Softmax,
 }
 
+pub use crate::physical_layout::{
+    PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout,
+    TmemSlicePlacement,
+};
+
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TileOpAttachment {
@@ -608,9 +613,34 @@ pub enum TileOpAttachment {
     /// binding the GMEM operand as a `FormalParamRole::TmaInput`/`TmaOutput` descriptor with
     /// derived `FormalTmaExpectation` swizzle matching its SMEM consumer, optionally cycling across
     /// ring stages via `ring_cycle_depth` (`Some(depth)`).
+    /// When `defer_wait = true` on an `Smem -> Gmem` store/reduce, emits `cp.async.bulk.commit_group`
+    /// without waiting so multiple independent panels overlap until retired by [`Self::TmaBulkWait`].
     TmaTransfer {
         ring_cycle_depth: Option<u8>,
         drain: DrainMode,
+        defer_wait: bool,
+    },
+    /// Typed TMA bulk-group wait attached to `ScheduleOp::ProxyFence`: executes
+    /// `cp.async.bulk.wait_group.read {read_remaining};` on the same issuing elected lane as
+    /// preceding deferred [`Self::TmaTransfer`] bulk stores/reductions, releasing completed source
+    /// SMEM panels in FIFO order (`3, 2, 1, 0`).
+    TmaBulkWait { read_remaining: u8 },
+    /// Lowers `ScheduleOp::BarrierArrive` via Blackwell `tcgen05.commit` on the same elected MMA
+    /// issuer lane (optionally cluster-multicast for `cta_group == 2` or `multicast_mask != 0`)
+    /// instead of emitting a duplicate ordinary `mbarrier.arrive`.
+    TcgenCommit {
+        /// `0` = inherit kernel `cta_group`, else explicit `1` or `2`.
+        cta_group: u8,
+        /// Optional explicit cluster multicast bitmask (`0` = local or pair mask when `cta_group == 2`).
+        multicast_mask: u16,
+    },
+    /// Explicit physical TMEM sub-column slice placement and layout (`Contiguous` or
+    /// `GappedHalfK`) attached to TMEM `AsyncCopy` (`src` = drain, `dst` = stage) or `Product`
+    /// (`src` = TS-A TMEM `lhs`, `dst` = TMEM `acc`, optional `product_flags` = `(tl, tr, acc_after_first, defer_wait)`).
+    TmemSliceSpec {
+        src: Option<TmemSlicePlacement>,
+        dst: Option<TmemSlicePlacement>,
+        product_flags: Option<(bool, bool, bool, bool)>,
     },
     /// Override drain semantics on `AsyncCopy`, `Product`, `Reduce`, `ScanStep`, or `Elementwise`.
     Drain(DrainMode),
@@ -676,6 +706,9 @@ pub struct TiledProgram {
     pub grid_remap: GridRemap,
     pub tile_maps: Vec<ViewTileMap>,
     pub op_attachments: BTreeMap<usize, TileOpAttachment>,
+    /// Optional explicit physical shared-memory overlay layout, resolved and lifetime-checked into
+    /// [`crate::ir::ScheduleAccessPlan`] without modifying Aeneas-verified `KernelSchedule`.
+    pub physical_layout: Option<PhysicalSmemLayout>,
 }
 
 impl TiledProgram {
@@ -687,7 +720,14 @@ impl TiledProgram {
             grid_remap: GridRemap::Identity,
             tile_maps: Vec::new(),
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         }
+    }
+
+    /// Attaches an explicit lifetime-checked [`PhysicalSmemLayout`] to this program.
+    pub fn with_physical_layout(mut self, layout: PhysicalSmemLayout) -> Self {
+        self.physical_layout = Some(layout);
+        self
     }
 
     // A reduction can expose more than its named destination. Track all writes
@@ -802,10 +842,66 @@ impl TiledProgram {
         contract_error: fn(crate::ir::ScheduleContractError) -> E,
     ) -> Result<(crate::verify::VerifiedReport, crate::ir::ScheduleAccessPlan), E> {
         let verify = |program: &Self| {
-            let report = crate::verify::verify_schedule(&program.schedule, caps).map_err(verify_error)?;
-            let plan = crate::ir::validate_schedule_op_contracts_with_attachments(
-                &program.schedule, &program.op_attachments,
-            ).map_err(contract_error)?;
+            // Keep Aeneas-extracted `verify_schedule` intact while separating logical vs physical
+            // SMEM accounting when an explicit lifetime-checked `PhysicalSmemLayout` is attached:
+            // preserve every per-ring and per-view target limit, check the resolved physical extent
+            // against `caps.max_smem_bytes`, and report that exact physical extent downstream.
+            let (mut report, plan) = if let Some(ref phys) = program.physical_layout {
+                for r in &program.schedule.rings {
+                    if r.space == MemorySpace::Smem {
+                        let rb = r
+                            .bytes_per_stage
+                            .checked_mul(u64::from(r.stages))
+                            .ok_or_else(|| verify_error(crate::verify::VerifyFailure::SmemExceedsTarget))?;
+                        if rb > caps.max_smem_bytes {
+                            return Err(verify_error(crate::verify::VerifyFailure::SmemExceedsTarget));
+                        }
+                    }
+                }
+                for v in &program.schedule.views {
+                    if v.space == MemorySpace::Smem {
+                        let vb = v
+                            .checked_bytes()
+                            .ok_or_else(|| verify_error(crate::verify::VerifyFailure::SmemExceedsTarget))?;
+                        if vb > caps.max_smem_bytes {
+                            return Err(verify_error(crate::verify::VerifyFailure::SmemExceedsTarget));
+                        }
+                    }
+                }
+                let logical_smem = program
+                    .schedule
+                    .checked_total_smem_bytes()
+                    .ok_or_else(|| verify_error(crate::verify::VerifyFailure::SmemExceedsTarget))?;
+                let verify_caps = crate::ir::TargetCapabilities {
+                    max_smem_bytes: logical_smem.max(caps.max_smem_bytes),
+                    ..caps
+                };
+                let rep = crate::verify::verify_schedule(&program.schedule, verify_caps)
+                    .map_err(verify_error)?;
+                let plan = crate::ir::validate_schedule_op_contracts_with_attachments_and_layout(
+                    &program.schedule,
+                    &program.op_attachments,
+                    Some(phys),
+                    Some(caps),
+                )
+                .map_err(contract_error)?;
+                (rep, plan)
+            } else {
+                let rep = crate::verify::verify_schedule(&program.schedule, caps)
+                    .map_err(verify_error)?;
+                let plan = crate::ir::validate_schedule_op_contracts_with_attachments(
+                    &program.schedule,
+                    &program.op_attachments,
+                )
+                .map_err(contract_error)?;
+                (rep, plan)
+            };
+            if let Some(phys_bytes) = plan.physical_smem_bytes {
+                if phys_bytes > caps.max_smem_bytes {
+                    return Err(verify_error(crate::verify::VerifyFailure::SmemExceedsTarget));
+                }
+                report.smem_bytes = phys_bytes;
+            }
             Ok::<_, E>((report, plan))
         };
         let (report, mut plan) = verify(active)?;
@@ -869,6 +965,7 @@ impl TiledProgram {
             grid_remap: self.grid_remap,
             tile_maps: self.tile_maps.clone(),
             op_attachments: remapped_attachments,
+            physical_layout: self.physical_layout.clone(),
         }))
     }
 }
@@ -1276,7 +1373,7 @@ pub fn validate_tiled_program_with_access_plan(
                         }
                     }
                 } else if let Some(SoftmaxBackward {
-                    dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg,
+                    dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, ..
                 }) = kind.softmax_backward() {
                     let is_grad = matches!(kind, ReduceKind::SoftmaxBwdGrad { .. });
                     let tag = if is_grad { "SoftmaxBwdGrad" } else { "SoftmaxBwdAccumD" };
@@ -2090,7 +2187,7 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
             }
-            TileOpAttachment::TmaTransfer { ring_cycle_depth, drain } => {
+            TileOpAttachment::TmaTransfer { ring_cycle_depth, drain, defer_wait } => {
                 let ScheduleOp::AsyncCopy { src, dst, ring, .. } = *op else {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
@@ -2118,6 +2215,12 @@ pub fn validate_tiled_program_with_access_plan(
                 };
                 match (sv.space, dv.space) {
                     (MemorySpace::Gmem, MemorySpace::Smem) => {
+                        if *defer_wait {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "TmaTransfer defer_wait applies only to SMEM->GMEM bulk store/reduce".into(),
+                            });
+                        }
                         if *drain != DrainMode::Store {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
@@ -2161,6 +2264,53 @@ pub fn validate_tiled_program_with_access_plan(
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
                             detail: "TmaTransfer requires GMEM<->SMEM copy".into(),
+                        });
+                    }
+                }
+            }
+            TileOpAttachment::TmaBulkWait { .. } => {
+                if !matches!(op, ScheduleOp::ProxyFence { space: MemorySpace::Smem, .. }) {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "TmaBulkWait attachment requires ScheduleOp::ProxyFence { space: Smem, .. }".into(),
+                    });
+                }
+            }
+            TileOpAttachment::TcgenCommit { cta_group, .. } => {
+                if !matches!(op, ScheduleOp::BarrierArrive { tx_bytes: 0, .. }) {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "TcgenCommit attachment requires ScheduleOp::BarrierArrive with tx_bytes=0".into(),
+                    });
+                }
+                if *cta_group > 2 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!("TcgenCommit cta_group={cta_group} must be 0, 1, or 2"),
+                    });
+                }
+            }
+            TileOpAttachment::TmemSliceSpec { src, dst, product_flags } => {
+                if src.is_none() && dst.is_none() {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "TmemSliceSpec requires at least one of src or dst placement".into(),
+                    });
+                }
+                match *op {
+                    ScheduleOp::AsyncCopy { .. } => {
+                        if product_flags.is_some() {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: "TmemSliceSpec product_flags applies only to ScheduleOp::Product".into(),
+                            });
+                        }
+                    }
+                    ScheduleOp::Product { .. } => {}
+                    _ => {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "TmemSliceSpec requires ScheduleOp::AsyncCopy or ScheduleOp::Product".into(),
                         });
                     }
                 }
@@ -3405,6 +3555,7 @@ pub(crate) fn tiled_program(
         grid_remap,
         tile_maps,
         op_attachments,
+        physical_layout: None,
     };
     validate_tiled_program(&prog)?;
     Ok(prog)
@@ -4556,9 +4707,9 @@ pub fn build_tiled_pipelined_gemm_program(
     };
     push_cycled(&mut ops, &mut atts, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut atts, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
-    atts.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    atts.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    atts.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    atts.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store, defer_wait: false });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
     push_cycled(&mut ops, &mut atts, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
 
@@ -4643,7 +4794,7 @@ pub fn build_tiled_pipelined_gemm_program(
             ],
         },
     ];
-    let prog = TiledProgram { schedule: sched, grid_remap, tile_maps, op_attachments: atts };
+    let prog = TiledProgram { schedule: sched, grid_remap, tile_maps, op_attachments: atts, physical_layout: None };
     validate_tiled_program(&prog)?;
     Ok(prog)
 }
@@ -6288,6 +6439,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         };
         let rep = validate_tiled_program(&prog).expect("valid disjoint tiled GEMM");
         assert!(rep.views_needing_tail_bounds.contains(&0));
@@ -6361,6 +6513,7 @@ mod tests {
                 ],
             }],
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         };
         assert_eq!(
             validate_tiled_program(&make_loop_out(12, 4, 4)),
@@ -6433,6 +6586,7 @@ mod tests {
                     },
                 ],
                 op_attachments: att,
+                physical_layout: None,
             }
         };
         assert!(matches!(
@@ -6644,6 +6798,7 @@ mod tests {
                 ViewTileMap { view_id: 3, global_shape: vec![4, 8], mappings: vec![] },
             ],
             op_attachments: short_mid_att,
+            physical_layout: None,
         };
         assert!(matches!(
             validate_tiled_program(&bad_mapped_mid),
@@ -6747,6 +6902,7 @@ mod tests {
                     ViewTileMap { view_id: 4, global_shape: vec![4, 8], mappings: vec![] },
                 ],
                 op_attachments: att,
+                physical_layout: None,
             }
         };
         let caps_test = crate::ir::TargetCapabilities::from_target_spec(
@@ -6854,6 +7010,7 @@ mod tests {
                     ViewTileMap { view_id: 1, global_shape: vec![global_dim], mappings: out_maps },
                 ],
                 op_attachments: BTreeMap::new(),
+                physical_layout: None,
             }
         };
         // Non-colliding unequal steps (8 fwd + 4 rev, 2 trips -> origins 4, 8; CTA1 -> 12, 16):
@@ -6930,6 +7087,7 @@ mod tests {
                     ],
                 }],
                 op_attachments: BTreeMap::new(),
+                physical_layout: None,
             };
             assert!(matches!(
                 validate_tiled_program(&diag_prog),
@@ -6967,6 +7125,7 @@ mod tests {
                     ],
                 }],
                 op_attachments: BTreeMap::new(),
+                physical_layout: None,
             };
             assert!(matches!(
                 validate_tiled_program(&hole_2d),
@@ -6990,6 +7149,7 @@ mod tests {
                 grid_remap: GridRemap::Identity,
                 tile_maps: Vec::new(),
                 op_attachments: BTreeMap::new(),
+                physical_layout: None,
             };
             assert_eq!(
                 crate::ir::validate_schedule_op_contracts(&masked_only.schedule),
@@ -7144,6 +7304,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         };
         assert!(matches!(
             validate_tiled_program(&coupled_full_tile),
@@ -7205,6 +7366,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         };
         assert!(matches!(
             validate_tiled_program(&correlated_grid_div(false)),

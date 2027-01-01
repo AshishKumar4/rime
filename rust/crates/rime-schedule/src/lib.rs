@@ -10,6 +10,7 @@ pub mod batched_graph;
 pub mod fused_dag;
 pub mod hook_ir;
 pub mod ir;
+pub mod physical_layout;
 pub mod plan;
 pub mod protocol;
 pub mod tile_graph;

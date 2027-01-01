@@ -831,6 +831,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
         grid_remap: GridRemap::Identity,
         tile_maps,
         op_attachments: atts,
+        physical_layout: None,
     };
     validate_tiled_program(&prog)?;
     Ok(prog)
@@ -1375,6 +1376,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         grid_remap: GridRemap::Identity,
         tile_maps,
         op_attachments: atts,
+        physical_layout: None,
     };
     validate_tiled_program(&prog)?;
     Ok(prog)

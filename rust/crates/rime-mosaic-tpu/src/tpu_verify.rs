@@ -281,6 +281,9 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
             TileOpAttachment::TmaTransfer { .. } => Some("TileOpAttachment::TmaTransfer"),
+            TileOpAttachment::TmaBulkWait { .. } => Some("TileOpAttachment::TmaBulkWait"),
+            TileOpAttachment::TcgenCommit { .. } => Some("TileOpAttachment::TcgenCommit"),
+            TileOpAttachment::TmemSliceSpec { .. } => Some("TileOpAttachment::TmemSliceSpec"),
             _ => None,
         } {
             return Err(TpuVerifyError::UnsupportedOp { op });
