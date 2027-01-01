@@ -3445,9 +3445,13 @@ pub fn lower_tiled_schedule(
                                 && product::contiguous_panels_bytes(dst_v, dst_map, w32)
                         })
                     };
+                    // Use `cp.async` for ringed copies, MMA matrix tiles, and top-level coalesced
+                    // prologues; unringed non-matrix copies inside loops use vectorized `v4.b32`
+                    // loads/stores so single-stage staging loops stay `LoadsInFlight`-clean.
                     let cp_width: Option<u8> = if matches!(src_st, ViewStorage::Gmem { .. })
                         && matches!(dst_st, ViewStorage::Smem { .. })
                         && supports_cp_async(target)
+                        && (ring.is_some() || dst_st.matrix().is_some() || active_loops.is_empty())
                     {
                         find_panel_width(None)
                     } else {

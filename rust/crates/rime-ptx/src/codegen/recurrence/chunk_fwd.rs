@@ -1634,7 +1634,7 @@ fn plan_chunk_fwd_h_internal(
     let (dk, dv, hv) = (req.key_dim, req.value_dim, req.num_heads);
     let walks = if spec.slots.independent { spec.requested_chunks } else { 1 };
     let heads = u64::from(req.batch) * u64::from(hv) * u64::from(walks);
-    let buffers = spec.stages(4);
+    let base_buffers = spec.stages(2);
     let eb = chunk_elem_bytes(req.dtype);
     let terminal_g = spec.terminal_gate();
     let min_stacked = if super::chunk_bwd::chunk_uses_async_mma(facts.family, spec) {
@@ -1642,37 +1642,56 @@ fn plan_chunk_fwd_h_internal(
     } else {
         32
     };
-    let (bv, stages, mut layout, _, base_grid) = value_blocks(req)
-        .flat_map(|bv| {
+    let build_layout = |bv: u32, stages: u32| -> Option<ChunkFwdHLayout> {
+        let mut layout = derive_chunk_fwd_h_layout_bytes(
+            req.decay, req.delta_rule, spec.gated, dk, bv, stages, eb, terminal_g,
+        ).ok()?;
+        if !spec.slots.forked() || layout.total_bytes > facts.max_smem_bytes {
+            let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off, 0);
+            layout.h16_off -= bytes;
+            layout.ring_off -= bytes;
+            layout.total_bytes -= bytes;
+        }
+        (layout.total_bytes <= facts.max_smem_bytes).then_some(layout)
+    };
+    let (bv, mut stages, mut layout, _, base_grid) = value_blocks(req)
+        .filter_map(|bv| {
+            let (stages, layout) = (1..=base_buffers)
+                .rev()
+                .find_map(|s| build_layout(bv, s).map(|l| (s, l)))?;
             let blocks = heads * u64::from(dv / bv);
-            (1..=buffers).rev().filter_map(move |stages| {
-                let mut layout = derive_chunk_fwd_h_layout_bytes(
-                    req.decay, req.delta_rule, spec.gated, dk, bv, stages, eb, terminal_g,
-                ).ok()?;
-                if !spec.slots.forked() || layout.total_bytes > facts.max_smem_bytes {
-                    let bytes = carry_register_bytes(facts, req.decay, layout.h16_off - layout.h32_off, 0);
-                    layout.h16_off -= bytes;
-                    layout.ring_off -= bytes;
-                    layout.total_bytes -= bytes;
-                }
-                if layout.total_bytes > facts.max_smem_bytes {
-                    return None;
-                }
-                let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, (dk, bv, min_stacked))?;
-                let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
-                Some((bv, stages, layout, slices, grid))
-            })
+            let grid = super::state_grid(facts, THREADS, layout.total_bytes, 0, blocks, (dk, bv, min_stacked))?;
+            let slices = grid.waves * u64::from(bv.div_ceil(SLICE_COLUMNS));
+            Some((bv, stages, layout, slices, grid))
         })
-        .min_by_key(|(bv, stages, _, slices, grid)| {
-            // Prefer minimal waves/slices, then deeper ring stages (>=2) for latency hiding,
-            // then maximal active CTAs/SM and lowest work.
-            let pipelined = u8::from(*stages < 2);
-            (*slices, pipelined, std::cmp::Reverse(grid.active), grid.work, std::cmp::Reverse(*stages), std::cmp::Reverse(*bv))
+        .min_by_key(|(bv, _, _, slices, grid)| {
+            (*slices, std::cmp::Reverse(grid.active), grid.work, std::cmp::Reverse(*bv))
         })
         .ok_or(RecurrencePlanError::SmemBudgetExceeded)?;
+    let smem_cta_tier = |bytes: u32| -> u32 {
+        facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
+    };
+    let base_tier = smem_cta_tier(layout.total_bytes);
+    let max_buffers = spec.stages(4);
+    if stages == 2 && max_buffers > 2 {
+        let blocks = heads * u64::from(dv / bv);
+        for cand_s in (3..=max_buffers).rev() {
+            if let Some(cand_layout) = build_layout(bv, cand_s)
+                && smem_cta_tier(cand_layout.total_bytes) >= base_tier
+                && let Some(cand_grid) =
+                    super::state_grid(facts, THREADS, cand_layout.total_bytes, 0, blocks, (dk, bv, min_stacked))
+                && cand_grid.waves <= base_grid.waves
+                && cand_grid.work <= base_grid.work
+            {
+                stages = cand_s;
+                layout = cand_layout;
+                break;
+            }
+        }
+    }
     // Dedicated unscaled `V_new` writeback scratch outside the ring (`c * bv * 2` bytes) for
-    // coalesced delta-rule `on_values` walks when it fits without adding SM waves: eliminates the
-    // pre-`dual_vn` barrier and lets `VN_V4` + `H_V4` global stores overlap the next chunk's TMA.
+    // coalesced delta-rule `on_values` walks when it preserves per-SM CTA capacity and waves:
+    // eliminates the pre-`dual_vn` barrier and lets `VN_V4` + `H_V4` stores overlap next-chunk TMA.
     let vn_scratch_eligible = req.delta_rule
         && eb == 2
         && bv.is_multiple_of(8)
@@ -1687,6 +1706,7 @@ fn plan_chunk_fwd_h_internal(
         let cand_total = cand_off.saturating_add(vn_bytes);
         let blocks = heads * u64::from(dv / bv);
         if cand_total <= facts.max_smem_bytes
+            && smem_cta_tier(cand_total) >= base_tier
             && let Some(cand_grid) =
                 super::state_grid(facts, THREADS, cand_total, 0, blocks, (dk, bv, min_stacked))
             && cand_grid.waves <= base_grid.waves
@@ -2229,9 +2249,18 @@ pub fn emit_recurrence_chunk_fwd_h_ptx_with_facts(
         // `%f_rs0/%f_rs1` directly in registers.
         let reg_step_exp = spec.step_exponents && !documents && delta && matches!(req.decay, DecayKind::PerHead);
         if reg_step_exp {
-            super::lanes::emit_warp_prefix_suffix_64_f32(
-                body, "%r_g_addr", STAGE_F32[8], STAGE_F32[9], STAGE_F32[10], STAGE_F32[11], "%f_gend", "%f_tmp",
+            super::lanes::emit_warp_load_steps_64_f32(
+                body, ("%r_g_addr", 0), false, STAGE_F32[10], STAGE_F32[11],
             );
+            body.push(format!("mov.f32 {}, {};", STAGE_F32[9], STAGE_F32[10]));
+            super::lanes::emit_warp_scan_64_f32(
+                body, super::lanes::ScanDir::ReverseExcl, STAGE_F32[10], STAGE_F32[11], STAGE_F32[8],
+            );
+            // Whole-chunk total `sum_{u=0..64} s[u] = s[0] + suffix_excl[0]` at lane 0, broadcast.
+            body.push(format!("add.f32 %f_tmp, {}, {};", STAGE_F32[9], STAGE_F32[10]));
+            body.push("mov.b32 %b_shfl_in, %f_tmp;".into());
+            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+            body.push("mov.b32 %f_gend, %b_shfl_out;".into());
             super::lanes::emit_warp_lookup_64_f32(body, "%r_row0", STAGE_F32[10], STAGE_F32[11], "%f_rs0");
             super::lanes::emit_warp_lookup_64_f32(body, "%r_row1", STAGE_F32[10], STAGE_F32[11], "%f_rs1");
             emit_exp2_f32(body, "%f_rs0", "%f_rs0", req.accurate);
