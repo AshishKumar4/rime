@@ -5034,6 +5034,17 @@ fn lower_tiled_schedule_impl(
                     }
                     let eff_cg = if cg_override == 0 { schedule.cta_group } else { cg_override };
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    let in_single_lane_mma = in_disjoint_role
+                        && active_loops
+                            .iter()
+                            .any(|l| l.3 == Some(AsyncLoopKind::TcgenConsumer));
+                    if !in_single_lane_mma {
+                        if span.threads == 32 {
+                            emit_warp_sync(&mut body);
+                        } else if span.threads > 32 {
+                            emit_role_sync(&mut body, role_ctx)?;
+                        }
+                    }
                     emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
                     product::emit_tcgen_commit_bar(&mut body, eff_cg, &format!("{op_idx}"), multicast_mask);
                     // Ownership of these deferred MMA completions transfers to `(barrier, slot)`
