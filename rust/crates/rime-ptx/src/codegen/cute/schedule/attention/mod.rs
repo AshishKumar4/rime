@@ -1,52 +1,35 @@
-//! Unified `TiledProgram` + `rime-cute` Attention Schedule Verifier & PTX Lowerer.
-//!
-//! Single source of truth connecting declarative `TiledProgram` schedules
-//! (`crate::codegen::attention::programs`) directly to NVIDIA PTX codegen:
-//! - Runs `TiledProgram::prepare_access` + `validate_tiled_program_with_access_plan` ONCE on the
-//!   authoritative `TiledProgram`, resolving exact `PhysicalSmemLayout` (`SmemOverlaySlab`),
-//!   `TmemSliceSpec`, `TcgenCommit`, `TmaTransfer { defer_wait }` + `TmaBulkWait`, and
-//!   `TmaAttentionBoxes` (consumed by BOTH `build_attention_formal_abi` and PTX TMA emitters so
-//!   TMA descriptor box rows can never drift from emitted loads/reductions).
-//! - Lowers Blackwell (`128×128` bwd, `WS BackwardDq`, unified 2-CTA Layout B `PK64` / `5-MMA Pair64Q`)
-//!   and Hopper (`FA3` `D ∈ {64, 128, 256}` bwd) directly from the verified `TiledProgram` +
-//!   `ScheduleAccessPlan` via `cute::{sync, mma, copy}`.
+//! `TiledProgram` + `rime-cute` attention schedule builder and low-level PTX primitives.
 
-mod blackwell_bwd;
 pub(crate) mod ops;
 
-pub(crate) use blackwell_bwd::lower_blackwell_general_dq_kernel;
-
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use rime_cute::CopyAtom;
 use rime_facts::TargetSm;
 use rime_schedule::ir::{
     BarrierId, BarrierSpec, BufferId, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace,
-    PrecisionMode, RingId, RingSpec, RoleId, RoleKind, RoleSpec, ScalarDType, ScheduleAccessPlan,
-    ScheduleOp, Scope, TargetCapabilities, TensorView,
+    PrecisionMode, RingId, RingSpec, RoleId, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope,
+    TensorView,
 };
 use rime_schedule::physical_layout::{
-    PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemSlicePlacement,
+    PhysicalSmemLayout, SmemOverlaySlab, SmemSlabMember, TmemSlicePlacement,
 };
 use rime_schedule::tile_graph::{
     AttentionCopyKind, DrainMode, GridAxis, GridRemap, LoopDomain, ReduceKind, TileDimMap,
     TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
-    validate_tiled_program_with_access_plan,
 };
 
 use super::{BoundGmemView, plan_tiled_schedule_smem};
-use crate::codegen::attention::AttentionCodegenSpec;
 use crate::codegen::cute;
-use crate::codegen::ir::{MmaDType, PtxKernel, SwizzleMode};
+use crate::codegen::ir::{MmaDType, SwizzleMode};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};
 
 // ================================================================================================
-// 1. Authoritative `TiledProgram` Builder, Single-Source TMA Box Derivation & Verified Plan
+// 1. Executable `TiledProgram` Builder & Single-Source TMA Box Derivation
 // ================================================================================================
 
-/// TMA descriptor box row counts mechanically derived from a verified [`TiledProgram`]'s typed
-/// SMEM tile views (`view.shape[0]`) and shared by BOTH `build_attention_formal_abi` and PTX codegen.
+/// TMA descriptor box row counts derived from a `TiledProgram`'s SMEM tile views (`view.shape[0]`)
+/// and shared by `build_attention_formal_abi` and PTX codegen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct TmaAttentionBoxes {
     pub(crate) q_rows: Option<u32>,
@@ -56,27 +39,11 @@ pub(crate) struct TmaAttentionBoxes {
     pub(crate) dq_rows: Option<u32>,
 }
 
-/// Physical region handles connecting declarative `TiledProgram` views/rings to the `cute/schedule`
-/// attention lowerer so every SMEM offset, TMA box, and TMEM slice comes strictly from ONE plan.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct TiledAttentionHandles {
-    pub(crate) q_tma_view: Option<BufferId>,
-    pub(crate) k_tma_view: Option<BufferId>,
-    pub(crate) v_tma_view: Option<BufferId>,
-    pub(crate) do_tma_view: Option<BufferId>,
-    pub(crate) k_region: Option<SmemRegion>,
-    pub(crate) v_region: Option<SmemRegion>,
-    pub(crate) q_region: Option<SmemRegion>,
-    pub(crate) q_col_region: Option<SmemRegion>,
-    pub(crate) p_region: Option<SmemRegion>,
-}
-
 /// Optional `(q, k, v, do, dq)` view IDs used to derive [`TmaAttentionBoxes`] directly from a
 /// `TiledProgram`.
 pub(crate) type TmaViewRefs = [Option<BufferId>; 5];
 
-/// Real executable `TiledProgram` lowered directly by `cute::schedule::lower_tiled_schedule`
-/// (zero shadow verifier, zero parallel family emitter).
+/// Executable `TiledProgram` lowered directly by `cute::schedule::lower_tiled_schedule`.
 #[derive(Debug, Clone)]
 pub(crate) struct PlannedTiledSchedule {
     pub(crate) program: TiledProgram,
@@ -85,43 +52,6 @@ pub(crate) struct PlannedTiledSchedule {
     pub(crate) minnctapersm: Option<u32>,
     pub(crate) tma_boxes: TmaAttentionBoxes,
     pub(crate) smem_bytes: u32,
-}
-
-/// Schedule family lowered by [`lower_tiled_attention_kernel`] (being retired step-by-step onto
-/// [`PlannedTiledSchedule`] + `cute::schedule::lower_tiled_schedule`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TiledAttentionKind {
-    BlackwellPk64Bwd {
-        pk_stages: u32,
-        pk_sparse_bits: bool,
-    },
-}
-
-/// One verified, authoritative `TiledProgram` + resolved `ScheduleAccessPlan` + derived
-/// `TmaAttentionBoxes` used for planning, ABI derivation, and PTX lowering.
-#[derive(Debug, Clone)]
-pub(crate) struct VerifiedAttentionProgram {
-    pub(crate) kind: TiledAttentionKind,
-    pub(crate) access_plan: ScheduleAccessPlan,
-    pub(crate) handles: TiledAttentionHandles,
-    pub(crate) tma_boxes: TmaAttentionBoxes,
-    pub(crate) smem_bytes: u32,
-    pub(crate) tmem_columns: u32,
-    pub(crate) threads_per_block: u32,
-    pub(crate) max_smem_bytes: u32,
-}
-
-impl VerifiedAttentionProgram {
-    /// Returns the verified physical SMEM byte offset of `region`.
-    pub(crate) fn offset(&self, region: SmemRegion) -> u32 {
-        u32::try_from(self.access_plan.smem_slab_offsets[&region])
-            .expect("verified SMEM slab offset fits u32")
-    }
-
-    /// Returns the verified physical SMEM byte offset of an optional handle.
-    pub(crate) fn req_offset(&self, region: Option<SmemRegion>) -> u32 {
-        self.offset(region.expect("required SMEM region handle present in TiledProgram"))
-    }
 }
 
 /// Concise builder for typed, formally verified `TiledProgram` attention schedules.
@@ -275,10 +205,6 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role });
     }
 
-    pub(crate) fn loop_start(&mut self, role: RoleId, trip_count_hint: u32) {
-        self.ops.push(ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role });
-    }
-
     pub(crate) fn loop_start_domain(&mut self, role: RoleId, trip_count_hint: u32, domain: LoopDomain) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role });
@@ -354,10 +280,6 @@ impl TiledScheduleBuilder {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes: 0, masked_drain: false });
         self.atts.insert(idx, TileOpAttachment::TcgenCommit { cta_group: self.cta_group, multicast_mask });
-    }
-
-    pub(crate) fn tma_load(&mut self, src: BufferId, dst: BufferId, ring: Option<RingId>, bytes: u64, role: RoleId) {
-        self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring, slot: 0, bytes, role, multicast_mask: 0 });
     }
 
     pub(crate) fn tma_transfer_load(
@@ -585,14 +507,6 @@ impl TiledScheduleBuilder {
         self.atts.insert(idx, TileOpAttachment::SubWg { wg, inner: prev });
     }
 
-    pub(crate) fn generic_store(&mut self, dst: BufferId, role: RoleId) {
-        self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Smem, role });
-    }
-
-    pub(crate) fn gmem_store(&mut self, dst: BufferId, role: RoleId) {
-        self.ops.push(ScheduleOp::GenericStore { dst, space: MemorySpace::Gmem, role });
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reduce_bwd_joint_smem(
         &mut self,
@@ -633,39 +547,8 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope, role });
     }
 
-    pub(crate) fn init_hdr_and_kv(
-        &mut self,
-        hdr_s: BufferId,
-        stats_role: RoleId,
-        k: (BufferId, BufferId, u64),
-        v: (BufferId, BufferId, u64),
-        load_role: RoleId,
-    ) {
-        self.generic_store(hdr_s, stats_role);
-        self.proxy_fence(stats_role);
-        self.tma_load(k.0, k.1, None, k.2, load_role);
-        self.tma_load(v.0, v.1, None, v.2, load_role);
-    }
-
-    pub(crate) fn tma_ring_load_pair(
-        &mut self,
-        ring: RingId,
-        full_bar: BarrierId,
-        scope: Scope,
-        role: RoleId,
-        q: (BufferId, BufferId, u64),
-        do_t: (BufferId, BufferId, u64),
-    ) {
-        self.ring_acquire(ring, true, role);
-        self.bar_arrive(full_bar, role, scope, q.2 + do_t.2);
-        self.tma_load(q.0, q.1, Some(ring), q.2, role);
-        self.tma_load(do_t.0, do_t.1, Some(ring), do_t.2, role);
-        self.ring_release(ring, true, role);
-    }
-
-    /// Builds a real executable [`PlannedTiledSchedule`] whose exact `smem_bytes` and
-    /// `TmaAttentionBoxes` derive directly from `plan_tiled_schedule_smem` (the exact same
-    /// layout planner executed by `cute::schedule::lower_tiled_schedule`).
+    /// Builds an executable [`PlannedTiledSchedule`] whose `smem_bytes` and `TmaAttentionBoxes`
+    /// derive directly from `plan_tiled_schedule_smem`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_tiled_schedule(
         self,
@@ -723,90 +606,6 @@ impl TiledScheduleBuilder {
             minnctapersm,
             tma_boxes,
             smem_bytes,
-        }
-    }
-
-    /// Verifies this schedule + physical SMEM overlay slab through `TiledProgram::prepare_access`
-    /// and `validate_tiled_program_with_access_plan`, returning ONE [`VerifiedAttentionProgram`]
-    /// whose resolved offsets and `TmaAttentionBoxes` drive both ABI derivation and PTX emission.
-    pub(crate) fn finish_verified(
-        self,
-        kind: TiledAttentionKind,
-        slab_name: &str,
-        target_sm: TargetSm,
-        tmem_columns: u32,
-        handles: TiledAttentionHandles,
-        members: Vec<SmemSlabMember>,
-    ) -> VerifiedAttentionProgram {
-        let threads_per_block = self.block[0];
-        let prog = TiledProgram {
-            schedule: KernelSchedule {
-                name: self.name,
-                family: KernelFamily::Attention,
-                variant: self.variant,
-                precision: PrecisionMode::FastDefault,
-                grid: self.grid,
-                block: self.block,
-                cluster: self.cluster,
-                cta_group: self.cta_group,
-                roles: self.roles,
-                views: self.views,
-                barriers: self.barriers,
-                rings: self.rings,
-                ops: self.ops,
-                requires_gradient_barrier: false,
-            },
-            grid_remap: GridRemap::Identity,
-            tile_maps: self.tile_maps,
-            op_attachments: self.atts,
-            physical_layout: Some(PhysicalSmemLayout {
-                slabs: vec![SmemOverlaySlab { name: slab_name.into(), align_bytes: 1024, members }],
-                compact_tail_packing: true,
-            }),
-        };
-        let spec_t = rime_facts::catalog::target_for_sm(target_sm).expect("known NVIDIA TargetSm");
-        let caps = TargetCapabilities::from_target_spec(&spec_t);
-        let mut active = Cow::Owned(prog);
-        let (_, access_plan) = TiledProgram::prepare_access(&mut active, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
-            .expect("attention TiledProgram physical overlay proof must verify");
-        validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))
-            .expect("attention TiledProgram tile maps must verify");
-        let program = active.into_owned();
-        let smem_bytes = u32::try_from(access_plan.physical_smem_bytes.expect("physical layout resolved"))
-            .expect("verified SMEM total fits u32");
-        let view_rows = |vid: Option<BufferId>| -> Option<u32> {
-            let id = vid?;
-            let v = program.schedule.views.iter().find(|v| v.id == id)?;
-            u32::try_from(*v.shape.first()?).ok()
-        };
-        let tma_boxes = TmaAttentionBoxes {
-            q_rows: view_rows(handles.q_tma_view),
-            k_rows: view_rows(handles.k_tma_view),
-            v_rows: view_rows(handles.v_tma_view),
-            do_rows: view_rows(handles.do_tma_view),
-            dq_rows: None,
-        };
-        VerifiedAttentionProgram {
-            kind,
-            access_plan,
-            handles,
-            tma_boxes,
-            smem_bytes,
-            tmem_columns,
-            threads_per_block,
-            max_smem_bytes: caps.max_smem_bytes as u32,
-        }
-    }
-}
-
-/// Lowers one formally verified [`VerifiedAttentionProgram`] into its target `PtxKernel`.
-pub(crate) fn lower_tiled_attention_kernel(
-    verified: &VerifiedAttentionProgram,
-    spec: &AttentionCodegenSpec,
-) -> PtxKernel {
-    match verified.kind {
-        TiledAttentionKind::BlackwellPk64Bwd { pk_stages, pk_sparse_bits } => {
-            blackwell_bwd::lower_pk64(verified, spec, pk_stages, pk_sparse_bits)
         }
     }
 }
