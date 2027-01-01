@@ -90,9 +90,9 @@ impl RowMapOut {
         let mut offset = 0usize;
         for &(tag, count) in entries {
             let n = match tag {
-                0 => {
+                0 | 3 => {
                     if count != 1 {
-                        return Err(format!("row_map Row output expects count 1, got {count}"));
+                        return Err(format!("row_map Row/RowSumScalar output expects count 1, got {count}"));
                     }
                     1usize
                 }
@@ -111,13 +111,14 @@ impl RowMapOut {
             if slice.iter().any(|o| o.dtype != dt) {
                 return Err("row_map Parted/RowSums outputs must share one dtype".into());
             }
-            if tag == 2 && dt.kind() != Kind::F32 {
-                return Err("row_map RowSums output must have a floating-point dtype".into());
+            if matches!(tag, 2 | 3) && dt.kind() != Kind::F32 {
+                return Err("row_map RowSums/RowSumScalar output must have a floating-point dtype".into());
             }
             outs.push(match tag {
                 0 => Self::Row(dt),
                 1 => Self::Parted { parts: count, dtype: dt },
                 2 => Self::RowSums { count, dtype: dt },
+                3 => Self::RowSumScalar(dt),
                 _ => unreachable!(),
             });
             offset += n;
