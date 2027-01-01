@@ -58,7 +58,7 @@ import json, sys
 for l in open(sys.argv[1]):
     try: d = json.loads(l)
     except Exception: continue
-    if d.get("reason") == "compiler-artifact" and d.get("target", {}).get("name") == "rime-pjrt-cuda" and d.get("executable"):
+    if d.get("reason") == "compiler-artifact" and d.get("executable"):
         print(d["executable"])
 PY
   )
