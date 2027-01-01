@@ -3399,7 +3399,11 @@ impl Hazards {
     }
 
     /// `op` reads `[start, end)`: it waits for the last writer of each byte, and the next writer of any byte waits for it.
+    /// An empty span touches no byte.
     fn read(&mut self, (start, end): (u64, u64), op: usize, waits: &mut Vec<usize>) {
+        if start == end {
+            return;
+        }
         self.split(start);
         self.split(end);
         let mut at = start;
@@ -3421,8 +3425,11 @@ impl Hazards {
     }
 
     /// `op` writes `[start, end)`: it waits for the last writer and every reader since of each byte, and becomes
-    /// their last writer.
+    /// their last writer. An empty span touches no byte, and so replaces no writer.
     fn write(&mut self, (start, end): (u64, u64), op: usize, waits: &mut Vec<usize>) {
+        if start == end {
+            return;
+        }
         self.split(start);
         self.split(end);
         let covered: Vec<u64> = self.spans.range(start..end).map(|(&first, _)| first).collect();

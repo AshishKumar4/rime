@@ -4262,6 +4262,21 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     assert!(launches);
     let (launches, fills, serial) = ordering(Step::new().serial_compute(), [0, 512], &mut stream, &mut driver);
     assert_eq!((launches, fills), (true, true));
+    // A fill of no bytes between two copies through `b` touches nothing: the second copy still waits for the first.
+    let [a, b, c] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap());
+    let mut step = Step::new().serial_placement();
+    let [va, vb, vc] = [&a, &b, &c].map(|t| step.tensor(t));
+    step.copy(va, vb).unwrap();
+    step.zero_part(vb, 0, 0).unwrap();
+    step.copy(vb, vc).unwrap();
+    let mark = driver.journal().len();
+    let mut copies = gpu.compile(&mut stream, step).unwrap();
+    stream.replay(&mut copies).unwrap();
+    stream.synchronize().unwrap();
+    let journalled = Journalled::of(&driver.journal()[mark..]);
+    // `CU_GRAPH_NODE_TYPE_MEMCPY`.
+    let &[first, second] = &journalled.named("type-1")[..] else { panic!("two copies: {:?}", journalled.nodes) };
+    assert!(journalled.after(first, second), "{:?} {:?}", journalled.nodes, journalled.edges);
     driver.journal_edges(false);
 
     // 2. Four turns written out.
@@ -4396,6 +4411,6 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     }
 
     drop((gated_graph, gated_k, copied, source, dynamic, two_k, one_k, ly, lx, flat, y, serial, overlapping, halves));
-    drop((s2, s1, whole, x, norm_k, stream, gpu));
+    drop((copies, c, b, a, s2, s1, whole, x, norm_k, stream, gpu));
     driver.assert_no_misuse();
 }
