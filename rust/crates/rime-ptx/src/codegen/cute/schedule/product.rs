@@ -369,6 +369,33 @@ fn release_before_store_chunks(mut rem: u32) -> Vec<(u32, u32)> {
     chunks
 }
 
+fn record_tmem_drain_budget(
+    op_idx: usize,
+    n_cols: u32,
+    is_rbs: bool,
+    fragmented: bool,
+    max_tmem_drain_regs: &mut u32,
+    rbs_smem_stage_bytes: &mut BTreeMap<usize, u32>,
+) {
+    if is_rbs && n_cols > 128 {
+        let stage_bytes = n_cols.saturating_mul(128).saturating_mul(4);
+        rbs_smem_stage_bytes.insert(op_idx, stage_bytes);
+        let need = if !fragmented {
+            tmem_drain_chunk(n_cols, 64).max(if n_cols.is_multiple_of(4) { 4 } else { 1 })
+        } else if n_cols.is_multiple_of(4) {
+            4
+        } else {
+            1
+        };
+        *max_tmem_drain_regs = (*max_tmem_drain_regs).max(need);
+    } else if is_rbs {
+        *max_tmem_drain_regs = (*max_tmem_drain_regs).max(n_cols);
+    } else if !fragmented {
+        let need = tmem_drain_chunk(n_cols, 32);
+        *max_tmem_drain_regs = (*max_tmem_drain_regs).max(need);
+    }
+}
+
 impl Products {
     pub(super) fn plan(
         schedule: &KernelSchedule,
@@ -654,28 +681,30 @@ impl Products {
                     attachments.get(&op_idx),
                     Some(TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))
                 );
-                if is_rbs && n_cols > 128 {
-                    let stage_bytes = n_cols.saturating_mul(128).saturating_mul(4);
-                    result.rbs_smem_stage_bytes.insert(op_idx, stage_bytes);
-                    let need = if slice.gaps.is_empty() {
-                        tmem_drain_chunk(n_cols, 64).max(if n_cols.is_multiple_of(4) { 4 } else { 1 })
-                    } else if n_cols.is_multiple_of(4) {
-                        4
-                    } else {
-                        1
-                    };
-                    result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(need);
-                } else if is_rbs {
-                    result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(n_cols);
-                } else if slice.gaps.is_empty() {
-                    let need = tmem_drain_chunk(n_cols, 32);
-                    result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(need);
-                }
+                record_tmem_drain_budget(
+                    op_idx,
+                    n_cols,
+                    is_rbs,
+                    !slice.gaps.is_empty(),
+                    &mut result.max_tmem_drain_regs,
+                    &mut result.rbs_smem_stage_bytes,
+                );
             }
         }
 
         result.detect_fused_k_loops(schedule, attachments, &role_of, views);
         result
+    }
+
+    /// Whether `op_idx` is a fused Blackwell `tcgen05` K-loop's direct GMEM drain copy.
+    pub(super) fn is_fused_tcgen_direct_copy(&self, op_idx: usize) -> bool {
+        self.fused_loops.iter().any(|fl| {
+            fl.direct_copy_op == Some(op_idx)
+                && self
+                    .by_op
+                    .get(&fl.product_op)
+                    .is_some_and(|p| matches!(p.atom.kind, MmaAtomKind::Tcgen05 { .. }))
+        })
     }
 
     /// Returns the planned swizzle mode for an SMEM view consumed by any native tensor product.
@@ -945,6 +974,23 @@ impl Products {
             self.skipped_ops.insert(fl.scan_op);
             if let Some(c_idx) = fl.direct_copy_op {
                 self.skipped_ops.insert(c_idx);
+                if let Some(prod) = self.by_op.get(&fl.product_op)
+                    && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
+                {
+                    let drain_w = if prod.cta_group == 2 && prod.m == 64 { prod.n / 2 } else { prod.n };
+                    let is_rbs = matches!(
+                        attachments.get(&c_idx),
+                        Some(TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))
+                    );
+                    record_tmem_drain_budget(
+                        c_idx,
+                        drain_w,
+                        is_rbs,
+                        false,
+                        &mut self.max_tmem_drain_regs,
+                        &mut self.rbs_smem_stage_bytes,
+                    );
+                }
             }
         }
         self.fused_loops = planned_loops;
@@ -1188,11 +1234,19 @@ pub(super) fn emit_tmem_drain_vec(
         return Ok(());
     }
 
+    let emit_col_reg = |body: &mut Vec<String>, c: u32| {
+        if let Some(delta) = layout_b_half1_delta {
+            body.push("shr.u32 %r_tmp, %r_i, 6;".into());
+            body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, {};", col_base + c));
+        } else {
+            body.push(format!("mov.u32 %r_col, {};", col_base + c));
+        }
+    };
     let emit_drain_tld_regs = |body: &mut Vec<String>| -> Result<(), ScheduleLowerError> {
         let mut c = 0u32;
         if let Some(quad_fn) = store_quad {
             while c + 4 <= n_cols {
-                body.push(format!("mov.u32 %r_col, {};", col_base + c));
+                emit_col_reg(body, c);
                 let r0 = format!("%f_tld{c}");
                 let r1 = format!("%f_tld{}", c + 1);
                 let r2 = format!("%f_tld{}", c + 2);
@@ -1202,7 +1256,7 @@ pub(super) fn emit_tmem_drain_vec(
             }
         }
         while c < n_cols {
-            body.push(format!("mov.u32 %r_col, {};", col_base + c));
+            emit_col_reg(body, c);
             let reg = if n_cols == 1 { "%f_acc".to_owned() } else { format!("%f_tld{c}") };
             store_scalar(body, &reg, 0)?;
             c += 1;
@@ -1454,11 +1508,14 @@ impl Product {
     }
 
     /// Emits post-loop drain for a fused in-place K-loop (`FusedKLoop`) once after `LoopEnd`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_fused_drain(
         &self,
         body: &mut Vec<String>,
         op_idx: usize,
         ctx: RoleCtx,
+        release_before_store: bool,
+        rbs_smem_off: Option<u32>,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
     ) -> Result<(), ScheduleLowerError> {
@@ -1475,12 +1532,14 @@ impl Product {
                 0,
                 layout_b_delta,
                 None,
-                false,
-                None,
+                release_before_store,
+                rbs_smem_off,
                 |b, reg, _| store(b, reg, None),
                 store_quad,
             )?;
-            emit_tmem_role_sync(body, self.cta_group, ctx)?;
+            if !release_before_store {
+                emit_tmem_role_sync(body, self.cta_group, ctx)?;
+            }
             Ok(())
         } else {
             let n = self.atom.n;

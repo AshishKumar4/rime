@@ -1922,7 +1922,9 @@ pub fn lower_tiled_schedule(
         if matches!(att, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)) {
             let is_tmem_drain = matches!(
                 schedule.ops.get(op_idx),
-                Some(ScheduleOp::AsyncCopy { src, .. }) if view_by_id[src].space == MemorySpace::Tmem
+                Some(ScheduleOp::AsyncCopy { src, .. })
+                    if view_by_id[src].space == MemorySpace::Tmem
+                        || products.is_fused_tcgen_direct_copy(op_idx)
             );
             if !is_tmem_drain {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -5400,10 +5402,13 @@ pub fn lower_tiled_schedule(
                                 regs,
                             )
                         };
+                        let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
                         prod.emit_fused_drain(
                             &mut body,
                             fl.product_op,
                             prod_ctx,
+                            is_rbs,
+                            rbs_shared_stage_off,
                             emit_fused_store,
                             v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                         )?;
@@ -10021,10 +10026,10 @@ mod tests {
             }
         }
 
-        // 1d. Pipelined 2-role M128 A+B ring (no `setmaxnreg`) with `GenericStore(state)` -> deferred
+        // 1d. Pipelined 2-role warp-specialized M128 A+B ring with `GenericStore(state)` -> deferred
         //     `Product(partial)` -> `ScanStep(state, partial -> out)` -> `RingRelease -> BarrierArrive(empty)`
-        //     -> `LoopEnd` (verifies `pending_tcgen_wait` flushes right at loop exit BEFORE `emit_fused_drain`
-        //     reads TMEM).
+        //     -> `LoopEnd` -> `ReleaseBeforeStore` direct drain (verifies `pending_tcgen_wait` flushes right
+        //     at loop exit BEFORE `emit_fused_drain` reads TMEM and clears all overlap rules).
         {
             let (fm, fn_, fk) = (128u64, 64u64, 192u64);
             let (ab, bb, cb) = (fm * 64 * 2, 64 * fn_ * 2, fm * fn_ * 4);
@@ -10069,8 +10074,8 @@ mod tests {
                 cluster: [1, 1, 1],
                 cta_group: 1,
                 roles: vec![
-                    rime_schedule::ir::RoleSpec { id: 0, kind: rime_schedule::ir::RoleKind::Producer, threads: 128, reg_target: None },
-                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: None },
+                    rime_schedule::ir::RoleSpec { id: 0, kind: rime_schedule::ir::RoleKind::Producer, threads: 128, reg_target: Some(40) },
+                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: Some(232) },
                 ],
                 views: fviews,
                 barriers: vec![
@@ -10091,6 +10096,7 @@ mod tests {
             fatts.insert(7, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
             fatts.insert(8, TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
             fatts.insert(12, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true });
+            fatts.insert(18, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
             let fprog = TiledProgram {
                 schedule: fsched,
                 grid_remap: GridRemap::Identity,
