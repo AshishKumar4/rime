@@ -6,6 +6,7 @@
 //! Zero Hopper/Blackwell ISA assumptions live here: `rime-ptx` legalizes and emits NVIDIA kernels and
 //! refines their executed protocol against this IR. `#![forbid(unsafe_code)]` holds crate-wide.
 
+pub mod fused_dag;
 pub mod gemm_programs;
 pub mod hook_ir;
 pub mod ir;

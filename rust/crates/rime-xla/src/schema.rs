@@ -386,6 +386,8 @@ const MHC_STREAM_MIX_ATTRS: &[AttrSpec] = &[
     req_u32("streams"),
     req_bool("backward"),
     opt_bool("emit_squares", false),
+    opt_bool("transpose_mix", false),
+    opt_bool("emit_param_grads", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
     opt_u32("row_width_hint", 0),
@@ -397,6 +399,7 @@ const SINKHORN_ATTRS: &[AttrSpec] = &[
     req_bool("backward"),
     opt_f64("eps", 1e-6),
     opt_bool("accurate", false),
+    opt_bool("transpose_output", false),
     opt_bool("uses_pdl", false),
     opt_u32("threads_per_block", 0),
 ];
@@ -1172,12 +1175,15 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             req_slot("lanes_or_dout"),
             req_slot("mix"),
             req_slot("rate"),
-            opt_slot("branch", "!backward"),
+            opt_slot("lanes", "backward && emit_param_grads"),
+            opt_slot("branch", "!backward || emit_param_grads"),
         ],
         results: &[
             req_slot("out_or_dlanes"),
             opt_slot("dbranch", "backward"),
             opt_slot("squares", "!backward && emit_squares"),
+            opt_slot("dmix", "backward && emit_param_grads"),
+            opt_slot("drate", "backward && emit_param_grads"),
         ],
     },
     CompositeSchema {
@@ -2545,7 +2551,6 @@ mod tests {
             ],
             vec![td(Dtype::F32, &[4, 128])],
         );
-
         // 5. rime.proj_fwd & rime.proj_bwd arities match stage4_proj planner contracts.
         check_admitted(
             COMPOSITE_PROJ_FWD,
@@ -2585,6 +2590,56 @@ mod tests {
                 td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
             ],
             vec![td(Dtype::Bf16, &[256, 256]), td(Dtype::F32, &[256, 256])],
+        );
+
+        // `rime.mhc_stream_mix` forward, backward dx-only, and backward with `emit_param_grads=true`
+        // (5 operands `[dout, mix, rate, lanes, branch]`, 4 results `[dlanes, dbranch, dmix, drate]`).
+        let mhc_attrs = |bwd: bool, pg: bool, tr: bool| {
+            vec![
+                ("kind".into(), AttrValue::Str("mhc_residual_mix".into())),
+                ("streams".into(), AttrValue::I64(4)),
+                ("backward".into(), AttrValue::Bool(bwd)),
+                ("emit_param_grads".into(), AttrValue::Bool(pg)),
+                ("transpose_mix".into(), AttrValue::Bool(tr)),
+            ]
+        };
+        check_admitted(
+            COMPOSITE_MHC_STREAM_MIX,
+            mhc_attrs(false, false, false),
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+                td(Dtype::Bf16, &[8, 64]),
+            ],
+            vec![td(Dtype::Bf16, &[8, 256])],
+        );
+        check_admitted(
+            COMPOSITE_MHC_STREAM_MIX,
+            mhc_attrs(true, false, false),
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+            ],
+            vec![td(Dtype::Bf16, &[8, 256]), td(Dtype::Bf16, &[8, 64])],
+        );
+        check_admitted(
+            COMPOSITE_MHC_STREAM_MIX,
+            mhc_attrs(true, true, true),
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::Bf16, &[8, 64]),
+            ],
+            vec![
+                td(Dtype::Bf16, &[8, 256]),
+                td(Dtype::Bf16, &[8, 64]),
+                td(Dtype::F32, &[8, 16]),
+                td(Dtype::F32, &[8, 4]),
+            ],
         );
     }
 }

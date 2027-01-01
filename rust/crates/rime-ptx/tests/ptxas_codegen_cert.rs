@@ -61,15 +61,14 @@ use rime_ptx::codegen::rows::{
     GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixOptions, MhcStreamMixSpec,
     MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp, ResidualMode,
     RouterSpec, RowChainOp, RowChainReduce, RowChainSpec, RowNormEpilogue, RowNormKind,
-    RowNormOperands, RowNormSpec, SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec,
-    TopKMaskSpec, emit_block_quantize_ptx, emit_block_quantize_ptx_with_options,
+    RowNormOperands, RowNormSpec, SinkhornOptions, SinkhornSpec, StreamMixKind, SwigluLayout,
+    SwigluSpec, TopKMaskSpec, emit_block_quantize_ptx, emit_block_quantize_ptx_with_options,
     emit_chunked_prefix_scan_ptx, emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
     emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
     emit_mhc_stream_mix_ptx_with_options, emit_mixed_sources_ptx_with_options, emit_router_ptx,
-    emit_row_chain_ptx, emit_row_norm_bwd_ptx,
-    emit_row_norm_bwd_ptx_with_operands, emit_row_norm_fwd_ptx,
-    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx,
-    emit_top_k_mask_ptx,
+    emit_row_chain_ptx, emit_row_norm_bwd_ptx, emit_row_norm_bwd_ptx_with_operands,
+    emit_row_norm_fwd_ptx, emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_options,
+    emit_swiglu_ptx, emit_top_k_mask_ptx,
 };
 use rime_ptx::cubin::audit_sass;
 use rime_ptx::ptxas::{
@@ -3059,14 +3058,18 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             }
         }
 
-        for (tag, kind, branch_dtype, backward, emit_squares, threads) in [
-            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false, 0u32),
-            ("rows_memblend_fwd_256t", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, false, false, 256u32),
-            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false, 0u32),
-            ("rows_memblend_bwd_256t", StreamMixKind::MemoryBlend, ReductionIoDType::Bf16, true, false, 256u32),
-            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, false, false, 0u32),
-            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, ReductionIoDType::F32, true, false, 0u32),
-            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, ReductionIoDType::Bf16, false, true, 0u32),
+        for (tag, kind, streams, branch_dtype, backward, opts, threads) in [
+            ("rows_memblend_fwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, false, MhcStreamMixOptions::default(), 0u32),
+            ("rows_memblend_fwd_256t", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, false, MhcStreamMixOptions::default(), 256u32),
+            ("rows_memblend_bwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions::default(), 0u32),
+            ("rows_memblend_bwd_256t", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions::default(), 256u32),
+            ("rows_memblend_f32br_fwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, false, MhcStreamMixOptions::default(), 0u32),
+            ("rows_memblend_f32br_bwd", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, true, MhcStreamMixOptions::default(), 0u32),
+            ("rows_mhcmix_fwd_sq", StreamMixKind::MhcResidualMix, 4u32, ReductionIoDType::Bf16, false, MhcStreamMixOptions { emit_squares: true, transpose_mix: true, emit_param_grads: false }, 0u32),
+            ("rows_mhcmix_bwd_pg_tm", StreamMixKind::MhcResidualMix, 4u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 256u32),
+            ("rows_memblend_bwd_pg_f32br", StreamMixKind::MemoryBlend, 4u32, ReductionIoDType::F32, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: false, emit_param_grads: true }, 256u32),
+            ("rows_mhcmix_bwd_pg_s6", StreamMixKind::MhcResidualMix, 6u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 128u32),
+            ("rows_memblend_bwd_pg_s6", StreamMixKind::MemoryBlend, 6u32, ReductionIoDType::Bf16, true, MhcStreamMixOptions { emit_squares: false, transpose_mix: true, emit_param_grads: true }, 128u32),
         ] {
             let g = emit_mhc_stream_mix_ptx_with_options(
                 MhcStreamMixSpec {
@@ -3074,13 +3077,13 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
                     io_dtype: ReductionIoDType::Bf16,
                     branch_dtype,
                     kind,
-                    streams: 4,
+                    streams,
                     backward,
                     uses_pdl: pdl,
                     threads_per_block: threads,
                     row_width_hint: 2560,
                 },
-                MhcStreamMixOptions { emit_squares },
+                opts,
                 row_facts,
             )
             .unwrap();
@@ -3088,22 +3091,30 @@ fn certify_rows(ptxas: &Path, version: Version) -> Report {
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
         }
 
-        for (tag, dim, backward, threads) in [
-            ("rows_sinkhorn_h4_i20_fwd", 4u32, false, 0u32),
-            ("rows_sinkhorn_h4_i20_bwd", 4u32, true, 0u32),
-            ("rows_sinkhorn_h12_i20_fwd_t256", 12u32, false, 256u32),
-            ("rows_sinkhorn_h12_i20_bwd", 12u32, true, 0u32),
+        for (tag, dim, backward, transpose_output, threads) in [
+            ("rows_sinkhorn_h4_i20_fwd", 4u32, false, false, 0u32),
+            ("rows_sinkhorn_h4_i20_fwd_to", 4u32, false, true, 0u32),
+            ("rows_sinkhorn_h4_i20_bwd", 4u32, true, false, 0u32),
+            ("rows_sinkhorn_h4_i20_bwd_to", 4u32, true, true, 0u32),
+            ("rows_sinkhorn_h12_i20_fwd_t256", 12u32, false, false, 256u32),
+            ("rows_sinkhorn_h12_i20_fwd_to_t256", 12u32, false, true, 256u32),
+            ("rows_sinkhorn_h12_i20_bwd", 12u32, true, false, 0u32),
+            ("rows_sinkhorn_h12_i20_bwd_to", 12u32, true, true, 0u32),
         ] {
-            let g = emit_sinkhorn_ptx(SinkhornSpec {
-                target_sm: sm,
-                io_dtype: ReductionIoDType::Bf16,
-                dim,
-                iters: 20,
-                backward,
-                accurate: false,
-                uses_pdl: pdl,
-                threads_per_block: threads,
-            })
+            let g = emit_sinkhorn_ptx_with_options(
+                SinkhornSpec {
+                    target_sm: sm,
+                    io_dtype: ReductionIoDType::Bf16,
+                    dim,
+                    iters: 20,
+                    backward,
+                    accurate: false,
+                    uses_pdl: pdl,
+                    threads_per_block: threads,
+                },
+                SinkhornOptions { transpose_output },
+                row_facts,
+            )
             .unwrap();
             let sym = &g.module.kernels[0].name;
             check_clean_cubin(tag, &g, sm, sym, ptxas, &scratch, &mut report);
@@ -7605,23 +7616,124 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                 MemorySpace::Smem, 128, 0.25, true,
             ).expect("cert tiled rec bwd"),
         ];
+        let mut cert_tiled_on = |prog: &rime_schedule::tile_graph::TiledProgram, sm: TargetSm| {
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(prog, &sm)
+                .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
+            check_clean_cubin_ptx(
+                &prog.schedule.name, &lowered.ptx_text, sm, &prog.schedule.name, ptxas, &scratch, &mut report,
+            );
+        };
         for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a, TargetSm::Sm120a] {
             if !ptxas_supports_target(version, sm) {
                 continue;
             }
             for prog in &tiled_progs {
-                let lowered = NvidiaPtxLowerer
-                    .lower_tiled(prog, &sm)
-                    .unwrap_or_else(|e| panic!("lower_tiled {} on {sm}: {e}", prog.schedule.name));
-                check_clean_cubin_ptx(
-                    &prog.schedule.name,
-                    &lowered.ptx_text,
-                    sm,
-                    &prog.schedule.name,
-                    ptxas,
-                    &scratch,
-                    &mut report,
-                );
+                cert_tiled_on(prog, sm);
+            }
+        }
+
+        // 7. Real `ptxas` CUBIN + 0-spill certification for warp-specialized TMA + RingCycle
+        //    GEMMs and `TiledFusedDag` cross-template schedules across Sm90a/Sm100a/Sm103a.
+        use rime_schedule::fused_dag::{
+            BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot,
+            FusedReadout, FusedRecurrenceKind, FusedStage, FusedStageKind, FusedTensorSlot,
+            FusedValueRef, TILED_FUSED_DAG_VERSION, TiledFusedDag, build_tiled_fused_program,
+        };
+        use rime_schedule::tile_graph::{RowReduceMode, build_tiled_pipelined_gemm_program};
+        let ws_hopper = build_tiled_pipelined_gemm_program(
+            "cert_ws_tma_wgmma_gemm", (64, 64, 256), (64, 64, 64), ScalarDType::Bf16,
+            3, false, true, GridRemap::Identity,
+        ).expect("cert ws hopper gemm");
+        let ws_blackwell = build_tiled_pipelined_gemm_program(
+            "cert_ws_tma_tcgen_gemm", (128, 64, 256), (128, 64, 64), ScalarDType::Bf16,
+            3, true, false, GridRemap::Identity,
+        ).expect("cert ws blackwell gemm");
+        let mk_g = |m, n, k, operands, out_dt| FusedStage {
+            kind: FusedStageKind::Gemm {
+                m, n, k, batch: 1, transpose_a: false, transpose_b: false,
+                accum_dtype: ScalarDType::F32, cta_group: 1,
+            },
+            operands,
+            result_dtypes: vec![out_dt],
+            result_shapes: vec![vec![m, n]],
+        };
+        let mk_br = |placement, space| vec![FusedBridge {
+            producer_stage: 0, producer_output: 0, consumer_stage: 1, consumer_operand: 0,
+            handoff_dtype: ScalarDType::Bf16, placement, space,
+        }];
+        let fused_chain_dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 32] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+            ],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![128, 32], escapes: true }],
+            stages: vec![
+                mk_g(128, 32, 32, vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)], ScalarDType::Bf16),
+                mk_g(128, 32, 32, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2)], ScalarDType::F32),
+            ],
+            bridges: mk_br(BridgePlacement::OnChipOnly, BridgeSpace::Auto),
+            accurate: false,
+        };
+        let fused_rms_dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 32] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![32, 32] },
+            ],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![64, 32], escapes: true }],
+            stages: vec![
+                FusedStage { kind: FusedStageKind::RowReduce { mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() }, has_weight: false }, operands: vec![FusedValueRef::ExternalInput(0)], result_dtypes: vec![ScalarDType::Bf16], result_shapes: vec![vec![64, 32]] },
+                mk_g(64, 32, 32, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(1)], ScalarDType::F32),
+            ],
+            bridges: mk_br(BridgePlacement::OnChipOnly, BridgeSpace::Smem),
+            accurate: false,
+        };
+        let fused_chunk_dag = TiledFusedDag {
+            version: TILED_FUSED_DAG_VERSION,
+            inputs: vec![
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 16, 2, 16] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 16, 2, 16] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 16, 4, 16] },
+                FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![1, 4, 1, 16, 16] },
+                FusedTensorSlot { dtype: ScalarDType::F32, shape: vec![1, 16, 4] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 16] },
+            ],
+            outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::F32, shape: vec![16, 16], escapes: true }],
+            stages: vec![
+                FusedStage {
+                    kind: FusedStageKind::Recurrence {
+                        kind: FusedRecurrenceKind::ChunkO, chunk_size: 16, heads_k: 2, heads_v: 4,
+                        head_dim: 16, value_dim: 16, decay: FusedDecayKind::PerHead, delta_rule: true,
+                        has_write_gate: false, has_chunks: false, has_own: false,
+                        score_tape: false, query_tape: false, readout: FusedReadout::After,
+                        ranks: 1, wide: false, whole: false, step_exponents: false,
+                    },
+                    operands: (0..5u32).map(FusedValueRef::ExternalInput).collect(),
+                    result_dtypes: vec![ScalarDType::Bf16],
+                    result_shapes: vec![vec![1, 16, 4, 16]],
+                },
+                mk_g(16, 16, 64, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(5)], ScalarDType::F32),
+            ],
+            bridges: mk_br(BridgePlacement::ReduceAcrossGrid, BridgeSpace::Smem),
+            accurate: false,
+        };
+        for sm in [TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+            if !ptxas_supports_target(version, sm) {
+                continue;
+            }
+            let spec = rime_facts::catalog::target_for_sm(sm).expect("target spec");
+            let caps = rime_schedule::ir::TargetCapabilities::from_target_spec(&spec);
+            let mut sm_progs = vec![
+                build_tiled_fused_program("cert_fused_gemm_chain", &fused_chain_dag, &caps).expect("fused chain"),
+                build_tiled_fused_program("cert_fused_rms_gemm", &fused_rms_dag, &caps).expect("fused rms"),
+                build_tiled_fused_program("cert_fused_chunk_o_gemm", &fused_chunk_dag, &caps).expect("fused chunk_o"),
+            ];
+            sm_progs.push(if sm == TargetSm::Sm90a { ws_hopper.clone() } else { ws_blackwell.clone() });
+            for prog in &sm_progs {
+                cert_tiled_on(prog, sm);
             }
         }
     }

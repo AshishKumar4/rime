@@ -282,6 +282,8 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
             TileOpAttachment::BlockQuant2d128 { .. } => Some("TileOpAttachment::BlockQuant2d128"),
             TileOpAttachment::PredicatedOob => Some("TileOpAttachment::PredicatedOob"),
+            TileOpAttachment::RingCycle { .. } => Some("TileOpAttachment::RingCycle"),
+            TileOpAttachment::TmaTransfer { .. } => Some("TileOpAttachment::TmaTransfer"),
             _ => None,
         } {
             return Err(TpuVerifyError::UnsupportedOp { op });
