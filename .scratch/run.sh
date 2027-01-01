@@ -13,6 +13,9 @@ sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release 
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
   -p rime-ptx --lib codegen::cute::schedule::tests::lowers_and_emulates_tiled_flash_attention_fwd_and_bwd \
   2>&1 | tee "$OUT_DIR/ptx_fa.txt" | tail -n 20
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
+  -p rime-ptx --lib codegen::cute::schedule::tests::tiled_w2_smem_overlay_bulk_wait_subrole_and_gapped_ts_e2e \
+  2>&1 | tee "$OUT_DIR/ptx_w2.txt" | tail -n 20
 
 echo "=== 2. cargo clippy touched crates ==="
 sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --locked \
