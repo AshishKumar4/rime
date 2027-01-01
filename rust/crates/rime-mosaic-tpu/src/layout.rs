@@ -573,7 +573,7 @@ pub(crate) fn emit_tpu_iota_i32(
     let i32_vty = format_mlir_vector(shape, ScalarDType::I32);
     let r = next_ssa(prefix);
     if shape.len() >= 2 {
-        let _ = writeln!(out, "{indent}{r} = tpu.iota {{dimensions = array<i32: {dim}>}} : {i32_vty}");
+        let _ = writeln!(out, "{indent}{r} = tpu.iota <{{dimensions = array<i32: {dim}>}}> : {i32_vty}");
     } else {
         let len = shape[0];
         let elems = (0..len).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
