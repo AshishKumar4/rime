@@ -4262,6 +4262,10 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     assert!(launches);
     let (launches, fills, serial) = ordering(Step::new().serial_compute(), [0, 512], &mut stream, &mut driver);
     assert_eq!((launches, fills), (true, true));
+    // The last of the two asked holds.
+    let step = Step::new().serial_placement().serial_compute();
+    let (launches, fills, reserialized) = ordering(step, [0, 512], &mut stream, &mut driver);
+    assert_eq!((launches, fills), (true, true));
     // A fill of no bytes between two copies through `b` touches nothing: the second copy still waits for the first.
     let [a, b, c] = [(); 3].map(|()| gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap());
     let mut step = Step::new().serial_placement();
@@ -4411,6 +4415,6 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     }
 
     drop((gated_graph, gated_k, copied, source, dynamic, two_k, one_k, ly, lx, flat, y, serial, overlapping, halves));
-    drop((copies, c, b, a, s2, s1, whole, x, norm_k, stream, gpu));
+    drop((copies, c, b, a, reserialized, s2, s1, whole, x, norm_k, stream, gpu));
     driver.assert_no_misuse();
 }
