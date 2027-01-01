@@ -1,4 +1,4 @@
-import Rime.Ptx.Ir
+import Mathlib.Tactic.SplitIfs
 import NV.Async.Tcgen05
 
 set_option trace.split.failure true
