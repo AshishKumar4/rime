@@ -28,7 +28,6 @@ use rime_schedule::ir::{MemorySpace, ScalarDType, TargetCapabilities};
 use rime_schedule::tile_graph::RowReduceMode;
 
 use crate::RewriteOptions;
-use crate::boundary_fusion::{attr_bool as opt_attr_bool, attr_str, find_attr};
 use crate::hook_build::{TileGrid, compile_hook_subgraph};
 use crate::ir::{AttrVal, Dtype, Graph, GraphIndex, NodeId, Op, Replacement, SlotShape, ValueId};
 
@@ -231,10 +230,6 @@ fn two_stage_dag(
         bridges: vec![fused_bridge(0, 1, handoff_dtype, placement, space)],
         accurate,
     }
-}
-
-fn attr_bool(attrs: &[(String, AttrVal)], key: &str, default: bool) -> bool {
-    opt_attr_bool(attrs, key).unwrap_or(default)
 }
 
 fn is_bridge_pointwise(op: &Op) -> bool {
@@ -1484,6 +1479,7 @@ mod tests {
     use rime_facts::TargetSm;
     use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 
+    use crate::boundary_fusion::{attr_bool, attr_str};
     use crate::ir::{BinaryOp, DotDims, Shape, UnaryOp};
 
     fn b300_facts() -> NvidiaTargetFacts {
@@ -1771,14 +1767,14 @@ mod tests {
                 let reps = run_attn_case(heads_q, 1, None, &det_opts);
                 assert_eq!(reps.len() == 1, want_fused, "det attention heads_q={heads_q}: {reps:?}");
                 if want_fused {
-                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                    assert_eq!(attr_bool(&reps[0].attrs, "deterministic"), Some(true));
                 }
             }
             for (heads_v, want_fused) in [(2u64, false), (1u64, true)] {
                 let reps = run_chunk_o_case(64, 1, 1, heads_v, None, &det_opts);
                 assert_eq!(reps.len() == 1, want_fused, "det recurrence heads_v={heads_v}: {reps:?}");
                 if want_fused {
-                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                    assert_eq!(attr_bool(&reps[0].attrs, "deterministic"), Some(true));
                 }
             }
 
