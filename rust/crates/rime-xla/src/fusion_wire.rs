@@ -5753,8 +5753,8 @@ mod tests {
             verify("tmem_gemm_chain_default", &tmem, &RewriteOptions::default(), false, 1, &[]);
         }
 
-        // 1. `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with materialized intermediate
-        //    (SMEM opt-in under `use_cost_gate: false`; default cost-gate keeps standalone).
+        // 1. Blackwell TS TMEM `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with
+        //    materialized intermediate auto-fuses under default `RewriteOptions::default()`.
         let mut mlp = Graph::default();
         let a = mlp.push_node(Op::Parameter(0), vec![], sh(FusionDtype::Bf16, 128, 64)).1[0];
         let w1 = mlp.push_node(Op::Parameter(1), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
@@ -5765,7 +5765,7 @@ mod tests {
         let hb = mlp.push_node(Op::Convert, vec![m], sh(FusionDtype::Bf16, 128, 64)).1[0];
         let out = mlp.push_node(Op::Dot(dot()), vec![hb, w2], sh(FusionDtype::F32, 128, 64)).1[0];
         mlp.outputs = vec![out, hb];
-        verify("gemm_silu_gemm", &mlp, &opt_in, true, 2, &[]);
+        verify("gemm_silu_gemm", &mlp, &RewriteOptions::default(), false, 2, &[]);
 
         // 2. Real production multi-head GQA causal + sliding_window + softcap `rime.attention -> Gemm(W_o)`
         //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), its base-2 LSE escaping or not: an

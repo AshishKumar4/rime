@@ -1080,6 +1080,15 @@ def rime_cute.swizzle.Swizzle.B64 : rime_cute.swizzle.Swizzle :=
 def rime_cute.swizzle.Swizzle.B128 : rime_cute.swizzle.Swizzle :=
   { bits := 3#u8, base := 4#u8, shift := 3#u8 }
 
+/-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B128_ATOM32B]
+    Source: 'crates/rime-cute/src/swizzle.rs'
+    Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B128_ATOM32B]
+    Visibility: public -/
+@[global_simps, irreducible, rust_const
+  "rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::B128_ATOM32B"]
+def rime_cute.swizzle.Swizzle.B128_ATOM32B : rime_cute.swizzle.Swizzle :=
+  { bits := 2#u8, base := 5#u8, shift := 2#u8 }
+
 /-- [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply_u64]:
     Source: 'crates/rime-cute/src/swizzle.rs'
     Name pattern: [rime_cute::swizzle::{rime_cute::swizzle::Swizzle}::apply_u64]
@@ -33888,6 +33897,43 @@ def codegen.legalize.supports_tma_for
     ok (¬ b)
   else ok false
 
+/-- [rime_ptx::codegen::legalize::blackwell_wide_n_tile_valid]:
+    Source: 'crates/rime-ptx/src/codegen/legalize.rs'
+    Visibility: public -/
+def codegen.legalize.blackwell_wide_n_tile_valid
+  (uses_cta_group_2 : Bool) (tile_m : Std.U32) (tile_n : Std.U32)
+  (dtype : codegen.ir.MmaDType) :
+  Result Bool
+  := do
+  if uses_cta_group_2
+  then
+    if tile_m = 256#u32
+    then
+      if tile_n = 384#u32
+      then
+        match dtype with
+        | codegen.ir.MmaDType.Bf16 => ok true
+        | codegen.ir.MmaDType.F16 => ok true
+        | codegen.ir.MmaDType.Tf32 => ok false
+        | codegen.ir.MmaDType.F8E4M3 => ok true
+        | codegen.ir.MmaDType.F8E5M2 => ok true
+        | codegen.ir.MmaDType.NvFp4 => ok false
+        | codegen.ir.MmaDType.MxFp4 => ok false
+      else
+        if tile_n = 512#u32
+        then
+          match dtype with
+          | codegen.ir.MmaDType.Bf16 => ok true
+          | codegen.ir.MmaDType.F16 => ok true
+          | codegen.ir.MmaDType.Tf32 => ok false
+          | codegen.ir.MmaDType.F8E4M3 => ok true
+          | codegen.ir.MmaDType.F8E5M2 => ok true
+          | codegen.ir.MmaDType.NvFp4 => ok false
+          | codegen.ir.MmaDType.MxFp4 => ok false
+        else ok false
+    else ok false
+  else ok false
+
 /-- [rime_ptx::codegen::legalize::mma_tiles_invalid]:
     Source: 'crates/rime-ptx/src/codegen/legalize.rs' -/
 def codegen.legalize.mma_tiles_invalid
@@ -33923,9 +33969,15 @@ def codegen.legalize.mma_tiles_invalid
                   if req.uses_cta_group_2
                   then ok 256#u32
                   else ok 128#u32
+                let valid_n ←
+                  if req.tile_n <= 256#u32
+                  then ok true
+                  else
+                    codegen.legalize.blackwell_wide_n_tile_valid
+                      req.uses_cta_group_2 req.tile_m req.tile_n req.mma_dtype
                 if req.tile_m > max_m
                 then ok true
-                else ok (req.tile_n > 256#u32)
+                else ok (¬ valid_n)
               | codegen.legalize.NvidiaIsaFamily.BlackwellConsumerMmaTma =>
                 ok false
             else ok true
@@ -49609,36 +49661,140 @@ def codegen.semantics.operand_address
   := do
   let span ← rime_cute.swizzle.SwizzleMode.span of.swizzle
   let in_chunk ← 16#u32 / bytes
-  if of.abs_lbo
+  let i ← of.first_line % 8#u32
+  let i1 ← 8#u32 - i
+  let i2 ← i1 % 8#u32
+  let before ← 128#u32 * i2
+  if by_row
   then
-    if by_row
+    if of.abs_lbo
     then
-      if span > 0#u32
+      if by_row
       then
-        let start_in_panel ← of.start % span
-        let panel0 ← of.start - start_in_panel
-        let i ← k * bytes
-        let col_byte ← start_in_panel + i
-        let (base, in_panel) ←
-          if col_byte < span
-          then ok (panel0, col_byte)
-          else do
-               let i1 ← col_byte - span
-               ok (of.leading, i1)
-        let i1 ← row % 8#u32
-        let i2 ← i1 * span
-        let i3 ← row / 8#u32
-        let i4 ← i3 * of.stride
-        let i5 ← i2 + i4
-        let «at» ← i5 + in_panel
-        let i6 ← of.first_line % 8#u32
-        let i7 ← 8#u32 - i6
-        let i8 ← i7 % 8#u32
-        let before ← 128#u32 * i8
-        let i9 ← base + «at»
-        let i10 ← i9 + before
-        let i11 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i10
-        i11 - before
+        if span > 0#u32
+        then
+          let start_in_panel ← of.start % span
+          let panel0 ← of.start - start_in_panel
+          let i3 ← k * bytes
+          let col_byte ← start_in_panel + i3
+          let (base, in_panel) ←
+            if col_byte < span
+            then ok (panel0, col_byte)
+            else do
+                 let i4 ← col_byte - span
+                 ok (of.leading, i4)
+          let i4 ← row % 8#u32
+          let i5 ← i4 * span
+          let i6 ← row / 8#u32
+          let i7 ← i6 * of.stride
+          let i8 ← i5 + i7
+          let «at» ← i8 + in_panel
+          let i9 ← base + «at»
+          let i10 ← i9 + before
+          let i11 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i10
+          i11 - before
+        else
+          let «at» ←
+            if by_row
+            then
+              if span = 0#u32
+              then
+                do
+                let i3 ← row % 8#u32
+                let i4 ← i3 * 16#u32
+                let i5 ← row / 8#u32
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k % in_chunk
+                let i9 ← i8 * bytes
+                let i10 ← i7 + i9
+                let i11 ← k / in_chunk
+                let i12 ← i11 * of.leading
+                i10 + i12
+              else
+                if by_row
+                then
+                  do
+                  let i3 ← row % 8#u32
+                  let i4 ← i3 * span
+                  let i5 ← row / 8#u32
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k * bytes
+                  i7 + i8
+                else
+                  if span = 0#u32
+                  then
+                    do
+                    let i3 ← row % in_chunk
+                    let i4 ← i3 * bytes
+                    let i5 ← row / in_chunk
+                    let i6 ← i5 * of.stride
+                    let i7 ← i4 + i6
+                    let i8 ← k % 8#u32
+                    let i9 ← i8 * 16#u32
+                    let i10 ← i7 + i9
+                    let i11 ← k / 8#u32
+                    let i12 ← i11 * of.leading
+                    i10 + i12
+                  else
+                    do
+                    let in_line ← span / bytes
+                    let i3 ← row % in_line
+                    let i4 ← i3 * bytes
+                    let i5 ← row / in_line
+                    let i6 ← i5 * of.leading
+                    let i7 ← i4 + i6
+                    let i8 ← k % 8#u32
+                    let i9 ← i8 * span
+                    let i10 ← i7 + i9
+                    let i11 ← k / 8#u32
+                    let i12 ← i11 * of.stride
+                    i10 + i12
+            else
+              if by_row
+              then
+                do
+                let i3 ← row % 8#u32
+                let i4 ← i3 * span
+                let i5 ← row / 8#u32
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k * bytes
+                i7 + i8
+              else
+                if span = 0#u32
+                then
+                  do
+                  let i3 ← row % in_chunk
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_chunk
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * 16#u32
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.leading
+                  i10 + i12
+                else
+                  do
+                  let in_line ← span / bytes
+                  let i3 ← row % in_line
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_line
+                  let i6 ← i5 * of.leading
+                  let i7 ← i4 + i6
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * span
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.stride
+                  i10 + i12
+          let i3 ← of.start + «at»
+          let i4 ← i3 + before
+          let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+          i5 - before
       else
         let «at» ←
           if by_row
@@ -49646,101 +49802,97 @@ def codegen.semantics.operand_address
             if span = 0#u32
             then
               do
-              let i ← row % 8#u32
-              let i1 ← i * 16#u32
-              let i2 ← row / 8#u32
-              let i3 ← i2 * of.stride
-              let i4 ← i1 + i3
-              let i5 ← k % in_chunk
-              let i6 ← i5 * bytes
+              let i3 ← row % 8#u32
+              let i4 ← i3 * 16#u32
+              let i5 ← row / 8#u32
+              let i6 ← i5 * of.stride
               let i7 ← i4 + i6
-              let i8 ← k / in_chunk
-              let i9 ← i8 * of.leading
-              i7 + i9
+              let i8 ← k % in_chunk
+              let i9 ← i8 * bytes
+              let i10 ← i7 + i9
+              let i11 ← k / in_chunk
+              let i12 ← i11 * of.leading
+              i10 + i12
             else
               if by_row
               then
                 do
-                let i ← row % 8#u32
-                let i1 ← i * span
-                let i2 ← row / 8#u32
-                let i3 ← i2 * of.stride
-                let i4 ← i1 + i3
-                let i5 ← k * bytes
-                i4 + i5
+                let i3 ← row % 8#u32
+                let i4 ← i3 * span
+                let i5 ← row / 8#u32
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k * bytes
+                i7 + i8
               else
                 if span = 0#u32
                 then
                   do
-                  let i ← row % in_chunk
-                  let i1 ← i * bytes
-                  let i2 ← row / in_chunk
-                  let i3 ← i2 * of.stride
-                  let i4 ← i1 + i3
-                  let i5 ← k % 8#u32
-                  let i6 ← i5 * 16#u32
+                  let i3 ← row % in_chunk
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_chunk
+                  let i6 ← i5 * of.stride
                   let i7 ← i4 + i6
-                  let i8 ← k / 8#u32
-                  let i9 ← i8 * of.leading
-                  i7 + i9
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * 16#u32
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.leading
+                  i10 + i12
                 else
                   do
                   let in_line ← span / bytes
-                  let i ← row % in_line
-                  let i1 ← i * bytes
-                  let i2 ← row / in_line
-                  let i3 ← i2 * of.leading
-                  let i4 ← i1 + i3
-                  let i5 ← k % 8#u32
-                  let i6 ← i5 * span
+                  let i3 ← row % in_line
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_line
+                  let i6 ← i5 * of.leading
                   let i7 ← i4 + i6
-                  let i8 ← k / 8#u32
-                  let i9 ← i8 * of.stride
-                  i7 + i9
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * span
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.stride
+                  i10 + i12
           else
             if by_row
             then
               do
-              let i ← row % 8#u32
-              let i1 ← i * span
-              let i2 ← row / 8#u32
-              let i3 ← i2 * of.stride
-              let i4 ← i1 + i3
-              let i5 ← k * bytes
-              i4 + i5
+              let i3 ← row % 8#u32
+              let i4 ← i3 * span
+              let i5 ← row / 8#u32
+              let i6 ← i5 * of.stride
+              let i7 ← i4 + i6
+              let i8 ← k * bytes
+              i7 + i8
             else
               if span = 0#u32
               then
                 do
-                let i ← row % in_chunk
-                let i1 ← i * bytes
-                let i2 ← row / in_chunk
-                let i3 ← i2 * of.stride
-                let i4 ← i1 + i3
-                let i5 ← k % 8#u32
-                let i6 ← i5 * 16#u32
+                let i3 ← row % in_chunk
+                let i4 ← i3 * bytes
+                let i5 ← row / in_chunk
+                let i6 ← i5 * of.stride
                 let i7 ← i4 + i6
-                let i8 ← k / 8#u32
-                let i9 ← i8 * of.leading
-                i7 + i9
+                let i8 ← k % 8#u32
+                let i9 ← i8 * 16#u32
+                let i10 ← i7 + i9
+                let i11 ← k / 8#u32
+                let i12 ← i11 * of.leading
+                i10 + i12
               else
                 do
                 let in_line ← span / bytes
-                let i ← row % in_line
-                let i1 ← i * bytes
-                let i2 ← row / in_line
-                let i3 ← i2 * of.leading
-                let i4 ← i1 + i3
-                let i5 ← k % 8#u32
-                let i6 ← i5 * span
+                let i3 ← row % in_line
+                let i4 ← i3 * bytes
+                let i5 ← row / in_line
+                let i6 ← i5 * of.leading
                 let i7 ← i4 + i6
-                let i8 ← k / 8#u32
-                let i9 ← i8 * of.stride
-                i7 + i9
-        let i ← of.first_line % 8#u32
-        let i1 ← 8#u32 - i
-        let i2 ← i1 % 8#u32
-        let before ← 128#u32 * i2
+                let i8 ← k % 8#u32
+                let i9 ← i8 * span
+                let i10 ← i7 + i9
+                let i11 ← k / 8#u32
+                let i12 ← i11 * of.stride
+                i10 + i12
         let i3 ← of.start + «at»
         let i4 ← i3 + before
         let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
@@ -49752,211 +49904,455 @@ def codegen.semantics.operand_address
           if span = 0#u32
           then
             do
-            let i ← row % 8#u32
-            let i1 ← i * 16#u32
-            let i2 ← row / 8#u32
-            let i3 ← i2 * of.stride
-            let i4 ← i1 + i3
-            let i5 ← k % in_chunk
-            let i6 ← i5 * bytes
+            let i3 ← row % 8#u32
+            let i4 ← i3 * 16#u32
+            let i5 ← row / 8#u32
+            let i6 ← i5 * of.stride
             let i7 ← i4 + i6
-            let i8 ← k / in_chunk
-            let i9 ← i8 * of.leading
-            i7 + i9
+            let i8 ← k % in_chunk
+            let i9 ← i8 * bytes
+            let i10 ← i7 + i9
+            let i11 ← k / in_chunk
+            let i12 ← i11 * of.leading
+            i10 + i12
           else
             if by_row
             then
               do
-              let i ← row % 8#u32
-              let i1 ← i * span
-              let i2 ← row / 8#u32
-              let i3 ← i2 * of.stride
-              let i4 ← i1 + i3
-              let i5 ← k * bytes
-              i4 + i5
+              let i3 ← row % 8#u32
+              let i4 ← i3 * span
+              let i5 ← row / 8#u32
+              let i6 ← i5 * of.stride
+              let i7 ← i4 + i6
+              let i8 ← k * bytes
+              i7 + i8
             else
               if span = 0#u32
               then
                 do
-                let i ← row % in_chunk
-                let i1 ← i * bytes
-                let i2 ← row / in_chunk
-                let i3 ← i2 * of.stride
-                let i4 ← i1 + i3
-                let i5 ← k % 8#u32
-                let i6 ← i5 * 16#u32
+                let i3 ← row % in_chunk
+                let i4 ← i3 * bytes
+                let i5 ← row / in_chunk
+                let i6 ← i5 * of.stride
                 let i7 ← i4 + i6
-                let i8 ← k / 8#u32
-                let i9 ← i8 * of.leading
-                i7 + i9
+                let i8 ← k % 8#u32
+                let i9 ← i8 * 16#u32
+                let i10 ← i7 + i9
+                let i11 ← k / 8#u32
+                let i12 ← i11 * of.leading
+                i10 + i12
               else
                 do
                 let in_line ← span / bytes
-                let i ← row % in_line
-                let i1 ← i * bytes
-                let i2 ← row / in_line
-                let i3 ← i2 * of.leading
-                let i4 ← i1 + i3
-                let i5 ← k % 8#u32
-                let i6 ← i5 * span
+                let i3 ← row % in_line
+                let i4 ← i3 * bytes
+                let i5 ← row / in_line
+                let i6 ← i5 * of.leading
                 let i7 ← i4 + i6
-                let i8 ← k / 8#u32
-                let i9 ← i8 * of.stride
-                i7 + i9
+                let i8 ← k % 8#u32
+                let i9 ← i8 * span
+                let i10 ← i7 + i9
+                let i11 ← k / 8#u32
+                let i12 ← i11 * of.stride
+                i10 + i12
         else
           if by_row
           then
             do
-            let i ← row % 8#u32
-            let i1 ← i * span
-            let i2 ← row / 8#u32
-            let i3 ← i2 * of.stride
-            let i4 ← i1 + i3
-            let i5 ← k * bytes
-            i4 + i5
+            let i3 ← row % 8#u32
+            let i4 ← i3 * span
+            let i5 ← row / 8#u32
+            let i6 ← i5 * of.stride
+            let i7 ← i4 + i6
+            let i8 ← k * bytes
+            i7 + i8
           else
             if span = 0#u32
             then
               do
-              let i ← row % in_chunk
-              let i1 ← i * bytes
-              let i2 ← row / in_chunk
-              let i3 ← i2 * of.stride
-              let i4 ← i1 + i3
-              let i5 ← k % 8#u32
-              let i6 ← i5 * 16#u32
+              let i3 ← row % in_chunk
+              let i4 ← i3 * bytes
+              let i5 ← row / in_chunk
+              let i6 ← i5 * of.stride
               let i7 ← i4 + i6
-              let i8 ← k / 8#u32
-              let i9 ← i8 * of.leading
-              i7 + i9
+              let i8 ← k % 8#u32
+              let i9 ← i8 * 16#u32
+              let i10 ← i7 + i9
+              let i11 ← k / 8#u32
+              let i12 ← i11 * of.leading
+              i10 + i12
             else
               do
               let in_line ← span / bytes
-              let i ← row % in_line
-              let i1 ← i * bytes
-              let i2 ← row / in_line
-              let i3 ← i2 * of.leading
-              let i4 ← i1 + i3
-              let i5 ← k % 8#u32
-              let i6 ← i5 * span
+              let i3 ← row % in_line
+              let i4 ← i3 * bytes
+              let i5 ← row / in_line
+              let i6 ← i5 * of.leading
               let i7 ← i4 + i6
-              let i8 ← k / 8#u32
-              let i9 ← i8 * of.stride
-              i7 + i9
-      let i ← of.first_line % 8#u32
-      let i1 ← 8#u32 - i
-      let i2 ← i1 % 8#u32
-      let before ← 128#u32 * i2
+              let i8 ← k % 8#u32
+              let i9 ← i8 * span
+              let i10 ← i7 + i9
+              let i11 ← k / 8#u32
+              let i12 ← i11 * of.stride
+              i10 + i12
       let i3 ← of.start + «at»
       let i4 ← i3 + before
       let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
       i5 - before
   else
-    let «at» ←
-      if by_row
+    if of.atom32b
+    then
+      let in_line ← 128#u32 / bytes
+      let i3 ← row % in_line
+      let i4 ← i3 * bytes
+      let i5 ← row / in_line
+      let i6 ← i5 * of.leading
+      let i7 ← i4 + i6
+      let i8 ← k % 4#u32
+      let i9 ← i8 * 128#u32
+      let i10 ← i7 + i9
+      let i11 ← k / 4#u32
+      let i12 ← i11 * of.stride
+      let «at» ← i10 + i12
+      let i13 ← of.start + «at»
+      let i14 ← i13 + before
+      let i15 ←
+        rime_cute.swizzle.Swizzle.apply rime_cute.swizzle.Swizzle.B128_ATOM32B
+          i14
+      i15 - before
+    else
+      if of.abs_lbo
       then
-        if span = 0#u32
+        if by_row
         then
-          do
-          let i ← row % 8#u32
-          let i1 ← i * 16#u32
-          let i2 ← row / 8#u32
-          let i3 ← i2 * of.stride
-          let i4 ← i1 + i3
-          let i5 ← k % in_chunk
-          let i6 ← i5 * bytes
-          let i7 ← i4 + i6
-          let i8 ← k / in_chunk
-          let i9 ← i8 * of.leading
-          i7 + i9
+          if span > 0#u32
+          then
+            let start_in_panel ← of.start % span
+            let panel0 ← of.start - start_in_panel
+            let i3 ← k * bytes
+            let col_byte ← start_in_panel + i3
+            let (base, in_panel) ←
+              if col_byte < span
+              then ok (panel0, col_byte)
+              else do
+                   let i4 ← col_byte - span
+                   ok (of.leading, i4)
+            let i4 ← row % 8#u32
+            let i5 ← i4 * span
+            let i6 ← row / 8#u32
+            let i7 ← i6 * of.stride
+            let i8 ← i5 + i7
+            let «at» ← i8 + in_panel
+            let i9 ← base + «at»
+            let i10 ← i9 + before
+            let i11 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i10
+            i11 - before
+          else
+            let «at» ←
+              if by_row
+              then
+                if span = 0#u32
+                then
+                  do
+                  let i3 ← row % 8#u32
+                  let i4 ← i3 * 16#u32
+                  let i5 ← row / 8#u32
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k % in_chunk
+                  let i9 ← i8 * bytes
+                  let i10 ← i7 + i9
+                  let i11 ← k / in_chunk
+                  let i12 ← i11 * of.leading
+                  i10 + i12
+                else
+                  if by_row
+                  then
+                    do
+                    let i3 ← row % 8#u32
+                    let i4 ← i3 * span
+                    let i5 ← row / 8#u32
+                    let i6 ← i5 * of.stride
+                    let i7 ← i4 + i6
+                    let i8 ← k * bytes
+                    i7 + i8
+                  else
+                    if span = 0#u32
+                    then
+                      do
+                      let i3 ← row % in_chunk
+                      let i4 ← i3 * bytes
+                      let i5 ← row / in_chunk
+                      let i6 ← i5 * of.stride
+                      let i7 ← i4 + i6
+                      let i8 ← k % 8#u32
+                      let i9 ← i8 * 16#u32
+                      let i10 ← i7 + i9
+                      let i11 ← k / 8#u32
+                      let i12 ← i11 * of.leading
+                      i10 + i12
+                    else
+                      do
+                      let in_line ← span / bytes
+                      let i3 ← row % in_line
+                      let i4 ← i3 * bytes
+                      let i5 ← row / in_line
+                      let i6 ← i5 * of.leading
+                      let i7 ← i4 + i6
+                      let i8 ← k % 8#u32
+                      let i9 ← i8 * span
+                      let i10 ← i7 + i9
+                      let i11 ← k / 8#u32
+                      let i12 ← i11 * of.stride
+                      i10 + i12
+              else
+                if by_row
+                then
+                  do
+                  let i3 ← row % 8#u32
+                  let i4 ← i3 * span
+                  let i5 ← row / 8#u32
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k * bytes
+                  i7 + i8
+                else
+                  if span = 0#u32
+                  then
+                    do
+                    let i3 ← row % in_chunk
+                    let i4 ← i3 * bytes
+                    let i5 ← row / in_chunk
+                    let i6 ← i5 * of.stride
+                    let i7 ← i4 + i6
+                    let i8 ← k % 8#u32
+                    let i9 ← i8 * 16#u32
+                    let i10 ← i7 + i9
+                    let i11 ← k / 8#u32
+                    let i12 ← i11 * of.leading
+                    i10 + i12
+                  else
+                    do
+                    let in_line ← span / bytes
+                    let i3 ← row % in_line
+                    let i4 ← i3 * bytes
+                    let i5 ← row / in_line
+                    let i6 ← i5 * of.leading
+                    let i7 ← i4 + i6
+                    let i8 ← k % 8#u32
+                    let i9 ← i8 * span
+                    let i10 ← i7 + i9
+                    let i11 ← k / 8#u32
+                    let i12 ← i11 * of.stride
+                    i10 + i12
+            let i3 ← of.start + «at»
+            let i4 ← i3 + before
+            let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+            i5 - before
         else
+          let «at» ←
+            if by_row
+            then
+              if span = 0#u32
+              then
+                do
+                let i3 ← row % 8#u32
+                let i4 ← i3 * 16#u32
+                let i5 ← row / 8#u32
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k % in_chunk
+                let i9 ← i8 * bytes
+                let i10 ← i7 + i9
+                let i11 ← k / in_chunk
+                let i12 ← i11 * of.leading
+                i10 + i12
+              else
+                if by_row
+                then
+                  do
+                  let i3 ← row % 8#u32
+                  let i4 ← i3 * span
+                  let i5 ← row / 8#u32
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k * bytes
+                  i7 + i8
+                else
+                  if span = 0#u32
+                  then
+                    do
+                    let i3 ← row % in_chunk
+                    let i4 ← i3 * bytes
+                    let i5 ← row / in_chunk
+                    let i6 ← i5 * of.stride
+                    let i7 ← i4 + i6
+                    let i8 ← k % 8#u32
+                    let i9 ← i8 * 16#u32
+                    let i10 ← i7 + i9
+                    let i11 ← k / 8#u32
+                    let i12 ← i11 * of.leading
+                    i10 + i12
+                  else
+                    do
+                    let in_line ← span / bytes
+                    let i3 ← row % in_line
+                    let i4 ← i3 * bytes
+                    let i5 ← row / in_line
+                    let i6 ← i5 * of.leading
+                    let i7 ← i4 + i6
+                    let i8 ← k % 8#u32
+                    let i9 ← i8 * span
+                    let i10 ← i7 + i9
+                    let i11 ← k / 8#u32
+                    let i12 ← i11 * of.stride
+                    i10 + i12
+            else
+              if by_row
+              then
+                do
+                let i3 ← row % 8#u32
+                let i4 ← i3 * span
+                let i5 ← row / 8#u32
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k * bytes
+                i7 + i8
+              else
+                if span = 0#u32
+                then
+                  do
+                  let i3 ← row % in_chunk
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_chunk
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * 16#u32
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.leading
+                  i10 + i12
+                else
+                  do
+                  let in_line ← span / bytes
+                  let i3 ← row % in_line
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_line
+                  let i6 ← i5 * of.leading
+                  let i7 ← i4 + i6
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * span
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.stride
+                  i10 + i12
+          let i3 ← of.start + «at»
+          let i4 ← i3 + before
+          let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+          i5 - before
+      else
+        let «at» ←
           if by_row
           then
-            do
-            let i ← row % 8#u32
-            let i1 ← i * span
-            let i2 ← row / 8#u32
-            let i3 ← i2 * of.stride
-            let i4 ← i1 + i3
-            let i5 ← k * bytes
-            i4 + i5
-          else
             if span = 0#u32
             then
               do
-              let i ← row % in_chunk
-              let i1 ← i * bytes
-              let i2 ← row / in_chunk
-              let i3 ← i2 * of.stride
-              let i4 ← i1 + i3
-              let i5 ← k % 8#u32
-              let i6 ← i5 * 16#u32
+              let i3 ← row % 8#u32
+              let i4 ← i3 * 16#u32
+              let i5 ← row / 8#u32
+              let i6 ← i5 * of.stride
               let i7 ← i4 + i6
-              let i8 ← k / 8#u32
-              let i9 ← i8 * of.leading
-              i7 + i9
+              let i8 ← k % in_chunk
+              let i9 ← i8 * bytes
+              let i10 ← i7 + i9
+              let i11 ← k / in_chunk
+              let i12 ← i11 * of.leading
+              i10 + i12
             else
-              do
-              let in_line ← span / bytes
-              let i ← row % in_line
-              let i1 ← i * bytes
-              let i2 ← row / in_line
-              let i3 ← i2 * of.leading
-              let i4 ← i1 + i3
-              let i5 ← k % 8#u32
-              let i6 ← i5 * span
-              let i7 ← i4 + i6
-              let i8 ← k / 8#u32
-              let i9 ← i8 * of.stride
-              i7 + i9
-      else
-        if by_row
-        then
-          do
-          let i ← row % 8#u32
-          let i1 ← i * span
-          let i2 ← row / 8#u32
-          let i3 ← i2 * of.stride
-          let i4 ← i1 + i3
-          let i5 ← k * bytes
-          i4 + i5
-        else
-          if span = 0#u32
-          then
-            do
-            let i ← row % in_chunk
-            let i1 ← i * bytes
-            let i2 ← row / in_chunk
-            let i3 ← i2 * of.stride
-            let i4 ← i1 + i3
-            let i5 ← k % 8#u32
-            let i6 ← i5 * 16#u32
-            let i7 ← i4 + i6
-            let i8 ← k / 8#u32
-            let i9 ← i8 * of.leading
-            i7 + i9
+              if by_row
+              then
+                do
+                let i3 ← row % 8#u32
+                let i4 ← i3 * span
+                let i5 ← row / 8#u32
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k * bytes
+                i7 + i8
+              else
+                if span = 0#u32
+                then
+                  do
+                  let i3 ← row % in_chunk
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_chunk
+                  let i6 ← i5 * of.stride
+                  let i7 ← i4 + i6
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * 16#u32
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.leading
+                  i10 + i12
+                else
+                  do
+                  let in_line ← span / bytes
+                  let i3 ← row % in_line
+                  let i4 ← i3 * bytes
+                  let i5 ← row / in_line
+                  let i6 ← i5 * of.leading
+                  let i7 ← i4 + i6
+                  let i8 ← k % 8#u32
+                  let i9 ← i8 * span
+                  let i10 ← i7 + i9
+                  let i11 ← k / 8#u32
+                  let i12 ← i11 * of.stride
+                  i10 + i12
           else
-            do
-            let in_line ← span / bytes
-            let i ← row % in_line
-            let i1 ← i * bytes
-            let i2 ← row / in_line
-            let i3 ← i2 * of.leading
-            let i4 ← i1 + i3
-            let i5 ← k % 8#u32
-            let i6 ← i5 * span
-            let i7 ← i4 + i6
-            let i8 ← k / 8#u32
-            let i9 ← i8 * of.stride
-            i7 + i9
-    let i ← of.first_line % 8#u32
-    let i1 ← 8#u32 - i
-    let i2 ← i1 % 8#u32
-    let before ← 128#u32 * i2
-    let i3 ← of.start + «at»
-    let i4 ← i3 + before
-    let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
-    i5 - before
+            if by_row
+            then
+              do
+              let i3 ← row % 8#u32
+              let i4 ← i3 * span
+              let i5 ← row / 8#u32
+              let i6 ← i5 * of.stride
+              let i7 ← i4 + i6
+              let i8 ← k * bytes
+              i7 + i8
+            else
+              if span = 0#u32
+              then
+                do
+                let i3 ← row % in_chunk
+                let i4 ← i3 * bytes
+                let i5 ← row / in_chunk
+                let i6 ← i5 * of.stride
+                let i7 ← i4 + i6
+                let i8 ← k % 8#u32
+                let i9 ← i8 * 16#u32
+                let i10 ← i7 + i9
+                let i11 ← k / 8#u32
+                let i12 ← i11 * of.leading
+                i10 + i12
+              else
+                do
+                let in_line ← span / bytes
+                let i3 ← row % in_line
+                let i4 ← i3 * bytes
+                let i5 ← row / in_line
+                let i6 ← i5 * of.leading
+                let i7 ← i4 + i6
+                let i8 ← k % 8#u32
+                let i9 ← i8 * span
+                let i10 ← i7 + i9
+                let i11 ← k / 8#u32
+                let i12 ← i11 * of.stride
+                i10 + i12
+        let i3 ← of.start + «at»
+        let i4 ← i3 + before
+        let i5 ← rime_cute.swizzle.SwizzleMode.apply of.swizzle i4
+        i5 - before
 
 /-- [rime_ptx::codegen::semantics::accumulator_place]:
     Source: 'crates/rime-ptx/src/codegen/semantics.rs'

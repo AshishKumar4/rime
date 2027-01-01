@@ -456,7 +456,8 @@ pub const fn core_matrix_lbo_sbo(row_bytes: u32, mn_major: bool) -> (u32, u32) {
 /// Shared-memory matrix descriptor and Hopper/Blackwell encoders/decoders (owned once by `rime-cute`).
 pub use rime_cute::{
     SmemMatrixDesc, decode_smem_matrix_desc, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
-    encode_tcgen05_smem_desc_abs, swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
+    encode_tcgen05_smem_desc_abs, encode_tcgen05_smem_desc_b128_atom32b, swizzle_lbo_sbo,
+    swizzle_mn_major_b128_atom32b_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 
 /// The shape and majors a `tcgen05.mma` instruction descriptor gives, as nvgpu-lean's `IDesc.decode` (and, for the

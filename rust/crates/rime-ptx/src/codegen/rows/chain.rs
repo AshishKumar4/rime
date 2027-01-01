@@ -662,6 +662,8 @@ fn build_row_chain_reduce_tiled_program(
         aux_sources,
         stage_cap_elems,
         smem_bytes: plan.total_smem_bytes,
+        runtime_eps: false,
+        stat_output: false,
     })
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }

@@ -40,20 +40,34 @@ pub enum RowMapOut {
     /// `[R, count]` per-row FP32 reduction rounded once to `dtype` (`count >= 1`, consumes `count`
     /// `Program` outputs).
     RowSums { count: u16, dtype: Dtype },
+    /// Rank-1 `[R]` scalar per-row FP32 reduction rounded once to `dtype` (consumes 1 `Program`
+    /// output).
+    RowSumScalar(Dtype),
 }
 
 impl RowMapOut {
     pub const fn dtype(self) -> Dtype {
         match self {
-            Self::Row(d) | Self::Parted { dtype: d, .. } | Self::RowSums { dtype: d, .. } => d,
+            Self::Row(d)
+            | Self::Parted { dtype: d, .. }
+            | Self::RowSums { dtype: d, .. }
+            | Self::RowSumScalar(d) => d,
         }
     }
 
     pub const fn program_outputs(self) -> usize {
         match self {
-            Self::Row(_) => 1,
+            Self::Row(_) | Self::RowSumScalar(_) => 1,
             Self::Parted { parts, .. } => parts as usize,
             Self::RowSums { count, .. } => count as usize,
+        }
+    }
+
+    pub const fn row_sum_count(self) -> Option<(u16, Dtype)> {
+        match self {
+            Self::RowSums { count, dtype } => Some((count, dtype)),
+            Self::RowSumScalar(dtype) => Some((1, dtype)),
+            Self::Row(_) | Self::Parted { .. } => None,
         }
     }
 
@@ -62,6 +76,7 @@ impl RowMapOut {
             Self::Row(d) => format!("row:{}", d.tag()),
             Self::Parted { parts, dtype } => format!("parted:{parts}:{}", dtype.tag()),
             Self::RowSums { count, dtype } => format!("rowsums:{count}:{}", dtype.tag()),
+            Self::RowSumScalar(d) => format!("rowsum1:{}", d.tag()),
         }
     }
 
@@ -75,9 +90,9 @@ impl RowMapOut {
         let mut offset = 0usize;
         for &(tag, count) in entries {
             let n = match tag {
-                0 => {
+                0 | 3 => {
                     if count != 1 {
-                        return Err(format!("row_map Row output expects count 1, got {count}"));
+                        return Err(format!("row_map Row/RowSumScalar output expects count 1, got {count}"));
                     }
                     1usize
                 }
@@ -96,13 +111,14 @@ impl RowMapOut {
             if slice.iter().any(|o| o.dtype != dt) {
                 return Err("row_map Parted/RowSums outputs must share one dtype".into());
             }
-            if tag == 2 && dt.kind() != Kind::F32 {
-                return Err("row_map RowSums output must have a floating-point dtype".into());
+            if matches!(tag, 2 | 3) && dt.kind() != Kind::F32 {
+                return Err("row_map RowSums/RowSumScalar output must have a floating-point dtype".into());
             }
             outs.push(match tag {
                 0 => Self::Row(dt),
                 1 => Self::Parted { parts: count, dtype: dt },
                 2 => Self::RowSums { count, dtype: dt },
+                3 => Self::RowSumScalar(dt),
                 _ => unreachable!(),
             });
             offset += n;
@@ -185,7 +201,7 @@ fn validate_row_map_inputs(
         if slice.iter().any(|o| o.dtype != out.dtype()) {
             return Err(RowSpecError::InvalidChainConfig);
         }
-        if matches!(out, RowMapOut::RowSums { .. }) {
+        if out.row_sum_count().is_some() {
             if out.dtype().kind() != Kind::F32 {
                 return Err(RowSpecError::InvalidChainConfig);
             }
@@ -300,7 +316,8 @@ pub struct RowMapPriceOpts {
     pub io_bytes: u32,
     pub row_sums: u32,
     pub ops: u32,
-    /// All outputs are vectorizable (`Bf16`/`F16`/`F32`) and `row_sums == 0`.
+    /// All outputs are vectorizable (`Bf16`/`F16`/`F32` `Row`/`Parted`, or `RowSums` with at
+    /// least one vectorizable input side).
     pub vectorizable: bool,
     /// Maximum output element byte width (`2` or `4`) when `vectorizable`.
     pub max_out_bytes: u32,
@@ -314,11 +331,22 @@ pub struct RowMapPriceOpts {
     pub vec_sides_8: u32,
     /// Count of `col_vector_sides(program, 4)` operands.
     pub vec_sides_4: u32,
+    /// Total scalar `Axis::Slots` entries hoisted live across the column loop.
+    pub held_slots: u32,
 }
 
 /// Summarizes a `rime.row_map` program and outputs for Stage 4 cost ranking and shared
 /// vectorization/register budgeting.
 pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPriceOpts {
+    let held_slots: u32 = program
+        .sides()
+        .iter()
+        .map(|s| match s.index.col {
+            Axis::Slots(n) => u32::from(n),
+            Axis::Slot { .. } => 1,
+            _ => 0,
+        })
+        .sum();
     let io_bytes: u32 = program
         .sides()
         .iter()
@@ -330,24 +358,24 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
             .map(|o| match *o {
                 RowMapOut::Row(d) => d.bytes(),
                 RowMapOut::Parted { parts, dtype } => u32::from(parts) * dtype.bytes(),
-                RowMapOut::RowSums { .. } => 0,
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => 0,
             })
             .sum::<u32>();
     let row_sums: u32 = outputs
         .iter()
-        .map(|o| match *o {
-            RowMapOut::RowSums { count, .. } => u32::from(count),
-            _ => 0,
-        })
+        .filter_map(|o| o.row_sum_count().map(|(c, _)| u32::from(c)))
         .sum();
     let ops = (program.nodes().len() as u32).max(1);
-    let mut vectorizable = row_sums == 0 && !outputs.is_empty();
+    let mut vectorizable = !outputs.is_empty();
     let mut max_out_bytes = 0u32;
     let mut out_bytes_per_col = 0u32;
     let mut out_narrow_slots = 0u32;
     let mut has_parted_gt1 = false;
     if vectorizable {
         for &out in outputs {
+            if out.row_sum_count().is_some() {
+                continue;
+            }
             let Some(io) = hook_out_io_dtype(out.dtype()) else {
                 vectorizable = false;
                 break;
@@ -372,6 +400,9 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
     } else {
         (0, 0)
     };
+    if out_bytes_per_col == 0 && vec_sides_8 == 0 && vec_sides_4 == 0 {
+        vectorizable = false;
+    }
     RowMapPriceOpts {
         io_bytes,
         row_sums,
@@ -383,6 +414,7 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
         has_parted_gt1,
         vec_sides_8,
         vec_sides_4,
+        held_slots,
     }
 }
 
@@ -393,14 +425,23 @@ pub(crate) fn row_map_vec_width_and_regs(
     threads: u32,
     facts: NvidiaTargetFacts,
 ) -> (u32, u32) {
-    let scalar_regs = 40u32.saturating_add(opts.row_sums).min(facts.thread_registers);
-    if !opts.vectorizable || opts.row_sums > 0 {
+    let scalar_regs = 40u32
+        .saturating_add(opts.row_sums)
+        .saturating_add(opts.held_slots)
+        .min(facts.thread_registers);
+    if !opts.vectorizable {
         return (1, scalar_regs);
     }
     let per_thread = target_thread_reg_budget(threads, facts);
     // `emit_load_row_col_vector_sides` reloads F32 sides every 4 elements in the same 4 `%hkv`
-    // registers, so BF16/F16 outputs keep `v = 8` (128-bit stores) alongside F32 sides.
-    let start_v = if opts.max_out_bytes == 4 { 4 } else { 8 };
+    // registers; keep `v = 8` (128-bit IO) for BF16/F16 `Row`/`Parted` maps (including mixed
+    // `Row(Bf16) + RowSums(F32)` pullbacks) and cap pure `RowSums` (`out_bytes_per_col == 0`) or
+    // F32 outputs at `v = 4` so live accumulators + unpacked FP32 temps stay within 64 regs.
+    let start_v = if opts.max_out_bytes == 4 || (opts.out_bytes_per_col == 0 && opts.row_sums > 0) {
+        4
+    } else {
+        8
+    };
     let mut v = start_v;
     while v >= 4 {
         let side_count = if v == 8 { opts.vec_sides_8 } else { opts.vec_sides_4 };
@@ -410,7 +451,9 @@ pub(crate) fn row_map_vec_width_and_regs(
             .saturating_add(32)
             .saturating_add(side_regs)
             .saturating_add(out_packed_regs)
-            .saturating_add(opts.out_narrow_slots);
+            .saturating_add(opts.out_narrow_slots)
+            .saturating_add(opts.row_sums)
+            .saturating_add(opts.held_slots);
         if est_regs <= per_thread {
             return (v, est_regs);
         }
@@ -643,6 +686,76 @@ mod tests {
                     assert_eq!(got[(r * 2) * p_cols + c], a + b);
                     assert_eq!(got[(r * 2 + 1) * p_cols + c], a - b);
                 }
+            }
+        }
+
+        // 3. Vectorized BF16 `Row` + F32 `RowSums` (SwiGLU backward + router `d_weights` shape,
+        //    `vlen = 8`) across aligned `cols = 512` and odd-tail `cols = 515`.
+        let rs_prog = {
+            let mut b = Builder::new(0);
+            let g = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let u = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let dy = b.side(Dtype::Bf16, Index::ELEMENT).unwrap();
+            let gu = b.binary(Binary::Mul, g, u).unwrap();
+            let dg = b.binary(Binary::Add, gu, dy).unwrap();
+            let rw = b.binary(Binary::Mul, gu, dy).unwrap();
+            b.output(dg, Dtype::Bf16).unwrap();
+            b.output(rw, Dtype::F32).unwrap();
+            b.finish().unwrap()
+        };
+        let rs_outs = [RowMapOut::Row(Dtype::Bf16), RowMapOut::RowSums { count: 1, dtype: Dtype::F32 }];
+        assert_eq!(row_map_vec_width_and_regs(row_map_price_opts(&rs_prog, &rs_outs), 32, facts).0, 8);
+        let rs_spec = RowMapSpec {
+            target_sm: TargetSm::Sm103a,
+            accurate: false,
+            uses_pdl: false,
+            threads_per_block: 32,
+            row_width_hint: 512,
+        };
+        let k_rs = emit_row_map_ptx_with_facts(rs_spec, &rs_prog, &rs_outs, facts).unwrap();
+        assert_eq!(k_rs.smem_bytes, 0);
+        for rs_cols in [512usize, 515usize] {
+            let rs_rows = 3usize;
+            let gv: Vec<f32> = (0..rs_rows * rs_cols).map(|i| (((i * 7 + 1) % 19) as f32 - 9.0) * 0.125).collect();
+            let uv: Vec<f32> = (0..rs_rows * rs_cols).map(|i| (((i * 13 + 5) % 17) as f32 - 8.0) * 0.125).collect();
+            let dv: Vec<f32> = (0..rs_rows * rs_cols).map(|i| (((i * 3 + 2) % 15) as f32 - 7.0) * 0.125).collect();
+            let res = run_ptx_grid(
+                &k_rs.ptx_text,
+                [rs_rows as u32, 1],
+                k_rs.threads_per_block,
+                k_rs.smem_bytes,
+                &[
+                    ("p_hook_s0", ParamVal::Buf(0)),
+                    ("p_hook_s1", ParamVal::Buf(1)),
+                    ("p_hook_s2", ParamVal::Buf(2)),
+                    ("p_hook_o0", ParamVal::Buf(3)),
+                    ("p_hook_o1", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(rs_rows as u32)),
+                    ("p_cols", ParamVal::U32(rs_cols as u32)),
+                ],
+                vec![
+                    bf16_bytes(&gv),
+                    bf16_bytes(&uv),
+                    bf16_bytes(&dv),
+                    vec![0u8; rs_rows * rs_cols * 2],
+                    vec![0u8; rs_rows * 4],
+                ],
+            );
+            let got_dg = read_bf16s(&res.buffers[3]);
+            let got_rs = read_f32s(&res.buffers[4]);
+            for (r, &got_r) in got_rs.iter().enumerate().take(rs_rows) {
+                let mut sum = 0.0f64;
+                for c in 0..rs_cols {
+                    let idx = r * rs_cols + c;
+                    let g_q = read_bf16s(&bf16_bytes(&[gv[idx]]))[0];
+                    let u_q = read_bf16s(&bf16_bytes(&[uv[idx]]))[0];
+                    let d_q = read_bf16s(&bf16_bytes(&[dv[idx]]))[0];
+                    let gu = g_q * u_q;
+                    let want_dg = read_bf16s(&bf16_bytes(&[gu + d_q]))[0];
+                    assert_eq!(got_dg[idx], want_dg, "cols={rs_cols} r={r} c={c}");
+                    sum += f64::from(gu * d_q);
+                }
+                assert!((f64::from(got_r) - sum).abs() < 1e-2, "cols={rs_cols} r={r}: got={got_r} want={sum}");
             }
         }
     }

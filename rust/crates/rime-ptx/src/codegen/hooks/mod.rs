@@ -109,6 +109,48 @@ pub const fn buffer_dtype(dtype: Dtype) -> BufferDType {
     }
 }
 
+/// Formal buffer specification for one hook side operand relative to the family's row/column extents.
+pub fn side_spec(
+    side: &Side,
+    rows: Extent,
+    cols: Extent,
+    groups: DimConstraint,
+) -> Option<FormalBufferSpec> {
+    let index = side.index;
+    let mut spanned = Vec::with_capacity(3);
+    if index.group {
+        spanned.push(groups);
+    }
+    for (axis, extent) in [(index.row, rows), (index.col, cols)] {
+        match axis {
+            Axis::Broadcast => {}
+            Axis::Block(span) => spanned.push(extent.runs(span)?),
+            Axis::Periodic(period) => {
+                spanned.push(DimConstraint::Fixed(u64::from(period)))
+            }
+            Axis::Member { span, count, .. } => {
+                spanned.push(extent.runs(span)?);
+                spanned.push(DimConstraint::Fixed(u64::from(count)));
+            }
+            Axis::Slot { count, .. } | Axis::Slots(count) => {
+                spanned.push(DimConstraint::Fixed(u64::from(count)))
+            }
+            Axis::Part { count, .. } | Axis::Parts(count) => spanned.push(extent.parts(count)?),
+        }
+    }
+    if spanned.is_empty() {
+        spanned.push(DimConstraint::Fixed(1));
+    }
+    let mut dims = [DimConstraint::AnyPos; 5];
+    dims[..spanned.len()].copy_from_slice(&spanned);
+    Some(FormalBufferSpec {
+        dtype_mask: dtype_bit(buffer_dtype(side.dtype)),
+        rank: Some(spanned.len() as u8),
+        dims,
+        same_dtype_as_arg: None,
+    })
+}
+
 /// Each side operand's formal buffer, its dimensions the family's extents': the rows' and the
 /// columns' where its own buffers state them (`Extent`), a group's as it states its groups' count;
 /// none where a run of a side is one no ABI divisor states (`Extent::runs`).
@@ -121,41 +163,7 @@ pub fn side_specs(
     program
         .sides()
         .iter()
-        .map(|side| {
-            let index = side.index;
-            let mut spanned = Vec::with_capacity(3);
-            if index.group {
-                spanned.push(groups);
-            }
-            for (axis, extent) in [(index.row, rows), (index.col, cols)] {
-                match axis {
-                    Axis::Broadcast => {}
-                    Axis::Block(span) => spanned.push(extent.runs(span)?),
-                    Axis::Periodic(period) => {
-                        spanned.push(DimConstraint::Fixed(u64::from(period)))
-                    }
-                    Axis::Member { span, count, .. } => {
-                        spanned.push(extent.runs(span)?);
-                        spanned.push(DimConstraint::Fixed(u64::from(count)));
-                    }
-                    Axis::Slot { count, .. } | Axis::Slots(count) => {
-                        spanned.push(DimConstraint::Fixed(u64::from(count)))
-                    }
-                    Axis::Part { count, .. } | Axis::Parts(count) => spanned.push(extent.parts(count)?),
-                }
-            }
-            if spanned.is_empty() {
-                spanned.push(DimConstraint::Fixed(1));
-            }
-            let mut dims = [DimConstraint::AnyPos; 5];
-            dims[..spanned.len()].copy_from_slice(&spanned);
-            Some(FormalBufferSpec {
-                dtype_mask: dtype_bit(buffer_dtype(side.dtype)),
-                rank: Some(spanned.len() as u8),
-                dims,
-                same_dtype_as_arg: None,
-            })
-        })
+        .map(|side| side_spec(side, rows, cols, groups))
         .collect()
 }
 

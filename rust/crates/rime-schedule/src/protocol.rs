@@ -976,6 +976,619 @@ pub fn model_check_multi_consumer_inflight_ring(
     explore_ring_lts(cfg, &BTreeSet::new())
 }
 
+// =================================================================================================
+// Ordered 2-WG Ping-Pong Consumer Protocol (Hopper Clustered & Variable-Step TGMM)
+// =================================================================================================
+
+/// Configuration for an ordered 2-consumer ping-pong ring (Hopper clustered 2-CTA alternating
+/// WGs and variable-step TGMM):
+/// - Producer turn `t` belongs exclusively to consumer `owner = (t & 1) as u32`.
+/// - Separate `full_barrier` banks per owner (`full_epoch[owner][slot]` counts that owner's prior
+///   uses of `slot`); shared `empty_barrier` (`empty_epoch[slot]` counts ALL fills across owners).
+/// - Two independent order barriers (`[MMA, EPI] × [WG0, WG1]`): WG0 starts with opposite parity
+///   so it proceeds first; MMA order signals immediately after final issue/commit (before final
+///   WGMMA drain); shared EPI order signals after TMA source reads complete (elided when
+///   `private_epi_banks == true`).
+/// - Cluster multicast release arrival expectations: `(2, 2)` for peer-sliced B across 2 CTAs,
+///   `(2, 1)` for leader-only B, `(1, 1)` for 1-CTA.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PingPongConfig {
+    pub stages: u32,
+    pub in_flight: u32,
+    pub cluster_ctas: u32,
+    pub peer_sliced_b: bool,
+    pub private_epi_banks: bool,
+    pub tx_bytes_per_step: u64,
+}
+
+impl PingPongConfig {
+    pub const fn validate(&self) -> Result<(), ProtocolError> {
+        if self.stages == 0 {
+            Err(ProtocolError::InvalidStages)
+        } else if self.in_flight >= self.stages {
+            Err(ProtocolError::InvalidInFlight)
+        } else if self.cluster_ctas == 0 || self.cluster_ctas > 2 {
+            Err(ProtocolError::InvalidClusterConfig)
+        } else {
+            Ok(())
+        }
+    }
+
+    pub const fn active_ranks(&self) -> usize {
+        if self.cluster_ctas > 1 { 2 } else { 1 }
+    }
+
+    /// Expected `empty_barrier` release arrivals per rank `(leader, peer)` for cluster multicast.
+    pub const fn empty_arrival_counts(&self) -> (u32, u32) {
+        if self.cluster_ctas <= 1 {
+            (1, 1)
+        } else if self.peer_sliced_b {
+            (2, 2)
+        } else {
+            (2, 1)
+        }
+    }
+}
+
+/// Per-slot state for the ordered ping-pong ring with separate per-owner full epochs and
+/// per-rank empty barrier epochs/arrivals (`[leader, peer]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PingPongSlot {
+    pub full_epoch: [u64; 2],
+    pub empty_epoch: [u64; 2],
+    pub empty_arrivals: [u32; 2],
+    pub writer_active: bool,
+    pub tx_expected: u64,
+    pub tx_completed: u64,
+    pub last_owner: u32,
+    pub last_step: u64,
+    pub has_written: bool,
+}
+
+impl PingPongSlot {
+    pub const fn empty() -> Self {
+        Self {
+            full_epoch: [0, 0],
+            empty_epoch: [0, 0],
+            empty_arrivals: [0, 0],
+            writer_active: false,
+            tx_expected: 0,
+            tx_completed: 0,
+            last_owner: 0,
+            last_step: 0,
+            has_written: false,
+        }
+    }
+}
+
+/// Per-consumer WG state in the 2-WG ping-pong protocol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PingPongConsumer {
+    /// Index into `turn_k_steps` of this consumer's active turn (`consumer`, `consumer + 2`, ...).
+    pub turn_idx: usize,
+    /// Global K-step offset of the start of `turn_idx` (`sum_{j < turn_idx} turn_k_steps[j]`).
+    pub turn_start_step: u64,
+    /// Steps acquired, retired, and per-rank released (`[leader, peer]`) within `turn_idx`.
+    pub acq_in_turn: u32,
+    pub retired_in_turn: u32,
+    pub released_in_turn: [u32; 2],
+    /// Order barrier state for the active turn.
+    pub mma_acquired: bool,
+    pub mma_signaled: bool,
+    pub epi_acquired: bool,
+    pub epi_signaled: bool,
+    /// Expected 1-bit parity on this consumer's own MMA and EPI order barriers.
+    pub mma_wait_epoch: u64,
+    pub epi_wait_epoch: u64,
+}
+
+/// Complete ordered 2-WG ping-pong LTS state (pure safe sequential Rust, Aeneas-clean).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct PingPongState {
+    pub cfg: PingPongConfig,
+    /// Variable K-step count per producer turn (supports `0`-step empty TGMM experts).
+    pub turn_k_steps: Vec<u32>,
+    pub prod_turn: usize,
+    pub prod_step_in_turn: u32,
+    pub prod_global_step: u64,
+    pub prod_in_flight: bool,
+    pub prod_active_slot: u32,
+    pub prod_active_owner: u32,
+    pub slots: Vec<PingPongSlot>,
+    pub consumers: [PingPongConsumer; 2],
+    /// Logical arrival epoch on `[MMA][wg]` and `[EPI][wg]` order barriers.
+    /// WG0 starts pre-arrived (`epoch = 1`) so its initial parity matches `wait_epoch = 1`.
+    pub mma_order_epoch: [u64; 2],
+    pub epi_order_epoch: [u64; 2],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PingPongAction {
+    ProducerBeginStep,
+    ProducerCredit { bytes: u64 },
+    ConsumerWaitMmaOrder { consumer: u32 },
+    ConsumerAcquireStep { consumer: u32 },
+    ConsumerRetireStep { consumer: u32 },
+    /// Signals peer's MMA order barrier immediately after final step issue/commit (or empty turn),
+    /// strictly BEFORE final WGMMA drain.
+    ConsumerSignalMmaOrder { consumer: u32 },
+    /// Releases oldest retired slot onto `rank`'s `empty_barrier` (`0` = leader, `1` = cluster peer).
+    ConsumerReleaseStep { consumer: u32, rank: u32, arrivals: u32 },
+    ConsumerWaitEpiOrder { consumer: u32 },
+    ConsumerSignalEpiOrder { consumer: u32 },
+}
+
+fn prefix_k_steps(turn_k_steps: &[u32], turn_idx: usize) -> u64 {
+    let mut sum = 0u64;
+    let mut i = 0usize;
+    while i < turn_idx && i < turn_k_steps.len() {
+        sum += turn_k_steps[i] as u64;
+        i += 1;
+    }
+    sum
+}
+
+impl PingPongState {
+    pub fn initial(cfg: PingPongConfig, turn_k_steps: Vec<u32>) -> Result<Self, ProtocolError> {
+        cfg.validate()?;
+        let mut slots = Vec::with_capacity(cfg.stages as usize);
+        let mut si = 0usize;
+        while si < cfg.stages as usize {
+            slots.push(PingPongSlot::empty());
+            si += 1;
+        }
+        let init_consumer = |turn_idx: usize, turn_start_step: u64| PingPongConsumer {
+            turn_idx,
+            turn_start_step,
+            acq_in_turn: 0,
+            retired_in_turn: 0,
+            released_in_turn: [0, 0],
+            mma_acquired: false,
+            mma_signaled: false,
+            epi_acquired: false,
+            epi_signaled: false,
+            // WG0 starts pre-signaled (epoch 1); WG1 waits for WG0's first signal (epoch 1).
+            mma_wait_epoch: 1,
+            epi_wait_epoch: 1,
+        };
+        let c0 = init_consumer(0, 0);
+        let c1 = init_consumer(1, prefix_k_steps(&turn_k_steps, 1));
+        // Skip leading empty producer turns cleanly on step; producer begins at turn 0.
+        Ok(Self {
+            cfg,
+            turn_k_steps,
+            prod_turn: 0,
+            prod_step_in_turn: 0,
+            prod_global_step: 0,
+            prod_in_flight: false,
+            prod_active_slot: 0,
+            prod_active_owner: 0,
+            slots,
+            consumers: [c0, c1],
+            mma_order_epoch: [1, 0],
+            epi_order_epoch: [1, 0],
+        })
+    }
+}
+
+fn ping_pong_advance_empty_prod_turns(state: &mut PingPongState) {
+    while state.prod_turn < state.turn_k_steps.len()
+        && state.prod_step_in_turn >= state.turn_k_steps[state.prod_turn]
+    {
+        state.prod_turn += 1;
+        state.prod_step_in_turn = 0;
+    }
+}
+
+fn ping_pong_min_released(c: &PingPongConsumer, active_ranks: usize) -> u32 {
+    if active_ranks > 1 {
+        c.released_in_turn[0].min(c.released_in_turn[1])
+    } else {
+        c.released_in_turn[0]
+    }
+}
+
+fn ping_pong_consumer_holds_slot(state: &PingPongState, slot: u32) -> bool {
+    let stages = state.cfg.stages as u64;
+    let active_ranks = state.cfg.active_ranks();
+    let slot_u64 = slot as u64;
+    let mut ci = 0usize;
+    while ci < 2 {
+        let c = state.consumers[ci];
+        let mut s = ping_pong_min_released(&c, active_ranks);
+        while s < c.acq_in_turn {
+            if ((c.turn_start_step + s as u64) % stages) == slot_u64 {
+                return true;
+            }
+            s += 1;
+        }
+        ci += 1;
+    }
+    false
+}
+
+pub fn is_ping_pong_terminal(state: &PingPongState) -> bool {
+    let mut prod_done = !state.prod_in_flight;
+    let mut pt = state.prod_turn;
+    let mut ps = state.prod_step_in_turn;
+    while pt < state.turn_k_steps.len() && ps >= state.turn_k_steps[pt] {
+        pt += 1;
+        ps = 0;
+    }
+    if pt < state.turn_k_steps.len() {
+        prod_done = false;
+    }
+    prod_done
+        && state.consumers[0].turn_idx >= state.turn_k_steps.len()
+        && state.consumers[1].turn_idx >= state.turn_k_steps.len()
+}
+
+fn ping_pong_active_mma_consumer(
+    state: &PingPongState,
+    consumer: u32,
+) -> Result<(usize, PingPongConsumer, u32), ProtocolError> {
+    if consumer >= 2 {
+        return Err(ProtocolError::InvalidConsumer(consumer));
+    }
+    let ci = consumer as usize;
+    let c = state.consumers[ci];
+    if c.turn_idx >= state.turn_k_steps.len() {
+        return Err(ProtocolError::ConsumerFinished(consumer));
+    }
+    if !c.mma_acquired || c.mma_signaled {
+        return Err(ProtocolError::ReadBeforeReady(consumer));
+    }
+    Ok((ci, c, state.turn_k_steps[c.turn_idx]))
+}
+
+pub fn step_ping_pong(
+    mut state: PingPongState,
+    action: PingPongAction,
+) -> Result<PingPongState, ProtocolError> {
+    let stages = state.cfg.stages as u64;
+    let active_ranks = state.cfg.active_ranks();
+    let (r0_req, r1_req) = state.cfg.empty_arrival_counts();
+    let req_empty_arrivals = [r0_req, r1_req];
+    match action {
+        PingPongAction::ProducerBeginStep => {
+            if state.prod_in_flight {
+                return Err(ProtocolError::ProducerBusy);
+            }
+            ping_pong_advance_empty_prod_turns(&mut state);
+            if state.prod_turn >= state.turn_k_steps.len() {
+                return Err(ProtocolError::ProducerFinished);
+            }
+            let slot_idx = (state.prod_global_step % stages) as usize;
+            let owner = (state.prod_turn & 1) as u32;
+            let needed_empty = state.prod_global_step / stages;
+            let sl = state.slots[slot_idx];
+            let all_ranks_empty = (0..active_ranks).all(|r| sl.empty_epoch[r] == needed_empty);
+            if sl.writer_active || !all_ranks_empty {
+                return Err(ProtocolError::OverwriteBeforeRetirement(slot_idx as u32));
+            }
+            if ping_pong_consumer_holds_slot(&state, slot_idx as u32) {
+                return Err(ProtocolError::SlotDataRace(slot_idx as u32));
+            }
+            let mut nsl = sl;
+            nsl.writer_active = true;
+            nsl.tx_expected = state.cfg.tx_bytes_per_step;
+            nsl.tx_completed = 0;
+            state.slots[slot_idx] = nsl;
+            state.prod_in_flight = true;
+            state.prod_active_slot = slot_idx as u32;
+            state.prod_active_owner = owner;
+            Ok(state)
+        }
+        PingPongAction::ProducerCredit { bytes } => {
+            if !state.prod_in_flight {
+                return Err(ProtocolError::ProducerIdle);
+            }
+            let slot_idx = state.prod_active_slot as usize;
+            let owner = state.prod_active_owner as usize;
+            let mut sl = state.slots[slot_idx];
+            if bytes > sl.tx_expected.saturating_sub(sl.tx_completed) {
+                return Err(ProtocolError::AsyncBytesInvalid);
+            }
+            sl.tx_completed += bytes;
+            if sl.tx_completed == sl.tx_expected {
+                sl.writer_active = false;
+                sl.full_epoch[owner] += 1;
+                sl.last_owner = owner as u32;
+                sl.last_step = state.prod_global_step;
+                sl.has_written = true;
+                state.prod_in_flight = false;
+                state.prod_global_step += 1;
+                state.prod_step_in_turn += 1;
+                ping_pong_advance_empty_prod_turns(&mut state);
+            }
+            state.slots[slot_idx] = sl;
+            Ok(state)
+        }
+        PingPongAction::ConsumerWaitMmaOrder { consumer } => {
+            if consumer >= 2 {
+                return Err(ProtocolError::InvalidConsumer(consumer));
+            }
+            let ci = consumer as usize;
+            let c = state.consumers[ci];
+            if c.turn_idx >= state.turn_k_steps.len() {
+                return Err(ProtocolError::ConsumerFinished(consumer));
+            }
+            if c.mma_acquired {
+                return Err(ProtocolError::ConsumerWindowFull(consumer));
+            }
+            if hardware_phase_bit(state.mma_order_epoch[ci]) != hardware_phase_bit(c.mma_wait_epoch)
+                || state.mma_order_epoch[ci] != c.mma_wait_epoch
+            {
+                return Err(ProtocolError::ReadBeforeReady(consumer));
+            }
+            state.consumers[ci].mma_acquired = true;
+            state.consumers[ci].mma_wait_epoch += 1;
+            Ok(state)
+        }
+        PingPongAction::ConsumerAcquireStep { consumer } => {
+            let (ci, c, k_total) = ping_pong_active_mma_consumer(&state, consumer)?;
+            if c.acq_in_turn >= k_total {
+                return Err(ProtocolError::ConsumerFinished(consumer));
+            }
+            let min_rel = ping_pong_min_released(&c, active_ranks);
+            if (c.acq_in_turn - min_rel) > state.cfg.in_flight {
+                return Err(ProtocolError::ConsumerWindowFull(consumer));
+            }
+            let gstep = c.turn_start_step + c.acq_in_turn as u64;
+            let slot_idx = (gstep % stages) as usize;
+            let sl = state.slots[slot_idx];
+            if sl.writer_active || !sl.has_written || sl.last_owner != consumer || sl.last_step != gstep {
+                return Err(ProtocolError::ReadBeforeReady(slot_idx as u32));
+            }
+            // Separate full bank: owner's full_epoch must have advanced past its prior uses.
+            if sl.full_epoch[ci] == 0 {
+                return Err(ProtocolError::ReadBeforeReady(slot_idx as u32));
+            }
+            state.consumers[ci].acq_in_turn += 1;
+            Ok(state)
+        }
+        PingPongAction::ConsumerSignalMmaOrder { consumer } => {
+            let (ci, c, k_total) = ping_pong_active_mma_consumer(&state, consumer)?;
+            // Must have issued all K-steps of this turn (0 for empty partition), BEFORE final drain!
+            if c.acq_in_turn != k_total {
+                return Err(ProtocolError::ConsumerReleaseNotEligible(consumer));
+            }
+            let peer = 1 - ci;
+            state.consumers[ci].mma_signaled = true;
+            state.mma_order_epoch[peer] += 1;
+            Ok(state)
+        }
+        PingPongAction::ConsumerRetireStep { consumer } => {
+            if consumer >= 2 {
+                return Err(ProtocolError::InvalidConsumer(consumer));
+            }
+            let ci = consumer as usize;
+            let c = state.consumers[ci];
+            if c.retired_in_turn >= c.acq_in_turn {
+                return Err(ProtocolError::ConsumerNothingToRetire(consumer));
+            }
+            state.consumers[ci].retired_in_turn += 1;
+            Ok(state)
+        }
+        PingPongAction::ConsumerReleaseStep { consumer, rank, arrivals } => {
+            if consumer >= 2 {
+                return Err(ProtocolError::InvalidConsumer(consumer));
+            }
+            let ri = rank as usize;
+            if ri >= active_ranks {
+                return Err(ProtocolError::InvalidClusterConfig);
+            }
+            let ci = consumer as usize;
+            let c = state.consumers[ci];
+            if c.released_in_turn[ri] >= c.retired_in_turn {
+                return Err(ProtocolError::ConsumerReleaseBeforeRetire(consumer));
+            }
+            if arrivals == 0 {
+                return Err(ProtocolError::AsyncBytesInvalid);
+            }
+            let gstep = c.turn_start_step + c.released_in_turn[ri] as u64;
+            let slot_idx = (gstep % stages) as usize;
+            let mut sl = state.slots[slot_idx];
+            let next_arr = sl.empty_arrivals[ri] + arrivals;
+            if next_arr > req_empty_arrivals[ri] {
+                return Err(ProtocolError::AsyncBytesInvalid);
+            }
+            if next_arr == req_empty_arrivals[ri] {
+                sl.empty_arrivals[ri] = 0;
+                sl.empty_epoch[ri] += 1;
+                state.consumers[ci].released_in_turn[ri] += 1;
+            } else {
+                sl.empty_arrivals[ri] = next_arr;
+            }
+            state.slots[slot_idx] = sl;
+            Ok(state)
+        }
+        PingPongAction::ConsumerWaitEpiOrder { consumer } => {
+            if consumer >= 2 {
+                return Err(ProtocolError::InvalidConsumer(consumer));
+            }
+            let ci = consumer as usize;
+            let c = state.consumers[ci];
+            if c.turn_idx >= state.turn_k_steps.len() {
+                return Err(ProtocolError::ConsumerFinished(consumer));
+            }
+            let k_total = state.turn_k_steps[c.turn_idx];
+            // Must finish MMA signal AND drain/release all K-steps on every active rank before entering epilogue.
+            let all_released = (0..active_ranks).all(|r| c.released_in_turn[r] == k_total);
+            if !c.mma_signaled || !all_released || c.epi_acquired {
+                return Err(ProtocolError::ConsumerReleaseBeforeRetire(consumer));
+            }
+            if !state.cfg.private_epi_banks
+                && (hardware_phase_bit(state.epi_order_epoch[ci]) != hardware_phase_bit(c.epi_wait_epoch)
+                    || state.epi_order_epoch[ci] != c.epi_wait_epoch)
+            {
+                return Err(ProtocolError::ReadBeforeReady(consumer));
+            }
+            state.consumers[ci].epi_acquired = true;
+            if !state.cfg.private_epi_banks {
+                state.consumers[ci].epi_wait_epoch += 1;
+            }
+            Ok(state)
+        }
+        PingPongAction::ConsumerSignalEpiOrder { consumer } => {
+            if consumer >= 2 {
+                return Err(ProtocolError::InvalidConsumer(consumer));
+            }
+            let ci = consumer as usize;
+            let c = state.consumers[ci];
+            if !c.epi_acquired || c.epi_signaled {
+                return Err(ProtocolError::ConsumerReleaseBeforeRetire(consumer));
+            }
+            let peer = 1 - ci;
+            if !state.cfg.private_epi_banks {
+                state.epi_order_epoch[peer] += 1;
+            }
+            let next_turn = c.turn_idx + 2;
+            state.consumers[ci] = PingPongConsumer {
+                turn_idx: next_turn,
+                turn_start_step: prefix_k_steps(&state.turn_k_steps, next_turn),
+                acq_in_turn: 0,
+                retired_in_turn: 0,
+                released_in_turn: [0, 0],
+                mma_acquired: false,
+                mma_signaled: false,
+                epi_acquired: false,
+                epi_signaled: false,
+                mma_wait_epoch: c.mma_wait_epoch,
+                epi_wait_epoch: c.epi_wait_epoch,
+            };
+            Ok(state)
+        }
+    }
+}
+
+/// Deterministic progress witness for [`PingPongState`]: returns one enabled action whenever
+/// `!is_ping_pong_terminal(state)`.
+pub fn next_ping_pong_action(state: &PingPongState) -> Option<PingPongAction> {
+    if is_ping_pong_terminal(state) {
+        return None;
+    }
+    let active_ranks = state.cfg.active_ranks();
+    let (r0_req, r1_req) = state.cfg.empty_arrival_counts();
+    let req_arr = [r0_req, r1_req];
+    let mut cands = Vec::with_capacity(20);
+    if state.prod_in_flight {
+        let sl = state.slots[state.prod_active_slot as usize];
+        let rem_bytes = sl.tx_expected.saturating_sub(sl.tx_completed);
+        if rem_bytes > 0 {
+            cands.push(PingPongAction::ProducerCredit { bytes: rem_bytes });
+        }
+    }
+    cands.push(PingPongAction::ProducerBeginStep);
+    let stages = state.cfg.stages as u64;
+    for c in 0..2u32 {
+        let ci = c as usize;
+        cands.push(PingPongAction::ConsumerWaitMmaOrder { consumer: c });
+        cands.push(PingPongAction::ConsumerAcquireStep { consumer: c });
+        cands.push(PingPongAction::ConsumerSignalMmaOrder { consumer: c });
+        cands.push(PingPongAction::ConsumerRetireStep { consumer: c });
+        for (r, &req) in req_arr.iter().enumerate().take(active_ranks) {
+            let arrivals = if state.consumers[ci].released_in_turn[r]
+                < state.consumers[ci].retired_in_turn
+            {
+                let gstep = state.consumers[ci].turn_start_step
+                    + state.consumers[ci].released_in_turn[r] as u64;
+                let slot_idx = (gstep % stages) as usize;
+                req.saturating_sub(state.slots[slot_idx].empty_arrivals[r])
+            } else {
+                req
+            };
+            if arrivals > 0 {
+                cands.push(PingPongAction::ConsumerReleaseStep {
+                    consumer: c,
+                    rank: r as u32,
+                    arrivals,
+                });
+            }
+        }
+        cands.push(PingPongAction::ConsumerWaitEpiOrder { consumer: c });
+        cands.push(PingPongAction::ConsumerSignalEpiOrder { consumer: c });
+    }
+    cands
+        .into_iter()
+        .find(|&act| step_ping_pong(state.clone(), act).is_ok())
+}
+
+/// Exhaustive BFS deadlock & race model checker for the ordered 2-WG ping-pong ring over arbitrary
+/// variable-step turn sequences (including empty `0`-step turns, odd turn counts, and both cluster
+/// ranks when `cluster_ctas == 2`). Returns `Err` if a deadlock is found OR if `max_states` is
+/// exceeded before exhausting the reachable frontier.
+pub fn model_check_ping_pong(
+    cfg: PingPongConfig,
+    turn_k_steps: &[u32],
+    max_states: usize,
+) -> Result<usize, String> {
+    if max_states == 0 {
+        return Err("ping-pong BFS max_states must be positive".into());
+    }
+    let init = PingPongState::initial(cfg, turn_k_steps.to_vec())
+        .map_err(|e| format!("invalid ping-pong config: {e:?}"))?;
+    let active_ranks = cfg.active_ranks();
+    let (r0_req, r1_req) = cfg.empty_arrival_counts();
+    let req_arr = [r0_req, r1_req];
+    let mut visited = BTreeSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(init.clone());
+    queue.push_back(init);
+
+    let mut actions = Vec::with_capacity(24);
+    actions.push(PingPongAction::ProducerBeginStep);
+    actions.push(PingPongAction::ProducerCredit { bytes: cfg.tx_bytes_per_step });
+    for c in 0..2u32 {
+        actions.push(PingPongAction::ConsumerWaitMmaOrder { consumer: c });
+        actions.push(PingPongAction::ConsumerAcquireStep { consumer: c });
+        actions.push(PingPongAction::ConsumerSignalMmaOrder { consumer: c });
+        actions.push(PingPongAction::ConsumerRetireStep { consumer: c });
+        for (r, &req) in req_arr.iter().enumerate().take(active_ranks) {
+            // Test split peer arrivals (`1` then `1`) on every rank expecting 2 arrivals.
+            actions.push(PingPongAction::ConsumerReleaseStep {
+                consumer: c,
+                rank: r as u32,
+                arrivals: 1,
+            });
+            if req > 1 {
+                actions.push(PingPongAction::ConsumerReleaseStep {
+                    consumer: c,
+                    rank: r as u32,
+                    arrivals: req,
+                });
+            }
+        }
+        actions.push(PingPongAction::ConsumerWaitEpiOrder { consumer: c });
+        actions.push(PingPongAction::ConsumerSignalEpiOrder { consumer: c });
+    }
+
+    while let Some(st) = queue.pop_front() {
+        if is_ping_pong_terminal(&st) {
+            continue;
+        }
+        let mut progressed = false;
+        for &act in &actions {
+            if let Ok(next) = step_ping_pong(st.clone(), act) {
+                progressed = true;
+                if !visited.contains(&next) {
+                    if visited.len() >= max_states {
+                        return Err(format!(
+                            "ping-pong BFS state limit ({max_states}) exceeded before exhausting frontier"
+                        ));
+                    }
+                    visited.insert(next.clone());
+                    queue.push_back(next);
+                }
+            }
+        }
+        if !progressed {
+            return Err(format!("ping-pong deadlock reached at state {st:?}"));
+        }
+    }
+    Ok(visited.len())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1136,5 +1749,197 @@ mod tests {
         assert!(model_check_ring_protocol(0, 4).is_err());
         assert!(model_check_multi_consumer_inflight_ring(2, 2, 2, 6).is_err());
         assert!(model_check_multi_consumer_inflight_ring(2, 0, 0, 6).is_err());
+    }
+
+    #[test]
+    fn ordered_ping_pong_protocol_verifies_variable_tgmm_zero_experts_odd_turns_and_multicast() {
+        // 1. Odd final turns, zero-length experts, unequal adjacent splits, multiple ring wraps,
+        //    both peer-sliced (2,2) and leader-only (2,1) cluster multicast, and private vs shared EPI.
+        let cases: &[(&str, PingPongConfig, &[u32])] = &[
+            (
+                "odd_turns_shared_epi_mcast_2_2",
+                PingPongConfig {
+                    stages: 3,
+                    in_flight: 1,
+                    cluster_ctas: 2,
+                    peer_sliced_b: true,
+                    private_epi_banks: false,
+                    tx_bytes_per_step: 16_384,
+                },
+                &[4, 4, 4],
+            ),
+            (
+                "zero_length_experts_and_unequal_splits",
+                PingPongConfig {
+                    stages: 3,
+                    in_flight: 1,
+                    cluster_ctas: 2,
+                    peer_sliced_b: false,
+                    private_epi_banks: false,
+                    tx_bytes_per_step: 8_192,
+                },
+                &[3, 0, 5, 0, 2],
+            ),
+            (
+                "private_epi_banks_overlap_unequal_wraps",
+                PingPongConfig {
+                    stages: 3,
+                    in_flight: 1,
+                    cluster_ctas: 1,
+                    peer_sliced_b: false,
+                    private_epi_banks: true,
+                    tx_bytes_per_step: 4_096,
+                },
+                &[1, 7, 2, 5, 3],
+            ),
+            (
+                "leading_empty_experts",
+                PingPongConfig {
+                    stages: 2,
+                    in_flight: 0,
+                    cluster_ctas: 2,
+                    peer_sliced_b: true,
+                    private_epi_banks: false,
+                    tx_bytes_per_step: 4_096,
+                },
+                &[0, 0, 3, 0],
+            ),
+        ];
+        for &(label, cfg, turns) in cases {
+            let mut st = PingPongState::initial(cfg, turns.to_vec()).expect(label);
+            let mut steps = 0usize;
+            while let Some(act) = next_ping_pong_action(&st) {
+                st = step_ping_pong(st, act).expect(label);
+                steps += 1;
+                assert!(steps < 1000, "{label}: trace failed to terminate");
+            }
+            assert!(is_ping_pong_terminal(&st), "{label}: must reach terminal state");
+        }
+        // Exhaustive BFS over both cluster ranks (must explore entire reachable frontier without truncation).
+        let bfs_cases: &[(&str, PingPongConfig, &[u32])] = &[
+            (
+                "odd_turns_mcast_2_2_exhaustive",
+                PingPongConfig {
+                    stages: 2,
+                    in_flight: 1,
+                    cluster_ctas: 2,
+                    peer_sliced_b: true,
+                    private_epi_banks: false,
+                    tx_bytes_per_step: 16_384,
+                },
+                &[2, 2, 1],
+            ),
+            (
+                "zero_experts_mcast_2_1_exhaustive",
+                PingPongConfig {
+                    stages: 2,
+                    in_flight: 0,
+                    cluster_ctas: 2,
+                    peer_sliced_b: false,
+                    private_epi_banks: false,
+                    tx_bytes_per_step: 8_192,
+                },
+                &[2, 0, 2],
+            ),
+            (
+                "private_epi_1cta_exhaustive",
+                PingPongConfig {
+                    stages: 3,
+                    in_flight: 1,
+                    cluster_ctas: 1,
+                    peer_sliced_b: false,
+                    private_epi_banks: true,
+                    tx_bytes_per_step: 4_096,
+                },
+                &[1, 3, 2],
+            ),
+        ];
+        for &(label, cfg, turns) in bfs_cases {
+            let states = model_check_ping_pong(cfg, turns, 65_536).expect(label);
+            assert!(states > 10, "{label}: explored state count");
+        }
+
+        // Truncated BFS MUST return Err (never silent Ok).
+        let trunc = model_check_ping_pong(cases[0].1, &[1, 1], 1);
+        assert!(trunc.is_err(), "truncated BFS with max_states=1 must return Err, got {trunc:?}");
+
+        // 2. Negative safety witness: WG1 cannot enter MMA before WG0 signals MMA order, both
+        //    cluster ranks must release (asymmetric (2,1) rejects extra peer arrival and blocks
+        //    EPI/reuse until peer releases), and WG1 cannot enter shared EPI before WG0 signals it.
+        let cfg = PingPongConfig {
+            stages: 2,
+            in_flight: 0,
+            cluster_ctas: 2,
+            peer_sliced_b: false,
+            private_epi_banks: false,
+            tx_bytes_per_step: 4_096,
+        };
+        assert_eq!(cfg.empty_arrival_counts(), (2, 1));
+        let st = PingPongState::initial(cfg, vec![1, 1]).unwrap();
+        assert_eq!(
+            step_ping_pong(st.clone(), PingPongAction::ConsumerWaitMmaOrder { consumer: 1 }),
+            Err(ProtocolError::ReadBeforeReady(1))
+        );
+        // WG0 completes MMA (signals MMA order BEFORE retiring/releasing its step!), enabling WG1 MMA!
+        let st = step_ping_pong(st, PingPongAction::ProducerBeginStep).unwrap();
+        let st = step_ping_pong(st, PingPongAction::ProducerCredit { bytes: 4_096 }).unwrap();
+        let st = step_ping_pong(st, PingPongAction::ConsumerWaitMmaOrder { consumer: 0 }).unwrap();
+        let st = step_ping_pong(st, PingPongAction::ConsumerAcquireStep { consumer: 0 }).unwrap();
+        let st = step_ping_pong(st, PingPongAction::ConsumerSignalMmaOrder { consumer: 0 }).unwrap();
+        // WG1 can now acquire MMA order while WG0 is still draining its step!
+        let st = step_ping_pong(st, PingPongAction::ConsumerWaitMmaOrder { consumer: 1 }).unwrap();
+        // WG0 retires and releases leader rank 0 (needs 2 arrivals) while peer rank 1 needs 1 arrival.
+        let st = step_ping_pong(st, PingPongAction::ConsumerRetireStep { consumer: 0 }).unwrap();
+        let st = step_ping_pong(st, PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 0, arrivals: 1 }).unwrap();
+        assert_eq!(st.consumers[0].released_in_turn, [0, 0]);
+        let st = step_ping_pong(st, PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 0, arrivals: 1 }).unwrap();
+        assert_eq!(st.consumers[0].released_in_turn, [1, 0]);
+        // Peer rank 1 has not released yet -> EPI order MUST still block, and over-arriving rank 1 fails!
+        assert_eq!(
+            step_ping_pong(st.clone(), PingPongAction::ConsumerWaitEpiOrder { consumer: 0 }),
+            Err(ProtocolError::ConsumerReleaseBeforeRetire(0))
+        );
+        assert_eq!(
+            step_ping_pong(st.clone(), PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 1, arrivals: 2 }),
+            Err(ProtocolError::AsyncBytesInvalid)
+        );
+        let st = step_ping_pong(st, PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 1, arrivals: 1 }).unwrap();
+        assert_eq!(st.consumers[0].released_in_turn, [1, 1]);
+        // WG0 acquires EPI order; WG1 cannot acquire shared EPI until WG0 signals it.
+        let st = step_ping_pong(st, PingPongAction::ConsumerWaitEpiOrder { consumer: 0 }).unwrap();
+        assert_eq!(
+            step_ping_pong(st, PingPongAction::ConsumerWaitEpiOrder { consumer: 1 }),
+            Err(ProtocolError::ConsumerReleaseBeforeRetire(1))
+        );
+
+        // 3. Partial-credit and partial-release progress witness: `next_ping_pong_action` must
+        //    offer remaining bytes/arrivals rather than stalling on full-step amounts.
+        let mut p_st = PingPongState::initial(cfg, vec![1]).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ProducerBeginStep).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ProducerCredit { bytes: 2_048 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerWaitMmaOrder { consumer: 0 }).unwrap();
+        assert_eq!(
+            next_ping_pong_action(&p_st),
+            Some(PingPongAction::ProducerCredit { bytes: 2_048 }),
+            "next_ping_pong_action must complete remaining 2048B after partial credit"
+        );
+        p_st = step_ping_pong(p_st, PingPongAction::ProducerCredit { bytes: 2_048 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerAcquireStep { consumer: 0 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerSignalMmaOrder { consumer: 0 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerRetireStep { consumer: 0 }).unwrap();
+        p_st = step_ping_pong(
+            p_st,
+            PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 0, arrivals: 1 },
+        )
+        .unwrap();
+        assert_eq!(
+            next_ping_pong_action(&p_st),
+            Some(PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 0, arrivals: 1 }),
+            "next_ping_pong_action must complete remaining 1 arrival after partial release"
+        );
+        while !is_ping_pong_terminal(&p_st) {
+            let act = next_ping_pong_action(&p_st).expect("partial-progress state must stay live");
+            p_st = step_ping_pong(p_st, act).unwrap();
+        }
     }
 }

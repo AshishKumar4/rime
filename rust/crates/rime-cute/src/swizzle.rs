@@ -393,6 +393,13 @@ pub const fn swizzle_mn_major_lbo_sbo(swizzle: SwizzleMode, k_rows: u32) -> (u32
     (k_rows.saturating_mul(atom_bytes), 8 * atom_bytes)
 }
 
+/// Derives canonical `(leading_dim_bytes, stride_dim_bytes)` for Blackwell `tcgen05` MN-major
+/// 128-byte swizzling with 32-byte atomicity (`B128_ATOM32B`, PTX ISA §9.7.18.10.1 Table 67):
+/// each atom spans 128 bytes along M/N by 4 lines of K (`SBO = 4 * 128 = 512`, `LBO = k_rows * 128`).
+pub const fn swizzle_mn_major_b128_atom32b_lbo_sbo(k_rows: u32) -> (u32, u32) {
+    (k_rows.saturating_mul(128), 4 * 128)
+}
+
 /// Encodes a 64-bit Hopper `wgmma` shared-memory matrix descriptor (`bit 46 = 0`).
 #[inline]
 pub const fn encode_smem_matrix_desc(
@@ -426,6 +433,24 @@ pub const fn encode_tcgen05_smem_desc(
         base_offset,
         swizzle,
     ) | (1u64 << 46)
+}
+
+/// Encodes a 64-bit Blackwell `tcgen05` shared-memory matrix descriptor with 128-byte swizzling
+/// and 32-byte atomicity (`bits 61..63 = 0b001`, required by PTX ISA §9.7.18.10.1 for MN-major TF32).
+#[inline]
+pub const fn encode_tcgen05_smem_desc_b128_atom32b(
+    start_addr_bytes: u32,
+    leading_dim_bytes: u32,
+    stride_dim_bytes: u32,
+    base_offset: u8,
+) -> u64 {
+    encode_tcgen05_smem_desc(
+        start_addr_bytes,
+        leading_dim_bytes,
+        stride_dim_bytes,
+        base_offset,
+        SwizzleMode::None,
+    ) | (1u64 << 61)
 }
 
 /// Blackwell K96 uses bit 52 to interpret the leading field as
@@ -508,5 +533,13 @@ mod tests {
             assert_eq!((d_bw >> 46) & 1, 1);
             assert_eq!(decode_smem_matrix_desc(d_bw), dec_h);
         }
+        let (lbo, sbo) = swizzle_mn_major_b128_atom32b_lbo_sbo(4);
+        assert_eq!((lbo, sbo), (512, 512));
+        let d_a32 = encode_tcgen05_smem_desc_b128_atom32b(0x1000, lbo, sbo, 0);
+        assert_eq!((d_a32 >> 46) & 1, 1);
+        assert_eq!((d_a32 >> 61) & 0x7, 0b001);
+        assert_eq!((d_a32 & 0x3FFF) << 4, 0x1000);
+        assert_eq!(((d_a32 >> 16) & 0x3FFF) << 4, 512);
+        assert_eq!(((d_a32 >> 32) & 0x3FFF) << 4, 512);
     }
 }
