@@ -1919,12 +1919,7 @@ pub(super) fn emit_tmem_drain_vec(
     }
 
     let mut last_wait_pos: Option<usize> = None;
-    let non_rbs_cap = if store_quad.is_some() || store_oct.is_some() {
-        NON_RBS_TMEM_DRAIN_CHUNK
-    } else {
-        4
-    };
-    let chunk = tmem_drain_chunk(n_cols, if release_before_store { 64 } else { non_rbs_cap });
+    let chunk = tmem_drain_chunk(n_cols, if release_before_store { 64 } else { NON_RBS_TMEM_DRAIN_CHUNK });
     if chunk == 1 {
         body.push("mov.u32 %r_tcidx, 0;".into());
         if n_cols > 1 {

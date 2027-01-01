@@ -3709,6 +3709,13 @@ fn lower_tiled_schedule_impl(
         && products.max_tmem_drain_regs.saturating_add(40) <= 65_536 / (2 * total_threads.max(1))
     {
         min_ctas_per_sm = Some(2);
+    } else if supports_tmem_ops(target)
+        && tmem.columns > 0
+        && u64::from(smem_bytes) > half_smem_room
+    {
+        // Dynamic SMEM alone exceeds half-SM capacity (at most 1 CTA/SM can be resident); emit
+        // `.minnctapersm 1` so `ptxas` does not spill registers chasing unattainable occupancy.
+        min_ctas_per_sm = Some(1);
     }
 
     let mut has_in_role_tmem_dealloc = false;
