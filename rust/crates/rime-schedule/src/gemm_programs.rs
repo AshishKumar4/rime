@@ -567,7 +567,22 @@ pub fn build_tiled_syrk_pipelined_program(
         MemorySpace::Smem,
         SwizzleMode::B128,
     );
-    let acc_space = if cfg.use_tmem { MemorySpace::Tmem } else { MemorySpace::Smem };
+    let use_wgmma_reg = !cfg.use_tmem
+        && matches!(
+            cfg.dtype,
+            ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2
+        )
+        && cfg.tile >= 64
+        && cfg.tile <= 256
+        && cfg.tile.is_multiple_of(64)
+        && (cfg.tile / 64) <= cfg.consumer_threads / 128;
+    let acc_space = if cfg.use_tmem {
+        MemorySpace::Tmem
+    } else if use_wgmma_reg {
+        MemorySpace::Reg
+    } else {
+        MemorySpace::Smem
+    };
     views.push(TensorView::row_major(5, ScalarDType::F32, vec![t64, t64], &["m", "n"], acc_space, false));
     let acc_in = if cfg.accumulate {
         views[2].aliased_input = Some(6);
@@ -1369,7 +1384,25 @@ pub fn build_tiled_batched_gemm_pipelined_program(
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let tmem_cols = cfg.tile_n.next_power_of_two().clamp(32, 512);
     let out_bytes = cfg.out_dtype.byte_size_of(tm64 * tn64);
-    let acc_space = if cfg.use_tmem { MemorySpace::Tmem } else { MemorySpace::Smem };
+    let use_wgmma_reg = !cfg.use_tmem
+        && cfg.epilogue_hook.is_none()
+        && matches!(
+            cfg.dtype,
+            ScalarDType::Bf16 | ScalarDType::F16 | ScalarDType::F8E4M3 | ScalarDType::F8E5M2
+        )
+        && cfg.tile_m >= 64
+        && cfg.tile_m.is_multiple_of(64)
+        && cfg.tile_n >= 8
+        && cfg.tile_n <= 256
+        && cfg.tile_n.is_multiple_of(8)
+        && (cfg.tile_m / 64) <= cfg.consumer_threads / 128;
+    let acc_space = if cfg.use_tmem {
+        MemorySpace::Tmem
+    } else if use_wgmma_reg {
+        MemorySpace::Reg
+    } else {
+        MemorySpace::Smem
+    };
     let acc_id = views.len() as u32;
     views.push(TensorView::row_major(acc_id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], acc_space, false));
     let side_ids = append_batched_hook_sides(&mut views, &mut tile_maps, &cfg.hook_sides, &c_mappings, (tm64, tn64));
@@ -1399,7 +1432,10 @@ pub fn build_tiled_batched_gemm_pipelined_program(
         let drain_idx = ops.len();
         ops.push(ScheduleOp::AsyncCopy { src: acc_id, dst: 2, ring: None, slot: 0, bytes: out_bytes, role: 1, multicast_mask: 0 });
         let drain_mode = if atomic_split { DrainMode::ReduceAdd } else { DrainMode::Store };
-        if cfg.use_tma_store && cfg.use_tmem && cfg.tile_m == 128 {
+        if cfg.use_tma_store
+            && ((cfg.use_tmem && cfg.tile_m == 128)
+                || (use_wgmma_reg && matches!(cfg.tile_m, 64 | 128)))
+        {
             op_attachments.insert(
                 drain_idx,
                 TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: drain_mode, defer_wait: false },

@@ -1414,8 +1414,10 @@ fn tma_store_mode_and_bounds(
 /// Emits chunked, bank-conflict-free swizzled hardware TMA `Tmem -> Gmem` bulk store (or
 /// `ReduceAdd`), staging one `vp.outer_rows × vp.atom_bytes` chunk (`16 KiB` for `B128`,
 /// double-buffered `32 KiB` when `buf_cnt == 2`) per `tcgen05.ld.x{32,64}` wave.
-/// Returns the body insertion index right after the final `tcgen05.wait::ld` so the caller can
-/// splice terminal `tcgen05.dealloc` before the final TMA store (`OverlapRule::ReleaseBeforeStore`).
+/// Returns `(last_tmem_wait, overlap_waves)`: `last_tmem_wait` is the body insertion index right
+/// after the final `tcgen05.wait::ld` for `ReleaseBeforeStore` splicing; when `overlap_waves` is
+/// `true`, the final TMA store stays in flight across persistent waves and the caller must invoke
+/// [`emit_tmem_tma_exit_drain`] once after the enclosing persistent loop exits.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tmem_tma_store(
     body: &mut Vec<String>,
@@ -1434,7 +1436,7 @@ pub(super) fn emit_tmem_tma_store(
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     drain_mode: DrainMode,
-) -> Result<Option<usize>, ScheduleLowerError> {
+) -> Result<(Option<usize>, bool), ScheduleLowerError> {
     if !slice.gaps.is_empty() {
         return Err(ScheduleLowerError::UnsupportedFeature(
             "chunked TMEM -> GMEM TmaTransfer requires contiguous TMEM slice".into(),
@@ -1468,7 +1470,7 @@ pub(super) fn emit_tmem_tma_store(
         }
     }
     if atoms.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     emit_role_local_tid(body, role_ctx.span, "%r_i");
     body.push("shr.u32 %r_row, %r_i, 5;".into());
@@ -1549,7 +1551,7 @@ pub(super) fn emit_tmem_tma_store(
         Ok(())
     };
     let emit_tma_pass_issue = |b: &mut Vec<String>,
-                               dst_off: u32,
+                               dst_off_or_reg: Result<u32, &str>,
                                pass_out_col: u32,
                                pass_row_off: u32,
                                l_commit: String| {
@@ -1575,13 +1577,23 @@ pub(super) fn emit_tmem_tma_store(
             b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
             b.push(format!("@%p_done bra {l_commit};"));
         }
-        b.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+        let src_reg = match dst_off_or_reg {
+            Ok(dst_off) => {
+                b.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+                "%r_tma_dst"
+            }
+            Err(reg) => reg,
+        };
         let coords = [c0, c1, "%r_tmac2"];
-        emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
+        emit_tma_copy(b, vp.rank, mode, src_reg, tma_reg, &coords[..usize::from(vp.rank)]);
         b.push(format!("{l_commit}:"));
         b.push("cp.async.bulk.commit_group;".into());
     };
     let dual_4warp = row_passes == 2 && buf_cnt >= 3;
+    let total_issues = (atoms.len() as u32) * row_passes;
+    let overlap_waves = active_loop_trips.len() == 1
+        && ((dual_4warp && buf_cnt >= 3) || (!dual_4warp && buf_cnt >= 2));
+    let dynamic_slot_wrap = overlap_waves && !total_issues.is_multiple_of(buf_cnt);
 
     for (ai, &(tmem_col, out_col)) in atoms.iter().enumerate() {
         // Issue `tcgen05.ld` BEFORE waiting for prior TMA store buffer reuse so TMEM read latency
@@ -1596,41 +1608,60 @@ pub(super) fn emit_tmem_tma_store(
         last_tmem_wait = Some(body.len());
 
         if dual_4warp {
-            // Simultaneous 4-warp 3-buffer TMA store: warps 0..1 write `slot_lo = (2*ai) % buf_cnt`
-            // and warps 2..3 write `slot_hi = (2*ai + 1) % buf_cnt` in ONE barrier/fence pass while
-            // `(2*ai - 1) % buf_cnt` stays in flight under `wait_group.read 1` (cutting barriers,
-            // fences, and epilogue SASS size by 2×!).
-            if ai >= 1 {
+            // Simultaneous 4-warp 3-buffer TMA store: warps 0..1 write `slot_lo = (c) % buf_cnt`
+            // and warps 2..3 write `slot_hi = (c + 1) % buf_cnt` in ONE barrier/fence pass while
+            // `(c - 1) % buf_cnt` stays in flight under `wait_group.read 1` (cutting barriers,
+            // fences, and epilogue SASS size by 2× and overlapping across persistent waves).
+            if ai >= 1 || overlap_waves {
                 let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}");
                 emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
                     b.push("cp.async.bulk.wait_group.read 1;".into());
                 });
                 emit_role_sync(body, role_ctx)?;
             }
-            let lo_off = stage_off + (((ai as u32) * 2) % buf_cnt) * chunk_bytes;
-            let hi_off = stage_off + (((ai as u32) * 2 + 1) % buf_cnt) * chunk_bytes;
-            body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
-            body.push("sub.u32 %r_row, %r_i, 64;".into());
-            body.push("selp.u32 %r_row, %r_row, %r_i, %p_done;".into());
-            body.push(format!("selp.u32 %r_tma_dst, {hi_off}, {lo_off}, %p_done;"));
-            body.push("add.u32 %r_tma_dst, %r_smem, %r_tma_dst;".into());
+            let (lo_dst, hi_dst) = if dynamic_slot_wrap {
+                body.push("cvt.u32.u64 %r_tmp, %rd_lp0;".into());
+                body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {total_issues}, {};", (ai as u32) * 2));
+                body.push(format!("rem.u32 %r_lrem, %r_tmp, {buf_cnt};"));
+                body.push("add.u32 %r_lcoord, %r_lrem, 1;".into());
+                body.push(format!("setp.eq.u32 %p_done, %r_lcoord, {buf_cnt};"));
+                body.push("selp.u32 %r_lcoord, 0, %r_lcoord, %p_done;".into());
+                body.push(format!("mad.lo.u32 %r_lrem, %r_lrem, {chunk_bytes}, {stage_off};"));
+                body.push("add.u32 %r_lrem, %r_smem, %r_lrem;".into());
+                body.push(format!("mad.lo.u32 %r_lcoord, %r_lcoord, {chunk_bytes}, {stage_off};"));
+                body.push("add.u32 %r_lcoord, %r_smem, %r_lcoord;".into());
+                body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
+                body.push("sub.u32 %r_row, %r_i, 64;".into());
+                body.push("selp.u32 %r_row, %r_row, %r_i, %p_done;".into());
+                body.push("selp.u32 %r_tma_dst, %r_lcoord, %r_lrem, %p_done;".into());
+                (Err("%r_lrem"), Err("%r_lcoord"))
+            } else {
+                let lo_off = stage_off + (((ai as u32) * 2) % buf_cnt) * chunk_bytes;
+                let hi_off = stage_off + (((ai as u32) * 2 + 1) % buf_cnt) * chunk_bytes;
+                body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
+                body.push("sub.u32 %r_row, %r_i, 64;".into());
+                body.push("selp.u32 %r_row, %r_row, %r_i, %p_done;".into());
+                body.push(format!("selp.u32 %r_tma_dst, {hi_off}, {lo_off}, %p_done;"));
+                body.push("add.u32 %r_tma_dst, %r_smem, %r_tma_dst;".into());
+                (Ok(lo_off), Ok(hi_off))
+            };
             emit_smem_pack(body, "%r_row")?;
             emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
                 .map_err(ScheduleLowerError::UnsupportedFeature)?;
             emit_role_sync(body, role_ctx)?;
             let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}");
             emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
-                emit_tma_pass_issue(b, lo_off, out_col, 0, format!("L_TMEM_TMA_C_{op_idx}_{ai}_0"));
+                emit_tma_pass_issue(b, lo_dst, out_col, 0, format!("L_TMEM_TMA_C_{op_idx}_{ai}_0"));
                 let hi_col = if is_layout_b { out_col + n_cols / 2 } else { out_col };
                 let hi_row = if is_layout_b { 0 } else { vp.outer_rows };
-                emit_tma_pass_issue(b, hi_off, hi_col, hi_row, format!("L_TMEM_TMA_C_{op_idx}_{ai}_1"));
+                emit_tma_pass_issue(b, hi_dst, hi_col, hi_row, format!("L_TMEM_TMA_C_{op_idx}_{ai}_1"));
             });
             continue;
         }
 
         for rp in 0..row_passes {
             let issue_idx = (ai as u32) * row_passes + rp;
-            if issue_idx >= buf_cnt {
+            if issue_idx >= buf_cnt || overlap_waves {
                 let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}_{rp}");
                 emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
                     b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
@@ -1638,8 +1669,30 @@ pub(super) fn emit_tmem_tma_store(
                 emit_role_sync(body, role_ctx)?;
             }
 
-            let dst_off = stage_off + (issue_idx % buf_cnt) * chunk_bytes;
-            body.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+            let dst_arg = if dynamic_slot_wrap {
+                body.push("cvt.u32.u64 %r_tmp, %rd_lp0;".into());
+                if buf_cnt == 2 {
+                    body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                    if issue_idx % 2 == 1 {
+                        body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
+                    }
+                } else {
+                    body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {total_issues}, {issue_idx};"));
+                    if buf_cnt.is_power_of_two() {
+                        body.push(format!("and.b32 %r_tmp, %r_tmp, {};", buf_cnt - 1));
+                    } else {
+                        body.push(format!("rem.u32 %r_tmp, %r_tmp, {buf_cnt};"));
+                    }
+                }
+                body.push(format!("mad.lo.u32 %r_lrem, %r_tmp, {chunk_bytes}, {stage_off};"));
+                body.push("add.u32 %r_lrem, %r_smem, %r_lrem;".into());
+                body.push("mov.u32 %r_tma_dst, %r_lrem;".into());
+                Err("%r_lrem")
+            } else {
+                let dst_off = stage_off + (issue_idx % buf_cnt) * chunk_bytes;
+                body.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+                Ok(dst_off)
+            };
             let st_skip = (row_passes == 2).then(|| format!("L_TMEM_TMA_HS_{op_idx}_{ai}_{rp}"));
             let row_reg = if let Some(ref lbl) = st_skip {
                 if rp == 0 {
@@ -1670,16 +1723,33 @@ pub(super) fn emit_tmem_tma_store(
             };
             let pass_row_off = if is_layout_b { 0 } else { rp * vp.outer_rows };
             emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
-                emit_tma_pass_issue(b, dst_off, pass_out_col, pass_row_off, format!("L_TMEM_TMA_C_{op_idx}_{ai}_{rp}"));
+                emit_tma_pass_issue(b, dst_arg, pass_out_col, pass_row_off, format!("L_TMEM_TMA_C_{op_idx}_{ai}_{rp}"));
             });
         }
     }
-    let fdone = format!("L_TMEM_TMA_F_{op_idx}");
+    if !overlap_waves {
+        let fdone = format!("L_TMEM_TMA_F_{op_idx}");
+        emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
+            b.push("cp.async.bulk.wait_group.read 0;".into());
+        });
+        emit_role_sync(body, role_ctx)?;
+    }
+    Ok((last_tmem_wait, overlap_waves))
+}
+
+/// Emits final `cp.async.bulk.wait_group.read 0;` + role sync once after an enclosing persistent
+/// loop exits so Blackwell `Tmem -> Gmem` TMA stores overlap cleanly across waves.
+pub(super) fn emit_tmem_tma_exit_drain(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    tag: &str,
+) -> Result<(), ScheduleLowerError> {
+    let fdone = format!("L_TMEM_TMA_EXIT_{tag}");
     emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
         b.push("cp.async.bulk.wait_group.read 0;".into());
     });
     emit_role_sync(body, role_ctx)?;
-    Ok(last_tmem_wait)
+    Ok(())
 }
 
 /// Emits Hopper WGMMA (`64 × N`) `stmatrix.m8n8.x{2,4}` (BF16/F16) / swizzled `st.shared.v2.f32`

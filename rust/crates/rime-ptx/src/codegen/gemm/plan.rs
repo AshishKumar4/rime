@@ -3228,38 +3228,23 @@ fn gemm_ring(
         } else {
             let ep4 = if avail == 0 {
                 0
-            } else if blackwell_dense_tma_epilogue_allowed(
-                req, exec_family, loaded.a_tma, loaded.b_tma, splits,
-            ) && cta_group == 2
-                && tile_m == 256
-                && matches!(req.epilogue, GemmEpilogue::Plain)
-                && matches!(req.scale_mode, GemmScaleMode::None)
-                && matches!(
-                    req.dtype,
-                    MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
-                )
-                && matches!(
-                    req.output_dtype,
-                    GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
-                )
-                && matches!(loaded.a_raw, RawOperand::Elements(_))
-                && matches!(loaded.b_raw, RawOperand::Elements(_))
-                && splits <= 1
-                && !req.accumulate
-                && !req.accurate
-                && !req.uses_pdl
-                && !req.uses_clc
-                && tile_n >= 128
-                && tile_n.is_multiple_of(64)
-                && avail >= 24_576
-            {
-                // Shared `TiledProgram` 64-row 3-buffer `B128` TMA store epilogue (`3 * 64 * 128 B`)
-                // unlocks `256×192 st=7` and `256×384 st=5` matching cuBLAS pipeline depth.
-                24_576
             } else {
-                blackwell_epilogue_and_prefix_smem(
-                    req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
-                )
+                let raw_both = matches!(loaded.a_raw, RawOperand::Elements(_))
+                    && matches!(loaded.b_raw, RawOperand::Elements(_));
+                let tiled_ep = blackwell_tiled_epilogue_smem_override(
+                    req,
+                    exec_family,
+                    (tile_m, tile_n, cta_group, splits),
+                    (loaded.a_tma, loaded.b_tma, raw_both),
+                    avail,
+                );
+                if tiled_ep > 0 {
+                    tiled_ep
+                } else {
+                    blackwell_epilogue_and_prefix_smem(
+                        req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,
+                    )
+                }
             };
             if ep4 > 0 {
                 ep4
@@ -3841,9 +3826,45 @@ pub const fn blackwell_gmm_prefix_smem_bytes(
     if aligned <= avail_smem { aligned } else { 0 }
 }
 
-/// Single owner predicate for whether a planned Blackwell `tcgen05` `GroupedGmm` uses the
-/// cooperative O(log G) SMEM expert prefix-sum / binary-search schedule (shared by `grouped.rs`
-/// ABI binding and `ring.rs` PTX emission).
+/// Shared `TiledProgram` 64-row 3-buffer `B128` TMA store epilogue reservation (`3 * 64 * 128 B = 24 KiB`)
+/// for eligible 2-CTA plain Blackwell dense tiles (`256×192 st=7`, `256×384 st=5`).
+fn blackwell_tiled_epilogue_smem_override(
+    req: GemmPlanRequest,
+    exec_family: NvidiaIsaFamily,
+    tile: (u32, u32, u32, u32),
+    loaded: (bool, bool, bool),
+    avail: u32,
+) -> u32 {
+    let (tile_m, tile_n, cta_group, splits) = tile;
+    let (a_tma, b_tma, raw_elements_both) = loaded;
+    if !blackwell_dense_tma_epilogue_allowed(req, exec_family, a_tma, b_tma, splits) {
+        return 0;
+    }
+    if cta_group != 2 || tile_m != 256 || !raw_elements_both || splits > 1 {
+        return 0;
+    }
+    if req.accumulate || req.accurate || req.uses_pdl || req.uses_clc {
+        return 0;
+    }
+    if !matches!(req.epilogue, GemmEpilogue::Plain) || !matches!(req.scale_mode, GemmScaleMode::None) {
+        return 0;
+    }
+    if !matches!(
+        req.dtype,
+        MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
+    ) || !matches!(
+        req.output_dtype,
+        GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+    ) {
+        return 0;
+    }
+    if tile_n >= 128 && tile_n.is_multiple_of(64) && avail >= 24_576 {
+        24_576
+    } else {
+        0
+    }
+}
+
 /// Combined Blackwell `tcgen05` epilogue box + GMM prefix-sum SMEM reservation inside `slack`.
 #[allow(clippy::too_many_arguments)]
 fn blackwell_epilogue_and_prefix_smem(
@@ -3873,6 +3894,9 @@ fn blackwell_epilogue_and_prefix_smem(
     bw_ep + bw_pfx
 }
 
+/// Single owner predicate for whether a planned Blackwell `tcgen05` `GroupedGmm` uses the
+/// cooperative O(log G) SMEM expert prefix-sum / binary-search schedule (shared by `grouped.rs`
+/// ABI binding and `ring.rs` PTX emission).
 pub fn blackwell_gmm_uses_prefix(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
     if !matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
         || !matches!(req.kind, GemmKernelKind::GroupedGmm)

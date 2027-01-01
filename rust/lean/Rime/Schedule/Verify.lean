@@ -645,8 +645,8 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
     (fun (st : Bool × Std.Usize) => schedule.ops.length - st.2.val)
     (fun st => st.2.val ≤ schedule.ops.length)
   · rintro ⟨rw, oi⟩ hole
-    dsimp only at hole ⊢
     unfold ir.KernelSchedule.is_ring_only_smem_view_loop.body
+    dsimp only at hole ⊢
     split
     · rename_i hlt
       have holt : oi.val < schedule.ops.length := by
@@ -656,9 +656,9 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
       all_goals
         first
         | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩)
-        | (split <;> first
+        | (split <;> dsimp only <;> first
             | simp only [WP.spec_ok]
-            | (split <;> first | simp only [WP.spec_ok] | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩))
+            | (split <;> dsimp only <;> first | simp only [WP.spec_ok] | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩))
             | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩))
     · simp [WP.spec_ok]
   · exact Nat.zero_le _

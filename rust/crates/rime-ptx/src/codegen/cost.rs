@@ -1012,8 +1012,23 @@ fn gemm_chains_with_decode(
                         let total_tiles = gemm_tiles(req, plan)?;
                         let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
                         let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
-                        let drain_share = 1.0 / tiles_per_cta;
-                        (0.0, 0.0, drain_share, out_bytes * drain_share, drain_share)
+                        // Double-buffered TMEM (`tmem_turns > 1`) overlaps epilogue drains across
+                        // waves (`1 / tiles_per_cta` exposed); single-turn TMEM (`tmem_turns == 1`,
+                        // e.g. wide-N `256×384`/`256×512`) serializes every chunk's fence + barrier
+                        // on every wave before the next wave's MMA can start.
+                        let drain_share = if plan.tmem_turns > 1 { 1.0 / tiles_per_cta } else { 1.0 };
+                        let chunks = if plan.tmem_turns > 1 {
+                            1.0
+                        } else {
+                            (out_bytes / 16_384.0).max(1.0)
+                        };
+                        (
+                            0.0,
+                            0.0,
+                            drain_share * chunks,
+                            out_bytes * drain_share,
+                            drain_share * chunks,
+                        )
                     } else {
                         (0.0, 0.0, 0.0, 0.0, 0.0)
                     }
@@ -4333,9 +4348,32 @@ fn tma_ring_service_slices(
     let active_clusters = (plan.active_ctas / plan.cluster_ctas.max(1)).max(1);
     let tiles_per_cta = total_tiles.div_ceil(u64::from(active_clusters)).max(1) as f64;
     let drain_share = if plan.tmem_turns > 1 { 1.0 / tiles_per_cta } else { 1.0 };
+    // Single-turn multi-wave persistent kernels (`tmem_turns == 1`, e.g. wide-N `256×384`/`256×512`)
+    // have no second TMEM turn to overlap MMA with the epilogue; serialize each wave's TMEM -> SMEM
+    // staging (`out_bytes / l1_bytes_per_s`) + per-chunk TMA fence/barrier on every non-final wave.
+    let serial_ep_s = if plan.tmem_turns <= 1 && tiles_per_cta > 1.0 {
+        let out_tile_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
+            plan.tile_n / 2
+        } else {
+            plan.tile_n
+        };
+        let out_bytes = f64::from(local_m as u32)
+            * f64::from(out_tile_n)
+            * f64::from(req.output_dtype.element_bytes().max(1));
+        let chunks = (out_bytes / 16_384.0).max(1.0);
+        let l1_bps = 128.0 * loaded_clock_hz;
+        let bar_s = target.spec().barrier_seconds().unwrap_or(0.0);
+        let fence_s = target.spec().fence_latency().map_or(0.0, |(fixed, per_b)| {
+            fixed + per_b * (out_bytes / chunks)
+        });
+        ((tiles_per_cta - 1.0) / tiles_per_cta)
+            * (out_bytes / l1_bps + chunks * (bar_s + fence_s))
+    } else {
+        0.0
+    };
     let ring_starved = (triple_steps > 0 && k96_starved) || (rem_steps > 0 && k64_starved);
     Some(TmaRingService {
-        seconds: loop_s + drain_share * drain_s,
+        seconds: loop_s + drain_share * drain_s + serial_ep_s,
         #[cfg(test)]
         load_busy_s,
         #[cfg(test)]

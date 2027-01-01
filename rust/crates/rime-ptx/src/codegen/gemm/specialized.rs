@@ -1092,10 +1092,24 @@ fn prepare_batched_gemm_tiled(
         let stage_bytes = dtype.byte_size_of(u64::from(plan.tile_m) * u64::from(plan.tile_k)).next_multiple_of(128)
             + dtype.byte_size_of(u64::from(plan.tile_n) * u64::from(plan.tile_k)).next_multiple_of(128);
         let out_eb = epilogue_side_elem_bytes(spec.output_dtype);
-        let use_tma_store = use_tmem
+        let hopper_tma_store_ok = !use_tmem
+            && matches!(
+                spec.dtype,
+                MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
+            )
+            && matches!(plan.tile_m, 64 | 128)
+            && plan.tile_n >= 8
+            && plan.tile_n <= 256
+            && plan.tile_n.is_multiple_of(8)
+            && (plan.tile_m / 64) <= consumer_threads / 128
+            && stage_bytes
+                .saturating_mul(u64::from(eff_stages))
+                .next_multiple_of(1024)
+                .saturating_add(u64::from(plan.tile_m) * 128 + 256)
+                <= u64::from(facts.max_smem_bytes);
+        let use_tma_store = ((use_tmem && plan.tile_m == 128) || hopper_tma_store_ok)
             && !ordered_partials
             && epilogue_hook.is_none()
-            && plan.tile_m == 128
             && u64::from(spec.n)
                 .saturating_mul(u64::from(out_eb))
                 .is_multiple_of(16)

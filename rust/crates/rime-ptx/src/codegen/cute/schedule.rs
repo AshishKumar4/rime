@@ -1522,6 +1522,7 @@ fn emit_product_elem_store(
     dst_st: ViewStorage,
     dst_mapped: bool,
     drain_mode: DrainMode,
+    acc_in_view: Option<(&TensorView, ViewStorage)>,
     tiled_ctx: &TiledAddrCtx<'_>,
     m: u32,
     n: u32,
@@ -1529,14 +1530,14 @@ fn emit_product_elem_store(
     linear: Option<&str>,
     accum_depth: Option<usize>,
 ) -> Result<(), ScheduleLowerError> {
-    if let DrainMode::SymmetricMirror { acc_in: None, .. } = drain_mode {
+    if let DrainMode::SymmetricMirror { .. } = drain_mode {
         let (index, direct_rc) = if let Some(reg) = linear {
             (reg, None)
         } else {
             ("%r_idx", Some(("%r_row", "%r_col")))
         };
         return emit_symmetric_mirror_store_f32(
-            body, dst_v, dst_st, None, tiled_ctx, index, direct_rc, value, &format!("PR_{}_{}", dst_v.id, body.len()),
+            body, dst_v, dst_st, acc_in_view, tiled_ctx, index, direct_rc, value, &format!("PR_{}_{}", dst_v.id, body.len()),
         );
     }
     if dst_mapped || drain_mode == DrainMode::ReduceAdd {
@@ -1586,47 +1587,166 @@ fn can_wgmma_2d_pair_store(
     let ViewStorage::Gmem { .. } = dst_st else {
         return false;
     };
-    if drain_mode != DrainMode::Store
-        || dst_v.shape.len() != 2
-        || dst_v.major_to_minor != [0, 1]
+    let rank = dst_v.shape.len();
+    let shape_ok = (rank == 2 && dst_v.major_to_minor == [0, 1])
+        || (rank == 3 && dst_v.shape[0] == 1 && dst_v.major_to_minor == [0, 1, 2]);
+    let mode_ok = matches!(
+        drain_mode,
+        DrainMode::Store | DrainMode::SymmetricMirror { acc_in: None, .. }
+    );
+    if !mode_ok
+        || !shape_ok
         || !matches!(dst_v.dtype, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
     {
         return false;
     }
+    let (row_ax, col_ax) = if rank == 3 { (1usize, 2usize) } else { (0usize, 1usize) };
     tile_map.is_some_and(|tm| {
-        tm.global_shape.len() == 2
-            && tm.global_shape[1].is_multiple_of(2)
-            && tm.mappings.iter().all(|m| m.axis != 1 || m.step.is_multiple_of(2))
+        tm.global_shape.len() == rank
+            && tm.global_shape[col_ax].is_multiple_of(2)
+            && tm.mappings.iter().all(|m| m.axis != col_ax || m.step.is_multiple_of(2))
+            && (!matches!(drain_mode, DrainMode::SymmetricMirror { .. })
+                || tm.global_shape[row_ax] == tm.global_shape[col_ax])
     })
+}
+
+fn emit_wgmma_pair_global_store(
+    body: &mut Vec<String>,
+    dtype: ScalarDType,
+    pfx: &str,
+    addr: &str,
+    (r0, r1): (&str, &str),
+) {
+    match dtype {
+        ScalarDType::Bf16 => {
+            body.push(format!("cvt.rn.bf16x2.f32 %b_tst0, {r1}, {r0};"));
+            body.push(format!("{pfx}st.global.b32 [{addr}], %b_tst0;"));
+        }
+        ScalarDType::F16 => {
+            body.push(format!("cvt.rn.f16x2.f32 %b_tst0, {r1}, {r0};"));
+            body.push(format!("{pfx}st.global.b32 [{addr}], %b_tst0;"));
+        }
+        ScalarDType::F32 => {
+            body.push(format!("{pfx}st.global.v2.f32 [{addr}], {{{r0}, {r1}}};"));
+        }
+        _ => unreachable!(),
+    }
 }
 
 fn emit_wgmma_2d_row_pair_stores(
     body: &mut Vec<String>,
     (dst_v, param_reg_idx): (&TensorView, usize),
+    drain_mode: DrainMode,
     tm: &ViewTileMap,
     needs_tail: bool,
     active_loop_trips: &[u64],
     row_off: u32,
     pairs: &[(String, String)],
 ) -> Result<(), ScheduleLowerError> {
-    let g_rows = tm.global_shape[0];
-    let g_cols = tm.global_shape[1];
+    let rank = dst_v.shape.len();
+    let (batch_ax, row_ax, col_ax) = if rank == 3 { (Some(0usize), 1usize, 2usize) } else { (None, 0usize, 1usize) };
+    let g_rows = tm.global_shape[row_ax];
+    let g_cols = tm.global_shape[col_ax];
     let eb = u64::from(scalar_elem_bytes(dst_v.dtype));
+    let l_skip = format!("L_WGRP_SKIP_{}", body.len());
     if row_off == 0 {
         body.push("cvt.u64.u32 %rd_lcoord, %r_wrow;".into());
     } else {
         body.push(format!("add.u32 %r_row, %r_wrow, {row_off};"));
         body.push("cvt.u64.u32 %rd_lcoord, %r_row;".into());
     }
-    emit_tile_axis_terms(body, tm, 0, "%rd_lcoord", active_loop_trips)?;
-    let l_skip = format!("L_WGRP_SKIP_{}", body.len());
-    if needs_tail {
+    emit_tile_axis_terms(body, tm, row_ax, "%rd_lcoord", active_loop_trips)?;
+    if needs_tail || matches!(drain_mode, DrainMode::SymmetricMirror { .. }) {
         body.push(format!("setp.ge.u64 %p_tchk, %rd_lcoord, {g_rows};"));
         body.push(format!("@%p_tchk bra {l_skip};"));
     }
+    if matches!(drain_mode, DrainMode::SymmetricMirror { acc_in: None, .. }) {
+        if let Some(b_ax) = batch_ax {
+            body.push("mov.u64 %rd_gidx, 0;".into());
+            emit_tile_axis_terms(body, tm, b_ax, "%rd_gidx", active_loop_trips)?;
+            body.push(format!("setp.ge.u64 %p_tchk, %rd_gidx, {};", tm.global_shape[b_ax]));
+            body.push(format!("@%p_tchk bra {l_skip};"));
+            body.push(format!("mul.lo.u64 %rd_gidx, %rd_gidx, {};", g_rows.saturating_mul(g_cols)));
+        } else {
+            body.push("mov.u64 %rd_gidx, 0;".into());
+        }
+        body.push("cvt.u64.u32 %rd_lcol, %r_wcol;".into());
+        emit_tile_axis_terms(body, tm, col_ax, "%rd_lcol", active_loop_trips)?;
+        let row_stride_bytes = g_cols.saturating_mul(eb);
+        let uid = body.len();
+        for (g, (r0, r1)) in pairs.iter().enumerate() {
+            let l_diag = format!("L_WGSM_D_{uid}_{g}");
+            let l_next = format!("L_WGSM_N_{uid}_{g}");
+            if g == 0 {
+                body.push("mov.u64 %rd_tmp, %rd_lcol;".into());
+            } else {
+                body.push(format!("add.u64 %rd_tmp, %rd_lcol, {};", g * 8));
+            }
+            if needs_tail {
+                body.push(format!("setp.ge.u64 %p_tchk, %rd_tmp, {g_cols};"));
+                body.push(format!("@%p_tchk bra {l_next};"));
+            }
+            body.push("setp.le.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+            body.push(format!("@!%p_tchk bra {l_diag};"));
+            // Upper-triangle pair `(r, c..c+2)` (`r <= c`): 1 vectorized store + 1..2 mirror stores.
+            body.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {g_cols}, %rd_tmp;"));
+            if batch_ax.is_some() {
+                body.push("add.u64 %rd_off, %rd_off, %rd_gidx;".into());
+            }
+            body.push(format!("mul.lo.u64 %rd_off, %rd_off, {eb};"));
+            body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
+            emit_wgmma_pair_global_store(body, dst_v.dtype, "", "%rd_a", (r0, r1));
+            // Mirror `(c + 1, r)` (always strictly below diagonal since `r <= c < c + 1`).
+            body.push("add.u64 %rd_off, %rd_tmp, 1;".into());
+            body.push(format!("mad.lo.u64 %rd_off, %rd_off, {g_cols}, %rd_lcoord;"));
+            if batch_ax.is_some() {
+                body.push("add.u64 %rd_off, %rd_off, %rd_gidx;".into());
+            }
+            body.push(format!("mul.lo.u64 %rd_off, %rd_off, {eb};"));
+            body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
+            emit_store_from_f32(body, true, "%rd_a", dst_v.dtype, r1)?;
+            // Mirror `(c, r)` when strictly upper (`r < c`).
+            body.push("setp.lt.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+            body.push(format!("@!%p_tchk bra {l_next};"));
+            body.push(format!("sub.u64 %rd_a, %rd_a, {row_stride_bytes};"));
+            emit_store_from_f32(body, true, "%rd_a", dst_v.dtype, r0)?;
+            body.push(format!("bra {l_next};"));
+            body.push(format!("{l_diag}:"));
+            // Diagonal odd element `r == c + 1`: write `(r, c + 1)` only (no mirror).
+            body.push("add.u64 %rd_tmp, %rd_tmp, 1;".into());
+            body.push("setp.eq.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+            body.push(format!("@!%p_tchk bra {l_next};"));
+            body.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {g_cols}, %rd_tmp;"));
+            if batch_ax.is_some() {
+                body.push("add.u64 %rd_off, %rd_off, %rd_gidx;".into());
+            }
+            body.push(format!("mul.lo.u64 %rd_off, %rd_off, {eb};"));
+            body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
+            emit_store_from_f32(body, true, "%rd_a", dst_v.dtype, r1)?;
+            body.push(format!("{l_next}:"));
+        }
+        body.push(format!("{l_skip}:"));
+        return Ok(());
+    }
+    let mut batch_plane_off = false;
+    if let Some(b_ax) = batch_ax {
+        body.push("mov.u64 %rd_off, 0;".into());
+        emit_tile_axis_terms(body, tm, b_ax, "%rd_off", active_loop_trips)?;
+        if needs_tail {
+            body.push(format!("setp.ge.u64 %p_tchk, %rd_off, {};", tm.global_shape[b_ax]));
+            body.push(format!("@%p_tchk bra {l_skip};"));
+        }
+        body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", g_rows.saturating_mul(g_cols)));
+        batch_plane_off = true;
+    }
     body.push("cvt.u64.u32 %rd_gidx, %r_wcol;".into());
-    emit_tile_axis_terms(body, tm, 1, "%rd_gidx", active_loop_trips)?;
-    body.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {g_cols}, %rd_gidx;"));
+    emit_tile_axis_terms(body, tm, col_ax, "%rd_gidx", active_loop_trips)?;
+    if batch_plane_off {
+        body.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {g_cols}, %rd_off;"));
+        body.push("add.u64 %rd_off, %rd_off, %rd_gidx;".into());
+    } else {
+        body.push(format!("mad.lo.u64 %rd_off, %rd_lcoord, {g_cols}, %rd_gidx;"));
+    }
     body.push(format!("mul.lo.u64 %rd_off, %rd_off, {eb};"));
     body.push(format!("add.u64 %rd_a, %rd_buf{param_reg_idx}, %rd_off;"));
     let col_stride_bytes = 8 * eb;
@@ -1645,22 +1765,9 @@ fn emit_wgmma_2d_row_pair_stores(
         } else {
             ""
         };
-        match dst_v.dtype {
-            ScalarDType::Bf16 => {
-                body.push(format!("cvt.rn.bf16x2.f32 %b_tst0, {r1}, {r0};"));
-                body.push(format!("{pfx}st.global.b32 [%rd_a], %b_tst0;"));
-            }
-            ScalarDType::F16 => {
-                body.push(format!("cvt.rn.f16x2.f32 %b_tst0, {r1}, {r0};"));
-                body.push(format!("{pfx}st.global.b32 [%rd_a], %b_tst0;"));
-            }
-            ScalarDType::F32 => {
-                body.push(format!("{pfx}st.global.v2.f32 [%rd_a], {{{r0}, {r1}}};"));
-            }
-            _ => unreachable!(),
-        }
+        emit_wgmma_pair_global_store(body, dst_v.dtype, pfx, "%rd_a", (r0, r1));
     }
-    if needs_tail {
+    if needs_tail || batch_plane_off {
         body.push(format!("{l_skip}:"));
     }
     Ok(())
@@ -1850,7 +1957,12 @@ fn emit_fused_product_drain_common(
     body: &mut Vec<String>,
     (prod, prod_op, role_ctx): (&product::Product, usize, RoleCtx),
     (dst_v, dst_st, dst_id, dst_mapped): (&TensorView, ViewStorage, BufferId, bool),
-    (drain_mode, rbs_shared_stage_off, target): (DrainMode, Option<u32>, TargetSm),
+    (drain_mode, acc_in_view, rbs_shared_stage_off, target): (
+        DrainMode,
+        Option<(&TensorView, ViewStorage)>,
+        Option<u32>,
+        TargetSm,
+    ),
     tiled_ctx: &TiledAddrCtx<'_>,
     (arg_starts, ret_starts): (&mut [u8], &mut [u8]),
     wg_pair: Option<product::StoreWgmmaRowPairsFn<'_>>,
@@ -1871,7 +1983,7 @@ fn emit_fused_product_drain_common(
     }
     let emit_fused_store = |b: &mut Vec<String>, value: &str, linear: Option<&str>| {
         emit_product_elem_store(
-            b, dst_v, dst_st, dst_mapped, drain_mode, tiled_ctx, m, n, value, linear, None,
+            b, dst_v, dst_st, dst_mapped, drain_mode, acc_in_view, tiled_ctx, m, n, value, linear, None,
         )
     };
     let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
@@ -4166,6 +4278,7 @@ pub fn lower_tiled_schedule(
         let mut seg_last_tmem_wait: Option<usize> = None;
         let mut pending_bar_init_cluster = false;
         let mut pending_reg_tma_exit_drain: Option<(RoleCtx, usize, usize)> = None;
+        let mut pending_tmem_tma_exit_drain: Option<(RoleCtx, usize, usize)> = None;
         let in_disjoint_role = seg_role.is_some();
         if let Some(rid) = seg_role {
             if seg_idx == 1 {
@@ -5244,6 +5357,7 @@ pub fn lower_tiled_schedule(
                         emit_wgmma_2d_row_pair_stores(
                             b,
                             (dst_v, param_reg_idx),
+                            drain_mode,
                             tile_map_by_id[&dst_id],
                             tiled_report.views_needing_tail_bounds.contains(&dst_id),
                             &active_loop_trips,
@@ -5251,11 +5365,17 @@ pub fn lower_tiled_schedule(
                             pairs,
                         )
                     };
+                    let acc_in_view = match drain_mode {
+                        DrainMode::SymmetricMirror { acc_in: Some(aid), .. } => {
+                            Some((view_by_id[&aid], view_storage[&aid]))
+                        }
+                        _ => None,
+                    };
                     emit_fused_product_drain_common(
                         &mut body,
                         (prod, prod_op, role_ctx),
                         (dst_v, dst_st, dst_id, dst_mapped),
-                        (drain_mode, rbs_shared_stage_off, target),
+                        (drain_mode, acc_in_view, rbs_shared_stage_off, target),
                         &tiled_ctx,
                         (&mut arg_starts, &mut ret_starts),
                         wg_pair_ok.then_some(&wg_pair_closure as product::StoreWgmmaRowPairsFn<'_>),
@@ -5332,7 +5452,7 @@ pub fn lower_tiled_schedule(
                             let slice = &tmem.slices[&op_idx];
                             let n_cols = view_by_id[src].shape[1] as u32;
                             let tma_reg = format!("%rd_buf{param_reg_idx}");
-                            let wait_pos = tma_ring::emit_tmem_tma_store(
+                            let (wait_pos, overlap_waves) = tma_ring::emit_tmem_tma_store(
                                 &mut body,
                                 role_ctx,
                                 op_idx,
@@ -5350,6 +5470,10 @@ pub fn lower_tiled_schedule(
                                 &active_loop_trips,
                                 *drain,
                             )?;
+                            if overlap_waves {
+                                pending_tmem_tma_exit_drain =
+                                    Some((role_ctx, active_loops.len(), op_idx));
+                            }
                             emit_tmem_drain_completion(
                                 &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
                                 !active_loops.is_empty(), wait_pos, true,
@@ -6116,7 +6240,7 @@ pub fn lower_tiled_schedule(
                 hazards.sync_if_needed(&mut body, role_ctx, &consumer_ring_view_off, &smem_reads, &smem_writes)?;
                 let emit_acc_store_with = |body: &mut Vec<String>, value: &str, linear: Option<&str>, depth: Option<usize>| {
                     emit_product_elem_store(
-                        body, acc_v, acc_st, acc_mapped, drain_mode, &tiled_ctx, *m, *n, value, linear, depth,
+                        body, acc_v, acc_st, acc_mapped, drain_mode, None, &tiled_ctx, *m, *n, value, linear, depth,
                     )
                 };
                 let emit_acc_store = |body: &mut Vec<String>, value: &str, linear: Option<&str>| {
@@ -8554,7 +8678,13 @@ pub fn lower_tiled_schedule(
                             }
                         }
                     }
-                    if async_kind.is_some() {
+                    let skip_tmem_ep_sync = in_disjoint_role
+                        && hazards.is_empty()
+                        && !tmem_rings.is_empty()
+                        && pending_tmem_tma_exit_drain.is_some_and(|(ctx, d, _)| {
+                            ctx.id == role && d == active_loops.len() + 1
+                        });
+                    if async_kind.is_some() || skip_tmem_ep_sync {
                         hazards.clear_role(role);
                     } else if !hazards.is_empty() || trips > 1 {
                         if in_disjoint_role {
@@ -8585,6 +8715,16 @@ pub fn lower_tiled_schedule(
                             drain_ctx,
                             &format!("{drain_op}_{id}"),
                         );
+                    }
+                    if let Some((drain_ctx, drain_depth, drain_op)) = pending_tmem_tma_exit_drain
+                        && drain_depth == active_loops.len() + 1
+                    {
+                        pending_tmem_tma_exit_drain = None;
+                        tma_ring::emit_tmem_tma_exit_drain(
+                            &mut body,
+                            drain_ctx,
+                            &format!("{drain_op}_{id}"),
+                        )?;
                     }
                     if pending_wgmma_ring_pipe
                         .as_ref()
@@ -8664,7 +8804,7 @@ pub fn lower_tiled_schedule(
                                 &mut body,
                                 (prod, fl.product_op, prod_ctx),
                                 (dst_v, dst_st, dst_id, dst_mapped),
-                                (DrainMode::Store, rbs_shared_stage_off, target),
+                                (DrainMode::Store, None, rbs_shared_stage_off, target),
                                 &post_tiled_ctx,
                                 (&mut arg_starts, &mut ret_starts),
                                 None,
