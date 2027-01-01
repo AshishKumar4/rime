@@ -284,7 +284,7 @@ fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerE
         )));
     };
     let floor = if maj >= 10 {
-        (8, 8)
+        (8, 7)
     } else if maj == 9 {
         (8, 6)
     } else {
