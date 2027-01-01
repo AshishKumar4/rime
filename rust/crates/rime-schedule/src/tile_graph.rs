@@ -2321,22 +2321,25 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: "PersistentTileLoop requires ScheduleOp::LoopStart".into(),
                     });
                 };
+                let cx = sched.cluster[0].max(u32::from(sched.cta_group));
+                let cy = sched.cluster[1].max(1);
+                let x_stride = if cy > 1 { cx } else { *unit_ctas };
                 if *tiles_m == 0
                     || *tiles_n == 0
                     || *group_x == 0
                     || *unit_ctas == 0
                     || *k_tiles == 0
-                    || sched.grid[1] != 1
+                    || sched.grid[1] != cy
                     || sched.grid[2] != 1
-                    || !sched.grid[0].is_multiple_of(*unit_ctas)
-                    || *unit_ctas != sched.cluster[0].max(u32::from(sched.cta_group))
+                    || !sched.grid[0].is_multiple_of(x_stride)
+                    || *unit_ctas != cx.saturating_mul(cy)
                 {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
-                        detail: "PersistentTileLoop requires positive dims, 1D persistent grid aligned to unit_ctas == cluster[0]".into(),
+                        detail: "PersistentTileLoop requires positive dims and persistent grid aligned to cluster[0]*cluster[1]".into(),
                     });
                 }
-                let resident_workers = u64::from(sched.grid[0] / *unit_ctas);
+                let resident_workers = u64::from(sched.grid[0] / x_stride);
                 let total_tiles = u64::from(*tiles_m).saturating_mul(u64::from(*tiles_n));
                 let want_waves = total_tiles.div_ceil(resident_workers.max(1));
                 if resident_workers == 0 || trip_count_hint != want_waves {
