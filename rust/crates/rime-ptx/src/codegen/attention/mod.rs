@@ -10137,12 +10137,37 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     if value_wgs.is_some() {
         hand_over(&mut body, &[("st.shared.v2.f32", "[%r_p_rows], {%f_l0, %f_l1}")], "END");
     }
-    emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
+    let hopper_coalesced_o = !spec.writes_partials()
+        && value_wgs.is_none()
+        && spec.value_parts() == 1
+        && !spec.value_parts_overlap()
+        && spec.surface.gate.is_none()
+        && spec.packed_heads == 1
+        && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
+        && spec.value_dim == spec.value_cols()
+        && spec.value_dim <= spec.head_cols()
+        && spec.value_dim.is_multiple_of(64)
+        && spec.value_dim <= 256;
+    if hopper_coalesced_o {
+        tiled_core::emit_hopper_fwd_coalesced_o_epilogue(
+            &mut body, spec, q_off, consumer_wgs, o_groups, "L_H",
+        );
+    } else {
+        emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
+    }
     body.push("L_H_DONE:".into());
     emit_pdl_exit(&mut body, spec.uses_pdl, Some(&format!("barrier.sync 1, {};", 128 * consumer_wgs)));
     if fast_empty {
         emit_empty_fwd_fast_exit(&mut body, spec, threads_per_block, "H");
     }
+    let coalesced_o_registers = if hopper_coalesced_o {
+        vec![
+            PtxRegDecl::named(PtxType::Pred, &["%p_dq_odd"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_dq_y", "%r_dq_y1"]),
+        ]
+    } else {
+        Vec::new()
+    };
     let ring_registers = if values_ring {
         vec![PtxRegDecl::named(PtxType::U32, &["%r_vfull_bar", "%r_vempty_bar", "%r_vfull_prev", "%r_vphase_prev"])]
     } else {
@@ -10267,7 +10292,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
+        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, coalesced_o_registers, vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[

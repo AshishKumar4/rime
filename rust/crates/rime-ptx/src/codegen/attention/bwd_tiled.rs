@@ -1304,48 +1304,86 @@ pub(super) struct DqWsSmemLayout {
     pub k_bytes: u32,
 }
 
+/// Surface flags excluded from warp-specialized 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) `BackwardDq`.
+pub(crate) fn blackwell_ws_dq_surface_disallowed(surface: &AttentionSurface) -> bool {
+    surface.split_grads
+        || surface.bias.is_some()
+        || surface.dropout.is_some()
+        || (surface.output_only && surface.spans.is_some())
+        || surface.fill
+        || surface.spans.is_some_and(|s| s.runs > 1 || s.ids)
+        || surface.key_id_heads.is_some_and(|n| n > 1)
+}
+
+/// Shared eligibility + exact `(smem_bytes, tmem_columns)` derivation for warp-specialized 2-WG
+/// (`256t`, `dO`-in-TMEM `3K+2V`) `BackwardDq`, used by both `bwd_tiled.rs` and `cost.rs`.
+pub(crate) fn blackwell_ws_dq_cfg(
+    cfg: BlackwellBwdCfg,
+    softcap: bool,
+    ws_dq_disallowed: bool,
+    max_smem_bytes: u32,
+) -> Option<(u32, u32)> {
+    if !matches!(cfg.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        || !cfg.walks_keys
+        || cfg.delta
+        || !matches!(cfg.dtype, MmaDType::Bf16)
+        || !matches!(cfg.swizzle, SwizzleMode::B128)
+        || cfg.block_q != 128
+        || cfg.block_kv != 64
+        || cfg.head_dim != cfg.head_cols
+        || cfg.value_dim != cfg.value_cols
+        || cfg.head_cols != cfg.value_cols
+        || !matches!(cfg.head_cols, 64 | 128 | 256)
+        || cfg.split_grads
+        || cfg.has_dropout
+        || cfg.has_fill
+        || softcap
+        || ws_dq_disallowed
+    {
+        return None;
+    }
+    let q_bytes = 128 * cfg.head_cols * 2;
+    let k_bytes = 64 * cfg.head_cols * 2;
+    let overlay_bytes = (5 * k_bytes).max(128 * cfg.head_cols * 4);
+    let total = DQWS_HDR_BYTES + q_bytes + overlay_bytes;
+    let tmem_cols = (cfg.head_cols + cfg.head_cols / 2 + 128).next_power_of_two().max(32);
+    (total <= max_smem_bytes && tmem_cols <= 512).then_some((total, tmem_cols))
+}
+
 /// Whether `spec` runs the warp-specialized 2-WG (`256t`, `dO`-in-TMEM, `3K+2V` ring) `BackwardDq` path.
 pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<(u32, u32)> {
     let Ok((family, _)) = spec.tile_family() else {
         return None;
     };
-    let head_cols = spec.head_cols();
-    if !matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        || spec.direction != attn::AttentionDirection::BackwardDq
-        || !matches!(spec.dtype, MmaDType::Bf16)
-        || !matches!(spec.swizzle, SwizzleMode::B128)
-        || spec.block_q != 128
-        || spec.block_kv != 64
-        || spec.head_dim != head_cols
-        || spec.value_dim != spec.value_cols()
-        || head_cols != spec.value_cols()
-        || !matches!(head_cols, 64 | 128 | 256)
-        || spec.surface.split_grads
-        || spec.surface.bias.is_some()
-        || spec.surface.dropout.is_some()
-        || (spec.surface.output_only && spec.surface.spans.is_some())
-        || spec.surface.fill
-        || spec.surface.softcap_disallowed_ws_dq(spec.softcap)
-        || spec.surface.spans.is_some_and(|s| s.runs > 1 || s.ids)
-        || spec.surface.key_id_heads.is_some_and(|n| n > 1)
-    {
-        return None;
-    }
-    let q_bytes = 128 * head_cols * 2;
-    let k_bytes = 64 * head_cols * 2;
-    let overlay_bytes = (5 * k_bytes).max(128 * head_cols * 4);
-    let total = DQWS_HDR_BYTES + q_bytes + overlay_bytes;
-    let tmem_cols = (head_cols + head_cols / 2 + 128).next_power_of_two().max(32);
-    (total <= max_smem_bytes && tmem_cols <= 512).then_some((total, tmem_cols))
-}
-
-trait WsDqSurfaceExt {
-    fn softcap_disallowed_ws_dq(&self, softcap: bool) -> bool;
-}
-impl WsDqSurfaceExt for AttentionSurface {
-    fn softcap_disallowed_ws_dq(&self, softcap: bool) -> bool {
-        softcap
-    }
+    let cfg = BlackwellBwdCfg {
+        family,
+        walks_keys: spec.direction == attn::AttentionDirection::BackwardDq,
+        uses_cta_group_2: spec.uses_cta_group_2,
+        dtype: spec.dtype,
+        swizzle: spec.swizzle,
+        block_q: spec.block_q,
+        block_kv: spec.block_kv,
+        head_dim: spec.head_dim,
+        head_cols: spec.head_cols(),
+        value_dim: spec.value_dim,
+        value_cols: spec.value_cols(),
+        stages: spec.stages,
+        packed_heads: spec.packed_heads,
+        key_grads: false,
+        query_grads: true,
+        adds_query_grads: false,
+        delta: spec.surface.delta,
+        split_grads: spec.surface.split_grads,
+        bias_grads: spec.surface.bias_grads,
+        has_spans: spec.surface.spans.is_some(),
+        pk64_sparse_bits: false,
+        has_dropout: spec.surface.dropout.is_some(),
+        has_fill: spec.surface.fill,
+        disallowed_surface: false,
+        pk64_disallowed_surface: false,
+        multi_tile: true,
+    };
+    blackwell_ws_dq_cfg(cfg, spec.softcap, blackwell_ws_dq_surface_disallowed(&spec.surface), max_smem_bytes)
 }
 
 /// Shared query-row LSE/D/`lse_tail` load prologue for both WS and general Blackwell `BackwardDq`.

@@ -816,3 +816,206 @@ pub(super) fn emit_hopper_b128_dq_stage_slice(
         }
     }
 }
+
+/// Bank-conflict-free 2-half dead-`Q`-SMEM coalesced `O` epilogue for Hopper WGMMA forward
+/// (`D ∈ {64, 128, 256}`, `packed_heads == 1`, zero extra SMEM):
+/// stages each warp's `16 × (D/2)` FP32 half via `(g0, g2)`/`(g1, g3)` `xor 64` `selp.f32`
+/// (0 bank conflicts on both `st.shared.v2.f32` and `ld.shared.v4.f32`) and flushes with 100%
+/// cache-line-coalesced 16-byte `st.global.v4.{f32,b32}` (4× fewer L2 sectors than scattered
+/// Table-139 `st.global.v2.f32`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn emit_hopper_fwd_coalesced_o_epilogue(
+    body: &mut Vec<String>,
+    spec: &super::AttentionCodegenSpec,
+    q_off: u32,
+    consumer_wgs: u32,
+    o_groups: u32,
+    lbl_prefix: &str,
+) {
+    let half_cols = spec.value_dim / 2;
+    let half_groups = o_groups / 2;
+    let boxes = half_cols / 32;
+    let warp_bytes = 16 * half_cols * 4;
+    let narrow = spec.narrow_output();
+    let out_elem: u32 = if narrow { 2 } else { 4 };
+    let cvt_op = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+
+    // 1. Finalize reciprocals & store LSE (identical to `emit_two_row_o_epilogue_regs`).
+    let row0 = super::surface::query_row(spec, "0");
+    let row1 = super::surface::query_row(spec, "1");
+    for (l, inv_l) in [("%f_l0", "%f_inv_l0"), ("%f_l1", "%f_inv_l1")] {
+        body.extend([
+            format!("setp.eq.f32 %p_zero_l, {l}, 0f00000000;"),
+            format!("selp.f32 %f_l_safe, 0f3f800000, {l}, %p_zero_l;"),
+        ]);
+        super::surface::emit_reciprocal(body, spec, inv_l, "%f_l_safe");
+    }
+    if super::fused_softmax_scale(spec) {
+        for m in ["%f_m0", "%f_m1"] {
+            body.extend([
+                format!("setp.ne.f32 %p_zero_l, {m}, 0fFF800000;"),
+                format!("@%p_zero_l mul.f32 {m}, {m}, %f_s_eff;"),
+            ]);
+        }
+    }
+    body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
+    super::emit_lse_store_regs(body, spec, &row0, "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
+    super::emit_lse_store_regs(body, spec, &row1, "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
+
+    // 2. Scale all `%f_o*` in registers before staging, then sync all consumer WGs so `Q` SMEM is 100% dead.
+    for g in 0..o_groups {
+        let b = g * 4;
+        body.extend([
+            format!("mul.f32 %f_o{b}, %f_o{b}, %f_inv_l0;"),
+            format!("mul.f32 %f_o{}, %f_o{}, %f_inv_l0;", b + 1, b + 1),
+            format!("mul.f32 %f_o{}, %f_o{}, %f_inv_l1;", b + 2, b + 2),
+            format!("mul.f32 %f_o{}, %f_o{}, %f_inv_l1;", b + 3, b + 3),
+        ]);
+    }
+    body.extend([
+        format!("barrier.sync 1, {};", 128 * consumer_wgs),
+        "ld.param.u64 %rd_out, [ptr_o];".into(),
+        "cvta.to.global.u64 %rd_out, %rd_out;".into(),
+        // `warp_in_consumers = (%r_tid - 128) >> 5` (`0 .. 4*consumer_wgs - 1`).
+        "sub.u32 %r_step_a, %r_tid, 128;".into(),
+        "shr.u32 %r_step_a, %r_step_a, 5;".into(),
+        format!("mad.lo.u32 %r_k_addr, %r_step_a, {warp_bytes}, %r_smem32;"),
+        format!("add.u32 %r_k_addr, %r_k_addr, {q_off};"),
+        "mad.lo.u32 %r_v_addr, %r_step_a, 16, %r_q_row_base;".into(),
+        // Conflict-free B128 `st.shared.v2.f32` offsets for rows `0..7` and `+8` (`16` rows × `128 B`/box).
+        "shl.b32 %r_step_b, %r_group, 7;".into(),
+        "add.u32 %r_col_base, %r_k_addr, %r_step_b;".into(),
+        "shl.b32 %r_dq_y, %r_group, 4;".into(),
+        "shl.b32 %r_step_a, %r_col_lane, 3;".into(),
+        "xor.b32 %r_dq_y, %r_dq_y, %r_step_a;".into(),
+        "and.b32 %r_step_a, %r_group, 1;".into(),
+        "setp.ne.u32 %p_dq_odd, %r_step_a, 0;".into(),
+        "shl.b32 %r_step_a, %r_step_a, 6;".into(),
+        "xor.b32 %r_dq_y, %r_dq_y, %r_step_a;".into(),
+        "xor.b32 %r_dq_y1, %r_dq_y, 64;".into(),
+    ]);
+
+    // 3. Two halves (`[0..D/2)` and `[D/2..D)`), each fitting inside this warp's `Q` SMEM slice (`warp_bytes`).
+    let lanes_per_row = if narrow { half_cols / 8 } else { half_cols / 4 };
+    let rows_per_iter = 32 / lanes_per_row;
+    let lpr_shift = lanes_per_row.trailing_zeros();
+    let lpr_mask = lanes_per_row - 1;
+    let elems_per_lane = if narrow { 8u32 } else { 4u32 };
+    let row_tmpl = super::surface::QueryRow {
+        tok: "%r_q_tok".into(),
+        pos: "%r_q_tok".into(),
+        bh: "%r_bid_bh".into(),
+        head: "%r_q_head".into(),
+    };
+
+    for half in 0..2u32 {
+        if half == 1 {
+            cute::emit_warp_sync(body, u32::MAX);
+        }
+        let col_start = half * half_cols;
+        let g_start = half * half_groups;
+        // Stage this warp's 16 × `half_cols` FP32 slice into `boxes` × `16 × 128 B` B128 boxes (0 conflicts).
+        for box_i in 0..boxes {
+            let boxed = box_i * 2048;
+            let g_box = g_start + box_i * 4;
+            for (pair_i, (ga, gb)) in [(0u32, 2u32), (1u32, 3u32)].into_iter().enumerate() {
+                let in_xor = pair_i as u32 * 32;
+                for (y_reg, swap) in [("%r_dq_y", false), ("%r_dq_y1", true)] {
+                    if in_xor == 0 {
+                        body.push(format!("add.u32 %r_step_a, {y_reg}, %r_col_base;"));
+                    } else {
+                        body.extend([
+                            format!("xor.b32 %r_step_a, {y_reg}, {in_xor};"),
+                            "add.u32 %r_step_a, %r_step_a, %r_col_base;".into(),
+                        ]);
+                    }
+                    let (g_ev, g_od) = if !swap { (g_box + ga, g_box + gb) } else { (g_box + gb, g_box + ga) };
+                    for (row_off, row) in [(0u32, 0u32), (1024u32, 2u32)] {
+                        let off = boxed + row_off;
+                        let (ea, oa) = (4 * g_ev + row, 4 * g_ev + row + 1);
+                        let (eb, ob) = (4 * g_od + row, 4 * g_od + row + 1);
+                        body.extend([
+                            format!("selp.f32 %f_s0, %f_o{eb}, %f_o{ea}, %p_dq_odd;"),
+                            format!("selp.f32 %f_s1, %f_o{ob}, %f_o{oa}, %p_dq_odd;"),
+                            format!("st.shared.v2.f32 [%r_step_a + {off}], {{%f_s0, %f_s1}};"),
+                        ]);
+                    }
+                }
+            }
+        }
+        cute::emit_warp_sync(body, u32::MAX);
+
+        // Warp-coalesced 16B `ld.shared.v4.f32` -> `st.global.v4.{f32,b32}` flush (0 bank conflicts!).
+        body.extend([
+            format!("and.b32 %r_col_cur, %r_lane, {lpr_mask};"),
+            format!("shr.u32 %r_row_cur, %r_lane, {lpr_shift};"),
+        ]);
+        if narrow {
+            // `narrow`: each lane handles 8 consecutive elements (2 × `v4.f32` -> 4 × `cvt.x2` -> 1 × `st.global.v4.b32`).
+            body.extend([
+                "shl.b32 %r_step_b, %r_col_cur, 5;".into(), // byte offset in half (`col_cur * 32 B` in F32)
+                "shr.u32 %r_step_a, %r_step_b, 7;".into(),  // box_i
+                "and.b32 %r_step_b, %r_step_b, 127;".into(), // in_box byte (`0, 32, 64, 96`)
+                "shl.b32 %r_step_a, %r_step_a, 11;".into(), // box_i * 2048
+                "add.u32 %r_step_a, %r_k_addr, %r_step_a;".into(),
+            ]);
+        } else {
+            // `F32`: each lane handles 4 consecutive floats (`col_cur * 16 B` in F32).
+            body.extend([
+                "shl.b32 %r_step_b, %r_col_cur, 4;".into(),
+                "shr.u32 %r_step_a, %r_step_b, 7;".into(),
+                "and.b32 %r_step_b, %r_step_b, 127;".into(),
+                "shl.b32 %r_step_a, %r_step_a, 11;".into(),
+                "add.u32 %r_step_a, %r_k_addr, %r_step_a;".into(),
+            ]);
+        }
+        // Global column byte offset for this lane: `(col_start + col_cur * elems_per_lane) * out_elem`.
+        body.extend([
+            format!("mul.lo.u32 %r_col_cur, %r_col_cur, {elems_per_lane};"),
+            format!("add.u32 %r_col_cur, %r_col_cur, {col_start};"),
+            format!("mul.wide.u32 %rd_off, %r_col_cur, {out_elem};"),
+        ]);
+        for iter in 0..(16 / rows_per_iter) {
+            let r_add = iter * rows_per_iter;
+            if r_add == 0 {
+                body.push("mov.u32 %r_q_r0, %r_row_cur;".into());
+            } else {
+                body.push(format!("add.u32 %r_q_r0, %r_row_cur, {r_add};"));
+            }
+            body.extend([
+                "add.u32 %r_q_tok, %r_v_addr, %r_q_r0;".into(),
+                "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
+                "and.b32 %r_q_r1, %r_q_r0, 7;".into(),
+                "shl.b32 %r_q_r1, %r_q_r1, 4;".into(),
+                "shl.b32 %r_q_r0, %r_q_r0, 7;".into(),
+                "add.u32 %r_q_r0, %r_step_a, %r_q_r0;".into(),
+                "xor.b32 %r_q_r1, %r_step_b, %r_q_r1;".into(),
+                "add.u32 %r_q_r0, %r_q_r0, %r_q_r1;".into(),
+            ]);
+            if narrow {
+                body.extend([
+                    "ld.shared.v4.f32 {%f_s0, %f_s1, %f_s2, %f_s3}, [%r_q_r0];".into(),
+                    // `q_off`, `warp_bytes`, and `2048`-byte boxes are all 128B-aligned, so `^ 16` steps to `col + 4`.
+                    "xor.b32 %r_q_r0, %r_q_r0, 16;".into(),
+                    "ld.shared.v4.f32 {%f_s4, %f_s5, %f_s6, %f_s7}, [%r_q_r0];".into(),
+                    format!("{cvt_op} %r_p0, %f_s1, %f_s0;"),
+                    format!("{cvt_op} %r_p1, %f_s3, %f_s2;"),
+                    format!("{cvt_op} %r_p2, %f_s5, %f_s4;"),
+                    format!("{cvt_op} %r_p3, %f_s7, %f_s6;"),
+                ]);
+            } else {
+                body.push("ld.shared.v4.f32 {%f_s0, %f_s1, %f_s2, %f_s3}, [%r_q_r0];".into());
+            }
+            let skip_lbl = format!("{lbl_prefix}_HO_SK_{half}_{iter}");
+            body.push(format!("@!%p_in_q bra {skip_lbl};"));
+            super::emit_output_row_address(body, spec, &row_tmpl, "%rd_bh_off", "%rd_out");
+            body.push("add.u64 %rd_bh_off, %rd_bh_off, %rd_off;".into());
+            if narrow {
+                body.push("st.global.v4.b32 [%rd_bh_off], {%r_p0, %r_p1, %r_p2, %r_p3};".into());
+            } else {
+                body.push("st.global.v4.f32 [%rd_bh_off], {%f_s0, %f_s1, %f_s2, %f_s3};".into());
+            }
+            body.push(format!("{skip_lbl}:"));
+        }
+    }
+}

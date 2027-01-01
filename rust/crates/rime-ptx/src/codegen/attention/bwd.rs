@@ -23,7 +23,7 @@
 #[path = "bwd_tiled.rs"]
 mod tiled;
 
-pub(crate) use tiled::blackwell_ws_dq_for;
+pub(crate) use tiled::{blackwell_ws_dq_cfg, blackwell_ws_dq_for, blackwell_ws_dq_surface_disallowed};
 pub(super) use tiled::{build_blackwell_128x128_bwd_kernel, build_blackwell_tiled_dq_kernel};
 
 use rime_cute::{ComposedLayout, SmemStorage};
@@ -7676,6 +7676,12 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
             format!("@!%p_done bra L_P2_W_{tag};"),
         ]);
     };
+    // Directional restricted cluster release + `.relaxed.cluster` arrival for pure-TMEM `s_empty`/`dq_empty`
+    // handoffs (eliminates 2 of 3 `MEMBAR.ALL.GPU` stalls per tile in 2-CTA pair backward).
+    let emit_arrive_leader_restricted = |body: &mut Vec<String>, bar_off: u32| {
+        body.push(format!("add.u32 %r_bar_a, %r_smem32, {bar_off};"));
+        super::tiled_core::emit_mbar_arrive_cluster_restricted(body, "%r_bar_a", "%rd_p_peer");
+    };
     let emit_arrive_leader = |body: &mut Vec<String>, bar_off: u32| {
         body.extend([
             format!("add.u32 %r_bar_a, %r_smem32, {bar_off};"),
@@ -7918,7 +7924,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
                     "bar.warp.sync 0xffffffff;".into(),
                     "@!%p_l0 bra L_P2_SE_DONE;".into(),
                 ]);
-                emit_arrive_leader(body, s_empty_bar_off);
+                emit_arrive_leader_restricted(body, s_empty_bar_off);
                 body.push("L_P2_SE_DONE:".into());
             }
             for half in 0..2u32 {
@@ -8224,6 +8230,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     ]);
     emit_wait(&mut body, s_empty_bar_off, "%r_prev_par", true, "MMA_SE");
     body.extend([
+        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
         "L_P2_MMA_SE_OK:".into(),
     ]);
@@ -8265,6 +8272,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
     ]);
     emit_wait(&mut body, dq_empty_bar_off, "%r_prev_par", true, "MMA_DQE");
     body.extend([
+        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
         "L_P2_MMA_DQE_OK:".into(),
     ]);
@@ -8334,7 +8342,7 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         "bar.warp.sync 0xffffffff;".into(),
         "@!%p_l0 bra L_P2_DQ_REL_DONE;".into(),
     ];
-    emit_arrive_leader(&mut dq_rel, dq_empty_bar_off);
+    emit_arrive_leader_restricted(&mut dq_rel, dq_empty_bar_off);
     dq_rel.push("L_P2_DQ_REL_DONE:".into());
     body.splice(dq_drained..dq_drained, dq_rel);
     body.extend([

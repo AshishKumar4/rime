@@ -6399,6 +6399,8 @@ pub struct AttentionCostSurface {
     pub has_pk64_disallowed: bool,
     /// Backward requests deterministic accumulation (`surface.deterministic`), disabling causal CTA grid remap.
     pub has_deterministic: bool,
+    /// Surface carries features disallowed on warp-specialized 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) `BackwardDq`.
+    pub has_ws_dq_disallowed: bool,
     /// Query heads packed into each `block_q` tile on prefill (`0` or `1` = unpacked; `> 1` divides `gqa_ratio`).
     pub packed_heads: u32,
 }
@@ -6430,6 +6432,7 @@ impl AttentionCostSurface {
                 gqa_splits.max(1),
             ),
             has_deterministic: surface.deterministic,
+            has_ws_dq_disallowed: crate::codegen::attention::bwd::blackwell_ws_dq_surface_disallowed(surface),
             packed_heads: 0,
         }
     }
@@ -7462,7 +7465,7 @@ fn backward_attention_work_with_grid(
     surface: AttentionCostSurface,
 ) -> Option<(Work, f64)> {
     let (w, z, _) = backward_attention_work_with_grid_waves(
-        req, plan, grid_z, surface, 0, (0, 0, rime_facts::TargetSm::Sm90a), false, None, false, false, None,
+        req, plan, grid_z, surface, 0, (0, 0, rime_facts::TargetSm::Sm90a), false, None, false, false, false, None,
     )?;
     Some((w, z))
 }
@@ -7479,6 +7482,7 @@ fn backward_attention_work_with_grid_waves(
     keys_first_stages: Option<u32>,
     pair_ws_3wg: bool,
     bw_pair_keys64: bool,
+    bw_ws_dq: bool,
     uncalibrated_l2: Option<(f64, u64)>,
 ) -> Option<(Work, f64, Option<f64>)> {
     let makes = req.makes;
@@ -8034,6 +8038,14 @@ fn backward_attention_work_with_grid_waves(
             pk_turns * (2.0 * block_q) + chain_key_widths,
             pk_turns * chain_walks,
         )
+    } else if bw_ws_dq {
+        // 2-WG (`256t`) warp-specialized `dO`-in-TMEM `3K+2V` `BackwardDq`: `dQ_t -> S_{t+1} -> dP_{t+1}` runs
+        // continuously on the detached MMA warp while WG0 overlaps softmax/dS with `dQ_t`.
+        (
+            (2.0 * longest + 1.0) * split_mult,
+            longest * (2.0 * block_kv) + dq_widths,
+            longest * chain_walks,
+        )
     } else {
         (
             longest * mmas_per_step * split_mult,
@@ -8054,10 +8066,11 @@ fn backward_attention_work_with_grid_waves(
         ..Chain::default()
     };
     // Ping-pong `split_bf16_128`, asymmetric `dq_asym` (`2*K + 1*V`), and asymmetric `asym_q_ring` (`2*Q + 1*dO`)
-    // overlap TMA copies with compute despite `plan.stages == 1`; single-stage `pair_bwd st=1` reloads `Q`/`dO`
-    // synchronously in place (`eff_stages = 1`), whereas `stages >= 2` pair backward & `Tcgen05PairedKeys64` run
-    // real multi-stage rings. `Tcgen05KeysFirst` holds 2 active turns concurrently (`eff_stages = kf_st - 1`).
-    let eff_stages = if keys_first_stages.is_some() {
+    // overlap TMA copies with compute despite `plan.stages == 1`; WS `3K+2V` `BackwardDq` runs 3 K stages;
+    // single-stage `pair_bwd st=1` reloads `Q`/`dO` synchronously in place (`eff_stages = 1`).
+    let eff_stages = if bw_ws_dq {
+        3
+    } else if keys_first_stages.is_some() {
         2
     } else if split_bf16_128 || dq_asym || asym_q_ring {
         plan.stages.max(2)
@@ -8401,10 +8414,18 @@ fn attention_launch_entries_with_grid_and_balance(
                         req.makes.adds_query_grads,
                         req.makes.delta_of_output,
                     );
+                let bw_ws_dq = crate::codegen::attention::bwd::blackwell_ws_dq_cfg(
+                    bw_cfg,
+                    req.softcap,
+                    surface.has_ws_dq_disallowed || req.has_sinks,
+                    facts.max_smem_bytes,
+                );
                 let (final_tmem, final_smem, eff_threads, asym_flag) = if let Some(kf_smem) = bw_kf_smem {
                     (512, kf_smem, 512, false)
                 } else if let Some(pk64_smem) = bw_pk64_smem {
                     (base_tmem, pk64_smem, 384, false)
+                } else if let Some((ws_smem, ws_tmem)) = bw_ws_dq {
+                    (ws_tmem, ws_smem, 256, false)
                 } else if bw_pair_3wg {
                     (base_tmem, plan.smem_bytes, 384, false)
                 } else {
@@ -8522,6 +8543,7 @@ fn attention_launch_entries_with_grid_and_balance(
                     bw_kf_smem.map(|_| plan.stages),
                     bw_pair_3wg,
                     bw_pk64_smem.is_some(),
+                    bw_ws_dq.is_some(),
                     uncalibrated_l2,
                 ) else {
                     return Ok(None);
