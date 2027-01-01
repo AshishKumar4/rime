@@ -658,6 +658,7 @@ pub enum ScheduleContractError {
     AliasConflict { op: &'static str, output: BufferId, input: BufferId },
     ShapeMismatch { op: &'static str, detail: String },
     TmemLifetimeError { detail: String },
+    SmemOverlayConflict { detail: String },
     InterRoleDataRace { view: BufferId, writer_role: RoleId, reader_role: RoleId },
     UnwrittenOutput { view: BufferId },
 }
@@ -691,6 +692,34 @@ pub struct TmemSliceBinding {
     pub alloc_id: TmemAllocId,
     pub col_offset: u32,
     pub cols: u32,
+    /// Optional gapped half-K physical column mapping `(half_cols, stride)` where
+    /// `physical(c) = col_offset + stride * (c / half_cols) + (c % half_cols)`.
+    pub gapped_half_k: Option<(u32, u32)>,
+}
+
+impl TmemSliceBinding {
+    /// Physical column index inside `alloc_id` for logical column `c < self.cols`.
+    #[inline]
+    pub const fn physical_col(self, c: u32) -> u32 {
+        match self.gapped_half_k {
+            None => self.col_offset + c,
+            Some((half_cols, stride)) => {
+                self.col_offset + (c / half_cols) * stride + (c % half_cols)
+            }
+        }
+    }
+
+    /// Returns true if `self` and `other` share any physical TMEM column in the same allocation.
+    pub fn overlaps_physical(self, other: Self) -> bool {
+        if self.alloc_id != other.alloc_id {
+            return false;
+        }
+        let mut a_cols: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        for c in 0..self.cols {
+            a_cols.insert(self.physical_col(c));
+        }
+        (0..other.cols).any(|c| a_cols.contains(&other.physical_col(c)))
+    }
 }
 
 /// Verified per-op ring copy offsets, consumer-acquire view bindings, and per-allocation TMEM
@@ -712,6 +741,15 @@ pub struct ScheduleAccessPlan {
     /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
     /// `(barrier_id, slot, arrival_count, producer_role)`.
     pub ring_full_flushes: std::collections::BTreeMap<usize, (BarrierId, u32, u32, RoleId)>,
+    /// Barriers signaled by `TileOpAttachment::TcgenCommit` (`tcgen05.commit` completions).
+    pub tcgen_commit_barriers: std::collections::BTreeSet<BarrierId>,
+    /// Resolved physical SMEM byte offsets for overlay slab members (when `PhysicalSmemLayout` is set).
+    pub smem_slab_offsets: std::collections::BTreeMap<crate::physical_layout::SmemRegion, u64>,
+    /// Total aligned byte extent of the physical SMEM overlay slab pack region.
+    pub smem_slab_total_bytes: u64,
+    /// Total checked physical SMEM extent (slabs + non-slab views + non-slab rings) when
+    /// `PhysicalSmemLayout` is present.
+    pub physical_smem_bytes: Option<u64>,
 }
 
 #[derive(Default)]
@@ -919,6 +957,17 @@ pub fn validate_schedule_op_contracts_with_attachments(
     schedule: &KernelSchedule,
     attachments: &std::collections::BTreeMap<usize, crate::tile_graph::TileOpAttachment>,
 ) -> Result<ScheduleAccessPlan, ScheduleContractError> {
+    validate_schedule_op_contracts_with_attachments_and_layout(schedule, attachments, None, None)
+}
+
+/// Extended contract validator resolving optional [`crate::physical_layout::PhysicalSmemLayout`]
+/// alongside explicit [`crate::tile_graph::TileOpAttachment::TmemSliceSpec`] and `TcgenCommit`.
+pub fn validate_schedule_op_contracts_with_attachments_and_layout(
+    schedule: &KernelSchedule,
+    attachments: &std::collections::BTreeMap<usize, crate::tile_graph::TileOpAttachment>,
+    physical_layout: Option<&crate::physical_layout::PhysicalSmemLayout>,
+    caps: Option<TargetCapabilities>,
+) -> Result<ScheduleAccessPlan, ScheduleContractError> {
     let find_view = |id: BufferId| -> Result<&TensorView, ScheduleContractError> {
         schedule
             .views
@@ -1022,6 +1071,69 @@ pub fn validate_schedule_op_contracts_with_attachments(
     let mut live_tmem_order: Vec<TmemAllocId> = Vec::new();
     let mut tmem_view_owner: std::collections::BTreeMap<BufferId, TmemSliceBinding> =
         std::collections::BTreeMap::new();
+    // Tracks per-allocation initialized physical TMEM columns (`alloc_id -> phys_col -> writer view`)
+    // so multi-WG disjoint `STTM` sub-column writes can feed one gapped TS `Product` or `LDTM`.
+    let mut tmem_init_cols: std::collections::BTreeMap<
+        TmemAllocId,
+        std::collections::BTreeMap<u32, BufferId>,
+    > = std::collections::BTreeMap::new();
+    let record_tmem_cols = |init_cols: &mut std::collections::BTreeMap<TmemAllocId, std::collections::BTreeMap<u32, BufferId>>,
+                            b: TmemSliceBinding,
+                            vid: BufferId| {
+        let map = init_cols.entry(b.alloc_id).or_default();
+        for c in 0..b.cols {
+            map.insert(b.physical_col(c), vid);
+        }
+    };
+    let validate_explicit_tmem_placement = |live: &std::collections::BTreeMap<TmemAllocId, (u32, u32)>,
+                                            pl: crate::physical_layout::TmemSlicePlacement,
+                                            want_cols: u32,
+                                            require_k16_aligned: bool,
+                                            ctx: &str|
+     -> Result<TmemSliceBinding, ScheduleContractError> {
+        let &(ncols, _) = live.get(&pl.alloc_id).ok_or_else(|| {
+            ScheduleContractError::TmemLifetimeError {
+                detail: format!("{ctx}: TmemAlloc({}) is not live", pl.alloc_id),
+            }
+        })?;
+        if pl.logical_columns != want_cols || want_cols == 0 {
+            return Err(ScheduleContractError::TmemLifetimeError {
+                detail: format!(
+                    "{ctx}: explicit logical_columns={} != required {want_cols}",
+                    pl.logical_columns
+                ),
+            });
+        }
+        if let crate::physical_layout::TmemColumnLayout::GappedHalfK { half_cols, stride } = pl.layout {
+            if half_cols == 0 || stride < half_cols {
+                return Err(ScheduleContractError::TmemLifetimeError {
+                    detail: format!("{ctx}: invalid GappedHalfK({half_cols}, {stride})"),
+                });
+            }
+            if require_k16_aligned && !half_cols.is_multiple_of(8) {
+                return Err(ScheduleContractError::TmemLifetimeError {
+                    detail: format!("{ctx}: GappedHalfK half_cols={half_cols} must be a multiple of 8 for K16 TS atoms"),
+                });
+            }
+        }
+        let span = pl.layout.physical_span(pl.logical_columns);
+        if pl.physical_base.saturating_add(span) > ncols {
+            return Err(ScheduleContractError::TmemLifetimeError {
+                detail: format!(
+                    "{ctx}: physical columns [{}..{}) exceed TmemAlloc({}) {ncols}",
+                    pl.physical_base,
+                    pl.physical_base.saturating_add(span),
+                    pl.alloc_id
+                ),
+            });
+        }
+        Ok(TmemSliceBinding {
+            alloc_id: pl.alloc_id,
+            col_offset: pl.physical_base,
+            cols: pl.logical_columns,
+            gapped_half_k: pl.layout.gapped_params(),
+        })
+    };
     let mut ring_by_full_bar: std::collections::BTreeMap<BarrierId, RingId> =
         std::collections::BTreeMap::new();
     for ring in &schedule.rings {
@@ -1140,6 +1252,12 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 }
             }
             ScheduleOp::BarrierArrive { barrier, slot, .. } => {
+                if matches!(
+                    attachments.get(&op_idx),
+                    Some(crate::tile_graph::TileOpAttachment::TcgenCommit { .. })
+                ) {
+                    plan.tcgen_commit_barriers.insert(*barrier);
+                }
                 if let Some(&rid) = ring_by_full_bar.get(barrier) {
                     let e = pending_ring_full.entry((*barrier, *slot)).or_insert((rid, 0, role));
                     e.1 += 1;
@@ -1245,11 +1363,13 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 }
                 live_tmem_allocs.insert(*alloc_id, (*columns, 0));
                 live_tmem_order.push(*alloc_id);
+                tmem_init_cols.insert(*alloc_id, std::collections::BTreeMap::new());
                 hb.sync_all(epoch);
             }
             ScheduleOp::TmemDealloc { alloc_id, .. } => {
                 live_tmem_allocs.remove(alloc_id);
                 live_tmem_order.retain(|&id| id != *alloc_id);
+                tmem_init_cols.remove(alloc_id);
                 let dead: Vec<BufferId> = tmem_view_owner
                     .iter()
                     .filter_map(|(&vid, b)| (b.alloc_id == *alloc_id).then_some(vid))
@@ -1264,9 +1384,49 @@ pub fn validate_schedule_op_contracts_with_attachments(
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, .. } => {
                 let sv = find_view(*src)?;
                 let dv = find_view(*dst)?;
-                check_readable(&initialized, &consumer_active, sv, "AsyncCopy src")?;
+                let explicit_tmem = match attachments.get(&op_idx) {
+                    Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src: es, dst: ed, .. }) => (*es, *ed),
+                    _ => (None, None),
+                };
+                if sv.space == MemorySpace::Tmem
+                    && let Some(src_pl) = explicit_tmem.0
+                {
+                    let cols_u64 = match sv.dtype {
+                        ScalarDType::Bf16 | ScalarDType::F16 if sv.shape.len() == 2 && sv.shape[1].is_multiple_of(2) => {
+                            sv.shape[1] / 2
+                        }
+                        ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 if sv.shape.len() == 2 => sv.shape[1],
+                        _ => return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id }),
+                    };
+                    let want_cols = u32::try_from(cols_u64).map_err(|_| {
+                        ScheduleContractError::TmemLifetimeError {
+                            detail: format!("TMEM drain src({}) columns exceed u32", sv.id),
+                        }
+                    })?;
+                    let b = validate_explicit_tmem_placement(
+                        &live_tmem_allocs, src_pl, want_cols, false, "AsyncCopy TMEM drain src",
+                    )?;
+                    let mut writers = std::collections::BTreeSet::new();
+                    let col_map = tmem_init_cols.get(&b.alloc_id);
+                    for c in 0..b.cols {
+                        let pc = b.physical_col(c);
+                        let Some(&wvid) = col_map.and_then(|m| m.get(&pc)) else {
+                            return Err(ScheduleContractError::UninitializedRead {
+                                op: "AsyncCopy TMEM slice src",
+                                view: sv.id,
+                                space: MemorySpace::Tmem,
+                            });
+                        };
+                        writers.insert(wvid);
+                    }
+                    for wvid in writers {
+                        hb.check_read(&consumer_active, find_view(wvid)?, role, epoch)?;
+                    }
+                } else {
+                    check_readable(&initialized, &consumer_active, sv, "AsyncCopy src")?;
+                    hb.check_read(&consumer_active, sv, role, epoch)?;
+                }
                 check_writable(dv, "AsyncCopy dst")?;
-                hb.check_read(&consumer_active, sv, role, epoch)?;
                 if sv.space == MemorySpace::Tmem {
                     if sv.shape != dv.shape {
                         return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id });
@@ -1276,11 +1436,22 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
                         });
                     }
-                    let binding = tmem_view_owner.get(src).copied().ok_or_else(|| {
-                        ScheduleContractError::TmemLifetimeError {
-                            detail: format!("TMEM drain src({}) has no live TmemAlloc binding", sv.id),
-                        }
-                    })?;
+                    let binding = if let Some(src_pl) = explicit_tmem.0 {
+                        let cols_u64 = match sv.dtype {
+                            ScalarDType::Bf16 | ScalarDType::F16 if sv.shape[1].is_multiple_of(2) => sv.shape[1] / 2,
+                            ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 => sv.shape[1],
+                            _ => return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id }),
+                        };
+                        validate_explicit_tmem_placement(
+                            &live_tmem_allocs, src_pl, cols_u64 as u32, false, "AsyncCopy TMEM drain src",
+                        )?
+                    } else {
+                        tmem_view_owner.get(src).copied().ok_or_else(|| {
+                            ScheduleContractError::TmemLifetimeError {
+                                detail: format!("TMEM drain src({}) has no live TmemAlloc binding", sv.id),
+                            }
+                        })?
+                    };
                     plan.tmem_bindings.insert(op_idx, binding);
                 } else if dv.space == MemorySpace::Tmem {
                     if sv.shape != dv.shape || dv.shape.len() != 2 || dv.shape[0] != 128 {
@@ -1305,7 +1476,13 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             detail: format!("TMEM stage view {} columns exceed u32", dv.id),
                         }
                     })?;
-                    let binding = if let Some(&existing) = tmem_view_owner.get(dst)
+                    let binding = if let Some(dst_pl) = explicit_tmem.1 {
+                        let b = validate_explicit_tmem_placement(
+                            &live_tmem_allocs, dst_pl, cols, false, "AsyncCopy TMEM stage dst",
+                        )?;
+                        tmem_view_owner.insert(*dst, b);
+                        b
+                    } else if let Some(&existing) = tmem_view_owner.get(dst)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
                         && existing.cols == cols
                     {
@@ -1331,10 +1508,11 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             });
                         }
                         *next_col = col_offset + cols;
-                        let b = TmemSliceBinding { alloc_id, col_offset, cols };
+                        let b = TmemSliceBinding { alloc_id, col_offset, cols, gapped_half_k: None };
                         tmem_view_owner.insert(*dst, b);
                         b
                     };
+                    record_tmem_cols(&mut tmem_init_cols, binding, *dst);
                     plan.tmem_bindings.insert(op_idx, binding);
                 } else if *bytes == 0 || *bytes > sv.bytes() || *bytes > dv.bytes() {
                     return Err(ScheduleContractError::CopyOutOfBounds { src: sv.id, dst: dv.id, bytes: *bytes });
@@ -1458,9 +1636,15 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 if acc_root == canonical_root(*rhs) {
                     return Err(ScheduleContractError::AliasConflict { op: "Product", output: *acc, input: *rhs });
                 }
-                check_readable(&initialized, &consumer_active, lv, "Product lhs")?;
+                let explicit_tmem = match attachments.get(&op_idx) {
+                    Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src, dst, .. }) => (*src, *dst),
+                    _ => (None, None),
+                };
+                if !(lv.space == MemorySpace::Tmem && explicit_tmem.0.is_some()) {
+                    check_readable(&initialized, &consumer_active, lv, "Product lhs")?;
+                    hb.check_read(&consumer_active, lv, role, epoch)?;
+                }
                 check_readable(&initialized, &consumer_active, rv, "Product rhs")?;
-                hb.check_read(&consumer_active, lv, role, epoch)?;
                 hb.check_read(&consumer_active, rv, role, epoch)?;
                 let (m64, n64, k64) = (u64::from(*m), u64::from(*n), u64::from(*k));
                 let (tl, tr) = match attachments.get(&op_idx) {
@@ -1475,6 +1659,10 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             ..
                         },
                     ) => (*transpose_lhs, *transpose_rhs),
+                    Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec {
+                        product_flags: Some((tl, tr, _, _)),
+                        ..
+                    }) => (*tl, *tr),
                     _ => (false, false),
                 };
                 let want_lhs = if tl { [k64, m64] } else { [m64, k64] };
@@ -1499,11 +1687,6 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             detail: "TS Product with TMEM lhs requires non-transposed K-major lhs".into(),
                         });
                     }
-                    let b = tmem_view_owner.get(lhs).copied().ok_or_else(|| {
-                        ScheduleContractError::TmemLifetimeError {
-                            detail: format!("TS Product lhs({}) has no live TmemAlloc binding", lv.id),
-                        }
-                    })?;
                     let want_cols = match lv.dtype {
                         ScalarDType::Bf16 | ScalarDType::F16 if k.is_multiple_of(2) => *k / 2,
                         ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 => *k,
@@ -1514,21 +1697,65 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             });
                         }
                     };
-                    if b.cols != want_cols {
-                        return Err(ScheduleContractError::TmemLifetimeError {
-                            detail: format!(
-                                "TS Product lhs({}) has {} TMEM cols, expected {want_cols}",
-                                lv.id, b.cols
-                            ),
-                        });
-                    }
+                    let b = if let Some(src_pl) = explicit_tmem.0 {
+                        let b = validate_explicit_tmem_placement(
+                            &live_tmem_allocs,
+                            src_pl,
+                            want_cols,
+                            matches!(lv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
+                            "TS Product lhs",
+                        )?;
+                        let mut writers = std::collections::BTreeSet::new();
+                        let col_map = tmem_init_cols.get(&b.alloc_id);
+                        for c in 0..b.cols {
+                            let pc = b.physical_col(c);
+                            let Some(&wvid) = col_map.and_then(|m| m.get(&pc)) else {
+                                return Err(ScheduleContractError::UninitializedRead {
+                                    op: "TS Product lhs slice",
+                                    view: lv.id,
+                                    space: MemorySpace::Tmem,
+                                });
+                            };
+                            writers.insert(wvid);
+                        }
+                        for wvid in writers {
+                            hb.check_read(&consumer_active, find_view(wvid)?, role, epoch)?;
+                        }
+                        b
+                    } else {
+                        let b = tmem_view_owner.get(lhs).copied().ok_or_else(|| {
+                            ScheduleContractError::TmemLifetimeError {
+                                detail: format!("TS Product lhs({}) has no live TmemAlloc binding", lv.id),
+                            }
+                        })?;
+                        if b.cols != want_cols {
+                            return Err(ScheduleContractError::TmemLifetimeError {
+                                detail: format!(
+                                    "TS Product lhs({}) has {} TMEM cols, expected {want_cols}",
+                                    lv.id, b.cols
+                                ),
+                            });
+                        }
+                        b
+                    };
                     plan.tmem_lhs_bindings.insert(op_idx, b);
                     Some(b)
                 } else {
                     None
                 };
                 if av.space == MemorySpace::Tmem {
-                    let binding = if let Some(&existing) = tmem_view_owner.get(acc)
+                    let binding = if let Some(dst_pl) = explicit_tmem.1 {
+                        if dst_pl.layout != crate::physical_layout::TmemColumnLayout::Contiguous {
+                            return Err(ScheduleContractError::TmemLifetimeError {
+                                detail: "Product TMEM accumulator requires Contiguous column layout".into(),
+                            });
+                        }
+                        let b = validate_explicit_tmem_placement(
+                            &live_tmem_allocs, dst_pl, *n, false, "Product TMEM acc",
+                        )?;
+                        tmem_view_owner.insert(*acc, b);
+                        b
+                    } else if let Some(&existing) = tmem_view_owner.get(acc)
                         && live_tmem_allocs.contains_key(&existing.alloc_id)
                         && existing.cols == *n
                     {
@@ -1554,14 +1781,12 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             });
                         }
                         *next_col = col_offset + *n;
-                        let b = TmemSliceBinding { alloc_id, col_offset, cols: *n };
+                        let b = TmemSliceBinding { alloc_id, col_offset, cols: *n, gapped_half_k: None };
                         tmem_view_owner.insert(*acc, b);
                         b
                     };
                     if let Some(lb) = lhs_tmem_binding
-                        && lb.alloc_id == binding.alloc_id
-                        && lb.col_offset < binding.col_offset.saturating_add(binding.cols)
-                        && binding.col_offset < lb.col_offset.saturating_add(lb.cols)
+                        && lb.overlaps_physical(binding)
                     {
                         return Err(ScheduleContractError::AliasConflict {
                             op: "Product",
@@ -1569,6 +1794,7 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             input: *lhs,
                         });
                     }
+                    record_tmem_cols(&mut tmem_init_cols, binding, *acc);
                     plan.tmem_bindings.insert(op_idx, binding);
                 }
                 hb.check_write(av, role, epoch, None)?;
@@ -1603,6 +1829,19 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
                             | crate::tile_graph::ReduceKind::RmsNormBwd { .. }
                             | crate::tile_graph::ReduceKind::ChunkDecay { .. }
+                            | crate::tile_graph::ReduceKind::ChunkCumsum { .. }
+                            | crate::tile_graph::ReduceKind::UnitLowerTriSolve
+                            | crate::tile_graph::ReduceKind::RowDotSum { per_col: true, .. }
+                            | crate::tile_graph::ReduceKind::TerminalGradAccum { .. }
+                            | crate::tile_graph::ReduceKind::GatedRmsNorm { .. }
+                            | crate::tile_graph::ReduceKind::QkNormRope { .. }
+                    )
+                );
+                let custom_shape = matches!(
+                    red_att,
+                    Some(
+                        crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
+                            | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
                     )
                 );
                 if preserves_shape {
@@ -1612,6 +1851,8 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             detail: format!("dst({}) shape {:?} != src shape {:?}", dv.id, dv.shape, sv.shape),
                         });
                     }
+                } else if custom_shape {
+                    // Exact [C, Dk] <-> [C, C] shape validated by `validate_tiled_program`.
                 } else {
                     let expected = sv.elements() / sv.shape[ax].max(1);
                     if dv.elements() != expected {
@@ -1905,17 +2146,59 @@ pub fn validate_schedule_op_contracts_with_attachments(
                             }
                         }
                     }
-                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view: Some(g_id), .. }) => {
-                        if canonical_root(*dst) == canonical_root(g_id) {
-                            return Err(ScheduleContractError::AliasConflict {
-                                op: "ChunkDecay",
-                                output: *dst,
-                                input: g_id,
-                            });
+                    Some(crate::tile_graph::ReduceKind::ChunkDecay { g_view, starts_view, .. }) => {
+                        for r_id in g_view.into_iter().chain(starts_view) {
+                            if canonical_root(*dst) == canonical_root(r_id) {
+                                return Err(ScheduleContractError::AliasConflict {
+                                    op: "ChunkDecay",
+                                    output: *dst,
+                                    input: r_id,
+                                });
+                            }
+                            let rv = find_view(r_id)?;
+                            check_readable(&initialized, &consumer_active, rv, "ChunkDecay aux")?;
+                            hb.check_read(&consumer_active, rv, role, epoch)?;
                         }
-                        let gv = find_view(g_id)?;
-                        check_readable(&initialized, &consumer_active, gv, "ChunkDecay g_view")?;
-                        hb.check_read(&consumer_active, gv, role, epoch)?;
+                    }
+                    Some(
+                        k @ (crate::tile_graph::ReduceKind::ChunkCumsum { .. }
+                        | crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
+                        | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
+                        | crate::tile_graph::ReduceKind::RowDotSum { .. }
+                        | crate::tile_graph::ReduceKind::TerminalGradAccum { .. }
+                        | crate::tile_graph::ReduceKind::GatedRmsNorm { .. }
+                        | crate::tile_graph::ReduceKind::QkNormRope { .. }),
+                    ) => {
+                        if let crate::tile_graph::ReduceKind::RowDotSum { add_to_dst: true, .. } = k
+                        {
+                            check_readable(&initialized, &consumer_active, dv, "RowDotSum dst")?;
+                            hb.check_read(&consumer_active, dv, role, epoch)?;
+                        }
+                        k.visit_auxiliary_views(|vid, is_read| {
+                            if is_read {
+                                if canonical_root(*dst) == canonical_root(vid) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "Reduce",
+                                        output: *dst,
+                                        input: vid,
+                                    });
+                                }
+                                let rv = find_view(vid)?;
+                                check_readable(&initialized, &consumer_active, rv, "Reduce aux read")?;
+                                hb.check_read(&consumer_active, rv, role, epoch)?;
+                            } else {
+                                let wv = find_view(vid)?;
+                                check_writable(wv, "Reduce aux write")?;
+                                if canonical_root(vid) == canonical_root(*src) {
+                                    return Err(ScheduleContractError::AliasConflict {
+                                        op: "Reduce",
+                                        output: vid,
+                                        input: *src,
+                                    });
+                                }
+                            }
+                            Ok(())
+                        })?;
                     }
                     _ => {}
                 }
@@ -2016,6 +2299,14 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     | Some(crate::tile_graph::ReduceKind::RmsNormBwd {
                         dw_view: Some(i_id),
                         ..
+                    })
+                    | Some(crate::tile_graph::ReduceKind::GatedRmsNorm {
+                        inv_view: Some(i_id),
+                        ..
+                    })
+                    | Some(crate::tile_graph::ReduceKind::PerKeyIntraGrad {
+                        dk_view: i_id,
+                        ..
                     }) => {
                         let iv = find_view(i_id)?;
                         hb.check_write(iv, role, epoch, None)?;
@@ -2083,7 +2374,11 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     }
                     _ => Vec::new(),
                 };
-                let is_row_prog = !extra_row_outs.is_empty();
+                let is_ragged_gemm = matches!(
+                    attachments.get(&op_idx),
+                    Some(crate::tile_graph::TileOpAttachment::RaggedGroupedGemm { .. })
+                );
+                let is_row_prog = !extra_row_outs.is_empty() || is_ragged_gemm;
                 for (i, &inp) in inputs.iter().enumerate() {
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
@@ -2123,6 +2418,14 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 return Err(ScheduleContractError::UnwrittenOutput { view: v.id });
             }
         }
+    }
+    if let Some(phys) = physical_layout {
+        let resolved = crate::physical_layout::verify_and_resolve_physical_smem_layout(
+            schedule, attachments, phys, caps,
+        )?;
+        plan.smem_slab_offsets = resolved.smem_slab_offsets;
+        plan.smem_slab_total_bytes = resolved.smem_slab_total_bytes;
+        plan.physical_smem_bytes = Some(resolved.physical_smem_bytes);
     }
     Ok(plan)
 }

@@ -659,7 +659,7 @@ fn emit_load_and_broadcast_side(
             let sc = next_ssa("hks_ecs");
             let _ = writeln!(
                 out,
-                "{indent}{ex} = vector.extract_strided_slice {val} {{offsets = [0, {e}], sizes = [{rows}, 1], strides = [1, 1]}} : {vty} to {slice_ty}"
+                "{indent}{ex} = vector.extract_strided_slice {val} offsets = [0, {e}], sizes = [{rows}, 1], strides = [1, 1] : {vty} to {slice_ty}"
             );
             let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {ex} : {slice_ty} to {flat_ty}");
             val = sc;
@@ -738,6 +738,365 @@ fn emit_load_and_broadcast_side(
     Err(TpuLowerError::Lower(format!(
         "TPU hook cannot broadcast side shape {cur_shape:?} to {target_shape:?}"
     )))
+}
+
+/// Evaluates any side-/coordinate-free `hook_ir::Node` (`Constant`, `Integer`, `Bits`, `Convert`,
+/// `Unary`, `Binary`, `Compare`, `Logic`, `Not`, `Select`, `Round`) on `tshape`-shaped vectors.
+#[allow(clippy::too_many_arguments)]
+fn emit_tpu_pure_hook_node(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    node: Node,
+    vals: &[(String, Kind)],
+    tshape: &[u64],
+    f32_vty: &str,
+    i32_vty: &str,
+    i1_vty: &str,
+) -> Result<(String, Kind), TpuLowerError> {
+    let pair = match node {
+        Node::Constant(bits) => {
+            let cs = next_ssa("hk_cs");
+            let cv = next_ssa("hk_cv");
+            let _ = writeln!(out, "{indent}{cs} = arith.constant 0x{bits:08X} : f32");
+            let _ = writeln!(out, "{indent}{cv} = vector.broadcast {cs} : f32 to {f32_vty}");
+            (cv, Kind::F32)
+        }
+        Node::Integer(val) => {
+            let is = next_ssa("hk_is");
+            let iv = next_ssa("hk_iv");
+            let _ = writeln!(out, "{indent}{is} = arith.constant {} : i32", val as i32);
+            let _ = writeln!(out, "{indent}{iv} = vector.broadcast {is} : i32 to {i32_vty}");
+            (iv, Kind::U32)
+        }
+        Node::Bits(op, a, b) => {
+            let (ref av, _) = vals[a.index()];
+            let (ref bv, _) = vals[b.index()];
+            match op {
+                Bits::Shl | Bits::Shr => {
+                    // Canonical shift semantics (`hook_ir::Program::at_code`): shifts >= 32
+                    // yield 0 rather than MLIR/LLVM poison.
+                    let c32 = next_ssa("hk_s32");
+                    let c31 = next_ssa("hk_s31");
+                    let cz = next_ssa("hk_sz");
+                    let in_rng = next_ssa("hk_sok");
+                    let safe_sh = next_ssa("hk_sh");
+                    let shifted = next_ssa("hk_sv");
+                    let r = next_ssa("hk_bt");
+                    let mnem = if matches!(op, Bits::Shl) { "arith.shli" } else { "arith.shrui" };
+                    let _ = writeln!(out, "{indent}{c32} = arith.constant dense<32> : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{c31} = arith.constant dense<31> : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{cz} = arith.constant dense<0> : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{in_rng} = arith.cmpi ult, {bv}, {c32} : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{safe_sh} = arith.andi {bv}, {c31} : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{shifted} = {mnem} {av}, {safe_sh} : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{r} = arith.select {in_rng}, {shifted}, {cz} : {i1_vty}, {i32_vty}");
+                    (r, Kind::U32)
+                }
+                _ => {
+                    let mnem = match op {
+                        Bits::And => "arith.andi",
+                        Bits::Or => "arith.ori",
+                        Bits::Xor => "arith.xori",
+                        Bits::Add => "arith.addi",
+                        Bits::Sub => "arith.subi",
+                        Bits::Mul => "arith.muli",
+                        Bits::Shl | Bits::Shr => unreachable!(),
+                    };
+                    let r = next_ssa("hk_bt");
+                    let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {i32_vty}");
+                    (r, Kind::U32)
+                }
+            }
+        }
+        Node::Convert(op, a) => {
+            let (ref av, _) = vals[a.index()];
+            match op {
+                Convert::ToF32 => {
+                    let r = next_ssa("hk_cv");
+                    let _ = writeln!(out, "{indent}{r} = arith.uitofp {av} : {i32_vty} to {f32_vty}");
+                    (r, Kind::F32)
+                }
+                Convert::ToU32 => {
+                    // Canonical saturating `f32 as u32` (`hook_ir::Program::at_code`):
+                    // `NaN` / `<= 0` -> `0`, `>= 2^32` -> `u32::MAX` (`-1` i32), avoiding
+                    // `arith.fptoui` poison on negative/NaN/overflowing inputs.
+                    let zf = next_ssa("hk_uz");
+                    let lim = next_ssa("hk_ulim");
+                    let pos = next_ssa("hk_upos");
+                    let lt_hi = next_ssa("hk_uhi");
+                    let in_rng = next_ssa("hk_uok");
+                    let clamped = next_ssa("hk_ucl");
+                    let raw = next_ssa("hk_uraw");
+                    let ge_hi = next_ssa("hk_uge");
+                    let umax = next_ssa("hk_umax");
+                    let r = next_ssa("hk_cv");
+                    let _ = writeln!(out, "{indent}{zf} = arith.constant dense<0.000000e+00> : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{lim} = arith.constant dense<4.294967296e+09> : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{pos} = arith.cmpf ogt, {av}, {zf} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{lt_hi} = arith.cmpf olt, {av}, {lim} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{in_rng} = arith.andi {pos}, {lt_hi} : {i1_vty}");
+                    let _ = writeln!(out, "{indent}{clamped} = arith.select {in_rng}, {av}, {zf} : {i1_vty}, {f32_vty}");
+                    let _ = writeln!(out, "{indent}{raw} = arith.fptoui {clamped} : {f32_vty} to {i32_vty}");
+                    let _ = writeln!(out, "{indent}{ge_hi} = arith.cmpf oge, {av}, {lim} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{umax} = arith.constant dense<-1> : {i32_vty}");
+                    let _ = writeln!(out, "{indent}{r} = arith.select {ge_hi}, {umax}, {raw} : {i1_vty}, {i32_vty}");
+                    (r, Kind::U32)
+                }
+                Convert::FromBits => {
+                    let r = next_ssa("hk_cv");
+                    let _ = writeln!(out, "{indent}{r} = arith.bitcast {av} : {i32_vty} to {f32_vty}");
+                    (r, Kind::F32)
+                }
+                Convert::ToBits => {
+                    let r = next_ssa("hk_cv");
+                    let _ = writeln!(out, "{indent}{r} = arith.bitcast {av} : {f32_vty} to {i32_vty}");
+                    (r, Kind::U32)
+                }
+            }
+        }
+        Node::Unary(op, a) => {
+            let (ref av, _) = vals[a.index()];
+            let r = match op {
+                Unary::Neg => { let r = next_ssa("hk_neg"); let _ = writeln!(out, "{indent}{r} = arith.negf {av} : {f32_vty}"); r }
+                Unary::Abs => { let r = next_ssa("hk_abs"); let _ = writeln!(out, "{indent}{r} = math.absf {av} : {f32_vty}"); r }
+                Unary::Exp => { let r = next_ssa("hk_exp"); let _ = writeln!(out, "{indent}{r} = math.exp {av} : {f32_vty}"); r }
+                Unary::Exp2 => { let r = next_ssa("hk_e2"); let _ = writeln!(out, "{indent}{r} = math.exp2 {av} : {f32_vty}"); r }
+                Unary::Log => { let r = next_ssa("hk_log"); let _ = writeln!(out, "{indent}{r} = math.log {av} : {f32_vty}"); r }
+                Unary::Log2 => { let r = next_ssa("hk_l2"); let _ = writeln!(out, "{indent}{r} = math.log2 {av} : {f32_vty}"); r }
+                Unary::Sqrt => { let r = next_ssa("hk_sq"); let _ = writeln!(out, "{indent}{r} = math.sqrt {av} : {f32_vty}"); r }
+                Unary::Rsqrt => { let r = next_ssa("hk_rsq"); let _ = writeln!(out, "{indent}{r} = math.rsqrt {av} : {f32_vty}"); r }
+                Unary::Tanh => { let r = next_ssa("hk_th"); let _ = writeln!(out, "{indent}{r} = math.tanh {av} : {f32_vty}"); r }
+                Unary::Erf => { let r = next_ssa("hk_erf"); let _ = writeln!(out, "{indent}{r} = math.erf {av} : {f32_vty}"); r }
+                Unary::Floor => { let r = next_ssa("hk_fl"); let _ = writeln!(out, "{indent}{r} = math.floor {av} : {f32_vty}"); r }
+                Unary::Ceil => { let r = next_ssa("hk_cl"); let _ = writeln!(out, "{indent}{r} = math.ceil {av} : {f32_vty}"); r }
+                Unary::RoundEven => { let r = next_ssa("hk_re"); let _ = writeln!(out, "{indent}{r} = math.roundeven {av} : {f32_vty}"); r }
+                Unary::Trunc => { let r = next_ssa("hk_tr"); let _ = writeln!(out, "{indent}{r} = math.trunc {av} : {f32_vty}"); r }
+                Unary::Recip => {
+                    let one = next_ssa("hk_1");
+                    let r = next_ssa("hk_rcp");
+                    let _ = writeln!(out, "{indent}{one} = arith.constant dense<1.0> : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{r} = arith.divf {one}, {av} : {f32_vty}");
+                    r
+                }
+                Unary::Sigmoid | Unary::Silu => {
+                    let na = next_ssa("hk_na");
+                    let ex = next_ssa("hk_ex");
+                    let one = next_ssa("hk_1");
+                    let den = next_ssa("hk_dn");
+                    let sig = next_ssa("hk_sg");
+                    let _ = writeln!(out, "{indent}{na} = arith.negf {av} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{ex} = math.exp {na} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{one} = arith.constant dense<1.0> : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{den} = arith.addf {one}, {ex} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{sig} = arith.divf {one}, {den} : {f32_vty}");
+                    if matches!(op, Unary::Sigmoid) {
+                        sig
+                    } else {
+                        let ninf_s = next_ssa("hk_nis");
+                        let ninf_v = next_ssa("hk_niv");
+                        let z = next_ssa("hk_z");
+                        let gt = next_ssa("hk_gt");
+                        let pr = next_ssa("hk_pr");
+                        let r = next_ssa("hk_silu");
+                        let _ = writeln!(out, "{indent}{ninf_s} = arith.constant 0xFF800000 : f32");
+                        let _ = writeln!(out, "{indent}{ninf_v} = vector.broadcast {ninf_s} : f32 to {f32_vty}");
+                        let _ = writeln!(out, "{indent}{z} = arith.constant dense<0.0> : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{gt} = arith.cmpf ogt, {av}, {ninf_v} : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{pr} = arith.mulf {av}, {sig} : {f32_vty}");
+                        let _ = writeln!(out, "{indent}{r} = arith.select {gt}, {pr}, {z} : {i1_vty}, {f32_vty}");
+                        r
+                    }
+                }
+                Unary::GeluTanh => {
+                    let k0_bits = 0.797_884_6f32.to_bits();
+                    let k1_bits = 0.044_715f32.to_bits();
+                    let k0s = next_ssa("hk_gk0s");
+                    let k0v = next_ssa("hk_gk0");
+                    let k1s = next_ssa("hk_gk1s");
+                    let k1v = next_ssa("hk_gk1");
+                    let a2 = next_ssa("hk_ga2");
+                    let a3 = next_ssa("hk_ga3");
+                    let c3 = next_ssa("hk_gc3");
+                    let inner = next_ssa("hk_gin");
+                    let arg = next_ssa("hk_garg");
+                    let th = next_ssa("hk_gth");
+                    let one = next_ssa("hk_g1");
+                    let half = next_ssa("hk_gh");
+                    let p1 = next_ssa("hk_gp1");
+                    let ha = next_ssa("hk_gha");
+                    let r = next_ssa("hk_gelu");
+                    let _ = writeln!(out, "{indent}{k0s} = arith.constant 0x{k0_bits:08X} : f32");
+                    let _ = writeln!(out, "{indent}{k0v} = vector.broadcast {k0s} : f32 to {f32_vty}");
+                    let _ = writeln!(out, "{indent}{k1s} = arith.constant 0x{k1_bits:08X} : f32");
+                    let _ = writeln!(out, "{indent}{k1v} = vector.broadcast {k1s} : f32 to {f32_vty}");
+                    let _ = writeln!(out, "{indent}{a2} = arith.mulf {av}, {av} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{a3} = arith.mulf {a2}, {av} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{c3} = arith.mulf {k1v}, {a3} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{inner} = arith.addf {av}, {c3} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{arg} = arith.mulf {k0v}, {inner} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{th} = math.tanh {arg} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{one} = arith.constant dense<1.0> : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{half} = arith.constant dense<0.5> : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{p1} = arith.addf {one}, {th} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{ha} = arith.mulf {half}, {av} : {f32_vty}");
+                    let _ = writeln!(out, "{indent}{r} = arith.mulf {ha}, {p1} : {f32_vty}");
+                    r
+                }
+            };
+            (r, Kind::F32)
+        }
+        Node::Binary(op, a, b) => {
+            let (ref av, _) = vals[a.index()];
+            let (ref bv, _) = vals[b.index()];
+            let mnem = match op {
+                Binary::Add => "arith.addf",
+                Binary::Sub => "arith.subf",
+                Binary::Mul => "arith.mulf",
+                Binary::Div => "arith.divf",
+                Binary::Max => "arith.maximumf",
+                Binary::Min => "arith.minimumf",
+            };
+            let r = next_ssa("hk_bn");
+            let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {f32_vty}");
+            (r, Kind::F32)
+        }
+        Node::Compare(op, a, b) => {
+            let (ref av, ak) = vals[a.index()];
+            let (ref bv, _) = vals[b.index()];
+            let r = next_ssa("hk_cmp");
+            if ak == Kind::F32 {
+                let pred = match op {
+                    Compare::Lt => "olt",
+                    Compare::Le => "ole",
+                    Compare::Gt => "ogt",
+                    Compare::Ge => "oge",
+                    Compare::Eq => "oeq",
+                    Compare::Ne => "une",
+                };
+                let _ = writeln!(out, "{indent}{r} = arith.cmpf {pred}, {av}, {bv} : {f32_vty}");
+            } else {
+                let pred = match op {
+                    Compare::Lt => "ult",
+                    Compare::Le => "ule",
+                    Compare::Gt => "ugt",
+                    Compare::Ge => "uge",
+                    Compare::Eq => "eq",
+                    Compare::Ne => "ne",
+                };
+                let _ = writeln!(out, "{indent}{r} = arith.cmpi {pred}, {av}, {bv} : {i32_vty}");
+            }
+            (r, Kind::Pred)
+        }
+        Node::Logic(op, a, b) => {
+            let (ref av, _) = vals[a.index()];
+            let (ref bv, _) = vals[b.index()];
+            let mnem = match op {
+                Logic::And => "arith.andi",
+                Logic::Or => "arith.ori",
+            };
+            let r = next_ssa("hk_lg");
+            let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {i1_vty}");
+            (r, Kind::Pred)
+        }
+        Node::Not(a) => {
+            let (ref av, _) = vals[a.index()];
+            let t = next_ssa("hk_t");
+            let r = next_ssa("hk_nt");
+            let _ = writeln!(out, "{indent}{t} = arith.constant dense<true> : {i1_vty}");
+            let _ = writeln!(out, "{indent}{r} = arith.xori {av}, {t} : {i1_vty}");
+            (r, Kind::Pred)
+        }
+        Node::Select(c, t, f) => {
+            let (ref cv, _) = vals[c.index()];
+            let (ref tv, tk) = vals[t.index()];
+            let (ref fv, _) = vals[f.index()];
+            let ty = match tk {
+                Kind::F32 => f32_vty,
+                Kind::U32 => i32_vty,
+                Kind::Pred => i1_vty,
+            };
+            let r = next_ssa("hk_sel");
+            let _ = writeln!(out, "{indent}{r} = arith.select {cv}, {tv}, {fv} : {i1_vty}, {ty}");
+            (r, tk)
+        }
+        Node::Round(dt, a) => {
+            let (ref av, _) = vals[a.index()];
+            let r = match dt {
+                HookDtype::F32 => av.clone(),
+                HookDtype::Bf16 | HookDtype::F16 | HookDtype::F8E4M3 | HookDtype::F8E5M2 => {
+                    let sd = match dt {
+                        HookDtype::Bf16 => ScalarDType::Bf16,
+                        HookDtype::F16 => ScalarDType::F16,
+                        HookDtype::F8E4M3 => ScalarDType::F8E4M3,
+                        HookDtype::F8E5M2 => ScalarDType::F8E5M2,
+                        _ => unreachable!(),
+                    };
+                    let mid_vty = format_mlir_vector(tshape, sd);
+                    let tr = next_ssa("hk_rtr");
+                    let ex = next_ssa("hk_rex");
+                    let _ = writeln!(out, "{indent}{tr} = arith.truncf {av} : {f32_vty} to {mid_vty}");
+                    let _ = writeln!(out, "{indent}{ex} = arith.extf {tr} : {mid_vty} to {f32_vty}");
+                    ex
+                }
+                other => {
+                    return Err(TpuLowerError::Lower(format!(
+                        "TPU hook Round({other:?}) is unsupported"
+                    )));
+                }
+            };
+            (r, Kind::F32)
+        }
+        other => {
+            return Err(TpuLowerError::Lower(format!(
+                "inline TPU hook does not support external/coordinate node {other:?}"
+            )));
+        }
+    };
+    Ok(pair)
+}
+
+/// Evaluates an inline side-free, coordinate-free, 1-lane F32 canonical `HookProgram` directly on
+/// an in-register `vector<...xf32>` accumulator, sharing ONE `hook_ir` emitter across all TPU ops.
+pub(crate) fn emit_tpu_inline_f32_hook(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    acc_ssa: String,
+    tshape: &[u64],
+    program_canonical: &str,
+) -> Result<String, TpuLowerError> {
+    let hprog = HookProgram::parse(program_canonical)
+        .map_err(|e| TpuLowerError::Lower(format!("invalid inline TPU hook program: {e}")))?;
+    if !hprog.sides().is_empty() || hprog.lanes() != 1 || hprog.outputs().len() != 1 {
+        return Err(TpuLowerError::Lower(
+            "inline TPU epilogue hook requires 1-lane side-free 1-output HookProgram".into(),
+        ));
+    }
+    if hprog.lane_kind(0) != Kind::F32 {
+        return Err(TpuLowerError::Lower("inline TPU epilogue hook requires F32 lane 0".into()));
+    }
+    let f32_vty = format_mlir_vector(tshape, ScalarDType::F32);
+    let i32_vty = format_mlir_vector(tshape, ScalarDType::I32);
+    let i1_vty = format!(
+        "vector<{}xi1>",
+        tshape.iter().map(u64::to_string).collect::<Vec<_>>().join("x")
+    );
+    let mut vals: Vec<(String, Kind)> = Vec::with_capacity(hprog.nodes().len());
+    for &node in hprog.nodes() {
+        let pair = match node {
+            Node::Lane(0) => (acc_ssa.clone(), Kind::F32),
+            other => emit_tpu_pure_hook_node(
+                out, indent, next_ssa, other, &vals, tshape, &f32_vty, &i32_vty, &i1_vty,
+            )?,
+        };
+        vals.push(pair);
+    }
+    let (res, kind) = &vals[hprog.outputs()[0].value.index()];
+    if *kind != Kind::F32 {
+        return Err(TpuLowerError::Lower("inline TPU epilogue hook output must be F32".into()));
+    }
+    Ok(res.clone())
 }
 
 /// Emits complete Mosaic TPU MLIR lowering for one `ScheduleOp::Elementwise` carrying
@@ -918,37 +1277,22 @@ pub(crate) fn emit_tpu_hook_op(
                     let _ = writeln!(out, "{indent}{b} = arith.constant dense<0> : {i32_vty}");
                     b
                 } else {
-                    let st = next_ssa("hk_rst");
-                    let st32 = next_ssa("hk_rs32");
+                    let io = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &tshape, 0, "hk_rio");
                     let ob = next_ssa("hk_rob");
                     let sum = next_ssa("hk_rsum");
-                    let sc = next_ssa("hk_rsc");
-                    let bc = next_ssa("hk_rbc");
-                    let _ = writeln!(out, "{indent}{st} = vector.step : vector<{tile_r}xindex>");
-                    let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{tile_r}xindex> to vector<{tile_r}xi32>");
-                    let _ = writeln!(out, "{indent}{ob} = vector.broadcast {r_off} : i32 to vector<{tile_r}xi32>");
-                    let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {st32} : vector<{tile_r}xi32>");
-                    let _ = writeln!(out, "{indent}{sc} = vector.shape_cast {sum} : vector<{tile_r}xi32> to vector<{tile_r}x1xi32>");
-                    let _ = writeln!(out, "{indent}{bc} = vector.broadcast {sc} : vector<{tile_r}x1xi32> to {i32_vty}");
-                    bc
+                    let _ = writeln!(out, "{indent}{ob} = vector.broadcast {r_off} : i32 to {i32_vty}");
+                    let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {io} : {i32_vty}");
+                    sum
                 }
             }
             Coordinate::Col => {
-                let st = next_ssa("hk_cst");
-                let st32 = next_ssa("hk_cs32");
+                let col_dim = tshape.len() - 1;
+                let io = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &tshape, col_dim, "hk_cio");
                 let ob = next_ssa("hk_cob");
                 let sum = next_ssa("hk_csum");
-                let _ = writeln!(out, "{indent}{st} = vector.step : vector<{tile_c}xindex>");
-                let _ = writeln!(out, "{indent}{st32} = arith.index_cast {st} : vector<{tile_c}xindex> to vector<{tile_c}xi32>");
-                let _ = writeln!(out, "{indent}{ob} = vector.broadcast {c_off} : i32 to vector<{tile_c}xi32>");
-                let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {st32} : vector<{tile_c}xi32>");
-                if tshape.len() == 1 {
-                    sum
-                } else {
-                    let bc = next_ssa("hk_cbc");
-                    let _ = writeln!(out, "{indent}{bc} = vector.broadcast {sum} : vector<{tile_c}xi32> to {i32_vty}");
-                    bc
-                }
+                let _ = writeln!(out, "{indent}{ob} = vector.broadcast {c_off} : i32 to {i32_vty}");
+                let _ = writeln!(out, "{indent}{sum} = arith.addi {ob}, {io} : {i32_vty}");
+                sum
             }
         }
     };
@@ -1004,298 +1348,9 @@ pub(crate) fn emit_tpu_hook_op(
                 let _ = writeln!(out, "{indent}{cf} = arith.uitofp {ci} : {i32_vty} to {f32_vty}");
                 (cf, Kind::F32)
             }
-            Node::Constant(bits) => {
-                let cs = next_ssa("hk_cs");
-                let cv = next_ssa("hk_cv");
-                let _ = writeln!(out, "{indent}{cs} = arith.constant 0x{bits:08X} : f32");
-                let _ = writeln!(out, "{indent}{cv} = vector.broadcast {cs} : f32 to {f32_vty}");
-                (cv, Kind::F32)
-            }
-            Node::Integer(val) => {
-                let is = next_ssa("hk_is");
-                let iv = next_ssa("hk_iv");
-                let _ = writeln!(out, "{indent}{is} = arith.constant {} : i32", val as i32);
-                let _ = writeln!(out, "{indent}{iv} = vector.broadcast {is} : i32 to {i32_vty}");
-                (iv, Kind::U32)
-            }
-            Node::Bits(op, a, b) => {
-                let (ref av, _) = vals[a.index()];
-                let (ref bv, _) = vals[b.index()];
-                match op {
-                    Bits::Shl | Bits::Shr => {
-                        // Canonical shift semantics (`hook_ir::Program::at_code`): shifts >= 32
-                        // yield 0 rather than MLIR/LLVM poison.
-                        let c32 = next_ssa("hk_s32");
-                        let c31 = next_ssa("hk_s31");
-                        let cz = next_ssa("hk_sz");
-                        let in_rng = next_ssa("hk_sok");
-                        let safe_sh = next_ssa("hk_sh");
-                        let shifted = next_ssa("hk_sv");
-                        let r = next_ssa("hk_bt");
-                        let mnem = if matches!(op, Bits::Shl) { "arith.shli" } else { "arith.shrui" };
-                        let _ = writeln!(out, "{indent}{c32} = arith.constant dense<32> : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{c31} = arith.constant dense<31> : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{cz} = arith.constant dense<0> : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{in_rng} = arith.cmpi ult, {bv}, {c32} : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{safe_sh} = arith.andi {bv}, {c31} : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{shifted} = {mnem} {av}, {safe_sh} : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{r} = arith.select {in_rng}, {shifted}, {cz} : {i1_vty}, {i32_vty}");
-                        (r, Kind::U32)
-                    }
-                    _ => {
-                        let mnem = match op {
-                            Bits::And => "arith.andi",
-                            Bits::Or => "arith.ori",
-                            Bits::Xor => "arith.xori",
-                            Bits::Add => "arith.addi",
-                            Bits::Sub => "arith.subi",
-                            Bits::Mul => "arith.muli",
-                            Bits::Shl | Bits::Shr => unreachable!(),
-                        };
-                        let r = next_ssa("hk_bt");
-                        let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {i32_vty}");
-                        (r, Kind::U32)
-                    }
-                }
-            }
-            Node::Convert(op, a) => {
-                let (ref av, _) = vals[a.index()];
-                match op {
-                    Convert::ToF32 => {
-                        let r = next_ssa("hk_cv");
-                        let _ = writeln!(out, "{indent}{r} = arith.uitofp {av} : {i32_vty} to {f32_vty}");
-                        (r, Kind::F32)
-                    }
-                    Convert::ToU32 => {
-                        // Canonical saturating `f32 as u32` (`hook_ir::Program::at_code`):
-                        // `NaN` / `<= 0` -> `0`, `>= 2^32` -> `u32::MAX` (`-1` i32), avoiding
-                        // `arith.fptoui` poison on negative/NaN/overflowing inputs.
-                        let zf = next_ssa("hk_uz");
-                        let lim = next_ssa("hk_ulim");
-                        let pos = next_ssa("hk_upos");
-                        let lt_hi = next_ssa("hk_uhi");
-                        let in_rng = next_ssa("hk_uok");
-                        let clamped = next_ssa("hk_ucl");
-                        let raw = next_ssa("hk_uraw");
-                        let ge_hi = next_ssa("hk_uge");
-                        let umax = next_ssa("hk_umax");
-                        let r = next_ssa("hk_cv");
-                        let _ = writeln!(out, "{indent}{zf} = arith.constant dense<0.000000e+00> : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{lim} = arith.constant dense<4.294967296e+09> : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{pos} = arith.cmpf ogt, {av}, {zf} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{lt_hi} = arith.cmpf olt, {av}, {lim} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{in_rng} = arith.andi {pos}, {lt_hi} : {i1_vty}");
-                        let _ = writeln!(out, "{indent}{clamped} = arith.select {in_rng}, {av}, {zf} : {i1_vty}, {f32_vty}");
-                        let _ = writeln!(out, "{indent}{raw} = arith.fptoui {clamped} : {f32_vty} to {i32_vty}");
-                        let _ = writeln!(out, "{indent}{ge_hi} = arith.cmpf oge, {av}, {lim} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{umax} = arith.constant dense<-1> : {i32_vty}");
-                        let _ = writeln!(out, "{indent}{r} = arith.select {ge_hi}, {umax}, {raw} : {i1_vty}, {i32_vty}");
-                        (r, Kind::U32)
-                    }
-                    Convert::FromBits => {
-                        let r = next_ssa("hk_cv");
-                        let _ = writeln!(out, "{indent}{r} = arith.bitcast {av} : {i32_vty} to {f32_vty}");
-                        (r, Kind::F32)
-                    }
-                    Convert::ToBits => {
-                        let r = next_ssa("hk_cv");
-                        let _ = writeln!(out, "{indent}{r} = arith.bitcast {av} : {f32_vty} to {i32_vty}");
-                        (r, Kind::U32)
-                    }
-                }
-            }
-            Node::Unary(op, a) => {
-                let (ref av, _) = vals[a.index()];
-                let r = match op {
-                    Unary::Neg => { let r = next_ssa("hk_neg"); let _ = writeln!(out, "{indent}{r} = arith.negf {av} : {f32_vty}"); r }
-                    Unary::Abs => { let r = next_ssa("hk_abs"); let _ = writeln!(out, "{indent}{r} = math.absf {av} : {f32_vty}"); r }
-                    Unary::Exp => { let r = next_ssa("hk_exp"); let _ = writeln!(out, "{indent}{r} = math.exp {av} : {f32_vty}"); r }
-                    Unary::Exp2 => { let r = next_ssa("hk_e2"); let _ = writeln!(out, "{indent}{r} = math.exp2 {av} : {f32_vty}"); r }
-                    Unary::Log => { let r = next_ssa("hk_log"); let _ = writeln!(out, "{indent}{r} = math.log {av} : {f32_vty}"); r }
-                    Unary::Log2 => { let r = next_ssa("hk_l2"); let _ = writeln!(out, "{indent}{r} = math.log2 {av} : {f32_vty}"); r }
-                    Unary::Sqrt => { let r = next_ssa("hk_sq"); let _ = writeln!(out, "{indent}{r} = math.sqrt {av} : {f32_vty}"); r }
-                    Unary::Rsqrt => { let r = next_ssa("hk_rsq"); let _ = writeln!(out, "{indent}{r} = math.rsqrt {av} : {f32_vty}"); r }
-                    Unary::Tanh => { let r = next_ssa("hk_th"); let _ = writeln!(out, "{indent}{r} = math.tanh {av} : {f32_vty}"); r }
-                    Unary::Erf => { let r = next_ssa("hk_erf"); let _ = writeln!(out, "{indent}{r} = math.erf {av} : {f32_vty}"); r }
-                    Unary::Floor => { let r = next_ssa("hk_fl"); let _ = writeln!(out, "{indent}{r} = math.floor {av} : {f32_vty}"); r }
-                    Unary::Ceil => { let r = next_ssa("hk_cl"); let _ = writeln!(out, "{indent}{r} = math.ceil {av} : {f32_vty}"); r }
-                    Unary::RoundEven => { let r = next_ssa("hk_re"); let _ = writeln!(out, "{indent}{r} = math.roundeven {av} : {f32_vty}"); r }
-                    Unary::Trunc => { let r = next_ssa("hk_tr"); let _ = writeln!(out, "{indent}{r} = math.trunc {av} : {f32_vty}"); r }
-                    Unary::Recip => {
-                        let one = next_ssa("hk_1");
-                        let r = next_ssa("hk_rcp");
-                        let _ = writeln!(out, "{indent}{one} = arith.constant dense<1.0> : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{r} = arith.divf {one}, {av} : {f32_vty}");
-                        r
-                    }
-                    Unary::Sigmoid | Unary::Silu => {
-                        let na = next_ssa("hk_na");
-                        let ex = next_ssa("hk_ex");
-                        let one = next_ssa("hk_1");
-                        let den = next_ssa("hk_dn");
-                        let sig = next_ssa("hk_sg");
-                        let _ = writeln!(out, "{indent}{na} = arith.negf {av} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{ex} = math.exp {na} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{one} = arith.constant dense<1.0> : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{den} = arith.addf {one}, {ex} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{sig} = arith.divf {one}, {den} : {f32_vty}");
-                        if matches!(op, Unary::Sigmoid) {
-                            sig
-                        } else {
-                            let ninf_s = next_ssa("hk_nis");
-                            let ninf_v = next_ssa("hk_niv");
-                            let z = next_ssa("hk_z");
-                            let gt = next_ssa("hk_gt");
-                            let pr = next_ssa("hk_pr");
-                            let r = next_ssa("hk_silu");
-                            let _ = writeln!(out, "{indent}{ninf_s} = arith.constant 0xFF800000 : f32");
-                            let _ = writeln!(out, "{indent}{ninf_v} = vector.broadcast {ninf_s} : f32 to {f32_vty}");
-                            let _ = writeln!(out, "{indent}{z} = arith.constant dense<0.0> : {f32_vty}");
-                            let _ = writeln!(out, "{indent}{gt} = arith.cmpf ogt, {av}, {ninf_v} : {f32_vty}");
-                            let _ = writeln!(out, "{indent}{pr} = arith.mulf {av}, {sig} : {f32_vty}");
-                            let _ = writeln!(out, "{indent}{r} = arith.select {gt}, {pr}, {z} : {i1_vty}, {f32_vty}");
-                            r
-                        }
-                    }
-                    Unary::GeluTanh => {
-                        let k0_bits = 0.797_884_6f32.to_bits();
-                        let k1_bits = 0.044_715f32.to_bits();
-                        let k0s = next_ssa("hk_gk0s");
-                        let k0v = next_ssa("hk_gk0");
-                        let k1s = next_ssa("hk_gk1s");
-                        let k1v = next_ssa("hk_gk1");
-                        let a2 = next_ssa("hk_ga2");
-                        let a3 = next_ssa("hk_ga3");
-                        let c3 = next_ssa("hk_gc3");
-                        let inner = next_ssa("hk_gin");
-                        let arg = next_ssa("hk_garg");
-                        let th = next_ssa("hk_gth");
-                        let one = next_ssa("hk_g1");
-                        let half = next_ssa("hk_gh");
-                        let p1 = next_ssa("hk_gp1");
-                        let ha = next_ssa("hk_gha");
-                        let r = next_ssa("hk_gelu");
-                        let _ = writeln!(out, "{indent}{k0s} = arith.constant 0x{k0_bits:08X} : f32");
-                        let _ = writeln!(out, "{indent}{k0v} = vector.broadcast {k0s} : f32 to {f32_vty}");
-                        let _ = writeln!(out, "{indent}{k1s} = arith.constant 0x{k1_bits:08X} : f32");
-                        let _ = writeln!(out, "{indent}{k1v} = vector.broadcast {k1s} : f32 to {f32_vty}");
-                        let _ = writeln!(out, "{indent}{a2} = arith.mulf {av}, {av} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{a3} = arith.mulf {a2}, {av} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{c3} = arith.mulf {k1v}, {a3} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{inner} = arith.addf {av}, {c3} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{arg} = arith.mulf {k0v}, {inner} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{th} = math.tanh {arg} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{one} = arith.constant dense<1.0> : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{half} = arith.constant dense<0.5> : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{p1} = arith.addf {one}, {th} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{ha} = arith.mulf {half}, {av} : {f32_vty}");
-                        let _ = writeln!(out, "{indent}{r} = arith.mulf {ha}, {p1} : {f32_vty}");
-                        r
-                    }
-                };
-                (r, Kind::F32)
-            }
-            Node::Binary(op, a, b) => {
-                let (ref av, _) = vals[a.index()];
-                let (ref bv, _) = vals[b.index()];
-                let mnem = match op {
-                    Binary::Add => "arith.addf",
-                    Binary::Sub => "arith.subf",
-                    Binary::Mul => "arith.mulf",
-                    Binary::Div => "arith.divf",
-                    Binary::Max => "arith.maximumf",
-                    Binary::Min => "arith.minimumf",
-                };
-                let r = next_ssa("hk_bn");
-                let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {f32_vty}");
-                (r, Kind::F32)
-            }
-            Node::Compare(op, a, b) => {
-                let (ref av, ak) = vals[a.index()];
-                let (ref bv, _) = vals[b.index()];
-                let r = next_ssa("hk_cmp");
-                if ak == Kind::F32 {
-                    let pred = match op {
-                        Compare::Lt => "olt",
-                        Compare::Le => "ole",
-                        Compare::Gt => "ogt",
-                        Compare::Ge => "oge",
-                        Compare::Eq => "oeq",
-                        Compare::Ne => "une",
-                    };
-                    let _ = writeln!(out, "{indent}{r} = arith.cmpf {pred}, {av}, {bv} : {f32_vty}");
-                } else {
-                    let pred = match op {
-                        Compare::Lt => "ult",
-                        Compare::Le => "ule",
-                        Compare::Gt => "ugt",
-                        Compare::Ge => "uge",
-                        Compare::Eq => "eq",
-                        Compare::Ne => "ne",
-                    };
-                    let _ = writeln!(out, "{indent}{r} = arith.cmpi {pred}, {av}, {bv} : {i32_vty}");
-                }
-                (r, Kind::Pred)
-            }
-            Node::Logic(op, a, b) => {
-                let (ref av, _) = vals[a.index()];
-                let (ref bv, _) = vals[b.index()];
-                let mnem = match op {
-                    Logic::And => "arith.andi",
-                    Logic::Or => "arith.ori",
-                };
-                let r = next_ssa("hk_lg");
-                let _ = writeln!(out, "{indent}{r} = {mnem} {av}, {bv} : {i1_vty}");
-                (r, Kind::Pred)
-            }
-            Node::Not(a) => {
-                let (ref av, _) = vals[a.index()];
-                let t = next_ssa("hk_t");
-                let r = next_ssa("hk_nt");
-                let _ = writeln!(out, "{indent}{t} = arith.constant dense<true> : {i1_vty}");
-                let _ = writeln!(out, "{indent}{r} = arith.xori {av}, {t} : {i1_vty}");
-                (r, Kind::Pred)
-            }
-            Node::Select(c, t, f) => {
-                let (ref cv, _) = vals[c.index()];
-                let (ref tv, tk) = vals[t.index()];
-                let (ref fv, _) = vals[f.index()];
-                let ty = match tk {
-                    Kind::F32 => &f32_vty,
-                    Kind::U32 => &i32_vty,
-                    Kind::Pred => &i1_vty,
-                };
-                let r = next_ssa("hk_sel");
-                let _ = writeln!(out, "{indent}{r} = arith.select {cv}, {tv}, {fv} : {i1_vty}, {ty}");
-                (r, tk)
-            }
-            Node::Round(dt, a) => {
-                let (ref av, _) = vals[a.index()];
-                let r = match dt {
-                    HookDtype::F32 => av.clone(),
-                    HookDtype::Bf16 | HookDtype::F16 | HookDtype::F8E4M3 | HookDtype::F8E5M2 => {
-                        let sd = match dt {
-                            HookDtype::Bf16 => ScalarDType::Bf16,
-                            HookDtype::F16 => ScalarDType::F16,
-                            HookDtype::F8E4M3 => ScalarDType::F8E4M3,
-                            HookDtype::F8E5M2 => ScalarDType::F8E5M2,
-                            _ => unreachable!(),
-                        };
-                        let mid_vty = format_mlir_vector(&tshape, sd);
-                        let tr = next_ssa("hk_rtr");
-                        let ex = next_ssa("hk_rex");
-                        let _ = writeln!(out, "{indent}{tr} = arith.truncf {av} : {f32_vty} to {mid_vty}");
-                        let _ = writeln!(out, "{indent}{ex} = arith.extf {tr} : {mid_vty} to {f32_vty}");
-                        ex
-                    }
-                    other => {
-                        return Err(TpuLowerError::Lower(format!(
-                            "TPU hook Round({other:?}) is unsupported"
-                        )));
-                    }
-                };
-                (r, Kind::F32)
-            }
+            pure => emit_tpu_pure_hook_node(
+                out, indent, next_ssa, pure, &vals, &tshape, &f32_vty, &i32_vty, &i1_vty,
+            )?,
         };
         vals.push((ssa, kind));
     }

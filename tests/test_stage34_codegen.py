@@ -2065,16 +2065,30 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                     f"tpu_bhsd_fa_12pt_fwd_{suf}", 2, 4, 2, 192, 160, 128, tq, tk, "bf16", sku, 0.08838835,
                     out_dtype="bf16", softcap=30.0, causal=True, window_left=63, window_right=0,
                     bias=(1, 4, "bf16"), mask=(2, 1, "i8"), sinks="per_head",
-                    has_segment_ids=True, has_q_start=True, causal_group_x=2,
+                    has_segment_ids=True, has_q_start=True, causal_group_x=2, lse_log2=(tq == 0),
                 )
                 bhsd_fwd_out = as_kernel(res_bhsd_fwd, ctx)
                 assert [v.shape for v in bhsd_fwd_out] == [(2, 4, 192, 128), (2, 4, 192)]
                 assert [v.dtype for v in bhsd_fwd_out] == [jax.numpy.bfloat16, jax.numpy.float32]
+                # Bias-only 384x384 auto-tiled (tile_q=256 ragged tail) causal/non-causal f32/bf16:
+                # must emit 2D `tpu.iota` with zero `vector.step` (libtpu infer-vector-layout safe).
+                if tq == 0:
+                    for dt_name, jdt in (("f32", jax.numpy.float32), ("bf16", jax.numpy.bfloat16)):
+                        for causal_flag in (False, True):
+                            res_bo = rime.schedule_lower_tpu_bhsd_flash_attention_fwd(
+                                f"tpu_bias_only_{dt_name}_{int(causal_flag)}", 2, 4, 4, 384, 384, 128,
+                                0, 0, dt_name, sku, 1.0 / (128.0 ** 0.5),
+                                out_dtype=dt_name, causal=causal_flag, bias=(2, 4, dt_name),
+                            )
+                            assert "vector.step" not in res_bo["mlir_text"]
+                            bo_out = as_kernel(res_bo, ctx)
+                            assert [v.shape for v in bo_out] == [(2, 4, 384, 128), (2, 4, 384)]
+                            assert [v.dtype for v in bo_out] == [jdt, jax.numpy.float32]
                 res_bhsd_bwd = rime.schedule_lower_tpu_bhsd_flash_attention_bwd(
                     f"tpu_bhsd_fa_12pt_bwd_{suf}", 2, 4, 2, 192, 160, 128, tq, tk, "bf16", sku, 0.08838835,
                     out_dtype="bf16", softcap=30.0, causal=True, window_left=63, window_right=0,
                     bias=(1, 4, "bf16"), mask=(2, 1, "i8"), sinks="per_query",
-                    has_segment_ids=True, has_q_start=True,
+                    has_segment_ids=True, has_q_start=True, lse_log2=(tq == 0),
                 )
                 bhsd_bwd_out = as_kernel(res_bhsd_bwd, ctx)
                 assert [v.shape for v in bhsd_bwd_out] == [
@@ -2102,6 +2116,56 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
             )
             assert res_gmm["mxu_tile"] == want_mxu
             assert ir.Module.parse(res_gmm["mlir_text"], context=ctx).operation.verify() is True
+
+            # Native TiledProgram -> rime-mosaic-tpu chunked GDN/KDA/SSD (fwd+bwd with
+            # auto-planned chunk_size & 2-stage VMEM rings, fused QkNormRope + GatedRmsNorm) and
+            # dynamic ragged MoE GMM/TGMM verify cleanly under OpenXLA Mosaic as_tpu_kernel.
+            res_gdn_fwd = rime.schedule_lower_tpu_chunk_gdn_fwd(
+                "tpu_gdn_fwd_auto", 2, 2, 4, 256, 128, 128, "bf16", sku,
+                out_dtype="bf16", decay="per_head", delta_rule=True, scale=0.08838835,
+                has_initial_state=True, emit_chunk_states=True, has_starts=True,
+                epilogue_norm="silu", prologue_norm="l2", prologue_has_rope=True,
+            )
+            gdn_fwd_out = as_kernel(res_gdn_fwd, ctx)
+            assert [v.shape for v in gdn_fwd_out[:2]] == [(2, 4, 256, 128), (2, 4, 128, 128)]
+            res_gdn_bwd = rime.schedule_lower_tpu_chunk_gdn_bwd(
+                "tpu_gdn_bwd_auto", 2, 2, 4, 256, 128, 128, "bf16", sku,
+                chunk_size=64, decay="per_head", delta_rule=True, scale=0.08838835,
+                has_starts=True,
+            )
+            gdn_bwd_out = as_kernel(res_gdn_bwd, ctx)
+            assert [v.shape for v in gdn_bwd_out] == [
+                (2, 2, 256, 128), (2, 2, 256, 128), (2, 4, 256, 128),
+                (2, 4, 128, 128), (2, 4, 256), (2, 4, 256),
+            ]
+            res_kda_fwd = rime.schedule_lower_tpu_chunk_gdn_fwd(
+                "tpu_kda_fwd", 2, 4, 4, 128, 128, 128, "bf16", sku,
+                chunk_size=64, decay="per_key", delta_rule=True, scale=0.08838835,
+            )
+            assert as_kernel(res_kda_fwd, ctx)[0].shape == (2, 4, 128, 128)
+            res_kda_bwd = rime.schedule_lower_tpu_chunk_gdn_bwd(
+                "tpu_kda_bwd", 2, 4, 4, 128, 128, 128, "bf16", sku,
+                chunk_size=64, decay="per_key", delta_rule=True, scale=0.08838835,
+            )
+            assert as_kernel(res_kda_bwd, ctx)[4].shape == (2, 4, 128, 128)
+            res_ssd_fwd = rime.schedule_lower_tpu_chunk_gdn_fwd(
+                "tpu_ssd_fwd", 2, 4, 4, 256, 128, 128, "bf16", sku,
+                decay="per_head", delta_rule=False, has_beta=False, scale=1.0,
+            )
+            assert as_kernel(res_ssd_fwd, ctx)[0].shape == (2, 4, 256, 128)
+
+            hb_moe = rime.HookBuilder(1)
+            hb_moe.output(hb_moe.unary("silu", hb_moe.lane(0)), "bf16")
+            res_rgmm = rime.schedule_lower_tpu_ragged_gmm(
+                "tpu_ragged_gmm", 8, 512, 512, 512, "bf16", sku,
+                transpose_b=True, epilogue_hook=hb_moe.finish(),
+            )
+            assert as_kernel(res_rgmm, ctx)[0].shape == (512, 512)
+            res_rtgmm = rime.schedule_lower_tpu_ragged_tgmm(
+                "tpu_ragged_tgmm", 8, 512, 512, 512, "bf16", sku,
+                transpose_b=True,
+            )
+            assert as_kernel(res_rtgmm, ctx)[0].shape == (8, 512, 512)
 
         # P0 21575 (XAM-7): Canonical Tile-Graph Hook op lowers & verifies under OpenXLA Mosaic dialect.
         hb = rime.HookBuilder(1)

@@ -399,6 +399,7 @@ fn parse_tiled_program(schedule: &Bound<'_, PyDict>) -> PyResult<(TiledProgram, 
             grid_remap,
             tile_maps,
             op_attachments,
+            physical_layout: None,
         },
         has_remap || has_maps || has_atts,
     ))
@@ -1038,6 +1039,7 @@ fn parse_op_attachments(
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                     score_cfg: AttentionScoreConfig::default(),
+                    lse_log2: opt_or(d, "lse_log2", false)?,
                 })
             }
             "softmax_bwd_grad" => {
@@ -1057,6 +1059,7 @@ fn parse_op_attachments(
                     scale_bits: scale.to_bits(),
                     kv_bounds_from: kv_bounds_view.map(|v| (v, kv_bounds_axis)),
                     score_cfg: AttentionScoreConfig::default(),
+                    lse_log2: opt_or(d, "lse_log2", false)?,
                 })
             }
             "rms_norm" => {
@@ -1078,13 +1081,16 @@ fn parse_op_attachments(
                 let mode_s: String = req(d, "mode")?.extract()?;
                 let mode = match mode_s.as_str() {
                     "causal_intra" => rime_schedule::tile_graph::ChunkDecayMode::CausalIntra,
+                    "strict_causal_intra" => rime_schedule::tile_graph::ChunkDecayMode::StrictCausalIntra,
                     "row_forward" => rime_schedule::tile_graph::ChunkDecayMode::RowForward,
+                    "row_scale" => rime_schedule::tile_graph::ChunkDecayMode::RowScale,
                     "row_to_terminal" => rime_schedule::tile_graph::ChunkDecayMode::RowToTerminal,
                     "tile_terminal" => rime_schedule::tile_graph::ChunkDecayMode::TileTerminal,
                     other => return Err(val_err(format!("unknown chunk_decay mode {other:?}"))),
                 };
                 TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
                     g_view: opt_or(d, "g_view", None)?,
+                    starts_view: opt_or(d, "starts_view", None)?,
                     scale_bits: scale.to_bits(),
                     mode,
                     base2: opt_or(d, "base2", false)?,
@@ -1239,7 +1245,7 @@ macro_rules! tpu_bhsd_attention_binding {
             tile_q, tile_kv, dtype, target, scale,
             out_dtype=None, softcap=None, causal=false, window_left=None, window_right=None,
             bias=None, mask=None, sinks="none", has_segment_ids=false, has_q_start=false,
-            causal_group_x=0
+            causal_group_x=0, lse_log2=false
         ))]
         fn $binding<'py>(
             py: Python<'py>, name: &str, batch: u64, num_q_heads: u64, num_kv_heads: u64,
@@ -1248,6 +1254,7 @@ macro_rules! tpu_bhsd_attention_binding {
             causal: bool, window_left: Option<i32>, window_right: Option<i32>,
             bias: Option<(u64, u64, String)>, mask: Option<(u64, u64, String)>,
             sinks: &str, has_segment_ids: bool, has_q_start: bool, causal_group_x: u32,
+            lse_log2: bool,
         ) -> PyResult<Bound<'py, PyDict>> {
             let parsed = parse_bhsd_flash_attrs(dtype, out_dtype, softcap, bias, mask, sinks)?;
             let mut cfg = FlashAttentionConfig {
@@ -1256,7 +1263,7 @@ macro_rules! tpu_bhsd_attention_binding {
                 scale_bits: scale.to_bits(), softcap_bits: parsed.softcap_bits,
                 causal, window_left, window_right,
                 bias: parsed.bias, mask: parsed.mask, sinks: parsed.sinks,
-                has_segment_ids, has_q_start,
+                has_segment_ids, has_q_start, lse_log2,
             };
             if cfg.tile_q == 0 || cfg.tile_kv == 0 {
                 let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
@@ -1369,6 +1376,230 @@ tpu_recurrence_binding!(
 );
 tpu_recurrence_binding!(schedule_lower_tpu_chunk_recurrence_bwd, build_tiled_chunk_recurrence_bwd_program);
 
+#[allow(clippy::too_many_arguments)]
+fn build_tpu_batched_chunk_cfg(
+    batch: u64,
+    num_k_heads: u64,
+    num_v_heads: u64,
+    seq_len: u64,
+    key_dim: u64,
+    value_dim: u64,
+    chunk_size: u32,
+    dtype: &str,
+    out_dtype: Option<&str>,
+    decay: &str,
+    delta_rule: bool,
+    bthd: bool,
+    scale: f32,
+    base2: bool,
+    input_is_cumsum: bool,
+    has_beta: bool,
+    has_initial_state: bool,
+    emit_chunk_states: bool,
+    has_starts: bool,
+    epilogue_norm: Option<&str>,
+    epilogue_eps: f32,
+    epilogue_has_weight: bool,
+    prologue_norm: Option<&str>,
+    prologue_eps: f32,
+    prologue_has_rope: bool,
+    ring_stages: u32,
+) -> PyResult<rime_schedule::batched_graph::BatchedChunkRecurrenceConfig> {
+    use rime_schedule::batched_graph::{
+        BatchedChunkRecurrenceConfig, DecayAxis, GatedRmsNormConfig, QkNormRopeConfig,
+    };
+    use rime_schedule::tile_graph::GateActivation;
+    let io_dt = parse_dtype(dtype)?;
+    let out_dt = match out_dtype {
+        Some(s) => parse_dtype(s)?,
+        None => io_dt,
+    };
+    let decay_axis = match decay {
+        "none" | "" => DecayAxis::None,
+        "per_head" => DecayAxis::PerHead,
+        "per_key" => DecayAxis::PerKeyDim,
+        other => return Err(val_err(format!("unknown decay axis {other:?} (expected none|per_head|per_key)"))),
+    };
+    let ep_cfg = match epilogue_norm {
+        None | Some("") | Some("none") => None,
+        Some("silu") => Some(GatedRmsNormConfig {
+            eps_bits: epilogue_eps.to_bits(),
+            activation: GateActivation::Silu,
+            has_weight: epilogue_has_weight,
+        }),
+        Some("sigmoid") => Some(GatedRmsNormConfig {
+            eps_bits: epilogue_eps.to_bits(),
+            activation: GateActivation::Sigmoid,
+            has_weight: epilogue_has_weight,
+        }),
+        Some(other) => return Err(val_err(format!("unknown epilogue_norm {other:?}"))),
+    };
+    let pr_cfg = match prologue_norm {
+        None | Some("") | Some("none") => None,
+        Some("l2") => Some(QkNormRopeConfig {
+            eps_bits: prologue_eps.to_bits(),
+            l2_norm: true,
+            has_rope: prologue_has_rope,
+        }),
+        Some("rms") => Some(QkNormRopeConfig {
+            eps_bits: prologue_eps.to_bits(),
+            l2_norm: false,
+            has_rope: prologue_has_rope,
+        }),
+        Some(other) => return Err(val_err(format!("unknown prologue_norm {other:?}"))),
+    };
+    Ok(BatchedChunkRecurrenceConfig {
+        batch,
+        num_k_heads,
+        num_v_heads,
+        seq_len,
+        key_dim,
+        value_dim,
+        chunk_size,
+        io_dtype: io_dt,
+        out_dtype: out_dt,
+        decay: decay_axis,
+        delta_rule,
+        bthd,
+        scale_bits: scale.to_bits(),
+        base2,
+        input_is_cumsum,
+        has_beta,
+        has_initial_state,
+        emit_chunk_states,
+        has_starts,
+        epilogue_norm: ep_cfg,
+        prologue_qknorm_rope: pr_cfg,
+        ring_stages,
+    })
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    name, batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim,
+    dtype, target, chunk_size=0, out_dtype=None, decay="per_head", delta_rule=true,
+    bthd=false, scale=1.0, base2=true, input_is_cumsum=false, has_beta=true,
+    has_initial_state=false, emit_chunk_states=false, has_starts=false,
+    epilogue_norm=None, epilogue_eps=1e-6, epilogue_has_weight=true,
+    prologue_norm=None, prologue_eps=1e-6, prologue_has_rope=false, ring_stages=0
+))]
+fn schedule_lower_tpu_chunk_gdn_fwd<'py>(
+    py: Python<'py>, name: &str, batch: u64, num_k_heads: u64, num_v_heads: u64,
+    seq_len: u64, key_dim: u64, value_dim: u64, dtype: &str, target: &str,
+    chunk_size: u32, out_dtype: Option<&str>, decay: &str, delta_rule: bool, bthd: bool,
+    scale: f32, base2: bool, input_is_cumsum: bool, has_beta: bool,
+    has_initial_state: bool, emit_chunk_states: bool, has_starts: bool,
+    epilogue_norm: Option<&str>, epilogue_eps: f32, epilogue_has_weight: bool,
+    prologue_norm: Option<&str>, prologue_eps: f32, prologue_has_rope: bool,
+    ring_stages: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut cfg = build_tpu_batched_chunk_cfg(
+        batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim, chunk_size, dtype,
+        out_dtype, decay, delta_rule, bthd, scale, base2, input_is_cumsum, has_beta,
+        has_initial_state, emit_chunk_states, has_starts, epilogue_norm, epilogue_eps,
+        epilogue_has_weight, prologue_norm, prologue_eps, prologue_has_rope, ring_stages,
+    )?;
+    if cfg.chunk_size == 0 || cfg.ring_stages == 0 {
+        let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+        let (c, st) = rime_mosaic_tpu::plan_tpu_chunk_recurrence_tiles(cfg, false, sm)
+            .map_err(val_err)?;
+        cfg.chunk_size = c;
+        cfg.ring_stages = st;
+    }
+    let prog = rime_schedule::batched_graph::build_tiled_batched_chunk_recurrence_fwd(
+        name, cfg, MemorySpace::Vmem, 1,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    name, batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim,
+    dtype, target, chunk_size=0, out_dtype=None, decay="per_head", delta_rule=true,
+    bthd=false, scale=1.0, base2=true, input_is_cumsum=false, has_beta=true,
+    has_starts=false, ring_stages=0
+))]
+fn schedule_lower_tpu_chunk_gdn_bwd<'py>(
+    py: Python<'py>, name: &str, batch: u64, num_k_heads: u64, num_v_heads: u64,
+    seq_len: u64, key_dim: u64, value_dim: u64, dtype: &str, target: &str,
+    chunk_size: u32, out_dtype: Option<&str>, decay: &str, delta_rule: bool, bthd: bool,
+    scale: f32, base2: bool, input_is_cumsum: bool, has_beta: bool,
+    has_starts: bool, ring_stages: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut cfg = build_tpu_batched_chunk_cfg(
+        batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim, chunk_size, dtype,
+        out_dtype, decay, delta_rule, bthd, scale, base2, input_is_cumsum, has_beta,
+        false, false, has_starts, None, 1e-6, false, None, 1e-6, false, ring_stages,
+    )?;
+    if cfg.chunk_size == 0 || cfg.ring_stages == 0 {
+        let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+        let (c, st) = rime_mosaic_tpu::plan_tpu_chunk_recurrence_tiles(cfg, true, sm)
+            .map_err(val_err)?;
+        cfg.chunk_size = c;
+        cfg.ring_stages = st;
+    }
+    let prog = rime_schedule::batched_graph::build_tiled_batched_chunk_recurrence_bwd(
+        name, cfg, MemorySpace::Vmem, 1,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
+
+macro_rules! tpu_ragged_moe_binding {
+    ($binding:ident, $is_tgmm:expr) => {
+        #[pyfunction]
+        #[allow(clippy::too_many_arguments)]
+        #[pyo3(signature = (
+            name, num_experts, total_tokens, k, n, dtype, target,
+            tile_m=0, tile_n=0, tile_k=0, out_dtype=None, transpose_b=false, epilogue_hook=None
+        ))]
+        fn $binding<'py>(
+            py: Python<'py>, name: &str, num_experts: u32, total_tokens: u64, k: u64, n: u64,
+            dtype: &str, target: &str, tile_m: u32, tile_n: u32, tile_k: u32,
+            out_dtype: Option<&str>, transpose_b: bool, epilogue_hook: Option<String>,
+        ) -> PyResult<Bound<'py, PyDict>> {
+            let io_dt = parse_dtype(dtype)?;
+            let out_dt = match out_dtype {
+                Some(s) => parse_dtype(s)?,
+                None if $is_tgmm => ScalarDType::F32,
+                None => io_dt,
+            };
+            let mut cfg = rime_schedule::batched_graph::RaggedGroupedGemmConfig {
+                num_experts,
+                total_tokens,
+                k,
+                n,
+                tile_m,
+                tile_n,
+                tile_k,
+                io_dtype: io_dt,
+                out_dtype: out_dt,
+                is_tgmm: $is_tgmm,
+                transpose_b,
+                epilogue_hook,
+                hook_sides: Vec::new(),
+            };
+            if cfg.tile_m == 0 || cfg.tile_n == 0 || cfg.tile_k == 0 {
+                let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+                let (tm, tn, tk) = rime_mosaic_tpu::plan_tpu_ragged_grouped_gemm_tiles(&cfg, sm)
+                    .map_err(val_err)?;
+                cfg.tile_m = tm;
+                cfg.tile_n = tn;
+                cfg.tile_k = tk;
+            }
+            let prog = rime_schedule::batched_graph::build_tiled_ragged_grouped_gemm_program(name, cfg, 1)
+                .map_err(|e| val_err(e.to_string()))?;
+            lower_tpu_program_dict(py, &prog, target)
+        }
+    };
+}
+
+tpu_ragged_moe_binding!(schedule_lower_tpu_ragged_gmm, false);
+tpu_ragged_moe_binding!(schedule_lower_tpu_ragged_tgmm, true);
+
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
 #[pyo3(signature = (name, experts, m, n, k, tile_m, tile_n, tile_k, dtype, target, swizzle_group_x=0, transpose_b=false))]
@@ -1472,7 +1703,11 @@ pub fn register_schedule(m: &Bound<'_, PyModule>) -> PyResult<()> {
         schedule_lower_tpu_row_norm_bwd,
         schedule_lower_tpu_chunk_recurrence_fwd,
         schedule_lower_tpu_chunk_recurrence_bwd,
+        schedule_lower_tpu_chunk_gdn_fwd,
+        schedule_lower_tpu_chunk_gdn_bwd,
         schedule_lower_tpu_grouped_gemm,
+        schedule_lower_tpu_ragged_gmm,
+        schedule_lower_tpu_ragged_tgmm,
     );
     Ok(())
 }
