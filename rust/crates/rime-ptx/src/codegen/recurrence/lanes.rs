@@ -254,7 +254,7 @@ pub(super) fn emit_warp_lookup_64_f32(
     body.push(format!("@%p_in mov.f32 {dst_reg}, %f_tmp;"));
 }
 
-/// Direction of a 64-element zero-subtraction scan across warps 0 and 1 (`emit_scan_64_f32`).
+/// Direction of a 64-element zero-subtraction scan within warp 0 (`emit_warp_scan_64_f32`).
 #[derive(Clone, Copy)]
 pub(super) enum ScanDir {
     ForwardIncl,
@@ -263,44 +263,79 @@ pub(super) enum ScanDir {
     ReverseExcl,
 }
 
-/// Zero-subtraction 64-element FP32 scan across threads `0..63` (warps 0 & 1 of a 128-thread CTA).
-///
-/// Reads `src_base[src_off + 4 * tid]` for `tid < 64`, places the scanned value in `dst_reg` on
-/// threads `0..63` (`0.0` on `64..127`), and uses 4 bytes at `(carry_base, carry_off)` across one
-/// CTA `bar.sync 0`. All 128 threads must enter uniformly.
-pub(super) fn emit_scan_64_f32(
+/// Loads 64 FP32 step exponents at `g_addr + g_off` into `(lo_reg, hi_reg)` across warp 0
+/// (`%r_lane = 0..31` owns rows `lane` and `lane + 32`), optionally zeroing mid-chunk document-start
+/// steps in registers and SMEM in place with ZERO CTA barriers.
+pub(super) fn emit_warp_load_steps_64_f32(
+    body: &mut Vec<String>,
+    (g_addr, g_off): (&str, u32),
+    zero_resets: bool,
+    lo_reg: &str,
+    hi_reg: &str,
+) {
+    body.push("shl.b32 %r_soff, %r_lane, 2;".into());
+    body.push(format!("add.u32 %r_saddr, {g_addr}, %r_soff;"));
+    if g_off > 0 {
+        body.push(format!("add.u32 %r_saddr, %r_saddr, {g_off};"));
+    }
+    body.push(format!("ld.shared.f32 {lo_reg}, [%r_saddr];"));
+    body.push(format!("ld.shared.f32 {hi_reg}, [%r_saddr + 128];"));
+    if zero_resets {
+        body.push("shr.u64 %rd_sd0, %rd_cstarts, %r_lane;".into());
+        body.push("and.b64 %rd_sd0, %rd_sd0, 1;".into());
+        body.push("setp.ne.u64 %p_doc, %rd_sd0, 0;".into());
+        body.push(format!("@%p_doc mov.f32 {lo_reg}, 0f00000000;"));
+        body.push(format!("@%p_doc st.shared.f32 [%r_saddr], {lo_reg};"));
+        body.push("shr.u64 %rd_sd0, %rd_cstarts, 32;".into());
+        body.push("shr.u64 %rd_sd0, %rd_sd0, %r_lane;".into());
+        body.push("and.b64 %rd_sd0, %rd_sd0, 1;".into());
+        body.push("setp.ne.u64 %p_doc, %rd_sd0, 0;".into());
+        body.push(format!("@%p_doc mov.f32 {hi_reg}, 0f00000000;"));
+        body.push(format!("@%p_doc st.shared.f32 [%r_saddr + 128], {hi_reg};"));
+    }
+}
+
+/// Single-warp (`warp == 0`, threads `0..31`) zero-subtraction 64-element FP32 scan over
+/// `(lo_reg = [0..31], hi_reg = [32..63])` with ZERO CTA barriers.
+pub(super) fn emit_warp_scan_64_f32(
     body: &mut Vec<String>,
     dir: ScanDir,
-    (src_base, src_off): (&str, u32),
-    (carry_base, carry_off): (&str, u32),
-    dst_reg: &str,
+    lo_reg: &str,
+    hi_reg: &str,
+    carry_reg: &str,
 ) {
-    let reverse = matches!(dir, ScanDir::ReverseIncl | ScanDir::ReverseExcl);
-    let carry = if carry_off == 0 { format!("[{carry_base}]") } else { format!("[{carry_base} + {carry_off}]") };
-    body.push("setp.lt.u32 %p_in, %r_tid, 64;".into());
-    body.push(format!("mov.f32 {dst_reg}, 0f00000000;"));
-    body.push("shl.b32 %r_soff, %r_tid, 2;".into());
-    body.push(format!("add.u32 %r_saddr, {src_base}, %r_soff;"));
-    let src = if src_off == 0 { "[%r_saddr]".to_string() } else { format!("[%r_saddr + {src_off}]") };
-    body.push(format!("@%p_in ld.shared.f32 {dst_reg}, {src};"));
-    if reverse {
-        emit_warp_scan_down_f32(body, dst_reg, "%f_tmp", "%r_lane", 32);
-    } else {
-        emit_warp_scan_up_f32(body, dst_reg, "%f_tmp", "%r_lane", 16);
-    }
-    let writer_tid = if reverse { 32 } else { 31 };
-    body.push(format!("setp.eq.u32 %p_in, %r_tid, {writer_tid};"));
-    body.push(format!("@%p_in st.shared.f32 {carry}, {dst_reg};"));
     match dir {
-        ScanDir::ForwardExcl => emit_warp_shift_up1_f32(body, dst_reg, dst_reg, "%r_lane"),
-        ScanDir::ReverseExcl => emit_warp_shift_down1_f32(body, dst_reg, dst_reg, "%r_lane", 32),
-        ScanDir::ForwardIncl | ScanDir::ReverseIncl => {}
+        ScanDir::ForwardIncl | ScanDir::ForwardExcl => {
+            emit_warp_scan_up_f32(body, lo_reg, "%f_tmp", "%r_lane", 16);
+            emit_warp_scan_up_f32(body, hi_reg, "%f_tmp", "%r_lane", 16);
+            body.push(format!("mov.b32 %b_shfl_in, {lo_reg};"));
+            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff;".into());
+            body.push(format!("mov.b32 {carry_reg}, %b_shfl_out;"));
+            if matches!(dir, ScanDir::ForwardExcl) {
+                emit_warp_shift_up1_f32(body, lo_reg, lo_reg, "%r_lane");
+                emit_warp_shift_up1_f32(body, hi_reg, hi_reg, "%r_lane");
+            }
+            body.push(format!("add.f32 {hi_reg}, {hi_reg}, {carry_reg};"));
+        }
+        ScanDir::ReverseIncl | ScanDir::ReverseExcl => {
+            debug_assert_ne!(
+                carry_reg, "%f_tmp",
+                "carry_reg must be distinct from %f_tmp so reverse lower-half scan cannot clobber the cross-half carry"
+            );
+            emit_warp_scan_down_f32(body, hi_reg, "%f_tmp", "%r_lane", 32);
+            body.push(format!("mov.b32 %b_shfl_in, {hi_reg};"));
+            body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
+            body.push(format!("mov.b32 {carry_reg}, %b_shfl_out;"));
+            if matches!(dir, ScanDir::ReverseExcl) {
+                emit_warp_shift_down1_f32(body, hi_reg, hi_reg, "%r_lane", 32);
+            }
+            emit_warp_scan_down_f32(body, lo_reg, "%f_tmp", "%r_lane", 32);
+            if matches!(dir, ScanDir::ReverseExcl) {
+                emit_warp_shift_down1_f32(body, lo_reg, lo_reg, "%r_lane", 32);
+            }
+            body.push(format!("add.f32 {lo_reg}, {lo_reg}, {carry_reg};"));
+        }
     }
-    body.push("bar.sync 0;".into());
-    let receiver_warp = if reverse { 0 } else { 1 };
-    body.push(format!("setp.eq.u32 %p_in, %r_warp, {receiver_warp};"));
-    body.push(format!("@%p_in ld.shared.f32 %f_tmp, {carry};"));
-    body.push(format!("@%p_in add.f32 {dst_reg}, {dst_reg}, %f_tmp;"));
 }
 
 /// A normalized head's inverse length, into `dst`. The accurate form rounds the root and division separately.

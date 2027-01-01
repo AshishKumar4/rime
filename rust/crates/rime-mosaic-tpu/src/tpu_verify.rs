@@ -280,6 +280,8 @@ pub fn verify_tiled_tpu_program(
         if let Some(op) = match att {
             TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
+            TileOpAttachment::RingCycle { .. } => Some("TileOpAttachment::RingCycle"),
+            TileOpAttachment::TmaTransfer { .. } => Some("TileOpAttachment::TmaTransfer"),
             _ => None,
         } {
             return Err(TpuVerifyError::UnsupportedOp { op });
