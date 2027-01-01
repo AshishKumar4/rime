@@ -70,15 +70,17 @@ pub(crate) struct TiledAttentionHandles {
     pub(crate) k_dq_region: Option<SmemRegion>,
     pub(crate) v_region: Option<SmemRegion>,
     pub(crate) q_region: Option<SmemRegion>,
-    pub(crate) do_region: Option<SmemRegion>,
     pub(crate) q_col_region: Option<SmemRegion>,
     pub(crate) p_region: Option<SmemRegion>,
     pub(crate) ds_region: Option<SmemRegion>,
     pub(crate) ds_dq_region: Option<SmemRegion>,
     pub(crate) dq_region: Option<SmemRegion>,
-    pub(crate) dq_p1_region: Option<SmemRegion>,
     pub(crate) o_overlay_region: Option<SmemRegion>,
 }
+
+/// Optional `(q, k, v, do, dq)` view IDs used to derive [`TmaAttentionBoxes`] directly from a
+/// `TiledProgram`.
+pub(crate) type TmaViewRefs = [Option<BufferId>; 5];
 
 /// Real executable `TiledProgram` lowered directly by `cute::schedule::lower_tiled_schedule`
 /// (zero shadow verifier, zero parallel family emitter).
@@ -90,8 +92,6 @@ pub(crate) struct PlannedTiledSchedule {
     pub(crate) minnctapersm: Option<u32>,
     pub(crate) tma_boxes: TmaAttentionBoxes,
     pub(crate) smem_bytes: u32,
-    pub(crate) tmem_columns: u32,
-    pub(crate) threads_per_block: u32,
 }
 
 /// Schedule family lowered by [`lower_tiled_attention_kernel`] (being retired step-by-step onto
@@ -533,12 +533,6 @@ impl TiledScheduleBuilder {
         self.atts.insert(idx, TileOpAttachment::TmaBulkWait { read_remaining });
     }
 
-    pub(crate) fn tmem_copy(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId, dst_slice: TmemSlicePlacement) {
-        let idx = self.ops.len();
-        self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role, multicast_mask: 0 });
-        self.atts.insert(idx, TileOpAttachment::TmemSliceSpec { src: None, dst: Some(dst_slice), product_flags: None });
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn tmem_product(
         &mut self,
@@ -609,14 +603,12 @@ impl TiledScheduleBuilder {
         self,
         slab_name: &str,
         target_sm: TargetSm,
-        tmem_columns: u32,
         minnctapersm: Option<u32>,
         aux_smem_view: Option<BufferId>,
         view_bindings: BTreeMap<BufferId, BoundGmemView>,
-        tma_views: (Option<BufferId>, Option<BufferId>, Option<BufferId>, Option<BufferId>, Option<BufferId>),
+        tma_views: TmaViewRefs,
         members: Vec<SmemSlabMember>,
     ) -> PlannedTiledSchedule {
-        let threads_per_block = self.block[0];
         let program = TiledProgram {
             schedule: KernelSchedule {
                 name: self.name,
@@ -650,11 +642,11 @@ impl TiledScheduleBuilder {
             u32::try_from(*v.shape.first()?).ok()
         };
         let tma_boxes = TmaAttentionBoxes {
-            q_rows: view_rows(tma_views.0),
-            k_rows: view_rows(tma_views.1),
-            v_rows: view_rows(tma_views.2),
-            do_rows: view_rows(tma_views.3),
-            dq_rows: view_rows(tma_views.4),
+            q_rows: view_rows(tma_views[0]),
+            k_rows: view_rows(tma_views[1]),
+            v_rows: view_rows(tma_views[2]),
+            do_rows: view_rows(tma_views[3]),
+            dq_rows: view_rows(tma_views[4]),
         };
         PlannedTiledSchedule {
             program,
@@ -663,8 +655,6 @@ impl TiledScheduleBuilder {
             minnctapersm,
             tma_boxes,
             smem_bytes,
-            tmem_columns,
-            threads_per_block,
         }
     }
 
@@ -823,25 +813,6 @@ pub(crate) fn emit_mbar_arrive_cluster_restricted(body: &mut Vec<String>, bar_re
     ]);
 }
 
-/// Returns `(k_major_desc_hi, mn_major_desc_hi)` formatted hex descriptor templates for BF16 `B128`
-/// `tcgen05.mma` operands with MN-major `K`-extent `mn_k`.
-pub(crate) fn tcgen05_b128_desc_pair(mn_k: u32) -> (String, String) {
-    let (km_lbo, km_sbo) = crate::codegen::ir::swizzle_lbo_sbo(SwizzleMode::B128);
-    let (mn_lbo, mn_sbo) = crate::codegen::ir::swizzle_mn_major_lbo_sbo(SwizzleMode::B128, mn_k);
-    (
-        format!("{:#018x}", crate::codegen::ir::encode_tcgen05_smem_desc(0, km_lbo, km_sbo, 0, SwizzleMode::B128)),
-        format!("{:#018x}", crate::codegen::ir::encode_tcgen05_smem_desc(0, mn_lbo, mn_sbo, 0, SwizzleMode::B128)),
-    )
-}
-
-/// Builds a 1-CTA BF16 `128 × n_cols × 16` `tcgen05` `(TiledMma, idesc)` pair.
-pub(crate) fn tcgen05_bf16_1cta_spec(n_cols: u32, a_mn: bool, b_mn: bool) -> (cute::TiledMma, u32) {
-    let atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, n_cols, 16, false);
-    let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid 1-CTA tcgen05 TiledMma");
-    let idesc = cute::tcgen05_idesc(atom, MmaDType::Bf16, a_mn, b_mn, None);
-    (tiled, idesc)
-}
-
 /// Emits 8× B128-swizzled `v4.{f32,b32}` loads or stores for one 128-byte SMEM row (`32` 32-bit regs).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_b128_smem_v4_row_io(
@@ -930,92 +901,6 @@ pub(crate) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u3
             format!("mul.rn.f32x2 %rd_v0, %rd_v0, {scale2_reg};"),
             format!("mov.b64 {{{bank}{c}, {bank}{}}}, %rd_v0;", c + 1),
         ]);
-    }
-}
-
-/// Emits one SS (`SMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tcgen05_ss_kloop(
-    body: &mut Vec<String>,
-    tiled: cute::TiledMma,
-    kind: cute::Tcgen05Kind,
-    idesc: u32,
-    (a_reg, a_desc_hi, a_offs): (&str, &str, &[u32]),
-    (b_reg, b_desc_hi, b_offs): (&str, &str, &[u32]),
-    dst_tmem: &str,
-    acc0: &str,
-    commit_bar_off: Option<u32>,
-) {
-    debug_assert_eq!(a_offs.len(), b_offs.len());
-    body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
-    let (mut prev_a, mut prev_b) = (None, None);
-    for (s, (&a_off, &b_off)) in a_offs.iter().zip(b_offs).enumerate() {
-        let acc = if s == 0 { acc0 } else { "%p_acc_one" };
-        attn::emit_smem_desc_step(body, ("%rd_desc_a", a_desc_hi), (a_reg, a_off, prev_a), ("%r_step_a", "%rd_tmp"));
-        attn::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_a = Some(a_off);
-        prev_b = Some(b_off);
-        cute::emit_tcgen05_mma(
-            body,
-            tiled,
-            cute::Tcgen05Operands {
-                pred: None,
-                d_tmem: dst_tmem,
-                a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
-                b_desc: "%rd_desc_b",
-                idesc_reg: "%r_idesc",
-                acc_pred: acc,
-                scale_tmem: None,
-                kind,
-                collector: None,
-            },
-        );
-    }
-    if let Some(bar_off) = commit_bar_off {
-        let cta_group = match tiled.atom.kind {
-            rime_cute::MmaAtomKind::Tcgen05 { cta_group, .. } => cta_group,
-            _ => 1,
-        };
-        body.push(format!("add.u32 %r_bar, %r_smem32, {bar_off};"));
-        cute::emit_tcgen05_commit(body, cta_group, None, "%r_bar", None);
-    }
-}
-
-/// Emits one TS (`TMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tcgen05_ts_kloop(
-    body: &mut Vec<String>,
-    tiled: cute::TiledMma,
-    kind: cute::Tcgen05Kind,
-    idesc: u32,
-    (a_tmem_base, a_cols): (&str, &[u32]),
-    (b_reg, b_desc_hi, b_offs): (&str, &str, &[u32]),
-    dst_tmem: &str,
-    acc0: &str,
-) {
-    debug_assert_eq!(a_cols.len(), b_offs.len());
-    body.push(format!("mov.u32 %r_idesc, {idesc:#010x};"));
-    let mut prev_b = None;
-    for (s, (&col, &b_off)) in a_cols.iter().zip(b_offs).enumerate() {
-        let acc = if s == 0 { acc0 } else { "%p_acc_one" };
-        body.push(format!("add.u32 %r_mma_a, {a_tmem_base}, {col};"));
-        attn::emit_smem_desc_step(body, ("%rd_desc_b", b_desc_hi), (b_reg, b_off, prev_b), ("%r_step_b", "%rd_tmp"));
-        prev_b = Some(b_off);
-        cute::emit_tcgen05_mma(
-            body,
-            tiled,
-            cute::Tcgen05Operands {
-                pred: None,
-                d_tmem: dst_tmem,
-                a: cute::Tcgen05A::TmemAddr("%r_mma_a"),
-                b_desc: "%rd_desc_b",
-                idesc_reg: "%r_idesc",
-                acc_pred: acc,
-                scale_tmem: None,
-                kind,
-                collector: None,
-            },
-        );
     }
 }
 

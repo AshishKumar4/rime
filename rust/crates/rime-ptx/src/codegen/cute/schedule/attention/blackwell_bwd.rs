@@ -25,7 +25,6 @@ use crate::codegen::prefetch::insert_tmem_free;
 use crate::codegen::tma::{
     TmaCopy, emit_elected_tma_issue, emit_tma_expect_tx, emit_tma_tile_atoms_copy,
     emit_tma_tile_atoms_offset, emit_tma_tile_atoms_rolled, tma_atom_loop_registers,
-    tma_atom_subtile_offset,
 };
 
 

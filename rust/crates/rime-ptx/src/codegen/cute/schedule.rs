@@ -18,7 +18,7 @@ mod product;
 pub(crate) mod rows;
 mod tma_ring;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
@@ -160,22 +160,22 @@ pub(crate) struct BoundGmemView {
 /// Pre-derived external launch interface passed to [`lower_tiled_schedule`] via
 /// [`NvidiaLowerTarget`]. Strictly declarative ABI metadata: zero schedules, family dispatchers,
 /// PTX callbacks, or register assignments.
-pub(crate) struct PtxLaunchInterface<'a> {
-    pub(crate) params: Vec<PtxParam>,
-    pub(crate) formal_abi: FormalKernelAbi,
-    pub(crate) samples: crate::codegen::inst::AuditSamples,
-    pub(crate) view_bindings: BTreeMap<BufferId, BoundGmemView>,
-    pub(crate) attention: Option<&'a crate::codegen::attention::AttentionCodegenSpec>,
-    pub(crate) smem_symbol: Option<&'static str>,
-    pub(crate) minnctapersm: Option<u32>,
-    pub(crate) aux_smem_view: Option<BufferId>,
+pub(in crate::codegen) struct PtxLaunchInterface<'a> {
+    pub(in crate::codegen) params: Vec<PtxParam>,
+    pub(in crate::codegen) formal_abi: FormalKernelAbi,
+    pub(in crate::codegen) samples: crate::codegen::inst::AuditSamples,
+    pub(in crate::codegen) view_bindings: BTreeMap<BufferId, BoundGmemView>,
+    pub(in crate::codegen) attention: Option<&'a crate::codegen::attention::AttentionCodegenSpec>,
+    pub(in crate::codegen) smem_symbol: Option<&'static str>,
+    pub(in crate::codegen) minnctapersm: Option<u32>,
+    pub(in crate::codegen) aux_smem_view: Option<BufferId>,
 }
 
 /// Target argument for [`lower_tiled_schedule`], optionally carrying an externally-owned
 /// [`PtxLaunchInterface`]. `From<TargetSm>` preserves all existing callers unchanged.
 pub struct NvidiaLowerTarget<'a> {
     pub sm: TargetSm,
-    pub(crate) interface: Option<PtxLaunchInterface<'a>>,
+    pub(in crate::codegen) interface: Option<PtxLaunchInterface<'a>>,
 }
 
 impl From<TargetSm> for NvidiaLowerTarget<'_> {
@@ -1483,7 +1483,7 @@ pub(crate) fn plan_tiled_schedule_smem(
 /// Verifies `program` (`KernelSchedule` + `GridRemap` + `ViewTileMap`s + `TileOpAttachment`s)
 /// against `target`'s `TargetCapabilities`, shared `ScheduleAccessPlan`, and
 /// `validate_tiled_program`, derives `FormalKernelAbi` (or validates a bound `PtxLaunchInterface`)
-/// + 128B-aligned `SmemStorage`, emits certified multi-CTA PTX via `codegen::cute::{sync, copy}`
+/// and 128B-aligned `SmemStorage`, emits certified multi-CTA PTX via `codegen::cute::{sync, copy}`
 /// and `codegen::hooks`, and validates via `audit_kernel_ir`, `abi.validate_self()`, and
 /// `verify_ptx_header_matches_abi()`.
 pub fn lower_tiled_schedule<'a>(
@@ -2704,11 +2704,10 @@ fn lower_tiled_schedule_impl(
                     }
                     ScheduleOp::BarrierArrive { barrier, .. }
                         if matches!(prog.op_attachments.get(&j), Some(TileOpAttachment::TcgenCommit { .. }))
-                            && tma_ring::ring_for_barrier(schedule, barrier).is_none() =>
+                            && tma_ring::ring_for_barrier(schedule, barrier).is_none()
+                            && !tc_non_ring.contains(&barrier) =>
                     {
-                        if !tc_non_ring.contains(&barrier) {
-                            tc_non_ring.push(barrier);
-                        }
+                        tc_non_ring.push(barrier);
                     }
                     _ => {}
                 }
@@ -2758,7 +2757,8 @@ fn lower_tiled_schedule_impl(
     // Hoist `TileOpAttachment::LoopReuseWait { loop_depth, before_view }` waits to immediately
     // precede the enclosing role's first op inside that loop writing `before_view`, guarded by
     // `ord >= 1` (`%rd_lp{loop_depth} > 0`) so iteration 0 never stalls on a prior lap.
-    let mut reuse_waits_before: BTreeMap<(usize, usize), Vec<(u32, Scope, u8)>> = BTreeMap::new();
+    type ReuseWaitEntry = (u32, Scope, u8);
+    let mut reuse_waits_before: BTreeMap<(usize, usize), Vec<ReuseWaitEntry>> = BTreeMap::new();
     let mut skipped_reuse_waits: BTreeSet<usize> = BTreeSet::new();
     for (s_idx, (_, seg_ops)) in emit_segments.iter().enumerate() {
         let mut lstack_r: Vec<(usize, Vec<usize>)> = Vec::new();
@@ -2942,7 +2942,7 @@ fn lower_tiled_schedule_impl(
     let mut pending_unringed_cp: BTreeMap<u32, Vec<(BufferId, usize)>> = BTreeMap::new();
     let mut pending_tcgen_waits: Vec<PendingTcgen> = Vec::new();
     let mut async_tcgen_empty_bar: Option<(usize, u8)> = None;
-    let mut pending_wgmma_wait: Option<PendingWgmma> = None;
+    let mut pending_wgmma_fifo: VecDeque<PendingWgmma> = VecDeque::new();
 
     for (seg_idx, (seg_role, op_indices)) in emit_segments.into_iter().enumerate() {
         let in_disjoint_role = seg_role.is_some();
@@ -2997,7 +2997,7 @@ fn lower_tiled_schedule_impl(
             pending_unringed_cp.clear();
             pending_tcgen_waits.clear();
             async_tcgen_empty_bar = None;
-            pending_wgmma_wait = None;
+            pending_wgmma_fifo.clear();
             if let Some(aspec) = attn_spec {
                 let role_runs_dq_bwd = op_indices.iter().any(|&oi| {
                     matches!(
@@ -3178,14 +3178,29 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("{p_skip}:"));
                 }
             }
-            if let Some(ref p) = pending_wgmma_wait
-                && conflicts_pending(
-                    &p.input_views, &p.ring_slots, p.acc_view, None, None,
-                    op_idx, op, prog.op_attachments.get(&op_idx), &hazards,
-                )
-            {
-                pending_wgmma_wait = None;
-                product::emit_wgmma_wait_flush(&mut body, 0)?;
+            if !pending_wgmma_fifo.is_empty() {
+                let conflict_idx = pending_wgmma_fifo.iter().rposition(|p| match op {
+                    ScheduleOp::Product { lhs, rhs, acc, .. }
+                        if products.by_op.get(&op_idx).is_some_and(|np| {
+                            matches!(np.atom.kind, rime_cute::MmaAtomKind::Wgmma)
+                                && np.acc_reg_bank.is_some()
+                        }) =>
+                    {
+                        *lhs == p.acc_view
+                            || *rhs == p.acc_view
+                            || *acc == p.acc_view
+                            || p.input_views.contains(acc)
+                    }
+                    _ => conflicts_pending(
+                        &p.input_views, &p.ring_slots, p.acc_view, None, None,
+                        op_idx, op, prog.op_attachments.get(&op_idx), &hazards,
+                    ),
+                });
+                if let Some(k) = conflict_idx {
+                    let remaining = (pending_wgmma_fifo.len() - 1 - k) as u32;
+                    product::emit_wgmma_wait_flush(&mut body, remaining)?;
+                    pending_wgmma_fifo.drain(..=k);
+                }
             }
             // Coalesce consecutive independent unringed `Gmem -> Smem` `cp.async` ops into one
             // overlapped batch, flushing before any consumer/overwrite (including physical SMEM
@@ -4823,9 +4838,9 @@ fn lower_tiled_schedule_impl(
                                 acc_tmem: access_plan.tmem_bindings.get(&op_idx).copied(),
                             });
                         } else if matches!(product.atom.kind, rime_cute::MmaAtomKind::Wgmma)
-                            && in_fused_loop
+                            && (in_fused_loop || product.acc_reg_bank.is_some())
                         {
-                            pending_wgmma_wait = Some(PendingWgmma {
+                            pending_wgmma_fifo.push_back(PendingWgmma {
                                 input_views,
                                 ring_slots,
                                 acc_view: *acc,
@@ -6730,7 +6745,8 @@ fn lower_tiled_schedule_impl(
                                 true,
                             )?;
                         }
-                        if pending_wgmma_wait.take().is_some() {
+                        if !pending_wgmma_fifo.is_empty() {
+                            pending_wgmma_fifo.clear();
                             product::emit_wgmma_wait_flush(&mut body, 0)?;
                         }
                         let dst_id = fl.drain_dst_view;
@@ -6815,7 +6831,8 @@ fn lower_tiled_schedule_impl(
                 body.push(format!("{p_skip}:"));
             }
         }
-        if pending_wgmma_wait.take().is_some() {
+        if !pending_wgmma_fifo.is_empty() {
+            pending_wgmma_fifo.clear();
             product::emit_wgmma_wait_flush(&mut body, 0)?;
         }
         for (cp_role, _) in std::mem::take(&mut pending_unringed_cp) {

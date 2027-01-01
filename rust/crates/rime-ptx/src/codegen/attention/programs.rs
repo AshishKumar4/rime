@@ -106,7 +106,7 @@ pub(super) fn plan_tiled_attention_program(
     }
 }
 
-/// 1. Blackwell 1-CTA 4-WG (`512t`, `144/144/144/80`) cuDNN-matched `128Q × 128K` backward
+/// Blackwell 1-CTA 4-WG (`512t`, `144/144/144/80`) cuDNN-matched `128Q × 128K` backward
 /// (`D ∈ {64, 128}`), lowered directly through `cute::schedule::lower_tiled_schedule`.
 pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> PlannedTiledSchedule {
     let head_cols = spec.head_cols();
@@ -391,11 +391,10 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     b.finish_tiled_schedule(
         "bwd_128x128_layout",
         spec.target_sm,
-        512,
         Some(1),
         Some(aux_s),
         view_bindings,
-        (Some(q_s), Some(k_s), Some(v_s), Some(do_s), Some(dq_p0_s)),
+        [Some(q_s), Some(k_s), Some(v_s), Some(do_s), Some(dq_p0_s)],
         vec![
             SmemSlabMember { region: SmemRegion::Ring(r_k_held), byte_offset: 0, extent: tile_bytes },
             SmemSlabMember { region: SmemRegion::Ring(r_v_held), byte_offset: tile_bytes, extent: tile_bytes },
@@ -408,7 +407,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     )
 }
 
-/// 2. Blackwell 1-CTA 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) warp-specialized `BackwardDq`
+/// Blackwell 1-CTA 2-WG (`256t`, `dO`-in-TMEM `3K+2V`) warp-specialized `BackwardDq`
 /// (`D ∈ {64, 128, 256}`), lowered directly through `cute::schedule::lower_tiled_schedule`.
 pub(crate) fn build_blackwell_ws_dq_tiled(
     spec: &AttentionCodegenSpec,
@@ -582,11 +581,10 @@ pub(crate) fn build_blackwell_ws_dq_tiled(
     b.finish_tiled_schedule(
         "bwd_ws_dq_overlay",
         spec.target_sm,
-        tmem_columns,
         minnctapersm,
         Some(aux_s),
         view_bindings,
-        (Some(q_s), Some(k_s), Some(v_s), Some(do_s), None),
+        [Some(q_s), Some(k_s), Some(v_s), Some(do_s), None],
         vec![
             SmemSlabMember { region: SmemRegion::Ring(r_q_held), byte_offset: 0, extent: q_bytes },
             SmemSlabMember { region: SmemRegion::Ring(r_do_held), byte_offset: overlay_off, extent: q_bytes },

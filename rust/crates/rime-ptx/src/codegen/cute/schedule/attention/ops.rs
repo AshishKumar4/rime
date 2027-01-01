@@ -638,7 +638,7 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_copy(
                 format!("add.u32 %r_do_addr, %r_do_addr, {src_off};"),
                 "and.b32 %r_swz, %r_local_q, 7;".into(),
                 "shl.b32 %r_swz, %r_swz, 4;".into(),
-                format!("add.u32 %r_tmem_do_row, %r_tmem_row, %r_tmem;"),
+                "add.u32 %r_tmem_do_row, %r_tmem_row, %r_tmem;".into(),
                 format!("add.u32 %r_tmem_do_row, %r_tmem_do_row, {dst_col};"),
             ]);
             for atom in 0..(head_cols / 64) {
@@ -952,9 +952,9 @@ pub(in crate::codegen::cute::schedule) fn emit_attention_reduce_bwd(
             let dq_unmasked = fast_vis && !skip_bits;
 
             body.extend([
-                format!("add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem;"),
+                "add.u32 %r_tmem_s_row, %r_tmem_row, %r_tmem;".into(),
                 format!("add.u32 %r_tmem_s_row, %r_tmem_s_row, {s_col};"),
-                format!("add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem;"),
+                "add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem;".into(),
                 format!("add.u32 %r_tmem_dp_row, %r_tmem_dp_row, {dp_col};"),
             ]);
             surface::emit_span_bits(body, spec, "0", "%r_kv_base", None);
