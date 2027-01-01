@@ -13019,7 +13019,7 @@ mod tests {
                     ViewTileMap { view_id: 1, global_shape: vec![pk, pn * 2], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: pn / 2 }] },
                     ViewTileMap { view_id: 2, global_shape: vec![pm * 4, pn], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
                 ],
-                op_attachments: BTreeMap::new(),
+                op_attachments: BTreeMap::from([(2, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))]),
                 physical_layout: None,
                 dynamic_work: Some(DynamicWorkBound {
                     count_offset: 20,

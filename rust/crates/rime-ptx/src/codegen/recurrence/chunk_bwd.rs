@@ -2868,6 +2868,7 @@ pub(super) fn derive_dq_dh_layout(
         && !is_tf32
         && !g_in_header
         && !has_delayed_layout
+        && !spec.is_some_and(|s| s.key_tape || s.query_tape || s.score_tape)
         && plan.stages == 2
         && spec.is_none_or(|s| s.requested_chunks == 0)
     {
