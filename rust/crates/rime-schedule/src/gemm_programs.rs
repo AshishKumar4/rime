@@ -1051,8 +1051,8 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     let barriers = vec![
         BarrierSpec { id: 0, scope, expected_arrivals: 1, track_tx_bytes: true },
         BarrierSpec { id: 1, scope, expected_arrivals: 1, track_tx_bytes: false },
-        BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 128, track_tx_bytes: false },
-        BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 128, track_tx_bytes: false },
+        BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+        BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 4, scope, expected_arrivals: 1, track_tx_bytes: true },
         BarrierSpec { id: 5, scope, expected_arrivals: 1, track_tx_bytes: false },
     ];
