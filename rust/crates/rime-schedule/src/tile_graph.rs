@@ -2619,10 +2619,19 @@ pub fn validate_tiled_program_with_access_plan(
             _ => {}
         }
         let is_pred = mask_depth > 0
-            || matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::PredicatedOob));
-        let mut mark = |vid: BufferId| {
+            || matches!(
+                prog.op_attachments.get(&op_idx),
+                Some(TileOpAttachment::PredicatedOob | TileOpAttachment::TmaTransfer { .. })
+            );
+        let mut mark = |vid: BufferId, is_write: bool| {
+            let allow_pred = is_pred
+                && (!is_write
+                    || !matches!(
+                        prog.op_attachments.get(&op_idx),
+                        Some(TileOpAttachment::TmaTransfer { .. })
+                    ));
             if sched.views.iter().any(|v| v.id == vid && v.space == MemorySpace::Gmem) {
-                if is_pred {
+                if allow_pred {
                     predicated_oob_views.insert(vid);
                 } else {
                     unpredicated_gmem_views.insert(vid);
@@ -2631,29 +2640,29 @@ pub fn validate_tiled_program_with_access_plan(
         };
         match op {
             ScheduleOp::AsyncCopy { src, dst, .. } => {
-                mark(*src);
-                mark(*dst);
+                mark(*src, false);
+                mark(*dst, true);
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 for &i in inputs {
-                    mark(i);
+                    mark(i, false);
                 }
-                mark(*output);
+                mark(*output, true);
             }
-            ScheduleOp::GenericStore { dst, .. } => mark(*dst),
+            ScheduleOp::GenericStore { dst, .. } => mark(*dst, true),
             ScheduleOp::Reduce { src, dst, .. } => {
-                mark(*src);
-                mark(*dst);
+                mark(*src, false);
+                mark(*dst, true);
             }
             ScheduleOp::Product { lhs, rhs, acc, .. } => {
-                mark(*lhs);
-                mark(*rhs);
-                mark(*acc);
+                mark(*lhs, false);
+                mark(*rhs, false);
+                mark(*acc, true);
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {
-                mark(*state);
-                mark(*input);
-                mark(*output);
+                mark(*state, true);
+                mark(*input, false);
+                mark(*output, true);
             }
             _ => {}
         }

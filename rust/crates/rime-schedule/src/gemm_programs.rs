@@ -979,7 +979,6 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
 
     let a_bytes = cfg.dtype.byte_size_of(64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
-    let stage_bytes = a_bytes + b_bytes;
     let c_bytes = ScalarDType::F32.byte_size_of(64 * tn64);
     let scope = if cfg.cluster_x == 2 { Scope::Cluster } else { Scope::Cta };
 
