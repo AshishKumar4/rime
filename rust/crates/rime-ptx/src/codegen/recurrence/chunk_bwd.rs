@@ -5534,16 +5534,25 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         }
     }
 
-    // 1. V-streaming held-sum loop (`v_off = 0, vq, 2*vq, ... < Dv`):
-    //    Holds `dS_raw[C, C]`, `dQ_inter[C, Dk]`, `dK_inter[C, Dk]`, `dW[C, Dk]`, `dG_state[Dk]`!
-    body.push("mov.u32 %r_voff, 0;".into());
-    body.push("L_VLOOP:".into());
-    body.push(format!("setp.ge.u32 %p_done, %r_voff, {dv};"));
-    body.push("@%p_done bra L_VLOOP_END;".into());
-    body.push(format!("mul.wide.u32 %rd_voff_16, %r_voff, {io_eb};"));
-    body.push(format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"));
-    body.push("add.u64 %rd_do_v, %rd_do_c, %rd_voff_16;".into());
-    body.push("add.u64 %rd_vn_v, %rd_vn_c, %rd_voff_16;".into());
+    // A full-width product has no back edge. Drop its loop-carried
+    // pointers before the state and adjoint fragments become live.
+    if !single {
+        body.extend([
+            "mov.u32 %r_voff, 0;".into(),
+            "L_VLOOP:".into(),
+            format!("mul.wide.u32 %rd_voff_16, %r_voff, {io_eb};"),
+            format!("mul.wide.u32 %rd_voff_tape, %r_voff, {tape_bytes};"),
+        ]);
+    } else {
+        body.push("mov.u64 %rd_voff_tape, 0;".into());
+    }
+    for stream in ["do", "vn"].into_iter().chain(req.delta_rule.then_some("dvn")) {
+        body.push(if single {
+            format!("mov.u64 %rd_{stream}_v, %rd_{stream}_c;")
+        } else {
+            format!("add.u64 %rd_{stream}_v, %rd_{stream}_c, %rd_voff_16;")
+        });
+    }
     // H and its adjoint use the same [head, chunk, key, value] index.
     // Only the byte offset, shared by both, spans the key walk.
     if striped {
@@ -5644,9 +5653,6 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             }
         }
     };
-    if req.delta_rule {
-        body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
-    }
     if (prefetch && !hoist_do) || overlay_async {
         // In issue order, stage both independent operands while the state pairs load.
         if req.delta_rule {
@@ -5720,7 +5726,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         body.push("@!%p_first_stripe bra L_DS_HELD;".into());
     }
     // `%r_ds_addr` is disjoint from `V_new`, `dH`, and `%r_dk_addr`, and `dK` runs `bar.sync 0`
-    // before `L_VLOOP_END`, so `dS` needs no trailing barrier unless `dH` overwrites `output` or
+    // after each value block, so `dS` needs no trailing barrier unless `dH` overwrites `output` or
     // `overlay_async` drains `dK` into `%r_dk_addr` without an `in_output` pre-drain barrier.
     let ds_sync_after = (!prefetch && !overlay_async && pairs.shared() < dk)
         || (overlay_async && !in_output);
@@ -5732,9 +5738,13 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     // or `overlay_async`, or `output` (`sa_off`) when staging sequentially.
     let spill = if prefetch || overlay_async { "%r_sb_addr" } else { output };
     product(&mut body, "%r_dk_addr", SmemAccumMode::Add, true, dk, (values, "", spill), true);
-    body.push(format!("add.u32 %r_voff, %r_voff, {vq};"));
-    body.push("bra L_VLOOP;".into());
-    body.push("L_VLOOP_END:".into());
+    if !single {
+        body.extend([
+            format!("add.u32 %r_voff, %r_voff, {vq};"),
+            format!("setp.lt.u32 %p_done, %r_voff, {dv};"),
+            "@%p_done bra L_VLOOP;".into(),
+        ]);
+    }
     if decays {
         // `%r_sb_addr` (`sb_off`) is retired after `L_VLOOP` and spans `>= dk * 4` bytes, keeping
         // any hoisted `V_new` at `%r_sa_addr` intact across stripes.

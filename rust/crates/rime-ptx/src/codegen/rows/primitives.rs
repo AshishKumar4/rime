@@ -1259,11 +1259,7 @@ pub fn plan_row_kernel(
 /// Shared row-kernel exit epilogue (`L_exit:`, optional PDL launch-dependents, `ret;`).
 pub(crate) fn emit_row_exit(body: &mut Vec<String>, uses_pdl: bool) {
     body.push("L_exit:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    crate::codegen::cute::schedule::builder::emit_pdl_barrier_exit(body, uses_pdl, Some("bar.sync 0;"));
 }
 
 /// Certifies an assembled `rows` kernel body using the [`PlannedRowKernel`] built by its

@@ -364,7 +364,7 @@ impl KernelAbiBuilder {
 
 pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(body, uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(body, uses_pdl, Some("bar.sync 0;"));
 }
 
 /// Emits a strided `for (idx = init; idx < limit; idx += step)` loop.

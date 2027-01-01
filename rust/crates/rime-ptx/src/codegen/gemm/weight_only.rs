@@ -2235,7 +2235,7 @@ fn emit_tcgen05_was_a_epilogue_and_tail(
         body, req, plan.active_ctas, 0, plan.threads_per_block, res_ptr, acc_in_ptr,
         hooked.as_ref(), call.scatter,
     );
-    emit_pdl_barrier_exit(body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(body, req.uses_pdl, Some("bar.sync 0;"));
 }
 
 /// Emits the Blackwell (`sm_100a`/`sm_103a`) transposed `W`-as-`A` native block-scaled grouped GEMM

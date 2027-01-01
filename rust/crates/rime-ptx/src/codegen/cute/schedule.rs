@@ -10778,7 +10778,7 @@ fn lower_tiled_schedule_impl(
             {
                 let rctx = role_of(rid);
                 let sync_bar = format!("barrier.sync {}, {};", rctx.idx + 1, rctx.span.threads);
-                builder::emit_pdl_barrier_exit(&mut body, true, &sync_bar);
+                builder::emit_pdl_barrier_exit(&mut body, true, Some(&sync_bar));
             } else {
                 if uses_pdl {
                     body.push("griddepcontrol.launch_dependents;".into());

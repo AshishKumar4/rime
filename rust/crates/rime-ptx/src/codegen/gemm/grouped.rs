@@ -2308,7 +2308,7 @@ fn build_gmm_mma_sync(
     }
 
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -3269,7 +3269,7 @@ fn build_gmm_weight_only(
     emit_gmm_unrouted_tail_fill(
         &mut body, req, plan.active_ctas, 0, threads_per_block, res_ptr, acc_in_ptr, hooked.as_ref(), call.scatter,
     );
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut reg_decls = vec![
         PtxRegDecl::named(
@@ -5678,7 +5678,7 @@ fn build_tgmm_mma_sync(
     body.push("bra L_TILE_LOOP;".into());
 
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let reg_decls = vec![
         PtxRegDecl::named(

@@ -329,9 +329,12 @@ pub(crate) fn emit_mbar_spin_wait(
     body.push(format!("@!%p_wait bra {label};"));
 }
 
-pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, barrier: &str) {
+/// Emits the standard PDL launch-dependents epilogue tail (with optional barrier instruction) before `ret;`.
+pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option<&str>) {
     if uses_pdl {
-        body.push(barrier.into());
+        if let Some(bar) = sync {
+            body.push(bar.into());
+        }
         body.push("griddepcontrol.launch_dependents;".into());
     }
     body.push("ret;".into());

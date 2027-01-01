@@ -4015,7 +4015,7 @@ fn build_stage4_mma_sync(
     }
 
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut reg_decls = vec![
         PtxRegDecl::named(

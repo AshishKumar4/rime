@@ -69,7 +69,7 @@ fn push_persistent_tile_loop(
     let waves = total_units.div_ceil(u64::from(workers));
     let group_x = match grid_remap {
         GridRemap::SwizzleGroup { group_x } | GridRemap::CausalBandPartition { group_x, .. } => {
-            group_x.max(1)
+            group_x
         }
         GridRemap::Identity => 1,
     };
@@ -773,6 +773,9 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
     let gx_units = ceil_u32(m, u64::from(local_rows), 0, "M")?.div_ceil(cluster_m);
     let gy_units = ceil_u32(n, u64::from(cfg.tile_n), 1, "N")?.div_ceil(peers);
     let total_units = u64::from(gx_units) * u64::from(gy_units);
+    if cfg.persistent_workers == Some(0) {
+        return Err(TiledProgramError::InvalidGridRemap("persistent launch has no workers".into()));
+    }
     let pers_workers = cfg.persistent_workers.filter(|&w| u64::from(w) < total_units);
     let k_depth = u32::from(pers_workers.is_some());
     let k_depth_u8 = k_depth as u8;

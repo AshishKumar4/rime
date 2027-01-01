@@ -6731,11 +6731,11 @@ fn build_ws_tcgen05_kernel(
             call.scatter,
         );
     }
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, if use_setmaxnreg { "barrier.sync 0;" } else { "bar.sync 0;" });
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some(if use_setmaxnreg { "barrier.sync 0;" } else { "bar.sync 0;" }));
     if use_setmaxnreg {
         body.push("L_REJOIN_PROD:".into());
         emit_ring_rejoin(&mut body, cta_group == 2, true);
-        emit_pdl_barrier_exit(&mut body, req.uses_pdl, "barrier.sync 0;");
+        emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("barrier.sync 0;"));
     }
 
     let mut reg_decls = vec![
@@ -8395,7 +8395,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
     // ============================================================================================
     emit_ring_rejoin_dealloc(&mut body, cta_group == 2, false, cta_mod, plan.tmem_columns, taddr_off);
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut reg_decls = vec![
         PtxRegDecl::named(

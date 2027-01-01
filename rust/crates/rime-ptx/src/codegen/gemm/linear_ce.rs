@@ -865,7 +865,7 @@ fn build_linear_ce_blackwell(
 
     insert_tmem_free(&mut body, drained, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let mut preds = vec![
         "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
@@ -1431,7 +1431,7 @@ fn build_linear_ce_mma_sync(
     body.push("bra L_MERGE_ROWS;".into());
 
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let reg_decls = with_ring_registers(vec![
         PtxRegDecl::named(
@@ -1812,7 +1812,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     }
 
     body.push("L_EXIT:".into());
-    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, Some("bar.sync 0;"));
 
     let reg_decls = vec![
         PtxRegDecl::named(

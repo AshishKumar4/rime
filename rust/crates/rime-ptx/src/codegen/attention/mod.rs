@@ -9075,16 +9075,7 @@ fn two_row_fwd_regs(p_regs: u32, s_regs: u32, o_regs: u32) -> Vec<PtxRegDecl> {
     ]
 }
 
-/// Emits the standard PDL launch-dependents epilogue tail (with optional barrier instruction) before `ret;`.
-pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool, sync: Option<&str>) {
-    if uses_pdl {
-        if let Some(bar) = sync {
-            body.push(bar.into());
-        }
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
-}
+use crate::codegen::cute::schedule::builder::emit_pdl_barrier_exit as emit_pdl_exit;
 
 /// Single source of truth for whether a Hopper WGMMA forward kernel overlaps `QK_t` with `PV_{t-1}`
 /// (shared between `build_hopper_wgmma_attn_kernel` and `cost.rs`): requires stage headroom (`stages >= 3`
@@ -11100,10 +11091,7 @@ fn build_mma_sync_attn_kernel(
     }
     emit_quad_sum_reduce(&mut body, &["%f_l0", "%f_l1"]);
     emit_two_row_o_epilogue(&mut body, spec, o_n_tiles, "L_MMA");
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-    }
-    emit_pdl_exit(&mut body, spec.uses_pdl, None);
+    emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 0;"));
 
     block_kernel(
         spec.symbol.clone(), attention_params(spec, uses_tma, false), [threads_per_block, 1, 1],
@@ -12006,10 +11994,7 @@ fn build_mma_sync_split_kv_fwd_kernel(spec: &AttentionCodegenSpec, threads_per_b
             emit_two_row_o_epilogue_regs(&mut body, spec, o_n_tiles, "L_FA2_M1", (&row2, &row3), ("%f_u", "%f_m2", "%f_m3", "%f_l2", "%f_l3"));
         }
     }
-    if spec.uses_pdl {
-        body.push("bar.sync 0;".into());
-    }
-    emit_pdl_exit(&mut body, spec.uses_pdl, None);
+    emit_pdl_exit(&mut body, spec.uses_pdl, Some("bar.sync 0;"));
 
     block_kernel(
         spec.symbol.clone(), attention_params(spec, false, false), [threads_per_block, 1, 1],
