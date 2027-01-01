@@ -8273,6 +8273,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         && rows == 128
         && spec.valid_q_rows() == local_q
         && double_buf_o
+        && (spec.surface.gate.is_some() || spec.narrow_output())
         && spec.surface.gate.is_none_or(|g| {
             !g.per_head && !g.keeps_ungated && g.dtype != crate::codegen::reduction::ReductionIoDType::F32
         });
