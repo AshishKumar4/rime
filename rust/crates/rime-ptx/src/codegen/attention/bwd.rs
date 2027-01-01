@@ -2972,11 +2972,6 @@ fn emit_blackwell_tmem_grad_out(
     drained
 }
 
-/// Comma-separated register list `{prefix}{start}, ..., {prefix}{start + count - 1}`.
-fn regs_range(prefix: &str, start: u32, count: u32) -> String {
-    (start..start + count).map(|i| format!("{prefix}{i}")).collect::<Vec<_>>().join(", ")
-}
-
 /// Issues back-to-back `tcgen05.ld.sync.aligned.32x32b.x{32,16,8,4}.b32` loads of `count` FP32
 /// columns (multiple of 4) into `{bank}{bank_off}..{bank}{bank_off + count - 1}` without waiting.
 fn emit_tmem_ld_issue_at(

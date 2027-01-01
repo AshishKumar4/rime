@@ -53,7 +53,6 @@ struct Pair64qSmemLayout {
     p_t_slots_off: u32,
     ds_dq_off: u32,
     q_row_bytes: u32,
-    do_row_bytes: u32,
     row_stage_bytes: u32,
     q_col_bytes: u32,
     do_col_bytes: u32,
@@ -61,7 +60,6 @@ struct Pair64qSmemLayout {
     k_s_bytes: u32,
     k_dq_bytes: u32,
     v_bytes: u32,
-    total_bytes: u32,
 }
 
 /// Const physical SMEM derivation for the 5-MMA `128K × 64Q`-turn single-pass paired backward.
@@ -268,7 +266,6 @@ fn verify_bwd_pair_tiled_layout(
         p_t_slots_off: slab.offset(SmemRegion::Ring(r_pt)),
         ds_dq_off: slab.offset(SmemRegion::View(ds_dq_s)),
         q_row_bytes,
-        do_row_bytes,
         row_stage_bytes,
         q_col_bytes,
         do_col_bytes,
@@ -276,7 +273,6 @@ fn verify_bwd_pair_tiled_layout(
         k_s_bytes,
         k_dq_bytes,
         v_bytes,
-        total_bytes: slab.total_bytes,
     }
 }
 
@@ -985,7 +981,6 @@ pub(super) fn build_blackwell_pair_attn_bwd_kernel(
         bwd_tma_u64_regs(&["%rd_dk_ptr", "%rd_dv_ptr", "%rd_ds_dq_peer", "%rd_p_peer", "%rd_vm"]),
     ]);
     regs.extend(kf_compute_f32_regs(spec.softcap, spec.keeps_tail()));
-    let _ = layout.total_bytes;
 
     blackwell_bwd_ptx_kernel(spec, threads_per_block, Some([2, 1, 1]), false, regs, body)
 }

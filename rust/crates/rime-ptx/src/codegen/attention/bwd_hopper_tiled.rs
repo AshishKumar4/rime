@@ -30,7 +30,6 @@ const HFA3_STATS_OFF: u32 = 256;      // 2 x (3 * block_q * 4 B)
 
 #[derive(Debug, Clone, Copy)]
 struct HopperFa3SmemLayout {
-    hdr_bytes: u32,
     k_off: u32,
     v_off: u32,
     q_slots_off: u32,
@@ -40,7 +39,6 @@ struct HopperFa3SmemLayout {
     stage_stride: u32,
     ds_bytes: u32,
     stats_stage_bytes: u32,
-    eff_stages: u32,
 }
 
 const fn hopper_fa3_hdr_bytes(block_q: u32) -> u32 {
@@ -199,7 +197,6 @@ fn verify_hopper_fa3_tiled_layout(
     );
     debug_assert_eq!(slab.total_bytes, hopper_fa3_smem_bytes(head_cols, block_q, eff_stages));
     HopperFa3SmemLayout {
-        hdr_bytes: hdr_bytes as u32,
         k_off: slab.offset(SmemRegion::View(k_s)),
         v_off: slab.offset(SmemRegion::View(v_s)),
         q_slots_off: slab.offset(SmemRegion::Ring(r_q)),
@@ -209,7 +206,6 @@ fn verify_hopper_fa3_tiled_layout(
         stage_stride: stage_stride as u32,
         ds_bytes: ds_bytes as u32,
         stats_stage_bytes: 3 * block_q * 4,
-        eff_stages,
     }
 }
 
@@ -286,7 +282,6 @@ pub(super) fn build_hopper_fa3_bwd_kernel(
     let head_cols = spec.head_cols();
     let block_q = spec.block_q;
     let lay = verify_hopper_fa3_tiled_layout(head_cols, block_q, eff_stages, spec.target_sm);
-    let _ = lay.hdr_bytes;
     let walk_order = TileWalkOrder::of(spec);
     let causal_remap = can_causal_bwd_grid_remap(spec);
     let ex2 = if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
