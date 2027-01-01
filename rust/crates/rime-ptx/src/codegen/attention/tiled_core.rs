@@ -383,6 +383,171 @@ pub(super) fn emit_b128_smem_v4_row_io(
     }
 }
 
+/// Formally verifies Blackwell forward `Q`-SMEM coalesced `O+gate` epilogue overlay via
+/// `TiledProgram::prepare_access` (`SmemOverlaySlab` proving `Q` SMEM is retired by `o_full`
+/// `TcgenCommit` before the 2-half FP32 `O` epilogue overwrites `q_off`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_blackwell_fwd_q_o_overlay(
+    target_sm: TargetSm,
+    head_cols: u32,
+    value_dim: u32,
+    block_kv: u32,
+    hdr_bytes: u32,
+    q_bytes: u32,
+    k_bytes: u32,
+    v_bytes: u32,
+    k_stages: u32,
+    v_stages: u32,
+    tmem_columns: u32,
+) {
+    let (d, dv, bkv) = (u64::from(head_cols), u64::from(value_dim), u64::from(block_kv));
+    let o_half_bytes = 128 * (dv / 2) * 4;
+    debug_assert!(o_half_bytes <= u64::from(q_bytes));
+    let mut b = TiledScheduleBuilder::new(format!("fwd_qo_overlay_d{head_cols}_dv{value_dim}"), LaunchVariant::Main, 192, 1, 1);
+    let (q_g, k_g, v_g) = (
+        b.gmem(ScalarDType::Bf16, vec![128, d], &["q", "d"], false),
+        b.gmem(ScalarDType::Bf16, vec![bkv, d], &["k", "d"], false),
+        b.gmem(ScalarDType::Bf16, vec![bkv, dv], &["k", "dv"], false),
+    );
+    let o_g = b.gmem(ScalarDType::F32, vec![128, dv / 2], &["q", "dv"], true);
+    let hdr_s = b.smem(ScalarDType::U32, vec![u64::from(hdr_bytes) / 4], &["hdr"]);
+    let (q_s, k_s, v_s) = (
+        b.smem(ScalarDType::Bf16, vec![128, d], &["q", "d"]),
+        b.smem(ScalarDType::Bf16, vec![bkv, d], &["k", "d"]),
+        b.smem(ScalarDType::Bf16, vec![bkv, dv], &["k", "dv"]),
+    );
+    let o_s = b.smem(ScalarDType::F32, vec![128, dv / 2], &["q", "dv"]);
+    let (t_s, t_p, t_o) = (
+        b.tmem(ScalarDType::F32, vec![128, bkv], &["q", "k"]),
+        b.tmem(ScalarDType::Bf16, vec![128, bkv], &["q", "k"]),
+        b.tmem(ScalarDType::F32, vec![128, dv], &["q", "dv"]),
+    );
+    let r_sm = b.role(RoleKind::Consumer, 128, None);
+    let r_ld = b.role(RoleKind::Producer, 32, None);
+    let r_mma = b.role(RoleKind::Consumer, 32, None);
+    let b_q = b.bar(Scope::Cta, 1, false);
+    let b_kf = b.bar(Scope::Cta, 1, true);
+    let b_ke = b.bar(Scope::Cta, 1, false);
+    let b_vf = b.bar(Scope::Cta, 1, true);
+    let b_ve = b.bar(Scope::Cta, 1, false);
+    let b_sf = b.bar(Scope::Cta, 1, false);
+    let b_pf = b.bar(Scope::Cta, 1, false);
+    let b_of = b.bar(Scope::Cta, 1, false);
+    let r_k = b.ring(k_stages, u64::from(k_bytes), b_kf, b_ke, r_ld, r_mma);
+    let r_v = b.ring(v_stages, u64::from(v_bytes), b_vf, b_ve, r_ld, r_mma);
+    let contig = |base, cols| TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: rime_schedule::physical_layout::TmemColumnLayout::Contiguous };
+
+    b.init_all_bars(r_sm);
+    b.tmem_alloc(r_sm, tmem_columns);
+    b.generic_store(hdr_s, r_sm);
+    b.proxy_fence(r_sm);
+    b.tma_load(q_g, q_s, None, u64::from(q_bytes), r_ld);
+    b.bar_arrive(b_q, r_ld, Scope::Cta, 0);
+    b.bar_wait(b_q, r_mma, Scope::Cta);
+    b.loop_start(r_sm, 2);
+    b.ring_acquire(r_k, true, r_ld);
+    b.bar_arrive(b_kf, r_ld, Scope::Cta, u64::from(k_bytes));
+    b.tma_load(k_g, k_s, Some(r_k), u64::from(k_bytes), r_ld);
+    b.ring_release(r_k, true, r_ld);
+    b.ring_acquire(r_v, true, r_ld);
+    b.bar_arrive(b_vf, r_ld, Scope::Cta, u64::from(v_bytes));
+    b.tma_load(v_g, v_s, Some(r_v), u64::from(v_bytes), r_ld);
+    b.ring_release(r_v, true, r_ld);
+    b.bar_wait(b_kf, r_mma, Scope::Cta);
+    b.ring_acquire(r_k, false, r_mma);
+    b.tmem_product(q_s, k_s, t_s, (128, block_kv, head_cols), r_mma, None, contig(0, block_kv), (false, true, false, true));
+    b.ring_release(r_k, false, r_mma);
+    b.tcgen_commit(b_ke, r_mma, Scope::Cta, 0);
+    b.tcgen_commit(b_sf, r_mma, Scope::Cta, 0);
+    b.bar_wait(b_sf, r_sm, Scope::Cta);
+    b.bar_arrive(b_pf, r_sm, Scope::Cta, 0);
+    b.bar_wait(b_pf, r_mma, Scope::Cta);
+    b.bar_wait(b_vf, r_mma, Scope::Cta);
+    b.ring_acquire(r_v, false, r_mma);
+    b.tmem_product(t_p, v_s, t_o, (128, value_dim, block_kv), r_mma, Some(contig(0, block_kv / 2)), contig(block_kv, value_dim), (false, false, false, true));
+    b.ring_release(r_v, false, r_mma);
+    b.tcgen_commit(b_ve, r_mma, Scope::Cta, 0);
+    b.tcgen_commit(b_of, r_mma, Scope::Cta, 0);
+    b.bar_wait(b_of, r_sm, Scope::Cta);
+    b.bar_wait(b_ke, r_ld, Scope::Cta);
+    b.bar_wait(b_ve, r_ld, Scope::Cta);
+    b.loop_end(r_sm);
+    // Epilogue: `b_of` already retired final `QK` (via `b_sf -> b_pf -> b_of`), so `o_s` safely overlays `q_s`.
+    b.generic_store(o_s, r_sm);
+    b.proxy_fence(r_sm);
+    b.tma_load(o_s, o_g, None, o_half_bytes, r_sm);
+    b.tmem_dealloc(r_sm, tmem_columns);
+
+    let q_off = u64::from(hdr_bytes);
+    let k_off = q_off + u64::from(q_bytes);
+    let v_off = k_off + u64::from(k_stages) * u64::from(k_bytes);
+    let _ = b.verify_slab(
+        "fwd_q_o_overlay",
+        target_sm,
+        vec![
+            SmemSlabMember { region: SmemRegion::View(hdr_s), byte_offset: 0, extent: u64::from(hdr_bytes) },
+            SmemSlabMember { region: SmemRegion::View(q_s), byte_offset: q_off, extent: u64::from(q_bytes) },
+            SmemSlabMember { region: SmemRegion::View(o_s), byte_offset: q_off, extent: o_half_bytes },
+            SmemSlabMember { region: SmemRegion::Ring(r_k), byte_offset: k_off, extent: u64::from(k_stages) * u64::from(k_bytes) },
+            SmemSlabMember { region: SmemRegion::Ring(r_v), byte_offset: v_off, extent: u64::from(v_stages) * u64::from(v_bytes) },
+        ],
+    );
+}
+
+/// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
+/// wide `STTM.x32` (`%r_p0..31`) for 64 BF16/F16 probabilities starting at score column `col_base`.
+pub(super) fn emit_blackwell_fwd_p64_f32x2(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    fused_scale: bool,
+    ex2: &str,
+    col_base: u32,
+    tmem_dst: &str,
+) {
+    let cvt = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
+    for g8 in 0..8u32 {
+        let r0 = col_base + g8 * 8;
+        for p in 0..4u32 {
+            let c = r0 + p * 2;
+            body.push(format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1));
+            if fused_scale {
+                body.push(format!("fma.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_s_eff2, %rd_tmp2;"));
+            } else {
+                body.push(format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_tmp2;"));
+            }
+            body.push(format!("mov.b64 {{%f_s{c}, %f_s{}}}, %rd_v{p};", c + 1));
+        }
+        for i in 0..8u32 {
+            body.push(format!("{ex2} %f_s{}, %f_s{};", r0 + i, r0 + i));
+        }
+        for p in 0..4u32 {
+            let c = r0 + p * 2;
+            let acc = if (p & 1) == 0 { "%rd_rsum0" } else { "%rd_rsum1" };
+            body.extend([
+                format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1),
+                format!("add.rn.f32x2 {acc}, {acc}, %rd_v{p};"),
+                format!("{cvt} %r_p{}, %f_s{}, %f_s{c};", g8 * 4 + p, c + 1),
+            ]);
+        }
+    }
+    let p32: Vec<String> = (0..32u32).map(|i| format!("%r_p{i}")).collect();
+    let p32_ref: Vec<&str> = p32.iter().map(String::as_str).collect();
+    cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, tmem_dst, &p32_ref);
+}
+
+/// Emits packed `mul.rn.f32x2` TMEM `O` scaling for `step` (16 or 32) registers in `bank[base..]`.
+pub(super) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u32, step: u32, scale2_reg: &str) {
+    debug_assert!(step.is_multiple_of(2));
+    for p in 0..(step / 2) {
+        let c = base + p * 2;
+        body.extend([
+            format!("mov.b64 %rd_v0, {{{bank}{c}, {bank}{}}};", c + 1),
+            format!("mul.rn.f32x2 %rd_v0, %rd_v0, {scale2_reg};"),
+            format!("mov.b64 {{{bank}{c}, {bank}{}}}, %rd_v0;", c + 1),
+        ]);
+    }
+}
+
 /// Emits one SS (`SMEM × SMEM -> TMEM`) Blackwell `tcgen05.mma` K-step loop via `rime-cute`,
 /// optionally followed by a `tcgen05.commit` onto `smem_reg + commit_bar_off`.
 #[allow(clippy::too_many_arguments)]
@@ -411,13 +576,14 @@ pub(super) fn emit_tcgen05_ss_kloop(
             tiled,
             cute::Tcgen05Operands {
                 pred: None,
-                dst_tmem,
+                d_tmem: dst_tmem,
                 a: cute::Tcgen05A::SmemDesc("%rd_desc_a"),
                 b_desc: "%rd_desc_b",
-                idesc: "%r_idesc",
+                idesc_reg: "%r_idesc",
                 acc_pred: acc,
+                scale_tmem: None,
                 kind,
-                block_scale: None,
+                collector: None,
             },
         );
     }
@@ -453,13 +619,14 @@ pub(super) fn emit_tcgen05_ts_kloop(
             tiled,
             cute::Tcgen05Operands {
                 pred: None,
-                dst_tmem,
+                d_tmem: dst_tmem,
                 a: cute::Tcgen05A::TmemAddr("%r_mma_a"),
                 b_desc: "%rd_desc_b",
-                idesc: "%r_idesc",
+                idesc_reg: "%r_idesc",
                 acc_pred: acc,
+                scale_tmem: None,
                 kind,
-                block_scale: None,
+                collector: None,
             },
         );
     }
