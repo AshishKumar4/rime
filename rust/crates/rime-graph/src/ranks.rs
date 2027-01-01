@@ -77,8 +77,23 @@ pub enum Reduction {
 pub enum Turns {
     Count(u32),
     /// At most one turn, entered if the word left by `first` right around it is not zero, with no
-    /// re-test inside the body (`CU_GRAPH_COND_TYPE_IF` one-shot conditional).
+    /// re-test inside the body (`CU_GRAPH_COND_TYPE_IF` one-shot conditional / `IfElse` arm 0).
     If(usize),
+    /// At most one turn, entered if the word left by `first` right around it equals `arm`
+    /// (`CU_GRAPH_COND_TYPE_SWITCH` arm `arm`, or `IfElse` arm 1 with `arm = 0`).
+    Case {
+        first: usize,
+        arm: u32,
+    },
+    /// As many turns as the word left by `limit` right around it (invariant across turns).
+    DynamicCount(usize),
+    /// Up to the word left by `limit` right around it turns while the early-exit flag stays zero:
+    /// `first` right around the loop before turn 0, `again` right inside the body after each turn.
+    DynamicWhile {
+        limit: usize,
+        first: usize,
+        again: usize,
+    },
     /// As many as it takes for a word to be zero, looking before each. That the ranks look at the same word is
     /// known where an all-reduce wrote it: it leaves the same bytes on all of them.
     While {
@@ -305,6 +320,20 @@ fn makes_sense(schedule: &Schedule, inside: &[usize], event: usize) -> bool {
         Event::Begin(Turns::If(first)) => {
             first < event && inside[first] == inside[event] && all_reduces(schedule, first)
         }
+        Event::Begin(Turns::Case { first, .. }) => {
+            first < event && inside[first] == inside[event] && all_reduces(schedule, first)
+        }
+        Event::Begin(Turns::DynamicCount(limit)) => {
+            limit < event && inside[limit] == inside[event] && all_reduces(schedule, limit)
+        }
+        Event::Begin(Turns::DynamicWhile { limit, first, .. }) => {
+            limit < event
+                && inside[limit] == inside[event]
+                && all_reduces(schedule, limit)
+                && first < event
+                && inside[first] == inside[event]
+                && all_reduces(schedule, first)
+        }
         Event::Begin(Turns::While { first, .. }) => {
             first < event && inside[first] == inside[event] && all_reduces(schedule, first)
         }
@@ -314,6 +343,9 @@ fn makes_sense(schedule: &Schedule, inside: &[usize], event: usize) -> bool {
             }
             match schedule.events[inside[event] - 1] {
                 Event::Begin(Turns::While { again, .. }) => {
+                    again < event && inside[again] == inside[event] && all_reduces(schedule, again)
+                }
+                Event::Begin(Turns::DynamicWhile { again, .. }) => {
                     again < event && inside[again] == inside[event] && all_reduces(schedule, again)
                 }
                 _ => true,
@@ -572,6 +604,20 @@ fn same_event(schedules: &[Schedule], ranks: &Ranks, state: &State, a: usize, b:
             (Turns::If(first_a), Turns::If(first_b)) => {
                 same_meeting(state, a, first_a + 1, b, first_b + 1)
             }
+            (
+                Turns::Case { first: first_a, arm: arm_a },
+                Turns::Case { first: first_b, arm: arm_b },
+            ) => arm_a == arm_b && same_meeting(state, a, first_a + 1, b, first_b + 1),
+            (Turns::DynamicCount(limit_a), Turns::DynamicCount(limit_b)) => {
+                same_meeting(state, a, limit_a + 1, b, limit_b + 1)
+            }
+            (
+                Turns::DynamicWhile { limit: limit_a, first: first_a, .. },
+                Turns::DynamicWhile { limit: limit_b, first: first_b, .. },
+            ) => {
+                same_meeting(state, a, limit_a + 1, b, limit_b + 1)
+                    && same_meeting(state, a, first_a + 1, b, first_b + 1)
+            }
             (Turns::While { first: first_a, .. }, Turns::While { first: first_b, .. }) => {
                 same_meeting(state, a, first_a + 1, b, first_b + 1)
             }
@@ -581,6 +627,10 @@ fn same_event(schedules: &[Schedule], ranks: &Ranks, state: &State, a: usize, b:
             (
                 Event::Begin(Turns::While { again: again_a, .. }),
                 Event::Begin(Turns::While { again: again_b, .. }),
+            ) => same_meeting(state, a, again_a + 1, b, again_b + 1),
+            (
+                Event::Begin(Turns::DynamicWhile { again: again_a, .. }),
+                Event::Begin(Turns::DynamicWhile { again: again_b, .. }),
             ) => same_meeting(state, a, again_a + 1, b, again_b + 1),
             _ => true,
         },
@@ -700,6 +750,11 @@ impl Schedule {
                 Event::Begin(Turns::While { first, again }) => [first as u64, 5, again as u64],
                 Event::End => [0, 6, 0],
                 Event::Begin(Turns::If(first)) => [first as u64, 9, 0],
+                Event::Begin(Turns::Case { first, arm }) => [first as u64, 10, arm.into()],
+                Event::Begin(Turns::DynamicCount(limit)) => [limit as u64, 11, 0],
+                Event::Begin(Turns::DynamicWhile { limit, first, again }) => {
+                    [first as u64, 12 | ((limit as u64) << 8), again as u64]
+                }
             });
         }
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
@@ -739,6 +794,16 @@ impl Schedule {
                 }),
                 6 => Event::End,
                 9 => Event::Begin(Turns::If(first)),
+                10 => Event::Begin(Turns::Case {
+                    first,
+                    arm: last.try_into().ok()?,
+                }),
+                11 => Event::Begin(Turns::DynamicCount(first)),
+                12 => Event::Begin(Turns::DynamicWhile {
+                    limit: usize::try_from(what >> 8).ok()?,
+                    first,
+                    again: last.try_into().ok()?,
+                }),
                 kind => {
                     let reduction = match (what >> 8) as u8 {
                         0 => Reduction::Sum,
@@ -773,4 +838,4 @@ impl Schedule {
 }
 
 /// The first word of a schedule's bytes, another for each way of writing them.
-const LAYOUT: u64 = u64::from_le_bytes(*b"rimeranM");
+const LAYOUT: u64 = u64::from_le_bytes(*b"rimeranN");

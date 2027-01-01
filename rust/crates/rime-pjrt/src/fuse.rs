@@ -3673,6 +3673,8 @@ fn beside(
             }
             for &t in &next_span.targets {
                 conflicts.push_range(index.spans.reads.get(&t.base), hard_seg_start);
+                conflicts.push_range(index.spans.writes.get(&t.base), hard_seg_start);
+                conflicts.push_range(index.spans.targets.get(&t.base), hard_seg_start);
             }
 
             let mut stop_strict = hard_seg_start;
@@ -3709,7 +3711,11 @@ fn beside(
                     }
                     continue;
                 }
-                if data_waits_spans(&joined_spans[c], &next_span) {
+                if data_waits_spans(&joined_spans[c], &next_span)
+                    || (!next_span.targets.is_empty()
+                        && (spans_overlap(&joined_spans[c].writes, &next_span.targets)
+                            || spans_overlap(&joined_spans[c].targets, &next_span.targets)))
+                {
                     stop_strict = stop_strict.max(c + 1);
                     break;
                 }
@@ -4058,7 +4064,11 @@ fn fit_beside(before: &Work, next: &Work) -> bool {
         return fits_buffer_abi(before.reads.len() + more, before.writes.len() + next.writes.len(), 0);
     };
     let (reads, _) = merge_beside_reads(&before.reads, &mine.in_place, &next.reads, &theirs.in_place);
-    fits_buffer_abi(reads.len(), before.writes.len() + next.writes.len(), 0)
+    fits_buffer_abi(
+        reads.len(),
+        before.writes.len() + next.writes.len(),
+        mine.scalars.len() + theirs.scalars.len(),
+    )
 }
 
 /// The loops of `before` and of `next`, which waits for nothing of it, in one kernel.

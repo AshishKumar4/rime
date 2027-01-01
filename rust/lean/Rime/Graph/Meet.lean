@@ -360,6 +360,9 @@ inductive Sig
   | collective (d : What) (level : ℕ)
   | count (n level : ℕ)
   | if_ (first level : ℕ)
+  | case_ (first arm level : ℕ)
+  | dynamicCount (limit level : ℕ)
+  | dynamicWhile (limit first level : ℕ)
   | while_ (first level : ℕ)
   | stop (again level : ℕ)
 
@@ -370,6 +373,7 @@ def levelOf (N met : ℕ → ℕ → ℕ) (r e : ℕ) : ℕ := if N r e = 0 then
 def againOf (S : List rime_graph.ranks.Schedule) (N met : ℕ → ℕ → ℕ) (r e : ℕ) : ℕ :=
   match S[r]!.events.val[N r e - 1]? with
   | some (.Begin (.While _ again)) => met r again.val
+  | some (.Begin (.DynamicWhile _ _ again)) => met r again.val
   | _ => 0
 
 def sigOf (S : List rime_graph.ranks.Schedule) (N met : ℕ → ℕ → ℕ) (r e : ℕ) : Option Sig :=
@@ -377,6 +381,10 @@ def sigOf (S : List rime_graph.ranks.Schedule) (N met : ℕ → ℕ → ℕ) (r 
   | some (.Collective c) => some (.collective (whatOf S[r]! c) (levelOf N met r e))
   | some (.Begin (.Count n)) => some (.count n.val (levelOf N met r e))
   | some (.Begin (.If first)) => some (.if_ (met r first.val) (levelOf N met r e))
+  | some (.Begin (.Case first arm)) => some (.case_ (met r first.val) arm.val (levelOf N met r e))
+  | some (.Begin (.DynamicCount limit)) => some (.dynamicCount (met r limit.val) (levelOf N met r e))
+  | some (.Begin (.DynamicWhile limit first _)) =>
+      some (.dynamicWhile (met r limit.val) (met r first.val) (levelOf N met r e))
   | some (.Begin (.While first _)) => some (.while_ (met r first.val) (levelOf N met r e))
   | some .End => some (.stop (againOf S N met r e) (levelOf N met r e))
   | none => none
@@ -642,17 +650,14 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     cases ta with
     | Count na =>
       cases tb with
-      | If _ => simp [WP.spec_ok]
-      | While _ _ => simp [WP.spec_ok]
       | Count nb =>
         simp only [WP.spec_ok]
         intro h
         refine ⟨hbt', ?_⟩
         rw [decide_eq_true_iff.mp h, hlevel]
+      | _ => simp [WP.spec_ok]
     | If fa =>
       cases tb with
-      | Count _ => simp [WP.spec_ok]
-      | While _ _ => simp [WP.spec_ok]
       | If fb =>
         simp only at hsa' hsb' ⊢
         have h1 := hsa'.1
@@ -666,10 +671,74 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
         rw [hi, hj, Nat.add_sub_cancel, Nat.add_sub_cancel] at h3
         refine ⟨hbt', ?_⟩
         rw [h3, hlevel]
+      | _ => simp [WP.spec_ok]
+    | Case fa aa =>
+      cases tb with
+      | Case fb ab =>
+        simp only at hsa' hsb' ⊢
+        by_cases haa : aa = ab
+        · subst haa
+          rw [if_pos' rfl]
+          have h1 := hsa'.1
+          have h2 := hsb'.1
+          refine WP.spec_bind (succ_spec fa (by scalar_tac)) fun i hi => ?_
+          refine WP.spec_bind (succ_spec fb (by scalar_tac)) fun j hj => ?_
+          apply WP.spec_mono (same_meeting_spec a i b j (fun _ => hmet a _ ha (by omega))
+            (fun _ => hmet b _ hb (by omega)))
+          intro r hr hrt
+          have h3 := (hr hrt).2 (by omega)
+          rw [hi, hj, Nat.add_sub_cancel, Nat.add_sub_cancel] at h3
+          refine ⟨hbt', ?_⟩
+          rw [h3, hlevel]
+        · rw [if_neg' haa, WP.spec_ok]
+          simp
+      | _ => simp [WP.spec_ok]
+    | DynamicCount la =>
+      cases tb with
+      | DynamicCount lb =>
+        simp only at hsa' hsb' ⊢
+        have h1 := hsa'.1
+        have h2 := hsb'.1
+        refine WP.spec_bind (succ_spec la (by scalar_tac)) fun i hi => ?_
+        refine WP.spec_bind (succ_spec lb (by scalar_tac)) fun j hj => ?_
+        apply WP.spec_mono (same_meeting_spec a i b j (fun _ => hmet a _ ha (by omega))
+          (fun _ => hmet b _ hb (by omega)))
+        intro r hr hrt
+        have h3 := (hr hrt).2 (by omega)
+        rw [hi, hj, Nat.add_sub_cancel, Nat.add_sub_cancel] at h3
+        refine ⟨hbt', ?_⟩
+        rw [h3, hlevel]
+      | _ => simp [WP.spec_ok]
+    | DynamicWhile la fa ga =>
+      cases tb with
+      | DynamicWhile lb fb gb =>
+        simp only at hsa' hsb' ⊢
+        have hl1 := hsa'.1.1
+        have hl2 := hsb'.1.1
+        have hf1 := hsa'.2.1
+        have hf2 := hsb'.2.1
+        refine WP.spec_bind (succ_spec la (by scalar_tac)) fun il hil => ?_
+        refine WP.spec_bind (succ_spec lb (by scalar_tac)) fun jl hjl => ?_
+        refine WP.spec_bind (same_meeting_spec a il b jl (fun _ => hmet a _ ha (by omega))
+          (fun _ => hmet b _ hb (by omega))) fun rl hrl => ?_
+        cases rl with
+        | false => simp [WP.spec_ok]
+        | true =>
+          simp only [↓reduceIte]
+          have h3 := (hrl rfl).2 (by omega)
+          rw [hil, hjl, Nat.add_sub_cancel, Nat.add_sub_cancel] at h3
+          refine WP.spec_bind (succ_spec fa (by scalar_tac)) fun i hi => ?_
+          refine WP.spec_bind (succ_spec fb (by scalar_tac)) fun j hj => ?_
+          apply WP.spec_mono (same_meeting_spec a i b j (fun _ => hmet a _ ha (by omega))
+            (fun _ => hmet b _ hb (by omega)))
+          intro rf hrf hrft
+          have h4 := (hrf hrft).2 (by omega)
+          rw [hi, hj, Nat.add_sub_cancel, Nat.add_sub_cancel] at h4
+          refine ⟨hbt', ?_⟩
+          rw [h3, h4, hlevel]
+      | _ => simp [WP.spec_ok]
     | While fa ga =>
       cases tb with
-      | Count _ => simp [WP.spec_ok]
-      | If _ => simp [WP.spec_ok]
       | While fb gb =>
         simp only at hsa' hsb' ⊢
         have h1 := hsa'.1
@@ -683,6 +752,7 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
         rw [hi, hj, Nat.add_sub_cancel, Nat.add_sub_cancel] at h3
         refine ⟨hbt', ?_⟩
         rw [h3, hlevel]
+      | _ => simp [WP.spec_ok]
   | End =>
     cases vb with
     | Collective _ => simp [WP.spec_ok]
@@ -721,11 +791,23 @@ theorem same_event_spec (hR : Ready S.val rk) (hM : Met S.val rk st) (a b : Std.
     rw [← hNa, ← hNb, hwa', hwb'] at hagain
     unfold againOf
     rw [← hNa, ← hNb, hwa', hwb']
-    rcases wa with ca | (na | fa | ⟨fa, ga⟩) | _ <;> rcases wb with cb | (nb | fb | ⟨fb, gb⟩) | _ <;>
+    rcases wa with ca | (na | fa | ⟨fa, aa⟩ | la | ⟨la, fa, ga⟩ | ⟨fa, ga⟩) | _ <;>
+      rcases wb with cb | (nb | fb | ⟨fb, ab⟩ | lb | ⟨lb, fb, gb⟩ | ⟨fb, gb⟩) | _ <;>
       simp only at hstart hagain ⊢
     case Begin.While.Begin.While =>
-      obtain ⟨h5, -, -⟩ := h2 fa ga hwa'
-      obtain ⟨h6, -, -⟩ := h4 fb gb hwb'
+      obtain ⟨h5, -, -⟩ := h2 (.While fa ga) ga hwa' rfl
+      obtain ⟨h6, -, -⟩ := h4 (.While fb gb) gb hwb' rfl
+      refine WP.spec_bind (succ_spec ga (by scalar_tac)) fun x hx => ?_
+      refine WP.spec_bind (succ_spec gb (by scalar_tac)) fun y hy => ?_
+      apply WP.spec_mono (same_meeting_spec a x b y (fun _ => hmet a _ ha (by omega))
+        (fun _ => hmet b _ hb (by omega)))
+      intro r hr hrt
+      have h7 := (hr hrt).2 (by omega)
+      rw [hx, hy, Nat.add_sub_cancel, Nat.add_sub_cancel] at h7
+      exact ⟨hbt', hagain rfl rfl h7⟩
+    case Begin.DynamicWhile.Begin.DynamicWhile =>
+      obtain ⟨h5, -, -⟩ := h2 (.DynamicWhile la fa ga) ga hwa' rfl
+      obtain ⟨h6, -, -⟩ := h4 (.DynamicWhile lb fb gb) gb hwb' rfl
       refine WP.spec_bind (succ_spec ga (by scalar_tac)) fun x hx => ?_
       refine WP.spec_bind (succ_spec gb (by scalar_tac)) fun y hy => ?_
       apply WP.spec_mono (same_meeting_spec a x b y (fun _ => hmet a _ ha (by omega))

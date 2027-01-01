@@ -100,6 +100,9 @@ structure Program where
 inductive ranks.Turns where
 | Count : Std.U32 → ranks.Turns
 | If : Std.Usize → ranks.Turns
+| Case : Std.Usize → Std.U32 → ranks.Turns
+| DynamicCount : Std.Usize → ranks.Turns
+| DynamicWhile : Std.Usize → Std.Usize → Std.Usize → ranks.Turns
 | While : Std.Usize → Std.Usize → ranks.Turns
 
 /-- [rime_graph::ranks::Reduction]

@@ -1,7 +1,7 @@
 use rime_graph::{Collective, Event, Kind, Schedule, Turns, last_writer};
 
 use crate::graph::StepPlan;
-use crate::step::{Action, Frame, Node, Route, Slot, Until};
+use crate::step::{Action, ConditionalKind, Frame, Node, Route, Slot, Until};
 use crate::RuntimeError;
 
 /// The collectives of a step in the order its plan keeps them in, and the loops they are in, for the ranks to
@@ -105,12 +105,16 @@ impl Writer<'_> {
                             again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
                         },
                         Until::DynamicCount { limit, early_exit } => {
-                            let first = self.all_reduce(plan, frame, &firsts, op, limit)?;
+                            if body.nodes.iter().any(|n| self.writes_flag(n, limit)) {
+                                return Err(RuntimeError::OwnWord);
+                            }
+                            let limit_ev = self.all_reduce(plan, frame, &firsts, op, limit)?;
                             match early_exit {
-                                None => Turns::If(first),
+                                None => Turns::DynamicCount(limit_ev),
                                 Some(early) => {
+                                    let first = self.all_reduce(plan, frame, &firsts, op, early)?;
                                     let again = self.all_reduce(turn, body, &within, body.nodes.len(), early)?;
-                                    Turns::While { first, again }
+                                    Turns::DynamicWhile { limit: limit_ev, first, again }
                                 }
                             }
                         }
@@ -118,7 +122,7 @@ impl Writer<'_> {
                     self.schedule.events[begin] = Event::Begin(turns);
                     self.schedule.events.push(Event::End);
                 }
-                Action::Conditional { selector, bodies, .. } => {
+                Action::Conditional { selector, kind, bodies, .. } => {
                     let (_, arm_plans) = branches.next().expect("every conditional has arm plans");
                     if !node
                         .accesses
@@ -136,13 +140,17 @@ impl Writer<'_> {
                         if !arm_has_net {
                             continue;
                         }
-                        // Tag each collective-bearing arm with both the shared `AllReduce`
-                        // selector (`Turns::If(first)`) and its exact arm index (`Turns::Count`)
-                        // so `rime_graph::agree` rejects any cross-rank arm mismatch.
-                        self.schedule.events.push(Event::Begin(Turns::If(first)));
-                        self.schedule.events.push(Event::Begin(Turns::Count(arm_idx as u32)));
+                        // Map each collective-bearing arm to its exact execution predicate:
+                        // `IfElse` arm 0 runs iff `word(first) != 0` (`Turns::If`), `IfElse` arm 1
+                        // runs iff `word(first) == 0` (`Turns::Case { arm: 0 }`), and `Switch` arm
+                        // `k` runs iff `word(first) == k` (`Turns::Case { arm: k }`).
+                        let turns = match (kind, arm_idx) {
+                            (ConditionalKind::IfElse, 0) => Turns::If(first),
+                            (ConditionalKind::IfElse, _) => Turns::Case { first, arm: 0 },
+                            (ConditionalKind::Switch, k) => Turns::Case { first, arm: k as u32 },
+                        };
+                        self.schedule.events.push(Event::Begin(turns));
                         let _ = self.write(arm_plan, arm_body)?;
-                        self.schedule.events.push(Event::End);
                         self.schedule.events.push(Event::End);
                     }
                 }

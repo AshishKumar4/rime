@@ -34,6 +34,13 @@ inductive Turns
   | count (n : ℕ)
   /-- At most one turn, entered if the word at `first` before it is not zero. -/
   | if_ (first : ℕ)
+  /-- At most one turn, entered if the word at `first` before it equals `arm`. -/
+  | case_ (first arm : ℕ)
+  /-- As many turns as the word at `limit` before it (invariant across turns). -/
+  | dynamicCount (limit : ℕ)
+  /-- Up to the word at `limit` before it turns while the early-exit word stays zero:
+  `first` before turn 0, `again` after each turn. -/
+  | dynamicWhile (limit first again : ℕ)
   /-- As long as the word at an event is not zero: at `first` before the first turn, at `again` after each. -/
   | while_ (first again : ℕ)
 
@@ -63,6 +70,10 @@ def close {D : Type} : List (Event D) → ℕ → ℕ → ℕ
 def takes (words : ℕ → ℕ) (k : ℕ) : Turns → Bool
   | .count n => decide (k < n)
   | .if_ first => decide (k = 0) && (words first != 0)
+  | .case_ first arm => decide (k = 0) && decide (words first = arm)
+  | .dynamicCount limit => decide (k < words limit)
+  | .dynamicWhile limit first again =>
+      decide (k < words limit) && decide (words (if k = 0 then first else again) = 0)
   | .while_ first again => words (if k = 0 then first else again) != 0
 
 /-- What a rank does by itself: it goes into a loop or past it, or to the loop's next turn or out of it. -/
@@ -165,14 +176,31 @@ structure WellNested {D : Type} (agrees : D → Prop) (s : List (Event D)) (insi
   /-- The word a one-shot conditional looks at was left right before it, by a collective that agrees. -/
   if_word : ∀ b f, s[b]? = some (.start (.if_ f)) →
     f < b ∧ inside f = inside b ∧ ∃ d, s[f]? = some (Event.collective d) ∧ agrees d
+  /-- The word a switch/else arm looks at was left right before it, by a collective that agrees. -/
+  case_word : ∀ b f a, s[b]? = some (.start (.case_ f a)) →
+    f < b ∧ inside f = inside b ∧ ∃ d, s[f]? = some (Event.collective d) ∧ agrees d
+  /-- The count word of a dynamic-count loop was left right before it, by a collective that agrees. -/
+  dyn_count_word : ∀ b l, s[b]? = some (.start (.dynamicCount l)) →
+    l < b ∧ inside l = inside b ∧ ∃ d, s[l]? = some (Event.collective d) ∧ agrees d
+  /-- The limit and initial early-exit words of a dynamic-while loop were left right before it. -/
+  dyn_while_word : ∀ b l f g, s[b]? = some (.start (.dynamicWhile l f g)) →
+    (l < b ∧ inside l = inside b ∧ ∃ d, s[l]? = some (Event.collective d) ∧ agrees d) ∧
+    (f < b ∧ inside f = inside b ∧ ∃ d, s[f]? = some (Event.collective d) ∧ agrees d)
   /-- The word it looks at again was left right in it. -/
   again : ∀ e b f g, s[e]? = some .stop → inside e = some b → s[b]? = some (.start (.while_ f g)) →
+    g < e ∧ inside g = some b ∧ ∃ d, s[g]? = some (Event.collective d) ∧ agrees d
+  /-- The early-exit word a dynamic-while loop looks at again was left right in it. -/
+  dyn_while_again : ∀ e b l f g, s[e]? = some .stop → inside e = some b →
+    s[b]? = some (.start (.dynamicWhile l f g)) →
     g < e ∧ inside g = some b ∧ ∃ d, s[g]? = some (Event.collective d) ∧ agrees d
 
 /-- Loops of as many turns: of one count, or that look at words left at events of one number. -/
 def SameTurns (m m' : ℕ → ℕ) : Turns → Turns → Prop
   | .count k, .count k' => k = k'
   | .if_ f, .if_ f' => m f = m' f'
+  | .case_ f a, .case_ f' a' => a = a' ∧ m f = m' f'
+  | .dynamicCount l, .dynamicCount l' => m l = m' l'
+  | .dynamicWhile l f g, .dynamicWhile l' f' g' => m l = m' l' ∧ m f = m' f' ∧ m g = m' g'
   | .while_ f g, .while_ f' g' => m f = m' f' ∧ m g = m' g'
   | _, _ => False
 
@@ -498,6 +526,10 @@ collective leaves. -/
 def Takes (P : List ℕ) (b k : ℕ) : Turns → Prop
   | .count n => k < n
   | .if_ f => k = 0 ∧ W (P ++ [m f]) ≠ 0
+  | .case_ f a => k = 0 ∧ W (P ++ [m f]) = a
+  | .dynamicCount l => k < W (P ++ [m l])
+  | .dynamicWhile l f g =>
+      k < W (P ++ [m l]) ∧ W (P ++ [m f]) = 0 ∧ ∀ j < k, W (P ++ [m b, j, m g]) = 0
   | .while_ f g => W (P ++ [m f]) ≠ 0 ∧ ∀ j < k, W (P ++ [m b, j, m g]) ≠ 0
 
 /-- The rank gets to the turns `c`, from right in loop `p` in turns named `P`. -/
@@ -513,6 +545,9 @@ theorem Takes.of_le {P : List ℕ} {b j k : ℕ} {t : Turns} (h : Takes W m P b 
   cases t with
   | count n => exact lt_of_le_of_lt hj h
   | if_ f => exact ⟨Nat.le_zero.mp (h.1 ▸ hj), h.2⟩
+  | case_ f a => exact ⟨Nat.le_zero.mp (h.1 ▸ hj), h.2⟩
+  | dynamicCount l => exact lt_of_le_of_lt hj h
+  | dynamicWhile l f g => exact ⟨lt_of_le_of_lt hj h.1, h.2.1, fun i hi => h.2.2 i (lt_of_lt_of_le hi hj)⟩
   | while_ f g => exact ⟨h.1, fun i hi => h.2 i (lt_of_lt_of_le hi hj)⟩
 
 theorem runs_append {p : Option ℕ} {P : List ℕ} {c c' : Around} :
@@ -645,17 +680,49 @@ theorem Inv.next (hs : WellNested agrees s inside) (hm : Rises s m) {fired : Lis
   -- the words of a loop's look are those `W` says
   have hlook : ∀ c b k t, s[b]? = some (.start t) → inside b = innermost none c →
       (∀ f, t = .if_ f → k = 0 → words f = W (name m c ++ [m f])) →
+      (∀ f a, t = .case_ f a → k = 0 → words f = W (name m c ++ [m f])) →
+      (∀ l, t = .dynamicCount l → words l = W (name m c ++ [m l])) →
+      (∀ l f g, t = .dynamicWhile l f g → words l = W (name m c ++ [m l]) ∧
+        (k = 0 → words f = W (name m c ++ [m f])) ∧
+        (k ≠ 0 → words g = W (name m c ++ [m b, k - 1, m g]) ∧
+          W (name m c ++ [m f]) = 0 ∧ ∀ j < k - 1, W (name m c ++ [m b, j, m g]) = 0)) →
       (∀ f g, t = .while_ f g → (k = 0 → words f = W (name m c ++ [m f])) ∧
         (k ≠ 0 → words g = W (name m c ++ [m b, k - 1, m g]) ∧
           W (name m c ++ [m f]) ≠ 0 ∧ ∀ j < k - 1, W (name m c ++ [m b, j, m g]) ≠ 0)) →
       (takes words k t = true ↔ Takes W m (name m c) b k t) := by
-    intro c b k t _ _ hif h1
+    intro c b k t _ _ hif hcase hdync hdynw h1
     cases t with
     | count n => exact decide_eq_true_iff
     | if_ f =>
       show ((decide (k = 0) && (words f != 0)) = true) ↔ (k = 0 ∧ W (name m c ++ [m f]) ≠ 0)
       rw [Bool.and_eq_true, decide_eq_true_iff, bne_iff_ne]
       exact ⟨fun ⟨hk, hw⟩ => ⟨hk, (hif f rfl hk) ▸ hw⟩, fun ⟨hk, hw⟩ => ⟨hk, (hif f rfl hk).symm ▸ hw⟩⟩
+    | case_ f a =>
+      show ((decide (k = 0) && decide (words f = a)) = true) ↔ (k = 0 ∧ W (name m c ++ [m f]) = a)
+      rw [Bool.and_eq_true, decide_eq_true_iff, decide_eq_true_iff]
+      exact ⟨fun ⟨hk, hw⟩ => ⟨hk, (hcase f a rfl hk) ▸ hw⟩, fun ⟨hk, hw⟩ => ⟨hk, (hcase f a rfl hk).symm ▸ hw⟩⟩
+    | dynamicCount l =>
+      show (decide (k < words l) = true) ↔ k < W (name m c ++ [m l])
+      rw [decide_eq_true_iff, hdync l rfl]
+    | dynamicWhile l f g =>
+      obtain ⟨hlw, h2, h3⟩ := hdynw l f g rfl
+      show ((decide (k < words l) && decide (words (if k = 0 then f else g) = 0)) = true) ↔ _
+      rw [Bool.and_eq_true, decide_eq_true_iff, decide_eq_true_iff, hlw]
+      by_cases hk : k = 0
+      · subst hk
+        rw [ite_eq_left rfl, h2 rfl]
+        exact ⟨fun ⟨hlt, hf⟩ => ⟨hlt, hf, fun j hj => absurd hj (Nat.not_lt_zero _)⟩,
+          fun ⟨hlt, hf, _⟩ => ⟨hlt, hf⟩⟩
+      · obtain ⟨h4, h5, h6⟩ := h3 hk
+        rw [ite_eq_right hk, h4]
+        constructor
+        · intro ⟨hlt, h7⟩
+          refine ⟨hlt, h5, fun j hj => ?_⟩
+          rcases Nat.lt_or_ge j (k - 1) with h8 | h8
+          · exact h6 j h8
+          · rw [show j = k - 1 by omega]
+            exact h7
+        · exact fun ⟨hlt, _, h7⟩ => ⟨hlt, h7 (k - 1) (by omega)⟩
     | while_ f g =>
       obtain ⟨h2, h3⟩ := h1 f g rfl
       show ((words (if k = 0 then f else g) != 0) = true) ↔ _
@@ -685,6 +752,20 @@ theorem Inv.next (hs : WellNested agrees s inside) (hm : Rises s m) {fired : Lis
         subst h1
         obtain ⟨h2, h3, d, h4, h5⟩ := hs.if_word e f ht
         exact hwords loops.reverse [] (List.append_nil _).symm f d h4 h5 (h3.trans hlevel) h2)
+      (fun f a h1 _ => by
+        subst h1
+        obtain ⟨h2, h3, d, h4, h5⟩ := hs.case_word e f a ht
+        exact hwords loops.reverse [] (List.append_nil _).symm f d h4 h5 (h3.trans hlevel) h2)
+      (fun l h1 => by
+        subst h1
+        obtain ⟨h2, h3, d, h4, h5⟩ := hs.dyn_count_word e l ht
+        exact hwords loops.reverse [] (List.append_nil _).symm l d h4 h5 (h3.trans hlevel) h2)
+      (fun l f g h1 => by
+        subst h1
+        obtain ⟨⟨hl1, hl2, dl, hl3, hl4⟩, ⟨hf1, hf2, df, hf3, hf4⟩⟩ := hs.dyn_while_word e l f g ht
+        exact ⟨hwords loops.reverse [] (List.append_nil _).symm l dl hl3 hl4 (hl2.trans hlevel) hl1,
+          fun _ => hwords loops.reverse [] (List.append_nil _).symm f df hf3 hf4 (hf2.trans hlevel) hf1,
+          fun h2 => absurd rfl h2⟩)
       (fun f g h1 => ⟨fun _ => by
         subst h1
         obtain ⟨h2, h3, d, h4, h5⟩ := hs.word e f g ht
@@ -827,6 +908,22 @@ theorem Inv.next (hs : WellNested agrees s inside) (hm : Rises s m) {fired : Lis
       exact h2
     have htakes := hlook rest.reverse b (k + 1) t hb hb_level
       (fun _ _ h2 => by omega)
+      (fun _ _ _ h2 => by omega)
+      (fun l h1 => by
+        subst h1
+        obtain ⟨h2, h3, d, h4, h5⟩ := hs.dyn_count_word b l hb
+        exact hwords rest.reverse [(b, k)] rfl l d h4 h5 (h3.trans hb_level) h2)
+      (fun l f g h1 => by
+        subst h1
+        obtain ⟨⟨hl1, hl2, dl, hl3, hl4⟩, _⟩ := hs.dyn_while_word b l f g hb
+        refine ⟨hwords rest.reverse [(b, k)] rfl l dl hl3 hl4 (hl2.trans hb_level) hl1,
+          fun h2 => by omega,
+          fun _ => by
+            obtain ⟨h2, h3, d, h4, h5⟩ := hs.dyn_while_again e b l f g ht hin_b hb
+            have h6 := hwords (rest.reverse ++ [(b, k)]) [] (List.append_nil _).symm g d h4 h5
+              (by rw [innermost_append]; exact h3) h2
+            rw [name_append, List.append_assoc] at h6
+            exact ⟨h6, hk.2.1, hk.2.2⟩⟩)
       (fun f g h1 => ⟨fun h2 => by omega,
         fun _ => by
           subst h1
@@ -1156,23 +1253,41 @@ theorem Meetings.transfer (hM : Meetings ranks n S inside met)
         | count a' =>
           cases h13
           exact h6
-        | if_ _ => exact h13.elim
-        | while_ f g => exact h13.elim
+        | _ => exact h13.elim
       | if_ f =>
         cases t' with
-        | count _ => exact h13.elim
         | if_ f' =>
           exact ⟨h6.1, by rw [← h13]; exact h6.2⟩
-        | while_ _ _ => exact h13.elim
+        | _ => exact h13.elim
+      | case_ f a =>
+        cases t' with
+        | case_ f' a' =>
+          obtain ⟨ha, hf⟩ := h13
+          exact ⟨h6.1, by rw [← hf, ← ha]; exact h6.2⟩
+        | _ => exact h13.elim
+      | dynamicCount l =>
+        cases t' with
+        | dynamicCount l' =>
+          change k < W (name (met r) c ++ [met q l'])
+          rw [← h13]
+          exact h6
+        | _ => exact h13.elim
+      | dynamicWhile l f g =>
+        cases t' with
+        | dynamicWhile l' f' g' =>
+          obtain ⟨hl, hf, hg⟩ := h13
+          refine ⟨by rw [← hl]; exact h6.1, by rw [← hf]; exact h6.2.1, fun j hj => ?_⟩
+          rw [← h2, ← hg]
+          exact h6.2.2 j hj
+        | _ => exact h13.elim
       | while_ f g =>
         cases t' with
-        | count a' => exact h13.elim
-        | if_ _ => exact h13.elim
         | while_ f' g' =>
           obtain ⟨h14, h15⟩ := h13
           refine ⟨by rw [← h14]; exact h6.1, fun j hj => ?_⟩
           rw [← h2, ← h15]
           exact h6.2 j hj
+        | _ => exact h13.elim
     · rw [innermost_append]
       exact h1
     · rw [name_append, name_append, h11]

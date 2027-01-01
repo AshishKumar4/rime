@@ -2672,7 +2672,11 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                             let idims = &program.values[inner].dims;
                             let ilead: u64 = idims[..*inner_dim].iter().product();
                             let itail: u64 = idims[*inner_dim + 1..].iter().product();
-                            if ilead == 1 && itail == outer_tail {
+                            if ilead == 1
+                                && outer_tail > 0
+                                && itail == outer_tail
+                                && program.values[op].dims[dim] == idims[*inner_dim]
+                            {
                                 return Some((Some(*inner_dim), inner_ops.clone()));
                             }
                         }

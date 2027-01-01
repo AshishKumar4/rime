@@ -210,6 +210,16 @@ impl Step {
                     }
                     let turns = match *turns {
                         Turns::If(first) => Turns::If(place(numbers, first)),
+                        Turns::Case { first, arm } => Turns::Case {
+                            first: place(numbers, first),
+                            arm,
+                        },
+                        Turns::DynamicCount(limit) => Turns::DynamicCount(place(numbers, limit)),
+                        Turns::DynamicWhile { limit, first, again } => Turns::DynamicWhile {
+                            limit: place(numbers, limit),
+                            first: place(numbers, first),
+                            again: place(numbers, again),
+                        },
                         Turns::While { first, again } => Turns::While {
                             first: place(numbers, first),
                             again: place(numbers, again),
@@ -250,6 +260,15 @@ fn run(schedules: &[Schedule], random: &mut Random) -> bool {
                     let turns = match turns {
                         Turns::Count(count) => count,
                         Turns::If(first) => u32::from(rank.words[first] != 0),
+                        Turns::Case { first, arm } => u32::from(rank.words[first] as u32 == arm),
+                        Turns::DynamicCount(limit) => rank.words[limit] as u32,
+                        Turns::DynamicWhile { limit, first, .. } => {
+                            if rank.words[first] == 0 {
+                                rank.words[limit] as u32
+                            } else {
+                                0
+                            }
+                        }
                         Turns::While { first, .. } => rank.words[first] as u32,
                     };
                     if turns > 0 {
@@ -274,6 +293,13 @@ fn run(schedules: &[Schedule], random: &mut Random) -> bool {
                     let (begin, left) = rank.loops.pop().unwrap();
                     let left = match events[begin] {
                         Event::Begin(Turns::While { again, .. }) => rank.words[again] as u32,
+                        Event::Begin(Turns::DynamicWhile { again, .. }) => {
+                            if rank.words[again] == 0 {
+                                left - 1
+                            } else {
+                                0
+                            }
+                        }
                         _ => left - 1,
                     };
                     if left > 0 {
@@ -378,6 +404,19 @@ fn change(schedules: &mut [Schedule], random: &mut Random) {
         },
         (_, Event::Begin(Turns::If(first))) => {
             *first = random.below(count);
+        }
+        (_, Event::Begin(Turns::Case { first, arm })) => {
+            if random.below(2) == 0 {
+                *first = random.below(count);
+            } else {
+                *arm = random.below(3) as u32;
+            }
+        }
+        (_, Event::Begin(Turns::DynamicCount(limit))) => {
+            *limit = random.below(count);
+        }
+        (_, Event::Begin(Turns::DynamicWhile { limit, first, again })) => {
+            *[limit, first, again][random.below(3)] = random.below(count);
         }
         (_, Event::Begin(Turns::While { first, again })) => {
             *[first, again][random.below(2)] = random.below(count);
@@ -549,6 +588,46 @@ fn the_answer_says_who_waits_for_whom() {
         Schedule::from_bytes(&one_shot(1).to_bytes()).as_ref(),
         Some(&one_shot(1))
     );
+    // Exact arm-match (`Turns::Case`), dynamic count (`Turns::DynamicCount`), and early-exit
+    // dynamic count (`Turns::DynamicWhile`) are each distinct and reject cross-kind mismatches.
+    let switch_arm = |first, arm| {
+        pair(&[
+            all_reduce(0),
+            all_reduce(0),
+            Event::Begin(Turns::Case { first, arm }),
+            all_reduce(0),
+            Event::End,
+        ])
+    };
+    let dyn_cnt = |limit| {
+        pair(&[
+            all_reduce(0),
+            all_reduce(0),
+            Event::Begin(Turns::DynamicCount(limit)),
+            all_reduce(0),
+            Event::End,
+        ])
+    };
+    let dyn_while = |limit, first, again| {
+        pair(&[
+            all_reduce(0),
+            all_reduce(0),
+            Event::Begin(Turns::DynamicWhile { limit, first, again }),
+            all_reduce(0),
+            Event::End,
+        ])
+    };
+    assert_eq!(agree(&[switch_arm(1, 0), switch_arm(1, 0)]), Ok(()));
+    assert_eq!(agree(&[switch_arm(1, 0), switch_arm(1, 1)]), Err(Stuck { rank: 0, event: 2, other: 1, at: 2 }));
+    assert_eq!(agree(&[switch_arm(1, 0), one_shot(1)]), Err(Stuck { rank: 0, event: 2, other: 1, at: 2 }));
+    assert_eq!(agree(&[dyn_cnt(1), dyn_cnt(1)]), Ok(()));
+    assert_eq!(agree(&[dyn_cnt(1), one_shot(1)]), Err(Stuck { rank: 0, event: 2, other: 1, at: 2 }));
+    assert_eq!(agree(&[dyn_while(0, 1, 3), dyn_while(0, 1, 3)]), Ok(()));
+    assert_eq!(agree(&[dyn_while(0, 1, 3), dyn_while(1, 1, 3)]), Err(Stuck { rank: 0, event: 2, other: 1, at: 2 }));
+    assert_eq!(agree(&[dyn_while(0, 1, 3), looped(1)]), Err(Stuck { rank: 0, event: 2, other: 1, at: 2 }));
+    for sched in [switch_arm(1, 2), dyn_cnt(1), dyn_while(0, 1, 3)] {
+        assert_eq!(Schedule::from_bytes(&sched.to_bytes()).as_ref(), Some(&sched));
+    }
     let gathered = |event| match event {
         Event::Collective(what) => Event::Collective(Collective {
             kind: Kind::AllToAll,

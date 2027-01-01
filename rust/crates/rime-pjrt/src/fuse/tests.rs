@@ -16882,6 +16882,85 @@ fn bounded_dynamic_phase2_ops_end_to_end() {
     assert_eq!(&read_f32s(&outs_io[2])[..2], &[40.0, 20.0], "gather index 7 must clamp to logical last 3");
     assert_eq!(outs_io[3].unpadded_dims(), &[4]);
     assert_eq!(&read_f32s(&outs_io[3])[..4], &[10.0, 22.0, 30.0, 40.0], "scatter must drop OOB index 7 and padding updates");
+
+    // 4. Witness: dynamic `from` DUS at `start = 4` into `into[6]` (`from` padded bound 4, actual 2)
+    //    must update `into[4..6]` rather than clamping `start` to `6 - 4 = 2`, plus unsigned scatter
+    //    when `into_sz == 0` must drop every update instead of wrapping `lim_s32 = -1` to `u32::MAX`!
+    let mlir_edge = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (
+          tensor<6xf32>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<2xui32>,
+          tensor<2xf32>
+        ) -> (tensor<6xf32>, tensor<?xf32, #stablehlo.bounds<4>>),
+        sym_name = "main"
+      }> ({
+      ^bb0(%into: tensor<6xf32>, %from: tensor<?xf32, #stablehlo.bounds<4>>, %empty: tensor<?xf32, #stablehlo.bounds<4>>, %uidx: tensor<2xui32>, %uupd: tensor<2xf32>):
+        %c4 = "stablehlo.constant"() <{value = dense<4> : tensor<i32>}> : () -> tensor<i32>
+        %dus = "stablehlo.dynamic_update_slice"(%into, %from, %c4) : (tensor<6xf32>, tensor<?xf32, #stablehlo.bounds<4>>, tensor<i32>) -> tensor<6xf32>
+        %sc = "stablehlo.scatter"(%empty, %uidx, %uupd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>
+        }> ({
+        ^add(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<?xf32, #stablehlo.bounds<4>>, tensor<2xui32>, tensor<2xf32>) -> tensor<?xf32, #stablehlo.bounds<4>>
+        "func.return"(%dus, %sc) : (tensor<6xf32>, tensor<?xf32, #stablehlo.bounds<4>>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let exec_edge = client.compile(mlir_edge.as_bytes(), &[]).expect("compile edge dus/scatter");
+    let binto = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![6] }, &f32_bytes(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0])).unwrap();
+    let bfrom = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![2], vec![0], &f32_bytes(&[99.0, 88.0, 777.0, 777.0])).unwrap();
+    let bempty = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![0], vec![0], &f32_bytes(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    let buidx = client.buffer(0, Space::Device, Shape { element: Element::U32, dims: vec![2] }, &[0u32, 1u32].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let buupd = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![2] }, &f32_bytes(&[500.0, 600.0])).unwrap();
+    let (outs_edge, ev_edge) = exec_edge.execute(&[&binto, &bfrom, &bempty, &buidx, &buupd], &[], &[]).unwrap().pop().unwrap();
+    ev_edge.wait().unwrap();
+    assert_eq!(read_f32s(&outs_edge[0]), vec![10.0, 20.0, 30.0, 40.0, 99.0, 88.0], "DUS near end must write into[4..6] without clamping to padded from_bound");
+    assert_eq!(outs_edge[1].unpadded_dims(), &[0]);
+    assert_eq!(read_f32s(&outs_edge[1]), vec![1.0, 2.0, 3.0, 4.0], "unsigned scatter into actual=0 must drop every update");
+
+    // 5. Witness: large-bound (`512`, triggers parallel warp/SplitFold GPU reduction on B200)
+    //    custom multi-operand reduction with NON-NEUTRAL init `(100.0, 7)` must apply `init`
+    //    EXACTLY ONCE on both `actual = 5` and `actual = 0`!
+    let mlir_big_red = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<?xf32, #stablehlo.bounds<512>>, tensor<?xi32, #stablehlo.bounds<512>>) -> (tensor<f32>, tensor<i32>),
+        sym_name = "main"
+      }> ({
+      ^bb0(%v: tensor<?xf32, #stablehlo.bounds<512>>, %c: tensor<?xi32, #stablehlo.bounds<512>>):
+        %iv = "stablehlo.constant"() <{value = dense<100.0> : tensor<f32>}> : () -> tensor<f32>
+        %ic = "stablehlo.constant"() <{value = dense<7> : tensor<i32>}> : () -> tensor<i32>
+        %r:2 = "stablehlo.reduce"(%v, %c, %iv, %ic) <{dimensions = array<i64: 0>}> ({
+        ^comb(%av: tensor<f32>, %ac: tensor<i32>, %ev: tensor<f32>, %ec: tensor<i32>):
+          %sv = "stablehlo.add"(%av, %ev) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          %sc = "stablehlo.add"(%ac, %ec) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+          "stablehlo.return"(%sv, %sc) : (tensor<f32>, tensor<i32>) -> ()
+        }) : (tensor<?xf32, #stablehlo.bounds<512>>, tensor<?xi32, #stablehlo.bounds<512>>, tensor<f32>, tensor<i32>) -> (tensor<f32>, tensor<i32>)
+        "func.return"(%r#0, %r#1) : (tensor<f32>, tensor<i32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let c_big_gpu = compile(
+        Program::read(mlir_big_red.as_bytes()).expect("parse big custom reduce"),
+        &Options::default(),
+        &Target { device: Some(B200), devices: vec![0], ..Target::default() },
+    )
+    .expect("compile big custom reduce on B200");
+    let mut vals512 = vec![9999.0f32; 512];
+    let mut cnts512 = vec![9999i32; 512];
+    for i in 0..5 {
+        vals512[i] = (i + 1) as f32; // sum = 15.0 -> +100.0 = 115.0
+        cnts512[i] = 1; // sum = 5 -> +7 = 12
+    }
+    let held_big = vec![vec![f32_bytes(&vals512), i32_bytes(&cnts512)]];
+    let gpu_big5 = run_with_dynamic_extents(&c_big_gpu, &held_big, &[5, 5], None).expect("PTX exec big reduce actual=5");
+    assert_eq!(f32::from_le_bytes(gpu_big5[0][0][..4].try_into().unwrap()), 115.0, "parallel GPU reduce must apply non-neutral float init exactly once");
+    assert_eq!(i32::from_le_bytes(gpu_big5[0][1][..4].try_into().unwrap()), 12, "parallel GPU reduce must apply non-neutral int init exactly once");
+    let gpu_big0 = run_with_dynamic_extents(&c_big_gpu, &held_big, &[0, 0], None).expect("PTX exec big reduce actual=0");
+    assert_eq!(f32::from_le_bytes(gpu_big0[0][0][..4].try_into().unwrap()), 100.0, "parallel GPU reduce actual=0 must return init float");
+    assert_eq!(i32::from_le_bytes(gpu_big0[0][1][..4].try_into().unwrap()), 7, "parallel GPU reduce actual=0 must return init int");
 }
 
 #[test]

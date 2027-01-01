@@ -1585,35 +1585,70 @@ fn multi_rank_conditional_and_dynamic_count_collectives_verify_agreement() {
         rank.stream.replay_with(&mut graph, &[&f1, &d, &out1], None).unwrap();
         assert_eq!(rank.read(&out1), [160, 100]);
     });
-    // 2. Arm-index mismatch (rank 0 collective in then-arm, rank 1 only in else-arm) must fail!
+    // 2. Arm-index and cross-kind mismatches (`then` vs `else`, `if_else` vs `switch`,
+    //    `repeat_dynamic_count` vs `if_nonzero`) must all be rejected with `Disagreement`.
+    let check_disagrees = |label: &str, build: &(dyn Fn(usize, &mut Step, &Communicator, Value, Value) + Sync)| {
+        on_ranks(2, |mut rank| {
+            let world = rank.world();
+            let (flag_t, data_t) = (rank.words(&[1]), rank.words(&[1, 2]));
+            let mut step = Step::new();
+            let (flag_ws, data_ws) = (step.tensor(&flag_t), step.tensor(&data_t));
+            step.collective(&world, SUM, &[(flag_ws, flag_ws)]).unwrap();
+            build(rank.number, &mut step, &world, flag_ws, data_ws);
+            let res = rank.compile(step).map(drop);
+            assert!(
+                matches!(res, Err(RuntimeError::Disagreement(_))),
+                "rank {} expected Disagreement on {label}, got {res:?}",
+                rank.number
+            );
+        });
+    };
+    check_disagrees("mismatched conditional arm indices", &|r, step, world, flag, data| {
+        if r == 0 {
+            step.if_else(flag, |s| s.collective(world, SUM, &[(data, data)]), |_| Ok(())).unwrap();
+        } else {
+            step.if_else(flag, |_| Ok(()), |s| s.collective(world, SUM, &[(data, data)])).unwrap();
+        }
+    });
+    check_disagrees("IfElse vs Switch arm 0", &|r, step, world, flag, data| {
+        if r == 0 {
+            step.if_else(flag, |s| s.collective(world, SUM, &[(data, data)]), |_| Ok(())).unwrap();
+        } else {
+            let mut a0 = |s: &mut Step| s.collective(world, SUM, &[(data, data)]);
+            let mut a1 = |_s: &mut Step| Ok(());
+            step.switch(flag, &mut [&mut a0, &mut a1]).unwrap();
+        }
+    });
+    check_disagrees("DynamicCount vs OnceIf", &|r, step, world, flag, data| {
+        if r == 0 {
+            step.repeat_dynamic_count(flag, None, |b| b.collective(world, SUM, &[(data, data)])).unwrap();
+        } else {
+            step.if_nonzero(flag, |b| b.collective(world, SUM, &[(data, data)])).unwrap();
+        }
+    });
+    // 3. `repeat_dynamic_count` with unagreed pre-loop `early_exit` or body-mutated `limit` -> `OwnWord`.
     on_ranks(2, |mut rank| {
         let world = rank.world();
-        let flag_t = rank.words(&[1]);
-        let data_t = rank.words(&[1, 2]);
+        let (lim_t, early_t, data_t) = (rank.words(&[2]), rank.words(&[0]), rank.words(&[1, 2]));
         let mut step = Step::new();
-        let (flag_ws, data_ws) = (step.tensor(&flag_t), step.tensor(&data_t));
-        step.collective(&world, SUM, &[(flag_ws, flag_ws)]).unwrap();
-        if rank.number == 0 {
-            step.if_else(
-                flag_ws,
-                |then_s| then_s.collective(&world, SUM, &[(data_ws, data_ws)]),
-                |_else_s| Ok(()),
-            )
+        let (lim_ws, early_ws, data_ws) = (step.tensor(&lim_t), step.tensor(&early_t), step.tensor(&data_t));
+        step.collective(&world, SUM, &[(lim_ws, lim_ws)]).unwrap();
+        step.repeat_dynamic_count(lim_ws, Some(early_ws), |b| {
+            b.collective(&world, SUM, &[(data_ws, data_ws)])?;
+            b.collective(&world, SUM, &[(early_ws, early_ws)])
+        })
+        .unwrap();
+        assert!(matches!(rank.compile(step), Err(RuntimeError::OwnWord)));
+        let mut step2 = Step::new();
+        let (lim_ws2, data_ws2) = (step2.tensor(&lim_t), step2.tensor(&data_t));
+        step2.collective(&world, SUM, &[(lim_ws2, lim_ws2)]).unwrap();
+        step2
+            .repeat_dynamic_count(lim_ws2, None, |b| {
+                b.zero(lim_ws2)?;
+                b.collective(&world, SUM, &[(data_ws2, data_ws2)])
+            })
             .unwrap();
-        } else {
-            step.if_else(
-                flag_ws,
-                |_then_s| Ok(()),
-                |else_s| else_s.collective(&world, SUM, &[(data_ws, data_ws)]),
-            )
-            .unwrap();
-        }
-        let res = rank.compile(step).map(drop);
-        assert!(
-            matches!(res, Err(RuntimeError::Disagreement(_))),
-            "rank {} expected Disagreement on mismatched conditional arm indices, got {res:?}",
-            rank.number
-        );
+        assert!(matches!(rank.compile(step2), Err(RuntimeError::OwnWord)));
     });
     assert_sound(&mut driver);
 }

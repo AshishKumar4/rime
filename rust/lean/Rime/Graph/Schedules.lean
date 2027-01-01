@@ -31,6 +31,9 @@ def AllReduces (d : What) : Prop := ∃ r, d.kind = .AllReduce r
 def turnsOf : rime_graph.ranks.Turns → Turns
   | .Count n => .count n.val
   | .If first => .if_ first.val
+  | .Case first arm => .case_ first.val arm.val
+  | .DynamicCount limit => .dynamicCount limit.val
+  | .DynamicWhile limit first again => .dynamicWhile limit.val first.val again.val
   | .While first again => .while_ first.val again.val
 
 /-- The name and the ranks of a rank's `g`th group. -/
@@ -312,14 +315,28 @@ def placeOf : ℕ → Option ℕ
 def KindKnown (s : rime_graph.ranks.Schedule) (k : rime_graph.ranks.Kind) : Prop :=
   ∀ p, k = .Permute p → p.val < s.permutations.val.length
 
+def againEventOf : rime_graph.ranks.Turns → Option Std.Usize
+  | .While _ again => some again
+  | .DynamicWhile _ _ again => some again
+  | _ => none
+
 /-- What is asked of event `e`, where `I` gives the loop each event is in. -/
 def Sense (s : rime_graph.ranks.Schedule) (I : ℕ → ℕ) (e : ℕ) : Prop :=
   match s.events.val[e]? with
   | some (.Collective c) => c.group.val < s.groups.val.length ∧ KindKnown s c.kind
-  | some (.Begin (.If first)) | some (.Begin (.While first _)) => first.val < e ∧ I first.val = I e ∧
+  | some (.Begin (.If first))
+  | some (.Begin (.Case first _))
+  | some (.Begin (.DynamicCount first))
+  | some (.Begin (.While first _)) => first.val < e ∧ I first.val = I e ∧
       ∃ c, s.events.val[first.val]? = some (.Collective c) ∧ AllReduces (whatOf s c)
+  | some (.Begin (.DynamicWhile limit first _)) =>
+      (limit.val < e ∧ I limit.val = I e ∧
+        ∃ c, s.events.val[limit.val]? = some (.Collective c) ∧ AllReduces (whatOf s c)) ∧
+      (first.val < e ∧ I first.val = I e ∧
+        ∃ c, s.events.val[first.val]? = some (.Collective c) ∧ AllReduces (whatOf s c))
   | some (.Begin (.Count _)) => True
-  | some .End => I e ≠ 0 ∧ ∀ first again, s.events.val[I e - 1]? = some (.Begin (.While first again)) →
+  | some .End => I e ≠ 0 ∧ ∀ t again, s.events.val[I e - 1]? = some (.Begin t) →
+      againEventOf t = some again →
       again.val < e ∧ I again.val = I e ∧
         ∃ c, s.events.val[again.val]? = some (.Collective c) ∧ AllReduces (whatOf s c)
   | none => False
@@ -481,6 +498,82 @@ theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (
           simp
       · rw [if_neg' (fun h1 => h ((UScalar.lt_equiv _ _).mp h1)), WP.spec_ok]
         simp
+    | Case first _ =>
+      simp only
+      by_cases h : first.val < e.val
+      · rw [if_pos' ((UScalar.lt_equiv _ _).mpr h)]
+        have hfl : first.val < I.val.length := by omega
+        refine WP.spec_bind (Slice.index_usize_spec _ first hfl) fun a ha => ?_
+        refine WP.spec_bind (Slice.index_usize_spec _ e hIe) fun b hb => ?_
+        have hav : a.val = at! I first.val := by
+          rw [ha]
+          exact at!_eq I first.val hfl
+        have hbv : b.val = at! I e.val := by
+          rw [hb]
+          exact at!_eq I e.val hIe
+        by_cases h1 : a.val = b.val
+        · rw [if_pos' (usize_eq_iff.mpr h1)]
+          exact WP.spec_mono (all_reduces_spec s first (h.trans he)) fun b hb hbt =>
+            ⟨h, by rw [← hav, ← hbv]; exact h1, hb hbt⟩
+        · rw [if_neg' (fun h2 => h1 (usize_eq_iff.mp h2)), WP.spec_ok]
+          simp
+      · rw [if_neg' (fun h1 => h ((UScalar.lt_equiv _ _).mp h1)), WP.spec_ok]
+        simp
+    | DynamicCount limit =>
+      simp only
+      by_cases h : limit.val < e.val
+      · rw [if_pos' ((UScalar.lt_equiv _ _).mpr h)]
+        have hfl : limit.val < I.val.length := by omega
+        refine WP.spec_bind (Slice.index_usize_spec _ limit hfl) fun a ha => ?_
+        refine WP.spec_bind (Slice.index_usize_spec _ e hIe) fun b hb => ?_
+        have hav : a.val = at! I limit.val := by
+          rw [ha]
+          exact at!_eq I limit.val hfl
+        have hbv : b.val = at! I e.val := by
+          rw [hb]
+          exact at!_eq I e.val hIe
+        by_cases h1 : a.val = b.val
+        · rw [if_pos' (usize_eq_iff.mpr h1)]
+          exact WP.spec_mono (all_reduces_spec s limit (h.trans he)) fun b hb hbt =>
+            ⟨h, by rw [← hav, ← hbv]; exact h1, hb hbt⟩
+        · rw [if_neg' (fun h2 => h1 (usize_eq_iff.mp h2)), WP.spec_ok]
+          simp
+      · rw [if_neg' (fun h1 => h ((UScalar.lt_equiv _ _).mp h1)), WP.spec_ok]
+        simp
+    | DynamicWhile limit first _ =>
+      simp only
+      by_cases hl : limit.val < e.val
+      · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hl)]
+        have hll : limit.val < I.val.length := by omega
+        refine WP.spec_bind (Slice.index_usize_spec _ limit hll) fun al hal => ?_
+        refine WP.spec_bind (Slice.index_usize_spec _ e hIe) fun bl hbl => ?_
+        have halv : al.val = at! I limit.val := by rw [hal]; exact at!_eq I limit.val hll
+        have hblv : bl.val = at! I e.val := by rw [hbl]; exact at!_eq I e.val hIe
+        by_cases hl1 : al.val = bl.val
+        · rw [if_pos' (usize_eq_iff.mpr hl1)]
+          refine WP.spec_bind (all_reduces_spec s limit (hl.trans he)) fun rl hrl => ?_
+          cases rl with
+          | false => simp [WP.spec_ok]
+          | true =>
+            simp only [↓reduceIte]
+            by_cases hf : first.val < e.val
+            · rw [if_pos' ((UScalar.lt_equiv _ _).mpr hf)]
+              have hfl : first.val < I.val.length := by omega
+              refine WP.spec_bind (Slice.index_usize_spec _ first hfl) fun af haf => ?_
+              have hafv : af.val = at! I first.val := by rw [haf]; exact at!_eq I first.val hfl
+              by_cases hf1 : af.val = bl.val
+              · rw [if_pos' (usize_eq_iff.mpr hf1)]
+                exact WP.spec_mono (all_reduces_spec s first (hf.trans he)) fun rf hrf hrft =>
+                  ⟨⟨hl, by rw [← halv, ← hblv]; exact hl1, hrl rfl⟩,
+                    ⟨hf, by rw [← hafv, ← hblv]; exact hf1, hrf hrft⟩⟩
+              · rw [if_neg' (fun h2 => hf1 (usize_eq_iff.mp h2)), WP.spec_ok]
+                simp
+            · rw [if_neg' (fun h1 => hf ((UScalar.lt_equiv _ _).mp h1)), WP.spec_ok]
+              simp
+        · rw [if_neg' (fun h2 => hl1 (usize_eq_iff.mp h2)), WP.spec_ok]
+          simp
+      · rw [if_neg' (fun h1 => hl ((UScalar.lt_equiv _ _).mp h1)), WP.spec_ok]
+        simp
     | While first again =>
       simp only
       by_cases h : first.val < e.val
@@ -523,18 +616,44 @@ theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (
     cases v' with
     | Collective c =>
       simp only [WP.spec_ok]
-      exact fun _ => ⟨hne, fun _ _ h1 => by cases h1⟩
+      exact fun _ => ⟨hne, fun _ _ h1 _ => by cases h1⟩
     | End =>
       simp only [WP.spec_ok]
-      exact fun _ => ⟨hne, fun _ _ h1 => by cases h1⟩
+      exact fun _ => ⟨hne, fun _ _ h1 _ => by cases h1⟩
     | Begin t =>
       cases t with
       | Count n =>
         simp only [WP.spec_ok]
-        exact fun _ => ⟨hne, fun _ _ h1 => by cases h1⟩
+        exact fun _ => ⟨hne, fun _ _ h1 h2 => by cases h1; cases h2⟩
       | If _ =>
         simp only [WP.spec_ok]
-        exact fun _ => ⟨hne, fun _ _ h1 => by cases h1⟩
+        exact fun _ => ⟨hne, fun _ _ h1 h2 => by cases h1; cases h2⟩
+      | Case _ _ =>
+        simp only [WP.spec_ok]
+        exact fun _ => ⟨hne, fun _ _ h1 h2 => by cases h1; cases h2⟩
+      | DynamicCount _ =>
+        simp only [WP.spec_ok]
+        exact fun _ => ⟨hne, fun _ _ h1 h2 => by cases h1; cases h2⟩
+      | DynamicWhile limit first again =>
+        simp only
+        by_cases h1 : again.val < e.val
+        · rw [if_pos' ((UScalar.lt_equiv _ _).mpr h1)]
+          have hgl : again.val < I.val.length := by omega
+          refine WP.spec_bind (Slice.index_usize_spec _ again hgl) fun a ha => ?_
+          have hav : a.val = at! I again.val := by
+            rw [ha]
+            exact at!_eq I again.val hgl
+          by_cases h2 : a.val = b.val
+          · rw [if_pos' (usize_eq_iff.mpr h2)]
+            refine WP.spec_mono (all_reduces_spec s again (h1.trans he)) fun w hw hwt => ⟨hne, ?_⟩
+            intro t' ag h3 h4
+            cases h3
+            cases h4
+            exact ⟨h1, by rw [← hav, ← hbv]; exact h2, hw hwt⟩
+          · rw [if_neg' (fun h3 => h2 (usize_eq_iff.mp h3)), WP.spec_ok]
+            simp
+        · rw [if_neg' (fun h2 => h1 ((UScalar.lt_equiv _ _).mp h2)), WP.spec_ok]
+          simp
       | While first again =>
         simp only
         by_cases h1 : again.val < e.val
@@ -547,8 +666,9 @@ theorem makes_sense_spec (s : rime_graph.ranks.Schedule) (I : Slice Std.Usize) (
           by_cases h2 : a.val = b.val
           · rw [if_pos' (usize_eq_iff.mpr h2)]
             refine WP.spec_mono (all_reduces_spec s again (h1.trans he)) fun w hw hwt => ⟨hne, ?_⟩
-            intro f g h3
+            intro t' ag h3 h4
             cases h3
+            cases h4
             exact ⟨h1, by rw [← hav, ← hbv]; exact h2, hw hwt⟩
           · rw [if_neg' (fun h3 => h2 (usize_eq_iff.mp h3)), WP.spec_ok]
             simp
@@ -594,11 +714,18 @@ theorem Sense.congr {s : rime_graph.ranks.Schedule} {I J : ℕ → ℕ} {e : ℕ
     exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
   · obtain ⟨h1, h2, h3⟩ := h
     exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
+  · obtain ⟨h1, h2, h3⟩ := h
+    exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
+  · obtain ⟨h1, h2, h3⟩ := h
+    exact ⟨h1, by rw [hIJ _ h1.le]; exact h2, h3⟩
+  · obtain ⟨⟨hl1, hl2, hl3⟩, ⟨hf1, hf2, hf3⟩⟩ := h
+    exact ⟨⟨hl1, by rw [hIJ _ hl1.le]; exact hl2, hl3⟩,
+      ⟨hf1, by rw [hIJ _ hf1.le]; exact hf2, hf3⟩⟩
   · trivial
   · obtain ⟨h1, h2⟩ := h
-    refine ⟨h1, fun f g h3 => ?_⟩
-    obtain ⟨h4, h5, h6⟩ := h2 f g h3
-    exact ⟨h4, by rw [hIJ _ h4.le]; exact h5, h6⟩
+    refine ⟨h1, fun t ag h3 h4 => ?_⟩
+    obtain ⟨h5, h6, h7⟩ := h2 t ag h3 h4
+    exact ⟨h5, by rw [hIJ _ h5.le]; exact h6, h7⟩
   · exact h
 
 /-- The checker's loops are the model's. -/
@@ -666,8 +793,6 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
     | End => cases h3
     | Begin t =>
       cases t with
-      | Count n => cases h3
-      | If _ => cases h3
       | While first again =>
         cases h3
         unfold Sense at h5
@@ -676,6 +801,7 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
         refine ⟨h6, congrArg placeOf h7, whatOf s c, ?_, h9⟩
         rw [eventsOf_get, h8]
         rfl
+      | _ => cases h3
   · intro b f hb
     obtain ⟨h1, w, h2, h3⟩ := hget b _ hb
     have h5 := h.sense b h1
@@ -684,7 +810,6 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
     | End => cases h3
     | Begin t =>
       cases t with
-      | Count n => cases h3
       | If first =>
         cases h3
         unfold Sense at h5
@@ -693,7 +818,57 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
         refine ⟨h6, congrArg placeOf h7, whatOf s c, ?_, h9⟩
         rw [eventsOf_get, h8]
         rfl
-      | While _ _ => cases h3
+      | _ => cases h3
+  · intro b f a hb
+    obtain ⟨h1, w, h2, h3⟩ := hget b _ hb
+    have h5 := h.sense b h1
+    cases w with
+    | Collective c => cases h3
+    | End => cases h3
+    | Begin t =>
+      cases t with
+      | Case first arm =>
+        cases h3
+        unfold Sense at h5
+        rw [h2] at h5
+        obtain ⟨h6, h7, c, h8, h9⟩ := h5
+        refine ⟨h6, congrArg placeOf h7, whatOf s c, ?_, h9⟩
+        rw [eventsOf_get, h8]
+        rfl
+      | _ => cases h3
+  · intro b l hb
+    obtain ⟨h1, w, h2, h3⟩ := hget b _ hb
+    have h5 := h.sense b h1
+    cases w with
+    | Collective c => cases h3
+    | End => cases h3
+    | Begin t =>
+      cases t with
+      | DynamicCount limit =>
+        cases h3
+        unfold Sense at h5
+        rw [h2] at h5
+        obtain ⟨h6, h7, c, h8, h9⟩ := h5
+        refine ⟨h6, congrArg placeOf h7, whatOf s c, ?_, h9⟩
+        rw [eventsOf_get, h8]
+        rfl
+      | _ => cases h3
+  · intro b l f g hb
+    obtain ⟨h1, w, h2, h3⟩ := hget b _ hb
+    have h5 := h.sense b h1
+    cases w with
+    | Collective c => cases h3
+    | End => cases h3
+    | Begin t =>
+      cases t with
+      | DynamicWhile limit first again =>
+        cases h3
+        unfold Sense at h5
+        rw [h2] at h5
+        obtain ⟨⟨hl1, hl2, cl, hl3, hl4⟩, ⟨hf1, hf2, cf, hf3, hf4⟩⟩ := h5
+        exact ⟨⟨hl1, congrArg placeOf hl2, whatOf s cl, by rw [eventsOf_get, hl3]; rfl, hl4⟩,
+          ⟨hf1, congrArg placeOf hf2, whatOf s cf, by rw [eventsOf_get, hf3]; rfl, hf4⟩⟩
+      | _ => cases h3
   · intro e b f g he hb hbs
     obtain ⟨h1, w, h2, h3⟩ := hget e _ he
     have h5 := h.sense e h1
@@ -718,17 +893,51 @@ theorem Through.nested {s : rime_graph.ranks.Schedule} {I : ℕ → ℕ}
       | End => cases h11
       | Begin t =>
         cases t with
-        | Count n => cases h11
-        | If _ => cases h11
         | While first again =>
           cases h11
-          obtain ⟨h12, h13, c, h14, h15⟩ := h7 first again (by rw [h8]; exact h10)
+          obtain ⟨h12, h13, c, h14, h15⟩ := h7 (.While first again) again (by rw [h8]; exact h10) rfl
           refine ⟨h12, ?_, whatOf s c, ?_, h15⟩
           · show placeOf (I again.val) = _
             rw [h13, h8]
             rfl
           · rw [eventsOf_get, h14]
             rfl
+        | _ => cases h11
+  · intro e b l f g he hb hbs
+    obtain ⟨h1, w, h2, h3⟩ := hget e _ he
+    have h5 := h.sense e h1
+    cases w with
+    | Collective c => cases h3
+    | Begin t => cases h3
+    | End =>
+      unfold Sense at h5
+      rw [h2] at h5
+      obtain ⟨h6, h7⟩ := h5
+      have h8 : I e = b + 1 := by
+        have h9 : placeOf (I e) = some b := hb
+        cases hI : I e with
+        | zero => exact absurd hI h6
+        | succ x =>
+          rw [hI] at h9
+          cases h9
+          rfl
+      obtain ⟨h9, w', h10, h11⟩ := hget b _ hbs
+      cases w' with
+      | Collective c => cases h11
+      | End => cases h11
+      | Begin t =>
+        cases t with
+        | DynamicWhile limit first again =>
+          cases h11
+          obtain ⟨h12, h13, c, h14, h15⟩ :=
+            h7 (.DynamicWhile limit first again) again (by rw [h8]; exact h10) rfl
+          refine ⟨h12, ?_, whatOf s c, ?_, h15⟩
+          · show placeOf (I again.val) = _
+            rw [h13, h8]
+            rfl
+          · rw [eventsOf_get, h14]
+            rfl
+        | _ => cases h11
 
 /-- `loops_of`: where it accepts a rank's schedule, its groups make sense, and it gives the loops of its events. -/
 theorem loops_of_spec (S : Slice rime_graph.ranks.Schedule) (r : Std.Usize) (hr : r.val < S.val.length) :

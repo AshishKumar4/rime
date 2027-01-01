@@ -1755,41 +1755,85 @@ theorem guardedStep_assoc {α : Type} (f : α → α → α)
   rcases c with ⟨vc, xc⟩
   cases va <;> cases vb <;> cases vc <;> simp [guardedStep, hassoc]
 
-/-- **Guarded Bounded-Dynamic Reduction Soundness (Arbitrary Combiner)**: folding `guardedStep f`
-over padded bound `0..bound` starting from `(true, init)` equals `(true, foldPrefix f elem actual init)`
-for **any** combiner `f` (no neutral-element requirement) and all `actual ≤ bound`. -/
+/-- `(false, dummy)` is a left identity of `guardedStep f` on valid elements and preserves
+invalidity when combined with another invalid element (`finalizeGuarded` ignores invalid payloads). -/
+theorem guardedStep_left_id {α : Type} (f : α → α → α) (dummy x : α) :
+    guardedStep f (false, dummy) (true, x) = (true, x) ∧
+    (guardedStep f (false, dummy) (false, x)).1 = false := by
+  exact ⟨rfl, rfl⟩
+
+/-- `(false, dummy)` is a true right identity of `guardedStep f`. -/
+theorem guardedStep_right_id {α : Type} (f : α → α → α) (a : Bool × α) (dummy : α) :
+    guardedStep f a (false, dummy) = a := by
+  rcases a with ⟨va, xa⟩
+  cases va <;> rfl
+
+/-- Post-reduce single application of `init`: if `valid` is true, applies `f init val` once;
+otherwise returns `init` (handles `actual = 0`). -/
+def finalizeGuarded {α : Type} (f : α → α → α) (init : α) (res : Bool × α) : α :=
+  if res.1 then f init res.2 else init
+
+/-- **Guarded Bounded-Dynamic Reduction Soundness (Two-Sided Identity + Single Post-Init)**:
+folding `guardedStep f` over padded bound `0..bound` starting from the true monoid identity
+`(false, init)` and applying `finalizeGuarded f init` once at the end equals
+`foldPrefix f elem actual init` for any associative combiner `f` and all `actual ≤ bound`
+(including `actual = 0` and non-neutral `init`, safe across arbitrary parallel tree splits). -/
 theorem guarded_reduce_arbitrary_combiner_sound {α : Type} (f : α → α → α)
+    (hassoc : ∀ x y z, f (f x y) z = f x (f y z))
     (elem : Nat → α) (actual bound : Nat) (hle : actual ≤ bound) (init : α) :
-    foldPrefix (guardedStep f) (fun i => (decide (i < actual), elem i)) bound (true, init) =
-      (true, foldPrefix f elem actual init) := by
-  induction bound generalizing actual with
-  | zero =>
-    have : actual = 0 := by omega
-    subst this
-    rfl
-  | succ k ih =>
-    by_cases hlt : actual ≤ k
-    · simp only [foldPrefix]
-      rw [ih actual hlt]
-      have hnot : ¬ (k < actual) := by omega
-      simp [guardedStep, hnot]
-    · have heq : actual = k + 1 := by omega
-      subst heq
-      have hpref :
-          foldPrefix (guardedStep f) (fun i => (decide (i < k + 1), elem i)) k (true, init) =
-            (true, foldPrefix f elem k init) := by
-        have hcongr := foldPrefix_congr (guardedStep f) k
-          (e1 := fun i => (decide (i < k + 1), elem i))
-          (e2 := fun i => (decide (i < k), elem i))
-          (fun i hi => by
-            have h1 : i < k + 1 := Nat.lt_succ_of_lt hi
-            simp [hi, h1])
-          (true, init)
-        rw [hcongr]
-        exact ih k (Nat.le_refl k)
+    finalizeGuarded f init
+        (foldPrefix (guardedStep f) (fun i => (decide (i < actual), elem i)) bound (false, init)) =
+      foldPrefix f elem actual init := by
+  have haux : ∀ k, k ≤ bound →
+      foldPrefix (guardedStep f) (fun i => (decide (i < actual), elem i)) k (false, init) =
+        let m := min k actual
+        if hm : m = 0 then (false, init)
+        else (true, foldPrefix f (fun j => elem (j + 1)) (m - 1) (elem 0)) := by
+    intro k
+    induction k with
+    | zero =>
+      intro _
+      simp [foldPrefix]
+    | succ k ih =>
+      intro hk
+      have hk' : k ≤ bound := by omega
       simp only [foldPrefix]
-      rw [hpref]
-      simp [guardedStep]
+      rw [ih hk']
+      by_cases hlt : k < actual
+      · have hmink : min k actual = k := Nat.min_eq_left (by omega)
+        have hminsk : min (k + 1) actual = k + 1 := Nat.min_eq_left (by omega)
+        simp only [hmink, hminsk, hlt, decide_true]
+        cases k with
+        | zero =>
+          simp [guardedStep, foldPrefix]
+        | succ m =>
+          simp [guardedStep, foldPrefix]
+      · have hmink : min k actual = actual := Nat.min_eq_right (by omega)
+        have hminsk : min (k + 1) actual = actual := Nat.min_eq_right (by omega)
+        simp only [hmink, hminsk, hlt, decide_false]
+        split <;> simp [guardedStep]
+  have hfold_shift : ∀ n (a : α),
+      f a (foldPrefix f (fun j => elem (j + 1)) n (elem 0)) =
+        foldPrefix f elem (n + 1) a := by
+    intro n
+    induction n with
+    | zero =>
+      intro a
+      simp [foldPrefix]
+    | succ m ih =>
+      intro a
+      change f a (f (foldPrefix f (fun j => elem (j + 1)) m (elem 0)) (elem (m + 1))) =
+        f (foldPrefix f elem (m + 1) a) (elem (m + 1))
+      rw [← hassoc, ih a]
+  rw [haux bound (Nat.le_refl bound)]
+  have hmin : min bound actual = actual := Nat.min_eq_right hle
+  simp only [hmin]
+  cases actual with
+  | zero =>
+    simp [finalizeGuarded, foldPrefix]
+  | succ m =>
+    simp only [Nat.succ_ne_zero, ↓reduceDIte, Nat.add_sub_cancel, finalizeGuarded]
+    exact hfold_shift m init
 
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
@@ -1846,6 +1890,8 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.bounded_dynamic_concat_sound,
     ``Rime.Semantics.GraphPruning.bounded_dynamic_reverse_sound,
     ``Rime.Semantics.GraphPruning.guardedStep_assoc,
+    ``Rime.Semantics.GraphPruning.guardedStep_left_id,
+    ``Rime.Semantics.GraphPruning.guardedStep_right_id,
     ``Rime.Semantics.GraphPruning.guarded_reduce_arbitrary_combiner_sound ]
 
 private def allowedPruningAxioms : List Name :=
