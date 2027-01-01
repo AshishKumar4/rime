@@ -5,11 +5,11 @@
         use std::fs;
         use std::path::PathBuf;
         use rime_pjrt::Element;
-        use rime_pjrt::client::{Client, Space};
+        use rime_pjrt::client::Client;
         use rime_pjrt::compile::{Action, Target, compile};
         use rime_pjrt::host::Host;
         use rime_pjrt::options::Options;
-        use rime_pjrt::program::{Program, Shape};
+        use rime_pjrt::program::{Program, Shape, Space};
 
         let tag = env::var("AB_TAG").unwrap_or_else(|_| "head".into());
         let out_dir = PathBuf::from(env::var("AB_OUT_DIR").expect("AB_OUT_DIR"));

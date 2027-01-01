@@ -18,22 +18,6 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $GCC_INC"
 export DEW_RUST_HOME="$RUNNER_TEMP/highs_home"
 mkdir -p "$DEW_RUST_HOME"
 
-echo "=== duplicates ==="
-if python3 tools/duplicates.py --base 2c430a6f8 > .scratch/out/duplicates.log 2>&1; then
-  echo "PASS duplicates"
-else
-  tail -n 20 .scratch/out/duplicates.log
-  echo "FAIL duplicates"
-fi
-
-echo "=== runtime_sh ==="
-if sh rust/crates/rime-runtime/test.sh > .scratch/out/runtime_sh.log 2>&1; then
-  echo "PASS runtime_sh"
-else
-  tail -n 45 .scratch/out/runtime_sh.log
-  echo "FAIL runtime_sh"
-fi
-
 echo "=== setup nvgpu-lean bundle ==="
 (
   cd "$RUNNER_TEMP"
@@ -54,29 +38,45 @@ dev.write_text(txt[:idx] + "\n" + snip)
 PY
 }
 
-echo "=== build head + parent probe test binaries ==="
+build_probe() {
+  local wt="$1" out_bin="$2" log="$3"
+  cargo test --manifest-path "$wt/rust/Cargo.toml" -p rime-pjrt-cuda --lib --no-run --message-format=json > "$RUNNER_TEMP/build.json" 2> "$log" || {
+    python3 - "$RUNNER_TEMP/build.json" << 'PY' >> "$log"
+import json, sys
+for l in open(sys.argv[1]):
+    try: d = json.loads(l)
+    except Exception: continue
+    if d.get("reason") == "compiler-message":
+        print(d.get("message", {}).get("rendered", ""))
+PY
+    cat "$log"
+    return 1
+  }
+  local exe
+  exe=$(python3 - "$RUNNER_TEMP/build.json" << 'PY'
+import json, sys
+for l in open(sys.argv[1]):
+    try: d = json.loads(l)
+    except Exception: continue
+    if d.get("reason") == "compiler-artifact" and d.get("target", {}).get("name") == "rime-pjrt-cuda" and d.get("executable"):
+        print(d["executable"])
+PY
+  )
+  exe=$(echo "$exe" | tail -n 1)
+  cp "$exe" "$out_bin"
+}
+
+echo "=== build head + parent probe test binaries (debug, warm target) ==="
 HEAD_WT="$RUNNER_TEMP/head_wt"
 git worktree add --detach "$HEAD_WT" HEAD > .scratch/out/wt.log 2>&1
 inject_probe "$HEAD_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
-HEAD_BIN=$(cargo test --manifest-path "$HEAD_WT/rust/Cargo.toml" -p rime-pjrt-cuda --lib --release --no-run --message-format=json 2> .scratch/out/build_head_ab.log | python3 -c 'import json,sys
-for l in sys.stdin:
-    d=json.loads(l)
-    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rime-pjrt-cuda" and d.get("executable"):
-        print(d["executable"])
-' | tail -n 1)
-cp "$HEAD_BIN" "$RUNNER_TEMP/ab_head"
+build_probe "$HEAD_WT" "$RUNNER_TEMP/ab_head" .scratch/out/build_head_ab.log
 git worktree remove --force "$HEAD_WT" || true
 
 PARENT_WT="$RUNNER_TEMP/parent_wt"
 git worktree add --detach "$PARENT_WT" 2c430a6f8 >> .scratch/out/wt.log 2>&1
 inject_probe "$PARENT_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
-PARENT_BIN=$(cargo test --manifest-path "$PARENT_WT/rust/Cargo.toml" -p rime-pjrt-cuda --lib --release --no-run --message-format=json 2> .scratch/out/build_parent_ab.log | python3 -c 'import json,sys
-for l in sys.stdin:
-    d=json.loads(l)
-    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rime-pjrt-cuda" and d.get("executable"):
-        print(d["executable"])
-' | tail -n 1)
-cp "$PARENT_BIN" "$RUNNER_TEMP/ab_parent"
+build_probe "$PARENT_WT" "$RUNNER_TEMP/ab_parent" .scratch/out/build_parent_ab.log
 git worktree remove --force "$PARENT_WT" || true
 
 echo "=== run parent & head B200 emulated A/B in parallel ==="
