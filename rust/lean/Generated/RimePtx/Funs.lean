@@ -24862,6 +24862,116 @@ def codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
     codegen.gemm.plan.blackwell_gmm_prefix_smem_bytes req exec_family i
   bw_ep + bw_pfx
 
+/-- [rime_ptx::codegen::gemm::plan::blackwell_tiled_epilogue_smem_override]:
+    Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
+def codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+  (req : codegen.gemm.plan.GemmPlanRequest)
+  (exec_family : codegen.legalize.NvidiaIsaFamily)
+  (tile : (Std.U32 × Std.U32 × Std.U32 × Std.U32))
+  (loaded : (Bool × Bool × Bool)) (avail : Std.U32) :
+  Result Std.U32
+  := do
+  let (tile_m, tile_n, cta_group, splits) := tile
+  let (a_tma, b_tma, raw_elements_both) := loaded
+  let b ←
+    codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed req exec_family
+      a_tma b_tma splits
+  if b
+  then
+    if cta_group != 2#u32
+    then ok 0#u32
+    else
+      if tile_m != 256#u32
+      then ok 0#u32
+      else
+        if raw_elements_both
+        then
+          if splits > 1#u32
+          then ok 0#u32
+          else
+            if req.accumulate
+            then ok 0#u32
+            else
+              if req.accurate
+              then ok 0#u32
+              else
+                if req.uses_pdl
+                then ok 0#u32
+                else
+                  if req.uses_clc
+                  then ok 0#u32
+                  else
+                    let b1 ←
+                      match req.epilogue with
+                      | codegen.gemm.plan.GemmEpilogue.Plain => ok true
+                      | codegen.gemm.plan.GemmEpilogue.Bias => ok false
+                      | codegen.gemm.plan.GemmEpilogue.ResidualAdd => ok false
+                      | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd =>
+                        ok false
+                      | codegen.gemm.plan.GemmEpilogue.Silu => ok false
+                      | codegen.gemm.plan.GemmEpilogue.Gelu => ok false
+                      | codegen.gemm.plan.GemmEpilogue.ReluSq => ok false
+                      | codegen.gemm.plan.GemmEpilogue.SwigluPacked => ok false
+                      | codegen.gemm.plan.GemmEpilogue.GegluPacked => ok false
+                    if b1
+                    then
+                      let b2 ←
+                        match req.scale_mode with
+                        | codegen.gemm.plan.GemmScaleMode.None => ok true
+                        | codegen.gemm.plan.GemmScaleMode.StepScales1x128 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8 =>
+                          ok false
+                        | codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4 =>
+                          ok false
+                      if b2
+                      then
+                        let b3 ←
+                          match req.dtype with
+                          | codegen.ir.MmaDType.Bf16 => ok true
+                          | codegen.ir.MmaDType.F16 => ok true
+                          | codegen.ir.MmaDType.Tf32 => ok false
+                          | codegen.ir.MmaDType.F8E4M3 => ok true
+                          | codegen.ir.MmaDType.F8E5M2 => ok true
+                          | codegen.ir.MmaDType.NvFp4 => ok false
+                          | codegen.ir.MmaDType.MxFp4 => ok false
+                        if b3
+                        then
+                          let b4 ←
+                            match req.output_dtype with
+                            | codegen.gemm.plan.GemmOutputDType.F32 => ok true
+                            | codegen.gemm.plan.GemmOutputDType.Bf16 => ok true
+                            | codegen.gemm.plan.GemmOutputDType.F16 => ok true
+                            | codegen.gemm.plan.GemmOutputDType.F8E4M3 =>
+                              ok false
+                            | codegen.gemm.plan.GemmOutputDType.MxFp8 =>
+                              ok false
+                            | codegen.gemm.plan.GemmOutputDType.NvFp4 =>
+                              ok false
+                          if b4
+                          then
+                            if tile_n >= 128#u32
+                            then
+                              let b5 ←
+                                core.num.U32.is_multiple_of tile_n 64#u32
+                              if b5
+                              then
+                                if avail >= 24576#u32
+                                then ok 24576#u32
+                                else ok 0#u32
+                              else ok 0#u32
+                            else ok 0#u32
+                          else ok 0#u32
+                        else ok 0#u32
+                      else ok 0#u32
+                    else ok 0#u32
+        else ok 0#u32
+  else ok 0#u32
+
 /-- [rime_ptx::codegen::gemm::plan::hopper_ep_try_atom]:
     Source: 'crates/rime-ptx/src/codegen/gemm/plan.rs' -/
 def codegen.gemm.plan.hopper_ep_try_atom
@@ -26700,487 +26810,39 @@ def codegen.gemm.plan.gemm_ring
                   else ok 0#u32
               else
                 do
-                let (md, god, ge, gsm, loaded1, ep4) ←
+                let (loaded1, ep4) ←
                   if avail = 0#u32
-                  then
-                    ok (req.dtype, req.output_dtype, req.epilogue,
-                      req.scale_mode, loaded, 0#u32)
+                  then ok (loaded, 0#u32)
                   else
                     do
-                    let b3 ←
-                      codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed
-                        { req with kind := gkk } exec_family loaded.a_tma
-                        loaded.b_tma splits
-                    let (md1, god1, ge1, gsm1, ro, ro1, i) ←
+                    let (ro, b3) ←
+                      match loaded.a_raw with
+                      | codegen.gemm.plan.RawOperand.Elements _ =>
+                        ok (loaded.a_raw, true)
+                      | codegen.gemm.plan.RawOperand.Packed _ _ =>
+                        ok (loaded.a_raw, false)
+                    let (ro1, raw_both) ←
                       if b3
                       then
-                        if cta_group = 2#u32
-                        then
-                          if tile_m = 256#u32
-                          then
-                            do
-                            let (ge2, b4) ←
-                              match req.epilogue with
-                              | codegen.gemm.plan.GemmEpilogue.Plain =>
-                                ok (codegen.gemm.plan.GemmEpilogue.Plain, true)
-                              | codegen.gemm.plan.GemmEpilogue.Bias =>
-                                ok (codegen.gemm.plan.GemmEpilogue.Bias, false)
-                              | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
-                                ok (codegen.gemm.plan.GemmEpilogue.ResidualAdd,
-                                  false)
-                              | codegen.gemm.plan.GemmEpilogue.BiasResidualAdd
-                                =>
-                                ok
-                                  (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd,
-                                  false)
-                              | codegen.gemm.plan.GemmEpilogue.Silu =>
-                                ok (codegen.gemm.plan.GemmEpilogue.Silu, false)
-                              | codegen.gemm.plan.GemmEpilogue.Gelu =>
-                                ok (codegen.gemm.plan.GemmEpilogue.Gelu, false)
-                              | codegen.gemm.plan.GemmEpilogue.ReluSq =>
-                                ok (codegen.gemm.plan.GemmEpilogue.ReluSq,
-                                  false)
-                              | codegen.gemm.plan.GemmEpilogue.SwigluPacked =>
-                                ok
-                                  (codegen.gemm.plan.GemmEpilogue.SwigluPacked,
-                                  false)
-                              | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
-                                ok (codegen.gemm.plan.GemmEpilogue.GegluPacked,
-                                  false)
-                            let (md2, god2, gsm2, ro2, ro3, i1) ←
-                              if b4
-                              then
-                                do
-                                let (gsm3, b5) ←
-                                  match req.scale_mode with
-                                  | codegen.gemm.plan.GemmScaleMode.None =>
-                                    ok (codegen.gemm.plan.GemmScaleMode.None,
-                                      true)
-                                  |
-                                    codegen.gemm.plan.GemmScaleMode.StepScales1x128
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmScaleMode.StepScales1x128,
-                                      false)
-                                  |
-                                    codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
-                                      false)
-                                  |
-                                    codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
-                                      false)
-                                  |
-                                    codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8,
-                                      false)
-                                  |
-                                    codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4,
-                                      false)
-                                let (md3, god3, ro4, ro5, i2) ←
-                                  if b5
-                                  then
-                                    do
-                                    let (md4, b6) ←
-                                      match req.dtype with
-                                      | codegen.ir.MmaDType.Bf16 =>
-                                        ok (codegen.ir.MmaDType.Bf16, true)
-                                      | codegen.ir.MmaDType.F16 =>
-                                        ok (codegen.ir.MmaDType.F16, true)
-                                      | codegen.ir.MmaDType.Tf32 =>
-                                        ok (codegen.ir.MmaDType.Tf32, false)
-                                      | codegen.ir.MmaDType.F8E4M3 =>
-                                        ok (codegen.ir.MmaDType.F8E4M3, true)
-                                      | codegen.ir.MmaDType.F8E5M2 =>
-                                        ok (codegen.ir.MmaDType.F8E5M2, true)
-                                      | codegen.ir.MmaDType.NvFp4 =>
-                                        ok (codegen.ir.MmaDType.NvFp4, false)
-                                      | codegen.ir.MmaDType.MxFp4 =>
-                                        ok (codegen.ir.MmaDType.MxFp4, false)
-                                    let (god4, ro6, ro7, i3) ←
-                                      if b6
-                                      then
-                                        do
-                                        let (god5, b7) ←
-                                          match req.output_dtype with
-                                          |
-                                            codegen.gemm.plan.GemmOutputDType.F32
-                                            =>
-                                            ok
-                                              (codegen.gemm.plan.GemmOutputDType.F32,
-                                              true)
-                                          |
-                                            codegen.gemm.plan.GemmOutputDType.Bf16
-                                            =>
-                                            ok
-                                              (codegen.gemm.plan.GemmOutputDType.Bf16,
-                                              true)
-                                          |
-                                            codegen.gemm.plan.GemmOutputDType.F16
-                                            =>
-                                            ok
-                                              (codegen.gemm.plan.GemmOutputDType.F16,
-                                              true)
-                                          |
-                                            codegen.gemm.plan.GemmOutputDType.F8E4M3
-                                            =>
-                                            ok
-                                              (codegen.gemm.plan.GemmOutputDType.F8E4M3,
-                                              false)
-                                          |
-                                            codegen.gemm.plan.GemmOutputDType.MxFp8
-                                            =>
-                                            ok
-                                              (codegen.gemm.plan.GemmOutputDType.MxFp8,
-                                              false)
-                                          |
-                                            codegen.gemm.plan.GemmOutputDType.NvFp4
-                                            =>
-                                            ok
-                                              (codegen.gemm.plan.GemmOutputDType.NvFp4,
-                                              false)
-                                        let (ro8, ro9, i4) ←
-                                          if b7
-                                          then
-                                            do
-                                            let (ro10, b8) ←
-                                              match loaded.a_raw with
-                                              |
-                                                codegen.gemm.plan.RawOperand.Elements
-                                                _ =>
-                                                ok (loaded.a_raw, true)
-                                              |
-                                                codegen.gemm.plan.RawOperand.Packed
-                                                _ _ =>
-                                                ok (loaded.a_raw, false)
-                                            let (ro11, i5) ←
-                                              if b8
-                                              then
-                                                do
-                                                let (ro12, b9) ←
-                                                  match loaded.b_raw with
-                                                  |
-                                                    codegen.gemm.plan.RawOperand.Elements
-                                                    _ =>
-                                                    ok (loaded.b_raw, true)
-                                                  |
-                                                    codegen.gemm.plan.RawOperand.Packed
-                                                    _ _ =>
-                                                    ok (loaded.b_raw, false)
-                                                let i6 ←
-                                                  if b9
-                                                  then
-                                                    if splits <= 1#u32
-                                                    then
-                                                      if req.accumulate
-                                                      then
-                                                        codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                          {
-                                                            req
-                                                              with
-                                                              kind := gkk,
-                                                              dtype := md4,
-                                                              output_dtype :=
-                                                                god5,
-                                                              epilogue := ge2,
-                                                              scale_mode :=
-                                                                gsm3
-                                                          } exec_family tile_m
-                                                          tile_n cta_group
-                                                          splits loaded.a_tma
-                                                          loaded.b_tma avail
-                                                      else
-                                                        if req.accurate
-                                                        then
-                                                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                            {
-                                                              req
-                                                                with
-                                                                kind := gkk,
-                                                                dtype := md4,
-                                                                output_dtype :=
-                                                                  god5,
-                                                                epilogue := ge2,
-                                                                scale_mode :=
-                                                                  gsm3
-                                                            } exec_family
-                                                            tile_m tile_n
-                                                            cta_group splits
-                                                            loaded.a_tma
-                                                            loaded.b_tma avail
-                                                        else
-                                                          if req.uses_pdl
-                                                          then
-                                                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                              {
-                                                                req
-                                                                  with
-                                                                  kind := gkk,
-                                                                  dtype := md4,
-                                                                  output_dtype :=
-                                                                    god5,
-                                                                  epilogue :=
-                                                                    ge2,
-                                                                  scale_mode :=
-                                                                    gsm3
-                                                              } exec_family
-                                                              tile_m tile_n
-                                                              cta_group splits
-                                                              loaded.a_tma
-                                                              loaded.b_tma
-                                                              avail
-                                                          else
-                                                            if req.uses_clc
-                                                            then
-                                                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                {
-                                                                  req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                } exec_family
-                                                                tile_m tile_n
-                                                                cta_group
-                                                                splits
-                                                                loaded.a_tma
-                                                                loaded.b_tma
-                                                                avail
-                                                            else
-                                                              if tile_n >=
-                                                                128#u32
-                                                              then
-                                                                do
-                                                                let b10 ←
-                                                                  core.num.U32.is_multiple_of
-                                                                    tile_n
-                                                                    64#u32
-                                                                if b10
-                                                                then
-                                                                  if avail >=
-                                                                    24576#u32
-                                                                  then
-                                                                    ok
-                                                                    24576#u32
-                                                                  else
-                                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                                else
-                                                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                              else
-                                                                codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                  {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                  } exec_family
-                                                                  tile_m tile_n
-                                                                  cta_group
-                                                                  splits
-                                                                  loaded.a_tma
-                                                                  loaded.b_tma
-                                                                  avail
-                                                    else
-                                                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                        {
-                                                          req
-                                                            with
-                                                            kind := gkk,
-                                                            dtype := md4,
-                                                            output_dtype :=
-                                                              god5,
-                                                            epilogue := ge2,
-                                                            scale_mode := gsm3
-                                                        } exec_family tile_m
-                                                        tile_n cta_group splits
-                                                        loaded.a_tma
-                                                        loaded.b_tma avail
-                                                  else
-                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                      {
-                                                        req
-                                                          with
-                                                          kind := gkk,
-                                                          dtype := md4,
-                                                          output_dtype := god5,
-                                                          epilogue := ge2,
-                                                          scale_mode := gsm3
-                                                      } exec_family tile_m
-                                                      tile_n cta_group splits
-                                                      loaded.a_tma loaded.b_tma
-                                                      avail
-                                                ok (ro12, i6)
-                                              else
-                                                do
-                                                let ep41 ←
-                                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                    {
-                                                      req
-                                                        with
-                                                        kind := gkk,
-                                                        dtype := md4,
-                                                        output_dtype := god5,
-                                                        epilogue := ge2,
-                                                        scale_mode := gsm3
-                                                    } exec_family tile_m tile_n
-                                                    cta_group splits
-                                                    loaded.a_tma loaded.b_tma
-                                                    avail
-                                                ok (loaded.b_raw, ep41)
-                                            ok (ro10, ro11, i5)
-                                          else
-                                            do
-                                            let ep41 ←
-                                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                {
-                                                  req
-                                                    with
-                                                    kind := gkk,
-                                                    dtype := md4,
-                                                    output_dtype := god5,
-                                                    epilogue := ge2,
-                                                    scale_mode := gsm3
-                                                } exec_family tile_m tile_n
-                                                cta_group splits loaded.a_tma
-                                                loaded.b_tma avail
-                                            ok (loaded.a_raw, loaded.b_raw,
-                                              ep41)
-                                        ok (god5, ro8, ro9, i4)
-                                      else
-                                        do
-                                        let ep41 ←
-                                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                            {
-                                              req
-                                                with
-                                                kind := gkk,
-                                                dtype := md4,
-                                                epilogue := ge2,
-                                                scale_mode := gsm3
-                                            } exec_family tile_m tile_n
-                                            cta_group splits loaded.a_tma
-                                            loaded.b_tma avail
-                                        ok (req.output_dtype, loaded.a_raw,
-                                          loaded.b_raw, ep41)
-                                    ok (md4, god4, ro6, ro7, i3)
-                                  else
-                                    do
-                                    let ep41 ←
-                                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                        {
-                                          req
-                                            with
-                                            kind := gkk,
-                                            epilogue := ge2,
-                                            scale_mode := gsm3
-                                        } exec_family tile_m tile_n cta_group
-                                        splits loaded.a_tma loaded.b_tma avail
-                                    ok (req.dtype, req.output_dtype,
-                                      loaded.a_raw, loaded.b_raw, ep41)
-                                ok (md3, god3, gsm3, ro4, ro5, i2)
-                              else
-                                do
-                                let ep41 ←
-                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                    { req with kind := gkk, epilogue := ge2 }
-                                    exec_family tile_m tile_n cta_group splits
-                                    loaded.a_tma loaded.b_tma avail
-                                ok (req.dtype, req.output_dtype,
-                                  req.scale_mode, loaded.a_raw, loaded.b_raw,
-                                  ep41)
-                            ok (md2, god2, ge2, gsm2, ro2, ro3, i1)
-                          else
-                            do
-                            let ep41 ←
-                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                { req with kind := gkk } exec_family tile_m
-                                tile_n cta_group splits loaded.a_tma
-                                loaded.b_tma avail
-                            ok (req.dtype, req.output_dtype, req.epilogue,
-                              req.scale_mode, loaded.a_raw, loaded.b_raw, ep41)
-                        else
-                          do
-                          let ep41 ←
-                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                              { req with kind := gkk } exec_family tile_m
-                              tile_n cta_group splits loaded.a_tma loaded.b_tma
-                              avail
-                          ok (req.dtype, req.output_dtype, req.epilogue,
-                            req.scale_mode, loaded.a_raw, loaded.b_raw, ep41)
+                        match loaded.b_raw with
+                        | codegen.gemm.plan.RawOperand.Elements _ =>
+                          ok (loaded.b_raw, true)
+                        | codegen.gemm.plan.RawOperand.Packed _ _ =>
+                          ok (loaded.b_raw, false)
+                      else ok (loaded.b_raw, false)
+                    let tiled_ep ←
+                      codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+                        { req with kind := gkk } exec_family (tile_m, tile_n,
+                        cta_group, splits) (loaded.a_tma, loaded.b_tma,
+                        raw_both) avail
+                    let i ←
+                      if tiled_ep > 0#u32
+                      then ok tiled_ep
                       else
-                        do
-                        let ep41 ←
-                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                            { req with kind := gkk } exec_family tile_m tile_n
-                            cta_group splits loaded.a_tma loaded.b_tma avail
-                        ok (req.dtype, req.output_dtype, req.epilogue,
-                          req.scale_mode, loaded.a_raw, loaded.b_raw, ep41)
-                    ok (md1, god1, ge1, gsm1,
-                      { loaded with a_raw := ro, b_raw := ro1 }, i)
+                        codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                          { req with kind := gkk } exec_family tile_m tile_n
+                          cta_group splits loaded.a_tma loaded.b_tma avail
+                    ok ({ loaded with a_raw := ro, b_raw := ro1 }, i)
                 if ep4 > 0#u32
                 then ok ep4
                 else
@@ -27191,16 +26853,8 @@ def codegen.gemm.plan.gemm_ring
                   then ok 0#u32
                   else
                     codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                      {
-                        req
-                          with
-                          kind := gkk,
-                          dtype := md,
-                          output_dtype := god,
-                          epilogue := ge,
-                          scale_mode := gsm
-                      } exec_family tile_m tile_n cta_group splits
-                      loaded1.a_tma loaded1.b_tma avail3
+                      { req with kind := gkk } exec_family tile_m tile_n
+                      cta_group splits loaded1.a_tma loaded1.b_tma avail3
             if ep_bytes > 0#u32
             then
               let i ← ep_bytes + 1024#u32
@@ -27262,527 +26916,40 @@ def codegen.gemm.plan.gemm_ring
                       else ok 0#u32
                   else
                     do
-                    let (md, god, ge, gsm, loaded1, ep4) ←
+                    let (loaded1, ep4) ←
                       if avail = 0#u32
-                      then
-                        ok (req.dtype, req.output_dtype, req.epilogue,
-                          req.scale_mode, loaded, 0#u32)
+                      then ok (loaded, 0#u32)
                       else
                         do
-                        let b5 ←
-                          codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed
-                            { req with kind := gkk } exec_family loaded.a_tma
-                            loaded.b_tma splits
-                        let (md1, god1, ge1, gsm1, ro, ro1, i) ←
+                        let (ro, b5) ←
+                          match loaded.a_raw with
+                          | codegen.gemm.plan.RawOperand.Elements _ =>
+                            ok (loaded.a_raw, true)
+                          | codegen.gemm.plan.RawOperand.Packed _ _ =>
+                            ok (loaded.a_raw, false)
+                        let (ro1, raw_both) ←
                           if b5
                           then
-                            if cta_group = 2#u32
-                            then
-                              if tile_m = 256#u32
-                              then
-                                do
-                                let (ge2, b6) ←
-                                  match req.epilogue with
-                                  | codegen.gemm.plan.GemmEpilogue.Plain =>
-                                    ok (codegen.gemm.plan.GemmEpilogue.Plain,
-                                      true)
-                                  | codegen.gemm.plan.GemmEpilogue.Bias =>
-                                    ok (codegen.gemm.plan.GemmEpilogue.Bias,
-                                      false)
-                                  | codegen.gemm.plan.GemmEpilogue.ResidualAdd
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmEpilogue.ResidualAdd,
-                                      false)
-                                  |
-                                    codegen.gemm.plan.GemmEpilogue.BiasResidualAdd
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd,
-                                      false)
-                                  | codegen.gemm.plan.GemmEpilogue.Silu =>
-                                    ok (codegen.gemm.plan.GemmEpilogue.Silu,
-                                      false)
-                                  | codegen.gemm.plan.GemmEpilogue.Gelu =>
-                                    ok (codegen.gemm.plan.GemmEpilogue.Gelu,
-                                      false)
-                                  | codegen.gemm.plan.GemmEpilogue.ReluSq =>
-                                    ok (codegen.gemm.plan.GemmEpilogue.ReluSq,
-                                      false)
-                                  | codegen.gemm.plan.GemmEpilogue.SwigluPacked
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmEpilogue.SwigluPacked,
-                                      false)
-                                  | codegen.gemm.plan.GemmEpilogue.GegluPacked
-                                    =>
-                                    ok
-                                      (codegen.gemm.plan.GemmEpilogue.GegluPacked,
-                                      false)
-                                let (md2, god2, gsm2, ro2, ro3, i1) ←
-                                  if b6
-                                  then
-                                    do
-                                    let (gsm3, b7) ←
-                                      match req.scale_mode with
-                                      | codegen.gemm.plan.GemmScaleMode.None =>
-                                        ok
-                                          (codegen.gemm.plan.GemmScaleMode.None,
-                                          true)
-                                      |
-                                        codegen.gemm.plan.GemmScaleMode.StepScales1x128
-                                        =>
-                                        ok
-                                          (codegen.gemm.plan.GemmScaleMode.StepScales1x128,
-                                          false)
-                                      |
-                                        codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
-                                        =>
-                                        ok
-                                          (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
-                                          false)
-                                      |
-                                        codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
-                                        =>
-                                        ok
-                                          (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
-                                          false)
-                                      |
-                                        codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
-                                        =>
-                                        ok
-                                          (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8,
-                                          false)
-                                      |
-                                        codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4
-                                        =>
-                                        ok
-                                          (codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4,
-                                          false)
-                                    let (md3, god3, ro4, ro5, i2) ←
-                                      if b7
-                                      then
-                                        do
-                                        let (md4, b8) ←
-                                          match req.dtype with
-                                          | codegen.ir.MmaDType.Bf16 =>
-                                            ok (codegen.ir.MmaDType.Bf16, true)
-                                          | codegen.ir.MmaDType.F16 =>
-                                            ok (codegen.ir.MmaDType.F16, true)
-                                          | codegen.ir.MmaDType.Tf32 =>
-                                            ok (codegen.ir.MmaDType.Tf32,
-                                              false)
-                                          | codegen.ir.MmaDType.F8E4M3 =>
-                                            ok (codegen.ir.MmaDType.F8E4M3,
-                                              true)
-                                          | codegen.ir.MmaDType.F8E5M2 =>
-                                            ok (codegen.ir.MmaDType.F8E5M2,
-                                              true)
-                                          | codegen.ir.MmaDType.NvFp4 =>
-                                            ok (codegen.ir.MmaDType.NvFp4,
-                                              false)
-                                          | codegen.ir.MmaDType.MxFp4 =>
-                                            ok (codegen.ir.MmaDType.MxFp4,
-                                              false)
-                                        let (god4, ro6, ro7, i3) ←
-                                          if b8
-                                          then
-                                            do
-                                            let (god5, b9) ←
-                                              match req.output_dtype with
-                                              |
-                                                codegen.gemm.plan.GemmOutputDType.F32
-                                                =>
-                                                ok
-                                                  (codegen.gemm.plan.GemmOutputDType.F32,
-                                                  true)
-                                              |
-                                                codegen.gemm.plan.GemmOutputDType.Bf16
-                                                =>
-                                                ok
-                                                  (codegen.gemm.plan.GemmOutputDType.Bf16,
-                                                  true)
-                                              |
-                                                codegen.gemm.plan.GemmOutputDType.F16
-                                                =>
-                                                ok
-                                                  (codegen.gemm.plan.GemmOutputDType.F16,
-                                                  true)
-                                              |
-                                                codegen.gemm.plan.GemmOutputDType.F8E4M3
-                                                =>
-                                                ok
-                                                  (codegen.gemm.plan.GemmOutputDType.F8E4M3,
-                                                  false)
-                                              |
-                                                codegen.gemm.plan.GemmOutputDType.MxFp8
-                                                =>
-                                                ok
-                                                  (codegen.gemm.plan.GemmOutputDType.MxFp8,
-                                                  false)
-                                              |
-                                                codegen.gemm.plan.GemmOutputDType.NvFp4
-                                                =>
-                                                ok
-                                                  (codegen.gemm.plan.GemmOutputDType.NvFp4,
-                                                  false)
-                                            let (ro8, ro9, i4) ←
-                                              if b9
-                                              then
-                                                do
-                                                let (ro10, b10) ←
-                                                  match loaded.a_raw with
-                                                  |
-                                                    codegen.gemm.plan.RawOperand.Elements
-                                                    _ =>
-                                                    ok (loaded.a_raw, true)
-                                                  |
-                                                    codegen.gemm.plan.RawOperand.Packed
-                                                    _ _ =>
-                                                    ok (loaded.a_raw, false)
-                                                let (ro11, i5) ←
-                                                  if b10
-                                                  then
-                                                    do
-                                                    let (ro12, b11) ←
-                                                      match loaded.b_raw with
-                                                      |
-                                                        codegen.gemm.plan.RawOperand.Elements
-                                                        _ =>
-                                                        ok (loaded.b_raw, true)
-                                                      |
-                                                        codegen.gemm.plan.RawOperand.Packed
-                                                        _ _ =>
-                                                        ok (loaded.b_raw,
-                                                          false)
-                                                    let i6 ←
-                                                      if b11
-                                                      then
-                                                        if splits <= 1#u32
-                                                        then
-                                                          if req.accumulate
-                                                          then
-                                                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                              {
-                                                                req
-                                                                  with
-                                                                  kind := gkk,
-                                                                  dtype := md4,
-                                                                  output_dtype :=
-                                                                    god5,
-                                                                  epilogue :=
-                                                                    ge2,
-                                                                  scale_mode :=
-                                                                    gsm3
-                                                              } exec_family
-                                                              tile_m tile_n
-                                                              cta_group splits
-                                                              loaded.a_tma
-                                                              loaded.b_tma
-                                                              avail
-                                                          else
-                                                            if req.accurate
-                                                            then
-                                                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                {
-                                                                  req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                } exec_family
-                                                                tile_m tile_n
-                                                                cta_group
-                                                                splits
-                                                                loaded.a_tma
-                                                                loaded.b_tma
-                                                                avail
-                                                            else
-                                                              if req.uses_pdl
-                                                              then
-                                                                codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                  {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                  } exec_family
-                                                                  tile_m tile_n
-                                                                  cta_group
-                                                                  splits
-                                                                  loaded.a_tma
-                                                                  loaded.b_tma
-                                                                  avail
-                                                              else
-                                                                if req.uses_clc
-                                                                then
-                                                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                                else
-                                                                  if tile_n >=
-                                                                    128#u32
-                                                                  then
-                                                                    do
-                                                                    let b12 ←
-                                                                    core.num.U32.is_multiple_of
-                                                                    tile_n
-                                                                    64#u32
-                                                                    if b12
-                                                                    then
-                                                                    if avail >=
-                                                                    24576#u32
-                                                                    then
-                                                                    ok
-                                                                    24576#u32
-                                                                    else
-                                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                                    else
-                                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                                  else
-                                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                        else
-                                                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                            {
-                                                              req
-                                                                with
-                                                                kind := gkk,
-                                                                dtype := md4,
-                                                                output_dtype :=
-                                                                  god5,
-                                                                epilogue := ge2,
-                                                                scale_mode :=
-                                                                  gsm3
-                                                            } exec_family
-                                                            tile_m tile_n
-                                                            cta_group splits
-                                                            loaded.a_tma
-                                                            loaded.b_tma avail
-                                                      else
-                                                        codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                          {
-                                                            req
-                                                              with
-                                                              kind := gkk,
-                                                              dtype := md4,
-                                                              output_dtype :=
-                                                                god5,
-                                                              epilogue := ge2,
-                                                              scale_mode :=
-                                                                gsm3
-                                                          } exec_family tile_m
-                                                          tile_n cta_group
-                                                          splits loaded.a_tma
-                                                          loaded.b_tma avail
-                                                    ok (ro12, i6)
-                                                  else
-                                                    do
-                                                    let ep41 ←
-                                                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                        {
-                                                          req
-                                                            with
-                                                            kind := gkk,
-                                                            dtype := md4,
-                                                            output_dtype :=
-                                                              god5,
-                                                            epilogue := ge2,
-                                                            scale_mode := gsm3
-                                                        } exec_family tile_m
-                                                        tile_n cta_group splits
-                                                        loaded.a_tma
-                                                        loaded.b_tma avail
-                                                    ok (loaded.b_raw, ep41)
-                                                ok (ro10, ro11, i5)
-                                              else
-                                                do
-                                                let ep41 ←
-                                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                    {
-                                                      req
-                                                        with
-                                                        kind := gkk,
-                                                        dtype := md4,
-                                                        output_dtype := god5,
-                                                        epilogue := ge2,
-                                                        scale_mode := gsm3
-                                                    } exec_family tile_m tile_n
-                                                    cta_group splits
-                                                    loaded.a_tma loaded.b_tma
-                                                    avail
-                                                ok (loaded.a_raw, loaded.b_raw,
-                                                  ep41)
-                                            ok (god5, ro8, ro9, i4)
-                                          else
-                                            do
-                                            let ep41 ←
-                                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                {
-                                                  req
-                                                    with
-                                                    kind := gkk,
-                                                    dtype := md4,
-                                                    epilogue := ge2,
-                                                    scale_mode := gsm3
-                                                } exec_family tile_m tile_n
-                                                cta_group splits loaded.a_tma
-                                                loaded.b_tma avail
-                                            ok (req.output_dtype, loaded.a_raw,
-                                              loaded.b_raw, ep41)
-                                        ok (md4, god4, ro6, ro7, i3)
-                                      else
-                                        do
-                                        let ep41 ←
-                                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                            {
-                                              req
-                                                with
-                                                kind := gkk,
-                                                epilogue := ge2,
-                                                scale_mode := gsm3
-                                            } exec_family tile_m tile_n
-                                            cta_group splits loaded.a_tma
-                                            loaded.b_tma avail
-                                        ok (req.dtype, req.output_dtype,
-                                          loaded.a_raw, loaded.b_raw, ep41)
-                                    ok (md3, god3, gsm3, ro4, ro5, i2)
-                                  else
-                                    do
-                                    let ep41 ←
-                                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                        { req with kind := gkk, epilogue := ge2
-                                        } exec_family tile_m tile_n cta_group
-                                        splits loaded.a_tma loaded.b_tma avail
-                                    ok (req.dtype, req.output_dtype,
-                                      req.scale_mode, loaded.a_raw,
-                                      loaded.b_raw, ep41)
-                                ok (md2, god2, ge2, gsm2, ro2, ro3, i1)
-                              else
-                                do
-                                let ep41 ←
-                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                    { req with kind := gkk } exec_family tile_m
-                                    tile_n cta_group splits loaded.a_tma
-                                    loaded.b_tma avail
-                                ok (req.dtype, req.output_dtype, req.epilogue,
-                                  req.scale_mode, loaded.a_raw, loaded.b_raw,
-                                  ep41)
-                            else
-                              do
-                              let ep41 ←
-                                codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                  { req with kind := gkk } exec_family tile_m
-                                  tile_n cta_group splits loaded.a_tma
-                                  loaded.b_tma avail
-                              ok (req.dtype, req.output_dtype, req.epilogue,
-                                req.scale_mode, loaded.a_raw, loaded.b_raw,
-                                ep41)
+                            match loaded.b_raw with
+                            | codegen.gemm.plan.RawOperand.Elements _ =>
+                              ok (loaded.b_raw, true)
+                            | codegen.gemm.plan.RawOperand.Packed _ _ =>
+                              ok (loaded.b_raw, false)
+                          else ok (loaded.b_raw, false)
+                        let tiled_ep ←
+                          codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+                            { req with kind := gkk } exec_family (tile_m,
+                            tile_n, cta_group, splits) (loaded.a_tma,
+                            loaded.b_tma, raw_both) avail
+                        let i ←
+                          if tiled_ep > 0#u32
+                          then ok tiled_ep
                           else
-                            do
-                            let ep41 ←
-                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                { req with kind := gkk } exec_family tile_m
-                                tile_n cta_group splits loaded.a_tma
-                                loaded.b_tma avail
-                            ok (req.dtype, req.output_dtype, req.epilogue,
-                              req.scale_mode, loaded.a_raw, loaded.b_raw, ep41)
-                        ok (md1, god1, ge1, gsm1,
-                          { loaded with a_raw := ro, b_raw := ro1 }, i)
+                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                              { req with kind := gkk } exec_family tile_m
+                              tile_n cta_group splits loaded.a_tma loaded.b_tma
+                              avail
+                        ok ({ loaded with a_raw := ro, b_raw := ro1 }, i)
                     if ep4 > 0#u32
                     then ok ep4
                     else
@@ -27793,16 +26960,8 @@ def codegen.gemm.plan.gemm_ring
                       then ok 0#u32
                       else
                         codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                          {
-                            req
-                              with
-                              kind := gkk,
-                              dtype := md,
-                              output_dtype := god,
-                              epilogue := ge,
-                              scale_mode := gsm
-                          } exec_family tile_m tile_n cta_group splits
-                          loaded1.a_tma loaded1.b_tma avail3
+                          { req with kind := gkk } exec_family tile_m tile_n
+                          cta_group splits loaded1.a_tma loaded1.b_tma avail3
                 if ep_bytes > 0#u32
                 then
                   let i ← ep_bytes + 1024#u32
@@ -27969,507 +27128,39 @@ def codegen.gemm.plan.gemm_ring
                     else ok 0#u32
                 else
                   do
-                  let (md, god, ge, gsm, loaded1, ep4) ←
+                  let (loaded1, ep4) ←
                     if avail = 0#u32
-                    then
-                      ok (req.dtype, req.output_dtype, req.epilogue,
-                        req.scale_mode, loaded, 0#u32)
+                    then ok (loaded, 0#u32)
                     else
                       do
-                      let b4 ←
-                        codegen.gemm.plan.blackwell_dense_tma_epilogue_allowed
-                          { req with kind := gkk } exec_family loaded.a_tma
-                          loaded.b_tma splits
-                      let (md1, god1, ge1, gsm1, ro, ro1, i) ←
+                      let (ro, b4) ←
+                        match loaded.a_raw with
+                        | codegen.gemm.plan.RawOperand.Elements _ =>
+                          ok (loaded.a_raw, true)
+                        | codegen.gemm.plan.RawOperand.Packed _ _ =>
+                          ok (loaded.a_raw, false)
+                      let (ro1, raw_both) ←
                         if b4
                         then
-                          if cta_group = 2#u32
-                          then
-                            if tile_m = 256#u32
-                            then
-                              do
-                              let (ge2, b5) ←
-                                match req.epilogue with
-                                | codegen.gemm.plan.GemmEpilogue.Plain =>
-                                  ok (codegen.gemm.plan.GemmEpilogue.Plain,
-                                    true)
-                                | codegen.gemm.plan.GemmEpilogue.Bias =>
-                                  ok (codegen.gemm.plan.GemmEpilogue.Bias,
-                                    false)
-                                | codegen.gemm.plan.GemmEpilogue.ResidualAdd =>
-                                  ok
-                                    (codegen.gemm.plan.GemmEpilogue.ResidualAdd,
-                                    false)
-                                |
-                                  codegen.gemm.plan.GemmEpilogue.BiasResidualAdd
-                                  =>
-                                  ok
-                                    (codegen.gemm.plan.GemmEpilogue.BiasResidualAdd,
-                                    false)
-                                | codegen.gemm.plan.GemmEpilogue.Silu =>
-                                  ok (codegen.gemm.plan.GemmEpilogue.Silu,
-                                    false)
-                                | codegen.gemm.plan.GemmEpilogue.Gelu =>
-                                  ok (codegen.gemm.plan.GemmEpilogue.Gelu,
-                                    false)
-                                | codegen.gemm.plan.GemmEpilogue.ReluSq =>
-                                  ok (codegen.gemm.plan.GemmEpilogue.ReluSq,
-                                    false)
-                                | codegen.gemm.plan.GemmEpilogue.SwigluPacked
-                                  =>
-                                  ok
-                                    (codegen.gemm.plan.GemmEpilogue.SwigluPacked,
-                                    false)
-                                | codegen.gemm.plan.GemmEpilogue.GegluPacked =>
-                                  ok
-                                    (codegen.gemm.plan.GemmEpilogue.GegluPacked,
-                                    false)
-                              let (md2, god2, gsm2, ro2, ro3, i1) ←
-                                if b5
-                                then
-                                  do
-                                  let (gsm3, b6) ←
-                                    match req.scale_mode with
-                                    | codegen.gemm.plan.GemmScaleMode.None =>
-                                      ok (codegen.gemm.plan.GemmScaleMode.None,
-                                        true)
-                                    |
-                                      codegen.gemm.plan.GemmScaleMode.StepScales1x128
-                                      =>
-                                      ok
-                                        (codegen.gemm.plan.GemmScaleMode.StepScales1x128,
-                                        false)
-                                    |
-                                      codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8
-                                      =>
-                                      ok
-                                        (codegen.gemm.plan.GemmScaleMode.BlockScaledMxFp8,
-                                        false)
-                                    |
-                                      codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4
-                                      =>
-                                      ok
-                                        (codegen.gemm.plan.GemmScaleMode.BlockScaledNvFp4,
-                                        false)
-                                    |
-                                      codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8
-                                      =>
-                                      ok
-                                        (codegen.gemm.plan.GemmScaleMode.WeightOnlyMxFp8,
-                                        false)
-                                    |
-                                      codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4
-                                      =>
-                                      ok
-                                        (codegen.gemm.plan.GemmScaleMode.WeightOnlyNvFp4,
-                                        false)
-                                  let (md3, god3, ro4, ro5, i2) ←
-                                    if b6
-                                    then
-                                      do
-                                      let (md4, b7) ←
-                                        match req.dtype with
-                                        | codegen.ir.MmaDType.Bf16 =>
-                                          ok (codegen.ir.MmaDType.Bf16, true)
-                                        | codegen.ir.MmaDType.F16 =>
-                                          ok (codegen.ir.MmaDType.F16, true)
-                                        | codegen.ir.MmaDType.Tf32 =>
-                                          ok (codegen.ir.MmaDType.Tf32, false)
-                                        | codegen.ir.MmaDType.F8E4M3 =>
-                                          ok (codegen.ir.MmaDType.F8E4M3, true)
-                                        | codegen.ir.MmaDType.F8E5M2 =>
-                                          ok (codegen.ir.MmaDType.F8E5M2, true)
-                                        | codegen.ir.MmaDType.NvFp4 =>
-                                          ok (codegen.ir.MmaDType.NvFp4, false)
-                                        | codegen.ir.MmaDType.MxFp4 =>
-                                          ok (codegen.ir.MmaDType.MxFp4, false)
-                                      let (god4, ro6, ro7, i3) ←
-                                        if b7
-                                        then
-                                          do
-                                          let (god5, b8) ←
-                                            match req.output_dtype with
-                                            |
-                                              codegen.gemm.plan.GemmOutputDType.F32
-                                              =>
-                                              ok
-                                                (codegen.gemm.plan.GemmOutputDType.F32,
-                                                true)
-                                            |
-                                              codegen.gemm.plan.GemmOutputDType.Bf16
-                                              =>
-                                              ok
-                                                (codegen.gemm.plan.GemmOutputDType.Bf16,
-                                                true)
-                                            |
-                                              codegen.gemm.plan.GemmOutputDType.F16
-                                              =>
-                                              ok
-                                                (codegen.gemm.plan.GemmOutputDType.F16,
-                                                true)
-                                            |
-                                              codegen.gemm.plan.GemmOutputDType.F8E4M3
-                                              =>
-                                              ok
-                                                (codegen.gemm.plan.GemmOutputDType.F8E4M3,
-                                                false)
-                                            |
-                                              codegen.gemm.plan.GemmOutputDType.MxFp8
-                                              =>
-                                              ok
-                                                (codegen.gemm.plan.GemmOutputDType.MxFp8,
-                                                false)
-                                            |
-                                              codegen.gemm.plan.GemmOutputDType.NvFp4
-                                              =>
-                                              ok
-                                                (codegen.gemm.plan.GemmOutputDType.NvFp4,
-                                                false)
-                                          let (ro8, ro9, i4) ←
-                                            if b8
-                                            then
-                                              do
-                                              let (ro10, b9) ←
-                                                match loaded.a_raw with
-                                                |
-                                                  codegen.gemm.plan.RawOperand.Elements
-                                                  _ =>
-                                                  ok (loaded.a_raw, true)
-                                                |
-                                                  codegen.gemm.plan.RawOperand.Packed
-                                                  _ _ =>
-                                                  ok (loaded.a_raw, false)
-                                              let (ro11, i5) ←
-                                                if b9
-                                                then
-                                                  do
-                                                  let (ro12, b10) ←
-                                                    match loaded.b_raw with
-                                                    |
-                                                      codegen.gemm.plan.RawOperand.Elements
-                                                      _ =>
-                                                      ok (loaded.b_raw, true)
-                                                    |
-                                                      codegen.gemm.plan.RawOperand.Packed
-                                                      _ _ =>
-                                                      ok (loaded.b_raw, false)
-                                                  let i6 ←
-                                                    if b10
-                                                    then
-                                                      if splits <= 1#u32
-                                                      then
-                                                        if req.accumulate
-                                                        then
-                                                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                            {
-                                                              req
-                                                                with
-                                                                kind := gkk,
-                                                                dtype := md4,
-                                                                output_dtype :=
-                                                                  god5,
-                                                                epilogue := ge2,
-                                                                scale_mode :=
-                                                                  gsm3
-                                                            } exec_family
-                                                            tile_m tile_n
-                                                            cta_group splits
-                                                            loaded.a_tma
-                                                            loaded.b_tma avail
-                                                        else
-                                                          if req.accurate
-                                                          then
-                                                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                              {
-                                                                req
-                                                                  with
-                                                                  kind := gkk,
-                                                                  dtype := md4,
-                                                                  output_dtype :=
-                                                                    god5,
-                                                                  epilogue :=
-                                                                    ge2,
-                                                                  scale_mode :=
-                                                                    gsm3
-                                                              } exec_family
-                                                              tile_m tile_n
-                                                              cta_group splits
-                                                              loaded.a_tma
-                                                              loaded.b_tma
-                                                              avail
-                                                          else
-                                                            if req.uses_pdl
-                                                            then
-                                                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                {
-                                                                  req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                } exec_family
-                                                                tile_m tile_n
-                                                                cta_group
-                                                                splits
-                                                                loaded.a_tma
-                                                                loaded.b_tma
-                                                                avail
-                                                            else
-                                                              if req.uses_clc
-                                                              then
-                                                                codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                  {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                  } exec_family
-                                                                  tile_m tile_n
-                                                                  cta_group
-                                                                  splits
-                                                                  loaded.a_tma
-                                                                  loaded.b_tma
-                                                                  avail
-                                                              else
-                                                                if tile_n >=
-                                                                  128#u32
-                                                                then
-                                                                  do
-                                                                  let b11 ←
-                                                                    core.num.U32.is_multiple_of
-                                                                    tile_n
-                                                                    64#u32
-                                                                  if b11
-                                                                  then
-                                                                    if avail >=
-                                                                    24576#u32
-                                                                    then
-                                                                    ok
-                                                                    24576#u32
-                                                                    else
-                                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                                  else
-                                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                                else
-                                                                  codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                                    {
-                                                                    req
-                                                                    with
-                                                                    kind := gkk,
-                                                                    dtype :=
-                                                                    md4,
-                                                                    output_dtype :=
-                                                                    god5,
-                                                                    epilogue :=
-                                                                    ge2,
-                                                                    scale_mode :=
-                                                                    gsm3
-                                                                    }
-                                                                    exec_family
-                                                                    tile_m
-                                                                    tile_n
-                                                                    cta_group
-                                                                    splits
-                                                                    loaded.a_tma
-                                                                    loaded.b_tma
-                                                                    avail
-                                                      else
-                                                        codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                          {
-                                                            req
-                                                              with
-                                                              kind := gkk,
-                                                              dtype := md4,
-                                                              output_dtype :=
-                                                                god5,
-                                                              epilogue := ge2,
-                                                              scale_mode :=
-                                                                gsm3
-                                                          } exec_family tile_m
-                                                          tile_n cta_group
-                                                          splits loaded.a_tma
-                                                          loaded.b_tma avail
-                                                    else
-                                                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                        {
-                                                          req
-                                                            with
-                                                            kind := gkk,
-                                                            dtype := md4,
-                                                            output_dtype :=
-                                                              god5,
-                                                            epilogue := ge2,
-                                                            scale_mode := gsm3
-                                                        } exec_family tile_m
-                                                        tile_n cta_group splits
-                                                        loaded.a_tma
-                                                        loaded.b_tma avail
-                                                  ok (ro12, i6)
-                                                else
-                                                  do
-                                                  let ep41 ←
-                                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                      {
-                                                        req
-                                                          with
-                                                          kind := gkk,
-                                                          dtype := md4,
-                                                          output_dtype := god5,
-                                                          epilogue := ge2,
-                                                          scale_mode := gsm3
-                                                      } exec_family tile_m
-                                                      tile_n cta_group splits
-                                                      loaded.a_tma loaded.b_tma
-                                                      avail
-                                                  ok (loaded.b_raw, ep41)
-                                              ok (ro10, ro11, i5)
-                                            else
-                                              do
-                                              let ep41 ←
-                                                codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                                  {
-                                                    req
-                                                      with
-                                                      kind := gkk,
-                                                      dtype := md4,
-                                                      output_dtype := god5,
-                                                      epilogue := ge2,
-                                                      scale_mode := gsm3
-                                                  } exec_family tile_m tile_n
-                                                  cta_group splits loaded.a_tma
-                                                  loaded.b_tma avail
-                                              ok (loaded.a_raw, loaded.b_raw,
-                                                ep41)
-                                          ok (god5, ro8, ro9, i4)
-                                        else
-                                          do
-                                          let ep41 ←
-                                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                              {
-                                                req
-                                                  with
-                                                  kind := gkk,
-                                                  dtype := md4,
-                                                  epilogue := ge2,
-                                                  scale_mode := gsm3
-                                              } exec_family tile_m tile_n
-                                              cta_group splits loaded.a_tma
-                                              loaded.b_tma avail
-                                          ok (req.output_dtype, loaded.a_raw,
-                                            loaded.b_raw, ep41)
-                                      ok (md4, god4, ro6, ro7, i3)
-                                    else
-                                      do
-                                      let ep41 ←
-                                        codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                          {
-                                            req
-                                              with
-                                              kind := gkk,
-                                              epilogue := ge2,
-                                              scale_mode := gsm3
-                                          } exec_family tile_m tile_n cta_group
-                                          splits loaded.a_tma loaded.b_tma
-                                          avail
-                                      ok (req.dtype, req.output_dtype,
-                                        loaded.a_raw, loaded.b_raw, ep41)
-                                  ok (md3, god3, gsm3, ro4, ro5, i2)
-                                else
-                                  do
-                                  let ep41 ←
-                                    codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                      { req with kind := gkk, epilogue := ge2 }
-                                      exec_family tile_m tile_n cta_group
-                                      splits loaded.a_tma loaded.b_tma avail
-                                  ok (req.dtype, req.output_dtype,
-                                    req.scale_mode, loaded.a_raw, loaded.b_raw,
-                                    ep41)
-                              ok (md2, god2, ge2, gsm2, ro2, ro3, i1)
-                            else
-                              do
-                              let ep41 ←
-                                codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                  { req with kind := gkk } exec_family tile_m
-                                  tile_n cta_group splits loaded.a_tma
-                                  loaded.b_tma avail
-                              ok (req.dtype, req.output_dtype, req.epilogue,
-                                req.scale_mode, loaded.a_raw, loaded.b_raw,
-                                ep41)
-                          else
-                            do
-                            let ep41 ←
-                              codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                                { req with kind := gkk } exec_family tile_m
-                                tile_n cta_group splits loaded.a_tma
-                                loaded.b_tma avail
-                            ok (req.dtype, req.output_dtype, req.epilogue,
-                              req.scale_mode, loaded.a_raw, loaded.b_raw, ep41)
+                          match loaded.b_raw with
+                          | codegen.gemm.plan.RawOperand.Elements _ =>
+                            ok (loaded.b_raw, true)
+                          | codegen.gemm.plan.RawOperand.Packed _ _ =>
+                            ok (loaded.b_raw, false)
+                        else ok (loaded.b_raw, false)
+                      let tiled_ep ←
+                        codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+                          { req with kind := gkk } exec_family (tile_m, tile_n,
+                          cta_group, splits) (loaded.a_tma, loaded.b_tma,
+                          raw_both) avail
+                      let i ←
+                        if tiled_ep > 0#u32
+                        then ok tiled_ep
                         else
-                          do
-                          let ep41 ←
-                            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                              { req with kind := gkk } exec_family tile_m
-                              tile_n cta_group splits loaded.a_tma loaded.b_tma
-                              avail
-                          ok (req.dtype, req.output_dtype, req.epilogue,
-                            req.scale_mode, loaded.a_raw, loaded.b_raw, ep41)
-                      ok (md1, god1, ge1, gsm1,
-                        { loaded with a_raw := ro, b_raw := ro1 }, i)
+                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                            { req with kind := gkk } exec_family tile_m tile_n
+                            cta_group splits loaded.a_tma loaded.b_tma avail
+                      ok ({ loaded with a_raw := ro, b_raw := ro1 }, i)
                   if ep4 > 0#u32
                   then ok ep4
                   else
@@ -28480,16 +27171,8 @@ def codegen.gemm.plan.gemm_ring
                     then ok 0#u32
                     else
                       codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                        {
-                          req
-                            with
-                            kind := gkk,
-                            dtype := md,
-                            output_dtype := god,
-                            epilogue := ge,
-                            scale_mode := gsm
-                        } exec_family tile_m tile_n cta_group splits
-                        loaded1.a_tma loaded1.b_tma avail3
+                        { req with kind := gkk } exec_family tile_m tile_n
+                        cta_group splits loaded1.a_tma loaded1.b_tma avail3
               if ep_bytes > 0#u32
               then
                 let i ← ep_bytes + 1024#u32
