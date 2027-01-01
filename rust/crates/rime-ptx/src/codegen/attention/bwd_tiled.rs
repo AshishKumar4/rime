@@ -229,8 +229,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
             SmemSlabMember { region: SmemRegion::View(dq_p1_s), byte_offset: overlay_off + dq_p1_rel, extent: dq_half_bytes },
         ],
     );
-    let max_smem = rime_facts::catalog::target_for_sm(target_sm).expect("known Blackwell TargetSm").max_smem_bytes as u32;
-    debug_assert_eq!(Some(slab.total_bytes), blackwell_bwd_128x128_smem_const(head_cols, max_smem));
+    debug_assert_eq!(Some(slab.total_bytes), blackwell_bwd_128x128_smem_const(head_cols, slab.max_smem_bytes));
     Bwd128SmemLayout {
         k_off: slab.offset(SmemRegion::View(k_s)),
         v_off: slab.offset(SmemRegion::View(v_s)),

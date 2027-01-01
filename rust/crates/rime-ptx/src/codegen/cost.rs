@@ -15878,6 +15878,7 @@ mod tests {
             Some(2),
             false,
             false,
+            false,
             None,
         )
         .unwrap();
@@ -16595,14 +16596,14 @@ mod tests {
             // 1 KV tile (`seq_kv = 32`): zero stage/dQ reuse -> exact 0 B capacity-overflow delta.
             let r_1kv = mk_full_a10(32);
             let p_1kv = derive_attention_plan(r_1kv, sm86).unwrap();
-            let (w_1kv_raw, _, _) = backward_attention_work_with_grid_waves(&r_1kv, &p_1kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, None).unwrap();
-            let (w_1kv_l2, _, _) = backward_attention_work_with_grid_waves(&r_1kv, &p_1kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, Some((l2_cap, 72))).unwrap();
+            let (w_1kv_raw, _, _) = backward_attention_work_with_grid_waves(&r_1kv, &p_1kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, false, None).unwrap();
+            let (w_1kv_l2, _, _) = backward_attention_work_with_grid_waves(&r_1kv, &p_1kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, false, Some((l2_cap, 72))).unwrap();
             assert_eq!(w_1kv_l2.device_bytes, w_1kv_raw.device_bytes, "1-KV-tile walk has zero Q/dO/dQ reuse and must add 0 B L2 spill");
             // 2 KV tiles (`seq_kv = 64`, `active_l2_heads = 8`, `gqa = 4`): `clean_q_reuse = q_bytes` + `dirty_dq_reuse = 2 * dq_tensor_bytes`.
             let r_2kv = mk_full_a10(64);
             let p_2kv = derive_attention_plan(r_2kv, sm86).unwrap();
-            let (w_2kv_raw, _, _) = backward_attention_work_with_grid_waves(&r_2kv, &p_2kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, None).unwrap();
-            let (w_2kv_l2, _, _) = backward_attention_work_with_grid_waves(&r_2kv, &p_2kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, Some((l2_cap, 72))).unwrap();
+            let (w_2kv_raw, _, _) = backward_attention_work_with_grid_waves(&r_2kv, &p_2kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, false, None).unwrap();
+            let (w_2kv_l2, _, _) = backward_attention_work_with_grid_waves(&r_2kv, &p_2kv, (1, 1), s1_a10, 8, (0, 72, TargetSm::Sm86), false, None, false, false, false, Some((l2_cap, 72))).unwrap();
             let q_bytes = 4096.0 * (256.0 + 256.0) * 2.0 * 32.0;
             let dq_tensor = 4096.0 * 256.0 * 4.0 * 32.0;
             let band_ws = 8.0 * 4.0 * 4096.0 * (256.0 * 2.0 + 256.0 * 2.0 + 256.0 * 4.0);
@@ -16836,7 +16837,7 @@ mod tests {
             };
             let (w_pk64, _, _) = backward_attention_work_with_grid_waves(
                 &pk_stats_req, &pk64_plan, (1, 1), b_surf_cost, 2, (148, 148, TargetSm::Sm103a),
-                false, None, false, true, None,
+                false, None, false, true, false, None,
             ).unwrap();
             let q_b = 64.0 * 512.0 * 2.0;
             let kv_b = 128.0 * 512.0 * 2.0;

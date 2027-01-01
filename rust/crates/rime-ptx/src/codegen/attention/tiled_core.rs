@@ -39,6 +39,7 @@ use rime_cute::CopyAtom;
 pub(super) struct ResolvedSmemSlab {
     offsets: BTreeMap<SmemRegion, u64>,
     pub(super) total_bytes: u32,
+    pub(super) max_smem_bytes: u32,
 }
 
 impl ResolvedSmemSlab {
@@ -280,7 +281,7 @@ impl TiledScheduleBuilder {
             .expect("attention TiledProgram physical overlay proof must verify");
         let total_bytes = u32::try_from(plan.physical_smem_bytes.expect("physical layout resolved"))
             .expect("verified SMEM total fits u32");
-        ResolvedSmemSlab { offsets: plan.smem_slab_offsets, total_bytes }
+        ResolvedSmemSlab { offsets: plan.smem_slab_offsets, total_bytes, max_smem_bytes: caps.max_smem_bytes as u32 }
     }
 }
 
@@ -588,8 +589,12 @@ pub(super) fn emit_tcgen05_ss_kloop(
         );
     }
     if let Some(bar_off) = commit_bar_off {
+        let cta_group = match tiled.atom.kind {
+            rime_cute::MmaAtomKind::Tcgen05 { cta_group, .. } => cta_group,
+            _ => 1,
+        };
         body.push(format!("add.u32 %r_bar, %r_smem32, {bar_off};"));
-        cute::emit_tcgen05_commit(body, tiled.atom.cta_group, None, "%r_bar", None);
+        cute::emit_tcgen05_commit(body, cta_group, None, "%r_bar", None);
     }
 }
 
