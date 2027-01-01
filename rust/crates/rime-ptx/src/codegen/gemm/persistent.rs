@@ -4792,6 +4792,27 @@ fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>)
     Ok(())
 }
 
+/// Total ring steps executed per worker CTA on `build_tiled_blackwell_dense_gemm_program`,
+/// matching its exact cluster-rounded grid and persistent wave count so closed-shape `TiledProgram`
+/// launches never allocate unreachable ring stages (`OverlapRule::LiveBuffers`).
+fn tiled_blackwell_ring_steps(spec: Stage4GemmSpec, plan: GemmLaunchPlan) -> u64 {
+    let local_m = u64::from((plan.tile_m / 2).max(1));
+    let tn64 = u64::from(plan.tile_n.max(1));
+    let tk64 = u64::from(plan.tile_k.max(1));
+    let bw_a_peers = if plan.cluster_ctas == 4 { 2u64 } else { 1u64 };
+    let gx_units = u64::from(spec.req.m).div_ceil(local_m).div_ceil(2);
+    let gy_units = u64::from(spec.req.n).div_ceil(tn64).div_ceil(bw_a_peers);
+    let total_units = gx_units.saturating_mul(gy_units);
+    let workers = u64::from((plan.active_ctas / plan.cluster_ctas.max(2)).max(1));
+    let waves = if plan.persistent && workers < total_units {
+        total_units.div_ceil(workers)
+    } else {
+        1
+    };
+    let k_tiles = u64::from(spec.req.k).div_ceil(tk64);
+    waves.saturating_mul(k_tiles)
+}
+
 /// Whether a planned Stage 4 dense Blackwell `tcgen05` `cta_group::2` kernel (`256×{128..512}` or
 /// Layout B `128×{128..256}`, `cl ∈ {2, 4}`) routes cleanly through the shared [`TiledProgram`] +
 /// [`NvidiaPtxLowerer`] pipeline (64-row 3-buf `B128` TMA Store, 2-turn TMEM accumulator ring,
@@ -4828,6 +4849,7 @@ fn dense_uses_tiled_blackwell(
             && plan.stages >= 2);
     matches!(launch, Launch::Whole)
         && tiled_geom
+        && (wide_n || tiled_blackwell_ring_steps(spec, plan) >= 2)
         && hooks.is_empty()
         && spec.b_parts == 1
         && !spec.req.accumulate
@@ -4861,6 +4883,9 @@ fn lower_dense_tiled_blackwell(
     let out_row_bytes = u64::from(spec.req.n).saturating_mul(u64::from(out_eb));
     let use_tma_store = out_row_bytes >= 128 && out_row_bytes.is_multiple_of(16);
     let local_m = plan.tile_m / 2;
+    let ring_steps = tiled_blackwell_ring_steps(spec, plan)
+        .min(u64::from(u32::MAX)) as u32;
+    let eff_stages = plan.stages.min(ring_steps.max(2)).max(2);
     let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
         name: kernel_name,
         m: u64::from(spec.req.m),
@@ -4869,7 +4894,7 @@ fn lower_dense_tiled_blackwell(
         local_m,
         tile_n: plan.tile_n,
         tile_k: plan.tile_k,
-        stages: plan.stages.max(2),
+        stages: eff_stages,
         cta_group: 2,
         cluster_x: plan.cluster_ctas,
         dtype,
