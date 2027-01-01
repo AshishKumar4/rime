@@ -68,7 +68,7 @@ impl Copier {
         self.copy_with(program, nodes, names, false)
     }
 
-    pub(crate) fn copy_with(
+    fn copy_with(
         &mut self,
         program: &mut Program,
         nodes: &[Node],

@@ -43,11 +43,6 @@ step test-ptx cargo test --manifest-path rust/Cargo.toml --release --locked -p r
 step test-xla cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-xla --lib -- stage4_tiled_fused
 step test-pjrt cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-pjrt --lib
 step test-runtime sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
-# Which change the randomized equivalence tests fail on: again without constant Case/While folding.
-sed -i 's/^    fold_constant_control_flow(program, protected)?;$/    let _ = (fold_constant_control_flow, protected);/' rust/crates/rime-pjrt/src/simplify.rs
-step test-pjrt-unfolded cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-pjrt --lib -- \
-  programs_compute_the_same partition::tests::programs_compute_the_same_however_they_are_split
-git checkout -- rust/crates/rime-pjrt/src/simplify.rs
 
 # PDL alone on the timed devices.
 bundle=https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-c492b899f63f

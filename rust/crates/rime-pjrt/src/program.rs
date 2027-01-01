@@ -3776,7 +3776,19 @@ fn lower_device_transfers(
         }
     }
     fn is_body_fence(op: &Op) -> bool {
-        op.has_side_effect_or_control() || matches!(op, Op::Barrier)
+        matches!(
+            op,
+            Op::Exchange(_)
+                | Op::Send { .. }
+                | Op::Recv { .. }
+                | Op::CustomCall(_)
+                | Op::While { .. }
+                | Op::Case { .. }
+                | Op::Call { .. }
+                | Op::Manual { .. }
+                | Op::Barrier
+                | Op::Unknown(_)
+        )
     }
     /// True when `node` (or any nested body reachable from it, including unlowered `map` bodies,
     /// before `find_captures` runs) references any value in `set`.
@@ -4787,23 +4799,6 @@ fn are_starts(starts: &[Shape], of: &Shape) -> bool {
 }
 
 impl Op {
-    /// Whether `self` carries control flow, collectives, FFI/external effects, or unknown semantics
-    /// (everything beyond pure value-only ops and `Op::Barrier`).
-    pub(crate) const fn has_side_effect_or_control(&self) -> bool {
-        matches!(
-            self,
-            Self::Exchange(_)
-                | Self::Send { .. }
-                | Self::Recv { .. }
-                | Self::CustomCall(_)
-                | Self::While { .. }
-                | Self::Case { .. }
-                | Self::Call { .. }
-                | Self::Manual { .. }
-                | Self::Unknown(_)
-        )
-    }
-
     /// Whether `self` is a pure scalar-to-scalar op that lifts verbatim to a tensor grid inside
     /// `stablehlo.map`.
     const fn is_scalar_elementwise(&self) -> bool {
