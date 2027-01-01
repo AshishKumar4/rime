@@ -549,6 +549,35 @@ pub(crate) fn emit_tpu_chunk_decay(
     emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, res, "cd_cvt")
 }
 
+struct PerKeyBlockTypes {
+    exp_op: &'static str,
+    c: u64,
+    dk: u64,
+    b: u64,
+    nb: u64,
+    cc_vty: String,
+    bd_vty: String,
+    bb_vty: String,
+    row1_dk_vty: String,
+}
+
+impl PerKeyBlockTypes {
+    fn new(c: u64, dk: u64, base2: bool) -> Self {
+        let b = if c.is_multiple_of(16) && c >= 16 { 16u64 } else { c };
+        Self {
+            exp_op: if base2 { "math.exp2" } else { "math.exp" },
+            c,
+            dk,
+            b,
+            nb: c / b,
+            cc_vty: format_mlir_vector(&[c, c], ScalarDType::F32),
+            bd_vty: format_mlir_vector(&[b, dk], ScalarDType::F32),
+            bb_vty: format_mlir_vector(&[b, b], ScalarDType::F32),
+            row1_dk_vty: format_mlir_vector(&[1, dk], ScalarDType::F32),
+        }
+    }
+}
+
 /// Scales a 2D `vector<m x n x f32>` by an optional scalar constant (`scale_bits != 1.0`) and
 /// optional row-broadcast `beta [m]` vector.
 #[allow(clippy::too_many_arguments)]
@@ -714,14 +743,9 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     strict: bool,
     base2: bool,
 ) -> Result<(), TpuLowerError> {
-    let exp_op = if base2 { "math.exp2" } else { "math.exp" };
-    let (c, dk) = (src_v.shape[0], src_v.shape[1]);
-    let b = if c.is_multiple_of(16) && c >= 16 { 16u64 } else { c };
-    let nb = c / b;
-    let cc_vty = format_mlir_vector(&[c, c], ScalarDType::F32);
-    let bd_vty = format_mlir_vector(&[b, dk], ScalarDType::F32);
-    let bb_vty = format_mlir_vector(&[b, b], ScalarDType::F32);
-    let row1_dk_vty = format_mlir_vector(&[1, dk], ScalarDType::F32);
+    let ty = PerKeyBlockTypes::new(src_v.shape[0], src_v.shape[1], base2);
+    let (exp_op, c, dk, b, nb) = (ty.exp_op, ty.c, ty.dk, ty.b, ty.nb);
+    let (cc_vty, bd_vty, bb_vty, row1_dk_vty) = (&ty.cc_vty, &ty.bd_vty, &ty.bb_vty, &ty.row1_dk_vty);
     let b_f32_vty = format_mlir_vector(&[b], ScalarDType::F32);
     let row1_b_vty = format_mlir_vector(&[1, b], ScalarDType::F32);
 
@@ -853,15 +877,10 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
     strict: bool,
     base2: bool,
 ) -> Result<(), TpuLowerError> {
-    let exp_op = if base2 { "math.exp2" } else { "math.exp" };
-    let (c, dk) = (dq_v.shape[0], dq_v.shape[1]);
-    let b = if c.is_multiple_of(16) && c >= 16 { 16u64 } else { c };
-    let nb = c / b;
+    let ty = PerKeyBlockTypes::new(dq_v.shape[0], dq_v.shape[1], base2);
+    let (exp_op, c, dk, b, nb) = (ty.exp_op, ty.c, ty.dk, ty.b, ty.nb);
+    let (cc_vty, bd_vty, bb_vty, row1_dk_vty) = (&ty.cc_vty, &ty.bd_vty, &ty.bb_vty, &ty.row1_dk_vty);
     let cd_vty = format_mlir_vector(&[c, dk], ScalarDType::F32);
-    let cc_vty = format_mlir_vector(&[c, c], ScalarDType::F32);
-    let bd_vty = format_mlir_vector(&[b, dk], ScalarDType::F32);
-    let bb_vty = format_mlir_vector(&[b, b], ScalarDType::F32);
-    let row1_dk_vty = format_mlir_vector(&[1, dk], ScalarDType::F32);
     let dk_f32_vty = format_mlir_vector(&[dk], ScalarDType::F32);
 
     let ds_raw = emit_tpu_load_f32_vec(out, indent, next_ssa, ds_v, ds_loc, "pkg_ds")?;
