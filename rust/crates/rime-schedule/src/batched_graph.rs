@@ -765,7 +765,11 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
         if let (Some(zg), Some(zs)) = (z_g, z_s) {
             rb.add_ring(&views, zg, zs, cfg.ring_stages);
         }
-        if let (Some(sg), Some(ss)) = (starts_g, starts_s) {
+        // Keep rank-2 `[B, T]` `starts` on non-ring path when `B > 1` so TPU sublane-aligned
+        // batch slicing applies cleanly without ring-slice rank mismatch.
+        if b == 1
+            && let (Some(sg), Some(ss)) = (starts_g, starts_s)
+        {
             rb.add_ring(&views, sg, ss, cfg.ring_stages);
         }
         if let (Some(cg), Some(cs)) = (cos_g, cos_s) {
@@ -794,6 +798,11 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: num_chunks, role: 0 });
     if use_rings {
         rb.emit_loop_loads(&mut ops, &mut atts);
+        if b > 1
+            && let (Some(sg), Some(ss)) = (starts_g, starts_s)
+        {
+            push_copy(&mut ops, &views, sg, ss);
+        }
     } else {
         push_copy(&mut ops, &views, q_g, q_in_s);
         push_copy(&mut ops, &views, k_g, k_in_s);
@@ -1075,7 +1084,9 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         if let (Some(bg), Some(bs)) = (beta_g, beta_s) {
             rb.add_ring(&views, bg, bs, cfg.ring_stages);
         }
-        if let (Some(sg), Some(ss)) = (starts_g, starts_s) {
+        if b == 1
+            && let (Some(sg), Some(ss)) = (starts_g, starts_s)
+        {
             rb.add_ring(&views, sg, ss, cfg.ring_stages);
         }
     }
@@ -1088,6 +1099,11 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: num_chunks, role: 0 });
     if use_rings {
         rb.emit_loop_loads(&mut ops, &mut atts);
+        if b > 1
+            && let (Some(sg), Some(ss)) = (starts_g, starts_s)
+        {
+            push_copy(&mut ops, &views, sg, ss);
+        }
     } else {
         push_copy(&mut ops, &views, q_g, q_s);
         push_copy(&mut ops, &views, k_g, k_s);
@@ -1406,7 +1422,12 @@ pub fn build_tiled_ragged_grouped_gemm_program(
         inputs.push(views.add(*dt, sh.clone(), &names, MemorySpace::Gmem, false));
     }
     let (tm64, tn64, tk64) = (u64::from(cfg.tile_m), u64::from(cfg.tile_n), u64::from(cfg.tile_k));
-    let _ = tm64;
+    if !cfg.total_tokens.is_multiple_of(tm64) {
+        return Err(invalid(format!(
+            "RaggedGroupedGemm requires total_tokens={} divisible by tile_m={tm64} for aligned M-tile HBM DMA",
+            cfg.total_tokens
+        )));
+    }
     let grid = if cfg.is_tgmm {
         let gk = u32::try_from(cfg.k.div_ceil(tk64))
             .map_err(|_| invalid("K grid overflows u32".into()))?;
@@ -1414,9 +1435,11 @@ pub fn build_tiled_ragged_grouped_gemm_program(
             .map_err(|_| invalid("N grid overflows u32".into()))?;
         [cfg.num_experts, gk, gn]
     } else {
+        let gm = u32::try_from(cfg.total_tokens / tm64)
+            .map_err(|_| invalid("M grid overflows u32".into()))?;
         let gn = u32::try_from(cfg.n.div_ceil(tn64))
             .map_err(|_| invalid("N grid overflows u32".into()))?;
-        [gn, 1, 1]
+        [gm, gn, 1]
     };
     let mut tile_maps = Vec::with_capacity(1);
     let out_g = if cfg.is_tgmm {
@@ -1448,10 +1471,13 @@ pub fn build_tiled_ragged_grouped_gemm_program(
         tile_maps.push(ViewTileMap { view_id: id, global_shape: global_sh, mappings });
         id
     } else {
-        let id = views.add(cfg.out_dtype, vec![cfg.total_tokens, tn64], &["m", "n"], MemorySpace::Gmem, true);
+        let id = views.add(cfg.out_dtype, vec![tm64, tn64], &["m", "n"], MemorySpace::Gmem, true);
         let mut mappings = Vec::new();
         if grid[0] > 1 {
-            mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tn64 });
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 });
+        }
+        if grid[1] > 1 {
+            mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 });
         }
         tile_maps.push(ViewTileMap {
             view_id: id,
