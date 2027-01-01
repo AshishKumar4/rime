@@ -15525,7 +15525,7 @@ mod tests {
         }
 
         // 4. Blackwell `Sm103a` vectorized 16B `Bf16` direct `TMEM -> GMEM` (`st.global.v4.b32`)
-        //    + `LoopReuseWait` hoisting + `TcgenCommit` coalescing.
+        //    + `LoopReuseWait` hoisting + detached 32t `TcgenCommit` sub-role WG partitioning.
         {
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Gmem, false),
@@ -15539,7 +15539,7 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 2, role: 0 },
-                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 64, cta_group: 1, role: 1 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 64, cta_group: 1, role: 2 },
                 ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64 * 64 * 2, role: 0, multicast_mask: 0 },
@@ -15548,12 +15548,13 @@ mod tests {
                 ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 64, k: 64, cta_group: 1, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::BarrierWait { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::BarrierWait { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
-                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 1, multicast_mask: 0 },
-                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 1 },
+                ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 2, multicast_mask: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 2 },
             ];
             let sched = KernelSchedule {
                 name: "e2e_p1_bw_reuse_wait_v4_bf16".into(),
@@ -15565,8 +15566,9 @@ mod tests {
                 cluster: [1, 1, 1],
                 cta_group: 1,
                 roles: vec![
-                    RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-                    RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(232) },
+                    RoleSpec { id: 0, kind: RoleKind::Producer, threads: 96, reg_target: Some(40) },
+                    RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 32, reg_target: Some(40) },
+                    RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(232) },
                 ],
                 views,
                 barriers: vec![
@@ -15591,8 +15593,7 @@ mod tests {
                         transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
                     }),
                     (11, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
-                    (12, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
-                    (14, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
+                    (13, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
                 ]),
                 physical_layout: None,
             };
