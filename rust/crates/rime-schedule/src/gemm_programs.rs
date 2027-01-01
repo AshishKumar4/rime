@@ -1756,7 +1756,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let a_bytes = cfg.dtype.byte_size_of(local_m * tk64);
     let b_bytes = cfg.dtype.byte_size_of(local_n * tk64);
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
-    let tmem_cols = (phys_turn_cols * tmem_turns).max(cfg.tile_n).next_power_of_two().clamp(32, 512);
+    let tmem_cols = (phys_turn_cols * tmem_turns).next_power_of_two().clamp(32, 512);
     let c_bytes = cfg.out_dtype.byte_size_of(local_m * tn64);
     let full_scope = if cfg.cta_group == 2 { Scope::Cluster } else { Scope::Cta };
 
