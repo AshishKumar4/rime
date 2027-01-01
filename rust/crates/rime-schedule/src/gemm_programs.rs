@@ -501,6 +501,7 @@ pub fn build_tiled_syrk_pipelined_program(
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::from([(1, 0)]),
+        physical_layout: None,
     };
     crate::tile_graph::validate_tiled_program(&prog)?;
     Ok(prog)
