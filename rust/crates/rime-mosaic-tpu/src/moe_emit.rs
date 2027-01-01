@@ -114,6 +114,24 @@ pub(crate) fn plan_ragged_gemm_scratches(
     Ok((scratches, extra_vmem))
 }
 
+fn emit_expert_tile_bounds(
+    out: &mut String,
+    ind: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    sz_e: &str,
+    c_tm: &str,
+) -> (String, String, String, String) {
+    let full_m = next_ssa("rg_fm");
+    let full_idx = next_ssa("rg_fmi");
+    let full_end_rows = next_ssa("rg_fer");
+    let rem_rows = next_ssa("rg_rem");
+    let _ = writeln!(out, "{ind}{full_m} = arith.divsi {sz_e}, {c_tm} : i32");
+    let _ = writeln!(out, "{ind}{full_idx} = arith.index_cast {full_m} : i32 to index");
+    let _ = writeln!(out, "{ind}{full_end_rows} = arith.muli {full_m}, {c_tm} : i32");
+    let _ = writeln!(out, "{ind}{rem_rows} = arith.subi {sz_e}, {full_end_rows} : i32");
+    (full_m, full_idx, full_end_rows, rem_rows)
+}
+
 fn emit_sync_dma(
     out: &mut String,
     ind: &str,
@@ -349,14 +367,8 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
         let _ = writeln!(out, "{indent}{nonempty} = arith.cmpi sgt, {sz_e}, %c0_i32 : i32");
         let _ = writeln!(out, "{indent}scf.if {nonempty} {{");
         let bi = format!("{indent}  ");
-        let full_m = next_ssa("rg_fm");
-        let full_idx = next_ssa("rg_fmi");
-        let full_end_rows = next_ssa("rg_fer");
-        let rem_rows = next_ssa("rg_rem");
-        let _ = writeln!(out, "{bi}{full_m} = arith.divsi {sz_e}, {c_tm} : i32");
-        let _ = writeln!(out, "{bi}{full_idx} = arith.index_cast {full_m} : i32 to index");
-        let _ = writeln!(out, "{bi}{full_end_rows} = arith.muli {full_m}, {c_tm} : i32");
-        let _ = writeln!(out, "{bi}{rem_rows} = arith.subi {sz_e}, {full_end_rows} : i32");
+        let (_full_m, full_idx, full_end_rows, rem_rows) =
+            emit_expert_tile_bounds(out, &bi, next_ssa, &sz_e, &c_tm);
 
         // 2-stage double-buffered steady-state full-tile M loop (step 2) + odd full-tile epilogue.
         let c2_idx = next_ssa("rg_c2");
@@ -547,14 +559,8 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
     let _ = writeln!(out, "{ei}{nonempty} = arith.cmpi sgt, {sz_e}, %c0_i32 : i32");
     let _ = writeln!(out, "{ei}scf.if {nonempty} {{");
     let bi = format!("{ei}  ");
-    let full_m = next_ssa("rg_fm");
-    let full_idx = next_ssa("rg_fmi");
-    let full_end_rows = next_ssa("rg_fer");
-    let rem_rows = next_ssa("rg_rem");
-    let _ = writeln!(out, "{bi}{full_m} = arith.divsi {sz_e}, {c_tm} : i32");
-    let _ = writeln!(out, "{bi}{full_idx} = arith.index_cast {full_m} : i32 to index");
-    let _ = writeln!(out, "{bi}{full_end_rows} = arith.muli {full_m}, {c_tm} : i32");
-    let _ = writeln!(out, "{bi}{rem_rows} = arith.subi {sz_e}, {full_end_rows} : i32");
+    let (_full_m, full_idx, full_end_rows, rem_rows) =
+        emit_expert_tile_bounds(out, &bi, next_ssa, &sz_e, &c_tm);
 
     // Full M tiles of expert e: 2-stage double-buffered K-loop!
     let miv = next_ssa("rg_miv");
