@@ -27,17 +27,17 @@ cargo clippy --manifest-path rust/Cargo.toml \
 echo "PASS clippy"
 
 echo "=== 4. targeted crate tests + rime-runtime/test.sh ==="
-timeout 300 cargo test --manifest-path rust/Cargo.toml -p rime-fusion --lib > .scratch/out/test_fusion.log 2>&1 || { tail -n 60 .scratch/out/test_fusion.log; exit 1; }
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-fusion --lib > .scratch/out/test_fusion.log 2>&1 || { tail -n 60 .scratch/out/test_fusion.log; exit 1; }
 echo "PASS rime-fusion"
 
-timeout 300 cargo test --manifest-path rust/Cargo.toml -p rime-xla --lib \
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-xla --lib \
   stage4_tiled_fused:: stage5_rewrite_admits_and_compiles_tiled_fused_cross_template_chains \
   stage5_rewrite_threads_real_plan_seconds_into_competing_gemm_chain \
   schema::tests:: boundary_fusion_e2e:: \
   > .scratch/out/test_xla.log 2>&1 || { tail -n 60 .scratch/out/test_xla.log; exit 1; }
 echo "PASS rime-xla"
 
-timeout 300 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib \
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib \
   stage6_recognizes_compiles_and_runs_tiled_fused_gemm_chain_with_exact_parity \
   overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_cm02_seconds \
   sm90_plus_bf16_scatter_add_stays_native_without_f32_widening_or_workspace \
@@ -46,22 +46,14 @@ timeout 300 cargo test --manifest-path rust/Cargo.toml -p rime-pjrt --lib \
   > .scratch/out/test_pjrt.log 2>&1 || { tail -n 60 .scratch/out/test_pjrt.log; exit 1; }
 echo "PASS rime-pjrt"
 
-timeout 300 cargo test --manifest-path rust/Cargo.toml -p rime-ptx --lib \
+timeout -k 10 240 cargo test --manifest-path rust/Cargo.toml -p rime-ptx --lib \
   sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics \
   tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e \
   > .scratch/out/test_ptx.log 2>&1 || { tail -n 60 .scratch/out/test_ptx.log; exit 1; }
 echo "PASS rime-ptx"
 
-timeout 300 bash -c 'cd rust/crates/rime-runtime && ./test.sh' > .scratch/out/test_runtime.log 2>&1 || { tail -n 80 .scratch/out/test_runtime.log; exit 1; }
+timeout -k 10 240 bash -c 'cd rust/crates/rime-runtime && ./test.sh' > .scratch/out/test_runtime.log 2>&1 || { tail -n 80 .scratch/out/test_runtime.log; exit 1; }
 echo "PASS rime-runtime + rime-pjrt-cuda"
-
-echo "=== 5. setup nvgpu-lean bundle ==="
-(
-  cd "$RUNNER_TEMP"
-  curl -fsSL --retry 3 -o bundle.tar.gz "https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-5ef18eff0357/nvgpu-lean-bundle.tar.gz"
-  echo "b17db43c369e298ac64f2682d127c9680baa6d10acea245ff14531e4893364a5  bundle.tar.gz" | sha256sum -c -
-  tar xzf bundle.tar.gz
-) > .scratch/out/nvgpu_setup.log 2>&1
 
 inject_probe() {
   python3 - "$1" .scratch/ab_half_scatter_snippet.rs << 'PY'
@@ -103,7 +95,7 @@ PY
   cp "$exe" "$out_bin"
 }
 
-echo "=== 6. build head + parent (d8b25bc18) A/B probe binaries + offline PTX dump ==="
+echo "=== 5. build head + parent (d8b25bc18) offline PTX + ptxas 13.4 + sibling hashes ==="
 HEAD_WT="$RUNNER_TEMP/head_wt"
 git worktree add --detach "$HEAD_WT" HEAD > .scratch/out/wt.log 2>&1
 inject_probe "$HEAD_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
@@ -117,12 +109,11 @@ build_probe "$PARENT_WT" "$RUNNER_TEMP/ab_parent" .scratch/out/build_parent_ab.l
 git worktree remove --force "$PARENT_WT" || true
 
 OUT_ABS=$(cd .scratch/out/ab_ptx && pwd)
-AB_TAG=parent AB_OUT_DIR="$OUT_ABS" AB_DUMP_PTX=1 AB_RUN_GPU=0 \
+timeout -k 10 120 env AB_TAG=parent AB_OUT_DIR="$OUT_ABS" AB_DUMP_PTX=1 AB_RUN_GPU=0 \
   "$RUNNER_TEMP/ab_parent" --ignored --nocapture ab_half_scatter_probe > .scratch/out/offline_parent.log 2>&1
-AB_TAG=head AB_OUT_DIR="$OUT_ABS" AB_DUMP_PTX=1 AB_RUN_GPU=0 \
+timeout -k 10 120 env AB_TAG=head AB_OUT_DIR="$OUT_ABS" AB_DUMP_PTX=1 AB_RUN_GPU=0 \
   "$RUNNER_TEMP/ab_head" --ignored --nocapture ab_half_scatter_probe > .scratch/out/offline_head.log 2>&1
 
-echo "=== 7. ptxas 13.4 + sibling hash A/B ==="
 {
   echo "--- OFFLINE LAUNCH COUNTS ---"
   grep "^OFFLINE " .scratch/out/offline_parent.log .scratch/out/offline_head.log || true
@@ -142,51 +133,5 @@ echo "=== 7. ptxas 13.4 + sibling hash A/B ==="
     echo "$base: $res"
   done
 } > .scratch/out/ab_ptxas_summary.log 2>&1
-echo "PASS ptxas 13.4 + sibling hashes"
-
-echo "=== 8. parallel per-case nvgpu-lean B200 + H100 A/B ==="
-run_sim() {
-  local gpu="$1" side="$2" bin="$3" case="$4"
-  local log=".scratch/out/sim_${gpu}_${side}_${case}.log"
-  (
-    export NVGPU_LEAN_GPU="$gpu" NVGPU_LEAN_TIMED="rime_" NVGPU_LEAN_VERBOSE=1 NVGPU_LEAN_WORKERS=4
-    export AB_TAG="${side}_${gpu}" AB_OUT_DIR="$OUT_ABS" AB_RUN_GPU=1 AB_DUMP_PTX=0 AB_CASE="$case"
-    . "$RUNNER_TEMP/nvgpu-lean/env.sh"
-    timeout 300 "$bin" --ignored --nocapture ab_half_scatter_probe > "$log" 2>&1
-  )
-  local rc=$?
-  echo "SIM $gpu $side $case rc=$rc"
-  return 0
-}
-
-# Wave 1 (4 parallel x 4 workers = 16 cores): B200 bf16_scatter + f16_scatter parent/head
-run_sim b200 parent "$RUNNER_TEMP/ab_parent" bf16_scatter &
-run_sim b200 head   "$RUNNER_TEMP/ab_head"   bf16_scatter &
-run_sim b200 parent "$RUNNER_TEMP/ab_parent" f16_scatter &
-run_sim b200 head   "$RUNNER_TEMP/ab_head"   f16_scatter &
-wait
-
-# Wave 2 (4 parallel x 4 workers = 16 cores): B200 gemm_chain + gemm_silu_gemm parent/head
-run_sim b200 parent "$RUNNER_TEMP/ab_parent" gemm_chain &
-run_sim b200 head   "$RUNNER_TEMP/ab_head"   gemm_chain &
-run_sim b200 parent "$RUNNER_TEMP/ab_parent" gemm_silu_gemm &
-run_sim b200 head   "$RUNNER_TEMP/ab_head"   gemm_silu_gemm &
-wait
-
-# Wave 3 (4 parallel x 4 workers = 16 cores): B200 attn_gemm + chunk_o_gemm parent/head
-run_sim b200 parent "$RUNNER_TEMP/ab_parent" attn_gemm &
-run_sim b200 head   "$RUNNER_TEMP/ab_head"   attn_gemm &
-run_sim b200 parent "$RUNNER_TEMP/ab_parent" chunk_o_gemm &
-run_sim b200 head   "$RUNNER_TEMP/ab_head"   chunk_o_gemm &
-wait
-
-# Wave 4 (4 parallel x 4 workers = 16 cores): H100 bf16_scatter + gemm_silu_gemm parent/head
-run_sim h100 parent "$RUNNER_TEMP/ab_parent" bf16_scatter &
-run_sim h100 head   "$RUNNER_TEMP/ab_head"   bf16_scatter &
-run_sim h100 parent "$RUNNER_TEMP/ab_parent" gemm_silu_gemm &
-run_sim h100 head   "$RUNNER_TEMP/ab_head"   gemm_silu_gemm &
-wait
-
-echo "=== SUMMARY ==="
-grep -hE "PARITY |total_cycles|SIM |cycles=" .scratch/out/sim_*.log 2>/dev/null | head -n 120 || true
+cat .scratch/out/ab_ptxas_summary.log
 echo "=== DONE ==="
