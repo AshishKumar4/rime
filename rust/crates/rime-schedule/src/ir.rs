@@ -2129,6 +2129,17 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     let iv = find_view(inp)?;
                     check_readable(&initialized, &consumer_active, iv, "Elementwise input")?;
                     hb.check_read(&consumer_active, iv, role, epoch)?;
+                    if is_hook && i == 0 && iv.space == MemorySpace::Tmem {
+                        let binding = tmem_view_owner.get(&inp).copied().ok_or_else(|| {
+                            ScheduleContractError::TmemLifetimeError {
+                                detail: format!(
+                                    "Elementwise Hook input({}) has no live TmemAlloc binding",
+                                    iv.id
+                                ),
+                            }
+                        })?;
+                        plan.tmem_bindings.insert(op_idx, binding);
+                    }
                     if !is_row_prog && ((!is_hook && !is_zero_masked_rows) || i == 0) && iv.elements() != ov.elements() {
                         return Err(ScheduleContractError::ShapeMismatch {
                             op: "Elementwise",

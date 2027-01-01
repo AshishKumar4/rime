@@ -2172,6 +2172,12 @@ pub fn lower_tiled_schedule(
     let any_reg_target = schedule.roles.iter().any(|r| r.reg_target.is_some());
     let mut role_setmaxnreg: BTreeMap<u32, (bool, u32)> = BTreeMap::new();
     let mut emits_setmaxnreg = false;
+    let half_smem_room = (caps.max_smem_bytes / 2).saturating_sub(1024);
+    let half_smem_tmem_ok = cluster_ctas == 1
+        && total_threads <= 512
+        && u64::from(smem_bytes) <= half_smem_room
+        && tmem.columns <= 256;
+    let mut min_ctas_per_sm: Option<u32> = None;
     if any_reg_target {
         if !supports_mbarrier_parity(target) {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -2192,8 +2198,20 @@ pub fn lower_tiled_schedule(
                 "setmaxnreg requires all {total_threads} CTA threads (128-aligned, <=1024) assigned to roles, got {covered_threads}"
             )));
         }
-        let entry_regs =
-            (((caps.max_sm_registers / u64::from(total_threads)).min(248) as u32) / 8) * 8;
+        let req_reg_total: u64 = schedule
+            .roles
+            .iter()
+            .map(|r| u64::from(r.threads) * u64::from(r.reg_target.unwrap_or(128)))
+            .sum();
+        let target_ctas = if half_smem_tmem_ok && req_reg_total * 2 <= caps.max_sm_registers {
+            2u32
+        } else {
+            1u32
+        };
+        let entry_regs = (((caps.max_sm_registers / (u64::from(target_ctas) * u64::from(total_threads)))
+            .min(248) as u32)
+            / 8)
+            * 8;
         if entry_regs < 24 {
             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                 "entry register budget {entry_regs} below setmaxnreg minimum 24"
@@ -2227,11 +2245,14 @@ pub fn lower_tiled_schedule(
         if !role_setmaxnreg.is_empty() {
             if total_inc == 0 || total_dec == 0 || total_inc > total_dec {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "setmaxnreg budget must balance dec ({total_dec}) >= inc ({total_inc}) > 0 against entry={entry_regs} at minnctapersm=1"
+                    "setmaxnreg budget must balance dec ({total_dec}) >= inc ({total_inc}) > 0 against entry={entry_regs} at minnctapersm={target_ctas}"
                 )));
             }
             emits_setmaxnreg = true;
+            min_ctas_per_sm = Some(target_ctas);
         }
+    } else if supports_tmem_ops(target) && half_smem_tmem_ok && tmem.columns > 0 {
+        min_ctas_per_sm = Some(2);
     }
 
     let emit_segments: Vec<(Option<u32>, Vec<usize>)> = if emits_setmaxnreg {
@@ -3471,12 +3492,13 @@ pub fn lower_tiled_schedule(
                                 "TMEM drain requires a 128-thread warpgroup-aligned F32 TMEM view".into(),
                             ));
                         }
-                        if src_v.shape.len() != 2 || src_v.shape[0] != 128 {
+                        if src_v.shape.len() != 2 || !matches!(src_v.shape[0], 64 | 128) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                                "TMEM drain requires 2D [128, N] view, got {:?}",
+                                "TMEM drain requires 2D [64|128, N] view, got {:?}",
                                 src_v.shape
                             )));
                         }
+                        let layout_f = src_v.shape[0] == 64 && tmem.group == 1;
                         let dst_ring_override = if let Some(rid) = ring {
                             let (_, mut v_bind, d_rel) = ring_copy_phys(*rid, *slot)?;
                             v_bind.static_off += d_rel;
@@ -3563,6 +3585,7 @@ pub fn lower_tiled_schedule(
                                     seg_w,
                                     tmem_off,
                                     None,
+                                    false,
                                     Some(slice),
                                     false,
                                     None,
@@ -3580,6 +3603,7 @@ pub fn lower_tiled_schedule(
                                 n_cols,
                                 0,
                                 None,
+                                layout_f,
                                 Some(slice),
                                 is_rbs,
                                 is_rbs.then_some(rbs_shared_stage_off).flatten(),
@@ -5526,6 +5550,122 @@ pub fn lower_tiled_schedule(
                         }
                         side_regs.push(format!("%rd_buf{param_reg_idx}"));
                     }
+                    // Direct TMEM -> GMEM Hook drain (zero SMEM staging): reads `%f_tld*` via
+                    // vectorized `tcgen05.ld`, evaluates `hprog` per element, and stores to `out_v`.
+                    let primary = inputs[0];
+                    let pv = view_by_id[&primary];
+                    let pst = view_storage[&primary];
+                    if matches!(pst, ViewStorage::Tmem) {
+                        if guarded || span.threads != 128 || !span.start.is_multiple_of(128) || pv.dtype != ScalarDType::F32 {
+                            return Err(ScheduleLowerError::UnsupportedFeature(
+                                "TMEM Hook drain requires 128-thread warpgroup-aligned F32 TMEM input".into(),
+                            ));
+                        }
+                        if pv.shape.len() != 2 || !matches!(pv.shape[0], 64 | 128) {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "TMEM Hook drain requires 2D [64|128, N] TMEM view, got {:?}",
+                                pv.shape
+                            )));
+                        }
+                        // Pop the unused scalar loop header (`L_EW_{op_idx}` + `setp`/`bra`).
+                        body.truncate(body.len() - 3);
+                        let binding = access_plan.tmem_bindings[&op_idx];
+                        let slice = &tmem.slices[&op_idx];
+                        let n_cols = binding.cols;
+                        let layout_f = pv.shape[0] == 64 && tmem.group == 1;
+                        let hook_guarded = tiled_report.views_needing_tail_bounds.contains(output);
+                        let rank = out_v.shape.len();
+                        let rows_lit = global_rows.to_string();
+                        let cols_lit = global_cols.to_string();
+                        let side_refs: Vec<&str> = side_regs.iter().map(String::as_str).collect();
+                        let store_tmem_hook = |b: &mut Vec<String>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
+                            let l_skip = format!("L_TMHK_SKIP_{op_idx}_{}", b.len());
+                            b.push(format!("mad.lo.u32 %r_idx, %r_row, {n_cols}, %r_col;"));
+                            let mut group_stride = 1u64;
+                            for axis in (0..rank).rev() {
+                                let is_col = axis + 1 == rank;
+                                let is_row = axis + 2 == rank;
+                                let (dst_u32, wide) = if is_col {
+                                    ("%r_lrem", "%rd_gidx")
+                                } else if is_row {
+                                    ("%r_lcoord", "%rd_lcoord")
+                                } else {
+                                    ("%r_tmp", "%rd_group")
+                                };
+                                if is_col {
+                                    b.push("cvt.u64.u32 %rd_gidx, %r_col;".into());
+                                } else if is_row {
+                                    b.push("cvt.u64.u32 %rd_lcoord, %r_row;".into());
+                                } else {
+                                    b.push("mov.u64 %rd_group, 0;".into());
+                                }
+                                if let Some(&tm) = tile_map_by_id.get(output) {
+                                    emit_tile_axis_terms(b, tm, axis, wide, tiled_ctx.active_loop_trips)?;
+                                    if hook_guarded {
+                                        b.push(format!("setp.ge.u64 %p_tchk, {wide}, {};", gshape[axis]));
+                                        b.push(format!("@%p_tchk bra {l_skip};"));
+                                    }
+                                }
+                                b.push(format!("cvt.u32.u64 {dst_u32}, {wide};"));
+                                if !is_col && !is_row {
+                                    if axis + 3 == rank {
+                                        b.push("mov.u32 %r_group, %r_tmp;".into());
+                                    } else {
+                                        b.push(format!("mad.lo.u32 %r_group, %r_tmp, {group_stride}, %r_group;"));
+                                    }
+                                    group_stride = group_stride.saturating_mul(gshape[axis]);
+                                }
+                            }
+                            let site = crate::codegen::hooks::emit::Site {
+                                lanes: &[reg],
+                                row: "%r_lcoord",
+                                col: "%r_lrem",
+                                group: groups.map(|_| "%r_group"),
+                                rows: &rows_lit,
+                                cols: &cols_lit,
+                                sides: &side_refs,
+                                accurate: schedule.precision == PrecisionMode::Accurate,
+                            };
+                            let outs = crate::codegen::hooks::emit::emit(b, &hprog, &site)
+                                .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
+                            let (og, op) = emit_view_elem_addr(
+                                b, out_v, out_st, None, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
+                            )?;
+                            emit_store_elem_f32(
+                                b, og, op, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, &outs[0],
+                            )?;
+                            if hook_guarded {
+                                b.push(format!("{l_skip}:"));
+                            }
+                            Ok(())
+                        };
+                        consumer_ring_view_off.remove(output);
+                        let wait_pos = product::emit_tmem_drain_vec(
+                            &mut body,
+                            &format!("TMHK_{op_idx}"),
+                            tmem.group,
+                            role_ctx,
+                            0,
+                            n_cols,
+                            0,
+                            None,
+                            layout_f,
+                            Some(slice),
+                            false,
+                            None,
+                            store_tmem_hook,
+                            None,
+                        )?;
+                        if active_loops.is_empty() && matches!(out_st, ViewStorage::Gmem { .. }) && wait_pos.is_some() {
+                            seg_last_tmem_wait = wait_pos;
+                        } else {
+                            seg_last_tmem_wait = None;
+                        }
+                        if guarded {
+                            body.push(format!("{skip}:"));
+                        }
+                        continue;
+                    }
                     // Compute all mapped coordinates and their bounds before reading any
                     // hook sides. Keep the local flat index for the primary and output.
                     let l_ewn = format!("L_EWN_{op_idx}");
@@ -5571,9 +5711,6 @@ pub fn lower_tiled_schedule(
                     }
                     let rows_lit = global_rows.to_string();
                     let cols_lit = global_cols.to_string();
-                    let primary = inputs[0];
-                    let pv = view_by_id[&primary];
-                    let pst = view_storage[&primary];
                     let pring = consumer_ring_view_off.get(&primary).copied();
                     let (pg, pp) = emit_view_elem_addr(
                         &mut body, pv, pst, pring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
@@ -6077,7 +6214,7 @@ pub fn lower_tiled_schedule(
         directives: KernelDirectives {
             reqntid: Some(schedule.block),
             maxntid: None,
-            minnctapersm: emits_setmaxnreg.then_some(1),
+            minnctapersm: min_ctas_per_sm,
             reqnctapercluster: (cluster_ctas > 1).then_some(schedule.cluster),
         },
         extern_shared_sym: (smem_bytes > 0).then(|| "smem_sched".into()),

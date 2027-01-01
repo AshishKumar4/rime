@@ -12,18 +12,18 @@ use rime_schedule::tile_graph::{
     DrainMode, GridAxis, TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
 };
 
-use super::product::{Products, TmemSlice, tcgen_split_b_drain_segments};
+use super::product::{Products, tcgen_split_b_drain_segments};
 use super::{
-    RoleCtx, ScheduleLowerError, emit_role_guard_enter, emit_role_local_tid, emit_role_sync,
-    scalar_elem_bytes,
+    RoleCtx, ScheduleLowerError, TmemSlice, emit_role_guard_enter, emit_role_local_tid,
+    emit_role_sync, scalar_elem_bytes,
 };
 use crate::codegen::abi::{
     FormalTmaExpectation, derive_expected_head_tma_spec, derive_expected_tma_spec_with_dtype,
     swizzle_mode_to_tma_swizzle,
 };
 use crate::codegen::cute::copy::{TmaClusterMode, TmaCopyMode, emit_tma_copy};
-use crate::codegen::cute::mma::{Tcgen05LdShape, emit_tcgen05_ld, emit_tcgen05_wait_ld};
 use crate::codegen::cute::sync::{emit_elected_region, emit_mbar_arrive, emit_proxy_fence};
+use crate::codegen::cute::{Tcgen05LdShape, emit_tcgen05_ld, emit_tcgen05_wait_ld};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode};
 use crate::codegen::tma::{TmaDataType, emit_tma_swizzle, select_inner_box_swizzle_with_override};
 
