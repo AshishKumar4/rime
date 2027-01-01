@@ -11789,6 +11789,8 @@ mod tests {
                 physical_layout: None,
             };
             let low_gap = NvidiaPtxLowerer.lower_tiled(&prog_gap, &TargetSm::Sm103a).expect("two-WG gapped TS-A lowers");
+            let aud_gap = audit_protocol(&low_gap.kernel, &low_gap.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(aud_gap.defects.is_empty(), "two-WG gapped TS-A defects: {:?}", aud_gap.defects);
             let ptx_gap = &low_gap.ptx_text;
             for want_off in [0u32, 8, 16, 24, 64, 72, 80, 88] {
                 assert!(
@@ -11846,6 +11848,7 @@ mod tests {
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
                 ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::ClusterPeerRelease { alloc_id: 0, role: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 2, role: 0 },
             ];
             let mut p_sched = KernelSchedule::uniform_single_role(
@@ -11878,6 +11881,8 @@ mod tests {
                 physical_layout: None,
             };
             let p_low = NvidiaPtxLowerer.lower_tiled(&p_prog, &TargetSm::Sm103a).expect("paired 2-CTA TS-A K64 lowers");
+            let p_aud = audit_protocol(&p_low.kernel, &p_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(p_aud.defects.is_empty(), "paired 2-CTA TS-A K64 defects: {:?}", p_aud.defects);
             let p_a: Vec<f32> = (0..256 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let p_b: Vec<f32> = (0..64 * 64).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
             let p_run = crate::codegen::machine::launch::try_run_ptx_stmts(
