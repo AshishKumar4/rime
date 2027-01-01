@@ -698,7 +698,7 @@ impl TmaSchedulePlan {
         if self.uses_ring_cycle {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_rcur", "%r_rslot", "%r_rpar", "%r_rstage", "%r_rb_a", "%r_rb_b", "%r_rb_diff"],
+                &["%r_rcur", "%r_rslot", "%r_rpar", "%r_rstage", "%r_rb_a", "%r_rb_b", "%r_rb_diff", "%r_tmem_turn"],
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_rskip"]));
         }
@@ -722,7 +722,7 @@ impl TmaSchedulePlan {
         if self.persistent_k_tiles > 0 {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_pwid", "%r_ppeer", "%r_psteps", "%r_bpar_tm"],
+                &["%r_pwid", "%r_ppeer", "%r_psteps", "%r_pwaves", "%r_bpar_tm"],
             ));
         }
     }
@@ -1122,6 +1122,7 @@ pub(super) fn emit_tmem_tma_store(
     slice: &TmemSlice,
     stage_off: u32,
     buf_cnt: u32,
+    tmem_turn_reg: Option<&str>,
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     drain_mode: DrainMode,
@@ -1162,6 +1163,9 @@ pub(super) fn emit_tmem_tma_store(
     body.push("shr.u32 %r_row, %r_i, 5;".into());
     body.push("shl.b32 %r_off, %r_row, 21;".into());
     body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+    if let Some(tr) = tmem_turn_reg {
+        body.push(format!("add.u32 %r_off, %r_off, {tr};"));
+    }
     if slice.start != 0 {
         body.push(format!("add.u32 %r_off, %r_off, {};", slice.start));
     }

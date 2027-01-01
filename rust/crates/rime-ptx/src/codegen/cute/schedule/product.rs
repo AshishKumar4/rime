@@ -647,9 +647,17 @@ impl Products {
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
             } else if supports_tmem_ops(target)
                 && (!ctx.is_partial()
-                    || (ctx.span.start.is_multiple_of(128) && (cta_group == 1 || paired_tma_ws)))
+                    || ((ctx.span.start.is_multiple_of(128)
+                        || (acc_v.space == MemorySpace::Tmem
+                            && defer_wait
+                            && ctx.span.start.is_multiple_of(32)))
+                        && (cta_group == 1 || paired_tma_ws)))
                 && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
-                && ctx.span.threads == 128
+                && (ctx.span.threads == 128
+                    || (acc_v.space == MemorySpace::Tmem
+                        && defer_wait
+                        && ctx.span.threads >= 32
+                        && ctx.span.threads.is_multiple_of(32)))
                 && (m == 128 || m == 64)
                 && cta_group == schedule.cta_group
             {
@@ -2066,6 +2074,7 @@ impl Product {
         (am, bm): (bool, bool),
         in_fused_loop: bool,
         final_iter_drain: Option<(usize, u64)>,
+        tmem_turn_reg: Option<&str>,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
     ) -> Result<(), ScheduleLowerError> {
@@ -2266,10 +2275,15 @@ impl Product {
                 let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                 let b_col = column / b_col_div;
-                body.push(format!(
-                    "add.u32 %r_tcd, %r_tmem, {};",
-                    self.tmem_dst.map_or(0, |start| start + column)
-                ));
+                let base_col = self.tmem_dst.map_or(0, |start| start + column);
+                if let Some(tr) = tmem_turn_reg {
+                    body.push(format!("add.u32 %r_tcd, %r_tmem, {tr};"));
+                    if base_col != 0 {
+                        body.push(format!("add.u32 %r_tcd, %r_tcd, {base_col};"));
+                    }
+                } else {
+                    body.push(format!("add.u32 %r_tcd, %r_tmem, {base_col};"));
+                }
                 if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
                 } else {
@@ -2404,7 +2418,14 @@ impl Product {
                                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                                 last_idesc = Some(idesc);
                             }
-                            body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
+                            if let Some(tr) = tmem_turn_reg {
+                                body.push(format!("add.u32 %r_tcd, %r_tmem, {tr};"));
+                                if tmem_col != 0 {
+                                    body.push(format!("add.u32 %r_tcd, %r_tcd, {tmem_col};"));
+                                }
+                            } else {
+                                body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
+                            }
                             emit_tcgen05_mma(
                                 body,
                                 tiled,

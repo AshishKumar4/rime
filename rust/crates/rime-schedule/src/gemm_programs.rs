@@ -1734,13 +1734,23 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let pers_workers = cfg
         .persistent_workers
         .filter(|&w| w > 0 && u64::from(w) < total_units);
+    let pers_waves = pers_workers.map_or(1u64, |w| total_units.div_ceil(u64::from(w)));
+    // Enable 3-role 2-turn TMEM accumulator pipelining (`Producer 64t` + `MMA 64t` in WG 0,
+    // `Epilogue 128t` in WG 1) whenever two accumulator turns fit inside 512 TMEM columns across
+    // multi-wave persistent TMA-store schedules (`256×192 st=7`, `256×256 st=6`, `128×256 st=8`).
+    let use_2turn_tmem = pers_workers.is_some()
+        && pers_waves >= 2
+        && cfg.use_tma_store
+        && cfg.tile_n <= 256
+        && cfg.local_m == 128;
+    let tmem_turns = if use_2turn_tmem { 2u32 } else { 1u32 };
     let k_depth = u32::from(pers_workers.is_some());
     let k_depth_u8 = k_depth as u8;
     let k_tiles = cfg.k.div_ceil(tk64);
     let a_bytes = cfg.dtype.byte_size_of(local_m * tk64);
     let b_bytes = cfg.dtype.byte_size_of(local_n * tk64);
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
-    let tmem_cols = cfg.tile_n.next_power_of_two().clamp(32, 512);
+    let tmem_cols = (cfg.tile_n * tmem_turns).next_power_of_two().clamp(32, 512);
     let c_bytes = cfg.out_dtype.byte_size_of(local_m * tn64);
     let full_scope = if cfg.cta_group == 2 { Scope::Cluster } else { Scope::Cta };
 
@@ -1805,11 +1815,11 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         },
     ];
 
-    let barriers = vec![
+    let mut barriers = vec![
         BarrierSpec { id: 0, scope: full_scope, expected_arrivals: 1, track_tx_bytes: true },
         BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
     ];
-    let rings = vec![RingSpec {
+    let mut rings = vec![RingSpec {
         id: 0,
         space: MemorySpace::Smem,
         stages: cfg.stages,
@@ -1819,23 +1829,51 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         producer_role: 0,
         consumer_role: 1,
     }];
-    let roles = vec![
-        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(256) },
-    ];
+    let roles = if use_2turn_tmem {
+        barriers.push(BarrierSpec { id: 2, scope: full_scope, expected_arrivals: 1, track_tx_bytes: false });
+        barriers.push(BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
+        rings.push(RingSpec {
+            id: 1,
+            space: MemorySpace::Tmem,
+            stages: 2,
+            bytes_per_stage: tn64 * 128 * 4,
+            full_barrier: 2,
+            empty_barrier: 3,
+            producer_role: 1,
+            consumer_role: 2,
+        });
+        vec![
+            RoleSpec { id: 0, kind: RoleKind::Producer, threads: 64, reg_target: Some(40) },
+            RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 64, reg_target: Some(40) },
+            RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(232) },
+        ]
+    } else {
+        vec![
+            RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+            RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(256) },
+        ]
+    };
+    let ep_role = if use_2turn_tmem { 2u32 } else { 1u32 };
 
     let mut ops = vec![
         ScheduleOp::BarrierInit { barrier: 0, role: 0 },
         ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-        ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: 1 },
     ];
+    if use_2turn_tmem {
+        ops.push(ScheduleOp::BarrierInit { barrier: 2, role: 0 });
+        ops.push(ScheduleOp::BarrierInit { barrier: 3, role: 0 });
+    }
+    ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: 1 });
     let mut op_attachments = BTreeMap::new();
-    let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
-        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: k_depth_u8 });
+    let push_cycled_at = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, depth: u8, op: ScheduleOp| {
+        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: depth });
         ops.push(op);
     };
-    if let Some(workers) = pers_workers {
-        let waves = total_units.div_ceil(u64::from(workers));
+    let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
+        push_cycled_at(ops, atts, k_depth_u8, op);
+    };
+    if let Some(_workers) = pers_workers {
+        let waves = pers_waves;
         let group_x = match cfg.grid_remap {
             GridRemap::SwizzleGroup { group_x } | GridRemap::CausalBandPartition { group_x, .. } => {
                 group_x.max(1)
@@ -1853,6 +1891,14 @@ pub fn build_tiled_blackwell_dense_gemm_program(
             },
         );
         ops.push(ScheduleOp::LoopStart { trip_count_hint: waves, role: 0 });
+    }
+    if use_2turn_tmem {
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 1 },
+        );
     }
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
@@ -1888,20 +1934,66 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
+    if use_2turn_tmem {
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: full_scope, slot: 0, tx_bytes: 0, masked_drain: false },
+        );
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 1 },
+        );
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: full_scope, slot: 0, phase: 0 },
+        );
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: false, role: 2 },
+        );
+    }
     let drain_idx = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
+    ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: ep_role, multicast_mask: 0 });
     if cfg.use_tma_store {
         op_attachments.insert(drain_idx, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
     } else if cfg.tile_n <= 128 && pers_workers.is_none() {
         op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
     }
+    if use_2turn_tmem {
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 },
+        );
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::BarrierArrive { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+        );
+        push_cycled_at(
+            &mut ops,
+            &mut op_attachments,
+            0,
+            ScheduleOp::BarrierWait { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+        );
+    }
     if pers_workers.is_some() {
         ops.push(ScheduleOp::LoopEnd { role: 0 });
     }
     if cfg.cta_group == 2 {
-        ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 1 });
+        ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: ep_role });
     }
-    ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: 1 });
+    ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: ep_role });
 
     let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
         ([workers * cfg.cluster_x, 1, 1], GridRemap::Identity)
