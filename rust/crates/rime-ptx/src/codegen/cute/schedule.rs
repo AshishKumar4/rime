@@ -11128,7 +11128,8 @@ mod tests {
         //    zero-SMEM chunked split-B drain, and exact bit-for-bit machine execution across
         //    both CTAs and all 4 split-B contiguous halves!
         for (tile_n, expect_mma_ops) in [(384u32, 8usize), (512u32, 8usize)] {
-            let (m, n, k) = (256usize, tile_n as usize, 128usize);
+            // `k = 192` (`3` K-tiles > `2` stages) exercises full ring wrap & `empty_barrier` wait.
+            let (m, n, k) = (256usize, tile_n as usize, 192usize);
             let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
                 name: format!("e2e_bw_2cta_256x{tile_n}"),
                 m: m as u64,
