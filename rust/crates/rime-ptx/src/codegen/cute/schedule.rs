@@ -13394,7 +13394,8 @@ mod tests {
             let a_mc: Vec<f32> = (0..mc_m * mc_k).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.25).collect();
             let b_mc: Vec<f32> = (0..mc_k * mc_n).map(|i| (((i * 3 + 2) % 7) as f32 - 3.0) * 0.25).collect();
             let ma = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: mc_m as u32, cols: mc_k as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
-            let mb = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: mc_k as u32, cols: mc_n as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
+            let mb_box_rows = mlow.abi.tma_expectations[1].box_dim[1];
+            let mb = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: mc_k as u32, cols: mc_n as u32, box_rows: mb_box_rows, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
             let mrun = crate::codegen::machine::launch::try_run_ptx_stmts(
                 mlow.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 256,
                 mlow.smem_bytes, &[("tma_arg_0", ma), ("tma_arg_1", mb), ("p_ret_0", ParamVal::Buf(2))],
@@ -14935,12 +14936,13 @@ mod tests {
                     }),
                     TmaSwizzle::B128,
                 );
+                let hb_box_rows = hlow.abi.tma_expectations[1].box_dim[1];
                 let tma_hb = ParamVal::Swizzled(
                     Box::new(ParamVal::Tma2d {
                         buf: 1,
                         rows: hk as u32,
                         cols: hn as u32,
-                        box_rows: 64,
+                        box_rows: hb_box_rows,
                         box_cols: 64,
                         elem_bytes: 2,
                     }),
@@ -15272,14 +15274,14 @@ mod tests {
             // Also verify `PeerSliceMcast::SplitOuterRows` on BOTH `b_kn=true` odd-atom `N=192`
             // (`box_rows=32` along K) and `b_kn=false` K-major `B[128, 128]` (`box_rows=64` along N).
             for (tag, n_dim, b_kn, b_rows, b_cols, b_box_r) in [
-                ("e2e_hopper_coop_256x192_kn", 192u64, true, 128u32, 192u32, 32u32),
-                ("e2e_hopper_coop_256x128_nk", 128u64, false, 128u32, 128u32, 64u32),
+                ("e2e_hopper_coop_256x192_kn", 192u64, true, 192u32, 192u32, 32u32),
+                ("e2e_hopper_coop_256x128_nk", 128u64, false, 128u32, 192u32, 64u32),
             ] {
                 let prog = build_tiled_hopper_coop_gemm_program(HopperCoopGemmConfig {
                     name: tag.into(),
                     m: 256,
                     n: n_dim,
-                    k: 128,
+                    k: 192,
                     tile_n: n_dim as u32,
                     tile_k: 64,
                     stages: 3,
@@ -15303,12 +15305,12 @@ mod tests {
                 )
                 .expect("audit Hopper coop SplitOuterRows");
                 assert!(aud.defects.is_empty(), "{tag} defects: {:?}", aud.defects);
-                let a_buf: Vec<f32> = (0..256 * 128).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+                let a_buf: Vec<f32> = (0..256 * 192).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
                 let b_buf: Vec<f32> = (0..(b_rows as usize) * (b_cols as usize))
                     .map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25)
                     .collect();
                 let tma_a = ParamVal::Swizzled(
-                    Box::new(ParamVal::Tma2d { buf: 0, rows: 256, cols: 128, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                    Box::new(ParamVal::Tma2d { buf: 0, rows: 256, cols: 192, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
                     TmaSwizzle::B128,
                 );
                 let tma_b = ParamVal::Swizzled(
@@ -15334,9 +15336,9 @@ mod tests {
                 for r in [0usize, 63, 64, 127, 128, 191, 192, 255] {
                     for c in [0usize, 31, 63, 64, 127, n_u - 1] {
                         let dot: f32 = if b_kn {
-                            (0..128).map(|kk| a_buf[r * 128 + kk] * b_buf[kk * n_u + c]).sum()
+                            (0..192).map(|kk| a_buf[r * 192 + kk] * b_buf[kk * n_u + c]).sum()
                         } else {
-                            (0..128).map(|kk| a_buf[r * 128 + kk] * b_buf[c * 128 + kk]).sum()
+                            (0..192).map(|kk| a_buf[r * 192 + kk] * b_buf[c * 192 + kk]).sum()
                         };
                         let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
                         let idx = (r * n_u + c) * 2;
