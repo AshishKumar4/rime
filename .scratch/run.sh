@@ -28,7 +28,8 @@ export UV_LINK_MODE=copy
 uv venv -p 3.12 "$RUNNER_TEMP/py"
 export VIRTUAL_ENV="$RUNNER_TEMP/py"
 export PATH="$VIRTUAL_ENV/bin:$PATH"
-uv pip install --python "$VIRTUAL_ENV/bin/python" pytest jax jaxlib libtpu
+uv pip install --python "$VIRTUAL_ENV/bin/python" pytest 'jax[tpu]' -f https://storage.googleapis.com/jax-releases/libtpu_releases.html
+"$VIRTUAL_ENV/bin/python" -c "import jax, jaxlib, libtpu; print('versions:', jax.__version__, jaxlib.__version__, getattr(libtpu, '__version__', '?'))"
 sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml --release --locked -p rime-py \
   2>&1 | tee "$OUT_DIR/maturin.txt" | tail -n 15
 PKG_DIR="$RUNNER_TEMP/rime_pkg"
