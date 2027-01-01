@@ -139,6 +139,37 @@ fn emit_double_buf_dma_pair(
     }
 }
 
+/// Loads `(lhs_slot, rhs_slot, acc_vmem)`, runs `tpu.matmul` accumulating into `acc_vmem`,
+/// and stores back to `acc_vmem`.
+#[allow(clippy::too_many_arguments)]
+fn emit_slot_matmul_accum(
+    out: &mut String,
+    ind: &str,
+    nssa: &mut dyn FnMut(&str) -> String,
+    scratch: &RaggedGemmScratch,
+    slot: usize,
+    lhs_vty: &str,
+    rhs_vty: &str,
+    acc_vty: &str,
+    swap_operands: bool,
+    transpose_lhs: bool,
+    transpose_rhs: bool,
+) {
+    let vl = nssa("rg_vl");
+    let vr = nssa("rg_vr");
+    let va = nssa("rg_va");
+    let vo = nssa("rg_vo");
+    let _ = writeln!(out, "{ind}{vl} = vector.load {}[%c0, %c0] : {}, {lhs_vty}", scratch.lhs_slots[slot].0, scratch.lhs_slots[slot].1);
+    let _ = writeln!(out, "{ind}{vr} = vector.load {}[%c0, %c0] : {}, {rhs_vty}", scratch.rhs_slots[slot].0, scratch.rhs_slots[slot].1);
+    let _ = writeln!(out, "{ind}{va} = vector.load {}[%c0, %c0] : {}, {acc_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
+    if swap_operands {
+        emit_tpu_matmul_op(out, ind, &vo, &vr, &vl, &va, rhs_vty, lhs_vty, acc_vty, transpose_lhs, transpose_rhs);
+    } else {
+        emit_tpu_matmul_op(out, ind, &vo, &vl, &vr, &va, lhs_vty, rhs_vty, acc_vty, transpose_lhs, transpose_rhs);
+    }
+    let _ = writeln!(out, "{ind}vector.store {vo}, {}[%c0, %c0] : {}, {acc_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
+}
+
 fn emit_sync_dma_sem(
     out: &mut String,
     ind: &str,
@@ -403,19 +434,7 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
             emit_mask_row_range_2d(out, &mi, nssa, &scratch.lhs_slots[slot].0, &scratch.lhs_slots[slot].1, av.dtype, tm, tk, &rel_lo, &rel_hi);
             emit_mask_row_range_2d(out, &mi, nssa, &scratch.rhs_slots[slot].0, &scratch.rhs_slots[slot].1, bv.dtype, tm, tn, &rel_lo, &rel_hi);
             let _ = writeln!(out, "{ind}}}");
-            let vl = nssa("rg_vl");
-            let vr = nssa("rg_vr");
-            let va = nssa("rg_va");
-            let vo = nssa("rg_vo");
-            let _ = writeln!(out, "{ind}{vl} = vector.load {}[%c0, %c0] : {}, {lhs_vty}", scratch.lhs_slots[slot].0, scratch.lhs_slots[slot].1);
-            let _ = writeln!(out, "{ind}{vr} = vector.load {}[%c0, %c0] : {}, {rhs_vty}", scratch.rhs_slots[slot].0, scratch.rhs_slots[slot].1);
-            let _ = writeln!(out, "{ind}{va} = vector.load {}[%c0, %c0] : {}, {acc_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
-            if transpose_b {
-                emit_tpu_matmul_op(out, ind, &vo, &vr, &vl, &va, &rhs_vty, &lhs_vty, &acc_vty, true, false);
-            } else {
-                emit_tpu_matmul_op(out, ind, &vo, &vl, &vr, &va, &lhs_vty, &rhs_vty, &acc_vty, true, false);
-            }
-            let _ = writeln!(out, "{ind}vector.store {vo}, {}[%c0, %c0] : {}, {acc_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
+            emit_slot_matmul_accum(out, ind, nssa, scratch, slot, &lhs_vty, &rhs_vty, &acc_vty, transpose_b, true, false);
         };
 
         // 2-stage double-buffered steady-state aligned M-tile loop (step 2) + odd remainder.
@@ -525,15 +544,7 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
         let mi = format!("{ind}  ");
         emit_mask_row_range_2d(out, &mi, nssa, &scratch.lhs_slots[slot].0, &scratch.lhs_slots[slot].1, av.dtype, tm, tk, rel_lo, rel_hi);
         let _ = writeln!(out, "{ind}}}");
-        let vl = nssa("rg_vl");
-        let vr = nssa("rg_vr");
-        let va = nssa("rg_va");
-        let vo = nssa("rg_vo");
-        let _ = writeln!(out, "{ind}{vl} = vector.load {}[%c0, %c0] : {}, {lhs_vty}", scratch.lhs_slots[slot].0, scratch.lhs_slots[slot].1);
-        let _ = writeln!(out, "{ind}{vr} = vector.load {}[%c0, %c0] : {}, {rhs_vty}", scratch.rhs_slots[slot].0, scratch.rhs_slots[slot].1);
-        let _ = writeln!(out, "{ind}{va} = vector.load {}[%c0, %c0] : {}, {acc_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
-        emit_tpu_matmul_op(out, ind, &vo, &vl, &vr, &va, &lhs_vty, &rhs_vty, &acc_vty, false, transpose_b);
-        let _ = writeln!(out, "{ind}vector.store {vo}, {}[%c0, %c0] : {}, {acc_vty}", scratch.acc_vmem.0, scratch.acc_vmem.1);
+        emit_slot_matmul_accum(out, ind, nssa, scratch, slot, &lhs_vty, &rhs_vty, &acc_vty, false, false, transpose_b);
     };
 
     // Walk experts e = 0..E keeping running start_e in <smem>; accumulate every overlapping expert.
