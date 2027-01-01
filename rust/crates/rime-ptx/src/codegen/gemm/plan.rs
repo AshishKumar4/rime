@@ -4461,11 +4461,7 @@ pub const fn block_scaled_was_a_ep_elem_bytes(req: GemmPlanRequest, elem_ops: bo
     }
 }
 
-/// Eligibility predicate for Blackwell (`sm_100a`/`sm_103a`) dense swapped-A/B execution
-/// (`C^T[N, M] = B[N, K] @ A[M, K]^T`, `M_mma = tile_n = 128 * cta_group`, `N_mma = tile_m`):
-/// eliminates `M < 64` (1-CTA) and `M < 128` (2-CTA) padding waste while preserving full-rate
-/// `M_mma ∈ {128, 256}` `tcgen05.mma` utilization and `B128` 2D TMA store / coalesced stores.
-pub const fn blackwell_dense_swapped_ab_eligible(
+const fn blackwell_plain_dense_tma_base(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
     b_parts: u8,
@@ -4475,17 +4471,29 @@ pub const fn blackwell_dense_swapped_ab_eligible(
         && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && facts.supports_tma
         && matches!(
-            req.dtype,
-            MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::Tf32
-        )
-        && matches!(
             req.output_dtype,
             GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
         )
         && matches!(req.epilogue, GemmEpilogue::Plain)
+        && b_parts == 1
+}
+
+/// Eligibility predicate for Blackwell (`sm_100a`/`sm_103a`) dense swapped-A/B execution
+/// (`C^T[N, M] = B[N, K] @ A[M, K]^T`, `M_mma = tile_n = 128 * cta_group`, `N_mma = tile_m`):
+/// eliminates `M < 64` (1-CTA) and `M < 128` (2-CTA) padding waste while preserving full-rate
+/// `M_mma ∈ {128, 256}` `tcgen05.mma` utilization and `B128` 2D TMA store / coalesced stores.
+pub const fn blackwell_dense_swapped_ab_eligible(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    b_parts: u8,
+) -> bool {
+    blackwell_plain_dense_tma_base(req, facts, b_parts)
+        && matches!(
+            req.dtype,
+            MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2 | MmaDType::Tf32
+        )
         && !req.accumulate
         && !req.uses_clc
-        && b_parts == 1
 }
 
 /// Single owner predicate for whether a planned dense Blackwell `tcgen05` kernel executes swapped
@@ -4555,21 +4563,12 @@ pub const fn blackwell_dense_wide_n_eligible(
     facts: NvidiaTargetFacts,
     b_parts: u8,
 ) -> bool {
-    matches!(req.kind, GemmKernelKind::Dense)
-        && matches!(req.scale_mode, GemmScaleMode::None)
-        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && facts.supports_tma
+    blackwell_plain_dense_tma_base(req, facts, b_parts)
         && facts.supports_cta_group_2
         && matches!(
             req.dtype,
             MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
         )
-        && matches!(
-            req.output_dtype,
-            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
-        )
-        && matches!(req.epilogue, GemmEpilogue::Plain)
-        && b_parts == 1
 }
 
 /// Single owner predicate for whether a planned dense Blackwell `tcgen05` `cta_group::2` kernel

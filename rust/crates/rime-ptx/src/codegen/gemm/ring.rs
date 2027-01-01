@@ -2883,7 +2883,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
         }
         let fall_lbl = format!("L_BWS_FALL_{tag}_{sub}");
         let slice = &regs[sub_off as usize..(sub_off + sub_elems) as usize];
-        if rolled_smem_fall {
+        let emit_phase_a = |body: &mut Vec<String>| {
             emit_blackwell_smem_epilogue_phase_a(
                 body,
                 if layout_b { 128 } else { local_m },
@@ -2894,6 +2894,9 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 &format!("W_{tag}_{sub}"),
             );
             body.push("bar.warp.sync 0xffffffff;".into());
+        };
+        if rolled_smem_fall {
+            emit_phase_a(body);
         }
         emit_blackwell_vec_bounds_and_align_guard(
             body, "%r_dst", ldo_reg, sub_elems, elem_bytes, align_mask, out_ptr, al_reg, &fall_lbl,
@@ -2907,16 +2910,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
 
         // 1. Phase A: zero-bank-conflict warp-local SMEM staging (already emitted above for `rolled_smem_fall`).
         if !rolled_smem_fall {
-            emit_blackwell_smem_epilogue_phase_a(
-                body,
-                if layout_b { 128 } else { local_m },
-                "%r_lane",
-                slice,
-                stage_dtype,
-                "%r_sbase",
-                &format!("W_{tag}_{sub}"),
-            );
-            body.push("bar.warp.sync 0xffffffff;".into());
+            emit_phase_a(body);
         }
 
         // 2. Phase B: coalesced global reads/writes (`2/4/8` lanes × `vec_bytes`/lane per row).

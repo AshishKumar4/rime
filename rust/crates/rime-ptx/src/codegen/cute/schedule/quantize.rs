@@ -6,6 +6,8 @@
 //! lowering through `codegen::cute::sync` and `rows::primitives` with zero legacy PTX bloat in
 //! `rows/quantize.rs`.
 
+use std::collections::BTreeMap;
+
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
 use rime_schedule::ir::{ScalarDType, TargetCapabilities};
@@ -37,14 +39,6 @@ use super::{LoweredSchedule, ScheduleLowerError};
 pub(crate) const BLOCK_QUANT_2D_128_THREADS: u32 = 256;
 pub(crate) const BLOCK_QUANT_2D_128_TILE_BYTES: u32 = 128 * 129 * 4;
 pub(crate) const BLOCK_QUANT_2D_128_SMEM_BYTES: u32 = BLOCK_QUANT_2D_128_TILE_BYTES + 32;
-
-const fn io_to_scalar(dt: ReductionIoDType) -> ScalarDType {
-    match dt {
-        ReductionIoDType::Bf16 => ScalarDType::Bf16,
-        ReductionIoDType::F16 => ScalarDType::F16,
-        ReductionIoDType::F32 => ScalarDType::F32,
-    }
-}
 
 const fn scalar_to_io(dt: ScalarDType) -> Result<ReductionIoDType, RowSpecError> {
     match dt {
@@ -87,10 +81,15 @@ pub(crate) fn build_block_quant_2d_128_tiled_program(
     let min_cta = (facts.max_smem_bytes / BLOCK_QUANT_2D_128_SMEM_BYTES)
         .min(facts.resident_threads / BLOCK_QUANT_2D_128_THREADS)
         .clamp(1, 2);
+    let to_sdt = |dt: ReductionIoDType| match dt {
+        ReductionIoDType::Bf16 => ScalarDType::Bf16,
+        ReductionIoDType::F16 => ScalarDType::F16,
+        ReductionIoDType::F32 => ScalarDType::F32,
+    };
     build_tiled_block_quant_2d_128(BlockQuant2d128Config {
         name,
-        io_dtype: io_to_scalar(spec.io_dtype),
-        rounded_to: spec.rounded_to.map(io_to_scalar),
+        io_dtype: to_sdt(spec.io_dtype),
+        rounded_to: spec.rounded_to.map(to_sdt),
         transpose: spec.transpose,
         dual_orientation: spec.dual_orientation,
         batched: spec.batched,
@@ -161,94 +160,62 @@ fn plan_decoded_2d_128(
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRowKernel, u32), RowSpecError> {
     let mut arena = SmemStorage::new(16).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
-    let _tile_off = arena.tile(128, 129, 4).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    arena.tile(128, 129, 4).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     let warp_off = arena.tile(1, 8, 4).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
     let smem_bytes = arena.bytes();
     if smem_bytes > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
 
-    let io_mask = dtype_bit(io_to_buffer_dtype(dec.io_dtype));
-    let e8m0_u8_mask = dtype_bit(BufferDType::F8E8M0Fnu) | dtype_bit(BufferDType::U8);
-    let f8_mask = dtype_bit(BufferDType::F8E4M3Fn);
-    let d_any = DimConstraint::AnyPos;
-    let row_dim: u8 = if dec.batched { 1 } else { 0 };
-    let col_dim: u8 = if dec.batched { 2 } else { 1 };
-    let eq_b = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let mult_128 = DimConstraint::MultipleOf(128);
-
-    let mk_codes = |across: u8, along: u8| FormalBufferSpec {
-        dtype_mask: f8_mask,
-        rank: Some(if dec.batched { 3 } else { 2 }),
-        dims: if dec.batched {
-            [eq_b, DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::EqArgDim { arg: 0, dim: along }, d_any, d_any]
-        } else {
-            [DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::EqArgDim { arg: 0, dim: along }, d_any, d_any, d_any]
-        },
+    let (row_dim, col_dim) = if dec.batched { (1u8, 2u8) } else { (0u8, 1u8) };
+    let (d_any, eq_b, mult_128) = (
+        DimConstraint::AnyPos,
+        DimConstraint::EqArgDim { arg: 0, dim: 0 },
+        DimConstraint::MultipleOf(128),
+    );
+    let mk_buf = |dtype_mask, rank, dims| FormalBufferSpec {
+        dtype_mask,
+        rank: Some(rank),
+        dims,
         same_dtype_as_arg: None,
     };
-    let mk_scales = |across: u8, along: u8, tiled: bool| {
-        if tiled {
-            if dec.batched {
-                FormalBufferSpec {
-                    dtype_mask: e8m0_u8_mask,
-                    rank: Some(4),
-                    dims: [
-                        eq_b,
-                        DimConstraint::DivArgDim { arg: 0, dim: across, div: 128 },
-                        DimConstraint::DivArgDim { arg: 0, dim: along, div: 128 },
-                        DimConstraint::Fixed(512),
-                        d_any,
-                    ],
-                    same_dtype_as_arg: None,
-                }
-            } else {
-                FormalBufferSpec {
-                    dtype_mask: e8m0_u8_mask,
-                    rank: Some(4),
-                    dims: [
-                        DimConstraint::DivArgDim { arg: 0, dim: across, div: 128 },
-                        DimConstraint::DivArgDim { arg: 0, dim: along, div: 128 },
-                        DimConstraint::Fixed(32),
-                        DimConstraint::Fixed(16),
-                        d_any,
-                    ],
-                    same_dtype_as_arg: None,
-                }
-            }
+    let mk_codes = |across: u8, along: u8| {
+        let mask = dtype_bit(BufferDType::F8E4M3Fn);
+        let (eq_a, eq_l) = (DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::EqArgDim { arg: 0, dim: along });
+        if dec.batched {
+            mk_buf(mask, 3, [eq_b, eq_a, eq_l, d_any, d_any])
         } else {
-            FormalBufferSpec {
-                dtype_mask: e8m0_u8_mask,
-                rank: Some(if dec.batched { 3 } else { 2 }),
-                dims: if dec.batched {
-                    [eq_b, DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::DivArgDim { arg: 0, dim: along, div: 32 }, d_any, d_any]
-                } else {
-                    [DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::DivArgDim { arg: 0, dim: along, div: 32 }, d_any, d_any, d_any]
-                },
-                same_dtype_as_arg: None,
-            }
+            mk_buf(mask, 2, [eq_a, eq_l, d_any, d_any, d_any])
+        }
+    };
+    let mk_scales = |across: u8, along: u8, tiled: bool| {
+        let mask = dtype_bit(BufferDType::F8E8M0Fnu) | dtype_bit(BufferDType::U8);
+        let div_a = DimConstraint::DivArgDim { arg: 0, dim: across, div: 128 };
+        let div_l128 = DimConstraint::DivArgDim { arg: 0, dim: along, div: 128 };
+        match (tiled, dec.batched) {
+            (true, true) => mk_buf(mask, 4, [eq_b, div_a, div_l128, DimConstraint::Fixed(512), d_any]),
+            (true, false) => mk_buf(mask, 4, [div_a, div_l128, DimConstraint::Fixed(32), DimConstraint::Fixed(16), d_any]),
+            (false, true) => mk_buf(mask, 3, [eq_b, DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::DivArgDim { arg: 0, dim: along, div: 32 }, d_any, d_any]),
+            (false, false) => mk_buf(mask, 2, [DimConstraint::EqArgDim { arg: 0, dim: across }, DimConstraint::DivArgDim { arg: 0, dim: along, div: 32 }, d_any, d_any, d_any]),
         }
     };
 
-    let mut params = vec![PtxParam { name: "p_x".into(), kind: PtxParamKind::Scalar(PtxType::U64) }];
-    let arg_specs = vec![FormalBufferSpec {
-        dtype_mask: io_mask,
-        rank: Some(if dec.batched { 3 } else { 2 }),
-        dims: if dec.batched {
-            [d_any, mult_128, mult_128, d_any, d_any]
-        } else {
-            [mult_128, mult_128, d_any, d_any, d_any]
-        },
-        same_dtype_as_arg: None,
+    let (mut params, mut param_roles, mut scalar_rules) = (Vec::new(), Vec::new(), Vec::new());
+    let mut push_p = |name: &str, ty, role, rule| {
+        params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(ty) });
+        param_roles.push(role);
+        scalar_rules.push(rule);
+    };
+    push_p("p_x", PtxType::U64, FormalParamRole::DeviceArg(0), ScalarParamRule::Any);
+    let arg_specs = vec![if dec.batched {
+        mk_buf(dtype_bit(io_to_buffer_dtype(dec.io_dtype)), 3, [d_any, mult_128, mult_128, d_any, d_any])
+    } else {
+        mk_buf(dtype_bit(io_to_buffer_dtype(dec.io_dtype)), 2, [mult_128, mult_128, d_any, d_any, d_any])
     }];
-    let mut param_roles = vec![FormalParamRole::DeviceArg(0)];
-    let mut scalar_rules = vec![ScalarParamRule::Any];
 
     let ret_specs = if dec.dual_orientation {
         for (idx, name) in ["p_codes_r", "p_scales_r", "p_codes_c", "p_scales_c"].iter().enumerate() {
-            params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-            scalar_rules.push(ScalarParamRule::Any);
+            push_p(name, PtxType::U64, FormalParamRole::DeviceRet(idx as u8), ScalarParamRule::Any);
         }
         vec![
             mk_codes(row_dim, col_dim),
@@ -258,43 +225,36 @@ fn plan_decoded_2d_128(
         ]
     } else {
         for (idx, name) in ["p_codes", "p_scales"].iter().enumerate() {
-            params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-            scalar_rules.push(ScalarParamRule::Any);
+            push_p(name, PtxType::U64, FormalParamRole::DeviceRet(idx as u8), ScalarParamRule::Any);
         }
         let (across, along) = if dec.transpose { (col_dim, row_dim) } else { (row_dim, col_dim) };
         vec![mk_codes(across, along), mk_scales(across, along, dec.tiled_scales)]
     };
 
-    if dec.batched {
-        params.push(PtxParam { name: "p_batch".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        param_roles.push(FormalParamRole::ScalarU32);
-        scalar_rules.push(ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    }
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: row_dim },
-        ScalarParamRule::EqArgDim { arg: 0, dim: col_dim },
-    ]);
-
-    let grid2 = if dec.batched {
-        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 }
+    let dim_params: &[(&str, u8)] = if dec.batched {
+        &[("p_batch", 0), ("p_rows", row_dim), ("p_cols", col_dim)]
     } else {
-        GridDimRule::Fixed(1)
+        &[("p_rows", row_dim), ("p_cols", col_dim)]
     };
+    for &(pname, dim) in dim_params {
+        push_p(pname, PtxType::U32, FormalParamRole::ScalarU32, ScalarParamRule::EqArgDim { arg: 0, dim });
+    }
+    let grid_rules = [
+        GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 128, mul: 1 },
+        GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 128, mul: 1, max: 65_535 },
+        if dec.batched {
+            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: 0, div: 1, mul: 1, max: 65_535 }
+        } else {
+            GridDimRule::Fixed(1)
+        },
+    ];
     let formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
         threads_per_block: BLOCK_QUANT_2D_128_THREADS,
-        grid_rules: [
-            GridDimRule::CeilDivArgDim { arg: 0, dim: row_dim, div: 128, mul: 1 },
-            GridDimRule::CeilDivArgDimClamped { arg: 0, dim: col_dim, div: 128, mul: 1, max: 65_535 },
-            grid2,
-        ],
+        grid_rules,
         smem_bytes,
     });
     let planned = plan_row_kernel(
@@ -358,21 +318,24 @@ fn emit_decoded_2d_128(
     body.push("shl.b32 %r_tmp, %r_warp, 2; add.u32 %r_s_warp, %r_s_warp_base, %r_tmp;".into());
 
     if dec.batched {
-        body.push("mov.u32 %r_b, %ctaid.z; mov.u32 %r_gz, %nctaid.z;".into());
-        body.push("cvt.u64.u32 %rd_b, %r_b; cvt.u64.u32 %rd_batch, %r_batch; cvt.u64.u32 %rd_gz, %r_gz;".into());
-        body.push("mul.wide.u32 %rd_plane_c, %r_rows, %r_cols;".into());
-        body.push(format!("mul.lo.u64 %rd_plane_x, %rd_plane_c, {elem_bytes};"));
-        body.push("shr.u64 %rd_plane_s, %rd_plane_c, 5;".into());
-        body.push("L_B_LOOP:".into());
-        body.push("setp.ge.u64 %p_bdone, %rd_b, %rd_batch; @%p_bdone bra L_exit;".into());
-        body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_x; add.u64 %rd_x, %rd_x0, %rd_tmp;".into());
-        if emit_row {
-            body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_c; add.u64 %rd_cr, %rd_cr0, %rd_tmp;".into());
-            body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_s; add.u64 %rd_sr, %rd_sr0, %rd_tmp;".into());
-        }
-        if emit_col {
-            body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_c; add.u64 %rd_cc, %rd_cc0, %rd_tmp;".into());
-            body.push("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_s; add.u64 %rd_sc, %rd_sc0, %rd_tmp;".into());
+        body.extend([
+            "mov.u32 %r_b, %ctaid.z; mov.u32 %r_gz, %nctaid.z;".into(),
+            "cvt.u64.u32 %rd_b, %r_b; cvt.u64.u32 %rd_batch, %r_batch; cvt.u64.u32 %rd_gz, %r_gz;".into(),
+            "mul.wide.u32 %rd_plane_c, %r_rows, %r_cols;".into(),
+            format!("mul.lo.u64 %rd_plane_x, %rd_plane_c, {elem_bytes};"),
+            "shr.u64 %rd_plane_s, %rd_plane_c, 5;".into(),
+            "L_B_LOOP:".into(),
+            "setp.ge.u64 %p_bdone, %rd_b, %rd_batch; @%p_bdone bra L_exit;".into(),
+            "mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_x; add.u64 %rd_x, %rd_x0, %rd_tmp;".into(),
+        ]);
+        for (active, c_dst, c_src, s_dst, s_src) in [
+            (emit_row, "%rd_cr", "%rd_cr0", "%rd_sr", "%rd_sr0"),
+            (emit_col, "%rd_cc", "%rd_cc0", "%rd_sc", "%rd_sc0"),
+        ] {
+            if active {
+                body.push(format!("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_c; add.u64 {c_dst}, {c_src}, %rd_tmp;"));
+                body.push(format!("mul.lo.u64 %rd_tmp, %rd_b, %rd_plane_s; add.u64 {s_dst}, {s_src}, %rd_tmp;"));
+            }
         }
     } else {
         body.push("mov.u64 %rd_x, %rd_x0;".into());
@@ -585,5 +548,7 @@ pub(super) fn lower_tiled_block_quant_2d_128(
         smem_bytes: emitted.smem_bytes,
         peak_tmem_columns: 0,
         report,
+        copy_exec_kinds: BTreeMap::new(),
+        product_exec_kinds: BTreeMap::new(),
     })
 }

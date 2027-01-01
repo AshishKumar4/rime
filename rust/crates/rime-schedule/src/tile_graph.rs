@@ -832,23 +832,26 @@ pub fn derive_work_partition(
     let decode_tile = |linear: u32| -> (u32, u32) {
         (linear / tiles_per_group, linear % tiles_per_group)
     };
+    let push_dp_prefix = |workers: &mut [Vec<TileWorkItem>], count: u32| {
+        for linear in 0..count {
+            let (group, logical_tile) = decode_tile(linear);
+            let w = (linear % active_workers) as usize;
+            workers[w].push(TileWorkItem {
+                group,
+                logical_tile,
+                k_start: 0,
+                k_count: k_steps,
+                split_tile_id: u32::MAX,
+                contributor_slot: 0,
+                total_contributors: 1,
+                owns_epilogue: true,
+            });
+        }
+    };
 
     match mode {
         WorkPartitionMode::DataParallel => {
-            for linear in 0..total_tiles {
-                let (group, logical_tile) = decode_tile(linear);
-                let w = (linear % active_workers) as usize;
-                workers[w].push(TileWorkItem {
-                    group,
-                    logical_tile,
-                    k_start: 0,
-                    k_count: k_steps,
-                    split_tile_id: u32::MAX,
-                    contributor_slot: 0,
-                    total_contributors: 1,
-                    owns_epilogue: true,
-                });
-            }
+            push_dp_prefix(&mut workers, total_tiles);
         }
         WorkPartitionMode::EqualSplitK { splits } => {
             if splits == 0 || splits > k_steps {
@@ -905,20 +908,7 @@ pub fn derive_work_partition(
                 ));
             }
             // Data-parallel prefix: zero scratch, single owner per tile.
-            for linear in 0..full_wave_tiles {
-                let (group, logical_tile) = decode_tile(linear);
-                let w = (linear % active_workers) as usize;
-                workers[w].push(TileWorkItem {
-                    group,
-                    logical_tile,
-                    k_start: 0,
-                    k_count: k_steps,
-                    split_tile_id: u32::MAX,
-                    contributor_slot: 0,
-                    total_contributors: 1,
-                    owns_epilogue: true,
-                });
-            }
+            push_dp_prefix(&mut workers, full_wave_tiles);
             // Contiguous balanced tail over `T = tail_tiles * k_steps` total step units across
             // `P = split_workers` workers (`floor(i * T / P) .. floor((i + 1) * T / P)`).
             let tail_work = u64::from(tail_tiles)

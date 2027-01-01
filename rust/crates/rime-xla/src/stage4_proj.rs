@@ -214,28 +214,43 @@ fn parse_io_dtype(s: &str) -> Result<ReductionIoDType, String> {
     }
 }
 
-const fn io_to_wire_dtype(dt: ReductionIoDType) -> Dtype {
+#[derive(Clone, Copy)]
+struct IoDtypeSet {
+    wire: Dtype,
+    gemm_out: GemmOutputDType,
+    hook: HookDtype,
+}
+
+const fn io_dtypes(dt: ReductionIoDType) -> IoDtypeSet {
     match dt {
-        ReductionIoDType::Bf16 => Dtype::Bf16,
-        ReductionIoDType::F16 => Dtype::F16,
-        ReductionIoDType::F32 => Dtype::F32,
+        ReductionIoDType::Bf16 => IoDtypeSet {
+            wire: Dtype::Bf16,
+            gemm_out: GemmOutputDType::Bf16,
+            hook: HookDtype::Bf16,
+        },
+        ReductionIoDType::F16 => IoDtypeSet {
+            wire: Dtype::F16,
+            gemm_out: GemmOutputDType::F16,
+            hook: HookDtype::F16,
+        },
+        ReductionIoDType::F32 => IoDtypeSet {
+            wire: Dtype::F32,
+            gemm_out: GemmOutputDType::F32,
+            hook: HookDtype::F32,
+        },
     }
+}
+
+const fn io_to_wire_dtype(dt: ReductionIoDType) -> Dtype {
+    io_dtypes(dt).wire
 }
 
 const fn io_to_gemm_out(dt: ReductionIoDType) -> GemmOutputDType {
-    match dt {
-        ReductionIoDType::Bf16 => GemmOutputDType::Bf16,
-        ReductionIoDType::F16 => GemmOutputDType::F16,
-        ReductionIoDType::F32 => GemmOutputDType::F32,
-    }
+    io_dtypes(dt).gemm_out
 }
 
 const fn io_to_hook_dtype(dt: ReductionIoDType) -> HookDtype {
-    match dt {
-        ReductionIoDType::Bf16 => HookDtype::Bf16,
-        ReductionIoDType::F16 => HookDtype::F16,
-        ReductionIoDType::F32 => HookDtype::F32,
-    }
+    io_dtypes(dt).hook
 }
 
 /// Canonical 2-lane forward gated activation `Program` (`(gate, up) -> round(out_dt, round(out_dt, act(gate)) * up)`).
@@ -1303,73 +1318,22 @@ impl Stage4ProjPlan {
                 };
 
                 // Quantize raw `dY` into Scratch if `!quantized_cotangent`.
-                let (dy0_r, dy0_c) = if let Some(d0) = raw_dy0 {
-                    let need_r = self.want_dx;
-                    let need_c = self.want_dw;
-                    let r_out = if need_r {
-                        Some((
-                            pipe.alloc_scratch(codes_desc(self.recipe, None, self.m, bank_n))?,
-                            pipe.alloc_scratch(scales_desc(self.recipe, None, self.m, bank_n))?,
-                        ))
-                    } else {
-                        None
-                    };
-                    let c_out = if need_c {
-                        Some((
-                            pipe.alloc_scratch(codes_desc(self.recipe, None, bank_n, self.m))?,
-                            pipe.alloc_scratch(scales_desc(self.recipe, None, bank_n, self.m))?,
-                        ))
-                    } else {
-                        None
-                    };
-                    self.push_quant_2d(
-                        &mut pipe,
-                        d0,
-                        self.out_dtype,
-                        dy_ts,
-                        need_r,
-                        need_c,
-                        r_out,
-                        c_out,
-                    );
-                    (r_out, c_out)
-                } else {
-                    (pre_dy0_r, pre_dy0_c)
-                };
-
-                let (dy1_r, dy1_c) = if let Some(d1) = raw_dy1 {
-                    let need_r = self.want_dx;
-                    let need_c = self.want_dw_up;
-                    let r_out = if need_r {
-                        Some((
-                            pipe.alloc_scratch(codes_desc(self.recipe, None, self.m, bank_n))?,
-                            pipe.alloc_scratch(scales_desc(self.recipe, None, self.m, bank_n))?,
-                        ))
-                    } else {
-                        None
-                    };
-                    let c_out = if need_c {
-                        Some((
-                            pipe.alloc_scratch(codes_desc(self.recipe, None, bank_n, self.m))?,
-                            pipe.alloc_scratch(scales_desc(self.recipe, None, bank_n, self.m))?,
-                        ))
-                    } else {
-                        None
-                    };
-                    self.push_quant_2d(
-                        &mut pipe,
-                        d1,
-                        self.out_dtype,
-                        None,
-                        need_r,
-                        need_c,
-                        r_out,
-                        c_out,
-                    );
-                    (r_out, c_out)
-                } else {
-                    (pre_dy1_r, pre_dy1_c)
-                };
+                let (dy0_r, dy0_c) = self.quantize_raw_dy(
+                    &mut pipe,
+                    raw_dy0,
+                    (pre_dy0_r, pre_dy0_c),
+                    bank_n,
+                    dy_ts,
+                    (self.want_dx, self.want_dw),
+                )?;
+                let (dy1_r, dy1_c) = self.quantize_raw_dy(
+                    &mut pipe,
+                    raw_dy1,
+                    (pre_dy1_r, pre_dy1_c),
+                    bank_n,
+                    None,
+                    (self.want_dx, self.want_dw_up),
+                )?;
 
                 // `dX`: bank 0 writes `Result(dx)`, bank 1 (if `banks == 2`) accumulates in-place!
                 if let (Some(dx_res), Some((d0c, d0s)), Some((w0c, w0s))) = (dx_slot, dy0_r, w0_w) {
@@ -1432,53 +1396,38 @@ impl Stage4ProjPlan {
                 // `dW0` (and `dW1` if `banks == 2 && want_dw_up`):
                 // Dense: `Dense(A=x_t[K,M], B=dy_t[bank_n,M]) -> [K, bank_n]`
                 // Grouped: `GroupedTgmm(A=x_t[K,M], B=dy_t[bank_n,M], offsets) -> [G, K, bank_n]`
-                // Note: for `GroupedTgmm`, `req.m = M, req.n = K, req.k = bank_n`.
-                let push_dw = |pipe: &mut ProjPipeline,
-                               xc: LaunchSlot,
-                               xs: LaunchSlot,
-                               dc: LaunchSlot,
-                               ds: LaunchSlot,
-                               dw_res: LaunchSlot,
-                               gdtype: ReductionIoDType| {
-                    let mut args = vec![xc, dc];
-                    if let Some(off) = offsets_slot {
-                        args.push(off);
-                    }
-                    args.extend([xs, ds]);
-                    if let (Some(a_ts), Some(b_ts)) = (x_ts, dy_ts) {
-                        args.push(a_ts);
-                        args.push(b_ts);
-                    }
-                    let (gm, gn, gk) = if self.grouped {
-                        (self.m, self.k, bank_n)
-                    } else {
-                        (self.k, bank_n, self.m)
-                    };
-                    let g = self.gemm_plan(
-                        dw_kind,
-                        gm,
-                        gn,
-                        gk,
-                        self.groups,
-                        io_to_gemm_out(gdtype),
-                        1,
-                        false,
-                        is_nv,
+                let dw_ts = x_ts.zip(dy_ts);
+                if let (Some(x_pair), Some(d_pair), Some(dw0)) = (x_t, dy0_c, dw0_slot) {
+                    self.push_dw_gemm(
+                        &mut pipe,
+                        DwGemmInputs {
+                            dw_kind,
+                            x: x_pair,
+                            dy: d_pair,
+                            dw_res: dw0,
+                            gdtype: self.grad_dtype,
+                            n_width: bank_n,
+                            offsets_slot,
+                            ts_pair: dw_ts,
+                            is_nv,
+                        },
                     );
-                    pipe.launches.push(ProjLaunch {
-                        kernel: ProjKernelSpec::Gemm(g),
-                        args,
-                        rets: vec![dw_res],
-                        arg_views: Vec::new(),
-                        ret_views: Vec::new(),
-                        use_pdl: self.uses_pdl,
-                    });
-                };
-                if let (Some((xc, xs)), Some((dc, ds)), Some(dw0)) = (x_t, dy0_c, dw0_slot) {
-                    push_dw(&mut pipe, xc, xs, dc, ds, dw0, self.grad_dtype);
                 }
-                if let (Some((xc, xs)), Some((dc, ds)), Some(dw1)) = (x_t, dy1_c, dw1_slot) {
-                    push_dw(&mut pipe, xc, xs, dc, ds, dw1, self.grad_dtype_up);
+                if let (Some(x_pair), Some(d_pair), Some(dw1)) = (x_t, dy1_c, dw1_slot) {
+                    self.push_dw_gemm(
+                        &mut pipe,
+                        DwGemmInputs {
+                            dw_kind,
+                            x: x_pair,
+                            dy: d_pair,
+                            dw_res: dw1,
+                            gdtype: self.grad_dtype_up,
+                            n_width: bank_n,
+                            offsets_slot,
+                            ts_pair: dw_ts,
+                            is_nv,
+                        },
+                    );
                 }
             }
 
@@ -1835,48 +1784,37 @@ impl Stage4ProjPlan {
                         });
                     }
 
-                    let push_dw_gu = |pipe: &mut ProjPipeline,
-                                      xc: LaunchSlot,
-                                      xs: LaunchSlot,
-                                      dc: LaunchSlot,
-                                      ds: LaunchSlot,
-                                      dw_res: LaunchSlot,
-                                      gdtype: ReductionIoDType| {
-                        let mut args = vec![xc, dc];
-                        if let Some(off) = offsets_slot {
-                            args.push(off);
-                        }
-                        args.extend([xs, ds]);
-                        let (gm, gn, gk) = if self.grouped {
-                            (self.m, self.k, h)
-                        } else {
-                            (self.k, h, self.m)
-                        };
-                        let g = self.gemm_plan(
-                            dw_kind,
-                            gm,
-                            gn,
-                            gk,
-                            self.groups,
-                            io_to_gemm_out(gdtype),
-                            1,
-                            false,
-                            false,
+                    if let (Some(x_pair), Some(d_pair), Some(dwg)) = (x_t, dg_c, dw_gate_slot) {
+                        self.push_dw_gemm(
+                            &mut pipe,
+                            DwGemmInputs {
+                                dw_kind,
+                                x: x_pair,
+                                dy: d_pair,
+                                dw_res: dwg,
+                                gdtype: self.grad_dtype,
+                                n_width: h,
+                                offsets_slot,
+                                ts_pair: None,
+                                is_nv: false,
+                            },
                         );
-                        pipe.launches.push(ProjLaunch {
-                            kernel: ProjKernelSpec::Gemm(g),
-                            args,
-                            rets: vec![dw_res],
-                            arg_views: Vec::new(),
-                            ret_views: Vec::new(),
-                            use_pdl: self.uses_pdl,
-                        });
-                    };
-                    if let (Some((xc, xs)), Some((dc, ds)), Some(dwg)) = (x_t, dg_c, dw_gate_slot) {
-                        push_dw_gu(&mut pipe, xc, xs, dc, ds, dwg, self.grad_dtype);
                     }
-                    if let (Some((xc, xs)), Some((dc, ds)), Some(dwu)) = (x_t, du_c, dw_up_slot) {
-                        push_dw_gu(&mut pipe, xc, xs, dc, ds, dwu, self.grad_dtype_up);
+                    if let (Some(x_pair), Some(d_pair), Some(dwu)) = (x_t, du_c, dw_up_slot) {
+                        self.push_dw_gemm(
+                            &mut pipe,
+                            DwGemmInputs {
+                                dw_kind,
+                                x: x_pair,
+                                dy: d_pair,
+                                dw_res: dwu,
+                                gdtype: self.grad_dtype_up,
+                                n_width: h,
+                                offsets_slot,
+                                ts_pair: None,
+                                is_nv: false,
+                            },
+                        );
                     }
                 }
             }
@@ -1946,7 +1884,7 @@ impl Stage4ProjPlan {
         let groups = cur.read_u32()?;
         let flags = cur.read_flags_u16(11, "Stage4ProjPlan")?;
         cur.finish()?;
-        let plan = Self {
+        let mut plan = Self {
             target_sm,
             max_smem_bytes,
             sm_count,
@@ -1966,37 +1904,118 @@ impl Stage4ProjPlan {
             n,
             n_down,
             groups,
-            grouped: (flags & (1 << 0)) != 0,
-            save_codes: (flags & (1 << 1)) != 0,
-            keep_activation: (flags & (1 << 2)) != 0,
-            want_dx: (flags & (1 << 3)) != 0,
-            want_dw: (flags & (1 << 4)) != 0,
-            want_dw_up: (flags & (1 << 5)) != 0,
-            want_dw_down: (flags & (1 << 6)) != 0,
-            quantized_cotangent: (flags & (1 << 7)) != 0,
-            accurate: (flags & (1 << 8)) != 0,
-            uses_pdl: (flags & (1 << 9)) != 0,
-            standalone_scratch_tma: (flags & (1 << 10)) != 0,
+            grouped: false,
+            save_codes: false,
+            keep_activation: false,
+            want_dx: false,
+            want_dw: false,
+            want_dw_up: false,
+            want_dw_down: false,
+            quantized_cotangent: false,
+            accurate: false,
+            uses_pdl: false,
+            standalone_scratch_tma: false,
         };
+        plan.apply_flags_u16(flags);
         plan.validate().map_err(XlaError::Wire)?;
         Ok(plan)
     }
+
+    fn apply_flags_u16(&mut self, flags: u16) {
+        let bit = |b: u16| (flags & (1 << b)) != 0;
+        self.grouped = bit(0);
+        self.save_codes = bit(1);
+        self.keep_activation = bit(2);
+        self.want_dx = bit(3);
+        self.want_dw = bit(4);
+        self.want_dw_up = bit(5);
+        self.want_dw_down = bit(6);
+        self.quantized_cotangent = bit(7);
+        self.accurate = bit(8);
+        self.uses_pdl = bit(9);
+        self.standalone_scratch_tma = bit(10);
+    }
+
+    fn quantize_raw_dy(
+        &self,
+        pipe: &mut ProjPipeline,
+        raw_dy: Option<LaunchSlot>,
+        pre: (Option<(LaunchSlot, LaunchSlot)>, Option<(LaunchSlot, LaunchSlot)>),
+        bank_n: u32,
+        ts_slot: Option<LaunchSlot>,
+        need: (bool, bool),
+    ) -> Result<(Option<(LaunchSlot, LaunchSlot)>, Option<(LaunchSlot, LaunchSlot)>), String> {
+        let Some(raw) = raw_dy else {
+            return Ok(pre);
+        };
+        let (need_r, need_c) = need;
+        let r_out = if need_r {
+            Some((
+                pipe.alloc_scratch(codes_desc(self.recipe, None, self.m, bank_n))?,
+                pipe.alloc_scratch(scales_desc(self.recipe, None, self.m, bank_n))?,
+            ))
+        } else {
+            None
+        };
+        let c_out = if need_c {
+            Some((
+                pipe.alloc_scratch(codes_desc(self.recipe, None, bank_n, self.m))?,
+                pipe.alloc_scratch(scales_desc(self.recipe, None, bank_n, self.m))?,
+            ))
+        } else {
+            None
+        };
+        self.push_quant_2d(pipe, raw, self.out_dtype, ts_slot, need_r, need_c, r_out, c_out);
+        Ok((r_out, c_out))
+    }
+
+    fn push_dw_gemm(&self, pipe: &mut ProjPipeline, inp: DwGemmInputs) {
+        let mut args = vec![inp.x.0, inp.dy.0];
+        if let Some(off) = inp.offsets_slot {
+            args.push(off);
+        }
+        args.extend([inp.x.1, inp.dy.1]);
+        if let Some((a_ts, b_ts)) = inp.ts_pair {
+            args.push(a_ts);
+            args.push(b_ts);
+        }
+        let (gm, gn, gk) = if self.grouped {
+            (self.m, self.k, inp.n_width)
+        } else {
+            (self.k, inp.n_width, self.m)
+        };
+        let g = self.gemm_plan(
+            inp.dw_kind,
+            gm,
+            gn,
+            gk,
+            self.groups,
+            io_to_gemm_out(inp.gdtype),
+            1,
+            false,
+            inp.is_nv,
+        );
+        pipe.launches.push(ProjLaunch {
+            kernel: ProjKernelSpec::Gemm(g),
+            args,
+            rets: vec![inp.dw_res],
+            arg_views: Vec::new(),
+            ret_views: Vec::new(),
+            use_pdl: self.uses_pdl,
+        });
+    }
 }
 
-fn bq_opts_ref<'a>(opts: &'a BlockQuantizePlanOpts) -> BlockQuantizeOptions<'a> {
-    BlockQuantizeOptions {
-        prologue: opts.prologue.as_ref(),
-        input_parts: opts.input_parts,
-        decoded_dtype: opts.decoded_dtype,
-        kept_dtype: opts.kept_dtype,
-        scale_group_blocks: opts.scale_group_blocks,
-        slices: opts.slices.as_slice(),
-        slice_planes: opts.slice_planes,
-        per_row_46_mae: opts.per_row_46_mae,
-        row_width_hint: opts.row_width_hint,
-        ceil_pow2_scale: opts.ceil_pow2_scale,
-        block_2d_128: opts.block_2d_128,
-    }
+struct DwGemmInputs {
+    dw_kind: GemmStageKind,
+    x: (LaunchSlot, LaunchSlot),
+    dy: (LaunchSlot, LaunchSlot),
+    dw_res: LaunchSlot,
+    gdtype: ReductionIoDType,
+    n_width: u32,
+    offsets_slot: Option<LaunchSlot>,
+    ts_pair: Option<(LaunchSlot, LaunchSlot)>,
+    is_nv: bool,
 }
 
 fn build_proj_plan(
@@ -2423,6 +2442,64 @@ struct PlannedStageOwned {
     zeroed_scratch_regions: Vec<ScratchZeroRegion>,
 }
 
+impl PlannedStageOwned {
+    fn from_launch(
+        formal_abi: rime_ptx::codegen::abi::FormalKernelAbi,
+        ptx_version: (u32, u32),
+        launch: ProjLaunch,
+    ) -> Self {
+        Self {
+            formal_abi,
+            ptx_version,
+            args: launch.args,
+            rets: launch.rets,
+            arg_views: launch.arg_views,
+            ret_views: launch.ret_views,
+            scratch_bindings: Vec::new(),
+            zeroed_scratch_regions: Vec::new(),
+        }
+    }
+}
+
+fn slot_input_from_launch(
+    emitted: rime_ptx::codegen::ir::EmittedKernel,
+    launch: ProjLaunch,
+) -> Stage4SlotInput {
+    Stage4SlotInput {
+        emitted,
+        args: launch.args,
+        rets: launch.rets,
+        arg_views: launch.arg_views,
+        ret_views: launch.ret_views,
+        scratch_bindings: Vec::new(),
+        free_scalars: Vec::new(),
+        zeroed_scratch_regions: Vec::new(),
+        use_pdl: launch.use_pdl,
+    }
+}
+
+fn alloc_split_pair_scratch(
+    pipe: &mut ProjPipeline,
+    scratch_bytes: u64,
+    zero_scratch: bool,
+    launch_args: &[LaunchSlot],
+    sums_operands: &[u8],
+    finish_operands: &[u8],
+) -> Result<(u32, Vec<ScratchZeroRegion>, Vec<LaunchSlot>, Vec<LaunchSlot>), XlaError> {
+    let s_idx = u32::try_from(pipe.scratch_buffers.len())
+        .map_err(|_| XlaError::Wire("proj split scratch count overflow".into()))?;
+    pipe.scratch_buffers.push(ScratchBufferSpec { size_bytes: scratch_bytes, align_bytes: 16 });
+    pipe.scratch_tensors.push(None);
+    let zeroed = if zero_scratch {
+        vec![ScratchZeroRegion { scratch_index: s_idx, offset_bytes: 0, size_bytes: scratch_bytes }]
+    } else {
+        Vec::new()
+    };
+    let sums_args = sums_operands.iter().map(|&i| launch_args[i as usize]).collect();
+    let finish_args = finish_operands.iter().map(|&i| launch_args[i as usize]).collect();
+    Ok((s_idx, zeroed, sums_args, finish_args))
+}
+
 /// Plans `rime.proj_fwd` or `rime.proj_bwd` through the shared Stage 4 slot certifier.
 pub(crate) fn plan_stage4_proj_composite_detailed(
     req: &RegionPlanRequest,
@@ -2447,39 +2524,30 @@ pub(crate) fn plan_stage4_proj_composite_detailed(
     };
 
     let mut stages: Vec<PlannedStageOwned> = Vec::with_capacity(pipe.launches.len());
-    for launch in pipe.launches {
-        match launch.kernel {
+    let launches = std::mem::take(&mut pipe.launches);
+    for launch in launches {
+        match &launch.kernel {
             ProjKernelSpec::BlockQuantize(spec, opts) => {
-                let planned = match plan_block_quantize_with_options(spec, bq_opts_ref(&opts), facts) {
+                let planned = match plan_block_quantize_with_options(*spec, opts.as_options(), facts) {
                     Ok(p) => p,
                     Err(err) => return Ok(PlanResult::declined(format!("proj block_quantize rejected: {err:?}"))),
                 };
-                stages.push(PlannedStageOwned {
-                    formal_abi: planned.formal_abi,
-                    ptx_version: planned.isa_plan.ptx_version,
-                    args: launch.args,
-                    rets: launch.rets,
-                    arg_views: launch.arg_views,
-                    ret_views: launch.ret_views,
-                    scratch_bindings: Vec::new(),
-                    zeroed_scratch_regions: Vec::new(),
-                });
+                stages.push(PlannedStageOwned::from_launch(
+                    planned.formal_abi,
+                    planned.isa_plan.ptx_version,
+                    launch,
+                ));
             }
             ProjKernelSpec::RowMap(spec, prog, outs) => {
-                let planned = match plan_row_map_with_facts(spec, &prog, &outs, facts) {
+                let planned = match plan_row_map_with_facts(*spec, prog, outs, facts) {
                     Ok(p) => p,
                     Err(err) => return Ok(PlanResult::declined(format!("proj row_map rejected: {err:?}"))),
                 };
-                stages.push(PlannedStageOwned {
-                    formal_abi: planned.formal_abi,
-                    ptx_version: planned.isa_plan.ptx_version,
-                    args: launch.args,
-                    rets: launch.rets,
-                    arg_views: launch.arg_views,
-                    ret_views: launch.ret_views,
-                    scratch_bindings: Vec::new(),
-                    zeroed_scratch_regions: Vec::new(),
-                });
+                stages.push(PlannedStageOwned::from_launch(
+                    planned.formal_abi,
+                    planned.isa_plan.ptx_version,
+                    launch,
+                ));
             }
             ProjKernelSpec::Gemm(gplan) => {
                 let pair = match gplan.plan_pair() {
@@ -2490,32 +2558,14 @@ pub(crate) fn plan_stage4_proj_composite_detailed(
                     Err(internal) => return Err(emission_failure(plan.composite_name(), internal)),
                 };
                 if let Some(pair) = pair {
-                    let s_idx = u32::try_from(pipe.scratch_buffers.len())
-                        .map_err(|_| XlaError::Wire("proj split scratch count overflow".into()))?;
-                    pipe.scratch_buffers.push(ScratchBufferSpec {
-                        size_bytes: pair.scratch_bytes,
-                        align_bytes: 16,
-                    });
-                    pipe.scratch_tensors.push(None);
-                    let zeroed = if pair.zero_scratch {
-                        vec![ScratchZeroRegion {
-                            scratch_index: s_idx,
-                            offset_bytes: 0,
-                            size_bytes: pair.scratch_bytes,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    let sums_args: Vec<LaunchSlot> = pair
-                        .sums_operands
-                        .iter()
-                        .map(|&i| launch.args[i as usize])
-                        .collect();
-                    let finish_args: Vec<LaunchSlot> = pair
-                        .finish_operands
-                        .iter()
-                        .map(|&i| launch.args[i as usize])
-                        .collect();
+                    let (s_idx, zeroed, sums_args, finish_args) = alloc_split_pair_scratch(
+                        &mut pipe,
+                        pair.scratch_bytes,
+                        pair.zero_scratch,
+                        &launch.args,
+                        &pair.sums_operands,
+                        &pair.finish_operands,
+                    )?;
                     stages.push(PlannedStageOwned {
                         formal_abi: pair.sums.formal_abi,
                         ptx_version: pair.sums.isa_plan.ptx_version,
@@ -2546,16 +2596,11 @@ pub(crate) fn plan_stage4_proj_composite_detailed(
                             return Err(emission_failure(plan.composite_name(), internal));
                         }
                     };
-                    stages.push(PlannedStageOwned {
-                        formal_abi: planned.formal_abi,
-                        ptx_version: planned.isa_plan.ptx_version,
-                        args: launch.args,
-                        rets: launch.rets,
-                        arg_views: launch.arg_views,
-                        ret_views: launch.ret_views,
-                        scratch_bindings: Vec::new(),
-                        zeroed_scratch_regions: Vec::new(),
-                    });
+                    stages.push(PlannedStageOwned::from_launch(
+                        planned.formal_abi,
+                        planned.isa_plan.ptx_version,
+                        launch,
+                    ));
                 }
             }
         }
@@ -2618,69 +2663,32 @@ pub fn compile_stage4_proj_kernel(req: &CompileKernelRequest) -> Result<Compiled
     let mut pipe = plan.build_pipeline().map_err(XlaError::Verification)?;
 
     let mut inputs: Vec<Stage4SlotInput> = Vec::with_capacity(pipe.launches.len());
-    for launch in pipe.launches {
-        match launch.kernel {
+    let launches = std::mem::take(&mut pipe.launches);
+    for launch in launches {
+        match &launch.kernel {
             ProjKernelSpec::BlockQuantize(spec, opts) => {
-                let emitted = emit_block_quantize_ptx_with_options(spec, bq_opts_ref(&opts), facts)
+                let emitted = emit_block_quantize_ptx_with_options(*spec, opts.as_options(), facts)
                     .map_err(|e| emission_failure(plan.composite_name(), emit_reason(e)))?;
-                inputs.push(Stage4SlotInput {
-                    emitted,
-                    args: launch.args,
-                    rets: launch.rets,
-                    arg_views: launch.arg_views,
-                    ret_views: launch.ret_views,
-                    scratch_bindings: Vec::new(),
-                    free_scalars: Vec::new(),
-                    zeroed_scratch_regions: Vec::new(),
-                    use_pdl: launch.use_pdl,
-                });
+                inputs.push(slot_input_from_launch(emitted, launch));
             }
             ProjKernelSpec::RowMap(spec, prog, outs) => {
-                let emitted = emit_row_map_ptx_with_facts(spec, &prog, &outs, facts)
+                let emitted = emit_row_map_ptx_with_facts(*spec, prog, outs, facts)
                     .map_err(|e| emission_failure(plan.composite_name(), emit_reason(e)))?;
-                inputs.push(Stage4SlotInput {
-                    emitted,
-                    args: launch.args,
-                    rets: launch.rets,
-                    arg_views: launch.arg_views,
-                    ret_views: launch.ret_views,
-                    scratch_bindings: Vec::new(),
-                    free_scalars: Vec::new(),
-                    zeroed_scratch_regions: Vec::new(),
-                    use_pdl: launch.use_pdl,
-                });
+                inputs.push(slot_input_from_launch(emitted, launch));
             }
             ProjKernelSpec::Gemm(gplan) => {
                 if let Some(pair) = gplan
                     .emit_pair()
                     .map_err(|e| emission_failure(plan.composite_name(), e))?
                 {
-                    let s_idx = u32::try_from(pipe.scratch_buffers.len())
-                        .map_err(|_| XlaError::Wire("proj split scratch count overflow".into()))?;
-                    pipe.scratch_buffers.push(ScratchBufferSpec {
-                        size_bytes: pair.scratch_bytes,
-                        align_bytes: 16,
-                    });
-                    pipe.scratch_tensors.push(None);
-                    let zeroed = if pair.zero_scratch {
-                        vec![ScratchZeroRegion {
-                            scratch_index: s_idx,
-                            offset_bytes: 0,
-                            size_bytes: pair.scratch_bytes,
-                        }]
-                    } else {
-                        Vec::new()
-                    };
-                    let sums_args: Vec<LaunchSlot> = pair
-                        .sums_operands
-                        .iter()
-                        .map(|&i| launch.args[i as usize])
-                        .collect();
-                    let finish_args: Vec<LaunchSlot> = pair
-                        .finish_operands
-                        .iter()
-                        .map(|&i| launch.args[i as usize])
-                        .collect();
+                    let (s_idx, zeroed, sums_args, finish_args) = alloc_split_pair_scratch(
+                        &mut pipe,
+                        pair.scratch_bytes,
+                        pair.zero_scratch,
+                        &launch.args,
+                        &pair.sums_operands,
+                        &pair.finish_operands,
+                    )?;
                     inputs.push(Stage4SlotInput {
                         emitted: pair.sums,
                         args: sums_args,
@@ -2707,17 +2715,7 @@ pub fn compile_stage4_proj_kernel(req: &CompileKernelRequest) -> Result<Compiled
                     let emitted = gplan
                         .emit_kernel()
                         .map_err(|e| emission_failure(plan.composite_name(), e))?;
-                    inputs.push(Stage4SlotInput {
-                        emitted,
-                        args: launch.args,
-                        rets: launch.rets,
-                        arg_views: launch.arg_views,
-                        ret_views: launch.ret_views,
-                        scratch_bindings: Vec::new(),
-                        free_scalars: Vec::new(),
-                        zeroed_scratch_regions: Vec::new(),
-                        use_pdl: launch.use_pdl,
-                    });
+                    inputs.push(slot_input_from_launch(emitted, launch));
                 }
             }
         }

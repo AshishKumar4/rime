@@ -1132,9 +1132,9 @@ impl PingPongState {
             slots.push(PingPongSlot::empty());
             si += 1;
         }
-        let c0 = PingPongConsumer {
-            turn_idx: 0,
-            turn_start_step: 0,
+        let init_consumer = |turn_idx: usize, turn_start_step: u64| PingPongConsumer {
+            turn_idx,
+            turn_start_step,
             acq_in_turn: 0,
             retired_in_turn: 0,
             released_in_turn: 0,
@@ -1146,19 +1146,8 @@ impl PingPongState {
             mma_wait_epoch: 1,
             epi_wait_epoch: 1,
         };
-        let c1 = PingPongConsumer {
-            turn_idx: 1,
-            turn_start_step: prefix_k_steps(&turn_k_steps, 1),
-            acq_in_turn: 0,
-            retired_in_turn: 0,
-            released_in_turn: 0,
-            mma_acquired: false,
-            mma_signaled: false,
-            epi_acquired: false,
-            epi_signaled: false,
-            mma_wait_epoch: 1,
-            epi_wait_epoch: 1,
-        };
+        let c0 = init_consumer(0, 0);
+        let c1 = init_consumer(1, prefix_k_steps(&turn_k_steps, 1));
         // Skip leading empty producer turns cleanly on step; producer begins at turn 0.
         Ok(Self {
             cfg,
@@ -1218,6 +1207,24 @@ pub fn is_ping_pong_terminal(state: &PingPongState) -> bool {
     prod_done
         && state.consumers[0].turn_idx >= state.turn_k_steps.len()
         && state.consumers[1].turn_idx >= state.turn_k_steps.len()
+}
+
+fn ping_pong_active_mma_consumer(
+    state: &PingPongState,
+    consumer: u32,
+) -> Result<(usize, PingPongConsumer, u32), ProtocolError> {
+    if consumer >= 2 {
+        return Err(ProtocolError::InvalidConsumer(consumer));
+    }
+    let ci = consumer as usize;
+    let c = state.consumers[ci];
+    if c.turn_idx >= state.turn_k_steps.len() {
+        return Err(ProtocolError::ConsumerFinished(consumer));
+    }
+    if !c.mma_acquired || c.mma_signaled {
+        return Err(ProtocolError::ReadBeforeReady(consumer));
+    }
+    Ok((ci, c, state.turn_k_steps[c.turn_idx]))
 }
 
 pub fn step_ping_pong(
@@ -1302,18 +1309,7 @@ pub fn step_ping_pong(
             Ok(state)
         }
         PingPongAction::ConsumerAcquireStep { consumer } => {
-            if consumer >= 2 {
-                return Err(ProtocolError::InvalidConsumer(consumer));
-            }
-            let ci = consumer as usize;
-            let c = state.consumers[ci];
-            if c.turn_idx >= state.turn_k_steps.len() {
-                return Err(ProtocolError::ConsumerFinished(consumer));
-            }
-            if !c.mma_acquired || c.mma_signaled {
-                return Err(ProtocolError::ReadBeforeReady(consumer));
-            }
-            let k_total = state.turn_k_steps[c.turn_idx];
+            let (ci, c, k_total) = ping_pong_active_mma_consumer(&state, consumer)?;
             if c.acq_in_turn >= k_total {
                 return Err(ProtocolError::ConsumerFinished(consumer));
             }
@@ -1334,18 +1330,7 @@ pub fn step_ping_pong(
             Ok(state)
         }
         PingPongAction::ConsumerSignalMmaOrder { consumer } => {
-            if consumer >= 2 {
-                return Err(ProtocolError::InvalidConsumer(consumer));
-            }
-            let ci = consumer as usize;
-            let c = state.consumers[ci];
-            if c.turn_idx >= state.turn_k_steps.len() {
-                return Err(ProtocolError::ConsumerFinished(consumer));
-            }
-            if !c.mma_acquired || c.mma_signaled {
-                return Err(ProtocolError::ReadBeforeReady(consumer));
-            }
-            let k_total = state.turn_k_steps[c.turn_idx];
+            let (ci, c, k_total) = ping_pong_active_mma_consumer(&state, consumer)?;
             // Must have issued all K-steps of this turn (0 for empty partition), BEFORE final drain!
             if c.acq_in_turn != k_total {
                 return Err(ProtocolError::ConsumerReleaseNotEligible(consumer));
@@ -1479,12 +1464,9 @@ pub fn next_ping_pong_action(state: &PingPongState) -> Option<PingPongAction> {
         PingPongAction::ConsumerWaitEpiOrder { consumer: 1 },
         PingPongAction::ConsumerSignalEpiOrder { consumer: 1 },
     ];
-    for act in cands {
-        if step_ping_pong(state.clone(), act).is_ok() {
-            return Some(act);
-        }
-    }
-    None
+    cands
+        .into_iter()
+        .find(|&act| step_ping_pong(state.clone(), act).is_ok())
 }
 
 /// Exhaustive BFS deadlock & race model checker for the ordered 2-WG ping-pong ring over arbitrary

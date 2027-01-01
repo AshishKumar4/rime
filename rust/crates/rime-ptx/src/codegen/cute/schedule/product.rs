@@ -870,6 +870,19 @@ impl Products {
                 if c.accumulate_after_first {
                     if let Some((depth, ls)) = op_loop_info[c.idx] {
                         let exclusive = loop_product_count.get(&ls).copied().unwrap_or(0) == 1;
+                        let acc_untouched_in_loop = |ls: usize| {
+                            let ScheduleOp::Product { acc, .. } = schedule.ops[c.idx] else {
+                                unreachable!()
+                            };
+                            let le = loop_end_of.get(&ls).copied().unwrap_or(schedule.ops.len());
+                            (ls + 1..le).all(|j| {
+                                j == c.idx
+                                    || (!op_touches_view(&schedule.ops[j], acc).1
+                                        && !attachments
+                                            .get(&j)
+                                            .is_some_and(|a| attachment_touches(a, acc).1))
+                            })
+                        };
                         match c.atom.kind {
                             MmaAtomKind::Tcgen05 { .. } if c.tmem_dst.is_some() => {
                                 (Some(depth), None, false)
@@ -879,19 +892,7 @@ impl Products {
                                     && c.atom.n == c.n
                                     && c.m / c.atom.m
                                         <= role_of(schedule.ops[c.idx].role()).span.threads / 128
-                                    && {
-                                        let ScheduleOp::Product { acc, .. } = schedule.ops[c.idx] else {
-                                            unreachable!()
-                                        };
-                                        let le = loop_end_of.get(&ls).copied().unwrap_or(schedule.ops.len());
-                                        (ls + 1..le).all(|j| {
-                                            j == c.idx
-                                                || (!op_touches_view(&schedule.ops[j], acc).1
-                                                    && !attachments
-                                                        .get(&j)
-                                                        .is_some_and(|a| attachment_touches(a, acc).1))
-                                        })
-                                    } =>
+                                    && acc_untouched_in_loop(ls) =>
                             {
                                 result.pre_zero_loops.entry(ls).or_default().push(c.idx);
                                 (Some(depth), None, true)
@@ -899,19 +900,7 @@ impl Products {
                             MmaAtomKind::MmaSync
                                 if exclusive
                                     && c.ms_grid.is_some()
-                                    && {
-                                        let ScheduleOp::Product { acc, .. } = schedule.ops[c.idx] else {
-                                            unreachable!()
-                                        };
-                                        let le = loop_end_of.get(&ls).copied().unwrap_or(schedule.ops.len());
-                                        (ls + 1..le).all(|j| {
-                                            j == c.idx
-                                                || (!op_touches_view(&schedule.ops[j], acc).1
-                                                    && !attachments
-                                                        .get(&j)
-                                                        .is_some_and(|a| attachment_touches(a, acc).1))
-                                        })
-                                    } =>
+                                    && acc_untouched_in_loop(ls) =>
                             {
                                 result.pre_zero_loops.entry(ls).or_default().push(c.idx);
                                 (Some(depth), None, true)
@@ -1663,19 +1652,7 @@ pub(super) fn emit_tmem_drain_vec(
             body.push(format!("add.u32 %r_saddr, %r_saddr, {stage_off};"));
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
-        let emit_rbs_col = |body: &mut Vec<String>| {
-            if let Some(delta) = layout_b_half1_delta {
-                body.push("shr.u32 %r_tmp, %r_i, 6;".into());
-                body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
-                if col_base != 0 {
-                    body.push(format!("add.u32 %r_col, %r_col, {col_base};"));
-                }
-            } else if col_base == 0 {
-                body.push("mov.u32 %r_col, %r_tcidx;".into());
-            } else {
-                body.push(format!("add.u32 %r_col, %r_tcidx, {col_base};"));
-            }
-        };
+        let emit_rbs_col = |body: &mut Vec<String>| emit_tmem_tcidx_col(body, layout_b_half1_delta, col_base);
         if let Some(quad_fn) = store_quad
             && n_cols.is_multiple_of(4)
         {
@@ -1818,17 +1795,7 @@ pub(super) fn emit_tmem_drain_vec(
         if n_cols == 1 && !release_before_store {
             last_wait_pos = Some(body.len());
         }
-        if let Some(delta) = layout_b_half1_delta {
-            body.push("shr.u32 %r_tmp, %r_i, 6;".into());
-            body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
-            if col_base != 0 {
-                body.push(format!("add.u32 %r_col, %r_col, {col_base};"));
-            }
-        } else if col_base == 0 {
-            body.push("mov.u32 %r_col, %r_tcidx;".into());
-        } else {
-            body.push(format!("add.u32 %r_col, %r_tcidx, {col_base};"));
-        }
+        emit_tmem_tcidx_col(body, layout_b_half1_delta, col_base);
         let skip_lf = layout_f.then(|| format!("L_TD_LF_C1_{tag}"));
         if let Some(ref lbl) = skip_lf {
             body.push("and.b32 %r_tmp, %r_i, 31;".into());
@@ -1956,6 +1923,20 @@ pub(super) fn emit_tmem_drain_vec(
 /// Emits an explicit Blackwell `tcgen05.commit` onto `%r_bar` on the same elected MMA issuer lane
 /// (`%p_mma`), supporting local (`cta_group=1`), paired 2-CTA (`cta_group=2` -> `%rh_mcast`), or
 /// explicit cluster multicast bitmask (`multicast_mask != 0`).
+fn emit_tmem_tcidx_col(body: &mut Vec<String>, layout_b_half1_delta: Option<u32>, col_base: u32) {
+    if let Some(delta) = layout_b_half1_delta {
+        body.push("shr.u32 %r_tmp, %r_i, 6;".into());
+        body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
+        if col_base != 0 {
+            body.push(format!("add.u32 %r_col, %r_col, {col_base};"));
+        }
+    } else if col_base == 0 {
+        body.push("mov.u32 %r_col, %r_tcidx;".into());
+    } else {
+        body.push(format!("add.u32 %r_col, %r_tcidx, {col_base};"));
+    }
+}
+
 pub(super) fn emit_tcgen_commit_bar(
     body: &mut Vec<String>,
     cta_group: u8,
@@ -2083,17 +2064,7 @@ impl Product {
         }
     }
 
-    fn emit_mma_sync_drain(
-        &self,
-        body: &mut Vec<String>,
-        ctx: RoleCtx,
-        store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
-    ) -> Result<(), ScheduleLowerError> {
-        let (wm, wn) = self.ms_grid.expect("MmaSync requires warp grid");
-        let m_atoms = self.m / (wm * 16);
-        let n_atoms = self.n / (wn * 8);
-        let warp_m = m_atoms * 16;
-        let warp_n = n_atoms * 8;
+    fn emit_mma_sync_warp_grid(body: &mut Vec<String>, ctx: RoleCtx, wn: u32, warp_m: u32, warp_n: u32) {
         emit_role_local_tid(body, ctx.span, "%r_i");
         body.push("shr.u32 %r_ms_w, %r_i, 5;".into());
         body.push("and.b32 %r_ms_ln, %r_i, 31;".into());
@@ -2111,6 +2082,20 @@ impl Product {
             body.push(format!("mul.lo.u32 %r_ms_wm, %r_ms_wm, {warp_m};"));
             body.push(format!("mul.lo.u32 %r_ms_wn, %r_ms_wn, {warp_n};"));
         }
+    }
+
+    fn emit_mma_sync_drain(
+        &self,
+        body: &mut Vec<String>,
+        ctx: RoleCtx,
+        store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
+    ) -> Result<(), ScheduleLowerError> {
+        let (wm, wn) = self.ms_grid.expect("MmaSync requires warp grid");
+        let m_atoms = self.m / (wm * 16);
+        let n_atoms = self.n / (wn * 8);
+        let warp_m = m_atoms * 16;
+        let warp_n = n_atoms * 8;
+        Self::emit_mma_sync_warp_grid(body, ctx, wn, warp_m, warp_n);
         // Accumulator lane mapping for `mma.sync.m16n8`: grp = ln >> 2, c2 = (ln & 3) << 1.
         body.push("shr.u32 %r_tmp, %r_ms_ln, 2;".into());
         body.push("add.u32 %r_ms_wm, %r_ms_wm, %r_tmp;".into());
@@ -2255,23 +2240,7 @@ impl Product {
             let acc_regs = m_atoms * n_atoms * 4;
             let k_subtiles = self.k / 16;
 
-            emit_role_local_tid(body, ctx.span, "%r_i");
-            body.push("shr.u32 %r_ms_w, %r_i, 5;".into());
-            body.push("and.b32 %r_ms_ln, %r_i, 31;".into());
-            if wn == 1 {
-                body.push(format!("mul.lo.u32 %r_ms_wm, %r_ms_w, {warp_m};"));
-                body.push("mov.u32 %r_ms_wn, 0;".into());
-            } else if wn.is_power_of_two() {
-                body.push(format!("shr.u32 %r_ms_wm, %r_ms_w, {};", wn.trailing_zeros()));
-                body.push(format!("and.b32 %r_ms_wn, %r_ms_w, {};", wn - 1));
-                body.push(format!("mul.lo.u32 %r_ms_wm, %r_ms_wm, {warp_m};"));
-                body.push(format!("mul.lo.u32 %r_ms_wn, %r_ms_wn, {warp_n};"));
-            } else {
-                body.push(format!("div.u32 %r_ms_wm, %r_ms_w, {wn};"));
-                body.push(format!("rem.u32 %r_ms_wn, %r_ms_w, {wn};"));
-                body.push(format!("mul.lo.u32 %r_ms_wm, %r_ms_wm, {warp_m};"));
-                body.push(format!("mul.lo.u32 %r_ms_wn, %r_ms_wn, {warp_n};"));
-            }
+            Self::emit_mma_sync_warp_grid(body, ctx, wn, warp_m, warp_n);
             if !in_fused_loop && !self.wgmma_in_place_accum {
                 for reg in 0..acc_regs {
                     body.push(format!("mov.f32 %f_ms_{reg}, 0f00000000;"));
@@ -2422,7 +2391,7 @@ impl Product {
                 .unwrap_or_else(|| vec![(0, self.atom.n)]);
             let defer_here = self.defer_wait && (self.tmem_dst.is_some() || in_fused_loop);
             let mcast = (self.cta_group == 2).then_some("%rh_mcast");
-            let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32, atom_n: u32| {
+            let tcgen_sub_spec = |column: u32, atom_n: u32| -> (TiledMma, u32, u32) {
                 let sub_atom = MmaAtom::tcgen05(
                     mma_operand_type(self.dtype),
                     self.cta_group,
@@ -2434,9 +2403,9 @@ impl Product {
                 let tiled = TiledMma::new(sub_atom, [1; 3], [1, 1, self.k / self.atom.k])
                     .expect("whole K atoms");
                 let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
-                body.push(format!("mov.u32 %r_idesc, {idesc};"));
-                let b_col = column / b_col_div;
-                let base_col = self.tmem_dst.map_or(0, |start| start + column);
+                (tiled, idesc, self.tmem_dst.map_or(0, |start| start + column))
+            };
+            let emit_tcgen_tcd = |body: &mut Vec<String>, base_col: u32| {
                 if let Some(tr) = tmem_turn_reg {
                     body.push(format!("add.u32 %r_tcd, %r_tmem, {tr};"));
                     if base_col != 0 {
@@ -2445,14 +2414,35 @@ impl Product {
                 } else {
                     body.push(format!("add.u32 %r_tcd, %r_tmem, {base_col};"));
                 }
+            };
+            let emit_tcgen_ss_mma = |body: &mut Vec<String>, tiled: TiledMma, a: &str, b: &str| {
+                emit_tcgen05_mma(
+                    body,
+                    tiled,
+                    Tcgen05Operands {
+                        pred: None,
+                        d_tmem: "%r_tcd",
+                        a: Tcgen05A::SmemDesc(a),
+                        b_desc: b,
+                        idesc_reg: "%r_idesc",
+                        acc_pred: "%p_acc",
+                        scale_tmem: None,
+                        kind: tc_kind,
+                        collector: None,
+                    },
+                );
+            };
+            let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32, atom_n: u32| {
+                let (tiled, idesc, base_col) = tcgen_sub_spec(column, atom_n);
+                body.push(format!("mov.u32 %r_idesc, {idesc};"));
+                let b_col = column / b_col_div;
+                emit_tcgen_tcd(body, base_col);
                 if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
                 } else {
                     body.push("setp.ne.u32 %p_acc, %r_smem, %r_smem;".into());
                 }
                 if let Some(ref a_tmem_cols) = self.a_tmem_cols {
-                    // TS-form: A resides in TMEM (`8` contiguous physical columns per K16 step,
-                    // preserving inter-half gaps via `TmemSlice::physical_col`).
                     let b_offs: Vec<(u32, u32)> = (0..self.k)
                         .step_by(self.atom.k as usize)
                         .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
@@ -2489,21 +2479,7 @@ impl Product {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
                         }
-                        emit_tcgen05_mma(
-                            body,
-                            tiled,
-                            Tcgen05Operands {
-                                pred: None,
-                                d_tmem: "%r_tcd",
-                                a: Tcgen05A::SmemDesc(a),
-                                b_desc: b,
-                                idesc_reg: "%r_idesc",
-                                acc_pred: "%p_acc",
-                                scale_tmem: None,
-                                kind: tc_kind,
-                                collector: None,
-                            },
-                        );
+                        emit_tcgen_ss_mma(body, tiled, a, b);
                     });
                 }
             };
@@ -2546,20 +2522,7 @@ impl Product {
                     }
                     let atom_specs: Vec<(TiledMma, u32, u32)> = n_atoms
                         .iter()
-                        .map(|&(column, atom_n)| {
-                            let sub_atom = MmaAtom::tcgen05(
-                                mma_operand_type(self.dtype),
-                                self.cta_group,
-                                self.atom.m,
-                                atom_n,
-                                self.atom.k,
-                                false,
-                            );
-                            let tiled = TiledMma::new(sub_atom, [1; 3], [1, 1, self.k / self.atom.k])
-                                .expect("whole K atoms");
-                            let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
-                            (tiled, idesc, self.tmem_dst.map_or(0, |start| start + column))
-                        })
+                        .map(|&(column, atom_n)| tcgen_sub_spec(column, atom_n))
                         .collect();
                     let mut last_idesc: Option<u32> = None;
                     if let Some(depth) = self.native_accum_depth {
@@ -2584,30 +2547,8 @@ impl Product {
                                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                                 last_idesc = Some(idesc);
                             }
-                            if let Some(tr) = tmem_turn_reg {
-                                body.push(format!("add.u32 %r_tcd, %r_tmem, {tr};"));
-                                if tmem_col != 0 {
-                                    body.push(format!("add.u32 %r_tcd, %r_tcd, {tmem_col};"));
-                                }
-                            } else {
-                                body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
-                            }
-                            // Note: leave `collector: None` until `nvgpu-lean` models `UTCHMMA[2CTA] [A_KEEP]`.
-                            emit_tcgen05_mma(
-                                body,
-                                tiled,
-                                Tcgen05Operands {
-                                    pred: None,
-                                    d_tmem: "%r_tcd",
-                                    a: Tcgen05A::SmemDesc(a),
-                                    b_desc: b,
-                                    idesc_reg: "%r_idesc",
-                                    acc_pred: "%p_acc",
-                                    scale_tmem: None,
-                                    kind: tc_kind,
-                                    collector: None,
-                                },
-                            );
+                            emit_tcgen_tcd(body, tmem_col);
+                            emit_tcgen_ss_mma(body, tiled, a, b);
                         },
                     );
                 } else {
@@ -2703,20 +2644,9 @@ impl Product {
                         .step_by(self.atom.k as usize)
                         .all(|k| a_mat.offset(am, self.atom.m, k) == a_mat.offset(am, 0, k) + stride)
             });
-            if let Some(stride) = uniform_wg_stride {
-                // Branchless 2-WG cooperative WGMMA: fold `%r_wg * stride` into A's SMEM base so
-                // both warpgroups execute ONE compact WGMMA body without duplicating instructions.
-                let offs: Vec<(u32, u32)> = (0..self.k)
-                    .step_by(self.atom.k as usize)
-                    .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
-                    .collect();
-                if let Some(ex) = a_extra_reg {
-                    body.push(format!("mad.lo.u32 %r_row, %r_wg, {stride}, {ex};"));
-                } else {
-                    body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
-                }
+            let emit_wgmma_group = |body: &mut Vec<String>, a_ex: Option<&str>, offs: &[(u32, u32)]| {
                 emit_wgmma_fence(body);
-                emit_smem_desc_u32_step(body, smem_base_reg, Some("%r_row"), (a_desc, b_desc), &offs, |body, i, a, b| {
+                emit_smem_desc_u32_step(body, smem_base_reg, a_ex, (a_desc, b_desc), offs, |body, i, a, b| {
                     let scale_d = i != 0 || self.wgmma_in_place_accum;
                     emit_wgmma_atom(
                         body,
@@ -2732,6 +2662,20 @@ impl Product {
                     );
                 });
                 emit_wgmma_commit(body);
+            };
+            if let Some(stride) = uniform_wg_stride {
+                // Branchless 2-WG cooperative WGMMA: fold `%r_wg * stride` into A's SMEM base so
+                // both warpgroups execute ONE compact WGMMA body without duplicating instructions.
+                let offs: Vec<(u32, u32)> = (0..self.k)
+                    .step_by(self.atom.k as usize)
+                    .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
+                    .collect();
+                if let Some(ex) = a_extra_reg {
+                    body.push(format!("mad.lo.u32 %r_row, %r_wg, {stride}, {ex};"));
+                } else {
+                    body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
+                }
+                emit_wgmma_group(body, Some("%r_row"), &offs);
                 if !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
@@ -2749,23 +2693,7 @@ impl Product {
                     body.push(format!("setp.ne.u32 %p_done, %r_wg, {};", tile % groups));
                     body.push(format!("@%p_done bra L_WG_DONE_{tag}_{tile};"));
                 }
-                emit_wgmma_fence(body);
-                emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
-                    let scale_d = i != 0 || self.wgmma_in_place_accum;
-                    emit_wgmma_atom(
-                        body,
-                        self.atom,
-                        self.dtype,
-                        WgmmaA::SmemDesc(a),
-                        b,
-                        &bank,
-                        0,
-                        scale_d,
-                        am,
-                        bm,
-                    );
-                });
-                emit_wgmma_commit(body);
+                emit_wgmma_group(body, a_extra_reg, &offs);
                 if !(self.defer_wait && skip_wg_drain) && !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)

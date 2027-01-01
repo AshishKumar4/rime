@@ -4793,25 +4793,53 @@ fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>)
     Ok(())
 }
 
-/// Total ring steps executed per worker CTA on `build_tiled_blackwell_dense_gemm_program`,
-/// matching its exact cluster-rounded grid and persistent wave count so closed-shape `TiledProgram`
-/// launches never allocate unreachable ring stages (`OverlapRule::LiveBuffers`).
-fn tiled_blackwell_ring_steps(spec: Stage4GemmSpec, plan: GemmLaunchPlan) -> u64 {
-    let local_m = u64::from((plan.tile_m / 2).max(1));
-    let tn64 = u64::from(plan.tile_n.max(1));
-    let tk64 = u64::from(plan.tile_k.max(1));
-    let bw_a_peers = if plan.cluster_ctas == 4 { 2u64 } else { 1u64 };
-    let gx_units = u64::from(spec.req.m).div_ceil(local_m).div_ceil(2);
-    let gy_units = u64::from(spec.req.n).div_ceil(tn64).div_ceil(bw_a_peers);
+/// Total ring steps executed per worker CTA on a tiled dense GEMM program (`LiveBuffers`).
+fn tiled_dense_ring_steps(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    row_step: u64,
+    cl_x: u64,
+    n_peers: u64,
+    min_cl: u32,
+) -> u64 {
+    let gx_units = u64::from(spec.req.m).div_ceil(row_step.max(1)).div_ceil(cl_x.max(1));
+    let gy_units = u64::from(spec.req.n).div_ceil(u64::from(plan.tile_n.max(1))).div_ceil(n_peers.max(1));
     let total_units = gx_units.saturating_mul(gy_units);
-    let workers = u64::from((plan.active_ctas / plan.cluster_ctas.max(2)).max(1));
+    let workers = u64::from((plan.active_ctas / plan.cluster_ctas.max(min_cl)).max(1));
     let waves = if plan.persistent && workers < total_units {
         total_units.div_ceil(workers)
     } else {
         1
     };
-    let k_tiles = u64::from(spec.req.k).div_ceil(tk64);
-    waves.saturating_mul(k_tiles)
+    waves.saturating_mul(u64::from(spec.req.k).div_ceil(u64::from(plan.tile_k.max(1))))
+}
+
+fn tiled_blackwell_ring_steps(spec: Stage4GemmSpec, plan: GemmLaunchPlan) -> u64 {
+    let local_m = u64::from((plan.tile_m / 2).max(1));
+    let bw_a_peers = if plan.cluster_ctas == 4 { 2u64 } else { 1u64 };
+    tiled_dense_ring_steps(spec, plan, local_m, 2, bw_a_peers, 2)
+}
+
+fn finalize_dense_tiled_lowered(
+    prog: &rime_schedule::tile_graph::TiledProgram,
+    spec: Stage4GemmSpec,
+    label: &str,
+) -> Result<LoweredSchedule, EmitError<GemmPlanError>> {
+    let mut lowered = NvidiaPtxLowerer
+        .lower_tiled(prog, &spec.target_sm)
+        .map_err(|e| EmitError::Internal(format!("lower {label} TiledProgram: {e:?}")))?;
+    let b_n_dim = u8::from(spec.b_kn);
+    if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
+        ret0.dims = [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ];
+    }
+    lowered.abi.validate_self().map_err(EmitError::Internal)?;
+    Ok(lowered)
 }
 
 /// Whether a planned Stage 4 dense Blackwell `tcgen05` `cta_group::2` kernel (`256×{128..512}` or
@@ -4910,40 +4938,11 @@ fn lower_dense_tiled_blackwell(
             .then(|| (plan.active_ctas / plan.cluster_ctas.max(2)).max(1)),
     })
     .map_err(|e| EmitError::Internal(format!("build_tiled_blackwell_dense_gemm_program: {e:?}")))?;
-    let mut lowered = NvidiaPtxLowerer
-        .lower_tiled(&prog, &spec.target_sm)
-        .map_err(|e| EmitError::Internal(format!("lower Blackwell TiledProgram: {e:?}")))?;
-    let b_n_dim = u8::from(spec.b_kn);
-    if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
-        ret0.dims = [
-            DimConstraint::EqArgDim { arg: 0, dim: 0 },
-            DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-        ];
-    }
-    lowered.abi.validate_self().map_err(EmitError::Internal)?;
-    Ok(lowered)
+    finalize_dense_tiled_lowered(&prog, spec, "Blackwell")
 }
 
-/// Total ring steps executed per worker CTA on `build_tiled_hopper_coop_gemm_program`,
-/// matching its exact cluster-rounded grid and persistent wave count (`LiveBuffers`).
 fn tiled_hopper_coop_ring_steps(spec: Stage4GemmSpec, plan: GemmLaunchPlan) -> u64 {
-    let cl = u64::from(plan.cluster_ctas.max(1));
-    let tn64 = u64::from(plan.tile_n.max(1));
-    let tk64 = u64::from(plan.tile_k.max(1));
-    let gx_units = u64::from(spec.req.m).div_ceil(128).div_ceil(cl);
-    let gy = u64::from(spec.req.n).div_ceil(tn64);
-    let total_units = gx_units.saturating_mul(gy);
-    let workers = u64::from((plan.active_ctas / plan.cluster_ctas.max(1)).max(1));
-    let waves = if plan.persistent && workers < total_units {
-        total_units.div_ceil(workers)
-    } else {
-        1
-    };
-    let k_tiles = u64::from(spec.req.k).div_ceil(tk64);
-    waves.saturating_mul(k_tiles)
+    tiled_dense_ring_steps(spec, plan, 128, u64::from(plan.cluster_ctas.max(1)), 1, 1)
 }
 
 /// Whether a planned Stage 4 plain Hopper 2-WG Cooperative dense kernel (`128×{128,192,256}` `cl=1`
@@ -5044,21 +5043,7 @@ fn lower_dense_tiled_hopper_coop(
             .then(|| (plan.active_ctas / plan.cluster_ctas.max(1)).max(1)),
     })
     .map_err(|e| EmitError::Internal(format!("build_tiled_hopper_coop_gemm_program: {e:?}")))?;
-    let mut lowered = NvidiaPtxLowerer
-        .lower_tiled(&prog, &spec.target_sm)
-        .map_err(|e| EmitError::Internal(format!("lower Hopper Coop TiledProgram: {e:?}")))?;
-    let b_n_dim = u8::from(spec.b_kn);
-    if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
-        ret0.dims = [
-            DimConstraint::EqArgDim { arg: 0, dim: 0 },
-            DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-        ];
-    }
-    lowered.abi.validate_self().map_err(EmitError::Internal)?;
-    Ok(lowered)
+    finalize_dense_tiled_lowered(&prog, spec, "Hopper Coop")
 }
 
 /// The whole product, or the sums feeding `finish`, of the admitted dense product `spec` (`admit_dense`) planned on a

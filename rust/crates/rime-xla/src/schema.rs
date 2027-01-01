@@ -2585,6 +2585,13 @@ mod tests {
             vec![td(Dtype::F32, &[4, 128])],
         );
         // 5. rime.proj_fwd & rime.proj_bwd arities match stage4_proj planner contracts.
+        let mxfp8_saved = || {
+            (0..4)
+                .flat_map(|_| [td(Dtype::F8E4M3Fn, &[256, 256]), td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16])])
+                .collect::<Vec<_>>()
+        };
+        let mut fwd_res = vec![td(Dtype::Bf16, &[256, 256])];
+        fwd_res.extend(mxfp8_saved());
         check_admitted(
             COMPOSITE_PROJ_FWD,
             vec![
@@ -2592,17 +2599,7 @@ mod tests {
                 ("out_dtype".into(), AttrValue::Str("bf16".into())),
             ],
             vec![td(Dtype::Bf16, &[256, 256]), td(Dtype::F32, &[256, 256])],
-            vec![
-                td(Dtype::Bf16, &[256, 256]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-            ],
+            fwd_res,
         );
         check_admitted(
             COMPOSITE_PROJ_BWD,
@@ -2612,16 +2609,7 @@ mod tests {
                 ("grad_dtype".into(), AttrValue::Str("f32".into())),
                 ("quantized_cotangent".into(), AttrValue::Bool(true)),
             ],
-            vec![
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-                td(Dtype::F8E4M3Fn, &[256, 256]),
-                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
-            ],
+            mxfp8_saved(),
             vec![td(Dtype::Bf16, &[256, 256]), td(Dtype::F32, &[256, 256])],
         );
 

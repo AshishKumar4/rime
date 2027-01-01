@@ -497,6 +497,15 @@ fn try_lift_elementwise_to_tiled(
         views,
         vec![ScheduleOp::elementwise(input_ids, out_id, 0)],
     );
+    finish_lifted_tiled_program(schedule, tile_maps, op_attachments, caps)
+}
+
+fn finish_lifted_tiled_program(
+    schedule: KernelSchedule,
+    tile_maps: Vec<ViewTileMap>,
+    op_attachments: BTreeMap<usize, TileOpAttachment>,
+    caps: TargetCapabilities,
+) -> Result<Option<TiledProgram>, TiledProgramError> {
     let tp = TiledProgram {
         schedule,
         grid_remap: GridRemap::Identity,
@@ -634,19 +643,7 @@ fn try_lift_row_reduce_to_tiled(
         views,
         vec![ScheduleOp::Reduce { src: 0, dst: 1, axis: 1, role: 0 }],
     );
-    let tp = TiledProgram {
-        schedule,
-        grid_remap: GridRemap::Identity,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::new(),
-        physical_layout: None,
-    };
-    if verify_schedule(&tp.schedule, caps).is_err() {
-        return Ok(None);
-    }
-    validate_tiled_program(&tp)?;
-    Ok(Some(tp))
+    finish_lifted_tiled_program(schedule, tile_maps, op_attachments, caps)
 }
 
 /// Lifts an eligible Stage 6 [`Loops`] (1D/2D/3D pure or hooked elementwise loop, or 2D row

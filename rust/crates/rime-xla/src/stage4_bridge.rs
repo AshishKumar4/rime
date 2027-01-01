@@ -3524,8 +3524,6 @@ mod tests {
 
         // Aliased TmaOutput when the aliased operand is absent in this launch must emit a valid
         // non-orphan `is_result: true` descriptor matching `KernelArgBinding::Result(0)`.
-        use rime_ptx::codegen::abi::FormalTmaExpectation;
-        use rime_ptx::codegen::tma::{TmaDataType, TmaInterleave, TmaOobFill, TmaSwizzle};
         let tma_tensor = TensorDesc {
             dtype: Dtype::Bf16,
             dims: vec![64, 64],
@@ -3537,36 +3535,13 @@ mod tests {
             dims: [DimConstraint::Fixed(64), DimConstraint::Fixed(64), DimConstraint::AnyPos, DimConstraint::AnyPos, DimConstraint::AnyPos],
             same_dtype_as_arg: None,
         };
-        let tma_out_abi = FormalKernelAbi {
-            param_roles: vec![FormalParamRole::TmaOutput(0)],
-            scalar_rules: vec![ScalarParamRule::Any],
-            tma_expectations: vec![FormalTmaExpectation {
-                param_index: 0,
-                rank: 2,
-                data_type: TmaDataType::BFloat16,
-                box_dim: [64, 64, 1, 1, 1],
-                element_stride: [1, 1, 1, 1, 1],
-                swizzle: TmaSwizzle::B128,
-                interleave: TmaInterleave::None,
-                oob_fill: TmaOobFill::Zero,
-            }],
-            arg_specs: Vec::new(),
-            ret_specs: vec![tma_buf],
-            scratch_specs: Vec::new(),
-            allowed_aliases: Vec::new(),
-            zeroed_ret_indices: Vec::new(),
-            required_block: [128, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules: [GridDimRule::Fixed(1); 3],
-            smem_bytes: 0,
-            subbyte_fp4: false,
-            starts: rime_ptx::codegen::abi::BufferStarts {
-                args: Vec::new(),
-                rets: vec![16],
-                scratches: Vec::new(),
-            },
-            ptx_blake3: [2; 32],
-        };
+        let tma_out_abi = make_test_bf16_tma_abi(
+            vec![FormalParamRole::TmaOutput(0)],
+            vec![0],
+            Vec::new(),
+            vec![tma_buf],
+            2,
+        );
         let tma_out_launch = certify_xla_launch_mapped(
             &tma_out_abi,
             TargetSm::Sm103a,
@@ -4016,11 +3991,55 @@ mod tests {
         assert_eq!(*skipped_seen.lock().unwrap(), vec![0]);
     }
 
-    #[test]
-    fn launch_slot_handoffs_certify_result_tma_and_gate_scratch_tma() {
+    fn make_test_bf16_tma_abi(
+        param_roles: Vec<FormalParamRole>,
+        tma_param_indices: Vec<u8>,
+        arg_specs: Vec<FormalBufferSpec>,
+        ret_specs: Vec<FormalBufferSpec>,
+        digest: u8,
+    ) -> FormalKernelAbi {
         use rime_ptx::codegen::abi::FormalTmaExpectation;
         use rime_ptx::codegen::tma::{TmaDataType, TmaInterleave, TmaOobFill, TmaSwizzle};
+        let scalar_rules = vec![ScalarParamRule::Any; param_roles.len()];
+        let tma_expectations = tma_param_indices
+            .into_iter()
+            .map(|param_index| FormalTmaExpectation {
+                param_index,
+                rank: 2,
+                data_type: TmaDataType::BFloat16,
+                box_dim: [64, 64, 1, 1, 1],
+                element_stride: [1, 1, 1, 1, 1],
+                swizzle: TmaSwizzle::B128,
+                interleave: TmaInterleave::None,
+                oob_fill: TmaOobFill::Zero,
+            })
+            .collect();
+        let starts = rime_ptx::codegen::abi::BufferStarts {
+            args: vec![16; arg_specs.len()],
+            rets: vec![16; ret_specs.len()],
+            scratches: Vec::new(),
+        };
+        FormalKernelAbi {
+            param_roles,
+            scalar_rules,
+            tma_expectations,
+            arg_specs,
+            ret_specs,
+            scratch_specs: Vec::new(),
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: Vec::new(),
+            required_block: [128, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [GridDimRule::Fixed(1); 3],
+            smem_bytes: 0,
+            subbyte_fp4: false,
+            starts,
+            ptx_blake3: [digest; 32],
+        }
+    }
 
+    #[test]
+    fn launch_slot_handoffs_certify_result_tma_and_gate_scratch_tma() {
         let mat = TensorDesc {
             dtype: Dtype::Bf16,
             dims: vec![64, 64],
@@ -4050,111 +4069,62 @@ mod tests {
             ],
             same_dtype_as_arg: None,
         };
-        let prod_abi = FormalKernelAbi {
-            param_roles: vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
-            scalar_rules: vec![ScalarParamRule::Any; 2],
-            tma_expectations: Vec::new(),
-            arg_specs: vec![in_buf],
-            ret_specs: vec![buf],
-            scratch_specs: Vec::new(),
-            allowed_aliases: Vec::new(),
-            zeroed_ret_indices: Vec::new(),
-            required_block: [128, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules: [GridDimRule::Fixed(1); 3],
-            smem_bytes: 0,
-            subbyte_fp4: false,
-            starts: rime_ptx::codegen::abi::BufferStarts {
-                args: vec![16],
-                rets: vec![16],
-                scratches: Vec::new(),
-            },
-            ptx_blake3: [4; 32],
+        let prod_abi = make_test_bf16_tma_abi(
+            vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
+            Vec::new(),
+            vec![in_buf],
+            vec![buf],
+            4,
+        );
+        let tma_cons_abi = make_test_bf16_tma_abi(
+            vec![FormalParamRole::TmaInput(0), FormalParamRole::TmaOutput(0)],
+            vec![0, 1],
+            vec![in_buf],
+            vec![buf],
+            5,
+        );
+        let slot_plan = |formal_abi, args, rets| Stage4SlotPlan {
+            formal_abi,
+            ptx_version: (8, 8),
+            args,
+            rets,
+            arg_views: &[],
+            ret_views: &[],
+            scratch_bindings: &[],
+            free_scalars: &[],
+            zeroed_scratch_regions: &[],
         };
-        let tma_cons_abi = FormalKernelAbi {
-            param_roles: vec![FormalParamRole::TmaInput(0), FormalParamRole::TmaOutput(0)],
-            scalar_rules: vec![ScalarParamRule::Any; 2],
-            tma_expectations: vec![
-                FormalTmaExpectation {
-                    param_index: 0,
-                    rank: 2,
-                    data_type: TmaDataType::BFloat16,
-                    box_dim: [64, 64, 1, 1, 1],
-                    element_stride: [1, 1, 1, 1, 1],
-                    swizzle: TmaSwizzle::B128,
-                    interleave: TmaInterleave::None,
-                    oob_fill: TmaOobFill::Zero,
-                },
-                FormalTmaExpectation {
-                    param_index: 1,
-                    rank: 2,
-                    data_type: TmaDataType::BFloat16,
-                    box_dim: [64, 64, 1, 1, 1],
-                    element_stride: [1, 1, 1, 1, 1],
-                    swizzle: TmaSwizzle::B128,
-                    interleave: TmaInterleave::None,
-                    oob_fill: TmaOobFill::Zero,
-                },
-            ],
-            arg_specs: vec![in_buf],
-            ret_specs: vec![buf],
-            scratch_specs: Vec::new(),
-            allowed_aliases: Vec::new(),
-            zeroed_ret_indices: Vec::new(),
-            required_block: [128, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules: [GridDimRule::Fixed(1); 3],
-            smem_bytes: 0,
-            subbyte_fp4: false,
-            starts: rime_ptx::codegen::abi::BufferStarts {
-                args: vec![16],
-                rets: vec![16],
-                scratches: Vec::new(),
-            },
-            ptx_blake3: [5; 32],
+        let run_seq = |rets: &[TensorDesc],
+                       scratch: &[ScratchBufferSpec],
+                       scratch_tensors: &[Option<TensorDesc>],
+                       plans: &[Stage4SlotPlan<'_>],
+                       allow_scratch_tma: bool,
+                       name: &str| {
+            validate_stage4_slot_sequence(
+                TargetSm::Sm103a,
+                232_448,
+                Some((8, 8)),
+                std::slice::from_ref(&mat),
+                rets,
+                &[],
+                scratch,
+                scratch_tensors,
+                plans,
+                true,
+                allow_scratch_tma,
+                name,
+            )
         };
 
         // 1. Launch 0 writes Result(1); Launch 1 reads Result(1) via TmaInput (`is_result: true`)
         // and writes Result(0) via TmaOutput -> valid on XLA ABI v6 AND wire-encodable!
         let ok_plans = [
-            Stage4SlotPlan {
-                formal_abi: &prod_abi,
-                ptx_version: (8, 8),
-                args: &[LaunchSlot::Operand(0)],
-                rets: &[LaunchSlot::Result(1)],
-                arg_views: &[],
-                ret_views: &[],
-                scratch_bindings: &[],
-                free_scalars: &[],
-                zeroed_scratch_regions: &[],
-            },
-            Stage4SlotPlan {
-                formal_abi: &tma_cons_abi,
-                ptx_version: (8, 8),
-                args: &[LaunchSlot::Result(1)],
-                rets: &[LaunchSlot::Result(0)],
-                arg_views: &[],
-                ret_views: &[],
-                scratch_bindings: &[],
-                free_scalars: &[],
-                zeroed_scratch_regions: &[],
-            },
+            slot_plan(&prod_abi, &[LaunchSlot::Operand(0)], &[LaunchSlot::Result(1)]),
+            slot_plan(&tma_cons_abi, &[LaunchSlot::Result(1)], &[LaunchSlot::Result(0)]),
         ];
-        let eval = validate_stage4_slot_sequence(
-            TargetSm::Sm103a,
-            232_448,
-            Some((8, 8)),
-            std::slice::from_ref(&mat),
-            &[mat.clone(), mat.clone()],
-            &[],
-            &[],
-            &[],
-            &ok_plans,
-            true,
-            false,
-            "rime.test_result_tma",
-        )
-        .expect("Result-backed TmaInput after producer launch must certify on ABI v6");
+        let two_mats = [mat.clone(), mat.clone()];
+        let eval = run_seq(&two_mats, &[], &[], &ok_plans, false, "rime.test_result_tma")
+            .expect("Result-backed TmaInput after producer launch must certify on ABI v6");
         assert!(!eval[1].used_scratch_tma);
         assert_eq!(
             eval[1].arg_bindings,
@@ -4170,103 +4140,22 @@ mod tests {
 
         // 2. Reversing the launches (reading Result(1) before writing it) must be rejected.
         let reversed = [
-            Stage4SlotPlan {
-                formal_abi: &tma_cons_abi,
-                ptx_version: (8, 8),
-                args: &[LaunchSlot::Result(1)],
-                rets: &[LaunchSlot::Result(0)],
-                arg_views: &[],
-                ret_views: &[],
-                scratch_bindings: &[],
-                free_scalars: &[],
-                zeroed_scratch_regions: &[],
-            },
-            Stage4SlotPlan {
-                formal_abi: &prod_abi,
-                ptx_version: (8, 8),
-                args: &[LaunchSlot::Operand(0)],
-                rets: &[LaunchSlot::Result(1)],
-                arg_views: &[],
-                ret_views: &[],
-                scratch_bindings: &[],
-                free_scalars: &[],
-                zeroed_scratch_regions: &[],
-            },
+            slot_plan(&tma_cons_abi, &[LaunchSlot::Result(1)], &[LaunchSlot::Result(0)]),
+            slot_plan(&prod_abi, &[LaunchSlot::Operand(0)], &[LaunchSlot::Result(1)]),
         ];
-        assert!(validate_stage4_slot_sequence(
-            TargetSm::Sm103a,
-            232_448,
-            Some((8, 8)),
-            std::slice::from_ref(&mat),
-            &[mat.clone(), mat.clone()],
-            &[],
-            &[],
-            &[],
-            &reversed,
-            true,
-            false,
-            "rime.test_unwritten_result",
-        )
-        .is_err());
+        assert!(run_seq(&two_mats, &[], &[], &reversed, false, "rime.test_unwritten_result").is_err());
 
         // 3. Scratch-backed TmaInput: rejected on XLA ABI v6 (`allow_scratch_tma=false`),
         // accepted on standalone (`allow_scratch_tma=true`) with `used_scratch_tma=true`.
         let scratch = vec![ScratchBufferSpec { size_bytes: 64 * 64 * 2, align_bytes: 256 }];
         let scratch_tensors = vec![Some(mat.clone())];
         let scratch_plans = [
-            Stage4SlotPlan {
-                formal_abi: &prod_abi,
-                ptx_version: (8, 8),
-                args: &[LaunchSlot::Operand(0)],
-                rets: &[LaunchSlot::Scratch(0)],
-                arg_views: &[],
-                ret_views: &[],
-                scratch_bindings: &[],
-                free_scalars: &[],
-                zeroed_scratch_regions: &[],
-            },
-            Stage4SlotPlan {
-                formal_abi: &tma_cons_abi,
-                ptx_version: (8, 8),
-                args: &[LaunchSlot::Scratch(0)],
-                rets: &[LaunchSlot::Result(0)],
-                arg_views: &[],
-                ret_views: &[],
-                scratch_bindings: &[],
-                free_scalars: &[],
-                zeroed_scratch_regions: &[],
-            },
+            slot_plan(&prod_abi, &[LaunchSlot::Operand(0)], &[LaunchSlot::Scratch(0)]),
+            slot_plan(&tma_cons_abi, &[LaunchSlot::Scratch(0)], &[LaunchSlot::Result(0)]),
         ];
-        assert!(validate_stage4_slot_sequence(
-            TargetSm::Sm103a,
-            232_448,
-            Some((8, 8)),
-            std::slice::from_ref(&mat),
-            std::slice::from_ref(&mat),
-            &[],
-            &scratch,
-            &scratch_tensors,
-            &scratch_plans,
-            true,
-            false,
-            "rime.test_scratch_tma_v6",
-        )
-        .is_err());
-        let standalone = validate_stage4_slot_sequence(
-            TargetSm::Sm103a,
-            232_448,
-            Some((8, 8)),
-            std::slice::from_ref(&mat),
-            std::slice::from_ref(&mat),
-            &[],
-            &scratch,
-            &scratch_tensors,
-            &scratch_plans,
-            true,
-            true,
-            "rime.test_scratch_tma_standalone",
-        )
-        .expect("Scratch-backed TmaInput must certify in standalone mode");
+        assert!(run_seq(std::slice::from_ref(&mat), &scratch, &scratch_tensors, &scratch_plans, false, "rime.test_scratch_tma_v6").is_err());
+        let standalone = run_seq(std::slice::from_ref(&mat), &scratch, &scratch_tensors, &scratch_plans, true, "rime.test_scratch_tma_standalone")
+            .expect("Scratch-backed TmaInput must certify in standalone mode");
         assert!(standalone[1].used_scratch_tma);
         assert_eq!(standalone[1].tma_descriptors.len(), 1);
         assert!(standalone[1].tma_descriptors[0].is_result && standalone[1].tma_descriptors[0].buffer_index == 0);

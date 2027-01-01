@@ -80,24 +80,29 @@ fn mma_to_scalar(dt: MmaDType) -> Result<ScalarDType, GemmPlanError> {
     }
 }
 
-fn out_to_scalar(dt: GemmOutputDType) -> Result<ScalarDType, GemmPlanError> {
+fn out_dtypes(dt: GemmOutputDType) -> Result<(ScalarDType, HookDtype), GemmPlanError> {
     match dt {
-        GemmOutputDType::F32 => Ok(ScalarDType::F32),
-        GemmOutputDType::Bf16 => Ok(ScalarDType::Bf16),
-        GemmOutputDType::F16 => Ok(ScalarDType::F16),
-        GemmOutputDType::F8E4M3 => Ok(ScalarDType::F8E4M3),
+        GemmOutputDType::F32 => Ok((ScalarDType::F32, HookDtype::F32)),
+        GemmOutputDType::Bf16 => Ok((ScalarDType::Bf16, HookDtype::Bf16)),
+        GemmOutputDType::F16 => Ok((ScalarDType::F16, HookDtype::F16)),
+        GemmOutputDType::F8E4M3 => Ok((ScalarDType::F8E4M3, HookDtype::F8E4M3)),
         _ => Err(GemmPlanError::TileUnsupportedOnFamily),
     }
 }
 
+fn out_to_scalar(dt: GemmOutputDType) -> Result<ScalarDType, GemmPlanError> {
+    Ok(out_dtypes(dt)?.0)
+}
+
 fn out_to_hook_dtype(dt: GemmOutputDType) -> Result<HookDtype, GemmPlanError> {
-    match dt {
-        GemmOutputDType::F32 => Ok(HookDtype::F32),
-        GemmOutputDType::Bf16 => Ok(HookDtype::Bf16),
-        GemmOutputDType::F16 => Ok(HookDtype::F16),
-        GemmOutputDType::F8E4M3 => Ok(HookDtype::F8E4M3),
-        _ => Err(GemmPlanError::TileUnsupportedOnFamily),
-    }
+    Ok(out_dtypes(dt)?.1)
+}
+
+fn batched_tma_aligned(spec: BatchedGemmSpec) -> bool {
+    let tma_align = tma_k_align_for(spec.dtype);
+    let a_inner = if spec.a_km { spec.m } else { spec.k };
+    let b_inner = if spec.b_kn { spec.n } else { spec.k };
+    a_inner.is_multiple_of(tma_align) && b_inner.is_multiple_of(tma_align)
 }
 
 /// Lowers a verified [`TiledProgram`] through [`NvidiaPtxLowerer::lower_tiled`], returning the
@@ -944,6 +949,25 @@ fn batched_plan_request(spec: BatchedGemmSpec, facts: NvidiaTargetFacts) -> Gemm
     }
 }
 
+fn derive_batched_raw_plan(
+    spec: BatchedGemmSpec,
+    facts: NvidiaTargetFacts,
+    split_policy: BatchedSplitPolicy,
+) -> Result<(u32, u32, GemmPlanRequest, GemmLaunchPlan, SwizzleMode), EmitError<GemmPlanError>> {
+    let Some(b_batch) = spec.effective_b_batch() else {
+        return Err(GemmPlanError::InvalidDimensions.into());
+    };
+    let req = batched_plan_request(spec, facts);
+    let (raw_plan, _a_km_swz, b_kn_swz) = derive_batched_gemm_plan(
+        req,
+        facts,
+        (spec.batch, b_batch),
+        (spec.a_km, spec.b_kn),
+        split_policy,
+    )?;
+    Ok((b_batch, spec.batch / b_batch, req, raw_plan, b_kn_swz))
+}
+
 fn prepare_batched_gemm_tiled(
     spec: BatchedGemmSpec,
     facts: NvidiaTargetFacts,
@@ -956,11 +980,6 @@ fn prepare_batched_gemm_tiled(
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily.into());
     }
-    let Some(b_batch) = spec.effective_b_batch() else {
-        return Err(GemmPlanError::InvalidDimensions.into());
-    };
-    let b_group = spec.batch / b_batch;
-    let req = batched_plan_request(spec, facts);
     let split_policy = if ordered_partials {
         BatchedSplitPolicy::OrderedPair
     } else if spec.deterministic {
@@ -968,13 +987,8 @@ fn prepare_batched_gemm_tiled(
     } else {
         BatchedSplitPolicy::Atomic
     };
-    let (mut raw_plan, _a_km_swz, b_kn_swz) = derive_batched_gemm_plan(
-        req,
-        facts,
-        (spec.batch, b_batch),
-        (spec.a_km, spec.b_kn),
-        split_policy,
-    )?;
+    let (b_batch, b_group, req, mut raw_plan, b_kn_swz) =
+        derive_batched_raw_plan(spec, facts, split_policy)?;
     raw_plan.threads_per_block = specialized_threads_per_block(&raw_plan);
     let bg_out_tiles = u64::from(spec.batch)
         .saturating_mul(u64::from(spec.m.div_ceil(raw_plan.tile_m)))
@@ -1000,10 +1014,7 @@ fn prepare_batched_gemm_tiled(
     } else {
         out_to_scalar(spec.output_dtype)?
     };
-    let tma_align = tma_k_align_for(spec.dtype);
-    let a_inner = if spec.a_km { spec.m } else { spec.k };
-    let b_inner = if spec.b_kn { spec.n } else { spec.k };
-    let tma_aligned = a_inner.is_multiple_of(tma_align) && b_inner.is_multiple_of(tma_align);
+    let tma_aligned = batched_tma_aligned(spec);
     let use_pipelined = plan.uses_tma
         && tma_aligned
         && matches!(
@@ -1137,17 +1148,18 @@ fn prepare_batched_gemm_tiled(
         } else {
             128
         };
+        let (m, n, k, splits) = (u64::from(spec.m), u64::from(spec.n), u64::from(spec.k), plan.splits.max(1));
         build_tiled_batched_gemm_program(BatchedGemmTiledConfig {
             name: kernel_name,
             batch: spec.batch,
             b_batch,
-            m: u64::from(spec.m),
-            n: u64::from(spec.n),
-            k: u64::from(spec.k),
+            m,
+            n,
+            k,
             tile_m: plan.tile_m,
             tile_n: plan.tile_n,
             tile_k: plan.tile_k,
-            splits: plan.splits.max(1),
+            splits,
             ordered_partials,
             dtype,
             out_dtype,
@@ -1263,18 +1275,9 @@ fn prepare_batched_pair(
     {
         return Ok(None);
     }
-    let Some(b_batch) = spec.effective_b_batch() else {
-        return Ok(None);
-    };
-    let b_group = spec.batch / b_batch;
-    let req = batched_plan_request(spec, facts);
-    let Ok((raw_plan, _, _)) = derive_batched_gemm_plan(
-        req,
-        facts,
-        (spec.batch, b_batch),
-        (spec.a_km, spec.b_kn),
-        BatchedSplitPolicy::OrderedPair,
-    ) else {
+    let Ok((_, b_group, _, raw_plan, _)) =
+        derive_batched_raw_plan(spec, facts, BatchedSplitPolicy::OrderedPair)
+    else {
         return Ok(None);
     };
     if raw_plan.splits <= 1
@@ -1283,10 +1286,7 @@ fn prepare_batched_pair(
     {
         return Ok(None);
     }
-    let tma_align = tma_k_align_for(spec.dtype);
-    let a_inner = if spec.a_km { spec.m } else { spec.k };
-    let b_inner = if spec.b_kn { spec.n } else { spec.k };
-    if !a_inner.is_multiple_of(tma_align) || !b_inner.is_multiple_of(tma_align) {
+    if !batched_tma_aligned(spec) {
         return Ok(None);
     }
 
@@ -1735,6 +1735,22 @@ fn build_batched_finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spec_test_gemm_req(
+        kind: GemmKernelKind,
+        epilogue: GemmEpilogue,
+        scale_mode: GemmScaleMode,
+        gather_mode: GemmGatherMode,
+        (m, n, k, groups): (u32, u32, u32, u32),
+        persistent: bool,
+    ) -> GemmPlanRequest {
+        GemmPlanRequest {
+            kind, dtype: MmaDType::Bf16, output_dtype: GemmOutputDType::F32, epilogue, scale_mode, gather_mode,
+            m, n, k, groups, accumulate: false, tiled_scales: false, persistent,
+            uses_pdl: false, uses_clc: false, accurate: false,
+            requested_tile_m: 0, requested_tile_n: 0, requested_tile_k: 0, requested_stages: 0, requested_splits: 0,
+        }
+    }
     use crate::codegen::gemm::epilogue::GemmEpilogueScales;
     use crate::codegen::gemm::{
         GroupedGemmSpec, SplitKGemvSpec, emit_grouped_gmm_ptx, emit_grouped_tgmm_ptx,
@@ -1852,29 +1868,14 @@ mod tests {
             .collect();
 
         for target_sm in [TargetSm::Sm100a, TargetSm::Sm80] {
-            let req = GemmPlanRequest {
-                kind: GemmKernelKind::SplitKGemv,
-                dtype: MmaDType::Bf16,
-                output_dtype: GemmOutputDType::F32,
-                epilogue: GemmEpilogue::Plain,
-                scale_mode: GemmScaleMode::BlockScaledMxFp8,
-                gather_mode: GemmGatherMode::None,
-                m: m as u32,
-                n: n as u32,
-                k: k as u32,
-                groups: 1,
-                accumulate: false,
-                tiled_scales: false,
-                persistent: false,
-                uses_pdl: false,
-                uses_clc: false,
-                accurate: false,
-                requested_tile_m: 0,
-                requested_tile_n: 0,
-                requested_tile_k: 0,
-                requested_stages: 0,
-                requested_splits: 0,
-            };
+            let req = spec_test_gemm_req(
+                GemmKernelKind::SplitKGemv,
+                GemmEpilogue::Plain,
+                GemmScaleMode::BlockScaledMxFp8,
+                GemmGatherMode::None,
+                (m as u32, n as u32, k as u32, 1),
+                false,
+            );
             let gk = emit_splitk_gemv_ptx(SplitKGemvSpec {
                 target_sm,
                 io_dtype: ReductionIoDType::Bf16,
@@ -1946,29 +1947,14 @@ mod tests {
             routes_bytes.extend_from_slice(&r.to_le_bytes());
         }
         let w_tscale = 0.375_f32;
-        let req_fp4 = GemmPlanRequest {
-            kind: GemmKernelKind::SplitKGemv,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::SwigluPacked,
-            scale_mode: GemmScaleMode::BlockScaledNvFp4,
-            gather_mode: GemmGatherMode::GatheredRows,
-            m: m_out as u32,
-            n: n_full as u32,
-            k: k_fp4 as u32,
-            groups: g as u32,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: false,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-        };
+        let req_fp4 = spec_test_gemm_req(
+            GemmKernelKind::SplitKGemv,
+            GemmEpilogue::SwigluPacked,
+            GemmScaleMode::BlockScaledNvFp4,
+            GemmGatherMode::GatheredRows,
+            (m_out as u32, n_full as u32, k_fp4 as u32, g as u32),
+            false,
+        );
         let gk_fp4 = emit_splitk_gemv_ptx(SplitKGemvSpec {
             target_sm: TargetSm::Sm103a,
             io_dtype: ReductionIoDType::Bf16,
@@ -2351,29 +2337,14 @@ mod tests {
     #[test]
     fn a_kernel_gradient_whose_rows_lie_mn_major_multiplies_one_ctas_wide_tiles() {
         let b300 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
-        let req = GemmPlanRequest {
-            kind: GemmKernelKind::GroupedTgmm,
-            dtype: MmaDType::Bf16,
-            output_dtype: GemmOutputDType::F32,
-            epilogue: GemmEpilogue::Plain,
-            scale_mode: GemmScaleMode::None,
-            gather_mode: GemmGatherMode::None,
-            m: 8192,
-            n: 2048,
-            k: 512,
-            groups: 32,
-            accumulate: false,
-            tiled_scales: false,
-            persistent: true,
-            uses_pdl: false,
-            uses_clc: false,
-            accurate: false,
-            requested_tile_m: 0,
-            requested_tile_n: 0,
-            requested_tile_k: 0,
-            requested_stages: 0,
-            requested_splits: 0,
-        };
+        let req = spec_test_gemm_req(
+            GemmKernelKind::GroupedTgmm,
+            GemmEpilogue::Plain,
+            GemmScaleMode::None,
+            GemmGatherMode::None,
+            (8192, 2048, 512, 32),
+            true,
+        );
         let plan = derive_gemm_plan(req, b300).unwrap();
         assert_eq!((plan.tile_m, plan.tile_n, plan.cluster_ctas, plan.uses_cta_group_2), (128, 256, 1, false));
         let narrow = derive_gemm_plan(GemmPlanRequest { k: 192, ..req }, b300).unwrap();

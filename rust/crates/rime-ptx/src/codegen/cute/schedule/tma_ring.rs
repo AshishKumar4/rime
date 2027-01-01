@@ -1385,6 +1385,32 @@ pub(super) fn emit_tma_bulk_wait(
     Ok(())
 }
 
+fn tma_store_mode_and_bounds(
+    drain_mode: DrainMode,
+    tile_map: Option<&ViewTileMap>,
+    inner_elems: u32,
+    row_extent: u32,
+    force_row_check: bool,
+) -> (TmaCopyMode<'static>, Option<u64>, Option<u64>) {
+    let mode = if drain_mode == DrainMode::ReduceAdd {
+        TmaCopyMode::ReduceAdd
+    } else {
+        TmaCopyMode::Store
+    };
+    let global_cols = tile_map
+        .and_then(|tm| tm.global_shape.last().copied())
+        .filter(|&gn| !gn.is_multiple_of(u64::from(inner_elems)));
+    let global_rows = tile_map
+        .and_then(|tm| {
+            tm.global_shape
+                .len()
+                .checked_sub(2)
+                .and_then(|ax| tm.global_shape.get(ax).copied())
+        })
+        .filter(|&gm| force_row_check || !gm.is_multiple_of(u64::from(row_extent)));
+    (mode, global_cols, global_rows)
+}
+
 /// Emits chunked, bank-conflict-free swizzled hardware TMA `Tmem -> Gmem` bulk store (or
 /// `ReduceAdd`), staging one `vp.outer_rows × vp.atom_bytes` chunk (`16 KiB` for `B128`,
 /// double-buffered `32 KiB` when `buf_cnt == 2`) per `tcgen05.ld.x{32,64}` wave.
@@ -1469,22 +1495,13 @@ pub(super) fn emit_tmem_tma_store(
     let vecs = vp.atom_bytes / 16;
     let reg_names: Vec<String> = (0..vp.atom_elems).map(|j| format!("%f_tld{j}")).collect();
     let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-    let mode = if drain_mode == DrainMode::ReduceAdd {
-        TmaCopyMode::ReduceAdd
-    } else {
-        TmaCopyMode::Store
-    };
-    let global_cols = tile_map
-        .and_then(|tm| tm.global_shape.last().copied())
-        .filter(|&gn| !gn.is_multiple_of(u64::from(vp.inner_elems)));
-    let global_rows = tile_map
-        .and_then(|tm| {
-            tm.global_shape
-                .len()
-                .checked_sub(2)
-                .and_then(|ax| tm.global_shape.get(ax).copied())
-        })
-        .filter(|&gm| cta_group > 1 || !gm.is_multiple_of(u64::from(tmem_rows)));
+    let (mode, global_cols, global_rows) = tma_store_mode_and_bounds(
+        drain_mode,
+        tile_map,
+        vp.inner_elems,
+        tmem_rows,
+        cta_group > 1,
+    );
     let mut last_tmem_wait: Option<usize> = None;
 
     let emit_smem_pack = |body: &mut Vec<String>, row_reg: &str| -> Result<(), ScheduleLowerError> {
@@ -1726,22 +1743,13 @@ pub(super) fn emit_wgmma_reg_tma_store(
     } else {
         body.push(format!("add.u32 %r_tmarow, %r_smem, {stage_off};"));
     }
-    let mode = if drain_mode == DrainMode::ReduceAdd {
-        TmaCopyMode::ReduceAdd
-    } else {
-        TmaCopyMode::Store
-    };
-    let global_cols = tile_map
-        .and_then(|tm| tm.global_shape.last().copied())
-        .filter(|&gn| !gn.is_multiple_of(u64::from(vp.inner_elems)));
-    let global_rows = tile_map
-        .and_then(|tm| {
-            tm.global_shape
-                .len()
-                .checked_sub(2)
-                .and_then(|ax| tm.global_shape.get(ax).copied())
-        })
-        .filter(|&gm| cluster_gt1 || !gm.is_multiple_of(u64::from(total_rows)));
+    let (mode, global_cols, global_rows) = tma_store_mode_and_bounds(
+        drain_mode,
+        tile_map,
+        vp.inner_elems,
+        total_rows,
+        cluster_gt1,
+    );
 
     let emit_wg_sync = |b: &mut Vec<String>, tag: &str| -> Result<(), ScheduleLowerError> {
         if num_wgs == 2 {

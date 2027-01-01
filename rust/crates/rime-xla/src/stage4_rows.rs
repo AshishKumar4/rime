@@ -338,6 +338,24 @@ pub struct BlockQuantizePlanOpts {
     pub block_2d_128: bool,
 }
 
+impl BlockQuantizePlanOpts {
+    pub(crate) fn as_options(&self) -> BlockQuantizeOptions<'_> {
+        BlockQuantizeOptions {
+            prologue: self.prologue.as_ref(),
+            input_parts: self.input_parts,
+            decoded_dtype: self.decoded_dtype,
+            kept_dtype: self.kept_dtype,
+            scale_group_blocks: self.scale_group_blocks,
+            slices: self.slices.as_slice(),
+            slice_planes: self.slice_planes,
+            per_row_46_mae: self.per_row_46_mae,
+            row_width_hint: self.row_width_hint,
+            ceil_pow2_scale: self.ceil_pow2_scale,
+            block_2d_128: self.block_2d_128,
+        }
+    }
+}
+
 impl Default for BlockQuantizePlanOpts {
     fn default() -> Self {
         Self {
@@ -914,22 +932,9 @@ impl Stage4RowsPlan {
                     cotangent: cotangent.as_ref().map(|(p, o)| (p, o.as_slice())),
                 },
             ),
-            Self::BlockQuantize { spec, opts, .. } => RowsDispatch::BlockQuantize(
-                *spec,
-                BlockQuantizeOptions {
-                    prologue: opts.prologue.as_ref(),
-                    input_parts: opts.input_parts,
-                    decoded_dtype: opts.decoded_dtype,
-                    kept_dtype: opts.kept_dtype,
-                    scale_group_blocks: opts.scale_group_blocks,
-                    slices: opts.slices.as_slice(),
-                    slice_planes: opts.slice_planes,
-                    per_row_46_mae: opts.per_row_46_mae,
-                    row_width_hint: opts.row_width_hint,
-                    ceil_pow2_scale: opts.ceil_pow2_scale,
-                    block_2d_128: opts.block_2d_128,
-                },
-            ),
+            Self::BlockQuantize { spec, opts, .. } => {
+                RowsDispatch::BlockQuantize(*spec, opts.as_options())
+            }
             Self::Router { spec, opts } => RowsDispatch::Router(*spec, *opts),
             Self::GatherRow { spec } => RowsDispatch::GatherRow(*spec),
             Self::TopKMask { spec } => RowsDispatch::TopKMask(*spec),
