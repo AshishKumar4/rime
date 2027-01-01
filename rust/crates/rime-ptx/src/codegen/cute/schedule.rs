@@ -13816,7 +13816,10 @@ mod tests {
                 (2u32, 512usize, 128usize, 128usize, Some(2u32)),
             ] {
                 let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
-                    name: format!("e2e_hopper_pingpong_cl{cluster_x}_{pers:?}"),
+                    name: format!(
+                        "e2e_hopper_pingpong_cl{cluster_x}_{}",
+                        if pers.is_some() { "p2" } else { "1w" }
+                    ),
                     m: hm as u64,
                     n: hn as u64,
                     k: hk as u64,
