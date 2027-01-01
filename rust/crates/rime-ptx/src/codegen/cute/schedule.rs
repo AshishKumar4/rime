@@ -1138,6 +1138,40 @@ fn emit_kv_col_pred_inner(
     Ok(())
 }
 
+/// Emits the exact 32-bit 2D L2-swizzled panel bijection `linear -> (%r_bx, %r_by)` over
+/// `[dim_m, dim_n]` with M-panel width `grp` (`1 < grp < dim_m`), using shifts/masks whenever
+/// `panel_tiles` or `grp` are powers of two and `dim_m` is panel-aligned.
+fn emit_swizzle_panel_coords_u32(
+    body: &mut Vec<String>,
+    linear_reg: &str,
+    dim_m: u32,
+    dim_n: u32,
+    grp: u32,
+) {
+    let panel_tiles = grp * dim_n;
+    if panel_tiles.is_power_of_two() {
+        body.push(format!("shr.u32 %r_off, {linear_reg}, {};", panel_tiles.trailing_zeros()));
+        body.push(format!("and.b32 %r_idx, {linear_reg}, {};", panel_tiles - 1));
+    } else {
+        body.push(format!("div.u32 %r_off, {linear_reg}, {panel_tiles};"));
+        body.push(format!("rem.u32 %r_idx, {linear_reg}, {panel_tiles};"));
+    }
+    body.push(format!("mul.lo.u32 %r_off, %r_off, {grp};"));
+    if dim_m.is_multiple_of(grp) && grp.is_power_of_two() {
+        body.push(format!("shr.u32 %r_by, %r_idx, {};", grp.trailing_zeros()));
+        body.push(format!("and.b32 %r_bx, %r_idx, {};", grp - 1));
+    } else if dim_m.is_multiple_of(grp) {
+        body.push(format!("div.u32 %r_by, %r_idx, {grp};"));
+        body.push(format!("rem.u32 %r_bx, %r_idx, {grp};"));
+    } else {
+        body.push(format!("sub.u32 %r_k, {dim_m}, %r_off;"));
+        body.push(format!("min.u32 %r_k, %r_k, {grp};"));
+        body.push("div.u32 %r_by, %r_idx, %r_k;".into());
+        body.push("rem.u32 %r_bx, %r_idx, %r_k;".into());
+    }
+    body.push("add.u32 %r_bx, %r_bx, %r_off;".into());
+}
+
 fn emit_grid_remap_prologue(body: &mut Vec<String>, grid: [u32; 3], remap: GridRemap) {
     body.push("mov.u32 %r_bx, %ctaid.x;".into());
     body.push("mov.u32 %r_by, %ctaid.y;".into());
@@ -1148,26 +1182,31 @@ fn emit_grid_remap_prologue(body: &mut Vec<String>, grid: [u32; 3], remap: GridR
         GridRemap::SwizzleGroup { group_x } => (group_x.max(1), false),
         GridRemap::CausalBandPartition { group_x, longest_first } => (group_x.max(1), longest_first),
     };
-    if gx > 1 && gy > 1 && group_x > 1 {
+    if gx > 1 && gy > 1 && group_x > 1 && group_x < gx {
         let gx64 = u64::from(gx);
         let gy64 = u64::from(gy);
         let grp64 = u64::from(group_x);
-        let panel_tiles = grp64 * gy64;
-        body.push("cvt.u64.u32 %rd_off, %r_by;".into());
-        body.push("cvt.u64.u32 %rd_a, %r_bx;".into());
-        body.push(format!("mad.lo.u64 %rd_tmp, %rd_off, {gx64}, %rd_a;"));
-        body.push(format!("div.u64 %rd_gidx, %rd_tmp, {panel_tiles};"));
-        body.push(format!("rem.u64 %rd_lcoord, %rd_tmp, {panel_tiles};"));
-        body.push(format!("mul.lo.u64 %rd_off, %rd_gidx, {grp64};"));
-        body.push(format!("mov.u64 %rd_a, {gx64};"));
-        body.push("sub.u64 %rd_a, %rd_a, %rd_off;".into());
-        body.push(format!("mov.u64 %rd_tmp, {grp64};"));
-        body.push("min.u64 %rd_a, %rd_a, %rd_tmp;".into());
-        body.push("div.u64 %rd_tmp, %rd_lcoord, %rd_a;".into());
-        body.push("cvt.u32.u64 %r_by, %rd_tmp;".into());
-        body.push("rem.u64 %rd_tmp, %rd_lcoord, %rd_a;".into());
-        body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
-        body.push("cvt.u32.u64 %r_bx, %rd_tmp;".into());
+        if gx64.saturating_mul(gy64) <= u64::from(u32::MAX) {
+            body.push(format!("mad.lo.u32 %r_tmp, %r_by, {gx}, %r_bx;"));
+            emit_swizzle_panel_coords_u32(body, "%r_tmp", gx, gy, group_x);
+        } else {
+            let panel_tiles64 = grp64 * gy64;
+            body.push("cvt.u64.u32 %rd_off, %r_by;".into());
+            body.push("cvt.u64.u32 %rd_a, %r_bx;".into());
+            body.push(format!("mad.lo.u64 %rd_tmp, %rd_off, {gx64}, %rd_a;"));
+            body.push(format!("div.u64 %rd_gidx, %rd_tmp, {panel_tiles64};"));
+            body.push(format!("rem.u64 %rd_lcoord, %rd_tmp, {panel_tiles64};"));
+            body.push(format!("mul.lo.u64 %rd_off, %rd_gidx, {grp64};"));
+            body.push(format!("mov.u64 %rd_a, {gx64};"));
+            body.push("sub.u64 %rd_a, %rd_a, %rd_off;".into());
+            body.push(format!("mov.u64 %rd_tmp, {grp64};"));
+            body.push("min.u64 %rd_a, %rd_a, %rd_tmp;".into());
+            body.push("div.u64 %rd_tmp, %rd_lcoord, %rd_a;".into());
+            body.push("cvt.u32.u64 %r_by, %rd_tmp;".into());
+            body.push("rem.u64 %rd_tmp, %rd_lcoord, %rd_a;".into());
+            body.push("add.u64 %rd_tmp, %rd_tmp, %rd_off;".into());
+            body.push("cvt.u32.u64 %r_bx, %rd_tmp;".into());
+        }
     }
     if longest_first && gx > 1 {
         body.push(format!("sub.u32 %r_bx, {}, %r_bx;", gx - 1));
@@ -1636,9 +1675,7 @@ fn emit_wgmma_pair_global_store(
 fn emit_wgmma_2d_row_pair_stores(
     body: &mut Vec<String>,
     (dst_v, param_reg_idx): (&TensorView, usize),
-    drain_mode: DrainMode,
-    tm: &ViewTileMap,
-    needs_tail: bool,
+    (drain_mode, tm, needs_tail): (DrainMode, &ViewTileMap, bool),
     active_loop_trips: &[u64],
     row_off: u32,
     pairs: &[(String, String)],
@@ -3457,6 +3494,11 @@ pub fn lower_tiled_schedule(
         body.push("mov.u64 %rd_smem, smem_sched;".into());
         body.push("cvt.u32.u64 %r_smem, %rd_smem;".into());
     }
+    let fuse_prologue_tmem_sync = tmem_cell.is_some()
+        && cluster_ctas > 1
+        && supports_mbarrier_parity(target)
+        && matches!(schedule.ops.first(), Some(ScheduleOp::BarrierInit { .. }));
+    let mut deferred_tmem_load_slot: Option<u32> = None;
     if let Some(cell) = tmem_cell {
         body.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
         let slot = if products.uses_partial_pair_sync {
@@ -3470,7 +3512,7 @@ pub fn lower_tiled_schedule(
         super::mma::emit_tmem_alloc(
             &mut body, u32::from(tmem.group), "%p_r0", "L_TMEM_READY", "%r_saddr", tmem.columns,
         );
-        products.init_tcgen(&mut body, cell);
+        products.init_tcgen(&mut body, cell, fuse_prologue_tmem_sync);
         if let Some(peer_bar_off) = tmem_peer_bar_off {
             body.push("mov.u32 %r_bpar_tm, 0;".into());
             body.push("setp.eq.u32 %p_r0, %r_tid, 0;".into());
@@ -3479,11 +3521,19 @@ pub fn lower_tiled_schedule(
             emit_mbar_init(&mut body, "%r_bar", "2", Some("%p_leader"));
             emit_mbar_init(&mut body, "%r_bar", "1", Some("!%p_leader"));
             body.push("L_TPBAR_INIT_DONE:".into());
-            emit_fence_mbarrier_init_cluster(&mut body);
-            emit_cluster_barrier(&mut body);
+            if !fuse_prologue_tmem_sync {
+                emit_fence_mbarrier_init_cluster(&mut body);
+                emit_cluster_barrier(&mut body);
+            }
         }
-        emit_bar_sync(&mut body, 0);
-        body.push("ld.shared.u32 %r_tmem, [%r_saddr];".into());
+        if fuse_prologue_tmem_sync {
+            deferred_tmem_load_slot = Some(slot);
+        } else {
+            if !(products.uses_tcgen && products.uses_cta_group_2) && tmem_peer_bar_off.is_none() {
+                emit_bar_sync(&mut body, 0);
+            }
+            body.push("ld.shared.u32 %r_tmem, [%r_saddr];".into());
+        }
     }
 
     {
@@ -4629,7 +4679,8 @@ pub fn lower_tiled_schedule(
                     .get(seg_pos + 1)
                     .is_some_and(|&next_idx| matches!(schedule.ops[next_idx], ScheduleOp::BarrierInit { .. }));
                 if !next_is_bar_init {
-                    if pending_bar_init_cluster {
+                    let fused_tmem = seg_idx == 0 && deferred_tmem_load_slot.is_some();
+                    if pending_bar_init_cluster || fused_tmem {
                         emit_fence_mbarrier_init_cluster(&mut body);
                         emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                             .map_err(ScheduleLowerError::UnsupportedFeature)?;
@@ -4638,6 +4689,10 @@ pub fn lower_tiled_schedule(
                         emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                             .map_err(ScheduleLowerError::UnsupportedFeature)?;
                         emit_bar_sync(&mut body, 0);
+                    }
+                    if let Some(slot) = deferred_tmem_load_slot.take() {
+                        body.push(format!("add.u32 %r_saddr, %r_smem, {slot};"));
+                        body.push("ld.shared.u32 %r_tmem, [%r_saddr];".into());
                     }
                     pending_bar_init_cluster = false;
                     hazards.clear_all();
@@ -5248,7 +5303,7 @@ pub fn lower_tiled_schedule(
                 if in_disjoint_role {
                     emit_role_sync(&mut body, role_ctx)?;
                     hazards.clear_role(role);
-                } else {
+                } else if !hazards.is_empty() {
                     emit_bar_sync(&mut body, 0);
                     hazards.clear_all();
                 }
@@ -5357,9 +5412,11 @@ pub fn lower_tiled_schedule(
                         emit_wgmma_2d_row_pair_stores(
                             b,
                             (dst_v, param_reg_idx),
-                            drain_mode,
-                            tile_map_by_id[&dst_id],
-                            tiled_report.views_needing_tail_bounds.contains(&dst_id),
+                            (
+                                drain_mode,
+                                tile_map_by_id[&dst_id],
+                                tiled_report.views_needing_tail_bounds.contains(&dst_id),
+                            ),
                             &active_loop_trips,
                             row_off,
                             pairs,
@@ -8512,35 +8569,35 @@ pub fn lower_tiled_schedule(
                     body.push(format!("setp.ge.u32 %p_done, %r_tmp, {total_tiles_u32};"));
                     body.push(format!("@%p_done bra L_LPE_{id};"));
                     // Exact 2D L2-swizzled panel bijection `linear -> (tile_m, tile_n)`.
-                    let grp = group_x.max(1);
-                    if tiles_m > 1 && tiles_n > 1 && grp > 1 && grp < tiles_m {
-                        let panel_tiles = grp * tiles_n;
-                        body.push(format!("div.u32 %r_off, %r_tmp, {panel_tiles};"));
-                        body.push(format!("rem.u32 %r_idx, %r_tmp, {panel_tiles};"));
-                        body.push(format!("mul.lo.u32 %r_off, %r_off, {grp};"));
-                        body.push(format!("sub.u32 %r_k, {tiles_m}, %r_off;"));
-                        body.push(format!("min.u32 %r_k, %r_k, {grp};"));
-                        body.push("div.u32 %r_by, %r_idx, %r_k;".into());
-                        body.push("rem.u32 %r_bx, %r_idx, %r_k;".into());
-                        body.push("add.u32 %r_bx, %r_bx, %r_off;".into());
-                    } else if tiles_m == 1 {
-                        body.push("mov.u32 %r_bx, 0;".into());
-                        body.push("mov.u32 %r_by, %r_tmp;".into());
-                    } else if tiles_n > 1 {
-                        body.push(format!("div.u32 %r_by, %r_tmp, {tiles_m};"));
-                        body.push(format!("rem.u32 %r_bx, %r_tmp, {tiles_m};"));
-                    } else {
-                        body.push("mov.u32 %r_bx, %r_tmp;".into());
-                        body.push("mov.u32 %r_by, 0;".into());
+                    // Pure `TcgenConsumer` MMA loops never touch GMEM/TMA coordinates (`%r_bx/%r_by`).
+                    if async_kind != Some(AsyncLoopKind::TcgenConsumer) {
+                        let grp = group_x.max(1);
+                        if tiles_m > 1 && tiles_n > 1 && grp > 1 && grp < tiles_m {
+                            emit_swizzle_panel_coords_u32(&mut body, "%r_tmp", tiles_m, tiles_n, grp);
+                        } else if tiles_m == 1 {
+                            body.push("mov.u32 %r_bx, 0;".into());
+                            body.push("mov.u32 %r_by, %r_tmp;".into());
+                        } else if tiles_n > 1 {
+                            if tiles_m.is_power_of_two() {
+                                body.push(format!("shr.u32 %r_by, %r_tmp, {};", tiles_m.trailing_zeros()));
+                                body.push(format!("and.b32 %r_bx, %r_tmp, {};", tiles_m - 1));
+                            } else {
+                                body.push(format!("div.u32 %r_by, %r_tmp, {tiles_m};"));
+                                body.push(format!("rem.u32 %r_bx, %r_tmp, {tiles_m};"));
+                            }
+                        } else {
+                            body.push("mov.u32 %r_bx, %r_tmp;".into());
+                            body.push("mov.u32 %r_by, 0;".into());
+                        }
+                        if x_stride > 1 {
+                            body.push(format!("mad.lo.u32 %r_bx, %r_bx, {x_stride}, %r_ppeer;"));
+                        }
+                        if cy_unit > 1 {
+                            body.push("mov.u32 %r_tmp, %ctaid.y;".into());
+                            body.push(format!("mad.lo.u32 %r_by, %r_by, {cy_unit}, %r_tmp;"));
+                        }
+                        body.push("mov.u32 %r_bz, 0;".into());
                     }
-                    if x_stride > 1 {
-                        body.push(format!("mad.lo.u32 %r_bx, %r_bx, {x_stride}, %r_ppeer;"));
-                    }
-                    if cy_unit > 1 {
-                        body.push("mov.u32 %r_tmp, %ctaid.y;".into());
-                        body.push(format!("mad.lo.u32 %r_by, %r_by, {cy_unit}, %r_tmp;"));
-                    }
-                    body.push("mov.u32 %r_bz, 0;".into());
                     active_loops.push((id, depth as u32, trips, async_kind));
                     active_loop_trips.push(trips);
                     continue;

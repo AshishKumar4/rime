@@ -7404,7 +7404,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
         !has_g4 || g4_batch_cap >= 4,
         "TGMM gather4 buffer overflows trailer"
     );
-    let single_copier_64 = mn_major.is_some() && copied.len() == 1;
+    let single_copier_64 = mn_major.is_some() && copied.len() == 1 && tma_zero_ops.is_empty();
     let copier_arrivals = if single_copier_64 { 64 } else { 32 * copied.len() as u32 };
     let full_arrivals = if tma_direct_full || mn_direct_interior {
         1 + copier_arrivals
@@ -7866,25 +7866,21 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             body.push("@%p_wrap xor.b32 %r_par, %r_par, 1;".into());
             body.push(format!("add.u32 %r_t, %r_t, {tile_k};"));
             body.push(format!("bra L_{tag}_K;"));
+            body.push(format!("L_{tag}_NEXT:"));
+            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
+            body.push(format!("bra L_{tag}_TILE;"));
         };
-        let emit_copier = |body: &mut Vec<String>,
-                           copy: MnCopy<'_>,
-                           aux_threads: u32,
-                           tail_zero_ops: &[(u32, u32, u32)],
-                           tag: &str| {
+        let emit_copier = |body: &mut Vec<String>, copy: MnCopy<'_>, aux_threads: u32, tag: &str| {
             let async_copy = copy.cp_async_bytes().is_some();
             body.push("mov.u32 %r_stage, 0;".into());
             body.push("mov.u32 %r_par, 0;".into());
-            if !tail_zero_ops.is_empty() {
-                body.push("mov.u32 %r_tstep, 0;".into());
-            }
             emit_tgmm_init(body);
             body.push(format!("L_{tag}_TILE:"));
             emit_tgmm_hdr(body, "L_REJOIN", true);
             body.push("mov.u32 %r_t, %r_sstart;".into());
             body.push(format!("L_{tag}_K:"));
             body.push("setp.ge.u32 %p_kdone, %r_t, %r_send;".into());
-            body.push(format!("@%p_kdone bra L_{tag}_K_END;"));
+            body.push(format!("@%p_kdone bra L_{tag}_NEXT;"));
             body.push("shl.b32 %r_boff, %r_stage, 3;".into());
             body.push("add.u32 %r_bar, %r_empty_bars, %r_boff;".into());
             body.push("xor.b32 %r_epar, %r_par, 1;".into());
@@ -7907,63 +7903,18 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
                 body.push("mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
             }
             emit_advance(body, tag);
-            body.push(format!("L_{tag}_K_END:"));
-            if !tail_zero_ops.is_empty() {
-                body.push("setp.ge.u32 %p_kempty, %r_sstart, %r_send;".into());
-                body.push(format!("@%p_kempty bra L_{tag}_NEXT;"));
-                body.push("sub.u32 %r_glen, %r_send, %r_sstart;".into());
-                if tile_k.is_power_of_two() {
-                    body.push(format!("and.b32 %r_rem, %r_glen, {};", tile_k - 1));
-                } else {
-                    body.push(format!("rem.u32 %r_rem, %r_glen, {tile_k};"));
-                }
-                body.push("setp.eq.u32 %p_mz, %r_rem, 0;".into());
-                body.push(format!("@%p_mz bra L_{tag}_NEXT;"));
-                body.push(format!("add.u32 %r_astage, %r_stage, {};", stages - 1));
-                if stages.is_power_of_two() {
-                    body.push(format!("and.b32 %r_astage, %r_astage, {};", stages - 1));
-                } else {
-                    body.push(format!("rem.u32 %r_astage, %r_astage, {stages};"));
-                }
-                body.push("shr.u32 %r_epar, %r_tstep, %r_astage;".into());
-                body.push("and.b32 %r_epar, %r_epar, 1;".into());
-                body.push("mov.u32 %r_tmp, 1;".into());
-                body.push("shl.b32 %r_tmp, %r_tmp, %r_astage;".into());
-                body.push("xor.b32 %r_tstep, %r_tstep, %r_tmp;".into());
-                body.push("shl.b32 %r_boff, %r_astage, 3;".into());
-                body.push("add.u32 %r_bar, %r_tmad_bars, %r_boff;".into());
-                body.push(format!("L_{tag}_TZ_SPIN:"));
-                body.push("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_epar;".into());
-                body.push(format!("@!%p_wait bra L_{tag}_TZ_SPIN;"));
-                body.push("fence.proxy.async.shared::cta;".into());
-                body.push(format!("mad.lo.u32 %r_sbase, %r_astage, {stage_stride}, %r_smem;"));
-                body.push("sub.u32 %r_t, %r_send, %r_rem;".into());
-                emit_tgmm_rows_past_part(body, tile_k, tail_zero_ops, aux_threads);
-                body.push("fence.proxy.async.shared::cta;".into());
-                if aux_threads == 64 {
-                    body.push("barrier.sync 2, 64;".into());
-                } else {
-                    body.push("bar.warp.sync 0xffffffff;".into());
-                }
-                body.push("add.u32 %r_bar, %r_full_bars, %r_boff;".into());
-                body.push("@%p_l0 mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into());
-            }
-            body.push(format!("L_{tag}_NEXT:"));
-            body.push(format!("add.u32 %r_tile_idx, %r_tile_idx, {tile_stride};"));
-            body.push(format!("bra L_{tag}_TILE;"));
         };
         if single_copier_64 {
             body.push("sub.u32 %r_tid, %r_tid, 192;".into());
-            body.push("setp.eq.u32 %p_l0, %r_tid, 0;".into());
-            emit_copier(&mut body, first, 64, &tma_zero_ops, "W67");
+            emit_copier(&mut body, first, 64, "W67");
         } else {
             body.push("mov.u32 %r_tid, %r_lane;".into());
             body.push("setp.eq.u32 %p_role, %r_warp, 7;".into());
             body.push("@%p_role bra L_AUX_W7;".into());
-            emit_copier(&mut body, first, 32, &[], "W6");
+            emit_copier(&mut body, first, 32, "W6");
             body.push("L_AUX_W7:".into());
             if let Some((second, _)) = copied.next() {
-                emit_copier(&mut body, second, 32, &[], "W7");
+                emit_copier(&mut body, second, 32, "W7");
             } else {
                 emit_mn_tail_zeroer(&mut body, &tma_zero_ops, 32, "TZ");
             }

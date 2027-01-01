@@ -1501,8 +1501,8 @@ pub(super) fn emit_tmem_tma_store(
         drain_mode,
         tile_map,
         vp.inner_elems,
-        tmem_rows,
-        cta_group > 1,
+        tmem_rows.saturating_mul(u32::from(cta_group)),
+        false,
     );
     let mut last_tmem_wait: Option<usize> = None;
 
@@ -1817,8 +1817,8 @@ pub(super) fn emit_wgmma_reg_tma_store(
         drain_mode,
         tile_map,
         vp.inner_elems,
-        total_rows,
-        cluster_gt1,
+        if cluster_gt1 { total_rows.saturating_mul(2) } else { total_rows },
+        false,
     );
 
     let emit_wg_sync = |b: &mut Vec<String>, tag: &str| -> Result<(), ScheduleLowerError> {

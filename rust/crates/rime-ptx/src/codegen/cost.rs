@@ -4351,7 +4351,7 @@ fn tma_ring_service_slices(
     // Single-turn multi-wave persistent kernels (`tmem_turns == 1`, e.g. wide-N `256×384`/`256×512`)
     // have no second TMEM turn to overlap MMA with the epilogue; serialize each wave's TMEM -> SMEM
     // staging (`out_bytes / l1_bytes_per_s`) + per-chunk TMA fence/barrier on every non-final wave.
-    let serial_ep_s = if plan.tmem_turns <= 1 && tiles_per_cta > 1.0 {
+    let serial_ep_s = if plan.tmem_turns <= 1 {
         let out_tile_n = if !req.kind.is_tgmm() && req.epilogue.is_gated_packed() {
             plan.tile_n / 2
         } else {
@@ -4366,8 +4366,7 @@ fn tma_ring_service_slices(
         let fence_s = target.spec().fence_latency().map_or(0.0, |(fixed, per_b)| {
             fixed + per_b * (out_bytes / chunks)
         });
-        ((tiles_per_cta - 1.0) / tiles_per_cta)
-            * (out_bytes / l1_bps + chunks * (bar_s + fence_s))
+        out_bytes / l1_bps + chunks * (bar_s + fence_s)
     } else {
         0.0
     };

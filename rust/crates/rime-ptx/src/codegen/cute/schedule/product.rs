@@ -1417,7 +1417,7 @@ impl Products {
         }
     }
 
-    pub(super) fn init_tcgen(&self, body: &mut Vec<String>, cell: u32) {
+    pub(super) fn init_tcgen(&self, body: &mut Vec<String>, cell: u32, defer_cluster_sync: bool) {
         if !self.uses_tcgen {
             return;
         }
@@ -1440,9 +1440,11 @@ impl Products {
                 body.push("mov.u32 %r_tcpeer_p, 0;".into());
                 emit_mbar_init(body, "%r_tcpeer", "2", Some("%p_r0"));
             }
-            emit_fence_mbarrier_init_cluster(body);
-            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish cluster barriers");
-            emit_cluster_barrier(body);
+            if !defer_cluster_sync {
+                emit_fence_mbarrier_init_cluster(body);
+                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish cluster barriers");
+                emit_cluster_barrier(body);
+            }
         } else {
             body.push("mov.pred %p_mma, %p_tcwait;".into());
             emit_mbar_init(body, "%r_tcbar", "1", Some("%p_r0"));
