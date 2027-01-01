@@ -3063,7 +3063,7 @@ pub(super) fn lower_pair_64q(
         "%r_rank", "%r_peer", "%r_smem32", "%r_k_addr", "%r_kdq_addr", "%r_kdq_hi_addr",
         "%r_v_addr", "%r_q_addr", "%r_do_addr", "%r_q_col_addr", "%r_do_col_addr",
         "%r_p_addr", "%r_p_st_base", "%r_ds_dq_local", "%r_st_addr", "%r_bar",
-        "%r_k_col_base", "%r_v_col_base", "%r_tma_col", "%r_load_q", "%r_tmem_row",
+        "%r_k_col_base", "%r_v_col_base", "%r_tma_col", "%r_tma_row", "%r_load_q", "%r_tmem_row",
         "%r_tmem_dk_row", "%r_tmem_dv_row", "%r_tmem_s0", "%r_tmem_s_row",
         "%r_tmem_dp_row", "%r_tmem_dq_row", "%r_tmem_col",
         "%r_bid_kv_blk", "%r_bid_kv", "%r_bid_bh", "%r_kv_base", "%r_kv_local_base",
