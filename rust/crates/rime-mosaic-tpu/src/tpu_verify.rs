@@ -281,6 +281,7 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
             TileOpAttachment::BlockQuant2d128 { .. } => Some("TileOpAttachment::BlockQuant2d128"),
+            TileOpAttachment::PredicatedOob => Some("TileOpAttachment::PredicatedOob"),
             _ => None,
         } {
             return Err(TpuVerifyError::UnsupportedOp { op });

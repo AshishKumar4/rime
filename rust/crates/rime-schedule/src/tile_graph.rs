@@ -508,6 +508,11 @@ pub enum TileOpAttachment {
         min_cta_per_sm: u32,
         outputs: Vec<BufferId>,
     },
+    /// Marks a GMEM `AsyncCopy` or `Elementwise` op whose tile origin may exceed `global_shape`
+    /// on non-participating grid coordinates (e.g. narrower outputs in multi-width `ChainedGemm`
+    /// sharing `grid.y` with a wider projection, or cluster-padded grid dims): the backend MUST
+    /// predicate OOB tiles and enforce per-element bounds (`views_needing_tail_bounds`).
+    PredicatedOob,
 }
 
 /// Scheduling partition strategy mapping logical `(group, tile)` K-reductions onto persistent
@@ -2132,6 +2137,17 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
+            TileOpAttachment::PredicatedOob => {
+                if !matches!(
+                    op,
+                    ScheduleOp::AsyncCopy { .. } | ScheduleOp::Elementwise { .. }
+                ) {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "PredicatedOob attachment requires AsyncCopy or Elementwise".into(),
+                    });
+                }
+            }
         }
     }
 
@@ -2442,6 +2458,50 @@ pub fn validate_tiled_program_with_access_plan(
             Ok((const_off, terms))
         };
 
+    let mut predicated_oob_views = BTreeSet::new();
+    let mut unpredicated_gmem_views = BTreeSet::new();
+    for (op_idx, op) in sched.ops.iter().enumerate() {
+        let is_pred = matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::PredicatedOob));
+        let mut mark = |vid: BufferId| {
+            if sched.views.iter().any(|v| v.id == vid && v.space == MemorySpace::Gmem) {
+                if is_pred {
+                    predicated_oob_views.insert(vid);
+                } else {
+                    unpredicated_gmem_views.insert(vid);
+                }
+            }
+        };
+        match op {
+            ScheduleOp::AsyncCopy { src, dst, .. } => {
+                mark(*src);
+                mark(*dst);
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                for &i in inputs {
+                    mark(i);
+                }
+                mark(*output);
+            }
+            ScheduleOp::GenericStore { dst, .. } => mark(*dst),
+            ScheduleOp::Reduce { src, dst, .. } => {
+                mark(*src);
+                mark(*dst);
+            }
+            ScheduleOp::Product { lhs, rhs, acc, .. } => {
+                mark(*lhs);
+                mark(*rhs);
+                mark(*acc);
+            }
+            ScheduleOp::ScanStep { state, input, output, .. } => {
+                mark(*state);
+                mark(*input);
+                mark(*output);
+            }
+            _ => {}
+        }
+    }
+    predicated_oob_views.retain(|v| !unpredicated_gmem_views.contains(v));
+
     let mut global_shapes = BTreeMap::new();
     let mut views_needing_tail_bounds = BTreeSet::new();
     let mut norm_view_tuples: BTreeMap<BufferId, BTreeSet<Vec<NormAxisTerms>>> = BTreeMap::new();
@@ -2479,12 +2539,16 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                     let gdim = tm.global_shape[axis];
                     if max_origin >= gdim {
-                        return Err(TiledProgramError::OutOfBoundsTileOrigin {
-                            view: v.id,
-                            axis,
-                            max_origin,
-                            global_dim: gdim,
-                        });
+                        if predicated_oob_views.contains(&v.id) {
+                            views_needing_tail_bounds.insert(v.id);
+                        } else {
+                            return Err(TiledProgramError::OutOfBoundsTileOrigin {
+                                view: v.id,
+                                axis,
+                                max_origin,
+                                global_dim: gdim,
+                            });
+                        }
                     }
                     if max_origin.saturating_add(v.shape[axis]) > gdim {
                         views_needing_tail_bounds.insert(v.id);
