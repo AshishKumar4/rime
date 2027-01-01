@@ -1868,9 +1868,47 @@ pub(crate) fn capture_private_parted_formed(
         .collect();
     let mut rep_set: HashSet<NodeId> = compile_nodes.iter().copied().collect();
     rep_set.insert(anchor_id);
+    let empty_keep = HashSet::new();
+    absorb_private_peeled_helpers(
+        graph,
+        index,
+        claimed,
+        &empty_keep,
+        &final_operands,
+        &mut rep_set,
+    );
 
+    rep_set.remove(&anchor_id);
+    let mut nodes: Vec<NodeId> = rep_set.into_iter().collect();
+    nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+
+    let mut replaced_with_anchor = nodes.clone();
+    replaced_with_anchor.push(anchor_id);
+    if !is_region_cycle_free(graph, index, &replaced_with_anchor, final_operands.iter().copied()) {
+        return None;
+    }
+
+    let compiled = CompiledHook {
+        program,
+        sides,
+        outputs: vec![SlotShape::bound(streams_val, out_sh.dtype, vec![parted_grid.rows, parted_grid.cols])],
+    };
+    Some(PrivateFormedPrologue { nodes, compiled })
+}
+
+/// Absorbs private single-use peeled wrapper helpers (`Broadcast`, `Reshape`, `Bitcast`,
+/// `Convert`, `Constant`) feeding `rep_set` that become dead once `rep_set` binds `final_operands`
+/// directly (stopping at any `claimed`, `keep`, or `final_operands` boundary).
+pub(crate) fn absorb_private_peeled_helpers(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    keep: &HashSet<NodeId>,
+    final_operands: &HashSet<ValueId>,
+    rep_set: &mut HashSet<NodeId>,
+) {
     let mut helper_queue: VecDeque<ValueId> = VecDeque::new();
-    for &nid in &compile_nodes {
+    for &nid in rep_set.iter() {
         for &op_v in &graph.node(nid).operands {
             helper_queue.push_back(op_v);
         }
@@ -1883,7 +1921,7 @@ pub(crate) fn capture_private_parted_formed(
         let Some((hid, _)) = index.producer_of(v) else {
             continue;
         };
-        if rep_set.contains(&hid) || claimed.contains(&hid) {
+        if rep_set.contains(&hid) || claimed.contains(&hid) || keep.contains(&hid) {
             continue;
         }
         let hn = graph.node(hid);
@@ -1906,21 +1944,4 @@ pub(crate) fn capture_private_parted_formed(
             }
         }
     }
-
-    rep_set.remove(&anchor_id);
-    let mut nodes: Vec<NodeId> = rep_set.into_iter().collect();
-    nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
-
-    let mut replaced_with_anchor = nodes.clone();
-    replaced_with_anchor.push(anchor_id);
-    if !is_region_cycle_free(graph, index, &replaced_with_anchor, final_operands.iter().copied()) {
-        return None;
-    }
-
-    let compiled = CompiledHook {
-        program,
-        sides,
-        outputs: vec![SlotShape::bound(streams_val, out_sh.dtype, vec![parted_grid.rows, parted_grid.cols])],
-    };
-    Some(PrivateFormedPrologue { nodes, compiled })
 }
