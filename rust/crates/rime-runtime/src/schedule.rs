@@ -103,6 +103,7 @@ impl Writer<'_> {
                             first: self.all_reduce(plan, frame, &firsts, op, flag)?,
                             again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
                         },
+                        Until::DynamicCount { .. } => return Err(RuntimeError::OwnWord),
                     };
                     self.schedule.events[begin] = Event::Begin(turns);
                     self.schedule.events.push(Event::End);

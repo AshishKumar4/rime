@@ -320,6 +320,13 @@ std::function<void(Shape)> launch(CUfunction handle, Shape grid, Shape block, un
         if (symbol == "rime_count") {
             uint32_t count = ++*parameter<uint32_t*>(params[1]);
             *parameter<uint32_t*>(params[0]) = count < parameter<uint32_t>(params[2]);
+        } else if (symbol == "rime_dyn_count") {
+            uint32_t count = ++*parameter<uint32_t*>(params[1]);
+            uint32_t limit = *parameter<uint32_t*>(params[2]);
+            auto* early = parameter<uint32_t*>(params[3]);
+            auto* stop = parameter<uint32_t*>(params[4]);
+            bool halted = (early && *early != 0) || (stop && __atomic_load_n(stop, __ATOMIC_ACQUIRE) != 0);
+            *parameter<uint32_t*>(params[0]) = (!halted && count < limit) ? 1u : 0u;
         } else if (symbol == "rime_test") {
             auto* stop = parameter<uint32_t*>(params[2]);
             *parameter<uint32_t*>(params[0]) =
@@ -925,8 +932,13 @@ CUresult CUDAAPI cuMemHostAlloc(void** host, size_t bytes, unsigned int) {
     Guard guard(lock);
     if (refusing_allocs.load(std::memory_order_acquire) & 2) return CUDA_ERROR_OUT_OF_MEMORY;
     note("pin ", bytes);
-    *host = std::malloc(bytes == 0 ? 1 : bytes);
-    return *host ? CUDA_SUCCESS : CUDA_ERROR_OUT_OF_MEMORY;
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, 64, bytes == 0 ? 64 : bytes) != 0) {
+        *host = nullptr;
+        return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    *host = ptr;
+    return CUDA_SUCCESS;
 }
 CUresult CUDAAPI cuMemHostGetDevicePointer(CUdeviceptr* address, void* host, unsigned int) {
     *address = reinterpret_cast<CUdeviceptr>(host);

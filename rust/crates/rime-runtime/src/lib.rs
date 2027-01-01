@@ -57,6 +57,7 @@ mod workspace;
 pub use cuda_core;
 pub use rime_graph;
 pub use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+pub use rime_ptx::dynamic_work::{self, DynamicWorkBinding, DynamicWorkHeader};
 
 pub use rime_graph::{Kind as Collective, Reduction};
 

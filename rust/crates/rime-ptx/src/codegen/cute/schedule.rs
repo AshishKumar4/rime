@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rime_cute::SmemStorage;
 use rime_facts::TargetSm;
+use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkBinding};
 use rime_schedule::ir::{
     BufferId, KernelSchedule, MemorySpace, PrecisionMode, ScalarDType, ScheduleContractError,
     ScheduleAccessPlan, ScheduleLowerer, ScheduleOp, Scope, TargetCapabilities, TensorView,
@@ -1387,6 +1388,26 @@ pub fn lower_tiled_schedule(
     program: &TiledProgram,
     target: TargetSm,
 ) -> Result<LoweredSchedule, ScheduleLowerError> {
+    lower_tiled_schedule_with_dynamic_work(program, target, None)
+}
+
+/// Lowers `program` with an optional [`DynamicWorkBinding`], appending a trailing read-only
+/// `*const DynamicWorkHeader` (`U8[4096]`, 64B-aligned) kernel argument and emitting a
+/// cluster-uniform ~20 ns idle-CTA early-exit guard before any `tcgen05.alloc`, `mbarrier.init`,
+/// or `setmaxnreg` directive.
+pub fn lower_tiled_schedule_with_dynamic_work(
+    program: &TiledProgram,
+    target: TargetSm,
+    dynamic_work: Option<DynamicWorkBinding>,
+) -> Result<LoweredSchedule, ScheduleLowerError> {
+    if let Some(binding) = dynamic_work
+        && !binding.is_valid()
+    {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "invalid DynamicWorkBinding tile_limit_offset {} (must be 4B-aligned within {} bytes)",
+            binding.tile_limit_offset, DYNAMIC_WORK_HEADER_BYTES
+        )));
+    }
     let ptx_version = ptx_version_for_target(target)?;
     let spec = rime_facts::catalog::target_for_sm(target)
         .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
@@ -1405,6 +1426,11 @@ pub fn lower_tiled_schedule(
         .values()
         .any(|att| matches!(att, TileOpAttachment::RowProgram { .. } | TileOpAttachment::RowReduceProgram { .. }))
     {
+        if dynamic_work.is_some() {
+            return Err(ScheduleLowerError::UnsupportedFeature(
+                "DynamicWorkBinding is not supported on RowProgram/RowReduceProgram lowering".into(),
+            ));
+        }
         return rows::lower_tiled_row_program(prog, target, report);
     }
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
@@ -1732,6 +1758,36 @@ pub fn lower_tiled_schedule(
                 ));
             }
         }
+    }
+
+    if dynamic_work.is_some() {
+        let arg_idx = u8::try_from(arg_specs.len()).map_err(|_| {
+            ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into())
+        })?;
+        if params.len() >= 255 {
+            return Err(ScheduleLowerError::UnsupportedFeature(
+                "parameter count exceeds 255".into(),
+            ));
+        }
+        params.push(PtxParam {
+            name: "p_dyn_hdr".into(),
+            kind: PtxParamKind::Scalar(PtxType::U64),
+        });
+        param_roles.push(FormalParamRole::DeviceArg(arg_idx));
+        scalar_rules.push(ScalarParamRule::Any);
+        arg_specs.push(FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::U8),
+            rank: Some(1),
+            dims: [
+                DimConstraint::Fixed(DYNAMIC_WORK_HEADER_BYTES as u64),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        });
+        arg_starts.push(64);
     }
 
     let mut allowed_aliases = Vec::with_capacity(ret_alias_pairs.len());
@@ -2083,6 +2139,30 @@ pub fn lower_tiled_schedule(
 
     // 3. Emit PTX body.
     let mut body: Vec<String> = Vec::new();
+    if let Some(binding) = dynamic_work {
+        // Cluster-uniform idle-CTA early exit before any TMEM allocation, cluster barrier, or
+        // `setmaxnreg` directive so paired 2-CTA clusters never deadlock on partial exits.
+        body.push("mov.u32 %r_tmp, %ctaid.x;".into());
+        let cx = schedule.cluster[0];
+        if cx > 1 {
+            if cx.is_power_of_two() {
+                body.push(format!("and.b32 %r_tmp, %r_tmp, {};", !(cx - 1)));
+            } else {
+                body.push(format!("div.u32 %r_tmp, %r_tmp, {cx};"));
+                body.push(format!("mul.lo.u32 %r_tmp, %r_tmp, {cx};"));
+            }
+        }
+        body.push("ld.param.u64 %rd_a, [p_dyn_hdr];".into());
+        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
+        if binding.tile_limit_offset > 0 {
+            body.push(format!("add.u64 %rd_a, %rd_a, {};", binding.tile_limit_offset));
+        }
+        body.push("ld.global.u32 %r_off, [%rd_a];".into());
+        body.push("setp.lt.u32 %p_done, %r_tmp, %r_off;".into());
+        body.push("@%p_done bra L_DYN_ACTIVE;".into());
+        body.push("ret;".into());
+        body.push("L_DYN_ACTIVE:".into());
+    }
     if schedule.block[1] == 1 && schedule.block[2] == 1 {
         body.push("mov.u32 %r_tid, %tid.x;".into());
     } else {
@@ -12497,6 +12577,91 @@ mod tests {
             let r1_got = read_f32s(&r1_run.buffers[1]);
             for i in 0..64 {
                 assert!((r1_got[i] - r1_in[i] * std::f32::consts::LN_2).abs() < 1e-5, "rank-1 RowScale[{i}]");
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_work_binding_gates_idle_ctas_and_preserves_cluster_uniformity() {
+        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader, OFF_NUM_TILES_X};
+        use rime_schedule::ir::{
+            BufferId, KernelSchedule, MemorySpace, ScalarDType, ScheduleOp, TensorView,
+        };
+        use rime_schedule::tile_graph::{
+            GridAxis, GridRemap, TileAxisMapping, TileIndexSource, TiledProgram, ViewTileMap,
+        };
+
+        for cluster_x in [1u32, 2u32] {
+            let mut sched = KernelSchedule::new(format!("dyn_gate_cx{cluster_x}"), [4, 1, 1], [32, 1, 1]);
+            sched.cluster = [cluster_x, 1, 1];
+            sched.views.push(TensorView::row_major(
+                BufferId(0),
+                MemorySpace::Gmem,
+                ScalarDType::F32,
+                vec![32],
+            ));
+            let mut out = TensorView::row_major(
+                BufferId(1),
+                MemorySpace::Gmem,
+                ScalarDType::F32,
+                vec![32],
+            );
+            out.is_output = true;
+            sched.views.push(out);
+            sched.ops.push(ScheduleOp::Elementwise {
+                role: 0,
+                inputs: vec![BufferId(0)],
+                output: BufferId(1),
+                op_name: "copy".into(),
+            });
+            let mut prog = TiledProgram::new(sched, GridRemap::Identity);
+            for vid in [BufferId(0), BufferId(1)] {
+                prog.tile_maps.push(ViewTileMap {
+                    view_id: vid,
+                    global_shape: vec![128],
+                    mappings: vec![TileAxisMapping {
+                        axis: 0,
+                        source: TileIndexSource::Grid(GridAxis::X),
+                        step: 32,
+                    }],
+                });
+            }
+            let lowered = lower_tiled_schedule_with_dynamic_work(
+                &prog,
+                TargetSm::Sm100a,
+                Some(DynamicWorkBinding::global_tiles()),
+            )
+            .expect("dynamic work lowering succeeds");
+            assert_eq!(lowered.abi.arg_specs.len(), 2);
+            assert_eq!(lowered.abi.starts.args[1], 64);
+
+            // Set `num_tiles_x = 1`: with cluster_x=1 only CTA 0 runs (32 elements); with
+            // cluster_x=2 both CTAs 0 and 1 in cluster 0 run together (64 elements) while cluster 1
+            // (CTAs 2 and 3) exits early so cluster barriers / cta_group::2 never deadlock.
+            let mut hdr = DynamicWorkHeader::new();
+            hdr.num_tiles_x = 1;
+            assert_eq!(OFF_NUM_TILES_X, 20);
+            let x_vals: Vec<f32> = (1..=128).map(|i| i as f32).collect();
+            let res = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(),
+                None,
+                [4, 1, 1],
+                [cluster_x, 1, 1],
+                32,
+                lowered.smem_bytes,
+                &buffer_params(["p_arg_0", "p_ret_0", "p_dyn_hdr"]),
+                vec![
+                    to_f32_bytes(&x_vals),
+                    vec![0u8; 128 * 4],
+                    hdr.to_le_bytes().to_vec(),
+                ],
+            )
+            .expect("emulate dynamic work kernel");
+            let got = read_f32s(&res.buffers[1]);
+            let expected_active = (cluster_x as usize) * 32;
+            for (i, &v) in got.iter().enumerate() {
+                let want = if i < expected_active { x_vals[i] } else { 0.0 };
+                assert_eq!(v, want, "cluster_x={cluster_x} mismatch at idx {i}");
             }
         }
     }

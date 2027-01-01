@@ -161,6 +161,47 @@ impl Stream {
         self.submit_given(graph, executable, ws_lease, arguments, host)
     }
 
+    /// Replays a shape-polymorphic `graph` after patching its fixed-address 4 KiB mapped/pinned
+    /// [`DynamicWorkHeader`](crate::DynamicWorkHeader) in place with zero
+    /// `cuGraphExecKernelNodeSetParams` calls when argument addresses do not change.
+    ///
+    /// When no GPU stream holds an active lease on the header, writes directly to host-mapped
+    /// pinned memory (`<1 us`, zero CUDA driver upload calls); when a prior replay is still
+    /// in-flight on this stream, enqueues a stream-ordered bump-slab upload before the launch so
+    /// back-to-back replays never race.
+    pub fn replay_with_dynamic_work(
+        &mut self,
+        graph: &mut Graph,
+        arguments: &[&Tensor],
+        host: Option<&dyn Host>,
+        patch: impl FnOnce(&mut crate::DynamicWorkHeader),
+    ) -> Result<(), RuntimeError> {
+        if graph.context() != self.raw.context() {
+            return Err(INVALID_CONTEXT.into());
+        }
+        graph.check_communicators()?;
+        let current = *graph.dynamic_work_header().ok_or(RuntimeError::OutOfScope)?;
+        let mut next = current;
+        patch(&mut next);
+        if !next.validate() {
+            return Err(RuntimeError::Buffers("invalid DynamicWorkHeader state".into()));
+        }
+        let (executable, ws_lease) = graph.give(arguments)?;
+        self.release_finished()?;
+        if next != current || graph.dynamic_header_device_written() {
+            let bytes = next.to_le_bytes();
+            let hdr = graph
+                .dynamic_header_tensor()
+                .expect("dynamic_work_header verified above")
+                .clone();
+            if !hdr.try_write_pinned_direct(&bytes)? {
+                self.upload(&hdr, &bytes)?;
+            }
+            graph.commit_dynamic_work_shadow(next);
+        }
+        self.submit_given(graph, executable, ws_lease, arguments, host)
+    }
+
     /// Order graph work on the primary queue but release it between
     /// submissions. A callback may use this device or the whole mesh.
     ///
