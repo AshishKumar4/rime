@@ -1360,12 +1360,26 @@ pub(super) fn emit_tmem_drain_vec(
 }
 
 /// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
-/// `empty_barrier`) so a pipelined K-loop releases SMEM stages without stalling on `mbarrier.try_wait`.
-pub(super) fn emit_tcgen_empty_commit(body: &mut Vec<String>, cta_group: u8, tag: &str) {
+/// `empty_barrier`), plus a peer-cluster arrival onto `issuer`'s `empty_barrier` when the ring
+/// carries multicast TMA loads (`mcast_issuer == Some(issuer)`), so pipelined K-loops release
+/// SMEM stages across all cluster recipients without stalling on `mbarrier.try_wait`.
+pub(super) fn emit_tcgen_empty_commit(
+    body: &mut Vec<String>,
+    cta_group: u8,
+    tag: &str,
+    mcast_issuer: Option<u32>,
+) {
     let mcast = (cta_group == 2).then_some("%rh_mcast");
     let done = format!("L_TCEMPTY_{tag}");
     body.push(format!("@!%p_mma bra {done};"));
     emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    if let Some(issuer) = mcast_issuer {
+        body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+        body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
+        body.push(format!("@%p_tma bra {done};"));
+        body.push(format!("mapa.shared::cluster.u32 %r_tmp, %r_bar, {issuer};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_tmp", None);
+    }
     body.push(format!("{done}:"));
 }
 
