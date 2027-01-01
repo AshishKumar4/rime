@@ -32,8 +32,7 @@ pub(crate) const fn blackwell_bwd_128x128_smem_const(head_cols: u32, max_smem_by
         return None;
     }
     let tile_bytes = 128 * head_cols * 2;
-    let overlay_bytes = if head_cols == 128 { 65_536 } else { 32_768 + 32_768 };
-    let total = BWD128_HDR_BYTES + 5 * tile_bytes + overlay_bytes;
+    let total = BWD128_HDR_BYTES + 5 * tile_bytes + 65_536;
     if total <= max_smem_bytes { Some(total) } else { None }
 }
 

@@ -2,6 +2,7 @@
 //! - 1-CTA 4-WG (`512t`) `128Q × 128K` backward (`D ∈ {64, 128}`, `GappedHalfK` + `TmaBulkWait`).
 //! - 1-CTA 2-WG (`256t`) warp-specialized `BackwardDq` (`3K+2V`, `dO`-in-TMEM + overlay epilogue).
 //! - 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) 5-MMA `Pair64Q` single-pass & `PK64` two-pass.
+//!
 //! All physical SMEM offsets, TMEM columns, and TMA box shapes come strictly from [`VerifiedAttentionProgram`].
 
 use rime_schedule::ir::Scope;

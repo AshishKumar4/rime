@@ -379,6 +379,8 @@ pub(crate) fn build_blackwell_ws_dq_program(
     )
 }
 
+type CopySpan = (BufferId, BufferId, u64);
+
 /// Shared 2-CTA (`cta_group::2`, Layout B `M=64`/CTA) core ring + 4-MMA (`S`, `dP`, `dV`, `dK`)
 /// loop body shared by both `Pair64Q` (single-pass) and `Tcgen05PairedKeys64` (two-pass).
 #[allow(clippy::too_many_arguments)]
@@ -390,8 +392,8 @@ fn emit_layout_b_2cta_core_loop(
     (b_qr_full, b_qr_empty, b_qc_full, b_qc_empty, b_s_full, b_p_full, b_p_empty): (
         BarrierId, BarrierId, BarrierId, BarrierId, BarrierId, BarrierId, BarrierId,
     ),
-    (k_s, v_s, q_row, do_row): (BufferId, BufferId, (BufferId, BufferId, u64), (BufferId, BufferId, u64)),
-    (q_col, do_col): ((BufferId, BufferId, u64), (BufferId, BufferId, u64)),
+    (k_s, v_s, q_row, do_row): (BufferId, BufferId, CopySpan, CopySpan),
+    (q_col, do_col): (CopySpan, CopySpan),
     (p_t_s, ds_t_s, p_writes): (BufferId, BufferId, &[BufferId]),
     (t_dk, t_dv, t_s0, t_dp0): (BufferId, BufferId, BufferId, BufferId),
 ) {
@@ -423,7 +425,7 @@ fn emit_layout_b_2cta_core_loop(
     b.bar_wait(b_p_empty, r_wg0, Scope::Cluster);
 }
 
-/// 3. Blackwell 2-CTA (`cta_group::2`, `grid=[2,1,1]`, `cluster=[2,1,1]`, Layout B `M=64`/CTA)
+/// Blackwell 2-CTA (`cta_group::2`, `grid=[2,1,1]`, `cluster=[2,1,1]`, Layout B `M=64`/CTA)
 /// 5-MMA single-pass `128K × 64Q`-turn backward (`D, Dv ∈ {128, 256}`, `384t`, `232/96/40`).
 /// Derives `tmap_q`/`tmap_do` `box_rows = 32` directly from typed `Q_row[32, D]` / `dO_row[32, Dv]`.
 pub(crate) fn build_blackwell_pair_64q_bwd_program(
@@ -585,7 +587,7 @@ pub(crate) fn build_blackwell_pair_64q_bwd_program(
     v
 }
 
-/// 4. Blackwell 2-CTA (`cta_group::2`, `grid=[2,1,1]`, `cluster=[2,1,1]`, Layout B `M=64`/CTA)
+/// Blackwell 2-CTA (`cta_group::2`, `grid=[2,1,1]`, `cluster=[2,1,1]`, Layout B `M=64`/CTA)
 /// two-pass `dK+dV` `Tcgen05PairedKeys64` (`D, Dv ∈ {128, 256}`, `384t`, `232/232/40`).
 pub(crate) fn build_blackwell_pk64_bwd_program(
     spec: &AttentionCodegenSpec,
@@ -981,7 +983,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_program(spec: &AttentionCodegenSpec) -> 
     v
 }
 
-/// 6. Blackwell forward `Q`-SMEM coalesced `O+gate` epilogue overlay modeling ALL consumer panels
+/// Blackwell forward `Q`-SMEM coalesced `O+gate` epilogue overlay modeling ALL consumer panels
 /// (`consumers ∈ {1, 2}`: `128Q` single-consumer AND `256Q` dual-consumer `256Q×128K D128`) and
 /// both split (`3K+2V`) and combined (`kv_stage_stride`) KV rings.
 #[allow(clippy::too_many_arguments)]
