@@ -97,6 +97,28 @@ pub struct LoweredSchedule {
     pub hw_async_copy_ops: BTreeSet<usize>,
 }
 
+impl LoweredSchedule {
+    /// Wraps an already-generated single-kernel artifact (from `rows` or `loops`) into a
+    /// [`LoweredSchedule`] without per-product schedule ops.
+    pub(crate) fn from_generated(
+        generated: crate::codegen::GeneratedKernel,
+        report: VerifiedReport,
+    ) -> Self {
+        let kernel = generated.module.kernels[0].clone();
+        Self {
+            kernel,
+            module: generated.module,
+            ptx_text: generated.ptx_text,
+            abi: generated.formal_abi,
+            smem_bytes: generated.smem_bytes,
+            peak_tmem_columns: generated.tmem_columns,
+            report,
+            product_exec_kinds: BTreeMap::new(),
+            hw_async_copy_ops: BTreeSet::new(),
+        }
+    }
+}
+
 /// NVIDIA PTX implementation of the device-agnostic [`ScheduleLowerer`] trait.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NvidiaPtxLowerer;
