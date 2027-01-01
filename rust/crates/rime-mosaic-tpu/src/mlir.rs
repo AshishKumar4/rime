@@ -663,7 +663,7 @@ pub(crate) fn emit_tpu_axis_offset(
         }
     }
     // Emit `tpu.assume_multiple` when dynamic offset is guaranteed aligned to >= 8 (TPU sublane/lane tile).
-    let pow2_align = step_gcd & step_gcd.wrapping_neg();
+    let pow2_align = step_gcd.isolate_lowest_one();
     if cur != "%c0_i32" && pow2_align >= 8 {
         let al = next_ssa("oal");
         let _ = writeln!(out, "{indent}{al} = tpu.assume_multiple {cur}, {pow2_align} : i32");
