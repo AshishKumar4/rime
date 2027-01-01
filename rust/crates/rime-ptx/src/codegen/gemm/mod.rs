@@ -18699,20 +18699,20 @@ mod tests {
             let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
             for (pi, (param, role)) in bkern.module.kernels[0].params.iter().zip(&bkern.formal_abi.param_roles).enumerate() {
                 let pv = match *role {
-                    FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle),
-                    FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle),
-                    FormalParamRole::TmaOutput(0) => {
+                    crate::codegen::abi::FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle),
+                    crate::codegen::abi::FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle),
+                    crate::codegen::abi::FormalParamRole::TmaOutput(0) => {
                         let c_exp = bkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == pi).unwrap();
                         ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 2, batches: batch as u32, rows: bm as u32, cols: bn as u32, box_rows: c_exp.box_dim[1], box_cols: c_exp.box_dim[0], elem_bytes: 2 }), c_exp.swizzle)
                     }
-                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(2),
+                    crate::codegen::abi::FormalParamRole::DeviceRet(0) => ParamVal::Buf(2),
                     other => panic!("unexpected batched param role {other:?}"),
                 };
                 bparams.push((param.name.as_str(), pv));
             }
             let bgrid = [
-                match bkern.formal_abi.grid_rules[0] { GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
-                match bkern.formal_abi.grid_rules[1] { GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
+                match bkern.formal_abi.grid_rules[0] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
+                match bkern.formal_abi.grid_rules[1] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
                 batch as u32,
             ];
             let bres = run_ptx_grid_3d(
@@ -21469,17 +21469,17 @@ mod tests {
             let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
             for (param, role) in bkern.module.kernels[0].params.iter().zip(&bkern.formal_abi.param_roles) {
                 let pv = match *role {
-                    FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle),
-                    FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle),
-                    FormalParamRole::DeviceArg(2) => ParamVal::Buf(2),
-                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(3),
+                    crate::codegen::abi::FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle),
+                    crate::codegen::abi::FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle),
+                    crate::codegen::abi::FormalParamRole::DeviceArg(2) => ParamVal::Buf(2),
+                    crate::codegen::abi::FormalParamRole::DeviceRet(0) => ParamVal::Buf(3),
                     other => panic!("unexpected batched residual param role {other:?}"),
                 };
                 bparams.push((param.name.as_str(), pv));
             }
             let bgrid = [
-                match bkern.formal_abi.grid_rules[0] { GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
-                match bkern.formal_abi.grid_rules[1] { GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
+                match bkern.formal_abi.grid_rules[0] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
+                match bkern.formal_abi.grid_rules[1] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
                 batch as u32,
             ];
             let out = run_ptx_grid_3d(

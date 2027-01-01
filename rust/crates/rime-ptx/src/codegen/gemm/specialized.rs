@@ -17,16 +17,19 @@ use rime_schedule::gemm_programs::{
     build_tiled_chained_gemm_pipelined_program, build_tiled_chained_gemm_program,
     build_tiled_syrk_pipelined_program, build_tiled_syrk_program,
 };
-use rime_schedule::hook_ir::{Axis as HookAxis, Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype, Index as HookIndex, Unary as HookUnary};
+use crate::codegen::hooks::{
+    Axis as HookAxis, Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
+    Index as HookIndex, Unary as HookUnary,
+};
 use rime_schedule::ir::{MemorySpace, PrecisionMode, ScalarDType};
-use rime_schedule::tile_graph::{GridRemap, TiledProgram};
+use rime_schedule::tile_graph::{GridRemap, TiledProgram, TiledScheduleLowerer};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec,
     GridDimRule, ScalarParamRule, ScratchFactor, dtype_bit, mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
-use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer, ScheduleLowerer};
+use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer};
 use crate::codegen::gemm::epilogue::{
     PlannedGemmKernel, epilogue_side_elem_bytes, legalize_gemm_aux_request,
     legalize_gemm_isa_request,
@@ -112,9 +115,11 @@ fn lower_specialized_tiled(
     let lowered = NvidiaPtxLowerer
         .lower_tiled(prog, &target_sm)
         .map_err(|e| EmitError::Internal(format!("specialized tiled lowering failed: {e:?}")))?;
+    let threads_per_block = lowered.abi.required_block[0];
+    let tmem_columns = lowered.peak_tmem_columns;
     plan.smem_bytes = lowered.smem_bytes;
-    plan.threads_per_block = lowered.threads_per_block;
-    plan.tmem_columns = lowered.tmem_columns;
+    plan.threads_per_block = threads_per_block;
+    plan.tmem_columns = tmem_columns;
     plan.uses_tma = !lowered.abi.tma_expectations.is_empty();
     plan.active_ctas = prog.schedule.grid[0]
         .saturating_mul(prog.schedule.grid[1])
@@ -128,8 +133,8 @@ fn lower_specialized_tiled(
         launch_plan: Some(plan),
         exec_family,
         b_kn_swz,
-        tmem_columns: lowered.tmem_columns,
-        threads_per_block: lowered.threads_per_block,
+        tmem_columns,
+        threads_per_block,
         formal_abi: plan_abi,
         kernel_name: lowered.kernel.name.clone(),
         params: lowered.kernel.params.clone(),
@@ -186,7 +191,9 @@ fn build_batched_epilogue_hook(
             .unary(HookUnary::GeluTanh, val)
             .map_err(|e| EmitError::Internal(format!("batched hook gelu: {e}")))?,
         GemmEpilogue::ReluSq => {
-            let zero = b.f32(0.0);
+            let zero = b
+                .constant(0.0)
+                .map_err(|e| EmitError::Internal(format!("batched hook zero: {e}")))?;
             let relu = b
                 .binary(HookBinary::Max, val, zero)
                 .map_err(|e| EmitError::Internal(format!("batched hook relu: {e}")))?;
@@ -440,7 +447,7 @@ pub fn emit_syrk_ptx_with_facts(
         Emitter::Syrk,
         facts,
         planned.isa_plan,
-        lowered.tmem_columns,
+        lowered.peak_tmem_columns,
         lowered.kernel,
         lowered.abi,
     )
@@ -772,7 +779,7 @@ pub fn emit_chained_gemm_ptx_with_facts(
         Emitter::ChainedGemm,
         facts,
         planned.isa_plan,
-        lowered.tmem_columns,
+        lowered.peak_tmem_columns,
         lowered.kernel,
         lowered.abi,
     )
@@ -1104,7 +1111,7 @@ pub fn emit_batched_gemm_ptx_with_facts(
         Emitter::BatchedGemm,
         facts,
         planned.isa_plan,
-        lowered.tmem_columns,
+        lowered.peak_tmem_columns,
         lowered.kernel,
         lowered.abi,
     )
@@ -1385,7 +1392,7 @@ pub fn emit_batched_gemm_pair_with_facts(
         Emitter::BatchedGemm,
         facts,
         sums.isa_plan,
-        sums_lowered.tmem_columns,
+        sums_lowered.peak_tmem_columns,
         sums_lowered.kernel,
         sums_lowered.abi,
     )?;

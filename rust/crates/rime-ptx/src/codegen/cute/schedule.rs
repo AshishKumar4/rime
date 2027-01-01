@@ -5686,7 +5686,6 @@ pub fn lower_tiled_schedule(
                             }
                             Ok(())
                         };
-                        let hook_out_dt = crate::codegen::hooks::Dtype::from_buffer(scalar_dtype_to_buffer(out_v.dtype));
                         let vec_len: Option<u32> = if matches!(out_st, ViewStorage::Gmem { .. })
                             && drain_mode == DrainMode::Store
                             && out_v.major_to_minor.iter().copied().eq(0..rank as u32)
@@ -5852,7 +5851,6 @@ pub fn lower_tiled_schedule(
                             if hook_guarded {
                                 b.push(format!("{l_skip}:"));
                             }
-                            let _ = hook_out_dt;
                             Ok(())
                         };
                         let store_quad_hook = |b: &mut Vec<String>, regs: [&str; 4], _: u32| emit_tmem_hook_vec(b, &regs);
