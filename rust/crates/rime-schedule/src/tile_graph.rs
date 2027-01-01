@@ -694,12 +694,16 @@ pub enum TileOpAttachment {
         /// Maps each side of `post_program` to an input view in `ScheduleOp::Elementwise::inputs`.
         post_side_views: Vec<BufferId>,
         reduce: RowReduceMode,
-        /// Maps each auxiliary output view (`outputs[1..]`) to `(is_post, prog_out_idx)`.
+        /// Maps each auxiliary output view (`outputs[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
         aux_sources: Vec<(bool, u16)>,
         /// Optional SMEM single-load staging capacity in FP32 elements (`0` = stream only).
         stage_cap_elems: u32,
-        /// All output GMEM views (`[primary_out, aux0, ...]`).
+        /// All output GMEM views (`[primary_out, aux0, ..., stat_out?]`).
         outputs: Vec<BufferId>,
+        /// When true, appends a runtime `p_eps: F32` scalar parameter instead of baking `eps_bits`.
+        runtime_eps: bool,
+        /// When true, the trailing view in `outputs` is a rank-1 `[R]` F32 row statistic (`msq`).
+        stat_output: bool,
         accurate: bool,
         uses_pdl: bool,
         min_cta_per_sm: u32,
@@ -2715,6 +2719,7 @@ pub fn validate_tiled_program_with_access_plan(
                 post_side_views,
                 aux_sources,
                 outputs,
+                stat_output,
                 min_cta_per_sm,
                 ..
             } => {
@@ -2748,10 +2753,10 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: format!("RowReduceProgram outputs[0] ({}) must match Elementwise output ({output})", outputs[0]),
                     });
                 }
-                if aux_sources.len() + 1 != outputs.len() {
+                if aux_sources.len() + 1 + usize::from(*stat_output) != outputs.len() {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
-                        detail: "RowReduceProgram aux_sources length must equal outputs.len() - 1".into(),
+                        detail: "RowReduceProgram aux_sources + stat_output length must equal outputs.len() - 1".into(),
                     });
                 }
                 let mut seen_outs = BTreeSet::new();
@@ -5937,22 +5942,25 @@ pub struct RowReduceProgramConfig {
     pub post_side_indices: Vec<usize>,
     /// `(dtype, is_1d_col_broadcast)` per kernel GMEM input view in exact ABI order.
     pub inputs: Vec<(ScalarDType, bool)>,
-    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ...]`).
+    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ..., stat_out?]`).
     pub output_dtypes: Vec<ScalarDType>,
-    /// Maps each auxiliary output (`output_dtypes[1..]`) to `(is_post, prog_out_idx)`.
+    /// Maps each auxiliary output (`output_dtypes[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
     pub aux_sources: Vec<(bool, u16)>,
     pub stage_cap_elems: u32,
     pub smem_bytes: u32,
+    pub runtime_eps: bool,
+    pub stat_output: bool,
 }
 
 /// Builds a device-agnostic multi-pass row-reduction [`TiledProgram`] (`pre_program` ->
-/// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`) lowered through `cute/schedule/rows.rs`.
+/// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`, `MhcCollapsedNorm`) lowered through
+/// `cute/schedule/rows.rs`.
 pub fn build_tiled_row_reduce_program(
     cfg: RowReduceProgramConfig,
 ) -> Result<TiledProgram, TiledProgramError> {
     if cfg.inputs.is_empty()
         || cfg.output_dtypes.is_empty()
-        || cfg.aux_sources.len() + 1 != cfg.output_dtypes.len()
+        || cfg.aux_sources.len() + 1 + usize::from(cfg.stat_output) != cfg.output_dtypes.len()
         || cfg.block_threads == 0
         || cfg.min_cta_per_sm == 0
     {
@@ -5989,8 +5997,13 @@ pub fn build_tiled_row_reduce_program(
     let pre_side_views = resolve_sides(&cfg.pre_side_indices)?;
     let post_side_views = resolve_sides(&cfg.post_side_indices)?;
     let mut out_ids = Vec::with_capacity(cfg.output_dtypes.len());
-    for &dt in &cfg.output_dtypes {
-        out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+    let row_out_count = cfg.output_dtypes.len() - usize::from(cfg.stat_output);
+    for (i, &dt) in cfg.output_dtypes.iter().enumerate() {
+        if i < row_out_count {
+            out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+        } else {
+            out_ids.push(views.add(dt, vec![1], &["r"], MemorySpace::Gmem, true));
+        }
     }
     if cfg.smem_bytes > 0 {
         let words = u64::from(cfg.smem_bytes.div_ceil(4));
@@ -6009,6 +6022,8 @@ pub fn build_tiled_row_reduce_program(
             aux_sources: cfg.aux_sources,
             stage_cap_elems: cfg.stage_cap_elems,
             outputs: out_ids,
+            runtime_eps: cfg.runtime_eps,
+            stat_output: cfg.stat_output,
             accurate: cfg.accurate,
             uses_pdl: cfg.uses_pdl,
             min_cta_per_sm: cfg.min_cta_per_sm,

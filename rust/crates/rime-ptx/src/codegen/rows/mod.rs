@@ -5138,22 +5138,20 @@ mod tests {
             facts,
         )
         .unwrap();
-        let mhc_f_res = run_ptx_grid(
-            &k_mhc_f.ptx_text,
+        let mhc_f_res = run_pos_grid(
+            &k_mhc_f,
             [rows as u32, 1],
-            k_mhc_f.threads_per_block,
-            k_mhc_f.smem_bytes,
             &[
-                ("p_streams", ParamVal::Buf(0)),
-                ("p_pre", ParamVal::Buf(1)),
-                ("p_w", ParamVal::Buf(2)),
-                ("p_hook_b0", ParamVal::Buf(3)),
-                ("p_y", ParamVal::Buf(4)),
-                ("p_read", ParamVal::Buf(5)),
-                ("p_msq", ParamVal::Buf(6)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-                ("p_eps", ParamVal::F32(eps)),
+                ParamVal::Buf(0),
+                ParamVal::Buf(1),
+                ParamVal::Buf(2),
+                ParamVal::Buf(3),
+                ParamVal::Buf(4),
+                ParamVal::Buf(5),
+                ParamVal::Buf(6),
+                ParamVal::U32(rows as u32),
+                ParamVal::U32(cols as u32),
+                ParamVal::F32(eps),
             ],
             vec![
                 bf16_bytes(&st_vals),
@@ -6848,21 +6846,19 @@ mod tests {
                 row_width_hint: cols as u32,
             };
             let kf = emit_mhc_collapsed_norm_ptx_with_facts(fwd_spec, b200).unwrap();
-            let rf = run_ptx_grid(
-                &kf.ptx_text,
+            let rf = run_pos_grid(
+                &kf,
                 [rows as u32, 1],
-                kf.threads_per_block,
-                kf.smem_bytes,
                 &[
-                    ("p_streams", ParamVal::Buf(0)),
-                    ("p_pre", ParamVal::Buf(1)),
-                    ("p_w", ParamVal::Buf(2)),
-                    ("p_y", ParamVal::Buf(3)),
-                    ("p_read", ParamVal::Buf(4)),
-                    ("p_msq", ParamVal::Buf(5)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                    ("p_eps", ParamVal::F32(eps)),
+                    ParamVal::Buf(0),
+                    ParamVal::Buf(1),
+                    ParamVal::Buf(2),
+                    ParamVal::Buf(3),
+                    ParamVal::Buf(4),
+                    ParamVal::Buf(5),
+                    ParamVal::U32(rows as u32),
+                    ParamVal::U32(cols as u32),
+                    ParamVal::F32(eps),
                 ],
                 vec![
                     bf16_bytes(&streams),
@@ -7071,21 +7067,19 @@ mod tests {
                 b200,
             )
             .unwrap();
-            let rf = run_ptx_grid(
-                &kf.ptx_text,
+            let rf = run_pos_grid(
+                &kf,
                 [1, 1],
-                kf.threads_per_block,
-                kf.smem_bytes,
                 &[
-                    ("p_streams", ParamVal::Buf(0)),
-                    ("p_pre", ParamVal::Buf(1)),
-                    ("p_w", ParamVal::Buf(2)),
-                    ("p_y", ParamVal::Buf(3)),
-                    ("p_read", ParamVal::Buf(4)),
-                    ("p_msq", ParamVal::Buf(5)),
-                    ("p_rows", ParamVal::U32(1)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                    ("p_eps", ParamVal::F32(0.0)),
+                    ParamVal::Buf(0),
+                    ParamVal::Buf(1),
+                    ParamVal::Buf(2),
+                    ParamVal::Buf(3),
+                    ParamVal::Buf(4),
+                    ParamVal::Buf(5),
+                    ParamVal::U32(1),
+                    ParamVal::U32(cols as u32),
+                    ParamVal::F32(0.0),
                 ],
                 vec![
                     f32_bytes(&[3.0; 4]),
@@ -8712,29 +8706,20 @@ mod tests {
         };
         let formed_id = make_identity_formed();
         let run_fwd = |k: &crate::codegen::ir::GeneratedKernel, formed: bool, bufs: Vec<Vec<u8>>, rows: usize, cols: usize| {
-            let mut params: Vec<(&str, ParamVal)> = if formed {
-                vec![
-                    ("p_pre", ParamVal::Buf(0)),
-                    ("p_w", ParamVal::Buf(1)),
-                    ("p_hook_a0", ParamVal::Buf(2)),
-                    ("p_hook_a1", ParamVal::Buf(2)),
-                ]
+            let mut vals: Vec<ParamVal> = if formed {
+                vec![ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(2)]
             } else {
-                vec![
-                    ("p_streams", ParamVal::Buf(0)),
-                    ("p_pre", ParamVal::Buf(1)),
-                    ("p_w", ParamVal::Buf(2)),
-                ]
+                vec![ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2)]
             };
-            params.extend([
-                ("p_y", ParamVal::Buf(3)),
-                ("p_read", ParamVal::Buf(4)),
-                ("p_msq", ParamVal::Buf(5)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-                ("p_eps", ParamVal::F32(0.0)),
+            vals.extend([
+                ParamVal::Buf(3),
+                ParamVal::Buf(4),
+                ParamVal::Buf(5),
+                ParamVal::U32(rows as u32),
+                ParamVal::U32(cols as u32),
+                ParamVal::F32(0.0),
             ]);
-            run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, k.smem_bytes, &params, bufs)
+            run_pos_grid(k, [rows as u32, 1], &vals, bufs)
         };
 
         let make_mhc_spec = |io_dtype, cols, accurate| MhcCollapsedNormSpec {
