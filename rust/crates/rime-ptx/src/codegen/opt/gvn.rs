@@ -69,6 +69,20 @@ impl Region {
             return None;
         }
         let v = &mut self.values;
+        // A power-of-two decomposition already using an AND for its low
+        // bits should expose the complementary high bits as a shift. A
+        // standalone constant division retains its original spelling.
+        if matches!(op, S::DivU32 | S::DivU64)
+            && let [x, Arg::Imm(d)] = srcs.as_slice()
+            && d.bits().is_power_of_two() && d.bits().trailing_zeros() < op.typing().result.bits
+        {
+            let (mask, shift) = if *op == S::DivU32 { (S::AndB32, S::ShrU32) } else { (S::AndB64, S::ShrU64) };
+            let low = [x.clone(), Arg::Imm(Imm::Hex(d.bits() - 1))];
+            if self.known.get(&v.key(mask, ty, &low)).is_some_and(|&r| v.current(r)) {
+                let amount = u64::from(d.bits().trailing_zeros());
+                return Some(Op::scalar(shift, *dst, vec![x.clone(), Arg::Imm(Imm::Dec(amount))]));
+            }
+        }
         let div = match op {
             S::RemU32 => Some((S::DivU32, S::MulLoU32, S::SubU32)),
             S::RemU64 => Some((S::DivU64, S::MulLoU64, S::SubU64)),

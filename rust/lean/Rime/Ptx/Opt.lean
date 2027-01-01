@@ -248,6 +248,10 @@ theorem remainder_from_quotient (x y : Nat) : x - x / y * y = x % y := by
   rw [Nat.mul_comm] at h
   omega
 
+theorem reshape_index (x k : Nat) :
+    (x &&& (2 ^ k - 1), x >>> k) = (x % 2 ^ k, x / 2 ^ k) := by
+  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.shiftRight_eq_div_pow]
+
 theorem cancel_swizzle (s : rime_cute.swizzle.Swizzle) (x : Std.U32)
     (ok : Rime.Cute.SwizzleOk s) (fit : s.base.val + s.bits.val ≤ 32) :
     (do let t ← rime_cute.swizzle.Swizzle.apply s x
@@ -268,6 +272,7 @@ theorem cancel_swizzle (s : rime_cute.swizzle.Swizzle) (x : Std.U32)
 #print axioms stride_reduced
 #print axioms stride_delta
 #print axioms remainder_from_quotient
+#print axioms reshape_index
 #print axioms cancel_swizzle
 
 end Rime.Ptx.Opt
