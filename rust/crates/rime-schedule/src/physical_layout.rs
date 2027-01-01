@@ -540,6 +540,11 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         }
                     }
                     for (&mr, ids) in uncommitted_mma {
+                        // Same-role uncommitted deferred MMAs auto-flush via `conflicts_pending` in
+                        // `schedule.rs` right before an overlapping write; cross-role writes cannot.
+                        if mr == w_role {
+                            continue;
+                        }
                         if ids.iter().any(|id| all_mmas[id].smem_reads.contains(&checked)) {
                             return Err(conflict(format!(
                                 "op {op_idx} (role {w_role}) writes {target:?} while {checked:?} has uncommitted deferred MMA read in role {mr}"
