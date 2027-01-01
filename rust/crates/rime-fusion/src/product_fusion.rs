@@ -2446,14 +2446,14 @@ fn propose_matmul_candidates(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    // Retain every Pareto-nondominated admitted hook subset: walking best-first, emit candidate
-    // `c` iff no higher-scoring admitted candidate covers a subset of `c`'s nodes (strictly fewer
-    // conflicts AND higher savings). When `has_synthetic_a`, return the single best split consumer.
+    // Emit every distinct admitted hook subset into the global MILP so reconciled Stage 4 quotes
+    // decide winners without premature local-estimate pruning hiding a faster admitted superset.
+    // When `has_synthetic_a`, return the single best split consumer.
     let mut emitted_sets: Vec<HashSet<NodeId>> = Vec::new();
     let mut kept: Vec<SyntheticGemmCandidate> = Vec::new();
     for (_, _, _, _, cost_delta_seconds, replacement) in candidates {
         let cur_set: HashSet<NodeId> = replacement.replaced_nodes.iter().copied().collect();
-        if emitted_sets.iter().any(|prev| prev.is_subset(&cur_set)) {
+        if emitted_sets.iter().any(|prev| prev == &cur_set) {
             continue;
         }
         if !admit(&replacement) {

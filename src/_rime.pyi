@@ -3154,6 +3154,7 @@ class XlaAttrSchemaDict(TypedDict):
 class XlaSlotSchemaDict(TypedDict):
     name: str
     optional: bool
+    variadic: bool
     guard: str | None
 
 class XlaCompositeEntrySchemaDict(TypedDict):

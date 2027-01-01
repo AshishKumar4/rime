@@ -9,20 +9,26 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
+use std::sync::Arc;
+#[cfg(not(miri))]
+use std::sync::LazyLock;
+
 use rime_canon::framing::blake3_domain;
 use rime_facts::TargetSm;
 use rime_fusion::tiled_fused::{decode_dag_hex, target_capabilities_for};
+#[cfg(not(miri))]
+use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::certify::{EmitError, certify_kernel};
-use rime_ptx::codegen::cute::lower_tiled_schedule;
+use rime_ptx::codegen::cute::{LoweredSchedule, lower_tiled_schedule};
 use rime_ptx::codegen::inst::PtxStmt;
-use rime_ptx::codegen::ir::PtxRegDecl;
 use rime_ptx::codegen::legalize::{LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::ratchet::Emitter;
 use rime_schedule::fused_dag::{
     BridgePlacement, FusedStageKind, TiledFusedDag, build_tiled_fused_program,
 };
-use rime_schedule::ir::{ScalarDType, ScheduleOp};
-use rime_schedule::tile_graph::TiledProgram;
+use rime_schedule::ir::{MemorySpace, ScalarDType, ScheduleOp, TensorView};
+use rime_schedule::tile_graph::{DrainMode, TileOpAttachment, TiledProgram};
 
 use crate::compile::CompiledKernel;
 use crate::plan::PlanResult;
@@ -103,32 +109,120 @@ fn kernel_symbol_for_dag(dag: &TiledFusedDag) -> String {
     format!("rime_tiled_fused_{hex}")
 }
 
+#[cfg(not(miri))]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LoweredCacheKey {
+    dag_digest: [u8; 32],
+    target_sm: TargetSm,
+    max_smem_bytes: u32,
+    sm_count: u32,
+}
+
+#[cfg(not(miri))]
+static LOWERED_CACHE: LazyLock<Cache<LoweredCacheKey, Arc<(TiledProgram, LoweredSchedule)>, ()>> =
+    LazyLock::new(|| Cache::with_capacity(256));
+
+/// Shared schedule-build + PTX-lowering step cached across plan and compile so one `TiledFusedDag`
+/// is lowered once per target instead of twice.
+fn build_and_lower_tiled_fused(
+    dag: &TiledFusedDag,
+    facts: NvidiaTargetFacts,
+) -> Result<Arc<(TiledProgram, LoweredSchedule)>, String> {
+    let dag_bytes = dag.encode();
+    #[cfg(not(miri))]
+    let cache_key = LoweredCacheKey {
+        dag_digest: blake3_domain(b"rime.xla.tiled_fused.lower.v1", &dag_bytes),
+        target_sm: facts.sm,
+        max_smem_bytes: facts.max_smem_bytes,
+        sm_count: facts.multiprocessors,
+    };
+    #[cfg(not(miri))]
+    if let Some(hit) = LOWERED_CACHE.get(&cache_key) {
+        return Ok(hit);
+    }
+    let caps = target_capabilities_for(facts)
+        .ok_or_else(|| format!("target capabilities unavailable for {}", facts.sm))?;
+    let sym = kernel_symbol_for_dag(dag);
+    let prog = build_tiled_fused_program(&sym, dag, &caps).map_err(|e| format!("{e:?}"))?;
+    let lowered = lower_tiled_schedule(&prog, facts.sm)
+        .map_err(|e| format!("lower failed: {e:?}"))?;
+    let built = Arc::new((prog, lowered));
+    #[cfg(not(miri))]
+    LOWERED_CACHE.insert(cache_key, Arc::clone(&built), ());
+    Ok(built)
+}
+
+fn attention_logical_pairs(
+    seq_q: f64,
+    seq_kv: f64,
+    causal: bool,
+    window_left: Option<u32>,
+    window_right: Option<u32>,
+) -> f64 {
+    let causal_pairs = |q: f64| {
+        let tri = q.min(seq_kv);
+        tri * (tri + 1.0) / 2.0 + (q - tri) * seq_kv
+    };
+    if causal {
+        match window_left {
+            Some(wl) => {
+                let win = f64::from(wl) + 1.0;
+                (causal_pairs(seq_q) - causal_pairs((seq_q - win).max(0.0))).max(0.0)
+            }
+            None => causal_pairs(seq_q),
+        }
+    } else if window_left.is_some() || window_right.is_some() {
+        let wl = window_left.map_or(seq_kv, |w| f64::from(w) + 1.0);
+        let wr = window_right.map_or(seq_kv, f64::from);
+        (seq_q * (wl + wr).min(seq_kv)).min(seq_q * seq_kv)
+    } else {
+        seq_q * seq_kv
+    }
+}
+
+fn resolve_value_dtype(dag: &TiledFusedDag, val: rime_schedule::fused_dag::FusedValueRef) -> Option<ScalarDType> {
+    match val {
+        rime_schedule::fused_dag::FusedValueRef::ExternalInput(i) => {
+            dag.inputs.get(i as usize).map(|s| s.dtype)
+        }
+        rime_schedule::fused_dag::FusedValueRef::StageOutput { stage, output } => dag
+            .stages
+            .get(stage as usize)
+            .and_then(|p| p.result_dtypes.get(output as usize).copied()),
+    }
+}
+
 /// Returns total logical `(bf16_f16_flops, fp8_flops, tf32_flops)` across every stage in `dag`
-/// (excluding per-CTA grid recomputation, used for exact `model_flops` accounting).
+/// (excluding per-CTA grid recomputation and masked padding, used for exact `model_flops`
+/// accounting). Resolves operand dtypes against the full `dag` and its bridges.
 pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
     let (mut std_flops, mut fp8_flops, mut tf32_flops) = (0.0f64, 0.0f64, 0.0f64);
-    for st in &dag.stages {
+    for (st_idx, st) in dag.stages.iter().enumerate() {
         match &st.kind {
             FusedStageKind::Gemm { m, n, k, batch, .. } => {
                 let fl = 2.0 * (*batch as f64) * (*m as f64) * (*n as f64) * (*k as f64);
-                let in_dt = st.operands.first().and_then(|r| match *r {
-                    rime_schedule::fused_dag::FusedValueRef::ExternalInput(i) => {
-                        dag.inputs.get(i as usize).map(|s| s.dtype)
-                    }
-                    rime_schedule::fused_dag::FusedValueRef::StageOutput { stage, output } => {
-                        dag.stages
-                            .get(stage as usize)
-                            .and_then(|p| p.result_dtypes.get(output as usize).copied())
-                    }
-                });
+                let in_dt = dag
+                    .bridges
+                    .iter()
+                    .find(|b| b.consumer_stage == st_idx as u32 && b.consumer_operand == 0)
+                    .map(|b| b.handoff_dtype)
+                    .or_else(|| st.operands.first().and_then(|&r| resolve_value_dtype(dag, r)));
                 match in_dt {
                     Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => fp8_flops += fl,
                     Some(ScalarDType::F32) => tf32_flops += fl,
                     _ => std_flops += fl,
                 }
             }
-            FusedStageKind::Attention { heads_q, head_dim, value_dim, causal, bshd, .. } => {
-                // Q@K^T + P@V: `2 * B * Hq * Sq * Skv * (Dq + Dv)` (halved for causal).
+            FusedStageKind::Attention {
+                heads_q,
+                head_dim,
+                value_dim,
+                causal,
+                window_left,
+                window_right,
+                bshd,
+                ..
+            } => {
                 let q_sh = st.operands.first().and_then(|r| match *r {
                     rime_schedule::fused_dag::FusedValueRef::ExternalInput(i) => {
                         dag.inputs.get(i as usize).map(|s| s.shape.as_slice())
@@ -148,14 +242,20 @@ pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
                         (4, 4) => (q[0] as f64, q[2] as f64, k[2] as f64),
                         _ => (0.0, 0.0, 0.0),
                     };
-                    let mut pairs = batch * f64::from(*heads_q) * seq_q * seq_kv;
-                    if *causal {
-                        pairs *= 0.5;
-                    }
+                    let pairs = batch
+                        * f64::from(*heads_q)
+                        * attention_logical_pairs(seq_q, seq_kv, *causal, *window_left, *window_right);
                     std_flops += 2.0 * pairs * f64::from(*head_dim + *value_dim);
                 }
             }
-            FusedStageKind::Recurrence { chunk_size, heads_v, head_dim, value_dim, .. } => {
+            FusedStageKind::Recurrence {
+                chunk_size,
+                heads_v,
+                head_dim,
+                value_dim,
+                whole,
+                ..
+            } => {
                 if let Some(sh) = st.result_shapes.first() {
                     let elems: u64 = sh.iter().copied().product();
                     let denom = u64::from(*heads_v).max(1).saturating_mul(u64::from(*value_dim).max(1));
@@ -164,8 +264,15 @@ pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
                     let dk = f64::from(*head_dim);
                     let dv = f64::from(*value_dim);
                     let c = f64::from(*chunk_size);
-                    // ChunkO: `Q @ H` (`2*T*Hv*Dk*Dv`) + causal `Q @ K^T` + `S @ V` (`T*Hv*C*(Dk+Dv)`).
-                    std_flops += (tokens as f64) * hv * (2.0 * dk * dv + c * (dk + dv));
+                    // ChunkO: `Q @ H` (`2*T*Hv*Dk*Dv`) + causal `Q @ K^T` (`T*Hv*C*Dk`) + `S @ V` (`T*Hv*C*Dv`).
+                    let qh_sv = (tokens as f64) * hv * (2.0 * dk * dv + c * dv);
+                    let qk = (tokens as f64) * hv * c * dk;
+                    if *whole {
+                        tf32_flops += qh_sv;
+                        std_flops += qk;
+                    } else {
+                        std_flops += qh_sv + qk;
+                    }
                 }
             }
             FusedStageKind::RowReduce { .. } | FusedStageKind::Elementwise { .. } => {}
@@ -174,9 +281,147 @@ pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
     (std_flops, fp8_flops, tf32_flops)
 }
 
-/// Prices a lowered `TiledFusedDag` on `facts` via `rime_facts::work::launch_seconds`, honestly
-/// scaling producer-stage compute and L2 traffic by the consumer's `grid[1]` replication factor
-/// whenever `build_tiled_fused_program` recomputes a producer tile across multiple N-output CTAs.
+#[derive(Debug, Clone, Copy, Default)]
+struct ScheduledWorkSummary {
+    std_flops: f64,
+    fp8_flops: f64,
+    tf32_flops: f64,
+    device_bytes: f64,
+    l2_bytes: f64,
+}
+
+/// Derives exact executed hardware FLOPs and GMEM/L2 traffic directly by walking `prog.schedule.ops`
+/// and `prog.schedule.views` across the CTA grid and loop trip counts. Automatically accounts for
+/// arbitrary `ExternalInput` ordering, M/N-axis weight and producer replication, Attention K/V tile
+/// replays per Q tile, multi-head `DrainMode::ReduceAdd` RMW traffic, and exact `Product` LHS dtype.
+fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSummary {
+    let grid = prog.schedule.grid;
+    let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
+    let views: HashMap<u32, &TensorView> = prog.schedule.views.iter().map(|v| (v.id, v)).collect();
+
+    let mut loop_stack: Vec<u64> = Vec::new();
+    let mut loop_mult = 1.0f64;
+    let mut std_flops = 0.0f64;
+    let mut fp8_flops = 0.0f64;
+    let mut tf32_flops = 0.0f64;
+    let mut l2_bytes = 0.0f64;
+
+    let gmem_view_bytes = |vid: u32| -> Option<f64> {
+        views
+            .get(&vid)
+            .filter(|v| v.space == MemorySpace::Gmem)
+            .map(|v| v.bytes() as f64)
+    };
+
+    for (op_idx, op) in prog.schedule.ops.iter().enumerate() {
+        match op {
+            ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                loop_stack.push(*trip_count_hint);
+                loop_mult *= *trip_count_hint as f64;
+            }
+            ScheduleOp::LoopEnd { .. } => {
+                let _ = loop_stack.pop();
+                loop_mult = loop_stack.iter().fold(1.0f64, |acc, &t| acc * (t as f64));
+            }
+            ScheduleOp::Product { lhs, m, n, k, .. } => {
+                let fl = 2.0 * f64::from(*m) * f64::from(*n) * f64::from(*k) * loop_mult * programs;
+                match views.get(lhs).map(|v| v.dtype) {
+                    Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => fp8_flops += fl,
+                    Some(ScalarDType::F32) => tf32_flops += fl,
+                    _ => std_flops += fl,
+                }
+            }
+            ScheduleOp::AsyncCopy { src, dst, bytes, .. } => {
+                let tile_b = *bytes as f64;
+                if views.get(src).is_some_and(|v| v.space == MemorySpace::Gmem) {
+                    l2_bytes += tile_b * loop_mult * programs;
+                }
+                if views.get(dst).is_some_and(|v| v.space == MemorySpace::Gmem) {
+                    let rmw = if matches!(
+                        prog.op_attachments.get(&op_idx),
+                        Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
+                    ) {
+                        2.0
+                    } else {
+                        1.0
+                    };
+                    l2_bytes += rmw * tile_b * loop_mult * programs;
+                }
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                for &inp in inputs {
+                    if let Some(b) = gmem_view_bytes(inp) {
+                        l2_bytes += b * loop_mult * programs;
+                    }
+                }
+                if let Some(b) = gmem_view_bytes(*output) {
+                    l2_bytes += b * loop_mult * programs;
+                }
+            }
+            ScheduleOp::Reduce { src, dst, .. } => {
+                if let Some(b) = gmem_view_bytes(*src) {
+                    l2_bytes += b * loop_mult * programs;
+                }
+                if let Some(b) = gmem_view_bytes(*dst) {
+                    l2_bytes += b * loop_mult * programs;
+                }
+            }
+            ScheduleOp::GenericStore { dst, space: MemorySpace::Gmem, .. } => {
+                if let Some(b) = gmem_view_bytes(*dst) {
+                    l2_bytes += b * loop_mult * programs;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let external_bytes: u64 = dag
+        .inputs
+        .iter()
+        .map(|s| s.dtype.byte_size_of(s.shape.iter().copied().product::<u64>()))
+        .chain(
+            dag.outputs
+                .iter()
+                .map(|s| s.dtype.byte_size_of(s.shape.iter().copied().product::<u64>())),
+        )
+        .fold(0u64, u64::saturating_add);
+    let device_bytes = external_bytes as f64;
+    ScheduledWorkSummary {
+        std_flops,
+        fp8_flops,
+        tf32_flops,
+        device_bytes,
+        l2_bytes: l2_bytes.max(device_bytes),
+    }
+}
+
+/// Returns `(model_flops, hardware_flops)` for a planned `Stage4TiledFusedPlan`, separating
+/// logical DAG FLOPs (`dag_flops`) from actual scheduled hardware FLOPs (`scheduled_work`, which
+/// includes grid-replicated producer tiles and full KV loop iterations).
+pub fn tiled_fused_flops(plan: &Stage4TiledFusedPlan) -> Result<(f64, f64), XlaError> {
+    let (ms, mf8, mt32) = dag_flops(&plan.dag);
+    let model_flops = ms + mf8 + mt32;
+    let facts = device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count)
+        .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
+    let caps = target_capabilities_for(facts).ok_or_else(|| {
+        emission_failure(
+            COMPOSITE_TILED_FUSED,
+            EmitError::Internal(format!("target capabilities unavailable for {}", plan.target_sm)),
+        )
+    })?;
+    let sym = kernel_symbol_for_dag(&plan.dag);
+    let prog = build_tiled_fused_program(&sym, &plan.dag, &caps).map_err(|err| {
+        emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(format!("{err:?}")))
+    })?;
+    let sw = scheduled_work(&plan.dag, &prog);
+    let hardware_flops = sw.std_flops + sw.fp8_flops + sw.tf32_flops;
+    Ok((model_flops, hardware_flops))
+}
+
+/// Prices a lowered `TiledFusedDag` on `facts` via CM02 GBDT-calibrated
+/// [`rime_ptx::codegen::cost::calibrated_launch_seconds`], walking the actual scheduled views and
+/// loops in `prog`. Returns `None` when calibration is unavailable (never silently falling back to
+/// uncalibrated analytic seconds).
 fn estimate_tiled_fused_seconds(
     dag: &TiledFusedDag,
     prog: &TiledProgram,
@@ -185,7 +430,6 @@ fn estimate_tiled_fused_seconds(
     zeroed_ret_indices: &[u8],
     facts: NvidiaTargetFacts,
 ) -> Option<f64> {
-    let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
     let grid = prog.schedule.grid;
     let programs = i64::from(grid[0].max(1))
         .saturating_mul(i64::from(grid[1].max(1)))
@@ -210,59 +454,13 @@ fn estimate_tiled_fused_seconds(
         .div_ceil(u64::from(facts.multiprocessors.max(1)));
     let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
 
-    let external_bytes: u64 = dag
-        .inputs
-        .iter()
-        .map(|s| s.dtype.byte_size_of(s.shape.iter().copied().product::<u64>()))
-        .chain(
-            dag.outputs
-                .iter()
-                .map(|s| s.dtype.byte_size_of(s.shape.iter().copied().product::<u64>())),
-        )
-        .fold(0u64, u64::saturating_add);
-
-    // `Gemm -> [EW] -> Gemm` and `RowReduce -> Gemm` parallelize `N` across `grid[1]`, recomputing
-    // producer stages per `by` tile; `Attention -> Gemm` and `Recurrence -> Gemm` use `grid[1]`
-    // for heads and loop `N` tiles inside each CTA without recomputing the producer.
-    let replicates_producer = matches!(
-        dag.stages.first().map(|s| &s.kind),
-        Some(FusedStageKind::Gemm { .. } | FusedStageKind::RowReduce { .. })
-    ) && matches!(dag.stages.last().map(|s| &s.kind), Some(FusedStageKind::Gemm { .. }));
-    let gy = if replicates_producer { f64::from(grid[1].max(1)) } else { 1.0 };
-    let (mut std_flops, mut fp8_flops, mut tf32_flops) = (0.0f64, 0.0f64, 0.0f64);
-    let last_stage = dag.stages.len().saturating_sub(1);
-    for (idx, st) in dag.stages.iter().enumerate() {
-        let rep = if replicates_producer && idx < last_stage { gy } else { 1.0 };
-        let sub = TiledFusedDag {
-            version: dag.version,
-            inputs: dag.inputs.clone(),
-            outputs: Vec::new(),
-            stages: vec![st.clone()],
-            bridges: Vec::new(),
-            accurate: dag.accurate,
-        };
-        let (s, f8, t32) = dag_flops(&sub);
-        std_flops += s * rep;
-        fp8_flops += f8 * rep;
-        tf32_flops += t32 * rep;
-    }
-
-    // Charge replicated L2 reads for producer inputs (all inputs except the final stage's RHS).
-    let producer_input_bytes: u64 = dag
-        .inputs
-        .iter()
-        .take(dag.inputs.len().saturating_sub(1))
-        .map(|s| s.dtype.byte_size_of(s.shape.iter().copied().product::<u64>()))
-        .fold(0u64, u64::saturating_add);
-    let device_bytes = external_bytes as f64;
-    let l2_bytes = device_bytes + (gy - 1.0).max(0.0) * (producer_input_bytes as f64);
-
+    let sw = scheduled_work(dag, prog);
     let work = rime_facts::work::Work {
-        flops: std_flops,
-        fp8_flops,
-        tf32_flops,
-        device_bytes,
-        l2_bytes,
+        flops: sw.std_flops,
+        fp8_flops: sw.fp8_flops,
+        tf32_flops: sw.tf32_flops,
+        device_bytes: sw.device_bytes,
+        l2_bytes: sw.l2_bytes,
         shared_bytes: (programs as f64) * f64::from(smem_bytes),
         kernels: 1.0,
         ..rime_facts::work::Work::default()
@@ -279,28 +477,15 @@ fn estimate_tiled_fused_seconds(
         .filter_map(|&ret_idx| dag.outputs.get(usize::from(ret_idx)))
         .map(|slot| slot.dtype.byte_size_of(slot.shape.iter().copied().product::<u64>()))
         .collect();
-    let secs = rime_ptx::codegen::cost::calibrated_launch_seconds(
+    rime_ptx::codegen::cost::calibrated_launch_seconds(
         &facts,
         family,
-        work.clone(),
+        work,
         (programs, resident, threads, smem_bytes),
         &clear_bytes,
     )
-    .unwrap_or_else(|_| {
-        let mut s = rime_facts::work::launch_seconds(
-            &work,
-            programs,
-            &priced,
-            resident,
-            f64::from(threads) / 32.0,
-            None,
-        );
-        for &bytes in &clear_bytes {
-            s += rime_ptx::codegen::cost::zero_fill_seconds(bytes, &facts, &priced);
-        }
-        s
-    });
-    (secs.is_finite() && secs >= 0.0).then_some(secs)
+    .ok()
+    .filter(|secs| secs.is_finite() && *secs >= 0.0)
 }
 
 /// Plans one `rime.tiled_fused` request via `build_tiled_fused_program` + `lower_tiled_schedule`.
@@ -322,6 +507,11 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     if let Err(why) = attrs.ensure_empty() {
         return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: {why}")));
+    }
+    if uses_pdl {
+        return Ok(PlanResult::declined(format!(
+            "{COMPOSITE_TILED_FUSED}: uses_pdl=true requires griddepcontrol lowering"
+        )));
     }
     if dag_hex.is_empty() {
         return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: missing dag_hex")));
@@ -379,20 +569,11 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         Ok(f) => f,
         Err(why) => return Ok(PlanResult::declined(why)),
     };
-    let Some(caps) = target_capabilities_for(facts) else {
-        return Ok(PlanResult::declined(format!(
-            "{COMPOSITE_TILED_FUSED}: target capabilities unavailable for {target_sm}"
-        )));
+    let built = match build_and_lower_tiled_fused(&dag, facts) {
+        Ok(b) => b,
+        Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: {why}"))),
     };
-    let sym = kernel_symbol_for_dag(&dag);
-    let prog = match build_tiled_fused_program(&sym, &dag, &caps) {
-        Ok(p) => p,
-        Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: {why:?}"))),
-    };
-    let lowered = match lower_tiled_schedule(&prog, target_sm) {
-        Ok(l) => l,
-        Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: lower failed: {why:?}"))),
-    };
+    let (prog, lowered) = (&built.0, &built.1);
     if deterministic
         && lowered.kernel.body.stmts().is_ok_and(|stmts| {
             stmts
@@ -455,28 +636,18 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
 /// + `lower_tiled_schedule` + `certify_kernel` pipeline.
 pub fn compile_stage4_tiled_fused_kernel(req: &CompileKernelRequest) -> Result<CompiledKernel, XlaError> {
     let plan = Stage4TiledFusedPlan::decode(&req.backend_config)?;
+    if plan.uses_pdl {
+        return Err(emission_failure(
+            COMPOSITE_TILED_FUSED,
+            EmitError::Plan("uses_pdl=true requires griddepcontrol lowering".into()),
+        ));
+    }
     let target_sm = check_compile_target(req, plan.target_sm, COMPOSITE_TILED_FUSED)?;
     let facts = device_facts(target_sm, plan.max_smem_bytes, plan.sm_count)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let caps = target_capabilities_for(facts).ok_or_else(|| {
-        emission_failure(
-            COMPOSITE_TILED_FUSED,
-            EmitError::Internal(format!("target capabilities unavailable for {target_sm}")),
-        )
-    })?;
-    let sym = kernel_symbol_for_dag(&plan.dag);
-    let prog = build_tiled_fused_program(&sym, &plan.dag, &caps).map_err(|err| {
-        emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(format!("{err:?}")))
-    })?;
-    let mut lowered = lower_tiled_schedule(&prog, target_sm).map_err(|err| {
-        emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(format!("{err:?}")))
-    })?;
-    // `lower_tiled_schedule` already calls `hooks::emit::declared`; strip `%hk*` bank decls so
-    // `certify_kernel`'s `hooks::emit::declared` pass never duplicates hook register declarations.
-    lowered
-        .kernel
-        .reg_decls
-        .retain(|d| !matches!(d, PtxRegDecl::Bank { prefix, .. } if prefix.starts_with("%hk")));
+    let built = build_and_lower_tiled_fused(&plan.dag, facts)
+        .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
+    let (prog, lowered) = (&built.0, &built.1);
     let warp_group_threads = if facts.family == NvidiaIsaFamily::HopperWgmmaTma { 128 } else { 32 };
     let cta_group_size = if prog
         .schedule
@@ -502,11 +673,11 @@ pub fn compile_stage4_tiled_fused_kernel(req: &CompileKernelRequest) -> Result<C
         facts,
         isa_plan,
         lowered.peak_tmem_columns,
-        lowered.kernel,
-        lowered.abi,
+        lowered.kernel.clone(),
+        lowered.abi.clone(),
     )
     .map_err(|err| emission_failure(COMPOSITE_TILED_FUSED, emit_reason(err)))?;
-    finalize_stage4_compile(req, target_sm, emitted, &[], plan.uses_pdl, COMPOSITE_TILED_FUSED)
+    finalize_stage4_compile(req, target_sm, emitted, &[], false, COMPOSITE_TILED_FUSED)
 }
 
 #[cfg(all(test, not(miri)))]
@@ -825,6 +996,54 @@ mod tests {
                 ..req
             };
             assert!(matches!(plan_region(&bad_req).unwrap(), PlanOutcome::Declined(_)));
+
+            // 5. `uses_pdl=true` must decline until `cute/schedule.rs` emits `griddepcontrol`.
+            let mut pdl_req = make_req(
+                b300,
+                &mk_gemm_chain(128, 64),
+                vec![td(Dtype::Bf16, &[128, 64]), td(Dtype::Bf16, &[64, 64]), td(Dtype::Bf16, &[64, 64])],
+                vec![td(Dtype::F32, &[128, 64])],
+            );
+            pdl_req.attrs.push(("uses_pdl".into(), AttrValue::Bool(true)));
+            assert!(
+                matches!(plan_region(&pdl_req).unwrap(), PlanOutcome::Declined(_)),
+                "uses_pdl=true must be declined without griddepcontrol lowering"
+            );
+
+            // 6. Schedule-walked pricing + `tiled_fused_flops` accuracy:
+            //    - `Gemm1(BF16) -> Gemm2(BF16 -> F32)` classifies BOTH products as BF16 (`tf32_flops == 0.0`).
+            //    - Permuted `ExternalInput` order (`[W2, A, W1]`) produces identical `scheduled_work`.
+            //    - Replicated `N2=512` (`gy=8`) yields `hardware_flops > model_flops` (exact 8× Gemm1).
+            let facts_b300 = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+            let dag_ord = mk_gemm_chain(256, 512);
+            let prog_ord = build_and_lower_tiled_fused(&dag_ord, facts_b300).unwrap();
+            let sw_ord = scheduled_work(&dag_ord, &prog_ord.0);
+            assert_eq!(sw_ord.tf32_flops, 0.0, "BF16 handoff into F32-output Gemm2 must never price as TF32");
+            let dag_perm = fused_dag_2stage(
+                vec![slot(ScalarDType::Bf16, &[64, 512]), slot(ScalarDType::Bf16, &[256, 64]), slot(ScalarDType::Bf16, &[64, 64])],
+                vec![256, 512],
+                vec![
+                    gemm_stage_2d(256, 64, 64, FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2), ScalarDType::Bf16),
+                    gemm_stage_2d(256, 512, 64, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(0), ScalarDType::F32),
+                ],
+                BridgeSpace::Auto,
+            );
+            let prog_perm = build_and_lower_tiled_fused(&dag_perm, facts_b300).unwrap();
+            let sw_perm = scheduled_work(&dag_perm, &prog_perm.0);
+            assert_eq!(sw_ord.l2_bytes, sw_perm.l2_bytes, "scheduled_work L2 must be invariant to ExternalInput order");
+            assert_eq!(sw_ord.std_flops, sw_perm.std_flops);
+            let plan_rep = Stage4TiledFusedPlan {
+                target_sm: TargetSm::Sm103a,
+                max_smem_bytes: b300.smem_per_block_optin,
+                sm_count: b300.sm_count,
+                uses_pdl: false,
+                dag: dag_ord,
+            };
+            let (m_fl, h_fl) = tiled_fused_flops(&plan_rep).unwrap();
+            let want_model = 2.0 * 256.0 * 64.0 * 64.0 + 2.0 * 256.0 * 512.0 * 64.0;
+            let want_hw = 8.0 * (2.0 * 256.0 * 64.0 * 64.0) + 2.0 * 256.0 * 512.0 * 64.0;
+            assert_eq!(m_fl, want_model);
+            assert_eq!(h_fl, want_hw);
         }
     }
 }

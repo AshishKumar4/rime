@@ -5052,6 +5052,7 @@ fn xla_composite_schema<'py>(py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
                 let sd = PyDict::new(py);
                 sd.set_item("name", slot.name)?;
                 sd.set_item("optional", slot.optional)?;
+                sd.set_item("variadic", slot.variadic)?;
                 match slot.guard {
                     Some(g) => sd.set_item("guard", g)?,
                     None => sd.set_item("guard", py.None())?,

@@ -125,7 +125,8 @@ fn is_zero_cost_view_op(op: &crate::ir::Op) -> bool {
 /// scalar bytes rather than the expanded tensor size).
 fn effective_operand_bytes(graph: &Graph, index: &GraphIndex, mut val: ValueId) -> u64 {
     let mut best = graph.value_shape(val).byte_size().unwrap_or(0);
-    for _ in 0..16 {
+    let mut seen: HashSet<ValueId> = HashSet::new();
+    while seen.insert(val) {
         let Some((pid, _)) = index.producer_of(val) else { break };
         let node = graph.node(pid);
         if matches!(
@@ -144,14 +145,14 @@ fn effective_operand_bytes(graph: &Graph, index: &GraphIndex, mut val: ValueId) 
 
 /// Estimated standalone runtime (launch + DRAM reads/writes) of one raw non-view op in `graph`
 /// on the exact same CM02 GBDT-calibrated `"rows"` clock (`raw_pointwise_seconds`) used by Stage 4
-/// planners (`row_plan_seconds`), falling back to `saved_kernel_dram_seconds` when catalog pricing
-/// is unavailable.
+/// planners (`row_plan_seconds`). Returns `None` if calibration is unavailable so components never
+/// silently mix analytic DRAM estimates with GBDT-calibrated quotes.
 fn raw_node_unfused_seconds(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
     nid: NodeId,
-) -> f64 {
+) -> Option<f64> {
     let node = graph.node(nid);
     let read_bytes: u64 = node
         .operands
@@ -171,13 +172,66 @@ fn raw_node_unfused_seconds(
         .max()
         .unwrap_or(1)
         .max(1);
-    if let Ok(secs) = rime_ptx::codegen::cost::raw_pointwise_seconds(io_bytes, elems, &target)
-        && secs.is_finite()
-        && secs >= 0.0
-    {
-        return secs;
+    rime_ptx::codegen::cost::raw_pointwise_seconds(io_bytes, elems, &target)
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)
+}
+
+/// Calibrated GBDT `"rows"`-clock savings of contracting a raw-op [`RegionKind::TileLoop`] into
+/// one `loops` kernel (`sum(raw_node_unfused_seconds) - raw_pointwise_seconds(fused)`), matching
+/// the exact clock used by [`region_saved_seconds`] so templates and `TileLoop`s compete without
+/// dropping to DRAM or mixing analytic/GBDT clocks.
+fn tile_loop_calibrated_saved_seconds(
+    graph: &Graph,
+    index: &GraphIndex,
+    target: NvidiaTargetFacts,
+    rep: &Replacement,
+) -> Option<f64> {
+    let mut unfused_s = 0.0f64;
+    let mut compute_nodes = 0usize;
+    for &nid in &rep.replaced_nodes {
+        let node = graph.node(nid);
+        if is_zero_cost_view_op(&node.op) {
+            continue;
+        }
+        if matches!(node.op, crate::ir::Op::Composite { .. } | crate::ir::Op::Dot(_)) {
+            return None;
+        }
+        compute_nodes += 1;
+        unfused_s += raw_node_unfused_seconds(graph, index, target, nid)?;
     }
-    saved_kernel_dram_seconds(target, io_bytes, 1)
+    if compute_nodes == 0 {
+        return Some(0.0);
+    }
+    let read_bytes: u64 = rep
+        .operands
+        .iter()
+        .filter_map(|s| s.value)
+        .map(|v| effective_operand_bytes(graph, index, v))
+        .fold(0u64, u64::saturating_add);
+    let write_bytes: u64 = rep
+        .results
+        .iter()
+        .filter_map(|s| s.value)
+        .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
+        .fold(0u64, u64::saturating_add);
+    let elems: u64 = rep
+        .results
+        .iter()
+        .filter_map(|s| s.value)
+        .filter_map(|v| graph.value_shape(v).num_elements())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+    let fused_s = rime_ptx::codegen::cost::raw_pointwise_seconds(
+        read_bytes.saturating_add(write_bytes),
+        elems,
+        &target,
+    )
+    .ok()
+    .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
+    let delta = unfused_s - fused_s;
+    delta.is_finite().then_some(delta)
 }
 
 /// Constructs the canonical 1-node `Replacement` view of an existing `Op::Composite` or plain
@@ -275,7 +329,10 @@ fn region_saved_seconds(
     // exposing them to GBDT leaf jitter between two equal-work single launches.
     let is_single_node_upgrade =
         base_reps.len() == 1 && raw_nodes.is_empty() && members.len() == 1;
-    if !base_reps.is_empty() && !unquotable_dot && !is_single_node_upgrade {
+    if (!base_reps.is_empty() || !raw_nodes.is_empty())
+        && !unquotable_dot
+        && !is_single_node_upgrade
+    {
         let fused_timings: Option<Vec<LaunchTiming>> =
             members.iter().map(|rep| quote_rep(rep)).collect();
         // Query `quote_baseline` lazily only when `members` actually carry `plan_timing()`,
@@ -285,11 +342,11 @@ fn region_saved_seconds(
                 .iter()
                 .map(quote_baseline)
                 .collect::<Option<Vec<LaunchTiming>>>()
-        {
-            let raw_s: f64 = raw_nodes
+            && let Some(raw_s) = raw_nodes
                 .iter()
                 .map(|&nid| raw_node_unfused_seconds(graph, index, target, nid))
-                .sum();
+                .try_fold(0.0f64, |acc, x| x.map(|v| acc + v))
+        {
             let exact_saved = if base_ts.len() == 1 && fused_ts.len() == 1 {
                 raw_s - LaunchTiming::delta_seconds(base_ts[0], fused_ts[0])
             } else {
@@ -1670,8 +1727,19 @@ fn run_single_round(
                         claimed.extend(dep.replaced_nodes.iter().copied());
                     }
                     on_group_committed(&grp.deps, &grp.prod);
-                    replacements.push(grp.prod.clone());
-                    replacements.extend(grp.deps.iter().cloned());
+                    let per_member = candidates[sel_idx].saved_seconds;
+                    let mut prod = grp.prod.clone();
+                    if per_member > 1e-12 {
+                        prod.estimated_saved_seconds = per_member;
+                    }
+                    replacements.push(prod);
+                    for dep in &grp.deps {
+                        let mut dep_won = dep.clone();
+                        if per_member > 1e-12 {
+                            dep_won.estimated_saved_seconds = per_member;
+                        }
+                        replacements.push(dep_won);
+                    }
                 }
                 ProposalPayload::Single { rep, aux_real_vals } => {
                     claimed.extend(rep.replaced_nodes.iter().copied());
@@ -1728,6 +1796,7 @@ fn run_single_round(
 /// fusions (`RMSNorm -> GEMM`, `GEMM -> SwiGLU/Quant`, `Attention -> Gate`). Returns the sorted
 /// winning `TileLoop` IDs, their contracted synthetic replacements, and whether any template
 /// replacement was displaced (so callers can re-optimize uncovered nodes around winning tiles).
+#[allow(clippy::too_many_arguments)]
 fn compete_composed_with_tile_loops(
     graph: &Graph,
     index: &GraphIndex,
@@ -1736,6 +1805,8 @@ fn compete_composed_with_tile_loops(
     oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
     current_committed: &mut Vec<CommittedRep>,
     extra_candidates: &[partition_milp::FusedRegionCandidate],
+    quote_rep: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
+    quote_baseline: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
 ) -> (Vec<usize>, Vec<Replacement>, bool) {
     if extra_candidates.is_empty() || current_committed.is_empty() {
         return (Vec::new(), Vec::new(), false);
@@ -1867,6 +1938,7 @@ fn compete_composed_with_tile_loops(
     let mut candidates: Vec<partition_milp::FusedRegionCandidate> =
         Vec::with_capacity(n_tmpl + valid_extras.len());
     let mut payloads: Vec<Phase2Payload> = Vec::with_capacity(n_tmpl + valid_extras.len());
+    let mut cand_scores: Vec<CandidateScores> = Vec::with_capacity(n_tmpl + valid_extras.len());
     let mut next_group: u32 = 1;
 
     for comp in comps {
@@ -1875,12 +1947,17 @@ fn compete_composed_with_tile_loops(
             .iter()
             .flat_map(|&i| current_committed[i].dead_views.iter().copied())
             .collect();
-        let raw_saved = candidate_saved_seconds(graph, index, target, &comp_reps, &comp_dead);
-        let Some(total_saved) = score_for_milp(raw_saved, options.use_cost_gate) else {
-            continue;
-        };
-        let per_member = total_saved / (comp.len() as f64);
-        let group_id = (comp.len() > 1).then(|| {
+        let (exact_s, fallback_s) = region_saved_seconds(
+            graph,
+            index,
+            target,
+            &comp_reps,
+            &comp_dead,
+            quote_rep,
+            quote_baseline,
+        );
+        let group_size = comp.len();
+        let group_id = (group_size > 1).then(|| {
             let g = next_group;
             next_group = next_group.saturating_add(1);
             g
@@ -1895,12 +1972,18 @@ fn compete_composed_with_tile_loops(
                 },
                 nodes: cre.rep.replaced_nodes.clone(),
                 dead_views: cre.dead_views.clone(),
-                saved_seconds: per_member,
+                saved_seconds: 0.0,
                 atomic_group: group_id,
                 external_operands: Some(cre.rep.operands.iter().filter_map(|s| s.value).collect()),
                 replacement: None,
             });
             payloads.push(Phase2Payload::Template(i));
+            cand_scores.push(CandidateScores {
+                exact: exact_s,
+                product: None,
+                fallback: fallback_s,
+                group_size,
+            });
         }
     }
 
@@ -1916,19 +1999,33 @@ fn compete_composed_with_tile_loops(
         let covered_nodes = synthetic_rep.replaced_nodes.clone();
         let canonical_ops: Vec<ValueId> =
             synthetic_rep.operands.iter().filter_map(|s| s.value).collect();
+        let exact_s = tile_loop_calibrated_saved_seconds(graph, index, target, &synthetic_rep);
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
             kind: partition_milp::RegionKind::TileLoop,
             nodes: covered_nodes,
             dead_views: Vec::new(),
-            saved_seconds: extra.saved_seconds,
+            saved_seconds: 0.0,
             atomic_group: remapped_group,
             external_operands: Some(canonical_ops),
             replacement: None,
         });
         payloads.push(Phase2Payload::TileLoop { extra_id: extra.id, synthetic_rep });
+        cand_scores.push(CandidateScores {
+            exact: exact_s,
+            product: None,
+            fallback: extra.saved_seconds,
+            group_size: 1,
+        });
     }
+
+    reconcile_component_scores(
+        &mut candidates,
+        &mut payloads,
+        &cand_scores,
+        options.use_cost_gate,
+    );
 
     let base_dag = ContractedDag::new(graph);
     let Some((mut kept_indices, mut selected_tile_pairs)) = solve_milp_with_cuts(
@@ -2460,6 +2557,7 @@ where
     )
     .unwrap_or_default();
 
+    let quote_phase2 = |rep: &Replacement| memo_admit_outcome(rep).planned_timing();
     let (selected_tile_loops, selected_tile_reps, dropped_any) = compete_composed_with_tile_loops(
         graph,
         &base_index,
@@ -2468,6 +2566,8 @@ where
         oracle,
         &mut current_committed,
         extra_candidates,
+        &quote_phase2,
+        &memo_quote_baseline,
     );
     if !selected_tile_loops.is_empty() && dropped_any {
         let locked_nodes: HashSet<NodeId> = selected_tile_reps
@@ -6833,5 +6933,47 @@ mod tests {
         let tiled_wins = run_with_quotes(49e-6, 49e-6, Some(85e-6));
         assert_eq!(tiled_wins.replacements.len(), 1);
         assert_eq!(tiled_wins.replacements[0].composite_name, tiled_fused::COMPOSITE_TILED_FUSED_NAME);
+
+        // 5. Phase-2 template-vs-TileLoop competition preserves calibrated GBDT clocks rather than
+        //    reverting to raw DRAM savings: a raw SwiGLU (`silu(a) * b`) competing with an equal-coverage
+        //    TileLoop flips cleanly according to `rime.swiglu`'s calibrated `plan_seconds()`.
+        let mut sg = Graph::default();
+        let (_, ga) = sg.push_node(Op::Parameter(0), vec![], vec![sh.clone()]);
+        let (_, gb) = sg.push_node(Op::Parameter(1), vec![], vec![sh.clone()]);
+        let (n_sig, sig) = sg.push_node(Op::Unary(UnaryOp::Silu), vec![ga[0]], vec![sh.clone()]);
+        let (n_mul, mul) = sg.push_node(Op::Binary(BinaryOp::Mul), vec![sig[0], gb[0]], vec![sh.clone()]);
+        sg.outputs = vec![mul[0]];
+        let s_idx = GraphIndex::build(&sg);
+        let tile_nodes = vec![n_sig, n_mul];
+        let tile_rep = tile_loop_replacement(&sg, &s_idx, &tile_nodes, 0.0).unwrap();
+        let tile_dram = candidate_saved_seconds(&sg, &s_idx, facts, &[&tile_rep], &[]);
+        let tile_cal = tile_loop_calibrated_saved_seconds(&sg, &s_idx, facts, &tile_rep).unwrap();
+        let extra = vec![partition_milp::FusedRegionCandidate {
+            id: 11,
+            kind: partition_milp::RegionKind::TileLoop,
+            nodes: tile_nodes,
+            dead_views: vec![],
+            saved_seconds: tile_dram,
+            atomic_group: None,
+            external_operands: None,
+            replacement: None,
+        }];
+        // Raw unfused SwiGLU on calibrated clock minus `tile_cal` is the TileLoop's fused runtime.
+        let unfused_cal = raw_node_unfused_seconds(&sg, &s_idx, facts, n_sig).unwrap()
+            + raw_node_unfused_seconds(&sg, &s_idx, facts, n_mul).unwrap();
+        let tile_fused_s = unfused_cal - tile_cal;
+        // Fast template (0.5x TileLoop runtime) beats TileLoop on calibrated clock.
+        let fast = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra, |_| {
+            AdmitOutcome::admitted(Some(tile_fused_s * 0.5))
+        });
+        assert!(fast.selected_tile_loops.is_empty());
+        assert_eq!(fast.plan.replacements[0].composite_name, "rime.swiglu");
+        // Slow template (1.5x TileLoop runtime, still faster than unfused so Phase 1 admits it)
+        // loses to TileLoop in Phase 2 even though both have identical DRAM savings.
+        let slow = rewrite_graph_with_tile_loops(&sg, facts, &opts, None, &extra, |_| {
+            AdmitOutcome::admitted(Some((tile_fused_s * 1.5).min(unfused_cal * 0.99)))
+        });
+        assert_eq!(slow.selected_tile_loops, vec![11]);
+        assert!(slow.plan.replacements.is_empty());
     }
 }

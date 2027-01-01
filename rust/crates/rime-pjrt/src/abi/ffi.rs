@@ -166,6 +166,16 @@ pub(crate) fn register_legacy_handler(
     Ok(())
 }
 
+const fn typed_handler_command_buffer_compatible(
+    traits: u32,
+    bundle: &XLA_FFI_Handler_Bundle,
+) -> bool {
+    (traits & COMMAND_BUFFER_COMPATIBLE) != 0
+        && bundle.prepare.is_none()
+        && bundle.initialize.is_none()
+        && bundle.record.is_none()
+}
+
 /// Whether `target` is registered in this process for the selected backend (`is_gpu`) as typed FFI
 /// (`typed == true`) or legacy custom call (`typed == false`).
 pub fn is_registered(target: &str, typed: bool, is_gpu: bool) -> bool {
@@ -176,6 +186,39 @@ pub fn is_registered(target: &str, typed: bool, is_gpu: bool) -> bool {
     } else {
         reg.legacy.contains_key(&(platform, target.to_owned()))
     }
+}
+
+/// Whether `target` is registered on the GPU FFI platform with `COMMAND_BUFFER_COMPATIBLE` and an
+/// execute-only handler bundle (no `prepare`/`initialize`/`record` host stages).
+pub fn is_gpu_command_buffer_compatible(target: &str) -> bool {
+    let reg = HANDLER_REGISTRY.read().unwrap_or_else(PoisonError::into_inner);
+    reg.typed
+        .get(&(FfiPlatform::Gpu, target.to_owned()))
+        .is_some_and(|entry| typed_handler_command_buffer_compatible(entry.traits, &entry.bundle))
+}
+
+/// Single source of truth for whether an `Action::CustomCall` can be captured into a monolithic
+/// GPU CUDA graph without host cuts (`api_version == 4`, `!has_side_effect`, and registered as a
+/// stream-only `COMMAND_BUFFER_COMPATIBLE` GPU FFI handler).
+pub fn is_capturable_gpu_custom_call(call: &CustomCall) -> bool {
+    call.api_version == 4
+        && !call.has_side_effect
+        && is_gpu_command_buffer_compatible(&call.target)
+}
+
+#[cfg(test)]
+pub(crate) fn register_noop_gpu_handler_for_test(name: &str, traits: u32) {
+    unsafe extern "C" fn noop_exec(_frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        null_mut()
+    }
+    let bundle = XLA_FFI_Handler_Bundle {
+        instantiate: None,
+        prepare: None,
+        initialize: None,
+        execute: Some(noop_exec),
+        record: None,
+    };
+    let _ = register_typed_handler(FfiPlatform::Gpu, name, bundle, traits);
 }
 
 #[cfg(test)]
@@ -1497,10 +1540,7 @@ impl FfiInstance {
         matches!(
             &self.handler,
             ResolvedHandler::Typed(typed)
-                if (typed.traits & COMMAND_BUFFER_COMPATIBLE) != 0
-                    && typed.bundle.prepare.is_none()
-                    && typed.bundle.initialize.is_none()
-                    && typed.bundle.record.is_none()
+                if typed_handler_command_buffer_compatible(typed.traits, &typed.bundle)
         )
     }
 

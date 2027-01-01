@@ -30,7 +30,7 @@ use rime_xla::stage4_gemm_ext::{
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
 use rime_xla::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan};
-use rime_xla::stage4_tiled_fused::{Stage4TiledFusedPlan, dag_flops};
+use rime_xla::stage4_tiled_fused::{Stage4TiledFusedPlan, tiled_fused_flops};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -1461,13 +1461,12 @@ fn work_of(
         }
         CompositeFamily::TiledFused => {
             let p = Stage4TiledFusedPlan::decode(config)?;
-            let (s, f8, t32) = dag_flops(&p.dag);
-            let flops = s + f8 + t32;
+            let (model_flops, hardware_flops) = tiled_fused_flops(&p)?;
             (
-                flops * 0.5,
+                hardware_flops * 0.5,
                 KernelCost {
-                    hardware_flops: flops,
-                    model_flops: flops,
+                    hardware_flops,
+                    model_flops,
                     bounded: false,
                     exact_group: None,
                     unknown_work: false,

@@ -250,6 +250,18 @@ pub fn zero_fill_seconds(size_bytes: u64, facts: &NvidiaTargetFacts, priced: &Pr
     launch_seconds(&work, programs, priced, resident, f64::from(threads) / 32.0, None)
 }
 
+/// CM02 GBDT-calibrated runtime quote in seconds for clearing `size_bytes` on `facts`' device,
+/// reusing [`zero_fill_launch`] so calibrated multi-launch plans stay on one clock.
+pub fn calibrated_zero_fill_seconds(
+    size_bytes: u64,
+    facts: &NvidiaTargetFacts,
+) -> Result<f64, IsaLegalityError> {
+    if size_bytes == 0 {
+        return Ok(0.0);
+    }
+    score_launches(facts, "rows", &[zero_fill_launch(size_bytes as f64, facts)], quote)
+}
+
 /// Calibrated CM02 timing for one admitted launch plan, optionally carrying the uncalibrated
 /// hardware-physics analytic launch time, auxiliary non-launch time, and a structural schedule
 /// fingerprint. When a single-anchor fusion compares `fused` against `bare` on the same

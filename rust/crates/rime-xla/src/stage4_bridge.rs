@@ -1995,20 +1995,34 @@ fn evaluated_launches_timing(
     evaluated: &[XlaLaunch],
     overrides: &[Option<f64>],
 ) -> Option<rime_ptx::codegen::cost::LaunchTiming> {
+    // Only synthesize a calibrated multi-launch quote when at least one primary launch supplies a
+    // real calibrated override (e.g. `stage4_families` attention passes + tiny helper launches).
+    // Plans with no specialized cost override (such as standalone `ChunkO`) return `None` rather
+    // than wrapping an IO-only analytic estimate as calibrated GBDT timing.
+    if !overrides.iter().any(Option::is_some) {
+        return None;
+    }
     let facts = device_facts(target_sm, req.target.smem_per_block_optin, req.target.sm_count).ok()?;
-    let priced = rime_ptx::codegen::cost::priced_target(&facts).ok()?;
     let mut total = 0.0f64;
     for (idx, (stage, ev)) in launch_plans.iter().zip(evaluated).enumerate() {
-        for zr in stage.zeroed_scratch_regions {
-            total += rime_ptx::codegen::cost::zero_fill_seconds(zr.size_bytes, &facts, &priced);
-        }
         if let Some(secs) = overrides.get(idx).copied().flatten().filter(|s| s.is_finite() && *s >= 0.0) {
+            for zr in stage.zeroed_scratch_regions {
+                total += rime_ptx::codegen::cost::calibrated_zero_fill_seconds(zr.size_bytes, &facts).ok()?;
+            }
             total += secs;
             continue;
         }
+        let mut clear_bytes: Vec<u64> = stage
+            .zeroed_scratch_regions
+            .iter()
+            .map(|zr| zr.size_bytes)
+            .filter(|&b| b > 0)
+            .collect();
         for &ret_idx in &stage.formal_abi.zeroed_ret_indices {
-            let clear_bytes = ev.rets.get(usize::from(ret_idx))?.checked_byte_len()?;
-            total += rime_ptx::codegen::cost::zero_fill_seconds(clear_bytes, &facts, &priced);
+            let b = ev.rets.get(usize::from(ret_idx))?.checked_byte_len()?;
+            if b > 0 {
+                clear_bytes.push(b);
+            }
         }
         let mut io_bytes = 0u64;
         for buf in ev.args.iter().chain(&ev.rets) {
@@ -2041,14 +2055,14 @@ fn evaluated_launches_timing(
             kernels: 1.0,
             ..rime_facts::work::Work::default()
         };
-        total += rime_facts::work::launch_seconds(
-            &work,
-            programs,
-            &priced,
-            i64::from(resident),
-            f64::from(threads) / 32.0,
-            None,
-        );
+        total += rime_ptx::codegen::cost::calibrated_launch_seconds(
+            &facts,
+            "rows",
+            work,
+            (programs, i64::from(resident), threads, smem),
+            &clear_bytes,
+        )
+        .ok()?;
     }
     rime_ptx::codegen::cost::LaunchTiming::calibrated_only(total)
 }
