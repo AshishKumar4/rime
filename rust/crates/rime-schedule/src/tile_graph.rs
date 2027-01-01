@@ -2460,8 +2460,21 @@ pub fn validate_tiled_program_with_access_plan(
 
     let mut predicated_oob_views = BTreeSet::new();
     let mut unpredicated_gmem_views = BTreeSet::new();
+    let mut mask_depth = 0u32;
     for (op_idx, op) in sched.ops.iter().enumerate() {
-        let is_pred = matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::PredicatedOob));
+        match op {
+            ScheduleOp::MaskedStart { .. } => {
+                mask_depth = mask_depth.saturating_add(1);
+                continue;
+            }
+            ScheduleOp::MaskedEnd { .. } => {
+                mask_depth = mask_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        let is_pred = mask_depth > 0
+            || matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::PredicatedOob));
         let mut mark = |vid: BufferId| {
             if sched.views.iter().any(|v| v.id == vid && v.space == MemorySpace::Gmem) {
                 if is_pred {

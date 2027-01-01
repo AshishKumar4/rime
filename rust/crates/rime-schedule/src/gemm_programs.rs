@@ -361,19 +361,57 @@ pub fn build_tiled_chained_gemm_program(
     let mut st_smems = Vec::with_capacity(p_cnt);
     let mut part_smems = Vec::with_capacity(p_cnt);
     let mut scan_smems = Vec::with_capacity(p_cnt);
+    let mut out_smems = Vec::with_capacity(p_cnt);
     for _ in 0..p_cnt {
         w_smems.push(add_view(cfg.dtype, vec![tn64, tk64], &["n", "k"], cfg.stage_space, false));
         st_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
         part_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
         scan_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
+        if cfg.has_bias {
+            out_smems.push(add_view(cfg.out_dtype, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
+        }
     }
+
+    let hook_out_dt = match cfg.out_dtype {
+        ScalarDType::Bf16 => crate::hook_ir::Dtype::Bf16,
+        ScalarDType::F16 => crate::hook_ir::Dtype::F16,
+        ScalarDType::F32 => crate::hook_ir::Dtype::F32,
+        other => {
+            return Err(TiledProgramError::InvalidGlobalShape {
+                view: 0,
+                detail: format!("ChainedGemm unsupported output dtype {other:?}"),
+            });
+        }
+    };
+    let bias_hook_canonical = if cfg.has_bias {
+        let mut b = crate::hook_ir::Builder::new(1);
+        let lane = b.lane(0).map_err(|e| TiledProgramError::InvalidGlobalShape { view: 0, detail: format!("{e}") })?;
+        let side = b
+            .side(crate::hook_ir::Dtype::F32, crate::hook_ir::Index::COL)
+            .map_err(|e| TiledProgramError::InvalidGlobalShape { view: 0, detail: format!("{e}") })?;
+        let sum = b
+            .binary(crate::hook_ir::Binary::Add, lane, side)
+            .map_err(|e| TiledProgramError::InvalidGlobalShape { view: 0, detail: format!("{e}") })?;
+        b.output(sum, hook_out_dt)
+            .map_err(|e| TiledProgramError::InvalidGlobalShape { view: 0, detail: format!("{e}") })?;
+        Some(
+            b.finish()
+                .map_err(|e| TiledProgramError::InvalidGlobalShape { view: 0, detail: format!("{e}") })?
+                .canonical(),
+        )
+    } else {
+        None
+    };
 
     let a_bytes = cfg.dtype.byte_size_of(tm64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
-    let c_bytes = ScalarDType::F32.byte_size_of(tm64 * tn64);
+    let c_bytes = cfg.out_dtype.byte_size_of(tm64 * tn64);
     let mut ops = Vec::new();
     for &st in &st_smems {
         ops.push(ScheduleOp::GenericStore { dst: st, space: cfg.stage_space, role: 0 });
+    }
+    for &os in &out_smems {
+        ops.push(ScheduleOp::GenericStore { dst: os, space: cfg.stage_space, role: 0 });
     }
     if cfg.stage_space == MemorySpace::Smem {
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
@@ -413,8 +451,37 @@ pub fn build_tiled_chained_gemm_program(
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     for p in 0..p_cnt {
         let narrower = cfg.n_dims[p] < max_n;
-        let store_idx = ops.len();
-        if cfg.out_dtype == ScalarDType::F32 && !cfg.has_bias {
+        if let Some(ref canon) = bias_hook_canonical {
+            if narrower {
+                ops.push(ScheduleOp::MaskedStart { role: 0 });
+            }
+            let ew_idx = ops.len();
+            ops.push(ScheduleOp::elementwise(vec![st_smems[p], b_gmems[p]], out_smems[p], 0));
+            op_attachments.insert(
+                ew_idx,
+                TileOpAttachment::Hook { program_canonical: canon.clone() },
+            );
+            if narrower {
+                ops.push(ScheduleOp::MaskedEnd { role: 0 });
+            }
+            if cfg.stage_space == MemorySpace::Smem {
+                ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
+            }
+            let store_idx = ops.len();
+            ops.push(ScheduleOp::AsyncCopy {
+                src: out_smems[p],
+                dst: y_gmems[p],
+                ring: None,
+                slot: 0,
+                bytes: c_bytes,
+                role: 0,
+                multicast_mask: 0,
+            });
+            if narrower {
+                op_attachments.insert(store_idx, TileOpAttachment::PredicatedOob);
+            }
+        } else if cfg.out_dtype == ScalarDType::F32 {
+            let store_idx = ops.len();
             ops.push(ScheduleOp::AsyncCopy {
                 src: st_smems[p],
                 dst: y_gmems[p],
@@ -424,15 +491,15 @@ pub fn build_tiled_chained_gemm_program(
                 role: 0,
                 multicast_mask: 0,
             });
-        } else {
-            let mut ew_in = vec![st_smems[p]];
-            if cfg.has_bias {
-                ew_in.push(b_gmems[p]);
+            if narrower {
+                op_attachments.insert(store_idx, TileOpAttachment::PredicatedOob);
             }
-            ops.push(ScheduleOp::elementwise(ew_in, y_gmems[p], 0));
-        }
-        if narrower {
-            op_attachments.insert(store_idx, TileOpAttachment::PredicatedOob);
+        } else {
+            let store_idx = ops.len();
+            ops.push(ScheduleOp::elementwise(vec![st_smems[p]], y_gmems[p], 0));
+            if narrower {
+                op_attachments.insert(store_idx, TileOpAttachment::PredicatedOob);
+            }
         }
     }
 
