@@ -9955,7 +9955,9 @@ mod tests {
                     *multicast_mask = 3;
                 }
             }
-            // Reject non-divisible `GridDiv(X, 3)` on `grid=[6,1,1], cluster=[2,1,1]` and non-identity `GridRemap`.
+            // Reject non-divisible `GridDiv(X, 3)` on `grid=[6,1,1], cluster=[2,1,1]` and a real
+            // varying-Y remap (`grid=[6,2,1], cluster=[2,1,1], SwizzleGroup(3)`), while accepting
+            // no-op `SwizzleGroup(2)` when `gy == 1` (`tile_graph.rs:81`).
             {
                 let mut bad_div = mprog.clone();
                 bad_div.schedule.grid = [6, 1, 1];
@@ -9970,8 +9972,15 @@ mod tests {
                     NvidiaPtxLowerer.lower_tiled(&bad_div, &TargetSm::Sm103a),
                     Err(ScheduleLowerError::UnsupportedFeature(_))
                 ));
+                let mut noop_remap = mprog.clone();
+                noop_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                assert!(NvidiaPtxLowerer.lower_tiled(&noop_remap, &TargetSm::Sm103a).is_ok());
                 let mut bad_remap = mprog.clone();
-                bad_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                bad_remap.schedule.grid = [6, 2, 1];
+                bad_remap.tile_maps[0].global_shape = vec![6 * 128, mc_k as u64];
+                bad_remap.tile_maps[1].global_shape = vec![mc_k as u64, 2 * 64];
+                bad_remap.tile_maps[2].global_shape = vec![6 * 128, 2 * 64];
+                bad_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 3 };
                 assert!(matches!(
                     NvidiaPtxLowerer.lower_tiled(&bad_remap, &TargetSm::Sm103a),
                     Err(ScheduleLowerError::UnsupportedFeature(_))
@@ -10020,7 +10029,7 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 1 },
                 ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 1 },
-                ScheduleOp::LoopStart { trip_count_hint: 3, role: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 3, role: 1 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
@@ -10033,7 +10042,7 @@ mod tests {
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::LoopEnd { role: 1 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: cb, role: 1, multicast_mask: 0 },
             ];
             let fsched = KernelSchedule {
@@ -10079,7 +10088,9 @@ mod tests {
                 op_attachments: fatts,
             };
             let flow = NvidiaPtxLowerer.lower_tiled(&fprog, &TargetSm::Sm103a).unwrap();
-            audit_protocol(&flow.kernel, &flow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(flow.smem_bytes < 60_000, "fused K-loop must elide state/partial/output SMEM (got {} B)", flow.smem_bytes);
+            let faud = audit_protocol(&flow.kernel, &flow.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
+            assert!(faud.defects.is_empty(), "fused deferred tcgen drain overlap defects: {:?}", faud.defects);
             let fa: Vec<f32> = (0..(fm * fk) as usize).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let fb: Vec<f32> = (0..(fk * fn_) as usize).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let fta = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: fm as u32, cols: fk as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
