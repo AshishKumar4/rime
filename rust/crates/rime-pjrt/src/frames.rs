@@ -504,7 +504,8 @@ fn prewarm_weight(op: &Op) -> usize {
                     | CompositeFamily::AttentionDecodeQsa
                     | CompositeFamily::RecurrenceStep
                     | CompositeFamily::ChannelWalk
-                    | CompositeFamily::IndexerScores,
+                    | CompositeFamily::IndexerScores
+                    | CompositeFamily::TiledFused,
                 ) => 16,
                 Some(CompositeFamily::Gemm | CompositeFamily::GemmExt | CompositeFamily::Proj) => 8,
                 Some(CompositeFamily::Rows | CompositeFamily::Reduction | CompositeFamily::BitPacking) => 2,

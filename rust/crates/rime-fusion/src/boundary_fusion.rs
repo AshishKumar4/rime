@@ -290,18 +290,18 @@ fn parse_common_row_attr(
     }
 }
 
-fn find_attr<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a AttrVal> {
+pub(crate) fn find_attr<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a AttrVal> {
     attrs.iter().find_map(|(k, v)| (k == key).then_some(v))
 }
 
-fn attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a str> {
+pub(crate) fn attr_str<'a>(attrs: &'a [(String, AttrVal)], key: &str) -> Option<&'a str> {
     match find_attr(attrs, key)? {
         AttrVal::Str(s) => Some(s.as_str()),
         _ => None,
     }
 }
 
-fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
+pub(crate) fn attr_bool(attrs: &[(String, AttrVal)], key: &str) -> Option<bool> {
     match find_attr(attrs, key)? {
         AttrVal::Bool(b) => Some(*b),
         _ => None,
@@ -673,25 +673,29 @@ fn parse_gemm_transpose_attrs(attrs: &[(String, AttrVal)], grouped: bool) -> Opt
 }
 
 #[derive(Clone, Copy)]
-struct GatedRmsNormAttrs {
-    gate_first: bool,
-    norm_rounded: bool,
-    gate_activation: &'static str,
-    eps: f64,
-    accurate: bool,
-    uses_pdl: bool,
+pub(crate) struct GatedRmsNormAttrs {
+    pub(crate) gate_first: bool,
+    pub(crate) norm_rounded: bool,
+    pub(crate) gate_activation: &'static str,
+    pub(crate) has_weight: bool,
+    pub(crate) eps: f64,
+    pub(crate) accurate: bool,
+    pub(crate) uses_pdl: bool,
 }
 
 /// Strict allow-list parser for `rime.row_norm_fwd(kind="rmsnorm", ...)` (`ROW_NORM_ATTRS`).
 /// When `want_gate` is false, requires `gate_form == "none"`; when true, requires one of the
 /// four schema gate forms (`gate_first`, `gate_first_rounded`, `gate_after`, `gate_after_rounded`).
-fn parse_rmsnorm_fwd_attrs(
+/// When `allow_unweighted` is false, requires `has_weight == true` (default `true`).
+pub(crate) fn parse_rmsnorm_fwd_attrs(
     attrs: &[(String, AttrVal)],
     want_gate: bool,
+    allow_unweighted: bool,
 ) -> Option<GatedRmsNormAttrs> {
     let mut kind_ok = false;
     let mut gate_form: Option<(bool, bool)> = None;
     let mut gate_activation: &'static str = "silu";
+    let mut has_weight = true;
     let mut eps = 1e-6;
     let mut accurate = false;
     let mut uses_pdl = false;
@@ -734,9 +738,11 @@ fn parse_rmsnorm_fwd_attrs(
                 };
             }
             "has_weight" => {
-                if *v != AttrVal::Bool(true) {
+                let AttrVal::Bool(b) = v else { return None };
+                if !*b && !allow_unweighted {
                     return None;
                 }
+                has_weight = *b;
             }
             "has_bias" | "weight_offset" | "after_cast" | "inverse_rounded" | "weight_first"
             | "has_stream_cotangent" | "has_total" | "emit_msq" => {
@@ -767,7 +773,15 @@ fn parse_rmsnorm_fwd_attrs(
         return None;
     }
     let (gate_first, norm_rounded) = if want_gate { gate_form? } else { (false, false) };
-    Some(GatedRmsNormAttrs { gate_first, norm_rounded, gate_activation, eps, accurate, uses_pdl })
+    Some(GatedRmsNormAttrs {
+        gate_first,
+        norm_rounded,
+        gate_activation,
+        has_weight,
+        eps,
+        accurate,
+        uses_pdl,
+    })
 }
 
 /// Strict allow-list check for `rime.attention` attributes eligible for BSHD layout rewriting
@@ -3564,7 +3578,7 @@ fn match_attention_query_norm(
     {
         return None;
     }
-    let parsed = parse_rmsnorm_fwd_attrs(attrs, false)?;
+    let parsed = parse_rmsnorm_fwd_attrs(attrs, false, false)?;
     // `rime.attention(query_norm=true)` always uses `rsqrt.approx.f32`, so decline `accurate=true`.
     if parsed.accurate {
         return None;
@@ -3656,7 +3670,7 @@ fn try_fuse_recurrence_step_staged(
                 if norm.operands.len() == 3
                     && norm.operands[0] == fed
                     && !norm.results.is_empty()
-                    && let Some(parsed_norm) = parse_rmsnorm_fwd_attrs(norm_attrs, true)
+                    && let Some(parsed_norm) = parse_rmsnorm_fwd_attrs(norm_attrs, true, false)
                     && parsed_norm.accurate == attr_bool(&attrs, "accurate").unwrap_or(false)
                 {
                     let weight_val = norm.operands[1];

@@ -2561,25 +2561,33 @@ impl PlanResult {
         self
     }
 
-    /// Quote the admitted tile with its actual operand programs on demand.
-    /// No PTX emission, wire re-decode, or second search of the tile space is needed.
-    pub fn gemm_seconds(&self) -> Result<Option<f64>, XlaError> {
+    /// Quote the admitted tile with its actual operand programs on demand, preserving its analytic
+    /// launch time and structural schedule key for single-anchor delta comparisons.
+    pub fn gemm_timing(&self) -> Result<Option<rime_ptx::codegen::cost::LaunchTiming>, XlaError> {
         let (Some(launch), Some(price)) = (&self.gemm_launch, &self.gemm_price) else {
             return Ok(None);
         };
         let (plan, mode) = &**price;
         let (_, facts) = plan.to_spec_and_facts().map_err(|e| emission_failure(plan.composite_name(), e))?;
-        rime_ptx::codegen::cost::gemm_product_seconds_mode_tiled(
-            &plan.req,
-            launch,
+        rime_ptx::codegen::cost::gemm_product_timing(
+            rime_ptx::codegen::cost::GemmQuotedLaunch {
+                req: &plan.req,
+                plan: launch,
+                b_kn: plan.b_kn,
+                hooks: plan.hooks.hooks(),
+                mode: *mode,
+            },
             &facts,
-            plan.b_kn,
-            plan.hooks.hooks(),
             plan.epilogue_scales,
-            *mode,
             (plan.input_tiled_scales, plan.input_tiled_scales || plan.b_tiled_scales),
         )
         .map_err(|e| XlaError::Wire(format!("GEMM launch price: {e:?}")))
+    }
+
+    /// Quote the admitted tile with its actual operand programs on demand.
+    /// No PTX emission, wire re-decode, or second search of the tile space is needed.
+    pub fn gemm_seconds(&self) -> Result<Option<f64>, XlaError> {
+        Ok(self.gemm_timing()?.map(rime_ptx::codegen::cost::LaunchTiming::calibrated_seconds))
     }
 }
 

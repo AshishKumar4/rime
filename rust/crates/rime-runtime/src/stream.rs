@@ -115,14 +115,14 @@ impl Stream {
     ///
     /// The step's transfers ([`Step::transfer`](crate::Step::transfer)) call `host`, each when all before it is done:
     /// a replay of a step that has them returns once the last has.
-    pub fn replay_with(
+    fn submit_given(
         &mut self,
-        graph: &mut Graph,
+        graph: &Graph,
+        executable: Arc<crate::graph::Run>,
+        ws_lease: Option<crate::workspace::Lease>,
         arguments: &[&Tensor],
         host: Option<&dyn Host>,
     ) -> Result<(), RuntimeError> {
-        graph.check_communicators()?;
-        let (executable, ws_lease) = graph.give(arguments)?;
         let buffers = graph.buffers(arguments, &executable);
         let network = graph.network.as_ref();
         let turn = network
@@ -150,8 +150,22 @@ impl Stream {
         )
     }
 
+    pub fn replay_with(
+        &mut self,
+        graph: &mut Graph,
+        arguments: &[&Tensor],
+        host: Option<&dyn Host>,
+    ) -> Result<(), RuntimeError> {
+        graph.check_communicators()?;
+        let (executable, ws_lease) = graph.give(arguments)?;
+        self.submit_given(graph, executable, ws_lease, arguments, host)
+    }
+
     /// Order graph work on the primary queue but release it between
     /// submissions. A callback may use this device or the whole mesh.
+    ///
+    /// When `graph.give()` demotes a deferred single-rank capture to `Control::Device`
+    /// (`!graph.waits_for_host()`), submits directly under one lock without releasing the stream.
     ///
     /// # Safety
     /// The caller holds exclusive access to the graph, its workspace and
@@ -168,6 +182,11 @@ impl Stream {
         graph.check_communicators()?;
         let (executable, ws_lease) = graph.give(arguments)?;
         let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if !graph.waits_for_host() && ranks.is_none() {
+            let mut work = lock();
+            work.submit_given(graph, executable, ws_lease, arguments, host)?;
+            return Ok(work);
+        }
         let mut work = lock();
         let stream = work.raw.cu_stream();
         let turn = graph.network.as_ref().map(|n| n.take(stream)).transpose()?;

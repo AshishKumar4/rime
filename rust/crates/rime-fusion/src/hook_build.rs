@@ -1868,44 +1868,15 @@ pub(crate) fn capture_private_parted_formed(
         .collect();
     let mut rep_set: HashSet<NodeId> = compile_nodes.iter().copied().collect();
     rep_set.insert(anchor_id);
-
-    let mut helper_queue: VecDeque<ValueId> = VecDeque::new();
-    for &nid in &compile_nodes {
-        for &op_v in &graph.node(nid).operands {
-            helper_queue.push_back(op_v);
-        }
-    }
-    let mut seen_helpers: HashSet<ValueId> = HashSet::new();
-    while let Some(v) = helper_queue.pop_front() {
-        if !seen_helpers.insert(v) || final_operands.contains(&v) {
-            continue;
-        }
-        let Some((hid, _)) = index.producer_of(v) else {
-            continue;
-        };
-        if rep_set.contains(&hid) || claimed.contains(&hid) {
-            continue;
-        }
-        let hn = graph.node(hid);
-        if hn.results.len() != 1 {
-            continue;
-        }
-        let is_peeled_helper = matches!(
-            hn.op,
-            Op::Broadcast { .. } | Op::Reshape | Op::Bitcast | Op::Convert | Op::Constant(_)
-        );
-        if !is_peeled_helper {
-            continue;
-        }
-        let mut probe = rep_set.clone();
-        probe.insert(hid);
-        if !index.escapes(hn.results[0], &probe) {
-            rep_set.insert(hid);
-            for &op_v in &hn.operands {
-                helper_queue.push_back(op_v);
-            }
-        }
-    }
+    let empty_keep = HashSet::new();
+    absorb_private_peeled_helpers(
+        graph,
+        index,
+        claimed,
+        &empty_keep,
+        &final_operands,
+        &mut rep_set,
+    );
 
     rep_set.remove(&anchor_id);
     let mut nodes: Vec<NodeId> = rep_set.into_iter().collect();
@@ -1923,4 +1894,65 @@ pub(crate) fn capture_private_parted_formed(
         outputs: vec![SlotShape::bound(streams_val, out_sh.dtype, vec![parted_grid.rows, parted_grid.cols])],
     };
     Some(PrivateFormedPrologue { nodes, compiled })
+}
+
+/// Absorbs private peeled wrapper helpers (`Broadcast`, `Reshape`, `Bitcast`, `Convert`,
+/// `Constant`) feeding `rep_set` that become dead once `rep_set` binds `final_operands` directly
+/// (stopping at any `claimed`, `keep`, or `final_operands` boundary). Processes reachable helpers
+/// in strict reverse topological order so shared peeled chains (e.g. `B` used by both the region
+/// and a private `Convert(B)`) are resolved deterministically without cloning `rep_set`.
+pub(crate) fn absorb_private_peeled_helpers(
+    graph: &Graph,
+    index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
+    keep: &HashSet<NodeId>,
+    final_operands: &HashSet<ValueId>,
+    rep_set: &mut HashSet<NodeId>,
+) {
+    let mut stack: Vec<ValueId> = Vec::new();
+    for &nid in rep_set.iter() {
+        stack.extend_from_slice(&graph.node(nid).operands);
+    }
+    let mut seen_vals: HashSet<ValueId> = HashSet::new();
+    let mut candidates: Vec<NodeId> = Vec::new();
+    let mut seen_nodes: HashSet<NodeId> = HashSet::new();
+    while let Some(v) = stack.pop() {
+        if !seen_vals.insert(v) || final_operands.contains(&v) {
+            continue;
+        }
+        let Some((hid, _)) = index.producer_of(v) else {
+            continue;
+        };
+        if rep_set.contains(&hid) || claimed.contains(&hid) || keep.contains(&hid) {
+            continue;
+        }
+        let hn = graph.node(hid);
+        if hn.results.len() != 1
+            || !matches!(
+                hn.op,
+                Op::Broadcast { .. } | Op::Reshape | Op::Bitcast | Op::Convert | Op::Constant(_)
+            )
+        {
+            continue;
+        }
+        if seen_nodes.insert(hid) {
+            candidates.push(hid);
+            stack.extend_from_slice(&hn.operands);
+        }
+    }
+    // Reverse topological order guarantees every downstream helper consumer is evaluated (and
+    // added to `rep_set` if dead) strictly before any upstream shared helper it consumes.
+    candidates.sort_by(|a, b| {
+        let pa = index.topo_pos.get(a).copied().unwrap_or(0);
+        let pb = index.topo_pos.get(b).copied().unwrap_or(0);
+        pb.cmp(&pa)
+    });
+    for hid in candidates {
+        let rv = graph.node(hid).results[0];
+        if !index.graph_outputs.contains(&rv)
+            && index.users[rv.0 as usize].iter().all(|u| rep_set.contains(u))
+        {
+            rep_set.insert(hid);
+        }
+    }
 }

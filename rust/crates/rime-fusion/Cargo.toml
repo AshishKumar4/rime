@@ -14,6 +14,7 @@ doctest = false
 rime-algebra = { path = "../rime-algebra" }
 rime-facts = { path = "../rime-facts" }
 rime-ptx = { path = "../rime-ptx" }
+rime-schedule = { path = "../rime-schedule" }
 
 [dev-dependencies]
 rime-highs = { path = "../rime-highs" }

@@ -1457,16 +1457,7 @@ impl TiledScheduleLowerer for LoopsTiledLowerer {
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
             let generated = emit_planned(&loops, facts, parallel)
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
-            let kernel = generated.module.kernels[0].clone();
-            return Ok(LoweredSchedule {
-                kernel,
-                module: generated.module,
-                ptx_text: generated.ptx_text,
-                abi: generated.formal_abi,
-                smem_bytes: generated.smem_bytes,
-                peak_tmem_columns: generated.tmem_columns,
-                report,
-            });
+            return Ok(LoweredSchedule::from_generated(generated, report));
         }
         lower_tiled_schedule(program, *target)
     }

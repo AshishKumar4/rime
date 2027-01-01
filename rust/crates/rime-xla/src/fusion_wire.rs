@@ -4,14 +4,17 @@
 
 #![forbid(unsafe_code)]
 
-use rime_fusion::RewriteOptions;
+use rime_fusion::{AdmitOutcome, RewriteOptions};
 use rime_fusion::ir::{
     AttrVal, BinaryOp, CompareOp, DotDims, Dtype as FusionDtype, GatherDims, Graph, Node, NodeId,
     Op, ReduceKind, Replacement, RewritePlan, ScalarConst, Shape, SlotShape, UnaryOp, ValueId,
 };
 
 use crate::XlaError;
-use crate::plan::{PlanOutcome, driver_ptx_supports_target, plan_region, plan_region_standalone};
+use crate::plan::{
+    PlanOutcome, driver_ptx_supports_target, plan_region_standalone_with_output_dims,
+    plan_region_with_output_dims,
+};
 use crate::stage4_bridge::{device_facts, row_major_layout};
 use crate::wire::{
     AttrValue, DeviceTarget, Dtype as WireDtype, RegionPlanRequest, RegionPlanResponse,
@@ -86,26 +89,44 @@ pub fn default_milp_oracle() -> Option<&'static dyn rime_algebra::milp::MilpOrac
 }
 
 /// Converts a candidate [`Replacement`] into a [`RegionPlanRequest`] and plans it through
-/// [`plan_region`] (Stage 5 `Xla`) or [`plan_region_standalone`] (Stage 6 `Standalone`) at those
-/// exact shapes, attributes, and hardware target, returning `Ok(Some(plan))` iff accepted,
-/// `Ok(None)` iff declined (or unsupported dtype), and propagating real planning or contract
-/// errors as `Err`.
+/// [`plan_region_with_output_dims`] (Stage 5 `Xla`) or [`plan_region_standalone_with_output_dims`]
+/// (Stage 6 `Standalone`) at those exact shapes, attributes, and hardware target, returning
+/// `Ok(Some((plan, timing)))` iff accepted, `Ok(None)` iff declined (or unsupported dtype),
+/// and propagating real planning or contract errors as `Err`.
+pub fn plan_replacement_timing_for(
+    target: DeviceTarget,
+    rep: &Replacement,
+    mode: FusionMode,
+) -> Result<Option<(RegionPlanResponse, Option<rime_fusion::LaunchTiming>)>, XlaError> {
+    let Some(request) = replacement_request(target, rep) else {
+        return Ok(None);
+    };
+    let result = match mode {
+        FusionMode::Standalone => plan_region_standalone_with_output_dims(&request)?,
+        FusionMode::Xla => plan_region_with_output_dims(&request)?,
+    };
+    let timing = result.plan_timing()?;
+    match result.outcome {
+        PlanOutcome::Accepted(plan) => Ok(Some((plan, timing))),
+        PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(None),
+    }
+}
+
+pub fn plan_replacement_detailed_for(
+    target: DeviceTarget,
+    rep: &Replacement,
+    mode: FusionMode,
+) -> Result<Option<(RegionPlanResponse, Option<f64>)>, XlaError> {
+    Ok(plan_replacement_timing_for(target, rep, mode)?
+        .map(|(plan, t)| (plan, t.map(rime_fusion::LaunchTiming::calibrated_seconds))))
+}
+
 pub fn plan_replacement_for(
     target: DeviceTarget,
     rep: &Replacement,
     mode: FusionMode,
 ) -> Result<Option<RegionPlanResponse>, XlaError> {
-    let Some(request) = replacement_request(target, rep) else {
-        return Ok(None);
-    };
-    let outcome = match mode {
-        FusionMode::Standalone => plan_region_standalone(&request)?,
-        FusionMode::Xla => plan_region(&request)?,
-    };
-    match outcome {
-        PlanOutcome::Accepted(plan) => Ok(Some(plan)),
-        PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(None),
-    }
+    Ok(plan_replacement_detailed_for(target, rep, mode)?.map(|(plan, _)| plan))
 }
 
 pub fn plan_replacement(target: DeviceTarget, rep: &Replacement) -> Result<Option<RegionPlanResponse>, XlaError> {
@@ -151,7 +172,7 @@ pub fn rewrite_graph_unified<E>(
     oracle: Option<&dyn rime_algebra::milp::MilpOracle>,
     extra_candidates: &[rime_fusion::partition_milp::FusedRegionCandidate],
     pre_check: impl Fn(&Replacement) -> bool,
-    admit_plan: impl Fn(&Replacement) -> Result<bool, E>,
+    admit_plan: impl Fn(&Replacement) -> Result<AdmitOutcome, E>,
     map_xla_err: impl Fn(XlaError) -> E,
 ) -> Result<rime_fusion::UnifiedRewritePlan, E> {
     graph.validate().map_err(|why| map_xla_err(XlaError::Wire(why)))?;
@@ -166,7 +187,7 @@ pub fn rewrite_graph_unified<E>(
         return Ok(rime_fusion::UnifiedRewritePlan::default());
     };
     let failure: std::cell::RefCell<Option<E>> = std::cell::RefCell::new(None);
-    let unified = rime_fusion::rewrite_graph_with_tile_loops(
+    let unified = rime_fusion::rewrite_graph_with_tile_loops_priced(
         graph,
         facts,
         options,
@@ -174,15 +195,24 @@ pub fn rewrite_graph_unified<E>(
         extra_candidates,
         |rep| {
             if failure.borrow().is_some() || !pre_check(rep) {
-                return false;
+                return AdmitOutcome::Reject;
             }
             match admit_plan(rep) {
-                Ok(ok) => ok,
+                Ok(outcome) => outcome,
                 Err(err) => {
                     *failure.borrow_mut() = Some(err);
-                    false
+                    AdmitOutcome::Reject
                 }
             }
+        },
+        // Best-effort standalone baseline runtime quote for existing composites/dots in `graph`:
+        // never poisons `failure` on legacy omitted attrs, and prices plain `rime.gemm` honestly
+        // even when `FusionMode::Xla` defers plain dense GEMMs to `PlanOutcome::Reference`.
+        |base_rep| {
+            plan_replacement_timing_for(target, base_rep, FusionMode::Standalone)
+                .ok()
+                .flatten()
+                .and_then(|(_, timing)| timing)
         },
     );
     if let Some(err) = failure.into_inner() {
@@ -205,7 +235,12 @@ fn rewrite_graph_admitted_mode(
         default_milp_oracle(),
         &[],
         |_| true,
-        |rep| Ok(plan_replacement_for(target, rep, mode)?.is_some_and(|plan| also(rep, &plan))),
+        |rep| {
+            Ok(match plan_replacement_timing_for(target, rep, mode)? {
+                Some((plan, timing)) if also(rep, &plan) => AdmitOutcome::admitted_timing(timing),
+                _ => AdmitOutcome::Reject,
+            })
+        },
         |err| err,
     )?
     .plan)
@@ -852,6 +887,7 @@ mod tests {
     use super::*;
     #[cfg(not(miri))]
     use crate::compile::compile_kernel;
+    use crate::plan::plan_region;
     use crate::wire::{ArchSuffix, OutputAlias};
     #[cfg(not(miri))]
     use crate::wire::CompileKernelRequest;
@@ -2523,11 +2559,6 @@ mod tests {
                 &facts,
             )
             .unwrap();
-            let side_bytes = (2048u64 * 4) + (4 * 256 * 2);
-            let bw = rime_facts::catalog::target_for_sm(TargetSm::Sm103a)
-                .unwrap()
-                .memory_bandwidth
-                .unwrap();
 
             let mut decoded_bare_threads = Vec::new();
             for with_cotangent in [false, true] {
@@ -2707,10 +2738,10 @@ mod tests {
                         "BF16 Row cotangent hook must quote strictly cheaper than full 4-way d_streams ({q_bare_s} vs {full_dstreams_s})"
                     );
                 }
-                let expected_net_saved = (plain_norm_s - stats_norm_s) - ((q_fused_s - q_bare_s) + (side_bytes as f64) / bw);
+                let expected_net_saved = (plain_norm_s - stats_norm_s) - (q_fused_s - q_bare_s);
                 assert!(
                     (norm_rep.estimated_saved_seconds - expected_net_saved).abs() < 1e-12,
-                    "with_cotangent={with_cotangent}: quoted net_saved_s {} != Stage-4 emitted quote {expected_net_saved}",
+                    "with_cotangent={with_cotangent}: quoted net_saved_s {} != Stage-4 reconciled quote {expected_net_saved}",
                     norm_rep.estimated_saved_seconds
                 );
             }
@@ -5664,5 +5695,232 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Stage 5 end-to-end cross-template fusion (`rime.tiled_fused`): `rewrite_graph_admitted`
+    /// recognizes `Gemm1 -> Silu -> Gemm2` (with escaping intermediate), real production multi-head
+    /// GQA causal/sliding-window/softcap `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)`
+    /// (BHSD & BSHD, refusing escaping `log2` LSE), and real production `schema.rs`
+    /// `rime.recurrence_chunk_o([q, k, v_new, h_chunks, decay]) -> Reshape -> Gemm(W_o)` (with
+    /// escaping `scores`/`qg` tapes), admitting and compiling each into one certified launch.
+    #[test]
+    fn stage5_rewrite_admits_and_compiles_tiled_fused_cross_template_chains() {
+        let target = sm103_target();
+        let dot = || DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
+        let sh = |dt, r, c| vec![Shape::new(dt, [r, c])];
+        let opt_in = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+        let verify = |label: &str, g: &Graph, opts: &RewriteOptions, tiled_only: bool, want_rets: usize, want_zeroed: &[u32]| {
+            let plan = if tiled_only {
+                // Default calibrated cost gate must keep ByteLoop-bound schedules off-default.
+                let def_plan = rewrite_graph_admitted(g, target, &RewriteOptions::default()).unwrap();
+                assert!(
+                    !def_plan.replacements.iter().any(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED),
+                    "{label}: slower ByteLoop tiled_fused must not win under default cost gate: {def_plan:?}"
+                );
+                rewrite_graph_admitted_with(g, target, opts, |rep, _| {
+                    rep.composite_name == crate::schema::COMPOSITE_TILED_FUSED
+                })
+                .unwrap()
+            } else {
+                rewrite_graph_admitted(g, target, opts).unwrap()
+            };
+            let rep = plan
+                .replacements
+                .iter()
+                .find(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED)
+                .unwrap_or_else(|| panic!("{label}: expected rime.tiled_fused, got {plan:?}"));
+            assert_eq!(rep.results.len(), want_rets, "{label}: result count");
+            let admitted = plan_replacement(target, rep).unwrap().unwrap();
+            assert_eq!(admitted.result_layouts.len(), want_rets, "{label}: layout count");
+            #[cfg(not(miri))]
+            {
+                let comp = compile_admitted(target, rep).2;
+                assert_eq!(comp.launches.len(), 1, "{label}: single launch");
+                assert_eq!(comp.launches[0].zeroed_output_indices, want_zeroed, "{label}: zeroed outputs");
+            }
+        };
+
+        // 0. Blackwell TS TMEM `Gemm1 -> Gemm2` (`128x64 -> 128x64 -> 128x64`) auto-fuses under
+        //    default `RewriteOptions::default()` (`use_cost_gate: true`).
+        {
+            let mut tmem = Graph::default();
+            let a = tmem.push_node(Op::Parameter(0), vec![], sh(FusionDtype::Bf16, 128, 64)).1[0];
+            let w1 = tmem.push_node(Op::Parameter(1), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
+            let w2 = tmem.push_node(Op::Parameter(2), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
+            let h = tmem.push_node(Op::Dot(dot()), vec![a, w1], sh(FusionDtype::Bf16, 128, 64)).1[0];
+            let out = tmem.push_node(Op::Dot(dot()), vec![h, w2], sh(FusionDtype::F32, 128, 64)).1[0];
+            tmem.outputs = vec![out];
+            verify("tmem_gemm_chain_default", &tmem, &RewriteOptions::default(), false, 1, &[]);
+        }
+
+        // 1. `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with materialized intermediate
+        //    (SMEM opt-in under `use_cost_gate: false`; default cost-gate keeps standalone).
+        let mut mlp = Graph::default();
+        let a = mlp.push_node(Op::Parameter(0), vec![], sh(FusionDtype::Bf16, 128, 64)).1[0];
+        let w1 = mlp.push_node(Op::Parameter(1), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
+        let w2 = mlp.push_node(Op::Parameter(2), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
+        let h = mlp.push_node(Op::Dot(dot()), vec![a, w1], sh(FusionDtype::F32, 128, 64)).1[0];
+        let s = mlp.push_node(Op::Unary(UnaryOp::Sigmoid), vec![h], sh(FusionDtype::F32, 128, 64)).1[0];
+        let m = mlp.push_node(Op::Binary(BinaryOp::Mul), vec![h, s], sh(FusionDtype::F32, 128, 64)).1[0];
+        let hb = mlp.push_node(Op::Convert, vec![m], sh(FusionDtype::Bf16, 128, 64)).1[0];
+        let out = mlp.push_node(Op::Dot(dot()), vec![hb, w2], sh(FusionDtype::F32, 128, 64)).1[0];
+        mlp.outputs = vec![out, hb];
+        verify("gemm_silu_gemm", &mlp, &opt_in, true, 2, &[]);
+
+        // 2. Real production multi-head GQA causal + sliding_window + softcap `rime.attention -> Gemm(W_o)`
+        //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), plus negative escaping-LSE guard.
+        for (bshd, export_lse) in [(false, false), (true, false), (false, true)] {
+            let mut att = Graph::default();
+            let q_sh = if bshd { [2u64, 64, 4, 64] } else { [2, 4, 64, 64] };
+            let kv_sh = if bshd { [2u64, 64, 2, 64] } else { [2, 2, 64, 64] };
+            let q = att.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, q_sh)]).1[0];
+            let k = att.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, kv_sh)]).1[0];
+            let v = att.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, kv_sh)]).1[0];
+            let wo = att.push_node(Op::Parameter(3), vec![], sh(FusionDtype::Bf16, 256, 64)).1[0];
+            let att_res = att.push_node(
+                Op::Composite {
+                    name: "rime.attention".into(),
+                    version: 1,
+                    attrs: vec![
+                        ("direction".into(), AttrVal::Str("forward".into())),
+                        ("layout".into(), AttrVal::Str(if bshd { "bshd" } else { "bhsd" }.into())),
+                        ("mask".into(), AttrVal::Str("sliding_window".into())),
+                        ("window_size".into(), AttrVal::I64(32)),
+                        ("scale".into(), AttrVal::F64(0.125)),
+                        ("softcap".into(), AttrVal::Bool(true)),
+                        ("softcap_val".into(), AttrVal::F64(30.0)),
+                    ],
+                },
+                vec![q, k, v],
+                vec![Shape::new(FusionDtype::Bf16, q_sh), Shape::new(FusionDtype::F32, [2, 4, 64])],
+            ).1;
+            let o_bshd = if bshd {
+                att_res[0]
+            } else {
+                att.push_node(
+                    Op::Transpose { perm: vec![0, 2, 1, 3] },
+                    vec![att_res[0]],
+                    vec![Shape::new(FusionDtype::Bf16, [2, 64, 4, 64])],
+                ).1[0]
+            };
+            let o_2d = att.push_node(Op::Reshape, vec![o_bshd], sh(FusionDtype::Bf16, 128, 256)).1[0];
+            let ya = att.push_node(Op::Dot(dot()), vec![o_2d, wo], sh(FusionDtype::F32, 128, 64)).1[0];
+            att.outputs = if export_lse { vec![ya, att_res[1]] } else { vec![ya] };
+            if export_lse {
+                let plan = rewrite_graph_admitted(&att, target, &opt_in).unwrap();
+                assert!(
+                    !plan.replacements.iter().any(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED),
+                    "escaping log2 LSE must not fuse into natural-log FlashSoftmaxFinalize: {plan:?}"
+                );
+            } else {
+                verify(
+                    if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" },
+                    &att,
+                    &opt_in,
+                    true,
+                    1,
+                    &[0],
+                );
+            }
+        }
+
+        // 3. Real production `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`,
+        //    GQA `Hk=2, Hv=4`, `decay="per_head"`, `delta_rule=true`) -> `Reshape -> rime.gemm(epilogue="plain", default NK)`.
+        let mut rec = Graph::default();
+        let rq = rec.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 2, 64])]).1[0];
+        let rk = rec.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 2, 64])]).1[0];
+        let rv = rec.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1, 128, 4, 64])]).1[0];
+        let rh = rec.push_node(Op::Parameter(3), vec![], vec![Shape::new(FusionDtype::F32, [1, 4, 2, 64, 64])]).1[0];
+        let rg = rec.push_node(Op::Parameter(4), vec![], vec![Shape::new(FusionDtype::F32, [1, 128, 4])]).1[0];
+        let rwo = rec.push_node(Op::Parameter(5), vec![], sh(FusionDtype::Bf16, 64, 256)).1[0];
+        let r_res = rec.push_node(
+            Op::Composite {
+                name: "rime.recurrence_chunk_o".into(),
+                version: 1,
+                attrs: vec![
+                    ("decay".into(), AttrVal::Str("per_head".into())),
+                    ("delta_rule".into(), AttrVal::Bool(true)),
+                    ("score_tape".into(), AttrVal::Bool(true)),
+                    ("query_tape".into(), AttrVal::Bool(true)),
+                ],
+            },
+            vec![rq, rk, rv, rh, rg],
+            vec![
+                Shape::new(FusionDtype::Bf16, [1, 128, 4, 64]),
+                Shape::new(FusionDtype::Bf16, [1, 128, 4, 64]),
+                Shape::new(FusionDtype::Bf16, [1, 128, 4, 64]),
+            ],
+        ).1;
+        let ro_2d = rec.push_node(Op::Reshape, vec![r_res[0]], sh(FusionDtype::Bf16, 128, 256)).1[0];
+        let ry = rec.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![("epilogue".into(), AttrVal::Str("plain".into()))],
+            },
+            vec![ro_2d, rwo],
+            sh(FusionDtype::F32, 128, 64),
+        ).1[0];
+        rec.outputs = vec![ry, r_res[1], r_res[2]];
+        verify("production_recurrence_chunk_o_gemm", &rec, &opt_in, true, 3, &[0]);
+    }
+
+    /// Stage 5 `rewrite_graph_admitted` threads real Stage 4 `PlanResult::plan_seconds()` from
+    /// `plan_replacement_detailed_for` into the unified MILP objective so a competing
+    /// `GEMM_1 -> Silu -> GEMM_2` chain compares exact planned execution times across both
+    /// producer epilogue and consumer prologue candidates.
+    #[test]
+    fn stage5_rewrite_threads_real_plan_seconds_into_competing_gemm_chain() {
+        let target = sm103_target();
+        let mut g = Graph::default();
+        let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+        let (_, w1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+        let (_, w2) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+        let (_, y1) = g.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                ],
+            },
+            vec![x[0], w1[0]],
+            vec![Shape::new(FusionDtype::Bf16, [1024, 1024])],
+        );
+        let (_, y1_f32) = g.push_node(Op::Convert, vec![y1[0]], vec![Shape::new(FusionDtype::F32, [1024, 1024])]);
+        let (_, sig) = g.push_node(Op::Unary(UnaryOp::Sigmoid), vec![y1_f32[0]], vec![Shape::new(FusionDtype::F32, [1024, 1024])]);
+        let (_, silu_f32) = g.push_node(Op::Binary(BinaryOp::Mul), vec![y1_f32[0], sig[0]], vec![Shape::new(FusionDtype::F32, [1024, 1024])]);
+        let (_, silu_bf16) = g.push_node(Op::Convert, vec![silu_f32[0]], vec![Shape::new(FusionDtype::Bf16, [1024, 1024])]);
+        let (_, y2) = g.push_node(
+            Op::Composite {
+                name: "rime.gemm".into(),
+                version: 1,
+                attrs: vec![
+                    ("b_layout".into(), AttrVal::Str("kn".into())),
+                    ("output_dtype".into(), AttrVal::Str("bf16".into())),
+                ],
+            },
+            vec![silu_bf16[0], w2[0]],
+            vec![Shape::new(FusionDtype::Bf16, [1024, 1024])],
+        );
+        g.outputs = vec![y2[0]];
+
+        let plan = rewrite_graph_admitted(&g, target, &RewriteOptions::default()).unwrap();
+        assert_eq!(plan.replacements.len(), 1, "exactly one GEMM must absorb Silu: {plan:?}");
+        let rep = &plan.replacements[0];
+        let detailed = plan_replacement_detailed_for(target, rep, FusionMode::Xla)
+            .unwrap()
+            .expect("winning replacement must admit cleanly");
+        assert!(
+            detailed.1.is_some_and(|s| s.is_finite() && s > 0.0),
+            "Stage 4 planner must report positive finite plan_seconds(): {:?}",
+            detailed.1
+        );
+        assert!(
+            rep.estimated_saved_seconds.is_finite() && rep.estimated_saved_seconds > 0.0,
+            "Stage 5 MILP must propagate positive savings: {}",
+            rep.estimated_saved_seconds
+        );
     }
 }

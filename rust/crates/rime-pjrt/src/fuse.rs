@@ -330,7 +330,7 @@ pub(crate) const fn stored(element: Element) -> Option<Ty> {
 }
 
 /// Whether `node` computes a supported scalar or tensor loop operation over `values` and `bodies`.
-fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> bool {
+fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node, half_adds: bool) -> bool {
     let of = |nth: usize| node.operands.get(nth).and_then(|value| ty(values[*value].element));
     let moves = matches!(
         node.op,
@@ -351,7 +351,7 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
             Op::Unary(op) => unary(*op).zip(of(0)).is_some_and(|(op, ty)| has_unary(op, ty)),
             Op::Binary(op) => binary(*op).zip(of(0)).is_some_and(|(op, ty)| has_binary(op, ty)),
             Op::Reduce { body, .. } => {
-                bodies[*body].nodes.iter().all(|node| node_fits(values, bodies, node))
+                bodies[*body].nodes.iter().all(|node| node_fits(values, bodies, node, half_adds))
             }
             Op::Merge { body, .. } => {
                 let b = &bodies[*body];
@@ -361,7 +361,11 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node) -> 
             Op::DynamicSlice | Op::Gather(_) => (1..node.operands.len()).all(|nth| of(nth).is_some()),
             Op::DynamicUpdateSlice => (2..node.operands.len()).all(|nth| of(nth).is_some()),
             Op::Scatter(Scatter { by, unique, .. }) => {
-                let has = |by: Binary| binary(by).zip(of(0)).is_some_and(|(by, ty)| Store::can_combine(by, ty, *unique));
+                let has = |by: Binary| {
+                    binary(by)
+                        .zip(of(0))
+                        .is_some_and(|(by, ty)| Store::can_combine_for(by, ty, *unique, half_adds))
+                };
                 of(1).is_some() && by.is_none_or(has)
             }
             Op::While { .. }
@@ -413,7 +417,7 @@ fn scalar_comparator_fits(
                     | Op::Concatenate { .. }
                     | Op::Composite(_)
             )
-            && node_fits(values, bodies, n)
+            && node_fits(values, bodies, n, false)
     };
     results.len() == 1
         && args
@@ -1436,7 +1440,7 @@ impl Fuser<'_> {
 
     /// Whether a loop can compute `node`.
     fn fits(&self, node: &Node) -> bool {
-        node_fits(&self.program.values, &self.program.bodies, node)
+        node_fits(&self.program.values, &self.program.bodies, node, self.parallel.reduces_vectors())
     }
 
     /// Shared initial zeros cannot occupy several mutable destinations.
@@ -2139,7 +2143,8 @@ pub(crate) fn propose_tile_loops(
                     | Op::PropagationBarrier { .. }
                     | Op::Unknown(_)
             )
-            || (!matches!(node.op, Op::Barrier) && !node_fits(&program.values, &program.bodies, node));
+            || (!matches!(node.op, Op::Barrier)
+                && !node_fits(&program.values, &program.bodies, node, parallel.reduces_vectors()));
         let doing = if fence_op {
             Doing::Transfer { channel: 0, to_host: false }
         } else if is_opaque_op {

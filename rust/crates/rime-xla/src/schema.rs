@@ -85,6 +85,9 @@ pub const COMPOSITE_SELECTIVE_SCAN_BWD: &str = "rime.selective_scan_bwd";
 pub const COMPOSITE_WKV4: &str = "rime.wkv4";
 pub const COMPOSITE_WKV4_BWD: &str = "rime.wkv4_bwd";
 
+// Unified cross-template Tile-Graph fusion (`TiledFusedDag`, Stage 5 + Stage 6).
+pub const COMPOSITE_TILED_FUSED: &str = "rime.tiled_fused";
+
 /// Dispatch family owning planning and compilation for a `stablehlo.composite`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CompositeFamily {
@@ -99,6 +102,7 @@ pub enum CompositeFamily {
     ChannelWalk,
     BitPacking,
     IndexerScores,
+    TiledFused,
 }
 
 impl CompositeFamily {
@@ -115,6 +119,7 @@ impl CompositeFamily {
             Self::ChannelWalk => "channel_walk",
             Self::BitPacking => "bit_packing",
             Self::IndexerScores => "indexer_scores",
+            Self::TiledFused => "tiled_fused",
         }
     }
 }
@@ -165,6 +170,8 @@ pub struct AttrSpec {
 pub struct SlotSpec {
     pub name: &'static str,
     pub optional: bool,
+    /// True when this trailing slot matches zero or more positional values (e.g. `rime.tiled_fused`).
+    pub variadic: bool,
     /// Attribute expression indicating when an optional slot is present (informational for emitters).
     pub guard: Option<&'static str>,
 }
@@ -227,10 +234,13 @@ const fn opt_i64_list(name: &'static str) -> AttrSpec {
 }
 
 const fn req_slot(name: &'static str) -> SlotSpec {
-    SlotSpec { name, optional: false, guard: None }
+    SlotSpec { name, optional: false, variadic: false, guard: None }
 }
 const fn opt_slot(name: &'static str, guard: &'static str) -> SlotSpec {
-    SlotSpec { name, optional: true, guard: Some(guard) }
+    SlotSpec { name, optional: true, variadic: false, guard: Some(guard) }
+}
+const fn variadic_slot(name: &'static str, guard: &'static str) -> SlotSpec {
+    SlotSpec { name, optional: true, variadic: true, guard: Some(guard) }
 }
 
 const IO_DTYPE_NAMES: &[&str] = &["bf16", "bfloat16", "f16", "float16", "f32", "float32"];
@@ -1048,6 +1058,13 @@ const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
     opt_bool("has_live", false),
     opt_bool("has_offset", false),
     opt_u32("total_keys", 0),
+    opt_bool("uses_pdl", false),
+];
+
+const TILED_FUSED_ATTRS: &[AttrSpec] = &[
+    req_str("dag_hex", &[]),
+    opt_bool("accurate", false),
+    opt_bool("deterministic", false),
     opt_bool("uses_pdl", false),
 ];
 
@@ -2116,6 +2133,14 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         ],
         results: &[req_slot("scores")],
     },
+    CompositeSchema {
+        name: COMPOSITE_TILED_FUSED,
+        family: CompositeFamily::TiledFused,
+        version: COMPOSITE_VERSION,
+        attrs: TILED_FUSED_ATTRS,
+        operands: &[req_slot("inputs"), variadic_slot("extra_inputs", "dag.inputs.len() > 1")],
+        results: &[req_slot("outputs"), variadic_slot("extra_outputs", "dag.outputs.len() > 1")],
+    },
 ];
 
 /// Looks up the canonical schema of `composite_name`, or `None` if unregistered.
@@ -2164,6 +2189,14 @@ mod tests {
             assert_eq!(schema_for(schema.name).map(|s| s.name), Some(schema.name));
             assert!(!schema.operands.is_empty(), "{} has no operands", schema.name);
             assert!(!schema.results.is_empty(), "{} has no results", schema.name);
+            for slots in [schema.operands, schema.results] {
+                for (si, slot) in slots.iter().enumerate() {
+                    if slot.variadic {
+                        assert!(slot.optional, "{} variadic slot {:?} must be optional", schema.name, slot.name);
+                        assert_eq!(si + 1, slots.len(), "{} variadic slot {:?} must be trailing", schema.name, slot.name);
+                    }
+                }
+            }
 
             let mut attr_names = BTreeSet::new();
             for attr in schema.attrs {

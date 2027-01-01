@@ -115,15 +115,15 @@ pub fn declared(mut kernel: PtxKernel) -> Result<PtxKernel, String> {
     }
     for ((prefix, ty), count) in BANKS.into_iter().zip(counts) {
         if count > 0 {
-            let mut max_count = count;
-            kernel.reg_decls.retain(|d| match d {
-                PtxRegDecl::Bank { prefix: existing, count: ec, .. } if existing == prefix => {
-                    max_count = max_count.max(*ec);
-                    false
-                }
-                _ => true,
-            });
-            kernel.reg_decls.push(PtxRegDecl::bank(ty, prefix, max_count));
+            if let Some(PtxRegDecl::Bank { count: existing, .. }) =
+                kernel.reg_decls.iter_mut().find(|d| {
+                    matches!(d, PtxRegDecl::Bank { ty: ety, prefix: ep, .. } if *ety == ty && ep == prefix)
+                })
+            {
+                *existing = (*existing).max(count);
+            } else {
+                kernel.reg_decls.push(PtxRegDecl::bank(ty, prefix, count));
+            }
         }
     }
     Ok(kernel)
