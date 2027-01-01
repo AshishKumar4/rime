@@ -869,11 +869,13 @@ pub(super) fn chunk_base_registers(
     decls
 }
 
+type TmaTransfer<'a> = (&'a str, &'a str, MmaDType, u32, Option<&'a str>, &'a str);
+
 /// Issues a single-lane elected 4D TMA phase onto `bar_reg` (`expect_tx` + all `entries`).
 pub(super) fn emit_tma_4d_phase(
     body: &mut Vec<String>,
     bar_reg: &str,
-    entries: &[(&str, &str, MmaDType, u32, Option<&str>, &str)],
+    entries: &[TmaTransfer<'_>],
     done_label: &str,
 ) {
     let tx_bytes: u32 = entries

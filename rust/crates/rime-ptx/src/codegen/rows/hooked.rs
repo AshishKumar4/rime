@@ -26,8 +26,6 @@ pub(crate) enum RowHookRole {
     Cotangent,
     /// Pre-collapse formed-input prologue (`p_hook_a*`, `%hka*`).
     Formed,
-    /// Post-norm forward/backward epilogue (`p_hook_b*`, `%hkb*`).
-    Epilogue,
 }
 
 impl RowHookRole {
@@ -35,7 +33,6 @@ impl RowHookRole {
         match self {
             Self::Cotangent => ("p_hook_s", "%hks"),
             Self::Formed => ("p_hook_a", "%hka"),
-            Self::Epilogue => ("p_hook_b", "%hkb"),
         }
     }
 }
@@ -687,7 +684,7 @@ mod tests {
     use super::*;
     use crate::codegen::rows::tests::{row_params, run_pos_grid};
     use crate::codegen::abi::validate_stage4_launch_against_abi;
-    use crate::codegen::hooks::{Binary, Builder, Index};
+    use crate::codegen::hooks::{Axis, Binary, Builder, Index};
     use crate::codegen::machine::launch::{
         ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, read_bf16s, read_f32s, run_ptx_grid,
     };

@@ -879,15 +879,6 @@ pub fn emit_e5m2_nonsat_byte(body: &mut Vec<String>, val_f32: &str, dst_u32: &st
     body.push(format!("selp.u32 {dst_u32}, {INDEX}4, {dst_u32}, {SCRATCH_PREDICATE}0;"));
 }
 
-/// Packs two FP32 elements into one 16-bit word of non-saturating `E5M2` bytes in `out_b16`.
-pub(crate) fn emit_e5m2_nonsat_half(body: &mut Vec<String>, lo_f32: &str, hi_f32: &str, out_b16: &str) {
-    emit_e5m2_nonsat_byte(body, lo_f32, &format!("{INDEX}5"));
-    emit_e5m2_nonsat_byte(body, hi_f32, &format!("{INDEX}3"));
-    body.push(format!("shl.b32 {INDEX}3, {INDEX}3, 8;"));
-    body.push(format!("or.b32 {INDEX}3, {INDEX}3, {INDEX}5;"));
-    body.push(format!("cvt.u16.u32 {out_b16}, {INDEX}3;"));
-}
-
 /// Packs four FP32 elements into one 32-bit word of non-saturating `E5M2` bytes in `out_u32`.
 pub(crate) fn emit_e5m2_nonsat_word(body: &mut Vec<String>, vals: [&str; 4], out_u32: &str) {
     for (i, val) in vals.into_iter().enumerate() {

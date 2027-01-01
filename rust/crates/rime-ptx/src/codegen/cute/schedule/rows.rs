@@ -562,7 +562,7 @@ fn emit_program_preloaded_entries_row(
     program: &Program,
     site: RowHookSite<'_>,
     wanted: impl Fn(usize) -> bool,
-    preloaded: &[((u8, u16), u32)],
+    preloaded: &[PreloadedEntry],
     elem_idx: u32,
 ) -> Vec<String> {
     let side_regs: Vec<String> = (0..program.sides().len())
@@ -654,15 +654,15 @@ fn finish_row(
     finalize_planned_row_kernel(emitter, facts, planned, prog.schedule.name.clone(), symbol, regs, body)
 }
 
+type PreloadedEntry = ((u8, u16), u32);
+
 fn run_hook_program_at(
     body: &mut Vec<String>,
     program: &Program,
-    sides: &[&str],
-    lanes: &[&str],
-    (row_reg, col_reg): (&str, &str),
-    accurate: bool,
+    (sides, lanes): (&[&str], &[&str]),
+    (row_reg, col_reg, accurate): (&str, &str, bool),
     wanted: &dyn Fn(usize) -> bool,
-    preloaded: &[((u8, u16), u32)],
+    preloaded: &[PreloadedEntry],
     elem_idx: u32,
 ) -> Vec<String> {
     let site = Site {
@@ -745,7 +745,7 @@ struct VecSidePlan {
 }
 
 impl VecSidePlan {
-    fn from_entries(program: &Program, vec_entries: &[((u8, u16), u32)]) -> Self {
+    fn from_entries(program: &Program, vec_entries: &[PreloadedEntry]) -> Self {
         let mut anchors: Vec<(u8, u16)> = Vec::new();
         let mut side_anchor: std::collections::BTreeMap<u8, (usize, u16)> =
             std::collections::BTreeMap::new();
@@ -1315,7 +1315,7 @@ fn decode_row_reduce_program(
         None
     } else {
         let p = Program::parse(post_program).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        if !matches!(p.lanes(), 3 | 4 | 5) {
+        if !matches!(p.lanes(), 3..=5) {
             return Err(RowSpecError::InvalidChainConfig);
         }
         validate_row_program(&p, p.lanes(), facts)?;
@@ -1454,9 +1454,9 @@ fn decode_row_reduce_program(
         .unwrap_or_else(|| {
             row_outputs
                 .first()
-                .and_then(|st| match *st {
-                    RowOutStorage::Io(dt) => Some(dt.element_bytes()),
-                    RowOutStorage::Fp8E4M3 => Some(2),
+                .map(|st| match *st {
+                    RowOutStorage::Io(dt) => dt.element_bytes(),
+                    RowOutStorage::Fp8E4M3 => 2,
                 })
                 .unwrap_or(2)
         });
@@ -1771,13 +1771,12 @@ fn emit_verified_row_reduce_program_kernel(
         .aux_sources
         .iter()
         .enumerate()
-        .filter_map(|(i, &(is_post, p_idx))| {
-            (!is_post).then(|| {
-                let RowOutStorage::Io(dt) = dec.row_outputs[aux_out_base + i] else {
-                    unreachable!("pre aux output is non-FP8")
-                };
-                (aux_out_base + i, usize::from(p_idx), dt)
-            })
+        .filter(|(_, binding)| !binding.0)
+        .map(|(i, &(_, p_idx))| {
+            let RowOutStorage::Io(dt) = dec.row_outputs[aux_out_base + i] else {
+                unreachable!("pre aux output is non-FP8")
+            };
+            (aux_out_base + i, usize::from(p_idx), dt)
         })
         .collect();
     let mut post_outs: Vec<(usize, usize, ReductionIoDType)> = Vec::new();
@@ -1907,9 +1906,9 @@ fn emit_verified_row_reduce_program_kernel(
                     lanes: &[&str],
                     col_reg: &str,
                     wanted: &dyn Fn(usize) -> bool,
-                    preloaded: &[((u8, u16), u32)],
+                    preloaded: &[PreloadedEntry],
                     elem_idx: u32| {
-        run_hook_program_at(body, program, sides, lanes, ("%r_row", col_reg), dec.accurate, wanted, preloaded, elem_idx)
+        run_hook_program_at(body, program, (sides, lanes), ("%r_row", col_reg, dec.accurate), wanted, preloaded, elem_idx)
     };
 
     if has_pre_held {
@@ -2253,7 +2252,7 @@ fn emit_verified_row_reduce_program_kernel(
             }
         };
         let post_lanes = usize::from(post_prog.lanes());
-        let eval_post_elem = |body: &mut Vec<String>, vreg: &str, col_reg: &str, preloaded: &[((u8, u16), u32)], e: u32| -> Vec<String> {
+        let eval_post_elem = |body: &mut Vec<String>, vreg: &str, col_reg: &str, preloaded: &[PreloadedEntry], e: u32| -> Vec<String> {
             emit_normed_elem(body, vreg);
             let lane_arr = ["%f_nrm", vreg, "%f_red0", "%f_inv_std", "%f_mean"];
             run_prog(
@@ -2921,7 +2920,7 @@ fn emit_verified_row_persistent_reduce_kernel(
     let cta_slot_for_arg = |arg_idx: usize| -> Option<u32> {
         cta_hoist_args.iter().find(|&&(a, _, _)| a == arg_idx).map(|&(_, _, slot)| slot)
     };
-    let preloaded_at = |all_pre: &[((u8, u16), u32)], hprog: &Program, side_args: &[usize], e: u32| -> Vec<((u8, u16), u32)> {
+    let preloaded_at = |all_pre: &[PreloadedEntry], hprog: &Program, side_args: &[usize], e: u32| -> Vec<PreloadedEntry> {
         all_pre
             .iter()
             .map(|&(entry, base)| {
@@ -2938,7 +2937,7 @@ fn emit_verified_row_persistent_reduce_kernel(
             .collect()
     };
 
-    let split_cta_hoisted = |hprog: &Program, side_args: &[usize]| -> (Vec<((u8, u16), u32)>, Vec<((u8, u16), u32)>) {
+    let split_cta_hoisted = |hprog: &Program, side_args: &[usize]| -> (Vec<PreloadedEntry>, Vec<PreloadedEntry>) {
         if vlen <= 1 {
             return (Vec::new(), Vec::new());
         }
@@ -3174,9 +3173,9 @@ fn emit_verified_row_persistent_reduce_kernel(
                     row_reg: &str,
                     col_reg: &str,
                     wanted: &dyn Fn(usize) -> bool,
-                    preloaded: &[((u8, u16), u32)],
+                    preloaded: &[PreloadedEntry],
                     elem_idx: u32| {
-        run_hook_program_at(body, program, sides, lanes, (row_reg, col_reg), dec.accurate, wanted, preloaded, elem_idx)
+        run_hook_program_at(body, program, (sides, lanes), (row_reg, col_reg, dec.accurate), wanted, preloaded, elem_idx)
     };
 
     if use_single_reg {
@@ -3803,8 +3802,8 @@ fn emit_verified_row_persistent_reduce_kernel(
                         for p_idx in 0..dec.num_partials {
                             body.push(format!("add.u32 %r_saddr, %r_cp_sbase{p_idx}, %r_soff;"));
                             emit_f32_space_io(body, "shared", "%r_saddr", &tmp_regs, false);
-                            for e in 0..vlen as usize {
-                                body.push(format!("add.f32 {}, {}, %f_cpv{p_idx}_{e};", tmp_regs[e], tmp_regs[e]));
+                            for (e, reg) in tmp_regs.iter().enumerate() {
+                                body.push(format!("add.f32 {reg}, {reg}, %f_cpv{p_idx}_{e};"));
                             }
                             emit_f32_space_io(body, "shared", "%r_saddr", &tmp_regs, true);
                         }
@@ -3813,8 +3812,8 @@ fn emit_verified_row_persistent_reduce_kernel(
                     for p_idx in 0..dec.num_partials {
                         body.push(format!("add.u64 %rd_ptr, %rd_cp_row{p_idx}, %rd_coff4;"));
                         emit_f32_space_io(body, "global", "%rd_ptr", &tmp_regs, false);
-                        for e in 0..vlen as usize {
-                            body.push(format!("add.f32 {}, {}, %f_cpv{p_idx}_{e};", tmp_regs[e], tmp_regs[e]));
+                        for (e, reg) in tmp_regs.iter().enumerate() {
+                            body.push(format!("add.f32 {reg}, {reg}, %f_cpv{p_idx}_{e};"));
                         }
                         emit_f32_space_io(body, "global", "%rd_ptr", &tmp_regs, true);
                     }

@@ -2962,7 +2962,15 @@ mod tests {
             .collect()
     }
 
-    fn check_dense_kn(kernel: &GeneratedKernel, m: usize, n: usize, k: usize) {
+    fn check_dense_kn(req: GemmPlanRequest, facts: NvidiaTargetFacts) {
+        let (m, n, k) = (req.m as usize, req.n as usize, req.k as usize);
+        let spec = Stage4GemmSpec {
+            target_sm: facts.target_sm,
+            req, b_kn: true, b_parts: 1,
+            epilogue_scales: GemmEpilogueScales::default(),
+            input_tiled_scales: false, round_pre_act: false,
+        };
+        let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
         use crate::codegen::machine::launch::{
             bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
         };
@@ -2978,7 +2986,7 @@ mod tests {
         let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
             .unwrap_or_else(|error| panic!("{error:?}"))
             .grid();
-        let params = bind_dense_gemm_params(kernel, m, n, k, n, true, 4);
+        let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
         let res = run_ptx_grid(
             &kernel.ptx_text,
             [grid[0], grid[1]],
@@ -3016,17 +3024,7 @@ mod tests {
         };
         let (plan, _) = derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE).unwrap();
         assert!(!plan.pingpong && plan.tile_m == 128 && plan.tile_n == 256 && plan.warpgroups == 2, "{plan:?}");
-        let spec = Stage4GemmSpec {
-            target_sm: TargetSm::Sm90a,
-            req,
-            b_kn: true,
-            b_parts: 1,
-            epilogue_scales: GemmEpilogueScales::default(),
-            input_tiled_scales: false,
-            round_pre_act: false,
-        };
-        let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
-        check_dense_kn(&kernel, m, n, k);
+        check_dense_kn(req, facts);
     }
 
     #[test]
@@ -3055,17 +3053,7 @@ mod tests {
             };
             let (plan, _) = derive_gemm_plan_for_layout(req, facts, (true, 1), GemmReads::NONE).unwrap();
             assert!(plan.pingpong == (asked == 0) && plan.stages == 3 && plan.warpgroups == 2, "{plan:?}");
-            let spec = Stage4GemmSpec {
-                target_sm: TargetSm::Sm90a,
-                req,
-                b_kn: true,
-                b_parts: 1,
-                epilogue_scales: GemmEpilogueScales::default(),
-                input_tiled_scales: false,
-                round_pre_act: false,
-            };
-            let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
-            check_dense_kn(&kernel, m, n, k);
+            check_dense_kn(req, facts);
         }
     }
 

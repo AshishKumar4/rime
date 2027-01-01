@@ -4920,13 +4920,8 @@ fn lower_tiled_schedule_impl(
     }
 
     let mut max_loop_depth = 0usize;
-    let mut active_loops: Vec<(
-        usize,
-        u32,
-        u64,
-        Option<AsyncLoopKind>,
-        Option<rime_schedule::tile_graph::LoopDomain>,
-    )> = Vec::new();
+    type ActiveLoop = (usize, u32, u64, Option<AsyncLoopKind>, Option<rime_schedule::tile_graph::LoopDomain>);
+    let mut active_loops: Vec<ActiveLoop> = Vec::new();
     let mut active_loop_trips: Vec<u64> = Vec::new();
     let mut loop_counter = 0usize;
     let mut consumer_ring_view_off: BTreeMap<BufferId, tma_ring::RingBinding> = BTreeMap::new();

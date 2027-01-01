@@ -389,6 +389,10 @@ fn emit_whole_tile_pred(body: &mut Vec<String>, spec: &Domain<'_>) {
     }
 }
 
+type StatAddress = Option<(u32, Option<RingBinding>)>;
+type PairedStores = (u32, u32, Option<u32>);
+type DeferredWait = (u32, Scope, u8);
+
 pub(super) fn emit_softmax_gradient(
     body: &mut Vec<String>,
     spec: &Domain<'_>,
@@ -396,23 +400,23 @@ pub(super) fn emit_softmax_gradient(
     (p_view_info, keep_f32_p_in_src): (Option<(BufferId, ScalarDType)>, bool),
     (s_slice, aux_slice, dst_slice): (Option<&TmemSlice>, Option<&TmemSlice>, Option<&TmemSlice>),
     (lse_ring, lse_tail_ring, d_ring): (
-        Option<(u32, Option<RingBinding>)>,
-        Option<(u32, Option<RingBinding>)>,
-        Option<(u32, Option<RingBinding>)>,
+        StatAddress,
+        StatAddress,
+        StatAddress,
     ),
     (pair_smem_dsts, deferred_p_empty_wait, sparse_bits, aux_off): (
-        Option<(u32, u32, Option<u32>)>, Option<(u32, Scope, u8)>, bool, u32,
+        Option<PairedStores>, Option<DeferredWait>, bool, u32,
     ),
 ) -> Result<(), ScheduleLowerError> {
     let emit_stats_addr =
-        |body: &mut Vec<String>, dst_reg: &str, info: Option<(u32, Option<RingBinding>)>, add_off: Option<&str>| {
+        |body: &mut Vec<String>, dst_reg: &str, info: StatAddress, add_off: Option<&str>| {
             let (static_off, rb) = info.unwrap_or((0, None));
             emit_ring_or_static_smem_addr(body, dst_reg, static_off, rb);
             if let Some(off_reg) = add_off {
                 body.push(format!("add.u32 {dst_reg}, {dst_reg}, {off_reg};"));
             }
         };
-    let emit_stats_wg_addr = |body: &mut Vec<String>, dst_reg: &str, info: Option<(u32, Option<RingBinding>)>| {
+    let emit_stats_wg_addr = |body: &mut Vec<String>, dst_reg: &str, info: StatAddress| {
         emit_stats_addr(body, dst_reg, info, None);
         body.extend(["selp.u32 %r_step_a, 256, 0, %p_is_wg1;".into(), format!("add.u32 {dst_reg}, {dst_reg}, %r_step_a;")]);
     };
