@@ -722,9 +722,7 @@ private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} 
     idesc.m = d / 2 ^ 27 % 4 * 128 ∧ idesc.n = (NV.Async.Tcgen05.IDesc.decode d).n ∧
       idesc.transA = (NV.Async.Tcgen05.IDesc.decode d).transA ∧
       idesc.transB = (NV.Async.Tcgen05.IDesc.decode d).transB := by
-  have hm : ((d >>> 27) % 2 ^ 2) <<< 7 = d / 2 ^ 27 % 4 * 128 := by
-    rw [Nat.shiftRight_eq_div_pow, Nat.shiftLeft_eq]
-    omega
+  have hm : ((d >>> 27) % 2 ^ 2) <<< 7 = d / 2 ^ 27 % 4 * 128 := by omega
   -- Every path through the do block either throws or returns the descriptor its fields build, whatever the
   -- conditions, the scale-factor type and the K-of-96 count (`k96`) it takes on the way: peel it bind by bind.
   have hok : OkThen (fun r : NV.Async.Tcgen05.IDesc × NV.Async.Tcgen05.ScaleForm =>
@@ -741,7 +739,7 @@ private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} 
       | apply okThen_bind
       | apply okThen_throw
       | apply okThen_pure
-      | intro
+      | intro _
       | split)
   unfold OkThen at hok
   exact hok _ h

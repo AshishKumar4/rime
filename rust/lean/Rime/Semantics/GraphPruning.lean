@@ -1406,7 +1406,7 @@ theorem readLeNat_congr {m1 m2 : GlobalMem} : ∀ (k addr : Nat),
   | 0, _, _ => rfl
   | k + 1, addr, h => by
     have h0 : m1 addr = m2 addr := by simpa using h 0 (by omega)
-    have hrest := readLeNat_congr k (addr + 1) fun i hi => by
+    have hrest := readLeNat_congr (m1 := m1) (m2 := m2) k (addr + 1) fun i hi => by
       have hi' := h (i + 1) (by omega)
       rw [show addr + (i + 1) = addr + 1 + i by omega] at hi'
     simp only [readLeNat, h0, hrest]
