@@ -1564,11 +1564,6 @@ pub(super) fn emit_tmem_drain_vec(
     store_quad: Option<StoreQuadFn<'_>>,
     store_oct: Option<StoreOctFn<'_>>,
 ) -> Result<Option<usize>, ScheduleLowerError> {
-    if release_before_store && cta_group == 2 && ctx.is_partial() {
-        return Err(ScheduleLowerError::UnsupportedFeature(
-            "DrainMode::ReleaseBeforeStore with warp-specialized cta_group=2 requires cluster consumer sync".into(),
-        ));
-    }
     let is_fragmented = slice.is_some_and(|s| !s.gaps.is_empty());
     emit_role_local_tid(body, ctx.span, "%r_i");
 

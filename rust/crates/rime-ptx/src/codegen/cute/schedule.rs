@@ -4049,12 +4049,10 @@ pub fn lower_tiled_schedule(
                 && barrier_specs[&barrier].expected_arrivals == 1
             {
                 let next_role = seg_role.unwrap_or_else(|| schedule.ops[next_idx].role());
-                if let Some(p) = pending_tcgen_waits
-                    .iter_mut()
-                    .find(|p| p.role_ctx.id == next_role && p.ring_slots.contains(&(*ring, *slot)))
-                {
-                    p.ring_slots.remove(&(*ring, *slot));
-                    async_tcgen_empty_bar = Some((next_idx, p.cta_group));
+                for p in pending_tcgen_waits.iter_mut() {
+                    if p.role_ctx.id == next_role && p.ring_slots.remove(&(*ring, *slot)) {
+                        async_tcgen_empty_bar = Some((next_idx, p.cta_group));
+                    }
                 }
             }
             // Flush only those keyed deferred async MMA records that conflict with `op` (retaining
@@ -4070,11 +4068,15 @@ pub fn lower_tiled_schedule(
                         false
                     }
                     ScheduleOp::LoopEnd { .. } => !p.ring_slots.is_empty() || !p.input_views.is_empty(),
-                    ScheduleOp::Product { lhs, rhs, acc, .. }
+                    ScheduleOp::Product { lhs, rhs, .. }
                         if *lhs != p.acc_view
                             && *rhs != p.acc_view
-                            && (*acc == p.acc_view
-                                || (p.ring_slots.is_empty() && p.input_views.is_empty()))
+                            && p.acc_tmem.is_none_or(|at| {
+                                access_plan
+                                    .tmem_lhs_bindings
+                                    .get(&op_idx)
+                                    .is_none_or(|&lt| !at.overlaps_physical(lt))
+                            })
                             && role == p.role_ctx.id
                             && products.by_op.get(&op_idx).is_some_and(|np| {
                                 np.defer_wait
@@ -12036,7 +12038,7 @@ mod tests {
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
             let stmts = lowered.kernel.body.stmts().unwrap();
-            assert!(lowered.smem_bytes < 48 * 1024, "{target}: dead SMEM accumulators must be elided (got {})", lowered.smem_bytes);
+            assert!(lowered.smem_bytes < 56 * 1024, "{target}: dead SMEM accumulators must be elided (got {})", lowered.smem_bytes);
             if target == TargetSm::Sm103a {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 32)));
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() == 4)));

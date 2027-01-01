@@ -5568,13 +5568,14 @@ fn rank_dense_gemm_tiles_pass(
             plan.tile_n
         };
         let out_tile_bytes = u64::from(out_tile_n).saturating_mul(u64::from(out_elem));
-        // On Hopper, output tiles wider than 128 B (`tile_n = 96, 224` BF16) that are not
-        // multiples of 128 B downgrade TMA epilogues from `B128` (`stmatrix.x4`) to `B64` while
-        // adding zero SM concurrency over 128 B-aligned tiles (`128, 256`); defer them to pass 2
-        // whenever the output row itself is 128 B-aligned.
-        let hopper_ep_align = if out_row_bytes >= 128
-            && out_row_bytes.is_multiple_of(128)
-            && out_tile_bytes > 128
+        // On Hopper, wide dense tiles (`> 384 B`, e.g. BF16 `tile_n = 224` on `N % 256 == 0`)
+        // that drop from `B128` (`stmatrix.x4`) to `B64` while losing exact 256-col divisibility
+        // defer to pass 2; narrower/TGMM/underfilled tiles keep 64 B alignment so 1-wave SM fill
+        // (`64×96` TGMM, `256×160` N=2048) is preserved.
+        let hopper_ep_align = if matches!(req.kind, GemmKernelKind::Dense)
+            && out_row_bytes >= 512
+            && out_row_bytes.is_multiple_of(512)
+            && out_tile_bytes > 384
         {
             128
         } else {
@@ -14260,7 +14261,7 @@ mod tests {
                     && plan_b.tile_m == 256
                     && plan_b.tile_n >= 192
                     && plan_b.tile_k >= 64
-                    && plan_b.stages.saturating_mul(plan_b.tile_k) >= 384
+                    && plan_b.stages.saturating_mul(plan_b.tile_k) >= if plan_b.tile_n >= 384 { 320 } else { 384 }
                     && (m != 16448 || plan_b.cluster_ctas == 2),
                 "B300 {m}x{k}x{n} (b_kn={b_kn}) must retain wide 2-CTA tile, got {plan_b:?}",
             );

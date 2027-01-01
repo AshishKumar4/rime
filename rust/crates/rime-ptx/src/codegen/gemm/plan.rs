@@ -4182,7 +4182,8 @@ fn tile_requires_both_tma(
     cluster_ctas: u32,
     tile_n: u32,
 ) -> bool {
-    blackwell_a_mcast_peers_of(exec_family, cta_group, cluster_ctas) > 1 || tile_n > 256
+    blackwell_a_mcast_peers_of(exec_family, cta_group, cluster_ctas) > 1
+        || (matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && tile_n > 256)
 }
 
 fn plan_gemm_rows_cluster_once(
