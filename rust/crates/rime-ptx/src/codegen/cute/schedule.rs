@@ -1708,6 +1708,22 @@ pub fn lower_tiled_schedule(
     //   vs `[A512, Bool1]`).
     products.attach_to_storage(schedule, &mut view_storage);
 
+    // Verify that every SMEM overlay slab view meets the physical alignment required by its
+    // swizzled MMA / TMA descriptor layout (`128 B` for B128, `64 B` for B64, `32 B` for B32).
+    for (&vid, &req_align) in &products.matrix_aligns {
+        if let Some(ViewStorage::Smem { offset, .. }) = view_storage.get(&vid)
+            && !offset.is_multiple_of(req_align)
+        {
+            return Err(ScheduleLowerError::OpContract(
+                ScheduleContractError::SmemOverlayConflict {
+                    detail: format!(
+                        "SMEM view {vid} resolved offset {offset} B is not aligned to required {req_align} B"
+                    ),
+                },
+            ));
+        }
+    }
+
     let mut ring_phys_stage_bytes: BTreeMap<u32, u64> = schedule
         .rings
         .iter()
@@ -1842,14 +1858,30 @@ pub fn lower_tiled_schedule(
                     limit: extent,
                 });
             }
-            slab_base
+            let abs_off = slab_base
                 .checked_add(u32::try_from(rel_off).map_err(|_| {
                     ScheduleLowerError::SmemOverflow { needed: rel_off, limit: caps.max_smem_bytes }
                 })?)
                 .ok_or(ScheduleLowerError::SmemOverflow {
                     needed: u64::from(slab_base) + rel_off,
                     limit: caps.max_smem_bytes,
-                })?
+                })?;
+            let req_ring_align = ring_stage_align
+                .get(&ring.id)
+                .copied()
+                .unwrap_or(16)
+                .max(if tma_ring::ring_is_tma(&tma_plan, ring.id) { 128 } else { 16 });
+            if !u64::from(abs_off).is_multiple_of(req_ring_align) {
+                return Err(ScheduleLowerError::OpContract(
+                    ScheduleContractError::SmemOverlayConflict {
+                        detail: format!(
+                            "SMEM ring {} resolved offset {abs_off} B is not aligned to required {req_ring_align} B",
+                            ring.id
+                        ),
+                    },
+                ));
+            }
+            abs_off
         } else {
             smem.tile(ring.stages, bps.max(16), 1)
                 .map_err(|_| ScheduleLowerError::SmemOverflow {
@@ -12055,6 +12087,45 @@ mod tests {
                     Err(ScheduleLowerError::OpContract(ScheduleContractError::SmemOverlayConflict { .. }))
                 ),
                 "cta_group=2 TcgenCommit with multicast_mask=1 stranding rank 1 must fail"
+            );
+            // 4-CTA paired cluster: literal mask=3 strands ranks 2/3 and double-credits 0/1 -> MUST fail;
+            // dynamic pair-relative mask=0 delivers 1 credit to every rank -> MUST succeed!
+            let mut cl4_bad = p_prog.clone();
+            cl4_bad.schedule.grid = [4, 1, 1];
+            cl4_bad.schedule.cluster = [4, 1, 1];
+            cl4_bad.tile_maps[0].global_shape = vec![512, 64];
+            cl4_bad.tile_maps[1].global_shape = vec![64, 512];
+            cl4_bad.tile_maps[2].global_shape = vec![512, 512];
+            cl4_bad.op_attachments.insert(6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 0b11 });
+            assert!(
+                matches!(
+                    NvidiaPtxLowerer.lower_tiled(&cl4_bad, &TargetSm::Sm103a),
+                    Err(ScheduleLowerError::OpContract(ScheduleContractError::SmemOverlayConflict { .. }))
+                ),
+                "4-CTA paired TcgenCommit with literal mask=0b11 stranding ranks 2/3 must fail"
+            );
+            let mut cl4_ok = cl4_bad.clone();
+            cl4_ok.op_attachments.insert(6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 0 });
+            NvidiaPtxLowerer
+                .lower_tiled(&cl4_ok, &TargetSm::Sm103a)
+                .expect("4-CTA paired TcgenCommit with dynamic mask=0 succeeds");
+
+            // Misaligned B128 swizzled operand in SMEM overlay slab (`byte_offset: 16`) -> MUST fail!
+            let mut bad_align = p_prog.clone();
+            bad_align.physical_layout = Some(PhysicalSmemLayout {
+                slabs: vec![SmemOverlaySlab {
+                    name: "misaligned_b128".into(),
+                    align_bytes: 128,
+                    members: vec![SmemSlabMember { region: SmemRegion::View(4), byte_offset: 16, extent: 64 * 128 * 2 }],
+                }],
+                compact_tail_packing: false,
+            });
+            assert!(
+                matches!(
+                    NvidiaPtxLowerer.lower_tiled(&bad_align, &TargetSm::Sm103a),
+                    Err(ScheduleLowerError::OpContract(ScheduleContractError::SmemOverlayConflict { .. }))
+                ),
+                "B128 swizzled operand placed at 16B-aligned overlay offset must fail alignment check"
             );
 
             // (4d) 256t partial-role paired 2-CTA TS-A witness (128t active WG + 128t second role):

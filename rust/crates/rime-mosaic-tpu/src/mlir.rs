@@ -1553,6 +1553,120 @@ fn try_match_pipelined_ring_loop(
     Ok(Some((l_end, trips, l_start + 1..split, split..l_end)))
 }
 
+type V5eTailScratch = (String, String, u64, u64, u64);
+
+/// Emits a `v5e`-legal 3D `[B, H, T]` HBM <-> 1D `[C]` VMEM transfer when the ragged minor tail
+/// is `< 512 B` (below `v5e`'s 4096-bit VMEM DMA floor): full chunks use aligned VMEM DMA, while
+/// the tail chunk stages `[1, H, tail_len]` at constant `(h=0, t=max_origin)` via 4-byte `<smem>`
+/// scalar DMA and transfers live scalars in/out of the VMEM register vector.
+#[allow(clippy::too_many_arguments)]
+fn emit_v5e_smem_1d_tail_xfer(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    hbm_v: &TensorView,
+    hbm_loc: &(String, String),
+    hbm_gshape: &[u64],
+    vmem_v: &TensorView,
+    vmem_loc: (&str, &str),
+    tm: Option<&ViewTileMap>,
+    grid_coords: &[String; 3],
+    loop_ivs: &[(String, u64)],
+    (sm_ssa, sm_ty, tail_len, h_dim, max_origin): (&str, &str, u64, u64, u64),
+    is_store: bool,
+) -> Result<(), TpuLowerError> {
+    let offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
+    let c_len = vmem_v.shape[0];
+    let full_lim = hbm_gshape[2] - c_len;
+    let c_lim = next_ssa("v5l");
+    let is_full = next_ssa("v5f");
+    let _ = writeln!(out, "{indent}{c_lim} = arith.constant {full_lim} : i32");
+    let _ = writeln!(out, "{indent}{is_full} = arith.cmpi ule, {}, {c_lim} : i32", offs[2]);
+    let _ = writeln!(out, "{indent}scf.if {is_full} {{");
+    let sub = format!("{indent}  ");
+    let (h_ssa, h_ty, v_ssa, v_ty, _, _) = emit_tpu_slice_hbm_and_vmem(
+        out, &sub, next_ssa, hbm_v, hbm_loc, vmem_loc.0, vmem_loc.1,
+        &vmem_v.shape, false, true, &offs, &hbm_v.shape,
+    )?;
+    if is_store {
+        emit_tpu_sync_dma(out, &sub, next_ssa, &v_ssa, &v_ty, &h_ssa, &h_ty);
+    } else {
+        emit_tpu_sync_dma(out, &sub, next_ssa, &h_ssa, &h_ty, &v_ssa, &v_ty);
+    }
+    let _ = writeln!(out, "{indent}}} else {{");
+    let c_mo = next_ssa("v5mo");
+    let _ = writeln!(out, "{sub}{c_mo} = arith.constant {max_origin} : i32");
+    let h3_ty = format_tpu_memref_shape(&[1, h_dim, tail_len], hbm_v.dtype, MemorySpace::Gmem, None)
+        .map_err(TpuLowerError::Lower)?;
+    let h_sq_sh: Vec<u64> = if h_dim > 1 { vec![h_dim, tail_len] } else { vec![tail_len] };
+    let hsq_ty = format_tpu_memref_shape(&h_sq_sh, hbm_v.dtype, MemorySpace::Gmem, None)
+        .map_err(TpuLowerError::Lower)?;
+    let h3 = next_ssa("v5h3");
+    let hsq = next_ssa("v5hq");
+    let _ = writeln!(out, "{sub}{h3} = tpu.memref_slice {}[{}, %c0_i32, {c_mo}] : {} -> {h3_ty}", hbm_loc.0, offs[0], hbm_loc.1);
+    let _ = writeln!(out, "{sub}{hsq} = tpu.memref_squeeze {h3} : {h3_ty} -> {hsq_ty}");
+    let vty = format_mlir_vector(&[c_len], hbm_v.dtype);
+    let i32_1d = format!("vector<{c_len}xi32>");
+    let i1_1d = format!("vector<{c_len}xi1>");
+    let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(hbm_v.dtype));
+    let zlit = if is_float_dtype(hbm_v.dtype) { "0.0" } else { "0" };
+    let iota = crate::layout::emit_tpu_iota_i32(out, &sub, next_ssa, &[c_len], 0, "v5io");
+    let zvec = next_ssa("v5zv");
+    let c_tl = next_ssa("v5tl");
+    let h_idx = next_ssa("v5hi");
+    let iv = next_ssa("v5iv");
+    let _ = writeln!(out, "{sub}{zvec} = arith.constant dense<{zlit}> : {vty}");
+    let _ = writeln!(out, "{sub}{c_tl} = arith.constant {tail_len} : index");
+    let _ = writeln!(out, "{sub}{h_idx} = arith.index_cast {} : i32 to index", offs[1]);
+    let sm_idx = if h_dim > 1 { format!("{h_idx}, {iv}") } else { iv.clone() };
+    let li = format!("{sub}  ");
+    if is_store {
+        if h_dim > 1 {
+            emit_tpu_sync_dma(out, &sub, next_ssa, &hsq, &hsq_ty, sm_ssa, sm_ty);
+        }
+        let vec = next_ssa("v5vc");
+        let z0 = next_ssa("v5z0");
+        let _ = writeln!(out, "{sub}{vec} = vector.load {}[%c0] : {}, {vty}", vmem_loc.0, vmem_loc.1);
+        let _ = writeln!(out, "{sub}{z0} = arith.constant {zlit} : {elem}");
+        let _ = writeln!(out, "{sub}scf.for {iv} = %c0 to {c_tl} step %c1 {{");
+        let ti32 = next_ssa("v5t3");
+        let tiv = next_ssa("v5tv");
+        let eq = next_ssa("v5eq");
+        let sel = next_ssa("v5sl");
+        let sc = next_ssa("v5sc");
+        let _ = writeln!(out, "{li}{ti32} = arith.index_cast {iv} : index to i32");
+        let _ = writeln!(out, "{li}{tiv} = vector.broadcast {ti32} : i32 to {i32_1d}");
+        let _ = writeln!(out, "{li}{eq} = arith.cmpi eq, {iota}, {tiv} : {i32_1d}");
+        let _ = writeln!(out, "{li}{sel} = arith.select {eq}, {vec}, {zvec} : {i1_1d}, {vty}");
+        let _ = writeln!(out, "{li}{sc} = vector.multi_reduction <add>, {sel}, {z0} [0] : {vty} to {elem}");
+        let _ = writeln!(out, "{li}memref.store {sc}, {sm_ssa}[{sm_idx}] : {sm_ty}");
+        let _ = writeln!(out, "{sub}}}");
+        emit_tpu_sync_dma(out, &sub, next_ssa, sm_ssa, sm_ty, &hsq, &hsq_ty);
+    } else {
+        emit_tpu_sync_dma(out, &sub, next_ssa, &hsq, &hsq_ty, sm_ssa, sm_ty);
+        let acc = next_ssa("v5ac");
+        let res = next_ssa("v5rs");
+        let _ = writeln!(out, "{sub}{res} = scf.for {iv} = %c0 to {c_tl} step %c1 iter_args({acc} = {zvec}) -> ({vty}) {{");
+        let sv_s = next_ssa("v5sv");
+        let vb = next_ssa("v5vb");
+        let ti32 = next_ssa("v5t3");
+        let tiv = next_ssa("v5tv");
+        let eq = next_ssa("v5eq");
+        let nx = next_ssa("v5nx");
+        let _ = writeln!(out, "{li}{sv_s} = memref.load {sm_ssa}[{sm_idx}] : {sm_ty}");
+        let _ = writeln!(out, "{li}{vb} = vector.broadcast {sv_s} : {elem} to {vty}");
+        let _ = writeln!(out, "{li}{ti32} = arith.index_cast {iv} : index to i32");
+        let _ = writeln!(out, "{li}{tiv} = vector.broadcast {ti32} : i32 to {i32_1d}");
+        let _ = writeln!(out, "{li}{eq} = arith.cmpi eq, {iota}, {tiv} : {i32_1d}");
+        let _ = writeln!(out, "{li}{nx} = arith.select {eq}, {vb}, {acc} : {i1_1d}, {vty}");
+        let _ = writeln!(out, "{li}scf.yield {nx} : {vty}");
+        let _ = writeln!(out, "{sub}}}");
+        let _ = writeln!(out, "{sub}vector.store {res}, {}[%c0] : {}, {vty}", vmem_loc.0, vmem_loc.1);
+    }
+    let _ = writeln!(out, "{indent}}}");
+    Ok(())
+}
+
 struct TpuEmitCtx<'a> {
     prog: &'a TiledProgram,
     access_plan: &'a ScheduleAccessPlan,
@@ -1570,6 +1684,7 @@ struct TpuEmitCtx<'a> {
     rg_scratches: &'a BTreeMap<usize, RaggedGemmScratch>,
     batch2d_scratches: &'a BTreeMap<usize, (String, String, u64, u64)>,
     smem1d_scratches: &'a BTreeMap<usize, (String, String)>,
+    v5e_tail_scratches: &'a BTreeMap<usize, V5eTailScratch>,
     grid_coords: &'a [String; 3],
 }
 
@@ -1870,6 +1985,16 @@ impl TpuEmitState {
                                 let _ = writeln!(self.out, "{indent}{z1} = arith.constant dense<{zlit}> : {v1_ty}");
                                 let _ = writeln!(self.out, "{indent}{row} = vector.multi_reduction <add>, {sel}, {z1} [0] : {v2_ty} to {v1_ty}");
                                 let _ = writeln!(self.out, "{indent}vector.store {row}, {dst_ssa}[%c0] : {dst_ty}, {v1_ty}");
+                            } else if let Some((sm_ssa, sm_ty, tail_len, h_dim, max_origin)) =
+                                ctx.v5e_tail_scratches.get(&op_idx)
+                            {
+                                let gshape = ctx.tiled_report.global_shapes.get(src).map_or(sv.shape.as_slice(), Vec::as_slice);
+                                emit_v5e_smem_1d_tail_xfer(
+                                    &mut self.out, indent, &mut next_ssa, sv, &ctx.view_ssa[src], gshape,
+                                    dv, (dst_ssa, dst_ty), ctx.tile_map_by_id.get(src).copied(),
+                                    ctx.grid_coords, &self.loop_ivs,
+                                    (sm_ssa, sm_ty, *tail_len, *h_dim, *max_origin), false,
+                                )?;
                             } else {
                                 emit_tpu_bounded_hbm_load(
                                     &mut self.out, indent, &mut next_ssa, sv, &ctx.view_ssa[src],
@@ -1888,6 +2013,16 @@ impl TpuEmitState {
                                     ctx.tile_map_by_id.get(dst).copied(),
                                     ctx.view_tails.get(dst).map(Vec::as_slice).unwrap_or(&[]),
                                     ctx.grid_coords, &self.loop_ivs,
+                                )?;
+                            } else if let Some((sm_ssa, sm_ty, tail_len, h_dim, max_origin)) =
+                                ctx.v5e_tail_scratches.get(&op_idx)
+                            {
+                                let gshape = ctx.tiled_report.global_shapes.get(dst).map_or(dv.shape.as_slice(), Vec::as_slice);
+                                emit_v5e_smem_1d_tail_xfer(
+                                    &mut self.out, indent, &mut next_ssa, dv, &ctx.view_ssa[dst], gshape,
+                                    sv, (&src_ssa, &src_ty), ctx.tile_map_by_id.get(dst).copied(),
+                                    ctx.grid_coords, &self.loop_ivs,
+                                    (sm_ssa, sm_ty, *tail_len, *h_dim, *max_origin), true,
                                 )?;
                             } else {
                                 emit_tpu_bounded_hbm_store(
@@ -2201,6 +2336,7 @@ impl TpuEmitState {
                         let st_loc = starts_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
                         let chunk_len = g_view
                             .map(|id| ctx.view_by_id[&id].shape[0])
+                            .or_else(|| starts_view.map(|id| ctx.view_by_id[&id].shape[0]))
                             .unwrap_or(src_v.shape[0]);
                         let (valid_rows, last_live) = emit_chunk_valid_and_last_live(
                             &mut self.out, indent, &mut next_ssa, seq_bounds_from, chunk_len,
@@ -2238,7 +2374,7 @@ impl TpuEmitState {
                         return Ok(());
                     }
                     if let ReduceKind::PerKeyIntraScores {
-                        k_view, g_view, beta_view, starts_view, scale_bits, strict, base2,
+                        k_view, g_view, beta_view, starts_view, seq_bounds_from, scale_bits, strict, base2,
                     } = red_kind
                     {
                         let src_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
@@ -2247,18 +2383,23 @@ impl TpuEmitState {
                         let g_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, g_view);
                         let b_loc = beta_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
                         let st_loc = starts_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
+                        let (valid_rows, _) = emit_chunk_valid_and_last_live(
+                            &mut self.out, indent, &mut next_ssa, seq_bounds_from, src_v.shape[0],
+                            ctx.tile_map_by_id, ctx.tiled_report, ctx.grid_coords, &self.loop_ivs,
+                        )?;
                         emit_tpu_per_key_intra_scores(
                             &mut self.out, indent, &mut next_ssa, src_v, dst_v,
                             ctx.view_by_id[&k_view], ctx.view_by_id[&g_view],
                             beta_view.zip(b_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             starts_view.zip(st_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
+                            valid_rows.as_deref(),
                             &src_loc, &dst_loc, &k_loc, &g_loc, scale_bits, strict, base2,
                         )?;
                         self.consumer_ring_slice.remove(dst);
                         return Ok(());
                     }
                     if let ReduceKind::PerKeyIntraGrad {
-                        q_view, k_view, g_view, beta_view, starts_view, dk_view, scale_bits, strict, base2,
+                        q_view, k_view, g_view, beta_view, starts_view, seq_bounds_from, dk_view, scale_bits, strict, base2,
                     } = red_kind
                     {
                         let ds_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, *src);
@@ -2269,11 +2410,16 @@ impl TpuEmitState {
                         let g_loc = resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, g_view);
                         let b_loc = beta_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
                         let st_loc = starts_view.map(|id| resolve_view_ssa(&self.consumer_ring_slice, ctx.view_ssa, id));
+                        let (valid_rows, _) = emit_chunk_valid_and_last_live(
+                            &mut self.out, indent, &mut next_ssa, seq_bounds_from, dst_v.shape[0],
+                            ctx.tile_map_by_id, ctx.tiled_report, ctx.grid_coords, &self.loop_ivs,
+                        )?;
                         emit_tpu_per_key_intra_grad(
                             &mut self.out, indent, &mut next_ssa, src_v, dst_v, ctx.view_by_id[&dk_view],
                             ctx.view_by_id[&q_view], ctx.view_by_id[&k_view], ctx.view_by_id[&g_view],
                             beta_view.zip(b_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
                             starts_view.zip(st_loc.as_ref()).map(|(id, loc)| (ctx.view_by_id[&id], loc)),
+                            valid_rows.as_deref(),
                             &ds_loc, &dq_loc, &dk_loc, &q_loc, &k_loc, &g_loc, scale_bits, strict, base2,
                         )?;
                         self.consumer_ring_slice.remove(dst);
@@ -2637,7 +2783,7 @@ pub fn lower_tiled_tpu_schedule(
     );
     let prog = active.as_ref();
     let schedule = &prog.schedule;
-    let block_spec = derive_tpu_block_spec_for_program(prog, caps);
+    let mut block_spec = derive_tpu_block_spec_for_program(prog, caps);
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();
 
@@ -2692,10 +2838,50 @@ pub fn lower_tiled_tpu_schedule(
     // for rank-1 `[N]` HBM -> `<smem> [1]` scalar loads (`N > 1`, e.g., `sinks`, `q_start`).
     let mut batch2d_scratches: BTreeMap<usize, (String, String, u64, u64)> = BTreeMap::new();
     let mut smem1d_scratches: BTreeMap<usize, (String, String)> = BTreeMap::new();
+    let mut v5e_tail_scratches: BTreeMap<usize, V5eTailScratch> = BTreeMap::new();
+    let mut needs_v5e_serial_tail = false;
     for (op_idx, op) in schedule.ops.iter().enumerate() {
         let ScheduleOp::AsyncCopy { src, dst, ring: None, .. } = op else { continue };
         let sv = view_by_id[src];
         let dv = view_by_id[dst];
+        if target == TargetSm::TpuV5e {
+            let pair = if sv.space == MemorySpace::Gmem && dv.space == MemorySpace::Vmem {
+                Some((*src, sv, dv, false))
+            } else if sv.space == MemorySpace::Vmem && dv.space == MemorySpace::Gmem {
+                Some((*dst, dv, sv, true))
+            } else {
+                None
+            };
+            if let Some((hid, hv, vv, is_store)) = pair
+                && hv.rank() == 3
+                && hv.shape[0] == 1
+                && hv.shape[1] == 1
+                && vv.rank() == 1
+                && !is_smem_scalar_view(vv)
+                && matches!(hv.dtype, ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32)
+                && !radd_scratches.contains_key(&op_idx)
+                && let Some(tails) = view_tails.get(&hid)
+                && tails.len() == 1
+                && tails[0].axis == 2
+                && !tails[0].always_tail
+                && tails[0].tail_len * u64::from(hv.dtype.bits() / 8) < 512
+            {
+                let gshape = tiled_report.global_shapes.get(&hid).map_or(hv.shape.as_slice(), Vec::as_slice);
+                let h_dim = gshape[1];
+                let tlen = tails[0].tail_len;
+                let elem = crate::layout::scalar_dtype_to_mlir(crate::layout::storage_dtype(hv.dtype));
+                let ty = if h_dim > 1 {
+                    format!("memref<{h_dim}x{tlen}x{elem}, #tpu.memory_space<smem>>")
+                } else {
+                    format!("memref<{tlen}x{elem}, #tpu.memory_space<smem>>")
+                };
+                if is_store && h_dim > 1 {
+                    needs_v5e_serial_tail = true;
+                }
+                v5e_tail_scratches.insert(op_idx, (format!("%v5t_{op_idx}"), ty, tlen, h_dim, tails[0].max_origin));
+                continue;
+            }
+        }
         if sv.space != MemorySpace::Gmem || dv.space != MemorySpace::Vmem {
             continue;
         }
@@ -2717,6 +2903,9 @@ pub fn lower_tiled_tpu_schedule(
                 .map_err(TpuLowerError::Lower)?;
             batch2d_scratches.insert(op_idx, (format!("%b2d_{op_idx}"), ty, sub_b, gshape[0]));
         }
+    }
+    if needs_v5e_serial_tail {
+        block_spec = crate::layout::derive_tpu_block_spec(schedule, caps);
     }
 
     if total_tiled_vmem > caps.scoped_vmem_bytes {
@@ -2855,6 +3044,10 @@ pub fn lower_tiled_tpu_schedule(
         fn_params.push(format!("{ssa}: {ty}"));
         scratch_operands += 1;
     }
+    for (ssa, ty, _, _, _) in v5e_tail_scratches.values() {
+        fn_params.push(format!("{ssa}: {ty}"));
+        scratch_operands += 1;
+    }
 
     let mut sem_count = 0usize;
     for rg in rg_scratches.values() {
@@ -2863,6 +3056,10 @@ pub fn lower_tiled_tpu_schedule(
             &rg.lhs_slots[0], &rg.lhs_slots[1], &rg.rhs_slots[0], &rg.rhs_slots[1],
             &rg.acc_vmem, &rg.out_vmem,
         ] {
+            fn_params.push(format!("{ssa}: {ty}"));
+            scratch_operands += 1;
+        }
+        for (ssa, ty) in rg.lhs_m_tail.iter().chain(&rg.rhs_m_tail).chain(&rg.out_m_tail) {
             fn_params.push(format!("{ssa}: {ty}"));
             scratch_operands += 1;
         }
@@ -3011,6 +3208,7 @@ pub fn lower_tiled_tpu_schedule(
         rg_scratches: &rg_scratches,
         batch2d_scratches: &batch2d_scratches,
         smem1d_scratches: &smem1d_scratches,
+        v5e_tail_scratches: &v5e_tail_scratches,
         grid_coords: &grid_coords,
     };
     let mut st = TpuEmitState {
@@ -4475,6 +4673,14 @@ mod tests {
         let (c_fwd, _) = plan_tpu_chunk_recurrence_tiles(big_v5e, false, TargetSm::TpuV5e).unwrap();
         let (c_bwd, _) = plan_tpu_chunk_recurrence_tiles(big_v5e, true, TargetSm::TpuV5e).unwrap();
         assert_eq!(c_fwd, c_bwd, "v5e BF16 Dk=Dv=384 fwd tape & bwd must agree on one shared C");
+        // Pinned `ring_stages=2` with `chunk_size=0` on `T=128` must skip `C=128` and pick `C=64`.
+        let pin_ring2 = BatchedChunkRecurrenceConfig {
+            seq_len: 128, key_dim: 64, value_dim: 64, chunk_size: 0, ring_stages: 2, ..big_v5e
+        };
+        assert_eq!(
+            plan_tpu_chunk_recurrence_tiles(pin_ring2, false, TargetSm::TpuV6e).unwrap(),
+            (64, 2)
+        );
         assert!(
             plan_tpu_chunk_recurrence_tiles(
                 BatchedChunkRecurrenceConfig { input_is_cumsum: true, chunk_size: 0, ..big_v5e },
