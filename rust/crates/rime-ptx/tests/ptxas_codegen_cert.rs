@@ -7739,6 +7739,62 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                     PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember,
                     TmemColumnLayout, TmemSlicePlacement,
                 };
+                // Certify Blackwell TMEM `RowReduce(RmsNorm) -> Gemm` (BF16 packed `v2.b32` drain)
+                // and TS `tcgen05` `Gemm -> SiLU -> Gemm` + `DynamicWorkBound` under real `ptxas`.
+                let silu_hook = {
+                    use rime_ptx::codegen::hooks::{Builder, Dtype, Unary};
+                    let mut b = Builder::new(1);
+                    let x = b.lane(0).unwrap();
+                    let y = b.unary(Unary::Silu, x).unwrap();
+                    b.output(y, Dtype::Bf16).unwrap();
+                    b.finish().unwrap().canonical()
+                };
+                let tmem_rms_dag = TiledFusedDag {
+                    version: TILED_FUSED_DAG_VERSION,
+                    inputs: vec![
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 64] },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 64] },
+                    ],
+                    outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 1, output: 0 }, dtype: ScalarDType::Bf16, shape: vec![128, 64], escapes: true }],
+                    stages: vec![
+                        FusedStage { kind: FusedStageKind::RowReduce { mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() }, has_weight: false }, operands: vec![FusedValueRef::ExternalInput(0)], result_dtypes: vec![ScalarDType::Bf16], result_shapes: vec![vec![128, 64]] },
+                        mk_g(128, 64, 64, vec![FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(1)], ScalarDType::Bf16),
+                    ],
+                    bridges: mk_br(BridgePlacement::OnChipOnly, BridgeSpace::Smem),
+                    accurate: false,
+                };
+                let tmem_silu_dag = TiledFusedDag {
+                    version: TILED_FUSED_DAG_VERSION,
+                    inputs: vec![
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 64] },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 64] },
+                        FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![64, 64] },
+                    ],
+                    outputs: vec![FusedOutputSlot { source: FusedValueRef::StageOutput { stage: 2, output: 0 }, dtype: ScalarDType::Bf16, shape: vec![128, 64], escapes: true }],
+                    stages: vec![
+                        mk_g(128, 64, 64, vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)], ScalarDType::Bf16),
+                        FusedStage { kind: FusedStageKind::Elementwise { hook_program: silu_hook }, operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }], result_dtypes: vec![ScalarDType::Bf16], result_shapes: vec![vec![128, 64]] },
+                        mk_g(128, 64, 64, vec![FusedValueRef::StageOutput { stage: 1, output: 0 }, FusedValueRef::ExternalInput(2)], ScalarDType::Bf16),
+                    ],
+                    bridges: vec![
+                        FusedBridge { producer_stage: 0, producer_output: 0, consumer_stage: 1, consumer_operand: 0, handoff_dtype: ScalarDType::Bf16, placement: BridgePlacement::OnChipOnly, space: BridgeSpace::Auto },
+                        FusedBridge { producer_stage: 1, producer_output: 0, consumer_stage: 2, consumer_operand: 0, handoff_dtype: ScalarDType::Bf16, placement: BridgePlacement::OnChipOnly, space: BridgeSpace::Tmem },
+                    ],
+                    accurate: false,
+                };
+                sm_progs.push(
+                    build_tiled_fused_program("cert_fused_rms_gemm_tmem", &tmem_rms_dag, &caps)
+                        .expect("fused rms tmem")
+                        .with_dynamic_work(rime_schedule::tile_graph::DynamicWorkBound {
+                            count_offset: 20,
+                            axis: rime_schedule::tile_graph::DynamicWorkAxis::X,
+                            early_exit_bit: Some(0),
+                        }),
+                );
+                sm_progs.push(
+                    build_tiled_fused_program("cert_fused_silu_chain_tmem", &tmem_silu_dag, &caps)
+                        .expect("fused silu chain tmem"),
+                );
                 use rime_schedule::tile_graph::{
                     DrainMode, GridAxis, TileDimMap, TileIndexSource, TileOpAttachment,
                     TiledProgram, ViewTileMap,
@@ -7811,6 +7867,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                         }],
                         compact_tail_packing: true,
                     }),
+                    dynamic_work: None,
                 });
 
                 // (b) Two-WG gapped half-K TS-A (`0,8,16,24,64,72,80,88`) + ReleaseBeforeStore
@@ -7858,6 +7915,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                         (10, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
                     ]),
                     physical_layout: None,
+                    dynamic_work: None,
                 });
 
                 // (c) Deferred TMA bulk panel store + TmaBulkWait + SMEM overlay + packed col-major BF16 LDTM/STTM
@@ -7915,6 +7973,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                         }],
                         compact_tail_packing: true,
                     }),
+                    dynamic_work: None,
                 });
 
                 // (d) Partial-role 256t paired 2-CTA TS-A with pair-ready cluster mbarrier + TcgenCommit
@@ -7966,6 +8025,7 @@ fn certify_cute(ptxas: &Path, version: Version) -> Report {
                         (8, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
                     ]),
                     physical_layout: None,
+                    dynamic_work: None,
                 });
             }
             for prog in &sm_progs {

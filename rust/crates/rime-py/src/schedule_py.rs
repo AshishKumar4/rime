@@ -400,6 +400,7 @@ fn parse_tiled_program(schedule: &Bound<'_, PyDict>) -> PyResult<(TiledProgram, 
             tile_maps,
             op_attachments,
             physical_layout: None,
+            dynamic_work: None,
         },
         has_remap || has_maps || has_atts,
     ))

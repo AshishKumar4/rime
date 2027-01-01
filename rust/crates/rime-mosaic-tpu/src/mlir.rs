@@ -3693,6 +3693,7 @@ mod tests {
             ],
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         };
         assert!(matches!(
             MosaicTpuLowerer.lower_tiled(&direct_hbm_ew, &TargetSm::TpuV6e),
@@ -3912,6 +3913,7 @@ mod tests {
             ],
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         }
     }
 

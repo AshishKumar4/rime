@@ -40,13 +40,27 @@ const fn widest_swizzle(bytes: u32) -> (SwizzleMode, u32) {
     }
 }
 
-pub(super) fn contiguous_panels(view: &TensorView, mapping: Option<&super::ViewTileMap>) -> bool {
+pub(super) fn contiguous_panels_bytes(
+    view: &TensorView,
+    mapping: Option<&super::ViewTileMap>,
+    panel_bytes: u32,
+) -> bool {
+    let eb = u32::from(super::scalar_elem_bytes(view.dtype));
+    if eb == 0 || !panel_bytes.is_multiple_of(eb) {
+        return false;
+    }
+    let elems = u64::from(panel_bytes / eb);
     let Some(axis) = view.shape.len().checked_sub(1) else { return false };
+    // A single-element panel (`elems == 1`, e.g. 4B on F32) is addressed element-by-element via
+    // `emit_view_elem_addr`, so arbitrary inner axes and non-contiguous strides stay exact.
+    if elems == 1 {
+        return true;
+    }
     view.major_to_minor.iter().copied().eq(0..view.shape.len() as u32)
-        && view.shape[axis].is_multiple_of(8)
+        && view.shape[axis].is_multiple_of(elems)
         && mapping.is_none_or(|tm| {
-            tm.global_shape[axis].is_multiple_of(8)
-                && tm.mappings.iter().all(|m| m.axis != axis || m.step.is_multiple_of(8))
+            tm.global_shape[axis].is_multiple_of(elems)
+                && tm.mappings.iter().all(|m| m.axis != axis || m.step.is_multiple_of(elems))
         })
 }
 

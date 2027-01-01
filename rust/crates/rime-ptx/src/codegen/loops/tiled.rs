@@ -497,7 +497,7 @@ fn try_lift_elementwise_to_tiled(
         views,
         vec![ScheduleOp::elementwise(input_ids, out_id, 0)],
     );
-    let tp = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments, physical_layout: None };
+    let tp = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments, physical_layout: None, dynamic_work: None };
     if verify_schedule(&tp.schedule, caps).is_err() {
         return Ok(None);
     }
@@ -627,7 +627,7 @@ fn try_lift_row_reduce_to_tiled(
         views,
         vec![ScheduleOp::Reduce { src: 0, dst: 1, axis: 1, role: 0 }],
     );
-    let tp = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments, physical_layout: None };
+    let tp = TiledProgram { schedule, grid_remap: GridRemap::Identity, tile_maps, op_attachments, physical_layout: None, dynamic_work: None };
     if verify_schedule(&tp.schedule, caps).is_err() {
         return Ok(None);
     }
@@ -1636,6 +1636,7 @@ mod tests {
             tile_maps: Vec::new(),
             op_attachments: rn_att,
             physical_layout: None,
+            dynamic_work: None,
         };
         assert!(
             tiled_program_to_loops(&rn_prog).expect("fast-path check rmsnorm").is_some(),
@@ -1741,6 +1742,7 @@ mod tests {
                 tile_maps,
                 op_attachments,
                 physical_layout: None,
+            dynamic_work: None,
             }
         };
         let make_2d_map = |view_id: u32, global_shape: Vec<u64>, a0: GridAxis, s0: u64, a1: GridAxis, s1: u64| {

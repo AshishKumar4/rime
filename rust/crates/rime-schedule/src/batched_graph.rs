@@ -566,6 +566,7 @@ fn finish_recurrence_program(
         tile_maps,
         op_attachments: atts,
         physical_layout: None,
+        dynamic_work: None,
     };
     validate_tiled_program(&prog)?;
     Ok(prog)

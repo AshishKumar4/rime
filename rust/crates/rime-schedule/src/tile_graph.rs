@@ -705,6 +705,37 @@ pub enum TileOpAttachment {
     },
 }
 
+/// Grid axis (or flattened linear CTA index) compared against a [`DynamicWorkBound`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum DynamicWorkAxis {
+    /// Linear CTA/cluster index across `[grid.x, grid.y, grid.z]`.
+    Linear,
+    /// Grid X axis (`%ctaid.x`, cluster-aligned when `cluster[0] > 1`).
+    X,
+    /// Grid Y axis (`%ctaid.y`, cluster-aligned when `cluster[1] > 1`).
+    Y,
+    /// Grid Z axis (`%ctaid.z`, cluster-aligned when `cluster[2] > 1`).
+    Z,
+}
+
+/// Optional runtime work-scaling & early-exit contract reading a fixed 4 KiB
+/// `DynamicWorkHeader` device buffer passed as an extra trailing `U64` kernel parameter
+/// (`p_dyn_work`). Enables `<1 µs` O(1) shape-polymorphic monolithic CUDA graph replay
+/// without per-shape graph duplication or per-node `cuGraphExecKernelNodeSetParams`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DynamicWorkBound {
+    /// Byte offset inside the 4 KiB `DynamicWorkHeader` storing the dynamic `u32` work
+    /// bound (e.g. `16` = `active_rows`, `20`/`24`/`28` = `num_tiles_{x,y,z}`,
+    /// `3200 + 4 * stage_id` = `stage_num_tiles[stage_id]`). Must be 4-byte aligned and `< 4096`.
+    pub count_offset: u32,
+    /// Grid axis (or linear CTA index) clamped against the dynamic `u32` count.
+    pub axis: DynamicWorkAxis,
+    /// Optional bit index (`0..32`) tested in `early_exit_mask` (header byte offset `40`):
+    /// when `(early_exit_mask & (1 << bit)) != 0`, the CTA/cluster exits immediately before
+    /// any TMEM allocation, cluster barrier, or global memory access.
+    pub early_exit_bit: Option<u8>,
+}
+
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
 /// [`MosaicTpuLowerer`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -716,6 +747,9 @@ pub struct TiledProgram {
     /// Optional explicit physical shared-memory overlay layout, resolved and lifetime-checked into
     /// [`crate::ir::ScheduleAccessPlan`] without modifying Aeneas-verified `KernelSchedule`.
     pub physical_layout: Option<PhysicalSmemLayout>,
+    /// Optional runtime work-scaling / early-exit bound reading a 4 KiB `DynamicWorkHeader`
+    /// device buffer (appended as trailing `p_dyn_work` U64 kernel argument).
+    pub dynamic_work: Option<DynamicWorkBound>,
 }
 
 impl TiledProgram {
@@ -728,12 +762,19 @@ impl TiledProgram {
             tile_maps: Vec::new(),
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         }
     }
 
     /// Attaches an explicit lifetime-checked [`PhysicalSmemLayout`] to this program.
     pub fn with_physical_layout(mut self, layout: PhysicalSmemLayout) -> Self {
         self.physical_layout = Some(layout);
+        self
+    }
+
+    /// Attaches a runtime [`DynamicWorkBound`] reading a 4 KiB `DynamicWorkHeader` device buffer.
+    pub fn with_dynamic_work(mut self, bound: DynamicWorkBound) -> Self {
+        self.dynamic_work = Some(bound);
         self
     }
 
@@ -973,6 +1014,7 @@ impl TiledProgram {
             tile_maps: self.tile_maps.clone(),
             op_attachments: remapped_attachments,
             physical_layout: self.physical_layout.clone(),
+            dynamic_work: self.dynamic_work,
         }))
     }
 }
@@ -1003,6 +1045,7 @@ pub enum TiledProgramError {
     InvalidAttachment { op_idx: usize, detail: String },
     InvalidAlias { output: BufferId, input: BufferId, detail: String },
     InvalidRoleRegTarget { role: u32, regs: u32 },
+    InvalidDynamicWork(String),
 }
 
 impl std::fmt::Display for TiledProgramError {
@@ -1045,6 +1088,9 @@ impl std::fmt::Display for TiledProgramError {
             }
             Self::InvalidRoleRegTarget { role, regs } => {
                 write!(f, "role {role} reg_target={regs} invalid (must be 24..=256 and multiple of 8)")
+            }
+            Self::InvalidDynamicWork(detail) => {
+                write!(f, "invalid DynamicWorkBound: {detail}")
             }
         }
     }
@@ -1234,6 +1280,22 @@ pub fn validate_tiled_program_with_access_plan(
             && (!(24..=256).contains(&regs) || !regs.is_multiple_of(8))
         {
             return Err(TiledProgramError::InvalidRoleRegTarget { role: r.id, regs });
+        }
+    }
+
+    if let Some(dw) = prog.dynamic_work {
+        if !dw.count_offset.is_multiple_of(4) || dw.count_offset >= 4096 {
+            return Err(TiledProgramError::InvalidDynamicWork(format!(
+                "count_offset={} must be 4-byte aligned and < 4096",
+                dw.count_offset
+            )));
+        }
+        if let Some(bit) = dw.early_exit_bit
+            && bit >= 32
+        {
+            return Err(TiledProgramError::InvalidDynamicWork(format!(
+                "early_exit_bit={bit} must be < 32"
+            )));
         }
     }
 
@@ -3634,6 +3696,7 @@ pub(crate) fn tiled_program(
         tile_maps,
         op_attachments,
         physical_layout: None,
+        dynamic_work: None,
     };
     validate_tiled_program(&prog)?;
     Ok(prog)
@@ -4873,7 +4936,7 @@ pub fn build_tiled_pipelined_gemm_program(
             ],
         },
     ];
-    let prog = TiledProgram { schedule: sched, grid_remap, tile_maps, op_attachments: atts, physical_layout: None };
+    let prog = TiledProgram { schedule: sched, grid_remap, tile_maps, op_attachments: atts, physical_layout: None, dynamic_work: None };
     validate_tiled_program(&prog)?;
     Ok(prog)
 }
@@ -6520,6 +6583,7 @@ mod tests {
             ],
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         };
         let rep = validate_tiled_program(&prog).expect("valid disjoint tiled GEMM");
         assert!(rep.views_needing_tail_bounds.contains(&0));
@@ -6594,6 +6658,7 @@ mod tests {
             }],
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         };
         assert_eq!(
             validate_tiled_program(&make_loop_out(12, 4, 4)),
@@ -6667,6 +6732,7 @@ mod tests {
                 ],
                 op_attachments: att,
                 physical_layout: None,
+            dynamic_work: None,
             }
         };
         assert!(matches!(
@@ -6879,6 +6945,7 @@ mod tests {
             ],
             op_attachments: short_mid_att,
             physical_layout: None,
+            dynamic_work: None,
         };
         assert!(matches!(
             validate_tiled_program(&bad_mapped_mid),
@@ -6983,6 +7050,7 @@ mod tests {
                 ],
                 op_attachments: att,
                 physical_layout: None,
+            dynamic_work: None,
             }
         };
         let caps_test = crate::ir::TargetCapabilities::from_target_spec(
@@ -7091,6 +7159,7 @@ mod tests {
                 ],
                 op_attachments: BTreeMap::new(),
                 physical_layout: None,
+            dynamic_work: None,
             }
         };
         // Non-colliding unequal steps (8 fwd + 4 rev, 2 trips -> origins 4, 8; CTA1 -> 12, 16):
@@ -7168,6 +7237,7 @@ mod tests {
                 }],
                 op_attachments: BTreeMap::new(),
                 physical_layout: None,
+            dynamic_work: None,
             };
             assert!(matches!(
                 validate_tiled_program(&diag_prog),
@@ -7206,6 +7276,7 @@ mod tests {
                 }],
                 op_attachments: BTreeMap::new(),
                 physical_layout: None,
+            dynamic_work: None,
             };
             assert!(matches!(
                 validate_tiled_program(&hole_2d),
@@ -7230,6 +7301,7 @@ mod tests {
                 tile_maps: Vec::new(),
                 op_attachments: BTreeMap::new(),
                 physical_layout: None,
+            dynamic_work: None,
             };
             assert_eq!(
                 crate::ir::validate_schedule_op_contracts(&masked_only.schedule),
@@ -7385,6 +7457,7 @@ mod tests {
             ],
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         };
         assert!(matches!(
             validate_tiled_program(&coupled_full_tile),
@@ -7447,6 +7520,7 @@ mod tests {
             ],
             op_attachments: BTreeMap::new(),
             physical_layout: None,
+            dynamic_work: None,
         };
         assert!(matches!(
             validate_tiled_program(&correlated_grid_div(false)),

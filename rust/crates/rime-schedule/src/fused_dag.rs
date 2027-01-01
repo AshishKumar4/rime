@@ -1070,7 +1070,11 @@ fn build_gemm_chain_program(
     // When materializing `H`, keep one CTA per M-tile (`gy = 1`) so only one CTA writes `mid_g`
     // (avoiding duplicate Y writers rejected by `tile_graph.rs`) and step `N2` inside the CTA.
     let tn2 = if materialize_mid { n2.min(128) } else { n2.min(64) };
-    let tk1 = k1.min(64);
+    let tk1 = if caps.max_tmem_columns > 0 && k1 <= 128 && n1 <= 64 {
+        k1
+    } else {
+        k1.min(64)
+    };
     if !n1.is_multiple_of(16) || !k1.is_multiple_of(16) || !n2.is_multiple_of(8) {
         return Err(bad_dag("Gemm chain requires K1%16==0, N1%16==0, N2%8==0"));
     }
@@ -1084,17 +1088,31 @@ fn build_gemm_chain_program(
     };
     let threads = 128u32;
 
-    let use_tmem_ts = mid_hook.is_none()
-        && !n2_in_loop
+    let a_bytes = a_dt.byte_size_of(tm * tk1);
+    let w1_bytes = a_dt.byte_size_of(tk1 * tn1);
+    let w2_bytes = h_dt.byte_size_of(tn1 * tn2);
+    let h_f32_bytes = ScalarDType::F32.byte_size_of(tm * tn1);
+    let h_dt_bytes = h_dt.byte_size_of(tm * tn1);
+    let ew_pre_bytes = ew_in_dt
+        .filter(|&edt| edt != ScalarDType::F32)
+        .map_or(0u64, |edt| edt.byte_size_of(tm * tn1));
+    let ts_smem_est = a_bytes
+        + w1_bytes
+        + h_f32_bytes
+        + ew_pre_bytes
+        + h_dt_bytes
+        + w2_bytes
+        + 4096;
+
+    let use_tmem_ts = !n2_in_loop
         && k1 == tk1
         && caps.max_tmem_columns > 0
         && tm == 128
-        && !tb1
-        && !tb2
         && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16)
         && matches!(bridge_in_g2.space, BridgeSpace::Auto | BridgeSpace::Tmem)
         && n1 <= 128
-        && tn2 <= 128;
+        && tn2 <= 128
+        && ts_smem_est <= caps.max_smem_bytes;
     if bridge_in_g2.space == BridgeSpace::Tmem && !use_tmem_ts {
         return Err(bad_dag("GemmChain: BridgeSpace::Tmem requested but shape/target/options cannot lower TS TMEM"));
     }
@@ -1116,11 +1134,6 @@ fn build_gemm_chain_program(
 
     let mut ops = Vec::new();
     let mut atts = BTreeMap::new();
-    let a_bytes = a_dt.byte_size_of(tm * tk1);
-    let w1_bytes = a_dt.byte_size_of(tk1 * tn1);
-    let w2_bytes = h_dt.byte_size_of(tn1 * tn2);
-    let h_f32_bytes = ScalarDType::F32.byte_size_of(tm * tn1);
-    let h_dt_bytes = h_dt.byte_size_of(tm * tn1);
 
     let mid_g_id = materialize_mid.then(|| {
         let id = views.len() as u32;
@@ -1152,18 +1165,42 @@ fn build_gemm_chain_program(
         ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols_stage1, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: w1_bytes, role: 0, multicast_mask: 0 });
-        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
+        let p1_op = ops.len();
         ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: h_f32_tmem, m: tm as u32, n: tn1 as u32, k: tk1 as u32, cta_group: 1, role: 0 });
+        if tb1 {
+            atts.insert(p1_op, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+        }
         ops.push(ScheduleOp::AsyncCopy { src: h_f32_tmem, dst: h_f32_s, ring: None, slot: 0, bytes: h_f32_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: cols_stage1, cta_group: 1, role: 0 });
-        ops.push(ScheduleOp::Elementwise { inputs: vec![h_f32_s], output: h_cast_s, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
+        let ew_src = if let Some(edt) = ew_in_dt
+            && edt != ScalarDType::F32
+        {
+            let h_pre_ew = views.len() as u32;
+            views.push(TensorView::row_major(h_pre_ew, edt, vec![tm, tn1], &["m", "n"], MemorySpace::Smem, false));
+            ops.push(ScheduleOp::elementwise(vec![h_f32_s], h_pre_ew, 0));
+            h_pre_ew
+        } else {
+            h_f32_s
+        };
+        let ew_op = ops.len();
+        ops.push(ScheduleOp::Elementwise { inputs: vec![ew_src], output: h_cast_s, role: 0, accurate_subnormal_lift: false, fast_flush_approx: false });
+        if let Some(hook) = mid_hook {
+            atts.insert(ew_op, TileOpAttachment::Hook { program_canonical: hook.to_owned() });
+        }
         ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
         if let Some(mg) = mid_g_id {
             ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         }
         ops.push(ScheduleOp::TmemAlloc { alloc_id: 1, columns: cols_stage2, cta_group: 1, role: 0 });
+        // Overlap `W2` global-to-SMEM `cp.async.cg` with `STTM` (`h_cast_s -> h_tmem`), flushing
+        // right before `Product(h_tmem, w2_s)` so `NeededWaits` stays strictly satisfied.
+        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: h_tmem, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
+        let p2_op = ops.len();
         ops.push(ScheduleOp::Product { lhs: h_tmem, rhs: w2_s, acc: o_tmem, m: tm as u32, n: tn2 as u32, k: tn1 as u32, cta_group: 1, role: 0 });
+        if tb2 {
+            atts.insert(p2_op, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+        }
         let drain_op = ops.len();
         ops.push(ScheduleOp::AsyncCopy {
             src: o_tmem,
@@ -1297,7 +1334,7 @@ fn build_gemm_chain_program(
     if dag.accurate {
         sched.precision = crate::ir::PrecisionMode::Accurate;
     }
-    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None })
+    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None, dynamic_work: None })
 }
 
 fn push_proj_product_and_drain(
@@ -1366,7 +1403,13 @@ fn build_row_reduce_gemm_program(
     let (w_in, w_slot) = expect_ext(dag, dag.stages[1].operands[1], "RowReduce -> Gemm W")?;
     let x_dt = x_slot.dtype;
     let norm_dt = bridge.handoff_dtype;
-    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, k, n.min(64), k, n);
+    let tm = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) };
+    let tn = if caps.max_tmem_columns > 0 && tm == 128 && n >= 128 && n.is_multiple_of(128) {
+        128
+    } else {
+        n.min(64)
+    };
+    let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, k, tn, k, n);
     if x_slot.shape != [m, k] || w_slot.dtype != norm_dt || w_slot.shape != w_gshape {
         return Err(bad_dag("RowReduce -> Gemm input shape/dtype mismatch"));
     }
@@ -1375,10 +1418,17 @@ fn build_row_reduce_gemm_program(
         return Err(bad_dag("RowReduce -> Gemm expects single [M, N] output from stage 1"));
     }
     let out_dt = dag.outputs[0].dtype;
-    let tm = if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) { 128 } else { m.min(64) };
-    let tn = n.min(64);
+    if bridge.placement == BridgePlacement::ReduceAcrossGrid && out_dt != ScalarDType::F32 {
+        return Err(bad_dag("ReduceAcrossGrid projection drain requires F32 output dtype"));
+    }
     let gx = u32::try_from(m.div_ceil(tm)).map_err(|_| bad_dag("grid X overflow"))?;
     let gy = u32::try_from(n.div_ceil(tn)).map_err(|_| bad_dag("grid Y overflow"))?;
+    let use_tmem = caps.max_tmem_columns > 0
+        && tm == 128
+        && matches!(norm_dt, ScalarDType::Bf16 | ScalarDType::F16)
+        && k.is_multiple_of(16)
+        && tn.is_multiple_of(8)
+        && tn <= 128;
 
     let mut views = vec![
         TensorView::row_major(0, x_dt, vec![tm, k], &["m", "k"], MemorySpace::Gmem, false),
@@ -1403,12 +1453,26 @@ fn build_row_reduce_gemm_program(
     views.push(TensorView::row_major(xn_s, norm_dt, vec![tm, k], &["m", "k"], MemorySpace::Smem, false));
     let w_s = views.len() as u32;
     views.push(TensorView::row_major(w_s, norm_dt, w_shape, &["k", "n"], MemorySpace::Smem, false));
-    let o_s = views.len() as u32;
-    views.push(TensorView::row_major(o_s, ScalarDType::F32, vec![tm, tn], &["m", "n"], MemorySpace::Smem, false));
+    let o_acc = views.len() as u32;
+    views.push(TensorView::row_major(
+        o_acc,
+        ScalarDType::F32,
+        vec![tm, tn],
+        &["m", "n"],
+        if use_tmem { MemorySpace::Tmem } else { MemorySpace::Smem },
+        false,
+    ));
 
-    let mut ops = vec![
-        ScheduleOp::AsyncCopy { src: 0, dst: x_s, ring: None, slot: 0, bytes: x_dt.byte_size_of(tm * k), role: 0, multicast_mask: 0 },
-    ];
+    let mut ops = Vec::new();
+    let tmem_cols = if use_tmem {
+        let cols = checked_tmem_alloc_ncols(tn as u32)
+            .map_err(|e| bad_dag(format!("RowReduce -> Gemm TMEM alloc overflow: {e}")))?;
+        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols, cta_group: 1, role: 0 });
+        Some(cols)
+    } else {
+        None
+    };
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: x_s, ring: None, slot: 0, bytes: x_dt.byte_size_of(tm * k), role: 0, multicast_mask: 0 });
     if let (Some(gg), Some(gs)) = (gamma_g, gamma_s) {
         ops.push(ScheduleOp::AsyncCopy { src: gg, dst: gs, ring: None, slot: 0, bytes: x_dt.byte_size_of(k), role: 0, multicast_mask: 0 });
     }
@@ -1422,9 +1486,33 @@ fn build_row_reduce_gemm_program(
         inv_view: None,
     }));
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    push_proj_product_and_drain(
-        &mut ops, &mut atts, (xn_s, w_s, o_s, out_g), (tm as u32, tn as u32, k as u32), tb, bridge.placement, out_dt,
-    )?;
+    if let Some(cols) = tmem_cols {
+        let p_idx = ops.len();
+        ops.push(ScheduleOp::Product { lhs: xn_s, rhs: w_s, acc: o_acc, m: tm as u32, n: tn as u32, k: k as u32, cta_group: 1, role: 0 });
+        if tb {
+            atts.insert(p_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+        }
+        let drain_op = ops.len();
+        ops.push(ScheduleOp::AsyncCopy {
+            src: o_acc,
+            dst: out_g,
+            ring: None,
+            slot: 0,
+            bytes: out_dt.byte_size_of(tm * tn),
+            role: 0,
+            multicast_mask: 0,
+        });
+        if bridge.placement == BridgePlacement::ReduceAcrossGrid {
+            atts.insert(drain_op, TileOpAttachment::Drain(DrainMode::ReduceAdd));
+        } else {
+            atts.insert(drain_op, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+        }
+        ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: cols, cta_group: 1, role: 0 });
+    } else {
+        push_proj_product_and_drain(
+            &mut ops, &mut atts, (xn_s, w_s, o_acc, out_g), (tm as u32, tn as u32, k as u32), tb, bridge.placement, out_dt,
+        )?;
+    }
 
     let tile_maps = vec![
         ViewTileMap { view_id: 0, global_shape: vec![m, k], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm }] },
@@ -1446,7 +1534,7 @@ fn build_row_reduce_gemm_program(
     let sched = KernelSchedule::uniform_single_role(
         name, KernelFamily::Gemm, LaunchVariant::Main, [gx, gy, 1], 128, views, ops,
     );
-    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None })
+    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None, dynamic_work: None })
 }
 
 /// Lowers `Gemm -> Elementwise(hook)` epilogue fusion on top of `build_tiled_gemm_program`.
@@ -1744,7 +1832,7 @@ fn build_proj_output_view_and_map(
 fn build_attention_gemm_program(
     name: &str,
     dag: &TiledFusedDag,
-    _caps: &TargetCapabilities,
+    caps: &TargetCapabilities,
 ) -> Result<TiledProgram, TiledProgramError> {
     if dag.accurate {
         return Err(bad_dag("Attention -> Gemm does not yet support accurate=true"));
@@ -1798,9 +1886,31 @@ fn build_attention_gemm_program(
     }
     let io_dt = q_slot.dtype;
     let h_dt = bridge.handoff_dtype;
-    let tq = seq_q.min(64) as u32;
     let tkv = seq_kv.min(64) as u32;
     let tn = n.min(64) as u32;
+    // Promote `tile_q = 128` on Blackwell when SMEM fits so `Q @ K^T`, `P @ V`, and `O @ W_o`
+    // all engage native 1-CTA `tcgen05.mma` (`M = 128`) tensor cores.
+    let tq_128_smem = 128u64 * d64 * 2
+        + u64::from(tkv) * d64 * 4
+        + 128u64 * u64::from(tkv) * 6
+        + 128u64 * d64 * 6
+        + d64 * u64::from(tn) * 2
+        + 128u64 * u64::from(tn) * 4
+        + 16_384;
+    let tq = if caps.max_tmem_columns > 0
+        && seq_q >= 128
+        && seq_q.is_multiple_of(128)
+        && matches!(io_dt, ScalarDType::Bf16 | ScalarDType::F16)
+        && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16)
+        && d64.is_multiple_of(16)
+        && !has_bias
+        && !has_mask
+        && tq_128_smem <= caps.max_smem_bytes
+    {
+        128u32
+    } else {
+        seq_q.min(64) as u32
+    };
     let (tq64, tn64) = (u64::from(tq), u64::from(tn));
     let n_tiles = n.div_ceil(tn64);
     let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, d64, tn64, k, n);
@@ -2374,7 +2484,7 @@ fn build_recurrence_gemm_program(
     let sched = KernelSchedule::uniform_single_role(
         name, KernelFamily::Recurrence, LaunchVariant::Main, [gx, heads_v, gz], 128, views, ops,
     );
-    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None })
+    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts, physical_layout: None, dynamic_work: None })
 }
 
 #[cfg(test)]
