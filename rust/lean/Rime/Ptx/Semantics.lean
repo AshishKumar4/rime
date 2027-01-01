@@ -2293,6 +2293,10 @@ private theorem operand_address_tail (sw : rime_ptx.rime_cute.swizzle.SwizzleMod
   intro r hr
   simp only [hr.1, hi5, hi4, hi3, hbef]
 
+private theorem result_bind_assoc {α β γ : Type} (m : Result α) (f : α → Result β) (g : β → Result γ) :
+    ((m >>= f) >>= g) = (m >>= fun x => f x >>= g) := by
+  cases m <;> rfl
+
 private theorem operand_address_b128_atom32b_tail
     (start first_line before at_ : Std.U32)
     (hbef : before.val = 128 * ((8 - first_line.val % 8) % 8))
@@ -2302,8 +2306,9 @@ private theorem operand_address_b128_atom32b_tail
       let i14 ← i13 + before
       let i15 ← rime_ptx.rime_cute.swizzle.Swizzle.apply rime_ptx.rime_cute.swizzle.Swizzle.B128_ATOM32B i14
       i15 - before) ⦃ r =>
-      let shift := 128 * ((8 - first_line.val % 8) % 8)
-      r.val = NV.Async.Swizzle.b128Atom32.apply (start.val + at_.val + shift) - shift ⦄ := by
+      r.val = NV.Async.Swizzle.b128Atom32.apply
+        (start.val + at_.val + 128 * ((8 - first_line.val % 8) % 8)) -
+        128 * ((8 - first_line.val % 8) % 8) ⦄ := by
   have hbef_le : before.val ≤ 896 := by rw [hbef]; omega
   have hmax : UScalar.max .U32 = 2 ^ 32 - 1 := by simp [U32.max, U32.numBits]
   apply WP.spec_bind (UScalar.add_spec (x := start) (y := at_) (by rw [hmax]; omega))
@@ -2317,7 +2322,6 @@ private theorem operand_address_b128_atom32b_tail
     exact swizzle_b128_atom32b_ge_mul128 i14.val _ (by omega)
   apply WP.spec_mono (UScalar.sub_spec (x := i15) (y := before) hge)
   intro r hr
-  dsimp only
   rw [hr.1, hi15, hi14, hi13, hbef]
 
 private theorem u32_two_dim_spec (a d1 m1 s1 b d2 m2 s2 : Std.U32)
@@ -2347,6 +2351,19 @@ private theorem u32_two_dim_spec (a d1 m1 s1 b d2 m2 s2 : Std.U32)
   apply WP.spec_bind (UScalar.mul_spec (x := i8) (y := s2) (by omega)); intro i9 hi9
   apply WP.spec_mono (UScalar.add_spec (x := i7) (y := i9) (by rw [hi7, hi4, hi1, hi3, hi6, hi9]; omega))
   intro r hr; rw [hr, hi7, hi4, hi1, hi3, hi6, hi9, hi, hi2, hi5, hi8]
+
+private theorem u32_two_dim_then {α : Type} (a d1 m1 s1 b d2 m2 s2 : Std.U32)
+    (k : Std.U32 → Result α) (Q : α → Prop)
+    (ha : a.val < 1024) (hb : b.val < 1024) (hd1 : 0 < d1.val) (hd2 : 0 < d2.val)
+    (hm1 : m1.val ≤ 128) (hm2 : m2.val ≤ 128) (hs1 : s1.val < 2 ^ 20) (hs2 : s2.val < 2 ^ 20)
+    (hk : ∀ r : Std.U32,
+      r.val = a.val % d1.val * m1.val + a.val / d1.val * s1.val + b.val % d2.val * m2.val + b.val / d2.val * s2.val →
+      k r ⦃ Q ⦄) :
+    (do let i ← a % d1; let i1 ← i * m1; let i2 ← a / d1; let i3 ← i2 * s1; let i4 ← i1 + i3
+        let i5 ← b % d2; let i6 ← i5 * m2; let i7 ← i4 + i6; let i8 ← b / d2; let i9 ← i8 * s2
+        let r ← i7 + i9; k r) ⦃ Q ⦄ := by
+  have hspec := WP.spec_bind (u32_two_dim_spec a d1 m1 s1 b d2 m2 s2 ha hb hd1 hd2 hm1 hm2 hs1 hs2) hk
+  simpa only [result_bind_assoc] using hspec
 
 private theorem u32_k_swizzled_spec (a m1 s1 b m2 : Std.U32)
     (ha : a.val < 1024) (hb : b.val < 1024) (hm1 : m1.val ≤ 128) (hm2 : m2.val ≤ 128) (hs1 : s1.val < 2 ^ 20) :
@@ -2414,7 +2431,7 @@ theorem operand_address_refines (of : codegen.semantics.Matrix) (t : NV.Async.Wg
     apply WP.spec_bind (U32.div_spec (x := 128#u32) (y := bytes) (by omega)); intro inl hinl
     have hinlv : inl.val = 128 / bytes.val := hinl
     have hinl_pos : 0 < inl.val := by rw [hinlv]; rcases hesz with h | h | h <;> rw [h] <;> decide
-    apply WP.spec_bind (u32_two_dim_spec row inl bytes leading k 4#u32 128#u32 stride hrow hk hinl_pos (by decide) (by omega) (by decide) hlead hstride)
+    apply u32_two_dim_then row inl bytes leading k 4#u32 128#u32 stride _ _ hrow hk hinl_pos (by decide) (by omega) (by decide) hlead hstride
     intro at_ hat
     change at_.val = row.val % inl.val * bytes.val + row.val / inl.val * leading.val + k.val % 4 * 128 + k.val / 4 * stride.val at hat
     have h_mod : row.val % inl.val * bytes.val ≤ row.val * bytes.val := Nat.mul_le_mul_right _ (Nat.mod_le _ _)
@@ -2423,13 +2440,13 @@ theorem operand_address_refines (of : codegen.semantics.Matrix) (t : NV.Async.Wg
     apply WP.spec_mono (operand_address_b128_atom32b_tail start first_line before at_ hbef (by omega))
     intro r hr
     rw [hr]
-    rw [show NV.Async.Swizzle.b128Atom32.span = 128 from rfl,
+    simp only [NV.Async.Swizzle.span,
       show (128 == 0) = false from rfl,
       show (NV.Async.Swizzle.b128Atom32 == NV.Async.Swizzle.b128Atom32) = true from rfl,
-      if_neg Bool.false_ne_true, if_pos rfl]
+      Bool.false_eq_true, ↓reduceIte]
     congr 1; congr 1
     rw [← hbytes, hat, hinlv]
-    rcases hesz with h | h | h <;> (rw [h]; norm_num; omega)
+    rcases hesz with h | h | h <;> (simp only [h]; norm_num; omega)
   case false =>
   unfold codegen.semantics.operand_address NV.Async.Wgmma.Desc.addrOf nvMatrix
   dsimp only

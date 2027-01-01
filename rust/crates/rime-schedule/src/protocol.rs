@@ -1479,11 +1479,11 @@ pub fn next_ping_pong_action(state: &PingPongState) -> Option<PingPongAction> {
         cands.push(PingPongAction::ConsumerAcquireStep { consumer: c });
         cands.push(PingPongAction::ConsumerSignalMmaOrder { consumer: c });
         cands.push(PingPongAction::ConsumerRetireStep { consumer: c });
-        for r in 0..active_ranks {
+        for (r, &req) in req_arr.iter().enumerate().take(active_ranks) {
             cands.push(PingPongAction::ConsumerReleaseStep {
                 consumer: c,
                 rank: r as u32,
-                arrivals: req_arr[r],
+                arrivals: req,
             });
         }
         cands.push(PingPongAction::ConsumerWaitEpiOrder { consumer: c });
@@ -1524,18 +1524,18 @@ pub fn model_check_ping_pong(
         actions.push(PingPongAction::ConsumerAcquireStep { consumer: c });
         actions.push(PingPongAction::ConsumerSignalMmaOrder { consumer: c });
         actions.push(PingPongAction::ConsumerRetireStep { consumer: c });
-        for r in 0..active_ranks {
+        for (r, &req) in req_arr.iter().enumerate().take(active_ranks) {
             // Test split peer arrivals (`1` then `1`) on every rank expecting 2 arrivals.
             actions.push(PingPongAction::ConsumerReleaseStep {
                 consumer: c,
                 rank: r as u32,
                 arrivals: 1,
             });
-            if req_arr[r] > 1 {
+            if req > 1 {
                 actions.push(PingPongAction::ConsumerReleaseStep {
                     consumer: c,
                     rank: r as u32,
-                    arrivals: req_arr[r],
+                    arrivals: req,
                 });
             }
         }
