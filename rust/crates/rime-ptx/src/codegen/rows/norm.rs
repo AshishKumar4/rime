@@ -204,22 +204,14 @@ const fn norm_single_reg_min_cta(
     cur_min_cta: u32,
     facts: NvidiaTargetFacts,
 ) -> u32 {
-    let smem_cta = total_smem_bytes.saturating_add(facts.reserved_smem_per_cta);
-    let max_by_smem = if smem_cta > 0 { facts.smem_per_sm / smem_cta } else { 32 };
-    let max_by_regs = facts.block_registers / (threads * reg_budget);
-    let max_by_threads = if high_occ {
+    let raw = row_target_min_cta_per_sm(threads, total_smem_bytes, reg_budget, cur_min_cta, facts);
+    let occ_cap = if high_occ {
         (facts.resident_threads * 3 / 4) / threads
     } else {
         (facts.resident_threads / 2) / threads
     };
-    let mut target = if max_by_regs < max_by_threads { max_by_regs } else { max_by_threads };
-    if max_by_smem < target {
-        target = max_by_smem;
-    }
-    if facts.resident_blocks < target {
-        target = facts.resident_blocks;
-    }
-    if target > cur_min_cta { target } else { cur_min_cta }
+    let capped = if raw < occ_cap { raw } else { occ_cap };
+    if capped > cur_min_cta { capped } else { cur_min_cta }
 }
 
 /// Single source of truth for forward row-norm launch geometry, SMEM staging, and single-register

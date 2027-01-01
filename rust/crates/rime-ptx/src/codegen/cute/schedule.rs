@@ -819,6 +819,34 @@ fn emit_grid_remap_prologue(body: &mut Vec<String>, grid: [u32; 3], remap: GridR
     }
 }
 
+pub(super) fn push_dynamic_work_abi_param(
+    params: &mut Vec<PtxParam>,
+    param_roles: &mut Vec<FormalParamRole>,
+    scalar_rules: &mut Vec<ScalarParamRule>,
+    arg_specs: &mut Vec<FormalBufferSpec>,
+) -> Option<()> {
+    let arg_u8 = u8::try_from(arg_specs.len()).ok()?;
+    params.push(PtxParam {
+        name: "p_dyn_work".into(),
+        kind: PtxParamKind::Scalar(PtxType::U64),
+    });
+    param_roles.push(FormalParamRole::DeviceArg(arg_u8));
+    scalar_rules.push(ScalarParamRule::Any);
+    arg_specs.push(FormalBufferSpec {
+        dtype_mask: dtype_bit(BufferDType::U32),
+        rank: Some(1),
+        dims: [
+            DimConstraint::Fixed(1024),
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ],
+        same_dtype_as_arg: None,
+    });
+    Some(())
+}
+
 /// Emits `<1 µs` dynamic work-scaling and early-exit gating reading a fixed 4 KiB
 /// `DynamicWorkHeader` device buffer (`p_dyn_work`). Must execute BEFORE any TMEM allocation,
 /// cluster barrier, mbarrier init, or `setmaxnreg` split. When `cluster > 1`, rounds the CTA's
@@ -1815,27 +1843,8 @@ pub fn lower_tiled_schedule(
     }
 
     if prog.dynamic_work.is_some() {
-        let dyn_arg_idx = u8::try_from(arg_specs.len()).map_err(|_| {
-            ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into())
-        })?;
-        params.push(PtxParam {
-            name: "p_dyn_work".into(),
-            kind: PtxParamKind::Scalar(PtxType::U64),
-        });
-        param_roles.push(FormalParamRole::DeviceArg(dyn_arg_idx));
-        scalar_rules.push(ScalarParamRule::Any);
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(BufferDType::U32),
-            rank: Some(1),
-            dims: [
-                DimConstraint::Fixed(1024),
-                DimConstraint::AnyPos,
-                DimConstraint::AnyPos,
-                DimConstraint::AnyPos,
-                DimConstraint::AnyPos,
-            ],
-            same_dtype_as_arg: None,
-        });
+        push_dynamic_work_abi_param(&mut params, &mut param_roles, &mut scalar_rules, &mut arg_specs)
+            .ok_or_else(|| ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into()))?;
         arg_starts.push(4);
     }
 
@@ -3418,30 +3427,13 @@ pub fn lower_tiled_schedule(
                             _ => true,
                         }
                     };
-                    let cp_width: Option<u8> = if matches!(src_st, ViewStorage::Gmem { .. })
-                        && matches!(dst_st, ViewStorage::Smem { .. })
-                        && supports_cp_async(target)
-                        && drain_mode == DrainMode::Store
-                        && src_v.dtype == dst_v.dtype
-                        && matches!(src_eb, 1 | 2 | 4)
-                    {
-                        [16u8, 4u8].into_iter().find(|&w| {
-                            let w32 = u32::from(w);
-                            copy_bytes.is_multiple_of(w32)
-                                && src_byte_off.is_multiple_of(w32)
-                                && dst_view_byte_off.is_multiple_of(w32)
-                                && smem_base_aligned(dst_st, dst_ring_view_base, dst_view_byte_off, w32)
-                                && product::contiguous_panels_bytes(src_v, tile_map_by_id.get(src).copied(), w32)
-                                && product::contiguous_panels_bytes(dst_v, None, w32)
-                        })
-                    } else {
-                        None
-                    };
-                    let vec_store_width: Option<u8> = if cp_width.is_none()
-                        && drain_mode == DrainMode::Store
-                        && src_v.dtype == dst_v.dtype
-                        && matches!(src_eb, 1 | 2 | 4)
-                    {
+                    let find_panel_width = |dst_map: Option<&ViewTileMap>| -> Option<u8> {
+                        if drain_mode != DrainMode::Store
+                            || src_v.dtype != dst_v.dtype
+                            || !matches!(src_eb, 1 | 2 | 4)
+                        {
+                            return None;
+                        }
                         [16u8, 4u8].into_iter().find(|&w| {
                             let w32 = u32::from(w);
                             copy_bytes.is_multiple_of(w32)
@@ -3450,8 +3442,19 @@ pub fn lower_tiled_schedule(
                                 && smem_base_aligned(src_st, src_ring, src_byte_off, w32)
                                 && smem_base_aligned(dst_st, dst_ring_view_base, dst_view_byte_off, w32)
                                 && product::contiguous_panels_bytes(src_v, tile_map_by_id.get(src).copied(), w32)
-                                && product::contiguous_panels_bytes(dst_v, tile_map_by_id.get(dst).copied(), w32)
+                                && product::contiguous_panels_bytes(dst_v, dst_map, w32)
                         })
+                    };
+                    let cp_width: Option<u8> = if matches!(src_st, ViewStorage::Gmem { .. })
+                        && matches!(dst_st, ViewStorage::Smem { .. })
+                        && supports_cp_async(target)
+                    {
+                        find_panel_width(None)
+                    } else {
+                        None
+                    };
+                    let vec_store_width: Option<u8> = if cp_width.is_none() {
+                        find_panel_width(tile_map_by_id.get(dst).copied())
                     } else {
                         None
                     };
@@ -12824,6 +12827,16 @@ mod tests {
             &rime_facts::catalog::target_for_sm(TargetSm::Sm103a).unwrap(),
         );
         let facts_bw = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        let mk_gemm_stage = |tb: bool, lhs: FusedValueRef, rhs: FusedValueRef| FusedStage {
+            kind: FusedStageKind::Gemm {
+                m: 128, n: 64, k: 64, batch: 1,
+                transpose_a: false, transpose_b: tb,
+                accum_dtype: ScalarDType::F32, cta_group: 1,
+            },
+            operands: vec![lhs, rhs],
+            result_dtypes: vec![ScalarDType::Bf16],
+            result_shapes: vec![vec![128, 64]],
+        };
 
         // 1. Blackwell TS `tcgen05.mma` TMEM `Gemm(tb1=true) -> SiLU(BF16 handoff) -> Gemm(tb2=false)`
         //    proving full TMEM residency, `audit_protocol` zero-defect overlap, and exact BF16-rounded
@@ -12851,35 +12864,14 @@ mod tests {
                     escapes: true,
                 }],
                 stages: vec![
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 128, n: 64, k: 64, batch: 1,
-                            transpose_a: false, transpose_b: true,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![128, 64]],
-                    },
+                    mk_gemm_stage(true, FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)),
                     FusedStage {
                         kind: FusedStageKind::Elementwise { hook_program: silu_hook },
                         operands: vec![FusedValueRef::StageOutput { stage: 0, output: 0 }],
                         result_dtypes: vec![ScalarDType::Bf16],
                         result_shapes: vec![vec![128, 64]],
                     },
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 128, n: 64, k: 64, batch: 1,
-                            transpose_a: false, transpose_b: false,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![
-                            FusedValueRef::StageOutput { stage: 1, output: 0 },
-                            FusedValueRef::ExternalInput(2),
-                        ],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![128, 64]],
-                    },
+                    mk_gemm_stage(false, FusedValueRef::StageOutput { stage: 1, output: 0 }, FusedValueRef::ExternalInput(2)),
                 ],
                 bridges: vec![
                     FusedBridge {
@@ -12954,19 +12946,7 @@ mod tests {
                         result_dtypes: vec![ScalarDType::Bf16],
                         result_shapes: vec![vec![128, 64]],
                     },
-                    FusedStage {
-                        kind: FusedStageKind::Gemm {
-                            m: 128, n: 64, k: 64, batch: 1,
-                            transpose_a: false, transpose_b: false,
-                            accum_dtype: ScalarDType::F32, cta_group: 1,
-                        },
-                        operands: vec![
-                            FusedValueRef::StageOutput { stage: 0, output: 0 },
-                            FusedValueRef::ExternalInput(2),
-                        ],
-                        result_dtypes: vec![ScalarDType::Bf16],
-                        result_shapes: vec![vec![128, 64]],
-                    },
+                    mk_gemm_stage(false, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2)),
                 ],
                 bridges: vec![FusedBridge {
                     producer_stage: 0, producer_output: 0, consumer_stage: 1, consumer_operand: 0,
