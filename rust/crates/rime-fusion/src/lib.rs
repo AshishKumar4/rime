@@ -194,7 +194,14 @@ fn tile_loop_calibrated_saved_seconds(
         if is_zero_cost_view_op(&node.op) {
             continue;
         }
-        if matches!(node.op, crate::ir::Op::Composite { .. } | crate::ir::Op::Dot(_)) {
+        if matches!(
+            node.op,
+            crate::ir::Op::Composite { .. }
+                | crate::ir::Op::Dot(_)
+                | crate::ir::Op::Reduce { .. }
+                | crate::ir::Op::Gather(_)
+                | crate::ir::Op::Opaque { .. }
+        ) {
             return None;
         }
         compute_nodes += 1;
@@ -369,6 +376,14 @@ fn region_saved_seconds(
                 (base_s + raw_s) - fused_s
             };
             if exact_saved.is_finite() {
+                if members.len() == 1 && members[0].composite_name == "rime.row_norm_fwd" {
+                    eprintln!(
+                        "DIAG row_norm_fwd: base={:?} fused={:?} raw_s={:.6e} delta={:.6e} exact={:.6e} fb={:.6e} raw_nodes={:?}",
+                        base_ts, fused_ts, raw_s,
+                        if base_ts.len()==1 && fused_ts.len()==1 { LaunchTiming::delta_seconds(base_ts[0], fused_ts[0]) } else { f64::NAN },
+                        exact_saved, dram_fallback, raw_nodes
+                    );
+                }
                 return (Some(exact_saved), dram_fallback);
             }
         }
@@ -486,7 +501,9 @@ fn reconcile_component_scores<P>(
         }
         let r = find(&mut parent, ci);
         let (all_exact, all_product) = comp_clocks[&r];
-        let raw = if all_exact {
+        let raw = if !use_cost_gate {
+            sc.fallback
+        } else if all_exact {
             sc.exact.unwrap_or(sc.fallback)
         } else if all_product {
             sc.product.unwrap_or(sc.fallback)
