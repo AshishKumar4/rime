@@ -1636,7 +1636,7 @@ impl Product {
 
         if tc {
             let tc_kind = if matches!(self.dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2) {
-                Tcgen05Kind::F8F6F4
+                Tcgen05Kind::F8f6f4
             } else {
                 Tcgen05Kind::F16
             };
