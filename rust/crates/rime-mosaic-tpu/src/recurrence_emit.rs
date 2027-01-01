@@ -383,8 +383,7 @@ fn emit_extract_last_row_2d_f32(
     indent: &str,
     next_ssa: &mut dyn FnMut(&str) -> String,
     mat_2d: &str,
-    c: u64,
-    d: u64,
+    (c, d): (u64, u64),
     last_live: Option<&str>,
     tag: &str,
 ) -> String {
@@ -607,7 +606,7 @@ pub(crate) fn emit_tpu_chunk_decay(
                     broadcast_row_to_2d_f32(out, indent, next_ssa, &diff, m, n, "cd_df2")
                 } else {
                     let row1_vty = format_mlir_vector(&[1, n], ScalarDType::F32);
-                    let glast_1 = emit_extract_last_row_2d_f32(out, indent, next_ssa, &g_f32, gv.shape[0], n, last_live, "cd_gl");
+                    let glast_1 = emit_extract_last_row_2d_f32(out, indent, next_ssa, &g_f32, (gv.shape[0], n), last_live, "cd_gl");
                     let glast_2 = next_ssa("cd_gl2");
                     let diff = next_ssa("cd_diff");
                     let _ = writeln!(out, "{indent}{glast_2} = vector.broadcast {glast_1} : {row1_vty} to {s_vty}");
@@ -648,7 +647,7 @@ pub(crate) fn emit_tpu_chunk_decay(
                 } else {
                     let row1_vty = format_mlir_vector(&[1, m], ScalarDType::F32);
                     let m1_vty = format_mlir_vector(&[m, 1], ScalarDType::F32);
-                    let glast_1 = emit_extract_last_row_2d_f32(out, indent, next_ssa, &g_f32, c_len, m, last_live, "cd_gl");
+                    let glast_1 = emit_extract_last_row_2d_f32(out, indent, next_ssa, &g_f32, (c_len, m), last_live, "cd_gl");
                     let glast_c = next_ssa("cd_glc");
                     let eg_c = next_ssa("cd_egc");
                     let eg_2 = next_ssa("cd_eg2");
@@ -790,9 +789,7 @@ fn extract_doc_blocks(
     indent: &str,
     next_ssa: &mut dyn FnMut(&str) -> String,
     doc_id: &str,
-    c: u64,
-    b: u64,
-    nb: u64,
+    (c, b, nb): (u64, u64, u64),
     tag: &str,
 ) -> Vec<String> {
     let c_vty = format_mlir_vector(&[c], ScalarDType::F32);
@@ -1012,7 +1009,7 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
         extract_per_key_blocks(out, indent, next_ssa, &q_all, &k_all, &g_all, c, dk, b, nb, "pk");
     let doc_blks = starts_arg.map(|(stv, stloc)| {
         let doc_id = emit_chunk_doc_ids_f32(out, indent, next_ssa, stv, stloc, c);
-        extract_doc_blocks(out, indent, next_ssa, &doc_id, c, b, nb, "pk")
+        extract_doc_blocks(out, indent, next_ssa, &doc_id, (c, b, nb), "pk")
     });
 
     let nbu = nb as usize;
@@ -1136,7 +1133,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
         let _ = writeln!(out, "{indent}{z_cc} = arith.constant dense<0.0> : {cc_vty}");
         let _ = writeln!(out, "{indent}{gated} = arith.select {sdoc}, {ds_all}, {z_cc} : {cc_i1_vty}, {cc_vty}");
         ds_all = gated;
-        extract_doc_blocks(out, indent, next_ssa, &doc_id, c, b, nb, "pkg")
+        extract_doc_blocks(out, indent, next_ssa, &doc_id, (c, b, nb), "pkg")
     });
     let q_all = emit_tpu_load_f32_vec(out, indent, next_ssa, q_v, q_loc, "pkg_q")?;
     let k_all = emit_tpu_load_f32_vec(out, indent, next_ssa, k_v, k_loc, "pkg_k")?;

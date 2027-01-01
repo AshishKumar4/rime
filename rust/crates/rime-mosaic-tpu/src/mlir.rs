@@ -1451,6 +1451,8 @@ fn emit_chunk_valid_and_last_live(
     Ok((Some(valid), Some(last)))
 }
 
+type PipelinedRingMatch = (usize, u64, std::ops::Range<usize>, std::ops::Range<usize>);
+
 /// Matches a single-level `LoopStart..LoopEnd` carrying 2-stage `RingCycle` producer-prefix ->
 /// consumer-body DMA double-buffering so `mlir.rs` can lower it as an unrolled `step 2` ping-pong
 /// pipeline overlapping `slot 1` HBM loads with `slot 0` MXU compute. Explicitly rejects
@@ -1459,7 +1461,7 @@ fn try_match_pipelined_ring_loop(
     prog: &TiledProgram,
     l_start: usize,
     cur_depth: usize,
-) -> Result<Option<(usize, u64, std::ops::Range<usize>, std::ops::Range<usize>)>, TpuLowerError> {
+) -> Result<Option<PipelinedRingMatch>, TpuLowerError> {
     let ops = &prog.schedule.ops;
     let ScheduleOp::LoopStart { trip_count_hint: trips, .. } = ops[l_start] else {
         return Ok(None);
