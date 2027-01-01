@@ -5484,10 +5484,11 @@ fn rank_dense_gemm_tiles_pass(
     let wo_prefer_n64 = req.scale_mode.is_weight_only()
         && req.requested_tile_n == 0
         && (req.n >= 64 || req.epilogue.is_gated_packed());
-    // On clean unhooked/unscaled/ungated dense Blackwell products with wide 64-aligned N,
-    // search 64-col tiles in pass 1 while preserving skipped 8-col tiles in pass 2.
+    // On clean unhooked/unscaled/ungated Blackwell dense and grouped-GMM products with wide
+    // 64-aligned N, search 64-col tiles in pass 1 (preserving 128 B coalesced epilogue staging,
+    // exact N divisibility, and compact SASS) while keeping skipped 8-col tiles in pass 2.
     let clean_dense_n64 = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.kind, GemmKernelKind::Dense | GemmKernelKind::GroupedGmm)
         && req.requested_tile_n == 0
         && reads.a.is_none()
         && reads.b.is_none()
@@ -5567,10 +5568,22 @@ fn rank_dense_gemm_tiles_pass(
             plan.tile_n
         };
         let out_tile_bytes = u64::from(out_tile_n).saturating_mul(u64::from(out_elem));
+        // On Hopper, output tiles wider than 128 B (`tile_n = 96, 224` BF16) that are not
+        // multiples of 128 B downgrade TMA epilogues from `B128` (`stmatrix.x4`) to `B64` while
+        // adding zero SM concurrency over 128 B-aligned tiles (`128, 256`); defer them to pass 2
+        // whenever the output row itself is 128 B-aligned.
+        let hopper_ep_align = if out_row_bytes >= 128
+            && out_row_bytes.is_multiple_of(128)
+            && out_tile_bytes > 128
+        {
+            128
+        } else {
+            64
+        };
         let hopper_unaligned_ep_n = matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
             && !req.output_dtype.is_block_quant()
             && out_row_bytes >= 64
-            && !out_tile_bytes.is_multiple_of(64);
+            && !out_tile_bytes.is_multiple_of(hopper_ep_align);
         // On saturated Hopper/Blackwell `GroupedGmm` (`tile_n = 128` already fills every SM),
         // `tile_n < 128` adds zero SM occupancy while doubling per-tile software A-gathers,
         // group-table walks, and epilogue drains (and halving WGMMA/`tcgen05` N-width).

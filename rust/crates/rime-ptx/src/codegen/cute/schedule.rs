@@ -50,8 +50,9 @@ use super::copy::{
 };
 use super::sync::{
     emit_bar_sync, emit_cluster_barrier, emit_cluster_peer_mbar_arrive,
-    emit_fence_mbarrier_init_cluster, emit_mbar_arrive, emit_mbar_init, emit_mbar_try_wait_spin,
-    emit_proxy_fence, emit_tmem_dealloc, emit_tmem_sync_barrier, emit_warp_sync,
+    emit_cluster_peer_mbar_arrive_relaxed, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
+    emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_dealloc,
+    emit_tmem_sync_barrier, emit_warp_sync,
 };
 
 /// Structured error returned by [`lower_verified_schedule`].
@@ -3882,6 +3883,7 @@ pub fn lower_tiled_schedule(
         tracked: Option<usize>,
         scope: Scope,
         mcast_empty_issuer: Option<u32>,
+        is_tma_ring: bool,
         loop_depth: usize,
     }
     let emit_wgmma_prev_empty_arrive = |body: &mut Vec<String>,
@@ -3917,7 +3919,11 @@ pub fn lower_tiled_schedule(
             body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
             body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
             body.push(format!("@%p_tma bra {skip_lbl};"));
-            emit_cluster_peer_mbar_arrive(body, "%r_bar", issuer, "%rd_tmp");
+            if p.is_tma_ring {
+                emit_cluster_peer_mbar_arrive_relaxed(body, "%r_bar", issuer, "%rd_tmp");
+            } else {
+                emit_cluster_peer_mbar_arrive(body, "%r_bar", issuer, "%rd_tmp");
+            }
         }
         Ok(())
     };
@@ -4106,7 +4112,7 @@ pub fn lower_tiled_schedule(
                 )
             {
                 pending_wgmma_wait = None;
-                product::emit_wgmma_wait_flush(&mut body, 0)?;
+                product::emit_wgmma_wait_flush(&mut body, 0, true)?;
             }
             // Coalesce consecutive independent unringed `Gmem -> Smem` `cp.async` ops into one
             // overlapped batch, flushing before any consumer/overwrite (including physical SMEM
@@ -4314,7 +4320,7 @@ pub fn lower_tiled_schedule(
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     body.push(format!("setp.eq.u64 %p_done, %rd_lp{}, 0;", p.depth));
                     body.push(format!("@%p_done bra {wgp_skip};"));
-                    product::emit_wgmma_wait_flush(&mut body, 1)?;
+                    product::emit_wgmma_wait_flush(&mut body, 1, !p.is_tma_ring)?;
                     emit_wgmma_prev_empty_arrive(&mut body, p, role_ctx, &wgp_skip)?;
                     body.push(format!("{wgp_skip}:"));
                     hazards.clear_role(role);
@@ -6079,6 +6085,7 @@ pub fn lower_tiled_schedule(
                                     tracked: tracked_ring_idx.get(&rid).copied(),
                                     scope: escp,
                                     mcast_empty_issuer: tma_plan.ring_multicast_issuer(rid),
+                                    is_tma_ring: tma_ring::ring_is_tma(&tma_plan, rid),
                                     loop_depth: active_loops.len(),
                                 });
                                 piped = true;
@@ -8426,7 +8433,7 @@ pub fn lower_tiled_schedule(
                             spliced_tmem_empty_arrives.insert(next_idx);
                         }
                         let wgp_end = format!("L_WGP_END_{op_idx}");
-                        product::emit_wgmma_wait_flush(&mut body, 0)?;
+                        product::emit_wgmma_wait_flush(&mut body, 0, !p.is_tma_ring)?;
                         emit_wgmma_prev_empty_arrive(&mut body, &p, role_ctx, &wgp_end)?;
                         body.push(format!("{wgp_end}:"));
                     }
@@ -8456,7 +8463,7 @@ pub fn lower_tiled_schedule(
                             )?;
                         }
                         if pending_wgmma_wait.take().is_some() {
-                            product::emit_wgmma_wait_flush(&mut body, 0)?;
+                            product::emit_wgmma_wait_flush(&mut body, 0, true)?;
                         }
                         // Direct GMEM fused drains (`fl.direct_copy_op == Some(c_idx)`) run at
                         // `c_idx` so intervening order barriers (e.g. Hopper Ping-Pong MMA order)
@@ -8540,7 +8547,7 @@ pub fn lower_tiled_schedule(
             }
         }
         if pending_wgmma_wait.take().is_some() {
-            product::emit_wgmma_wait_flush(&mut body, 0)?;
+            product::emit_wgmma_wait_flush(&mut body, 0, true)?;
         }
         for (cp_role, _) in std::mem::take(&mut pending_unringed_cp) {
             let cp_ctx = role_of(cp_role);
@@ -15084,9 +15091,6 @@ mod tests {
 
     #[test]
     fn tiled_w2_smem_overlay_bulk_wait_subrole_and_gapped_ts_e2e() {
-        use rime_cute::TmaSwizzle;
-        use rime_schedule::ir::{BarrierSpec, PrecisionMode, RingSpec, RoleKind, RoleSpec};
-        shared_backing: BTreeMap::new(),
         use rime_schedule::physical_layout::{
             PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout,
             TmemSlicePlacement,

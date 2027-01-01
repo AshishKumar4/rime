@@ -2047,12 +2047,17 @@ pub(super) fn emit_tcgen_wait_flush(
 }
 
 /// Flushes deferred Hopper WGMMA group(s) down to `pending` remaining in flight (`0` = drain all).
+/// Async-proxy-only TMA rings pass `proxy_fence = false` because `wgmma.wait_group` already
+/// orders async-proxy SMEM reads before subsequent TMA refills.
 pub(super) fn emit_wgmma_wait_flush(
     body: &mut Vec<String>,
     pending: u32,
+    proxy_fence: bool,
 ) -> Result<(), ScheduleLowerError> {
     emit_wgmma_wait(body, pending);
-    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).map_err(ScheduleLowerError::Emit)?;
+    if proxy_fence {
+        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).map_err(ScheduleLowerError::Emit)?;
+    }
     Ok(())
 }
 
@@ -2592,6 +2597,13 @@ impl Product {
                             } else {
                                 body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
                             }
+                            let collector = if ai == 0 {
+                                Some(crate::codegen::inst::Tcgen05Collector::AFill)
+                            } else if ai + 1 == n_cnt {
+                                Some(crate::codegen::inst::Tcgen05Collector::ALastUse)
+                            } else {
+                                Some(crate::codegen::inst::Tcgen05Collector::AUse)
+                            };
                             emit_tcgen05_mma(
                                 body,
                                 tiled,
@@ -2604,7 +2616,7 @@ impl Product {
                                     acc_pred: "%p_acc",
                                     scale_tmem: None,
                                     kind: tc_kind,
-                                    collector: None,
+                                    collector,
                                 },
                             );
                         },

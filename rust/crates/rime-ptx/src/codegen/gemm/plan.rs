@@ -3228,6 +3228,34 @@ fn gemm_ring(
         } else {
             let ep4 = if avail == 0 {
                 0
+            } else if blackwell_dense_tma_epilogue_allowed(
+                req, exec_family, loaded.a_tma, loaded.b_tma, splits,
+            ) && cta_group == 2
+                && tile_m == 256
+                && matches!(req.epilogue, GemmEpilogue::Plain)
+                && matches!(req.scale_mode, GemmScaleMode::None)
+                && matches!(
+                    req.dtype,
+                    MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
+                )
+                && matches!(
+                    req.output_dtype,
+                    GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+                )
+                && matches!(loaded.a_raw, RawOperand::Elements(_))
+                && matches!(loaded.b_raw, RawOperand::Elements(_))
+                && splits <= 1
+                && !req.accumulate
+                && !req.accurate
+                && !req.uses_pdl
+                && !req.uses_clc
+                && tile_n >= 128
+                && tile_n.is_multiple_of(64)
+                && avail >= 24_576
+            {
+                // Shared `TiledProgram` 64-row 3-buffer `B128` TMA store epilogue (`3 * 64 * 128 B`)
+                // unlocks `256×192 st=7` and `256×384 st=5` matching cuBLAS pipeline depth.
+                24_576
             } else {
                 blackwell_epilogue_and_prefix_smem(
                     req, exec_family, tile_m, tile_n, cta_group, splits, loaded.a_tma, loaded.b_tma, avail,

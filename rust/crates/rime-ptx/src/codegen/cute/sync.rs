@@ -131,6 +131,24 @@ pub fn emit_cluster_peer_mbar_arrive(
     ));
 }
 
+/// Relaxed cluster peer mbarrier arrival for async-proxy-only readers (e.g. Hopper WGMMA
+/// ordered by `wgmma.wait_group`): avoids `.release.cluster`'s `MEMBAR.ALL.GPU` drain of
+/// in-flight producer TMA copies on every K-step.
+pub fn emit_cluster_peer_mbar_arrive_relaxed(
+    body: &mut Vec<String>,
+    local_bar_u32: &str,
+    peer_cta_rank: u32,
+    peer_u64_tmp: &str,
+) {
+    body.push(format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"));
+    body.push(format!(
+        "mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, {peer_cta_rank};"
+    ));
+    body.push(format!(
+        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"
+    ));
+}
+
 /// Emits a parity spin-wait loop on a CTA-local mbarrier (`shared::cta`) with `cta` or `cluster`
 /// acquire semantics.
 pub fn emit_mbar_try_wait_spin(
