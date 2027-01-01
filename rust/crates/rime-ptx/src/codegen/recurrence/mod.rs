@@ -28,10 +28,10 @@ pub use chunk_bwd::{
 pub use chunk_fwd::CHUNK_DIM_QUANTUM;
 pub use heads::{CHUNK as RECURRENCE_CHUNK, TABLE_WORDS as CHUNK_TABLE_WORDS};
 pub use conv1d::{
-    ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout, emit_depthwise_conv1d_bwd_ptx,
-    emit_depthwise_conv1d_bwd_ptx_with_facts, emit_depthwise_conv1d_fwd_ptx,
-    emit_depthwise_conv1d_fwd_ptx_with_facts, plan_depthwise_conv1d_bwd_with_facts,
-    plan_depthwise_conv1d_fwd_with_facts,
+    ConvLayout, ConvPiece, DepthwiseConv1dSpec, derive_conv1d_layout,
+    emit_depthwise_conv1d_bwd_ptx, emit_depthwise_conv1d_bwd_ptx_with_facts,
+    emit_depthwise_conv1d_fwd_ptx, emit_depthwise_conv1d_fwd_ptx_with_facts,
+    plan_depthwise_conv1d_bwd_with_facts, plan_depthwise_conv1d_fwd_with_facts,
 };
 pub use plan::{
     CUDA_MAX_GRID_X, CUDA_MAX_GRID_YZ, ChunkBwdSmemLayout, ChunkedRecurrenceConfig,
@@ -113,17 +113,32 @@ struct StateGrid {
 
 fn state_grid(
     facts: NvidiaTargetFacts, threads: u32, smem: u32, tmem: u32,
-    blocks: u64, dk: u32, bv: u32,
+    blocks: u64, (dk, bv, min_stacked_bv): (u32, u32, u32),
 ) -> Option<StateGrid> {
-    let mut resident = (facts.resident_threads / threads).min(facts.max_smem_bytes / smem);
+    // Derive exact SM residency across threads, SMEM (with reserved CTA bytes), block slots,
+    // TMEM columns, and estimated per-CTA register file footprint (`dk * bv / threads` state
+    // accumulators + key/address scalars, rounded to hardware 8-register warp granularity).
+    let est_regs = (dk.saturating_mul(bv) / threads.max(1))
+        .saturating_add(dk / 2)
+        .saturating_add(48)
+        .min(facts.thread_registers);
+    let alloc_regs = crate::codegen::rows::quantize::row_alloc_regs_per_thread(est_regs).max(8);
+    let mut resident = crate::codegen::rows::primitives::row_target_min_cta_per_sm(
+        threads, smem, alloc_regs, 0, facts,
+    );
     if let Some(tiles) = facts.max_tmem_columns.checked_div(tmem) {
         resident = resident.min(tiles);
     }
     let sms = u64::from(facts.multiprocessors);
     let slots = std::num::NonZeroU64::new(sms * u64::from(resident))?;
     let waves = blocks.div_ceil(slots.get());
-    let width = u128::from(dk) + u128::from(bv);
-    let work = (u128::from(waves) * width).max((u128::from(blocks) * width).div_ceil(u128::from(sms)));
+    // Measured B300/B200/H100 chunked-state calibration: per-CTA state MMA scales with `bv`
+    // beside L2-cached key/TMA/barrier overhead (`dk / 3`), and co-resident CTAs overlap memory/
+    // barrier latency (`(2 + c)/3` per wave), while stacking narrower than `min_stacked_bv`
+    // (32 on Blackwell/Ampere, 64 on Hopper WGMMA) multiplies key reloads without raising SM throughput.
+    let per_sm = blocks.div_ceil(sms * waves).min(u64::from(resident));
+    let eff_bv = if per_sm > 1 { bv.max(min_stacked_bv) } else { bv };
+    let work = u128::from(waves) * u128::from(2 + per_sm) * (u128::from(dk / 3) + u128::from(eff_bv));
     let active = (blocks / sms).clamp(1, u64::from(resident));
     Some(StateGrid { waves, active, work })
 }

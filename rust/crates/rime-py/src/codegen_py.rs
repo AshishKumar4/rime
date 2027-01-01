@@ -84,14 +84,15 @@ use rime_ptx::codegen::rows::{
     MhcStreamMixSpec, MixedSourcesKind, MixedSourcesOptions, MixedSourcesSpec, PrefixScanOp,
     ResidualMode, RouterGroupScore, RouterOptions, RouterScore, RouterSpec, RowCacheTier,
     RowChainOp, RowChainReduce, RowChainSpec, RowMapOut,
-    RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornSpec,
-    StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
+    RowMapSpec, RowNormEpilogue, RowNormKind, RowNormOperands, RowNormSpec, SinkhornOptions,
+    SinkhornSpec, StreamMixKind, SwigluLayout, SwigluSpec, TopKMaskSpec, derive_persistent_ctas,
     derive_row_launch_plan, emit_block_quantize_ptx_with_options, emit_chunked_prefix_scan_ptx,
     emit_gated_read_ptx_with_facts, emit_gather_row_ptx,
     emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx_with_options,
     emit_mixed_sources_ptx_with_options, emit_router_ptx_with_options, emit_row_chain_ptx,
     emit_row_map_ptx_with_facts, emit_row_norm_bwd_ptx_with_operands,
-    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx, emit_swiglu_ptx, emit_top_k_mask_ptx,
+    emit_row_norm_fwd_ptx_with_operands, emit_sinkhorn_ptx_with_options, emit_swiglu_ptx,
+    emit_top_k_mask_ptx,
 };
 use rime_ptx::codegen::tma::{
     BufferContract, BufferDType, KernelParamBinding, TmaDataType, TmaInterleave, TmaL2Promotion,
@@ -1559,6 +1560,8 @@ fn codegen_emit_mhc_collapsed_norm_ptx<'py>(
     row_width_hint=2560,
     branch_dtype=None,
     emit_squares=false,
+    transpose_mix=false,
+    emit_param_grads=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_mhc_stream_mix_ptx<'py>(
@@ -1573,6 +1576,8 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     row_width_hint: u32,
     branch_dtype: Option<&str>,
     emit_squares: bool,
+    transpose_mix: bool,
+    emit_param_grads: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let mk = match kind {
         "memory_blend" => StreamMixKind::MemoryBlend,
@@ -1597,8 +1602,16 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
         threads_per_block,
         row_width_hint,
     };
-    let generated = emit_mhc_stream_mix_ptx_with_options(spec, MhcStreamMixOptions { emit_squares }, facts)
-        .map_err(|err| emit_err("mhc stream mix", err))?;
+    let generated = emit_mhc_stream_mix_ptx_with_options(
+        spec,
+        MhcStreamMixOptions {
+            emit_squares,
+            transpose_mix,
+            emit_param_grads,
+        },
+        facts,
+    )
+    .map_err(|err| emit_err("mhc stream mix", err))?;
     kernel_to_py(py, &generated)
 }
 
@@ -1612,6 +1625,7 @@ fn codegen_emit_mhc_stream_mix_ptx<'py>(
     accurate=false,
     uses_pdl=false,
     threads_per_block=0,
+    transpose_output=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_sinkhorn_ptx<'py>(
@@ -1624,9 +1638,12 @@ fn codegen_emit_sinkhorn_ptx<'py>(
     accurate: bool,
     uses_pdl: bool,
     threads_per_block: u32,
+    transpose_output: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
+    let sm = parse_target_sm(target_sm)?;
+    let facts = NvidiaTargetFacts::for_sm(sm).map_err(|e| val_err(format!("{e:?}")))?;
     let spec = SinkhornSpec {
-        target_sm: parse_target_sm(target_sm)?,
+        target_sm: sm,
         io_dtype: parse_io_dtype(io_dtype)?,
         dim,
         iters,
@@ -1635,8 +1652,9 @@ fn codegen_emit_sinkhorn_ptx<'py>(
         uses_pdl,
         threads_per_block,
     };
-    let generated = emit_sinkhorn_ptx(spec)
-        .map_err(|err| emit_err("sinkhorn", err))?;
+    let generated =
+        emit_sinkhorn_ptx_with_options(spec, SinkhornOptions { transpose_output }, facts)
+            .map_err(|err| emit_err("sinkhorn", err))?;
     kernel_to_py(py, &generated)
 }
 

@@ -58,17 +58,18 @@ pub use plan::{
     validate_top_k_mask_spec,
 };
 pub use pointwise::{
-    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, emit_mhc_collapsed_norm_ptx,
-    emit_mhc_collapsed_norm_ptx_hooked, emit_mhc_collapsed_norm_ptx_with_facts,
-    emit_mhc_collapsed_norm_ptx_with_options, emit_mhc_stream_mix_ptx,
-    emit_mhc_stream_mix_ptx_with_facts, emit_mhc_stream_mix_ptx_with_options,
-    emit_mixed_sources_ptx, emit_mixed_sources_ptx_with_facts,
-    emit_mixed_sources_ptx_with_options, emit_sinkhorn_ptx, emit_sinkhorn_ptx_with_facts,
-    emit_swiglu_ptx, emit_swiglu_ptx_with_facts, plan_mhc_collapsed_norm_hooked,
+    MhcCollapsedOptions, MhcStreamMixOptions, MixedSourcesOptions, SinkhornOptions,
+    emit_mhc_collapsed_norm_ptx, emit_mhc_collapsed_norm_ptx_hooked,
+    emit_mhc_collapsed_norm_ptx_with_facts, emit_mhc_collapsed_norm_ptx_with_options,
+    emit_mhc_stream_mix_ptx, emit_mhc_stream_mix_ptx_with_facts,
+    emit_mhc_stream_mix_ptx_with_options, emit_mixed_sources_ptx,
+    emit_mixed_sources_ptx_with_facts, emit_mixed_sources_ptx_with_options, emit_sinkhorn_ptx,
+    emit_sinkhorn_ptx_with_facts, emit_sinkhorn_ptx_with_options, emit_swiglu_ptx,
+    emit_swiglu_ptx_with_facts, plan_mhc_collapsed_norm_hooked,
     plan_mhc_collapsed_norm_with_facts, plan_mhc_collapsed_norm_with_options,
     plan_mhc_stream_mix_with_facts, plan_mhc_stream_mix_with_options,
     plan_mixed_sources_with_facts, plan_mixed_sources_with_options, plan_sinkhorn_with_facts,
-    plan_swiglu_with_facts,
+    plan_sinkhorn_with_options, plan_swiglu_with_facts,
 };
 pub use primitives::PlannedRowKernel;
 pub use quantize::{
@@ -6598,7 +6599,7 @@ mod tests {
                 threads_per_block: 32,
                 row_width_hint: sm_cols as u32,
             },
-            MhcStreamMixOptions { emit_squares: true },
+            MhcStreamMixOptions { emit_squares: true, ..MhcStreamMixOptions::default() },
             facts,
         )
         .unwrap();
@@ -10555,7 +10556,7 @@ mod tests {
         };
         let k_fwd = emit_mhc_stream_mix_ptx_with_options(
             mix_spec,
-            MhcStreamMixOptions { emit_squares: true },
+            MhcStreamMixOptions { emit_squares: true, ..MhcStreamMixOptions::default() },
             NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
         )
         .unwrap();
@@ -10722,6 +10723,434 @@ mod tests {
             emit_sinkhorn_ptx(SinkhornSpec { threads_per_block: 128, ..sk_base }).unwrap().module.kernels[0].name,
             "threads_per_block must disambiguate sinkhorn symbol"
         );
+        let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+        assert_ne!(
+            emit_sinkhorn_ptx(sk_base).unwrap().module.kernels[0].name,
+            emit_sinkhorn_ptx_with_options(
+                sk_base,
+                SinkhornOptions { transpose_output: true },
+                facts,
+            )
+            .unwrap()
+            .module
+            .kernels[0]
+            .name,
+            "transpose_output must disambiguate sinkhorn symbol"
+        );
+
+        // 4. Sinkhorn `transpose_output=true` forward & backward exact parity on register-resident
+        //    (`dim=4`) and SMEM-backed (`dim=8`) paths.
+        for dim in [4usize, 8usize] {
+            let m_rows = 3usize;
+            let hh = dim * dim;
+            let eps = 1e-5f32;
+            let logits: Vec<f32> = (0..m_rows * hh)
+                .map(|i| (((i * 29 + 7) % 53) as f32 - 26.0) * 0.08)
+                .collect();
+            let cot: Vec<f32> = (0..m_rows * hh)
+                .map(|i| (((i * 19 + 3) % 41) as f32 - 20.0) * 0.05)
+                .collect();
+            let transpose_mats = |src: &[f32]| -> Vec<f32> {
+                let mut out = vec![0.0f32; src.len()];
+                for r in 0..m_rows {
+                    for i in 0..dim {
+                        for j in 0..dim {
+                            out[r * hh + j * dim + i] = src[r * hh + i * dim + j];
+                        }
+                    }
+                }
+                out
+            };
+            let sk_fwd_spec = SinkhornSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: ReductionIoDType::F32,
+                dim: dim as u32,
+                iters: 6,
+                backward: false,
+                accurate: true,
+                uses_pdl: false,
+                threads_per_block: 64,
+            };
+            let k_fwd_plain = emit_sinkhorn_ptx_with_options(
+                sk_fwd_spec,
+                SinkhornOptions { transpose_output: false },
+                facts,
+            )
+            .unwrap();
+            let k_fwd_tr = emit_sinkhorn_ptx_with_options(
+                sk_fwd_spec,
+                SinkhornOptions { transpose_output: true },
+                facts,
+            )
+            .unwrap();
+            let run_sk_fwd = |k: &crate::codegen::ir::GeneratedKernel| {
+                let res = run_ptx_grid(
+                    &k.ptx_text,
+                    [1, 1],
+                    k.threads_per_block,
+                    k.smem_bytes,
+                    &[
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_out", ParamVal::Buf(1)),
+                        ("p_rows", ParamVal::U32(m_rows as u32)),
+                        ("p_eps", ParamVal::F32(eps)),
+                    ],
+                    vec![f32_bytes(&logits), vec![0u8; m_rows * hh * 4]],
+                );
+                read_f32s(&res.buffers[1])
+            };
+            assert_eq!(
+                run_sk_fwd(&k_fwd_tr),
+                transpose_mats(&run_sk_fwd(&k_fwd_plain)),
+                "sinkhorn dim={dim} forward transpose_output mismatch"
+            );
+
+            let sk_bwd_spec = SinkhornSpec { backward: true, ..sk_fwd_spec };
+            let k_bwd_plain = emit_sinkhorn_ptx_with_options(
+                sk_bwd_spec,
+                SinkhornOptions { transpose_output: false },
+                facts,
+            )
+            .unwrap();
+            let k_bwd_tr = emit_sinkhorn_ptx_with_options(
+                sk_bwd_spec,
+                SinkhornOptions { transpose_output: true },
+                facts,
+            )
+            .unwrap();
+            let run_sk_bwd = |k: &crate::codegen::ir::GeneratedKernel, c_in: &[f32]| {
+                let res = run_ptx_grid(
+                    &k.ptx_text,
+                    [1, 1],
+                    k.threads_per_block,
+                    k.smem_bytes,
+                    &[
+                        ("p_logits", ParamVal::Buf(0)),
+                        ("p_cot", ParamVal::Buf(1)),
+                        ("p_out", ParamVal::Buf(2)),
+                        ("p_rows", ParamVal::U32(m_rows as u32)),
+                        ("p_eps", ParamVal::F32(eps)),
+                    ],
+                    vec![f32_bytes(&logits), f32_bytes(c_in), vec![0u8; m_rows * hh * 4]],
+                );
+                read_f32s(&res.buffers[2])
+            };
+            assert_eq!(
+                run_sk_bwd(&k_bwd_tr, &transpose_mats(&cot)),
+                run_sk_bwd(&k_bwd_plain, &cot),
+                "sinkhorn dim={dim} backward transpose_output mismatch"
+            );
+        }
+
+        // 5. MhcStreamMix `transpose_mix=true` + `emit_param_grads=true` across both
+        //    `MhcResidualMix` & `MemoryBlend`, vectorized (`S=4`, `cols=16`, BF16/F32 branch),
+        //    misaligned scalar fallback (`S=4`, `cols=13`), and SMEM-accumulator fallback (`S=6`,
+        //    `cols=13`), plus invalid option rejections and symbol disambiguation.
+        assert_eq!(
+            plan_mhc_stream_mix_with_options(
+                mix_spec,
+                MhcStreamMixOptions { emit_param_grads: true, ..MhcStreamMixOptions::default() },
+                facts,
+            )
+            .unwrap_err(),
+            RowSpecError::InvalidChainConfig
+        );
+        assert_ne!(
+            emit_mhc_stream_mix_ptx_with_options(
+                bwd_spec,
+                MhcStreamMixOptions { transpose_mix: false, ..MhcStreamMixOptions::default() },
+                facts,
+            )
+            .unwrap()
+            .module
+            .kernels[0]
+            .name,
+            emit_mhc_stream_mix_ptx_with_options(
+                bwd_spec,
+                MhcStreamMixOptions { transpose_mix: true, emit_param_grads: true, emit_squares: false },
+                facts,
+            )
+            .unwrap()
+            .module
+            .kernels[0]
+            .name,
+            "transpose_mix/emit_param_grads must disambiguate mhc_stream_mix symbol"
+        );
+        for (kind, s_cnt, pg_cols, io_dt, br_dt, tr_mix) in [
+            (StreamMixKind::MhcResidualMix, 4usize, 16usize, ReductionIoDType::Bf16, ReductionIoDType::Bf16, true),
+            (StreamMixKind::MhcResidualMix, 4usize, 13usize, ReductionIoDType::Bf16, ReductionIoDType::F32, true),
+            (StreamMixKind::MemoryBlend, 4usize, 16usize, ReductionIoDType::Bf16, ReductionIoDType::F32, false),
+            (StreamMixKind::MhcResidualMix, 6usize, 77usize, ReductionIoDType::Bf16, ReductionIoDType::Bf16, true),
+            (StreamMixKind::MemoryBlend, 6usize, 77usize, ReductionIoDType::F32, ReductionIoDType::F32, true),
+            (StreamMixKind::MemoryBlend, 6usize, 13usize, ReductionIoDType::F32, ReductionIoDType::F32, false),
+        ] {
+            let r_cnt = 2usize;
+            let ss = s_cnt * s_cnt;
+            let q = |v: f32, dt: ReductionIoDType| -> f32 {
+                match dt {
+                    ReductionIoDType::Bf16 => bf16_to_f32(f32_to_bf16(v)),
+                    ReductionIoDType::F32 => v,
+                    ReductionIoDType::F16 => v,
+                }
+            };
+            let to_bytes = |xs: &[f32], dt: ReductionIoDType| -> Vec<u8> {
+                match dt {
+                    ReductionIoDType::Bf16 => bf16_bytes(xs),
+                    ReductionIoDType::F32 => f32_bytes(xs),
+                    ReductionIoDType::F16 => unreachable!(),
+                }
+            };
+            let from_bytes = |bs: &[u8], dt: ReductionIoDType| -> Vec<f32> {
+                match dt {
+                    ReductionIoDType::Bf16 => read_bf16s(bs),
+                    ReductionIoDType::F32 => read_f32s(bs),
+                    ReductionIoDType::F16 => unreachable!(),
+                }
+            };
+            let dout: Vec<f32> = (0..r_cnt * s_cnt * pg_cols)
+                .map(|i| q((((i * 17 + 5) % 47) as f32 - 23.0) * 0.07, io_dt))
+                .collect();
+            let lanes_in: Vec<f32> = (0..r_cnt * s_cnt * pg_cols)
+                .map(|i| q((((i * 23 + 11) % 53) as f32 - 26.0) * 0.06, io_dt))
+                .collect();
+            let br_in: Vec<f32> = (0..r_cnt * pg_cols)
+                .map(|i| q((((i * 13 + 7) % 37) as f32 - 18.0) * 0.09, br_dt))
+                .collect();
+            let mix_m: Vec<f32> = (0..r_cnt * ss)
+                .map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let mix_arg: Vec<f32> = if tr_mix {
+                let mut t = vec![0.0f32; mix_m.len()];
+                for r in 0..r_cnt {
+                    for i in 0..s_cnt {
+                        for j in 0..s_cnt {
+                            t[r * ss + j * s_cnt + i] = mix_m[r * ss + i * s_cnt + j];
+                        }
+                    }
+                }
+                t
+            } else {
+                mix_m.clone()
+            };
+            let rate_arg: Vec<f32> = (0..r_cnt * s_cnt)
+                .map(|i| 0.15 + ((i * 7 + 1) % 13) as f32 * 0.05)
+                .collect();
+
+            // Forward transpose_mix check (matches untransposed `mix_m`).
+            let fwd_sp = MhcStreamMixSpec {
+                target_sm: TargetSm::Sm103a,
+                io_dtype: io_dt,
+                branch_dtype: br_dt,
+                kind,
+                streams: s_cnt as u32,
+                backward: false,
+                uses_pdl: false,
+                threads_per_block: 64,
+                row_width_hint: pg_cols as u32,
+            };
+            let k_fwd_tr = emit_mhc_stream_mix_ptx_with_options(
+                fwd_sp,
+                MhcStreamMixOptions { transpose_mix: tr_mix, ..MhcStreamMixOptions::default() },
+                facts,
+            )
+            .unwrap();
+            let fwd_res = run_ptx_grid(
+                &k_fwd_tr.ptx_text,
+                [r_cnt as u32, 1],
+                k_fwd_tr.threads_per_block,
+                k_fwd_tr.smem_bytes,
+                &[
+                    ("p_lanes", ParamVal::Buf(0)),
+                    ("p_mix", ParamVal::Buf(1)),
+                    ("p_rate", ParamVal::Buf(2)),
+                    ("p_branch", ParamVal::Buf(3)),
+                    ("p_out", ParamVal::Buf(4)),
+                    ("p_rows", ParamVal::U32(r_cnt as u32)),
+                    ("p_cols", ParamVal::U32(pg_cols as u32)),
+                ],
+                vec![
+                    to_bytes(&lanes_in, io_dt),
+                    f32_bytes(&mix_arg),
+                    f32_bytes(&rate_arg),
+                    to_bytes(&br_in, br_dt),
+                    vec![0u8; r_cnt * s_cnt * pg_cols * io_dt.element_bytes() as usize],
+                ],
+            );
+            let got_fwd = from_bytes(&fwd_res.buffers[4], io_dt);
+            for r in 0..r_cnt {
+                for i in 0..s_cnt {
+                    for c in 0..pg_cols {
+                        let mut acc = 0.0f64;
+                        for j in 0..s_cnt {
+                            acc += f64::from(mix_m[r * ss + i * s_cnt + j])
+                                * f64::from(lanes_in[(r * s_cnt + j) * pg_cols + c]);
+                        }
+                        let rate = f64::from(rate_arg[r * s_cnt + i]);
+                        let exp = if matches!(kind, StreamMixKind::MemoryBlend) {
+                            (1.0 - rate) * acc + rate * f64::from(br_in[r * pg_cols + c])
+                        } else {
+                            acc + rate * f64::from(br_in[r * pg_cols + c])
+                        };
+                        let got = got_fwd[(r * s_cnt + i) * pg_cols + c];
+                        assert!(
+                            (got as f64 - exp).abs() <= 1e-2,
+                            "fwd kind={kind:?} s={s_cnt} tr={tr_mix} [{r},{i},{c}]: got={got} exp={exp}"
+                        );
+                    }
+                }
+            }
+
+            // Backward `emit_param_grads=true` + `transpose_mix` check vs float64 truth.
+            let bwd_sp = MhcStreamMixSpec { backward: true, ..fwd_sp };
+            let k_bwd_pg = emit_mhc_stream_mix_ptx_with_options(
+                bwd_sp,
+                MhcStreamMixOptions {
+                    emit_squares: false,
+                    transpose_mix: tr_mix,
+                    emit_param_grads: true,
+                },
+                facts,
+            )
+            .unwrap();
+            let bwd_res = run_ptx_grid(
+                &k_bwd_pg.ptx_text,
+                [r_cnt as u32, 1],
+                k_bwd_pg.threads_per_block,
+                k_bwd_pg.smem_bytes,
+                &[
+                    ("p_dout", ParamVal::Buf(0)),
+                    ("p_mix", ParamVal::Buf(1)),
+                    ("p_rate", ParamVal::Buf(2)),
+                    ("p_lanes", ParamVal::Buf(3)),
+                    ("p_branch", ParamVal::Buf(4)),
+                    ("p_dlanes", ParamVal::Buf(5)),
+                    ("p_dbranch", ParamVal::Buf(6)),
+                    ("p_dmix", ParamVal::Buf(7)),
+                    ("p_drate", ParamVal::Buf(8)),
+                    ("p_rows", ParamVal::U32(r_cnt as u32)),
+                    ("p_cols", ParamVal::U32(pg_cols as u32)),
+                ],
+                vec![
+                    to_bytes(&dout, io_dt),
+                    f32_bytes(&mix_arg),
+                    f32_bytes(&rate_arg),
+                    to_bytes(&lanes_in, io_dt),
+                    to_bytes(&br_in, br_dt),
+                    vec![0u8; r_cnt * s_cnt * pg_cols * io_dt.element_bytes() as usize],
+                    vec![0u8; r_cnt * pg_cols * br_dt.element_bytes() as usize],
+                    vec![0u8; r_cnt * ss * 4],
+                    vec![0u8; r_cnt * s_cnt * 4],
+                ],
+            );
+            let got_dlanes = from_bytes(&bwd_res.buffers[5], io_dt);
+            let got_dbranch = from_bytes(&bwd_res.buffers[6], br_dt);
+            let got_dmix = read_f32s(&bwd_res.buffers[7]);
+            let got_drate = read_f32s(&bwd_res.buffers[8]);
+
+            let is_bl = matches!(kind, StreamMixKind::MemoryBlend);
+            for r in 0..r_cnt {
+                for c in 0..pg_cols {
+                    let mut exp_dbr = 0.0f64;
+                    for i in 0..s_cnt {
+                        exp_dbr += f64::from(rate_arg[r * s_cnt + i])
+                            * f64::from(dout[(r * s_cnt + i) * pg_cols + c]);
+                    }
+                    assert!(
+                        (got_dbranch[r * pg_cols + c] as f64 - exp_dbr).abs() <= 1e-2,
+                        "dbranch mismatch kind={kind:?} s={s_cnt} [{r},{c}]"
+                    );
+                    for j in 0..s_cnt {
+                        let mut exp_dl = 0.0f64;
+                        for i in 0..s_cnt {
+                            let scale = if is_bl { 1.0 - f64::from(rate_arg[r * s_cnt + i]) } else { 1.0 };
+                            exp_dl += f64::from(mix_m[r * ss + i * s_cnt + j])
+                                * scale
+                                * f64::from(dout[(r * s_cnt + i) * pg_cols + c]);
+                        }
+                        assert!(
+                            (got_dlanes[(r * s_cnt + j) * pg_cols + c] as f64 - exp_dl).abs() <= 1e-2,
+                            "dlanes mismatch kind={kind:?} s={s_cnt} [{r},{j},{c}]"
+                        );
+                    }
+                }
+                for i in 0..s_cnt {
+                    let mut exp_dr = 0.0f64;
+                    for c in 0..pg_cols {
+                        let mut mixed = 0.0f64;
+                        if is_bl {
+                            for j in 0..s_cnt {
+                                mixed += f64::from(mix_m[r * ss + i * s_cnt + j])
+                                    * f64::from(lanes_in[(r * s_cnt + j) * pg_cols + c]);
+                            }
+                        }
+                        let diff = if is_bl {
+                            f64::from(br_in[r * pg_cols + c]) - mixed
+                        } else {
+                            f64::from(br_in[r * pg_cols + c])
+                        };
+                        exp_dr += f64::from(dout[(r * s_cnt + i) * pg_cols + c]) * diff;
+                    }
+                    assert!(
+                        (got_drate[r * s_cnt + i] as f64 - exp_dr).abs() <= 1e-4,
+                        "drate mismatch kind={kind:?} s={s_cnt} [{r},{i}]: got={} exp={exp_dr}",
+                        got_drate[r * s_cnt + i]
+                    );
+                    for j in 0..s_cnt {
+                        let mut sum = 0.0f64;
+                        for c in 0..pg_cols {
+                            sum += f64::from(dout[(r * s_cnt + i) * pg_cols + c])
+                                * f64::from(lanes_in[(r * s_cnt + j) * pg_cols + c]);
+                        }
+                        let exp_dm = if is_bl {
+                            (1.0 - f64::from(rate_arg[r * s_cnt + i])) * sum
+                        } else {
+                            sum
+                        };
+                        let idx = if tr_mix { j * s_cnt + i } else { i * s_cnt + j };
+                        assert!(
+                            (got_dmix[r * ss + idx] as f64 - exp_dm).abs() <= 1e-4,
+                            "dmix mismatch kind={kind:?} s={s_cnt} tr={tr_mix} [{r},{i},{j}]: got={} exp={exp_dm}",
+                            got_dmix[r * ss + idx]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Full-layout occupancy & unpinned warp selection on Sm89 tight SMEM (S=64 & S=80).
+        let sm89 = NvidiaTargetFacts::for_sm(TargetSm::Sm89).unwrap();
+        let pg_opts = MhcStreamMixOptions {
+            emit_squares: false,
+            transpose_mix: false,
+            emit_param_grads: true,
+        };
+        for (s_cnt, req_t) in [(64u32, 128u32), (80u32, 0u32)] {
+            let sp = MhcStreamMixSpec {
+                target_sm: TargetSm::Sm89,
+                io_dtype: ReductionIoDType::Bf16,
+                branch_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MhcResidualMix,
+                streams: s_cnt,
+                backward: true,
+                uses_pdl: false,
+                threads_per_block: req_t,
+                row_width_hint: 512,
+            };
+            let k = emit_mhc_stream_mix_ptx_with_options(sp, pg_opts, sm89).unwrap();
+            assert!(k.smem_bytes <= sm89.max_smem_bytes);
+            let max_smem_ctas = sm89.smem_per_sm / (k.smem_bytes + sm89.reserved_smem_per_cta);
+            let min_cta = k
+                .module
+                .kernels[0]
+                .directives
+                .minnctapersm
+                .expect("minnctapersm emitted");
+            assert!(
+                min_cta <= max_smem_ctas,
+                "Sm89 S={s_cnt} emitted min_cta={min_cta} exceeds SMEM residency {max_smem_ctas} (smem={})",
+                k.smem_bytes
+            );
+        }
     }
 
     #[test]

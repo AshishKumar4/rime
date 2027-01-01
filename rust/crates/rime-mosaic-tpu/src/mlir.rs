@@ -1393,7 +1393,9 @@ fn emit_tpu_chunk_decay(
     dst_loc: &(String, String),
     scale_bits: u32,
     mode: ChunkDecayMode,
+    base2: bool,
 ) -> Result<(), TpuLowerError> {
+    let exp_op = if base2 { "math.exp2" } else { "math.exp" };
     let (m, n) = (src_v.shape[0], src_v.shape[1]);
     let s_vty = format_mlir_vector(&[m, n], ScalarDType::F32);
     let m_vty = format_mlir_vector(&[m], ScalarDType::F32);
@@ -1440,7 +1442,7 @@ fn emit_tpu_chunk_decay(
                 let _ = writeln!(out, "{indent}{gj2} = vector.broadcast {g_f32} : {m_vty} to {s_vty}");
                 let _ = writeln!(out, "{indent}{diff} = arith.subf {gi2}, {gj2} : {s_vty}");
                 let _ = writeln!(out, "{indent}{sdiff} = arith.select {cmask}, {diff}, {z2d} : {mask_vty}, {s_vty}");
-                let _ = writeln!(out, "{indent}{dec} = math.exp {sdiff} : {s_vty}");
+                let _ = writeln!(out, "{indent}{dec} = {exp_op} {sdiff} : {s_vty}");
                 let _ = writeln!(out, "{indent}{prod} = arith.mulf {scaled}, {dec} : {s_vty}");
                 let _ = writeln!(out, "{indent}{out_v} = arith.select {cmask}, {prod}, {z2d} : {mask_vty}, {s_vty}");
                 out_v
@@ -1457,7 +1459,7 @@ fn emit_tpu_chunk_decay(
                 let eg1 = next_ssa("cd_eg1");
                 let eg2 = next_ssa("cd_eg2");
                 let out_v = next_ssa("cd_out");
-                let _ = writeln!(out, "{indent}{eg} = math.exp {g_f32} : {m_vty}");
+                let _ = writeln!(out, "{indent}{eg} = {exp_op} {g_f32} : {m_vty}");
                 let _ = writeln!(out, "{indent}{eg1} = vector.shape_cast {eg} : {m_vty} to {m1_vty}");
                 let _ = writeln!(out, "{indent}{eg2} = vector.broadcast {eg1} : {m1_vty} to {s_vty}");
                 let _ = writeln!(out, "{indent}{out_v} = arith.mulf {scaled}, {eg2} : {s_vty}");
@@ -1480,7 +1482,7 @@ fn emit_tpu_chunk_decay(
                 let _ = writeln!(out, "{indent}{glast_s} = vector.extract {g_f32}[{c_last}] : f32 from {m_vty}");
                 let _ = writeln!(out, "{indent}{glast_v} = vector.broadcast {glast_s} : f32 to {m_vty}");
                 let _ = writeln!(out, "{indent}{diff} = arith.subf {glast_v}, {g_f32} : {m_vty}");
-                let _ = writeln!(out, "{indent}{eg} = math.exp {diff} : {m_vty}");
+                let _ = writeln!(out, "{indent}{eg} = {exp_op} {diff} : {m_vty}");
                 let _ = writeln!(out, "{indent}{eg1} = vector.shape_cast {eg} : {m_vty} to {m1_vty}");
                 let _ = writeln!(out, "{indent}{eg2} = vector.broadcast {eg1} : {m1_vty} to {s_vty}");
                 let _ = writeln!(out, "{indent}{out_v} = arith.mulf {scaled}, {eg2} : {s_vty}");
@@ -1500,7 +1502,7 @@ fn emit_tpu_chunk_decay(
                 let eg2 = next_ssa("cd_eg2");
                 let out_v = next_ssa("cd_out");
                 let _ = writeln!(out, "{indent}{glast_s} = vector.extract {g_f32}[{c_last}] : f32 from {g_vty}");
-                let _ = writeln!(out, "{indent}{eg_s} = math.exp {glast_s} : f32");
+                let _ = writeln!(out, "{indent}{eg_s} = {exp_op} {glast_s} : f32");
                 let _ = writeln!(out, "{indent}{eg2} = vector.broadcast {eg_s} : f32 to {s_vty}");
                 let _ = writeln!(out, "{indent}{out_v} = arith.mulf {scaled}, {eg2} : {s_vty}");
                 out_v
@@ -2422,6 +2424,7 @@ pub fn lower_tiled_tpu_schedule(
                     g_view,
                     scale_bits,
                     mode,
+                    base2,
                 } = red_kind
                 {
                     let src_loc = resolve_view_ssa(&consumer_ring_slice, &view_ssa, *src);
@@ -2439,6 +2442,7 @@ pub fn lower_tiled_tpu_schedule(
                         &dst_loc,
                         scale_bits,
                         mode,
+                        base2,
                     )?;
                     consumer_ring_slice.remove(dst);
                     continue;

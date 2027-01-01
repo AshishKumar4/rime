@@ -7,7 +7,7 @@ use super::{
     RoleCtx, ScalarDType, ScheduleLowerError, ScheduleOp, Scope, TargetSm, TensorView,
     TileOpAttachment, TmemPlan, TmemSlice, ViewStorage, emit_cluster_barrier,
     emit_fence_mbarrier_init_cluster, emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence,
-    emit_role_local_tid, emit_tmem_sync_barrier, is_col_major_2d, supports_tmem_ops,
+    emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d, supports_tmem_ops,
 };
 use crate::codegen::cute::{
     MmaAtom, MmaAtomKind, SwizzleMode, Tcgen05A, Tcgen05Kind, Tcgen05LdShape, Tcgen05Operands,
@@ -105,10 +105,16 @@ impl Matrix {
     }
 
     /// Maps a tile-local byte offset in `reg` onto its final shared-memory address
-    /// (`%r_smem + base + packed_offset`, then XOR-swizzled on the full SMEM address so
+    /// (`%r_smem + base [+ dyn_reg] + packed_offset`, then XOR-swizzled on the full SMEM address so
     /// `base_offset = 0` descriptors match hardware swizzling at any 128B-aligned `%r_smem`
-    /// or `base`, including nonzero bases).
-    pub(super) fn pack_addr(self, body: &mut Vec<String>, reg: &str, base: u32) {
+    /// or `base`, including nonzero bases and dynamic `RingCycle` stage offsets).
+    pub(super) fn pack_addr_with_reg(
+        self,
+        body: &mut Vec<String>,
+        reg: &str,
+        base: u32,
+        dyn_reg: Option<&str>,
+    ) {
         if self.row_bytes != self.atom_bytes {
             if self.row_bytes.is_power_of_two() {
                 let rsh = self.row_bytes.trailing_zeros();
@@ -127,6 +133,9 @@ impl Matrix {
         if base != 0 {
             body.push(format!("add.u32 {reg}, {reg}, {base};"));
         }
+        if let Some(dr) = dyn_reg {
+            body.push(format!("add.u32 {reg}, {reg}, {dr};"));
+        }
         body.push(format!("add.u32 {reg}, {reg}, %r_smem;"));
         let xor_mask = self.swizzle.tma_xor_mask();
         if xor_mask != 0 {
@@ -143,16 +152,20 @@ pub(super) fn emit_pair(
     body: &mut Vec<String>,
     storage: ViewStorage,
     base: u32,
+    dyn_reg: Option<&str>,
     packed: bool,
     row_bytes: u32,
     dst: &str,
 ) {
     body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
     if let Some(matrix) = storage.matrix() {
-        matrix.pack_addr(body, "%r_saddr", base);
+        matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
     } else {
         if base != 0 {
             body.push(format!("add.u32 %r_saddr, %r_saddr, {base};"));
+        }
+        if let Some(dr) = dyn_reg {
+            body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
     }
@@ -163,7 +176,7 @@ pub(super) fn emit_pair(
         match storage.matrix() {
             Some(matrix) if matrix.swizzle != SwizzleMode::None => {
                 body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
-                matrix.pack_addr(body, "%r_saddr", base);
+                matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
             }
             Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
             None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
@@ -184,12 +197,22 @@ impl ViewStorage {
     /// An unmapped AsyncCopy is a physical byte interval, even when its two
     /// views have different major orders. A split fill's offset lies inside
     /// that interval, before panel/swizzle packing, while the slot base lies outside.
-    pub(super) fn copy_address(self, body: &mut Vec<String>, base: u32, offset: u32, index: &str) {
+    pub(super) fn copy_address(
+        self,
+        body: &mut Vec<String>,
+        base: u32,
+        offset: u32,
+        index: &str,
+        dyn_reg: Option<&str>,
+    ) {
         if let Some(matrix) = self.matrix() {
             body.push(format!("add.u32 %r_saddr, {index}, {offset};"));
-            matrix.pack_addr(body, "%r_saddr", base);
+            matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
         } else {
             body.push(format!("add.u32 %r_saddr, %r_smem, {};", base + offset));
+            if let Some(dr) = dyn_reg {
+                body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
+            }
             body.push(format!("add.u32 %r_saddr, %r_saddr, {index};"));
         }
     }
@@ -222,6 +245,8 @@ pub(super) struct Products {
     pub(super) uses_tcgen: bool,
     pub(super) uses_cta_group_2: bool,
     pub(super) uses_ts_tmem: bool,
+    /// Thread ID (`span.start`) of the consumer role issuing `tcgen05` products (`0` for uniform).
+    pub(super) tcgen_issuer_tid: u32,
     pub(super) max_tmem_drain_regs: u32,
     /// Dedicated SMEM staging buffer size (bytes) required for `DrainMode::ReleaseBeforeStore`
     /// on wide TMEM slices (`n_cols > 128`) so TMEM is always released before destination stores.
@@ -243,7 +268,7 @@ pub(super) struct Product {
     k: u32,
     pub(super) n: u32,
     a_smem: Option<Matrix>,
-    a_tmem_src: Option<u32>,
+    pub(super) a_tmem_src: Option<u32>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
     /// Enclosing loop depth when hardware TMEM/WGMMA holds the running accumulator natively.
@@ -257,7 +282,7 @@ pub(super) struct Product {
 }
 
 /// Typed direct-operand read/write check for a [`ScheduleOp`].
-fn op_touches_view(op: &ScheduleOp, vid: BufferId) -> (bool, bool) {
+pub(super) fn op_touches_view(op: &ScheduleOp, vid: BufferId) -> (bool, bool) {
     match op {
         ScheduleOp::AsyncCopy { src, dst, .. } => (*src == vid, *dst == vid),
         ScheduleOp::GenericStore { dst, .. } => (false, *dst == vid),
@@ -342,6 +367,33 @@ fn release_before_store_chunks(mut rem: u32) -> Vec<(u32, u32)> {
         }
     }
     chunks
+}
+
+fn record_tmem_drain_budget(
+    op_idx: usize,
+    n_cols: u32,
+    is_rbs: bool,
+    fragmented: bool,
+    max_tmem_drain_regs: &mut u32,
+    rbs_smem_stage_bytes: &mut BTreeMap<usize, u32>,
+) {
+    if is_rbs && n_cols > 128 {
+        let stage_bytes = n_cols.saturating_mul(128).saturating_mul(4);
+        rbs_smem_stage_bytes.insert(op_idx, stage_bytes);
+        let need = if !fragmented {
+            tmem_drain_chunk(n_cols, 64).max(if n_cols.is_multiple_of(4) { 4 } else { 1 })
+        } else if n_cols.is_multiple_of(4) {
+            4
+        } else {
+            1
+        };
+        *max_tmem_drain_regs = (*max_tmem_drain_regs).max(need);
+    } else if is_rbs {
+        *max_tmem_drain_regs = (*max_tmem_drain_regs).max(n_cols);
+    } else if !fragmented {
+        let need = tmem_drain_chunk(n_cols, 32);
+        *max_tmem_drain_regs = (*max_tmem_drain_regs).max(need);
+    }
 }
 
 impl Products {
@@ -449,7 +501,8 @@ impl Products {
                     .unwrap();
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
             } else if supports_tmem_ops(target)
-                && !ctx.is_partial()
+                && (!ctx.is_partial() || (cta_group == 1 && ctx.span.start.is_multiple_of(128)))
+                && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
                 && ctx.span.threads == 128
                 && (m == 128 || (cta_group == 2 && m == 64))
                 && cta_group == schedule.cta_group
@@ -493,6 +546,7 @@ impl Products {
                     continue;
                 }
                 result.uses_tcgen = true;
+                result.tcgen_issuer_tid = role_of(role).span.start;
                 if paired {
                     result.uses_cta_group_2 = true;
                 }
@@ -627,28 +681,51 @@ impl Products {
                     attachments.get(&op_idx),
                     Some(TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))
                 );
-                if is_rbs && n_cols > 128 {
-                    let stage_bytes = n_cols.saturating_mul(128).saturating_mul(4);
-                    result.rbs_smem_stage_bytes.insert(op_idx, stage_bytes);
-                    let need = if slice.gaps.is_empty() {
-                        tmem_drain_chunk(n_cols, 64).max(if n_cols.is_multiple_of(4) { 4 } else { 1 })
-                    } else if n_cols.is_multiple_of(4) {
-                        4
-                    } else {
-                        1
-                    };
-                    result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(need);
-                } else if is_rbs {
-                    result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(n_cols);
-                } else if slice.gaps.is_empty() {
-                    let need = tmem_drain_chunk(n_cols, 32);
-                    result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(need);
-                }
+                record_tmem_drain_budget(
+                    op_idx,
+                    n_cols,
+                    is_rbs,
+                    !slice.gaps.is_empty(),
+                    &mut result.max_tmem_drain_regs,
+                    &mut result.rbs_smem_stage_bytes,
+                );
             }
         }
 
         result.detect_fused_k_loops(schedule, attachments, &role_of, views);
         result
+    }
+
+    /// Whether `op_idx` is a fused Blackwell `tcgen05` K-loop's direct GMEM drain copy.
+    pub(super) fn is_fused_tcgen_direct_copy(&self, op_idx: usize) -> bool {
+        self.fused_loops.iter().any(|fl| {
+            fl.direct_copy_op == Some(op_idx)
+                && self
+                    .by_op
+                    .get(&fl.product_op)
+                    .is_some_and(|p| matches!(p.atom.kind, MmaAtomKind::Tcgen05 { .. }))
+        })
+    }
+
+    /// Returns the planned swizzle mode for an SMEM view consumed by any native tensor product.
+    pub(super) fn matrix_swizzle_for_view(
+        &self,
+        schedule: &KernelSchedule,
+        vid: BufferId,
+    ) -> Option<SwizzleMode> {
+        for (&op_idx, prod) in &self.by_op {
+            if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
+                if rhs == vid {
+                    return Some(prod.b.swizzle);
+                }
+                if lhs == vid
+                    && let Some(am) = prod.a_smem
+                {
+                    return Some(am.swizzle);
+                }
+            }
+        }
+        None
     }
 
     /// Assigns the exact planned `Matrix` onto each SMEM `ViewStorage` directly by buffer ID.
@@ -897,6 +974,23 @@ impl Products {
             self.skipped_ops.insert(fl.scan_op);
             if let Some(c_idx) = fl.direct_copy_op {
                 self.skipped_ops.insert(c_idx);
+                if let Some(prod) = self.by_op.get(&fl.product_op)
+                    && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
+                {
+                    let drain_w = if prod.cta_group == 2 && prod.m == 64 { prod.n / 2 } else { prod.n };
+                    let is_rbs = matches!(
+                        attachments.get(&c_idx),
+                        Some(TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))
+                    );
+                    record_tmem_drain_budget(
+                        c_idx,
+                        drain_w,
+                        is_rbs,
+                        false,
+                        &mut self.max_tmem_drain_regs,
+                        &mut self.rbs_smem_stage_bytes,
+                    );
+                }
             }
         }
         self.fused_loops = planned_loops;
@@ -956,7 +1050,8 @@ impl Products {
         }
         body.push(format!("add.u32 %r_tcbar, %r_smem, {cell};"));
         body.push("mov.u32 %r_tcpar, 0;".into());
-        body.push("setp.eq.u32 %p_tcwait, %r_tid, 0;".into());
+        body.push("setp.eq.u32 %p_r0, %r_tid, 0;".into());
+        body.push(format!("setp.eq.u32 %p_tcwait, %r_tid, {};", self.tcgen_issuer_tid));
         if self.uses_cta_group_2 {
             body.push("mov.u32 %r_crank, %cluster_ctarank;".into());
             body.push("and.b32 %r_cpeer, %r_crank, 1;".into());
@@ -966,15 +1061,32 @@ impl Products {
             body.push("shl.b32 %r_cmask, %r_cmask, %r_clrank;".into());
             body.push("cvt.u16.u32 %rh_mcast, %r_cmask;".into());
             body.push("and.pred %p_mma, %p_tcwait, %p_leader;".into());
-            emit_mbar_init(body, "%r_tcbar", "1", Some("%p_tcwait"));
+            emit_mbar_init(body, "%r_tcbar", "1", Some("%p_r0"));
             emit_fence_mbarrier_init_cluster(body);
             emit_cluster_barrier(body);
         } else {
             body.push("mov.pred %p_mma, %p_tcwait;".into());
-            emit_mbar_init(body, "%r_tcbar", "1", Some("%p_mma"));
+            emit_mbar_init(body, "%r_tcbar", "1", Some("%p_r0"));
             emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("publish completion barrier");
         }
     }
+}
+
+/// Role-scoped TMEM synchronization barrier: uses named `emit_role_sync` inside a warp-specialized
+/// partial 1-CTA role (avoiding CTA-wide `bar.sync 0` deadlock with producer warps), else whole CTA/cluster.
+pub(super) fn emit_tmem_role_sync(
+    body: &mut Vec<String>,
+    cta_group: u8,
+    ctx: RoleCtx,
+) -> Result<(), ScheduleLowerError> {
+    if ctx.is_partial() && cta_group == 1 {
+        body.push("tcgen05.fence::before_thread_sync;".into());
+        emit_role_sync(body, ctx)?;
+        body.push("tcgen05.fence::after_thread_sync;".into());
+    } else {
+        emit_tmem_sync_barrier(body, cta_group);
+    }
+    Ok(())
 }
 
 /// Callback emitting one 16-byte vectorized `st.{global,shared}.v4.f32` store for 4 FP32 columns.
@@ -993,6 +1105,7 @@ pub(super) fn emit_tmem_drain_vec(
     body: &mut Vec<String>,
     tag: &str,
     cta_group: u8,
+    ctx: RoleCtx,
     col_base: u32,
     n_cols: u32,
     tmem_col_offset: u32,
@@ -1004,6 +1117,7 @@ pub(super) fn emit_tmem_drain_vec(
     store_quad: Option<StoreQuadFn<'_>>,
 ) -> Result<(), ScheduleLowerError> {
     let is_fragmented = slice.is_some_and(|s| !s.gaps.is_empty());
+    emit_role_local_tid(body, ctx.span, "%r_i");
 
     if release_before_store && n_cols > 128 {
         let stage_off = rbs_smem_off.ok_or_else(|| {
@@ -1015,7 +1129,7 @@ pub(super) fn emit_tmem_drain_vec(
         if let Some(s) = slice
             && !s.gaps.is_empty()
         {
-            s.emit_base(body);
+            s.emit_base(body, ctx.span);
             body.push("mov.u32 %r_col, 0;".into());
             body.push(format!("L_TDR1_{tag}:"));
             body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
@@ -1023,7 +1137,7 @@ pub(super) fn emit_tmem_drain_vec(
             s.emit_address(body);
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &["%f_acc"], "%r_idx");
             emit_tcgen05_wait_ld(body);
-            body.push(format!("mad.lo.u32 %r_saddr, %r_tid, {n_cols}, %r_col;"));
+            body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_col;"));
             body.push("shl.b32 %r_saddr, %r_saddr, 2;".into());
             if stage_off != 0 {
                 body.push(format!("add.u32 %r_saddr, %r_saddr, {stage_off};"));
@@ -1035,7 +1149,7 @@ pub(super) fn emit_tmem_drain_vec(
             body.push(format!("L_TDR1E_{tag}:"));
         } else {
             let tmem_start = slice.map_or(0, |s| s.start);
-            body.push("shr.u32 %r_row, %r_tid, 5;".into());
+            body.push("shr.u32 %r_row, %r_i, 5;".into());
             body.push("shl.b32 %r_off, %r_row, 21;".into());
             body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
             if tmem_start != 0 {
@@ -1054,10 +1168,10 @@ pub(super) fn emit_tmem_drain_vec(
             let mut j = 0u32;
             while j < chunk {
                 if j == 0 {
-                    body.push(format!("mad.lo.u32 %r_saddr, %r_tid, {n_cols}, %r_tcidx;"));
+                    body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_tcidx;"));
                 } else {
                     body.push(format!("add.u32 %r_col, %r_tcidx, {j};"));
-                    body.push(format!("mad.lo.u32 %r_saddr, %r_tid, {n_cols}, %r_col;"));
+                    body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_col;"));
                 }
                 body.push("shl.b32 %r_saddr, %r_saddr, 2;".into());
                 if stage_off != 0 {
@@ -1083,12 +1197,12 @@ pub(super) fn emit_tmem_drain_vec(
             body.push(format!("@%p_done bra L_TDR1_{tag};"));
         }
         // Phase 2: Release TMEM strictly BEFORE any destination store.
-        emit_tmem_sync_barrier(body, cta_group);
+        emit_tmem_role_sync(body, cta_group, ctx)?;
         // Phase 3: Drain staged SMEM into destination.
-        body.push("mov.u32 %r_row, %r_tid;".into());
+        body.push("mov.u32 %r_row, %r_i;".into());
         body.push("mov.u32 %r_tcidx, 0;".into());
         body.push(format!("L_TDR2_{tag}:"));
-        body.push(format!("mad.lo.u32 %r_saddr, %r_tid, {n_cols}, %r_tcidx;"));
+        body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_tcidx;"));
         body.push("shl.b32 %r_saddr, %r_saddr, 2;".into());
         if stage_off != 0 {
             body.push(format!("add.u32 %r_saddr, %r_saddr, {stage_off};"));
@@ -1120,11 +1234,19 @@ pub(super) fn emit_tmem_drain_vec(
         return Ok(());
     }
 
+    let emit_col_reg = |body: &mut Vec<String>, c: u32| {
+        if let Some(delta) = layout_b_half1_delta {
+            body.push("shr.u32 %r_tmp, %r_i, 6;".into());
+            body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, {};", col_base + c));
+        } else {
+            body.push(format!("mov.u32 %r_col, {};", col_base + c));
+        }
+    };
     let emit_drain_tld_regs = |body: &mut Vec<String>| -> Result<(), ScheduleLowerError> {
         let mut c = 0u32;
         if let Some(quad_fn) = store_quad {
             while c + 4 <= n_cols {
-                body.push(format!("mov.u32 %r_col, {};", col_base + c));
+                emit_col_reg(body, c);
                 let r0 = format!("%f_tld{c}");
                 let r1 = format!("%f_tld{}", c + 1);
                 let r2 = format!("%f_tld{}", c + 2);
@@ -1134,7 +1256,7 @@ pub(super) fn emit_tmem_drain_vec(
             }
         }
         while c < n_cols {
-            body.push(format!("mov.u32 %r_col, {};", col_base + c));
+            emit_col_reg(body, c);
             let reg = if n_cols == 1 { "%f_acc".to_owned() } else { format!("%f_tld{c}") };
             store_scalar(body, &reg, 0)?;
             c += 1;
@@ -1144,7 +1266,7 @@ pub(super) fn emit_tmem_drain_vec(
 
     if is_fragmented {
         let s = slice.expect("fragmented slice");
-        s.emit_base(body);
+        s.emit_base(body, ctx.span);
         if release_before_store {
             // Load ALL fragmented columns into registers FIRST, release TMEM, THEN store.
             for c in 0..n_cols {
@@ -1154,8 +1276,8 @@ pub(super) fn emit_tmem_drain_vec(
                 emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &[reg.as_str()], "%r_idx");
             }
             emit_tcgen05_wait_ld(body);
-            emit_tmem_sync_barrier(body, cta_group);
-            body.push("mov.u32 %r_row, %r_tid;".into());
+            emit_tmem_role_sync(body, cta_group, ctx)?;
+            body.push("mov.u32 %r_row, %r_i;".into());
             return emit_drain_tld_regs(body);
         }
         body.push("mov.u32 %r_col, 0;".into());
@@ -1173,16 +1295,16 @@ pub(super) fn emit_tmem_drain_vec(
     }
 
     let tmem_start = slice.map_or(tmem_col_offset, |s| s.start + tmem_col_offset);
-    body.push("shr.u32 %r_row, %r_tid, 5;".into());
+    body.push("shr.u32 %r_row, %r_i, 5;".into());
     body.push("shl.b32 %r_off, %r_row, 21;".into());
     body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
     if tmem_start != 0 {
         body.push(format!("add.u32 %r_off, %r_off, {tmem_start};"));
     }
     if layout_b_half1_delta.is_some() {
-        body.push("and.b32 %r_row, %r_tid, 63;".into());
+        body.push("and.b32 %r_row, %r_i, 63;".into());
     } else {
-        body.push("mov.u32 %r_row, %r_tid;".into());
+        body.push("mov.u32 %r_row, %r_i;".into());
     }
 
     if release_before_store && n_cols <= 128 {
@@ -1200,7 +1322,7 @@ pub(super) fn emit_tmem_drain_vec(
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &refs, "%r_idx");
         }
         emit_tcgen05_wait_ld(body);
-        emit_tmem_sync_barrier(body, cta_group);
+        emit_tmem_role_sync(body, cta_group, ctx)?;
         return emit_drain_tld_regs(body);
     }
 
@@ -1214,7 +1336,7 @@ pub(super) fn emit_tmem_drain_vec(
         emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &["%f_acc"], "%r_idx");
         emit_tcgen05_wait_ld(body);
         if let Some(delta) = layout_b_half1_delta {
-            body.push("shr.u32 %r_tmp, %r_tid, 6;".into());
+            body.push("shr.u32 %r_tmp, %r_i, 6;".into());
             body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
             if col_base != 0 {
                 body.push(format!("add.u32 %r_col, %r_col, {col_base};"));
@@ -1246,7 +1368,7 @@ pub(super) fn emit_tmem_drain_vec(
         let mut j = 0u32;
         let emit_col = |body: &mut Vec<String>, off: u32| {
             if let Some(delta) = layout_b_half1_delta {
-                body.push("shr.u32 %r_tmp, %r_tid, 6;".into());
+                body.push("shr.u32 %r_tmp, %r_i, 6;".into());
                 if single_iter {
                     body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, {off};"));
                 } else {
@@ -1286,18 +1408,56 @@ pub(super) fn emit_tmem_drain_vec(
         }
     }
     if release_before_store {
-        emit_tmem_sync_barrier(body, cta_group);
+        emit_tmem_role_sync(body, cta_group, ctx)?;
     }
     Ok(())
 }
 
-/// Flushes a deferred Blackwell `tcgen05` completion wait (`mbarrier.try_wait` + proxy fence +
-/// parity flip + `tcgen05.fence::before_thread_sync` + `bar.sync 0`).
-pub(super) fn emit_tcgen_wait_flush(
+/// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
+/// `empty_barrier`), plus a peer-cluster arrival onto `issuer`'s `empty_barrier` when the ring
+/// carries multicast TMA loads (`mcast_issuer == Some(issuer)`), so pipelined K-loops release
+/// SMEM stages across all cluster recipients without stalling on `mbarrier.try_wait`.
+pub(super) fn emit_tcgen_empty_commit(
     body: &mut Vec<String>,
     cta_group: u8,
     tag: &str,
+    mcast_issuer: Option<u32>,
+) {
+    let done = format!("L_TCEMPTY_{tag}");
+    body.push(format!("@!%p_mma bra {done};"));
+    if let Some(issuer) = mcast_issuer {
+        // Single multicast `tcgen05.commit` with `(1 << rank) | (1 << issuer)` credits both this
+        // CTA's local `empty_barrier` and the multicast issuer's `empty_barrier` in one instruction
+        // (on `rank == issuer`, the mask reduces to `1 << issuer`, crediting once).
+        let issuer_bit = 1u32 << issuer;
+        body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+        body.push("shl.b32 %r_tmp, 1, %r_tmp;".into());
+        body.push(format!("or.b32 %r_tmp, %r_tmp, {issuer_bit};"));
+        body.push("cvt.u16.u32 %rh_tmamc, %r_tmp;".into());
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", Some("%rh_tmamc"));
+    } else {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    }
+    body.push(format!("{done}:"));
+}
+
+/// Flushes a deferred Blackwell `tcgen05` completion wait (optionally emitting one `tcgen05.commit`
+/// onto `%r_tcbar` first, then `mbarrier.try_wait` + proxy fence + parity flip + TMEM barrier).
+pub(super) fn emit_tcgen_wait_flush(
+    body: &mut Vec<String>,
+    cta_group: u8,
+    ctx: RoleCtx,
+    tag: &str,
+    commit_first: bool,
 ) -> Result<(), ScheduleLowerError> {
+    if commit_first {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        let com_done = format!("L_MMA_COM_{tag}");
+        body.push(format!("@!%p_mma bra {com_done};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_tcbar", mcast);
+        body.push(format!("{com_done}:"));
+    }
     body.push(format!("@!%p_tcwait bra L_MMA_WAIT_{tag};"));
     let wait_scope = if cta_group == 2 { Scope::Cluster } else { Scope::Cta };
     emit_mbar_try_wait_spin(
@@ -1312,7 +1472,7 @@ pub(super) fn emit_tcgen_wait_flush(
     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).map_err(ScheduleLowerError::Emit)?;
     body.push("xor.b32 %r_tcpar, %r_tcpar, 1;".into());
     body.push(format!("L_MMA_WAIT_{tag}:"));
-    emit_tmem_sync_barrier(body, cta_group);
+    emit_tmem_role_sync(body, cta_group, ctx)?;
     Ok(())
 }
 
@@ -1348,11 +1508,14 @@ impl Product {
     }
 
     /// Emits post-loop drain for a fused in-place K-loop (`FusedKLoop`) once after `LoopEnd`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit_fused_drain(
         &self,
         body: &mut Vec<String>,
         op_idx: usize,
         ctx: RoleCtx,
+        release_before_store: bool,
+        rbs_smem_off: Option<u32>,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
     ) -> Result<(), ScheduleLowerError> {
@@ -1363,17 +1526,20 @@ impl Product {
                 body,
                 &format!("FUSED_{op_idx}"),
                 self.cta_group,
+                ctx,
                 0,
                 drain_w,
                 0,
                 layout_b_delta,
                 None,
-                false,
-                None,
+                release_before_store,
+                rbs_smem_off,
                 |b, reg, _| store(b, reg, None),
                 store_quad,
             )?;
-            emit_tmem_sync_barrier(body, self.cta_group);
+            if !release_before_store {
+                emit_tmem_role_sync(body, self.cta_group, ctx)?;
+            }
             Ok(())
         } else {
             let n = self.atom.n;
@@ -1410,6 +1576,7 @@ impl Product {
         op_idx: usize,
         ctx: RoleCtx,
         (a_base, b_base): (u32, u32),
+        (smem_base_reg, a_extra_reg): (&str, Option<&str>),
         (am, bm): (bool, bool),
         in_fused_loop: bool,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
@@ -1435,7 +1602,7 @@ impl Product {
                 if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
                 } else {
-                    body.push("setp.ne.u32 %p_acc, %r_tid, 0;".into());
+                    body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
                 }
                 if let Some(a_tmem_start) = self.a_tmem_src {
                     // TS-form: A resides in TMEM (`8` columns per 16-element BF16/F16 K-step).
@@ -1444,9 +1611,9 @@ impl Product {
                         .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
                         .collect();
                     let k_cols_step = self.atom.k / 2;
-                    emit_smem_desc_u32_step(body, "%r_smem", None, (0, b_desc), &b_offs, |body, i, _, b| {
+                    emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
                         if i == 1 {
-                            body.push("setp.eq.u32 %p_acc, %r_tid, 0;".into());
+                            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
                         }
                         let a_col = a_tmem_start + i * k_cols_step;
                         body.push(format!("add.u32 %r_tca, %r_tmem, {a_col};"));
@@ -1472,9 +1639,9 @@ impl Product {
                         .step_by(self.atom.k as usize)
                         .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
                         .collect();
-                    emit_smem_desc_u32_step(body, "%r_smem", None, (a_desc, b_desc), &offs, |body, i, a, b| {
+                    emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
-                            body.push("setp.eq.u32 %p_acc, %r_tid, 0;".into());
+                            body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
                         }
                         emit_tcgen05_mma(
                             body,
@@ -1496,13 +1663,15 @@ impl Product {
             };
 
             if defer_here {
-                // Single count-1 mbarrier commit covering ALL N atoms of a deferred TMEM product.
+                // Deferred TMEM product: defer `tcgen05.commit` until either an async ring
+                // `empty_barrier` release or the single final `%r_tcbar` flush, eliminating
+                // intra-loop MMA-on-MMA stalls while still covering all N atoms with one commit.
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
                 if self.cta_group == 2 {
                     emit_cluster_barrier(body);
                 }
                 if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
-                    emit_tmem_sync_barrier(body, self.cta_group);
+                    emit_tmem_role_sync(body, self.cta_group, ctx)?;
                 } else {
                     body.push("tcgen05.fence::after_thread_sync;".into());
                 }
@@ -1511,7 +1680,6 @@ impl Product {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
                     emit_tcgen_col_issue(body, column);
                 }
-                emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                 body.push(format!("{issue_done_lbl}:"));
             } else {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
@@ -1521,7 +1689,7 @@ impl Product {
                         emit_cluster_barrier(body);
                     }
                     if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
-                        emit_tmem_sync_barrier(body, self.cta_group);
+                        emit_tmem_role_sync(body, self.cta_group, ctx)?;
                     } else {
                         body.push("tcgen05.fence::after_thread_sync;".into());
                     }
@@ -1530,7 +1698,7 @@ impl Product {
                     emit_tcgen_col_issue(body, column);
                     emit_tcgen05_commit(body, self.cta_group, None, "%r_tcbar", mcast);
                     body.push(format!("{issue_done_lbl}:"));
-                    emit_tcgen_wait_flush(body, self.cta_group, &tag)?;
+                    emit_tcgen_wait_flush(body, self.cta_group, ctx, &tag, false)?;
                     if self.tmem_dst.is_none() && !in_fused_loop {
                         let half_w = self.atom.n / 2;
                         let emit_sub_drain =
@@ -1539,6 +1707,7 @@ impl Product {
                                     body,
                                     sub_tag,
                                     self.cta_group,
+                                    ctx,
                                     c_base,
                                     w,
                                     tmem_off,
@@ -1551,19 +1720,14 @@ impl Product {
                                 )
                             };
                         if self.cta_group == 2 && self.m == 64 {
-                            // Layout B (`cta_group::2, M=128`): lanes 0..63 hold CTA-0 half
-                            // `column/2 + [0..half_w)`, lanes 64..127 hold CTA-1 half `n/2 + column/2 + [0..half_w)`.
                             emit_sub_drain(body, &tag, column / 2, half_w, 0, Some(self.n / 2))?;
                         } else if self.cta_group == 2 && self.atom.n < self.n {
-                            // Multi-atom split-B (`N > 256` with contiguous halves `[0..N/2)` and `[N/2..N)`):
-                            // TMEM `0..half_w` maps to `column/2 + [0..half_w)`, TMEM `half_w..atom.n`
-                            // maps to `n/2 + column/2 + [0..half_w)`.
                             emit_sub_drain(body, &format!("{tag}_h0"), column / 2, half_w, 0, None)?;
                             emit_sub_drain(body, &format!("{tag}_h1"), self.n / 2 + column / 2, half_w, half_w, None)?;
                         } else {
                             emit_sub_drain(body, &tag, column, self.atom.n, 0, None)?;
                         }
-                        emit_tmem_sync_barrier(body, self.cta_group);
+                        emit_tmem_role_sync(body, self.cta_group, ctx)?;
                     }
                 }
             }
@@ -1593,7 +1757,7 @@ impl Product {
                     body.push(format!("@%p_done bra L_WG_DONE_{tag}_{tile};"));
                 }
                 emit_wgmma_fence(body);
-                emit_smem_desc_u32_step(body, "%r_smem", None, (a_desc, b_desc), &offs, |body, i, a, b| {
+                emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                     let scale_d = i != 0 || self.wgmma_in_place_accum;
                     emit_wgmma_atom(
                         body,
