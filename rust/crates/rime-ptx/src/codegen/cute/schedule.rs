@@ -1609,46 +1609,20 @@ pub fn lower_tiled_schedule(
         }
     }
 
-    // Detect `DrainMode::SymmetricMirror { self_operand, .. }`: when `self_operand` is true, the
-    // second GMEM input view fed into the symmetric product aliases operand 0 (single `p_arg_0` /
-    // `tma_arg_0` ABI entry, matching `rime.syrk`), and lower-triangle CTAs (`bx < by`) exit early.
+    // Detect `DrainMode::SymmetricMirror` (lower-triangle CTAs `bx < by` exit early) and resolve
+    // explicit `prog.shared_backing` aliases (`alias_view -> canonical_backing_view`) in two passes
+    // so SYRK self-operands and Hopper 2-WG ping-pong halves share one ABI param / TMA descriptor.
     let sym_mirror_mode = prog.op_attachments.values().find_map(|att| match *att {
         TileOpAttachment::Drain(DrainMode::SymmetricMirror { acc_in, self_operand }) => {
             Some((acc_in, self_operand))
         }
         _ => None,
     });
-    let mut self_operand_alias: Option<(BufferId, BufferId)> = None;
-    if let Some((_, true)) = sym_mirror_mode {
-        let mut copy_src_of: BTreeMap<BufferId, BufferId> = BTreeMap::new();
-        for op in &schedule.ops {
-            if let ScheduleOp::AsyncCopy { src, dst, .. } = *op
-                && view_by_id[&src].space == MemorySpace::Gmem
-            {
-                copy_src_of.insert(dst, src);
-            }
-        }
-        for op in &schedule.ops {
-            if let ScheduleOp::Product { lhs, rhs, .. } = *op
-                && let (Some(&ga), Some(&gb)) = (copy_src_of.get(&lhs), copy_src_of.get(&rhs))
-                && ga != gb
-                && view_by_id[&ga].dtype == view_by_id[&gb].dtype
-                && tiled_report.global_shapes.get(&ga) == tiled_report.global_shapes.get(&gb)
-            {
-                self_operand_alias = Some((ga, gb));
-                break;
-            }
-        }
-    }
 
     for view in &schedule.views {
         match view.space {
             MemorySpace::Gmem => {
-                if let Some((ga, gb)) = self_operand_alias
-                    && view.id == gb
-                    && let Some(&st_a) = view_storage.get(&ga)
-                {
-                    view_storage.insert(gb, st_a);
+                if prog.shared_backing.contains_key(&view.id) {
                     continue;
                 }
                 if view.rank() == 0 || view.rank() > 5 {
@@ -1781,6 +1755,31 @@ pub fn lower_tiled_schedule(
                 ));
             }
         }
+    }
+    for (&alias_id, &backing_id) in &prog.shared_backing {
+        let Some(&st) = view_storage.get(&backing_id) else {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "shared_backing view {alias_id} references unallocated backing view {backing_id}"
+            )));
+        };
+        if let Some(avp) = tma_plan.views.get(&alias_id) {
+            let Some(bvp) = tma_plan.views.get(&backing_id) else {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "shared_backing TMA view {alias_id} requires TMA backing view {backing_id}"
+                )));
+            };
+            if avp.rank != bvp.rank
+                || avp.data_type != bvp.data_type
+                || avp.box_outer != bvp.box_outer
+                || avp.box_inner != bvp.box_inner
+                || avp.swizzle != bvp.swizzle
+            {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "shared_backing TMA view {alias_id} box/swizzle differs from backing view {backing_id}"
+                )));
+            }
+        }
+        view_storage.insert(alias_id, st);
     }
 
     let mut allowed_aliases = Vec::with_capacity(ret_alias_pairs.len());
@@ -2052,7 +2051,7 @@ pub fn lower_tiled_schedule(
         body.push("@%p_done bra L_SYRK_EARLY_EXIT;".into());
     }
     for view in &schedule.views {
-        if self_operand_alias.is_some_and(|(_, gb)| view.id == gb) {
+        if prog.shared_backing.contains_key(&view.id) {
             continue;
         }
         match view_storage.get(&view.id).copied() {
@@ -2331,6 +2330,11 @@ pub fn lower_tiled_schedule(
         products.fused_loops.iter().map(|&fl| (fl.product_op, fl)).collect();
     let fused_by_end: BTreeMap<usize, product::FusedKLoop> =
         products.fused_loops.iter().map(|&fl| (fl.loop_end_op, fl)).collect();
+    let fused_by_direct_copy: BTreeMap<usize, product::FusedKLoop> = products
+        .fused_loops
+        .iter()
+        .filter_map(|&fl| fl.direct_copy_op.map(|c| (c, fl)))
+        .collect();
 
     struct PendingTcgen {
         cta_group: u8,
@@ -2972,6 +2976,67 @@ pub fn lower_tiled_schedule(
                 }
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, multicast_mask, .. } => {
+                if let Some(&fl) = fused_by_direct_copy.get(&op_idx)
+                    && let Some(prod) = products.by_op.get(&fl.product_op)
+                {
+                    let dst_id = fl.drain_dst_view;
+                    let dst_v = view_by_id[&dst_id];
+                    let dst_st = view_storage[&dst_id];
+                    let dst_mapped = tile_map_by_id.contains_key(&dst_id);
+                    let drain_mode = match prog.op_attachments.get(&op_idx) {
+                        Some(TileOpAttachment::Drain(m)) => *m,
+                        _ => DrainMode::Store,
+                    };
+                    let n = prod.n;
+                    let m = prod.m;
+                    let v4_ok = can_v4_f32_store(
+                        dst_v,
+                        dst_st,
+                        drain_mode,
+                        tile_map_by_id.get(&dst_id).copied(),
+                        n,
+                    );
+                    if v4_ok && let ViewStorage::Gmem { is_output, slot_idx, .. } = dst_st {
+                        let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
+                        let cur = &mut starts[usize::from(slot_idx)];
+                        *cur = (*cur).max(16);
+                    }
+                    emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
+                    let emit_fused_store = |b: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                        emit_product_elem_store(
+                            b, dst_v, dst_st, dst_mapped, drain_mode, &tiled_ctx, m, n, value, linear, None,
+                        )
+                    };
+                    let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
+                        emit_store_quad_f32(
+                            b,
+                            QuadStoreDst {
+                                view: dst_v,
+                                storage: dst_st,
+                                ring_override: None,
+                                mapped: dst_mapped,
+                                row_reg: "%r_row",
+                                n_cols: n,
+                            },
+                            &tiled_ctx,
+                            regs,
+                        )
+                    };
+                    let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
+                    let _ = prod.emit_fused_drain(
+                        &mut body,
+                        fl.product_op,
+                        role_ctx,
+                        is_rbs,
+                        rbs_shared_stage_off,
+                        emit_fused_store,
+                        v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                    )?;
+                    if guarded {
+                        body.push(format!("{skip}:"));
+                    }
+                    continue;
+                }
                 if let Some(TileOpAttachment::TmaTransfer { ring_cycle_depth, drain }) =
                     prog.op_attachments.get(&op_idx)
                 {
@@ -3869,6 +3934,17 @@ pub fn lower_tiled_schedule(
                             ("%r_rstage", Some("%r_rb_diff"))
                         }
                     };
+                    let final_iter_drain = (!in_fused_loop && product.wgmma_in_place_accum)
+                        .then(|| {
+                            product.native_accum_depth.and_then(|d| {
+                                active_loop_trips
+                                    .get(d)
+                                    .copied()
+                                    .filter(|&trips| trips > 1)
+                                    .map(|trips| (d, trips))
+                            })
+                        })
+                        .flatten();
                     product.emit(
                         &mut body,
                         op_idx,
@@ -3877,6 +3953,7 @@ pub fn lower_tiled_schedule(
                         (smem_base_reg, a_extra_reg),
                         (lhs_col ^ transpose_lhs, !(rhs_col ^ transpose_rhs)),
                         in_fused_loop,
+                        final_iter_drain,
                         emit_prod_store,
                         v4_ok.then_some(&acc_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                     )?;
@@ -5667,67 +5744,63 @@ pub fn lower_tiled_schedule(
                         if pending_wgmma_wait.take().is_some() {
                             product::emit_wgmma_wait_flush(&mut body, 0)?;
                         }
-                        let dst_id = fl.drain_dst_view;
-                        let dst_v = view_by_id[&dst_id];
-                        let dst_st = view_storage[&dst_id];
-                        let dst_mapped = tile_map_by_id.contains_key(&dst_id);
-                        let drain_mode = fl
-                            .direct_copy_op
-                            .and_then(|c| match prog.op_attachments.get(&c) {
-                                Some(TileOpAttachment::Drain(m)) => Some(*m),
-                                _ => None,
-                            })
-                            .unwrap_or(DrainMode::Store);
-                        let post_tiled_ctx = TiledAddrCtx {
-                            tile_maps: &tile_map_by_id,
-                            tail_views: &tiled_report.views_needing_tail_bounds,
-                            active_loop_trips: &active_loop_trips,
-                        };
-                        let n = prod.n;
-                        let m = prod.m;
-                        let v4_ok = can_v4_f32_store(
-                            dst_v,
-                            dst_st,
-                            drain_mode,
-                            tile_map_by_id.get(&dst_id).copied(),
-                            n,
-                        );
-                        if v4_ok && let ViewStorage::Gmem { is_output, slot_idx, .. } = dst_st {
-                            let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
-                            let cur = &mut starts[usize::from(slot_idx)];
-                            *cur = (*cur).max(16);
-                        }
-                        let emit_fused_store = |b: &mut Vec<String>, value: &str, linear: Option<&str>| {
-                            emit_product_elem_store(
-                                b, dst_v, dst_st, dst_mapped, drain_mode, &post_tiled_ctx, m, n, value, linear, None,
-                            )
-                        };
-                        let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
-                            emit_store_quad_f32(
-                                b,
-                                QuadStoreDst {
-                                    view: dst_v,
-                                    storage: dst_st,
-                                    ring_override: None,
-                                    mapped: dst_mapped,
-                                    row_reg: "%r_row",
-                                    n_cols: n,
-                                },
-                                &post_tiled_ctx,
-                                regs,
-                            )
-                        };
-                        let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
-                        let _ = prod.emit_fused_drain(
-                            &mut body,
-                            fl.product_op,
-                            prod_ctx,
-                            is_rbs,
-                            rbs_shared_stage_off,
-                            emit_fused_store,
-                            v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
-                        )?;
+                        // Direct GMEM fused drains (`fl.direct_copy_op == Some(c_idx)`) run at
+                        // `c_idx` so intervening order barriers (e.g. Hopper Ping-Pong MMA order)
+                        // unblock the next warpgroup before this warpgroup drains to GMEM.
                         if fl.direct_copy_op.is_none() {
+                            let dst_id = fl.drain_dst_view;
+                            let dst_v = view_by_id[&dst_id];
+                            let dst_st = view_storage[&dst_id];
+                            let dst_mapped = tile_map_by_id.contains_key(&dst_id);
+                            let drain_mode = DrainMode::Store;
+                            let post_tiled_ctx = TiledAddrCtx {
+                                tile_maps: &tile_map_by_id,
+                                tail_views: &tiled_report.views_needing_tail_bounds,
+                                active_loop_trips: &active_loop_trips,
+                            };
+                            let n = prod.n;
+                            let m = prod.m;
+                            let v4_ok = can_v4_f32_store(
+                                dst_v,
+                                dst_st,
+                                drain_mode,
+                                tile_map_by_id.get(&dst_id).copied(),
+                                n,
+                            );
+                            if v4_ok && let ViewStorage::Gmem { is_output, slot_idx, .. } = dst_st {
+                                let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
+                                let cur = &mut starts[usize::from(slot_idx)];
+                                *cur = (*cur).max(16);
+                            }
+                            let emit_fused_store = |b: &mut Vec<String>, value: &str, linear: Option<&str>| {
+                                emit_product_elem_store(
+                                    b, dst_v, dst_st, dst_mapped, drain_mode, &post_tiled_ctx, m, n, value, linear, None,
+                                )
+                            };
+                            let fused_quad = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
+                                emit_store_quad_f32(
+                                    b,
+                                    QuadStoreDst {
+                                        view: dst_v,
+                                        storage: dst_st,
+                                        ring_override: None,
+                                        mapped: dst_mapped,
+                                        row_reg: "%r_row",
+                                        n_cols: n,
+                                    },
+                                    &post_tiled_ctx,
+                                    regs,
+                                )
+                            };
+                            let _ = prod.emit_fused_drain(
+                                &mut body,
+                                fl.product_op,
+                                prod_ctx,
+                                false,
+                                rbs_shared_stage_off,
+                                emit_fused_store,
+                                v4_ok.then_some(&fused_quad as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                            )?;
                             let smem_writes = filter_mutable_views(&view_storage, &[fl.state_view]);
                             hazards.record(&mut body, &view_storage, prod_ctx.id, &[], &smem_writes);
                         }
@@ -7204,6 +7277,7 @@ mod tests {
                 },
             ],
             op_attachments: hook_att,
+            shared_backing: BTreeMap::new(),
         };
         let lowered_hk = NvidiaPtxLowerer
             .lower_tiled(&hook_prog, &TargetSm::Sm103a)
@@ -7380,6 +7454,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         let l_nreg = NvidiaPtxLowerer
             .lower_tiled(&nested_reg_prog, &TargetSm::Sm103a)
@@ -7466,6 +7541,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         let mut bad_drain = large_grid_prog.clone();
         bad_drain.op_attachments.insert(0, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
@@ -7545,6 +7621,7 @@ mod tests {
                 mappings: vec![],
             }],
             op_attachments: max_att,
+            shared_backing: BTreeMap::new(),
         };
         let l_nmax = NvidiaPtxLowerer.lower_tiled(&neg_max_prog, &TargetSm::Sm103a).expect("lower neg max");
         let nmax_stmts = l_nmax.kernel.body.stmts().expect("parse neg max");
@@ -7617,6 +7694,7 @@ mod tests {
                 ViewTileMap { view_id: 4, global_shape: vec![16], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 8 }] },
             ],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         let l_smr = NvidiaPtxLowerer.lower_tiled(&split_mapped_ring, &TargetSm::Sm103a).expect("lower mapped prefix+split ring");
         audit_protocol(&l_smr.kernel, &l_smr.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0)
@@ -7697,6 +7775,7 @@ mod tests {
             grid_remap: GridRemap::Identity,
             tile_maps: vec![ViewTileMap { view_id: 0, global_shape: vec![2, 2], mappings: vec![] }],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         let l_col = NvidiaPtxLowerer
             .lower_tiled(&col_ring_prog, &TargetSm::Sm103a)
@@ -7978,6 +8057,7 @@ mod tests {
                 ViewTileMap { view_id: 6, global_shape: vec![1, 3], mappings: vec![] },
             ],
             op_attachments: dm_att,
+            shared_backing: BTreeMap::new(),
         };
         let l_dm = NvidiaPtxLowerer
             .lower_tiled(&dm_prog, &TargetSm::Sm103a)
@@ -8316,6 +8396,7 @@ mod tests {
                 ViewTileMap { view_id: 4, global_shape: vec![4, 8], mappings: vec![] },
             ],
             op_attachments: ring_att,
+            shared_backing: BTreeMap::new(),
         };
         let l_ring_rms = NvidiaPtxLowerer
             .lower_tiled(&ring_rms_prog, &TargetSm::Sm103a)
@@ -8775,6 +8856,7 @@ mod tests {
             grid_remap: GridRemap::Identity,
             tile_maps: vec![],
             op_attachments: f16_tl_att,
+            shared_backing: BTreeMap::new(),
         };
         let l_f16 = NvidiaPtxLowerer
             .lower_tiled(&f16_tl_prog, &TargetSm::Sm103a)
@@ -9180,6 +9262,7 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![256, 64], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
                 ],
                 op_attachments: atts,
+                shared_backing: BTreeMap::new(),
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -9235,6 +9318,7 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![pair_m * 2, pair_n], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pair_m }] },
                 ],
                 op_attachments: BTreeMap::new(),
+                shared_backing: BTreeMap::new(),
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -9578,6 +9662,7 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![m, 16], mappings: vec![] },
                 ],
                 op_attachments: atts,
+                shared_backing: BTreeMap::new(),
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &target).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(target).unwrap(), 0).unwrap();
@@ -10257,6 +10342,7 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![pm * 2, pn], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
                 ],
                 op_attachments: atts,
+                shared_backing: BTreeMap::new(),
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -10447,6 +10533,7 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![fm, fn_], mappings: vec![] },
                 ],
                 op_attachments: fatts,
+                shared_backing: BTreeMap::new(),
             };
             let flow = NvidiaPtxLowerer.lower_tiled(&fprog, &TargetSm::Sm103a).unwrap();
             assert!(flow.smem_bytes < 60_000, "fused K-loop must elide state/partial/output SMEM (got {} B)", flow.smem_bytes);
@@ -10500,6 +10587,7 @@ mod tests {
                     ViewTileMap { view_id: 1, global_shape: vec![8, cols], mappings: vec![] },
                 ],
                 op_attachments: BTreeMap::from([(1, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain })]),
+                shared_backing: BTreeMap::new(),
             };
             let lowered = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             let audited = audit_protocol(&lowered.kernel, &lowered.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
@@ -11573,6 +11661,92 @@ mod tests {
                     let dot: f32 = (0..pk).map(|kk| pa[r * pk + kk] * pa[c * pk + kk]).sum();
                     let want = dot + pacc[r * pm + c];
                     assert_eq!(pgot[r * pm + c], want, "Blackwell pipelined SYRK mismatch at ({r}, {c})");
+                }
+            }
+        }
+
+        // 4. Hopper (`Sm90a`) 3-role 384-thread alternating 2-WG Ping-Pong (`128`-row logical tile:
+        //    WG0 `[0..64)` + WG1 `[64..128)` sharing `tma_arg_0` & `p_ret_0` via `shared_backing`,
+        //    fused zero-SMEM WGMMA K-loops, MMA+EPI order barriers, both 1-CTA and 2-CTA cluster
+        //    B-multicast!): verifies `setmaxnreg(40,232,232)`, `audit_protocol`, and exact numerics.
+        {
+            use rime_schedule::gemm_programs::{
+                HopperPingPongGemmConfig, build_tiled_hopper_pingpong_gemm_program,
+            };
+            for (cluster_x, hm, hn, hk) in [(1u32, 128usize, 128usize, 192usize), (2u32, 256usize, 128usize, 192usize)] {
+                let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
+                    name: format!("e2e_hopper_pingpong_cl{cluster_x}"),
+                    m: hm as u64,
+                    n: hn as u64,
+                    k: hk as u64,
+                    tile_n: 128,
+                    tile_k: 64,
+                    stages: 4,
+                    cluster_x,
+                    shared_epilogue_bank: true,
+                    dtype: ScalarDType::Bf16,
+                    b_kn: true,
+                    grid_remap: GridRemap::Identity,
+                })
+                .expect("build_tiled_hopper_pingpong_gemm_program");
+                let hlow = NvidiaPtxLowerer
+                    .lower_tiled(&hprog, &TargetSm::Sm90a)
+                    .expect("lower Hopper Ping-Pong");
+                assert_eq!(hlow.abi.tma_expectations.len(), 2, "Ping-Pong must bind 2 TMAs (shared A + B)");
+                assert_eq!(hlow.abi.ret_specs.len(), 1, "Ping-Pong must expose 1 shared output C");
+                let haud = audit_protocol(
+                    &hlow.kernel,
+                    &hlow.abi,
+                    NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(),
+                    0,
+                )
+                .expect("audit_protocol Hopper Ping-Pong");
+                assert!(haud.defects.is_empty(), "Hopper Ping-Pong cl={cluster_x} defects: {:?}", haud.defects);
+                let ha: Vec<f32> = (0..hm * hk).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+                let hb: Vec<f32> = (0..hk * hn).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+                let tma_ha = ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d {
+                        buf: 0,
+                        rows: hm as u32,
+                        cols: hk as u32,
+                        box_rows: 64,
+                        box_cols: 64,
+                        elem_bytes: 2,
+                    }),
+                    TmaSwizzle::B128,
+                );
+                let tma_hb = ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d {
+                        buf: 1,
+                        rows: hk as u32,
+                        cols: hn as u32,
+                        box_rows: 64,
+                        box_cols: 128,
+                        elem_bytes: 2,
+                    }),
+                    TmaSwizzle::B128,
+                );
+                let hrun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    hlow.kernel.body.stmts().unwrap(),
+                    Some("smem_sched"),
+                    hprog.schedule.grid,
+                    hprog.schedule.cluster,
+                    384,
+                    hlow.smem_bytes,
+                    &[
+                        ("tma_arg_0", tma_ha),
+                        ("tma_arg_1", tma_hb),
+                        ("p_ret_0", ParamVal::Buf(2)),
+                    ],
+                    vec![bf16_bytes(&ha), bf16_bytes(&hb), vec![0u8; hm * hn * 4]],
+                )
+                .expect("run Hopper Ping-Pong");
+                let hgot = read_f32s(&hrun.buffers[2]);
+                for r in [0usize, 63, 64, 127, hm - 1] {
+                    for c in [0usize, 63, 127] {
+                        let want: f32 = (0..hk).map(|kk| ha[r * hk + kk] * hb[kk * hn + c]).sum();
+                        assert_eq!(hgot[r * hn + c], want, "Hopper Ping-Pong cl={cluster_x} mismatch at ({r},{c})");
+                    }
                 }
             }
         }

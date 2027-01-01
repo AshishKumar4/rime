@@ -926,6 +926,10 @@ pub struct TiledProgram {
     pub grid_remap: GridRemap,
     pub tile_maps: Vec<ViewTileMap>,
     pub op_attachments: BTreeMap<usize, TileOpAttachment>,
+    /// Optional GMEM view-sharing map (`alias_view -> canonical_backing_view`) allowing multiple
+    /// tiled windows over one ABI tensor (e.g. SYRK self-operand `A` & `A^T`, or Hopper 2-WG
+    /// ping-pong `WG0 [0..64)` + `WG1 [64..128)` sharing one `A` and one `C`).
+    pub shared_backing: BTreeMap<BufferId, BufferId>,
 }
 
 impl TiledProgram {
@@ -937,6 +941,7 @@ impl TiledProgram {
             grid_remap: GridRemap::Identity,
             tile_maps: Vec::new(),
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         }
     }
 
@@ -1114,6 +1119,7 @@ impl TiledProgram {
             grid_remap: self.grid_remap,
             tile_maps: self.tile_maps.clone(),
             op_attachments: remapped_attachments,
+            shared_backing: self.shared_backing.clone(),
         }))
     }
 }
@@ -2760,6 +2766,46 @@ pub fn validate_tiled_program_with_access_plan(
         }
     }
 
+    for (&alias_id, &backing_id) in &prog.shared_backing {
+        if alias_id == backing_id || prog.shared_backing.contains_key(&backing_id) {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing must map an alias view directly to a distinct canonical backing view".into(),
+            });
+        }
+        let (Some(av), Some(bv)) = (
+            sched.views.iter().find(|v| v.id == alias_id),
+            sched.views.iter().find(|v| v.id == backing_id),
+        ) else {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing references unknown view".into(),
+            });
+        };
+        if av.space != MemorySpace::Gmem
+            || bv.space != MemorySpace::Gmem
+            || av.dtype != bv.dtype
+            || av.is_output != bv.is_output
+            || av.major_to_minor != bv.major_to_minor
+            || global_shapes.get(&alias_id) != global_shapes.get(&backing_id)
+        {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing views must both be GMEM with identical dtype, direction, layout, and global_shape".into(),
+            });
+        }
+        if av.is_output && av.shape != bv.shape {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing output views must share matching tile shape".into(),
+            });
+        }
+    }
+
     provenance::validate_reduction_gmem_provenance(
         prog,
         &map_by_view,
@@ -2892,12 +2938,21 @@ pub fn validate_tiled_program_with_access_plan(
     for v in sched
         .views
         .iter()
-        .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
+        .filter(|v| v.space == MemorySpace::Gmem && v.is_output && !prog.shared_backing.contains_key(&v.id))
     {
-        if reduce_add_outputs.contains(&v.id)
-            && !non_reduce_add_outputs.contains(&v.id)
-            && !read_gmem_views.contains(&v.id)
-        {
+        let members: Vec<&TensorView> = std::iter::once(v)
+            .chain(
+                sched
+                    .views
+                    .iter()
+                    .filter(|u| prog.shared_backing.get(&u.id) == Some(&v.id)),
+            )
+            .collect();
+        if members.iter().all(|m| {
+            reduce_add_outputs.contains(&m.id)
+                && !non_reduce_add_outputs.contains(&m.id)
+                && !read_gmem_views.contains(&m.id)
+        }) {
             continue;
         }
         let is_fresh = v.aliased_input.is_none();
@@ -2909,9 +2964,11 @@ pub fn validate_tiled_program_with_access_plan(
                 });
             }
             if is_fresh
-                && view_uncond_write_trips
-                    .get(&v.id)
-                    .is_none_or(|s| s.is_empty())
+                && members.iter().all(|m| {
+                    view_uncond_write_trips
+                        .get(&m.id)
+                        .is_none_or(|s| s.is_empty())
+                })
             {
                 return Err(TiledProgramError::IncompleteOutputCoverage {
                     view: v.id,
@@ -2922,15 +2979,60 @@ pub fn validate_tiled_program_with_access_plan(
             continue;
         };
 
-        // Build normalized write tuple sets from ONE write-side source of truth.
-        let all_write_tuples = match view_all_write_trips.get(&v.id) {
-            Some(ts) if !ts.is_empty() => normalize_trips_set(tm, ts)?,
-            _ => norm_view_tuples.get(&v.id).cloned().unwrap_or_default(),
-        };
-        let uncond_write_tuples = match view_uncond_write_trips.get(&v.id) {
-            Some(ts) if !ts.is_empty() => normalize_trips_set(tm, ts)?,
-            _ => BTreeSet::new(),
-        };
+        // Build normalized write tuple sets from ONE write-side source of truth across all
+        // sibling windows sharing this canonical backing output tensor.
+        let mut all_write_tuples = BTreeSet::new();
+        let mut uncond_write_tuples = BTreeSet::new();
+        let mut sibling_write_tuples: Vec<BTreeSet<Vec<NormAxisTerms>>> = Vec::with_capacity(members.len());
+        for m in &members {
+            let Some(mtm) = map_by_view.get(&m.id).copied() else {
+                return Err(TiledProgramError::OverlappingOutputTiles {
+                    view: m.id,
+                    grid_axis: active_grid_axes.first().copied().unwrap_or(GridAxis::X),
+                });
+            };
+            let m_all = match view_all_write_trips.get(&m.id) {
+                Some(ts) if !ts.is_empty() => normalize_trips_set(mtm, ts)?,
+                _ => norm_view_tuples.get(&m.id).cloned().unwrap_or_default(),
+            };
+            let m_uncond = match view_uncond_write_trips.get(&m.id) {
+                Some(ts) if !ts.is_empty() => normalize_trips_set(mtm, ts)?,
+                _ => BTreeSet::new(),
+            };
+            all_write_tuples.extend(m_all.iter().cloned());
+            uncond_write_tuples.extend(m_uncond);
+            sibling_write_tuples.push(m_all);
+        }
+        // When multiple sibling views share one backing output tensor, prove they occupy
+        // strictly disjoint CTA-local intervals on at least one axis.
+        if sibling_write_tuples.len() > 1 {
+            let sibling_axis_disjoint = (0..v.shape.len()).any(|ax| {
+                let mut intervals: Vec<(u64, u64)> = Vec::new();
+                for s_set in &sibling_write_tuples {
+                    if s_set.is_empty() {
+                        return false;
+                    }
+                    for t in s_set {
+                        let lo = t[ax].0;
+                        let mut span = v.shape[ax];
+                        for &(src, ext, step) in &t[ax].1 {
+                            if matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)) {
+                                span = span.saturating_add((ext - 1).saturating_mul(step));
+                            }
+                        }
+                        intervals.push((lo, lo.saturating_add(span)));
+                    }
+                }
+                intervals.sort_unstable();
+                intervals.windows(2).all(|w| w[0].1 <= w[1].0)
+            });
+            if !sibling_axis_disjoint {
+                return Err(TiledProgramError::OverlappingOutputTiles {
+                    view: v.id,
+                    grid_axis: active_grid_axes.first().copied().unwrap_or(GridAxis::X),
+                });
+            }
+        }
 
         // 1. Multi-CTA disjointness over ALL writes (including masked writes).
         if !active_grid_axes.is_empty() {
@@ -3348,6 +3450,7 @@ pub(crate) fn tiled_program(
         grid_remap,
         tile_maps,
         op_attachments,
+        shared_backing: BTreeMap::new(),
     };
     validate_tiled_program(&prog)?;
     Ok(prog)
@@ -4576,7 +4679,13 @@ pub fn build_tiled_pipelined_gemm_program(
             ],
         },
     ];
-    let prog = TiledProgram { schedule: sched, grid_remap, tile_maps, op_attachments: atts };
+    let prog = TiledProgram {
+        schedule: sched,
+        grid_remap,
+        tile_maps,
+        op_attachments: atts,
+        shared_backing: BTreeMap::new(),
+    };
     validate_tiled_program(&prog)?;
     Ok(prog)
 }
@@ -6284,6 +6393,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         let rep = validate_tiled_program(&prog).expect("valid disjoint tiled GEMM");
         assert!(rep.views_needing_tail_bounds.contains(&0));
@@ -6357,6 +6467,7 @@ mod tests {
                 ],
             }],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         assert_eq!(
             validate_tiled_program(&make_loop_out(12, 4, 4)),
@@ -6429,6 +6540,7 @@ mod tests {
                     },
                 ],
                 op_attachments: att,
+                shared_backing: BTreeMap::new(),
             }
         };
         assert!(matches!(
@@ -6640,6 +6752,7 @@ mod tests {
                 ViewTileMap { view_id: 3, global_shape: vec![4, 8], mappings: vec![] },
             ],
             op_attachments: short_mid_att,
+            shared_backing: BTreeMap::new(),
         };
         assert!(matches!(
             validate_tiled_program(&bad_mapped_mid),
@@ -6743,6 +6856,7 @@ mod tests {
                     ViewTileMap { view_id: 4, global_shape: vec![4, 8], mappings: vec![] },
                 ],
                 op_attachments: att,
+                shared_backing: BTreeMap::new(),
             }
         };
         let caps_test = crate::ir::TargetCapabilities::from_target_spec(
@@ -6850,6 +6964,7 @@ mod tests {
                     ViewTileMap { view_id: 1, global_shape: vec![global_dim], mappings: out_maps },
                 ],
                 op_attachments: BTreeMap::new(),
+                shared_backing: BTreeMap::new(),
             }
         };
         // Non-colliding unequal steps (8 fwd + 4 rev, 2 trips -> origins 4, 8; CTA1 -> 12, 16):
@@ -6926,6 +7041,7 @@ mod tests {
                     ],
                 }],
                 op_attachments: BTreeMap::new(),
+                shared_backing: BTreeMap::new(),
             };
             assert!(matches!(
                 validate_tiled_program(&diag_prog),
@@ -6963,6 +7079,7 @@ mod tests {
                     ],
                 }],
                 op_attachments: BTreeMap::new(),
+                shared_backing: BTreeMap::new(),
             };
             assert!(matches!(
                 validate_tiled_program(&hole_2d),
@@ -6986,6 +7103,7 @@ mod tests {
                 grid_remap: GridRemap::Identity,
                 tile_maps: Vec::new(),
                 op_attachments: BTreeMap::new(),
+                shared_backing: BTreeMap::new(),
             };
             assert_eq!(
                 crate::ir::validate_schedule_op_contracts(&masked_only.schedule),
@@ -7140,6 +7258,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         assert!(matches!(
             validate_tiled_program(&coupled_full_tile),
@@ -7201,6 +7320,7 @@ mod tests {
                 },
             ],
             op_attachments: BTreeMap::new(),
+            shared_backing: BTreeMap::new(),
         };
         assert!(matches!(
             validate_tiled_program(&correlated_grid_div(false)),

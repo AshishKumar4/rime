@@ -399,6 +399,7 @@ fn parse_tiled_program(schedule: &Bound<'_, PyDict>) -> PyResult<(TiledProgram, 
             grid_remap,
             tile_maps,
             op_attachments,
+            shared_backing: std::collections::BTreeMap::new(),
         },
         has_remap || has_maps || has_atts,
     ))

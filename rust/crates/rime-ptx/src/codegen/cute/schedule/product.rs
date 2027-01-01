@@ -679,16 +679,18 @@ impl Products {
             };
 
             // For multi-atom MN-major stepping, keep every tile step swizzle-atom aligned so
-            // descriptor `base_offset` stays 0 across every subtile.
+            // descriptor `base_offset` stays 0 across every subtile (`MmaSync` computes swizzled
+            // `ldmatrix` addresses per lane and always accepts full 128B swizzle).
             let elem_b = if matches!(dtype, MmaDType::F8E4M3 | MmaDType::F8E5M2) { 1u32 } else { 2u32 };
-            let a_align_cap = if a_mn && m > atom.m { atom.m * elem_b } else { 128 };
+            let is_ms = matches!(atom.kind, MmaAtomKind::MmaSync);
+            let a_align_cap = if !is_ms && a_mn && m > atom.m { atom.m * elem_b } else { 128 };
             let min_atom_n = if matches!(atom.kind, MmaAtomKind::Tcgen05 { .. }) && cta_group == 2 && n == 384 {
                 128u32
             } else {
                 atom.n
             };
             let b_step_n = if cta_group == 2 { min_atom_n / 2 } else { min_atom_n };
-            let b_align_cap = if b_mn && n > atom.n { b_step_n * elem_b } else { 128 };
+            let b_align_cap = if !is_ms && b_mn && n > atom.n { b_step_n * elem_b } else { 128 };
             if !a_is_tmem {
                 let cap = view_align_cap.entry(lhs).or_insert(128);
                 *cap = gcd_u32(*cap, a_align_cap);
@@ -1121,7 +1123,6 @@ impl Products {
             self.skipped_ops.insert(fl.init_op);
             self.skipped_ops.insert(fl.scan_op);
             if let Some(c_idx) = fl.direct_copy_op {
-                self.skipped_ops.insert(c_idx);
                 if let Some(prod) = self.by_op.get(&fl.product_op)
                     && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
                 {
@@ -1850,6 +1851,7 @@ impl Product {
         (smem_base_reg, a_extra_reg): (&str, Option<&str>),
         (am, bm): (bool, bool),
         in_fused_loop: bool,
+        final_iter_drain: Option<(usize, u64)>,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
     ) -> Result<(), ScheduleLowerError> {
@@ -2014,7 +2016,14 @@ impl Product {
                 }
             }
             if !in_fused_loop {
+                if let Some((d, trips)) = final_iter_drain {
+                    body.push(format!("setp.ne.u64 %p_done, %rd_lp{d}, {};", trips - 1));
+                    body.push(format!("@%p_done bra L_PDR_SKIP_{op_idx};"));
+                }
                 self.emit_mma_sync_drain(body, ctx, store)?;
+                if final_iter_drain.is_some() {
+                    body.push(format!("L_PDR_SKIP_{op_idx}:"));
+                }
             }
             return Ok(());
         }
@@ -2313,12 +2322,19 @@ impl Product {
                         emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
                             .map_err(ScheduleLowerError::Emit)?;
                     }
+                    if let Some((d, trips)) = final_iter_drain {
+                        body.push(format!("setp.ne.u64 %p_done, %rd_lp{d}, {};", trips - 1));
+                        body.push(format!("@%p_done bra L_WG_SKIP_DR_{tag}_{tile};"));
+                    }
                     for reg in 0..wgmma_accum_regs(self.atom) {
                         let r = row + 8 * (reg / 2 % 2);
                         let c = column + reg % 2 + 8 * (reg / 4);
                         body.push(format!("add.u32 %r_row, %r_wrow, {r};"));
                         body.push(format!("add.u32 %r_col, %r_wcol, {c};"));
                         store(body, &format!("{bank}{reg}"), None)?;
+                    }
+                    if final_iter_drain.is_some() {
+                        body.push(format!("L_WG_SKIP_DR_{tag}_{tile}:"));
                     }
                 }
                 if groups != 1 {

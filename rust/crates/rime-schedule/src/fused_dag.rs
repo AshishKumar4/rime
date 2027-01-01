@@ -1283,7 +1283,13 @@ fn build_gemm_chain_program(
     if dag.accurate {
         sched.precision = crate::ir::PrecisionMode::Accurate;
     }
-    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts })
+    Ok(TiledProgram {
+        schedule: sched,
+        grid_remap: GridRemap::Identity,
+        tile_maps,
+        op_attachments: atts,
+        shared_backing: BTreeMap::new(),
+    })
 }
 
 fn push_proj_product_and_drain(
@@ -1432,7 +1438,13 @@ fn build_row_reduce_gemm_program(
     let sched = KernelSchedule::uniform_single_role(
         name, KernelFamily::Gemm, LaunchVariant::Main, [gx, gy, 1], 128, views, ops,
     );
-    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts })
+    Ok(TiledProgram {
+        schedule: sched,
+        grid_remap: GridRemap::Identity,
+        tile_maps,
+        op_attachments: atts,
+        shared_backing: BTreeMap::new(),
+    })
 }
 
 /// Lowers `Gemm -> Elementwise(hook)` epilogue fusion on top of `build_tiled_gemm_program`.
@@ -2357,7 +2369,13 @@ fn build_recurrence_gemm_program(
     let sched = KernelSchedule::uniform_single_role(
         name, KernelFamily::Recurrence, LaunchVariant::Main, [gx, heads_v, gz], 128, views, ops,
     );
-    Ok(TiledProgram { schedule: sched, grid_remap: GridRemap::Identity, tile_maps, op_attachments: atts })
+    Ok(TiledProgram {
+        schedule: sched,
+        grid_remap: GridRemap::Identity,
+        tile_maps,
+        op_attachments: atts,
+        shared_backing: BTreeMap::new(),
+    })
 }
 
 #[cfg(test)]
