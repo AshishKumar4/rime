@@ -407,6 +407,10 @@ pub enum DrainMode {
     ReduceAdd,
     /// Double-buffered TMEM/reg drain releasing stage before writing global memory.
     ReleaseBeforeStore,
+    /// Upper-triangle symmetric store (`SYRK`): lower-triangle tiles (`nt < mt`) skip compute and
+    /// upper-triangle tiles mirror `C[row, col]` into `C[col, row]` for `row < col`. When
+    /// `self_operand` is true, LHS and RHS GMEM views bind the same single input operand.
+    SymmetricMirror { accumulate: bool, self_operand: bool },
 }
 
 /// Logical per-output layout & reduction mode for [`TileOpAttachment::RowProgram`].
@@ -1892,6 +1896,40 @@ pub fn validate_tiled_program_with_access_plan(
                         });
                     }
                     reduce_add_outputs.insert(dst);
+                } else if matches!(mode, DrainMode::SymmetricMirror { .. }) {
+                    let Some(dv) = sched.views.iter().find(|v| v.id == dst) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("SymmetricMirror unknown view {dst}"),
+                        });
+                    };
+                    if dv.space != MemorySpace::Gmem || !dv.is_output {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("DrainMode::SymmetricMirror requires GMEM output view {dst}"),
+                        });
+                    }
+                    let Some(tm) = tile_map_by_view.get(&dst) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("DrainMode::SymmetricMirror requires ViewTileMap for view {dst}"),
+                        });
+                    };
+                    let rank = tm.global_shape.len();
+                    let square = match rank {
+                        2 => tm.global_shape[0] == tm.global_shape[1] && tm.global_shape[0] > 0,
+                        3 => tm.global_shape[1] == tm.global_shape[2] && tm.global_shape[1] > 0,
+                        _ => false,
+                    };
+                    if !square || sched.grid[0] != sched.grid[1] {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!(
+                                "DrainMode::SymmetricMirror requires square 2D/3D output and grid[0] == grid[1], got shape {:?}, grid {:?}",
+                                tm.global_shape, sched.grid
+                            ),
+                        });
+                    }
                 }
             }
             TileOpAttachment::Hook { program_canonical } => {
@@ -3022,7 +3060,7 @@ pub fn validate_tiled_program_with_access_plan(
 // All single-role builders use the same validation and grid conventions. Synchronization
 // for implicit shared-memory hazards belongs to the backend. No named mbarrier is needed.
 #[allow(clippy::too_many_arguments)]
-fn tiled_program(
+pub(crate) fn tiled_program(
     name: impl Into<String>,
     kernel: (KernelFamily, LaunchVariant),
     grid: [u32; 3],

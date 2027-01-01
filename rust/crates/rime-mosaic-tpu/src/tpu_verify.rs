@@ -290,6 +290,14 @@ pub fn verify_tiled_tpu_program(
                 op: "DrainMode::ReleaseBeforeStore",
             });
         }
+        if matches!(
+            att,
+            TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::SymmetricMirror { .. })
+        ) {
+            return Err(TpuVerifyError::UnsupportedOp {
+                op: "DrainMode::SymmetricMirror",
+            });
+        }
         if *att == TileOpAttachment::Drain(rime_schedule::tile_graph::DrainMode::ReduceAdd)
             && !matches!(sched.ops.get(op_idx), Some(ScheduleOp::AsyncCopy { .. }))
         {
