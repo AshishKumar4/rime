@@ -5,7 +5,7 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="2c430a6f8"
-HEAD_SHA="68c6f130e7ae795507dabc40a2358926ba410ec1"
+HEAD_SHA="e49a292738f829fca4761d54cbe77d5385103648"
 BOOKED="${NVGPU_LEAN_WORKERS:-16}"
 if [ "$BOOKED" -ge 28 ]; then
   # --size=node owns the c3d-standard-180 machine (~172 cores): run up to 32 parallel tsim jobs x 4 workers.
@@ -284,7 +284,7 @@ def check_hash(lbl, gpu, case, got, expected):
     if got != expected:
         hash_errors.append(f"HASH MISMATCH {lbl} {gpu} {case}: got={got} expected={expected}")
 
-lines = ["=== #8 SUMMARY (parent 2c430a6f8 vs head 68c6f130e) ==="]
+lines = ["=== #8 SUMMARY (parent 2c430a6f8 vs head e49a29273) ==="]
 lines.append(f"CANON_DIFF_BYTES={len((out / 'canon_diff.txt').read_bytes())}")
 lines.append("")
 lines.append("--- SAME_PTX (skipped tsim) ---")
