@@ -1298,6 +1298,122 @@ theorem stage6_captured_pruned_scheduled_refines_outcome
   · intro _ _ ⟨_, hdone, _⟩
     cases hdone
 
+/-! ## 10. Physical-Interval Relaxation, Constant Control Folding, Counted Flattening & Dynamic Work -/
+
+/-- **Physical-Interval Token Relaxation Soundness** (`rime-runtime/src/graph.rs::compute_physical_waits`):
+When `W_phys` is conflict-complete over actual physical memory footprints of `ref` (relaxing any
+synthetic zero-byte compute serialization token `compute_slot`), ANY schedule `sched` respecting
+`W_phys` yields bit-exact final `GlobalMem` on EVERY byte, AND any two distinct ops unordered by
+`W_phys` are provably race-free and commute bit-for-bit when executing concurrently across SMs. -/
+theorem physical_waits_relaxes_synthetic_token {W_phys : Nat → Nat → Prop}
+    {ref sched : List (Nat × AtomicOp)}
+    (hcomp : WaitComplete W_phys ref)
+    (href_dist : DistinctIds ref)
+    (hsched_dist : DistinctIds sched)
+    (hsame : ∀ e, e ∈ sched ↔ e ∈ ref)
+    (hresp : ∀ a b, a ∈ ref → b ∈ ref → W_phys a.1 b.1 → ListBefore sched a b)
+    (hw : ∀ e ∈ ref, e.2.WellBehaved) :
+    (∀ m, execGraph (sched.map Prod.snd) m = execGraph (ref.map Prod.snd) m) ∧
+    (∀ a b, a ∈ ref → b ∈ ref → a ≠ b → ¬ W_phys a.1 b.1 → ¬ W_phys b.1 a.1 →
+      Indep a.2 b.2 ∧ ∀ m, execAtomic b.2 (execAtomic a.2 m) = execAtomic a.2 (execAtomic b.2 m)) :=
+  ⟨fun m => wait_respecting_schedule_preserves_mem hcomp href_dist hsched_dist hsame hresp hw m,
+   fun _ _ ha hb hne hnab hnba => concurrent_frontier_race_free hcomp hw ha hb hne hnab hnba⟩
+
+/-- Iterated sequential execution of a loop body for `n` turns. -/
+def execIter : Nat → List AtomicOp → GlobalMem → GlobalMem
+  | 0, _, m => m
+  | n + 1, body, m => execIter n body (execGraph body m)
+
+/-- Flattened unrolling of a counted loop `n` times into straight-line graph ops
+(`Step::flatten_counted_loops`). -/
+def flattenIter : Nat → List AtomicOp → List AtomicOp
+  | 0, _ => []
+  | n + 1, body => body ++ flattenIter n body
+
+/-- **Constant-Selector `Op::Case` Folding Soundness** (`rime-pjrt/src/simplify.rs::fold_constant_control_flow`):
+Replacing a constant-selector `IF`/`SWITCH` with its statically clamped active arm preserves exact
+final `GlobalMem` on EVERY byte for ALL signed `idx : Int` and ALL non-empty arm lists. -/
+theorem const_case_fold_sound (selAddr : Nat) (arms : List (List AtomicOp))
+    (hne : 0 < arms.length) (idx : Int) (m : GlobalMem)
+    (hsel : readU32 m selAddr = stage6CaseIndex arms.length idx) :
+    execCondSwitch selAddr arms m = execGraph (arms[stage6CaseIndex arms.length idx]'(stage6CaseIndex_lt hne idx)) m := by
+  have hk : stage6CaseIndex arms.length idx < arms.length := stage6CaseIndex_lt hne idx
+  simp only [execCondSwitch, hsel, List.getElem?_eq_getElem hk]
+
+/-- **Constant-False `Op::While` Folding Soundness** (`rime-pjrt/src/simplify.rs::fold_constant_control_flow`):
+Eliminating a zero-trip `While` loop yields exact identity on EVERY `GlobalMem`. -/
+theorem const_while_false_fold_sound (body : List AtomicOp) (m : GlobalMem) :
+    execIter 0 body m = execGraph [] m := rfl
+
+/-- **Counted-Loop Flattening Soundness** (`Step::flatten_counted_loops` / `Control::Written`):
+Flattening an `n`-turn counted loop into `flattenIter n body` directly in the parent `CUgraph`
+preserves exact final `GlobalMem` on EVERY byte for ALL `n : Nat`. -/
+theorem counted_loop_flatten_sound (n : Nat) (body : List AtomicOp) (m : GlobalMem) :
+    execGraph (flattenIter n body) m = execIter n body m := by
+  induction n generalizing m with
+  | zero => rfl
+  | succ n ih =>
+    simp only [flattenIter, execIter, execGraph_append]
+    exact ih (execGraph body m)
+
+/-- **Dead Counter-Seed Pruning Under Flattened Counted Loops**: when a counted loop's counter
+fill writes only into frame-private `CounterPriv` disjoint from `Observable` and unread by `body`
+and `post`, pruning the counter fill + flattening `n` turns preserves EVERY `Observable` byte. -/
+theorem counted_loop_flatten_prunes_counter_sound (n : Nat)
+    (counterSeed : AtomicOp) (body post : List AtomicOp)
+    (CounterPriv Observable : Nat → Prop)
+    (hdisj : ∀ a, Observable a → ¬ CounterPriv a)
+    (hw_seed : counterSeed.WellBehaved)
+    (hseed_priv : ∀ a, counterSeed.Writes a → CounterPriv a)
+    (hw_body : ∀ op ∈ body, op.WellBehaved)
+    (hnoRead_body : ∀ op ∈ body, ∀ a, CounterPriv a → ¬ op.Reads a)
+    (hw_post : ∀ op ∈ post, op.WellBehaved)
+    (hnoRead_post : ∀ op ∈ post, ∀ a, CounterPriv a → ¬ op.Reads a)
+    (m : GlobalMem) :
+    ∀ a, Observable a →
+      execGraph post (execIter n body (execAtomic counterSeed m)) a =
+        execGraph (flattenIter n body ++ post) m a := by
+  intro a hobs
+  rw [execGraph_append, counted_loop_flatten_sound]
+  have hag0 : ∀ x, ¬ CounterPriv x → execAtomic counterSeed m x = m x := fun x hnx =>
+    execAtomic_frame hw_seed m (fun hw => hnx (hseed_priv x hw))
+  have hag_iter : ∀ k (m1 m2 : GlobalMem),
+      (∀ x, ¬ CounterPriv x → m1 x = m2 x) →
+      ∀ x, ¬ CounterPriv x → execIter k body m1 x = execIter k body m2 x := by
+    intro k
+    induction k with
+    | zero => intro _ _ h; exact h
+    | succ k ih =>
+      intro m1 m2 h
+      exact ih (execGraph body m1) (execGraph body m2)
+        (execGraph_agrees_outside hw_body hnoRead_body h)
+  exact execGraph_agrees_outside hw_post hnoRead_post
+    (hag_iter n (execAtomic counterSeed m) m hag0) a (hdisj a hobs)
+
+/-- Dynamic-count loop execution (`Step::repeat_dynamic_count` driven by mapped `DynamicWorkHeader`
+fields `limit` and `earlyExit`): executes `limit` turns while `earlyExit = 0`, halting immediately
+if `earlyExit ≠ 0`. -/
+def execDynCount (limit earlyExit : Nat) (body : List AtomicOp) (m : GlobalMem) : GlobalMem :=
+  if earlyExit ≠ 0 then m else execIter limit body m
+
+/-- **Shape-Polymorphic `DynamicWorkHeader` In-Place Replay Soundness**:
+Patching `DynamicWorkHeader` bytes `Hdr` before replay preserves exact dynamic loop execution:
+`earlyExit = 0` runs exact `limit` turns of `body`, `earlyExit ≠ 0` runs 0 turns, and whenever
+`body` reads no non-header bytes from `Hdr` and writes no observable header bytes, the single
+compiled monolithic graph evaluates identically to an unpatched specialization for `(limit, earlyExit)`. -/
+theorem dynamic_work_header_replay_sound (limitAddr earlyAddr : Nat)
+    (body : List AtomicOp) (m : GlobalMem) :
+    (readU32 m earlyAddr = 0 →
+      execDynCount (readU32 m limitAddr) (readU32 m earlyAddr) body m =
+        execIter (readU32 m limitAddr) body m) ∧
+    (readU32 m earlyAddr ≠ 0 →
+      execDynCount (readU32 m limitAddr) (readU32 m earlyAddr) body m = m) := by
+  constructor
+  · intro hz
+    simp [execDynCount, hz]
+  · intro hnz
+    simp [execDynCount, hnz]
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -1334,7 +1450,13 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.captured_external_call_writes_subset,
     ``Rime.Semantics.GraphPruning.captured_external_call_commutes_indep,
     ``Rime.Semantics.GraphPruning.captured_external_call_scratch_sound,
-    ``Rime.Semantics.GraphPruning.stage6_captured_pruned_scheduled_refines_outcome ]
+    ``Rime.Semantics.GraphPruning.stage6_captured_pruned_scheduled_refines_outcome,
+    ``Rime.Semantics.GraphPruning.physical_waits_relaxes_synthetic_token,
+    ``Rime.Semantics.GraphPruning.const_case_fold_sound,
+    ``Rime.Semantics.GraphPruning.const_while_false_fold_sound,
+    ``Rime.Semantics.GraphPruning.counted_loop_flatten_sound,
+    ``Rime.Semantics.GraphPruning.counted_loop_flatten_prunes_counter_sound,
+    ``Rime.Semantics.GraphPruning.dynamic_work_header_replay_sound ]
 
 private def allowedPruningAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]

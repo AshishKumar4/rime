@@ -18,6 +18,14 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 /// Bytes of the widest load and store.
 pub(super) const VECTOR: u64 = 16;
 
+/// Whether `loops` kernels on `facts` should emit Hopper/Blackwell Programmatic Dependent Launch
+/// (`griddepcontrol.wait` / `griddepcontrol.launch_dependents`) instructions.
+pub(super) fn loops_supports_pdl(facts: &NvidiaTargetFacts) -> bool {
+    facts.supports_pdl
+        && facts.target_sm.is_arch_accelerated()
+        && crate::codegen::abi::target_supports_pdl(facts.target_sm)
+}
+
 pub(super) struct Written {
     pub(super) body: Vec<String>,
     pub(super) registers: Vec<PtxRegDecl>,
@@ -1217,6 +1225,10 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
     } else {
         body.out.op(Bank::B32, "mad.lo.u32", &[&block, &threads.to_string(), &thread])
     };
+    let pdl = loops_supports_pdl(facts);
+    if pdl {
+        body.out.put("griddepcontrol.wait;".into());
+    }
     let end = body.out.label();
     body.leave_unless_below(&step, steps, &end);
     let mut done = 0;
@@ -1240,7 +1252,13 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
         body.out.put(format!("{next}:"));
         done = first + shares.threads;
     }
-    body.out.put(format!("{end}: ret;"));
+    if pdl {
+        body.out.put(format!("{end}:"));
+        body.out.put("griddepcontrol.launch_dependents;".into());
+        body.out.put("ret;".into());
+    } else {
+        body.out.put(format!("{end}: ret;"));
+    }
     let registers = body.out.registers();
     // A thread takes one step of one part, or a vector of them, each element at a time where they are not aligned: for
     // each, it folds all the part's fold dimensions and goes over those after the fold, and tries again to combine each
@@ -1290,6 +1308,10 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
     let thread = body.out.reg(Bank::B32);
     body.out.put(format!("mov.u32 {thread}, %tid.x;"));
     let step = if body.wide { body.out.op(Bank::B64, "cvt.u64.u32", &[&thread]) } else { thread };
+    let pdl = loops_supports_pdl(facts);
+    if pdl {
+        body.out.put("griddepcontrol.wait;".into());
+    }
     let mut given_at = 0usize;
     let mut scalar_at = 0usize;
     let slots = phases.slots();
@@ -1323,6 +1345,9 @@ pub(super) fn write_phases(phases: &Phases, facts: &NvidiaTargetFacts, device: P
         if nth + 1 < phases.phases.len() {
             body.out.put("bar.sync 0;".into());
         }
+    }
+    if pdl {
+        body.out.put("griddepcontrol.launch_dependents;".into());
     }
     body.out.put("ret;".into());
     let registers = body.out.registers();

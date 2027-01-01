@@ -67,3 +67,49 @@
     }
     ret;
 }
+
+// Increments `counter` (pre-filled with 0xff = -1), loads the live trip count from `limit_ptr`
+// (e.g. a mapped `DynamicWorkHeader` field), optionally checks `early_exit_ptr` and cancellation
+// `stop`, and sets `condition` to `1` while `counter < *limit_ptr && !early_exit && !stop`.
+.visible .entry rime_dyn_count(
+    .param .u64 condition,
+    .param .u64 counter,
+    .param .u64 limit_ptr,
+    .param .u64 early_exit_ptr,
+    .param .u64 stop
+)
+{
+    .reg .b64 %h, %c, %lp, %ep, %stop;
+    .reg .b32 %n, %l, %v, %ex, %cancel;
+    .reg .pred %p, %check;
+    ld.param.u64 %h, [condition];
+    ld.param.u64 %c, [counter];
+    ld.param.u64 %lp, [limit_ptr];
+    ld.param.u64 %ep, [early_exit_ptr];
+    ld.param.u64 %stop, [stop];
+    cvta.to.global.u64 %c, %c;
+    cvta.to.global.u64 %lp, %lp;
+    ld.global.u32 %n, [%c];
+    add.u32 %n, %n, 1;
+    st.global.u32 [%c], %n;
+    ld.global.u32 %l, [%lp];
+    setp.lt.u32 %p, %n, %l;
+    selp.u32 %v, 1, 0, %p;
+    setp.ne.u64 %check, %ep, 0;
+    @%check cvta.to.global.u64 %ep, %ep;
+    @%check ld.global.u32 %ex, [%ep];
+    @%check setp.ne.u32 %check, %ex, 0;
+    @%check mov.u32 %v, 0;
+    setp.ne.u64 %check, %stop, 0;
+    @%check ld.acquire.sys.global.u32 %cancel, [%stop];
+    @%check setp.ne.u32 %check, %cancel, 0;
+    @%check mov.u32 %v, 0;
+    {
+        .param .b64 a0;
+        .param .b32 a1;
+        st.param.b64 [a0], %h;
+        st.param.b32 [a1], %v;
+        call.uni cudaGraphSetConditional, (a0, a1);
+    }
+    ret;
+}

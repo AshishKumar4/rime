@@ -96,6 +96,34 @@ impl Tensor {
         Ok(Self { contract, storage, host: None, portable: false, pool: None })
     }
 
+    /// Writes `data` directly into this pinned host allocation when uncontested across every GPU
+    /// stream (verified by acquiring an exclusive write lease on the dedicated never-submitted
+    /// `host.reader` stream identity), returning `Ok(true)` if written directly or `Ok(false)` if
+    /// any GPU stream currently holds a read or write lease on this tensor.
+    pub(crate) fn try_write_pinned_direct(&self, data: &[u8]) -> Result<bool, RuntimeError> {
+        let bytes = self.storage.len_bytes();
+        if data.len() != bytes {
+            return Err(RuntimeError::Outside { at: 0, len: data.len(), bytes });
+        }
+        let Some(host) = &self.host else {
+            return Ok(false);
+        };
+        let lease = match self.storage.acquire(&host.reader, true, false) {
+            Ok(lease) => lease,
+            Err(err) if err.0 == sys::cudaError_enum_CUDA_ERROR_NOT_READY => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        // SAFETY: `lease` holds an exclusive write lease on `host.reader` (distinct from every
+        // user stream, excluding all GPU readers and writers), `host.ptr.0` owns `bytes` pinned
+        // bytes for the lifetime of `self.storage`, and `data.len() == bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr(), host.ptr.0.cast_mut(), bytes);
+        }
+        std::sync::atomic::fence(std::sync::atomic::Ordering::Release);
+        drop(lease);
+        Ok(true)
+    }
+
     pub(crate) fn set_host(&mut self, ptr: *const u8, reader: Arc<cuda_core::Stream>) {
         self.host = Some(PinnedHost { ptr: HostPtr(ptr), reader });
     }

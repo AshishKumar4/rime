@@ -728,6 +728,21 @@ fn plan_request(
             in_one_part(&name, &mut attrs)?;
         }
     }
+    // Default Programmatic Dependent Launch (`uses_pdl = true`) on Hopper/Blackwell accelerated
+    // targets (`sm_90a+`, driver PTX >= 8.6) for every Stage 4 schema supporting `uses_pdl`
+    // (except `rime.tiled_fused`, whose schedule lowerer does not emit `griddepcontrol` yet),
+    // unlocking hardware `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` overlap across monolithic graphs.
+    let target_pdl = target.sm_major >= 9
+        && target.arch_suffix == rime_xla::wire::ArchSuffix::Accelerated
+        && (target.driver_ptx_major > 8
+            || (target.driver_ptx_major == 8 && target.driver_ptx_minor >= 6));
+    if target_pdl
+        && name != COMPOSITE_TILED_FUSED
+        && !attrs.iter().any(|(k, _)| k == "uses_pdl")
+        && schema_for(&name).is_some_and(|s| s.attrs.iter().any(|a| a.name == "uses_pdl"))
+    {
+        attrs.push(("uses_pdl".to_owned(), AttrValue::Bool(true)));
+    }
     let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
         return Ok(Err(format!("{name}, of types no kernel takes")));
     };

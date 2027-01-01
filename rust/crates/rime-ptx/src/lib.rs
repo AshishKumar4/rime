@@ -9,6 +9,8 @@ pub mod codegen;
 pub mod cubin;
 pub mod ptxas;
 
+pub use rime_schedule::dynamic_work;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]

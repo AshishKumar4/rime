@@ -6942,8 +6942,14 @@ mod tests {
         g.outputs = vec![g2[0]];
 
         let opts = RewriteOptions::default();
-        let run_with_quotes = |epi_s: f64, pro_s: f64| {
+        let run_with_quotes = |epi_s: f64, pro_s: f64, tiled_s: Option<f64>| {
             rewrite_graph_with_admission(&g, facts, &opts, |rep| {
+                if rep.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME {
+                    return match tiled_s {
+                        Some(s) => AdmitOutcome::admitted(Some(s)),
+                        None => AdmitOutcome::Reject,
+                    };
+                }
                 let has_epi = rep.attrs.iter().any(|(k, _)| k == "hook");
                 let has_pro = rep.attrs.iter().any(|(k, _)| k == "prologue_a");
                 let secs = if has_epi {
@@ -6958,7 +6964,7 @@ mod tests {
         };
 
         // 1. Both hooked kernels quote slower than `bare (50 us) + T_raw(Silu)` -> MILP rejects both.
-        let both_slow = run_with_quotes(150e-6, 150e-6);
+        let both_slow = run_with_quotes(150e-6, 150e-6, Some(200e-6));
         assert!(
             both_slow.replacements.is_empty(),
             "slower plan_seconds() hooks must be rejected under use_cost_gate: {:?}",
@@ -6966,13 +6972,13 @@ mod tests {
         );
 
         // 2. GEMM_1 epilogue faster than GEMM_2 prologue_a -> GEMM_1 absorbs Silu.
-        let epi_wins = run_with_quotes(49e-6, 51e-6);
+        let epi_wins = run_with_quotes(49e-6, 51e-6, None);
         assert_eq!(epi_wins.replacements.len(), 1);
         assert_eq!(epi_wins.replacements[0].anchor, n_g1);
         assert!(epi_wins.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
 
         // 3. GEMM_2 prologue_a faster than GEMM_1 epilogue -> GEMM_2 absorbs Silu (no greedy theft!).
-        let pro_wins = run_with_quotes(51e-6, 49e-6);
+        let pro_wins = run_with_quotes(51e-6, 49e-6, None);
         assert_eq!(pro_wins.replacements.len(), 1);
         assert_eq!(pro_wins.replacements[0].anchor, n_g2);
         assert!(pro_wins.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_a"));

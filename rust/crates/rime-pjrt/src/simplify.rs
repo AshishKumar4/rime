@@ -5,7 +5,7 @@
 //! more than they do: the parts of `floor_divide` or of a count that JAX writes as operations. Either is otherwise a
 //! kernel of its own, launched every time the program runs.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 
 use crate::Error;
@@ -1479,7 +1479,222 @@ pub(crate) fn simplify(program: &mut Program) -> Result<(), Error> {
     simplify_preserving(program, &HashSet::new())
 }
 
+fn is_scalar_index_or_pred(shape: &Shape) -> bool {
+    shape.dims.is_empty() && (shape.element.is_integer() || shape.element == Element::Pred)
+}
+
+fn is_const_foldable_scalar_op(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Convert | Op::Reshape
+    )
+}
+
+fn eval_scalar_literal(
+    program: &Program,
+    node: &Node,
+    known: &HashMap<Value, Literal>,
+) -> Result<Option<(Value, Literal)>, Error> {
+    if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..])
+        && is_scalar_index_or_pred(&program.values[*dst])
+    {
+        return Ok(Some((*dst, lit.clone())));
+    }
+    if let [dst] = &node.results[..]
+        && is_const_foldable_scalar_op(&node.op)
+        && is_scalar_index_or_pred(&program.values[*dst])
+        && node.operands.iter().all(|o| known.contains_key(o))
+        && let Some(mut lits) = folded(program, node, known)?
+        && lits.len() == 1
+    {
+        return Ok(Some((*dst, lits.remove(0))));
+    }
+    Ok(None)
+}
+
+fn while_condition_is_const_false(
+    program: &Program,
+    condition: usize,
+    operands: &[Value],
+    captures: &[Value],
+    pre_known: &HashMap<Value, Literal>,
+) -> Result<bool, Error> {
+    let cond = &program.bodies[condition];
+    if cond.args.len() != operands.len() || cond.results.len() != 1 {
+        return Ok(false);
+    }
+    let has_effect = cond.nodes.iter().any(|n| {
+        matches!(
+            n.op,
+            Op::Exchange(_)
+                | Op::Send { .. }
+                | Op::Recv { .. }
+                | Op::CustomCall(_)
+                | Op::While { .. }
+                | Op::Case { .. }
+                | Op::Call { .. }
+                | Op::Manual { .. }
+                | Op::Unknown(_)
+        )
+    });
+    if has_effect {
+        return Ok(false);
+    }
+    let mut local_known: HashMap<Value, Literal> = HashMap::new();
+    for (&arg, &op) in cond.args.iter().zip(operands) {
+        if let Some(lit) = pre_known.get(&op) {
+            local_known.insert(arg, lit.clone());
+        }
+    }
+    for &cap in captures {
+        if let Some(lit) = pre_known.get(&cap) {
+            local_known.insert(cap, lit.clone());
+        }
+    }
+    for node in &cond.nodes {
+        if let Some((dst, lit)) = eval_scalar_literal(program, node, &local_known)? {
+            local_known.insert(dst, lit);
+        }
+    }
+    let pred = cond.results[0];
+    Ok(program.values[pred].element == Element::Pred
+        && program.values[pred].dims.is_empty()
+        && local_known.get(&pred).is_some_and(|lit| lit.bytes.first() == Some(&0)))
+}
+
+/// Folds statically decided `Op::Case` (1-arm or compile-time constant scalar selector, matching
+/// `eval.rs` clamping semantics bit-for-bit) by inlining the chosen arm into the enclosing body
+/// and eliminates compile-time-false `Op::While` loops, pruning dead branches, their workspace,
+/// and any dead-arm `Control::Host` splits before fusion and placement.
+fn fold_constant_control_flow(
+    program: &mut Program,
+    protected: &HashSet<Value>,
+) -> Result<(), Error> {
+    let has_control = program.bodies.iter().any(|b| {
+        b.nodes
+            .iter()
+            .any(|n| matches!(n.op, Op::Case { .. } | Op::While { .. }))
+    });
+    if !has_control {
+        return Ok(());
+    }
+    let mut pre_known: HashMap<Value, Literal> = HashMap::new();
+    let mut same: HashMap<Value, Value> = HashMap::new();
+    let mut copier: Option<crate::flat::Copier> = None;
+    let mut any_folded = false;
+
+    let mut body = 0usize;
+    while body < program.bodies.len() {
+        let mut pending: VecDeque<Node> = std::mem::take(&mut program.bodies[body].nodes).into();
+        let mut kept: Vec<Node> = Vec::with_capacity(pending.len());
+        while let Some(mut node) = pending.pop_front() {
+            if !same.is_empty() {
+                for v in node.operands.iter_mut().chain(&mut node.captures) {
+                    *v = resolve_same(&same, *v);
+                }
+            }
+            if let Some((dst, lit)) = eval_scalar_literal(program, &node, &pre_known)? {
+                pre_known.insert(dst, lit);
+            }
+            let protect_hit = node.results.iter().any(|v| protected.contains(v));
+            if !protect_hit
+                && let Op::Case { ref bodies } = node.op
+                && !bodies.is_empty()
+            {
+                let chosen_idx = if bodies.len() == 1 {
+                    Some(0usize)
+                } else if node.operands.len() == 1
+                    && let Some(lit) = pre_known.get(&node.operands[0])
+                {
+                    let raw = Number::read(program.values[node.operands[0]].element, &lit.bytes).int();
+                    let last = bodies.len() - 1;
+                    Some(usize::try_from(raw).map_or(last, |i| i.min(last)))
+                } else {
+                    None
+                };
+                if let Some(idx) = chosen_idx {
+                    let arm_body = bodies[idx];
+                    let arm_ok = program.bodies[arm_body].args.is_empty()
+                        && program.bodies[arm_body].results.len() == node.results.len();
+                    if arm_ok {
+                        let arm_nodes = program.bodies[arm_body].nodes.clone();
+                        let arm_results = program.bodies[arm_body].results.clone();
+                        let force_no_fusion = program.is_no_fusion(&node);
+                        let c = copier.get_or_insert_with(|| crate::flat::Copier::new(program));
+                        let copied = c.copy_with(program, &arm_nodes, same.clone(), force_no_fusion);
+                        let mut copied_nodes = copied.nodes;
+                        if !copied.bodies.is_empty() {
+                            crate::program::populate_captures(program, &mut copied_nodes, &copied.bodies);
+                        }
+                        let mut results_ok = true;
+                        let mut mappings: Vec<(Value, Value)> = Vec::with_capacity(node.results.len());
+                        for (&outer_res, &arm_res) in node.results.iter().zip(&arm_results) {
+                            let mapped = copied
+                                .names
+                                .get(&arm_res)
+                                .copied()
+                                .unwrap_or_else(|| resolve_same(&same, arm_res));
+                            if program.values[outer_res] != program.values[mapped] {
+                                results_ok = false;
+                                break;
+                            }
+                            mappings.push((outer_res, mapped));
+                        }
+                        if results_ok {
+                            for (outer_res, mapped) in mappings {
+                                if program.no_fusion.contains(&outer_res) {
+                                    program.no_fusion.insert(mapped);
+                                }
+                                same.insert(outer_res, mapped);
+                            }
+                            for inlined in copied_nodes.into_iter().rev() {
+                                pending.push_front(inlined);
+                            }
+                            any_folded = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if !protect_hit
+                && let Op::While { condition, .. } = node.op
+                && node.operands.len() == node.results.len()
+                && while_condition_is_const_false(
+                    program,
+                    condition,
+                    &node.operands,
+                    &node.captures,
+                    &pre_known,
+                )?
+            {
+                for (&outer_res, &op_val) in node.results.iter().zip(&node.operands) {
+                    if program.no_fusion.contains(&outer_res) {
+                        program.no_fusion.insert(op_val);
+                    }
+                    same.insert(outer_res, op_val);
+                }
+                any_folded = true;
+                continue;
+            }
+            kept.push(node);
+        }
+        program.bodies[body].nodes = kept;
+        body += 1;
+    }
+
+    if any_folded {
+        if !same.is_empty() {
+            propagate_same_origins(program, &same);
+            let all_bodies: Vec<usize> = (0..program.bodies.len()).collect();
+            rename(program, &all_bodies, &same);
+        }
+        program.check_in_place()?;
+    }
+    Ok(())
+}
+
 pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Value>) -> Result<(), Error> {
+    fold_constant_control_flow(program, protected)?;
     let mut hosted = crate::spaces::pinned(program);
     let mut order_dependent = order_dependent_values(program);
     let mut same: HashMap<Value, Value> = HashMap::new();
@@ -1489,29 +1704,13 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
     let mut pure_operands: HashMap<Value, Vec<Value>> = HashMap::new();
     let mut barrier_peers: HashMap<Value, Vec<Value>> = HashMap::new();
     let mut transfers_cache: HashMap<usize, bool> = HashMap::new();
-    let is_scalar_index_or_pred = |shape: &Shape| {
-        shape.dims.is_empty() && (shape.element.is_integer() || shape.element == Element::Pred)
-    };
     for body in 0..program.bodies.len() {
         let nodes = std::mem::take(&mut program.bodies[body].nodes);
         // Pre-fold scalar integer and predicate expressions (e.g. `select(i < 0, i + n, i)`) so
         // constant-start `DynamicSlice`s are recognized as static slices before `live_non_slice`.
         for node in &nodes {
-            if let (Op::Constant(lit), [dst]) = (&node.op, &node.results[..])
-                && is_scalar_index_or_pred(&program.values[*dst])
-            {
-                pre_known.insert(*dst, lit.clone());
-            } else if let [dst] = &node.results[..]
-                && matches!(
-                    node.op,
-                    Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Convert | Op::Reshape
-                )
-                && is_scalar_index_or_pred(&program.values[*dst])
-                && node.operands.iter().all(|o| pre_known.contains_key(o))
-                && let Some(mut lits) = folded(program, node, &pre_known)?
-                && lits.len() == 1
-            {
-                pre_known.insert(*dst, lits.remove(0));
+            if let Some((dst, lit)) = eval_scalar_literal(program, node, &pre_known)? {
+                pre_known.insert(dst, lit);
             }
         }
         // Only resolve `Slice` through `DynamicUpdateSlice` chains (and slice-transparent
@@ -2971,6 +3170,16 @@ pub(crate) fn propagate_same_origins(program: &mut Program, same: &HashMap<Value
             }
         }
     }
+}
+
+fn resolve_same(same: &HashMap<Value, Value>, mut value: Value) -> Value {
+    while let Some(&next) = same.get(&value) {
+        if next == value {
+            break;
+        }
+        value = next;
+    }
+    value
 }
 
 fn record_same(
@@ -4559,5 +4768,74 @@ mod tests {
                 _ => unreachable!(),
             }
         }
+    }
+
+    #[test]
+    fn folds_constant_selector_cases_clamped_switch_and_zero_trip_while_with_exact_parity() {
+        // 1. Nested constant-selector `stablehlo.if` (`0 == 0` true -> outer yes branch, then
+        //    clamped 3-arm `stablehlo.case` with `-1` clamping to arm 2, plus a zero-trip `while`
+        //    `5 < 5` false): every control-flow node must vanish, leaving pure straight-line ops
+        //    matching raw `eval` bit-for-bit.
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{function_type = (tensor<4xf32>) -> tensor<4xf32>, sym_name = "main"}> ({
+          ^bb0(%x: tensor<4xf32>):
+            %c0 = "stablehlo.constant"() <{value = dense<0> : tensor<i32>}> : () -> tensor<i32>
+            %cm1 = "stablehlo.constant"() <{value = dense<-1> : tensor<i32>}> : () -> tensor<i32>
+            %c5 = "stablehlo.constant"() <{value = dense<5> : tensor<i32>}> : () -> tensor<i32>
+            %is_zero = "stablehlo.compare"(%c0, %c0) <{comparison_direction = #stablehlo<comparison_direction EQ>}> : (tensor<i32>, tensor<i32>) -> tensor<i1>
+            %branched = "stablehlo.if"(%is_zero) ({
+              %sw = "stablehlo.case"(%cm1) ({
+                %k1 = "stablehlo.constant"() <{value = dense<1.0> : tensor<4xf32>}> : () -> tensor<4xf32>
+                %r0 = "stablehlo.add"(%x, %k1) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%r0) : (tensor<4xf32>) -> ()
+              }, {
+                %k2 = "stablehlo.constant"() <{value = dense<2.0> : tensor<4xf32>}> : () -> tensor<4xf32>
+                %r1 = "stablehlo.add"(%x, %k2) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%r1) : (tensor<4xf32>) -> ()
+              }, {
+                %k3 = "stablehlo.constant"() <{value = dense<3.0> : tensor<4xf32>}> : () -> tensor<4xf32>
+                %r2 = "stablehlo.multiply"(%x, %k3) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "stablehlo.return"(%r2) : (tensor<4xf32>) -> ()
+              }) : (tensor<i32>) -> tensor<4xf32>
+              "stablehlo.return"(%sw) : (tensor<4xf32>) -> ()
+            }, {
+              %dead = "stablehlo.constant"() <{value = dense<99.0> : tensor<4xf32>}> : () -> tensor<4xf32>
+              "stablehlo.return"(%dead) : (tensor<4xf32>) -> ()
+            }) : (tensor<i1>) -> tensor<4xf32>
+            %done:2 = "stablehlo.while"(%c5, %branched) ({
+            ^bb0(%i: tensor<i32>, %acc: tensor<4xf32>):
+              %lt = "stablehlo.compare"(%i, %c5) <{comparison_direction = #stablehlo<comparison_direction LT>}> : (tensor<i32>, tensor<i32>) -> tensor<i1>
+              "stablehlo.return"(%lt) : (tensor<i1>) -> ()
+            }, {
+            ^bb0(%i: tensor<i32>, %acc: tensor<4xf32>):
+              %one = "stablehlo.constant"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
+              %ni = "stablehlo.add"(%i, %one) : (tensor<i32>, tensor<i32>) -> tensor<i32>
+              %bad = "stablehlo.negate"(%acc) : (tensor<4xf32>) -> tensor<4xf32>
+              "stablehlo.return"(%ni, %bad) : (tensor<i32>, tensor<4xf32>) -> ()
+            }) : (tensor<i32>, tensor<4xf32>) -> (tensor<i32>, tensor<4xf32>)
+            "func.return"(%done#1) : (tensor<4xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let orig = Program::read(mlir.as_bytes()).expect("read const control mlir");
+        let mut simp = orig.clone();
+        simplify(&mut simp).expect("simplify const control");
+        assert!(
+            !simp.bodies[simp.main().body]
+                .nodes
+                .iter()
+                .any(|n| matches!(n.op, Op::Case { .. } | Op::While { .. })),
+            "all constant-selector Case and zero-trip While nodes must fold away: {:?}",
+            simp.bodies[simp.main().body].nodes
+        );
+        let x_bytes: Vec<u8> = [1.5f32, -2.0, 4.0, 0.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        assert_simplified_matches_raw(
+            &orig,
+            simp,
+            vec![vec![x_bytes]],
+            "constant Case/While folding must match raw eval bit-for-bit",
+        );
     }
 }

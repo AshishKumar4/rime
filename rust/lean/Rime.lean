@@ -13,3 +13,4 @@ import Rime.Ptx.Floats
 import Rime.Semantics.GraphToTiled
 import Rime.Semantics.GraphPruning
 import Rime.Semantics.TiledToPtx
+import Rime.Semantics.ElemAddEndToEnd
