@@ -93,22 +93,30 @@ for sku, topo in (("v5e", "v5e:2x2"), ("v6e", "v6e:2x2")):
         )))
     # 3. Native TPU GDN (PerHead), KDA (PerKeyDim), SSD recurrences (fwd + bwd)
     for tag, decay, delta, beta, starts, ep, pr in [
-        ("gdn", "per_head", True, True, True, True, True),
-        ("kda", "per_key", True, True, False, False, False),
-        ("ssd", "per_head", False, False, False, False, False),
+        ("gdn", "per_head", True, True, True, "silu", "l2"),
+        ("kda", "per_key", True, True, False, None, None),
+        ("ssd", "per_head", False, False, False, None, None),
     ]:
         cases.append((f"{tag}_fwd_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_fwd(
-            f"tpu_{tag}_fwd_{sku}", 1, 2, 2, 256, 64, 64, 64, "bf16", sku,
-            decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
-            epilogue_norm=ep, prologue_qknorm_rope=pr,
+            f"tpu_{tag}_fwd_{sku}", 1, 2, 2, 256, 64, 64, "bf16", sku,
+            chunk_size=64, decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
+            epilogue_norm=ep, prologue_norm=pr, prologue_has_rope=(pr is not None),
         )))
         cases.append((f"{tag}_bwd_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_bwd(
-            f"tpu_{tag}_bwd_{sku}", 1, 2, 2, 256, 64, 64, 64, "bf16", sku,
-            decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
+            f"tpu_{tag}_bwd_{sku}", 1, 2, 2, 256, 64, 64, "bf16", sku,
+            chunk_size=64, decay=decay, delta_rule=delta, has_beta=beta, has_starts=starts,
         )))
-    # 4. Native TPU dynamic ragged MoE GMM & TGMM
+        cases.append((f"{tag}_bwd_cum_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_bwd(
+            f"tpu_{tag}_bwd_cum_{sku}", 1, 2, 2, 256, 64, 64, "bf16", sku,
+            chunk_size=64, decay=decay, delta_rule=delta, has_beta=beta,
+            input_is_cumsum=True, base2=True,
+        )))
+    # 4. Native TPU dynamic ragged MoE GMM (with fused SiLU hook!) & TGMM
+    hb = rime.HookBuilder(1)
+    hb.output(hb.unary("silu", hb.lane(0)), "bf16")
     cases.append((f"moe_gmm_{sku}", topo, rime.schedule_lower_tpu_ragged_gmm(
-        f"tpu_moe_gmm_{sku}", 8, 512, 512, 512, "bf16", sku, out_dtype="bf16", transpose_b=True,
+        f"tpu_moe_gmm_{sku}", 8, 512, 512, 512, "bf16", sku,
+        out_dtype="bf16", transpose_b=True, epilogue_hook=hb.finish(),
     )))
     cases.append((f"moe_tgmm_{sku}", topo, rime.schedule_lower_tpu_ragged_tgmm(
         f"tpu_moe_tgmm_{sku}", 8, 512, 512, 512, "bf16", sku, out_dtype="f32", transpose_b=False,
