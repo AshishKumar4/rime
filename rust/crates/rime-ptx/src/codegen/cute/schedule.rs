@@ -4097,8 +4097,18 @@ pub fn lower_tiled_schedule(
                     remaining_tcgen.push(p);
                 }
             }
+            // `tcgen05.commit` + `mbarrier.try_wait` retires every preceding MMA in that role's
+            // FIFO queue: emit at most ONE flush per role and drop all retired siblings.
+            let mut flushed_roles: BTreeSet<u32> = BTreeSet::new();
+            let mut unique_flushes = Vec::new();
+            for p in to_flush_tcgen {
+                if flushed_roles.insert(p.role_ctx.id) {
+                    unique_flushes.push(p);
+                }
+            }
+            remaining_tcgen.retain(|p| !flushed_roles.contains(&p.role_ctx.id));
             pending_tcgen_waits = remaining_tcgen;
-            for (fi, p) in to_flush_tcgen.into_iter().enumerate() {
+            for (fi, p) in unique_flushes.into_iter().enumerate() {
                 let p_guarded = !in_disjoint_role && p.role_ctx.is_partial();
                 let p_skip = format!("L_TCFLUSH_SKIP_{op_idx}_{fi}");
                 emit_role_guard_enter(&mut body, p.role_ctx, p_guarded, &p_skip);
@@ -8455,7 +8465,11 @@ pub fn lower_tiled_schedule(
                         // Flush any loop-carried deferred `tcgen05` / `wgmma` product right at the
                         // loop exit label BEFORE `emit_fused_drain` reads TMEM/accumulator state
                         // (covering both SMEM-state and direct-copy fused drains).
+                        let mut flushed_fl_roles: BTreeSet<u32> = BTreeSet::new();
                         for (fi, p) in pending_tcgen_waits.drain(..).enumerate() {
+                            if !flushed_fl_roles.insert(p.role_ctx.id) {
+                                continue;
+                            }
                             product::emit_tcgen_wait_flush(
                                 &mut body,
                                 p.cta_group,
@@ -8539,7 +8553,11 @@ pub fn lower_tiled_schedule(
             ScheduleOp::MaskedStart { .. } | ScheduleOp::MaskedEnd { .. } => unreachable!(),
         }
         }
+        let mut flushed_seg_roles: BTreeSet<u32> = BTreeSet::new();
         for (fi, p) in pending_tcgen_waits.drain(..).enumerate() {
+            if !flushed_seg_roles.insert(p.role_ctx.id) {
+                continue;
+            }
             let p_guarded = !in_disjoint_role && p.role_ctx.is_partial();
             let p_skip = format!("L_SEGTC_SKIP_{seg_idx}_{fi}");
             emit_role_guard_enter(&mut body, p.role_ctx, p_guarded, &p_skip);
