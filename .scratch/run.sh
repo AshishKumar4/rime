@@ -3,10 +3,21 @@ set -euo pipefail
 out=$PWD/.scratch/out
 mkdir -p "$out"
 export OUT=$out NVGPU_LEAN_WORKERS=$(nproc)
+status=0
+sha=48ce67a0616b3f987b987b7902124453681d55e9
+git fetch -q --depth=1 origin "$sha"
+git worktree add --detach "$RUNNER_TEMP/candidate" "$sha"
+cd "$RUNNER_TEMP/candidate"
 uv venv -p 3.12 "$RUNNER_TEMP/cuda"
 uv pip install --python "$RUNNER_TEMP/cuda/bin/python" --no-deps nvidia-cuda-nvcc==13.4.92 nvidia-cuda-runtime==13.4.92
 site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
 export DEW_PTXAS="$site/nvidia/cu13/bin/ptxas"
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx -p rime-pjrt --lib --no-fail-fast -- \
+    codegen::opt::tests:: a_deterministic_backward_gathers_a_shared_bias_gradient \
+    a_split_pairs_finish_takes_the_epilogue_from_its_parts_sums_behavioral_ptx_eval \
+    a_wy_key_launch_reserves_its_copies_tiles_only_where_it_copies_ahead \
+    a_diagonal_walk_at_a_training_shape_certifies_on_its_whole_grid \
+    k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn > "$out/targeted.txt" 2>&1 || status=$?
 python3 - <<'PY'
 from pathlib import Path
 p=Path('rust/crates/rime-ptx/src/codegen/opt/mod.rs')
@@ -65,3 +76,5 @@ def run(kv):
     print(h[:12],res.stderr,flush=True);res.check_returncode()
 with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ['NVGPU_LEAN_WORKERS'])) as pool:list(pool.map(run,unique.items()))
 PY
+if (( status )); then tail -55 "$out/targeted.txt"; fi
+exit "$status"
