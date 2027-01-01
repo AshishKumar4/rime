@@ -83,8 +83,8 @@ pub(crate) const fn blackwell_bwd_128x128_smem_const(head_cols: u32, max_smem_by
     if total <= max_smem_bytes { Some(total) } else { None }
 }
 
-/// Constructs and formally verifies the 1-CTA `128Q × 128K` backward `TiledProgram` (`PhysicalSmemLayout`
-/// + `SmemOverlaySlab` + 2-lap `TmaBulkWait` + `TmemColumnLayout::GappedHalfK` + `TcgenCommit`), returning
+/// Constructs and formally verifies the 1-CTA `128Q × 128K` backward `TiledProgram` (`PhysicalSmemLayout`,
+/// `SmemOverlaySlab`, 2-lap `TmaBulkWait`, `TmemColumnLayout::GappedHalfK`, and `TcgenCommit`), returning
 /// its verified physical SMEM offsets.
 fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128SmemLayout {
     let d = u64::from(head_cols);
@@ -866,7 +866,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
         "shl.b32 %r_tmem_row, %r_wq, 21;".into(),
         "add.u32 %r_tmem_dp_row, %r_tmem_row, %r_tmem_dp0;".into(),
         // `k = %r_sm_tid` for `dS^T` (`128K × 128Q` B128), `q = %r_sm_tid` for `dQ` (Panel 0: `0..63`, Panel 1: `64..127`).
-        format!("mad.lo.u32 %r_ds_addr, %r_sm_tid, 128, %r_smem32;"),
+        "mad.lo.u32 %r_ds_addr, %r_sm_tid, 128, %r_smem32;".into(),
         format!("add.u32 %r_ds_addr, %r_ds_addr, {};", lay.ds_off),
         "and.b32 %r_step_a, %r_sm_tid, 63;".into(),
         "shr.u32 %r_step_b, %r_sm_tid, 6;".into(),
