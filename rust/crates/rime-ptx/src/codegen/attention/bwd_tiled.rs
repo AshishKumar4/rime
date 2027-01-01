@@ -157,13 +157,11 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         ops.push(ScheduleOp::BarrierInit { barrier: b, role: 0 });
     }
     ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 });
-    // Load stationary K, V and mark overlay panels initially free.
+    // Load stationary K, V.
     ops.push(ScheduleOp::GenericStore { dst: 6, space: MemorySpace::Smem, role: 6 });
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 6 });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 7, ring: None, slot: 0, bytes: tile_bytes, role: 3, multicast_mask: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: 2, dst: 8, ring: None, slot: 0, bytes: tile_bytes, role: 3, multicast_mask: 0 });
-    ops.push(ScheduleOp::BarrierArrive { barrier: 5, role: 5, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    ops.push(ScheduleOp::BarrierArrive { barrier: 6, role: 5, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     // Verified 2-lap steady-state overlay lifecycle (`dS` -> `dQ` MMA -> `dQ_p0/p1` -> deferred TMA ReduceAdd -> `TmaBulkWait(1/0)`).
     ops.push(ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 });
     ops.push(ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 3 });
@@ -193,12 +191,11 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
             product_flags: Some((false, true, false, true)),
         },
     );
-    // Role 2 waits Panel-0 retired (`barrier 5`), writes `dS` [0..32 KiB), signals `barrier 2`.
-    ops.push(ScheduleOp::BarrierWait { barrier: 5, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
+    // Role 2 writes `dS` [0..32 KiB) (after prior lap's `barrier 5` Panel-0 retirement), signals `barrier 2`.
     ops.push(ScheduleOp::GenericStore { dst: 11, space: MemorySpace::Smem, role: 2 });
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 2 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    // Role 4 waits `dS` ready, runs `dQ = dS @ K`, commits `barrier 3` (`TcgenCommit` retires `dS` read).
+    // Role 4 waits `dS` ready, runs `dQ = dS @ K`, commits `barrier 3` (`TcgenCommit` retires `dS` read), releases `Q` ring.
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 4, scope: Scope::Cta, slot: 0, phase: 0 });
     let dq_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: 11, rhs: 7, acc: 15, m: 128, n: head_cols, k: 128, cta_group: 1, role: 4 });
@@ -207,14 +204,15 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
     ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 4, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     atts.insert(dq_com, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 4 });
-    // Role 2 waits `dq_full` (`barrier 3`) and Panel-1 retired (`barrier 6`), stages `dQ_p0` & `dQ_p1`, signals `barrier 4`.
+    ops.push(ScheduleOp::BarrierArrive { barrier: 1, role: 4, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    ops.push(ScheduleOp::BarrierWait { barrier: 1, role: 3, scope: Scope::Cta, slot: 0, phase: 0 });
+    // Role 2 waits `dq_full` (`barrier 3`), stages `dQ_p0` & `dQ_p1`, signals `barrier 4`.
     ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
-    ops.push(ScheduleOp::BarrierWait { barrier: 6, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::GenericStore { dst: 12, space: MemorySpace::Smem, role: 2 });
     ops.push(ScheduleOp::GenericStore { dst: 13, space: MemorySpace::Smem, role: 2 });
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 2 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 4, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    // Role 5 waits `dq_smem_full` (`barrier 4`), fires deferred TMA ReduceAdd on Panels 0 & 1, retires Panel 0 (`read 1`) -> `barrier 5`, Panel 1 (`read 0`) -> `barrier 6`.
+    // Role 5 fires deferred TMA ReduceAdd on Panels 0 & 1, retires Panel 0 (`read 1`) -> Role 2 `barrier 5`, Panel 1 (`read 0`) -> Role 2 `barrier 6`.
     ops.push(ScheduleOp::BarrierWait { barrier: 4, role: 5, scope: Scope::Cta, slot: 0, phase: 0 });
     let tma_p0 = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 12, dst: 4, ring: None, slot: 0, bytes: dq_half_bytes, role: 5, multicast_mask: 0 });
@@ -226,10 +224,12 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 5 });
     atts.insert(w1, TileOpAttachment::TmaBulkWait { read_remaining: 1 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 5, role: 5, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    ops.push(ScheduleOp::BarrierWait { barrier: 5, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     let w0 = ops.len();
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 5 });
     atts.insert(w0, TileOpAttachment::TmaBulkWait { read_remaining: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 6, role: 5, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    ops.push(ScheduleOp::BarrierWait { barrier: 6, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 1, role: 0 });
 
@@ -1407,9 +1407,10 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
         BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-        BarrierSpec { id: 4, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+        BarrierSpec { id: 4, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 5, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 6, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+        BarrierSpec { id: 7, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
     ];
     let rings = vec![
         RingSpec { id: 0, space: MemorySpace::Smem, stages: 3, bytes_per_stage: k_bytes, full_barrier: 0, empty_barrier: 1, producer_role: 1, consumer_role: 2 },
@@ -1417,23 +1418,24 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
     ];
     let mut ops = Vec::new();
     let mut atts = BTreeMap::new();
-    for b in 0..7u32 {
+    for b in 0..8u32 {
         ops.push(ScheduleOp::BarrierInit { barrier: b, role: 0 });
     }
     ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_columns, cta_group: 1, role: 0 });
-    // Prologue: Role 1 loads Q & dO_init -> Role 0 copies dO_init SMEM -> TMEM -> signals `do_ready` (`barrier 5`).
+    // Prologue: Role 1 loads Q & dO_init -> Role 0 copies dO_init SMEM -> TMEM -> signals `do_ready` (`barriers 5 & 7`).
     ops.push(ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 0 });
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
-    ops.push(ScheduleOp::BarrierArrive { barrier: 4, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 2 * q_bytes, masked_drain: false });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 6, ring: None, slot: 0, bytes: q_bytes, role: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 7, ring: None, slot: 0, bytes: q_bytes, role: 1, multicast_mask: 0 });
+    ops.push(ScheduleOp::BarrierArrive { barrier: 4, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     ops.push(ScheduleOp::BarrierWait { barrier: 4, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: 7, dst: 12, ring: None, slot: 0, bytes: q_bytes, role: 0, multicast_mask: 0 });
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 5, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    // Mainloop: Role 1 waits `do_ready`, streams 3K + 2V over dead `dO_init`.
+    ops.push(ScheduleOp::BarrierArrive { barrier: 7, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    // Mainloop: Role 1 & Role 2 wait `do_ready`, stream 3K + 2V over dead `dO_init`.
     ops.push(ScheduleOp::BarrierWait { barrier: 5, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
-    ops.push(ScheduleOp::BarrierWait { barrier: 5, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::BarrierWait { barrier: 7, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 });
     ops.push(ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 1 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: k_bytes, masked_drain: false });
@@ -1470,13 +1472,17 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
             product_flags: Some((false, true, false, true)),
         },
     );
-    let done_com = ops.len();
-    ops.push(ScheduleOp::BarrierArrive { barrier: 6, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    atts.insert(done_com, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 });
     ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 2 });
+    let k_rel_com = ops.len();
+    ops.push(ScheduleOp::BarrierArrive { barrier: 1, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    atts.insert(k_rel_com, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
+    ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    ops.push(ScheduleOp::BarrierWait { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
-    // Epilogue: Role 0 waits `dq_done` (`barrier 6`), drains `dQ` over dead `3K+2V` ring.
+    // Epilogue: Role 2 commits `dq_done` (`barrier 6`), Role 0 waits and drains `dQ` over dead `3K+2V` ring.
+    ops.push(ScheduleOp::BarrierArrive { barrier: 6, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     ops.push(ScheduleOp::BarrierWait { barrier: 6, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::GenericStore { dst: 10, space: MemorySpace::Smem, role: 0 });
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
@@ -2520,6 +2526,7 @@ fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: 
                 format!("L_DQ_WV_{tag}:"),
                 format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {v_bar_off}], %r_v_par;"),
                 format!("@!%p_done bra L_DQ_WV_{tag};"),
+                "xor.b32 %r_v_par, %r_v_par, 1;".into(),
             ]);
             emit_dp_product(body, spec, dq_dp_family(v_off), ("%r_smem32", "%r_smem32"), "%r_tmem_base", (0, spec.block_kv));
         } else {
@@ -2590,9 +2597,6 @@ fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: 
         load_v_asym(&mut body, "%r_kidx", "P0");
     }
     score_tile(&mut body, "FIRST");
-    if dq_asym {
-        body.push("xor.b32 %r_v_par, %r_v_par, 1;".into());
-    }
     body.extend([
         "L_DQ_LOOP:".into(),
         "setp.ge.u32 %p_q_end, %r_kidx, %r_tiles;".into(),
@@ -2735,9 +2739,6 @@ fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: 
     }
     if spec.most_tiles() > 1 {
         score_tile(&mut body, "NEXT");
-        if dq_asym {
-            body.push("xor.b32 %r_v_par, %r_v_par, 1;".into());
-        }
     }
     body.extend([
         "bra L_DQ_LOOP;".into(),
