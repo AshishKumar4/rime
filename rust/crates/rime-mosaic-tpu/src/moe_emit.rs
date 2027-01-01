@@ -106,13 +106,7 @@ pub(crate) fn plan_ragged_gemm_scratches(
         let out_ty = account(&acc_sh, ov.dtype)?;
         let rem_m = av.shape[0] % tm;
         let k_total = av.shape[1];
-        let n_total = if *is_tgmm {
-            bv.shape[1]
-        } else if *transpose_b {
-            bv.shape[1]
-        } else {
-            bv.shape[2]
-        };
+        let n_total = if *is_tgmm || *transpose_b { bv.shape[1] } else { bv.shape[2] };
         let rem_k = k_total % tk;
         let rem_n = n_total % tn;
         let lanes = u64::from(caps.vreg_lanes);
