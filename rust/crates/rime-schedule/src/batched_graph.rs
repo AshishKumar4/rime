@@ -12,7 +12,7 @@ use crate::ir::{
 use crate::tile_graph::{
     ChunkDecayMode, DrainMode, ElementwiseBinOp, GateActivation, GridAxis, GridRemap, ReduceKind,
     TileDimMap, TileIndexSource, TileOpAttachment, TileViews, TiledProgram, TiledProgramError,
-    ViewTileMap, tiled_program, validate_tiled_program,
+    ViewTileMap, push_copy, tiled_program, validate_tiled_program,
 };
 
 /// Log-decay layout for batched chunked recurrences.
@@ -306,9 +306,230 @@ fn add_3d_rope_view(
     id
 }
 
-fn push_copy(ops: &mut Vec<ScheduleOp>, views: &TileViews, src: BufferId, dst: BufferId) {
-    let bytes = views.0[src as usize].bytes();
-    ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role: 0, multicast_mask: 0 });
+/// Shared staged `(g_in_s, g_cum_s, beta_s, starts_s)` views for chunked recurrence fwd & bwd.
+fn alloc_decay_staged_views(
+    views: &mut TileViews,
+    cfg: &BatchedChunkRecurrenceConfig,
+    c64: u64,
+    dk: u64,
+    stage_space: MemorySpace,
+) -> (Option<BufferId>, Option<BufferId>, Option<BufferId>, Option<BufferId>) {
+    let g_in_s = match cfg.decay {
+        DecayAxis::None => None,
+        DecayAxis::PerHead => Some(views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false)),
+        DecayAxis::PerKeyDim => Some(views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)),
+    };
+    let g_cum_s = if g_in_s.is_some() && !cfg.input_is_cumsum {
+        match cfg.decay {
+            DecayAxis::PerHead => Some(views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false)),
+            DecayAxis::PerKeyDim => Some(views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)),
+            DecayAxis::None => None,
+        }
+    } else {
+        g_in_s
+    };
+    let beta_s = cfg.has_beta.then(|| views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false));
+    let starts_s = cfg.has_starts.then(|| views.add(ScalarDType::I32, vec![c64], &["c"], stage_space, false));
+    (g_in_s, g_cum_s, beta_s, starts_s)
+}
+
+struct WyForwardViews {
+    k_beta: BufferId,
+    v_beta: BufferId,
+    a_raw: BufferId,
+    a_dec: BufferId,
+    t_inv: BufferId,
+    k_g: BufferId,
+    w_f32: BufferId,
+    w: BufferId,
+    u_f32: BufferId,
+    u_cast: Option<BufferId>,
+    wh: BufferId,
+    v_new: BufferId,
+}
+
+fn alloc_wy_forward_views(
+    views: &mut TileViews,
+    io_dtype: ScalarDType,
+    c64: u64,
+    dk: u64,
+    dv: u64,
+    stage_space: MemorySpace,
+    need_u_cast: bool,
+) -> WyForwardViews {
+    WyForwardViews {
+        k_beta: views.add(io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false),
+        v_beta: views.add(io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false),
+        a_raw: views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false),
+        a_dec: views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false),
+        t_inv: views.add(io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false),
+        k_g: views.add(io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false),
+        w_f32: views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false),
+        w: views.add(io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false),
+        u_f32: views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false),
+        u_cast: need_u_cast.then(|| views.add(io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false)),
+        wh: views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false),
+        v_new: views.add(io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false),
+    }
+}
+
+/// Emits shared forward WY transform (`T = (I + strict_tril(A))^{-1}`, `W`, `U`, `V_new = U - W @ H_c`)
+/// or SSD `beta` value scaling, returning `v_eff_s`. Shared by both forward and backward recompute
+/// so the two paths share one exact mathematical definition.
+#[allow(clippy::too_many_arguments)]
+fn emit_wy_or_ssd_v_eff(
+    ops: &mut Vec<ScheduleOp>,
+    atts: &mut BTreeMap<usize, TileOpAttachment>,
+    cfg: &BatchedChunkRecurrenceConfig,
+    (c32, dk32, dv32): (u32, u32, u32),
+    (k_s, v_s, h_state_s): (BufferId, BufferId, BufferId),
+    (g_cum_s, beta_s, starts_s): (Option<BufferId>, Option<BufferId>, Option<BufferId>),
+    wy_fwd: Option<&WyForwardViews>,
+    ssd_v_scaled_s: Option<BufferId>,
+) -> BufferId {
+    let one_bits = 1.0f32.to_bits();
+    if let Some(wf) = wy_fwd {
+        push_reduce(
+            ops, atts, k_s, wf.k_beta, 1,
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+        );
+        push_reduce(
+            ops, atts, v_s, wf.v_beta, 1,
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+        );
+        if cfg.decay == DecayAxis::PerKeyDim {
+            push_reduce(
+                ops, atts, wf.k_beta, wf.a_dec, 1,
+                ReduceKind::PerKeyIntraScores {
+                    k_view: k_s,
+                    g_view: g_cum_s.expect("PerKeyDim g"),
+                    beta_view: None,
+                    starts_view: starts_s,
+                    scale_bits: one_bits,
+                    strict: true,
+                    base2: cfg.base2,
+                },
+            );
+        } else {
+            push_product(ops, atts, wf.k_beta, k_s, wf.a_raw, (c32, c32, dk32), (false, true));
+            push_reduce(
+                ops, atts, wf.a_raw, wf.a_dec, 1,
+                ReduceKind::ChunkDecay {
+                    g_view: g_cum_s,
+                    starts_view: starts_s,
+                    scale_bits: one_bits,
+                    mode: ChunkDecayMode::StrictCausalIntra,
+                    base2: cfg.base2,
+                },
+            );
+        }
+        push_reduce(ops, atts, wf.a_dec, wf.t_inv, 1, ReduceKind::UnitLowerTriSolve);
+        push_reduce(
+            ops, atts, wf.k_beta, wf.k_g, 1,
+            ReduceKind::ChunkDecay {
+                g_view: g_cum_s,
+                starts_view: starts_s,
+                scale_bits: one_bits,
+                mode: ChunkDecayMode::RowForward,
+                base2: cfg.base2,
+            },
+        );
+        push_product(ops, atts, wf.t_inv, wf.k_g, wf.w_f32, (c32, dk32, c32), (false, false));
+        ops.push(ScheduleOp::elementwise(vec![wf.w_f32], wf.w, 0));
+        push_product(ops, atts, wf.t_inv, wf.v_beta, wf.u_f32, (c32, dv32, c32), (false, false));
+        if let Some(uc) = wf.u_cast {
+            ops.push(ScheduleOp::elementwise(vec![wf.u_f32], uc, 0));
+        }
+        push_product(ops, atts, wf.w, h_state_s, wf.wh, (c32, dv32, dk32), (false, false));
+        push_binop(ops, atts, wf.u_f32, wf.wh, wf.v_new, ElementwiseBinOp::Sub);
+        wf.v_new
+    } else if let Some(vs_scaled) = ssd_v_scaled_s {
+        push_reduce(
+            ops, atts, v_s, vs_scaled, 1,
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+        );
+        vs_scaled
+    } else {
+        v_s
+    }
+}
+
+/// Emits shared intra-chunk decayed attention score matrix `S [C, C]` (`PerKeyDim` or `PerHead`/`None`).
+#[allow(clippy::too_many_arguments)]
+fn emit_intra_scores(
+    ops: &mut Vec<ScheduleOp>,
+    atts: &mut BTreeMap<usize, TileOpAttachment>,
+    cfg: &BatchedChunkRecurrenceConfig,
+    (c32, dk32): (u32, u32),
+    (q_s, k_s, s_raw_s, s_dec_s): (BufferId, BufferId, Option<BufferId>, BufferId),
+    (g_cum_s, starts_s): (Option<BufferId>, Option<BufferId>),
+) {
+    if cfg.decay == DecayAxis::PerKeyDim {
+        push_reduce(
+            ops, atts, q_s, s_dec_s, 1,
+            ReduceKind::PerKeyIntraScores {
+                k_view: k_s,
+                g_view: g_cum_s.expect("PerKeyDim g"),
+                beta_view: None,
+                starts_view: starts_s,
+                scale_bits: cfg.scale_bits,
+                strict: false,
+                base2: cfg.base2,
+            },
+        );
+    } else {
+        let sraw = s_raw_s.expect("PerHead/None s_raw");
+        push_product(ops, atts, q_s, k_s, sraw, (c32, c32, dk32), (false, true));
+        push_reduce(
+            ops, atts, sraw, s_dec_s, 1,
+            ReduceKind::ChunkDecay {
+                g_view: g_cum_s,
+                starts_view: starts_s,
+                scale_bits: cfg.scale_bits,
+                mode: ChunkDecayMode::CausalIntra,
+                base2: cfg.base2,
+            },
+        );
+    }
+}
+
+/// Finalizes and validates a batched chunked recurrence [`TiledProgram`].
+#[allow(clippy::too_many_arguments)]
+fn finish_recurrence_program(
+    name: impl Into<String>,
+    variant: LaunchVariant,
+    grid: [u32; 3],
+    block_threads: u32,
+    views: TileViews,
+    rb: StagedRingBuilder,
+    ops: Vec<ScheduleOp>,
+    tile_maps: Vec<ViewTileMap>,
+    atts: BTreeMap<usize, TileOpAttachment>,
+) -> Result<TiledProgram, TiledProgramError> {
+    let prog = TiledProgram {
+        schedule: KernelSchedule {
+            name: name.into(),
+            family: KernelFamily::Recurrence,
+            variant,
+            precision: PrecisionMode::FastDefault,
+            grid,
+            block: [block_threads, 1, 1],
+            cluster: [1, 1, 1],
+            cta_group: 1,
+            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
+            views: views.0,
+            barriers: rb.barriers,
+            rings: rb.rings,
+            ops,
+            requires_gradient_barrier: false,
+        },
+        grid_remap: GridRemap::Identity,
+        tile_maps,
+        op_attachments: atts,
+        physical_layout: None,
+    };
+    validate_tiled_program(&prog)?;
+    Ok(prog)
 }
 
 fn push_reduce(
@@ -485,22 +706,8 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     let q_in_s = views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
     let k_in_s = views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
     let v_s = views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false);
-    let g_in_s = match cfg.decay {
-        DecayAxis::None => None,
-        DecayAxis::PerHead => Some(views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false)),
-        DecayAxis::PerKeyDim => Some(views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)),
-    };
-    let g_cum_s = if g_in_s.is_some() && !cfg.input_is_cumsum {
-        match cfg.decay {
-            DecayAxis::PerHead => Some(views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false)),
-            DecayAxis::PerKeyDim => Some(views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)),
-            DecayAxis::None => None,
-        }
-    } else {
-        g_in_s
-    };
-    let beta_s = cfg.has_beta.then(|| views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false));
-    let starts_s = cfg.has_starts.then(|| views.add(ScalarDType::I32, vec![c64], &["c"], stage_space, false));
+    let (g_in_s, g_cum_s, beta_s, starts_s) =
+        alloc_decay_staged_views(&mut views, &cfg, c64, dk, stage_space);
     let z_s = cfg.epilogue_norm.map(|_| views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false));
     let nw_s = nw_g.map(|_| views.add(ScalarDType::F32, vec![dv], &["dv"], stage_space, false));
     let cos_s = cos_g.map(|_| views.add(ScalarDType::F32, vec![c64, dk / 2], &["c", "dh"], stage_space, false));
@@ -521,23 +728,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     let dh_s = views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false);
 
     // Optional delta-rule WY staging views
-    let wy = if cfg.delta_rule {
-        Some((
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // k_beta_s
-            views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false), // v_beta_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // a_raw_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // a_dec_s
-            views.add(cfg.io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false), // t_inv_s
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // k_g_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // w_f32_s
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // w_s
-            views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false), // u_s
-            views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false), // wh_s
-            views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false), // v_new_s
-        ))
-    } else {
-        None
-    };
+    let wy = cfg.delta_rule.then(|| alloc_wy_forward_views(&mut views, cfg.io_dtype, c64, dk, dv, stage_space, false));
     let ssd_v_scaled_s = (!cfg.delta_rule && cfg.has_beta)
         .then(|| views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false));
 
@@ -660,70 +851,10 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     }
 
     // Delta rule WY transform or SSD beta scaling -> v_eff_s
-    let v_eff_s = if let Some((
-        k_beta_s, v_beta_s, a_raw_s, a_dec_s, t_inv_s, k_g_s, w_f32_s, w_s, u_s, wh_s, v_new_s,
-    )) = wy
-    {
-        push_reduce(
-            &mut ops, &mut atts, k_s, k_beta_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
-        );
-        push_reduce(
-            &mut ops, &mut atts, v_s, v_beta_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
-        );
-        if cfg.decay == DecayAxis::PerKeyDim {
-            push_reduce(
-                &mut ops, &mut atts, k_beta_s, a_dec_s, 1,
-                ReduceKind::PerKeyIntraScores {
-                    k_view: k_s,
-                    g_view: g_cum_s.expect("PerKeyDim g"),
-                    beta_view: None,
-                    starts_view: starts_s,
-                    scale_bits: one_bits,
-                    strict: true,
-                    base2: cfg.base2,
-                },
-            );
-        } else {
-            push_product(&mut ops, &mut atts, k_beta_s, k_s, a_raw_s, (c32, c32, dk32), (false, true));
-            push_reduce(
-                &mut ops, &mut atts, a_raw_s, a_dec_s, 1,
-                ReduceKind::ChunkDecay {
-                    g_view: g_cum_s,
-                    starts_view: starts_s,
-                    scale_bits: one_bits,
-                    mode: ChunkDecayMode::StrictCausalIntra,
-                    base2: cfg.base2,
-                },
-            );
-        }
-        push_reduce(&mut ops, &mut atts, a_dec_s, t_inv_s, 1, ReduceKind::UnitLowerTriSolve);
-        push_reduce(
-            &mut ops, &mut atts, k_beta_s, k_g_s, 1,
-            ReduceKind::ChunkDecay {
-                g_view: g_cum_s,
-                starts_view: starts_s,
-                scale_bits: one_bits,
-                mode: ChunkDecayMode::RowForward,
-                base2: cfg.base2,
-            },
-        );
-        push_product(&mut ops, &mut atts, t_inv_s, k_g_s, w_f32_s, (c32, dk32, c32), (false, false));
-        ops.push(ScheduleOp::elementwise(vec![w_f32_s], w_s, 0));
-        push_product(&mut ops, &mut atts, t_inv_s, v_beta_s, u_s, (c32, dv32, c32), (false, false));
-        push_product(&mut ops, &mut atts, w_s, h_cast_s, wh_s, (c32, dv32, dk32), (false, false));
-        push_binop(&mut ops, &mut atts, u_s, wh_s, v_new_s, ElementwiseBinOp::Sub);
-        v_new_s
-    } else if let Some(vs_scaled) = ssd_v_scaled_s {
-        push_reduce(
-            &mut ops, &mut atts, v_s, vs_scaled, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
-        );
-        vs_scaled
-    } else {
-        v_s
-    };
+    let v_eff_s = emit_wy_or_ssd_v_eff(
+        &mut ops, &mut atts, &cfg, (c32, dk32, dv32), (k_s, v_s, h_cast_s),
+        (g_cum_s, beta_s, starts_s), wy.as_ref(), ssd_v_scaled_s,
+    );
 
     // Output O = (Q * scale * exp(g)) @ H_c + S @ V_eff
     push_reduce(
@@ -737,33 +868,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
         },
     );
     push_product(&mut ops, &mut atts, q_dec_s, h_cast_s, o_inter_s, (c32, dv32, dk32), (false, false));
-    if cfg.decay == DecayAxis::PerKeyDim {
-        push_reduce(
-            &mut ops, &mut atts, q_s, s_dec_s, 1,
-            ReduceKind::PerKeyIntraScores {
-                k_view: k_s,
-                g_view: g_cum_s.expect("PerKeyDim g"),
-                beta_view: None,
-                starts_view: starts_s,
-                scale_bits: cfg.scale_bits,
-                strict: false,
-                base2: cfg.base2,
-            },
-        );
-    } else {
-        let sraw = s_raw_s.expect("PerHead/None s_raw");
-        push_product(&mut ops, &mut atts, q_s, k_s, sraw, (c32, c32, dk32), (false, true));
-        push_reduce(
-            &mut ops, &mut atts, sraw, s_dec_s, 1,
-            ReduceKind::ChunkDecay {
-                g_view: g_cum_s,
-                starts_view: starts_s,
-                scale_bits: cfg.scale_bits,
-                mode: ChunkDecayMode::CausalIntra,
-                base2: cfg.base2,
-            },
-        );
-    }
+    emit_intra_scores(&mut ops, &mut atts, &cfg, (c32, dk32), (q_s, k_s, s_raw_s, s_dec_s), (g_cum_s, starts_s));
     push_product(&mut ops, &mut atts, s_dec_s, v_eff_s, o_intra_s, (c32, dv32, c32), (false, false));
     push_binop(&mut ops, &mut atts, o_inter_s, o_intra_s, o_f32_s, ElementwiseBinOp::Add);
     if let Some(ep) = cfg.epilogue_norm {
@@ -811,30 +916,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     push_copy(&mut ops, &views, h_s, h_g);
 
-    let prog = TiledProgram {
-        schedule: KernelSchedule {
-            name: name.into(),
-            family: KernelFamily::Recurrence,
-            variant: LaunchVariant::Main,
-            precision: PrecisionMode::FastDefault,
-            grid: [gx, gy, 1],
-            block: [block_threads, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
-            views: views.0,
-            barriers: rb.barriers,
-            rings: rb.rings,
-            ops,
-            requires_gradient_barrier: false,
-        },
-        grid_remap: GridRemap::Identity,
-        tile_maps,
-        op_attachments: atts,
-        physical_layout: None,
-    };
-    validate_tiled_program(&prog)?;
-    Ok(prog)
+    finish_recurrence_program(name, LaunchVariant::Main, [gx, gy, 1], block_threads, views, rb, ops, tile_maps, atts)
 }
 
 /// Builds a fused, single-kernel batched multi-head / GQA chunked recurrence backward
@@ -907,22 +989,8 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     let v_s = views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false);
     let do_s = views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false);
     let hc_s = views.add(cfg.io_dtype, vec![dk, dv], &["dk", "dv"], stage_space, false);
-    let g_in_s = match cfg.decay {
-        DecayAxis::None => None,
-        DecayAxis::PerHead => Some(views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false)),
-        DecayAxis::PerKeyDim => Some(views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)),
-    };
-    let g_cum_s = if g_in_s.is_some() && !cfg.input_is_cumsum {
-        match cfg.decay {
-            DecayAxis::PerHead => Some(views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false)),
-            DecayAxis::PerKeyDim => Some(views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)),
-            DecayAxis::None => None,
-        }
-    } else {
-        g_in_s
-    };
-    let beta_s = cfg.has_beta.then(|| views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false));
-    let starts_s = cfg.has_starts.then(|| views.add(ScalarDType::I32, vec![c64], &["c"], stage_space, false));
+    let (g_in_s, g_cum_s, beta_s, starts_s) =
+        alloc_decay_staged_views(&mut views, &cfg, c64, dk, stage_space);
 
     let dh_s = views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false);
     let dh_cast_s = views.add(cfg.io_dtype, vec![dk, dv], &["dk", "dv"], stage_space, false);
@@ -930,42 +998,21 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     let dh_qdo_s = views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false);
     let dh_out_s = views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false);
 
-    let wy = if cfg.delta_rule {
-        Some((
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // k_beta_s
-            views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false), // v_beta_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // a_raw_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // a_dec_s
-            views.add(cfg.io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false), // t_inv_s
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // k_g_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // w_f32_s
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // w_s
-            views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false), // u_f32_s
-            views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false), // u_s
-            views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false), // wh_s
-            views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false), // v_new_s
-            // Backward WY scratch
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dw_pos_s = dV_new @ H_c^T
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // dw_cast_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dkg_s = T^T @ dW
-            views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false), // dkg_cast_s
-            views.add(ScalarDType::F32, vec![c64, dv], &["c", "dv"], stage_space, false), // dvb_s = T^T @ dV_new
-            views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false), // dvb_cast_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // da1_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // da2_s
-            views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false), // da_sum_s
-            views.add(cfg.io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false), // da_dec_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dkb_a_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dk_a_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dkg_dec_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dkb_tot_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dk_beta_scaled_s
-            views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false), // dk_wy_s
-            views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false), // dh_wy_s = W^T @ dV_new
-        ))
-    } else {
-        None
-    };
+    let wy_fwd = cfg.delta_rule.then(|| alloc_wy_forward_views(&mut views, cfg.io_dtype, c64, dk, dv, stage_space, true));
+    let wy_bwd = cfg.delta_rule.then(|| {
+        let mut f_cd = |d, n| views.add(ScalarDType::F32, vec![c64, d], &["c", n], stage_space, false);
+        let mut i_cd = |d, n| views.add(cfg.io_dtype, vec![c64, d], &["c", n], stage_space, false);
+        let mut f_cc = || views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false);
+        let da_dec_s = views.add(cfg.io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false);
+        (
+            f_cd(dk, "dk"), i_cd(dk, "dk"), // dw_pos_s, dw_cast_s
+            f_cd(dk, "dk"), i_cd(dk, "dk"), // dkg_s, dkg_cast_s
+            f_cd(dv, "dv"), i_cd(dv, "dv"), // dvb_s, dvb_cast_s
+            f_cc(), f_cc(), f_cc(), da_dec_s, // da1_s, da2_s, da_sum_s, da_dec_s
+            f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"), f_cd(dk, "dk"),
+            views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false), // dh_wy_s
+        )
+    });
     let ssd_v_scaled_s = (!cfg.delta_rule && cfg.has_beta)
         .then(|| views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false));
 
@@ -983,15 +1030,8 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     let dm_raw_s = views.add(ScalarDType::F32, vec![c64, c64], &["c", "c2"], stage_space, false);
     let ds_dec_s = (cfg.decay != DecayAxis::PerKeyDim)
         .then(|| views.add(cfg.io_dtype, vec![c64, c64], &["c", "c2"], stage_space, false));
-    let dq_raw_inter_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-    let dq_inter_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-    let dq_intra_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-    let dq_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-
-    let dk_raw_inter_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-    let dk_inter_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-    let dk_intra_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
-    let dk_base_s = views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false);
+    let [dq_raw_inter_s, dq_inter_s, dq_intra_s, dq_s, dk_raw_inter_s, dk_inter_s, dk_intra_s, dk_base_s] =
+        std::array::from_fn(|_| views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false));
     let dk_final_s = if cfg.delta_rule {
         views.add(ScalarDType::F32, vec![c64, dk], &["c", "dk"], stage_space, false)
     } else {
@@ -1075,73 +1115,11 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     }
     ops.push(ScheduleOp::elementwise(vec![dh_s], dh_cast_s, 0));
 
-    // Recompute V_eff (and WY T, W, U when delta_rule) in VMEM
-    let v_eff_s = if let Some((
-        k_beta_s, v_beta_s, a_raw_s, a_dec_s, t_inv_s, k_g_s, w_f32_s, w_s, u_f32_s, u_s, wh_s, v_new_s,
-        ..,
-    )) = wy
-    {
-        push_reduce(
-            &mut ops, &mut atts, k_s, k_beta_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
-        );
-        push_reduce(
-            &mut ops, &mut atts, v_s, v_beta_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
-        );
-        if cfg.decay == DecayAxis::PerKeyDim {
-            push_reduce(
-                &mut ops, &mut atts, k_beta_s, a_dec_s, 1,
-                ReduceKind::PerKeyIntraScores {
-                    k_view: k_s,
-                    g_view: g_cum_s.expect("PerKeyDim g"),
-                    beta_view: None,
-                    starts_view: starts_s,
-                    scale_bits: one_bits,
-                    strict: true,
-                    base2: cfg.base2,
-                },
-            );
-        } else {
-            push_product(&mut ops, &mut atts, k_beta_s, k_s, a_raw_s, (c32, c32, dk32), (false, true));
-            push_reduce(
-                &mut ops, &mut atts, a_raw_s, a_dec_s, 1,
-                ReduceKind::ChunkDecay {
-                    g_view: g_cum_s,
-                    starts_view: starts_s,
-                    scale_bits: one_bits,
-                    mode: ChunkDecayMode::StrictCausalIntra,
-                    base2: cfg.base2,
-                },
-            );
-        }
-        push_reduce(&mut ops, &mut atts, a_dec_s, t_inv_s, 1, ReduceKind::UnitLowerTriSolve);
-        push_reduce(
-            &mut ops, &mut atts, k_beta_s, k_g_s, 1,
-            ReduceKind::ChunkDecay {
-                g_view: g_cum_s,
-                starts_view: starts_s,
-                scale_bits: one_bits,
-                mode: ChunkDecayMode::RowForward,
-                base2: cfg.base2,
-            },
-        );
-        push_product(&mut ops, &mut atts, t_inv_s, k_g_s, w_f32_s, (c32, dk32, c32), (false, false));
-        ops.push(ScheduleOp::elementwise(vec![w_f32_s], w_s, 0));
-        push_product(&mut ops, &mut atts, t_inv_s, v_beta_s, u_f32_s, (c32, dv32, c32), (false, false));
-        ops.push(ScheduleOp::elementwise(vec![u_f32_s], u_s, 0));
-        push_product(&mut ops, &mut atts, w_s, hc_s, wh_s, (c32, dv32, dk32), (false, false));
-        push_binop(&mut ops, &mut atts, u_f32_s, wh_s, v_new_s, ElementwiseBinOp::Sub);
-        v_new_s
-    } else if let Some(vs_scaled) = ssd_v_scaled_s {
-        push_reduce(
-            &mut ops, &mut atts, v_s, vs_scaled, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
-        );
-        vs_scaled
-    } else {
-        v_s
-    };
+    // Recompute V_eff (and WY T, W, U when delta_rule) in VMEM via shared forward WY builder.
+    let v_eff_s = emit_wy_or_ssd_v_eff(
+        &mut ops, &mut atts, &cfg, (c32, dk32, dv32), (k_s, v_s, hc_s),
+        (g_cum_s, beta_s, starts_s), wy_fwd.as_ref(), ssd_v_scaled_s,
+    );
 
     // Recompute S, Q_dec, K_dec
     push_reduce(
@@ -1152,27 +1130,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         &mut ops, &mut atts, k_s, k_dec_s, 1,
         ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: one_bits, mode: ChunkDecayMode::RowToTerminal, base2: cfg.base2 },
     );
-    if cfg.decay == DecayAxis::PerKeyDim {
-        push_reduce(
-            &mut ops, &mut atts, q_s, s_dec_s, 1,
-            ReduceKind::PerKeyIntraScores {
-                k_view: k_s,
-                g_view: g_cum_s.expect("PerKeyDim g"),
-                beta_view: None,
-                starts_view: starts_s,
-                scale_bits: cfg.scale_bits,
-                strict: false,
-                base2: cfg.base2,
-            },
-        );
-    } else {
-        let sraw = s_raw_s.expect("s_raw");
-        push_product(&mut ops, &mut atts, q_s, k_s, sraw, (c32, c32, dk32), (false, true));
-        push_reduce(
-            &mut ops, &mut atts, sraw, s_dec_s, 1,
-            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::CausalIntra, base2: cfg.base2 },
-        );
-    }
+    emit_intra_scores(&mut ops, &mut atts, &cfg, (c32, dk32), (q_s, k_s, s_raw_s, s_dec_s), (g_cum_s, starts_s));
 
     // dV_new = S^T @ dO + K_dec @ dH_next
     push_product(&mut ops, &mut atts, s_dec_s, do_s, dv_intra_s, (c32, dv32, c32), (true, false));
@@ -1251,12 +1209,15 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     }
 
     // Delta-rule WY backward OR SSD beta backward
-    if let Some((
-        k_beta_s, _v_beta_s, _a_raw_s, _a_dec_s, t_inv_s, k_g_s, _w_f32_s, w_s, _u_f32_s, u_s, _wh_s, _v_new_s,
-        dw_pos_s, dw_cast_s, dkg_s, dkg_cast_s, dvb_s, dvb_cast_s, da1_s, da2_s, da_sum_s, da_dec_s,
-        dkb_a_s, dk_a_s, dkg_dec_s, dkb_tot_s, dk_beta_scaled_s, dk_wy_s, dh_wy_s,
-    )) = wy
+    if let (
+        Some(wf),
+        Some((
+            dw_pos_s, dw_cast_s, dkg_s, dkg_cast_s, dvb_s, dvb_cast_s, da1_s, da2_s, da_sum_s, da_dec_s,
+            dkb_a_s, dk_a_s, dkg_dec_s, dkb_tot_s, dk_beta_scaled_s, dk_wy_s, dh_wy_s,
+        )),
+    ) = (wy_fwd.as_ref(), wy_bwd)
     {
+        let (k_beta_s, t_inv_s, k_g_s, w_s, u_s) = (wf.k_beta, wf.t_inv, wf.k_g, wf.w, wf.u_cast.expect("u_cast"));
         // dW = -(dV_new @ H_c^T); track dw_pos = +dV_new @ H_c^T, then dK_g = -(T^T @ dw_pos)
         // and dA = -(dK_g @ W^T + dV_beta @ U^T) = +((T^T @ dw_pos) @ W^T) - dV_beta @ U^T.
         push_product(&mut ops, &mut atts, dv_new_cast_s, hc_s, dw_pos_s, (c32, dk32, dv32), (false, true));
@@ -1379,30 +1340,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     ops.push(ScheduleOp::LoopEnd { role: 0 });
     push_copy(&mut ops, &views, dh_s, dh0_g);
 
-    let prog = TiledProgram {
-        schedule: KernelSchedule {
-            name: name.into(),
-            family: KernelFamily::Recurrence,
-            variant: LaunchVariant::Backward,
-            precision: PrecisionMode::FastDefault,
-            grid: [gx, gy, 1],
-            block: [block_threads, 1, 1],
-            cluster: [1, 1, 1],
-            cta_group: 1,
-            roles: vec![RoleSpec { id: 0, kind: RoleKind::Uniform, threads: block_threads, reg_target: None }],
-            views: views.0,
-            barriers: rb.barriers,
-            rings: rb.rings,
-            ops,
-            requires_gradient_barrier: false,
-        },
-        grid_remap: GridRemap::Identity,
-        tile_maps,
-        op_attachments: atts,
-        physical_layout: None,
-    };
-    validate_tiled_program(&prog)?;
-    Ok(prog)
+    finish_recurrence_program(name, LaunchVariant::Backward, [gx, gy, 1], block_threads, views, rb, ops, tile_maps, atts)
 }
 
 /// Configuration for dynamic ragged grouped MoE GEMM (`GMM` & `TGMM`) with per-expert

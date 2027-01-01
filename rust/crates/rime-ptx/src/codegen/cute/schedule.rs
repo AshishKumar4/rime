@@ -804,6 +804,33 @@ fn emit_role_guard_enter(body: &mut Vec<String>, ctx: RoleCtx, guarded: bool, sk
     body.push(format!("@!%p_r0 bra {skip_label};"));
 }
 
+/// Sets up the column loop header for packed TMEM <-> SMEM transfers (`LDTM`/`STTM`),
+/// returning `(chunk, reg_names)`.
+fn begin_packed_tmem_col_loop(
+    body: &mut Vec<String>,
+    span: RoleSpan,
+    slice: &product::TmemSlice,
+    n_cols: u32,
+    l_cp: &str,
+    l_cpe: &str,
+    max_tmem_st_regs: &mut u32,
+) -> (u32, Vec<String>) {
+    let chunk = if slice.gaps.is_empty() {
+        product::tmem_drain_chunk(n_cols, 8)
+    } else {
+        1
+    };
+    *max_tmem_st_regs = (*max_tmem_st_regs).max(chunk);
+    let reg_names: Vec<String> = (0..chunk).map(|j| format!("%b_tst{j}")).collect();
+    emit_role_local_tid(body, span, "%r_i");
+    slice.emit_base(body, span);
+    body.push("mov.u32 %r_col, 0;".into());
+    body.push(format!("{l_cp}:"));
+    body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
+    body.push(format!("@%p_done bra {l_cpe};"));
+    (chunk, reg_names)
+}
+
 fn emit_role_local_tid(body: &mut Vec<String>, span: RoleSpan, dst: &str) {
     if span.start == 0 {
         body.push(format!("mov.u32 {dst}, %r_tid;"));
@@ -3354,20 +3381,10 @@ pub fn lower_tiled_schedule(
                                 None
                             };
                             let k_elems = src_v.shape[1] as u32;
-                            let chunk = if slice.gaps.is_empty() {
-                                product::tmem_drain_chunk(n_cols, 8)
-                            } else {
-                                1
-                            };
-                            max_tmem_st_regs = max_tmem_st_regs.max(chunk);
-                            let reg_names: Vec<String> = (0..chunk).map(|j| format!("%b_tst{j}")).collect();
+                            let (chunk, reg_names) = begin_packed_tmem_col_loop(
+                                &mut body, span, slice, n_cols, &l_cp, &l_cpe, &mut max_tmem_st_regs,
+                            );
                             let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-                            emit_role_local_tid(&mut body, span, "%r_i");
-                            slice.emit_base(&mut body, span);
-                            body.push("mov.u32 %r_col, 0;".into());
-                            body.push(format!("{l_cp}:"));
-                            body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
-                            body.push(format!("@%p_done bra {l_cpe};"));
                             slice.emit_address(&mut body);
                             emit_tcgen05_ld(&mut body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_idx");
                             emit_tcgen05_wait_ld(&mut body);
@@ -3505,20 +3522,10 @@ pub fn lower_tiled_schedule(
                         let is_16 = matches!(dst_v.dtype, ScalarDType::Bf16 | ScalarDType::F16);
                         let src_col_major = is_col_major_2d(src_v);
                         let k_elems = dst_v.shape[1] as u32;
-                        let chunk = if slice.gaps.is_empty() {
-                            product::tmem_drain_chunk(n_cols, 8)
-                        } else {
-                            1
-                        };
-                        max_tmem_st_regs = max_tmem_st_regs.max(chunk);
-                        let reg_names: Vec<String> = (0..chunk).map(|j| format!("%b_tst{j}")).collect();
+                        let (chunk, reg_names) = begin_packed_tmem_col_loop(
+                            &mut body, span, slice, n_cols, &l_cp, &l_cpe, &mut max_tmem_st_regs,
+                        );
                         let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-                        emit_role_local_tid(&mut body, span, "%r_i");
-                        slice.emit_base(&mut body, span);
-                        body.push("mov.u32 %r_col, 0;".into());
-                        body.push(format!("{l_cp}:"));
-                        body.push(format!("setp.ge.u32 %p_done, %r_col, {n_cols};"));
-                        body.push(format!("@%p_done bra {l_cpe};"));
                         for j in 0..chunk {
                             let dst_reg = reg_refs[j as usize];
                             if j == 0 {
