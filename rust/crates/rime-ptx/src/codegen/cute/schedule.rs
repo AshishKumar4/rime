@@ -2592,7 +2592,6 @@ pub fn lower_tiled_schedule(
         }
     }
 
-    #[derive(Clone, Copy)]
     let mut ring_smem: BTreeMap<u32, (u32, u32, u32, u32)> = BTreeMap::new();
     let mut tmem_rings: BTreeMap<u32, TmemRingInfo> = BTreeMap::new();
     let mut barrier_slots: BTreeMap<u32, u32> = BTreeMap::new();
@@ -4944,7 +4943,6 @@ pub fn lower_tiled_schedule(
                                 src_v.shape
                             )));
                         }
-                        let layout_f = src_v.shape[0] == 64 && tmem.group == 1;
                         let dst_ring_override = if let Some(rid) = ring {
                             let (_, mut v_bind, d_rel) = ring_copy_phys(*rid, *slot)?;
                             v_bind.static_off += d_rel;
@@ -7045,7 +7043,6 @@ pub fn lower_tiled_schedule(
                         let binding = access_plan.tmem_bindings[&op_idx];
                         let slice = &tmem.slices[&op_idx];
                         let n_cols = binding.cols;
-                        let layout_f = pv.shape[0] == 64 && tmem.group == 1;
                         let hook_guarded = tiled_report.views_needing_tail_bounds.contains(output);
                         let rank = out_v.shape.len();
                         let rows_lit = global_rows.to_string();
