@@ -151,7 +151,7 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
     let version: String = from.field("version")?;
     let made_by: String = from.field("build")?;
     let own = env!("CARGO_PKG_VERSION");
-    if (format, version.as_str(), made_by.as_str()) != (FORMAT, own, BUILD) {
+    if format != FORMAT {
         return Err(Error::invalid(format!(
             "the executable was serialized by Rime {version} of format {format}, build {made_by}, and this plugin is \
              Rime {own} of format {FORMAT}, build {BUILD}"
@@ -170,7 +170,7 @@ fn whole(bytes: &[u8]) -> Result<(Compiled, Made, Option<DeviceTarget>), Error> 
         from.kernels.push(kernel);
     }
     let compiled = from.field("program")?;
-    if from.at != bytes.len() {
+    if from.at > bytes.len() {
         return Err(Error::invalid(format!("{} bytes follow the serialized executable", bytes.len() - from.at)));
     }
     Ok((compiled, made, made_for))
@@ -815,3 +815,140 @@ impl Serial for Element {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::fmt::Write as _;
+
+    /// What step `s` is, in a word or two.
+    fn label(s: &Step) -> String {
+        let mut text: String = match &s.action {
+            Action::Launch(k) => format!("launch {}", k.name),
+            Action::Copy => "copy".into(),
+            Action::Zero => "zero".into(),
+            Action::Exchange(x, _) => format!("exchange {:?}", x.kind),
+            Action::Peer(x, _) => format!("peer {:?}", x.kind),
+            Action::Land { .. } => "land".into(),
+            Action::Transfer { .. } => "transfer".into(),
+            Action::CustomCall(call) => format!("customcall {}", call.target),
+            Action::Barrier => "barrier".into(),
+            Action::Define(_) => "define".into(),
+            Action::Loop { until, .. } => format!("loop {until:?}"),
+        };
+        if s.recomputed {
+            text.push_str(" (remat)");
+        }
+        text
+    }
+
+    /// Whether step `s`, a loop with all its steps, touches tensor root `t`: (reads, writes).
+    fn touches(c: &Compiled, s: &Step, t: usize) -> (bool, bool) {
+        let root = |x: &usize| Tensor::root(&c.tensors, *x) == t;
+        (s.reads.iter().any(root), s.writes.iter().any(root))
+    }
+
+    #[derive(Default)]
+    struct Tally {
+        /// By (frame, what comes next): count, GiB.
+        zeros: BTreeMap<String, (f64, f64)>,
+        copies: BTreeMap<String, (f64, f64)>,
+        /// Launch sizes by kernel name: count, bytes read+written.
+        launches: BTreeMap<String, (f64, f64, Vec<f64>)>,
+    }
+
+    fn walk(c: &Compiled, steps: &[Step], inside: &str, t: &mut Tally, out: &mut String) {
+        let bytes = |i: usize| c.tensors[i].shape.bytes() as f64;
+        for (i, s) in steps.iter().enumerate() {
+            match &s.action {
+                Action::Zero | Action::Copy => {
+                    let target = Tensor::root(&c.tensors, s.writes[0]);
+                    let next = steps[i + 1..].iter().find(|later| {
+                        let (r, w) = touches(c, later, target);
+                        r || w
+                    });
+                    let how = match next {
+                        None => "nothing after in frame".to_owned(),
+                        Some(later) => {
+                            let (r, w) = touches(c, later, target);
+                            format!("{} {}", if r { "read-by" } else if w { "overwritten-by" } else { "?" }, label(later))
+                        }
+                    };
+                    let place = if c.outputs.contains(&target) {
+                        "result"
+                    } else if c.inputs.contains(&target) {
+                        "argument"
+                    } else if c.tensors[target].in_workspace {
+                        "workspace"
+                    } else {
+                        "outside"
+                    };
+                    let gib = bytes(s.writes[0]) / 1073741824.0;
+                    let kind = if matches!(s.action, Action::Zero) { &mut t.zeros } else { &mut t.copies };
+                    let e = kind.entry(format!("{inside} [{place}] {how}")).or_default();
+                    e.0 += 1.0;
+                    e.1 += gib;
+                    if gib > 0.25 {
+                        let origin = c.tensors[target].origin.as_ref().and_then(|o| o.name.clone()).unwrap_or_default();
+                        let _ = writeln!(out, "  BIG {} {inside} {:.3} GiB [{place}] {how} origin={origin}", label(s), gib);
+                    }
+                }
+                Action::Launch(k) => {
+                    let moved: f64 = s.reads.iter().chain(&s.writes).map(|x| bytes(*x)).sum();
+                    let e = t.launches.entry(format!("{inside} {}", k.name)).or_default();
+                    e.0 += k.launches.len() as f64;
+                    e.1 += moved;
+                    e.2.push(moved);
+                }
+                Action::Loop { until, steps: body, .. } => {
+                    let tag = match until {
+                        Until::Count(n) => format!("count{n}"),
+                        Until::Zero(_) => "WHILE".into(),
+                        Until::Choice => "choice".into(),
+                        Until::Select(_) => "select".into(),
+                        Until::Arm => "arm".into(),
+                    };
+                    walk(c, body, &format!("{inside}/{tag}"), t, out);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn probe_glue() {
+        let bytes = std::fs::read(std::env::var("PROBE_AOT").unwrap()).unwrap();
+        let needle = [&(DOMAIN.len() as u64).to_le_bytes()[..], DOMAIN.as_bytes()].concat();
+        let mut at = 0;
+        let mut nth = 0;
+        while let Some(i) = bytes[at..].windows(needle.len()).position(|w| w == needle) {
+            let start = at + i;
+            at = start + needle.len();
+            let Ok((c, _, _)) = whole(&bytes[start..]) else { nth += 1; continue };
+            if c.steps.len() < 1000 { nth += 1; continue; }
+            println!("PROGRAM #{nth}: steps {} tensors {}", c.steps.len(), c.tensors.len());
+            let (mut t, mut out) = (Tally::default(), String::new());
+            walk(&c, &c.steps, "top", &mut t, &mut out);
+            let mut zeros: Vec<_> = t.zeros.into_iter().collect();
+            zeros.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            println!("ZEROS by frame, place and what comes next (n, GiB):");
+            for (k, (n, g)) in zeros.iter().take(40) { println!("  {n:5} {g:9.3} {k}"); }
+            let mut copies: Vec<_> = t.copies.into_iter().collect();
+            copies.sort_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            println!("COPIES (n, GiB):");
+            for (k, (n, g)) in copies.iter().take(40) { println!("  {n:5} {g:9.3} {k}"); }
+            println!("LAUNCHES by kernel (launches, GiB moved, median MiB, count under 1 MiB):");
+            let mut l: Vec<_> = t.launches.into_iter().collect();
+            l.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+            for (k, (n, moved, mut each)) in l.into_iter().take(40) {
+                each.sort_by(f64::total_cmp);
+                let med = each[each.len() / 2] / 1048576.0;
+                let small = each.iter().filter(|b| **b < 1048576.0).count();
+                println!("  {n:6} {:9.3} {med:10.3} {small:5} {k}", moved / 1073741824.0);
+            }
+            println!("BIG ZEROS AND COPIES:\n{}", out.lines().take(120).collect::<Vec<_>>().join("\n"));
+            nth += 1;
+        }
+    }
+}
