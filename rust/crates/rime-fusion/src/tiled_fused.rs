@@ -1364,6 +1364,22 @@ mod tests {
         //    while allowing single-head `OnChipOnly` chains and propagating `deterministic=true`.
         {
             let det_opts = RewriteOptions { deterministic: true, ..opts.clone() };
+            let check_det = |g: &mut Graph, src: ValueId, wo: ValueId, k_dim: u64, want_fused: bool, label: &str| {
+                let (_, rs) = g.push_node(Op::Reshape, vec![src], vec![Shape::new(Dtype::Bf16, [64, k_dim])]);
+                let (_, y) = g.push_node(
+                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                    vec![rs[0], wo],
+                    vec![Shape::new(Dtype::F32, [64, 64])],
+                );
+                g.outputs = vec![y[0]];
+                let idx = GraphIndex::build(g);
+                let mut claimed = HashSet::new();
+                let reps = fuse_tiled_regions(g, &idx, facts, &det_opts, &|_| true, &mut claimed);
+                assert_eq!(reps.len() == 1, want_fused, "{label}: {reps:?}");
+                if want_fused {
+                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                }
+            };
             for (heads_q, want_fused) in [(4u64, false), (1u64, true)] {
                 let mut g = Graph::default();
                 let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, heads_q, 64, 64])]);
@@ -1383,21 +1399,8 @@ mod tests {
                     vec![q[0], k[0], v[0]],
                     vec![Shape::new(Dtype::Bf16, [1, heads_q, 64, 64]), Shape::new(Dtype::F32, [1, heads_q, 64])],
                 );
-                let (_, tr) = g.push_node(Op::Transpose { dims: vec![0, 2, 1, 3] }, vec![ao[0]], vec![Shape::new(Dtype::Bf16, [1, 64, heads_q, 64])]);
-                let (_, rs) = g.push_node(Op::Reshape, vec![tr[0]], vec![Shape::new(Dtype::Bf16, [64, heads_q * 64])]);
-                let (_, y) = g.push_node(
-                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-                    vec![rs[0], wo[0]],
-                    vec![Shape::new(Dtype::F32, [64, 64])],
-                );
-                g.outputs = vec![y[0]];
-                let idx = GraphIndex::build(&g);
-                let mut claimed = HashSet::new();
-                let reps = fuse_tiled_regions(&g, &idx, facts, &det_opts, &|_| true, &mut claimed);
-                assert_eq!(reps.len() == 1, want_fused, "det attention heads_q={heads_q}: {reps:?}");
-                if want_fused {
-                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
-                }
+                let (_, tr) = g.push_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![ao[0]], vec![Shape::new(Dtype::Bf16, [1, 64, heads_q, 64])]);
+                check_det(&mut g, tr[0], wo[0], heads_q * 64, want_fused, &format!("det attention heads_q={heads_q}"));
             }
             for (heads_v, want_fused) in [(2u64, false), (1u64, true)] {
                 let mut g = Graph::default();
@@ -1415,20 +1418,7 @@ mod tests {
                     vec![q[0], k[0], v[0], h[0]],
                     vec![Shape::new(Dtype::Bf16, [1, 64, heads_v, 64])],
                 );
-                let (_, rs) = g.push_node(Op::Reshape, vec![ro[0]], vec![Shape::new(Dtype::Bf16, [64, heads_v * 64])]);
-                let (_, y) = g.push_node(
-                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-                    vec![rs[0], wo[0]],
-                    vec![Shape::new(Dtype::F32, [64, 64])],
-                );
-                g.outputs = vec![y[0]];
-                let idx = GraphIndex::build(&g);
-                let mut claimed = HashSet::new();
-                let reps = fuse_tiled_regions(&g, &idx, facts, &det_opts, &|_| true, &mut claimed);
-                assert_eq!(reps.len() == 1, want_fused, "det recurrence heads_v={heads_v}: {reps:?}");
-                if want_fused {
-                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
-                }
+                check_det(&mut g, ro[0], wo[0], heads_v * 64, want_fused, &format!("det recurrence heads_v={heads_v}"));
             }
         }
     }
