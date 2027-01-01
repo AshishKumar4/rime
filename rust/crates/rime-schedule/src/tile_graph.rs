@@ -2371,7 +2371,9 @@ pub fn validate_tiled_program_with_access_plan(
         });
     }
     let eff_grid = if let Some(&(_, tm, tn, uc)) = persistent_loops.first() {
-        [tm.saturating_mul(uc), tn, 1]
+        let cy = sched.cluster[1].max(1);
+        let x_stride = if cy > 1 { sched.cluster[0].max(1) } else { uc };
+        [tm.saturating_mul(x_stride), tn.saturating_mul(cy), 1]
     } else {
         sched.grid
     };
