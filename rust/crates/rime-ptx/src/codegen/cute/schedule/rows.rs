@@ -106,6 +106,7 @@ pub(crate) const fn row_map_out_to_kind(out: RowMapOut) -> RowOutputKind {
         RowMapOut::Row(_) => RowOutputKind::Row,
         RowMapOut::Parted { parts, .. } => RowOutputKind::Parted { parts },
         RowMapOut::RowSums { count, .. } => RowOutputKind::RowSums { count },
+        RowMapOut::RowSumScalar(_) => RowOutputKind::RowSumScalar,
     }
 }
 
@@ -320,7 +321,7 @@ fn decode_row_program(
             return Err(RowSpecError::InvalidChainConfig);
         }
         let count = match kind {
-            RowOutputKind::Row => 1usize,
+            RowOutputKind::Row | RowOutputKind::RowSumScalar => 1usize,
             RowOutputKind::Parted { parts } => usize::from(parts),
             RowOutputKind::RowSums { count } => usize::from(count),
         };
@@ -352,6 +353,13 @@ fn decode_row_program(
                 }
                 total_rowsums += usize::from(count);
                 outputs.push(RowMapOut::RowSums { count, dtype: dt });
+            }
+            RowOutputKind::RowSumScalar => {
+                if dt.kind() != Kind::F32 {
+                    return Err(RowSpecError::InvalidChainConfig);
+                }
+                total_rowsums += 1;
+                outputs.push(RowMapOut::RowSumScalar(dt));
             }
         }
         offset += count;
@@ -474,24 +482,34 @@ fn plan_decoded_row_program(
         scalar_rules.push(ScalarParamRule::Any);
         let mut dims = [DimConstraint::AnyPos; 5];
         dims[0] = rows_ext.whole();
-        dims[1] = match out {
-            RowMapOut::Row(_) => cols_ext.whole(),
-            RowMapOut::Parted { parts, .. } => cols_ext
-                .parts(parts)
-                .ok_or(RowSpecError::InvalidChainConfig)?,
-            RowMapOut::RowSums { count, .. } => DimConstraint::Fixed(u64::from(count)),
+        let rank = match out {
+            RowMapOut::Row(_) => {
+                dims[1] = cols_ext.whole();
+                2
+            }
+            RowMapOut::Parted { parts, .. } => {
+                dims[1] = cols_ext
+                    .parts(parts)
+                    .ok_or(RowSpecError::InvalidChainConfig)?;
+                2
+            }
+            RowMapOut::RowSums { count, .. } => {
+                dims[1] = DimConstraint::Fixed(u64::from(count));
+                2
+            }
+            RowMapOut::RowSumScalar(_) => 1,
         };
         let ret_spec = FormalBufferSpec {
             dtype_mask: dtype_bit(buffer_dtype(out.dtype())),
-            rank: Some(2),
+            rank: Some(rank),
             dims,
             same_dtype_as_arg: None,
         };
-        if !matches!(out, RowMapOut::RowSums { .. }) {
+        if out.row_sum_count().is_none() {
             let expected_parts = match out {
                 RowMapOut::Row(_) => 1u16,
                 RowMapOut::Parted { parts, .. } => parts,
-                RowMapOut::RowSums { .. } => unreachable!(),
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => unreachable!(),
             };
             for (arg_i, side) in program.sides().iter().enumerate() {
                 let same_geom = matches!(side.index.row, Axis::Block(1))
@@ -879,7 +897,7 @@ fn emit_verified_row_program_kernel(
 
         let mut rs_slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
-            if let RowMapOut::RowSums { count, .. } = out {
+            if let Some((count, _)) = out.row_sum_count() {
                 for _ in 0..count {
                     vec_slot_dests.push(VecSlotDest::RowSum(rs_slot));
                     rs_slot += 1;
@@ -911,7 +929,7 @@ fn emit_verified_row_program_kernel(
                     }
                     u32::from(parts) * eb
                 }
-                RowMapOut::RowSums { .. } => unreachable!(),
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => unreachable!(),
             };
             vec_out_indices.push(out_idx);
             body.push(format!(
@@ -992,7 +1010,7 @@ fn emit_verified_row_program_kernel(
                     }
                     cursor += usize::from(parts);
                 }
-                RowMapOut::RowSums { .. } => {}
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => {}
             }
         }
         body.push(format!(
@@ -1039,6 +1057,11 @@ fn emit_verified_row_program_kernel(
                     k += 1;
                 }
             }
+            RowMapOut::RowSumScalar(_) => {
+                body.push(format!("add.f32 %f_rs{rs_slot}, %f_rs{rs_slot}, {};", out_regs[k]));
+                rs_slot += 1;
+                k += 1;
+            }
         }
     }
     body.push(format!("add.u64 %rd_col, %rd_col, {stride}; bra L_rm_col; L_rm_end:"));
@@ -1075,7 +1098,7 @@ fn emit_verified_row_program_kernel(
         }
         let mut slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
-            if let RowMapOut::RowSums { count, dtype } = out {
+            if let Some((count, dtype)) = out.row_sum_count() {
                 let count_u32 = u32::from(count);
                 if count_u32 == 1 {
                     body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_rm_rs_sk_{out_idx};"));

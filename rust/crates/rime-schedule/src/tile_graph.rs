@@ -578,6 +578,8 @@ pub enum RowOutputKind {
     Parted { parts: u16 },
     /// `[R, count]` per-row FP32 CTA-reduced output (`count >= 1`, consumes `count` program outputs).
     RowSums { count: u16 },
+    /// Rank-1 `[R]` scalar per-row FP32 CTA-reduced output (consumes 1 program output).
+    RowSumScalar,
 }
 
 /// Reduction / normalization kernel mode for [`TileOpAttachment::RowReduceProgram`].
@@ -5879,12 +5881,13 @@ pub fn build_tiled_row_program(
     }
     let mut out_bindings = Vec::with_capacity(outputs.len());
     for &(dt, kind) in outputs {
-        let shape = match kind {
-            RowOutputKind::Row => vec![1, cols],
-            RowOutputKind::Parted { parts } => vec![1, cols.saturating_mul(u64::from(parts.max(1)))],
-            RowOutputKind::RowSums { count } => vec![1, u64::from(count.max(1))],
+        let (shape, names): (Vec<u64>, &[&str]) = match kind {
+            RowOutputKind::Row => (vec![1, cols], &["r", "c"]),
+            RowOutputKind::Parted { parts } => (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"]),
+            RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
+            RowOutputKind::RowSumScalar => (vec![1], &["r"]),
         };
-        let oid = views.add(dt, shape, &["r", "c"], MemorySpace::Gmem, true);
+        let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
         out_bindings.push((oid, kind));
     }
     if smem_bytes > 0 {

@@ -40,20 +40,34 @@ pub enum RowMapOut {
     /// `[R, count]` per-row FP32 reduction rounded once to `dtype` (`count >= 1`, consumes `count`
     /// `Program` outputs).
     RowSums { count: u16, dtype: Dtype },
+    /// Rank-1 `[R]` scalar per-row FP32 reduction rounded once to `dtype` (consumes 1 `Program`
+    /// output).
+    RowSumScalar(Dtype),
 }
 
 impl RowMapOut {
     pub const fn dtype(self) -> Dtype {
         match self {
-            Self::Row(d) | Self::Parted { dtype: d, .. } | Self::RowSums { dtype: d, .. } => d,
+            Self::Row(d)
+            | Self::Parted { dtype: d, .. }
+            | Self::RowSums { dtype: d, .. }
+            | Self::RowSumScalar(d) => d,
         }
     }
 
     pub const fn program_outputs(self) -> usize {
         match self {
-            Self::Row(_) => 1,
+            Self::Row(_) | Self::RowSumScalar(_) => 1,
             Self::Parted { parts, .. } => parts as usize,
             Self::RowSums { count, .. } => count as usize,
+        }
+    }
+
+    pub const fn row_sum_count(self) -> Option<(u16, Dtype)> {
+        match self {
+            Self::RowSums { count, dtype } => Some((count, dtype)),
+            Self::RowSumScalar(dtype) => Some((1, dtype)),
+            Self::Row(_) | Self::Parted { .. } => None,
         }
     }
 
@@ -62,6 +76,7 @@ impl RowMapOut {
             Self::Row(d) => format!("row:{}", d.tag()),
             Self::Parted { parts, dtype } => format!("parted:{parts}:{}", dtype.tag()),
             Self::RowSums { count, dtype } => format!("rowsums:{count}:{}", dtype.tag()),
+            Self::RowSumScalar(d) => format!("rowsum1:{}", d.tag()),
         }
     }
 
@@ -185,7 +200,7 @@ fn validate_row_map_inputs(
         if slice.iter().any(|o| o.dtype != out.dtype()) {
             return Err(RowSpecError::InvalidChainConfig);
         }
-        if matches!(out, RowMapOut::RowSums { .. }) {
+        if out.row_sum_count().is_some() {
             if out.dtype().kind() != Kind::F32 {
                 return Err(RowSpecError::InvalidChainConfig);
             }
@@ -315,11 +330,22 @@ pub struct RowMapPriceOpts {
     pub vec_sides_8: u32,
     /// Count of `col_vector_sides(program, 4)` operands.
     pub vec_sides_4: u32,
+    /// Total scalar `Axis::Slots` entries hoisted live across the column loop.
+    pub held_slots: u32,
 }
 
 /// Summarizes a `rime.row_map` program and outputs for Stage 4 cost ranking and shared
 /// vectorization/register budgeting.
 pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPriceOpts {
+    let held_slots: u32 = program
+        .sides()
+        .iter()
+        .map(|s| match s.index.col {
+            Axis::Slots(n) => u32::from(n),
+            Axis::Slot { .. } => 1,
+            _ => 0,
+        })
+        .sum();
     let io_bytes: u32 = program
         .sides()
         .iter()
@@ -331,15 +357,12 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
             .map(|o| match *o {
                 RowMapOut::Row(d) => d.bytes(),
                 RowMapOut::Parted { parts, dtype } => u32::from(parts) * dtype.bytes(),
-                RowMapOut::RowSums { .. } => 0,
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => 0,
             })
             .sum::<u32>();
     let row_sums: u32 = outputs
         .iter()
-        .map(|o| match *o {
-            RowMapOut::RowSums { count, .. } => u32::from(count),
-            _ => 0,
-        })
+        .filter_map(|o| o.row_sum_count().map(|(c, _)| u32::from(c)))
         .sum();
     let ops = (program.nodes().len() as u32).max(1);
     let mut vectorizable = !outputs.is_empty();
@@ -349,7 +372,7 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
     let mut has_parted_gt1 = false;
     if vectorizable {
         for &out in outputs {
-            if matches!(out, RowMapOut::RowSums { .. }) {
+            if out.row_sum_count().is_some() {
                 continue;
             }
             let Some(io) = hook_out_io_dtype(out.dtype()) else {
@@ -390,6 +413,7 @@ pub fn row_map_price_opts(program: &Program, outputs: &[RowMapOut]) -> RowMapPri
         has_parted_gt1,
         vec_sides_8,
         vec_sides_4,
+        held_slots,
     }
 }
 
@@ -400,7 +424,10 @@ pub(crate) fn row_map_vec_width_and_regs(
     threads: u32,
     facts: NvidiaTargetFacts,
 ) -> (u32, u32) {
-    let scalar_regs = 40u32.saturating_add(opts.row_sums).min(facts.thread_registers);
+    let scalar_regs = 40u32
+        .saturating_add(opts.row_sums)
+        .saturating_add(opts.held_slots)
+        .min(facts.thread_registers);
     if !opts.vectorizable {
         return (1, scalar_regs);
     }
@@ -424,7 +451,8 @@ pub(crate) fn row_map_vec_width_and_regs(
             .saturating_add(side_regs)
             .saturating_add(out_packed_regs)
             .saturating_add(opts.out_narrow_slots)
-            .saturating_add(opts.row_sums);
+            .saturating_add(opts.row_sums)
+            .saturating_add(opts.held_slots);
         if est_regs <= per_thread {
             return (v, est_regs);
         }
