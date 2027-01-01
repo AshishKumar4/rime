@@ -1524,7 +1524,7 @@ fn plan_decoded_row_reduce_program(
         param_roles.push(FormalParamRole::DeviceRet(ret_u8));
         scalar_rules.push(ScalarParamRule::Any);
         ret_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(crate::codegen::abi::BufferDType::F32),
+            dtype_mask: dtype_bit(crate::codegen::tma::BufferDType::F32),
             rank: Some(1),
             dims: [eq_r, d_any, d_any, d_any, d_any],
             same_dtype_as_arg: None,
@@ -2468,7 +2468,7 @@ mod tests {
         assert_eq!(p4_low.kernel.params.last().map(|p| p.name.as_str()), Some("p_dyn_hdr"));
         assert_eq!(
             p4_low.abi.arg_specs.last().map(|s| s.dtype_mask),
-            Some(dtype_bit(crate::codegen::abi::BufferDType::U8))
+            Some(crate::codegen::abi::dtype_bit(crate::codegen::tma::BufferDType::U8))
         );
         assert_eq!(p4_low.abi.starts.args.last().copied(), Some(64));
         let p4p = &p4_low.kernel.params;

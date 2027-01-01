@@ -12,7 +12,7 @@
 
 use rime_facts::TargetSm;
 use rime_schedule::ir::LaunchVariant;
-use rime_schedule::tile_graph::{RowOutputKind, TiledProgram, build_tiled_row_program};
+use rime_schedule::tile_graph::{TiledProgram, build_tiled_row_program};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
@@ -645,7 +645,7 @@ fn gated_read_hooks_program(
                 Some(prev) => b.binary(Binary::Add, prev, prod_r)?,
             });
         }
-        let y = b.binary(Binary::Mul, acc.ok_or(HookError::EmptyOutput)?, inv_ways)?;
+        let y = b.binary(Binary::Mul, acc.ok_or(HookError::NoOutput)?, inv_ways)?;
         b.output(y, out_dt)?;
         outs.push(RowMapOut::Row(out_dt));
         return Ok((b.finish()?, outs));

@@ -1463,7 +1463,7 @@ pub fn emit_recurrence_chunk_fwd_wu_ptx_with_facts(
         // The second vector in the aligned exponent piece holds 2^g.
         body.push(format!("add.u32 %r_g_addr, %r_g_addr, {};", c * 4));
     }
-    let emit_scale_tile = |body: &mut Vec<String>, source: &str, width: u32, pitch: u32, decay: DecayKind, mask: bool, tag: &str| {
+    let emit_scale_tile = |body: &mut Vec<String>, source: &'static str, width: u32, pitch: u32, decay: DecayKind, mask: bool, tag: &str| {
         if !matches!(decay, DecayKind::PerKeyDim) && width.is_multiple_of(16) && c == 64 {
             body.push("and.b32 %r_lr, %r_tid, 63;".into());
             body.push("shr.u32 %r_lc, %r_tid, 6;".into());
