@@ -695,6 +695,9 @@ pub struct LoopDomain {
     pub runtime_bounded: bool,
     /// True when sparse key-bitmask filtering skips empty tiles between accepted ordinals.
     pub sparse_bits: bool,
+    /// True when a 2-WG (256-thread) consumer role ping-pongs even/odd accepted tiles across
+    /// `WG0` (`lp % 2 == 0`) and `WG1` (`lp % 2 == 1`) with 1-tile-ahead score lookahead.
+    pub ping_pong_wgs: bool,
 }
 
 /// Per-query-row backward statistics tensor staged by [`AttentionCopyKind::GmemStatsToSmem`].
