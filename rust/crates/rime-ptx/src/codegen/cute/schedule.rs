@@ -2040,6 +2040,28 @@ pub struct TiledLaunch {
     pub uses_pdl: bool,
 }
 
+fn emit_tmem_exit_splice(
+    body: &mut Vec<String>,
+    rel: &mut Vec<String>,
+    wait_pos: Option<usize>,
+    emit_dealloc: bool,
+    group: u8,
+    columns: u32,
+    freed_label: &str,
+) {
+    if emit_dealloc {
+        rel.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
+        rel.push(format!("@!%p_r0 bra {freed_label};"));
+        emit_tmem_dealloc(rel, group, "%r_tmem", columns, None);
+        rel.push(format!("{freed_label}:"));
+    }
+    if let Some(pos) = wait_pos {
+        body.splice(pos..pos, std::mem::take(rel));
+    } else {
+        body.append(rel);
+    }
+}
+
 enum LowerModeResult {
     SmemBytes(u32),
     Full(Box<LoweredSchedule>),
@@ -3245,6 +3267,19 @@ fn lower_tiled_schedule_impl(
             4
         }
     };
+    let mut assign_barrier_offsets = |mut cursor: u32| {
+        for bar in &schedule.barriers {
+            if coalesced_tcgen_bar.contains_key(&bar.id) {
+                continue;
+            }
+            barrier_offsets.insert(bar.id, cursor);
+            let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
+            cursor = cursor.saturating_add(slots * 8);
+        }
+        for (&victim, &target_bar) in &coalesced_tcgen_bar {
+            barrier_offsets.insert(victim, barrier_offsets[&target_bar]);
+        }
+    };
     let tmem_cell = if compact_tail {
         // Pack small stats views, mbarriers, and TMEM control cell tightly via one 16B-aligned
         // `SmemStorage` tail block, then round the final extent once to 128B.
@@ -3265,18 +3300,7 @@ fn lower_tiled_schedule_impl(
                 needed: u64::from(tail_base) + u64::from(tail.bytes()) + u64::from(total_bar_slots) * 8,
                 limit: caps.max_smem_bytes,
             })?;
-            let mut cursor = tail_base + rel_bar;
-            for bar in &schedule.barriers {
-                if coalesced_tcgen_bar.contains_key(&bar.id) {
-                    continue;
-                }
-                barrier_offsets.insert(bar.id, cursor);
-                let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
-                cursor = cursor.saturating_add(slots * 8);
-            }
-            for (&victim, &target_bar) in &coalesced_tcgen_bar {
-                barrier_offsets.insert(victim, barrier_offsets[&target_bar]);
-            }
+            assign_barrier_offsets(tail_base + rel_bar);
         }
         let cell = if tmem_cell_bytes > 0 {
             let rel_cell = tail.tile(1, tmem_cell_bytes, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
@@ -3302,18 +3326,7 @@ fn lower_tiled_schedule_impl(
                     needed: u64::from(smem.bytes()) + u64::from(total_bar_slots) * 8,
                     limit: caps.max_smem_bytes,
                 })?;
-            let mut cursor = base_bar_off;
-            for bar in &schedule.barriers {
-                if coalesced_tcgen_bar.contains_key(&bar.id) {
-                    continue;
-                }
-                barrier_offsets.insert(bar.id, cursor);
-                let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
-                cursor = cursor.saturating_add(slots * 8);
-            }
-            for (&victim, &target_bar) in &coalesced_tcgen_bar {
-                barrier_offsets.insert(victim, barrier_offsets[&target_bar]);
-            }
+            assign_barrier_offsets(base_bar_off);
         }
         if tmem_cell_bytes == 0 {
             None
@@ -3822,14 +3835,16 @@ fn lower_tiled_schedule_impl(
         vec![(None, (0..schedule.ops.len()).collect())]
     };
 
-    let mut used_hook = false;
-    let mut used_zmr_u64 = false;
-    let mut used_softmax = false;
-    let mut used_tc_mma = false;
-    let mut used_vec_cp = false;
-    let mut used_cluster_warp_arrive = false;
+    let (
+        mut used_hook,
+        mut used_zmr_u64,
+        mut used_softmax,
+        mut used_tc_mma,
+        mut used_vec_cp,
+        mut used_cluster_warp_arrive,
+        mut used_h_pair,
+    ) = (false, false, false, false, false, false, false);
     let mut max_tmem_st_regs = 0u32;
-    let mut used_h_pair = false;
     let mut product_exec_kinds: BTreeMap<usize, ProductExecKind> = BTreeMap::new();
     let mut copy_exec_kinds: BTreeMap<usize, CopyExecKind> = BTreeMap::new();
 
@@ -9475,17 +9490,15 @@ fn lower_tiled_schedule_impl(
                 if tmem.group == 2 || cluster_ctas > 1 {
                     emit_cluster_barrier(&mut rel);
                 }
-                if role_of(rid).span.start == 0 {
-                    rel.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
-                    rel.push(format!("@!%p_r0 bra L_TMEM_FREED_{rid};"));
-                    emit_tmem_dealloc(&mut rel, tmem.group, "%r_tmem", tmem.columns, None);
-                    rel.push(format!("L_TMEM_FREED_{rid}:"));
-                }
-                if let Some(pos) = seg_last_tmem_wait {
-                    body.splice(pos..pos, rel);
-                } else {
-                    body.extend(rel);
-                }
+                emit_tmem_exit_splice(
+                    &mut body,
+                    &mut rel,
+                    seg_last_tmem_wait,
+                    role_of(rid).span.start == 0,
+                    tmem.group,
+                    tmem.columns,
+                    &format!("L_TMEM_FREED_{rid}"),
+                );
             } else if cluster_ctas > 1 {
                 // Converge the cluster before any CTA exits so peer remote `mapa` arrivals
                 // (e.g. terminal Hopper `WgmmaRingPipe` empty-barrier releases) never target an
@@ -9507,15 +9520,15 @@ fn lower_tiled_schedule_impl(
             if cluster_ctas > 1 && tmem.group != 2 {
                 emit_cluster_barrier(&mut rel);
             }
-            rel.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
-            rel.push("@!%p_r0 bra L_TMEM_FREED;".into());
-            emit_tmem_dealloc(&mut rel, tmem.group, "%r_tmem", tmem.columns, None);
-            rel.push("L_TMEM_FREED:".into());
-            if let Some(pos) = final_tmem_wait_pos {
-                body.splice(pos..pos, rel);
-            } else {
-                body.extend(rel);
-            }
+            emit_tmem_exit_splice(
+                &mut body,
+                &mut rel,
+                final_tmem_wait_pos,
+                true,
+                tmem.group,
+                tmem.columns,
+                "L_TMEM_FREED",
+            );
         } else if cluster_ctas > 1 {
             emit_cluster_barrier(&mut body);
         }
@@ -15274,12 +15287,9 @@ mod tests {
                     RoleSpec { id: 2, kind: RoleKind::Consumer, threads: 128, reg_target: Some(232) },
                 ],
                 views,
-                barriers: vec![
-                    BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-                    BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-                    BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-                    BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-                ],
+                barriers: (0..4)
+                    .map(|id| BarrierSpec { id, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: id % 2 == 0 })
+                    .collect(),
                 rings: vec![
                     RingSpec {
                         id: 0, space: MemorySpace::Smem, stages,

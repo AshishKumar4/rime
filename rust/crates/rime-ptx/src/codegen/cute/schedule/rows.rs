@@ -205,6 +205,44 @@ fn parse_and_validate_row_hook(
     Ok(prog)
 }
 
+fn check_row_pdl(uses_pdl: bool, facts: NvidiaTargetFacts) -> Result<(), RowSpecError> {
+    if uses_pdl && !facts.supports_pdl {
+        return Err(RowSpecError::PdlUnsupportedOnTarget);
+    }
+    Ok(())
+}
+
+fn extent_scalar_rule(ext: Extent) -> ScalarParamRule {
+    if ext.div == 1 {
+        ScalarParamRule::EqArgDim { arg: ext.arg, dim: ext.dim }
+    } else {
+        ScalarParamRule::EqArgDiv { arg: ext.arg, dim: ext.dim, div: u32::from(ext.div) }
+    }
+}
+
+fn append_row_shape_params(
+    params: &mut Vec<PtxParam>,
+    param_roles: &mut Vec<FormalParamRole>,
+    scalar_rules: &mut Vec<ScalarParamRule>,
+    rows_ext: Extent,
+    cols_ext: Extent,
+) -> GridDimRule {
+    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
+    scalar_rules.extend([extent_scalar_rule(rows_ext), extent_scalar_rule(cols_ext)]);
+    if rows_ext.div == 1 {
+        GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
+    } else {
+        GridDimRule::CeilDivArgDim {
+            arg: rows_ext.arg,
+            dim: rows_ext.dim,
+            div: u32::from(rows_ext.div),
+            mul: 1,
+        }
+    }
+}
+
 fn decode_row_program(
     prog: &TiledProgram,
     facts: NvidiaTargetFacts,
@@ -217,13 +255,11 @@ fn decode_row_program(
         uses_pdl,
         min_cta_per_sm,
         ..
-    }) = prog.op_attachments.get(&0)
+    }) = prog.op_attachment(0)
     else {
         return Err(RowSpecError::InvalidChainConfig);
     };
-    if *uses_pdl && !facts.supports_pdl {
-        return Err(RowSpecError::PdlUnsupportedOnTarget);
-    }
+    check_row_pdl(*uses_pdl, facts)?;
     let hooks_prog = parse_and_validate_row_hook(program_canonical, 0, facts)?;
     if hooks_prog.sides().is_empty()
         || kind_bindings.is_empty()
@@ -469,41 +505,8 @@ fn plan_decoded_row_program(
         ret_specs.push(ret_spec);
     }
 
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        if rows_ext.div == 1 {
-            ScalarParamRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
-        } else {
-            ScalarParamRule::EqArgDiv {
-                arg: rows_ext.arg,
-                dim: rows_ext.dim,
-                div: u32::from(rows_ext.div),
-            }
-        },
-        if cols_ext.div == 1 {
-            ScalarParamRule::EqArgDim { arg: cols_ext.arg, dim: cols_ext.dim }
-        } else {
-            ScalarParamRule::EqArgDiv {
-                arg: cols_ext.arg,
-                dim: cols_ext.dim,
-                div: u32::from(cols_ext.div),
-            }
-        },
-    ]);
+    let grid0 = append_row_shape_params(&mut params, &mut param_roles, &mut scalar_rules, rows_ext, cols_ext);
     check_param_budget(params.len())?;
-
-    let grid0 = if rows_ext.div == 1 {
-        GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
-    } else {
-        GridDimRule::CeilDivArgDim {
-            arg: rows_ext.arg,
-            dim: rows_ext.dim,
-            div: u32::from(rows_ext.div),
-            mul: 1,
-        }
-    };
     let smem_bytes = row_map_smem_bytes(dec.total_rowsums, dec.warps, facts.max_smem_bytes)?;
     let mut formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
@@ -1185,13 +1188,11 @@ fn decode_row_reduce_program(
         uses_pdl,
         min_cta_per_sm,
         ..
-    }) = prog.op_attachments.get(&0)
+    }) = prog.op_attachment(0)
     else {
         return Err(RowSpecError::InvalidChainConfig);
     };
-    if *uses_pdl && !facts.supports_pdl {
-        return Err(RowSpecError::PdlUnsupportedOnTarget);
-    }
+    check_row_pdl(*uses_pdl, facts)?;
     let pre_prog = parse_and_validate_row_hook(pre_program, 0, facts)?;
     let post_prog = Program::parse(post_program).map_err(|_| RowSpecError::InvalidChainConfig)?;
     if !matches!(post_prog.lanes(), 3 | 4) {
@@ -1447,46 +1448,13 @@ fn plan_decoded_row_reduce_program(
             same_dtype_as_arg: None,
         });
     }
-    params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
-    scalar_rules.extend([
-        if rows_ext.div == 1 {
-            ScalarParamRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
-        } else {
-            ScalarParamRule::EqArgDiv {
-                arg: rows_ext.arg,
-                dim: rows_ext.dim,
-                div: u32::from(rows_ext.div),
-            }
-        },
-        if cols_ext.div == 1 {
-            ScalarParamRule::EqArgDim { arg: cols_ext.arg, dim: cols_ext.dim }
-        } else {
-            ScalarParamRule::EqArgDiv {
-                arg: cols_ext.arg,
-                dim: cols_ext.dim,
-                div: u32::from(cols_ext.div),
-            }
-        },
-    ]);
+    let grid0 = append_row_shape_params(&mut params, &mut param_roles, &mut scalar_rules, rows_ext, cols_ext);
     if dec.runtime_eps {
         params.push(PtxParam { name: "p_eps".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
         param_roles.push(FormalParamRole::ScalarF32);
         scalar_rules.push(ScalarParamRule::Any);
     }
     check_param_budget(params.len())?;
-
-    let grid0 = if rows_ext.div == 1 {
-        GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
-    } else {
-        GridDimRule::CeilDivArgDim {
-            arg: rows_ext.arg,
-            dim: rows_ext.dim,
-            div: u32::from(rows_ext.div),
-            mul: 1,
-        }
-    };
     let formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
