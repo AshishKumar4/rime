@@ -359,52 +359,50 @@ impl Stage4GemmPlan {
         }
     }
 
-    /// Plain, unhooked, ungrouped BF16 dense products on architectures where XLA's native
-    /// reference (cuBLAS / Triton) currently outruns Rime's default schedule are declined cleanly
-    /// in post-fusion `plan_region` so XLA compiles its own product (for both plain `Op::Dot` and
-    /// unfused `rime.gemm` composites). Explicitly requested (`explicit=true`), hooked, fused,
-    /// grouped, packed, scaled, accumulated, multi-part, explicit-schedule
-    /// (`persistent=false`/`requested_tile_*`/`uses_clc`/`uses_pdl`/`requested_splits > 1`),
-    /// and Hopper (`sm_90a`) products stay on Rime.
-    ///
-    /// Table of deferred architectures (each entry retires once native measurements match or beat
-    /// the reference):
-    /// - `Sm80` (A100), `Sm86` (A10): Ampere dense BF16.
-    /// - `Sm103a` (B300), `Sm100a` (B200, following B300): Blackwell dense BF16.
-    /// - `Sm90a` (H100): medium/large (`M > 128`) shapes where wide 2-WG WGMMA tiles (`128×192`)
-    ///   can populate at least a quarter of the GPU's SMs (`ceil(M/128) * ceil(N/192) >= sms / 4`)
-    ///   yet the planned launch splits K (`lp.splits > 1`), shrinks below full 2-warpgroup wide-N
-    ///   WGMMA (`lp.warpgroups < 2` or `lp.tile_n < 192`), or leaves `> 15%` of SMs idle on the
-    ///   final wave on the selected tile. Narrow-N shapes below that wide-grid floor stay on Rime's
-    ///   single-kernel narrow-N WGMMA (avoiding XLA's two-kernel split-K fallback).
+    /// Plain, unhooked BF16 dense (and single-group `whole=true` TGMM) products where XLA's
+    /// reference currently outruns Rime's default schedule defer in post-fusion `plan_region`
+    /// unless `explicit=true`, fused/hooked/scaled/accumulated/multi-part, or explicitly pinned:
+    /// - `Sm80`, `Sm86`, `Sm100a`, `Sm103a`: deferred until natively at reference parity.
+    /// - `Sm90a`: `out_m > 128` shapes whose planned launch splits K (`lp.splits > 1`), shrinks
+    ///   below full 2-WG wide-N WGMMA (`warpgroups < 2` or `tile_n < 192`), or leaves `> 15%` of
+    ///   SMs idle on the last wave.
     fn is_plain_bf16_dense_deferred_to_reference(
         &self,
         launch: Option<rime_ptx::codegen::gemm::GemmLaunchPlan>,
+        whole: bool,
     ) -> bool {
+        let is_plain_kind = matches!(self.req.kind, GemmKernelKind::Dense)
+            || (matches!(self.req.kind, GemmKernelKind::GroupedTgmm)
+                && whole
+                && self.req.groups == 1
+                && matches!(self.req.gather_mode, GemmGatherMode::None));
         let arch_deferred = match self.target_sm {
             TargetSm::Sm80 | TargetSm::Sm86 | TargetSm::Sm100a | TargetSm::Sm103a => true,
             TargetSm::Sm90a => launch.is_some_and(|lp| {
+                let (out_m, out_n) = if matches!(self.req.kind, GemmKernelKind::GroupedTgmm) {
+                    (self.req.n, self.req.k)
+                } else {
+                    (self.req.m, self.req.n)
+                };
                 let sms = u64::from(self.sm_count.max(1));
-                let m_tiles = u64::from(self.req.m.div_ceil(lp.tile_m));
-                let n_tiles = u64::from(self.req.n.div_ceil(lp.tile_n));
+                let m_tiles = u64::from(out_m.div_ceil(lp.tile_m));
+                let n_tiles = u64::from(out_n.div_ceil(lp.tile_n));
                 let out_tiles = m_tiles
                     .saturating_mul(n_tiles)
                     .saturating_mul(u64::from(lp.cluster_ctas.max(1)));
                 let waves = out_tiles.div_ceil(sms).max(1);
-                let wide_ctas = u64::from(self.req.m.div_ceil(128))
-                    .saturating_mul(u64::from(self.req.n.div_ceil(192)));
-                self.req.m > 128
-                    && wide_ctas.saturating_mul(4) >= sms
+                out_m > 128
                     && (lp.splits > 1
                         || lp.warpgroups < 2
                         || lp.tile_n < 192
                         || (m_tiles == 1 && lp.tile_n < 256)
-                        || out_tiles.saturating_mul(100) < waves.saturating_mul(sms).saturating_mul(85))
+                        || out_tiles.saturating_mul(100)
+                            < waves.saturating_mul(sms).saturating_mul(85))
             }),
             _ => false,
         };
         arch_deferred
-            && matches!(self.req.kind, GemmKernelKind::Dense)
+            && is_plain_kind
             && matches!(self.req.dtype, MmaDType::Bf16)
             && matches!(self.req.output_dtype, GemmOutputDType::Bf16 | GemmOutputDType::F32)
             && !self.computes_more_than_its_product()
@@ -1291,6 +1289,7 @@ fn parse_gemv_gather_mode(
 struct BuiltGemmPlan {
     plan: Stage4GemmPlan,
     explicit: bool,
+    whole: bool,
     inplace_side: Option<u32>,
 }
 
@@ -1330,8 +1329,13 @@ fn build_gemm_plan(
     }
 
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
-    let explicit = if matches!(kind, GemmKernelKind::Dense) {
+    let explicit = if matches!(kind, GemmKernelKind::Dense | GemmKernelKind::GroupedTgmm) {
         attrs.take_bool("explicit", false)?
+    } else {
+        false
+    };
+    let whole = if matches!(kind, GemmKernelKind::GroupedTgmm) {
+        attrs.take_bool("whole", false)?
     } else {
         false
     };
@@ -2411,7 +2415,7 @@ fn build_gemm_plan(
     if let Err(reason) = plan.validate_kind_fields() {
         return Ok(Err(reason));
     }
-    Ok(Ok(BuiltGemmPlan { plan, explicit, inplace_side }))
+    Ok(Ok(BuiltGemmPlan { plan, explicit, whole, inplace_side }))
 }
 
 /// The kernel a plan asks for, a dense or grouped GEMM's with its element programs (`PlanHooks`) and, a grouped
@@ -2441,17 +2445,18 @@ pub(crate) fn plan_stage4_gemm_composite_detailed(
         Ok(sm) => sm,
         Err(reason) => return Ok(PlanResult::declined(reason)),
     };
-    let BuiltGemmPlan { plan, explicit, inplace_side } = match build_gemm_plan(req, target_sm, results_optional)? {
-        Ok(p) => p,
-        Err(reason) => return Ok(PlanResult::declined(reason)),
-    };
+    let BuiltGemmPlan { plan, explicit, whole, inplace_side } =
+        match build_gemm_plan(req, target_sm, results_optional)? {
+            Ok(p) => p,
+            Err(reason) => return Ok(PlanResult::declined(reason)),
+        };
     let planned = plan_gemm_launches(req, target_sm, plan, inplace_side, results_optional)?;
     let deferred = defer_to_xla_reference
         && !explicit
         && planned
             .gemm_price
             .as_deref()
-            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch));
+            .is_some_and(|(p, _)| p.is_plain_bf16_dense_deferred_to_reference(planned.gemm_launch, whole));
     // A product left to XLA is one Rime launches: one it cannot is declined, as anywhere.
     if deferred && matches!(planned.outcome, PlanOutcome::Accepted(_)) {
         return Ok(PlanResult::reference(format!(
@@ -3384,8 +3389,8 @@ mod tests {
             ("sm_103a_small", b300, 256, 256, 512, false),
             ("sm_103a_large", b300, 4096, 4096, 4096, false),
             ("sm_90a_skinny", h100, 128, 4096, 512, true),
-            ("sm_90a_narrow_n_512", h100, 512, 512, 4096, true),
-            ("sm_90a_narrow_n_1024", h100, 1024, 512, 4096, true),
+            ("sm_90a_narrow_n_split_512", h100, 512, 512, 4096, false),
+            ("sm_90a_narrow_n_split_1024", h100, 1024, 512, 4096, false),
             ("sm_90a_filled", h100, 4096, 4096, 4096, true),
             ("sm_90a_subwave_256_4096", h100, 256, 4096, 12288, false),
             ("sm_90a_subwave_256_12288", h100, 256, 12288, 4096, false),
@@ -3445,6 +3450,34 @@ mod tests {
             assert!(
                 matches!(plan_region(&explicit_req).unwrap(), PlanOutcome::Accepted(_)),
                 "{label} must not be deferred on sm_103a",
+            );
+        }
+        // Single-group `whole=true` plain BF16 `rime.grouped_tgmm` defers to reference unless `explicit=true`.
+        for (whole_val, explicit_val, want_accept) in [
+            (false, false, true),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            let tgmm_req = RegionPlanRequest {
+                composite_name: COMPOSITE_GROUPED_TGMM.into(),
+                composite_version: 1,
+                target: b300,
+                operands: vec![
+                    tensor(Dtype::Bf16, &[4096, 256], false),
+                    tensor(Dtype::Bf16, &[4096, 256], false),
+                    tensor(Dtype::S32, &[2], false),
+                ],
+                results: vec![tensor(Dtype::Bf16, &[1, 256, 256], false)],
+                attrs: vec![
+                    ("whole".into(), AttrValue::Bool(whole_val)),
+                    ("explicit".into(), AttrValue::Bool(explicit_val)),
+                ],
+                has_inplace_accumulator: false,
+            };
+            assert_eq!(
+                matches!(plan_region(&tgmm_req).unwrap(), PlanOutcome::Accepted(_)),
+                want_accept,
+                "grouped_tgmm whole={whole_val} explicit={explicit_val}",
             );
         }
         // Verify the 3 B300 TMA-count cases matching `ptxas_xla_cert`:
