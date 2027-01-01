@@ -1140,13 +1140,14 @@ impl Kernel {
                 .attrs
                 .iter()
                 .any(|(k, v)| k == "threads_per_block" && !matches!(v, AttrValue::I64(0)));
+            // `uses_pdl` is how it launches, not what it computes: the loops kernel it folds into launches the same
+            // way (`plan_request`, `loops_supports_pdl`).
             return Ok(spec.kind == RowNormKind::RmsNorm
                 && spec.residual == ResidualMode::None
                 && spec.gate_form == GateForm::None
                 && spec.epilogue == RowNormEpilogue::Plain
                 && !spec.has_bias
                 && !spec.accurate
-                && !spec.uses_pdl
                 && !explicit_threads
                 && spec.weight_period <= 1
                 && !opts.has_total

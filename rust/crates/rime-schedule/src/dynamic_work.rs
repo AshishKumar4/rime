@@ -206,20 +206,18 @@ pub struct DynamicWorkBinding {
     /// Byte offset of the `u32` active-CTA limit inside [`DynamicWorkHeader`]
     /// (typically [`OFF_NUM_TILES_X`] or [`DynamicWorkHeader::stage_tiles_offset`]).
     pub tile_limit_offset: u32,
-    /// Whether the kernel also observes [`OFF_ACTIVE_ROWS`].
-    pub reads_active_rows: bool,
 }
 
 impl DynamicWorkBinding {
     /// Gate CTA `ctaid.x` against the global `DynamicWorkHeader::num_tiles_x` field.
     pub const fn global_tiles() -> Self {
-        Self { tile_limit_offset: OFF_NUM_TILES_X, reads_active_rows: false }
+        Self { tile_limit_offset: OFF_NUM_TILES_X }
     }
 
     /// Gate CTA `ctaid.x` against `DynamicWorkHeader::stage_num_tiles[slot]`.
     pub const fn stage_tiles(slot: u8) -> Option<Self> {
         match DynamicWorkHeader::stage_tiles_offset(slot) {
-            Some(off) => Some(Self { tile_limit_offset: off, reads_active_rows: false }),
+            Some(off) => Some(Self { tile_limit_offset: off }),
             None => None,
         }
     }

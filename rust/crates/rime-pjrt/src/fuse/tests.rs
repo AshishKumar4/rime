@@ -12625,10 +12625,11 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
         m.node(0, Op::Composite(comp), &[r, w], vec![y, msq]);
         check_stays_row_norm("contiguous 3D ALIGN-aligned slice", m.returns(&[y]));
     }
-    // 2h. Explicit launch overrides (`threads_per_block`, `uses_pdl`) on a strided slice stay on `rime.row_norm_fwd`.
-    for (label, attr) in [
-        ("explicit threads_per_block override", ("threads_per_block", Setting::Integer(256))),
-        ("explicit uses_pdl override", ("uses_pdl", Setting::Bool(true))),
+    // 2h. An explicit block size on a strided slice stays on `rime.row_norm_fwd`; an explicit `uses_pdl` folds as the
+    //     default does, the loops kernel launching its dependents too.
+    for (label, attr, stays) in [
+        ("explicit threads_per_block override", ("threads_per_block", Setting::Integer(256)), true),
+        ("explicit uses_pdl", ("uses_pdl", Setting::Bool(true)), false),
     ] {
         let mut m = Maker::new(71);
         let qkv = m.param(Element::Bf16, &[16, 256]);
@@ -12639,7 +12640,12 @@ fn strided_slice_plain_row_norm_fwd_inlines_into_single_launch_loops() {
         let y = m.value(Element::Bf16, &[16, 128]);
         let msq = m.value(Element::F32, &[16]);
         m.node(0, Op::Composite(comp), &[sl, w], vec![y, msq]);
-        check_stays_row_norm(label, m.returns(&[y]));
+        if stays {
+            check_stays_row_norm(label, m.returns(&[y]));
+        } else {
+            let compiled = compile(m.returns(&[y]), &opts, &b300_target).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert_eq!(launch_names(&compiled), vec!["loops"], "{label}");
+        }
     }
     // 2i. Malformed `rime.row_norm_fwd` (missing required `kind` attr) on a strided slice is still declined.
     {

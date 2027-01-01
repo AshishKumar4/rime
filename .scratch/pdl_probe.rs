@@ -177,3 +177,53 @@ fn pdl_cost_alone() {
     let pair = [(&with, with.ptx_text.clone()), (&without, without.ptx_text.clone())];
     run(&gpu, &mut stream, "attention_fwd_d128", pair, &[&q, &k, &v], &[&out, &lse, &tail], &[scale]);
 }
+
+/// What patching the dynamic-work header costs a replay on the host: the same one-graph step (a dynamic loop of no
+/// turns) replayed as is and with its header patched each time (a new `step_seq`, so every replay writes it), the stream
+/// synchronized between replays so that no replay still reads the header and the patch is the direct write.
+#[test]
+fn dynamic_work_patch_cost() {
+    use rime_runtime::Step;
+    use rime_runtime::dynamic_work::OFF_DECODE_STEPS;
+    use std::time::{Duration, Instant};
+
+    let (gpu, mut stream, _) = device();
+    let flag = gpu.zeros(&mut stream, BufferDType::U32, &[1]).unwrap();
+    let mut step = Step::new();
+    let header = step.dynamic_work_header().unwrap();
+    let limit = step.dynamic_work_field(header, u64::from(OFF_DECODE_STEPS)).unwrap();
+    let zeroed = step.tensor(&flag);
+    step.repeat_dynamic_count(limit, None, |body| body.zero(zeroed)).unwrap();
+    let mut graph = gpu.compile(&mut stream, step).unwrap();
+    assert!(!graph.waits_for_host());
+    let rounds = 2000u64;
+    let mut timed = |patch: bool, stream: &mut Stream| {
+        let mut calls = Vec::with_capacity(rounds as usize);
+        for round in 0..rounds {
+            let began = Instant::now();
+            if patch {
+                stream.replay_with_dynamic_work(&mut graph, &[], None, |h| h.step_seq = round + 1).unwrap();
+            } else {
+                stream.replay(&mut graph).unwrap();
+            }
+            calls.push(began.elapsed());
+            stream.synchronize().unwrap();
+        }
+        calls.sort();
+        calls
+    };
+    // Warm both paths, then time them.
+    timed(false, &mut stream);
+    timed(true, &mut stream);
+    let plain = timed(false, &mut stream);
+    let patched = timed(true, &mut stream);
+    let at = |calls: &[Duration], q: usize| calls[calls.len() * q / 100];
+    for q in [10, 50, 90] {
+        eprintln!(
+            "=== PATCH p{q}: replay {:?}, replay_with_dynamic_work {:?}, patch {:?} ===",
+            at(&plain, q),
+            at(&patched, q),
+            at(&patched, q).saturating_sub(at(&plain, q))
+        );
+    }
+}
