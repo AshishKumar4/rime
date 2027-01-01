@@ -25,12 +25,14 @@ sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --locked
 echo "=== 3. build rime wheel + verify OpenXLA Mosaic dialect + real libtpu compile-only (v5e & v6e) ==="
 export UV_LINK_MODE=copy
 uv venv -p 3.12 "$RUNNER_TEMP/py"
-uv pip install --python "$RUNNER_TEMP/py/bin/python" maturin pytest jax jaxlib libtpu
-(cd rust/crates/rime-py && "$RUNNER_TEMP/py/bin/maturin" develop --release --locked) \
+export VIRTUAL_ENV="$RUNNER_TEMP/py"
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+uv pip install --python "$VIRTUAL_ENV/bin/python" maturin pytest jax jaxlib libtpu
+sh tools/rust_toolchain.sh maturin develop --manifest-path rust/crates/rime-py/Cargo.toml --release --locked \
   2>&1 | tee "$OUT_DIR/maturin.txt" | tail -n 15
-"$RUNNER_TEMP/py/bin/pytest" -v tests/test_stage34_codegen.py -k test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect \
+"$VIRTUAL_ENV/bin/pytest" -v tests/test_stage34_codegen.py -k test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect \
   2>&1 | tee "$OUT_DIR/mosaic_py.txt"
-"$RUNNER_TEMP/py/bin/python" - <<'PY' 2>&1 | tee "$OUT_DIR/libtpu_compile.txt"
+"$VIRTUAL_ENV/bin/python" - <<'PY' 2>&1 | tee "$OUT_DIR/libtpu_compile.txt"
 import jax
 import jax.numpy as jnp
 from jax.experimental import mosaic, topologies
