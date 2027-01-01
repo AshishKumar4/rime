@@ -2173,7 +2173,7 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 "tpu_gdn_bwd_f32o", 1, 2, 2, 256, 64, 64, "bf16", sku,
                 chunk_size=128, out_dtype="f32",
             )
-            assert res_bwd_f32o["inputs"][3]["dtype"] == "f32"
+            assert res_bwd_f32o["inputs"][3]["dtype"] == "float32"
             assert as_kernel(res_bwd_f32o, ctx)[0].shape == (1, 2, 256, 64)
             with pytest.raises(ValueError):
                 rime.schedule_lower_tpu_chunk_gdn_fwd(
