@@ -1503,8 +1503,15 @@ impl Writer<'_> {
         let value = |tensor: usize| {
             values[tensor].ok_or_else(|| RuntimeError::Buffers(format!("{} launches on a tensor of no bytes", kernel.name)))
         };
-        let at = |of: &[usize], nths: &[u32]| -> Result<Vec<Value>, RuntimeError> {
-            nths.iter().map(|nth| value(of[*nth as usize])).collect()
+        let resolve = |slots: &[rime_xla::compile::LaunchSlot]| -> Result<Vec<Value>, RuntimeError> {
+            slots
+                .iter()
+                .map(|&slot| match slot {
+                    rime_xla::compile::LaunchSlot::Operand(i) => value(operation.reads[i as usize]),
+                    rime_xla::compile::LaunchSlot::Result(i) => value(results[i as usize]),
+                    rime_xla::compile::LaunchSlot::Scratch(i) => value(scratch[i as usize]),
+                })
+                .collect()
         };
         for each in &kernel.launches {
             let own = each.scratch.iter().map(|(nth, first)| Ok((value(scratch[*nth as usize])?, *first)));
@@ -1512,7 +1519,7 @@ impl Writer<'_> {
             for zero in &each.zeroed_scratch {
                 step.zero_part(value(scratch[zero.scratch_index as usize])?, zero.offset_bytes, zero.size_bytes)?;
             }
-            let (reads, writes) = (at(&operation.reads, &each.operands)?, at(results, &each.results)?);
+            let (reads, writes) = (resolve(&each.operands)?, resolve(&each.results)?);
             launch(step, (self.kernel)(each), each, &reads, &writes, &own)?;
         }
         Ok(())

@@ -94,12 +94,18 @@ fn consumers(body: &Body) -> HashMap<Value, Use<'_>> {
 /// (allows multi-launch kernels such as split-K/merge or attention/merge when exactly one launch
 /// writes `out_pos` and no launch clears it).
 pub(super) fn kernel_single_write_slot(kernel: &crate::kernel::Kernel, out_pos: usize) -> bool {
+    let target = rime_xla::compile::LaunchSlot::Result(out_pos as u32);
     let out_writers = kernel
         .launches
         .iter()
-        .filter(|launch| launch.results.contains(&(out_pos as u32)))
+        .filter(|launch| launch.results.contains(&target))
         .count();
+    let out_readers = kernel
+        .launches
+        .iter()
+        .any(|launch| launch.operands.contains(&target));
     out_writers == 1
+        && !out_readers
         && !kernel
             .launches
             .iter()

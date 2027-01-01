@@ -16,6 +16,7 @@ use rime_graph::placement::Placement;
 use rime_graph::{Bound, Plan};
 use rime_ptx::codegen::abi::{FormalKernelAbi, decode_formal_abi, encode_formal_abi};
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_xla::compile::LaunchSlot;
 use rime_xla::loops::Pass;
 use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 
@@ -36,7 +37,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 26;
+const FORMAT: u32 = 27;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -576,6 +577,35 @@ fields!(Launch { code, args, rets, scalars, operands, results, scratch, zeroed_s
 fields!(Code { symbol, target, ptx, abi, turns, repeatable });
 fields!(BufferContract { dtype, rank, dims });
 fields!(ScratchZeroRegion { scratch_index, offset_bytes, size_bytes });
+
+impl Serial for LaunchSlot {
+    fn put(&self, out: &mut Writer) -> Result<(), Error> {
+        match *self {
+            Self::Operand(i) => {
+                0u8.put(out)?;
+                i.put(out)
+            }
+            Self::Result(i) => {
+                1u8.put(out)?;
+                i.put(out)
+            }
+            Self::Scratch(i) => {
+                2u8.put(out)?;
+                i.put(out)
+            }
+        }
+    }
+
+    fn take(from: &mut Reader<'_>, what: &str) -> Result<Self, Error> {
+        let tag: u8 = from.field(what)?;
+        match tag {
+            0 => Ok(Self::Operand(from.field(what)?)),
+            1 => Ok(Self::Result(from.field(what)?)),
+            2 => Ok(Self::Scratch(from.field(what)?)),
+            _ => Err(from.unknown(what, tag)),
+        }
+    }
+}
 
 impl Serial for TargetSm {
     fn put(&self, out: &mut Writer) -> Result<(), Error> {

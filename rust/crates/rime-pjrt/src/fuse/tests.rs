@@ -69,7 +69,16 @@ fn launch_kernel(
     }
     assert!(kernel.updates.iter().all(|(to, from)| writes[*to] == reads[*from]));
     let (results, scratch) = writes.split_at(writes.len() - kernel.scratch.len());
-    let at = |of: &[usize], nths: &[u32]| nths.iter().map(|nth| of[*nth as usize]).collect::<Vec<usize>>();
+    let resolve = |slots: &[rime_xla::compile::LaunchSlot]| -> Vec<usize> {
+        slots
+            .iter()
+            .map(|&slot| match slot {
+                rime_xla::compile::LaunchSlot::Operand(i) => reads[i as usize],
+                rime_xla::compile::LaunchSlot::Result(i) => results[i as usize],
+                rime_xla::compile::LaunchSlot::Scratch(i) => scratch[i as usize],
+            })
+            .collect()
+    };
     let mut read_bytes: HashMap<usize, u64> = HashMap::new();
     for each in &kernel.launches {
         let own: Vec<(usize, usize)> = each.scratch.iter().map(|(nth, first)| (scratch[*nth as usize], *first as usize)).collect();
@@ -77,7 +86,7 @@ fn launch_kernel(
             let (first, bytes) = (zero.offset_bytes as usize, zero.size_bytes as usize);
             memory[scratch[zero.scratch_index as usize]][first..][..bytes].fill(0);
         }
-        for (tensor, bytes) in launch_reads(each, &at(reads, &each.operands), &at(results, &each.results), &own, memory) {
+        for (tensor, bytes) in launch_reads(each, &resolve(&each.operands), &resolve(&each.results), &own, memory) {
             *read_bytes.entry(tensor).or_insert(0) += bytes;
         }
     }

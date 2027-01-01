@@ -13,7 +13,7 @@ use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKi
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
 use rime_xla::XlaError;
-use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
+use rime_xla::compile::{EmittedKernel, LaunchSlot, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
@@ -179,9 +179,9 @@ pub struct Launch {
     pub rets: Vec<BufferContract>,
     /// Raw bits of the free scalar parameters that the ABI leaves to the caller, in parameter order.
     pub scalars: Vec<u64>,
-    /// The operation's operand that each of its arguments is, and its result that each of its results is.
-    pub operands: Vec<u32>,
-    pub results: Vec<u32>,
+    /// The composite slot (`Operand`/`Result`/`Scratch`) bound to each argument and result.
+    pub operands: Vec<LaunchSlot>,
+    pub results: Vec<LaunchSlot>,
     /// The operation's scratch buffer that each of its scratch parameters is in, and the byte that it starts at.
     pub scratch: Vec<(u32, u64)>,
     /// What of the scratch buffers holds zeros when it starts.
@@ -213,7 +213,11 @@ impl Launch {
     /// Slots in the enclosing operation, which can have more outputs
     /// than this individual launch.
     pub(crate) fn cleared_results(&self) -> impl Iterator<Item = usize> + '_ {
-        self.code.abi.zeroed_ret_indices.iter().map(|&i| self.results[i as usize] as usize)
+        self.code
+            .abi
+            .zeroed_ret_indices
+            .iter()
+            .filter_map(|&i| self.results[i as usize].as_result().map(|r| r as usize))
     }
 
     /// Maps `self.scalars` to typed [`KernelParamBinding`] values according to the free scalar
@@ -1177,8 +1181,10 @@ impl Kernel {
             let required = compiled.emitted.iter().any(|emitted| {
                 emitted.kernel.formal_abi.allowed_aliases.iter().any(|rule| {
                     rule.required
-                        && emitted.results.get(usize::from(rule.ret_index)) == Some(&alias.result_index)
-                        && emitted.operands.get(usize::from(rule.arg_index)) == Some(&alias.operand_index)
+                        && emitted.results.get(usize::from(rule.ret_index))
+                            == Some(&LaunchSlot::Result(alias.result_index))
+                        && emitted.operands.get(usize::from(rule.arg_index))
+                            == Some(&LaunchSlot::Operand(alias.operand_index))
                 })
             });
             if required {

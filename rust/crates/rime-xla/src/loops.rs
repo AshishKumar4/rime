@@ -120,14 +120,13 @@ fn emitted(
 ) -> Result<EmittedKernel, XlaError> {
     let kernel = kernel.map_err(refused)?;
     let contracts = |buffers: &[Buffer]| buffers.iter().map(Buffer::contract).collect();
-    let all = |buffers: &[Buffer]| (0..buffers.len() as u32).collect();
     Ok(EmittedKernel {
         kernel,
         args: contracts(inputs),
         rets: contracts(outputs),
         scalars: Vec::new(),
-        operands: all(inputs),
-        results: all(outputs),
+        operands: (0..inputs.len() as u32).map(crate::compile::LaunchSlot::Operand).collect(),
+        results: (0..outputs.len() as u32).map(crate::compile::LaunchSlot::Result).collect(),
         scratch: Vec::new(),
         zeroed_scratch: Vec::new(),
     })

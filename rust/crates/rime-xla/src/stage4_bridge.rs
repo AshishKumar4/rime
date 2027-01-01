@@ -28,7 +28,9 @@ use rime_ptx::codegen::tma::{
     TmaSwizzle, TmaTiledSpec,
 };
 
-use crate::compile::{CompiledKernel, EmittedKernel, assemble_or_wrap_ptx, compute_kernel_digest};
+use crate::compile::{
+    CompiledKernel, EmittedKernel, LaunchSlot, assemble_or_wrap_ptx, compute_kernel_digest,
+};
 use crate::plan::{OutputDims, PlanOutcome, PlanResult, driver_ptx_supports_target};
 use crate::schema::{AttrDefault, COMPOSITE_VERSION, CompositeSchema, schema_for};
 use crate::wire::{
@@ -1021,6 +1023,8 @@ pub(crate) struct XlaLaunch {
     pub(crate) rets: Vec<BufferContract>,
     /// Validated per-scratch byte extents and read/write contracts for ordered handoff tracking.
     pub(crate) scratch_spans: Vec<ScratchAccessSpan>,
+    /// True when any TMA input/output bound to a `LaunchSlot::Scratch` buffer (standalone only).
+    pub(crate) used_scratch_tma: bool,
 }
 
 /// Canonical backing-storage identity for conflict detection within a single launch.
@@ -1142,6 +1146,46 @@ pub(crate) fn certify_xla_launch_mapped(
     require_finalized_layout: bool,
     family_label: &str,
 ) -> Result<XlaLaunch, XlaError> {
+    let arg_slots: Vec<LaunchSlot> = operand_indices.iter().copied().map(LaunchSlot::Operand).collect();
+    let ret_slots: Vec<LaunchSlot> = result_indices.iter().copied().map(LaunchSlot::Result).collect();
+    certify_xla_launch_slots(
+        abi,
+        target_sm,
+        composite_operands,
+        composite_results,
+        composite_aliases,
+        &arg_slots,
+        &ret_slots,
+        scratch_bindings,
+        scratch_buffers,
+        &[],
+        free_scalars,
+        require_finalized_layout,
+        false,
+        family_label,
+    )
+}
+
+/// Unified launch certifier supporting [`LaunchSlot::Operand`], previously written
+/// [`LaunchSlot::Result`] (including `TmaInput` under XLA ABI v6), and whole-buffer
+/// [`LaunchSlot::Scratch`] (including `TmaInput`/`TmaOutput` when `allow_scratch_tma` is true).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn certify_xla_launch_slots(
+    abi: &FormalKernelAbi,
+    target_sm: TargetSm,
+    composite_operands: &[TensorDesc],
+    composite_results: &[TensorDesc],
+    composite_aliases: &[OutputAlias],
+    arg_slots: &[LaunchSlot],
+    ret_slots: &[LaunchSlot],
+    scratch_bindings: &[(u32, u64)],
+    scratch_buffers: &[ScratchBufferSpec],
+    scratch_tensors: &[Option<TensorDesc>],
+    free_scalars: &[KernelParamBinding],
+    require_finalized_layout: bool,
+    allow_scratch_tma: bool,
+    family_label: &str,
+) -> Result<XlaLaunch, XlaError> {
     if scratch_bindings.len() != abi.scratch_specs.len() {
         return Err(XlaError::Verification(format!(
             "{family_label} supplied {} scratch bindings for {} scratch_specs",
@@ -1156,53 +1200,158 @@ pub(crate) fn certify_xla_launch_mapped(
         family_label,
     )?;
 
-    let mut arg_contracts = Vec::with_capacity(operand_indices.len());
-    for &op_idx in operand_indices {
-        let Some(t) = composite_operands.get(op_idx as usize) else {
+    let resolve_scratch_contract = |comp_s: u32, min_align: u32, role: &str| -> Result<(BufferContract, u64), XlaError> {
+        let Some(buf) = scratch_buffers.get(comp_s as usize) else {
             return Err(XlaError::Verification(format!(
-                "{family_label} operand index {op_idx} out of range ({} operands)",
-                composite_operands.len()
+                "{family_label} {role} targets out-of-range composite scratch {comp_s}"
             )));
         };
-        arg_contracts.push(tensor_to_buffer_contract(
-            t,
-            require_finalized_layout,
-            family_label,
-        )?);
-    }
-    let mut ret_contracts = Vec::with_capacity(result_indices.len());
-    let mut seen_result_storage = BTreeSet::new();
-    for &res_idx in result_indices {
-        let Some(t) = composite_results.get(res_idx as usize) else {
+        let Some(Some(desc)) = scratch_tensors.get(comp_s as usize) else {
             return Err(XlaError::Verification(format!(
-                "{family_label} result index {res_idx} out of range ({} results)",
-                composite_results.len()
+                "{family_label} {role} targets untyped composite scratch {comp_s}"
             )));
         };
-        let storage = StorageKey::of_result(res_idx, &comp_op_of_res);
-        if !seen_result_storage.insert(storage) {
+        let contract = tensor_to_buffer_contract(desc, false, family_label)?;
+        let Some(byte_len) = contract.checked_byte_len() else {
             return Err(XlaError::Verification(format!(
-                "{family_label} maps two distinct local results onto the same storage ({storage:?})"
+                "{family_label} {role} scratch[{comp_s}] byte length overflows"
+            )));
+        };
+        if byte_len != buf.size_bytes {
+            return Err(XlaError::Verification(format!(
+                "{family_label} {role} scratch[{comp_s}] tensor size {byte_len} B != buffer size {} B",
+                buf.size_bytes
             )));
         }
-        ret_contracts.push(tensor_to_buffer_contract(
-            t,
-            require_finalized_layout,
-            family_label,
-        )?);
+        if buf.align_bytes < min_align {
+            return Err(XlaError::Verification(format!(
+                "{family_label} {role} scratch[{comp_s}] alignment {} B < required {min_align} B",
+                buf.align_bytes
+            )));
+        }
+        Ok((contract, byte_len))
+    };
+
+    let mut scratch_spans: Vec<ScratchAccessSpan> = Vec::with_capacity(abi.scratch_specs.len());
+    let mut arg_contracts = Vec::with_capacity(arg_slots.len());
+    for (local_a, &slot) in arg_slots.iter().enumerate() {
+        match slot {
+            LaunchSlot::Operand(op_idx) => {
+                let Some(t) = composite_operands.get(op_idx as usize) else {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} operand index {op_idx} out of range ({} operands)",
+                        composite_operands.len()
+                    )));
+                };
+                arg_contracts.push(tensor_to_buffer_contract(
+                    t,
+                    require_finalized_layout,
+                    family_label,
+                )?);
+            }
+            LaunchSlot::Result(res_idx) => {
+                let Some(t) = composite_results.get(res_idx as usize) else {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} input result index {res_idx} out of range ({} results)",
+                        composite_results.len()
+                    )));
+                };
+                arg_contracts.push(tensor_to_buffer_contract(
+                    t,
+                    require_finalized_layout,
+                    family_label,
+                )?);
+            }
+            LaunchSlot::Scratch(comp_s) => {
+                let need_align = u32::from(abi.starts.args.get(local_a).copied().unwrap_or(1));
+                let (contract, byte_len) =
+                    resolve_scratch_contract(comp_s, need_align, "input arg")?;
+                arg_contracts.push(contract);
+                scratch_spans.push(ScratchAccessSpan {
+                    scratch_index: comp_s,
+                    offset_bytes: 0,
+                    size_bytes: byte_len,
+                    needs_initialized: true,
+                    writes_output: false,
+                });
+            }
+        }
+    }
+    let mut ret_contracts = Vec::with_capacity(ret_slots.len());
+    let mut seen_result_storage = BTreeSet::new();
+    for (local_r, &slot) in ret_slots.iter().enumerate() {
+        match slot {
+            LaunchSlot::Operand(op_idx) => {
+                return Err(XlaError::Verification(format!(
+                    "{family_label} cannot bind composite operand {op_idx} as a launch result slot"
+                )));
+            }
+            LaunchSlot::Result(res_idx) => {
+                let Some(t) = composite_results.get(res_idx as usize) else {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} result index {res_idx} out of range ({} results)",
+                        composite_results.len()
+                    )));
+                };
+                let storage = StorageKey::of_result(res_idx, &comp_op_of_res);
+                if !seen_result_storage.insert(storage) {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} maps two distinct local results onto the same storage ({storage:?})"
+                    )));
+                }
+                if arg_slots.contains(&LaunchSlot::Result(res_idx)) {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} reads and writes composite result {res_idx} in the same launch"
+                    )));
+                }
+                ret_contracts.push(tensor_to_buffer_contract(
+                    t,
+                    require_finalized_layout,
+                    family_label,
+                )?);
+            }
+            LaunchSlot::Scratch(comp_s) => {
+                let storage = StorageKey::Scratch(comp_s, 0);
+                if !seen_result_storage.insert(storage) {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} maps two distinct local results onto scratch[{comp_s}]"
+                    )));
+                }
+                if arg_slots.contains(&LaunchSlot::Scratch(comp_s)) {
+                    return Err(XlaError::Verification(format!(
+                        "{family_label} reads and writes composite scratch[{comp_s}] in the same launch"
+                    )));
+                }
+                let need_align = u32::from(abi.starts.rets.get(local_r).copied().unwrap_or(1));
+                let (contract, byte_len) =
+                    resolve_scratch_contract(comp_s, need_align, "output ret")?;
+                ret_contracts.push(contract);
+                let is_cleared = abi.zeroed_ret_indices.contains(&(local_r as u8));
+                scratch_spans.push(ScratchAccessSpan {
+                    scratch_index: comp_s,
+                    offset_bytes: 0,
+                    size_bytes: byte_len,
+                    needs_initialized: is_cleared,
+                    writes_output: true,
+                });
+            }
+        }
     }
 
     // Project every composite alias to ALL matching `(local_a, local_r)` pairs (including repeated operands).
     let mut local_aliases = Vec::new();
-    for (local_r, &comp_res) in result_indices.iter().enumerate() {
+    for (local_r, &ret_slot) in ret_slots.iter().enumerate() {
+        let LaunchSlot::Result(comp_res) = ret_slot else {
+            continue;
+        };
         if let Some(&comp_op) = comp_op_of_res.get(&comp_res) {
             let ret = u8::try_from(local_r).map_err(|_| {
                 XlaError::Verification(format!(
                     "{family_label} local result index {local_r} exceeds u8::MAX"
                 ))
             })?;
-            for (local_a, &op_idx) in operand_indices.iter().enumerate() {
-                if op_idx == comp_op {
+            for (local_a, &arg_slot) in arg_slots.iter().enumerate() {
+                if arg_slot == LaunchSlot::Operand(comp_op) {
                     let arg = u8::try_from(local_a).map_err(|_| {
                         XlaError::Verification(format!(
                             "{family_label} local operand index {local_a} exceeds u8::MAX"
@@ -1225,7 +1374,6 @@ pub(crate) fn certify_xla_launch_mapped(
         .map_err(|violation| XlaError::Verification(violation.to_string()))?;
 
     let grid = launch.grid();
-    let mut scratch_spans: Vec<ScratchAccessSpan> = Vec::with_capacity(abi.scratch_specs.len());
     for (local_s, (&(comp_s, byte_off), spec)) in
         scratch_bindings.iter().zip(abi.scratch_specs.iter()).enumerate()
     {
@@ -1284,25 +1432,53 @@ pub(crate) fn certify_xla_launch_mapped(
     let mut slots: BTreeMap<StorageKey, Option<TmaTiledSpec>> = BTreeMap::new();
     let mut arg_bindings = Vec::with_capacity(launch.bindings().len());
     let mut tma_descriptors = Vec::new();
+    let mut used_scratch_tma = false;
+    let bind_slot = |slot: LaunchSlot,
+                     spec: Option<TmaTiledSpec>,
+                     used_scratch_tma: &mut bool|
+     -> Result<(StorageKey, Option<TmaTiledSpec>, Option<TmaDescriptorBinding>, KernelArgBinding), XlaError> {
+        match slot {
+            LaunchSlot::Operand(comp) => {
+                let wire_tma = spec.map(|s| tma_spec_to_wire(false, comp, &s)).transpose()?;
+                Ok((StorageKey::Operand(comp), spec, wire_tma, KernelArgBinding::Operand(comp)))
+            }
+            LaunchSlot::Result(comp) => {
+                let wire_tma = spec.map(|s| tma_spec_to_wire(true, comp, &s)).transpose()?;
+                Ok((
+                    StorageKey::of_result(comp, &comp_op_of_res),
+                    spec,
+                    wire_tma,
+                    KernelArgBinding::Result(comp),
+                ))
+            }
+            LaunchSlot::Scratch(comp_s) => {
+                if spec.is_some() {
+                    if !allow_scratch_tma {
+                        return Err(XlaError::Verification(format!(
+                            "{family_label} TMA binding on scratch[{comp_s}] requires standalone runtime (XLA ABI v6 supports Operand/Result TMA only)"
+                        )));
+                    }
+                    *used_scratch_tma = true;
+                }
+                Ok((
+                    StorageKey::Scratch(comp_s, 0),
+                    spec,
+                    None,
+                    KernelArgBinding::Scratch {
+                        index: comp_s,
+                        byte_offset: 0,
+                    },
+                ))
+            }
+        }
+    };
     for binding in launch.bindings() {
         let (storage, tma_spec, wire_tma, wire_arg) = match *binding {
             KernelParamBinding::DeviceArg(arg) => {
-                let comp = operand_indices[usize::from(arg)];
-                (
-                    StorageKey::Operand(comp),
-                    None,
-                    None,
-                    KernelArgBinding::Operand(comp),
-                )
+                bind_slot(arg_slots[usize::from(arg)], None, &mut used_scratch_tma)?
             }
             KernelParamBinding::DeviceRet(ret) => {
-                let comp = result_indices[usize::from(ret)];
-                (
-                    StorageKey::of_result(comp, &comp_op_of_res),
-                    None,
-                    None,
-                    KernelArgBinding::Result(comp),
-                )
+                bind_slot(ret_slots[usize::from(ret)], None, &mut used_scratch_tma)?
             }
             KernelParamBinding::Scratch(s) => {
                 let (comp_s, byte_offset) = scratch_bindings[usize::from(s)];
@@ -1317,24 +1493,10 @@ pub(crate) fn certify_xla_launch_mapped(
                 )
             }
             KernelParamBinding::TmaInput { arg_index, spec } => {
-                let comp = operand_indices[usize::from(arg_index)];
-                let map = tma_spec_to_wire(false, comp, &spec)?;
-                (
-                    StorageKey::Operand(comp),
-                    Some(spec),
-                    Some(map),
-                    KernelArgBinding::Operand(comp),
-                )
+                bind_slot(arg_slots[usize::from(arg_index)], Some(spec), &mut used_scratch_tma)?
             }
             KernelParamBinding::TmaOutput { ret_index, spec } => {
-                let comp = result_indices[usize::from(ret_index)];
-                let map = tma_spec_to_wire(true, comp, &spec)?;
-                (
-                    StorageKey::of_result(comp, &comp_op_of_res),
-                    Some(spec),
-                    Some(map),
-                    KernelArgBinding::Result(comp),
-                )
+                bind_slot(ret_slots[usize::from(ret_index)], Some(spec), &mut used_scratch_tma)?
             }
             KernelParamBinding::ScalarU32(value) => {
                 arg_bindings.push(KernelArgBinding::ScalarU32(value));
@@ -1372,6 +1534,7 @@ pub(crate) fn certify_xla_launch_mapped(
         args: arg_contracts,
         rets: ret_contracts,
         scratch_spans,
+        used_scratch_tma,
     })
 }
 
@@ -1680,10 +1843,21 @@ pub(crate) struct Stage4LaunchPlan<'a> {
     pub(crate) zeroed_scratch_regions: &'a [ScratchZeroRegion],
 }
 
-/// Single shared validator for ordered launch sequences with scratch buffers (used by BOTH
-/// [`finalize_stage4_plan_launches`] and [`finalize_stage4_compile_launches`]).
+/// Generalized planned launch stage allowing inter-launch `Result` and `Scratch` slot handoffs.
+pub(crate) struct Stage4SlotPlan<'a> {
+    pub(crate) formal_abi: &'a FormalKernelAbi,
+    pub(crate) ptx_version: (u32, u32),
+    pub(crate) args: &'a [LaunchSlot],
+    pub(crate) rets: &'a [LaunchSlot],
+    pub(crate) scratch_bindings: &'a [(u32, u64)],
+    pub(crate) free_scalars: &'a [KernelParamBinding],
+    pub(crate) zeroed_scratch_regions: &'a [ScratchZeroRegion],
+}
+
+/// Single shared validator for ordered launch sequences with scratch buffers and inter-launch
+/// `Result`/`Scratch` slot handoffs (used by BOTH plan and compile finalizers).
 #[allow(clippy::too_many_arguments)]
-fn validate_stage4_launch_sequence(
+fn validate_stage4_slot_sequence(
     target_sm: TargetSm,
     smem_limit: u32,
     check_driver_ptx: Option<(u16, u16)>,
@@ -1691,8 +1865,10 @@ fn validate_stage4_launch_sequence(
     composite_results: &[TensorDesc],
     composite_aliases: &[OutputAlias],
     scratch_buffers: &[ScratchBufferSpec],
-    launches: &[Stage4LaunchPlan<'_>],
+    scratch_tensors: &[Option<TensorDesc>],
+    launches: &[Stage4SlotPlan<'_>],
     require_finalized_layout: bool,
+    allow_scratch_tma: bool,
     composite_name: &str,
 ) -> Result<Vec<XlaLaunch>, XlaError> {
     if launches.is_empty() {
@@ -1733,19 +1909,40 @@ fn validate_stage4_launch_sequence(
             zr.validate(scratch_buffers)?;
             initialized.mark(zr.scratch_index as usize, zr.offset_bytes, zr.size_bytes)?;
         }
+        // Any `zeroed_ret_indices` targeting a whole-buffer `LaunchSlot::Scratch(s)` is cleared
+        // immediately before this launch.
+        for &local_r in &stage.formal_abi.zeroed_ret_indices {
+            if let Some(&LaunchSlot::Scratch(s)) = stage.rets.get(usize::from(local_r))
+                && let Some(buf) = scratch_buffers.get(s as usize)
+            {
+                initialized.mark(s as usize, 0, buf.size_bytes)?;
+            }
+        }
+        for &arg_slot in stage.args {
+            if let LaunchSlot::Result(res_idx) = arg_slot {
+                let written = covered_results.get(res_idx as usize).copied().unwrap_or(false);
+                if !written {
+                    return Err(XlaError::Verification(format!(
+                        "Stage 4 {composite_name} launch {li} reads unwritten composite result {res_idx}"
+                    )));
+                }
+            }
+        }
 
-        let evaluated = certify_xla_launch_mapped(
+        let evaluated = certify_xla_launch_slots(
             stage.formal_abi,
             target_sm,
             composite_operands,
             composite_results,
             composite_aliases,
-            stage.operand_indices,
-            stage.result_indices,
+            stage.args,
+            stage.rets,
             stage.scratch_bindings,
             scratch_buffers,
+            scratch_tensors,
             stage.free_scalars,
             require_finalized_layout,
+            allow_scratch_tma,
             composite_name,
         )?;
         for span in &evaluated.scratch_spans {
@@ -1771,8 +1968,10 @@ fn validate_stage4_launch_sequence(
                 )?;
             }
         }
-        for &res_idx in stage.result_indices {
-            if let Some(slot) = covered_results.get_mut(res_idx as usize) {
+        for &ret_slot in stage.rets {
+            if let LaunchSlot::Result(res_idx) = ret_slot
+                && let Some(slot) = covered_results.get_mut(res_idx as usize)
+            {
                 *slot = true;
             }
         }
@@ -1788,11 +1987,14 @@ fn validate_stage4_launch_sequence(
 }
 
 /// Resolves one result dimension's provenance directly from `FormalKernelAbi::ret_specs`,
-/// mapping local kernel operand indices back to composite operand indices.
-fn resolve_ret_dim_provenance(
+/// mapping local kernel operand indices back to composite operand indices (transitively through
+/// earlier launches' `Result`/`Scratch` dimensions when chained).
+fn resolve_ret_dim_provenance_slots(
     abi: &FormalKernelAbi,
-    operand_indices: &[u32],
+    arg_slots: &[LaunchSlot],
     composite_operands: &[TensorDesc],
+    prior_results: &OutputDims,
+    prior_scratch: &OutputDims,
     ret_idx: usize,
     dim_idx: usize,
     visiting: &mut Vec<(usize, usize)>,
@@ -1816,21 +2018,37 @@ fn resolve_ret_dim_provenance(
         | DimConstraint::CeilDivMulArgDim { arg, dim, .. }
         | DimConstraint::MultipleOfArgDim { arg, dim }
         | DimConstraint::LogicalCeilDivArgDim { arg, dim, .. } => {
-            let comp_op = *operand_indices.get(usize::from(arg))? as usize;
-            let op_desc = composite_operands.get(comp_op)?;
             let axis = usize::from(dim);
-            if axis >= op_desc.dims.len() {
-                return None;
+            match *arg_slots.get(usize::from(arg))? {
+                LaunchSlot::Operand(comp_op) => {
+                    let comp_op = comp_op as usize;
+                    let op_desc = composite_operands.get(comp_op)?;
+                    if axis >= op_desc.dims.len() {
+                        return None;
+                    }
+                    Some(vec![(comp_op, axis)])
+                }
+                LaunchSlot::Result(comp_res) => prior_results
+                    .get(comp_res as usize)?
+                    .as_ref()?
+                    .get(axis)?
+                    .clone(),
+                LaunchSlot::Scratch(comp_s) => prior_scratch
+                    .get(comp_s as usize)?
+                    .as_ref()?
+                    .get(axis)?
+                    .clone(),
             }
-            Some(vec![(comp_op, axis)])
         }
         DimConstraint::Fixed(_) | DimConstraint::LogicalFixed(_) => Some(Vec::new()),
         DimConstraint::EqRetDim { ret, dim } => {
             visiting.push((ret_idx, dim_idx));
-            let resolved = resolve_ret_dim_provenance(
+            let resolved = resolve_ret_dim_provenance_slots(
                 abi,
-                operand_indices,
+                arg_slots,
                 composite_operands,
+                prior_results,
+                prior_scratch,
                 usize::from(ret),
                 usize::from(dim),
                 visiting,
@@ -1849,40 +2067,57 @@ fn resolve_ret_dim_provenance(
 /// Derives Dew's `OUTPUT_DIMS` provenance directly from each planned launch's
 /// `FormalKernelAbi::ret_specs`. Aliased results keep their own `ret_spec`; outputs without a
 /// kernel `ret_spec` or with `rank == None` read as `None` (unknown).
-pub(crate) fn derive_output_dims_from_launches(
-    launch_plans: &[Stage4LaunchPlan<'_>],
+pub(crate) fn derive_output_dims_from_slots(
+    launch_plans: &[Stage4SlotPlan<'_>],
     num_results: usize,
+    num_scratch: usize,
     composite_operands: &[TensorDesc],
 ) -> OutputDims {
     let mut out: OutputDims = vec![None; num_results];
+    let mut scratch_dims: OutputDims = vec![None; num_scratch];
     let mut visiting = Vec::new();
     for stage in launch_plans {
-        for (local_ret, &comp_res) in stage.result_indices.iter().enumerate() {
-            let comp_res = comp_res as usize;
-            if comp_res >= num_results {
-                continue;
-            }
+        let mut new_results = Vec::new();
+        let mut new_scratch = Vec::new();
+        for (local_ret, &ret_slot) in stage.rets.iter().enumerate() {
             let Some(spec) = stage.formal_abi.ret_specs.get(local_ret) else {
                 continue;
             };
-            let Some(rank) = spec.rank else {
-                out[comp_res] = None;
-                continue;
+            let derived = if let Some(rank) = spec.rank {
+                let rank = usize::from(rank).min(spec.dims.len());
+                let mut dims = Vec::with_capacity(rank);
+                for d in 0..rank {
+                    visiting.clear();
+                    dims.push(resolve_ret_dim_provenance_slots(
+                        stage.formal_abi,
+                        stage.args,
+                        composite_operands,
+                        &out,
+                        &scratch_dims,
+                        local_ret,
+                        d,
+                        &mut visiting,
+                    ));
+                }
+                Some(dims)
+            } else {
+                None
             };
-            let rank = usize::from(rank).min(spec.dims.len());
-            let mut dims = Vec::with_capacity(rank);
-            for d in 0..rank {
-                visiting.clear();
-                dims.push(resolve_ret_dim_provenance(
-                    stage.formal_abi,
-                    stage.operand_indices,
-                    composite_operands,
-                    local_ret,
-                    d,
-                    &mut visiting,
-                ));
+            match ret_slot {
+                LaunchSlot::Result(comp_res) if (comp_res as usize) < num_results => {
+                    new_results.push((comp_res as usize, derived));
+                }
+                LaunchSlot::Scratch(comp_s) if (comp_s as usize) < num_scratch => {
+                    new_scratch.push((comp_s as usize, derived));
+                }
+                _ => {}
             }
-            out[comp_res] = Some(dims);
+        }
+        for (idx, dims) in new_results {
+            out[idx] = dims;
+        }
+        for (idx, dims) in new_scratch {
+            scratch_dims[idx] = dims;
         }
     }
     out
@@ -1891,11 +2126,13 @@ pub(crate) fn derive_output_dims_from_launches(
 /// Validates target SMEM/PTX ceilings, operand contracts, and operand-determined grid/cluster
 /// rules when `results` are omitted at trace time (for `plan_composite_output_dims`), reusing
 /// `abi::check_operands_and_grid_against_abi` without fabricating synthetic results.
-fn validate_stage4_operands_only(
+fn validate_stage4_operands_only_slots(
     smem_limit: u32,
     check_driver_ptx: Option<(u16, u16)>,
     composite_operands: &[TensorDesc],
-    launches: &[Stage4LaunchPlan<'_>],
+    inferred_results: &[TensorDesc],
+    scratch_tensors: &[Option<TensorDesc>],
+    launches: &[Stage4SlotPlan<'_>],
     composite_name: &str,
 ) -> Result<(), XlaError> {
     if launches.is_empty() {
@@ -1922,13 +2159,28 @@ fn validate_stage4_operands_only(
             }
         }
         abi.validate_wire_counts().map_err(XlaError::Verification)?;
-        let mut arg_contracts = Vec::with_capacity(stage.operand_indices.len());
-        for &op_idx in stage.operand_indices {
-            let Some(t) = composite_operands.get(op_idx as usize) else {
-                return Err(XlaError::Verification(format!(
-                    "Stage 4 {composite_name} operand index {op_idx} out of range ({} operands)",
-                    composite_operands.len()
-                )));
+        let mut arg_contracts = Vec::with_capacity(stage.args.len());
+        for &slot in stage.args {
+            let t = match slot {
+                LaunchSlot::Operand(op_idx) => composite_operands.get(op_idx as usize).ok_or_else(|| {
+                    XlaError::Verification(format!(
+                        "Stage 4 {composite_name} operand index {op_idx} out of range ({} operands)",
+                        composite_operands.len()
+                    ))
+                })?,
+                LaunchSlot::Result(res_idx) => inferred_results.get(res_idx as usize).ok_or_else(|| {
+                    XlaError::Verification(format!(
+                        "Stage 4 {composite_name} input result {res_idx} unavailable without concrete results"
+                    ))
+                })?,
+                LaunchSlot::Scratch(comp_s) => scratch_tensors
+                    .get(comp_s as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| {
+                        XlaError::Verification(format!(
+                            "Stage 4 {composite_name} input scratch {comp_s} missing tensor description"
+                        ))
+                    })?,
             };
             arg_contracts.push(tensor_to_buffer_contract(t, false, composite_name)?);
         }
@@ -1991,7 +2243,7 @@ pub(crate) fn finalize_stage4_plan_abi(
 fn evaluated_launches_seconds(
     req: &RegionPlanRequest,
     target_sm: TargetSm,
-    launch_plans: &[Stage4LaunchPlan<'_>],
+    launch_plans: &[Stage4SlotPlan<'_>],
     evaluated: &[XlaLaunch],
     overrides: &[Option<f64>],
 ) -> Option<u64> {
@@ -2083,7 +2335,7 @@ pub(crate) fn finalize_stage4_plan_launches(
 
 /// [`finalize_stage4_plan_launches`] with optional per-launch cost-model overrides: launches with
 /// `Some(seconds)` contribute their specialized quote (plus any `zeroed_scratch_regions` clear),
-/// while `None` launches price directly from `validate_stage4_launch_sequence`'s certified [`XlaLaunch`].
+/// while `None` launches price directly from `validate_stage4_slot_sequence`'s certified [`XlaLaunch`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize_stage4_plan_launches_with_prices(
     req: &RegionPlanRequest,
@@ -2097,11 +2349,70 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
     composite_name: &str,
     results_optional: bool,
 ) -> Result<PlanResult, XlaError> {
+    let owned_slots: Vec<(Vec<LaunchSlot>, Vec<LaunchSlot>)> = launch_plans
+        .iter()
+        .map(|stage| {
+            (
+                stage.operand_indices.iter().copied().map(LaunchSlot::Operand).collect(),
+                stage.result_indices.iter().copied().map(LaunchSlot::Result).collect(),
+            )
+        })
+        .collect();
+    let slot_plans: Vec<Stage4SlotPlan<'_>> = launch_plans
+        .iter()
+        .zip(&owned_slots)
+        .map(|(stage, (args, rets))| Stage4SlotPlan {
+            formal_abi: stage.formal_abi,
+            ptx_version: stage.ptx_version,
+            args,
+            rets,
+            scratch_bindings: stage.scratch_bindings,
+            free_scalars: stage.free_scalars,
+            zeroed_scratch_regions: stage.zeroed_scratch_regions,
+        })
+        .collect();
+    finalize_stage4_plan_slots(
+        req,
+        target_sm,
+        output_aliases,
+        scratch_buffers,
+        &[],
+        &[],
+        &slot_plans,
+        launch_price_overrides,
+        backend_config,
+        digest_domain,
+        composite_name,
+        results_optional,
+        false,
+    )
+}
+
+/// Generalized multi-launch plan finalizer supporting inter-launch `Result` and `Scratch` slot
+/// handoffs, sharing the exact same certification and scratch-liveness validator as compile.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize_stage4_plan_slots(
+    req: &RegionPlanRequest,
+    target_sm: TargetSm,
+    output_aliases: Vec<OutputAlias>,
+    scratch_buffers: Vec<ScratchBufferSpec>,
+    scratch_tensors: &[Option<TensorDesc>],
+    inferred_results: &[TensorDesc],
+    launch_plans: &[Stage4SlotPlan<'_>],
+    launch_price_overrides: &[Option<f64>],
+    backend_config: Vec<u8>,
+    digest_domain: &[u8],
+    composite_name: &str,
+    results_optional: bool,
+    allow_scratch_tma: bool,
+) -> Result<PlanResult, XlaError> {
     if results_optional && req.results.is_empty() {
-        if let Err(err) = validate_stage4_operands_only(
+        if let Err(err) = validate_stage4_operands_only_slots(
             req.target.smem_per_block_optin,
             Some((req.target.driver_ptx_major, req.target.driver_ptx_minor)),
             &req.operands,
+            inferred_results,
+            scratch_tensors,
             launch_plans,
             composite_name,
         ) {
@@ -2111,11 +2422,15 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
         }
         let num_results = launch_plans
             .iter()
-            .flat_map(|s| s.result_indices.iter().copied())
+            .flat_map(|s| s.rets.iter().filter_map(|r| r.as_result()))
             .max()
             .map_or(0, |m| m as usize + 1);
-        let output_dims =
-            derive_output_dims_from_launches(launch_plans, num_results, &req.operands);
+        let output_dims = derive_output_dims_from_slots(
+            launch_plans,
+            num_results,
+            scratch_buffers.len(),
+            &req.operands,
+        );
         // When results are omitted, never invent unknown output extents: price only if every launch
         // supplies its own operand-determined quote (plus any declared scratch clear).
         let seconds_bits = if launch_price_overrides.len() == launch_plans.len()
@@ -2158,7 +2473,7 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
         });
     }
 
-    let evaluated = match validate_stage4_launch_sequence(
+    let evaluated = match validate_stage4_slot_sequence(
         target_sm,
         req.target.smem_per_block_optin,
         Some((req.target.driver_ptx_major, req.target.driver_ptx_minor)),
@@ -2166,8 +2481,10 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
         &req.results,
         &output_aliases,
         &scratch_buffers,
+        scratch_tensors,
         launch_plans,
         false,
+        allow_scratch_tma,
         composite_name,
     ) {
         Ok(evaluated) => evaluated,
@@ -2178,8 +2495,12 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
         }
     };
 
-    let output_dims =
-        derive_output_dims_from_launches(launch_plans, req.results.len(), &req.operands);
+    let output_dims = derive_output_dims_from_slots(
+        launch_plans,
+        req.results.len(),
+        scratch_buffers.len(),
+        &req.operands,
+    );
     let seconds_bits = evaluated_launches_seconds(req, target_sm, launch_plans, &evaluated, launch_price_overrides);
 
     let backend_config = if scratch_buffers.is_empty() {
@@ -2300,14 +2621,58 @@ pub(crate) struct Stage4LaunchInput {
     pub(crate) use_pdl: bool,
 }
 
-/// Shared multi-launch / scratch Stage 4 compile finalizer: enforces SMEM, PTX version,
-/// `FormalKernelAbi` certification, scratch span/alignment/handoff initialization, plan-to-compile
-/// scratch agreement, and result coverage across the ordered sequence of launches.
+/// Generalized emitted launch stage supporting inter-launch `Result` and `Scratch` slot handoffs.
+pub(crate) struct Stage4SlotInput {
+    pub(crate) emitted: GeneratedKernel,
+    pub(crate) args: Vec<LaunchSlot>,
+    pub(crate) rets: Vec<LaunchSlot>,
+    pub(crate) scratch_bindings: Vec<(u32, u64)>,
+    pub(crate) free_scalars: Vec<KernelParamBinding>,
+    pub(crate) zeroed_scratch_regions: Vec<ScratchZeroRegion>,
+    pub(crate) use_pdl: bool,
+}
+
+/// Shared multi-launch / scratch Stage 4 compile finalizer (delegates to [`finalize_stage4_compile_slots`]).
 pub(crate) fn finalize_stage4_compile_launches(
     req: &CompileKernelRequest,
     target_sm: TargetSm,
     scratch_buffers: Vec<ScratchBufferSpec>,
     launch_inputs: Vec<Stage4LaunchInput>,
+    composite_name: &str,
+) -> Result<CompiledKernel, XlaError> {
+    let slot_inputs = launch_inputs
+        .into_iter()
+        .map(|input| Stage4SlotInput {
+            emitted: input.emitted,
+            args: input.operand_indices.into_iter().map(LaunchSlot::Operand).collect(),
+            rets: input.result_indices.into_iter().map(LaunchSlot::Result).collect(),
+            scratch_bindings: input.scratch_bindings,
+            free_scalars: input.free_scalars,
+            zeroed_scratch_regions: input.zeroed_scratch_regions,
+            use_pdl: input.use_pdl,
+        })
+        .collect();
+    finalize_stage4_compile_slots(
+        req,
+        target_sm,
+        scratch_buffers,
+        &[],
+        slot_inputs,
+        false,
+        composite_name,
+    )
+}
+
+/// Generalized multi-launch Stage 4 compile finalizer enforcing SMEM, PTX version,
+/// `FormalKernelAbi` certification, scratch span/alignment/handoff initialization, plan-to-compile
+/// scratch agreement, and result coverage across inter-launch `Result` and `Scratch` handoffs.
+pub(crate) fn finalize_stage4_compile_slots(
+    req: &CompileKernelRequest,
+    target_sm: TargetSm,
+    scratch_buffers: Vec<ScratchBufferSpec>,
+    scratch_tensors: &[Option<TensorDesc>],
+    launch_inputs: Vec<Stage4SlotInput>,
+    allow_scratch_tma: bool,
     composite_name: &str,
 ) -> Result<CompiledKernel, XlaError> {
     let planned_scratch = decode_scratch_envelope(&req.backend_config)?.map(|e| e.scratch_buffers);
@@ -2344,7 +2709,7 @@ pub(crate) fn finalize_stage4_compile_launches(
     } else {
         (0, 0)
     };
-    let launch_inputs: Vec<Stage4LaunchInput> = launch_inputs
+    let launch_inputs: Vec<Stage4SlotInput> = launch_inputs
         .into_iter()
         .map(|mut input| {
             input.emitted = input
@@ -2360,19 +2725,19 @@ pub(crate) fn finalize_stage4_compile_launches(
     } else {
         None
     };
-    let launch_plans: Vec<Stage4LaunchPlan<'_>> = launch_inputs
+    let launch_plans: Vec<Stage4SlotPlan<'_>> = launch_inputs
         .iter()
-        .map(|input| Stage4LaunchPlan {
+        .map(|input| Stage4SlotPlan {
             formal_abi: &input.emitted.formal_abi,
             ptx_version: input.emitted.module.ptx_version,
-            operand_indices: &input.operand_indices,
-            result_indices: &input.result_indices,
+            args: &input.args,
+            rets: &input.rets,
             scratch_bindings: &input.scratch_bindings,
             free_scalars: &input.free_scalars,
             zeroed_scratch_regions: &input.zeroed_scratch_regions,
         })
         .collect();
-    let evaluated_all = validate_stage4_launch_sequence(
+    let evaluated_all = validate_stage4_slot_sequence(
         target_sm,
         req.target.smem_per_block_optin,
         check_driver_ptx,
@@ -2380,8 +2745,10 @@ pub(crate) fn finalize_stage4_compile_launches(
         &req.results,
         &req.output_aliases,
         &scratch_buffers,
+        scratch_tensors,
         &launch_plans,
         true,
+        allow_scratch_tma,
         composite_name,
     )?;
 
@@ -2432,11 +2799,13 @@ pub(crate) fn finalize_stage4_compile_launches(
 
     let mut launches = Vec::with_capacity(launch_inputs.len());
     let mut emitted_list = Vec::with_capacity(launch_inputs.len());
+    let mut has_scratch_tma = false;
     for ((input, evaluated), (payload, metrics)) in launch_inputs
         .into_iter()
         .zip(evaluated_all)
         .zip(assembled)
     {
+        has_scratch_tma |= evaluated.used_scratch_tma;
         let emitted = input.emitted;
         let block_dims = emitted.formal_abi.required_block;
         let raw_cluster = emitted.formal_abi.required_cluster;
@@ -2446,12 +2815,24 @@ pub(crate) fn finalize_stage4_compile_launches(
             raw_cluster
         };
         let shared_memory_bytes = emitted.formal_abi.smem_bytes;
-        let zeroed_output_indices: Vec<u32> = emitted
-            .formal_abi
-            .zeroed_ret_indices
-            .iter()
-            .map(|&local_idx| input.result_indices[usize::from(local_idx)])
-            .collect();
+        let mut zeroed_output_indices = Vec::new();
+        let mut zeroed_scratch_regions = input.zeroed_scratch_regions;
+        for &local_idx in &emitted.formal_abi.zeroed_ret_indices {
+            match input.rets[usize::from(local_idx)] {
+                LaunchSlot::Result(r) => zeroed_output_indices.push(r),
+                LaunchSlot::Scratch(s) => {
+                    let region = ScratchZeroRegion {
+                        scratch_index: s,
+                        offset_bytes: 0,
+                        size_bytes: scratch_buffers[s as usize].size_bytes,
+                    };
+                    if !zeroed_scratch_regions.contains(&region) {
+                        zeroed_scratch_regions.push(region);
+                    }
+                }
+                LaunchSlot::Operand(_) => {}
+            }
+        }
         launches.push(KernelLaunchSpec {
             entry_symbol: emitted.symbol.clone(),
             payload,
@@ -2462,7 +2843,7 @@ pub(crate) fn finalize_stage4_compile_launches(
             arg_bindings: evaluated.arg_bindings,
             tma_descriptors: evaluated.tma_descriptors,
             zeroed_output_indices,
-            zeroed_scratch_regions: input.zeroed_scratch_regions.clone(),
+            zeroed_scratch_regions: zeroed_scratch_regions.clone(),
             use_pdl: input.use_pdl,
             metrics,
         });
@@ -2471,10 +2852,10 @@ pub(crate) fn finalize_stage4_compile_launches(
             args: evaluated.args,
             rets: evaluated.rets,
             scalars: input.free_scalars,
-            operands: input.operand_indices,
-            results: input.result_indices,
+            operands: input.args,
+            results: input.rets,
             scratch: input.scratch_bindings,
-            zeroed_scratch: input.zeroed_scratch_regions,
+            zeroed_scratch: zeroed_scratch_regions,
         });
     }
 
@@ -2487,6 +2868,7 @@ pub(crate) fn finalize_stage4_compile_launches(
     Ok(CompiledKernel {
         response,
         emitted: emitted_list,
+        has_scratch_tma,
     })
 }
 
@@ -3366,11 +3748,11 @@ mod tests {
             starts: Default::default(),
             ptx_blake3: [1u8; 32],
         };
-        let stage = Stage4LaunchPlan {
+        let stage = Stage4SlotPlan {
             formal_abi: &abi,
             ptx_version: (8, 0),
-            operand_indices: &[2, 0],
-            result_indices: &[1, 2],
+            args: &[LaunchSlot::Operand(2), LaunchSlot::Operand(0)],
+            rets: &[LaunchSlot::Result(1), LaunchSlot::Result(2)],
             scratch_bindings: &[],
             free_scalars: &[],
             zeroed_scratch_regions: &[],
@@ -3380,7 +3762,7 @@ mod tests {
             TensorDesc { dtype: Dtype::F32, dims: vec![4], minor_to_major: Vec::new() },
             TensorDesc { dtype: Dtype::F32, dims: vec![8, 32], minor_to_major: Vec::new() },
         ];
-        let derived = derive_output_dims_from_launches(&[stage], 3, &operands);
+        let derived = derive_output_dims_from_slots(&[stage], 3, 0, &operands);
         assert_eq!(
             derived,
             vec![
@@ -3565,5 +3947,251 @@ mod tests {
         .unwrap_err();
         assert_eq!(skip_err, "err_0");
         assert_eq!(*skipped_seen.lock().unwrap(), vec![0]);
+    }
+
+    #[test]
+    fn launch_slot_handoffs_certify_result_tma_and_gate_scratch_tma() {
+        use rime_ptx::codegen::abi::FormalTmaExpectation;
+        use rime_ptx::codegen::tma::{TmaDataType, TmaInterleave, TmaOobFill, TmaSwizzle};
+
+        let mat = TensorDesc {
+            dtype: Dtype::Bf16,
+            dims: vec![64, 64],
+            minor_to_major: vec![1, 0],
+        };
+        let buf = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::Bf16),
+            rank: Some(2),
+            dims: [
+                DimConstraint::EqArgDim { arg: 0, dim: 0 },
+                DimConstraint::EqArgDim { arg: 0, dim: 1 },
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let in_buf = FormalBufferSpec {
+            dtype_mask: dtype_bit(BufferDType::Bf16),
+            rank: Some(2),
+            dims: [
+                DimConstraint::Fixed(64),
+                DimConstraint::Fixed(64),
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+                DimConstraint::AnyPos,
+            ],
+            same_dtype_as_arg: None,
+        };
+        let prod_abi = FormalKernelAbi {
+            param_roles: vec![FormalParamRole::DeviceArg(0), FormalParamRole::DeviceRet(0)],
+            scalar_rules: vec![ScalarParamRule::Any; 2],
+            tma_expectations: Vec::new(),
+            arg_specs: vec![in_buf],
+            ret_specs: vec![buf],
+            scratch_specs: Vec::new(),
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: Vec::new(),
+            required_block: [128, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [GridDimRule::Fixed(1); 3],
+            smem_bytes: 0,
+            subbyte_fp4: false,
+            starts: rime_ptx::codegen::abi::BufferStarts {
+                args: vec![16],
+                rets: vec![16],
+                scratches: Vec::new(),
+            },
+            ptx_blake3: [4; 32],
+        };
+        let tma_cons_abi = FormalKernelAbi {
+            param_roles: vec![FormalParamRole::TmaInput(0), FormalParamRole::TmaOutput(0)],
+            scalar_rules: vec![ScalarParamRule::Any; 2],
+            tma_expectations: vec![
+                FormalTmaExpectation {
+                    param_index: 0,
+                    rank: 2,
+                    data_type: TmaDataType::BFloat16,
+                    box_dim: [64, 64, 1, 1, 1],
+                    element_stride: [1, 1, 1, 1, 1],
+                    swizzle: TmaSwizzle::B128,
+                    interleave: TmaInterleave::None,
+                    oob_fill: TmaOobFill::Zero,
+                },
+                FormalTmaExpectation {
+                    param_index: 1,
+                    rank: 2,
+                    data_type: TmaDataType::BFloat16,
+                    box_dim: [64, 64, 1, 1, 1],
+                    element_stride: [1, 1, 1, 1, 1],
+                    swizzle: TmaSwizzle::B128,
+                    interleave: TmaInterleave::None,
+                    oob_fill: TmaOobFill::Zero,
+                },
+            ],
+            arg_specs: vec![in_buf],
+            ret_specs: vec![buf],
+            scratch_specs: Vec::new(),
+            allowed_aliases: Vec::new(),
+            zeroed_ret_indices: Vec::new(),
+            required_block: [128, 1, 1],
+            required_cluster: [1, 1, 1],
+            grid_rules: [GridDimRule::Fixed(1); 3],
+            smem_bytes: 0,
+            subbyte_fp4: false,
+            starts: rime_ptx::codegen::abi::BufferStarts {
+                args: vec![16],
+                rets: vec![16],
+                scratches: Vec::new(),
+            },
+            ptx_blake3: [5; 32],
+        };
+
+        // 1. Launch 0 writes Result(1); Launch 1 reads Result(1) via TmaInput (`is_result: true`)
+        // and writes Result(0) via TmaOutput -> valid on XLA ABI v6 AND wire-encodable!
+        let ok_plans = [
+            Stage4SlotPlan {
+                formal_abi: &prod_abi,
+                ptx_version: (8, 8),
+                args: &[LaunchSlot::Operand(0)],
+                rets: &[LaunchSlot::Result(1)],
+                scratch_bindings: &[],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+            Stage4SlotPlan {
+                formal_abi: &tma_cons_abi,
+                ptx_version: (8, 8),
+                args: &[LaunchSlot::Result(1)],
+                rets: &[LaunchSlot::Result(0)],
+                scratch_bindings: &[],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+        ];
+        let eval = validate_stage4_slot_sequence(
+            TargetSm::Sm103a,
+            232_448,
+            Some((8, 8)),
+            std::slice::from_ref(&mat),
+            &[mat.clone(), mat.clone()],
+            &[],
+            &[],
+            &[],
+            &ok_plans,
+            true,
+            false,
+            "rime.test_result_tma",
+        )
+        .expect("Result-backed TmaInput after producer launch must certify on ABI v6");
+        assert!(!eval[1].used_scratch_tma);
+        assert_eq!(
+            eval[1].arg_bindings,
+            vec![KernelArgBinding::Result(1), KernelArgBinding::Result(0)]
+        );
+        assert_eq!(eval[1].tma_descriptors.len(), 2);
+        assert!(eval[1].tma_descriptors[0].is_result && eval[1].tma_descriptors[0].buffer_index == 1);
+        assert!(eval[1].tma_descriptors[1].is_result && eval[1].tma_descriptors[1].buffer_index == 0);
+        // Transitive OUTPUT_DIMS tracks Result(0) <- Result(1) <- Operand(0).
+        let dims = derive_output_dims_from_slots(&ok_plans, 2, 0, std::slice::from_ref(&mat));
+        assert_eq!(dims[0], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
+        assert_eq!(dims[1], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
+
+        // 2. Reversing the launches (reading Result(1) before writing it) must be rejected.
+        let reversed = [
+            Stage4SlotPlan {
+                formal_abi: &tma_cons_abi,
+                ptx_version: (8, 8),
+                args: &[LaunchSlot::Result(1)],
+                rets: &[LaunchSlot::Result(0)],
+                scratch_bindings: &[],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+            Stage4SlotPlan {
+                formal_abi: &prod_abi,
+                ptx_version: (8, 8),
+                args: &[LaunchSlot::Operand(0)],
+                rets: &[LaunchSlot::Result(1)],
+                scratch_bindings: &[],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+        ];
+        assert!(validate_stage4_slot_sequence(
+            TargetSm::Sm103a,
+            232_448,
+            Some((8, 8)),
+            std::slice::from_ref(&mat),
+            &[mat.clone(), mat.clone()],
+            &[],
+            &[],
+            &[],
+            &reversed,
+            true,
+            false,
+            "rime.test_unwritten_result",
+        )
+        .is_err());
+
+        // 3. Scratch-backed TmaInput: rejected on XLA ABI v6 (`allow_scratch_tma=false`),
+        // accepted on standalone (`allow_scratch_tma=true`) with `used_scratch_tma=true`.
+        let scratch = vec![ScratchBufferSpec { size_bytes: 64 * 64 * 2, align_bytes: 256 }];
+        let scratch_tensors = vec![Some(mat.clone())];
+        let scratch_plans = [
+            Stage4SlotPlan {
+                formal_abi: &prod_abi,
+                ptx_version: (8, 8),
+                args: &[LaunchSlot::Operand(0)],
+                rets: &[LaunchSlot::Scratch(0)],
+                scratch_bindings: &[],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+            Stage4SlotPlan {
+                formal_abi: &tma_cons_abi,
+                ptx_version: (8, 8),
+                args: &[LaunchSlot::Scratch(0)],
+                rets: &[LaunchSlot::Result(0)],
+                scratch_bindings: &[],
+                free_scalars: &[],
+                zeroed_scratch_regions: &[],
+            },
+        ];
+        assert!(validate_stage4_slot_sequence(
+            TargetSm::Sm103a,
+            232_448,
+            Some((8, 8)),
+            std::slice::from_ref(&mat),
+            std::slice::from_ref(&mat),
+            &[],
+            &scratch,
+            &scratch_tensors,
+            &scratch_plans,
+            true,
+            false,
+            "rime.test_scratch_tma_v6",
+        )
+        .is_err());
+        let standalone = validate_stage4_slot_sequence(
+            TargetSm::Sm103a,
+            232_448,
+            Some((8, 8)),
+            std::slice::from_ref(&mat),
+            std::slice::from_ref(&mat),
+            &[],
+            &scratch,
+            &scratch_tensors,
+            &scratch_plans,
+            true,
+            true,
+            "rime.test_scratch_tma_standalone",
+        )
+        .expect("Scratch-backed TmaInput must certify in standalone mode");
+        assert!(standalone[1].used_scratch_tma);
+        assert_eq!(standalone[1].tma_descriptors.len(), 1);
+        assert!(standalone[1].tma_descriptors[0].is_result && standalone[1].tma_descriptors[0].buffer_index == 0);
+        let s_dims = derive_output_dims_from_slots(&scratch_plans, 1, 1, std::slice::from_ref(&mat));
+        assert_eq!(s_dims[0], Some(vec![Some(vec![(0, 0)]), Some(vec![(0, 1)])]));
     }
 }

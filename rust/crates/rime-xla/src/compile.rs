@@ -41,6 +41,42 @@ use crate::wire::{
 };
 use crate::XlaError;
 
+/// Composite buffer bound to one launch argument or result slot in [`EmittedKernel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LaunchSlot {
+    /// Composite input operand at `index`.
+    Operand(u32),
+    /// Composite output result at `index` (when bound as an input of a later launch, must have
+    /// been written by an earlier launch in the sequence; legal for `TmaInput` on XLA ABI v6).
+    Result(u32),
+    /// Composite whole-buffer scratch at `index` (`byte_offset == 0`; legal for `DeviceArg` /
+    /// `DeviceRet` everywhere and for `TmaInput` / `TmaOutput` in standalone `rime-pjrt`).
+    Scratch(u32),
+}
+
+impl LaunchSlot {
+    pub const fn as_operand(self) -> Option<u32> {
+        match self {
+            Self::Operand(i) => Some(i),
+            Self::Result(_) | Self::Scratch(_) => None,
+        }
+    }
+
+    pub const fn as_result(self) -> Option<u32> {
+        match self {
+            Self::Result(i) => Some(i),
+            Self::Operand(_) | Self::Scratch(_) => None,
+        }
+    }
+
+    pub const fn as_scratch(self) -> Option<u32> {
+        match self {
+            Self::Scratch(i) => Some(i),
+            Self::Operand(_) | Self::Result(_) => None,
+        }
+    }
+}
+
 /// A composite compiled for finalized tensors (one or more ordered kernel launches).
 #[derive(Debug, Clone)]
 pub struct CompiledKernel {
@@ -48,6 +84,9 @@ pub struct CompiledKernel {
     pub response: CompileKernelResponse,
     /// What a runtime of Rime's own launches (one entry per launch in `response.launches`).
     pub emitted: Vec<EmittedKernel>,
+    /// True when at least one launch binds a TMA descriptor to a `LaunchSlot::Scratch` buffer
+    /// (valid for standalone `rime-pjrt` / `rime-runtime`, rejected by XLA ABI v6 `compile_kernel`).
+    pub(crate) has_scratch_tma: bool,
 }
 
 /// A kernel with the ABI its launches follow, on any tensors that ABI accepts: one launch of a composite.
@@ -60,9 +99,9 @@ pub struct EmittedKernel {
     /// The typed free scalar parameters (`ScalarU32`/`ScalarU64`/`ScalarF32Bits`/`ScalarF64Bits`)
     /// that the ABI leaves to the caller, in its order.
     pub scalars: Vec<KernelParamBinding>,
-    /// The composite's operand that each of its arguments is, and its result that each of its results is.
-    pub operands: Vec<u32>,
-    pub results: Vec<u32>,
+    /// The composite slot (`Operand`/`Result`/`Scratch`) bound to each argument and result.
+    pub operands: Vec<LaunchSlot>,
+    pub results: Vec<LaunchSlot>,
     /// The composite's scratch buffer that each of its scratch parameters is in, and the byte that it starts at.
     pub scratch: Vec<(u32, u64)>,
     /// What of the scratch buffers holds zeros when it starts.
@@ -71,7 +110,13 @@ pub struct EmittedKernel {
 
 /// Compiles a planned `"__rime$kernel"` call after XLA `LayoutAssignment`.
 pub fn compile_kernel(req: &CompileKernelRequest) -> Result<CompileKernelResponse, XlaError> {
-    compile_kernel_cached(req).map(|compiled| compiled.response.clone())
+    let compiled = compile_kernel_cached(req)?;
+    if compiled.has_scratch_tma {
+        return Err(XlaError::Verification(
+            "compiled plan binds TMA descriptors to scratch buffers, which XLA ABI v6 does not support (use standalone runtime or quantized_cotangent=true)".into(),
+        ));
+    }
+    Ok(compiled.response.clone())
 }
 
 /// Certifies the chosen multi-launch compiled pipeline among semantically equivalent

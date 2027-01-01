@@ -480,8 +480,13 @@ impl Recording<'_> {
             self.push_compute(frame, OpRole::Launch, |tensors, _, _| {
                 let code = &launch.code;
                 let abi = &code.abi;
-                let args: Vec<_> = launch.operands.iter().map(|&i| step.reads[i as usize]).collect();
-                let rets: Vec<_> = launch.results.iter().map(|&i| results[i as usize]).collect();
+                let resolve = |slot: rime_xla::compile::LaunchSlot| match slot {
+                    rime_xla::compile::LaunchSlot::Operand(i) => step.reads[i as usize],
+                    rime_xla::compile::LaunchSlot::Result(i) => results[i as usize],
+                    rime_xla::compile::LaunchSlot::Scratch(i) => scratch[i as usize],
+                };
+                let args: Vec<_> = launch.operands.iter().map(|&s| resolve(s)).collect();
+                let rets: Vec<_> = launch.results.iter().map(|&s| resolve(s)).collect();
                 let mut views = Vec::new();
                 if !launch.scratch.is_empty() {
                     let free = launch.free_scalar_bindings()?;
