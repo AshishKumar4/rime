@@ -695,6 +695,9 @@ pub struct LoopDomain {
     pub runtime_bounded: bool,
     /// True when sparse key-bitmask filtering skips empty tiles between accepted ordinals.
     pub sparse_bits: bool,
+    /// True when a 2-WG (256-thread) consumer role ping-pongs even/odd accepted tiles across
+    /// `WG0` (`lp % 2 == 0`) and `WG1` (`lp % 2 == 1`) with 1-tile-ahead score lookahead.
+    pub ping_pong_wgs: bool,
 }
 
 /// Per-query-row backward statistics tensor staged by [`AttentionCopyKind::GmemStatsToSmem`].
@@ -1843,15 +1846,16 @@ pub fn validate_tiled_program_with_access_plan(
                         });
                     }
                     let q_dim = if keys_first { sv.shape[1] } else { sv.shape[0] };
-                    for (vid, want, lbl) in [
-                        (dp_view, sv.shape.clone(), "dp_view"),
-                        (p_view, sv.shape.clone(), "p_view"),
-                        (dst, sv.shape.clone(), "dst"),
-                        (lse_view, vec![q_dim], "lse_view"),
-                        (d_view, vec![q_dim], "d_view"),
+                    let packed_stats = lse_view == d_view && lse_tail_view.is_none();
+                    for (vid, want, allow_packed, lbl) in [
+                        (dp_view, sv.shape.clone(), false, "dp_view"),
+                        (p_view, sv.shape.clone(), false, "p_view"),
+                        (dst, sv.shape.clone(), false, "dst"),
+                        (lse_view, vec![q_dim], packed_stats, "lse_view"),
+                        (d_view, vec![q_dim], packed_stats, "d_view"),
                     ]
                     .into_iter()
-                    .chain(lse_tail_view.map(|v| (v, vec![q_dim], "lse_tail_view")))
+                    .chain(lse_tail_view.map(|v| (v, vec![q_dim], false, "lse_tail_view")))
                     {
                         let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
                             return Err(TiledProgramError::InvalidAttachment {
@@ -1859,7 +1863,8 @@ pub fn validate_tiled_program_with_access_plan(
                                 detail: format!("SoftmaxBwdJoint unknown {lbl} {vid}"),
                             });
                         };
-                        if v.shape != want {
+                        let ok = v.shape == want || (allow_packed && v.shape == vec![q_dim * 3]);
+                        if !ok {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
                                 detail: format!("SoftmaxBwdJoint {lbl} {vid} shape {:?} != {want:?}", v.shape),

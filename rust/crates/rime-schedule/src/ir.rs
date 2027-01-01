@@ -1603,10 +1603,15 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         mark_written(p1_id, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
                     }
                     let binding = if let Some(src_pl) = explicit_tmem.0 {
-                        let cols_u64 = match sv.dtype {
+                        let raw_cols = match sv.dtype {
                             ScalarDType::Bf16 | ScalarDType::F16 if sv.shape[1].is_multiple_of(2) => sv.shape[1] / 2,
                             ScalarDType::F32 | ScalarDType::I32 | ScalarDType::U32 => sv.shape[1],
                             _ => return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id }),
+                        };
+                        let cols_u64 = if schedule.cta_group == 2 && sv.shape[0] == 64 && raw_cols.is_multiple_of(2) {
+                            raw_cols / 2
+                        } else {
+                            raw_cols
                         };
                         validate_explicit_tmem_placement(
                             &live_tmem_allocs, src_pl, cols_u64 as u32, false, "AsyncCopy TMEM drain src",
