@@ -1351,6 +1351,7 @@ fn store_kept(
                     dtype,
                     false,
                     false,
+                    false,
                     base,
                     None,
                     row,
@@ -2783,6 +2784,7 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     out_dtype: GemmOutputDType,
     dense_split_k: bool,
     vec_red: bool,
+    all_regs_live: bool,
     out_ptr: &str,
     add_in: Option<CoalescedAdd<'_>>,
     row_reg: &str,
@@ -2868,7 +2870,8 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     // so the cold unaligned/partial fallback `L_BWS_FALL` drains from warp-local SMEM via one
     // tiny rolled loop instead of duplicating 64-col unrolled scalar stores across every chunk
     // (cutting `GroupedGmm` SASS size by >3× to fit L1 instruction cache).
-    let rolled_smem_fall = add_in.is_none()
+    let rolled_smem_fall = all_regs_live
+        && add_in.is_none()
         && !dense_split_k
         && matches!(
             out_dtype,
@@ -3545,6 +3548,7 @@ where
                 req.output_dtype,
                 dense_split_k,
                 vec_red,
+                hooked.is_none(),
                 out_ptr,
                 add_in,
                 element.stored,
@@ -8300,6 +8304,7 @@ pub(crate) fn build_ws_tcgen05_tgmm_kernel(
             req.output_dtype,
             splits > 1,
             target_reduces_vectors(spec.target_sm),
+            true,
             "%rd_dw_g",
             (use_smem && tgmm_coalesced_acc).then_some(CoalescedAdd::Accumulate("%rd_acc_grp")),
             "%r_grow",

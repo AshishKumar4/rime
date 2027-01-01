@@ -2926,6 +2926,65 @@ mod tests {
         }
     }
 
+    fn bind_dense_gemm_params<'a>(
+        kernel: &'a GeneratedKernel,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_n: usize,
+        b_kn: bool,
+        out_eb: usize,
+    ) -> Vec<(&'a str, crate::codegen::machine::launch::ParamVal)> {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::machine::launch::ParamVal;
+        let tma = |index: usize, buf: usize, rows: usize, cols: usize, eb: u32, writable: bool| {
+            let expected = kernel
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .find(|e| usize::from(e.param_index) == index)
+                .unwrap_or_else(|| panic!("no TMA expectation for param {index}"));
+            let swz = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    box_rows: expected.box_dim[1],
+                    box_cols: expected.box_dim[0],
+                    elem_bytes: eb,
+                }),
+                expected.swizzle,
+            );
+            if writable { ParamVal::Writable(Box::new(swz)) } else { swz }
+        };
+        kernel.module.kernels[0]
+            .params
+            .iter()
+            .zip(&kernel.formal_abi.param_roles)
+            .enumerate()
+            .map(|(index, (param, role))| {
+                let bound = match *role {
+                    FormalParamRole::TmaInput(0) => tma(index, 0, m, k, 2, false),
+                    FormalParamRole::TmaInput(1) => {
+                        if b_kn { tma(index, 1, k, n, 2, false) } else { tma(index, 1, n, k, 2, false) }
+                    }
+                    FormalParamRole::TmaOutput(0) => tma(index, 2, m, out_n, out_eb as u32, true),
+                    FormalParamRole::InputBuffer(0) => ParamVal::Buf(0),
+                    FormalParamRole::InputBuffer(1) => ParamVal::Buf(1),
+                    FormalParamRole::OutputBuffer(0) => ParamVal::Buf(2),
+                    FormalParamRole::FreeScalar => match param.name.as_str() {
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected scalar parameter {other}"),
+                    },
+                    other => panic!("unexpected param role {other:?} for {}", param.name),
+                };
+                (param.name.as_str(), bound)
+            })
+            .collect()
+    }
+
     #[test]
     fn a_hopper_tile_of_128_rows_asked_for_is_one_tile_both_warpgroups_multiply_behavioral_ptx_eval() {
         use crate::codegen::machine::launch::{
@@ -2970,39 +3029,7 @@ mod tests {
         let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
             .unwrap_or_else(|error| panic!("{error:?}"))
             .grid();
-        let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
-            .map(|(index, param)| {
-                let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                    let expected = kernel.formal_abi.tma_expectations.iter()
-                        .find(|expected| usize::from(expected.param_index) == index)
-                        .unwrap_or_else(|| panic!("no map for {}", param.name));
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: expected.box_dim[1],
-                            box_cols: expected.box_dim[0],
-                            elem_bytes: eb,
-                        }),
-                        expected.swizzle,
-                    )
-                };
-                let bound = match param.name.as_str() {
-                    "tmap_a" => tma(0, m, k, 2),
-                    "tmap_b" => tma(1, k, n, 2),
-                    "tmap_out" => tma(2, m, n, 4),
-                    "p_a" => ParamVal::Buf(0),
-                    "p_b" => ParamVal::Buf(1),
-                    "p_out" => ParamVal::Buf(2),
-                    "p_m" => ParamVal::U32(m as u32),
-                    "p_n" => ParamVal::U32(n as u32),
-                    "p_k" => ParamVal::U32(k as u32),
-                    other => panic!("unexpected parameter {other}"),
-                };
-                (param.name.as_str(), bound)
-            })
-            .collect();
+        let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
         let res = run_ptx_grid(
             &kernel.ptx_text,
             [grid[0], grid[1]],
@@ -3072,39 +3099,7 @@ mod tests {
             let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
                 .unwrap_or_else(|error| panic!("{error:?}"))
                 .grid();
-            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
-                .map(|(index, param)| {
-                    let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                        let expected = kernel.formal_abi.tma_expectations.iter()
-                            .find(|expected| usize::from(expected.param_index) == index)
-                            .unwrap_or_else(|| panic!("no map for {}", param.name));
-                        ParamVal::Swizzled(
-                            Box::new(ParamVal::Tma2d {
-                                buf,
-                                rows: rows as u32,
-                                cols: cols as u32,
-                                box_rows: expected.box_dim[1],
-                                box_cols: expected.box_dim[0],
-                                elem_bytes: eb,
-                            }),
-                            expected.swizzle,
-                        )
-                    };
-                    let bound = match param.name.as_str() {
-                        "tmap_a" => tma(0, m, k, 2),
-                        "tmap_b" => tma(1, k, n, 2),
-                        "tmap_out" => tma(2, m, n, 4),
-                        "p_a" => ParamVal::Buf(0),
-                        "p_b" => ParamVal::Buf(1),
-                        "p_out" => ParamVal::Buf(2),
-                        "p_m" => ParamVal::U32(m as u32),
-                        "p_n" => ParamVal::U32(n as u32),
-                        "p_k" => ParamVal::U32(k as u32),
-                        other => panic!("unexpected parameter {other}"),
-                    };
-                    (param.name.as_str(), bound)
-                })
-                .collect();
+            let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
             let res = run_ptx_grid(
                 &kernel.ptx_text,
                 [grid[0], grid[1]],
@@ -10306,13 +10301,12 @@ mod tests {
             }
             let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
             assert!(
-                kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
+                kernel
+                    .formal_abi
+                    .param_roles
+                    .contains(&crate::codegen::abi::FormalParamRole::TmaOutput(0)),
                 "{out_dtype:?} must bind TMA output descriptor"
             );
-            let box_of = |param: &str| {
-                let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
-                kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index).unwrap()
-            };
             let (mu, nu, ku) = (m as u64, n as u64, k as u64);
             let b_buf = if b_kn { buf2(BufferDType::Bf16, ku, nu) } else { buf2(BufferDType::Bf16, nu, ku) };
             let grid = kernel
@@ -10320,34 +10314,7 @@ mod tests {
                 .eval_launch(TargetSm::Sm90a, &[buf2(BufferDType::Bf16, mu, ku), b_buf], &[buf2(out_buf_dt, mu, nu)], &[], None)
                 .unwrap()
                 .grid();
-            let make_tma = |buf: usize, rows: u32, cols: u32, eb: u32, param: &str| {
-                let exp = box_of(param);
-                ParamVal::Swizzled(
-                    Box::new(ParamVal::Tma2d { buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb }),
-                    exp.swizzle,
-                )
-            };
-            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
-                .params
-                .iter()
-                .map(|param| {
-                    let bound = match param.name.as_str() {
-                        "tmap_a" => make_tma(0, m as u32, k as u32, 2, "tmap_a"),
-                        "tmap_b" => {
-                            if b_kn {
-                                make_tma(1, k as u32, n as u32, 2, "tmap_b")
-                            } else {
-                                make_tma(1, n as u32, k as u32, 2, "tmap_b")
-                            }
-                        }
-                        "tmap_out" => make_tma(2, m as u32, n as u32, out_eb as u32, "tmap_out"),
-                        "p_m" => ParamVal::U32(m as u32),
-                        "p_n" => ParamVal::U32(n as u32),
-                        "p_k" => ParamVal::U32(k as u32),
-                        other => panic!("unexpected param {other}"),
-                    };
-                    (param.name.as_str(), bound)
-                })
+            let params = bind_dense_gemm_params(&kernel, m, n, k, n, b_kn, out_eb);
                 .collect();
             let res = run_ptx_grid(
                 &kernel.ptx_text,
@@ -12706,41 +12673,13 @@ mod tests {
         } else {
             bf16_bytes(&b)
         };
-        let make_tma = |buf: usize, rows: u32, cols: u32, eb: u32, param: &str| {
-            let idx = kernel.module.kernels[0].params.iter().position(|p| p.name == param).unwrap();
-            let exp = kernel.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == idx).unwrap();
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb,
-                }),
-                exp.swizzle,
-            )
-        };
-        let a_map = make_tma(0, m as u32, k as u32, 2, "tmap_a");
-        let b_map = if spec.b_kn {
-            make_tma(1, k as u32, n as u32, 2, "tmap_b")
-        } else {
-            make_tma(1, n as u32, k as u32, 2, "tmap_b")
-        };
-        let has_tmap_out = kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out");
-        let out_param = if has_tmap_out {
-            ("tmap_out", ParamVal::Writable(Box::new(make_tma(2, m as u32, out_n as u32, out_eb as u32, "tmap_out"))))
-        } else {
-            ("p_out", ParamVal::Buf(2))
-        };
+        let params = bind_dense_gemm_params(&kernel, m, n, k, out_n, spec.b_kn, out_eb);
         let res = run_ptx_grid(
             &kernel.ptx_text,
             [plan.active_ctas, 1],
             kernel.threads_per_block,
             kernel.smem_bytes,
-            &[
-                ("tmap_a", a_map),
-                ("tmap_b", b_map),
-                out_param,
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
-            ],
+            &params,
             vec![bf16_bytes(&a), b_bytes, vec![0u8; m * out_n * out_eb]],
         );
         for &r in sample_rows.iter().filter(|&&r| r < m) {
@@ -14068,34 +14007,13 @@ mod tests {
                 db[c * dk + k] = if c < 64 { 0.5 } else { 1.5 } * if k % 2 == 0 { 1.0 } else { -0.5 };
             }
         }
-        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::FormalTmaExpectation| {
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf,
-                    rows: rows as u32,
-                    cols: cols as u32,
-                    box_rows: exp.box_dim[1],
-                    box_cols: exp.box_dim[0],
-                    elem_bytes: 2,
-                }),
-                exp.swizzle,
-            )
-        };
-        let d_exp_a = &direct_dense_k.formal_abi.tma_expectations[0];
-        let d_exp_b = &direct_dense_k.formal_abi.tma_expectations[1];
+        let d_params = bind_dense_gemm_params(&direct_dense_k, dm, dn, dk, dn, false, 4);
         let d_res = run_ptx_grid(
             &direct_dense_k.ptx_text,
             [2, 1],
             direct_dense_k.threads_per_block,
             direct_dense_k.smem_bytes,
-            &[
-                ("tmap_a", tma2d(0, dm, dk, d_exp_a)),
-                ("tmap_b", tma2d(1, dn, dk, d_exp_b)),
-                out_bound(&direct_dense_k, 2, dm as u32, dn as u32, 4),
-                ("p_m", ParamVal::U32(dm as u32)),
-                ("p_n", ParamVal::U32(dn as u32)),
-                ("p_k", ParamVal::U32(dk as u32)),
-            ],
+            &d_params,
             vec![bf16_bytes(&da), bf16_bytes(&db), f32_bytes(&vec![0.0f32; dm * dn])],
         );
         let d_out = read_f32s(&d_res.buffers[2]);

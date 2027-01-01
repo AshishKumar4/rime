@@ -3472,9 +3472,8 @@ private theorem blackwell_select_raw_tile_spec
             · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
             · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
         obtain ⟨ntf, i_tn⟩ := q
-        dsimp only at hq ⊢
-        rw [WP.spec_ok]
-        exact ⟨hmd1, hq⟩
+        dsimp only at hq
+        exact (WP.spec_ok _).mpr ⟨hmd1, hq⟩
       · simp only [h256, ↓reduceIte]
         by_cases h128 : eff_n ≥ 128#u32
         · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]; exact ⟨trivial, trivial⟩
@@ -7931,17 +7930,19 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                           (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail
                       let i ←
                         if tiled_ep > 0#u32 then ok tiled_ep
-                        else codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                          { req with kind := gkk } .BlackwellTcgen05Tmem
-                          tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma avail
+                        else
+                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                            { req with kind := gkk } .BlackwellTcgen05Tmem
+                            tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma avail
                       ok ({ loaded with a_raw := ro, b_raw := ro1 }, i)
                   if ep4 > 0#u32 then ok ep4
                   else do
                     let avail3 ← codegen.gemm.plan.epilogue_min_ring_avail facts.max_smem_bytes raw 3#u32
                     if avail3 = 0#u32 then ok 0#u32
-                    else codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-                      { req with kind := gkk } .BlackwellTcgen05Tmem
-                      tile_m tile_n cta_group splits loaded1.a_tma loaded1.b_tma avail3
+                    else
+                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                        { req with kind := gkk } .BlackwellTcgen05Tmem
+                        tile_m tile_n cta_group splits loaded1.a_tma loaded1.b_tma avail3
               if ep_bytes > 0#u32 then do
                 let i ← ep_bytes + 1024#u32
                 if facts.max_smem_bytes > i then facts.max_smem_bytes - ep_bytes
@@ -12386,7 +12387,7 @@ private theorem blackwell_dense_swapped_ab_eligible_spec
       cases req.accumulate
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases req.uses_clc
-        · simp only [WP.spec_ok]; intro _; exact ⟨hk, hsc, hfam, htma, rfl⟩
+        · simp only [WP.spec_ok]; intro _; exact ⟨hk, hsc, hfam, htma, trivial⟩
         · simp only [WP.spec_ok]; intro h; exact absurd h (by decide)
       · simp only [↓reduceIte, WP.spec_ok]; intro h; exact False.elim h
     cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]

@@ -1367,6 +1367,7 @@ impl TmemSlice {
     }
 }
 
+#[derive(Clone, Copy)]
 struct QuadStoreDst<'a> {
     view: &'a TensorView,
     storage: ViewStorage,
@@ -1377,14 +1378,17 @@ struct QuadStoreDst<'a> {
     n_cols: u32,
 }
 
-fn emit_store_quad_f32(
+fn emit_store_vec_f32(
     body: &mut Vec<String>,
     dst: QuadStoreDst<'_>,
     tiled_ctx: &TiledAddrCtx<'_>,
-    regs: [&str; 4],
+    regs: &[&str],
 ) -> Result<(), ScheduleLowerError> {
-    if matches!(dst.drain_mode, DrainMode::SymmetricMirror { acc_in: None, .. }) {
-        return emit_symmetric_mirror_quad_f32(body, dst.view, dst.storage, tiled_ctx, dst.row_reg, regs);
+    if regs.len() == 4 && matches!(dst.drain_mode, DrainMode::SymmetricMirror { acc_in: None, .. }) {
+        return emit_symmetric_mirror_quad_f32(
+            body, dst.view, dst.storage, tiled_ctx, dst.row_reg,
+            [regs[0], regs[1], regs[2], regs[3]],
+        );
     }
     body.push(format!("mad.lo.u32 %r_idx, {}, {}, %r_col;", dst.row_reg, dst.n_cols));
     let (dg, dp) = if dst.mapped {
@@ -1397,11 +1401,28 @@ fn emit_store_quad_f32(
     let space = if dg { "global" } else { "shared" };
     let addr = if dg { "%rd_a" } else { "%r_saddr" };
     if dst.drain_mode == DrainMode::ReduceAdd {
-        debug_assert!(dg, "ReduceAdd v4 requires global destination");
+        debug_assert!(dg && regs.len() == 4, "ReduceAdd v4 requires global destination");
         body.push(format!(
             "{pfx}red.global.add.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
             regs[0], regs[1], regs[2], regs[3]
         ));
+    } else if matches!(dst.view.dtype, ScalarDType::Bf16 | ScalarDType::F16) {
+        let cvt = if dst.view.dtype == ScalarDType::Bf16 {
+            "cvt.rn.bf16x2.f32"
+        } else {
+            "cvt.rn.f16x2.f32"
+        };
+        let pairs = regs.len() / 2;
+        for p in 0..pairs {
+            body.push(format!("{cvt} %b_pk{p}, {}, {};", regs[2 * p + 1], regs[2 * p]));
+        }
+        if pairs == 4 {
+            body.push(format!(
+                "{pfx}st.{space}.v4.b32 [{addr}], {{%b_pk0, %b_pk1, %b_pk2, %b_pk3}};"
+            ));
+        } else {
+            body.push(format!("{pfx}st.{space}.v2.b32 [{addr}], {{%b_pk0, %b_pk1}};"));
+        }
     } else {
         body.push(format!(
             "{pfx}st.{space}.v4.f32 [{addr}], {{{}, {}, {}, {}}};",
@@ -1409,6 +1430,15 @@ fn emit_store_quad_f32(
         ));
     }
     Ok(())
+}
+
+fn emit_store_quad_f32(
+    body: &mut Vec<String>,
+    dst: QuadStoreDst<'_>,
+    tiled_ctx: &TiledAddrCtx<'_>,
+    regs: [&str; 4],
+) -> Result<(), ScheduleLowerError> {
+    emit_store_vec_f32(body, dst, tiled_ctx, &regs)
 }
 
 fn emit_cp_async_mapped_matrix_copy(
@@ -1810,7 +1840,14 @@ fn can_v4_f32_store(
     n_cols: u32,
     target: TargetSm,
 ) -> bool {
-    if dst_v.dtype != ScalarDType::F32
+    let dtype_ok = match dst_v.dtype {
+        ScalarDType::F32 => true,
+        ScalarDType::Bf16 | ScalarDType::F16 => {
+            matches!(drain_mode, DrainMode::Store | DrainMode::ReleaseBeforeStore)
+        }
+        _ => false,
+    };
+    if !dtype_ok
         || is_col_major_2d(dst_v)
         || !n_cols.is_multiple_of(4)
         || !dst_v.major_to_minor.iter().copied().eq(0..dst_v.shape.len() as u32)
@@ -1845,6 +1882,30 @@ fn can_v4_f32_store(
     tile_map.is_none_or(|tm| {
         tm.global_shape[last_ax].is_multiple_of(4)
             && tm.mappings.iter().all(|m| m.axis != last_ax || m.step.is_multiple_of(4))
+    })
+}
+
+fn can_oct_16b_store(
+    dst_v: &TensorView,
+    dst_st: ViewStorage,
+    drain_mode: DrainMode,
+    tile_map: Option<&ViewTileMap>,
+    n_cols: u32,
+    target: TargetSm,
+) -> bool {
+    if !matches!(dst_v.dtype, ScalarDType::Bf16 | ScalarDType::F16)
+        || !matches!(drain_mode, DrainMode::Store | DrainMode::ReleaseBeforeStore)
+        || !n_cols.is_multiple_of(8)
+        || !can_v4_f32_store(dst_v, dst_st, drain_mode, tile_map, n_cols, target)
+    {
+        return false;
+    }
+    let Some(last_ax) = dst_v.shape.len().checked_sub(1) else {
+        return false;
+    };
+    tile_map.is_none_or(|tm| {
+        tm.global_shape[last_ax].is_multiple_of(8)
+            && tm.mappings.iter().all(|m| m.axis != last_ax || m.step.is_multiple_of(8))
     })
 }
 
@@ -2599,7 +2660,10 @@ pub fn lower_tiled_schedule(
                 continue;
             }
             let prefix_end = l_start + 1 + cands.len();
-            let safe = cands.iter().all(|&(_, _, dst, _)| {
+            let no_trailing_async_copy = (prefix_end..l_end)
+                .all(|j| !matches!(schedule.ops[j], ScheduleOp::AsyncCopy { .. }));
+            let safe = no_trailing_async_copy
+                && cands.iter().all(|&(_, _, dst, _)| {
                 let outside_untouched = (0..=l_start).chain(l_end..schedule.ops.len()).all(|j| {
                     let (r0, w0) = product::op_touches_view(&schedule.ops[j], dst);
                     let (r1, w1) = prog
@@ -5985,6 +6049,15 @@ pub fn lower_tiled_schedule(
                         let n_cols = src_v.shape[1] as u32;
                         let dst_col_major = is_col_major_2d(dst_v);
                         let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
+                        let oct_ok = (slice.gaps.is_empty() || is_rbs)
+                            && can_oct_16b_store(
+                                dst_v,
+                                dst_st,
+                                drain_mode,
+                                tile_map_by_id.get(dst).copied(),
+                                n_cols,
+                                target,
+                            );
                         let v4_ok = (slice.gaps.is_empty() || is_rbs)
                             && can_v4_f32_store(
                                 dst_v,
@@ -5994,10 +6067,11 @@ pub fn lower_tiled_schedule(
                                 n_cols,
                                 target,
                             );
-                        if v4_ok && let ViewStorage::Gmem { is_output, slot_idx, .. } = dst_st {
+                        if (oct_ok || v4_ok) && let ViewStorage::Gmem { is_output, slot_idx, .. } = dst_st {
+                            let req_align = if oct_ok || dst_v.dtype == ScalarDType::F32 { 16 } else { 8 };
                             let starts = if is_output { &mut ret_starts } else { &mut arg_starts };
                             let cur = &mut starts[usize::from(slot_idx)];
-                            *cur = (*cur).max(16);
+                            *cur = (*cur).max(req_align);
                         }
                         let store_scalar = |b: &mut Vec<String>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
                             if let DrainMode::SymmetricMirror { acc_in, .. } = drain_mode {
@@ -6027,21 +6101,20 @@ pub fn lower_tiled_schedule(
                                 )
                             }
                         };
+                        let quad_dst = QuadStoreDst {
+                            view: dst_v,
+                            storage: dst_st,
+                            ring_override: dst_ring_override,
+                            mapped: dst_mapped,
+                            drain_mode,
+                            row_reg: "%r_row",
+                            n_cols,
+                        };
                         let store_quad_closure = |b: &mut Vec<String>, regs: [&str; 4], _: u32| {
-                            emit_store_quad_f32(
-                                b,
-                                QuadStoreDst {
-                                    view: dst_v,
-                                    storage: dst_st,
-                                    ring_override: dst_ring_override,
-                                    mapped: dst_mapped,
-                                    drain_mode,
-                                    row_reg: "%r_row",
-                                    n_cols,
-                                },
-                                &tiled_ctx,
-                                regs,
-                            )
+                            emit_store_quad_f32(b, quad_dst, &tiled_ctx, regs)
+                        };
+                        let store_oct_closure = |b: &mut Vec<String>, regs: [&str; 8], _: u32| {
+                            emit_store_vec_f32(b, quad_dst, &tiled_ctx, &regs)
                         };
                         let (drain_n, layout_b_delta, layout_f) =
                             product::paired_tmem_drain_geometry(tmem.group, src_v.shape[0] as u32, n_cols);
@@ -6065,8 +6138,8 @@ pub fn lower_tiled_schedule(
                                     false,
                                     None,
                                     store_scalar,
-                                    v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
-                                    None,
+                                    v4_ok.then_some(&store_quad_closure as product::StoreQuadFn<'_>),
+                                    oct_ok.then_some(&store_oct_closure as product::StoreOctFn<'_>),
                                 )?;
                             }
                         } else {
@@ -6076,8 +6149,8 @@ pub fn lower_tiled_schedule(
                                 active_tmem_turn_reg, layout_b_delta, layout_f, Some(slice),
                                 is_rbs, is_rbs.then_some(rbs_shared_stage_off).flatten(),
                                 store_scalar,
-                                v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
-                                None,
+                                v4_ok.then_some(&store_quad_closure as product::StoreQuadFn<'_>),
+                                oct_ok.then_some(&store_oct_closure as product::StoreOctFn<'_>),
                             )?;
                         }
                         emit_tmem_drain_completion(
@@ -9134,6 +9207,12 @@ pub fn lower_tiled_schedule(
     }
     if used_zmr_u64 {
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_zmr"]));
+    }
+    if body.iter().any(|s| s.contains("%b_pk")) {
+        reg_decls.push(PtxRegDecl::named(
+            PtxType::B32,
+            &["%b_pk0", "%b_pk1", "%b_pk2", "%b_pk3"],
+        ));
     }
     products.registers(&mut reg_decls);
     tma_plan.registers(&mut reg_decls);

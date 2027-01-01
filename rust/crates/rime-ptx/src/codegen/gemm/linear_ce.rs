@@ -717,7 +717,7 @@ fn build_linear_ce_blackwell(
             if smem_ep.is_some() {
                 body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
                 emit_blackwell_smem_coalesced_stores(
-                    body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false,
+                    body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false, true,
                     "%rd_out_z", None, "%r_grow", "%r_arow", "%r_zcol", "%r_V", "%r_M", false,
                     &format!("LCE_{tag}"),
                 );

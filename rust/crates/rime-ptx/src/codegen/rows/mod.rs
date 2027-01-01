@@ -5620,6 +5620,7 @@ mod tests {
                         dual_orientation: true,
                         tiled_scales: true,
                         tiled_scales_col: true,
+                        threads_per_block: 0,
                         ..base_bq
                     },
                     BlockQuantizeOptions { block_2d_128: true, ..Default::default() },

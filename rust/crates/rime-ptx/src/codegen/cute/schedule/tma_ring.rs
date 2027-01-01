@@ -899,6 +899,18 @@ pub(super) struct RingCursorSpec {
     pub tracked_cursor: Option<usize>,
 }
 
+impl RingCursorSpec {
+    pub(super) fn simple(
+        loop_depth: u8,
+        offset: u32,
+        stages: u32,
+        outer_k_tiles: u64,
+        tracked_cursor: Option<usize>,
+    ) -> Self {
+        Self { loop_depth, offset, stages, phase_xor: 0, sub_lap: 0, outer_k_tiles, tracked_cursor }
+    }
+}
+
 /// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)`.
 pub(super) fn emit_ring_cursor(body: &mut Vec<String>, spec: RingCursorSpec) {
     let RingCursorSpec {
@@ -975,18 +987,7 @@ pub(super) fn emit_ring_stage_offset(
     dst_reg: &str,
 ) {
     if let Some((depth, stages, bps, outer_k, tracked)) = binding.dyn_cycle {
-        emit_ring_cursor(
-            body,
-            RingCursorSpec {
-                loop_depth: depth,
-                offset: binding.slot,
-                stages,
-                phase_xor: 0,
-                sub_lap: 0,
-                outer_k_tiles: outer_k,
-                tracked_cursor: tracked,
-            },
-        );
+        emit_ring_cursor(body, RingCursorSpec::simple(depth, binding.slot, stages, outer_k, tracked));
         body.push(format!("mul.lo.u32 {dst_reg}, %r_rslot, {bps};"));
     } else {
         body.push(format!("mov.u32 {dst_reg}, 0;"));
@@ -1186,18 +1187,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     let done = format!("L_TMA_TX_DONE_{op_idx}");
     emit_role_guard_enter(body, role_ctx, guarded, &skip);
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(
-            body,
-            RingCursorSpec {
-                loop_depth: depth,
-                offset: static_slot,
-                stages,
-                phase_xor: 0,
-                sub_lap: 0,
-                outer_k_tiles,
-                tracked_cursor,
-            },
-        );
+        emit_ring_cursor(body, RingCursorSpec::simple(depth, static_slot, stages, outer_k_tiles, tracked_cursor));
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -1253,18 +1243,7 @@ pub(super) fn emit_tma_ring_load(
     cta_group: u8,
 ) -> Result<(), ScheduleLowerError> {
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(
-            body,
-            RingCursorSpec {
-                loop_depth: depth,
-                offset: static_slot,
-                stages,
-                phase_xor: 0,
-                sub_lap: 0,
-                outer_k_tiles,
-                tracked_cursor,
-            },
-        );
+        emit_ring_cursor(body, RingCursorSpec::simple(depth, static_slot, stages, outer_k_tiles, tracked_cursor));
         body.push(format!("mad.lo.u32 %r_tma_dst, %r_rslot, {bps}, {};", ring_base + view_base_in_stage));
         body.push("add.u32 %r_tma_dst, %r_tma_dst, %r_smem;".into());
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));

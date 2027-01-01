@@ -297,7 +297,6 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::BlockQuant2d128 { .. } => Some("TileOpAttachment::BlockQuant2d128"),
             TileOpAttachment::PredicatedOob => Some("TileOpAttachment::PredicatedOob"),
             TileOpAttachment::PersistentTileLoop { .. } => Some("TileOpAttachment::PersistentTileLoop"),
-            TileOpAttachment::RingCycle { .. } => Some("TileOpAttachment::RingCycle"),
             TileOpAttachment::TmaTransfer { .. } => Some("TileOpAttachment::TmaTransfer"),
             TileOpAttachment::TmaBulkWait { .. } => Some("TileOpAttachment::TmaBulkWait"),
             TileOpAttachment::TcgenCommit { .. } => Some("TileOpAttachment::TcgenCommit"),

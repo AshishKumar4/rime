@@ -632,10 +632,16 @@ impl Products {
             let (tl, tr, acc_after_first, defer_wait) = product_attachment_flags(attachments, idx);
             let ctx = role_of(role);
             let (a, b, out) = (views[&lhs], views[&rhs], views[&acc]);
+            let has_accum = matches!(
+                prog.op_attachments.get(&idx),
+                Some(TileOpAttachment::ProductAccum { .. })
+            );
+            let allow_tf32 = schedule.precision != rime_schedule::ir::PrecisionMode::Accurate
+                && (out.space != MemorySpace::Smem || has_accum);
             let dtype = match (a.dtype, b.dtype) {
                 (ScalarDType::Bf16, ScalarDType::Bf16) => MmaDType::Bf16,
                 (ScalarDType::F16, ScalarDType::F16) => MmaDType::F16,
-                (ScalarDType::F32, ScalarDType::F32) => MmaDType::Tf32,
+                (ScalarDType::F32, ScalarDType::F32) if allow_tf32 => MmaDType::Tf32,
                 (ScalarDType::F8E4M3, ScalarDType::F8E4M3) => MmaDType::F8E4M3,
                 (ScalarDType::F8E5M2, ScalarDType::F8E5M2) => MmaDType::F8E5M2,
                 _ => continue,
@@ -1675,6 +1681,15 @@ pub(super) fn emit_tmem_drain_vec(
     };
     let emit_drain_tld_regs = |body: &mut Vec<String>| -> Result<(), ScheduleLowerError> {
         let mut c = 0u32;
+        if let Some(oct_fn) = store_oct {
+            while c + 8 <= n_cols {
+                emit_col_reg(body, c);
+                let regs: [String; 8] = std::array::from_fn(|k| format!("%f_tld{}", c + k as u32));
+                let refs: [&str; 8] = std::array::from_fn(|k| regs[k].as_str());
+                oct_fn(body, refs, 0)?;
+                c += 8;
+            }
+        }
         if let Some(quad_fn) = store_quad {
             while c + 4 <= n_cols {
                 emit_col_reg(body, c);

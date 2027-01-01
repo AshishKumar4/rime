@@ -653,7 +653,7 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
         simp only [alloc.vec.Vec.len, alloc.vec.Vec.length] at hlt ⊢; scalar_tac
       step as ⟨so, _⟩
       have hcont (b : Bool) :
-          (do let oi1 ← oi + 1#usize; ok (ControlFlow.cont (b, oi1))) ⦃ res =>
+          (do let oi1 ← oi + 1#usize; ok (ControlFlow.cont (b, oi1))) ⦃ (res : ControlFlow (Bool × Std.Usize) Bool) =>
             match res with
             | .done _ => True
             | .cont st' => st'.2.val ≤ schedule.ops.length ∧

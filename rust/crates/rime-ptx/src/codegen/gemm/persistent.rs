@@ -4893,6 +4893,7 @@ fn dense_uses_tiled_blackwell(
 fn lower_dense_tiled_blackwell(
     spec: Stage4GemmSpec,
     plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
     kernel_name: String,
 ) -> Result<LoweredSchedule, EmitError<GemmPlanError>> {
     let dtype = match spec.req.dtype {
@@ -4910,11 +4911,21 @@ fn lower_dense_tiled_blackwell(
     };
     let out_eb = super::epilogue::epilogue_side_elem_bytes(spec.req.output_dtype);
     let out_row_bytes = u64::from(spec.req.n).saturating_mul(u64::from(out_eb));
-    let use_tma_store = out_row_bytes >= 128 && out_row_bytes.is_multiple_of(16);
     let local_m = plan.tile_m / 2;
     let ring_steps = tiled_blackwell_ring_steps(spec, plan)
         .min(u64::from(u32::MAX)) as u32;
     let eff_stages = plan.stages.min(ring_steps.max(2)).max(2);
+    let in_eb = u64::from(spec.req.dtype.element_bits() / 8);
+    let stage_bytes = (u64::from(local_m) + u64::from(plan.tile_n / 2))
+        .saturating_mul(u64::from(plan.tile_k))
+        .saturating_mul(in_eb)
+        .next_multiple_of(128);
+    let ring_bytes = u64::from(eff_stages).saturating_mul(stage_bytes);
+    let tma_stage_min: u64 = if local_m == 64 { 16_384 } else { 8_192 };
+    let use_tma_store = out_row_bytes >= 128
+        && out_row_bytes.is_multiple_of(16)
+        && ring_bytes.saturating_add(tma_stage_min).saturating_add(2_048)
+            <= u64::from(facts.max_smem_bytes);
     let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
         name: kernel_name,
         m: u64::from(spec.req.m),
@@ -5213,7 +5224,7 @@ fn plan_dense(
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
     if use_tiled_bw || use_tiled_hc {
         let lowered = if use_tiled_bw {
-            lower_dense_tiled_blackwell(spec, plan, kernel_name)?
+            lower_dense_tiled_blackwell(spec, plan, facts, kernel_name)?
         } else {
             lower_dense_tiled_hopper_coop(spec, plan, kernel_name)?
         };
@@ -5301,7 +5312,7 @@ fn emit_dense(
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
     if !ordered_planes {
         let lowered = if dense_uses_tiled_blackwell(spec, plan, hooks, Launch::Whole) {
-            Some(lower_dense_tiled_blackwell(spec, plan, kernel_name.clone())?)
+            Some(lower_dense_tiled_blackwell(spec, plan, facts, kernel_name.clone())?)
         } else if dense_uses_tiled_hopper_coop(spec, plan, facts, hooks, Launch::Whole) {
             Some(lower_dense_tiled_hopper_coop(spec, plan, kernel_name.clone())?)
         } else {
