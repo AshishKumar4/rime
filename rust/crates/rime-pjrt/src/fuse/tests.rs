@@ -17188,6 +17188,109 @@ fn bounded_dynamic_phase2_ops_end_to_end() {
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
     assert!(Program::read(bad_sort_mlir.as_bytes()).is_err(), "malformed dynamic sort arity must return Err, not panic");
+
+    // 7. Round-2 scatter witnesses (both Host PJRT and B200 PTX):
+    //    (a) Empty-index overwrite: into=[1,2,3,4], starts=[B,0], updates=[B,2] (B=1 bound 2,
+    //        active [7,8], padded [99,99]) -> [7,8,3,4] preserving untouched suffix [3,4], and B=0 -> [1,2,3,4];
+    //    (b) Dynamic update window scatter-add & scatter-overwrite: updates=[1,W] (W=2 bound 4)
+    //        into length 6 at start=4 writes BOTH in-range lanes (not dropped by padded along.size=4),
+    //        while start=5 (5+2=7>6) drops the entire window per StableHLO C4!
+    let mlir_r2_scatter = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (
+          tensor<4xf32>,
+          tensor<?x0xi32, #stablehlo.bounds<2, ?>>,
+          tensor<?x2xf32, #stablehlo.bounds<2, ?>>,
+          tensor<6xf32>,
+          tensor<1x1xi32>,
+          tensor<1x?xf32, #stablehlo.bounds<?, 4>>
+        ) -> (tensor<4xf32>, tensor<6xf32>, tensor<6xf32>),
+        sym_name = "main"
+      }> ({
+      ^bb0(
+        %into4: tensor<4xf32>,
+        %eidx: tensor<?x0xi32, #stablehlo.bounds<2, ?>>,
+        %eupd: tensor<?x2xf32, #stablehlo.bounds<2, ?>>,
+        %into6: tensor<6xf32>,
+        %st: tensor<1x1xi32>,
+        %wupd: tensor<1x?xf32, #stablehlo.bounds<?, 4>>
+      ):
+        %sc_empty_ow = "stablehlo.scatter"(%into4, %eidx, %eupd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<
+            update_window_dims = [1],
+            index_vector_dim = 1
+          >
+        }> ({
+        ^rep1(%a: tensor<f32>, %b: tensor<f32>):
+          "stablehlo.return"(%b) : (tensor<f32>) -> ()
+        }) : (tensor<4xf32>, tensor<?x0xi32, #stablehlo.bounds<2, ?>>, tensor<?x2xf32, #stablehlo.bounds<2, ?>>) -> tensor<4xf32>
+        %sc_win_add = "stablehlo.scatter"(%into6, %st, %wupd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<
+            update_window_dims = [1],
+            scatter_dims_to_operand_dims = [0],
+            index_vector_dim = 1
+          >
+        }> ({
+        ^addw(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<6xf32>, tensor<1x1xi32>, tensor<1x?xf32, #stablehlo.bounds<?, 4>>) -> tensor<6xf32>
+        %sc_win_ow = "stablehlo.scatter"(%into6, %st, %wupd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<
+            update_window_dims = [1],
+            scatter_dims_to_operand_dims = [0],
+            index_vector_dim = 1
+          >
+        }> ({
+        ^rep2(%a: tensor<f32>, %b: tensor<f32>):
+          "stablehlo.return"(%b) : (tensor<f32>) -> ()
+        }) : (tensor<6xf32>, tensor<1x1xi32>, tensor<1x?xf32, #stablehlo.bounds<?, 4>>) -> tensor<6xf32>
+        "func.return"(%sc_empty_ow, %sc_win_add, %sc_win_ow) : (tensor<4xf32>, tensor<6xf32>, tensor<6xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let exec_r2s = client.compile(mlir_r2_scatter.as_bytes(), &[]).expect("compile r2 scatter witnesses");
+    let b_i4 = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, &f32_bytes(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    let b_ei1 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::S32, dims: vec![2, 0] }, vec![1, 0], vec![0], &[]).unwrap();
+    let b_eu1 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![2, 2] }, vec![1, 2], vec![0], &f32_bytes(&[7.0, 8.0, 99.0, 99.0])).unwrap();
+    let b_i6 = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![6] }, &f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])).unwrap();
+    let b_st4 = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![1, 1] }, &i32_bytes(&[4])).unwrap();
+    let b_wu2 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![1, 4] }, vec![1, 2], vec![1], &f32_bytes(&[10.0, 20.0, 999.0, 999.0])).unwrap();
+    let (outs_r2s, ev_r2s) = exec_r2s.execute(&[&b_i4, &b_ei1, &b_eu1, &b_i6, &b_st4, &b_wu2], &[], &[]).unwrap().pop().unwrap();
+    ev_r2s.wait().unwrap();
+    assert_eq!(read_f32s(&outs_r2s[0]), vec![7.0, 8.0, 3.0, 4.0], "empty-index overwrite must preserve untouched suffix [3, 4]");
+    assert_eq!(read_f32s(&outs_r2s[1]), vec![1.0, 2.0, 3.0, 4.0, 15.0, 26.0], "dynamic window scatter-add at start=4 (4+2<=6) must apply both active lanes");
+    assert_eq!(read_f32s(&outs_r2s[2]), vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0], "dynamic window scatter-overwrite at start=4 must apply both active lanes");
+
+    // B=0 empty-index overwrite preserves [1,2,3,4], and OOB partial window start=5 (5+2=7>6) drops entire slice!
+    let b_ei0 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::S32, dims: vec![2, 0] }, vec![0, 0], vec![0], &[]).unwrap();
+    let b_eu0 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![2, 2] }, vec![0, 2], vec![0], &f32_bytes(&[99.0; 4])).unwrap();
+    let b_st5 = client.buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![1, 1] }, &i32_bytes(&[5])).unwrap();
+    let (outs_r2s0, ev_r2s0) = exec_r2s.execute(&[&b_i4, &b_ei0, &b_eu0, &b_i6, &b_st5, &b_wu2], &[], &[]).unwrap().pop().unwrap();
+    ev_r2s0.wait().unwrap();
+    assert_eq!(read_f32s(&outs_r2s0[0]), vec![1.0, 2.0, 3.0, 4.0], "B=0 empty-index overwrite must preserve into");
+    assert_eq!(read_f32s(&outs_r2s0[1]), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "start=5 with W=2 into len 6 (5+2>6) must drop entire window on add");
+    assert_eq!(read_f32s(&outs_r2s0[2]), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0], "start=5 with W=2 into len 6 (5+2>6) must drop entire window on overwrite");
+
+    // Verify B200 PTX execution of all three point-scatter paths matches bit-exact!
+    let c_r2s_gpu = compile(
+        Program::read(mlir_r2_scatter.as_bytes()).expect("parse r2 scatter"),
+        &Options::default(),
+        &Target { device: Some(B200), devices: vec![0], ..Target::default() },
+    )
+    .expect("compile r2 scatter on B200");
+    let held_r2s = vec![vec![
+        f32_bytes(&[1.0, 2.0, 3.0, 4.0]),
+        Vec::new(),
+        f32_bytes(&[7.0, 8.0, 99.0, 99.0]),
+        f32_bytes(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        i32_bytes(&[4]),
+        f32_bytes(&[10.0, 20.0, 999.0, 999.0]),
+    ]];
+    let gpu_r2s = run_with_dynamic_extents(&c_r2s_gpu, &held_r2s, &[1, 1, 2], None).expect("PTX exec r2 scatter");
+    let to_f32s = |b: &[u8]| b.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect::<Vec<f32>>();
+    assert_eq!(to_f32s(&gpu_r2s[0][0]), vec![7.0, 8.0, 3.0, 4.0]);
+    assert_eq!(to_f32s(&gpu_r2s[0][1]), vec![1.0, 2.0, 3.0, 4.0, 15.0, 26.0]);
+    assert_eq!(to_f32s(&gpu_r2s[0][2]), vec![1.0, 2.0, 3.0, 4.0, 10.0, 20.0]);
 }
 
 #[test]
