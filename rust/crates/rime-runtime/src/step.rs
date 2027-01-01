@@ -674,7 +674,7 @@ impl Step {
         if !self.slots[slots[0]].dynamic_header {
             return Err(RuntimeError::OutOfScope);
         }
-        self.view(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
+        self.view_from(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
     }
 
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
@@ -729,11 +729,11 @@ impl Step {
     /// `value`, so that whatever else reads or writes `value` waits for it as it would for `value`, and the memory
     /// lives as long. It starts where any tensor may ([`rime_graph::ALIGN`]), and lies within `value`.
     pub fn within(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
-        self.view(value, from, dtype, dims, rime_graph::ALIGN)
+        self.view_from(value, from, dtype, dims, rime_graph::ALIGN)
     }
 
     /// The view [`Self::within`] makes, from a multiple of `align`.
-    fn view(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64], align: u64) -> Result<Value, RuntimeError> {
+    fn view_from(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64], align: u64) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[value])?;
         let (contract, bytes) = contract(dtype, dims)?;
         let whole = &self.slots[slots[0]];
