@@ -123,10 +123,10 @@ mod tests {
         grid: [u32; 2],
         vals: &[ParamVal],
         bufs: Vec<Vec<u8>>,
-    ) -> crate::codegen::machine::launch::LaunchResult {
+    ) -> crate::codegen::machine::launch::EvalResult {
         let pnames = &g.module.kernels[0].params;
         assert_eq!(pnames.len(), vals.len(), "positional param count mismatch for {}", g.module.kernels[0].name);
-        let bound: Vec<(&str, ParamVal)> = pnames.iter().zip(vals.iter().copied()).map(|(p, v)| (p.name.as_str(), v)).collect();
+        let bound: Vec<(&str, ParamVal)> = pnames.iter().zip(vals.iter().cloned()).map(|(p, v)| (p.name.as_str(), v)).collect();
         run_ptx_grid(&g.ptx_text, grid, g.threads_per_block, g.smem_bytes, &bound, bufs)
     }
 

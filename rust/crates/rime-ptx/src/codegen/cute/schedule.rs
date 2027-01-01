@@ -13204,6 +13204,7 @@ mod tests {
                     },
                     FusedStage {
                         kind: FusedStageKind::Gemm {
+                            batch: 1,
                             m: sq,
                             n,
                             k: d,

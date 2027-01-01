@@ -39,7 +39,8 @@ use crate::codegen::rows::plan::{
 };
 use crate::codegen::rows::primitives::{
     PlainRowAbi, PlannedRowKernel, RESULTS, ReduceOp, emit_b32_global_store_from_f32,
-    emit_block_reduce_f32, emit_or_aligned_ptr, emit_results_store, emit_round_to_io_f32,
+    emit_block_reduce_f32, emit_block_reduce_f32_batch, emit_or_aligned_ptr, emit_results_store,
+    emit_round_to_io_f32,
     emit_row_exit, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
     emit_smem_scalar_load_to_f32, emit_smem_scalar_store_from_f32, emit_v2_global_load_to_f32,
     emit_v2_global_store_from_f32, emit_v4_global_load_to_f32, emit_v4_global_store_from_f32,
@@ -2792,7 +2793,7 @@ fn mhc_stream_mix_hooks_program(
                     Some(prev) => b.binary(Binary::Add, prev, sq)?,
                 });
             }
-            b.output(sq_sum.ok_or(HookError::EmptyOutput)?, Dtype::F32)?;
+            b.output(sq_sum.ok_or(HookError::NoOutput)?, Dtype::F32)?;
             outs.push(RowMapOut::RowSumScalar(Dtype::F32));
         }
         return Ok((b.finish()?, outs));
