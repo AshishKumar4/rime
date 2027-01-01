@@ -1683,7 +1683,7 @@ impl Fuser<'_> {
             .collect();
         let work = copack_alias_siblings(work, &alias_of, &self.views, self.program);
         let work = defer_alias_writers(work, &alias_of, &self.views, self.program);
-        let work = beside(work, &results, &alias_of, &self.views, self.program);
+        let work = beside(work, &results, &alias_of, &self.views, self.hosted, self.program);
         Frame { work: self.after(work, (&args, &results), device, splat_consts), args, results }
     }
 
@@ -3605,6 +3605,7 @@ fn beside(
     results: &[Value],
     alias_of: &HashMap<Value, Value>,
     views: &Views,
+    hosted: &HashSet<Value>,
     program: &Program,
 ) -> Vec<Work> {
     let initial_spans: Vec<WorkSpans> = work
@@ -3621,6 +3622,7 @@ fn beside(
     let mut hard_seg_start = 0usize;
     let mut seg_start = 0usize;
     let mut loops_run_start = 0usize;
+    let mut curr_fence_idx = 0usize;
     let mut curr_real_fence_idx = 0usize;
 
     'next: for (((next, next_span), next_epoch), next_real_fence_epoch) in
@@ -3629,6 +3631,7 @@ fn beside(
         if next.is_fence() {
             let hard = next.is_hard_fence(program);
             let idx = joined.len();
+            curr_fence_idx += 1;
             if next.is_non_barrier_fence() {
                 curr_real_fence_idx += 1;
             }
@@ -3804,26 +3807,39 @@ fn beside(
             }
 
             // Cross-fence shared-read horizontal fusion (prioritized ahead of disjoint same-segment
-            // packing so heavy loops sharing inputs across unrelated soft fences eliminate duplicate
-            // HBM reads instead of packing into unrelated 0-shared-byte loops): requires zero
-            // RAW/WAR/WAW hazards across `(at..next)`, no intervening non-barrier fence (collective,
-            // loop, branch) consuming `joined[at]` (`joined[at].real_fence_epoch >= curr_real_fence_idx`),
-            // and workspace growth bounded by saved read bytes (`next_int_write_bytes <= shared_bytes`,
-            // so zero-workspace donated/frame-result updates merge freely across soft `Op::Barrier`s).
+            // packing so heavy loops sharing device inputs across unrelated soft fences eliminate
+            // duplicate HBM reads): requires zero RAW/WAR/WAW hazards across `(at..next)`, never
+            // hoists `Space::PinnedHost` offload transfers across fences (which would defeat
+            // activation offloading), and bounds workspace growth (`next_int_write_bytes <= shared`
+            // when no intervening fence consumes `joined[at]`, or `next_int_write_bytes == 0` for
+            // zero-workspace donated/frame-result updates crossing only `Op::Barrier`s).
+            let touches_hosted = |w: &Work| {
+                w.reads
+                    .iter()
+                    .chain(&w.writes)
+                    .any(|&v| hosted.contains(&v) || hosted.contains(&views.viewed(v).0))
+            };
             if chosen.is_none()
                 && hoist_zeros.is_empty()
                 && min_cross_at < seg_start
                 && !unique_reads.is_empty()
+                && !touches_hosted(&next)
             {
                 let mut cross_scores: HashMap<usize, u64> = HashMap::new();
                 for &r in &unique_reads {
+                    if hosted.contains(&r) || hosted.contains(&views.viewed(r).0) {
+                        continue;
+                    }
                     let r_bytes = program.values[r].bytes() as u64;
                     if r_bytes == 0 {
                         continue;
                     }
                     if let Some(set) = index.shared_across_fences.get(&r) {
                         for &at in set.range(min_cross_at..seg_start) {
-                            if joined[at].real_fence_epoch >= curr_real_fence_idx {
+                            let epoch_ok = joined[at].epoch >= curr_fence_idx
+                                || (joined[at].real_fence_epoch >= curr_real_fence_idx
+                                    && next_int_write_bytes == 0);
+                            if epoch_ok && !touches_hosted(&joined[at].work) {
                                 *cross_scores.entry(at).or_default() += r_bytes;
                             }
                         }

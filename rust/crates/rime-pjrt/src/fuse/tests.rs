@@ -5331,11 +5331,13 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         );
     }
 
-    // 2d. SM80 transposed-stage TGMM odd/4B-aligned tail widths (`[4, 11]^T × [4, 2]` and
-    // `[3, 13]^T × [3, 2]`) execute bit-exact against `Op::Dot` through the real typed machine
-    // with zero out-of-bounds vector tail loads.
-    let sm80_dev = Target::cuda_offline("sm_80:1", &[]).expect("sm80 offline").device.expect("sm80 device");
-    for (seed, k_dim, m_dim, n_dim) in [(207332, 4u64, 11u64, 2u64), (207333, 3u64, 13u64, 2u64)] {
+    // 2d. SM80 transposed-stage TGMM odd/4B-aligned tail widths (`[32, 129]^T × [32, 64]` and
+    // `[32, 131]^T × [32, 64]`, where row 0's final element `gc = M - 1` sits at a 4B-aligned
+    // offset) execute bit-exact against `Op::Dot` through the real typed machine with zero
+    // out-of-bounds vector tail loads.
+    let mut sm80_dev = Target::cuda_offline("sm_80:1", &[]).expect("sm80 offline").device.expect("sm80 device");
+    sm80_dev.sm_count = 1;
+    for (seed, k_dim, m_dim, n_dim) in [(207332, 32u64, 129u64, 64u64), (207333, 32u64, 131u64, 64u64)] {
         let mut maker = Maker::new(seed);
         let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
         let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
@@ -17435,10 +17437,11 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         "func.return"(%y) : (tensor<?x3xf32, #stablehlo.bounds<6, ?>>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let offline_gpu = Executable::compile_offline(&Target::cuda_offline("b200:1", &[]).unwrap(), mlir_aot_dyn.as_bytes(), &[]).unwrap();
+    let offline_b200_target = Target::cuda_offline("b200:1", &[]).unwrap();
+    let offline_gpu = Executable::compile_offline(&offline_b200_target, mlir_aot_dyn.as_bytes(), &[]).unwrap();
     assert!(!offline_gpu.compiled().program.dynamic_inputs.is_empty());
     let ser_gpu = offline_gpu.serialize().unwrap();
-    let (re_gpu, _) = crate::serial::read(&ser_gpu, Some(&B200)).unwrap();
+    let (re_gpu, _) = crate::serial::read(&ser_gpu, offline_b200_target.device.as_ref()).unwrap();
     assert_eq!(re_gpu.program.dynamic_inputs, offline_gpu.compiled().program.dynamic_inputs);
     assert_eq!(re_gpu.program.output_dims, offline_gpu.compiled().program.output_dims);
     let offline_host = Executable::compile_offline(client.backend().target(), mlir_aot_dyn.as_bytes(), &[]).unwrap();
