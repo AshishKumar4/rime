@@ -4430,7 +4430,7 @@ pub enum SinksKind {
 
 /// Full 12-point BHSD FlashAttention specification for device-agnostic tiled forward & backward
 /// builders (GQA, scale, softcap, broadcast additive bias + `dBias`, per-head or `[B, Hq, Sq]`
-/// sinks + `dSinks`, causal + per-batch `q_start [B]`, Dew sliding windows, `q_seg`/`kv_seg`
+/// sinks + `dSinks`, causal + per-batch `q_start [B]`, sliding windows, `q_seg`/`kv_seg`
 /// segment IDs with doc-0 exclusion, optional dense `Bool`/`I8`/`F32` mask, ragged `Sq`/`Skv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashAttentionConfig {

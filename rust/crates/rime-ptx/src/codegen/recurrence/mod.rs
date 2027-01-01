@@ -82,17 +82,8 @@ fn wy_tile(req: RecurrencePlanRequest, key_dim: u32, values: u32) -> RecurrenceP
     }
 }
 
-/// The facts a chunked launch plans its products on. Its products are a chunk's 64-row tiles, each on the launch's
-/// serial path: on a `tcgen05` part one thread issues each, it completes through a commit and an mbarrier wait, and
-/// its result reaches the next step through tensor memory, registers and shared memory; a walk's first product reads
-/// the state the chunk before accumulated as its `B` operand, which `tcgen05.mma` takes from shared memory alone
-/// (PTX ISA, `tcgen05.mma`). Warp tensor cores (`mma.sync`, its tiles still loaded by TMA: the consumer family's,
-/// which every Blackwell part runs, `family_runs_on`) accumulate in the registers the next step reads. A B300's
-/// gated delta net of 32768 tokens (row 20729): the walks took a third and nearly half less, the WY-key backward
-/// 3.33 ms against 2.82, the WY form 0.80 against 0.57, its backward 1.40 against 1.06 and the output 0.64 against
-/// 0.65, its tensor cores 2% of the WY-key backward's cycles on an emulated B300. The planner prices neither family
-/// yet, as the catalog pins no B200 or B300 product, MMA or tensor-memory clocks (row 20742), which the launches'
-/// family takes once it has them (row 20743).
+/// Maps `BlackwellTcgen05Tmem` chunked launches onto `BlackwellConsumerMmaTma` (`mma.sync` with TMA)
+/// so 64-row chunk products accumulate directly in warp registers without TMEM round-trips.
 pub(super) fn chunk_facts(facts: NvidiaTargetFacts) -> Result<NvidiaTargetFacts, RecurrencePlanError> {
     match facts.family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
@@ -258,7 +249,7 @@ pub enum RecurrenceStage {
     ChunkOutput,
 }
 
-/// Decay parameterization matching Dew's `recurrence.Hooks`.
+/// Decay parameterization for chunked and stepped recurrences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecayKind {
     None,

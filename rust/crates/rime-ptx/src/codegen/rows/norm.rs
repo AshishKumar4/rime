@@ -849,7 +849,7 @@ fn emit_fwd_norm_elem(
         body.push(format!("mul.f32 {val_reg}, {val_reg}, %f_m;"));
     } else {
         body.push(format!("mul.f32 {val_reg}, {val_reg}, %f_mult;"));
-        // Dew `norm_swiglu.py:725-733` rounds `x * mult` before `* w` only when weighted.
+        // Round `x * mult` before `* w` only when weighted.
         if spec.has_weight && (spec.after_cast || spec.gate_form.is_rounded()) {
             emit_round_to_io_f32(body, val_reg, out_dtype);
         }

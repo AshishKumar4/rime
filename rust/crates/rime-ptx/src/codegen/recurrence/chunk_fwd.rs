@@ -7888,7 +7888,7 @@ mod tests {
                 o_qonly[o_qonly_at + 1], qg_bytes,
                 "{sm:?} p={packed} O(bv=16, query_tape only) p_qg slot 1 mismatch"
             );
-            // P0 21586: `tapes_only=true` omits `p_v_new`, `p_h_chunks`, `p_out`, and value-stripe
+            // `tapes_only=true` omits `p_v_new`, `p_h_chunks`, `p_out`, and value-stripe
             // splits while producing bit-exact `(p_scores, p_qg)` matching full `ChunkFwdO`.
             let o_tapes_spec = ChunkRecurrenceBwdSpec {
                 score_tape: true,

@@ -1,4 +1,4 @@
-//! Mosaic TPU MLIR lowering for canonical `TileOpAttachment::Hook` ops (P0 `21575` / `XAM-7`).
+//! Mosaic TPU MLIR lowering for canonical `TileOpAttachment::Hook` ops.
 //!
 //! Parses `rime_schedule::hook_ir::Program`, allocates per-op scratch VMEM/SMEM buffers when a
 //! hook reads HBM inputs/sides or writes an HBM output (such as `TiledProgram::with_output_hook`),

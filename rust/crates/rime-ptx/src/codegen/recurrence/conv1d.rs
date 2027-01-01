@@ -10,7 +10,7 @@
 //! `documents` keeps a token's window to its
 //! own document's tokens (packed rows); `valid` zeroes an invalid token's output; `state_in` and `state_out`
 //! carry the `K - 1` inputs before and after the call. The pre-activation sums its taps from the oldest, then
-//! adds the bias, as Dew's conv does (`short_conv.preactivation`).
+//! adds the bias.
 //!
 //! Each program's span (`ConvLayout::tokens`) is planned here, from the target's multiprocessors and the
 //! programs a register file holds: a decode token's conv is one span, a training batch's as many spans a row as
@@ -263,12 +263,8 @@ pub fn derive_conv1d_layout(
     }
     let base_threads = plan.threads_per_block;
     let budget = register_budget(facts);
-    // A walk whose taps and window one channel's registers cannot hold at all streams them from memory: its
-    // registers then a channel's few values beside its scalars, whatever its taps.
-    // A packed walk (`documents`) also holds each window input's document and, the backward, each later token's,
-    // each with its predicate (past the hardware's few, held in registers too), and the next token's in flight:
-    // ptxas's spills of the packed backward at 10 taps where they went uncounted (row 19648).
-    // Counted wide: no count of taps a spec states wraps a count of registers into a small one.
+    // Stream taps from memory when a single channel's taps and window exceed thread registers;
+    // packed walks also count per-tap document IDs and predicates so register estimates stay accurate.
     let wide = u64::from(taps);
     let documents = match (spec.has_documents, backward) {
         (false, _) => 0,

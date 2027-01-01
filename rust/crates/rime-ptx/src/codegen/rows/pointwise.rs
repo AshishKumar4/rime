@@ -5512,7 +5512,7 @@ pub fn emit_mixed_sources_ptx_with_options(
     }
     body.push("add.u32 %r_s, %r_s, 1; bra L_she; L_shee:".into());
     if is_anchored {
-        // Dew `mixed_sources.py:992`: preserve exact unit shares at equal scores (`total == count`)
+        // Preserve exact unit shares at equal scores (`total == count`)
         // so fast reciprocal rounding cannot create non-zero departure.
         body.push("setp.eq.f32 %p_vld, %f_sum, %f_vcnt;".into());
         if spec.accurate {

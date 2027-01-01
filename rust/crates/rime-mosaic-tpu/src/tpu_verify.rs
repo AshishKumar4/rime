@@ -30,7 +30,7 @@ use rime_schedule::verify::{VerifiedReport, VerifyFailure};
 
 /// Exact per-axis ragged-tail descriptor for a mapped HBM view whose edge tile overhangs
 /// `global_shape[axis]`, derived once from the shared Tile-Graph access plan and consumed by
-/// `mlir.rs` to emit bounded HBM/VMEM DMA slices and inactive-lane zeroing (P0 21550).
+/// `mlir.rs` to emit bounded HBM/VMEM DMA slices and inactive-lane zeroing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TpuAxisTail {
     pub axis: usize,

@@ -5,7 +5,7 @@
 //! Forward:
 //!   `out[r, c] = (1 / ways) * sum_{s=0}^{ways-1} (logistic(up[r, up_idx(s, c)]) * streams[r, s*D + c])`
 //!
-//! Backward (avoids materializing the intermediate FP32 logistic slope tensor, row 17769):
+//! Backward (avoids materializing the intermediate FP32 logistic slope tensor):
 //!   `d_up[r, up_idx(s, c)] = (d_read[r, c] / ways) * streams[r, s*D + c] * g'(up_s)`
 //!   `d_streams[r, s*D + c] = (d_read[r, c] / ways) * g(up_s) (+ other[r, s*D + c])`
 //! with optional post-`d_streams` element-program hook (`CollapsedHookOut::Row`/`Parted`).
@@ -560,7 +560,7 @@ fn gated_read_kernel_name(
 
 /// Builds the canonical `hooks::Program` and output descriptors for contiguous `GatedRead`
 /// (`run_cols == 0`, `ways <= 8`, forward/backward, `has_other`, `streams_prologue`, `cotangent`),
-/// matching Dew's exact contiguous rounding semantics bit-for-bit.
+/// matching exact contiguous rounding semantics bit-for-bit.
 fn gated_read_hooks_program(
     spec: GatedReadSpec,
     hooks: GatedReadHooks<'_>,
@@ -900,8 +900,7 @@ pub fn emit_gated_read_ptx_with_facts(
         emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
         emit_streams_prologue(&mut body);
         if contiguous {
-            // Dew `gated_read.py:156-162` + `activations.py:89-91`: round `logistic(up)` to
-            // `up_dtype`, multiply in `out_dtype = result_type(up, streams)`, then sum in f32.
+            // Round `logistic(up)` to `up_dtype`, multiply in `out_dtype`, then sum in f32.
             emit_round_to_io_f32(&mut body, "%f_g", spec.up_dtype);
             body.push("mul.f32 %f_prod, %f_g, %f_st;".into());
             emit_round_to_io_f32(&mut body, "%f_prod", spec.out_dtype);
@@ -918,8 +917,7 @@ pub fn emit_gated_read_ptx_with_facts(
         emit_scalar_load_to_f32(&mut body, "%f_dr", "%rd_ptr", spec.out_dtype);
         body.push(format!("mul.f32 %f_sc, %f_dr, {inv_ways_hex};"));
         if contiguous {
-            // Transpose of `prod.astype(f32)` in Dew `gated_read.py:162,183` rounds `d_read / ways`
-            // to `out_dtype` before pulling back through `logistic(up) * stream`.
+            // Round `d_read / ways` to `out_dtype` before pulling back through `logistic(up) * stream`.
             emit_round_to_io_f32(&mut body, "%f_sc", spec.out_dtype);
         }
         let emit_bwd_stream = |body: &mut Vec<String>, dst_reg: &str, round_for_hook: bool| {
@@ -930,8 +928,7 @@ pub fn emit_gated_read_ptx_with_facts(
             emit_scalar_load_to_f32(body, "%f_st", "%rd_ptr", spec.io_dtype);
             emit_streams_prologue(body);
             if contiguous {
-                // Contiguous VJP (`gated_read.py:183` + `tangents.py:295-300`):
-                // `g_r = round_up(sig(up))`, `d_g = round_up(round_out(d_prod * stream))`,
+                // Contiguous VJP: `g_r = round_up(sig(up))`, `d_g = round_up(round_out(d_prod * stream))`,
                 // `d_up = round_up(d_g * slope_f32)`, `d_stream = round_io(round_out(d_prod * g_r))`.
                 emit_round_to_io_f32(body, "%f_g", spec.up_dtype);
                 body.push("mul.f32 %f_dup, %f_sc, %f_st;".into());

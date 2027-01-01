@@ -2258,7 +2258,7 @@ pub struct RecurrenceStagedStepSpec {
     pub norm_eps_bits: u32,
     /// When `true`, rounds pre-norm readout to `io_dtype` before Gated RMSNorm statistics.
     pub norm_round_in: bool,
-    /// When `true` and `state_dtype == Bf16`, applies Dew's deterministic salted stochastic BF16 rounding.
+    /// When `true` and `state_dtype == Bf16`, applies deterministic salted stochastic BF16 rounding.
     pub stochastic_bf16_state: bool,
     /// When `true`, writes the state and the conv history once, after the call's last token
     /// (`state_out: [rows, Hv, Dk, Dv]`, `held_out: [rows, K-1, C]`): what a speculative verify or its commit
@@ -2331,7 +2331,7 @@ fn emit_shared_store_from_f32(
     }
 }
 
-/// Emits Dew's deterministic `salted_bf16(state, key, value)` -> 16-bit BF16 in `%uh0`
+/// Emits deterministic `salted_bf16(state, key, value)` -> 16-bit BF16 in `%uh0`
 /// (matches `dew.nn.kernels.recurrence.salted_bf16` bit-for-bit on finite values, preserving
 /// NaN/Inf cleanly via standard `cvt.rn.bf16.f32`).
 fn emit_salted_bf16_to_uh0(body: &mut Vec<String>, state_f32: &str, key_f32: &str, val_f32: &str) {
@@ -2463,7 +2463,7 @@ impl StageTransfer {
     }
 }
 
-/// Emits a single-launch multi-token SMEM-resident speculative verify kernel (`19341`):
+/// Emits a single-launch multi-token SMEM-resident speculative verify kernel:
 /// loads `state [rows, Hv, Dk, Dv]` and optional `held [rows, K_conv - 1, C]` ONCE from HBM
 /// into SMEM and steps all `S` tokens in a rolled loop, emitting `(out, state_out[, held_out])`
 /// bit-exact to step-by-step decoding (including rounded per-token state & history carry, active
@@ -3305,7 +3305,7 @@ pub fn emit_recurrence_step_staged_ptx_with_facts(
 
             body.push("mov.f32 %f_acc, 0f00000000;".into());
             // Causal taps `[0..hist_len]` over SMEM history rounded to `io_dtype`, then tap `hist_len` over `%f_tok`,
-            // summed from the oldest, the bias added last (Dew's `short_conv.preactivation`, the conv's order).
+            // Summed from the oldest, the bias added last.
             for j in 0..hist_len {
                 body.push(format!("add.u32 %r_soff, %r_i, {};", j * width));
                 body.push(format!("mul.lo.u32 %r_soff, %r_soff, {hist_eb};"));

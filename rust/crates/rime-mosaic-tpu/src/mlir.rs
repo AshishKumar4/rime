@@ -719,7 +719,7 @@ fn emit_tpu_hbm_slice(
 }
 
 /// Initializes ONLY inactive staging lanes (`coord[a] >= live_shape[a]`) to zero in-place after
-/// a bounded tail DMA into `vmem_ssa`, preserving all DMA-loaded active lanes untouched (P0 21550).
+/// a bounded tail DMA into `vmem_ssa`, preserving all DMA-loaded active lanes untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_zero_inactive_lanes(
     out: &mut String,
@@ -821,7 +821,7 @@ fn squeezed_vmem_dims(hbm_tile_shape: &[u64], vmem_shape: &[u64], hbm_slice_dims
     out
 }
 
-/// Recursive `scf.if` tail-tree dispatcher for bounded HBM DMA transfers (P0 `21550`).
+/// Recursive `scf.if` tail-tree dispatcher for bounded HBM DMA transfers.
 /// Substitutes compile-time constant `ta.max_origin` inside the tail branch so `libtpu` statically
 /// verifies both 4096-bit word alignment and end-of-buffer boundary tiles across `v5e` and `v6e`.
 #[allow(clippy::too_many_arguments)]
@@ -3583,7 +3583,7 @@ mod tests {
         assert_eq!(sk_art.block_spec.grid, [2, 2, 2]);
         assert!(sk_art.vmem_bytes > 0);
 
-        // 3. P0 21550: Ragged-tail HBM overhang lowers with bounded HBM/VMEM DMA slices and
+        // 3. Ragged-tail HBM overhang lowers with bounded HBM/VMEM DMA slices and
         //    inactive-lane-only zeroing (multi-tile overhang, single-tile overhang, and BF16
         //    RMSNorm 192 rows in 128s), while non-uniform multi-tail strides (`step < overhang`)
         //    remain explicitly refused.
@@ -3927,7 +3927,7 @@ mod tests {
             build_tiled_bhsd_flash_attention_fwd, build_tiled_gemm_program,
         };
 
-        // 1. P0 21575 (XAM-7): Composed GEMM + `with_output_hook` (SiLU + col bias) lowers cleanly.
+        // 1. Composed GEMM + `with_output_hook` (SiLU + col bias) lowers cleanly.
         let mut hb = Builder::new(1);
         let x = hb.lane(0).unwrap();
         let b = hb.side(Dtype::F32, Index::COL).unwrap();

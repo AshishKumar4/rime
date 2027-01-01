@@ -3183,7 +3183,7 @@ fn emit_router_non_softmax_score(
             }
         }
         RouterScore::SqrtSoftplus => {
-            // Matches Dew's `moe.sqrt_softplus`: `exp(x / 2)` below `ln(f32::EPSILON)` (avoiding
+            // `sqrt_softplus`: `exp(x / 2)` below `ln(f32::EPSILON)` (avoiding
             // `exp(x)` underflow while keeping exact 24-bit continuity), else cancellation-safe
             // `sqrt(max(x, 0) + log1p(exp(-|x|)))` via shared `emit_softplus_f32`.
             let tail_bits = (-23.0f32 * std::f32::consts::LN_2).to_bits();

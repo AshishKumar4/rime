@@ -3233,7 +3233,7 @@ mod tests {
 
         // 4. Pin accurate range-protection witnesses:
         //    (a) underflow-protected dgate: BF16 gate=-40, F32 up=2^120, F32 dy=2^-120 -> finite ~-1.66e-16;
-        //    (b) overflow-protected dgate (row 15166): gate=0, up=2, dy=2^127 -> 2^127;
+        //    (b) overflow-protected dgate: gate=0, up=2, dy=2^127 -> 2^127;
         //    (c) join-path dgate: gate=2, up=0, dy=2^127 -> 0.0 (no inf*0 NaN);
         //    (d) finite gate=-88 accurate forward with up=2^120 -> ~-0.7082, while gate=-inf -> 0.0.
         let acc_bwd_bf16_f32 = emit_swiglu_ptx(SwigluSpec {
@@ -3312,7 +3312,7 @@ mod tests {
         let h100 = NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap();
         let b200 = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
 
-        // 1. Row 19725: Sinkhorn dim > 8 (9-stream & 12-stream hc12) derives SMEM workspace without
+        // 1. Sinkhorn dim > 8 (9-stream & 12-stream hc12) derives SMEM workspace without
         //    any static H=8 cap, refusing only when workspace exceeds max_smem_bytes.
         let sk9 = validate_sinkhorn_spec(
             SinkhornSpec {
@@ -3411,7 +3411,7 @@ mod tests {
             RowSpecError::SmemBudgetInsufficient
         );
 
-        // 2. Row 19725: stream-mix, collapsed-norm, and mixed-sources admit S > 16 (and > 128
+        // 2. stream-mix, collapsed-norm, and mixed-sources admit S > 16 (and > 128
         //    strided SMEM loads) bounded by checked SMEM & ABI budget rather than a static 16 cap.
         let col132 = emit_mhc_collapsed_norm_ptx(MhcCollapsedNormSpec {
             target_sm: TargetSm::Sm100a,
@@ -3658,7 +3658,7 @@ mod tests {
         );
         assert_eq!(got_cancel[0].to_bits(), 1.0f32.to_bits());
 
-        // 5. Row 19669: BF16 inverse_rounded=true unweighted RMSNorm backward matches the
+        // 5. BF16 inverse_rounded=true unweighted RMSNorm backward matches the
         //    established separate-rounding pullback contract and independent f64 truth.
         let d_rn = 16usize;
         let x_rn: Vec<f32> = (0..d_rn)
@@ -4665,7 +4665,7 @@ mod tests {
             let got_idx = read_u32s(&res.buffers[i_buf]);
             let got_sc = read_f32s(&res.buffers[s_buf]);
 
-            // Float64 reference oracle matching Dew's `moe.Router`.
+            // Float64 reference oracle matching `moe.Router`.
             let ref_sc: Vec<f64> = match opts.score_function {
                 RouterScore::Softmax => {
                     let m = logits.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b as f64));
@@ -4901,7 +4901,7 @@ mod tests {
             assert_eq!(got_cnt, exp_cnt, "{mlabel} multi-token atomic counts mismatch");
         }
 
-        // Row 20611: negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
+        // Negative-tail `sqrtsoftplus` logits `[0, -15, -14.75, -16]` with
         // `top_k=2` MUST preserve ordering without `1 + exp(x)` cancellation and select `[0, 2]`
         // (never tying 1 and 2 to pick `[0, 1]`) in both default and `accurate` modes.
         for accurate in [false, true] {
