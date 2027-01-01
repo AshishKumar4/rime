@@ -322,11 +322,55 @@ fn scheduled_tpu_vmem_bytes(prog: &TiledProgram, caps: TpuCapabilities) -> Resul
             .checked_add(tl.vmem_bytes)
             .ok_or_else(|| "tiled VMEM byte overflow".to_string())?;
     }
+    // Account for actual multi-stage VMEM rings (matching `mlir.rs` ring allocation).
+    let mut ring_view_id: BTreeMap<u32, BufferId> = BTreeMap::new();
+    for op in &schedule.ops {
+        if let ScheduleOp::AsyncCopy { dst, ring: Some(rid), .. } = op {
+            ring_view_id.entry(*rid).or_insert(*dst);
+        }
+    }
+    for ring in &schedule.rings {
+        let stage_bytes = match ring_view_id.get(&ring.id) {
+            Some(&vid) => derive_tpu_tile_layout(view_by_id[&vid], caps)?.vmem_bytes,
+            None => ring.bytes_per_stage,
+        };
+        tiled = tiled
+            .checked_add(stage_bytes.saturating_mul(u64::from(ring.stages)))
+            .ok_or_else(|| "tiled ring VMEM overflow".to_string())?;
+    }
+    // Account for ReduceAdd scratches and rank-2 `[B, S]` batch sublane scratches (`mlir.rs`).
     let (_, radd_vmem) = plan_tpu_reduce_add_scratches(prog, &view_by_id, caps)?;
-    let tiled_with_radd = tiled
-        .checked_add(radd_vmem)
-        .ok_or_else(|| "tiled VMEM + ReduceAdd overflow".to_string())?;
-    Ok(raw.max(tiled_with_radd))
+    let mut extra = radd_vmem;
+    let tiled_report = rime_schedule::tile_graph::validate_tiled_program(prog)
+        .map_err(|e| e.to_string())?;
+    for op in &schedule.ops {
+        if let ScheduleOp::AsyncCopy { src, dst, ring: None, .. } = op {
+            let sv = view_by_id[src];
+            let dv = view_by_id[dst];
+            if sv.space == MemorySpace::Gmem
+                && dv.space == MemorySpace::Vmem
+                && sv.rank() == 2
+                && sv.shape[0] == 1
+                && dv.rank() == 1
+            {
+                let gshape = tiled_report
+                    .global_shapes
+                    .get(src)
+                    .map_or(sv.shape.as_slice(), Vec::as_slice);
+                if gshape[0] > 1 {
+                    let sub_b = gshape[0].min(u64::from(caps.vreg_sublanes));
+                    let tv = TensorView::row_major(0, sv.dtype, vec![sub_b, dv.shape[0]], &["b", "s"], MemorySpace::Vmem, false);
+                    extra = extra
+                        .checked_add(derive_tpu_tile_layout(&tv, caps)?.vmem_bytes)
+                        .ok_or_else(|| "batch2d scratch VMEM overflow".to_string())?;
+                }
+            }
+        }
+    }
+    let total = tiled
+        .checked_add(extra)
+        .ok_or_else(|| "tiled VMEM + scratches overflow".to_string())?;
+    Ok(raw.max(total))
 }
 
 /// Derives hardware-legal `(tile_q, tile_kv)` for BHSD FlashAttention forward or backward on
@@ -422,14 +466,21 @@ pub fn plan_tpu_chunk_recurrence_tiles(
     backward: bool,
     target: TargetSm,
 ) -> Result<(u32, u32), String> {
+    if cfg.input_is_cumsum && cfg.chunk_size == 0 {
+        return Err(
+            "input_is_cumsum=true requires an explicit chunk_size matching the pre-cumulated decay chunks"
+                .into(),
+        );
+    }
     if cfg.chunk_size > 0 && cfg.ring_stages > 0 {
         return Ok((cfg.chunk_size, cfg.ring_stages));
     }
     let spec = rime_facts::catalog::target_for_sm(target).map_err(|e| e.to_string())?;
     let caps = TpuCapabilities::from_target_spec(target, &spec).map_err(str::to_owned)?;
-    // Derive preferred chunk ceiling directly from `rime-facts` MXU row height (half the systolic
-    // array so `[C, C]` intra-chunk matrices + `[C, D]` stages double-buffer cleanly inside VMEM).
-    let pref_max = (caps.mxu_rows / 2).max(caps.vreg_sublanes);
+    // Derive preferred chunk ceiling from `rime-facts` MXU row height and VREG lane width (`128`),
+    // ensuring 32-bit `f32`/`i32` minor-axis slices (`g`/`beta`/`starts`) meet 4096-bit HBM word
+    // alignment on `v5e`/`v5p` while double-buffering cleanly inside scoped VMEM on all SKUs.
+    let pref_max = caps.mxu_rows.max(caps.vreg_lanes).min(128);
     let min_chunk = (caps.vreg_sublanes * 2).min(pref_max);
     let cands: Vec<u32> = if cfg.chunk_size > 0 {
         vec![cfg.chunk_size]
@@ -444,23 +495,46 @@ pub fn plan_tpu_chunk_recurrence_tiles(
         all.sort_by_key(|&c| (!cfg.seq_len.is_multiple_of(u64::from(c)), std::cmp::Reverse(c)));
         all
     };
-    let stage_cands: Vec<u32> = if cfg.ring_stages > 0 {
-        vec![cfg.ring_stages]
-    } else {
-        vec![2, 1]
-    };
+    // When forward emits `H_chunks` tape (`emit_chunk_states=true`) or planning backward, price
+    // BOTH forward and backward against VMEM so training fwd+bwd ALWAYS agree on one shared `C`.
+    let share_tape_budget = backward || cfg.emit_chunk_states;
     let preferred_budget = caps.scoped_vmem_bytes / 2;
     let mut fallback = None;
     for &c in &cands {
+        let c64 = u64::from(c);
+        let stage_cands: Vec<u32> = if cfg.ring_stages > 0 {
+            vec![cfg.ring_stages]
+        } else if cfg.seq_len >= c64 * 2 && cfg.seq_len.is_multiple_of(c64) {
+            vec![2, 1]
+        } else {
+            vec![1]
+        };
         for &stages in &stage_cands {
             let cand = BatchedChunkRecurrenceConfig { chunk_size: c, ring_stages: stages, ..cfg };
-            let prog = if backward {
-                build_tiled_batched_chunk_recurrence_bwd("plan", cand, MemorySpace::Vmem, 1)
+            let fwd_vmem = if !backward || share_tape_budget {
+                let fwd_cfg = BatchedChunkRecurrenceConfig {
+                    emit_chunk_states: share_tape_budget,
+                    ..cand
+                };
+                let fp = build_tiled_batched_chunk_recurrence_fwd("plan", fwd_cfg, MemorySpace::Vmem, 1)
+                    .map_err(|e| e.to_string())?;
+                scheduled_tpu_vmem_bytes(&fp, caps)?
             } else {
-                build_tiled_batched_chunk_recurrence_fwd("plan", cand, MemorySpace::Vmem, 1)
-            }
-            .map_err(|e| e.to_string())?;
-            let vmem = scheduled_tpu_vmem_bytes(&prog, caps)?;
+                0
+            };
+            let bwd_vmem = if backward || share_tape_budget {
+                let bwd_cfg = BatchedChunkRecurrenceConfig {
+                    epilogue_norm: None,
+                    prologue_qknorm_rope: None,
+                    ..cand
+                };
+                let bp = build_tiled_batched_chunk_recurrence_bwd("plan", bwd_cfg, MemorySpace::Vmem, 1)
+                    .map_err(|e| e.to_string())?;
+                scheduled_tpu_vmem_bytes(&bp, caps)?
+            } else {
+                0
+            };
+            let vmem = fwd_vmem.max(bwd_vmem);
             if vmem <= preferred_budget {
                 return Ok((c, stages));
             }
@@ -479,8 +553,8 @@ pub fn plan_tpu_chunk_recurrence_tiles(
 
 /// Derives hardware-optimal `(tile_m, tile_n, tile_k)` for ragged grouped MoE `GMM`/`TGMM` on
 /// `target` from `rime-facts` `TpuCapabilities` (`mxu_rows`, `mxu_cols`, `vreg_lanes`,
-/// `scoped_vmem_bytes`), preferring MXU-full `(256, 256, 256)` on `v6e`/`tpu7x` and `(128, 128, 128)`
-/// on `v5e`/`v5p` while dividing `N` and `K` cleanly and fitting 2-stage VMEM double buffering.
+/// `scoped_vmem_bytes`), preferring MXU-full exact divisors first and falling back cleanly to
+/// power-of-two tiles with bounded tail DMA for ragged `M`/`N`/`K` (e.g. `M=257`).
 pub fn plan_tpu_ragged_grouped_gemm_tiles(
     cfg: &RaggedGroupedGemmConfig,
     target: TargetSm,
@@ -494,54 +568,37 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
     let mxu_c = caps.mxu_cols;
     let sub = caps.vreg_sublanes;
 
-    let pick_div = |dim: u64, req: u32, max_tile: u32| -> Vec<u32> {
+    let pick_tiles = |dim: u64, req: u32, max_tile: u32| -> Vec<u32> {
         if req > 0 {
             return vec![req];
         }
-        let mut out = Vec::new();
-        let mut t = max_tile.min(dim as u32).next_power_of_two();
-        if t > max_tile {
-            t = max_tile;
-        }
-        while t >= sub {
-            if dim.is_multiple_of(u64::from(t)) {
-                out.push(t);
-            }
-            t /= 2;
-        }
-        if out.is_empty() && dim <= u64::from(max_tile) && dim > 0 {
-            out.push(dim as u32);
-        }
-        out
+        let mut all = pow2_tile_candidates(dim, max_tile, sub, sub);
+        // Prefer exact divisors first (zero tail overhead), then largest power-of-two tile.
+        all.sort_by_key(|&t| (!dim.is_multiple_of(u64::from(t)), std::cmp::Reverse(t)));
+        all
     };
-    let m_cands = if cfg.tile_m > 0 {
-        vec![cfg.tile_m]
-    } else {
-        pow2_tile_candidates(cfg.total_tokens, mxu_r, sub, sub)
-    };
-    let n_cands = pick_div(cfg.n, cfg.tile_n, mxu_c);
-    let k_cands = pick_div(cfg.k, cfg.tile_k, mxu_r);
+    let m_cands = pick_tiles(cfg.total_tokens, cfg.tile_m, mxu_r);
+    let n_cands = pick_tiles(cfg.n, cfg.tile_n, mxu_c);
+    let k_cands = pick_tiles(cfg.k, cfg.tile_k, mxu_r);
     let preferred_budget = caps.scoped_vmem_bytes / 2;
     let mut fallback = None;
     for &tm in &m_cands {
         for &tn in &n_cands {
             for &tk in &k_cands {
-                let (tm64, tn64, tk64) = (u64::from(tm), u64::from(tn), u64::from(tk));
-                let (l_sh, r_sh, a_sh) = if cfg.is_tgmm {
-                    let ash = if cfg.transpose_b { [tn64, tk64] } else { [tk64, tn64] };
-                    ([tm64, tk64], [tm64, tn64], ash)
-                } else {
-                    let rsh = if cfg.transpose_b { [tn64, tk64] } else { [tk64, tn64] };
-                    ([tm64, tk64], rsh, [tm64, tn64])
+                let cand = RaggedGroupedGemmConfig {
+                    tile_m: tm,
+                    tile_n: tn,
+                    tile_k: tk,
+                    ..cfg.clone()
                 };
-                let tile_vmem = |sh: &[u64], dt: ScalarDType| -> Result<u64, String> {
-                    let tv = TensorView::row_major(0, dt, sh.to_vec(), &["r", "c"], MemorySpace::Vmem, false);
-                    Ok(derive_tpu_tile_layout(&tv, caps)?.vmem_bytes)
-                };
-                let vmem = tile_vmem(&l_sh, cfg.io_dtype)? * 2
-                    + tile_vmem(&r_sh, cfg.io_dtype)? * 2
-                    + tile_vmem(&a_sh, ScalarDType::F32)?
-                    + tile_vmem(&a_sh, cfg.out_dtype)?;
+                let prog = rime_schedule::batched_graph::build_tiled_ragged_grouped_gemm_program(
+                    "plan", cand, 1,
+                )
+                .map_err(|e| e.to_string())?;
+                let view_by_id: BTreeMap<BufferId, &TensorView> =
+                    prog.schedule.views.iter().map(|v| (v.id, v)).collect();
+                let (_, vmem) = crate::moe_emit::plan_ragged_gemm_scratches(&prog, &view_by_id, caps)
+                    .map_err(|e| e.to_string())?;
                 if vmem <= preferred_budget {
                     return Ok((tm, tn, tk));
                 }
@@ -559,12 +616,11 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
     })
 }
 
-/// Emits a Mosaic TPU `i32` coordinate ramp `0..shape[dim]` with ZERO `vector.step` (which
-/// `libtpu`'s `infer-vector-layout` rejects):
-/// - Rank >= 2: hardware-native `tpu.iota {dimension = dim : i32} : vector<...xi32>` already
-///   broadcast across all other axes (avoiding 1D `i1` reshapes/broadcasts too).
-/// - Rank == 1: inline `arith.constant dense<[0, 1, ..., len-1]> : vector<{len}xi32>` so 1D
-///   ramps lower cleanly without requiring 2D `tpu.iota` rank.
+/// Emits a Mosaic TPU `i32` coordinate ramp `0..shape[dim]` with ZERO `vector.step` (rejected by
+/// `libtpu`'s `infer-vector-layout`) and ZERO large 1D non-splat constants (rejected by `libtpu`):
+/// - Rank >= 2: hardware-native `tpu.iota <{dimensions = array<i32: dim>}> : vector<...xi32>`.
+/// - Rank == 1: 2D `tpu.iota <{dimensions = array<i32: 1>}> : vector<1x{len}xi32>` followed by
+///   `vector.shape_cast` to `vector<{len}xi32>` (exact Pallas `_1d_iota_helper` lowering).
 pub(crate) fn emit_tpu_iota_i32(
     out: &mut String,
     indent: &str,
@@ -580,8 +636,10 @@ pub(crate) fn emit_tpu_iota_i32(
         let _ = writeln!(out, "{indent}{r} = tpu.iota <{{dimensions = array<i32: {dim}>}}> : {i32_vty}");
     } else {
         let len = shape[0];
-        let elems = (0..len).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
-        let _ = writeln!(out, "{indent}{r} = arith.constant dense<[{elems}]> : {i32_vty}");
+        let v2_ty = format!("vector<1x{len}xi32>");
+        let io2 = next_ssa(&format!("{prefix}_2d"));
+        let _ = writeln!(out, "{indent}{io2} = tpu.iota <{{dimensions = array<i32: 1>}}> : {v2_ty}");
+        let _ = writeln!(out, "{indent}{r} = vector.shape_cast {io2} : {v2_ty} to {i32_vty}");
     }
     r
 }

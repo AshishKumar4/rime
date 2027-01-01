@@ -1091,6 +1091,7 @@ fn parse_op_attachments(
                 TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
                     g_view: opt_or(d, "g_view", None)?,
                     starts_view: opt_or(d, "starts_view", None)?,
+                    seq_bounds_from: None,
                     scale_bits: scale.to_bits(),
                     mode,
                     base2: opt_or(d, "base2", false)?,
@@ -1435,7 +1436,14 @@ fn build_tpu_batched_chunk_cfg(
         Some(other) => return Err(val_err(format!("unknown epilogue_norm {other:?}"))),
     };
     let pr_cfg = match prologue_norm {
-        None | Some("") | Some("none") => None,
+        None | Some("") | Some("none") => {
+            if prologue_has_rope {
+                return Err(val_err(
+                    "prologue_has_rope=True requires prologue_norm ('l2' or 'rms')",
+                ));
+            }
+            None
+        }
         Some("l2") => Some(QkNormRopeConfig {
             eps_bits: prologue_eps.to_bits(),
             l2_norm: true,
