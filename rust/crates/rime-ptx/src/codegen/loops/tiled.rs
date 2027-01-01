@@ -1452,6 +1452,8 @@ impl TiledScheduleLowerer for LoopsTiledLowerer {
                 smem_bytes: generated.smem_bytes,
                 peak_tmem_columns: generated.tmem_columns,
                 report,
+                product_exec_kinds: std::collections::BTreeMap::new(),
+                hw_async_copy_ops: std::collections::BTreeSet::new(),
             });
         }
         lower_tiled_schedule(program, *target)
