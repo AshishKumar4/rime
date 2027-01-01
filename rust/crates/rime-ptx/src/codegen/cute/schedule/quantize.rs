@@ -160,10 +160,10 @@ fn plan_decoded_2d_128(
     dec: Decoded2d128,
     facts: NvidiaTargetFacts,
 ) -> Result<(PlannedRowKernel, u32), RowSpecError> {
-    let mut arena = SmemStorage::new();
-    let _tile_off = arena.alloc(BLOCK_QUANT_2D_128_TILE_BYTES, 128);
-    let warp_off = arena.alloc(32, 16);
-    let smem_bytes = arena.total_bytes();
+    let mut arena = SmemStorage::new(16).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    let _tile_off = arena.tile(128, 129, 4).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    let warp_off = arena.tile(1, 8, 4).map_err(|_| RowSpecError::SmemBudgetInsufficient)?;
+    let smem_bytes = arena.bytes();
     if smem_bytes > facts.max_smem_bytes {
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
@@ -545,17 +545,18 @@ pub(crate) fn emit_tiled_block_quant_2d_128(
     let spec = rime_facts::catalog::target_for_sm(facts.target_sm)
         .map_err(|_| RowSpecError::InvalidBlockQuantConfig)?;
     let caps = TargetCapabilities::from_target_spec(&spec);
-    let mut owned = prog.clone();
+    let mut owned = std::borrow::Cow::Borrowed(prog);
     let (_, access_plan) = TiledProgram::prepare_access(
         &mut owned,
         caps,
         |_| RowSpecError::InvalidBlockQuantConfig,
         |_| RowSpecError::InvalidBlockQuantConfig,
     )?;
-    validate_tiled_program_with_access_plan(&owned, Some(&access_plan))
+    let active = owned.as_ref();
+    validate_tiled_program_with_access_plan(active, Some(&access_plan))
         .map_err(|_| RowSpecError::InvalidBlockQuantConfig)?;
-    let dec = decode_2d_128(&owned, facts)?;
-    emit_decoded_2d_128(owned.schedule.name.clone(), dec, facts)
+    let dec = decode_2d_128(active, facts)?;
+    emit_decoded_2d_128(active.schedule.name.clone(), dec, facts)
 }
 
 /// Lowers an already-verified `TileOpAttachment::BlockQuant2d128` inside `NvidiaPtxLowerer`.
