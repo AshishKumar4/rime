@@ -1202,7 +1202,10 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     let a_bytes = cfg.dtype.byte_size_of(64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
     let c_bytes = ScalarDType::F32.byte_size_of(64 * tn64);
-    let scope = if cfg.cluster_x == 2 { Scope::Cluster } else { Scope::Cta };
+    // TMA rings always use CTA-local barrier specs: `cute/schedule.rs` automatically promotes
+    // cluster multicast wait scopes, leader `mbar.init` arrival counts, and `mapa` peer arrivals
+    // whenever any `AsyncCopy` on the ring carries a non-zero `multicast_mask`.
+    let scope = Scope::Cta;
 
     let mut a_smem0 = TensorView::row_major(3, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Smem, false);
     a_smem0.swizzle = SwizzleMode::B128;
