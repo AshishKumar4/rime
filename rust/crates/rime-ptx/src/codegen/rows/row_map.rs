@@ -714,7 +714,7 @@ mod tests {
             );
             let got_dg = read_bf16s(&res.buffers[3]);
             let got_rs = read_f32s(&res.buffers[4]);
-            for r in 0..rs_rows {
+            for (r, &got_r) in got_rs.iter().enumerate().take(rs_rows) {
                 let mut sum = 0.0f64;
                 for c in 0..rs_cols {
                     let idx = r * rs_cols + c;
@@ -726,7 +726,7 @@ mod tests {
                     assert_eq!(got_dg[idx], want_dg, "cols={rs_cols} r={r} c={c}");
                     sum += f64::from(gu * d_q);
                 }
-                assert!((f64::from(got_rs[r]) - sum).abs() < 1e-2, "cols={rs_cols} r={r}: got={} want={sum}", got_rs[r]);
+                assert!((f64::from(got_r) - sum).abs() < 1e-2, "cols={rs_cols} r={r}: got={got_r} want={sum}");
             }
         }
     }
