@@ -1523,21 +1523,7 @@ fn while_condition_is_const_false(
     if cond.args.len() != operands.len() || cond.results.len() != 1 {
         return Ok(false);
     }
-    let has_effect = cond.nodes.iter().any(|n| {
-        matches!(
-            n.op,
-            Op::Exchange(_)
-                | Op::Send { .. }
-                | Op::Recv { .. }
-                | Op::CustomCall(_)
-                | Op::While { .. }
-                | Op::Case { .. }
-                | Op::Call { .. }
-                | Op::Manual { .. }
-                | Op::Unknown(_)
-        )
-    });
-    if has_effect {
+    if cond.nodes.iter().any(|n| n.op.has_side_effect_or_control()) {
         return Ok(false);
     }
     let mut local_known: HashMap<Value, Literal> = HashMap::new();
