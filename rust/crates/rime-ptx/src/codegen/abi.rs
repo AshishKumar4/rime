@@ -684,8 +684,14 @@ impl FormalKernelAbi {
         if self.param_roles.len() != self.scalar_rules.len() {
             return Err("FormalKernelAbi param_roles/scalar_rules length mismatch".into());
         }
+        let max_params = if self.tma_expectations.is_empty() {
+            MAX_KERNEL_PARAMS
+        } else {
+            // `TmaParamExpectation::param_index` is encoded as `u8`.
+            u8::MAX as usize
+        };
         if self.param_roles.is_empty()
-            || self.param_roles.len() > MAX_KERNEL_PARAMS
+            || self.param_roles.len() > max_params
             || self.tma_expectations.len() > u8::MAX as usize
             || self.arg_specs.len() > u8::MAX as usize
             || self.ret_specs.len() > u8::MAX as usize
