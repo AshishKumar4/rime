@@ -2329,7 +2329,7 @@ fn propose_matmul_candidates(
             region_set.insert(tid);
         }
         let Some((keep, replaced_set, replaced_nodes)) = resolve_hooked_region_nodes(
-            graph, index, dot_id, ce, &region_set, &operands, [ca, cb],
+            graph, index, claimed, dot_id, ce, &region_set, &operands, [ca, cb],
         ) else {
             continue;
         };
@@ -2868,9 +2868,11 @@ const fn is_fusible_hook_op(op: &Op) -> bool {
 
 /// Computes the transitive keep closure of `region_set` and returns `(keep, replaced_set,
 /// topo_sorted_replaced_nodes)` when neither `anchor` nor any epilogue node is forced live.
+#[allow(clippy::too_many_arguments)]
 fn resolve_hooked_region_nodes(
     graph: &Graph,
     index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
     anchor: NodeId,
     ce: Option<&EpilogueCapture>,
     region_set: &HashSet<NodeId>,
@@ -2910,13 +2912,30 @@ fn resolve_hooked_region_nodes(
     if keep.contains(&anchor) || ce.is_some_and(|e| e.nodes.iter().any(|n| keep.contains(n))) {
         return None;
     }
-    let replaced_set: HashSet<NodeId> = region_set
+    let mut replaced_set: HashSet<NodeId> = region_set
         .iter()
         .copied()
         .filter(|nid| !keep.contains(nid))
         .collect();
+    let final_operands: HashSet<ValueId> = operands.iter().filter_map(|s| s.value).collect();
+    crate::hook_build::absorb_private_peeled_helpers(
+        graph,
+        index,
+        claimed,
+        &keep,
+        &final_operands,
+        &mut replaced_set,
+    );
     let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    if !crate::hook_build::is_region_cycle_free(
+        graph,
+        index,
+        &replaced_nodes,
+        final_operands.iter().copied(),
+    ) {
+        return None;
+    }
     Some((keep, replaced_set, replaced_nodes))
 }
 
