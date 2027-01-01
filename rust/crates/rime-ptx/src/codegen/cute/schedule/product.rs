@@ -45,11 +45,16 @@ const fn widest_swizzle(bytes: u32) -> (SwizzleMode, u32) {
 
 pub(super) fn contiguous_panels(view: &TensorView, mapping: Option<&super::ViewTileMap>) -> bool {
     let Some(axis) = view.shape.len().checked_sub(1) else { return false };
+    let eb = view.dtype.byte_size_of(1);
+    if eb == 0 || !16u64.is_multiple_of(eb) {
+        return false;
+    }
+    let panel_elems = 16 / eb;
     view.major_to_minor.iter().copied().eq(0..view.shape.len() as u32)
-        && view.shape[axis].is_multiple_of(8)
+        && view.shape[axis].is_multiple_of(panel_elems)
         && mapping.is_none_or(|tm| {
-            tm.global_shape[axis].is_multiple_of(8)
-                && tm.mappings.iter().all(|m| m.axis != axis || m.step.is_multiple_of(8))
+            tm.global_shape[axis].is_multiple_of(panel_elems)
+                && tm.mappings.iter().all(|m| m.axis != axis || m.step.is_multiple_of(panel_elems))
         })
 }
 
@@ -153,7 +158,7 @@ impl Matrix {
         }
         body.push(format!("add.u32 {reg}, {reg}, {base_reg};"));
         if self.atom32b {
-            emit_swizzle(body, reg, "%r_tmp", rime_cute::Swizzle::B128_ATOM32B);
+            emit_swizzle(body, reg, "%r_mpanel", rime_cute::Swizzle::B128_ATOM32B);
             return;
         }
         let xor_mask = self.swizzle.tma_xor_mask();

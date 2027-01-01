@@ -2255,19 +2255,6 @@ impl<'a> Staging<'a> {
         }
     }
 
-    /// Moves the address of each operand on to batch `batch`, `rows` being how many it has in each.
-    pub(crate) fn emit_batch(&self, body: &mut Vec<String>, operands: &[(&str, &str)]) {
-        if self.is_empty() {
-            return;
-        }
-        for (i, &(batch, rows)) in operands.iter().enumerate() {
-            body.push(format!("mul.wide.u32 %rd_sg_off, {rows}, %r_sg_kstride;"));
-            body.push(format!("cvt.u64.u32 %rd_sg_at, {batch};"));
-            body.push("mul.lo.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
-            body.push(format!("add.u64 %rd_sg_base{i}, %rd_sg_base{i}, %rd_sg_off;"));
-        }
-    }
-
     /// Arrivals that complete the barrier of a stage: one for all of its TMA loads, if any, and one for each thread
     /// that puts rows in their place.
     pub(crate) fn loaded_arrivals(&self, tma: bool) -> u32 {

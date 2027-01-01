@@ -660,6 +660,8 @@ pub fn build_tiled_chained_gemm_program(
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: x_gmem, dst: x_smem, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
     let mut op_attachments = BTreeMap::new();
+    // Issue all weight copies alongside `X` before any `Product` so all `P + 1` async loads
+    // overlap in flight with zero cross-weight `NeededWaits` serialization.
     for p in 0..p_cnt {
         let narrower = cfg.n_dims[p] < max_n;
         let w_copy_idx = ops.len();
@@ -667,6 +669,8 @@ pub fn build_tiled_chained_gemm_program(
         if narrower {
             op_attachments.insert(w_copy_idx, TileOpAttachment::PredicatedOob);
         }
+    }
+    for p in 0..p_cnt {
         let prod_idx = ops.len();
         ops.push(ScheduleOp::Product {
             lhs: x_smem,
@@ -1483,19 +1487,11 @@ pub fn build_tiled_batched_gemm_pipelined_program(
     ];
 
     let mut next_id = 5u32;
-    let acc_view_opt = if cfg.use_tmem {
-        let id = next_id;
-        next_id += 1;
-        views.push(TensorView::row_major(id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Tmem, false));
-        Some(id)
-    } else if cfg.epilogue_hook.is_some() {
-        let id = next_id;
-        next_id += 1;
-        views.push(TensorView::row_major(id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false));
-        Some(id)
-    } else {
-        None
-    };
+    let acc_space = if cfg.use_tmem { MemorySpace::Tmem } else { MemorySpace::Smem };
+    let acc_id = next_id;
+    next_id += 1;
+    views.push(TensorView::row_major(acc_id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], acc_space, false));
+    let acc_view_opt = Some(acc_id);
 
     let mut side_ids = Vec::with_capacity(cfg.hook_sides.len());
     for (sdt, sshape, aliased) in &cfg.hook_sides {
