@@ -5040,7 +5040,7 @@ fn lower_tiled_schedule_impl(
                             .any(|l| l.3 == Some(AsyncLoopKind::TcgenConsumer));
                     if !in_single_lane_mma {
                         if span.threads == 32 {
-                            emit_warp_sync(&mut body);
+                            emit_warp_sync(&mut body, 0xffff_ffff);
                         } else if span.threads > 32 {
                             emit_role_sync(&mut body, role_ctx)?;
                         }
