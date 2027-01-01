@@ -612,7 +612,7 @@ impl Products {
         }
 
         let mut op_loop_info: Vec<Option<(usize, usize)>> = vec![None; schedule.ops.len()];
-        let mut loop_product_count: BTreeMap<usize, usize> = BTreeMap::new();
+        let mut loop_product_count: BTreeMap<(usize, u32), usize> = BTreeMap::new();
         let mut loop_end_of: BTreeMap<usize, usize> = BTreeMap::new();
         {
             let mut lstack: Vec<(usize, usize)> = Vec::new();
@@ -630,9 +630,9 @@ impl Products {
                     _ => {
                         if let Some(&top) = lstack.last() {
                             op_loop_info[i] = Some(top);
-                            if matches!(op, ScheduleOp::Product { .. }) {
+                            if let ScheduleOp::Product { role, .. } = *op {
                                 for &(_, ls) in &lstack {
-                                    *loop_product_count.entry(ls).or_insert(0) += 1;
+                                    *loop_product_count.entry((ls, role)).or_insert(0) += 1;
                                 }
                             }
                         }
@@ -761,7 +761,9 @@ impl Products {
                         || sub_wg.is_some()
                         || n_split_across_groups
                         || !acc_after_first
-                        || op_loop_info[idx].is_some_and(|(_, ls)| loop_product_count.get(&ls).copied().unwrap_or(0) > 1));
+                        || op_loop_info[idx].is_some_and(|(_, ls)| {
+                            loop_product_count.get(&(ls, role)).copied().unwrap_or(0) > 1
+                        }));
                 if use_per_view_reg_bank {
                     acc_reg_id = Some(acc);
                     let entry = result.reg_f32_banks.entry(acc).or_insert(0);
@@ -970,7 +972,11 @@ impl Products {
                         let prior_acc_writer = (ls + 1..c.idx).any(|j| {
                             matches!(schedule.ops[j], ScheduleOp::Product { acc: pa, .. } if pa == acc)
                         });
-                        let exclusive = loop_product_count.get(&ls).copied().unwrap_or(0) == 1
+                        let exclusive = loop_product_count
+                            .get(&(ls, schedule.ops[c.idx].role()))
+                            .copied()
+                            .unwrap_or(0)
+                            == 1
                             || c.acc_reg_id.is_some();
                         let acc_untouched_in_loop = |ls: usize| {
                             let le = loop_end_of.get(&ls).copied().unwrap_or(schedule.ops.len());
@@ -1032,11 +1038,13 @@ impl Products {
             if reg_dst && !wgmma_in_place_accum && acc_reg_bank.is_none() {
                 continue;
             }
-            if reg_dst && acc_reg_bank.is_none() {
+            if reg_dst {
                 for (copy_idx, op) in schedule.ops.iter().enumerate() {
                     if let ScheduleOp::AsyncCopy { src, dst, ring: None, role: c_role, .. } = *op
                         && src == prod_acc
                         && c_role == prod_role
+                        && (c.sub_wg.is_none()
+                            || attachments.get(&copy_idx).and_then(TileOpAttachment::sub_wg) == c.sub_wg)
                     {
                         result.reg_drain_copies.insert(copy_idx, (c.idx, dst));
                     }
@@ -2302,15 +2310,16 @@ impl Product {
             Ok(None)
         } else {
             let n = self.atom.n;
-            let bank = format!("%f_wg{n}_");
+            let bank = self.acc_reg_bank.clone().unwrap_or_else(|| format!("%f_wg{n}_"));
             emit_role_local_tid(body, ctx.span, "%r_i");
             body.push("shr.u32 %r_wg, %r_i, 7;".into());
             emit_wgmma_lane_coords(body);
-            let groups = ctx.span.threads / self.atom.threads();
+            let groups = if self.sub_wg.is_some() { 1 } else { ctx.span.threads / self.atom.threads() };
             for tile in 0..self.m / self.atom.m {
                 let row = tile * self.atom.m;
-                if groups != 1 {
-                    body.push(format!("setp.ne.u32 %p_done, %r_wg, {};", tile % groups));
+                let guard_wg = self.sub_wg.map(u32::from).or_else(|| (groups != 1).then_some(tile % groups));
+                if let Some(wg) = guard_wg {
+                    body.push(format!("setp.ne.u32 %p_done, %r_wg, {wg};"));
                     body.push(format!("@%p_done bra L_WGF_DONE_{op_idx}_{tile};"));
                 }
                 if let Some(row_pairs_fn) = store_wgmma_row_pairs {
@@ -2335,7 +2344,7 @@ impl Product {
                         store(body, &format!("{bank}{reg}"), None)?;
                     }
                 }
-                if groups != 1 {
+                if guard_wg.is_some() {
                     body.push(format!("L_WGF_DONE_{op_idx}_{tile}:"));
                 }
             }
