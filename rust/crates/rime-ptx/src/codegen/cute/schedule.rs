@@ -11783,7 +11783,7 @@ mod tests {
                 physical_layout: None,
             };
             let low_gap = NvidiaPtxLowerer.lower_tiled(&prog_gap, &TargetSm::Sm103a).expect("two-WG gapped TS-A lowers");
-            let ptx_gap = low_gap.kernel.emit_text().expect("emit gapped TS-A PTX");
+            let ptx_gap = &low_gap.ptx_text;
             for want_off in [0u32, 8, 16, 24, 64, 72, 80, 88] {
                 assert!(
                     ptx_gap.contains(&format!("add.u32 %r_tca, %r_tmem, {want_off};")),
