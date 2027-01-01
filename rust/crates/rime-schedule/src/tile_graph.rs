@@ -2287,23 +2287,28 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
                 let e = gsv.shape[0];
+                let o_shape = prog
+                    .tile_maps
+                    .iter()
+                    .find(|tm| tm.view_id == output)
+                    .map_or(ov.shape.as_slice(), |tm| tm.global_shape.as_slice());
                 if *is_tgmm {
                     let ok = av.shape.len() == 2
                         && bv.shape.len() == 2
                         && av.shape[0] == bv.shape[0]
-                        && ov.shape.len() == 3
-                        && ov.shape[0] == e
+                        && o_shape.len() == 3
+                        && o_shape[0] == e
                         && if *transpose_b {
-                            ov.shape[1] == bv.shape[1] && ov.shape[2] == av.shape[1]
+                            o_shape[1] == bv.shape[1] && o_shape[2] == av.shape[1]
                         } else {
-                            ov.shape[1] == av.shape[1] && ov.shape[2] == bv.shape[1]
+                            o_shape[1] == av.shape[1] && o_shape[2] == bv.shape[1]
                         };
                     if !ok {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
                             detail: format!(
-                                "RaggedGroupedGemm TGMM shape mismatch A={:?} dY={:?} E={e} dB={:?} transpose_b={transpose_b}",
-                                av.shape, bv.shape, ov.shape
+                                "RaggedGroupedGemm TGMM shape mismatch A={:?} dY={:?} E={e} dB={o_shape:?} transpose_b={transpose_b}",
+                                av.shape, bv.shape
                             ),
                         });
                     }
@@ -2313,13 +2318,13 @@ pub fn validate_tiled_program_with_access_plan(
                         && bv.shape.len() == 3
                         && bv.shape[0] == e
                         && bv.shape[k_dim] == av.shape[1]
-                        && ov.shape == [av.shape[0], bv.shape[n_dim]];
+                        && o_shape == [av.shape[0], bv.shape[n_dim]];
                     if !ok {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
                             detail: format!(
-                                "RaggedGroupedGemm GMM shape mismatch A={:?} B={:?} E={e} C={:?} transpose_b={transpose_b}",
-                                av.shape, bv.shape, ov.shape
+                                "RaggedGroupedGemm GMM shape mismatch A={:?} B={:?} E={e} C={o_shape:?} transpose_b={transpose_b}",
+                                av.shape, bv.shape
                             ),
                         });
                     }

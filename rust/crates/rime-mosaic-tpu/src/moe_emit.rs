@@ -261,6 +261,7 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
     next_ssa: &mut dyn FnMut(&str) -> String,
     inputs: &[BufferId],
     output: BufferId,
+    o_global_shape: &[u64],
     view_by_id: &BTreeMap<BufferId, &TensorView>,
     view_ssa: &BTreeMap<BufferId, (String, String)>,
     scratch: &RaggedGemmScratch,
@@ -494,7 +495,7 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
 
     // GMM: grid = [N_tiles, 1, 1], parallel across output N tiles!
     let k_total = av.shape[1];
-    let n_total = ov.shape[1];
+    let n_total = o_global_shape[1];
     if !k_total.is_multiple_of(tk) || !n_total.is_multiple_of(tn) {
         return Err(TpuLowerError::Lower(format!(
             "RaggedGroupedGemm GMM requires K={k_total} divisible by tile_k={tk} and N={n_total} divisible by tile_n={tn}"

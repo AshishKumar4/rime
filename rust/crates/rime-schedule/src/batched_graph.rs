@@ -1442,26 +1442,60 @@ pub fn build_tiled_ragged_grouped_gemm_program(
         let names = vec!["d"; sh.len()];
         inputs.push(views.add(*dt, sh.clone(), &names, MemorySpace::Gmem, false));
     }
-    let out_g = if cfg.is_tgmm {
-        let (sh, nm) = if cfg.transpose_b {
-            (vec![e64, cfg.n, cfg.k], ["e", "n", "k"])
-        } else {
-            (vec![e64, cfg.k, cfg.n], ["e", "k", "n"])
-        };
-        views.add(cfg.out_dtype, sh, &nm, MemorySpace::Gmem, true)
-    } else {
-        views.add(cfg.out_dtype, vec![cfg.total_tokens, cfg.n], &["m", "n"], MemorySpace::Gmem, true)
-    };
+    let (tm64, tn64, tk64) = (u64::from(cfg.tile_m), u64::from(cfg.tile_n), u64::from(cfg.tile_k));
+    let _ = tm64;
     let grid = if cfg.is_tgmm {
-        let gk = u32::try_from(cfg.k.div_ceil(u64::from(cfg.tile_k)))
+        let gk = u32::try_from(cfg.k.div_ceil(tk64))
             .map_err(|_| invalid("K grid overflows u32".into()))?;
-        let gn = u32::try_from(cfg.n.div_ceil(u64::from(cfg.tile_n)))
+        let gn = u32::try_from(cfg.n.div_ceil(tn64))
             .map_err(|_| invalid("N grid overflows u32".into()))?;
         [cfg.num_experts, gk, gn]
     } else {
-        let gn = u32::try_from(cfg.n.div_ceil(u64::from(cfg.tile_n)))
+        let gn = u32::try_from(cfg.n.div_ceil(tn64))
             .map_err(|_| invalid("N grid overflows u32".into()))?;
         [gn, 1, 1]
+    };
+    let mut tile_maps = Vec::with_capacity(1);
+    let out_g = if cfg.is_tgmm {
+        let (tile_sh, global_sh, nm) = if cfg.transpose_b {
+            (vec![1, tn64, tk64], vec![e64, cfg.n, cfg.k], ["e", "n", "k"])
+        } else {
+            (vec![1, tk64, tn64], vec![e64, cfg.k, cfg.n], ["e", "k", "n"])
+        };
+        let id = views.add(cfg.out_dtype, tile_sh, &nm, MemorySpace::Gmem, true);
+        let mut mappings = Vec::new();
+        if grid[0] > 1 {
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 1 });
+        }
+        if cfg.transpose_b {
+            if grid[2] > 1 {
+                mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Z), step: tn64 });
+            }
+            if grid[1] > 1 {
+                mappings.push(TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tk64 });
+            }
+        } else {
+            if grid[1] > 1 {
+                mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tk64 });
+            }
+            if grid[2] > 1 {
+                mappings.push(TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Z), step: tn64 });
+            }
+        }
+        tile_maps.push(ViewTileMap { view_id: id, global_shape: global_sh, mappings });
+        id
+    } else {
+        let id = views.add(cfg.out_dtype, vec![cfg.total_tokens, tn64], &["m", "n"], MemorySpace::Gmem, true);
+        let mut mappings = Vec::new();
+        if grid[0] > 1 {
+            mappings.push(TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tn64 });
+        }
+        tile_maps.push(ViewTileMap {
+            view_id: id,
+            global_shape: vec![cfg.total_tokens, cfg.n],
+            mappings,
+        });
+        id
     };
     let ops = vec![ScheduleOp::elementwise(inputs, out_g, 0)];
     let mut atts = BTreeMap::new();
@@ -1485,7 +1519,7 @@ pub fn build_tiled_ragged_grouped_gemm_program(
         views.0,
         ops,
         GridRemap::Identity,
-        Vec::new(),
+        tile_maps,
         atts,
     )
 }
