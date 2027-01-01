@@ -1583,6 +1583,7 @@ impl Stage4RowsPlan {
                         RowMapOut::Row(_) => (0u8, 1u16),
                         RowMapOut::Parted { parts, .. } => (1u8, parts),
                         RowMapOut::RowSums { count, .. } => (2u8, count),
+                        RowMapOut::RowSumScalar(_) => (3u8, 1u16),
                     };
                     out.push(otag);
                     write_wire(&mut out, &cnt)?;

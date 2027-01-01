@@ -638,6 +638,53 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
     cases tv.dtype <;> simp only [ir.ScalarDType.bits, lift, bind_ok] <;>
       (cases U64.checked_mul elems _ <;> dsimp only <;> first | simp only [WP.spec_ok] | step as ⟨_, _⟩)
 
+@[step] private theorem is_ring_only_smem_view_spec (schedule : ir.KernelSchedule) (view_id : Std.U32) :
+    ir.KernelSchedule.is_ring_only_smem_view schedule view_id ⦃ _ => True ⦄ := by
+  unfold ir.KernelSchedule.is_ring_only_smem_view ir.KernelSchedule.is_ring_only_smem_view_loop
+  apply loop.spec_decr_nat
+    (fun (st : Bool × Std.Usize) => schedule.ops.length - st.2.val)
+    (fun st => st.2.val ≤ schedule.ops.length)
+  · rintro ⟨rw, oi⟩ hole
+    unfold ir.KernelSchedule.is_ring_only_smem_view_loop.body
+    dsimp only at hole ⊢
+    split
+    · rename_i hlt
+      have holt : oi.val < schedule.ops.length := by
+        simp only [alloc.vec.Vec.len, alloc.vec.Vec.length] at hlt ⊢; scalar_tac
+      step as ⟨so, _⟩
+      have hcont (b : Bool) :
+          (do let oi1 ← oi + 1#usize; ok (ControlFlow.cont (b, oi1))) ⦃ (res : ControlFlow (Bool × Std.Usize) Bool) =>
+            match res with
+            | .done _ => True
+            | .cont st' => st'.2.val ≤ schedule.ops.length ∧
+                schedule.ops.length - st'.2.val < schedule.ops.length - oi.val ⦄ := by
+        step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | (simp only [WP.spec_ok]; exact ⟨by omega, by omega⟩)
+      cases so with
+      | AsyncCopy _ dst ring _ _ _ _ =>
+        by_cases hd : dst = view_id
+        · simp only [hd, ↓reduceIte]
+          cases ring with
+          | none => simp [Option.isSome_none, WP.spec_ok]
+          | some _ =>
+            simp only [Option.isSome_some, ↓reduceIte]
+            exact hcont true
+        · simp only [hd, ↓reduceIte]
+          exact hcont rw
+      | ScanStep state _ output _ =>
+        by_cases h1 : state = view_id
+        · simp only [h1, ↓reduceIte, WP.spec_ok]
+        · simp only [h1, ↓reduceIte]
+          by_cases h2 : output = view_id
+          · simp only [h2, ↓reduceIte, WP.spec_ok]
+          · simp only [h2, ↓reduceIte]
+            exact hcont rw
+      | _ =>
+        first
+        | exact hcont rw
+        | (split <;> first | simp only [WP.spec_ok] | exact hcont rw)
+    · simp [WP.spec_ok]
+  · exact Nat.zero_le _
+
 @[step] private theorem checked_total_smem_bytes_spec (schedule : ir.KernelSchedule) :
     ir.KernelSchedule.checked_total_smem_bytes schedule ⦃ _ => True ⦄ := by
   unfold ir.KernelSchedule.checked_total_smem_bytes ir.KernelSchedule.checked_total_smem_bytes_loop0
@@ -687,8 +734,13 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
         | false => simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩
         | true =>
           simp only [↓reduceIte]
-          step as ⟨ob⟩
-          cases ob <;> (dsimp only; simp only [bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩)
+          step as ⟨is_ring_only⟩
+          cases is_ring_only with
+          | true => simp only [↓reduceIte, bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            step as ⟨ob⟩
+            cases ob <;> (dsimp only; simp only [bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩)
       · simp [WP.spec_ok]
   · exact Nat.zero_le _
 

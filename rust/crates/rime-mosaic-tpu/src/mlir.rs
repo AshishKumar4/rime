@@ -615,6 +615,21 @@ pub(crate) fn emit_tpu_axis_offset(
                 let _ = writeln!(out, "{indent}{q} = arith.divui {}, {c_div} : i32", grid_coords[ga.index()]);
                 q
             }
+            TileIndexSource::GridMod { axis: ga, modulus } => {
+                let m_i32 = i32::try_from(modulus).map_err(|_| {
+                    TpuLowerError::Lower(format!("view {view_id} GridMod modulus {modulus} exceeds i32"))
+                })?;
+                let c_mod = next_ssa("gmod_c");
+                let r = next_ssa("gmod");
+                let _ = writeln!(out, "{indent}{c_mod} = arith.constant {m_i32} : i32");
+                let _ = writeln!(out, "{indent}{r} = arith.remui {}, {c_mod} : i32", grid_coords[ga.index()]);
+                r
+            }
+            TileIndexSource::Const => {
+                let c_one = next_ssa("const_idx");
+                let _ = writeln!(out, "{indent}{c_one} = arith.constant 1 : i32");
+                c_one
+            }
             TileIndexSource::Loop(depth) => {
                 let (iv, _) = loop_ivs.get(depth as usize).ok_or_else(|| {
                     TpuLowerError::Lower(format!(
@@ -719,7 +734,7 @@ fn emit_tpu_hbm_slice(
 }
 
 /// Initializes ONLY inactive staging lanes (`coord[a] >= live_shape[a]`) to zero in-place after
-/// a bounded tail DMA into `vmem_ssa`, preserving all DMA-loaded active lanes untouched (P0 21550).
+/// a bounded tail DMA into `vmem_ssa`, preserving all DMA-loaded active lanes untouched.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_zero_inactive_lanes(
     out: &mut String,
@@ -821,7 +836,7 @@ fn squeezed_vmem_dims(hbm_tile_shape: &[u64], vmem_shape: &[u64], hbm_slice_dims
     out
 }
 
-/// Recursive `scf.if` tail-tree dispatcher for bounded HBM DMA transfers (P0 `21550`).
+/// Recursive `scf.if` tail-tree dispatcher for bounded HBM DMA transfers.
 /// Substitutes compile-time constant `ta.max_origin` inside the tail branch so `libtpu` statically
 /// verifies both 4096-bit word alignment and end-of-buffer boundary tiles across `v5e` and `v6e`.
 #[allow(clippy::too_many_arguments)]
@@ -2589,25 +2604,27 @@ impl TpuEmitState {
                     emit_store_vec_or_smem(
                         &mut self.out, indent, &mut next_ssa, st_v, &st_ssa, &st_ty, &vn, &st_vty, "st_s",
                     );
-                    let mut out_val = vn;
-                    let mut cur_vty = st_vty;
-                    if st_v.shape != out_v.shape {
-                        let shaped = format_mlir_vector(&out_v.shape, st_v.dtype);
-                        let sc = next_ssa("st_sc");
-                        let _ = writeln!(self.out, "{indent}{sc} = vector.shape_cast {out_val} : {cur_vty} to {shaped}");
-                        out_val = sc;
-                        cur_vty = shaped;
+                    if output != state {
+                        let mut out_val = vn;
+                        let mut cur_vty = st_vty;
+                        if st_v.shape != out_v.shape {
+                            let shaped = format_mlir_vector(&out_v.shape, st_v.dtype);
+                            let sc = next_ssa("st_sc");
+                            let _ = writeln!(self.out, "{indent}{sc} = vector.shape_cast {out_val} : {cur_vty} to {shaped}");
+                            out_val = sc;
+                            cur_vty = shaped;
+                        }
+                        let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
+                        if needs_cast(st_v.dtype, out_v.dtype) {
+                            let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
+                            let c = next_ssa("st_cvt");
+                            let _ = writeln!(self.out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
+                            out_val = c;
+                        }
+                        emit_store_vec_or_smem(
+                            &mut self.out, indent, &mut next_ssa, out_v, out_ssa, out_ty, &out_val, &out_vty, "sto_s",
+                        );
                     }
-                    let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
-                    if needs_cast(st_v.dtype, out_v.dtype) {
-                        let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
-                        let c = next_ssa("st_cvt");
-                        let _ = writeln!(self.out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
-                        out_val = c;
-                    }
-                    emit_store_vec_or_smem(
-                        &mut self.out, indent, &mut next_ssa, out_v, out_ssa, out_ty, &out_val, &out_vty, "sto_s",
-                    );
                 }
                 ScheduleOp::Elementwise { inputs, output, .. } => {
                     if let Some(TileOpAttachment::Hook { program_canonical }) =

@@ -403,6 +403,24 @@ const fn supports_tma_for(family: NvidiaIsaFamily, facts: NvidiaTargetFacts) -> 
     facts.supports_tma && !matches!(family, NvidiaIsaFamily::AmpereAdaMmaSync)
 }
 
+/// Single source of truth for Blackwell `cta_group::2` 2-subtile wide-N legality
+/// (`tile_m == 256`, `tile_n ∈ {384, 512}`, non-block-scaled 16-bit/8-bit tensor-core dtypes),
+/// shared across `legalize.rs` (`mma_tiles_invalid`), `plan.rs`, and `TiledProgram`.
+pub const fn blackwell_wide_n_tile_valid(
+    uses_cta_group_2: bool,
+    tile_m: u32,
+    tile_n: u32,
+    dtype: MmaDType,
+) -> bool {
+    uses_cta_group_2
+        && tile_m == 256
+        && (tile_n == 384 || tile_n == 512)
+        && matches!(
+            dtype,
+            MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
+        )
+}
+
 const fn mma_tiles_invalid(
     req: IsaRequest,
     family: NvidiaIsaFamily,
@@ -422,7 +440,14 @@ const fn mma_tiles_invalid(
     match family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             let max_m = if req.uses_cta_group_2 { 256 } else { 128 };
-            req.tile_m > max_m || req.tile_n > 256
+            let valid_n = req.tile_n <= 256
+                || blackwell_wide_n_tile_valid(
+                    req.uses_cta_group_2,
+                    req.tile_m,
+                    req.tile_n,
+                    req.mma_dtype,
+                );
+            req.tile_m > max_m || !valid_n
         }
         NvidiaIsaFamily::HopperWgmmaTma => req.tile_n > 256,
         _ => false,
@@ -939,7 +964,8 @@ mod kani_proofs {
             if req.uses_mma && matches!(plan.family, NvidiaIsaFamily::BlackwellTcgen05Tmem) {
                 assert!(req.tmem_columns >= 32 && req.tmem_columns.is_power_of_two());
                 assert!(req.tile_m <= 128 * plan.cta_group_size);
-                assert!(req.tile_n <= 256);
+                let max_n = if req.uses_cta_group_2 && req.tile_m == 256 { 512 } else { 256 };
+                assert!(req.tile_n <= max_n);
             }
             // Portable cluster limit always holds unless nonportable explicitly requested.
             if !req.allow_nonportable_cluster {

@@ -240,9 +240,13 @@ fn op_smem_regions(
 
 #[derive(Debug, Clone)]
 struct PendingMmaRecord {
+    issuer_role: RoleId,
     smem_reads: Vec<SmemRegion>,
     lhs_tmem: Option<TmemSliceBinding>,
     acc_tmem: Option<TmemSliceBinding>,
+    /// Register-resident WGMMA accumulator (`MemorySpace::Reg`); retired automatically when the
+    /// same role reads `acc_view` (mirroring `cute::schedule`'s `pending_wgmma_fifo`).
+    reg_acc: Option<BufferId>,
 }
 
 /// Returns whether a schedule has any async-read / deferred-completion attachment requiring the
@@ -250,14 +254,16 @@ struct PendingMmaRecord {
 pub(crate) fn schedule_needs_async_lifetime_check(
     attachments: &BTreeMap<usize, TileOpAttachment>,
 ) -> bool {
-    attachments.values().any(|att| {
+    attachments.values().any(|raw| {
         matches!(
-            att,
-            TileOpAttachment::TmaTransfer { defer_wait: true, .. }
-                | TileOpAttachment::TmaBulkWait { .. }
-                | TileOpAttachment::TcgenCommit { .. }
-                | TileOpAttachment::ProductAccum { defer_wait: true, .. }
-                | TileOpAttachment::TmemSliceSpec { product_flags: Some((_, _, _, true)), .. }
+            raw.unwrap_wrappers(),
+            Some(
+                TileOpAttachment::TmaTransfer { defer_wait: true, .. }
+                    | TileOpAttachment::TmaBulkWait { .. }
+                    | TileOpAttachment::TcgenCommit { .. }
+                    | TileOpAttachment::ProductAccum { defer_wait: true, .. }
+                    | TileOpAttachment::TmemSliceSpec { product_flags: Some((_, _, _, true)), .. }
+            )
         )
     })
 }
@@ -485,6 +491,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         let mut all_mmas: BTreeMap<u64, PendingMmaRecord> = BTreeMap::new();
         let mut uncommitted_mma: BTreeMap<RoleId, Vec<u64>> = BTreeMap::new();
         let mut fanout_mma: BTreeMap<RoleId, Vec<u64>> = BTreeMap::new();
+        let mut role_issued_mmas: BTreeMap<RoleId, Vec<u64>> = BTreeMap::new();
         let mut active_committed_mmas: BTreeSet<u64> = BTreeSet::new();
         let mut committed_by_bar: BTreeMap<(BarrierId, u32), Vec<u64>> = BTreeMap::new();
         let mut role_awaited_mmas: BTreeMap<RoleId, BTreeSet<u64>> = BTreeMap::new();
@@ -508,9 +515,34 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         for (step, &op_idx) in trace.iter().enumerate() {
             let tick = step + 1;
             let op = &schedule.ops[op_idx];
-            let att = attachments.get(&op_idx);
+            let att = attachments.get(&op_idx).and_then(TileOpAttachment::unwrap_wrappers);
             let role = op.role();
             role_hb.entry(role).or_default().insert(role, tick);
+            // Mirror `cute::schedule`'s same-role Hopper WGMMA FIFO: reading a register-resident
+            // accumulator (`MemorySpace::Reg`) retires that deferred WGMMA and its SMEM reads.
+            if let Some(ids) = uncommitted_mma.get_mut(&role) {
+                let mut retired = Vec::new();
+                let mut kept = Vec::with_capacity(ids.len());
+                for mid in ids.drain(..) {
+                    let hit = all_mmas[&mid].reg_acc.is_some_and(|av| match op {
+                        ScheduleOp::AsyncCopy { src, .. } | ScheduleOp::Reduce { src, .. } => *src == av,
+                        ScheduleOp::Product { lhs, rhs, .. } => *lhs == av || *rhs == av,
+                        ScheduleOp::Elementwise { inputs, .. } => inputs.contains(&av),
+                        _ => false,
+                    });
+                    if hit {
+                        retired.push(mid);
+                    } else {
+                        kept.push(mid);
+                    }
+                }
+                *ids = kept;
+                for mid in retired {
+                    for &reg in &all_mmas[&mid].smem_reads {
+                        last_read_done.entry(reg).or_default().insert(role, tick);
+                    }
+                }
+            }
 
             let check_write_against = |target: SmemRegion,
                                        w_role: RoleId,
@@ -626,6 +658,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
             // an explicitly committed-but-unawaited `TcgenCommit` MMA on overlapping TMEM columns.
             let check_tmem_completion = |binding: TmemSliceBinding,
                                          is_write: bool,
+                                         is_mma_op: bool,
                                          t_role: RoleId,
                                          all_mmas: &BTreeMap<u64, PendingMmaRecord>,
                                          uncommitted_mma: &BTreeMap<RoleId, Vec<u64>>,
@@ -656,6 +689,11 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         continue;
                     }
                     let rec = &all_mmas[&mid];
+                    // PTX §9.7.16: consecutive `tcgen05.mma` instructions from the same issuer
+                    // execute in-order on the tcgen05 pipeline (hardware-interlocked on TMEM).
+                    if is_mma_op && rec.issuer_role == t_role {
+                        continue;
+                    }
                     let hits_acc = rec.acc_tmem.is_some_and(|b| b.overlaps_physical(binding));
                     let hits_lhs = is_write && rec.lhs_tmem.is_some_and(|b| b.overlaps_physical(binding));
                     if hits_acc || hits_lhs {
@@ -670,17 +708,18 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 Ok(())
             };
 
+            let is_mma_op = matches!(op, ScheduleOp::Product { .. });
             if let Some(&tb) = access_plan.tmem_bindings.get(&op_idx) {
-                let is_tmem_write = matches!(op, ScheduleOp::Product { .. })
-                    || matches!(op, ScheduleOp::AsyncCopy { dst, .. } if view_by_id.get(dst).is_some_and(|v| v.space == MemorySpace::Tmem));
+                let is_tmem_write = is_mma_op
+                    || matches!(op, ScheduleOp::AsyncCopy { dst, .. } | ScheduleOp::Reduce { dst, .. } if view_by_id.get(dst).is_some_and(|v| v.space == MemorySpace::Tmem));
                 check_tmem_completion(
-                    tb, is_tmem_write, role, &all_mmas, &uncommitted_mma,
+                    tb, is_tmem_write, is_mma_op, role, &all_mmas, &uncommitted_mma,
                     &active_committed_mmas, &role_awaited_mmas,
                 )?;
             }
             if let Some(&lb) = access_plan.tmem_lhs_bindings.get(&op_idx) {
                 check_tmem_completion(
-                    lb, false, role, &all_mmas, &uncommitted_mma,
+                    lb, false, is_mma_op, role, &all_mmas, &uncommitted_mma,
                     &active_committed_mmas, &role_awaited_mmas,
                 )?;
             }
@@ -794,25 +833,29 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                 "TcgenCommit op {op_idx} role {role} does not match deferred MMA issuer role {iss}"
                             )));
                         }
-                        let ids = if let Some(new_ids) = uncommitted_mma.remove(&role)
+                        let _has_pending = if let Some(new_ids) = uncommitted_mma.remove(&role)
                             && !new_ids.is_empty()
                         {
-                            fanout_mma.insert(role, new_ids.clone());
-                            new_ids
+                            fanout_mma.insert(role, new_ids);
+                            true
                         } else if let Some(prev_ids) = fanout_mma.get(&role)
                             && !prev_ids.is_empty()
                         {
-                            prev_ids.clone()
+                            true
                         } else {
                             return Err(conflict(format!(
                                 "TcgenCommit op {op_idx} (role {role}) has no pending deferred MMA to commit"
                             )));
                         };
+                        // `tcgen05.commit` is a FIFO barrier on the issuer's tcgen05 queue: it
+                        // certifies completion of every prior deferred MMA issued by `role`.
                         let slot_entry = committed_by_bar.entry((*barrier, *slot)).or_default();
-                        for mid in ids {
-                            active_committed_mmas.insert(mid);
-                            if !slot_entry.contains(&mid) {
-                                slot_entry.push(mid);
+                        if let Some(issued) = role_issued_mmas.get(&role) {
+                            for &mid in issued {
+                                active_committed_mmas.insert(mid);
+                                if !slot_entry.contains(&mid) {
+                                    slot_entry.push(mid);
+                                }
                             }
                         }
                     } else if *tx_bytes == 0
@@ -838,13 +881,30 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                             all_mmas.insert(
                                 ring_mid,
                                 PendingMmaRecord {
+                                    issuer_role: role,
                                     smem_reads: vec![ring_reg],
                                     lhs_tmem: None,
                                     acc_tmem: None,
+                                    reg_acc: None,
                                 },
                             );
                             active_committed_mmas.insert(ring_mid);
                             committed_by_bar.entry((*barrier, *slot)).or_default().push(ring_mid);
+                        }
+                    } else if *tx_bytes == 0
+                        && let Some(&rid) = ring_by_full_bar.get(barrier)
+                        && ring_by_id.get(&rid).is_some_and(|r| r.space == MemorySpace::Tmem)
+                        && let Some(ids) = uncommitted_mma.remove(&role)
+                        && !ids.is_empty()
+                    {
+                        // Mirror `schedule.rs` automatic `tcgen05.commit` handoff onto a TMEM
+                        // ring's `full_barrier`: transfer deferred MMA ownership to `(full_barrier, slot)`.
+                        let slot_entry = committed_by_bar.entry((*barrier, *slot)).or_default();
+                        for mid in ids {
+                            active_committed_mmas.insert(mid);
+                            if !slot_entry.contains(&mid) {
+                                slot_entry.push(mid);
+                            }
                         }
                     }
                     let snap = role_hb.get(&role).cloned().unwrap_or_default();
@@ -867,9 +927,6 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         let awaited = role_awaited_mmas.entry(role).or_default();
                         for &mid in ids {
                             awaited.insert(mid);
-                            for &reg in &all_mmas[&mid].smem_reads {
-                                last_read_done.entry(reg).or_default().insert(role, tick);
-                            }
                         }
                     }
                 }
@@ -888,9 +945,6 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                 let awaited = role_awaited_mmas.entry(role).or_default();
                                 for &mid in ids {
                                     awaited.insert(mid);
-                                    for &reg in &all_mmas[&mid].smem_reads {
-                                        last_read_done.entry(reg).or_default().insert(role, tick);
-                                    }
                                 }
                             }
                         }
@@ -1000,26 +1054,47 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 // Strictly ONE queue record per PTX `cp.async.bulk.commit_group`.
                 bulk_q.entry(role).or_default().push_back(reads.clone());
             } else if is_deferred_mma {
-                if let Some(prev) = tcgen_issuer_role
-                    && prev != role
-                {
-                    return Err(conflict(format!(
-                        "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
-                    )));
+                let reg_acc = match op {
+                    ScheduleOp::Product { acc, .. }
+                        if view_by_id.get(acc).is_some_and(|v| v.space == MemorySpace::Reg) =>
+                    {
+                        Some(*acc)
+                    }
+                    _ => None,
+                };
+                let is_tmem_mma = reg_acc.is_none()
+                    && (access_plan.tmem_bindings.contains_key(&op_idx)
+                        || access_plan.tmem_lhs_bindings.contains_key(&op_idx));
+                if is_tmem_mma {
+                    if let Some(prev) = tcgen_issuer_role
+                        && prev != role
+                    {
+                        return Err(conflict(format!(
+                            "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
+                        )));
+                    }
+                    tcgen_issuer_role = Some(role);
                 }
-                tcgen_issuer_role = Some(role);
                 fanout_mma.remove(&role);
                 let mid = next_mma_id;
                 next_mma_id += 1;
                 all_mmas.insert(
                     mid,
                     PendingMmaRecord {
+                        issuer_role: role,
                         smem_reads: reads.clone(),
                         lhs_tmem: access_plan.tmem_lhs_bindings.get(&op_idx).copied(),
                         acc_tmem: access_plan.tmem_bindings.get(&op_idx).copied(),
+                        reg_acc,
                     },
                 );
+                for &r in &reads {
+                    last_read_done.entry(r).or_default().insert(role, tick);
+                }
                 uncommitted_mma.entry(role).or_default().push(mid);
+                if is_tmem_mma {
+                    role_issued_mmas.entry(role).or_default().push(mid);
+                }
             } else {
                 for &r in &reads {
                     last_read_done.entry(r).or_default().insert(role, tick);

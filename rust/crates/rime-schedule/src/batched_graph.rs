@@ -1635,6 +1635,8 @@ mod tests {
                     let v = match m.source {
                         TileIndexSource::Grid(ga) => grid[ga.index()],
                         TileIndexSource::GridDiv { axis: ga, div } => grid[ga.index()] / div as usize,
+                        TileIndexSource::GridMod { axis: ga, modulus } => grid[ga.index()] % modulus as usize,
+                        TileIndexSource::Const => 1,
                         TileIndexSource::Loop(d) => loops[d as usize].0,
                         TileIndexSource::LoopReverse(d) => {
                             let (iv, trips) = loops[d as usize];

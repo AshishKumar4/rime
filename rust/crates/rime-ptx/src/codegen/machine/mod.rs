@@ -95,6 +95,12 @@ struct Clock {
     proxy: Vec<u32>,
     cluster_proxy: Vec<u32>,
     tmem: Vec<u32>,
+    /// Unacquired CTA-local generic writes published by `fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster`
+    /// and carried through `.relaxed` mbarrier arrivals until a matching `.acquire.sync_restrict::shared::cluster.cluster` fence.
+    async_generic: Vec<u32>,
+    async_generic_lanes: Vec<(u32, [u32; LANES])>,
+    /// `tmem_comp` epochs fenced by `tcgen05.fence::before_thread_sync` and released by the restricted fence pair.
+    async_generic_tmem: Vec<u32>,
     /// What had happened before, observed or not: an operation that proves nothing of what came before it still came
     /// after that. It says when an arrival can happen, and orders no access.
     over: Vec<u32>,
@@ -137,9 +143,38 @@ impl Clock {
         join(&mut self.sync, &from.sync);
         join(&mut self.proxy, &from.proxy);
         join(&mut self.cluster_proxy, &from.cluster_proxy);
+        join(&mut self.async_generic, &from.async_generic);
+        join(&mut self.async_generic_tmem, &from.async_generic_tmem);
+        for &(comp, times) in &from.async_generic_lanes {
+            self.hear_async_generic_lanes(comp, times);
+        }
         join(&mut self.over, &from.over);
         self.lanes.retain(|word| word.says_more_than(&self.over, &self.proxy, &self.cluster_proxy));
         from.lanes.iter().for_each(|word| self.hear(word));
+    }
+
+    /// Joins per-lane unacquired `async_generic` times for `comp`, promoting the warp minimum into `async_generic`.
+    fn hear_async_generic_lanes(&mut self, comp: u32, times: [u32; LANES]) {
+        let mut both = self
+            .async_generic_lanes
+            .iter()
+            .position(|(c, _)| *c == comp)
+            .map_or(times, |i| {
+                let mut prev = self.async_generic_lanes.swap_remove(i).1;
+                for l in 0..LANES {
+                    prev[l] = prev[l].max(times[l]);
+                }
+                prev
+            });
+        let whole = both.iter().copied().min().unwrap_or(0);
+        raise(&mut self.async_generic, comp, whole);
+        let floor = at(&self.async_generic, comp);
+        if both.iter().any(|&t| t > floor) {
+            for t in &mut both {
+                *t = (*t).max(floor);
+            }
+            self.async_generic_lanes.push((comp, both));
+        }
     }
 
     /// Takes over what `word` says, as well as what it says already.
@@ -4025,6 +4060,9 @@ impl<'a> Machine<'a> {
             proxy: known.proxy,
             cluster_proxy: known.cluster_proxy,
             tmem: Vec::new(),
+            async_generic: known.async_generic,
+            async_generic_lanes: known.async_generic_lanes,
+            async_generic_tmem: known.async_generic_tmem,
             over,
             lanes: known.lanes,
         };
@@ -4057,6 +4095,9 @@ impl<'a> Machine<'a> {
             proxy: Vec::new(),
             cluster_proxy: Vec::new(),
             tmem: Vec::new(),
+            async_generic: known.async_generic,
+            async_generic_lanes: known.async_generic_lanes,
+            async_generic_tmem: known.async_generic_tmem,
             over,
             lanes: Vec::new(),
         };
@@ -5804,6 +5845,82 @@ impl<'a> Machine<'a> {
                 });
                 Ok(Next::Advance)
             }
+            PtxInst::AsyncGenericFence { acquire: false } => {
+                // Directional generic->async release restricted to CTA-local `shared::cta` writes
+                // and already-fenced CTA-local TMEM epochs (`tcgen05.fence::before_thread_sync`),
+                // kept unacquired until a matching `.acquire.sync_restrict::shared::cluster.cluster`.
+                // Preserve per-issuing-lane provenance whenever lanes have unsynchronized touches
+                // or distinct partial clocks so a warp-wide release without `bar.warp.sync` never
+                // leaks lanes 1..31's stores into lane 0's relaxed arrival.
+                let warps = (self.ctas.len() * self.n_warps()) as u32;
+                let cta_start = (c * self.n_warps()) as u32;
+                let cta_end = cta_start + self.n_warps() as u32;
+                let own_comp = self.warp_comp(c, w);
+                let (tmem_start, tmem_end) = (warps + cta_start, warps + cta_end);
+                let warp = &mut self.ctas[c].warps[w];
+                let now = warp.now;
+                let uniform = warp.touches.lanes == 0 && warp.partial.is_empty();
+                let copy_cta_sync = |clock: &mut Clock, known: &Clock| {
+                    for comp in cta_start..cta_end {
+                        if comp != own_comp {
+                            let time = at(&known.sync, comp);
+                            if time > 0 {
+                                raise(&mut clock.async_generic, comp, time);
+                            }
+                        }
+                    }
+                    for comp in tmem_start..tmem_end {
+                        let time = at(&known.sync, comp);
+                        if time > 0 {
+                            raise(&mut clock.async_generic_tmem, comp, time);
+                        }
+                    }
+                };
+                if uniform {
+                    let known = warp.observed(mask);
+                    warp.close_time();
+                    warp.observe(mask, |clock| {
+                        raise(&mut clock.async_generic, own_comp, now);
+                        copy_cta_sync(clock, &known);
+                    });
+                } else {
+                    let per_lane: Vec<(usize, [u32; LANES], Clock)> = lanes(mask)
+                        .map(|lane| {
+                            let bit = 1u32 << lane;
+                            let own_lanes = std::array::from_fn(|k| warp.touches.until(k, bit, now));
+                            (lane, own_lanes, warp.observed(bit))
+                        })
+                        .collect();
+                    warp.close_time();
+                    for (lane, own_lanes, known) in per_lane {
+                        warp.observe(1u32 << lane, |clock| {
+                            clock.hear_async_generic_lanes(own_comp, own_lanes);
+                            copy_cta_sync(clock, &known);
+                        });
+                    }
+                }
+                Ok(Next::Advance)
+            }
+            PtxInst::AsyncGenericFence { acquire: true } => {
+                // Directional generic->async acquire: promotes unacquired CTA-local generic writes
+                // into `proxy` (visible to async/tensor reads of each CTA's own SMEM, never generic
+                // loads and never cross-CTA `st.shared::cluster`) and promotes fenced TMEM epochs
+                // into `sync` (still requiring `tcgen05.fence::after_thread_sync` to reach `tmem`).
+                let warp = &mut self.ctas[c].warps[w];
+                warp.observe(mask, |clock| {
+                    join(&mut clock.proxy, &clock.async_generic);
+                    for (comp, times) in std::mem::take(&mut clock.async_generic_lanes) {
+                        clock.hear(&Word {
+                            comp,
+                            waited: [0; LANES],
+                            fenced: times,
+                            cluster_fenced: [0; LANES],
+                        });
+                    }
+                    join(&mut clock.sync, &clock.async_generic_tmem);
+                });
+                Ok(Next::Advance)
+            }
             PtxInst::MbarInitFence => {
                 let lane = mask.trailing_zeros() as usize;
                 let by = self.agent(c, w, lane, Proxy::Generic);
@@ -7531,7 +7648,7 @@ impl<'a> Machine<'a> {
                         geom.rank
                     ));
                 }
-                if geom.rank != 2 {
+                if geom.rank != 2 && geom.rank != 3 {
                     return Err(format!("TMA store output rank {} is not modelled", geom.rank));
                 }
             }
@@ -7557,11 +7674,22 @@ impl<'a> Machine<'a> {
             let c1 = (at_coords[0] + i64::from(geom.boxes[0])).max(0).min(geom.dims[0] as i64) as u64;
             let r0 = at_coords[1].max(0).min(geom.dims[1] as i64) as u64;
             let r1 = (at_coords[1] + i64::from(geom.boxes[1])).max(0).min(geom.dims[1] as i64) as u64;
-            if c0 < c1 && r0 < r1 {
+            let (b0, b1) = if geom.rank == 3 {
+                (
+                    at_coords[2].max(0).min(geom.dims[2] as i64) as u64,
+                    (at_coords[2] + i64::from(geom.boxes[2])).max(0).min(geom.dims[2] as i64) as u64,
+                )
+            } else {
+                (0u64, 1u64)
+            };
+            if c0 < c1 && r0 < r1 && b0 < b1 {
                 let span_bytes = ((c1 - c0) * geom.element_bytes) as usize;
-                for r in r0..r1 {
-                    let start = (r * geom.strides[0] + c0 * geom.element_bytes) as usize;
-                    self.mark_span(geom.buffer, start..start + span_bytes);
+                for b in b0..b1 {
+                    let batch_off = if geom.rank == 3 { b * geom.strides[1] } else { 0 };
+                    for r in r0..r1 {
+                        let start = (batch_off + r * geom.strides[0] + c0 * geom.element_bytes) as usize;
+                        self.mark_span(geom.buffer, start..start + span_bytes);
+                    }
                 }
             }
         }
@@ -7672,13 +7800,30 @@ impl<'a> Machine<'a> {
         };
         let b = self.known(regs.get(*b, lane), "a matrix descriptor")?;
         let Product { rows: m, columns: n, k, bits, by_row } = Product::of(*kind, idesc)?;
+        let check_tc_desc = |desc: u64, is_k_major: bool| -> Step<Matrix> {
+            let mode3 = (desc >> 61) & 0x7;
+            if matches!(mode3, 3 | 5 | 7) {
+                return Err(format!("tcgen05.mma: invalid 3-bit swizzling mode {mode3}"));
+            }
+            let mat = matrix(desc);
+            if mat.atom32b && is_k_major {
+                return Err("tcgen05.mma: K-major operand with B128_ATOM32B is unsupported".into());
+            }
+            if matches!(kind, Tcgen05Kind::Tf32) && !is_k_major && !mat.atom32b {
+                return Err(
+                    "tcgen05.mma.kind::tf32 MN-major operand requires B128_ATOM32B swizzling (PTX ISA §9.7.18.10.1)"
+                        .into(),
+                );
+            }
+            Ok(mat)
+        };
         let (access, queue) = self.product_access(c, w);
         let by = Agent { queue: Some(queue), ..self.agent(c, w, lane, Proxy::Tensor) };
         let mut spans = match a {
-            Ok(desc) => matrix_spans(matrix(desc), (m / group, k), bits, by_row[0]),
+            Ok(desc) => matrix_spans(check_tc_desc(desc, by_row[0])?, (m / group, k), bits, by_row[0]),
             Err(_) => Vec::new(),
         };
-        spans.extend(matrix_spans(matrix(b), (n / group, k), bits, by_row[1]));
+        spans.extend(matrix_spans(check_tc_desc(b, by_row[1])?, (n / group, k), bits, by_row[1]));
         // A in tensor memory holds the 32 bytes of K a product consumes in 8 columns of D's lanes.
         let a_tmem = match a {
             Err(at) => Some(self.shared_addr(place, at)?),
@@ -7997,14 +8142,19 @@ impl Product {
     }
 }
 
-/// What a matrix descriptor says, as nvgpu-lean reads it ([`decode_smem_matrix_desc`]).
+/// What a matrix descriptor says, as nvgpu-lean reads it ([`decode_smem_matrix_desc`] + `Tcgen05.sdesc`).
 fn matrix(desc: u64) -> Matrix {
     let of = decode_smem_matrix_desc(desc);
-    let swizzle = match of.swizzle {
-        SwizzleMode::None => Swizzle::None,
-        SwizzleMode::B32 => Swizzle::B32,
-        SwizzleMode::B64 => Swizzle::B64,
-        SwizzleMode::B128 => Swizzle::B128,
+    let atom32b = ((desc >> 61) & 0x7) == 1;
+    let swizzle = if atom32b {
+        Swizzle::B128
+    } else {
+        match of.swizzle {
+            SwizzleMode::None => Swizzle::None,
+            SwizzleMode::B32 => Swizzle::B32,
+            SwizzleMode::B64 => Swizzle::B64,
+            SwizzleMode::B128 => Swizzle::B128,
+        }
     };
     Matrix {
         start: of.start,
@@ -8013,11 +8163,13 @@ fn matrix(desc: u64) -> Matrix {
         first_line: of.base_offset.into(),
         swizzle,
         abs_lbo: (desc >> 52) & 1 != 0,
+        atom32b,
     }
 }
 
 /// The shared-memory `(start, bytes)` spans that the `rows` rows of an operand cover, `k` elements of `bits` bits each.
-/// Swizzling permutes bytes only inside 8 rows of one atom, so each span is a whole number of those.
+/// Swizzling permutes bytes only inside 8 rows of one atom (or 4 K-lines for MN-major `B128_ATOM32B`),
+/// so each span is a whole number of those.
 fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> Vec<(u32, u32)> {
     let width = of.swizzle.span().max(16);
     if of.abs_lbo && by_row {
@@ -8040,19 +8192,20 @@ fn matrix_spans(of: Matrix, (rows, k): (u32, u32), bits: u32, by_row: bool) -> V
         }
         return spans;
     }
-    // From an atom of a row to the next, and from 8 rows to the next: the leading offset is the step along K without a
-    // swizzle, and along the rows with one.
+    // From an atom of a row to the next, and from 8 rows (or 4 K-lines for `B128_ATOM32B`) to the next:
+    // the leading offset is the step along K without a swizzle, and along the rows with one.
     let is_plain = of.swizzle == Swizzle::None;
+    let block_lines = if !by_row && of.atom32b { 4 } else { 8 };
     let (along, down) = if !by_row && is_plain { (of.stride, of.leading) } else { (of.leading, of.stride) };
     let (lines, line_bytes) = if by_row { (rows, k * bits / 8) } else { (k, rows * bits / 8) };
     let start = of.start / width * width;
     let mut spans = Vec::new();
     for column in 0..line_bytes.div_ceil(width) {
-        for block in 0..lines.div_ceil(8) {
+        for block in 0..lines.div_ceil(block_lines) {
             let at = start + column * along + block * down;
             match spans.last_mut() {
-                Some((from, bytes)) if *from + *bytes == at => *bytes += 8 * width,
-                _ => spans.push((at, 8 * width)),
+                Some((from, bytes)) if *from + *bytes == at => *bytes += block_lines * width,
+                _ => spans.push((at, block_lines * width)),
             }
         }
     }

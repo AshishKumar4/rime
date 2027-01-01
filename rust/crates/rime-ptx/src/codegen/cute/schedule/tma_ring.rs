@@ -12,9 +12,10 @@ use rime_schedule::tile_graph::{
     DrainMode, GridAxis, TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
 };
 
-use super::product::Products;
+use super::product::{Products, tcgen_split_b_drain_segments};
 use super::{
-    RoleCtx, ScheduleLowerError, emit_role_guard_enter, emit_role_sync, scalar_elem_bytes,
+    RoleCtx, ScheduleLowerError, TmemSlice, emit_role_guard_enter, emit_role_local_tid,
+    emit_role_sync, scalar_elem_bytes,
 };
 use crate::codegen::abi::{
     FormalTmaExpectation, derive_expected_head_tma_spec, derive_expected_tma_spec_with_dtype,
@@ -22,8 +23,21 @@ use crate::codegen::abi::{
 };
 use crate::codegen::cute::copy::{TmaClusterMode, TmaCopyMode, emit_tma_copy};
 use crate::codegen::cute::sync::{emit_elected_region, emit_mbar_arrive, emit_proxy_fence};
+use crate::codegen::cute::{CopyAtom, Tcgen05LdShape, emit_stmatrix, emit_tcgen05_ld, emit_tcgen05_wait_ld};
 use crate::codegen::ir::{MmaDType, PtxRegDecl, PtxType, SwizzleMode};
-use crate::codegen::tma::{TmaDataType, select_inner_box_swizzle_with_override};
+use crate::codegen::tma::{TmaDataType, emit_tma_swizzle, select_inner_box_swizzle_with_override};
+
+/// Symmetric 2-CTA peer-sliced cluster multicast mode (`cta_group == 1, multicast_mask == 0b11`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PeerSliceMcast {
+    None,
+    /// Split even `num_atoms` across both CTA ranks (`Rank 0: 0..half`, `Rank 1: half..num_atoms`)
+    /// with unchanged descriptor box, doubling TMA issue rate with zero branch divergence.
+    SplitAtoms,
+    /// Split `outer_rows` (`>= 16 && % 16 == 0`) in half across both CTA ranks so each half-plane
+    /// preserves 8-row `B128`/`B64`/`B32` swizzle alignment while doubling TMA issue rate.
+    SplitOuterRows,
+}
 
 /// Derived hardware TMA descriptor contract for one GMEM view bound via `TmaTransfer`.
 #[derive(Debug, Clone)]
@@ -40,6 +54,12 @@ pub(super) struct TmaViewPlan {
     /// so the descriptor and issue loop emit row-wise `[1, atom_elems]` transfers preserving exact
     /// row-major SMEM row strides instead of atom-major layout.
     pub(super) row_wise: bool,
+    /// True for Blackwell 4-CTA `2×2` `cta_group::2` peer-sliced A-multicast (`cluster=[2,2,1]`,
+    /// `multicast_mask=0x5`): each N-pair (`npeer = rank >> 1`) loads its disjoint `outer_rows`
+    /// half of the `2 * outer_rows`-row atom plane and multicasts it across both pairs.
+    pub(super) paired_a_mcast: bool,
+    /// Symmetric 2-CTA peer-sliced cluster multicast (`cta_group == 1, multicast_mask == 0b11`).
+    pub(super) peer_slice: PeerSliceMcast,
 }
 
 impl TmaViewPlan {
@@ -82,8 +102,9 @@ pub(super) struct RingBinding {
     /// - when `dyn_cycle` is `None`: `ring_base + slot * bps + phys_off`.
     /// - when `dyn_cycle` is `Some(_)`: `ring_base + phys_off` (dynamic stage offset added at runtime).
     pub(super) static_off: u32,
-    /// `(loop_depth, stages, bytes_per_stage)` when driven by `TileOpAttachment::RingCycle`.
-    pub(super) dyn_cycle: Option<(u8, u32, u32)>,
+    /// `(loop_depth, stages, bytes_per_stage, outer_k_tiles, tracked_cursor_idx)` when driven by
+    /// `TileOpAttachment::RingCycle` (`outer_k_tiles > 0` inside a `PersistentTileLoop`).
+    pub(super) dyn_cycle: Option<(u8, u32, u32, u64, Option<usize>)>,
 }
 
 impl RingBinding {
@@ -97,11 +118,58 @@ impl RingBinding {
 pub(super) struct TmaSchedulePlan {
     pub(super) views: BTreeMap<BufferId, TmaViewPlan>,
     pub(super) tma_rings: BTreeSet<u32>,
+    /// Per-ring resolved `RingCycle` loop depth (shared by `RingAcquire`/`RingRelease`,
+    /// `TmaTransfer`, and `TcgenCommit` arriving on that ring's `empty_barrier`).
+    pub(super) ring_cycle_depths: BTreeMap<u32, u8>,
     /// Multicast full-cluster masks keyed by ring ID (`cta_group == 1`, `cluster_ctas > 1`).
     pub(super) multicast_rings: BTreeMap<u32, u16>,
+    /// 2-CTA multicast rings (`cta_group == 1, multicast_mask == 0b11`) where BOTH CTA ranks
+    /// peer-slice the multicast load so BOTH ranks' `empty_barrier` wait for both CTAs.
+    pub(super) peer_sliced_mcast_rings: BTreeSet<u32>,
+    /// Rings using Blackwell 4-CTA `2×2` `cta_group::2` peer-sliced A-multicast (`cluster=[2,2,1]`).
+    pub(super) paired_a_mcast_rings: BTreeSet<u32>,
     pub(super) uses_tma: bool,
     pub(super) uses_ring_cycle: bool,
+    /// Single-chunk SMEM staging bytes for direct `Tmem -> Gmem` chunked TMA stores (0 if none).
+    pub(super) tmem_tma_stage_bytes: u32,
+    /// Whether any `Tmem -> Gmem` TMA store has multiple atoms (eligible for 2× double-buffering).
+    pub(super) tmem_tma_multi_atom: bool,
+    /// Maximum `atom_elems` loaded per `tcgen05.ld` chunk across `Tmem -> Gmem` TMA stores.
+    pub(super) tmem_tma_max_chunk_cols: u32,
+    /// GMEM output views written via chunked `Tmem -> Gmem` TMA stores (eligible for 64-row split).
+    pub(super) tmem_tma_views: BTreeSet<BufferId>,
+    /// Single-chunk SMEM staging bytes for direct Hopper WGMMA `Reg -> Gmem` `stmatrix` TMA stores.
+    pub(super) reg_tma_stage_bytes: u32,
+    /// Distinct consumer roles owning a `Reg -> Gmem` TMA store (each gets a private staging bank).
+    pub(super) reg_tma_roles: BTreeSet<u32>,
+    /// Whether any `Reg -> Gmem` TMA store has multiple atoms (eligible for 2× double-buffering).
+    pub(super) reg_tma_multi_atom: bool,
+    /// Non-zero `k_tiles` when a `TileOpAttachment::PersistentTileLoop` encloses a `RingCycle`.
+    pub(super) persistent_k_tiles: u64,
+    /// Number of non-power-of-two SMEM rings using zero-div running `(%r_rs{i}, %r_rp{i})` cursors.
+    pub(super) tracked_ring_cursors: usize,
     pub(super) uses_explicit_mcast: bool,
+}
+
+impl TmaSchedulePlan {
+    /// Halves `[128, atom_cols]` `Tmem -> Gmem` TMA store boxes to `[64, atom_cols]` (`8 KiB`
+    /// per `B128` chunk) so tight SMEM slack (e.g. `256×384 st=5`, `256×192 st=7`, or half-SMEM
+    /// 2-CTA occupancy) still fits `2..=3` overlapped TMA store buffers.
+    pub(super) fn downgrade_tmem_tma_to_64_rows(&mut self) {
+        if self.tmem_tma_views.is_empty() {
+            return;
+        }
+        let mut max_chunk = 0u32;
+        for &vid in &self.tmem_tma_views {
+            if let Some(vp) = self.views.get_mut(&vid) {
+                if vp.outer_rows == 128 {
+                    vp.outer_rows = 64;
+                }
+                max_chunk = max_chunk.max(vp.outer_rows.saturating_mul(vp.atom_bytes));
+            }
+        }
+        self.tmem_tma_stage_bytes = max_chunk;
+    }
 }
 
 /// Checks with zero allocations and no grid-size cap whether any cluster in `sched.grid` contains
@@ -131,6 +199,9 @@ fn multicast_origin_varies(
         let (ax, div) = match m.source {
             TileIndexSource::Grid(ga) => (ga.index(), 1u32),
             TileIndexSource::GridDiv { axis: ga, div } => (ga.index(), div),
+            TileIndexSource::GridMod { axis: ga, .. } => {
+                return sched.cluster[ga.index()] > 1 || swizzled_2d;
+            }
             _ => return false,
         };
         if div == 0 {
@@ -209,7 +280,13 @@ impl TmaSchedulePlan {
         let mut tma_gmem_views: BTreeSet<BufferId> = BTreeSet::new();
         let mut non_tma_gmem_views: BTreeSet<BufferId> = BTreeSet::new();
 
-        for (&op_idx, att) in &prog.op_attachments {
+        for (&op_idx, raw_att) in &prog.op_attachments {
+            let Some(att) = raw_att.unwrap_wrappers() else {
+                continue;
+            };
+            if let TileOpAttachment::PersistentTileLoop { k_tiles, .. } = att {
+                plan.persistent_k_tiles = *k_tiles;
+            }
             if matches!(att, TileOpAttachment::TmaBulkWait { .. }) {
                 plan.uses_tma = true;
             }
@@ -237,47 +314,74 @@ impl TmaSchedulePlan {
                     "TmaTransfer requires ScheduleOp::AsyncCopy".into(),
                 ));
             };
+            let mut is_paired_a_mcast = false;
             if multicast_mask != 0 {
                 let cluster_ctas = sched.cluster[0]
                     .saturating_mul(sched.cluster[1])
                     .saturating_mul(sched.cluster[2]);
                 if sched.cta_group == 2 {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: TmaTransfer does not combine cta_group=2 with non-zero multicast_mask ({multicast_mask:#x})"
-                    )));
+                    if sched.cluster == [2, 2, 1] && multicast_mask == 0x5 {
+                        let Some(rid) = ring else {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "op {op_idx}: paired 2x2 A-multicast TMA requires a GMEM -> SMEM ring"
+                            )));
+                        };
+                        if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
+                            && tm.mappings.iter().any(|m| {
+                                matches!(
+                                    m.source,
+                                    TileIndexSource::Grid(GridAxis::Y)
+                                        | TileIndexSource::GridDiv { axis: GridAxis::Y, .. }
+                                        | TileIndexSource::GridMod { axis: GridAxis::Y, .. }
+                                )
+                            })
+                        {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "op {op_idx}: paired 2x2 A-multicast view {src} must not vary across cluster Y"
+                            )));
+                        }
+                        plan.paired_a_mcast_rings.insert(rid);
+                        is_paired_a_mcast = true;
+                    } else {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: TmaTransfer does not combine cta_group=2 with multicast_mask ({multicast_mask:#x}) on cluster {:?}",
+                            sched.cluster
+                        )));
+                    }
+                } else {
+                    let full_mask = (1u32.checked_shl(cluster_ctas).unwrap_or(0)).saturating_sub(1);
+                    if cluster_ctas <= 1 || u32::from(multicast_mask) != full_mask {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast_mask ({multicast_mask:#x}) must cover full cluster ({full_mask:#x}, cluster_ctas={cluster_ctas})"
+                        )));
+                    }
+                    // All cluster CTAs receiving a multicast tile must share the same global origin
+                    // under the schedule's actual `GridRemap`.
+                    if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
+                        && multicast_origin_varies(sched, prog.grid_remap, tm)
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
+                        )));
+                    }
+                    let Some(rid) = ring else {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: multicast TMA requires a GMEM -> SMEM ring"
+                        )));
+                    };
+                    if let Some(&prev_mask) = plan.multicast_rings.get(&rid)
+                        && prev_mask != multicast_mask
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: ring {rid} has conflicting multicast masks ({prev_mask:#x} vs {multicast_mask:#x})"
+                        )));
+                    }
+                    plan.multicast_rings.insert(rid, multicast_mask);
                 }
-                let full_mask = (1u32.checked_shl(cluster_ctas).unwrap_or(0)).saturating_sub(1);
-                if cluster_ctas <= 1 || u32::from(multicast_mask) != full_mask {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: multicast_mask ({multicast_mask:#x}) must cover full cluster ({full_mask:#x}, cluster_ctas={cluster_ctas})"
-                    )));
-                }
-                // All cluster CTAs receiving a multicast tile must share the same global origin
-                // under the schedule's actual `GridRemap`.
-                if let Some(tm) = prog.tile_maps.iter().find(|t| t.view_id == src)
-                    && multicast_origin_varies(sched, prog.grid_remap, tm)
-                {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: multicast TMA view {src} varies across cluster CTA ranks"
-                    )));
-                }
-                let Some(rid) = ring else {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: multicast TMA requires a GMEM -> SMEM ring"
-                    )));
-                };
-                if let Some(&prev_mask) = plan.multicast_rings.get(&rid)
-                    && prev_mask != multicast_mask
-                {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "op {op_idx}: ring {rid} has conflicting multicast masks ({prev_mask:#x} vs {multicast_mask:#x})"
-                    )));
-                }
-                plan.multicast_rings.insert(rid, multicast_mask);
             }
             let sv = view_by_id[&src];
             let dv = view_by_id[&dst];
-            let (gmem_v, smem_v) = match (sv.space, dv.space) {
+            let (gmem_v, smem_v, is_tmem_store, is_reg_store) = match (sv.space, dv.space) {
                 (MemorySpace::Gmem, MemorySpace::Smem) => {
                     let Some(rid) = ring else {
                         return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -293,33 +397,74 @@ impl TmaSchedulePlan {
                         )));
                     }
                     plan.tma_rings.insert(rid);
-                    (sv, dv)
+                    (sv, dv, false, false)
                 }
-                (MemorySpace::Smem, MemorySpace::Gmem) => (dv, sv),
+                (MemorySpace::Smem, MemorySpace::Gmem) => (dv, sv, false, false),
+                (MemorySpace::Tmem, MemorySpace::Gmem) => {
+                    if ring.is_some() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: TMEM -> GMEM TmaTransfer does not take a ring"
+                        )));
+                    }
+                    if sv.dtype != ScalarDType::F32
+                        || !matches!(dv.dtype, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: TMEM -> GMEM TmaTransfer requires F32 TMEM -> F32/Bf16/F16 GMEM"
+                        )));
+                    }
+                    (dv, sv, true, false)
+                }
+                (MemorySpace::Reg, MemorySpace::Gmem) => {
+                    if ring.is_some() {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: Reg -> GMEM TmaTransfer does not take a ring"
+                        )));
+                    }
+                    if sv.dtype != ScalarDType::F32
+                        || !matches!(dv.dtype, ScalarDType::F32 | ScalarDType::Bf16 | ScalarDType::F16)
+                    {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "op {op_idx}: Reg -> GMEM TmaTransfer requires F32 Reg -> F32/Bf16/F16 GMEM"
+                        )));
+                    }
+                    (dv, sv, false, true)
+                }
                 _ => {
                     return Err(ScheduleLowerError::UnsupportedFeature(
-                        "TmaTransfer requires GMEM <-> SMEM AsyncCopy".into(),
+                        "TmaTransfer requires GMEM <-> SMEM or TMEM/Reg -> GMEM AsyncCopy".into(),
                     ));
                 }
             };
-            if bytes != gmem_v.bytes() || smem_v.bytes() != gmem_v.bytes() {
-                return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "op {op_idx}: TmaTransfer bytes ({bytes}) must match full view size (gmem {}, smem {})",
-                    gmem_v.bytes(),
-                    smem_v.bytes()
-                )));
-            }
-            if gmem_v.dtype != smem_v.dtype {
-                return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "TmaTransfer view {} dtype {:?} != SMEM view {} dtype {:?}",
-                    gmem_v.id, gmem_v.dtype, smem_v.id, smem_v.dtype
-                )));
+            let is_staged_store = is_tmem_store || is_reg_store;
+            if is_staged_store {
+                if bytes != gmem_v.bytes() {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: staged TmaTransfer bytes ({bytes}) must match GMEM view bytes ({})",
+                        gmem_v.bytes()
+                    )));
+                }
+            } else {
+                if bytes != gmem_v.bytes() || smem_v.bytes() != gmem_v.bytes() {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: TmaTransfer bytes ({bytes}) must match full view size (gmem {}, smem {})",
+                        gmem_v.bytes(),
+                        smem_v.bytes()
+                    )));
+                }
+                if gmem_v.dtype != smem_v.dtype {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "TmaTransfer view {} dtype {:?} != SMEM view {} dtype {:?}",
+                        gmem_v.id, gmem_v.dtype, smem_v.id, smem_v.dtype
+                    )));
+                }
             }
             let rank = gmem_v.rank();
-            if !(2..=4).contains(&rank) {
+            if !(2..=4).contains(&rank) || (is_staged_store && rank == 4) {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "TmaTransfer view {} requires rank 2..=4, got {rank}",
-                    gmem_v.id
+                    "TmaTransfer view {} requires rank {}, got {rank}",
+                    gmem_v.id,
+                    if is_staged_store { "2..=3" } else { "2..=4" }
                 )));
             }
             if !gmem_v.major_to_minor.iter().copied().eq(0..rank as u32)
@@ -350,9 +495,40 @@ impl TmaSchedulePlan {
                 }
                 _ => unreachable!(),
             };
+            let layout_b_tmem = is_tmem_store
+                && sched.cta_group == 2
+                && outer_u64 == 64
+                && smem_v.shape == [64, inner_u64]
+                && inner_u64.is_multiple_of(2);
+            if is_tmem_store && !layout_b_tmem && (outer_u64 != 128 || smem_v.shape != [128, inner_u64]) {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "op {op_idx}: TMEM -> GMEM TmaTransfer requires [128, N] (or cta_group=2 Layout B [64, N]) TMEM view matching GMEM tile, got {:?}",
+                    smem_v.shape
+                )));
+            }
+            if is_reg_store
+                && (!matches!(outer_u64, 64 | 128)
+                    || smem_v.shape != [outer_u64, inner_u64]
+                    || !inner_u64.is_multiple_of(8))
+            {
+                return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                    "op {op_idx}: Reg -> GMEM TmaTransfer requires [64|128, N] (N % 8 == 0) WGMMA Reg view, got {:?}",
+                    smem_v.shape
+                )));
+            }
             let outer_rows = u32::try_from(outer_u64).map_err(|_| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer outer box exceeds u32".into())
             })?;
+            let outer_rows = if is_paired_a_mcast {
+                if !outer_rows.is_multiple_of(2) || outer_rows < 2 {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: paired 2x2 A-multicast requires even outer_rows, got {outer_rows}"
+                    )));
+                }
+                outer_rows / 2
+            } else {
+                outer_rows
+            };
             let inner_elems = u32::try_from(inner_u64).map_err(|_| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer inner box exceeds u32".into())
             })?;
@@ -366,17 +542,40 @@ impl TmaSchedulePlan {
                     "TmaTransfer inner row bytes {row_bytes} must be positive multiple of 16"
                 )));
             }
-            // Match consumer `Matrix::swizzle` strictly: only swizzle when a native `Product`
-            // consumes `smem_v` with that exact `Matrix`, else emit unswizzled `SwizzleMode::None`
-            // so fallback `mma.sync`/scalar/store readers see the exact physical layout.
-            let swizzle = products
-                .matrix_swizzle_for_view(sched, smem_v.id)
-                .unwrap_or(SwizzleMode::None);
+            // Match consumer `Matrix::swizzle` strictly for GMEM <-> SMEM transfers; for direct
+            // chunked `TMEM -> GMEM` TMA stores, choose the widest bank-conflict-free TMA swizzle
+            // dividing `row_bytes` (e.g. `B128` -> 16 KiB staging per chunk for BF16/F16/F32).
+            let eff_inner_elems = if layout_b_tmem { inner_elems / 2 } else { inner_elems };
+            let eff_row_bytes = eff_inner_elems.checked_mul(elem_bytes).ok_or_else(|| {
+                ScheduleLowerError::UnsupportedFeature("TmaTransfer effective row bytes overflow".into())
+            })?;
+            let view_swizzle = match smem_v.swizzle {
+                rime_schedule::ir::SwizzleMode::None => None,
+                rime_schedule::ir::SwizzleMode::B32 => Some(SwizzleMode::B32),
+                rime_schedule::ir::SwizzleMode::B64 => Some(SwizzleMode::B64),
+                rime_schedule::ir::SwizzleMode::B128 => Some(SwizzleMode::B128),
+            };
+            let swizzle = if is_staged_store {
+                if eff_row_bytes.is_multiple_of(128) {
+                    SwizzleMode::B128
+                } else if eff_row_bytes.is_multiple_of(64) {
+                    SwizzleMode::B64
+                } else if eff_row_bytes.is_multiple_of(32) {
+                    SwizzleMode::B32
+                } else {
+                    SwizzleMode::None
+                }
+            } else {
+                products
+                    .matrix_swizzle_for_view(sched, smem_v.id)
+                    .or(view_swizzle)
+                    .unwrap_or(SwizzleMode::None)
+            };
             // Derive atom width and subtile count from the exact same descriptor selector used by
             // `FormalTmaExpectation` (`abi.rs::derive_expected_tma_spec_with_dtype`), preventing
             // any descriptor/emitter box mismatch (e.g. unswizzled F32 [8, 64] stays 1×64).
             let (atom_elems, num_atoms, _) = select_inner_box_swizzle_with_override(
-                inner_elems,
+                eff_inner_elems,
                 data_type,
                 Some(swizzle_mode_to_tma_swizzle(swizzle)),
             )
@@ -388,17 +587,71 @@ impl TmaSchedulePlan {
             let atom_bytes = atom_elems.checked_mul(elem_bytes).ok_or_else(|| {
                 ScheduleLowerError::UnsupportedFeature("TmaTransfer atom bytes overflow".into())
             })?;
-            let row_wise = swizzle == SwizzleMode::None && num_atoms > 1;
+            if is_tmem_store {
+                if !atom_elems.is_power_of_two() || atom_elems > 64 || !atom_bytes.is_multiple_of(16) {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: TMEM -> GMEM TmaTransfer atom ({atom_elems} elems, {atom_bytes} B) unsupported"
+                    )));
+                }
+                let chunk_bytes = outer_rows.checked_mul(atom_bytes).ok_or_else(|| {
+                    ScheduleLowerError::UnsupportedFeature("TMEM TMA chunk bytes overflow".into())
+                })?;
+                plan.tmem_tma_stage_bytes = plan.tmem_tma_stage_bytes.max(chunk_bytes);
+                plan.tmem_tma_multi_atom |= num_atoms > 1;
+                plan.tmem_tma_max_chunk_cols = plan.tmem_tma_max_chunk_cols.max(atom_elems);
+                plan.tmem_tma_views.insert(gmem_v.id);
+            } else if is_reg_store {
+                if !atom_elems.is_multiple_of(8) || !atom_bytes.is_multiple_of(16) {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "op {op_idx}: Reg -> GMEM TmaTransfer atom ({atom_elems} elems, {atom_bytes} B) unsupported"
+                    )));
+                }
+                let chunk_bytes = outer_rows.checked_mul(atom_bytes).ok_or_else(|| {
+                    ScheduleLowerError::UnsupportedFeature("Reg TMA chunk bytes overflow".into())
+                })?;
+                plan.reg_tma_stage_bytes = plan.reg_tma_stage_bytes.max(chunk_bytes);
+                plan.reg_tma_multi_atom |= num_atoms > 1;
+                plan.reg_tma_roles.insert(sched.ops[op_idx].role());
+            }
+            let row_wise = !is_staged_store && swizzle == SwizzleMode::None && num_atoms > 1;
+            let cluster_ctas = sched.cluster[0]
+                .saturating_mul(sched.cluster[1])
+                .saturating_mul(sched.cluster[2]);
+            let (eff_outer_rows, peer_slice) = if is_reg_store && outer_rows == 128 {
+                // 256-thread 2-WG cooperative WGMMA epilogue: each WG drains its own `[64, atom]`
+                // TMA box into its own private SMEM bank with zero cross-WG barrier.
+                (64u32, PeerSliceMcast::None)
+            } else if !is_staged_store
+                && !row_wise
+                && sched.cta_group == 1
+                && cluster_ctas == 2
+                && multicast_mask == 0b11
+                && let Some(rid) = ring
+            {
+                if num_atoms >= 2 && num_atoms.is_multiple_of(2) {
+                    plan.peer_sliced_mcast_rings.insert(rid);
+                    (outer_rows, PeerSliceMcast::SplitAtoms)
+                } else if outer_rows >= 16 && outer_rows.is_multiple_of(16) {
+                    plan.peer_sliced_mcast_rings.insert(rid);
+                    (outer_rows / 2, PeerSliceMcast::SplitOuterRows)
+                } else {
+                    (outer_rows, PeerSliceMcast::None)
+                }
+            } else {
+                (outer_rows, PeerSliceMcast::None)
+            };
             let vp = TmaViewPlan {
                 rank: rank as u8,
                 inner_elems,
-                outer_rows,
+                outer_rows: eff_outer_rows,
                 swizzle,
                 data_type,
                 atom_bytes,
                 num_atoms,
                 atom_elems,
                 row_wise,
+                paired_a_mcast: is_paired_a_mcast,
+                peer_slice,
             };
             // Validate descriptor contract eagerly so unsupported ranks/boxes fail cleanly.
             let _ = vp.expectation(0)?;
@@ -406,6 +659,7 @@ impl TmaSchedulePlan {
                 if prev.swizzle != vp.swizzle
                     || prev.outer_rows != vp.outer_rows
                     || prev.inner_elems != vp.inner_elems
+                    || prev.peer_slice != vp.peer_slice
                 {
                     return Err(ScheduleLowerError::UnsupportedFeature(format!(
                         "TmaTransfer view {} used with conflicting swizzle/box specs",
@@ -421,7 +675,7 @@ impl TmaSchedulePlan {
         // Verify no GMEM view mixes TMA descriptor binding with raw global pointer access.
         if !tma_gmem_views.is_empty() {
             for (op_idx, op) in sched.ops.iter().enumerate() {
-                if matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::TmaTransfer { .. })) {
+                if matches!(prog.op_attachment(op_idx), Some(TileOpAttachment::TmaTransfer { .. })) {
                     continue;
                 }
                 let mut record = |vid: BufferId| {
@@ -485,7 +739,7 @@ impl TmaSchedulePlan {
                     ScheduleOp::AsyncCopy { dst, ring: Some(rid), slot, bytes, .. }
                         if plan.tma_rings.contains(&rid) =>
                     {
-                        if !matches!(prog.op_attachments.get(&op_idx), Some(TileOpAttachment::TmaTransfer { .. })) {
+                        if !matches!(prog.op_attachment(op_idx), Some(TileOpAttachment::TmaTransfer { .. })) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                                 "op {op_idx}: ring {rid} mixes TmaTransfer with non-TMA AsyncCopy"
                             )));
@@ -546,12 +800,15 @@ impl TmaSchedulePlan {
         // Validate `RingCycle` protocol endpoint consistency: every op referencing a cycled ring
         // or its full/empty barriers must carry the exact same `loop_depth`, `slot == 0`, and
         // reside inside an enclosing loop at that depth (preventing partial-tag barrier hangs).
+        // `BarrierArrive` ops carrying `TileOpAttachment::TcgenCommit` on a cycled ring's
+        // `empty_barrier` automatically inherit that ring's resolved cycle depth.
         if plan.uses_ring_cycle {
             struct RingEndpoint {
                 op_idx: usize,
                 slot: u32,
                 depth: Option<u8>,
                 encl_depth: usize,
+                inherits_tcgen_commit: bool,
             }
             let mut endpoints: BTreeMap<u32, Vec<RingEndpoint>> = BTreeMap::new();
             let mut depth = 0usize;
@@ -567,16 +824,24 @@ impl TmaSchedulePlan {
                             slot: *slot,
                             depth: op_ring_cycle_depth(prog, op_idx),
                             encl_depth: depth,
+                            inherits_tcgen_commit: false,
                         });
                     }
                     ScheduleOp::BarrierArrive { barrier, slot, .. }
                     | ScheduleOp::BarrierWait { barrier, slot, .. } => {
-                        if let Some((rid, _, _)) = ring_for_barrier(sched, *barrier) {
+                        if let Some((rid, _, is_full)) = ring_for_barrier(sched, *barrier) {
+                            let is_tc_empty = !is_full
+                                && matches!(op, ScheduleOp::BarrierArrive { .. })
+                                && matches!(
+                                    prog.op_attachment(op_idx),
+                                    Some(TileOpAttachment::TcgenCommit { .. })
+                                );
                             endpoints.entry(rid).or_default().push(RingEndpoint {
                                 op_idx,
                                 slot: *slot,
                                 depth: op_ring_cycle_depth(prog, op_idx),
                                 encl_depth: depth,
+                                inherits_tcgen_commit: is_tc_empty,
                             });
                         }
                     }
@@ -586,8 +851,14 @@ impl TmaSchedulePlan {
             for (rid, ops_for_ring) in endpoints {
                 let first_cycled = ops_for_ring.iter().find_map(|e| e.depth);
                 if let Some(target_depth) = first_cycled {
+                    plan.ring_cycle_depths.insert(rid, target_depth);
                     for e in ops_for_ring {
-                        if e.depth != Some(target_depth) || e.slot != 0 || usize::from(target_depth) >= e.encl_depth {
+                        let eff_depth = if e.inherits_tcgen_commit {
+                            Some(target_depth)
+                        } else {
+                            e.depth
+                        };
+                        if eff_depth != Some(target_depth) || e.slot != 0 || usize::from(target_depth) >= e.encl_depth {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                                 "ring {rid} op {}: inconsistent RingCycle endpoint (depth={:?}, expected={target_depth}, slot={}, enclosing_loops={})",
                                 e.op_idx, e.depth, e.slot, e.encl_depth
@@ -600,6 +871,10 @@ impl TmaSchedulePlan {
         Ok(plan)
     }
 
+    pub(super) fn ring_cycle_depth(&self, ring: u32) -> Option<u8> {
+        self.ring_cycle_depths.get(&ring).copied()
+    }
+
     pub(super) fn ring_multicast_issuer(&self, ring: u32) -> Option<u32> {
         self.multicast_rings.get(&ring).map(|m| m.trailing_zeros())
     }
@@ -608,7 +883,7 @@ impl TmaSchedulePlan {
         if self.uses_ring_cycle {
             regs.push(PtxRegDecl::named(
                 PtxType::U32,
-                &["%r_rcur", "%r_rslot", "%r_rpar", "%r_rstage", "%r_rb_a", "%r_rb_b", "%r_rb_diff"],
+                &["%r_rcur", "%r_rslot", "%r_rpar", "%r_rstage", "%r_rb_a", "%r_rb_b", "%r_rb_diff", "%r_tmem_turn"],
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_rskip"]));
         }
@@ -619,27 +894,103 @@ impl TmaSchedulePlan {
             ));
             regs.push(PtxRegDecl::named(PtxType::Pred, &["%p_tma"]));
         }
-        if !self.multicast_rings.is_empty() || self.uses_explicit_mcast {
+        if !self.multicast_rings.is_empty() || !self.paired_a_mcast_rings.is_empty() || self.uses_explicit_mcast {
             regs.push(PtxRegDecl::named(PtxType::U16, &["%rh_tmamc"]));
+        }
+        if self.tmem_tma_stage_bytes > 0 || self.reg_tma_stage_bytes > 0 {
+            regs.push(PtxRegDecl::named(
+                PtxType::B32,
+                &["%b_tmast0", "%b_tmast1", "%b_tmast2", "%b_tmast3"],
+            ));
+            regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tmac0_cur"]));
+        }
+        if self.reg_tma_stage_bytes > 0 {
+            regs.push(PtxRegDecl::named(
+                PtxType::U32,
+                &["%r_stm_base", "%r_stm_r0", "%r_stm_r1"],
+            ));
+        }
+        if self.persistent_k_tiles > 0 {
+            regs.push(PtxRegDecl::named(
+                PtxType::U32,
+                &["%r_pwid", "%r_ppeer", "%r_psteps", "%r_pwaves", "%r_bpar_tm"],
+            ));
+        }
+        if self.tracked_ring_cursors > 0 {
+            regs.push(PtxRegDecl::bank(PtxType::U32, "%r_rs", self.tracked_ring_cursors as u32));
+            regs.push(PtxRegDecl::bank(PtxType::U32, "%r_rp", self.tracked_ring_cursors as u32));
         }
     }
 }
 
-/// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)` from enclosing loop `%rd_lp{depth}`:
-/// - `idx = %rd_lp{depth} + offset`
-/// - `%r_rslot = idx % stages` (bitmask when power of two)
-/// - `%r_rpar  = ((idx / stages) ^ phase_xor) & 1` (shift when power of two)
-pub(super) fn emit_ring_cursor(
-    body: &mut Vec<String>,
-    loop_depth: u8,
-    offset: u32,
-    stages: u32,
-    phase_xor: u32,
-    sub_lap: u32,
-) {
-    // Use dedicated `%r_rcur` scratch so callers passing `%r_tmp` (e.g. `c_last` in `ChunkDecay`)
-    // into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
+pub(super) struct RingCursorSpec {
+    pub loop_depth: u8,
+    pub offset: u32,
+    pub stages: u32,
+    pub phase_xor: u32,
+    pub sub_lap: u32,
+    pub outer_k_tiles: u64,
+    pub tracked_cursor: Option<usize>,
+}
+
+impl RingCursorSpec {
+    pub(super) fn simple(
+        loop_depth: u8,
+        offset: u32,
+        stages: u32,
+        outer_k_tiles: u64,
+        tracked_cursor: Option<usize>,
+    ) -> Self {
+        Self { loop_depth, offset, stages, phase_xor: 0, sub_lap: 0, outer_k_tiles, tracked_cursor }
+    }
+}
+
+/// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)`.
+pub(super) fn emit_ring_cursor(body: &mut Vec<String>, spec: RingCursorSpec) {
+    let RingCursorSpec {
+        loop_depth,
+        offset,
+        stages,
+        phase_xor,
+        sub_lap,
+        outer_k_tiles,
+        tracked_cursor,
+    } = spec;
+    // Fast zero-div running induction path for non-power-of-two SMEM rings (`stages = 3, 5, 6, 7`):
+    // eliminates 3..7 integer `div.u32`/`rem.u32` pairs per K-step on both Producer and Consumer.
+    if let Some(ci) = tracked_cursor
+        && stages > 1
+        && !stages.is_power_of_two()
+    {
+        if offset == 0 {
+            body.push(format!("mov.u32 %r_rslot, %r_rs{ci};"));
+            let flip = (phase_xor ^ (sub_lap & 1)) & 1;
+            if flip != 0 {
+                body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, {flip};"));
+            } else {
+                body.push(format!("mov.u32 %r_rpar, %r_rp{ci};"));
+            }
+            return;
+        }
+        if offset == 1 && sub_lap == 1 {
+            body.push(format!("add.u32 %r_rslot, %r_rs{ci}, 1;"));
+            body.push(format!("setp.eq.u32 %p_rskip, %r_rslot, {stages};"));
+            body.push("selp.u32 %r_rslot, 0, %r_rslot, %p_rskip;".into());
+            body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, 1;"));
+            body.push(format!("selp.u32 %r_rpar, %r_rp{ci}, %r_rpar, %p_rskip;"));
+            if phase_xor != 0 {
+                body.push(format!("xor.b32 %r_rpar, %r_rpar, {phase_xor};"));
+            }
+            return;
+        }
+    }
+    // Use dedicated `%r_rcur` / `%r_rpar` scratch so callers passing `%r_tmp` (e.g. `c_last` in
+    // `ChunkDecay`) into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
     body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{loop_depth};"));
+    if outer_k_tiles > 0 {
+        body.push("cvt.u32.u64 %r_rpar, %rd_lp0;".into());
+        body.push(format!("mad.lo.u32 %r_rcur, %r_rpar, {outer_k_tiles}, %r_rcur;"));
+    }
     if offset != 0 {
         body.push(format!("add.u32 %r_rcur, %r_rcur, {offset};"));
     }
@@ -669,8 +1020,8 @@ pub(super) fn emit_ring_stage_offset(
     binding: RingBinding,
     dst_reg: &str,
 ) {
-    if let Some((depth, stages, bps)) = binding.dyn_cycle {
-        emit_ring_cursor(body, depth, binding.slot, stages, 0, 0);
+    if let Some((depth, stages, bps, outer_k, tracked)) = binding.dyn_cycle {
+        emit_ring_cursor(body, RingCursorSpec::simple(depth, binding.slot, stages, outer_k, tracked));
         body.push(format!("mul.lo.u32 {dst_reg}, %r_rslot, {bps};"));
     } else {
         body.push(format!("mov.u32 {dst_reg}, 0;"));
@@ -710,6 +1061,24 @@ fn emit_tma_axis_coord(
                 };
                 body.push(format!("div.u32 %r_tmp, {breg}, {div};"));
                 body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+            }
+            TileIndexSource::GridMod { axis: ga, modulus } => {
+                let breg = match ga {
+                    GridAxis::X => "%r_bx",
+                    GridAxis::Y => "%r_by",
+                    GridAxis::Z => "%r_bz",
+                };
+                if modulus.is_power_of_two() {
+                    body.push(format!("and.b32 %r_tmp, {breg}, {};", modulus - 1));
+                } else {
+                    body.push(format!("rem.u32 %r_tmp, {breg}, {modulus};"));
+                }
+                body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+            }
+            TileIndexSource::Const => {
+                if step != 0 {
+                    body.push(format!("add.u32 {dst_u32}, {dst_u32}, {step};"));
+                }
             }
             TileIndexSource::Loop(depth) => {
                 body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
@@ -788,7 +1157,17 @@ fn emit_tma_atoms(
 ) {
     let row_iters = if vp.row_wise { vp.outer_rows } else { 1 };
     let row_bytes = vp.num_atoms * vp.atom_bytes;
-    let atom_stride = if vp.row_wise { vp.atom_bytes } else { vp.outer_rows * vp.atom_bytes };
+    let plane_rows = if vp.paired_a_mcast || vp.peer_slice == PeerSliceMcast::SplitOuterRows {
+        vp.outer_rows * 2
+    } else {
+        vp.outer_rows
+    };
+    let atom_stride = if vp.row_wise { vp.atom_bytes } else { plane_rows * vp.atom_bytes };
+    let emit_atoms = if vp.peer_slice == PeerSliceMcast::SplitAtoms {
+        vp.num_atoms / 2
+    } else {
+        vp.num_atoms
+    };
     let row_coord_idx = if vp.rank == 4 { 2usize } else { 1usize };
     let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
     for row in 0..row_iters {
@@ -798,7 +1177,7 @@ fn emit_tma_atoms(
             b.push(format!("add.u32 %r_tmarow, {row_reg}, {row};"));
             "%r_tmarow".to_owned()
         };
-        for atom in 0..vp.num_atoms {
+        for atom in 0..emit_atoms {
             let smem_off = row * row_bytes + atom * atom_stride;
             let smem_expr = if smem_off == 0 {
                 "%r_tma_dst".to_owned()
@@ -826,11 +1205,14 @@ pub(super) fn emit_tma_expect_tx_arrive(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
     guarded: bool,
+    already_elected: bool,
     op_idx: usize,
     bar_base_off: u32,
     static_slot: u32,
     stages: u32,
     dyn_depth: Option<u8>,
+    outer_k_tiles: u64,
+    tracked_cursor: Option<usize>,
     tx_bytes: u64,
     scope: Scope,
     paired: bool,
@@ -839,7 +1221,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     let done = format!("L_TMA_TX_DONE_{op_idx}");
     emit_role_guard_enter(body, role_ctx, guarded, &skip);
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0);
+        emit_ring_cursor(body, RingCursorSpec::simple(depth, static_slot, stages, outer_k_tiles, tracked_cursor));
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -847,7 +1229,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     }
     let total_tx = if paired { tx_bytes * 2 } else { tx_bytes };
     let mut arrive_err: Option<String> = None;
-    emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
+    let mut do_arrive = |b: &mut Vec<String>| {
         let res = if paired {
             emit_mbar_arrive(b, "%r_bar", Scope::Cta, Some(&total_tx.to_string()), Some("%p_leader"))
         } else {
@@ -856,7 +1238,12 @@ pub(super) fn emit_tma_expect_tx_arrive(
         if let Err(e) = res {
             arrive_err = Some(e);
         }
-    });
+    };
+    if already_elected {
+        do_arrive(body);
+    } else {
+        emit_tma_elected(body, role_ctx, "%p_tma", &done, do_arrive);
+    }
     if let Some(e) = arrive_err {
         return Err(ScheduleLowerError::UnsupportedFeature(e));
     }
@@ -871,6 +1258,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
 pub(super) fn emit_tma_ring_load(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
+    already_elected: bool,
     op_idx: usize,
     tma_reg: &str,
     vp: &TmaViewPlan,
@@ -881,13 +1269,15 @@ pub(super) fn emit_tma_ring_load(
     static_slot: u32,
     stages: u32,
     dyn_depth: Option<u8>,
+    outer_k_tiles: u64,
+    tracked_cursor: Option<usize>,
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     multicast_mask: u16,
     cta_group: u8,
 ) -> Result<(), ScheduleLowerError> {
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0);
+        emit_ring_cursor(body, RingCursorSpec::simple(depth, static_slot, stages, outer_k_tiles, tracked_cursor));
         body.push(format!("mad.lo.u32 %r_tma_dst, %r_rslot, {bps}, {};", ring_base + view_base_in_stage));
         body.push("add.u32 %r_tma_dst, %r_tma_dst, %r_smem;".into());
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
@@ -902,15 +1292,57 @@ pub(super) fn emit_tma_ring_load(
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
     let done = format!("L_TMA_LD_DONE_{op_idx}");
     let paired = cta_group == 2;
-    let cluster = if paired {
+    let cluster = if paired && vp.paired_a_mcast {
+        // Peer-sliced 4-CTA `2×2` `cta_group::2` A-multicast: each N-pair (`npeer = rank >> 1`)
+        // loads its disjoint `outer_rows` half of A and multicasts to `0x5 << (rank & 1)`.
+        body.push("shr.u32 %r_tmp, %r_crank, 1;".into());
+        body.push(format!("mad.lo.u32 %r_tmac1, %r_tmp, {}, %r_tmac1;", vp.outer_rows));
+        body.push(format!(
+            "mad.lo.u32 %r_tma_dst, %r_tmp, {}, %r_tma_dst;",
+            vp.outer_rows * vp.atom_bytes
+        ));
+        body.push("mov.u32 %r_tmp, 5;".into());
+        body.push("shl.b32 %r_tmp, %r_tmp, %r_cpeer;".into());
+        body.push("cvt.u16.u32 %rh_tmamc, %r_tmp;".into());
+        TmaClusterMode::Paired2CtaMulticast("%rh_tmamc")
+    } else if paired {
         TmaClusterMode::Paired2Cta
     } else if multicast_mask != 0 {
+        match vp.peer_slice {
+            PeerSliceMcast::SplitAtoms => {
+                let half_atoms = vp.num_atoms / 2;
+                let atom_stride = vp.outer_rows * vp.atom_bytes;
+                body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+                body.push(format!(
+                    "mad.lo.u32 %r_tmac0, %r_tmp, {}, %r_tmac0;",
+                    half_atoms * vp.atom_elems
+                ));
+                body.push(format!(
+                    "mad.lo.u32 %r_tma_dst, %r_tmp, {}, %r_tma_dst;",
+                    half_atoms * atom_stride
+                ));
+            }
+            PeerSliceMcast::SplitOuterRows => {
+                let row_reg = if vp.rank == 4 { "%r_tmac2" } else { "%r_tmac1" };
+                body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+                body.push(format!(
+                    "mad.lo.u32 {row_reg}, %r_tmp, {}, {row_reg};",
+                    vp.outer_rows
+                ));
+                body.push(format!(
+                    "mad.lo.u32 %r_tma_dst, %r_tmp, {}, %r_tma_dst;",
+                    vp.outer_rows * vp.atom_bytes
+                ));
+            }
+            PeerSliceMcast::None => {}
+        }
         body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));
         TmaClusterMode::Multicast("%rh_tmamc")
     } else {
         TmaClusterMode::Local
     };
-    let skip_mc = (!paired && multicast_mask != 0).then(|| format!("L_TMA_MC_SKIP_{op_idx}"));
+    let skip_mc = (!paired && multicast_mask != 0 && vp.peer_slice == PeerSliceMcast::None)
+        .then(|| format!("L_TMA_MC_SKIP_{op_idx}"));
     if let Some(ref lbl) = skip_mc {
         // Elect strictly ONE CTA per multicast recipient set so `complete_tx` is never duplicated.
         let issuer_rank = multicast_mask.trailing_zeros();
@@ -918,12 +1350,17 @@ pub(super) fn emit_tma_ring_load(
         body.push(format!("setp.ne.u32 %p_tma, %r_tmp, {issuer_rank};"));
         body.push(format!("@%p_tma bra {lbl};"));
     }
-    emit_tma_elected(body, role_ctx, "%p_tma", &done, |b| {
+    let do_load = |b: &mut Vec<String>| {
         if paired {
             b.push("@!%p_leader mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
         }
         emit_tma_atoms(b, vp, TmaCopyMode::Load { bar: "%r_bar", cluster }, tma_reg);
-    });
+    };
+    if already_elected {
+        do_load(body);
+    } else {
+        emit_tma_elected(body, role_ctx, "%p_tma", &done, do_load);
+    }
     if let Some(lbl) = skip_mc {
         body.push(format!("{lbl}:"));
     }
@@ -999,6 +1436,684 @@ pub(super) fn emit_tma_bulk_wait(
     Ok(())
 }
 
+fn tma_store_mode_and_bounds(
+    drain_mode: DrainMode,
+    tile_map: Option<&ViewTileMap>,
+    inner_elems: u32,
+    row_extent: u32,
+    force_row_check: bool,
+) -> (TmaCopyMode<'static>, Option<u64>, Option<u64>) {
+    let mode = if drain_mode == DrainMode::ReduceAdd {
+        TmaCopyMode::ReduceAdd
+    } else {
+        TmaCopyMode::Store
+    };
+    let global_cols = tile_map
+        .and_then(|tm| tm.global_shape.last().copied())
+        .filter(|&gn| !gn.is_multiple_of(u64::from(inner_elems)));
+    let global_rows = tile_map
+        .and_then(|tm| {
+            tm.global_shape
+                .len()
+                .checked_sub(2)
+                .and_then(|ax| tm.global_shape.get(ax).copied())
+        })
+        .filter(|&gm| force_row_check || !gm.is_multiple_of(u64::from(row_extent)));
+    (mode, global_cols, global_rows)
+}
+
+/// Emits chunked, bank-conflict-free swizzled hardware TMA `Tmem -> Gmem` bulk store (or
+pub(super) struct TmemTmaStoreSpec<'a> {
+    pub cta_group: u8,
+    pub tmem_rows: u32,
+    pub tma_reg: &'a str,
+    pub vp: &'a TmaViewPlan,
+    pub dst_dtype: ScalarDType,
+    pub n_cols: u32,
+    pub slice: &'a TmemSlice,
+    pub stage_off: u32,
+    pub buf_cnt: u32,
+    pub tmem_turn_reg: Option<&'a str>,
+    pub tile_map: Option<&'a ViewTileMap>,
+    pub active_loop_trips: &'a [u64],
+    pub drain_mode: DrainMode,
+}
+
+/// Emits chunked `TMEM -> SMEM -> GMEM` hardware TMA store (`Store` or `ReduceAdd`).
+pub(super) fn emit_tmem_tma_store(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    op_idx: usize,
+    spec: TmemTmaStoreSpec<'_>,
+) -> Result<(Option<usize>, bool), ScheduleLowerError> {
+    let TmemTmaStoreSpec {
+        cta_group,
+        tmem_rows,
+        tma_reg,
+        vp,
+        dst_dtype,
+        n_cols,
+        slice,
+        stage_off,
+        buf_cnt,
+        tmem_turn_reg,
+        tile_map,
+        active_loop_trips,
+        drain_mode,
+    } = spec;
+    if !slice.gaps.is_empty() {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "chunked TMEM -> GMEM TmaTransfer requires contiguous TMEM slice".into(),
+        ));
+    }
+    if role_ctx.span.threads != 128 || !role_ctx.span.start.is_multiple_of(128) {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "TMEM -> GMEM TmaTransfer requires a 128-thread warpgroup-aligned role".into(),
+        ));
+    }
+    let is_layout_b = cta_group == 2 && tmem_rows == 64;
+    let segments = if is_layout_b {
+        vec![(0u32, 0u32, n_cols / 2)]
+    } else if cta_group == 2 && n_cols > 256 {
+        tcgen_split_b_drain_segments(n_cols)
+    } else {
+        vec![(0u32, 0u32, n_cols)]
+    };
+    let mut atoms: Vec<(u32, u32)> = Vec::new();
+    for (tmem_off, out_col, seg_w) in segments {
+        if !seg_w.is_multiple_of(vp.atom_elems) {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "TMEM TMA segment width {seg_w} not divisible by atom_elems {}",
+                vp.atom_elems
+            )));
+        }
+        let mut sub = 0u32;
+        while sub < seg_w {
+            atoms.push((tmem_off + sub, out_col + sub));
+            sub += vp.atom_elems;
+        }
+    }
+    if atoms.is_empty() {
+        return Ok((None, false));
+    }
+    emit_role_local_tid(body, role_ctx.span, "%r_i");
+    body.push("shr.u32 %r_row, %r_i, 5;".into());
+    body.push("shl.b32 %r_off, %r_row, 21;".into());
+    body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+    if let Some(tr) = tmem_turn_reg {
+        body.push(format!("add.u32 %r_off, %r_off, {tr};"));
+    }
+    if slice.start != 0 {
+        body.push(format!("add.u32 %r_off, %r_off, {};", slice.start));
+    }
+    emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
+
+    let chunk_bytes = vp.outer_rows * vp.atom_bytes;
+    let row_passes = if is_layout_b { 2u32 } else { 128 / vp.outer_rows };
+    if (!is_layout_b && (!matches!(row_passes, 1 | 2) || !128u32.is_multiple_of(vp.outer_rows)))
+        || (is_layout_b && vp.outer_rows != 64)
+    {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "TMEM -> GMEM TmaTransfer outer_rows {} incompatible with tmem_rows {tmem_rows}",
+            vp.outer_rows
+        )));
+    }
+    let vecs = vp.atom_bytes / 16;
+    let reg_names: Vec<String> = (0..vp.atom_elems).map(|j| format!("%f_tld{j}")).collect();
+    let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
+    let (mode, global_cols, global_rows) = tma_store_mode_and_bounds(
+        drain_mode,
+        tile_map,
+        vp.inner_elems,
+        tmem_rows.saturating_mul(u32::from(cta_group)),
+        false,
+    );
+    let mut last_tmem_wait: Option<usize> = None;
+
+    let emit_smem_pack = |body: &mut Vec<String>, row_reg: &str| -> Result<(), ScheduleLowerError> {
+        for g in 0..vecs {
+            body.push(format!("mad.lo.u32 %r_saddr, {row_reg}, {}, {};", vp.atom_bytes, g * 16));
+            emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
+            body.push("add.u32 %r_saddr, %r_saddr, %r_tma_dst;".into());
+            match dst_dtype {
+                ScalarDType::Bf16 | ScalarDType::F16 => {
+                    let cvt = if dst_dtype == ScalarDType::Bf16 {
+                        "cvt.rn.bf16x2.f32"
+                    } else {
+                        "cvt.rn.f16x2.f32"
+                    };
+                    let base = (g * 8) as usize;
+                    for p in 0..4usize {
+                        body.push(format!(
+                            "{cvt} %b_tmast{p}, {}, {};",
+                            reg_refs[base + 2 * p + 1],
+                            reg_refs[base + 2 * p]
+                        ));
+                    }
+                    body.push(
+                        "st.shared.v4.b32 [%r_saddr], {%b_tmast0, %b_tmast1, %b_tmast2, %b_tmast3};"
+                            .into(),
+                    );
+                }
+                ScalarDType::F32 => {
+                    let base = (g * 4) as usize;
+                    body.push(format!(
+                        "st.shared.v4.f32 [%r_saddr], {{{}, {}, {}, {}}};",
+                        reg_refs[base],
+                        reg_refs[base + 1],
+                        reg_refs[base + 2],
+                        reg_refs[base + 3]
+                    ));
+                }
+                other => {
+                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                        "TMEM -> GMEM TmaTransfer unsupported output dtype {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+    let emit_tma_pass_issue = |b: &mut Vec<String>,
+                               dst_off_or_reg: Result<u32, &str>,
+                               pass_out_col: u32,
+                               pass_row_off: u32,
+                               l_commit: String| {
+        // Keep `cp.async.bulk.commit_group` 1-to-1 with buffer rotation even when an OOB tail
+        // skips the TMA copy (empty commit group per PTX §9.7.8.24.6).
+        let c1 = if pass_row_off == 0 {
+            "%r_tmac1"
+        } else {
+            b.push(format!("add.u32 %r_tmarow, %r_tmac1, {pass_row_off};"));
+            "%r_tmarow"
+        };
+        if let Some(gm) = global_rows {
+            b.push(format!("setp.ge.u32 %p_done, {c1}, {gm};"));
+            b.push(format!("@%p_done bra {l_commit};"));
+        }
+        let c0 = if pass_out_col == 0 {
+            "%r_tmac0"
+        } else {
+            b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {pass_out_col};"));
+            "%r_tmac0_cur"
+        };
+        if let Some(gn) = global_cols {
+            b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
+            b.push(format!("@%p_done bra {l_commit};"));
+        }
+        let src_reg = match dst_off_or_reg {
+            Ok(dst_off) => {
+                b.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+                "%r_tma_dst"
+            }
+            Err(reg) => reg,
+        };
+        let coords = [c0, c1, "%r_tmac2"];
+        emit_tma_copy(b, vp.rank, mode, src_reg, tma_reg, &coords[..usize::from(vp.rank)]);
+        b.push(format!("{l_commit}:"));
+        b.push("cp.async.bulk.commit_group;".into());
+    };
+    let dual_4warp = row_passes == 2 && buf_cnt >= 3;
+    let total_issues = (atoms.len() as u32) * row_passes;
+    let overlap_waves = active_loop_trips.len() == 1
+        && ((dual_4warp && buf_cnt >= 3) || (!dual_4warp && buf_cnt >= 2));
+    let dynamic_slot_wrap = overlap_waves && !total_issues.is_multiple_of(buf_cnt);
+
+    for (ai, &(tmem_col, out_col)) in atoms.iter().enumerate() {
+        // Issue `tcgen05.ld` BEFORE waiting for prior TMA store buffer reuse so TMEM read latency
+        // overlaps in-flight TMA GMEM stores.
+        if tmem_col == 0 {
+            emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_off");
+        } else {
+            body.push(format!("add.u32 %r_idx, %r_off, {tmem_col};"));
+            emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_idx");
+        }
+        emit_tcgen05_wait_ld(body);
+        last_tmem_wait = Some(body.len());
+
+        if dual_4warp {
+            // Simultaneous 4-warp 3-buffer TMA store: warps 0..1 write `slot_lo = (c) % buf_cnt`
+            // and warps 2..3 write `slot_hi = (c + 1) % buf_cnt` in ONE barrier/fence pass while
+            // `(c - 1) % buf_cnt` stays in flight under `wait_group.read 1` (cutting barriers,
+            // fences, and epilogue SASS size by 2× and overlapping across persistent waves).
+            if ai >= 1 || overlap_waves {
+                let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}");
+                emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
+                    b.push("cp.async.bulk.wait_group.read 1;".into());
+                });
+                emit_role_sync(body, role_ctx)?;
+            }
+            let (lo_dst, hi_dst) = if dynamic_slot_wrap {
+                body.push("cvt.u32.u64 %r_tmp, %rd_lp0;".into());
+                body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {total_issues}, {};", (ai as u32) * 2));
+                body.push(format!("rem.u32 %r_lrem, %r_tmp, {buf_cnt};"));
+                body.push("add.u32 %r_lcoord, %r_lrem, 1;".into());
+                body.push(format!("setp.eq.u32 %p_done, %r_lcoord, {buf_cnt};"));
+                body.push("selp.u32 %r_lcoord, 0, %r_lcoord, %p_done;".into());
+                body.push(format!("mad.lo.u32 %r_lrem, %r_lrem, {chunk_bytes}, {stage_off};"));
+                body.push("add.u32 %r_lrem, %r_smem, %r_lrem;".into());
+                body.push(format!("mad.lo.u32 %r_lcoord, %r_lcoord, {chunk_bytes}, {stage_off};"));
+                body.push("add.u32 %r_lcoord, %r_smem, %r_lcoord;".into());
+                body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
+                body.push("sub.u32 %r_row, %r_i, 64;".into());
+                body.push("selp.u32 %r_row, %r_row, %r_i, %p_done;".into());
+                body.push("selp.u32 %r_tma_dst, %r_lcoord, %r_lrem, %p_done;".into());
+                (Err("%r_lrem"), Err("%r_lcoord"))
+            } else {
+                let lo_off = stage_off + (((ai as u32) * 2) % buf_cnt) * chunk_bytes;
+                let hi_off = stage_off + (((ai as u32) * 2 + 1) % buf_cnt) * chunk_bytes;
+                body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
+                body.push("sub.u32 %r_row, %r_i, 64;".into());
+                body.push("selp.u32 %r_row, %r_row, %r_i, %p_done;".into());
+                body.push(format!("selp.u32 %r_tma_dst, {hi_off}, {lo_off}, %p_done;"));
+                body.push("add.u32 %r_tma_dst, %r_smem, %r_tma_dst;".into());
+                (Ok(lo_off), Ok(hi_off))
+            };
+            emit_smem_pack(body, "%r_row")?;
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+            emit_role_sync(body, role_ctx)?;
+            let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}");
+            emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
+                emit_tma_pass_issue(b, lo_dst, out_col, 0, format!("L_TMEM_TMA_C_{op_idx}_{ai}_0"));
+                let hi_col = if is_layout_b { out_col + n_cols / 2 } else { out_col };
+                let hi_row = if is_layout_b { 0 } else { vp.outer_rows };
+                emit_tma_pass_issue(b, hi_dst, hi_col, hi_row, format!("L_TMEM_TMA_C_{op_idx}_{ai}_1"));
+            });
+            continue;
+        }
+
+        for rp in 0..row_passes {
+            let issue_idx = (ai as u32) * row_passes + rp;
+            if issue_idx >= buf_cnt || overlap_waves {
+                let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}_{rp}");
+                emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
+                    b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
+                });
+                emit_role_sync(body, role_ctx)?;
+            }
+
+            let dst_arg = if dynamic_slot_wrap {
+                body.push("cvt.u32.u64 %r_tmp, %rd_lp0;".into());
+                if buf_cnt == 2 {
+                    body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                    if issue_idx % 2 == 1 {
+                        body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
+                    }
+                } else {
+                    body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {total_issues}, {issue_idx};"));
+                    if buf_cnt.is_power_of_two() {
+                        body.push(format!("and.b32 %r_tmp, %r_tmp, {};", buf_cnt - 1));
+                    } else {
+                        body.push(format!("rem.u32 %r_tmp, %r_tmp, {buf_cnt};"));
+                    }
+                }
+                body.push(format!("mad.lo.u32 %r_lrem, %r_tmp, {chunk_bytes}, {stage_off};"));
+                body.push("add.u32 %r_lrem, %r_smem, %r_lrem;".into());
+                body.push("mov.u32 %r_tma_dst, %r_lrem;".into());
+                Err("%r_lrem")
+            } else {
+                let dst_off = stage_off + (issue_idx % buf_cnt) * chunk_bytes;
+                body.push(format!("add.u32 %r_tma_dst, %r_smem, {dst_off};"));
+                Ok(dst_off)
+            };
+            let st_skip = (row_passes == 2).then(|| format!("L_TMEM_TMA_HS_{op_idx}_{ai}_{rp}"));
+            let row_reg = if let Some(ref lbl) = st_skip {
+                if rp == 0 {
+                    body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
+                    body.push(format!("@%p_done bra {lbl};"));
+                    "%r_i"
+                } else {
+                    body.push("setp.lt.u32 %p_done, %r_i, 64;".into());
+                    body.push(format!("@%p_done bra {lbl};"));
+                    body.push("sub.u32 %r_row, %r_i, 64;".into());
+                    "%r_row"
+                }
+            } else {
+                "%r_i"
+            };
+            emit_smem_pack(body, row_reg)?;
+            if let Some(ref lbl) = st_skip {
+                body.push(format!("{lbl}:"));
+            }
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+            emit_role_sync(body, role_ctx)?;
+            let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}_{rp}");
+            let pass_out_col = if is_layout_b && rp == 1 {
+                out_col + n_cols / 2
+            } else {
+                out_col
+            };
+            let pass_row_off = if is_layout_b { 0 } else { rp * vp.outer_rows };
+            emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
+                emit_tma_pass_issue(b, dst_arg, pass_out_col, pass_row_off, format!("L_TMEM_TMA_C_{op_idx}_{ai}_{rp}"));
+            });
+        }
+    }
+    if !overlap_waves {
+        let fdone = format!("L_TMEM_TMA_F_{op_idx}");
+        emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
+            b.push("cp.async.bulk.wait_group.read 0;".into());
+        });
+        emit_role_sync(body, role_ctx)?;
+    }
+    Ok((last_tmem_wait, overlap_waves))
+}
+
+/// Emits final `cp.async.bulk.wait_group.read 0;` + role sync once after an enclosing persistent
+/// loop exits so Blackwell `Tmem -> Gmem` TMA stores overlap cleanly across waves.
+pub(super) fn emit_tmem_tma_exit_drain(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    tag: &str,
+) -> Result<(), ScheduleLowerError> {
+    let fdone = format!("L_TMEM_TMA_EXIT_{tag}");
+    emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {
+        b.push("cp.async.bulk.wait_group.read 0;".into());
+    });
+    emit_role_sync(body, role_ctx)?;
+    Ok(())
+}
+
+pub(super) struct WgmmaRegTmaStoreSpec<'a> {
+    pub wg_bar_ids: (u32, u32),
+    pub atom_n: u32,
+    pub tma_reg: &'a str,
+    pub vp: &'a TmaViewPlan,
+    pub dst_dtype: ScalarDType,
+    pub n_cols: u32,
+    pub stage_off: u32,
+    pub buf_cnt: u32,
+    pub cluster_gt1: bool,
+    pub tile_map: Option<&'a ViewTileMap>,
+    pub active_loop_trips: &'a [u64],
+    pub drain_mode: DrainMode,
+}
+
+/// Emits Hopper WGMMA (`64 × N`) `stmatrix` / swizzled `st.shared.v2.f32` + TMA store.
+pub(super) fn emit_wgmma_reg_tma_store(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    op_idx: usize,
+    spec: WgmmaRegTmaStoreSpec<'_>,
+) -> Result<(), ScheduleLowerError> {
+    let WgmmaRegTmaStoreSpec {
+        wg_bar_ids,
+        atom_n,
+        tma_reg,
+        vp,
+        dst_dtype,
+        n_cols,
+        stage_off,
+        buf_cnt,
+        cluster_gt1,
+        tile_map,
+        active_loop_trips,
+        drain_mode,
+    } = spec;
+    if !matches!(role_ctx.span.threads, 128 | 256) || !role_ctx.span.start.is_multiple_of(128) {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "Reg -> GMEM TmaTransfer requires a 128- or 256-thread warpgroup-aligned role".into(),
+        ));
+    }
+    let num_wgs = role_ctx.span.threads / 128;
+    let total_rows = 64 * num_wgs;
+    if vp.outer_rows != 64 {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "Reg -> GMEM TmaTransfer expects 64-row per-WG TMA box, got {}",
+            vp.outer_rows
+        )));
+    }
+    if n_cols != atom_n || !n_cols.is_multiple_of(vp.atom_elems) || !vp.atom_elems.is_multiple_of(8) {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "Reg -> GMEM TmaTransfer requires single WGMMA atom N={atom_n} matching n_cols={n_cols} divisible by atom_elems={}",
+            vp.atom_elems
+        )));
+    }
+    let bank = format!("%f_wg{atom_n}_");
+    emit_role_local_tid(body, role_ctx.span, "%r_i");
+    emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
+
+    let wg_chunk_bytes = 64 * vp.atom_bytes;
+    if num_wgs == 2 {
+        // Split 256-thread cooperative role into two independent 128-thread warpgroups, each
+        // owning a private `buf_cnt × 64-row` SMEM staging bank and issuing its own `[64, atom]`
+        // TMA stores with WG-local barriers (`13`/`14`), eliminating cross-WG epilogue stalls.
+        body.push("shr.u32 %r_tmp, %r_i, 7;".into());
+        body.push("and.b32 %r_i, %r_i, 127;".into());
+        body.push("mad.lo.u32 %r_tmac1, %r_tmp, 64, %r_tmac1;".into());
+        body.push(format!(
+            "mad.lo.u32 %r_tmarow, %r_tmp, {}, {};",
+            buf_cnt * wg_chunk_bytes,
+            stage_off
+        ));
+        body.push("add.u32 %r_tmarow, %r_smem, %r_tmarow;".into());
+    } else {
+        body.push(format!("add.u32 %r_tmarow, %r_smem, {stage_off};"));
+    }
+    let (mode, global_cols, global_rows) = tma_store_mode_and_bounds(
+        drain_mode,
+        tile_map,
+        vp.inner_elems,
+        if cluster_gt1 { total_rows.saturating_mul(2) } else { total_rows },
+        false,
+    );
+
+    let emit_wg_sync = |b: &mut Vec<String>, tag: &str| -> Result<(), ScheduleLowerError> {
+        if num_wgs == 2 {
+            let b1 = format!("L_REG_TMA_B1_{op_idx}_{tag}");
+            let bd = format!("L_REG_TMA_BD_{op_idx}_{tag}");
+            b.push(format!("setp.ge.u32 %p_done, %r_tid, {};", role_ctx.span.start + 128));
+            b.push(format!("@%p_done bra {b1};"));
+            b.push(format!("barrier.sync {}, 128;", wg_bar_ids.0));
+            b.push(format!("bra {bd};"));
+            b.push(format!("{b1}:"));
+            b.push(format!("barrier.sync {}, 128;", wg_bar_ids.1));
+            b.push(format!("{bd}:"));
+            Ok(())
+        } else {
+            emit_role_sync(b, role_ctx)
+        }
+    };
+    let emit_wg_elected = |b: &mut Vec<String>, done_lbl: &str, issue: &dyn Fn(&mut Vec<String>)| {
+        if num_wgs == 2 {
+            emit_elected_region(b, "%p_tma", done_lbl, false, "%r_i", issue);
+        } else {
+            emit_tma_elected(b, role_ctx, "%p_tma", done_lbl, issue);
+        }
+    };
+
+    match dst_dtype {
+        ScalarDType::Bf16 | ScalarDType::F16 => {
+            body.push("shr.u32 %r_row, %r_i, 5;".into());
+            body.push("and.b32 %r_col, %r_i, 31;".into());
+            body.push("shl.b32 %r_row, %r_row, 4;".into());
+            body.push("and.b32 %r_tmp, %r_col, 15;".into());
+            body.push("add.u32 %r_row, %r_row, %r_tmp;".into());
+            body.push(format!("mul.lo.u32 %r_stm_base, %r_row, {};", vp.atom_bytes));
+            if vp.atom_elems >= 16 {
+                body.push("shr.u32 %r_tmp, %r_col, 4;".into());
+                body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+                body.push("add.u32 %r_stm_base, %r_stm_base, %r_tmp;".into());
+            }
+        }
+        ScalarDType::F32 => {
+            body.push("shr.u32 %r_row, %r_i, 5;".into());
+            body.push("and.b32 %r_col, %r_i, 31;".into());
+            body.push("shr.u32 %r_tmp, %r_col, 2;".into());
+            body.push("mad.lo.u32 %r_row, %r_row, 16, %r_tmp;".into());
+            body.push("and.b32 %r_col, %r_col, 3;".into());
+            body.push("shl.b32 %r_col, %r_col, 3;".into());
+            body.push(format!("mad.lo.u32 %r_stm_r0, %r_row, {}, %r_col;", vp.atom_bytes));
+            body.push(format!("add.u32 %r_stm_r1, %r_stm_r0, {};", 8 * vp.atom_bytes));
+        }
+        other => {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "Reg -> GMEM TmaTransfer unsupported output dtype {other:?}"
+            )));
+        }
+    }
+
+    let ep_groups = vp.atom_elems / 8;
+    let overlap_waves = active_loop_trips.len() == 1 && buf_cnt >= 2;
+    let dynamic_slot_wrap = overlap_waves && !vp.num_atoms.is_multiple_of(buf_cnt);
+    for ai in 0..vp.num_atoms {
+        if ai >= buf_cnt || overlap_waves {
+            let wdone = format!("L_REG_TMA_W_{op_idx}_{ai}");
+            emit_wg_elected(body, &wdone, &|b| {
+                b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
+            });
+            emit_wg_sync(body, &format!("W_{ai}"))?;
+        }
+        // When overlapping TMA stores across persistent waves with non-aligned atom counts
+        // (e.g. BF16 N=192 -> 3 B128 atoms across 2 staging buffers), rotate by the cumulative
+        // issue index `(wave * num_atoms + ai) % buf_cnt` so wave `w+1` never overwrites the
+        // still-in-flight final buffer from wave `w`.
+        if dynamic_slot_wrap {
+            body.push("cvt.u32.u64 %r_tmp, %rd_lp0;".into());
+            if buf_cnt == 2 {
+                body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                if ai % 2 == 1 {
+                    body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
+                }
+            } else {
+                body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {}, {ai};", vp.num_atoms));
+                if buf_cnt.is_power_of_two() {
+                    body.push(format!("and.b32 %r_tmp, %r_tmp, {};", buf_cnt - 1));
+                } else {
+                    body.push(format!("rem.u32 %r_tmp, %r_tmp, {buf_cnt};"));
+                }
+            }
+            body.push(format!("mad.lo.u32 %r_tma_dst, %r_tmp, {wg_chunk_bytes}, %r_tmarow;"));
+        } else {
+            let dst_off_rel = (ai % buf_cnt) * wg_chunk_bytes;
+            if dst_off_rel == 0 {
+                body.push("mov.u32 %r_tma_dst, %r_tmarow;".into());
+            } else {
+                body.push(format!("add.u32 %r_tma_dst, %r_tmarow, {dst_off_rel};"));
+            }
+        }
+        let g_start = ai * ep_groups;
+        match dst_dtype {
+            ScalarDType::Bf16 | ScalarDType::F16 => {
+                let cvt = if dst_dtype == ScalarDType::Bf16 {
+                    "cvt.rn.bf16x2.f32"
+                } else {
+                    "cvt.rn.f16x2.f32"
+                };
+                if vp.atom_elems >= 16 {
+                    let pairs = vp.atom_elems / 16;
+                    for q in 0..pairs {
+                        let br0 = (g_start + 2 * q) * 4;
+                        let br1 = (g_start + 2 * q + 1) * 4;
+                        body.push(format!("{cvt} %b_tmast0, {bank}{}, {bank}{br0};", br0 + 1));
+                        body.push(format!("{cvt} %b_tmast1, {bank}{}, {bank}{};", br0 + 3, br0 + 2));
+                        body.push(format!("{cvt} %b_tmast2, {bank}{}, {bank}{br1};", br1 + 1));
+                        body.push(format!("{cvt} %b_tmast3, {bank}{}, {bank}{};", br1 + 3, br1 + 2));
+                        if q == 0 {
+                            body.push("mov.u32 %r_saddr, %r_stm_base;".into());
+                        } else {
+                            body.push(format!("add.u32 %r_saddr, %r_stm_base, {};", q * 32));
+                        }
+                        emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
+                        body.push("add.u32 %r_saddr, %r_tma_dst, %r_saddr;".into());
+                        emit_stmatrix(
+                            body,
+                            CopyAtom::StMatrix { matrices: 4, transpose: false },
+                            "%r_saddr",
+                            &["%b_tmast0", "%b_tmast1", "%b_tmast2", "%b_tmast3"],
+                        );
+                    }
+                } else {
+                    let br0 = g_start * 4;
+                    body.push(format!("{cvt} %b_tmast0, {bank}{}, {bank}{br0};", br0 + 1));
+                    body.push(format!("{cvt} %b_tmast1, {bank}{}, {bank}{};", br0 + 3, br0 + 2));
+                    body.push("mov.u32 %r_saddr, %r_stm_base;".into());
+                    emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
+                    body.push("add.u32 %r_saddr, %r_tma_dst, %r_saddr;".into());
+                    emit_stmatrix(
+                        body,
+                        CopyAtom::StMatrix { matrices: 2, transpose: false },
+                        "%r_saddr",
+                        &["%b_tmast0", "%b_tmast1"],
+                    );
+                }
+            }
+            ScalarDType::F32 => {
+                for lg in 0..ep_groups {
+                    let br = (g_start + lg) * 4;
+                    for (r_base, r_lo, r_hi) in [("%r_stm_r0", br, br + 1), ("%r_stm_r1", br + 2, br + 3)] {
+                        if lg == 0 {
+                            body.push(format!("mov.u32 %r_saddr, {r_base};"));
+                        } else {
+                            body.push(format!("add.u32 %r_saddr, {r_base}, {};", lg * 32));
+                        }
+                        emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
+                        body.push("add.u32 %r_saddr, %r_tma_dst, %r_saddr;".into());
+                        body.push(format!("st.shared.v2.f32 [%r_saddr], {{{bank}{r_lo}, {bank}{r_hi}}};"));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        emit_wg_sync(body, &format!("S_{ai}"))?;
+        let out_col = ai * vp.atom_elems;
+        let sdone = format!("L_REG_TMA_S_{op_idx}_{ai}");
+        let l_commit = format!("L_REG_TMA_C_{op_idx}_{ai}");
+        emit_wg_elected(body, &sdone, &|b| {
+            if let Some(gm) = global_rows {
+                b.push(format!("setp.ge.u32 %p_done, %r_tmac1, {gm};"));
+                b.push(format!("@%p_done bra {l_commit};"));
+            }
+            let c0 = if out_col == 0 {
+                "%r_tmac0"
+            } else {
+                b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
+                "%r_tmac0_cur"
+            };
+            if let Some(gn) = global_cols {
+                b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
+                b.push(format!("@%p_done bra {l_commit};"));
+            }
+            let coords = [c0, "%r_tmac1", "%r_tmac2"];
+            emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
+            b.push(format!("{l_commit}:"));
+            b.push("cp.async.bulk.commit_group;".into());
+        });
+    }
+    if !overlap_waves {
+        let fdone = format!("L_REG_TMA_F_{op_idx}");
+        emit_wg_elected(body, &fdone, &|b| {
+            b.push("cp.async.bulk.wait_group 0;".into());
+        });
+    }
+    Ok(())
+}
+
+/// Emits final `cp.async.bulk.wait_group 0;` once after an enclosing persistent loop exits so
+/// in-flight per-WG `Reg -> GMEM` TMA stores overlap across waves without blocking wave transitions.
+pub(super) fn emit_wgmma_reg_tma_exit_drain(
+    body: &mut Vec<String>,
+    role_ctx: RoleCtx,
+    tag: &str,
+) {
+    let done_lbl = format!("L_REG_TMA_EXIT_{tag}");
+    if role_ctx.span.threads == 256 && role_ctx.span.start.is_multiple_of(128) {
+        emit_role_local_tid(body, role_ctx.span, "%r_i");
+        body.push("and.b32 %r_i, %r_i, 127;".into());
+        emit_elected_region(body, "%p_tma", &done_lbl, false, "%r_i", |b| {
+            b.push("cp.async.bulk.wait_group 0;".into());
+        });
+    } else {
+        emit_tma_elected(body, role_ctx, "%p_tma", &done_lbl, |b| {
+            b.push("cp.async.bulk.wait_group 0;".into());
+        });
+    }
+}
+
 /// Checks whether a `KernelSchedule` uses any `TmaTransfer` op on `ring`.
 pub(super) fn ring_is_tma(plan: &TmaSchedulePlan, ring: u32) -> bool {
     plan.tma_rings.contains(&ring)
@@ -1006,7 +2121,7 @@ pub(super) fn ring_is_tma(plan: &TmaSchedulePlan, ring: u32) -> bool {
 
 /// Resolves the `RingCycle` loop depth attached to `op_idx` (from `RingCycle` or `TmaTransfer`).
 pub(super) fn op_ring_cycle_depth(prog: &TiledProgram, op_idx: usize) -> Option<u8> {
-    match prog.op_attachments.get(&op_idx) {
+    match prog.op_attachment(op_idx) {
         Some(TileOpAttachment::RingCycle { loop_depth }) => Some(*loop_depth),
         Some(TileOpAttachment::TmaTransfer { ring_cycle_depth, .. }) => *ring_cycle_depth,
         _ => None,

@@ -103,6 +103,12 @@ pub enum TileIndexSource {
     /// Integer-divided logical grid coordinate `grid[axis] / div` (`div >= 1`), e.g. GQA
     /// `kv_head = q_head / gqa_group`.
     GridDiv { axis: GridAxis, div: u32 },
+    /// Modulo logical grid coordinate `grid[axis] % modulus` (`modulus >= 2`), e.g. 2-CTA
+    /// cluster peer rank `bx % 2` selecting CTA 0 vs CTA 1 split-B halves across multi-pair grids.
+    GridMod { axis: GridAxis, modulus: u32 },
+    /// Constant tile-origin offset `step` along the axis (e.g. second alternating 64-row warpgroup
+    /// in Hopper 128-row ping-pong at `Grid(X) * 128 + Const * 64`).
+    Const,
     /// Loop induction variable at nesting depth `depth` (`0` = outermost loop).
     Loop(u32),
     /// Reversed loop induction variable `trips - 1 - iv` at nesting depth `depth` (reverse scans / BPTT).
@@ -113,7 +119,7 @@ impl TileIndexSource {
     /// Returns the loop depth for [`Self::Loop`] or [`Self::LoopReverse`], or `None` for grid axes.
     pub const fn loop_depth(self) -> Option<u32> {
         match self {
-            Self::Grid(_) | Self::GridDiv { .. } => None,
+            Self::Grid(_) | Self::GridDiv { .. } | Self::GridMod { .. } | Self::Const => None,
             Self::Loop(d) | Self::LoopReverse(d) => Some(d),
         }
     }
@@ -578,6 +584,8 @@ pub enum RowOutputKind {
     Parted { parts: u16 },
     /// `[R, count]` per-row FP32 CTA-reduced output (`count >= 1`, consumes `count` program outputs).
     RowSums { count: u16 },
+    /// Rank-1 `[R]` scalar per-row FP32 CTA-reduced output (consumes 1 program output).
+    RowSumScalar,
 }
 
 /// Reduction / normalization kernel mode for [`TileOpAttachment::RowReduceProgram`].
@@ -692,17 +700,455 @@ pub enum TileOpAttachment {
         /// Maps each side of `post_program` to an input view in `ScheduleOp::Elementwise::inputs`.
         post_side_views: Vec<BufferId>,
         reduce: RowReduceMode,
-        /// Maps each auxiliary output view (`outputs[1..]`) to `(is_post, prog_out_idx)`.
+        /// Maps each auxiliary output view (`outputs[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
         aux_sources: Vec<(bool, u16)>,
         /// Optional SMEM single-load staging capacity in FP32 elements (`0` = stream only).
         stage_cap_elems: u32,
-        /// All output GMEM views (`[primary_out, aux0, ...]`).
+        /// All output GMEM views (`[primary_out, aux0, ..., stat_out?]`).
         outputs: Vec<BufferId>,
+        /// When true, appends a runtime `p_eps: F32` scalar parameter instead of baking `eps_bits`.
+        runtime_eps: bool,
+        /// When true, the trailing view in `outputs` is a rank-1 `[R]` F32 row statistic (`msq`).
+        stat_output: bool,
         accurate: bool,
         uses_pdl: bool,
         min_cta_per_sm: u32,
         row_width_hint: u32,
     },
+    /// Marks a GMEM `AsyncCopy` or `Elementwise` op whose tile origin may exceed `global_shape`
+    /// on non-participating grid coordinates (e.g. cluster-padded grid dims or narrower outputs):
+    /// the backend MUST predicate OOB tiles and enforce per-element bounds (`views_needing_tail_bounds`).
+    PredicatedOob,
+    /// Persistent multi-wave outer loop (`depth == 0`) mapping physical CTA workers
+    /// `0 .. grid[0] / unit_ctas` across `tiles_m * tiles_n` logical output tiles using exact
+    /// 2D L2-swizzled paneling (`group_x`), setting `%r_bx = tile_m * unit_ctas + peer_rank` and
+    /// `%r_by = tile_n` each wave and continuously advancing enclosed `RingCycle` cursors
+    /// (`global_step = wave * k_tiles + inner_k`) without draining rings or reallocating TMEM.
+    PersistentTileLoop {
+        tiles_m: u32,
+        tiles_n: u32,
+        group_x: u32,
+        unit_ctas: u32,
+        k_tiles: u64,
+    },
+    /// Loop-carried reuse barrier wait (`ord >= 1`) hoisted to execute immediately before the
+    /// enclosing role's operation that writes `before_view` (preserving overlap across iterations).
+    LoopReuseWait {
+        loop_depth: u8,
+        before_view: BufferId,
+    },
+    /// Restricts execution of an op inside a multi-warpgroup role (`threads >= 256`) to a single
+    /// 128-thread warpgroup index (`wg`), optionally wrapping another [`TileOpAttachment`].
+    SubWg {
+        wg: u8,
+        inner: Option<Box<TileOpAttachment>>,
+    },
+    /// Binds one logical GMEM `alias` view onto a canonical `backing` GMEM view's ABI parameter
+    /// and TMA descriptor (allowing multiple tiled windows over one tensor, e.g. Hopper 2-WG
+    /// ping-pong `WG0 [0..64)` + `WG1 [64..128)` sharing one `A` and one `C`), optionally
+    /// wrapping another [`TileOpAttachment`].
+    SharedBacking {
+        alias: BufferId,
+        backing: BufferId,
+        inner: Option<Box<TileOpAttachment>>,
+    },
+}
+
+impl TileOpAttachment {
+    /// Returns the optional warpgroup index restricting this op inside a multi-WG role.
+    pub fn sub_wg(&self) -> Option<u8> {
+        match self {
+            Self::SubWg { wg, .. } => Some(*wg),
+            Self::SharedBacking { inner: Some(i), .. } => i.sub_wg(),
+            _ => None,
+        }
+    }
+
+    /// Unwraps [`Self::SubWg`] and [`Self::SharedBacking`] wrappers to the underlying semantic
+    /// attachment (`None` for a bare wrapper).
+    pub fn unwrap_wrappers(&self) -> Option<&Self> {
+        match self {
+            Self::SubWg { inner, .. } | Self::SharedBacking { inner, .. } => {
+                inner.as_deref().and_then(Self::unwrap_wrappers)
+            }
+            other => Some(other),
+        }
+    }
+
+    /// Visits all `(alias, backing)` GMEM view-sharing bindings wrapped in this attachment.
+    pub fn visit_shared_backing(&self, mut f: impl FnMut(BufferId, BufferId)) {
+        let mut cur = Some(self);
+        while let Some(att) = cur {
+            match att {
+                Self::SharedBacking { alias, backing, inner } => {
+                    f(*alias, *backing);
+                    cur = inner.as_deref();
+                }
+                Self::SubWg { inner, .. } => cur = inner.as_deref(),
+                _ => break,
+            }
+        }
+    }
+}
+
+/// Scheduling partition strategy mapping logical `(group, tile)` K-reductions onto persistent
+/// physical workers (CTAs or 2-CTA pairs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorkPartitionMode {
+    /// Ordinary data-parallel assignment: each `(group, tile)` runs its full `[0, k_steps)` on
+    /// one worker with zero reduction scratch.
+    DataParallel,
+    /// Uniform split-K: every `(group, tile)` splits `[0, k_steps)` across `splits` workers.
+    EqualSplitK { splits: u32 },
+    /// Balanced tail (Stream-K / last-full-wave-plus-remainder): the first `full_wave_tiles`
+    /// tiles run data-parallel with zero scratch, and the remaining `tail_tiles` divide their
+    /// combined `tail_tiles * k_steps` work into contiguous balanced ranges
+    /// `floor(i * T / P) .. floor((i + 1) * T / P)` across `split_workers` workers.
+    BalancedTail {
+        full_wave_tiles: u32,
+        tail_tiles: u32,
+        split_workers: u32,
+    },
+}
+
+/// One contiguous K-slice of one logical `(group, tile)` owned by a persistent worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct TileWorkItem {
+    pub group: u32,
+    pub logical_tile: u32,
+    pub k_start: u32,
+    pub k_count: u32,
+    /// Index into the split-tile FP32 scratch pool (`u32::MAX` when unsplit).
+    pub split_tile_id: u32,
+    /// Distinct contributor slot `0..total_contributors` for deterministic fixed-K reduction.
+    pub contributor_slot: u32,
+    pub total_contributors: u32,
+    /// True for the single owner applying bias, activation, accumulation, quantization, and
+    /// output rounding (last-arriver reducer when `total_contributors > 1`).
+    pub owns_epilogue: bool,
+}
+
+impl TileWorkItem {
+    #[inline]
+    pub const fn is_split(self) -> bool {
+        self.total_contributors > 1
+    }
+}
+
+/// Derived persistent work assignment across `active_workers`, carrying exact longest-worker cost
+/// and split-tile scratch count so `cost.rs` and `TiledProgram` share ONE source of truth.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkPartition {
+    pub mode: WorkPartitionMode,
+    pub groups: u32,
+    pub tiles_per_group: u32,
+    pub k_steps: u32,
+    pub workers: Vec<Vec<TileWorkItem>>,
+    pub longest_worker_steps: u32,
+    pub split_tile_count: u32,
+    pub total_partial_writes: u32,
+}
+
+/// Derives a verified persistent [`WorkPartition`] for `groups * tiles_per_group` logical tiles
+/// of `k_steps` MMA/scale steps each across `active_workers` persistent workers.
+///
+/// Splits occur strictly at integer `k_steps` boundaries (complete MMA/scale steps). Returns
+/// `Err` if geometry or `mode` parameters are invalid.
+pub fn derive_work_partition(
+    groups: u32,
+    tiles_per_group: u32,
+    k_steps: u32,
+    active_workers: u32,
+    mode: WorkPartitionMode,
+) -> Result<WorkPartition, String> {
+    if groups == 0 || tiles_per_group == 0 || k_steps == 0 || active_workers == 0 {
+        return Err("work partition dimensions and active_workers must be positive".into());
+    }
+    let total_tiles = groups
+        .checked_mul(tiles_per_group)
+        .ok_or_else(|| "work partition total_tiles overflow".to_string())?;
+    let mut workers: Vec<Vec<TileWorkItem>> = vec![Vec::new(); active_workers as usize];
+    let mut split_tile_count = 0u32;
+    let mut total_partial_writes = 0u32;
+
+    let decode_tile = |linear: u32| -> (u32, u32) {
+        (linear / tiles_per_group, linear % tiles_per_group)
+    };
+    let push_dp_prefix = |workers: &mut [Vec<TileWorkItem>], count: u32| {
+        for linear in 0..count {
+            let (group, logical_tile) = decode_tile(linear);
+            let w = (linear % active_workers) as usize;
+            workers[w].push(TileWorkItem {
+                group,
+                logical_tile,
+                k_start: 0,
+                k_count: k_steps,
+                split_tile_id: u32::MAX,
+                contributor_slot: 0,
+                total_contributors: 1,
+                owns_epilogue: true,
+            });
+        }
+    };
+
+    match mode {
+        WorkPartitionMode::DataParallel => {
+            push_dp_prefix(&mut workers, total_tiles);
+        }
+        WorkPartitionMode::EqualSplitK { splits } => {
+            if splits == 0 || splits > k_steps {
+                return Err(format!("EqualSplitK splits={splits} outside 1..={k_steps}"));
+            }
+            let _ = total_tiles
+                .checked_mul(splits)
+                .ok_or_else(|| "EqualSplitK slice count overflow".to_string())?;
+            for linear in 0..total_tiles {
+                let (group, logical_tile) = decode_tile(linear);
+                let split_id = if splits > 1 {
+                    let id = split_tile_count;
+                    split_tile_count += 1;
+                    id
+                } else {
+                    u32::MAX
+                };
+                for s in 0..splits {
+                    let k_start = ((u64::from(s) * u64::from(k_steps)) / u64::from(splits)) as u32;
+                    let k_end = ((u64::from(s + 1) * u64::from(k_steps)) / u64::from(splits)) as u32;
+                    let k_count = k_end - k_start;
+                    let slice_idx = linear * splits + s;
+                    let w = (slice_idx % active_workers) as usize;
+                    workers[w].push(TileWorkItem {
+                        group,
+                        logical_tile,
+                        k_start,
+                        k_count,
+                        split_tile_id: split_id,
+                        contributor_slot: s,
+                        total_contributors: splits,
+                        owns_epilogue: s + 1 == splits,
+                    });
+                    if splits > 1 {
+                        total_partial_writes += 1;
+                    }
+                }
+            }
+        }
+        WorkPartitionMode::BalancedTail {
+            full_wave_tiles,
+            tail_tiles,
+            split_workers,
+        } => {
+            if full_wave_tiles.checked_add(tail_tiles) != Some(total_tiles) {
+                return Err(format!(
+                    "BalancedTail full_wave_tiles({full_wave_tiles}) + tail_tiles({tail_tiles}) != total_tiles({total_tiles})"
+                ));
+            }
+            if tail_tiles == 0 || split_workers == 0 || split_workers > active_workers {
+                return Err(format!(
+                    "BalancedTail invalid tail_tiles={tail_tiles}, split_workers={split_workers}, active_workers={active_workers}"
+                ));
+            }
+            push_dp_prefix(&mut workers, full_wave_tiles);
+            let tail_work = u64::from(tail_tiles)
+                .checked_mul(u64::from(k_steps))
+                .ok_or_else(|| "BalancedTail work overflow".to_string())?;
+            let p = u64::from(split_workers);
+            let k64 = u64::from(k_steps);
+            let mut contribs_per_tile = vec![0u32; tail_tiles as usize];
+            for wi in 0..split_workers {
+                let lo = (u64::from(wi) * tail_work) / p;
+                let hi = (u64::from(wi + 1) * tail_work) / p;
+                let mut cur = lo;
+                while cur < hi {
+                    let t_rel = (cur / k64) as usize;
+                    let tile_end = ((t_rel as u64) + 1) * k64;
+                    let seg_end = hi.min(tile_end);
+                    contribs_per_tile[t_rel] += 1;
+                    cur = seg_end;
+                }
+            }
+            let mut split_id_of = vec![u32::MAX; tail_tiles as usize];
+            for t_rel in 0..tail_tiles as usize {
+                if contribs_per_tile[t_rel] > 1 {
+                    split_id_of[t_rel] = split_tile_count;
+                    split_tile_count += 1;
+                }
+            }
+            let mut next_slot = vec![0u32; tail_tiles as usize];
+            for wi in 0..split_workers {
+                let lo = (u64::from(wi) * tail_work) / p;
+                let hi = (u64::from(wi + 1) * tail_work) / p;
+                let mut cur = lo;
+                while cur < hi {
+                    let t_rel = (cur / k64) as usize;
+                    let tile_start = (t_rel as u64) * k64;
+                    let tile_end = tile_start + k64;
+                    let seg_end = hi.min(tile_end);
+                    let k_start = (cur - tile_start) as u32;
+                    let k_count = (seg_end - cur) as u32;
+                    let linear = full_wave_tiles + t_rel as u32;
+                    let (group, logical_tile) = decode_tile(linear);
+                    let slot = next_slot[t_rel];
+                    next_slot[t_rel] += 1;
+                    let total_c = contribs_per_tile[t_rel];
+                    workers[wi as usize].push(TileWorkItem {
+                        group,
+                        logical_tile,
+                        k_start,
+                        k_count,
+                        split_tile_id: split_id_of[t_rel],
+                        contributor_slot: slot,
+                        total_contributors: total_c,
+                        owns_epilogue: slot + 1 == total_c,
+                    });
+                    if total_c > 1 {
+                        total_partial_writes += 1;
+                    }
+                    cur = seg_end;
+                }
+            }
+        }
+    }
+
+    let longest_worker_steps = workers
+        .iter()
+        .map(|items| items.iter().map(|it| it.k_count).sum::<u32>())
+        .max()
+        .unwrap_or(0);
+    let partition = WorkPartition {
+        mode,
+        groups,
+        tiles_per_group,
+        k_steps,
+        workers,
+        longest_worker_steps,
+        split_tile_count,
+        total_partial_writes,
+    };
+    verify_work_partition(&partition)?;
+    Ok(partition)
+}
+
+/// Mechanically verifies exact coverage, disjoint K-intervals, distinct contributor slots, and
+/// single epilogue ownership for every `(group, tile)` in `partition`.
+pub fn verify_work_partition(partition: &WorkPartition) -> Result<(), String> {
+    let total_tiles = (partition.groups as usize)
+        .checked_mul(partition.tiles_per_group as usize)
+        .ok_or_else(|| "total_tiles overflow".to_string())?;
+    let mut slices_by_tile: Vec<Vec<TileWorkItem>> = vec![Vec::new(); total_tiles];
+    for worker in &partition.workers {
+        for &item in worker {
+            if item.group >= partition.groups || item.logical_tile >= partition.tiles_per_group {
+                return Err(format!("work item out of tile bounds: {item:?}"));
+            }
+            if item.k_count == 0 || item.k_start.saturating_add(item.k_count) > partition.k_steps {
+                return Err(format!("work item invalid K range: {item:?}"));
+            }
+            let idx = (item.group as usize) * (partition.tiles_per_group as usize)
+                + (item.logical_tile as usize);
+            slices_by_tile[idx].push(item);
+        }
+    }
+    let mut seen_split_ids = BTreeSet::new();
+    for (idx, slices) in slices_by_tile.iter_mut().enumerate() {
+        slices.sort_by_key(|s| s.k_start);
+        let mut cursor = 0u32;
+        let mut epilogue_owners = 0u32;
+        let expected_c = slices.len() as u32;
+        let mut seen_slots = BTreeSet::new();
+        for &s in slices.iter() {
+            if s.k_start != cursor {
+                return Err(format!(
+                    "tile {idx} K-coverage gap/overlap: expected {cursor}, got {}",
+                    s.k_start
+                ));
+            }
+            cursor += s.k_count;
+            if s.total_contributors != expected_c {
+                return Err(format!(
+                    "tile {idx} total_contributors {} != actual {expected_c}",
+                    s.total_contributors
+                ));
+            }
+            if !seen_slots.insert(s.contributor_slot) || s.contributor_slot >= expected_c {
+                return Err(format!("tile {idx} invalid/duplicate contributor slot {}", s.contributor_slot));
+            }
+            if s.owns_epilogue {
+                epilogue_owners += 1;
+            }
+            if expected_c > 1 {
+                if s.split_tile_id == u32::MAX {
+                    return Err(format!("split tile {idx} missing split_tile_id"));
+                }
+                seen_split_ids.insert(s.split_tile_id);
+            } else if s.split_tile_id != u32::MAX {
+                return Err(format!("unsplit tile {idx} allocated scratch split_tile_id"));
+            }
+        }
+        if cursor != partition.k_steps {
+            return Err(format!("tile {idx} ended at {cursor} != k_steps {}", partition.k_steps));
+        }
+        if epilogue_owners != 1 {
+            return Err(format!("tile {idx} has {epilogue_owners} epilogue owners (must be 1)"));
+        }
+    }
+    if seen_split_ids.len() != partition.split_tile_count as usize {
+        return Err(format!(
+            "split_tile_count {} != distinct split_tile_ids {}",
+            partition.split_tile_count,
+            seen_split_ids.len()
+        ));
+    }
+    Ok(())
+}
+
+/// Enumerates the canonical non-dominated persistent work partition candidates for pricing
+/// (`DataParallel`, `BalancedTail` over the final partial wave, CUTLASS last-full-wave-plus-remainder
+/// `BalancedTail`, and bounded `EqualSplitK` when `total_tiles < resident_workers`).
+pub fn persistent_work_candidates(
+    groups: u32,
+    tiles_per_group: u32,
+    k_steps: u32,
+    resident_workers: u32,
+    min_k_steps_per_split: u32,
+) -> Vec<WorkPartitionMode> {
+    let mut out = vec![WorkPartitionMode::DataParallel];
+    let Some(total_tiles) = groups.checked_mul(tiles_per_group) else {
+        return out;
+    };
+    if total_tiles == 0 || k_steps == 0 || resident_workers <= 1 {
+        return out;
+    }
+    let min_k = min_k_steps_per_split.max(1);
+    let rem = total_tiles % resident_workers;
+    if rem > 0 && u64::from(rem) * u64::from(k_steps) >= u64::from(resident_workers) * u64::from(min_k) {
+        let full = total_tiles - rem;
+        out.push(WorkPartitionMode::BalancedTail {
+            full_wave_tiles: full,
+            tail_tiles: rem,
+            split_workers: resident_workers,
+        });
+        if full >= resident_workers {
+            let folded_tail = rem + resident_workers;
+            let folded_full = total_tiles - folded_tail;
+            out.push(WorkPartitionMode::BalancedTail {
+                full_wave_tiles: folded_full,
+                tail_tiles: folded_tail,
+                split_workers: resident_workers,
+            });
+        }
+    }
+    if total_tiles < resident_workers {
+        let max_splits = (resident_workers / total_tiles)
+            .min(k_steps / min_k)
+            .min(16);
+        let mut s = 2u32;
+        while s <= max_splits {
+            out.push(WorkPartitionMode::EqualSplitK { splits: s });
+            s *= 2;
+        }
+    }
+    out
 }
 
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
@@ -737,10 +1183,78 @@ impl TiledProgram {
         self
     }
 
+    /// Binds GMEM `alias` view onto canonical `backing` GMEM view's ABI slot / TMA descriptor
+    /// without altering `TiledProgram`'s public struct fields.
+    pub fn with_shared_backing(mut self, alias: BufferId, backing: BufferId) -> Self {
+        let anchor = self
+            .schedule
+            .ops
+            .iter()
+            .position(|op| match op {
+                ScheduleOp::AsyncCopy { src, dst, .. } => *src == alias || *dst == alias,
+                ScheduleOp::GenericStore { dst, .. } => *dst == alias,
+                ScheduleOp::Reduce { src, dst, .. } => *src == alias || *dst == alias,
+                ScheduleOp::Product { lhs, rhs, acc, .. } => {
+                    *lhs == alias || *rhs == alias || *acc == alias
+                }
+                ScheduleOp::ScanStep { state, input, output, .. } => {
+                    *state == alias || *input == alias || *output == alias
+                }
+                ScheduleOp::Elementwise { inputs, output, .. } => {
+                    *output == alias || inputs.contains(&alias)
+                }
+                _ => false,
+            })
+            .unwrap_or(0);
+        let prev = self.op_attachments.remove(&anchor).map(Box::new);
+        self.op_attachments.insert(
+            anchor,
+            TileOpAttachment::SharedBacking { alias, backing, inner: prev },
+        );
+        self
+    }
+
+    /// Returns the optional warpgroup index restricting `ops[idx]` inside a multi-WG role.
+    pub fn op_sub_wg(&self, idx: usize) -> Option<u8> {
+        self.op_attachments.get(&idx).and_then(TileOpAttachment::sub_wg)
+    }
+
+    /// Returns the semantic attachment on `ops[idx]`, unwrapping [`TileOpAttachment::SubWg`] and
+    /// [`TileOpAttachment::SharedBacking`].
+    pub fn op_attachment(&self, idx: usize) -> Option<&TileOpAttachment> {
+        self.op_attachments.get(&idx).and_then(TileOpAttachment::unwrap_wrappers)
+    }
+
+    /// Collects all validated `(alias_view -> backing_view)` GMEM view-sharing bindings declared
+    /// via [`TileOpAttachment::SharedBacking`], rejecting conflicting bindings for the same alias.
+    pub fn shared_backing_map(&self) -> Result<BTreeMap<BufferId, BufferId>, TiledProgramError> {
+        let mut out = BTreeMap::new();
+        let mut conflict: Option<(BufferId, BufferId, BufferId)> = None;
+        for att in self.op_attachments.values() {
+            att.visit_shared_backing(|alias, backing| {
+                if let Some(&prev) = out.get(&alias) {
+                    if prev != backing {
+                        conflict = Some((alias, prev, backing));
+                    }
+                } else {
+                    out.insert(alias, backing);
+                }
+            });
+        }
+        if let Some((alias, prev, backing)) = conflict {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias,
+                input: backing,
+                detail: format!("conflicting shared_backing for view {alias}: {prev} vs {backing}"),
+            });
+        }
+        Ok(out)
+    }
+
     // A reduction can expose more than its named destination. Track all writes
     // for output ownership, including scan carry and auxiliary statistics.
     fn visit_writes(&self, idx: usize, mut write: impl FnMut(BufferId, DrainMode)) {
-        let attachment = self.op_attachments.get(&idx);
+        let attachment = self.op_attachment(idx);
         let mode = match attachment {
             Some(TileOpAttachment::Drain(mode)) | Some(TileOpAttachment::TmaTransfer { drain: mode, .. }) => *mode,
             _ => DrainMode::Store,
@@ -959,12 +1473,26 @@ impl TiledProgram {
             return Ok(std::borrow::Cow::Borrowed(self));
         }
         let mut remapped_attachments = BTreeMap::new();
-        for (new_idx, old_idx) in crate::ir::collect_live_op_indices(&self.schedule.ops)
-            .into_iter()
-            .enumerate()
-        {
+        let live_indices = crate::ir::collect_live_op_indices(&self.schedule.ops);
+        let live_set: BTreeSet<usize> = live_indices.iter().copied().collect();
+        for (new_idx, old_idx) in live_indices.into_iter().enumerate() {
             if let Some(att) = self.op_attachments.get(&old_idx) {
                 remapped_attachments.insert(new_idx, att.clone());
+            }
+        }
+        // Preserve view-level `SharedBacking` declarations even if their anchor op lived inside a
+        // stripped zero-trip loop.
+        if !active_sched.ops.is_empty() {
+            for (&old_idx, att) in &self.op_attachments {
+                if !live_set.contains(&old_idx) {
+                    att.visit_shared_backing(|alias, backing| {
+                        let prev = remapped_attachments.remove(&0).map(Box::new);
+                        remapped_attachments.insert(
+                            0,
+                            TileOpAttachment::SharedBacking { alias, backing, inner: prev },
+                        );
+                    });
+                }
             }
         }
         Ok(std::borrow::Cow::Owned(Self {
@@ -1266,12 +1794,51 @@ pub fn validate_tiled_program_with_access_plan(
     // Validate op attachments & identify `ReduceAdd`-accumulated output views.
     let mut reduce_add_outputs: BTreeSet<BufferId> = BTreeSet::new();
     let mut non_reduce_add_outputs: BTreeSet<BufferId> = BTreeSet::new();
-    for (op_idx, att) in &prog.op_attachments {
+    for (op_idx, raw_att) in &prog.op_attachments {
         let Some(op) = sched.ops.get(*op_idx) else {
             return Err(TiledProgramError::InvalidAttachment {
                 op_idx: *op_idx,
                 detail: "op index out of range".into(),
             });
+        };
+        if let Some(wg) = raw_att.sub_wg() {
+            let role_threads = sched
+                .roles
+                .iter()
+                .find(|r| r.id == op.role())
+                .map_or(sched.block[0], |r| r.threads);
+            if !role_threads.is_multiple_of(128) || u32::from(wg) >= role_threads / 128 {
+                return Err(TiledProgramError::InvalidAttachment {
+                    op_idx: *op_idx,
+                    detail: format!(
+                        "SubWg wg={wg} out of range for role {} with {role_threads} threads",
+                        op.role()
+                    ),
+                });
+            }
+        }
+        let mut sub_wg_count = 0usize;
+        let mut cur_w = Some(raw_att);
+        while let Some(w) = cur_w {
+            match w {
+                TileOpAttachment::SubWg { inner, .. } => {
+                    sub_wg_count += 1;
+                    cur_w = inner.as_deref();
+                }
+                TileOpAttachment::SharedBacking { inner, .. } => {
+                    cur_w = inner.as_deref();
+                }
+                _ => break,
+            }
+        }
+        if sub_wg_count > 1 {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx: *op_idx,
+                detail: "nested SubWg attachments are not allowed".into(),
+            });
+        }
+        let Some(att) = raw_att.unwrap_wrappers() else {
+            continue;
         };
         match att {
             TileOpAttachment::Reduce(kind) => {
@@ -2288,11 +2855,11 @@ pub fn validate_tiled_program_with_access_plan(
                             });
                         }
                     }
-                    (MemorySpace::Smem, MemorySpace::Gmem) => {
+                    (MemorySpace::Smem | MemorySpace::Tmem | MemorySpace::Reg, MemorySpace::Gmem) => {
                         if ring.is_some() || *drain == DrainMode::ReleaseBeforeStore {
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
-                                detail: "TmaTransfer SMEM->GMEM store requires ring=None and Store|ReduceAdd".into(),
+                                detail: "TmaTransfer SMEM/TMEM/Reg->GMEM store requires ring=None and Store|ReduceAdd".into(),
                             });
                         }
                         if *drain == DrainMode::ReduceAdd {
@@ -2633,6 +3200,7 @@ pub fn validate_tiled_program_with_access_plan(
                 post_side_views,
                 aux_sources,
                 outputs,
+                stat_output,
                 min_cta_per_sm,
                 ..
             } => {
@@ -2666,10 +3234,10 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: format!("RowReduceProgram outputs[0] ({}) must match Elementwise output ({output})", outputs[0]),
                     });
                 }
-                if aux_sources.len() + 1 != outputs.len() {
+                if aux_sources.len() + 1 + usize::from(*stat_output) != outputs.len() {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
-                        detail: "RowReduceProgram aux_sources length must equal outputs.len() - 1".into(),
+                        detail: "RowReduceProgram aux_sources + stat_output length must equal outputs.len() - 1".into(),
                     });
                 }
                 let mut seen_outs = BTreeSet::new();
@@ -2694,8 +3262,102 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
+            TileOpAttachment::PredicatedOob => {
+                if !matches!(
+                    op,
+                    ScheduleOp::AsyncCopy { .. } | ScheduleOp::Elementwise { .. }
+                ) {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "PredicatedOob attachment requires AsyncCopy or Elementwise".into(),
+                    });
+                }
+            }
+            TileOpAttachment::PersistentTileLoop {
+                tiles_m,
+                tiles_n,
+                group_x,
+                unit_ctas,
+                k_tiles,
+            } => {
+                let ScheduleOp::LoopStart { trip_count_hint, .. } = *op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "PersistentTileLoop requires ScheduleOp::LoopStart".into(),
+                    });
+                };
+                let cx = sched.cluster[0].max(u32::from(sched.cta_group));
+                let cy = sched.cluster[1].max(1);
+                let x_stride = if cy > 1 { cx } else { *unit_ctas };
+                if *tiles_m == 0
+                    || *tiles_n == 0
+                    || *group_x == 0
+                    || *unit_ctas == 0
+                    || *k_tiles == 0
+                    || sched.grid[1] != cy
+                    || sched.grid[2] != 1
+                    || !sched.grid[0].is_multiple_of(x_stride)
+                    || *unit_ctas != cx.saturating_mul(cy)
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "PersistentTileLoop requires positive dims and persistent grid aligned to cluster[0]*cluster[1]".into(),
+                    });
+                }
+                let resident_workers = u64::from(sched.grid[0] / x_stride);
+                let total_tiles = u64::from(*tiles_m).saturating_mul(u64::from(*tiles_n));
+                let want_waves = total_tiles.div_ceil(resident_workers.max(1));
+                if resident_workers == 0 || trip_count_hint != want_waves {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "PersistentTileLoop trip_count_hint ({trip_count_hint}) must equal ceil({total_tiles} / {resident_workers}) = {want_waves}"
+                        ),
+                    });
+                }
+            }
+            TileOpAttachment::LoopReuseWait { before_view, .. } => {
+                if !matches!(op, ScheduleOp::BarrierWait { .. })
+                    || !sched.views.iter().any(|v| v.id == *before_view)
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "LoopReuseWait requires ScheduleOp::BarrierWait and valid before_view {before_view}"
+                        ),
+                    });
+                }
+            }
+            TileOpAttachment::SubWg { .. } | TileOpAttachment::SharedBacking { .. } => {
+                unreachable!("unwrapped above")
+            }
         }
     }
+
+    let shared_backing = prog.shared_backing_map()?;
+    let persistent_loops: Vec<(usize, u32, u32, u32)> = prog
+        .op_attachments
+        .iter()
+        .filter_map(|(&idx, att)| match att.unwrap_wrappers() {
+            Some(&TileOpAttachment::PersistentTileLoop { tiles_m, tiles_n, unit_ctas, .. }) => {
+                Some((idx, tiles_m, tiles_n, unit_ctas))
+            }
+            _ => None,
+        })
+        .collect();
+    if persistent_loops.len() > 1 {
+        return Err(TiledProgramError::InvalidAttachment {
+            op_idx: persistent_loops[1].0,
+            detail: "at most one PersistentTileLoop is permitted per TiledProgram".into(),
+        });
+    }
+    let eff_grid = if let Some(&(_, tm, tn, uc)) = persistent_loops.first() {
+        let cy = sched.cluster[1].max(1);
+        let x_stride = if cy > 1 { sched.cluster[0].max(1) } else { uc };
+        [tm.saturating_mul(x_stride), tn.saturating_mul(cy), 1]
+    } else {
+        sched.grid
+    };
 
     for idx in 0..sched.ops.len() {
         prog.visit_writes(idx, |id, mode| {
@@ -2746,6 +3408,12 @@ pub fn validate_tiled_program_with_access_plan(
                 return Err(TiledProgramError::InvalidTileDimMap {
                     view: tm.view_id,
                     detail: "GridDiv divisor must be >= 1".into(),
+                });
+            }
+            if matches!(m.source, TileIndexSource::GridMod { modulus, .. } if modulus < 2) {
+                return Err(TiledProgramError::InvalidTileDimMap {
+                    view: tm.view_id,
+                    detail: "GridMod modulus must be >= 2".into(),
                 });
             }
             if let Some(d) = m.source.loop_depth()
@@ -2803,7 +3471,7 @@ pub fn validate_tiled_program_with_access_plan(
             ScheduleOp::Reduce { src, dst, .. } => {
                 refs.extend([*src, *dst]);
                 reads.push(*src);
-                if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&op_idx) {
+                if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachment(op_idx) {
                     kind.visit_auxiliary_views(|id, is_read| {
                         refs.push(id);
                         if is_read {
@@ -2840,7 +3508,7 @@ pub fn validate_tiled_program_with_access_plan(
                 refs.extend(inputs.iter().copied());
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
-                match prog.op_attachments.get(&op_idx) {
+                match prog.op_attachment(op_idx) {
                     Some(TileOpAttachment::RowProgram { outputs, .. }) => {
                         for &(oid, _) in outputs {
                             if oid != *output {
@@ -2902,20 +3570,23 @@ pub fn validate_tiled_program_with_access_plan(
     enum NormIndexSource {
         Grid(GridAxis),
         GridDiv(GridAxis, u32),
+        GridMod(GridAxis, u32),
         LoopFwd(u32),
         LoopRev(u32),
     }
 
     type NormAxisTerms = (u64, Vec<(NormIndexSource, u64, u64)>);
 
-    // Normalize per-axis `(Grid, GridDiv, Loop, LoopReverse)` mappings for one concrete enclosing
+    // Normalize per-axis `(Grid, GridDiv, GridMod, Loop, LoopReverse)` mappings for one concrete enclosing
     // loop trip tuple into `(const_off, active_terms)` using exact signed net steps:
     // `iv*fwd + (T-1-iv)*rev = min(fwd,rev)*(T-1) + net_iv*|fwd-rev|`.
     let normalize_axis =
         |tm: &ViewTileMap, axis: usize, trips: &[u64]| -> Result<NormAxisTerms, TiledProgramError> {
             let mut grid_steps: BTreeMap<GridAxis, u64> = BTreeMap::new();
             let mut grid_div_steps: BTreeMap<(GridAxis, u32), u64> = BTreeMap::new();
+            let mut grid_mod_steps: BTreeMap<(GridAxis, u32), u64> = BTreeMap::new();
             let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
+            let mut const_off = 0u64;
             for m in tm.mappings.iter().filter(|m| m.axis == axis) {
                 match m.source {
                     TileIndexSource::Grid(ga) | TileIndexSource::GridDiv { axis: ga, div: 1 } => {
@@ -2930,6 +3601,21 @@ pub fn validate_tiled_program_with_access_plan(
                         *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
                             view: tm.view_id,
                             detail: "combined GridDiv tile step overflows u64".into(),
+                        })?;
+                    }
+                    TileIndexSource::GridMod { axis: ga, modulus } => {
+                        let e = grid_mod_steps.entry((ga, modulus)).or_insert(0);
+                        *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "combined GridMod tile step overflows u64".into(),
+                        })?;
+                    }
+                    TileIndexSource::Const => {
+                        const_off = const_off.checked_add(m.step).ok_or_else(|| {
+                            TiledProgramError::InvalidTileDimMap {
+                                view: tm.view_id,
+                                detail: "combined Const tile offset overflows u64".into(),
+                            }
                         })?;
                     }
                     TileIndexSource::Loop(d) => {
@@ -2948,19 +3634,24 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
-            let mut const_off = 0u64;
             let mut terms: Vec<(NormIndexSource, u64, u64)> = Vec::new();
             for (ga, step) in grid_steps {
-                let extent = u64::from(sched.grid[ga.index()]);
+                let extent = u64::from(eff_grid[ga.index()]);
                 if extent > 1 && step > 0 {
                     terms.push((NormIndexSource::Grid(ga), extent, step));
                 }
             }
             for ((ga, div), step) in grid_div_steps {
-                let extent = u64::from(sched.grid[ga.index()]);
+                let extent = u64::from(eff_grid[ga.index()]);
                 let div_extent = extent.saturating_sub(1) / u64::from(div) + 1;
                 if div_extent > 1 && step > 0 {
                     terms.push((NormIndexSource::GridDiv(ga, div), div_extent, step));
+                }
+            }
+            for ((ga, modulus), step) in grid_mod_steps {
+                let extent = u64::from(eff_grid[ga.index()]).min(u64::from(modulus));
+                if extent > 1 && step > 0 {
+                    terms.push((NormIndexSource::GridMod(ga, modulus), extent, step));
                 }
             }
             for (d, (fwd, rev)) in loop_steps {
@@ -2996,6 +3687,75 @@ pub fn validate_tiled_program_with_access_plan(
             }
             Ok((const_off, terms))
         };
+
+    let mut predicated_oob_views = BTreeSet::new();
+    let mut unpredicated_gmem_views = BTreeSet::new();
+    let mut mask_depth = 0u32;
+    for (op_idx, op) in sched.ops.iter().enumerate() {
+        match op {
+            ScheduleOp::MaskedStart { .. } => {
+                mask_depth = mask_depth.saturating_add(1);
+                continue;
+            }
+            ScheduleOp::MaskedEnd { .. } => {
+                mask_depth = mask_depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        let op_att = prog.op_attachment(op_idx);
+        let is_pred = mask_depth > 0
+            || matches!(
+                op_att,
+                Some(
+                    TileOpAttachment::PredicatedOob
+                        | TileOpAttachment::TmaTransfer { .. }
+                        | TileOpAttachment::Hook { .. }
+                )
+            );
+        let mut mark = |vid: BufferId, is_write: bool| {
+            let allow_pred = is_pred
+                && (!is_write
+                    || sched.cluster[0] > 1
+                    || !matches!(op_att, Some(TileOpAttachment::TmaTransfer { .. })));
+            if sched.views.iter().any(|v| v.id == vid && v.space == MemorySpace::Gmem) {
+                if allow_pred {
+                    predicated_oob_views.insert(vid);
+                } else {
+                    unpredicated_gmem_views.insert(vid);
+                }
+            }
+        };
+        match op {
+            ScheduleOp::AsyncCopy { src, dst, .. } => {
+                mark(*src, false);
+                mark(*dst, true);
+            }
+            ScheduleOp::Elementwise { inputs, output, .. } => {
+                for &i in inputs {
+                    mark(i, false);
+                }
+                mark(*output, true);
+            }
+            ScheduleOp::GenericStore { dst, .. } => mark(*dst, true),
+            ScheduleOp::Reduce { src, dst, .. } => {
+                mark(*src, false);
+                mark(*dst, true);
+            }
+            ScheduleOp::Product { lhs, rhs, acc, .. } => {
+                mark(*lhs, false);
+                mark(*rhs, false);
+                mark(*acc, true);
+            }
+            ScheduleOp::ScanStep { state, input, output, .. } => {
+                mark(*state, true);
+                mark(*input, false);
+                mark(*output, true);
+            }
+            _ => {}
+        }
+    }
+    predicated_oob_views.retain(|v| !unpredicated_gmem_views.contains(v));
 
     let mut global_shapes = BTreeMap::new();
     let mut views_needing_tail_bounds = BTreeSet::new();
@@ -3034,12 +3794,16 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                     let gdim = tm.global_shape[axis];
                     if max_origin >= gdim {
-                        return Err(TiledProgramError::OutOfBoundsTileOrigin {
-                            view: v.id,
-                            axis,
-                            max_origin,
-                            global_dim: gdim,
-                        });
+                        if predicated_oob_views.contains(&v.id) {
+                            views_needing_tail_bounds.insert(v.id);
+                        } else {
+                            return Err(TiledProgramError::OutOfBoundsTileOrigin {
+                                view: v.id,
+                                axis,
+                                max_origin,
+                                global_dim: gdim,
+                            });
+                        }
                     }
                     if max_origin.saturating_add(v.shape[axis]) > gdim {
                         views_needing_tail_bounds.insert(v.id);
@@ -3051,6 +3815,46 @@ pub fn validate_tiled_program_with_access_plan(
             norm_view_tuples.insert(v.id, tuple_set);
         } else {
             global_shapes.insert(v.id, v.shape.clone());
+        }
+    }
+
+    for (&alias_id, &backing_id) in &shared_backing {
+        if alias_id == backing_id || shared_backing.contains_key(&backing_id) {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing must map an alias view directly to a distinct canonical backing view".into(),
+            });
+        }
+        let (Some(av), Some(bv)) = (
+            sched.views.iter().find(|v| v.id == alias_id),
+            sched.views.iter().find(|v| v.id == backing_id),
+        ) else {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing references unknown view".into(),
+            });
+        };
+        if av.space != MemorySpace::Gmem
+            || bv.space != MemorySpace::Gmem
+            || av.dtype != bv.dtype
+            || av.is_output != bv.is_output
+            || av.major_to_minor != bv.major_to_minor
+            || global_shapes.get(&alias_id) != global_shapes.get(&backing_id)
+        {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing views must both be GMEM with identical dtype, direction, layout, and global_shape".into(),
+            });
+        }
+        if av.is_output && av.shape != bv.shape {
+            return Err(TiledProgramError::InvalidAlias {
+                output: alias_id,
+                input: backing_id,
+                detail: "shared_backing output views must share matching tile shape".into(),
+            });
         }
     }
 
@@ -3066,7 +3870,7 @@ pub fn validate_tiled_program_with_access_plan(
     // unwritten tail) from ONE normalized write map per GMEM output view.
     let active_grid_axes: Vec<GridAxis> = GridAxis::ALL
         .into_iter()
-        .filter(|&ga| sched.grid[ga.index()] > 1)
+        .filter(|&ga| eff_grid[ga.index()] > 1)
         .collect();
     let normalize_trips_set = |tm: &ViewTileMap,
                                trips_set: &BTreeSet<Vec<u64>>|
@@ -3097,6 +3901,9 @@ pub fn validate_tiled_program_with_access_plan(
                 NormIndexSource::GridDiv(ga, div) => {
                     by_grid.entry(ga).or_default().push((u64::from(div), step));
                 }
+                NormIndexSource::GridMod(_, _) => {
+                    factors.push((step, ext.saturating_sub(1).saturating_mul(step)));
+                }
                 NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => {
                     if include_loops {
                         factors.push((step, ext.saturating_sub(1).saturating_mul(step)));
@@ -3113,7 +3920,7 @@ pub fn validate_tiled_program_with_access_plan(
             a
         };
         for (ga, entries) in by_grid {
-            let gext = u64::from(sched.grid[ga.index()]);
+            let gext = u64::from(eff_grid[ga.index()]);
             let max_idx = gext.saturating_sub(1);
             let max_val = entries.iter().fold(0u64, |acc, &(div, step)| {
                 acc.saturating_add((max_idx / div).saturating_mul(step))
@@ -3183,12 +3990,21 @@ pub fn validate_tiled_program_with_access_plan(
     for v in sched
         .views
         .iter()
-        .filter(|v| v.space == MemorySpace::Gmem && v.is_output)
+        .filter(|v| v.space == MemorySpace::Gmem && v.is_output && !shared_backing.contains_key(&v.id))
     {
-        if reduce_add_outputs.contains(&v.id)
-            && !non_reduce_add_outputs.contains(&v.id)
-            && !read_gmem_views.contains(&v.id)
-        {
+        let members: Vec<&TensorView> = std::iter::once(v)
+            .chain(
+                sched
+                    .views
+                    .iter()
+                    .filter(|u| shared_backing.get(&u.id) == Some(&v.id)),
+            )
+            .collect();
+        if members.iter().all(|m| {
+            reduce_add_outputs.contains(&m.id)
+                && !non_reduce_add_outputs.contains(&m.id)
+                && !read_gmem_views.contains(&m.id)
+        }) {
             continue;
         }
         let is_fresh = v.aliased_input.is_none();
@@ -3200,9 +4016,11 @@ pub fn validate_tiled_program_with_access_plan(
                 });
             }
             if is_fresh
-                && view_uncond_write_trips
-                    .get(&v.id)
-                    .is_none_or(|s| s.is_empty())
+                && members.iter().all(|m| {
+                    view_uncond_write_trips
+                        .get(&m.id)
+                        .is_none_or(|s| s.is_empty())
+                })
             {
                 return Err(TiledProgramError::IncompleteOutputCoverage {
                     view: v.id,
@@ -3213,15 +4031,60 @@ pub fn validate_tiled_program_with_access_plan(
             continue;
         };
 
-        // Build normalized write tuple sets from ONE write-side source of truth.
-        let all_write_tuples = match view_all_write_trips.get(&v.id) {
-            Some(ts) if !ts.is_empty() => normalize_trips_set(tm, ts)?,
-            _ => norm_view_tuples.get(&v.id).cloned().unwrap_or_default(),
-        };
-        let uncond_write_tuples = match view_uncond_write_trips.get(&v.id) {
-            Some(ts) if !ts.is_empty() => normalize_trips_set(tm, ts)?,
-            _ => BTreeSet::new(),
-        };
+        // Build normalized write tuple sets from ONE write-side source of truth across all
+        // sibling windows sharing this canonical backing output tensor.
+        let mut all_write_tuples = BTreeSet::new();
+        let mut uncond_write_tuples = BTreeSet::new();
+        let mut sibling_write_tuples: Vec<BTreeSet<Vec<NormAxisTerms>>> = Vec::with_capacity(members.len());
+        for m in &members {
+            let Some(mtm) = map_by_view.get(&m.id).copied() else {
+                return Err(TiledProgramError::OverlappingOutputTiles {
+                    view: m.id,
+                    grid_axis: active_grid_axes.first().copied().unwrap_or(GridAxis::X),
+                });
+            };
+            let m_all = match view_all_write_trips.get(&m.id) {
+                Some(ts) if !ts.is_empty() => normalize_trips_set(mtm, ts)?,
+                _ => norm_view_tuples.get(&m.id).cloned().unwrap_or_default(),
+            };
+            let m_uncond = match view_uncond_write_trips.get(&m.id) {
+                Some(ts) if !ts.is_empty() => normalize_trips_set(mtm, ts)?,
+                _ => BTreeSet::new(),
+            };
+            all_write_tuples.extend(m_all.iter().cloned());
+            uncond_write_tuples.extend(m_uncond);
+            sibling_write_tuples.push(m_all);
+        }
+        // When multiple sibling views share one backing output tensor, prove they occupy
+        // strictly disjoint CTA-local intervals on at least one axis.
+        if sibling_write_tuples.len() > 1 {
+            let sibling_axis_disjoint = (0..v.shape.len()).any(|ax| {
+                let mut intervals: Vec<(u64, u64)> = Vec::new();
+                for s_set in &sibling_write_tuples {
+                    if s_set.is_empty() {
+                        return false;
+                    }
+                    for t in s_set {
+                        let lo = t[ax].0;
+                        let mut span = v.shape[ax];
+                        for &(src, ext, step) in &t[ax].1 {
+                            if matches!(src, NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_)) {
+                                span = span.saturating_add((ext - 1).saturating_mul(step));
+                            }
+                        }
+                        intervals.push((lo, lo.saturating_add(span)));
+                    }
+                }
+                intervals.sort_unstable();
+                intervals.windows(2).all(|w| w[0].1 <= w[1].0)
+            });
+            if !sibling_axis_disjoint {
+                return Err(TiledProgramError::OverlappingOutputTiles {
+                    view: v.id,
+                    grid_axis: active_grid_axes.first().copied().unwrap_or(GridAxis::X),
+                });
+            }
+        }
 
         // 1. Multi-CTA disjointness over ALL writes (including masked writes).
         if !active_grid_axes.is_empty() {
@@ -3240,6 +4103,7 @@ pub fn validate_tiled_program_with_access_plan(
                     .filter_map(|&(src, ext, step)| match src {
                         NormIndexSource::Grid(ga) => Some((ga, ext, step)),
                         NormIndexSource::GridDiv(_, _)
+                        | NormIndexSource::GridMod(_, _)
                         | NormIndexSource::LoopFwd(_)
                         | NormIndexSource::LoopRev(_) => None,
                     })
@@ -3264,7 +4128,7 @@ pub fn validate_tiled_program_with_access_plan(
                     for &(src, ext, step) in &t[tensor_axis].1 {
                         match src {
                             NormIndexSource::Grid(_) => {}
-                            NormIndexSource::GridDiv(_, _) => {
+                            NormIndexSource::GridDiv(_, _) | NormIndexSource::GridMod(_, _) => {
                                 let e = max_loop_ext.entry((src, step)).or_insert(0);
                                 *e = (*e).max(ext);
                             }
@@ -3319,6 +4183,7 @@ pub fn validate_tiled_program_with_access_plan(
                                 seen_grid = Some(ga);
                             }
                             NormIndexSource::GridDiv(_, _)
+                            | NormIndexSource::GridMod(_, _)
                             | NormIndexSource::LoopFwd(_)
                             | NormIndexSource::LoopRev(_) => {
                                 if step < span && seen_grid.is_some() {
@@ -3396,7 +4261,9 @@ pub fn validate_tiled_program_with_access_plan(
                 for t in &uncond_write_tuples {
                     for &(src, _, _) in &t[tensor_axis].1 {
                         let key = match src {
-                            NormIndexSource::Grid(ga) | NormIndexSource::GridDiv(ga, _) => {
+                            NormIndexSource::Grid(ga)
+                            | NormIndexSource::GridDiv(ga, _)
+                            | NormIndexSource::GridMod(ga, _) => {
                                 AxisSourceKey::Grid(ga)
                             }
                             NormIndexSource::LoopFwd(d) | NormIndexSource::LoopRev(d) => {
@@ -3477,7 +4344,9 @@ pub fn validate_tiled_program_with_access_plan(
                         .1
                         .iter()
                         .filter_map(|&(src, ext, step)| match src {
-                            NormIndexSource::Grid(_) | NormIndexSource::GridDiv(_, _) => None,
+                            NormIndexSource::Grid(_)
+                            | NormIndexSource::GridDiv(_, _)
+                            | NormIndexSource::GridMod(_, _) => None,
                             NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => Some((ext, step)),
                         })
                         .collect();
@@ -4908,7 +5777,6 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
     let p_s = views.add(cfg.io_dtype, vec![c.tq64, c.tk64], &["q", "k"], stage_space, false);
     let acc_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let pv_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
-    let acc_out_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let o_s = views.add(cfg.out_dtype, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let lse_s = views.add(ScalarDType::F32, vec![c.tq64], &["q"], stage_space, false);
 
@@ -4951,7 +5819,7 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
         }),
     );
     ops.push(ScheduleOp::Product { lhs: p_s, rhs: v_s, acc: pv_s, m: cfg.tile_q, n: c.d32, k: cfg.tile_kv, cta_group: 1, role: 0 });
-    ops.push(ScheduleOp::ScanStep { state: acc_s, input: pv_s, output: acc_out_s, role: 0 });
+    ops.push(ScheduleOp::ScanStep { state: acc_s, input: pv_s, output: acc_s, role: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
 
     let fin_idx = ops.len();
@@ -5799,12 +6667,13 @@ pub fn build_tiled_row_program(
     }
     let mut out_bindings = Vec::with_capacity(outputs.len());
     for &(dt, kind) in outputs {
-        let shape = match kind {
-            RowOutputKind::Row => vec![1, cols],
-            RowOutputKind::Parted { parts } => vec![1, cols.saturating_mul(u64::from(parts.max(1)))],
-            RowOutputKind::RowSums { count } => vec![1, u64::from(count.max(1))],
+        let (shape, names): (Vec<u64>, &[&str]) = match kind {
+            RowOutputKind::Row => (vec![1, cols], &["r", "c"]),
+            RowOutputKind::Parted { parts } => (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"]),
+            RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
+            RowOutputKind::RowSumScalar => (vec![1], &["r"]),
         };
-        let oid = views.add(dt, shape, &["r", "c"], MemorySpace::Gmem, true);
+        let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
         out_bindings.push((oid, kind));
     }
     if smem_bytes > 0 {
@@ -5854,12 +6723,14 @@ pub struct RowReduceProgramConfig {
     pub post_side_indices: Vec<usize>,
     /// `(dtype, is_1d_col_broadcast)` per kernel GMEM input view in exact ABI order.
     pub inputs: Vec<(ScalarDType, bool)>,
-    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ...]`).
+    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ..., stat_out?]`).
     pub output_dtypes: Vec<ScalarDType>,
-    /// Maps each auxiliary output (`output_dtypes[1..]`) to `(is_post, prog_out_idx)`.
+    /// Maps each auxiliary output (`output_dtypes[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
     pub aux_sources: Vec<(bool, u16)>,
     pub stage_cap_elems: u32,
     pub smem_bytes: u32,
+    pub runtime_eps: bool,
+    pub stat_output: bool,
 }
 
 /// Builds a device-agnostic multi-pass row-reduction [`TiledProgram`] (`pre_program` ->
@@ -5869,7 +6740,7 @@ pub fn build_tiled_row_reduce_program(
 ) -> Result<TiledProgram, TiledProgramError> {
     if cfg.inputs.is_empty()
         || cfg.output_dtypes.is_empty()
-        || cfg.aux_sources.len() + 1 != cfg.output_dtypes.len()
+        || cfg.aux_sources.len() + 1 + usize::from(cfg.stat_output) != cfg.output_dtypes.len()
         || cfg.block_threads == 0
         || cfg.min_cta_per_sm == 0
     {
@@ -5906,8 +6777,13 @@ pub fn build_tiled_row_reduce_program(
     let pre_side_views = resolve_sides(&cfg.pre_side_indices)?;
     let post_side_views = resolve_sides(&cfg.post_side_indices)?;
     let mut out_ids = Vec::with_capacity(cfg.output_dtypes.len());
-    for &dt in &cfg.output_dtypes {
-        out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+    let row_out_count = cfg.output_dtypes.len() - usize::from(cfg.stat_output);
+    for (i, &dt) in cfg.output_dtypes.iter().enumerate() {
+        if i < row_out_count {
+            out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+        } else {
+            out_ids.push(views.add(dt, vec![1], &["r"], MemorySpace::Gmem, true));
+        }
     }
     if cfg.smem_bytes > 0 {
         let words = u64::from(cfg.smem_bytes.div_ceil(4));
@@ -5926,6 +6802,8 @@ pub fn build_tiled_row_reduce_program(
             aux_sources: cfg.aux_sources,
             stage_cap_elems: cfg.stage_cap_elems,
             outputs: out_ids,
+            runtime_eps: cfg.runtime_eps,
+            stat_output: cfg.stat_output,
             accurate: cfg.accurate,
             uses_pdl: cfg.uses_pdl,
             min_cta_per_sm: cfg.min_cta_per_sm,
@@ -6235,7 +7113,7 @@ mod provenance {
                 ScheduleOp::Reduce { dst, .. } => {
                     rt.active_cons.remove(dst);
                     sum.set_strong(ProvLoc::Base(*dst), BTreeSet::new(), BTreeSet::new(), gself(*dst));
-                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachments.get(&op_idx) {
+                    if let Some(TileOpAttachment::Reduce(kind)) = prog.op_attachment(op_idx) {
                         match *kind {
                             ReduceKind::OnlineSoftmax { p_view, sum_view, .. } => {
                                 rt.active_cons.remove(&p_view);
@@ -7565,5 +8443,46 @@ mod tests {
         let no_seg_cfg = FlashAttentionConfig { has_segment_ids: false, ..cfg };
         let fwd_plain = build_tiled_bhsd_flash_attention_fwd("bhsd_plain_fwd", no_seg_cfg, MemorySpace::Vmem, 1, GridRemap::Identity).unwrap();
         assert!(!fwd_plain.op_attachments.values().any(|a| *a == TileOpAttachment::ZeroMaskedRows));
+    }
+
+    #[test]
+    fn persistent_work_partition_balances_final_wave_and_isolates_split_scratch() {
+        let cands = persistent_work_candidates(1, 352, 64, 74, 4);
+        assert!(cands.contains(&WorkPartitionMode::DataParallel));
+        assert!(cands.contains(&WorkPartitionMode::BalancedTail {
+            full_wave_tiles: 296,
+            tail_tiles: 56,
+            split_workers: 74,
+        }));
+        assert!(cands.contains(&WorkPartitionMode::BalancedTail {
+            full_wave_tiles: 222,
+            tail_tiles: 130,
+            split_workers: 74,
+        }));
+
+        let dp = derive_work_partition(1, 352, 64, 74, WorkPartitionMode::DataParallel).unwrap();
+        assert_eq!(dp.longest_worker_steps, 5 * 64);
+        assert_eq!(dp.split_tile_count, 0);
+
+        let bt = derive_work_partition(
+            1,
+            352,
+            64,
+            74,
+            WorkPartitionMode::BalancedTail {
+                full_wave_tiles: 296,
+                tail_tiles: 56,
+                split_workers: 74,
+            },
+        )
+        .unwrap();
+        assert_eq!(bt.longest_worker_steps, 4 * 64 + 49);
+        assert!(bt.split_tile_count > 0 && bt.split_tile_count <= 56);
+
+        let skinny = persistent_work_candidates(1, 16, 96, 74, 8);
+        assert!(skinny.contains(&WorkPartitionMode::EqualSplitK { splits: 4 }));
+        let sk = derive_work_partition(1, 16, 96, 74, WorkPartitionMode::EqualSplitK { splits: 4 }).unwrap();
+        assert_eq!(sk.split_tile_count, 16);
+        assert_eq!(sk.longest_worker_steps, 24);
     }
 }

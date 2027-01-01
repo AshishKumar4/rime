@@ -680,7 +680,11 @@ const GEMM_GROUPED_GMM_ATTRS: &[AttrSpec] = gemm_attrs!(
     opt_u32("k_parts", 1),
 );
 
-const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(opt_u32("requested_splits", 0));
+const GEMM_GROUPED_TGMM_ATTRS: &[AttrSpec] = gemm_attrs!(
+    opt_u32("requested_splits", 0),
+    opt_bool("explicit", false),
+    opt_bool("whole", false),
+);
 
 const SPLITK_GEMV_ATTRS: &[AttrSpec] = &[
     opt_str_none("prologue_b", &[]),
