@@ -1810,7 +1810,12 @@ mod tests {
                             }
                             ScheduleOp::Elementwise { inputs, output, .. } => {
                                 let out = match att {
-                                    None => locals[&inputs[0]].clone(),
+                                    None if inputs.len() == 1 => locals[&inputs[0]].clone(),
+                                    None => locals[&inputs[0]]
+                                        .iter()
+                                        .zip(&locals[&inputs[1]])
+                                        .map(|(&x, &y)| x + y)
+                                        .collect(),
                                     Some(TileOpAttachment::ElementwiseOp(op)) => {
                                         let a = &locals[&inputs[0]];
                                         let b = &locals[&inputs[1]];
