@@ -103,101 +103,65 @@ pub(super) struct TmaSchedulePlan {
     pub(super) uses_ring_cycle: bool,
 }
 
-fn axis_idx(ga: GridAxis) -> usize {
-    match ga {
-        GridAxis::X => 0,
-        GridAxis::Y => 1,
-        GridAxis::Z => 2,
-    }
-}
-
-/// Checks whether any cluster in `sched.grid` contains two physical CTA ranks whose remapped
-/// grid-driven origin coordinates for `tm` disagree.
+/// Checks in O(1) with zero allocations whether any cluster in `sched.grid` contains two physical
+/// CTA ranks whose remapped grid-driven origin coordinates for `tm` disagree.
 fn multicast_origin_varies(
     sched: &KernelSchedule,
     grid_remap: rime_schedule::tile_graph::GridRemap,
     tm: &ViewTileMap,
 ) -> bool {
-    let grid_terms: Vec<(usize, u32)> = tm
-        .mappings
-        .iter()
-        .filter_map(|m| match m.source {
-            TileIndexSource::Grid(ga) => Some((axis_idx(ga), 1u32)),
-            TileIndexSource::GridDiv { axis: ga, div } => Some((axis_idx(ga), div)),
-            _ => None,
-        })
-        .collect();
-    if grid_terms.is_empty() {
-        return false;
-    }
     let [gx, gy, gz] = sched.grid;
     let [cx, cy, cz] = sched.cluster;
-    // Z is untouched by `GridRemap`, so verify Z terms directly in O(1).
-    for &(ax, div) in &grid_terms {
-        if ax == 2 && cz > 1 && !(div > 0 && (div.is_multiple_of(cz) || div >= gz)) {
+    let group_x = match grid_remap {
+        rime_schedule::tile_graph::GridRemap::Identity => 1,
+        rime_schedule::tile_graph::GridRemap::SwizzleGroup { group_x }
+        | rime_schedule::tile_graph::GridRemap::CausalBandPartition { group_x, .. } => group_x.max(1),
+    };
+    let swizzled_2d = gx > 1 && gy > 1 && group_x > 1 && group_x < gx;
+    let cx64 = u64::from(cx.max(1));
+    let g64 = u64::from(group_x);
+    let gy64 = u64::from(gy);
+    let tail_w = u64::from(gx % group_x);
+    let panel_tiles = g64 * gy64;
+
+    tm.mappings.iter().any(|m| {
+        let (ax, div) = match m.source {
+            TileIndexSource::Grid(ga) => (ga.index(), 1u32),
+            TileIndexSource::GridDiv { axis: ga, div } => (ga.index(), div),
+            _ => return false,
+        };
+        if div == 0 {
             return true;
         }
-    }
-    let xy_terms: Vec<(usize, u32)> = grid_terms.into_iter().filter(|&(ax, _)| ax < 2).collect();
-    if xy_terms.is_empty() {
-        return false;
-    }
-    let is_identity_remap = match grid_remap {
-        rime_schedule::tile_graph::GridRemap::Identity => true,
-        rime_schedule::tile_graph::GridRemap::SwizzleGroup { group_x } => {
-            gx <= 1 || gy <= 1 || group_x <= 1
+        let (cdim, gdim) = (sched.cluster[ax], sched.grid[ax]);
+        if div >= gdim {
+            return false;
         }
-        rime_schedule::tile_graph::GridRemap::CausalBandPartition { group_x, longest_first } => {
-            !longest_first && (gx <= 1 || gy <= 1 || group_x <= 1)
+        if ax == 2 || !swizzled_2d {
+            return cdim > 1 && !div.is_multiple_of(cdim);
         }
-    };
-    if is_identity_remap {
-        return xy_terms.iter().any(|&(ax, div)| {
-            let (cdim, gdim) = (sched.cluster[ax], sched.grid[ax]);
-            cdim > 1 && !(div > 0 && (div.is_multiple_of(cdim) || div >= gdim))
-        });
-    }
-    // Non-identity 2D remap: evaluate remapped origins across every 2D cluster when bounded;
-    // for oversized grids, reject unless every cluster in the first/last panels agrees and the
-    // swizzle period cleanly tiles physical clusters.
-    let ncx = (gx / cx.max(1)).max(1);
-    let ncy = (gy / cy.max(1)).max(1);
-    let total_2d = u64::from(ncx) * u64::from(ncy);
-    let eval_terms = |rx: u32, ry: u32| -> Vec<u32> {
-        let log = grid_remap.eval(sched.grid, [rx, ry, 0]);
-        xy_terms.iter().map(|&(ax, div)| log[ax] / div.max(1)).collect()
-    };
-    let cluster_varies = |bx0: u32, by0: u32| -> bool {
-        let base = eval_terms(bx0, by0);
-        for dy in 0..cy {
-            for dx in 0..cx {
-                if (dx != 0 || dy != 0) && eval_terms(bx0 + dx, by0 + dy) != base {
-                    return true;
-                }
-            }
+        let div64 = u64::from(div);
+        if ax == 1 {
+            // Under `swizzle_2d`, `linear = ry * gx + rx`, `rem = linear % (g * gy)`, `ly = rem / panel_w`.
+            // Across X-cluster `[L .. L + cx)`, `ly / div` is constant iff every panel & `div`-row
+            // stripe aligns with `cx`. Across Y-cluster (`cy > 1`), `linear` steps by `gx`, which
+            // preserves `ly` iff `gx` is a multiple of `panel_tiles`.
+            let x_ok = cx <= 1
+                || (panel_tiles.is_multiple_of(cx64)
+                    && (div64 * g64).is_multiple_of(cx64)
+                    && (tail_w == 0 || (div64 * tail_w).is_multiple_of(cx64)));
+            let y_ok = cy <= 1 || u64::from(gx).is_multiple_of(panel_tiles);
+            !(x_ok && y_ok)
+        } else {
+            // Logical X (`lx = panel * g + rem % panel_w`, or `gx - 1 - lx` when `longest_first`):
+            // across X-cluster (`cx > 1`), `lx / div` is invariant iff `g` and `div` both align
+            // with `cx` (since `cx | gx` then aligns `tail_w` and `gx - 1 - lx` too). Across
+            // Y-cluster (`cy > 1`), `linear` jumps by `gx` across distinct `lx` panels.
+            let x_ok = cx <= 1 || (group_x.is_multiple_of(cx) && div.is_multiple_of(cx));
+            let y_ok = cy <= 1;
+            !(x_ok && y_ok)
         }
-        false
-    };
-    if total_2d <= 4096 {
-        for byc in 0..ncy {
-            for bxc in 0..ncx {
-                if cluster_varies(bxc * cx, byc * cy) {
-                    return true;
-                }
-            }
-        }
-        false
-    } else {
-        // Oversized 2D remapped grid: check boundary clusters and reject unverified interior.
-        for byc in [0, ncy - 1] {
-            for bxc in [0, ncx - 1] {
-                if cluster_varies(bxc * cx, byc * cy) {
-                    return true;
-                }
-            }
-        }
-        true
-    }
+    })
 }
 
 fn scalar_dtype_to_tma(dt: ScalarDType) -> Result<TmaDataType, ScheduleLowerError> {

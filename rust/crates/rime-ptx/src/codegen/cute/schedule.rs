@@ -9975,6 +9975,13 @@ mod tests {
                 let mut noop_remap = mprog.clone();
                 noop_remap.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
                 assert!(NvidiaPtxLowerer.lower_tiled(&noop_remap, &TargetSm::Sm103a).is_ok());
+                let mut large_ok = mprog.clone();
+                large_ok.schedule.grid = [1024, 16, 1];
+                large_ok.tile_maps[0].global_shape = vec![1024 * 128, mc_k as u64];
+                large_ok.tile_maps[1].global_shape = vec![mc_k as u64, 16 * 64];
+                large_ok.tile_maps[2].global_shape = vec![1024 * 128, 16 * 64];
+                large_ok.grid_remap = GridRemap::SwizzleGroup { group_x: 2 };
+                assert!(NvidiaPtxLowerer.lower_tiled(&large_ok, &TargetSm::Sm103a).is_ok());
                 let mut bad_remap = mprog.clone();
                 bad_remap.schedule.grid = [6, 2, 1];
                 bad_remap.tile_maps[0].global_shape = vec![6 * 128, mc_k as u64];
