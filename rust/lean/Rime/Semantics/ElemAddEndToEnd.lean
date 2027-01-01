@@ -107,16 +107,14 @@ private theorem slice_eq_wordBytes (w : UInt32) : slice w = NV.wordBytes w := by
 private theorem coversAt_entry_iff (w : Nat → UInt32) (k t j : Nat) (hj : j < 4) :
     coversAt (entry w k) ⟨.global, 0, 0x102000 + 4 * t + j⟩ = decide (k = t) := by
   simp only [coversAt, entry, beq_self_eq_true, Bool.true_and]
-  by_cases hkt : k = t
-  · subst hkt
-    have h1 : 0x102000 + 4 * k ≤ 0x102000 + 4 * k + j := by omega
-    have h2 : 0x102000 + 4 * k + j < 0x102000 + 4 * k + 4 := by omega
-    simp [h1, h2]
-  · have hfalse : ¬ (0x102000 + 4 * k ≤ 0x102000 + 4 * t + j ∧
-        0x102000 + 4 * t + j < 0x102000 + 4 * k + 4) := by omega
-    cases h1 : decide (0x102000 + 4 * k ≤ 0x102000 + 4 * t + j) <;>
-      cases h2 : decide (0x102000 + 4 * t + j < 0x102000 + 4 * k + 4) <;>
-      simp_all
+  -- Both sides as propositions: the write's four bytes hold byte `4 * t + j` exactly when `k = t`.
+  rw [Bool.eq_iff_iff]
+  simp only [Bool.and_eq_true, decide_eq_true_eq]
+  constructor
+  · intro h
+    omega
+  · intro h
+    exact ⟨by omega, by omega⟩
 
 private theorem list_find?_map_entry (w : Nat → UInt32) (t j : Nat) (hj : j < 4) :
     ∀ n, t < n →
@@ -204,15 +202,13 @@ private theorem projectWordMem_elemAdd_toUInt32 (g : Store) (b idx : Nat) :
       gword g (elemAddLayout.base b + 4 * idx) := by
   have hlt : readLeNat (storeGlobalMem g) (elemAddLayout.base b + 4 * idx) 4 < 2 ^ 32 :=
     readLeNat_four_lt (storeGlobalMem g) _
-  have hcomm : idx * 4 = 4 * idx := Nat.mul_comm idx 4
-  rw [gword_eq_readLeNat]
-  simp only [projectWordMem, elemAddLayout, hcomm]
-  apply UInt32.eq_of_toBitVec_eq
-  apply BitVec.eq_of_toNat_eq
-  simp only [UInt64.toNat_toUInt32, UInt64.ofNat, UInt64.toNat, UInt32.ofNat, UInt32.toNat,
-    BitVec.toNat_ofNat]
   have hlt64 : readLeNat (storeGlobalMem g) (elemAddLayout.base b + 4 * idx) 4 < 2 ^ 64 := by omega
-  rw [Nat.mod_eq_of_lt hlt64, Nat.mod_eq_of_lt hlt]
+  -- Each element is a 4-byte word: `projectWordMem` reads it at `base + idx * 4`.
+  change (UInt64.ofNat (readLeNat (storeGlobalMem g) (elemAddLayout.base b + idx * 4) 4)).toUInt32 = _
+  rw [Nat.mul_comm idx 4, gword_eq_readLeNat]
+  apply UInt32.toNat_inj.mp
+  rw [UInt64.toNat_toUInt32, UInt64.toNat_ofNat', UInt32.toNat_ofNat', Nat.mod_eq_of_lt hlt64,
+    Nat.mod_eq_of_lt hlt]
 
 /-- **End-to-End `StableHLO/RimeGraph -> TiledProgram -> NV.PTX -> NV.SASS` Theorem (`ElemAdd`)**:
 For EVERY initial global memory `g : NV.Store`:
@@ -250,14 +246,20 @@ theorem elemAdd_graph_to_sass_end_to_end (g : Store) :
   have hbytes : ∀ j < 4, globalMemOf m (0x102000 + 4 * idx + j) = (NV.wordBytes (wQ g idx)).getD j 0 := by
     intro j hj
     change m ⟨.global, 0, 0x102000 + 4 * idx + j⟩ = _
-    rw [hfinal ⟨.global, 0, 0x102000 + 4 * idx + j⟩, finalMem_eq, sass_writes g]
+    rw [hfinal ⟨.global, 0, 0x102000 + 4 * idx + j⟩, finalMem_eq]
+    -- The launch's events are `evsQ g`, whose writes `sass_writes` names.
+    change finalOf (writes (evsQ g)) (sassQ g).mem ⟨.global, 0, 0x102000 + 4 * idx + j⟩ = _
+    rw [sass_writes g]
     exact finalOf_spec_byte (wQ g) (sassQ g).mem idx j hidx hj
   have hread : readLeNat (globalMemOf m) (0x102000 + 4 * idx) 4 = (wQ g idx).toNat :=
     readLeNat_of_wordBytes hbytes
   have hlhs : projectWordMem elemAddLayout (globalMemOf m) 2 idx = (wQ g idx).toUInt64 := by
-    have hcomm : idx * 4 = 4 * idx := Nat.mul_comm idx 4
-    simp only [projectWordMem, elemAddLayout, hcomm, hread]
-    rfl
+    have hw := (wQ g idx).toNat_lt
+    change UInt64.ofNat (readLeNat (globalMemOf m) (0x102000 + idx * 4) 4) = _
+    rw [Nat.mul_comm idx 4, hread]
+    apply UInt64.toNat_inj.mp
+    rw [UInt64.toNat_ofNat', UInt32.toNat_toUInt64]
+    exact Nat.mod_eq_of_lt (by omega)
   have htiled :
       denoteTiledProg elemAddOps elemAddTiled
         (projectWordMem elemAddLayout (storeGlobalMem g)) 2 idx =

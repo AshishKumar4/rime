@@ -1320,7 +1320,7 @@ theorem physical_waits_relaxes_synthetic_token {W_phys : Nat → Nat → Prop}
    fun _ _ ha hb hne hnab hnba => concurrent_frontier_race_free hcomp hw ha hb hne hnab hnba⟩
 
 /-- Iterated sequential execution of a loop body for `n` turns. -/
-def execIter : Nat → List AtomicOp → GlobalMem → GlobalMem
+noncomputable def execIter : Nat → List AtomicOp → GlobalMem → GlobalMem
   | 0, _, m => m
   | n + 1, body, m => execIter n body (execGraph body m)
 
@@ -1390,29 +1390,94 @@ theorem counted_loop_flatten_prunes_counter_sound (n : Nat)
   exact execGraph_agrees_outside hw_post hnoRead_post
     (hag_iter n (execAtomic counterSeed m) m hag0) a (hdisj a hobs)
 
-/-- Dynamic-count loop execution (`Step::repeat_dynamic_count` driven by mapped `DynamicWorkHeader`
-fields `limit` and `earlyExit`): executes `limit` turns while `earlyExit = 0`, halting immediately
-if `earlyExit ≠ 0`. -/
-def execDynCount (limit earlyExit : Nat) (body : List AtomicOp) (m : GlobalMem) : GlobalMem :=
-  if earlyExit ≠ 0 then m else execIter limit body m
+/-- A segment leaves every byte none of its ops writes as it was. -/
+theorem execGraph_frame {ops : List AtomicOp} (hw : ∀ op ∈ ops, op.WellBehaved) {a : Nat}
+    (hnot : ∀ op ∈ ops, ¬ op.Writes a) (m : GlobalMem) : execGraph ops m a = m a := by
+  induction ops generalizing m with
+  | nil => rfl
+  | cons op rest ih =>
+    rw [execGraph_cons, ih (fun o ho => hw o (List.mem_cons_of_mem op ho))
+      (fun o ho => hnot o (List.mem_cons_of_mem op ho)) (execAtomic op m)]
+    exact execAtomic_frame (hw op List.mem_cons_self) m (hnot op List.mem_cons_self)
 
-/-- **Shape-Polymorphic `DynamicWorkHeader` In-Place Replay Soundness**:
-Patching `DynamicWorkHeader` bytes `Hdr` before replay preserves exact dynamic loop execution:
-`earlyExit = 0` runs exact `limit` turns of `body`, `earlyExit ≠ 0` runs 0 turns, and whenever
-`body` reads no non-header bytes from `Hdr` and writes no observable header bytes, the single
-compiled monolithic graph evaluates identically to an unpatched specialization for `(limit, earlyExit)`. -/
-theorem dynamic_work_header_replay_sound (limitAddr earlyAddr : Nat)
-    (body : List AtomicOp) (m : GlobalMem) :
-    (readU32 m earlyAddr = 0 →
-      execDynCount (readU32 m limitAddr) (readU32 m earlyAddr) body m =
-        execIter (readU32 m limitAddr) body m) ∧
-    (readU32 m earlyAddr ≠ 0 →
-      execDynCount (readU32 m limitAddr) (readU32 m earlyAddr) body m = m) := by
-  constructor
-  · intro hz
-    simp [execDynCount, hz]
-  · intro hnz
-    simp [execDynCount, hnz]
+/-- Two memories that agree on `k` bytes from `addr` read the same little-endian number there. -/
+theorem readLeNat_congr {m1 m2 : GlobalMem} : ∀ (k addr : Nat),
+    (∀ i < k, m1 (addr + i) = m2 (addr + i)) → readLeNat m1 addr k = readLeNat m2 addr k
+  | 0, _, _ => rfl
+  | k + 1, addr, h => by
+    have h0 : m1 addr = m2 addr := by simpa using h 0 (by omega)
+    have hrest := readLeNat_congr k (addr + 1) fun i hi => by
+      have hi' := h (i + 1) (by omega)
+      rwa [show addr + (i + 1) = addr + 1 + i by omega] at hi'
+    simp only [readLeNat, h0, hrest]
+
+/-- A `U32` word no op of a segment writes reads the same after it. -/
+theorem readU32_of_unwritten {ops : List AtomicOp} (hw : ∀ op ∈ ops, op.WellBehaved) {addr : Nat}
+    (hnot : ∀ op ∈ ops, ∀ i < 4, ¬ op.Writes (addr + i)) (m : GlobalMem) :
+    readU32 (execGraph ops m) addr = readU32 m addr := by
+  unfold readU32
+  exact readLeNat_congr 4 addr fun i hi => execGraph_frame hw (fun op hop => hnot op hop i hi) m
+
+/-- The device-side dynamic-count loop (`Step::repeat_dynamic_count`: one `CU_GRAPH_COND_TYPE_WHILE`
+node whose condition `rime_dyn_count` in `conditions.ptx` sets): before turn `i` it reads the live
+`limit` and `earlyExit` words again from memory (the mapped `DynamicWorkHeader` the host patched before
+the replay), and runs `body` while `i < limit` and `earlyExit = 0`. `fuel` bounds the unfolding. -/
+noncomputable def execDynWhile (limitAddr earlyAddr : Nat) (body : List AtomicOp) :
+    Nat → Nat → GlobalMem → GlobalMem
+  | 0, _, m => m
+  | fuel + 1, i, m =>
+    if i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0 then
+      execDynWhile limitAddr earlyAddr body fuel (i + 1) (execGraph body m)
+    else m
+
+/-- While `body` writes neither header word, the device loop from turn `i` runs exactly the turns
+`limit - i` the header held when it began, or none when `earlyExit` was set. -/
+theorem execDynWhile_eq (limitAddr earlyAddr : Nat) (body : List AtomicOp)
+    (hw : ∀ op ∈ body, op.WellBehaved)
+    (hlim : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (limitAddr + i))
+    (hearly : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (earlyAddr + i)) :
+    ∀ (fuel i : Nat) (m : GlobalMem), readU32 m limitAddr ≤ i + fuel →
+      execDynWhile limitAddr earlyAddr body fuel i m =
+        if readU32 m earlyAddr = 0 then execIter (readU32 m limitAddr - i) body m else m := by
+  intro fuel
+  induction fuel with
+  | zero =>
+    intro i m hle
+    have h0 : readU32 m limitAddr - i = 0 := by omega
+    simp only [execDynWhile, h0, execIter, ite_self]
+  | succ fuel ih =>
+    intro i m hle
+    have hL := readU32_of_unwritten hw hlim m
+    have hE := readU32_of_unwritten hw hearly m
+    simp only [execDynWhile]
+    by_cases hz : readU32 m earlyAddr = 0
+    · by_cases hi : i < readU32 m limitAddr
+      · have hc : i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0 := And.intro hi hz
+        have hle' : readU32 (execGraph body m) limitAddr ≤ i + 1 + fuel := by omega
+        rw [if_pos hc, ih (i + 1) (execGraph body m) hle', hL, hE, if_pos hz, if_pos hz]
+        have hstep : readU32 m limitAddr - i = (readU32 m limitAddr - (i + 1)) + 1 := by omega
+        rw [hstep]
+        rfl
+      · have hc : ¬ (i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0) := fun h => hi h.1
+        have h0 : readU32 m limitAddr - i = 0 := by omega
+        rw [if_neg hc, if_pos hz, h0]
+        rfl
+    · have hc : ¬ (i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0) := fun h => hz h.2
+      rw [if_neg hc, if_neg hz]
+
+/-- **Shape-Polymorphic `DynamicWorkHeader` In-Place Replay Soundness**: one compiled monolithic
+graph whose dynamic loop reads its trip count and early exit from the header the host patched before
+the replay leaves exactly the memory of the graph specialized to that shape, its `limit` turns written
+out (`flattenIter`, one graph per shape), or of no turn when `earlyExit` is set: no per-shape graph
+is needed, whatever `limit` the header holds. -/
+theorem dynamic_work_header_replay_sound (limitAddr earlyAddr : Nat) (body : List AtomicOp)
+    (hw : ∀ op ∈ body, op.WellBehaved)
+    (hlim : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (limitAddr + i))
+    (hearly : ∀ op ∈ body, ∀ i < 4, ¬ op.Writes (earlyAddr + i)) (m : GlobalMem) :
+    execDynWhile limitAddr earlyAddr body (readU32 m limitAddr) 0 m =
+      if readU32 m earlyAddr = 0 then execGraph (flattenIter (readU32 m limitAddr) body) m else m := by
+  rw [execDynWhile_eq limitAddr earlyAddr body hw hlim hearly (readU32 m limitAddr) 0 m (by omega),
+    Nat.sub_zero, counted_loop_flatten_sound]
 
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
@@ -1456,6 +1521,9 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.const_while_false_fold_sound,
     ``Rime.Semantics.GraphPruning.counted_loop_flatten_sound,
     ``Rime.Semantics.GraphPruning.counted_loop_flatten_prunes_counter_sound,
+    ``Rime.Semantics.GraphPruning.execGraph_frame,
+    ``Rime.Semantics.GraphPruning.readU32_of_unwritten,
+    ``Rime.Semantics.GraphPruning.execDynWhile_eq,
     ``Rime.Semantics.GraphPruning.dynamic_work_header_replay_sound ]
 
 private def allowedPruningAxioms : List Name :=

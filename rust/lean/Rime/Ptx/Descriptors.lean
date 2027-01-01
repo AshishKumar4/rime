@@ -197,7 +197,8 @@ private theorem decode_fields (d : Std.U64) (start_addr lbo sbo : Std.U32) (base
   unfold NV.Async.Wgmma.Desc.decode descOf
   rw [f 0 14 (by decide), f 16 14 (by decide), f 32 14 (by decide), f 49 3 (by decide), f 62 2 (by decide), hcode]
   simp only [NV.Async.Wgmma.Desc.mk.injEq, Nat.shiftLeft_eq]
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  -- The fields in order, the last (`absLbo`) `false` in both: `wgmma` reads no absolute leading address.
+  refine ⟨?_, ?_, ?_, ?_, ?_, trivial⟩
   · rw [hd]; omega
   · rw [hd]; omega
   · rw [hd]; omega
@@ -686,9 +687,10 @@ private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} 
       idesc.transB = (NV.Async.Tcgen05.IDesc.decode d).transB := by
   unfold NV.Async.Tcgen05.IDesc.decodeScaled at h
   -- The do block's join points inlined, `cases` rules out every refusal, which throws; each success returns the
-  -- descriptor its fields build.
+  -- descriptor its fields build. The K-of-96 scale-factor count and IDs (`k96`) are `if`s inside the conditions
+  -- and the returned form, which `split_ifs` takes apart; `split` takes the `match` on the scale-factor type.
   dsimp only at h
-  repeat' split at h
+  repeat' (first | split_ifs at h | split at h)
   all_goals
     first
     | (cases h; done)
