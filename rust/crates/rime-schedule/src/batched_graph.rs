@@ -2280,14 +2280,12 @@ mod tests {
             };
             let fwd_outs = run_fwd(&g);
             let h_chunks = &fwd_outs[2];
-            let mut bwd_ins = vec![q.clone(), k.clone(), v.clone(), d_out.clone(), g.clone()];
+            let mut bwd_ins = vec![q.clone(), k.clone(), v.clone(), d_out.clone(), h_chunks.clone(), d_ht.clone(), g.clone()];
             if has_beta {
                 bwd_ins.push(beta.clone());
             }
-            bwd_ins.push(h_chunks.clone());
-            bwd_ins.push(d_ht.clone());
             let bwd_outs = eval_recurrence_tiled_program(&bwd, &bwd_ins);
-            let dg = &bwd_outs[3];
+            let dg = &bwd_outs[4];
             let loss_of = |g_in: &[f64]| -> f64 {
                 let outs = run_fwd(g_in);
                 let lo: f64 = outs[0].iter().zip(&d_out).map(|(a, b)| a * b).sum();
@@ -2344,13 +2342,13 @@ mod tests {
             let d_ht = vec![1.0; 4];
             let bouts = eval_recurrence_tiled_program(
                 &rbwd,
-                &[q.clone(), k.clone(), v.clone(), d_out, g.clone(), outs[2].clone(), d_ht],
+                &[q.clone(), k.clone(), v.clone(), d_out, outs[2].clone(), d_ht, g.clone()],
             );
             // Loss = sum(H_final) = 4 * 2^(g[127] + g[191]) -> dL/dg[191] = 4 * 0.25 * ln(2) = ln(2).
             assert!(
-                (bouts[3][191] - std::f64::consts::LN_2).abs() < 1e-6,
+                (bouts[4][191] - std::f64::consts::LN_2).abs() < 1e-6,
                 "ragged terminal dg[191]: got {}, want ln(2)={}",
-                bouts[3][191],
+                bouts[4][191],
                 std::f64::consts::LN_2
             );
         }
@@ -2397,7 +2395,7 @@ mod tests {
             let d_ht = vec![0.1; 16];
             let kbouts = eval_recurrence_tiled_program(
                 &kbwd,
-                &[q, k, v, d_out, g, beta, starts, kouts[2].clone(), d_ht],
+                &[q, k, v, d_out, kouts[2].clone(), d_ht, g, beta, starts],
             );
             for (oi, buf) in kbouts.iter().enumerate() {
                 assert!(buf.iter().all(|x| x.is_finite()), "packed KDA bwd output {oi} contains NaN/inf");
