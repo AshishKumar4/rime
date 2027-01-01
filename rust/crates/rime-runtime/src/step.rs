@@ -662,18 +662,19 @@ impl Step {
         Ok(self.last_value(hdr_contract))
     }
 
-    /// Views a 4-byte aligned `U32[1]` field inside [`Self::dynamic_work_header`] at `byte_offset`
-    /// (e.g. `OFF_DECODE_STEPS`, `OFF_LOOP_PASSES`, `OFF_BRANCH_SELECTOR`, `OFF_EARLY_EXIT_FLAG`).
+    /// Views the `U32[1]` word of [`Self::dynamic_work_header`] at `byte_offset` (e.g. `OFF_DECODE_STEPS`,
+    /// `OFF_LOOP_PASSES`, `OFF_BRANCH_SELECTOR`, `OFF_EARLY_EXIT_FLAG`): the flag or limit of a loop or conditional.
+    /// The header's words lie where a word may, not where a tensor does.
     pub fn dynamic_work_field(
         &mut self,
         header: Value,
         byte_offset: u64,
     ) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[header])?;
-        if !self.slots[slots[0]].dynamic_header || !byte_offset.is_multiple_of(4) {
+        if !self.slots[slots[0]].dynamic_header {
             return Err(RuntimeError::OutOfScope);
         }
-        self.within(header, byte_offset, BufferDType::U32, &[1])
+        self.view(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
     }
 
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
@@ -728,11 +729,16 @@ impl Step {
     /// `value`, so that whatever else reads or writes `value` waits for it as it would for `value`, and the memory
     /// lives as long. It starts where any tensor may ([`rime_graph::ALIGN`]), and lies within `value`.
     pub fn within(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        self.view(value, from, dtype, dims, rime_graph::ALIGN)
+    }
+
+    /// The view [`Self::within`] makes, from a multiple of `align`.
+    fn view(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64], align: u64) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[value])?;
         let (contract, bytes) = contract(dtype, dims)?;
         let whole = &self.slots[slots[0]];
         let inside = from.checked_add(bytes as u64).is_some_and(|end| end <= whole.bytes);
-        if !inside || !from.is_multiple_of(rime_graph::ALIGN) {
+        if !inside || !from.is_multiple_of(align) {
             let of = whole.bytes;
             return Err(RuntimeError::Buffers(format!("a view of {bytes} bytes from byte {from} of {of}")));
         }
