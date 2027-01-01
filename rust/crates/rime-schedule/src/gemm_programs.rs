@@ -2151,6 +2151,128 @@ pub fn build_tiled_hopper_coop_gemm_program(
     )
 }
 
+// =================================================================================================
+// 7. All-Target (`sm_80`/`sm_86`/`sm_89`/`sm_120a`) `MmaSync` Dense GEMM TiledProgram
+// =================================================================================================
+
+#[derive(Debug, Clone)]
+pub struct MmaSyncDenseGemmConfig {
+    pub name: String,
+    pub dtype: ScalarDType,
+    pub out_dtype: ScalarDType,
+    pub b_kn: bool,
+    pub m: u64,
+    pub n: u64,
+    pub k: u64,
+    pub tile_m: u32,
+    pub tile_n: u32,
+    pub tile_k: u32,
+    pub block_threads: u32,
+    pub grid_remap: GridRemap,
+}
+
+/// Builds a verified single-role `MmaSync` dense GEMM [`TiledProgram`] targeting Ampere, Ada, and
+/// Blackwell Consumer (`sm_80`/`sm_86`/`sm_89`/`sm_120a`), lowering cleanly through `rime-cute`'s
+/// `MmaAtom::mma_sync` + `ldmatrix` + swizzled SMEM pipeline.
+pub fn build_tiled_mma_sync_dense_gemm_program(
+    cfg: MmaSyncDenseGemmConfig,
+) -> Result<TiledProgram, TiledProgramError> {
+    if cfg.tile_m == 0 || cfg.tile_n == 0 || cfg.tile_k == 0 || cfg.k == 0 || cfg.block_threads == 0 {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "MmaSyncDenseGemm requires positive dims, tile sizes, and block_threads".into(),
+        });
+    }
+    let (tm64, tn64, tk64) = (u64::from(cfg.tile_m), u64::from(cfg.tile_n), u64::from(cfg.tile_k));
+    let gx = ceil_u32(cfg.m, tm64, 0, "MmaSyncDenseGemm M")?;
+    let gy = ceil_u32(cfg.n, tn64, 1, "MmaSyncDenseGemm N")?;
+    let k_tiles = cfg.k.div_ceil(tk64);
+    let (b_gshape, b_tshape, b_names, b_maps) = if cfg.b_kn {
+        (
+            vec![cfg.k, cfg.n],
+            vec![tk64, tn64],
+            ["k", "n"],
+            vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+            ],
+        )
+    } else {
+        (
+            vec![cfg.n, cfg.k],
+            vec![tn64, tk64],
+            ["n", "k"],
+            vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+            ],
+        )
+    };
+    let a_bytes = cfg.dtype.byte_size_of(tm64 * tk64);
+    let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
+    let c_bytes = ScalarDType::F32.byte_size_of(tm64 * tn64);
+    let views = vec![
+        TensorView::row_major(0, cfg.dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Gmem, false),
+        TensorView::row_major(1, cfg.dtype, b_tshape.clone(), &b_names, MemorySpace::Gmem, false),
+        TensorView::row_major(2, cfg.out_dtype, vec![tm64, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(3, cfg.dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Smem, false),
+        TensorView::row_major(4, cfg.dtype, b_tshape, &b_names, MemorySpace::Smem, false),
+        TensorView::row_major(5, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(6, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(7, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false),
+    ];
+    let tile_maps = vec![
+        ViewTileMap {
+            view_id: 0,
+            global_shape: vec![cfg.m, cfg.k],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+            ],
+        },
+        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
+        ViewTileMap {
+            view_id: 2,
+            global_shape: vec![cfg.m, cfg.n],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+            ],
+        },
+    ];
+    let mut ops = vec![
+        ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 0 },
+        ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 },
+        ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 },
+        ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
+        ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 },
+    ];
+    let mut op_attachments = BTreeMap::new();
+    let prod_idx = ops.len();
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: cfg.tile_m, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 0 });
+    if !cfg.b_kn {
+        op_attachments.insert(prod_idx, TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true });
+    }
+    ops.push(ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
+    if cfg.out_dtype == ScalarDType::F32 {
+        ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 0, multicast_mask: 0 });
+    } else {
+        ops.push(ScheduleOp::elementwise(vec![5], 2, 0));
+    }
+    tiled_program(
+        cfg.name,
+        (KernelFamily::Gemm, LaunchVariant::Main),
+        [gx, gy, 1],
+        cfg.block_threads,
+        views,
+        ops,
+        cfg.grid_remap,
+        tile_maps,
+        op_attachments,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2400,6 +2522,26 @@ mod tests {
             })
             .expect("build_tiled_hopper_coop_gemm_program");
             verify_all(&coop, TargetSm::Sm90a);
+        }
+
+        // 7. Ampere / Ada / SM120 `MmaSync` dense GEMM (`sm_80`..`sm_120a`)
+        for (sm, b_kn) in [(TargetSm::Sm80, false), (TargetSm::Sm89, true), (TargetSm::Sm120a, false)] {
+            let ms = build_tiled_mma_sync_dense_gemm_program(MmaSyncDenseGemmConfig {
+                name: format!("test_ms_dense_{sm:?}_{b_kn}"),
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                b_kn,
+                m: 256,
+                n: 256,
+                k: 128,
+                tile_m: 64,
+                tile_n: 64,
+                tile_k: 32,
+                block_threads: 128,
+                grid_remap: GridRemap::SwizzleGroup { group_x: 2 },
+            })
+            .expect("build_tiled_mma_sync_dense_gemm_program");
+            verify_all(&ms, sm);
         }
     }
 }

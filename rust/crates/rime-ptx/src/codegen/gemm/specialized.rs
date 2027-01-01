@@ -1509,10 +1509,19 @@ pub fn emit_batched_gemm_pair_with_facts(
     )?;
     let (vec4, col_blocks, finish_threads, col_threads, row_threads, col_loop) =
         batched_finish_geometry(spec, facts);
-    let finish_kernel = build_batched_finish(
-        spec,
-        plan.splits,
-        (vec4, col_blocks, finish_threads, col_threads, row_threads, col_loop),
+    let finish_kernel = crate::codegen::gemm::epilogue::build_gemm_split_finish_kernel(
+        crate::codegen::gemm::epilogue::SplitFinishMode::Batched {
+            output_dtype: spec.output_dtype,
+            n: spec.n,
+            splits: plan.splits,
+            vec4,
+            col_blocks,
+            col_threads,
+            row_threads,
+            col_loop,
+        },
+        crate::codegen::gemm::hooked::Hooks::default(),
+        finish_threads,
         finish.kernel_name,
         finish.params,
     );
@@ -1532,227 +1541,6 @@ pub fn emit_batched_gemm_pair_with_facts(
         scratch_bytes,
         zero_scratch,
     }))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_batched_finish(
-    spec: BatchedGemmSpec,
-    splits: u32,
-    (vec4, col_blocks, threads, col_threads, row_threads, col_loop): (bool, u32, u32, u32, u32, bool),
-    kernel_name: String,
-    params: Vec<PtxParam>,
-) -> PtxKernel {
-    let out_shift = spec.output_dtype.element_bytes().trailing_zeros();
-    let work_cols = if vec4 { spec.n / 4 } else { spec.n };
-    let col_exact = !col_loop && col_blocks.saturating_mul(col_threads) == work_cols;
-    let has_col_guard = !col_exact || col_loop;
-    let use_loop = splits > 32;
-    let mut body = Vec::with_capacity(64);
-    body.push("// Stage 5.4 Ordered Partial-Plane Batched GEMM Finish (strict 0..splits FP32 sum)".into());
-    body.push("ld.param.u64 %rd_sums, [p_sums];".into());
-    body.push("cvta.to.global.u64 %rd_sums, %rd_sums;".into());
-    body.push("ld.param.u64 %rd_out, [p_out];".into());
-    body.push("cvta.to.global.u64 %rd_out, %rd_out;".into());
-    body.push("ld.param.u32 %r_M, [p_m];".into());
-    body.push("ld.param.u32 %r_N, [p_n];".into());
-    body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_b, %ctaid.z;".into());
-    body.push("mov.u32 %r_cy, %ctaid.y;".into());
-    if col_blocks > 1 {
-        body.push("mov.u32 %r_cx, %ctaid.x;".into());
-        if row_threads == 1 {
-            body.push(format!("mad.lo.u32 %r_col, %r_cx, {col_threads}, %r_tid;"));
-            body.push("mov.u32 %r_row, %r_cy;".into());
-        } else {
-            body.push(format!("and.b32 %r_lc, %r_tid, {};", col_threads - 1));
-            body.push(format!("shr.u32 %r_lr, %r_tid, {};", col_threads.trailing_zeros()));
-            body.push(format!("mad.lo.u32 %r_col, %r_cx, {col_threads}, %r_lc;"));
-            body.push(format!("mad.lo.u32 %r_row, %r_cy, {row_threads}, %r_lr;"));
-        }
-    } else if row_threads == 1 {
-        body.push("mov.u32 %r_col, %r_tid;".into());
-        body.push("mov.u32 %r_row, %r_cy;".into());
-    } else {
-        body.push(format!("and.b32 %r_col, %r_tid, {};", col_threads - 1));
-        body.push(format!("shr.u32 %r_lr, %r_tid, {};", col_threads.trailing_zeros()));
-        body.push(format!("mad.lo.u32 %r_row, %r_cy, {row_threads}, %r_lr;"));
-    }
-    if vec4 {
-        body.push("shl.b32 %r_col, %r_col, 2;".into());
-    }
-
-    body.push("mul.wide.u32 %rd_plane_elems, %r_M, %r_N;".into());
-    body.push("shl.b64 %rd_plane_stride, %rd_plane_elems, 2;".into());
-    body.push(format!("mul.lo.u32 %r_tmp, %r_b, {splits};"));
-    body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
-    body.push("mul.lo.u64 %rd_off, %rd_off, %rd_plane_stride;".into());
-    body.push("add.u64 %rd_sums, %rd_sums, %rd_off;".into());
-    body.push("cvt.u64.u32 %rd_off, %r_b;".into());
-    body.push("mul.lo.u64 %rd_off, %rd_off, %rd_plane_elems;".into());
-    if out_shift > 0 {
-        body.push(format!("shl.b64 %rd_off, %rd_off, {out_shift};"));
-    }
-    body.push("add.u64 %rd_out, %rd_out, %rd_off;".into());
-    body.push("mul.wide.u32 %rd_row_off, %r_row, %r_N;".into());
-
-    if col_loop {
-        body.push("L_COL:".into());
-    }
-    if has_col_guard {
-        body.push("setp.ge.u32 %p_oob, %r_col, %r_N;".into());
-        body.push("@%p_oob bra L_EXIT;".into());
-    }
-
-    body.push("cvt.u64.u32 %rd_tmp, %r_col;".into());
-    body.push("add.u64 %rd_in_plane, %rd_row_off, %rd_tmp;".into());
-    body.push("shl.b64 %rd_tmp, %rd_in_plane, 2;".into());
-    body.push("add.u64 %rd_ptr, %rd_sums, %rd_tmp;".into());
-
-    if vec4 {
-        body.push("ld.global.v4.f32 {%f0, %f1, %f2, %f3}, [%rd_ptr];".into());
-        if use_loop {
-            body.extend([
-                "mov.u32 %r_sp, 1;".into(),
-                "L_SP:".into(),
-                "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                "ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ptr];".into(),
-                "add.f32 %f0, %f0, %f_v0;".into(),
-                "add.f32 %f1, %f1, %f_v1;".into(),
-                "add.f32 %f2, %f2, %f_v2;".into(),
-                "add.f32 %f3, %f3, %f_v3;".into(),
-                "add.u32 %r_sp, %r_sp, 1;".into(),
-                format!("setp.lt.u32 %p_sp, %r_sp, {splits};"),
-                "@%p_sp bra L_SP;".into(),
-            ]);
-        } else {
-            for _ in 1..splits {
-                body.extend([
-                    "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                    "ld.global.v4.f32 {%f_v0, %f_v1, %f_v2, %f_v3}, [%rd_ptr];".into(),
-                    "add.f32 %f0, %f0, %f_v0;".into(),
-                    "add.f32 %f1, %f1, %f_v1;".into(),
-                    "add.f32 %f2, %f2, %f_v2;".into(),
-                    "add.f32 %f3, %f3, %f_v3;".into(),
-                ]);
-            }
-        }
-    } else {
-        body.push("ld.global.f32 %f0, [%rd_ptr];".into());
-        if use_loop {
-            body.extend([
-                "mov.u32 %r_sp, 1;".into(),
-                "L_SP:".into(),
-                "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                "ld.global.f32 %f_v0, [%rd_ptr];".into(),
-                "add.f32 %f0, %f0, %f_v0;".into(),
-                "add.u32 %r_sp, %r_sp, 1;".into(),
-                format!("setp.lt.u32 %p_sp, %r_sp, {splits};"),
-                "@%p_sp bra L_SP;".into(),
-            ]);
-        } else {
-            for _ in 1..splits {
-                body.extend([
-                    "add.u64 %rd_ptr, %rd_ptr, %rd_plane_stride;".into(),
-                    "ld.global.f32 %f_v0, [%rd_ptr];".into(),
-                    "add.f32 %f0, %f0, %f_v0;".into(),
-                ]);
-            }
-        }
-    }
-
-    if out_shift > 0 {
-        body.push(format!("shl.b64 %rd_off, %rd_in_plane, {out_shift};"));
-        body.push("add.u64 %rd_ptr, %rd_out, %rd_off;".into());
-    } else {
-        body.push("add.u64 %rd_ptr, %rd_out, %rd_in_plane;".into());
-    }
-
-    if vec4 {
-        match spec.output_dtype {
-            GemmOutputDType::F32 => {
-                body.push("st.global.v4.f32 [%rd_ptr], {%f0, %f1, %f2, %f3};".into());
-            }
-            GemmOutputDType::Bf16 => {
-                body.push("cvt.rn.bf16x2.f32 %b_vp0, %f1, %f0;".into());
-                body.push("cvt.rn.bf16x2.f32 %b_vp1, %f3, %f2;".into());
-                body.push("st.global.v2.b32 [%rd_ptr], {%b_vp0, %b_vp1};".into());
-            }
-            GemmOutputDType::F16 => {
-                body.push("cvt.rn.f16x2.f32 %b_vp0, %f1, %f0;".into());
-                body.push("cvt.rn.f16x2.f32 %b_vp1, %f3, %f2;".into());
-                body.push("st.global.v2.b32 [%rd_ptr], {%b_vp0, %b_vp1};".into());
-            }
-            _ => unreachable!("batched finish admits only F32/Bf16/F16"),
-        }
-    } else {
-        match spec.output_dtype {
-            GemmOutputDType::F32 => {
-                body.push("st.global.f32 [%rd_ptr], %f0;".into());
-            }
-            GemmOutputDType::Bf16 => {
-                body.push("cvt.rn.bf16.f32 %h0, %f0;".into());
-                body.push("st.global.b16 [%rd_ptr], %h0;".into());
-            }
-            GemmOutputDType::F16 => {
-                body.push("cvt.rn.f16.f32 %h0, %f0;".into());
-                body.push("st.global.b16 [%rd_ptr], %h0;".into());
-            }
-            _ => unreachable!("batched finish admits only F32/Bf16/F16"),
-        }
-    }
-    if col_loop {
-        let col_step = if vec4 { col_threads * 4 } else { col_threads };
-        body.push(format!("add.u32 %r_col, %r_col, {col_step};"));
-        body.push("bra L_COL;".into());
-    }
-    if has_col_guard {
-        body.push("L_EXIT:".into());
-    }
-    body.push("ret;".into());
-
-    let mut preds: Vec<String> = Vec::new();
-    if has_col_guard {
-        preds.push("%p_oob".into());
-    }
-    let mut u32s: Vec<String> = [
-        "%r_M", "%r_N", "%r_tid", "%r_b", "%r_lc", "%r_lr", "%r_cx", "%r_cy", "%r_col", "%r_row",
-        "%r_tmp",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    if use_loop {
-        preds.push("%p_sp".into());
-        u32s.push("%r_sp".into());
-    }
-    let mut reg_decls = Vec::new();
-    if !preds.is_empty() {
-        reg_decls.push(PtxRegDecl::Named { ty: PtxType::Pred, names: preds });
-    }
-    reg_decls.extend([
-        PtxRegDecl::named(PtxType::B16, &["%h0"]),
-        PtxRegDecl::named(PtxType::B32, &["%b_vp0", "%b_vp1"]),
-        PtxRegDecl::Named { ty: PtxType::U32, names: u32s },
-        PtxRegDecl::named(
-            PtxType::U64,
-            &[
-                "%rd_sums",
-                "%rd_out",
-                "%rd_plane_elems",
-                "%rd_plane_stride",
-                "%rd_row_off",
-                "%rd_in_plane",
-                "%rd_tmp",
-                "%rd_off",
-                "%rd_ptr",
-            ],
-        ),
-        PtxRegDecl::named(
-            PtxType::F32,
-            &["%f0", "%f1", "%f2", "%f3", "%f_v0", "%f_v1", "%f_v2", "%f_v3"],
-        ),
-    ]);
-    crate::codegen::gemm::epilogue::finish_ptx_kernel(kernel_name, params, threads, reg_decls, body)
 }
 
 #[cfg(test)]
