@@ -1042,14 +1042,11 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
                 body.push(format!("{skip_lbl}:"));
                 for p in 0..4u32 {
                     let c = r0 + p * 2;
-                    body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_p{}, %f_p{c};", g8 * 4 + p, c + 1));
+                    body.push(format!("cvt.rn.bf16x2.f32 %r_p{}, %f_p{}, %f_p{c};", half * 16 + g8 * 4 + p, c + 1));
                 }
             }
-            if half == 1 {
-                cute::emit_tcgen05_wait_st(&mut body);
-            }
-            emit_tmem_st_at(&mut body, "%r_tmem_s_row", half * 16, 16, "%r_p");
         }
+        cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_s_row", &r_p32_ref);
         cute::emit_tcgen05_wait_st(&mut body);
         body.push("tcgen05.fence::before_thread_sync;".into());
         arrive_warp_bar(&mut body, BWD128_P_FULL_BAR);
@@ -1122,15 +1119,12 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
                         format!("selp.f32 %f_s{}, 0f00000000, %f_s{}, %p_m2;", s0 + p * 2, s0 + p * 2),
                         "setp.eq.f32 %p_m2, %f_t, 0f00000000;".into(),
                         format!("selp.f32 %f_s{}, 0f00000000, %f_s{}, %p_m2;", s0 + p * 2 + 1, s0 + p * 2 + 1),
-                        format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{}, %f_s{};", g8 * 4 + p, s0 + p * 2 + 1, s0 + p * 2),
+                        format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{}, %f_s{};", half * 16 + g8 * 4 + p, s0 + p * 2 + 1, s0 + p * 2),
                     ]);
                 }
             }
-            if half == 1 {
-                cute::emit_tcgen05_wait_st(&mut body);
-            }
-            emit_tmem_st_at(&mut body, "%r_tmem_dp_row", half * 16, 16, "%r_p");
         }
+        cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_dp_row", &r_p32_ref);
         cute::emit_tcgen05_wait_st(&mut body);
         body.push("tcgen05.fence::before_thread_sync;".into());
         body.extend([
@@ -2054,7 +2048,8 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
         surface::query_row(spec, "0")
     };
     body.extend([
-        "setp.lt.u32 %p_load_q, %r_q_tok, %r_seq_q;".into(),
+        "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
+        "and.pred %p_load_q, %p_active_q, %p_in_q;".into(),
         "mov.f32 %f_lse, 0f00000000;".into(),
         "mov.f32 %f_drow, 0f00000000;".into(),
     ]);
@@ -2122,6 +2117,9 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
         "shl.b32 %r_swz, %r_swz, 4;".into(),
     ]);
     for atom in 0..(head_cols / 64) {
+        if atom > 0 {
+            cute::emit_tcgen05_wait_st(&mut body);
+        }
         let a_off = atom * 16_384;
         for v in 0..8u32 {
             let off = v * 16;
@@ -2135,9 +2133,6 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
             }
             let addr = if a_off == 0 { "%r_p_off".into() } else { format!("%r_p_off + {a_off}") };
             body.push(format!("ld.shared.v4.b32 {{{}}}, [{addr}];", regs_range("%r_p", v * 4, 4)));
-        }
-        if atom > 0 {
-            cute::emit_tcgen05_wait_st(&mut body);
         }
         body.push(format!("add.u32 %r_tmem_col, %r_tmem_do_row, {};", atom * 32));
         cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", &r_p32_ref);
@@ -2317,7 +2312,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
     reg_decls.extend([
         PtxRegDecl::named(PtxType::Pred, &[
             "%p_l0", "%p_w0", "%p_alloc", "%p_role", "%p_done", "%p_loads", "%p_active_q",
-            "%p_acc_zero", "%p_acc_one", "%p_acc_dq", "%p_load_q", "%p_mask", "%p_m2",
+            "%p_acc_zero", "%p_acc_one", "%p_acc_dq", "%p_in_q", "%p_load_q", "%p_mask", "%p_m2",
             "%p_vm", "%p_wrap", "%p_bt", "%p_bt_qok", "%p_bt_ld", "%p_kv_uni_doc",
         ]),
         PtxRegDecl::bank(PtxType::B32, "%r_p", 32),
