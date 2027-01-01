@@ -180,7 +180,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 0, logical_columns: 64, layout: GAPPED_HALF_K_128 }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 256, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, true)),
+            product_flags: Some((false, true, false, true)),
         },
     );
     let dk_idx = ops.len();
@@ -190,7 +190,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 128, logical_columns: 64, layout: GAPPED_HALF_K_128 }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 256 + head_cols, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, true)),
+            product_flags: Some((false, true, false, true)),
         },
     );
     // Role 2 waits Panel-0 retired (`barrier 5`), writes `dS` [0..32 KiB), signals `barrier 2`.
@@ -281,10 +281,11 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
     };
     let spec_t = rime_facts::catalog::target_for_sm(target_sm).expect("known Blackwell TargetSm");
     let caps = TargetCapabilities::from_target_spec(&spec_t);
-    let (_, plan) = TiledProgram::prepare_access(&mut prog, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
+    let mut active = std::borrow::Cow::Owned(prog);
+    let (_, plan) = TiledProgram::prepare_access(&mut active, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
         .expect("128Q x 128K Blackwell backward TiledProgram overlay proof must verify");
     let off = |r: SmemRegion| u32::try_from(plan.smem_slab_offsets[&r]).expect("smem offset fits u32");
-    let total_bytes = u32::try_from(plan.physical_smem_bytes).expect("smem total fits u32");
+    let total_bytes = u32::try_from(plan.physical_smem_bytes.expect("physical layout resolved")).expect("smem total fits u32");
     debug_assert_eq!(Some(total_bytes), blackwell_bwd_128x128_smem_const(head_cols, caps.max_smem_bytes as u32));
     Bwd128SmemLayout {
         k_off: off(SmemRegion::View(7)),
@@ -314,13 +315,15 @@ fn emit_128_stats_stage_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec
             (pair * 2 + 1, "%f_st_lse1", "%f_st_d1", "1"),
         ];
         for (chunk, f_lse, f_d, tail_slot) in halves {
+            body.push("add.u32 %r_q_tok, %r_q, %r_lane;".into());
+            if chunk > 0 {
+                body.push(format!("add.u32 %r_q_tok, %r_q_tok, {};", chunk * 32));
+            }
             body.extend([
-                "add.u32 %r_q_tok, %r_q, %r_lane;".into(),
-                if chunk > 0 { format!("add.u32 %r_q_tok, %r_q_tok, {};", chunk * 32) } else { String::new() },
                 "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
                 format!("mov.f32 {f_lse}, 0f00000000;"),
                 format!("mov.f32 {f_d}, 0f00000000;"),
-            ].into_iter().filter(|s| !s.is_empty()));
+            ]);
             surface::emit_lse_tail_zero(body, spec, tail_slot);
             body.push(format!("@!%p_in_q bra L_{tag}_ST_SK_{chunk};"));
             surface::emit_stats_row_offset(body, ("%r_bid_bh", "%r_q_tok"), "%rd_tmp");
@@ -363,7 +366,7 @@ fn emit_128_stats_stage_load(body: &mut Vec<String>, spec: &AttentionCodegenSpec
 
 /// Builds the cuDNN-matched 1-CTA 4-WG (`512t`, `144/144/144/80`) `128Q × 128K` Blackwell backward kernel
 /// (`D = Dv ∈ {64, 128}`, BF16, B128) using the `TiledProgram::prepare_access`-verified overlay layout.
-pub(super) fn build_blackwell_128x128_bwd_kernel(
+pub(crate) fn build_blackwell_128x128_bwd_kernel(
     spec: &AttentionCodegenSpec,
     tmem_columns: u32,
     threads_per_block: u32,
@@ -1170,7 +1173,7 @@ pub(super) fn build_blackwell_128x128_bwd_kernel(
             }
             emit_tmem_st_at(&mut body, "%r_tmem_s_row", ch * 8, 8, "%r_p");
             body.push(format!("add.u32 %r_tmem_col, %r_tmem_dp_row, {};", ch * 8));
-            cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, &r_p32_ref[8..16], "%r_tmem_col");
+            cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", &r_p32_ref[8..16]);
         }
         cute::emit_tcgen05_wait_st(&mut body);
         body.extend([
@@ -1352,7 +1355,7 @@ pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u
     let k_bytes = 64 * head_cols * 2;
     let overlay_bytes = (5 * k_bytes).max(128 * head_cols * 4);
     let total = DQWS_HDR_BYTES + q_bytes + overlay_bytes;
-    let tmem_cols = attn::plan::round_tmem_columns(head_cols + head_cols / 2 + 128);
+    let tmem_cols = (head_cols + head_cols / 2 + 128).next_power_of_two().max(32);
     (total <= max_smem_bytes && tmem_cols <= 512).then_some((total, tmem_cols))
 }
 
@@ -1454,7 +1457,7 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols, logical_columns: head_cols / 2, layout: TmemColumnLayout::Contiguous }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols + head_cols / 2 + 64, logical_columns: 64, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, false)),
+            product_flags: Some((false, false, false, true)),
         },
     );
     let dq_idx = ops.len();
@@ -1464,7 +1467,7 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols + head_cols / 2, logical_columns: 32, layout: TmemColumnLayout::Contiguous }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 0, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, true)),
+            product_flags: Some((false, true, false, true)),
         },
     );
     let done_com = ops.len();
@@ -1525,7 +1528,8 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
     };
     let spec_t = rime_facts::catalog::target_for_sm(target_sm).expect("known Blackwell TargetSm");
     let caps = TargetCapabilities::from_target_spec(&spec_t);
-    let (_, plan) = TiledProgram::prepare_access(&mut prog, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
+    let mut active = std::borrow::Cow::Owned(prog);
+    let (_, plan) = TiledProgram::prepare_access(&mut active, caps, |e| format!("{e:?}"), |e| format!("{e:?}"))
         .expect("WS BackwardDq TiledProgram overlay proof must verify");
     let off = |r: SmemRegion| u32::try_from(plan.smem_slab_offsets[&r]).expect("smem offset fits u32");
     DqWsSmemLayout {
@@ -1534,7 +1538,7 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         v_ring_off: off(SmemRegion::Ring(1)),
         q_bytes: q_bytes as u32,
         k_bytes: k_bytes as u32,
-        total_bytes: u32::try_from(plan.physical_smem_bytes).expect("smem total fits u32"),
+        total_bytes: u32::try_from(plan.physical_smem_bytes.expect("physical layout resolved")).expect("smem total fits u32"),
     }
 }
 
@@ -2077,7 +2081,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
             cute::emit_tcgen05_wait_st(&mut body);
         }
         body.push(format!("add.u32 %r_tmem_col, %r_tmem_do_row, {};", atom * 32));
-        cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, &r_p32_ref, "%r_tmem_col");
+        cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", &r_p32_ref);
     }
     cute::emit_tcgen05_wait_st(&mut body);
     body.extend([
@@ -2179,7 +2183,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
             }
         }
     }
-    cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, &r_p32_ref, "%r_tmem_s_row");
+    cute::emit_tcgen05_st(&mut body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_s_row", &r_p32_ref);
     cute::emit_tcgen05_wait_st(&mut body);
     body.extend([
         "tcgen05.fence::before_thread_sync;".into(),
@@ -2298,7 +2302,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
 
 /// Dispatches Blackwell `AttentionDirection::BackwardDq` onto the warp-specialized `TiledProgram`
 /// `dO`-in-TMEM `3K + 2V` kernel when eligible, else the compact general-surface 1-WG `BackwardDq`.
-pub(super) fn build_blackwell_tiled_dq_kernel(
+pub(crate) fn build_blackwell_tiled_dq_kernel(
     spec: &AttentionCodegenSpec,
     tmem_columns: u32,
     threads: u32,
@@ -2428,11 +2432,13 @@ fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: 
             format!("mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_done, [%r_smem32 + {held_bar}], 0;"),
             "@!%p_done bra L_DQ_HELD_HALVES;".into(),
             format!("add.u32 %r_do_addr, %r_smem32, {held_do_off};"),
+            "mov.u32 %r_dhi_addr, %r_do_addr;".into(),
+            format!("add.u32 {LO_HALF}, %r_do_addr, {half_tile};"),
         ]);
-        emit_halves_tiles_bar(&mut body, spec, "%r_do_addr", spec.block_q, threads, "bar.sync 0;", "DQ_HELD");
+        emit_halves_tiles(&mut body, spec, ("%r_do_addr", "%r_dhi_addr", LO_HALF), threads, "DQH", (false, true));
     }
-    let dq_dp_family = |b_off: u32| DpProduct {
-        bar: dp_bar,
+    let dq_dp_family = |b_off: u32| DpFamily::Tcgen05 {
+        bar_off: dp_bar,
         a_off: held_do_off,
         a_lo_off: if halves { held_do_off + half_tile } else { 0 },
         b_off,
