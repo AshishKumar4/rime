@@ -39,7 +39,8 @@ impl Values {
     fn propagate(&self, s: &mut Op, regs: &Registers) {
         let copy = |r| {
             let (_, src) = self.source(r)?.copy(regs)?;
-            (!regs.fixed.contains(&r) && !regs.fixed.contains(&src)).then_some(src)
+            (!regs.fixed.contains(&r) && !regs.fixed.contains(&src)
+                && !regs.reused.contains(&r) && regs.ty[r] != PtxType::F32).then_some(src)
         };
         if s.reads.iter().any(|&r| copy(r).is_some()) {
             *s = Op::map(s.guard.as_ref(), &s.inst, |access, &r| {
@@ -98,6 +99,9 @@ impl Region {
             v.push(Op::scalar(mul, product, vec![Arg::Reg(q.0), srcs[1].clone()]));
             return Some(Op::scalar(sub, *dst, vec![srcs[0].clone(), Arg::Reg(product)]));
         }
+        if regs.reused.contains(dst) && !matches!(op, S::DivU32 | S::DivU64 | S::RcpF32 | S::RcpFtzF32) {
+            return None;
+        }
         let key = v.key(*op, ty, srcs);
         if let Some(&previous) = self.known.get(&key) && v.current(previous) {
             return Some(Op::scalar(mov(ty)?, *dst, vec![Arg::Reg(previous.0)]));
@@ -117,7 +121,9 @@ impl Region {
                 if let Some(replacement) = v.arithmetic(&s, regs, facts) {
                     s = replacement;
                 }
-                if let Some(replacement) = self.sums.rewrite(&s, v, regs, uses) {
+                if s.writes.iter().all(|r| !regs.reused.contains(r) || regs.descriptors.contains(r))
+                    && let Some(replacement) = self.sums.rewrite(&s, v, regs, uses)
+                {
                     s = replacement;
                 }
             }
@@ -170,6 +176,7 @@ pub(super) fn dominated(code: &mut Function) {
             roots.push(i);
         }
     }
+    code.regs.reused.extend(written.iter().enumerate().filter_map(|(r, &n)| (n > 1).then_some(r)));
     let regs = &code.regs;
     let stable = |r: Id| written[r] == 1 && !regs.fixed.contains(&r);
     let mut seen = HashMap::<Key, Id>::new();

@@ -18,6 +18,7 @@ enum Stride {
 /// Hoist header-invariant values. Maintain products of a basic induction
 /// variable by an invariant using the same modular step on every back edge.
 pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
+    let out = super::analysis::live_out(&code.blocks);
     let blocks = &mut code.blocks;
     let regs = &mut code.regs;
     for lp in cfg::loops(blocks) {
@@ -41,7 +42,7 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
         let mut latch = Vec::new();
         let mut products = HashMap::new();
         let mut observed = HashSet::<Id>::new();
-        let mut cost = 0;
+        let mut cost = out[lp.latch].iter().map(|&r| regs.ty[r].bytes().div_ceil(4)).sum::<u32>();
         let header = &mut blocks[lp.header].ops;
         let mut keep = Vec::with_capacity(header.len());
         for (i, s) in header.drain(..).enumerate() {
@@ -120,9 +121,8 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
     }
 }
 
-/// Give each eligible definition its latest legal slot. Emit in original
-/// order within a slot, so sinking one definition cannot invalidate another
-/// one's position or move it past its consumer. Include tuple producers.
+/// Sink a pointer to its memory operation only if none of the operands
+/// would have to stay live longer. Emit in original order within a slot.
 pub(super) fn sink(code: &mut Function) {
     let out = super::analysis::live_out(&code.blocks);
     for (block, live) in code.blocks.iter_mut().zip(out) {
@@ -130,6 +130,7 @@ pub(super) fn sink(code: &mut Function) {
             continue;
         }
         let mut destination = HashMap::<Id, usize>::new();
+        let mut last_read = HashMap::<Id, usize>::new();
         let mut next_write = HashMap::<Id, usize>::new();
         let mut stop = block.ops.len();
         let mut slots = Vec::with_capacity(block.ops.len());
@@ -139,11 +140,17 @@ pub(super) fn sink(code: &mut Function) {
             if let Inst::Scalar { dst, op, .. } = &s.inst
                 && s.guard.is_none() && !live.contains(dst)
                 && (!code.regs.fixed.contains(dst) || code.regs.descriptors.contains(dst))
-                && matches!(op, S::AddU32 | S::AddU64 | S::AndB32 | S::OrB64 | S::ShlB32 | S::ShrU32
-                    | S::CvtU64U32 | S::CvtU32U64 | S::CvtU16U32 | S::CvtBf16F32 | S::CvtF16F32)
+                && matches!(op, S::AddU32 | S::AddU64 | S::OrB64 | S::CvtU64U32)
                 && let Some(&consumer) = destination.get(dst)
                 && consumer <= stop && consumer > i + 1
-                && s.reads.iter().all(|r| !code.regs.fixed.contains(r) && next_write.get(r).is_none_or(|&n| n >= consumer))
+                && (code.regs.descriptors.contains(dst) ||
+                    matches!(&block.ops[consumer].inst, Inst::Load { addr, .. } | Inst::Store { addr, .. }
+                        if addr.base == Arg::Reg(*dst)))
+                && s.reads.iter().all(|r| {
+                    !code.regs.fixed.contains(r) && next_write.get(r).is_none_or(|&n| n >= consumer)
+                        && (last_read.get(r).is_some_and(|&last| last >= consumer)
+                            || (!next_write.contains_key(r) && live.contains(r)))
+                })
             {
                 slot = consumer;
                 changed = true;
@@ -152,9 +159,11 @@ pub(super) fn sink(code: &mut Function) {
             for &r in &s.writes {
                 next_write.insert(r, i);
                 destination.remove(&r);
+                last_read.remove(&r);
             }
             for &r in &s.reads {
                 destination.insert(r, i);
+                last_read.entry(r).or_insert(i);
             }
             if !(s.pure() || matches!(s.inst, Inst::Load { .. } | Inst::Store { .. })) {
                 stop = i;

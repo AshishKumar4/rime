@@ -119,7 +119,7 @@ impl Values {
                 replace(S::MulRnF32, vec![a.clone(), Arg::Imm(Imm::F32(reciprocal))])
             }
             (_, [Arg::Imm(a), Arg::Imm(b)]) => copy(&Arg::Imm(Imm::Dec(integer(*op, a.bits(), b.bits())?))),
-            (_, [a, Arg::Imm(i)]) => {
+            (_, [a, Arg::Imm(i)]) if !regs.reused.contains(dst) || *a == Arg::Reg(*dst) => {
                 let n = low(width, i.bits());
                 let wide = width == 64;
                 match op {

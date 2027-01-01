@@ -94,6 +94,9 @@ pub(super) struct Registers {
     /// Explicit names carry the emitter's externally inspected values.
     /// Only banks and fresh temporaries supply anonymous colors.
     pub named: HashSet<Id>,
+    /// Explicit rematerializations and in-place updates. A later copy or
+    /// common expression must not splice together their distinct ranges.
+    pub reused: HashSet<Id>,
     pub descriptors: HashSet<Id>,
     pub index: HashMap<String, Id>,
     original: usize,
@@ -128,7 +131,7 @@ impl Registers {
         }
         Self {
             original: ty.len(), names, ty, index, next: 0,
-            fixed: HashSet::new(), descriptors: HashSet::new(), named,
+            fixed: HashSet::new(), descriptors: HashSet::new(), named, reused: HashSet::new(),
         }
     }
 

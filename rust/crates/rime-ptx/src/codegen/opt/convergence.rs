@@ -3,7 +3,7 @@
 //! tensor-memory addresses, as well as loads executed on both paths.
 
 use super::cfg::Function;
-use super::ir::Inst;
+use super::ir::{Arg, Inst, is_move};
 
 pub(super) fn common_prefixes(code: &mut Function) {
     let blocks = &mut code.blocks;
@@ -15,9 +15,16 @@ pub(super) fn common_prefixes(code: &mut Function) {
             continue;
         }
         let Some(g) = blocks[b].ops.last().and_then(|s| s.guard.as_ref()) else { continue };
+        // Keep arithmetic in its original scheduling region. Pulling a
+        // chain with live intermediate results through the branch makes
+        // those intermediates live on both outgoing edges.
         let count = blocks[a].ops.iter().zip(&blocks[c].ops).take_while(|(x, y)| {
             x == y && x.guard.is_none() && !x.writes.contains(&g.pred)
-                && (x.pure() || matches!(x.inst, Inst::Load { .. }))
+                && match &x.inst {
+                    Inst::Load { .. } => true,
+                    Inst::Scalar { op, srcs, .. } => is_move(*op) && matches!(srcs.as_slice(), [Arg::Imm(_)]),
+                    _ => false,
+                }
         }).count();
         if count > 0 {
             let prefix: Vec<_> = blocks[a].ops.drain(..count).collect();
