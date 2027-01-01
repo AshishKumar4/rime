@@ -5507,14 +5507,10 @@ fn restricted_async_generic_proxy_fence_enforces_direction_warp_sync_and_tmem_ep
         .iter()
         .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarWarpSync { .. }, .. }))
         .expect("bar.warp.sync must precede lane-0 restricted release fence");
-    let ds_rel_idx = base_stmts
-        .iter()
-        .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::AsyncGenericFence { acquire: false }, .. }))
-        .expect("pk64 must emit restricted generic->async release fence for dS");
-    let tmem_f_idx = base_stmts[..ds_rel_idx]
+    let tmem_f_idx = base_stmts[..ws_idx]
         .iter()
         .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Fence { after_sync: false }, .. }))
-        .expect("tcgen05.fence::before_thread_sync must precede ds_full warp sync");
+        .expect("tcgen05.fence::before_thread_sync must precede p_full warp sync");
 
     let run_mut = |drop_idx: usize, label: &str| {
         let mut mutated = base.clone();
