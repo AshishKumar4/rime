@@ -582,6 +582,7 @@ mod tests {
             sinks: SinksKind::PerHead,
             has_segment_ids: true,
             has_q_start: true,
+            lse_log2: false,
         }
     }
 

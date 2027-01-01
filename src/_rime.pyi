@@ -2661,6 +2661,7 @@ def schedule_lower_tpu_bhsd_flash_attention_fwd(
     has_segment_ids: bool = False,
     has_q_start: bool = False,
     causal_group_x: int = 0,
+    lse_log2: bool = False,
 ) -> TpuLoweredScheduleDict: ...
 def schedule_lower_tpu_bhsd_flash_attention_bwd(
     name: str,
@@ -2686,6 +2687,7 @@ def schedule_lower_tpu_bhsd_flash_attention_bwd(
     has_segment_ids: bool = False,
     has_q_start: bool = False,
     causal_group_x: int = 0,
+    lse_log2: bool = False,
 ) -> TpuLoweredScheduleDict: ...
 def schedule_lower_tpu_row_norm(
     name: str,

@@ -3846,7 +3846,7 @@ pub fn lower_tiled_schedule(
                     ));
                 }
                 if let ReduceKind::FlashSoftmaxFinalize {
-                    max_view, sum_view, lse_view, sinks_view, q_bounds_from,
+                    max_view, sum_view, lse_view, sinks_view, q_bounds_from, lse_log2,
                 } = red_kind
                 {
                     used_softmax = true;
@@ -3941,7 +3941,11 @@ pub fn lower_tiled_schedule(
                     }
                     body.push("@!%p_vld mov.f32 %f_alpha, 0f00000000;".into());
                     body.push("lg2.approx.f32 %f_b, %f_l;".into());
-                    body.push(format!("fma.rn.f32 %f_b, %f_b, 0f{ln2_bits:08X}, %f_m;"));
+                    if lse_log2 {
+                        body.push(format!("fma.rn.f32 %f_b, %f_m, 0f{log2e_bits:08X}, %f_b;"));
+                    } else {
+                        body.push(format!("fma.rn.f32 %f_b, %f_b, 0f{ln2_bits:08X}, %f_m;"));
+                    }
                     body.push("@!%p_vld mov.f32 %f_b, 0fFF800000;".into());
                     let (lseg, lsep) = emit_view_elem_addr(
                         &mut body, lse_v, lse_st, None, &tiled_ctx, "%r_row", "%rd_a", "%r_saddr",
@@ -4317,7 +4321,7 @@ pub fn lower_tiled_schedule(
                     continue;
                 }
                 if let Some(rime_schedule::tile_graph::SoftmaxBackward {
-                    dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg,
+                    dp_view, lse_view, mask_view, bias_view, vis_view, dbias_view, scale_bits, kv_bounds_from, score_cfg, lse_log2,
                 }) = red_kind.softmax_backward() {
                     if !score_cfg.is_default() || dbias_view.is_some() {
                         return Err(ScheduleLowerError::UnsupportedFeature(
@@ -4468,6 +4472,9 @@ pub fn lower_tiled_schedule(
                     }
                     body.push("setp.gt.f32 %p_tchk, %f_a, 0fFF800000;".into());
                     body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
+                    if lse_log2 {
+                        body.push(format!("mul.f32 %f_a, %f_a, 0f{log2e_bits:08X};"));
+                    }
                     body.push("sub.f32 %f_a, %f_a, %f_l;".into());
                     if let Some((kv_tm, kv_axis, kv_gdim)) = kv_tail_info {
                         emit_kv_col_pred_inner(&mut body, kv_tm, kv_axis, kv_gdim, "%r_k", false, tiled_ctx.active_loop_trips)?;
@@ -4488,7 +4495,9 @@ pub fn lower_tiled_schedule(
                         body.push("and.pred %p_vld, %p_vld, %p_tchk;".into());
                     }
                     body.push("@!%p_vld mov.f32 %f_a, 0f00000000;".into());
-                    body.push(format!("mul.f32 %f_a, %f_a, 0f{log2e_bits:08X};"));
+                    if !lse_log2 {
+                        body.push(format!("mul.f32 %f_a, %f_a, 0f{log2e_bits:08X};"));
+                    }
                     body.push("ex2.approx.f32 %f_a, %f_a;".into());
                     body.push("@!%p_vld mov.f32 %f_a, 0f00000000;".into());
                     // Load dP[row, k] -> %f_b (memory predicate `%p_inb` does not touch `%p_vld`).
@@ -7586,6 +7595,109 @@ mod tests {
             assert!(got_dv[i].is_finite() && (f64::from(got_dv[i]) - dv_ref[i]).abs() < 1e-4, "dV[{i}] got={} want={}", got_dv[i], dv_ref[i]);
         }
 
+        // Base-2 LSE (`lse_log2 = true`) forward + backward parity witness:
+        // (1) BHSD forward with PerHead sink + empty masked row checks `O`, `LSE = m*log2(e) + log2(l)`,
+        //     and `O=0, LSE=-inf` on the empty row;
+        // (2) Backward with base-2 LSE (`lse_nat * log2(e)`) reproduces identical `dQ/dK/dV/D` + exact
+        //     zero on single-key row 0 and fully-masked row 5.
+        {
+            let mut l2_bwd = bwd.clone();
+            for att in l2_bwd.op_attachments.values_mut() {
+                match att {
+                    TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdAccumD { lse_log2, .. })
+                    | TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdGrad { lse_log2, .. }) => *lse_log2 = true,
+                    _ => {}
+                }
+            }
+            let l_bwd_l2 = NvidiaPtxLowerer.lower_tiled(&l2_bwd, &TargetSm::Sm103a).expect("lower lse_log2 bwd");
+            let lse_b_l2: Vec<f32> = lse_b
+                .iter()
+                .map(|&x| if x.is_finite() { (f64::from(x) * std::f64::consts::LOG2_E) as f32 } else { f32::NEG_INFINITY })
+                .collect();
+            let out_bwd_l2 = crate::codegen::machine::launch::try_run_ptx_stmts(
+                l_bwd_l2.kernel.body.stmts().expect("parse fa bwd lse_log2"),
+                Some("smem_sched"), [2, 1, 1], [1, 1, 1], 32, l_bwd_l2.smem_bytes,
+                &backward_params,
+                vec![
+                    to_f32_bytes(&q_b), to_f32_bytes(&k_b), to_f32_bytes(&v_b), to_f32_bytes(&do_b),
+                    to_f32_bytes(&lse_b_l2), to_f32_bytes(&mask_b), to_f32_bytes(&bias_b),
+                    vec![0u8; sq * hd * 4], vec![0u8; sk * hd * 4], vec![0u8; sk * hd * 4], vec![0u8; sq * 4],
+                ],
+            ).expect("run FlashAttention backward lse_log2");
+            let (dq2, dk2, dv2, d2) = (
+                read_f32s(&out_bwd_l2.buffers[7]),
+                read_f32s(&out_bwd_l2.buffers[8]),
+                read_f32s(&out_bwd_l2.buffers[9]),
+                read_f32s(&out_bwd_l2.buffers[10]),
+            );
+            for d in 0..hd {
+                assert_eq!(dq2[d], 0.0, "lse_log2 single-key row 0 dQ[{d}]");
+                assert_eq!(dq2[5 * hd + d], 0.0, "lse_log2 empty row 5 dQ[{d}]");
+            }
+            assert_eq!(d2[5], 0.0, "lse_log2 empty row 5 D");
+            for i in 0..sq {
+                assert!((f64::from(d2[i]) - d_ref[i]).abs() < 1e-4, "lse_log2 D[{i}]");
+            }
+            for i in 0..sq * hd {
+                assert!((f64::from(dq2[i]) - dq_ref[i]).abs() < 1e-4, "lse_log2 dQ[{i}]");
+            }
+            for i in 0..sk * hd {
+                assert!((f64::from(dk2[i]) - dk_ref[i]).abs() < 1e-4, "lse_log2 dK[{i}]");
+                assert!((f64::from(dv2[i]) - dv_ref[i]).abs() < 1e-4, "lse_log2 dV[{i}]");
+            }
+
+            let fwd_l2_cfg = rime_schedule::tile_graph::FlashAttentionConfig {
+                batch: 1, num_q_heads: 1, num_kv_heads: 1, seq_q: 4, seq_kv: 4, head_dim: 4,
+                tile_q: 4, tile_kv: 4, io_dtype: ScalarDType::F32, out_dtype: ScalarDType::F32,
+                scale_bits: 0.5f32.to_bits(), softcap_bits: 0, causal: false,
+                window_left: None, window_right: None, bias: None,
+                mask: Some((1, 1, ScalarDType::Bool)), sinks: rime_schedule::tile_graph::SinksKind::PerHead,
+                has_segment_ids: false, has_q_start: false, lse_log2: true,
+            };
+            let fwd_l2 = rime_schedule::tile_graph::build_tiled_bhsd_flash_attention_fwd(
+                "sched_bhsd_fwd_lse_log2_sink", fwd_l2_cfg, MemorySpace::Smem, 32, GridRemap::Identity,
+            ).expect("bhsd fwd lse_log2 builds");
+            let l_fwd_l2 = NvidiaPtxLowerer.lower_tiled(&fwd_l2, &TargetSm::Sm90a).expect("lower fwd lse_log2");
+            let q4: Vec<f32> = (0..16).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+            let k4: Vec<f32> = (0..16).map(|i| ((i % 3) as f32 - 1.0) * 0.5).collect();
+            let v4: Vec<f32> = (0..16).map(|i| (i as f32 + 1.0) * 0.125).collect();
+            // Row 0: all visible; row 1: singleton k=2; row 2: fully masked (empty); row 3: k=0,3.
+            let m4: Vec<u8> = vec![1, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1];
+            let sink_val = 0.75f32;
+            let out_fl2 = crate::codegen::machine::launch::try_run_ptx_stmts(
+                l_fwd_l2.kernel.body.stmts().expect("parse fwd lse_log2"),
+                Some("smem_sched"), fwd_l2.schedule.grid, [1, 1, 1], 32, l_fwd_l2.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_arg_4", "p_ret_0", "p_ret_1"]),
+                vec![
+                    to_f32_bytes(&q4), to_f32_bytes(&k4), to_f32_bytes(&v4), m4.clone(),
+                    to_f32_bytes(&[sink_val]), vec![0u8; 16 * 4], vec![0u8; 4 * 4],
+                ],
+            ).expect("run fwd lse_log2 with sink + empty row");
+            let o_got = read_f32s(&out_fl2.buffers[5]);
+            let lse_got = read_f32s(&out_fl2.buffers[6]);
+            assert_eq!(lse_got[2], f32::NEG_INFINITY, "empty row 2 base-2 LSE must be -inf even with finite sink");
+            for d in 0..4 {
+                assert_eq!(o_got[2 * 4 + d], 0.0, "empty row 2 O must be 0.0");
+            }
+            for r in [0usize, 1, 3] {
+                let mut logits = Vec::new();
+                for c in 0..4 {
+                    if m4[r * 4 + c] != 0 {
+                        let dot: f64 = (0..4).map(|d| f64::from(q4[r * 4 + d]) * f64::from(k4[c * 4 + d])).sum();
+                        logits.push((c, dot * 0.5));
+                    }
+                }
+                let m_fin = logits.iter().map(|&(_, s)| s).fold(f64::from(sink_val), f64::max);
+                let l_fin = logits.iter().map(|&(_, s)| (s - m_fin).exp()).sum::<f64>() + (f64::from(sink_val) - m_fin).exp();
+                let lse_want = m_fin * std::f64::consts::LOG2_E + l_fin.log2();
+                assert!((f64::from(lse_got[r]) - lse_want).abs() < 1e-4, "row {r} base-2 LSE got={} want={lse_want}", lse_got[r]);
+                for d in 0..4 {
+                    let o_want: f64 = logits.iter().map(|&(c, s)| (s - m_fin).exp() * f64::from(v4[c * 4 + d])).sum::<f64>() / l_fin;
+                    assert!((f64::from(o_got[r * 4 + d]) - o_want).abs() < 1e-4, "row {r} O[{d}]");
+                }
+            }
+        }
+
         // Nontrivial rounding multi-tile singleton witness (`Q=1, K=[2,4,6,7], V=[3,5,7,1],
         // dO=1, scale=1/3`, sole visible key in tile 1 where `round32(7.0/3.0) != 7.0f32 * scale_f32`):
         // explicit `vis_view` + Pass-2 `d_out_view` guarantees bit-exact `dQ == 0.0`, `dK == 0.0`,
@@ -7665,6 +7777,7 @@ mod tests {
                 scale_bits: 1.0f32.to_bits(),
                 kv_bounds_from: None,
                 score_cfg: Default::default(),
+                lse_log2: false,
             }),
         );
         let dm_prog = TiledProgram {
@@ -10411,7 +10524,7 @@ mod tests {
                             heads_q: 2, heads_kv: 2, head_dim: 8, value_dim: 8,
                             scale_bits: 0.25f32.to_bits(), causal: false, softcap_bits: 0,
                             window_left: None, window_right: None,
-                            has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd: false,
+                            has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd: false, lse_log2: false,
                         },
                         operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2)],
                         result_dtypes: vec![ScalarDType::Bf16, ScalarDType::F32],
@@ -10506,7 +10619,7 @@ mod tests {
                 }],
                 accurate: false,
             };
-            for bshd in [false, true] {
+            for (bshd, lse_log2) in [(false, false), (true, true)] {
                 let (b, hq, hkv, sq, skv, d, n_out) = (2usize, 4usize, 2usize, 8usize, 8usize, 8usize, 8usize);
                 let q_sh = if bshd { vec![b as u64, sq as u64, hq as u64, d as u64] } else { vec![b as u64, hq as u64, sq as u64, d as u64] };
                 let kv_sh = if bshd { vec![b as u64, skv as u64, hkv as u64, d as u64] } else { vec![b as u64, hkv as u64, skv as u64, d as u64] };
@@ -10541,7 +10654,7 @@ mod tests {
                                 scale_bits: scale.to_bits(), causal: true,
                                 softcap_bits: softcap.to_bits(),
                                 window_left: Some(4), window_right: None,
-                                has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd,
+                                has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false, bshd, lse_log2,
                             },
                             operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1), FusedValueRef::ExternalInput(2)],
                             result_dtypes: vec![ScalarDType::Bf16, ScalarDType::F32],
@@ -10598,8 +10711,12 @@ mod tests {
                                 }
                             }
                             let l_sum: f32 = scs.iter().map(|&(_, s)| (s - m_max).exp()).sum();
-                            let lse_w = m_max + l_sum.ln();
-                            assert!((lse_got[(bi * hq + hi) * sq + qi] - lse_w).abs() < 2e-2, "bshd={bshd} LSE");
+                            let lse_w = if lse_log2 {
+                                m_max * std::f32::consts::LOG2_E + l_sum.log2()
+                            } else {
+                                m_max + l_sum.ln()
+                            };
+                            assert!((lse_got[(bi * hq + hi) * sq + qi] - lse_w).abs() < 2e-2, "bshd={bshd} lse_log2={lse_log2} LSE");
                             let o_h: Vec<f32> = (0..d)
                                 .map(|di| bf16_to_f32(f32_to_bf16(
                                     scs.iter().map(|&(ki, s)| (s - m_max).exp() * v_in[idx_kv(bi, hki, ki, di)]).sum::<f32>() / l_sum
@@ -10643,7 +10760,7 @@ mod tests {
                                 head_dim: d as u32, value_dim: d as u32,
                                 scale_bits: 0.25f32.to_bits(), causal: false, softcap_bits: 0,
                                 window_left: None, window_right: None,
-                                has_bias: false, has_mask: true, has_sinks: false, has_seg_ids: false, bshd: false,
+                                has_bias: false, has_mask: true, has_sinks: false, has_seg_ids: false, bshd: false, lse_log2: false,
                             },
                             operands: (0..4u32).map(FusedValueRef::ExternalInput).collect(),
                             result_dtypes: vec![ScalarDType::Bf16, ScalarDType::F32],
