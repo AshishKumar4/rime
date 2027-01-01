@@ -323,16 +323,14 @@ fn region_saved_seconds(
         }
     }
 
-    // Pure 1-to-1 same-node in-place aliasing upgrades (e.g. `reuse_add_operand` rewriting one
-    // hooked `rime.gemm` into `accumulate=true, inplace=true`) remove zero launches and save HBM
-    // buffer allocation rather than FLOPs; keep them on the non-negative fallback path rather than
-    // exposing them to GBDT leaf jitter between two equal-work single launches.
+    // 1-to-1 same-composite upgrades (e.g. bare `Op::Dot -> rime.gemm` or `reuse_add_operand`
+    // rewriting one hooked `rime.gemm` into `accumulate=true, inplace=true`) remove zero launches
+    // and zero ops; when both sides carry calibrated quotes, record exact net delta `0.0` (rather
+    // than `None`!) so they never poison `all_exact` for competing multi-op fusions in the same
+    // component while still avoiding GBDT leaf jitter between equal-work single launches.
     let is_single_node_upgrade =
         base_reps.len() == 1 && raw_nodes.is_empty() && members.len() == 1;
-    if (!base_reps.is_empty() || !raw_nodes.is_empty())
-        && !unquotable_dot
-        && !is_single_node_upgrade
-    {
+    if (!base_reps.is_empty() || !raw_nodes.is_empty()) && !unquotable_dot {
         let fused_timings: Option<Vec<LaunchTiming>> =
             members.iter().map(|rep| quote_rep(rep)).collect();
         // Query `quote_baseline` lazily only when `members` actually carry `plan_timing()`,
@@ -347,7 +345,11 @@ fn region_saved_seconds(
                 .map(|&nid| raw_node_unfused_seconds(graph, index, target, nid))
                 .try_fold(0.0f64, |acc, x| x.map(|v| acc + v))
         {
-            let exact_saved = if base_ts.len() == 1 && fused_ts.len() == 1 {
+            let exact_saved = if is_single_node_upgrade
+                && members[0].composite_name == base_reps[0].composite_name
+            {
+                0.0
+            } else if base_ts.len() == 1 && fused_ts.len() == 1 {
                 raw_s - LaunchTiming::delta_seconds(base_ts[0], fused_ts[0])
             } else {
                 let base_s: f64 = base_ts.iter().map(|t| t.calibrated_seconds()).sum();
@@ -371,21 +373,45 @@ struct CandidateScores {
 }
 
 /// Reconciles per-candidate scores component by component so every candidate in a connected
-/// conflict component is priced on ONE consistent clock:
-/// 1. Exact Stage 4 `plan_seconds()` delta when ALL candidates in the component carry exact quotes.
-/// 2. Replay-aware `product_fusion` `gemm_product_delta_seconds` when ALL candidates in the
-///    component come from `product_fusion` (preserving `prologue_a` replay ranking in `rewrite_graph`).
-/// 3. Uniform `candidate_saved_seconds` DRAM + launch savings otherwise.
+/// conflict component is priced on ONE consistent clock, while strictly enforcing calibrated
+/// admission first (a candidate whose own calibrated `exact` quote — or local `product` delta when
+/// `exact` is unavailable — proves a regression under `use_cost_gate` is ALWAYS rejected and can
+/// never be revived by DRAM fallback). Returns the accepted signed net saving for each kept
+/// candidate (before `score_for_milp`'s `1e-12` neutral tie floor).
 fn reconcile_component_scores<P>(
     candidates: &mut Vec<partition_milp::FusedRegionCandidate>,
     payloads: &mut Vec<P>,
     scores: &[CandidateScores],
     use_cost_gate: bool,
-) {
+) -> Vec<f64> {
     let n = candidates.len();
     if n == 0 {
-        return;
+        return Vec::new();
     }
+    // 1. Per-candidate calibrated admission gate BEFORE component clock reconciliation so known
+    //    calibrated regressions can never slip through on DRAM fallback or poison surviving peers.
+    let mut bad_groups: HashSet<u32> = HashSet::new();
+    let mut admitted = vec![true; n];
+    if use_cost_gate {
+        for (ci, sc) in scores.iter().enumerate() {
+            let regresses = match sc.exact {
+                Some(e) => !e.is_finite() || e < 0.0,
+                None => sc.product.is_some_and(|p| !p.is_finite() || p < 0.0),
+            };
+            if regresses {
+                admitted[ci] = false;
+                if let Some(gid) = candidates[ci].atomic_group {
+                    bad_groups.insert(gid);
+                }
+            }
+        }
+        for ci in 0..n {
+            if candidates[ci].atomic_group.is_some_and(|g| bad_groups.contains(&g)) {
+                admitted[ci] = false;
+            }
+        }
+    }
+
     let mut parent: Vec<usize> = (0..n).collect();
     fn find(p: &mut [usize], mut x: usize) -> usize {
         while p[x] != x {
@@ -403,6 +429,9 @@ fn reconcile_component_scores<P>(
     let mut node_owner: HashMap<NodeId, usize> = HashMap::new();
     let mut grp_owner: HashMap<u32, usize> = HashMap::new();
     for (ci, cand) in candidates.iter().enumerate() {
+        if !admitted[ci] {
+            continue;
+        }
         for &nid in cand.nodes.iter().chain(&cand.dead_views) {
             if let Some(&prev) = node_owner.get(&nid) {
                 unite(&mut parent, prev, ci);
@@ -420,6 +449,9 @@ fn reconcile_component_scores<P>(
     }
     let mut comp_clocks: HashMap<usize, (bool, bool)> = HashMap::new();
     for (ci, sc) in scores.iter().enumerate() {
+        if !admitted[ci] {
+            continue;
+        }
         let r = find(&mut parent, ci);
         let entry = comp_clocks.entry(r).or_insert((true, true));
         if sc.exact.is_none() {
@@ -429,9 +461,12 @@ fn reconcile_component_scores<P>(
             entry.1 = false;
         }
     }
-    let mut bad_groups: HashSet<u32> = HashSet::new();
     let mut keep = vec![false; n];
+    let mut raw_totals = vec![0.0f64; n];
     for (ci, sc) in scores.iter().enumerate() {
+        if !admitted[ci] {
+            continue;
+        }
         let r = find(&mut parent, ci);
         let (all_exact, all_product) = comp_clocks[&r];
         let raw = if all_exact {
@@ -444,6 +479,7 @@ fn reconcile_component_scores<P>(
         if let Some(total) = score_for_milp(raw, use_cost_gate) {
             let denom = sc.group_size.max(1) as f64;
             candidates[ci].saved_seconds = total / denom;
+            raw_totals[ci] = raw;
             keep[ci] = true;
         } else if let Some(gid) = candidates[ci].atomic_group {
             bad_groups.insert(gid);
@@ -456,15 +492,18 @@ fn reconcile_component_scores<P>(
     }
     let mut new_cands = Vec::with_capacity(n);
     let mut new_payloads = Vec::with_capacity(n);
+    let mut accepted_net = Vec::with_capacity(n);
     for (ci, (mut cand, payload)) in candidates.drain(..).zip(payloads.drain(..)).enumerate() {
         if keep[ci] {
             cand.id = new_cands.len();
             new_cands.push(cand);
             new_payloads.push(payload);
+            accepted_net.push(raw_totals[ci]);
         }
     }
     *candidates = new_cands;
     *payloads = new_payloads;
+    accepted_net
 }
 
 /// Estimates signed CM02 net time savings (seconds) of contracting `members` (plus optional
@@ -1644,7 +1683,7 @@ fn run_single_round(
 
     drop(collect_pass);
     drop(push_single);
-    reconcile_component_scores(
+    let accepted_net = reconcile_component_scores(
         &mut candidates,
         &mut payloads,
         &cand_scores,
@@ -1731,12 +1770,8 @@ fn run_single_round(
                         claimed.extend(dep.replaced_nodes.iter().copied());
                     }
                     on_group_committed(&grp.deps, &grp.prod);
-                    let group_total =
-                        candidates[sel_idx].saved_seconds * ((1 + grp.deps.len()) as f64);
                     let mut prod = grp.prod.clone();
-                    if group_total > 1e-12 {
-                        prod.estimated_saved_seconds = group_total;
-                    }
+                    prod.estimated_saved_seconds = accepted_net[sel_idx];
                     replacements.push(prod);
                     for dep in &grp.deps {
                         let mut dep_won = dep.clone();
@@ -1750,9 +1785,7 @@ fn run_single_round(
                         aux_by_anchor.insert(rep.anchor, aux_real_vals.clone());
                     }
                     let mut won = rep.clone();
-                    if candidates[sel_idx].saved_seconds > 1e-12 {
-                        won.estimated_saved_seconds = candidates[sel_idx].saved_seconds;
-                    }
+                    won.estimated_saved_seconds = accepted_net[sel_idx];
                     replacements.push(won);
                 }
             }
@@ -2023,7 +2056,7 @@ fn compete_composed_with_tile_loops(
         });
     }
 
-    reconcile_component_scores(
+    let accepted_net = reconcile_component_scores(
         &mut candidates,
         &mut payloads,
         &cand_scores,
@@ -2031,7 +2064,7 @@ fn compete_composed_with_tile_loops(
     );
 
     let base_dag = ContractedDag::new(graph);
-    let Some((mut kept_indices, mut selected_tile_pairs)) = solve_milp_with_cuts(
+    let Some((mut kept_pairs, mut selected_tile_pairs)) = solve_milp_with_cuts(
         graph,
         &candidates,
         oracle,
@@ -2061,9 +2094,16 @@ fn compete_composed_with_tile_loops(
                     let mut tiles = Vec::new();
                     for &sel_idx in selected {
                         match &payloads[sel_idx] {
-                            Phase2Payload::Template(i) => kept.push(*i),
+                            Phase2Payload::Template(i) => {
+                                let is_group_dep = candidates[sel_idx].atomic_group.is_some()
+                                    && current_committed[*i].rep.estimated_saved_seconds == 0.0;
+                                let net = if is_group_dep { 0.0 } else { accepted_net[sel_idx] };
+                                kept.push((*i, net));
+                            }
                             Phase2Payload::TileLoop { extra_id, synthetic_rep } => {
-                                tiles.push((*extra_id, synthetic_rep.clone()));
+                                let mut rep = synthetic_rep.clone();
+                                rep.estimated_saved_seconds = accepted_net[sel_idx];
+                                tiles.push((*extra_id, rep));
                             }
                         }
                     }
@@ -2074,13 +2114,14 @@ fn compete_composed_with_tile_loops(
     ) else {
         return (Vec::new(), Vec::new(), false);
     };
-    kept_indices.sort_unstable();
-    let dropped_any = kept_indices.len() < n_tmpl;
-    let mut next_committed = Vec::with_capacity(kept_indices.len());
+    kept_pairs.sort_by_key(|(i, _)| *i);
+    let dropped_any = kept_pairs.len() < n_tmpl;
+    let mut next_committed = Vec::with_capacity(kept_pairs.len());
     let mut old: Vec<Option<CommittedRep>> =
         std::mem::take(current_committed).into_iter().map(Some).collect();
-    for i in kept_indices {
-        if let Some(cre) = old[i].take() {
+    for (i, net) in kept_pairs {
+        if let Some(mut cre) = old[i].take() {
+            cre.rep.estimated_saved_seconds = net;
             next_committed.push(cre);
         }
     }
@@ -6936,32 +6977,92 @@ mod tests {
         assert_eq!(pro_wins.replacements[0].anchor, n_g2);
         assert!(pro_wins.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_a"));
 
-        // 4. Cross-template Blackwell TS TMEM `rime.tiled_fused` (`Gemm1 -> Gemm2`, 85 us < 50 + 50 us)
-        //    beats two separate GEMMs under default `use_cost_gate: true` when quoted faster.
+        // 4. Cross-template `rime.tiled_fused` on raw `Op::Dot -> Op::Dot` (`M=128, K=N=64`):
+        //    bare `Op::Dot -> rime.gemm` singletons preserve exact calibrated `0.0` (never
+        //    poisoning `all_exact` for the component!). Thus a slower tiled quote (`150 us > 50 + 50 us`)
+        //    is strictly rejected (never revived by DRAM fallback!), while a faster tiled quote
+        //    (`85 us < 50 + 50 us`) wins and reports exact net saving `15 us`.
         let mut tg = Graph::default();
         let sh_t = Shape::new(Dtype::Bf16, [128, 64]);
         let sh_tw = Shape::new(Dtype::Bf16, [64, 64]);
-        let t_attrs = vec![("b_layout".into(), AttrVal::Str("kn".into()))];
+        let dot = crate::ir::DotDims {
+            lhs_batch: vec![],
+            rhs_batch: vec![],
+            lhs_contract: vec![1],
+            rhs_contract: vec![0],
+        };
         let (_, tx) = tg.push_node(Op::Parameter(0), vec![], vec![sh_t.clone()]);
         let (_, tw1) = tg.push_node(Op::Parameter(1), vec![], vec![sh_tw.clone()]);
         let (_, tw2) = tg.push_node(Op::Parameter(2), vec![], vec![sh_tw]);
-        let (_, tg1) = tg.push_node(
-            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: t_attrs.clone() },
-            vec![tx[0], tw1[0]],
-            vec![sh_t],
-        );
+        let (_, tg1) = tg.push_node(Op::Dot(dot.clone()), vec![tx[0], tw1[0]], vec![sh_t]);
         let (_, tg2) = tg.push_node(
-            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: t_attrs },
+            Op::Dot(dot),
             vec![tg1[0], tw2[0]],
             vec![Shape::new(Dtype::F32, [128, 64])],
         );
         tg.outputs = vec![tg2[0]];
+        let tiled_loses = rewrite_graph_with_admission(&tg, facts, &opts, |rep| {
+            let s = if rep.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME { 150e-6 } else { 50e-6 };
+            AdmitOutcome::admitted(Some(s))
+        });
+        assert!(
+            !tiled_loses.replacements.iter().any(|r| r.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME),
+            "known-negative calibrated tiled_fused (150us vs 50+50us) must never bypass cost gate via bare Op::Dot: {:?}",
+            tiled_loses.replacements
+        );
         let tiled_wins = rewrite_graph_with_admission(&tg, facts, &opts, |rep| {
             let s = if rep.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME { 85e-6 } else { 50e-6 };
             AdmitOutcome::admitted(Some(s))
         });
         assert_eq!(tiled_wins.replacements.len(), 1);
         assert_eq!(tiled_wins.replacements[0].composite_name, tiled_fused::COMPOSITE_TILED_FUSED_NAME);
+        assert!(
+            (tiled_wins.replacements[0].estimated_saved_seconds - 15e-6).abs() < 1e-12,
+            "winning tiled_fused must carry accepted net saving 15us, got {}",
+            tiled_wins.replacements[0].estimated_saved_seconds
+        );
+
+        // 4b. Deterministic reverse-topological absorption of shared peeled helpers: a peeled
+        //     `Broadcast` `B` used by both the region and a private `Convert(B)` is absorbed
+        //     regardless of HashSet iteration order.
+        let mut pg = Graph::default();
+        let (_, p_src) = pg.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128])]);
+        let (n_bcast, bcast) = pg.push_node(
+            Op::Broadcast { dims: vec![0] },
+            vec![p_src[0]],
+            vec![Shape::new(Dtype::Bf16, [128, 64])],
+        );
+        let (n_cvt, cvt) = pg.push_node(
+            Op::Convert,
+            vec![bcast[0]],
+            vec![Shape::new(Dtype::F32, [128, 64])],
+        );
+        let (n_use1, u1) = pg.push_node(
+            Op::Unary(UnaryOp::Neg),
+            vec![bcast[0]],
+            vec![Shape::new(Dtype::Bf16, [128, 64])],
+        );
+        let (n_use2, u2) = pg.push_node(
+            Op::Unary(UnaryOp::Neg),
+            vec![cvt[0]],
+            vec![Shape::new(Dtype::F32, [128, 64])],
+        );
+        pg.outputs = vec![u1[0], u2[0]];
+        let p_idx = GraphIndex::build(&pg);
+        let mut rep_set: HashSet<NodeId> = [n_use1, n_use2].into_iter().collect();
+        let final_ops: HashSet<ValueId> = [p_src[0]].into_iter().collect();
+        hook_build::absorb_private_peeled_helpers(
+            &pg,
+            &p_idx,
+            &HashSet::new(),
+            &HashSet::new(),
+            &final_ops,
+            &mut rep_set,
+        );
+        assert!(
+            rep_set.contains(&n_cvt) && rep_set.contains(&n_bcast),
+            "shared peeled Broadcast B + Convert(B) must both be absorbed deterministically: {rep_set:?}"
+        );
 
         // 5. Phase-2 template-vs-TileLoop competition preserves calibrated GBDT clocks rather than
         //    reverting to raw DRAM savings: a raw SwiGLU (`silu(a) * b`) competing with an equal-coverage

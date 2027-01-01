@@ -21,7 +21,7 @@ use rime_fusion::tiled_fused::{decode_dag_hex, target_capabilities_for};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::certify::{EmitError, certify_kernel};
 use rime_ptx::codegen::cute::{LoweredSchedule, lower_tiled_schedule};
-use rime_ptx::codegen::inst::PtxStmt;
+use rime_ptx::codegen::inst::{PtxInst, PtxStmt};
 use rime_ptx::codegen::legalize::{LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::ratchet::Emitter;
 use rime_schedule::fused_dag::{
@@ -284,30 +284,115 @@ pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
     (std_flops, fp8_flops, tf32_flops)
 }
 
+/// Hardware execution profile extracted directly from the lowered [`LoweredSchedule`] PTX AST.
 #[derive(Debug, Clone, Copy, Default)]
+struct LoweredExecProfile {
+    has_tcgen05_or_wgmma: bool,
+    has_mma_sync: bool,
+    has_async_copy: bool,
+}
+
+impl LoweredExecProfile {
+    fn from_lowered(lowered: &LoweredSchedule) -> Self {
+        let mut p = Self::default();
+        if let Ok(stmts) = lowered.kernel.body.stmts() {
+            for stmt in stmts {
+                let PtxStmt::Op { inst, .. } = stmt else {
+                    continue;
+                };
+                match inst {
+                    PtxInst::Tcgen05Mma { .. } | PtxInst::WgmmaMma { .. } => {
+                        p.has_tcgen05_or_wgmma = true;
+                    }
+                    PtxInst::MmaSync { .. } => p.has_mma_sync = true,
+                    PtxInst::CpAsync { .. }
+                    | PtxInst::TmaLoad { .. }
+                    | PtxInst::BulkLoad { .. } => p.has_async_copy = true,
+                    _ => {}
+                }
+            }
+        }
+        p
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 struct ScheduledWorkSummary {
     std_flops: f64,
     fp8_flops: f64,
     tf32_flops: f64,
+    fused_multiply_adds: f64,
+    operations: f64,
+    exponentials: f64,
+    conversions: f64,
+    shuffles: f64,
     device_bytes: f64,
     l2_bytes: f64,
     shared_bytes: f64,
+    chain: rime_facts::work::Chain,
 }
 
-/// Derives exact executed hardware FLOPs, GMEM/L2 traffic, and SMEM traffic directly by walking
-/// `prog.schedule.ops` and `prog.schedule.views` across the CTA grid and loop trip counts.
-/// Automatically accounts for arbitrary `ExternalInput` ordering, M/N-axis weight and producer
-/// replication, Attention K/V tile replays per Q tile, multi-head `DrainMode::ReduceAdd` RMW
-/// traffic, SMEM `Elementwise`/`Reduce`/`ScanStep` traffic, and exact `Product` LHS dtype.
-fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSummary {
+fn hook_has_sfu(hook: &str) -> bool {
+    use rime_ptx::codegen::hooks::{Binary, Node, Program, Unary};
+    Program::parse(hook).is_ok_and(|p| {
+        p.nodes.iter().any(|n| {
+            matches!(
+                n,
+                Node::Unary(
+                    Unary::Exp
+                        | Unary::Exp2
+                        | Unary::Log
+                        | Unary::Log2
+                        | Unary::Sqrt
+                        | Unary::Rsqrt
+                        | Unary::Recip
+                        | Unary::Tanh
+                        | Unary::Sigmoid
+                        | Unary::Silu
+                        | Unary::GeluTanh
+                        | Unary::Erf,
+                    _,
+                ) | Node::Binary(Binary::Div, _, _)
+            )
+        })
+    })
+}
+
+/// Derives exact executed hardware work (tensor-core vs scalar FMA, SFU/pointwise/reduce ops,
+/// GMEM/L2/SMEM traffic, and per-CTA latency [`rime_facts::work::Chain`]) directly by walking
+/// `prog.schedule.ops`, `prog.schedule.views`, and the actual lowered instruction path `profile`.
+fn scheduled_work(
+    dag: &TiledFusedDag,
+    prog: &TiledProgram,
+    profile: &LoweredExecProfile,
+) -> ScheduledWorkSummary {
     let grid = prog.schedule.grid;
     let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
+    let threads_f = f64::from(
+        prog.schedule
+            .block
+            .iter()
+            .copied()
+            .fold(1u32, u32::saturating_mul)
+            .max(32),
+    );
     let views: HashMap<u32, &TensorView> = prog.schedule.views.iter().map(|v| (v.id, v)).collect();
+    let any_hook_sfu = dag.stages.iter().any(|s| match &s.kind {
+        FusedStageKind::Elementwise { hook_program } => hook_has_sfu(hook_program),
+        FusedStageKind::Attention { .. } | FusedStageKind::Recurrence { .. } => true,
+        FusedStageKind::RowReduce { .. } => true,
+        FusedStageKind::Gemm { .. } => false,
+    });
 
     let mut loop_stack: Vec<u64> = Vec::new();
     let mut loop_mult = 1.0f64;
     let mut summary = ScheduledWorkSummary::default();
 
+    let view_elems = |vid: u32| -> f64 {
+        views
+            .get(&vid)
+            .map_or(0.0, |v| v.shape.iter().copied().product::<u64>() as f64)
+    };
     let space_view_bytes = |vid: u32, space: MemorySpace| -> Option<f64> {
         views
             .get(&vid)
@@ -333,11 +418,55 @@ fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSumm
                 loop_mult = loop_stack.iter().fold(1.0f64, |acc, &t| acc * (t as f64));
             }
             ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
-                let fl = 2.0 * f64::from(*m) * f64::from(*n) * f64::from(*k) * loop_mult * programs;
-                match views.get(lhs).map(|v| v.dtype) {
-                    Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => summary.fp8_flops += fl,
-                    Some(ScalarDType::F32) => summary.tf32_flops += fl,
-                    _ => summary.std_flops += fl,
+                let mf = f64::from(*m);
+                let nf = f64::from(*n);
+                let kf = f64::from(*k);
+                let lhs_dt = views.get(lhs).map(|v| v.dtype);
+                let rhs_dt = views.get(rhs).map(|v| v.dtype);
+                let is_tc_pair = matches!(
+                    (lhs_dt, rhs_dt),
+                    (Some(ScalarDType::Bf16), Some(ScalarDType::Bf16))
+                        | (Some(ScalarDType::F16), Some(ScalarDType::F16))
+                        | (
+                            Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2),
+                            Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2)
+                        )
+                );
+                let is_scalar_fma =
+                    !is_tc_pair || (!profile.has_tcgen05_or_wgmma && !profile.has_mma_sync);
+                if is_scalar_fma {
+                    // `cute/schedule.rs` lowers F32 / unsupported-dtype products as scalar
+                    // `fma.rn.f32` loops (CUDA cores, never TF32 tensor cores).
+                    let fmas = mf * nf * kf * loop_mult * programs;
+                    summary.fused_multiply_adds += fmas;
+                    summary.chain.span += (mf * nf * kf / threads_f) * loop_mult;
+                    let elem_b = lhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64)
+                        + rhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64);
+                    summary.shared_bytes += elem_b * mf * nf * kf * loop_mult * programs;
+                    summary.chain.barriers += loop_mult;
+                } else {
+                    let fl = 2.0 * mf * nf * kf * loop_mult * programs;
+                    match lhs_dt {
+                        Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => summary.fp8_flops += fl,
+                        _ => summary.std_flops += fl,
+                    }
+                    if profile.has_tcgen05_or_wgmma {
+                        let k_steps = (kf / 16.0).max(1.0) * loop_mult;
+                        summary.chain.products += k_steps;
+                        summary.chain.columns += (nf / 8.0).max(1.0) * k_steps;
+                    } else {
+                        // Legacy warp-level `mma.sync` on SMEM tiles (unpipelined vs tcgen05/wgmma):
+                        // account for per-MMA latency, ldmatrix/addressing overhead, and SMEM drain.
+                        let mma_count = (mf / 16.0).ceil().max(1.0)
+                            * (nf / 8.0).ceil().max(1.0)
+                            * (kf / 16.0).ceil().max(1.0)
+                            * loop_mult;
+                        summary.chain.mma_products += mma_count;
+                        summary.chain.mma_columns += mma_count * 8.0;
+                        summary.operations += (mf * nf * kf / 16.0) * loop_mult * programs;
+                        summary.chain.span += (mf * nf / threads_f) * loop_mult;
+                        summary.chain.barriers += loop_mult;
+                    }
                 }
                 for &v in [lhs, rhs, acc] {
                     if let Some(b) = space_view_bytes(v, MemorySpace::Smem) {
@@ -345,48 +474,116 @@ fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSumm
                     }
                 }
             }
-            ScheduleOp::AsyncCopy { src, dst, bytes, .. } => {
+            ScheduleOp::AsyncCopy { src, dst, bytes, ring, .. } => {
                 let tile_b = *bytes as f64;
-                if let Some(v) = views.get(src) {
-                    match v.space {
+                let src_space = views.get(src).map(|v| v.space);
+                let dst_space = views.get(dst).map(|v| v.space);
+                if let Some(sp) = src_space {
+                    match sp {
                         MemorySpace::Gmem => summary.l2_bytes += tile_b * loop_mult * programs,
                         MemorySpace::Smem => summary.shared_bytes += tile_b * loop_mult * programs,
                         _ => {}
                     }
                 }
-                if let Some(v) = views.get(dst) {
-                    let rmw = if matches!(
-                        prog.op_attachments.get(&op_idx),
-                        Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
-                    ) {
-                        2.0
-                    } else {
-                        1.0
-                    };
-                    match v.space {
+                let is_reduce_add = matches!(
+                    prog.op_attachments.get(&op_idx),
+                    Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
+                );
+                if let Some(sp) = dst_space {
+                    let rmw = if is_reduce_add { 2.0 } else { 1.0 };
+                    match sp {
                         MemorySpace::Gmem => summary.l2_bytes += rmw * tile_b * loop_mult * programs,
                         MemorySpace::Smem => summary.shared_bytes += rmw * tile_b * loop_mult * programs,
                         _ => {}
                     }
                 }
+                if src_space == Some(MemorySpace::Gmem) {
+                    if !profile.has_async_copy {
+                        let elems = view_elems(*src).max(1.0);
+                        summary.chain.whole_copies += loop_mult;
+                        summary.chain.whole_copy_bytes += tile_b * loop_mult;
+                        summary.chain.span += (elems / threads_f) * loop_mult;
+                        summary.operations += elems * loop_mult * programs;
+                        summary.chain.barriers += loop_mult;
+                    } else if ring.is_none() {
+                        summary.chain.whole_copies += loop_mult;
+                        summary.chain.whole_copy_bytes += tile_b * loop_mult;
+                    } else {
+                        summary.chain.copies += loop_mult;
+                        summary.chain.copy_bytes += tile_b * loop_mult;
+                    }
+                }
+                if dst_space == Some(MemorySpace::Gmem) {
+                    if is_reduce_add {
+                        summary.chain.reduced_stores += loop_mult;
+                        summary.chain.reduced_store_bytes += tile_b * loop_mult;
+                    } else {
+                        summary.chain.stores += loop_mult;
+                        summary.chain.store_bytes += tile_b * loop_mult;
+                    }
+                }
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
+                let out_elems = view_elems(*output);
+                let out_dt = views.get(output).map(|v| v.dtype);
+                let mut has_cvt = false;
                 for &inp in inputs {
                     charge_view(&mut summary, inp, loop_mult, 1.0);
+                    if views.get(&inp).map(|v| v.dtype) != out_dt {
+                        has_cvt = true;
+                    }
                 }
                 charge_view(&mut summary, *output, loop_mult, 1.0);
+                summary.operations += out_elems * loop_mult * programs;
+                if has_cvt {
+                    summary.conversions += out_elems * loop_mult * programs;
+                }
+                if any_hook_sfu
+                    || matches!(
+                        prog.op_attachments.get(&op_idx),
+                        Some(TileOpAttachment::FlashSoftmaxFinalize { .. })
+                    )
+                {
+                    summary.exponentials += out_elems * loop_mult * programs;
+                }
+                summary.chain.span += (out_elems / threads_f) * loop_mult;
+                summary.chain.barriers += loop_mult;
             }
             ScheduleOp::Reduce { src, dst, .. } => {
+                let src_elems = view_elems(*src);
                 charge_view(&mut summary, *src, loop_mult, 1.0);
                 charge_view(&mut summary, *dst, loop_mult, 1.0);
+                // Charge warp/SMEM reduction scratch traffic, shuffles, and SFU normalization ops.
+                if let Some(v) = views.get(src) {
+                    summary.shared_bytes += 2.0 * (v.bytes() as f64) * loop_mult * programs;
+                }
+                summary.operations += src_elems * loop_mult * programs;
+                summary.shuffles += (src_elems * 5.0 / 32.0) * loop_mult * programs;
+                if any_hook_sfu {
+                    summary.exponentials += view_elems(*dst).max(src_elems / 64.0) * loop_mult * programs;
+                }
+                summary.chain.span += (src_elems / threads_f) * loop_mult;
+                summary.chain.barriers += 2.0 * loop_mult;
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {
+                let out_elems = view_elems(*output).max(view_elems(*input));
                 charge_view(&mut summary, *state, loop_mult, 2.0);
                 charge_view(&mut summary, *input, loop_mult, 1.0);
                 charge_view(&mut summary, *output, loop_mult, 1.0);
+                summary.operations += 4.0 * out_elems * loop_mult * programs;
+                summary.exponentials += out_elems * loop_mult * programs;
+                summary.chain.span += (out_elems / threads_f) * loop_mult;
+                summary.chain.barriers += loop_mult;
+            }
+            ScheduleOp::Barrier { .. } => {
+                summary.chain.barriers += loop_mult;
             }
             ScheduleOp::GenericStore { dst, .. } => {
                 charge_view(&mut summary, *dst, loop_mult, 1.0);
+                if let Some(b) = space_view_bytes(*dst, MemorySpace::Gmem) {
+                    summary.chain.stores += loop_mult;
+                    summary.chain.store_bytes += b * loop_mult;
+                }
             }
             _ => {}
         }
@@ -415,33 +612,28 @@ pub fn tiled_fused_flops(plan: &Stage4TiledFusedPlan) -> Result<(f64, f64), XlaE
     let model_flops = ms + mf8 + mt32;
     let facts = device_facts(plan.target_sm, plan.max_smem_bytes, plan.sm_count)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let caps = target_capabilities_for(facts).ok_or_else(|| {
-        emission_failure(
-            COMPOSITE_TILED_FUSED,
-            EmitError::Internal(format!("target capabilities unavailable for {}", plan.target_sm)),
-        )
-    })?;
-    let sym = kernel_symbol_for_dag(&plan.dag);
-    let prog = build_tiled_fused_program(&sym, &plan.dag, &caps).map_err(|err| {
-        emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(format!("{err:?}")))
-    })?;
-    let sw = scheduled_work(&plan.dag, &prog);
-    let hardware_flops = sw.std_flops + sw.fp8_flops + sw.tf32_flops;
+    let built = build_and_lower_tiled_fused(&plan.dag, facts)
+        .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
+    let profile = LoweredExecProfile::from_lowered(&built.1);
+    let sw = scheduled_work(&plan.dag, &built.0, &profile);
+    let hardware_flops =
+        sw.std_flops + sw.fp8_flops + sw.tf32_flops + 2.0 * sw.fused_multiply_adds;
     Ok((model_flops, hardware_flops))
 }
 
 /// Prices a lowered `TiledFusedDag` on `facts` via CM02 GBDT-calibrated
-/// [`rime_ptx::codegen::cost::calibrated_launch_seconds`], walking the actual scheduled views and
-/// loops in `prog`. Returns `None` when calibration is unavailable (never silently falling back to
-/// uncalibrated analytic seconds).
+/// [`rime_ptx::codegen::cost::calibrated_launch_seconds`], walking the actual scheduled views,
+/// loops, and lowered PTX instruction mix (`profile`). Returns `None` when calibration is
+/// unavailable (never silently falling back to uncalibrated analytic seconds).
 fn estimate_tiled_fused_seconds(
     dag: &TiledFusedDag,
     prog: &TiledProgram,
-    smem_bytes: u32,
-    peak_tmem_columns: u32,
-    zeroed_ret_indices: &[u8],
+    lowered: &LoweredSchedule,
     facts: NvidiaTargetFacts,
 ) -> Option<f64> {
+    let smem_bytes = lowered.smem_bytes;
+    let peak_tmem_columns = lowered.peak_tmem_columns;
+    let zeroed_ret_indices = &lowered.abi.zeroed_ret_indices;
     let grid = prog.schedule.grid;
     let programs = i64::from(grid[0].max(1))
         .saturating_mul(i64::from(grid[1].max(1)))
@@ -466,15 +658,22 @@ fn estimate_tiled_fused_seconds(
         .div_ceil(u64::from(facts.multiprocessors.max(1)));
     let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
 
-    let sw = scheduled_work(dag, prog);
+    let profile = LoweredExecProfile::from_lowered(lowered);
+    let sw = scheduled_work(dag, prog, &profile);
     let work = rime_facts::work::Work {
         flops: sw.std_flops,
         fp8_flops: sw.fp8_flops,
         tf32_flops: sw.tf32_flops,
+        fused_multiply_adds: sw.fused_multiply_adds,
+        operations: sw.operations,
+        exponentials: sw.exponentials,
+        conversions: sw.conversions,
+        shuffles: sw.shuffles,
         device_bytes: sw.device_bytes,
         l2_bytes: sw.l2_bytes,
         shared_bytes: sw.shared_bytes.max((programs as f64) * f64::from(smem_bytes)),
         kernels: 1.0,
+        chains: vec![sw.chain],
         ..rime_facts::work::Work::default()
     };
     let family = if dag.stages.iter().any(|s| matches!(s.kind, FusedStageKind::Attention { .. })) {
@@ -621,14 +820,7 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         uses_pdl,
         dag,
     };
-    let secs = estimate_tiled_fused_seconds(
-        &plan.dag,
-        prog,
-        lowered.smem_bytes,
-        lowered.peak_tmem_columns,
-        &lowered.abi.zeroed_ret_indices,
-        facts,
-    );
+    let secs = estimate_tiled_fused_seconds(&plan.dag, prog, lowered, facts);
     Ok(finalize_stage4_plan_abi(
         req,
         target_sm,
@@ -874,6 +1066,44 @@ mod tests {
                 panic!("RowReduce(RmsNorm)->Gemm must admit");
             };
             assert_eq!(compile_planned(&req, &plan).launches.len(), 1);
+
+            // 2b. F32 64x64 `RowReduce(RmsNorm) -> Gemm` lowers via scalar `fma.rn.f32`:
+            //     must price as CUDA `fused_multiply_adds` (zero `tf32_flops`), include
+            //     reduction shuffles/SFU, and describe arithmetic as `"f32"` (never `"tf32"`).
+            let f32_dag = fused_dag_2stage(
+                vec![slot(ScalarDType::F32, &[64, 64]), slot(ScalarDType::F32, &[64]), slot(ScalarDType::F32, &[64, 64])],
+                vec![64, 64],
+                vec![
+                    FusedStage {
+                        kind: FusedStageKind::RowReduce {
+                            mode: RowReduceMode::RmsNorm { eps_bits: 1e-6f32.to_bits() },
+                            has_weight: true,
+                        },
+                        operands: vec![FusedValueRef::ExternalInput(0), FusedValueRef::ExternalInput(1)],
+                        result_dtypes: vec![ScalarDType::F32],
+                        result_shapes: vec![vec![64, 64]],
+                    },
+                    gemm_stage_2d(64, 64, 64, FusedValueRef::StageOutput { stage: 0, output: 0 }, FusedValueRef::ExternalInput(2), ScalarDType::F32),
+                ],
+                BridgeSpace::Smem,
+            );
+            let f32_req = make_req(
+                b300,
+                &f32_dag,
+                vec![td(Dtype::F32, &[64, 64]), td(Dtype::F32, &[64]), td(Dtype::F32, &[64, 64])],
+                vec![td(Dtype::F32, &[64, 64])],
+            );
+            let PlanOutcome::Accepted(f32_plan) = plan_region(&f32_req).unwrap() else {
+                panic!("F32 RowReduce(RmsNorm)->Gemm must admit");
+            };
+            let desc = crate::compile::describe_plan(&f32_plan.backend_config).expect("describe f32 tiled_fused");
+            assert_eq!(desc.arithmetic, Some("f32"), "scalar F32 tiled_fused must not be labeled tf32");
+            let b300_facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
+            let built_f32 = build_and_lower_tiled_fused(&f32_dag, b300_facts).unwrap();
+            let prof_f32 = LoweredExecProfile::from_lowered(&built_f32.1);
+            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &prof_f32);
+            assert_eq!(sw_f32.tf32_flops, 0.0, "scalar F32 product must never charge tf32_flops");
+            assert!(sw_f32.fused_multiply_adds > 0.0 && sw_f32.shuffles > 0.0 && sw_f32.exponentials > 0.0);
         }
 
         // 3. Production multi-head GQA causal + sliding-window + softcap `Attention -> Gemm`
