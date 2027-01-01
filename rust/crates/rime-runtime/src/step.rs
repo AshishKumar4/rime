@@ -8,6 +8,7 @@ use rime_graph::placement::{Placement, read, update, write};
 use rime_graph::{Access, AccessKind, Kind};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType};
+use rime_ptx::dynamic_work::DynamicWorkTables;
 
 use crate::tensor::contract;
 use crate::{Communicator, Kernel, RuntimeError, Scalar, Tensor, nccl};
@@ -52,8 +53,11 @@ pub struct Step {
     /// Whether counted loops (`Until::Turns`) the device would turn are written out turn by turn in the
     /// enclosing graph instead (no `CU_GRAPH_COND_TYPE_WHILE`, no `rime_count`).
     flatten_counted: bool,
-    /// The single optional 4 KiB mapped/pinned [`DynamicWorkHeader`] slot for this step.
+    /// The slot of the step's [`DynamicWorkHeader`](crate::DynamicWorkHeader), if it has one, the slot of its tables
+    /// beside it (when non-empty), and their capacities.
     dynamic_header_slot: Option<usize>,
+    dynamic_tables_slot: Option<usize>,
+    dynamic_tables: DynamicWorkTables,
     /// The step's own operations, then those of each loop now being written, outermost first.
     frames: Vec<Frame>,
 }
@@ -74,6 +78,14 @@ pub(crate) struct Operand {
     pub(crate) contract: BufferContract,
 }
 
+/// Fixed-address mapped/pinned dynamic-work buffer owned by the compiled [`Graph`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DynamicSlot {
+    None,
+    Header,
+    Tables,
+}
+
 /// Memory the step names.
 pub(crate) struct Slot {
     pub(crate) bytes: u64,
@@ -84,8 +96,8 @@ pub(crate) struct Slot {
     /// What each run has to give for it, if it is an argument. They are numbered in the order of the slots.
     /// Its declared type and the strongest alignment needed by typed loads.
     pub(crate) argument: Option<(BufferContract, BufferDType)>,
-    /// Fixed-address 4 KiB mapped/pinned dynamic state header owned by the compiled [`Graph`].
-    pub(crate) dynamic_header: bool,
+    /// Whether this slot is the graph's mapped/pinned [`DynamicWorkHeader`] or its tables.
+    pub(crate) dynamic_slot: DynamicSlot,
     /// The frame it lives in.
     pub(crate) frame: u64,
     /// The slot whose bytes it is from the byte that says on, where it is a view of that one ([`Step::within`]).
@@ -576,6 +588,8 @@ impl Step {
             physical_order: false,
             flatten_counted: false,
             dynamic_header_slot: None,
+            dynamic_tables_slot: None,
+            dynamic_tables: DynamicWorkTables::default(),
             frames: vec![Frame::new()],
         }
     }
@@ -616,6 +630,10 @@ impl Step {
         self.flatten_counted
     }
 
+    pub(crate) fn dynamic_work_tables(&self) -> DynamicWorkTables {
+        self.dynamic_tables
+    }
+
     /// Reuse placements from a compile-only recording, in postorder.
     /// Graph construction checks both arenas against its actual operations.
     pub fn with_placement(mut self, placement: Vec<Placement>) -> Self {
@@ -636,7 +654,7 @@ impl Step {
             least: bytes,
             tensor: Some(tensor.clone()),
             argument: None,
-            dynamic_header: false,
+            dynamic_slot: DynamicSlot::None,
             // Usable everywhere, loops included.
             frame: self.id(),
             within: None,
@@ -644,10 +662,23 @@ impl Step {
         self.last_value(tensor.contract())
     }
 
-    /// Returns the step's single fixed-address 4 KiB mapped/pinned [`DynamicWorkHeader`] buffer
-    /// (`U8[4096]`), allocating its slot on first call. Persistent kernels read dynamic tile/row
-    /// bounds from it and conditionals/loops observe its `U32[1]` fields via [`Self::dynamic_work_field`].
+    /// The step's [`DynamicWorkHeader`](crate::DynamicWorkHeader) (`U8[4096]`, pinned and mapped), its tables holding what the step asked with
+    /// [`Self::dynamic_work_header_with`], if it asked first, else none: kernels read their shape from it, and loops
+    /// and conditionals their words through [`Self::dynamic_work_field`].
     pub fn dynamic_work_header(&mut self) -> Result<Value, RuntimeError> {
+        self.dynamic_work_header_with(self.dynamic_tables)
+    }
+
+    /// [`Self::dynamic_work_header`], with tables beside it of `tables`' capacities: as many as the program's shapes
+    /// need, which the host fills before each replay ([`Stream::replay_with_dynamic_work`](crate::Stream)).
+    pub fn dynamic_work_header_with(&mut self, tables: DynamicWorkTables) -> Result<Value, RuntimeError> {
+        if self.dynamic_header_slot.is_some() && tables != self.dynamic_tables {
+            return Err(RuntimeError::Buffers(format!(
+                "the dynamic work tables are {:?} already, not {tables:?}",
+                self.dynamic_tables
+            )));
+        }
+        self.dynamic_tables = tables;
         let (hdr_contract, hdr_bytes) = contract(
             BufferDType::U8,
             &[rime_ptx::dynamic_work::DYNAMIC_WORK_HEADER_BYTES as u64],
@@ -665,13 +696,31 @@ impl Step {
             least: bytes,
             tensor: None,
             argument: None,
-            dynamic_header: true,
+            dynamic_slot: DynamicSlot::Header,
             frame: self.id(),
             within: None,
         });
         let slot = self.slots.len() - 1;
         self.dynamic_header_slot = Some(slot);
-        Ok(self.last_value(hdr_contract))
+        let (_, _, table_bytes) =
+            crate::runtime_abi::dynamic_work_table_layout(tables.rows, tables.stages, tables.aux);
+        if table_bytes > 0 {
+            self.slots.push(Slot {
+                bytes: table_bytes,
+                least: table_bytes,
+                tensor: None,
+                argument: None,
+                dynamic_slot: DynamicSlot::Tables,
+                frame: self.id(),
+                within: None,
+            });
+            self.dynamic_tables_slot = Some(self.slots.len() - 1);
+        }
+        Ok(Value {
+            step: self.id(),
+            slot,
+            contract: hdr_contract,
+        })
     }
 
     /// Views the `U32[1]` word of [`Self::dynamic_work_header`] at `byte_offset` (e.g. `OFF_DECODE_STEPS`,
@@ -683,10 +732,77 @@ impl Step {
         byte_offset: u64,
     ) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[header])?;
-        if !self.slots[slots[0]].dynamic_header {
+        if self.slots[slots[0]].dynamic_slot != DynamicSlot::Header {
             return Err(RuntimeError::OutOfScope);
         }
         self.view_from(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
+    }
+
+    fn dynamic_work_tables_value(&self) -> Result<Value, RuntimeError> {
+        let slot = self.dynamic_tables_slot.ok_or(RuntimeError::OutOfScope)?;
+        let (table_contract, _) = contract(BufferDType::U8, &[self.slots[slot].bytes])?;
+        Ok(Value {
+            step: self.id(),
+            slot,
+            contract: table_contract,
+        })
+    }
+
+    /// Views the `U32[1]` active-CTA limit `stage_tiles[index]` in the dynamic-work tables beside the header.
+    pub fn dynamic_work_stage_field(&mut self, index: u32) -> Result<Value, RuntimeError> {
+        let tables = self.dynamic_tables;
+        let offset = crate::runtime_abi::dynamic_work_stage_offset(
+            tables.rows,
+            tables.stages,
+            tables.aux,
+            index,
+        )
+        .ok_or_else(|| {
+            RuntimeError::Buffers(format!(
+                "dynamic work stage index {index} out of range (capacity {})",
+                tables.stages
+            ))
+        })?;
+        let base = self.dynamic_work_tables_value()?;
+        self.view_from(base, offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
+    }
+
+    /// Views the 4-byte scalar word `aux[index]` (as `U32`, `S32`, or `F32`) in the dynamic-work tables beside the header.
+    pub fn dynamic_work_aux_field(
+        &mut self,
+        index: u32,
+        dtype: BufferDType,
+    ) -> Result<Value, RuntimeError> {
+        if dtype.element_bytes() != size_of::<u32>() as u64 {
+            return Err(RuntimeError::Buffers(format!(
+                "dynamic work aux field dtype {dtype:?} is not 4 bytes"
+            )));
+        }
+        let tables = self.dynamic_tables;
+        let offset = crate::runtime_abi::dynamic_work_aux_offset(
+            tables.rows,
+            tables.stages,
+            tables.aux,
+            index,
+        )
+        .ok_or_else(|| {
+            RuntimeError::Buffers(format!(
+                "dynamic work aux index {index} out of range (capacity {})",
+                tables.aux
+            ))
+        })?;
+        let base = self.dynamic_work_tables_value()?;
+        self.view_from(base, offset, dtype, &[1], size_of::<u32>() as u64)
+    }
+
+    /// Views the `U32[rows * 3]` row-KV descriptor table at the start of the dynamic-work tables.
+    pub fn dynamic_work_rows_view(&mut self) -> Result<Value, RuntimeError> {
+        let rows = self.dynamic_tables.rows;
+        if rows == 0 {
+            return Err(RuntimeError::Buffers("dynamic work row table capacity is 0".into()));
+        }
+        let base = self.dynamic_work_tables_value()?;
+        self.view_from(base, 0, BufferDType::U32, &[u64::from(rows) * 3], size_of::<u32>() as u64)
     }
 
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
@@ -704,7 +820,7 @@ impl Step {
             least: bytes as u64,
             tensor: None,
             argument: Some((contract, dtype)),
-            dynamic_header: false,
+            dynamic_slot: DynamicSlot::None,
             frame: self.id(),
             within: None,
         });
@@ -759,7 +875,7 @@ impl Step {
         self.slots[of].check_view(at, dtype)?;
         let frame = self.slots[of].frame;
         let bytes = bytes as u64;
-        self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, dynamic_header: false, frame, within: Some((of, at)) });
+        self.slots.push(Slot { bytes, least: bytes, tensor: None, argument: None, dynamic_slot: DynamicSlot::None, frame, within: Some((of, at)) });
         Ok(self.last_value(contract))
     }
 
@@ -1208,7 +1324,7 @@ impl Step {
             least: 0,
             tensor: None,
             argument: None,
-            dynamic_header: false,
+            dynamic_slot: DynamicSlot::None,
             frame: self.id(),
             within: None,
         });
@@ -1557,10 +1673,9 @@ impl Step {
         self.add_loop(condition, Until::Turns(count), start, body, advance)
     }
 
-    /// Runs `body` dynamically on device up to `*limit` (`U32[1]`, e.g. a [`Self::dynamic_work_field`]
-    /// view into `OFF_DECODE_STEPS` or `OFF_LOOP_PASSES`), halting early whenever optional
-    /// `*early_exit` (`U32[1]`) becomes non-zero — inside a single `CU_GRAPH_COND_TYPE_WHILE` node
-    /// with zero host syncs and zero `cuGraphExecNodeSetParams` on replay.
+    /// Runs `body` on device while fewer turns than `*limit` (a `U32[1]`, such as a [`Self::dynamic_work_field`])
+    /// have run and `*early_exit`, where given, is zero: one `CU_GRAPH_COND_TYPE_WHILE` node, which reads both again
+    /// before every turn.
     pub fn repeat_dynamic_count(
         &mut self,
         limit: Value,
@@ -1875,7 +1990,7 @@ impl Step {
             least: bytes,
             tensor: None,
             argument: None,
-            dynamic_header: false,
+            dynamic_slot: DynamicSlot::None,
             frame,
             within: None,
         });

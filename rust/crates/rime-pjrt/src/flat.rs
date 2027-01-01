@@ -153,6 +153,7 @@ impl Writer<'_> {
     fn define(&mut self, value: Value) -> Value {
         let shape = self.source().values[value].clone();
         let origin = self.source().origins.get(&value).cloned();
+        let dyn_dim0 = self.source().dynamic_dim0.get(&value).cloned();
         let is_no_fusion = self.force_no_fusion || self.source().no_fusion.contains(&value);
         let was_ordered = match self.from_ordered {
             Some(ordered) => ordered.contains(&value),
@@ -166,6 +167,9 @@ impl Writer<'_> {
         }
         if let Some(origin) = origin {
             self.to.origins.insert(new, origin);
+        }
+        if let Some(expr) = dyn_dim0 {
+            self.to.dynamic_dim0.insert(new, expr);
         }
         if is_no_fusion {
             self.to.no_fusion.insert(new);

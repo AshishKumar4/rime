@@ -202,6 +202,11 @@ impl Writer<'_> {
         if let Some(origin) = self.from.origins.get(&from) {
             self.to.origins.entry(to).or_insert_with(|| origin.clone());
         }
+        if let Some(expr) = self.from.dynamic_dim0.get(&from)
+            && self.to.values[to].dims.first() == self.from.values[from].dims.first()
+        {
+            self.to.dynamic_dim0.entry(to).or_insert_with(|| expr.clone());
+        }
         if self.from.no_fusion.contains(&from) {
             self.to.no_fusion.insert(to);
         }

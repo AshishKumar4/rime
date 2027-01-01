@@ -10,7 +10,7 @@ use rime_graph::placement::Placement;
 use rime_graph::{Access, Memory, Plan, PlanError, Program, Schedule, Violation};
 use rime_ptx::codegen::abi::CertifiedLaunch;
 use rime_ptx::codegen::tma::{BufferContract, BufferDType, KernelParamBinding, TmaTiledSpec};
-use rime_ptx::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkHeader};
+use rime_ptx::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkHeader, DynamicWorkTables, RowKv};
 
 use crate::capture::{Capture, Captured, ChildTopology, Uncaptured};
 use crate::communicator::{Network, Window};
@@ -20,8 +20,8 @@ use crate::nccl::Part;
 use crate::owned::Owned;
 use crate::schedule::schedule;
 use crate::step::{
-    Action, ConditionalKind, ExternalCall, ExternalContext, Frame, Node, Operand, Pair, Route,
-    ScratchView, Slot, Until,
+    Action, ConditionalKind, DynamicSlot, ExternalCall, ExternalContext, Frame, Node, Operand,
+    Pair, Route, ScratchView, Slot, Until,
 };
 use crate::work::{
     EntryPoint, Param, Work, add_node, copy_node, default_edge, fill_node, programmatic_edge,
@@ -35,6 +35,9 @@ use crate::{Communicator, Gpu, Kernel, RuntimeError, Staging, Step, Stream, Tens
 /// It holds the step's kernels, tensors and workspace. A replay reads whatever the tensors hold by then,
 /// so [`Tensor::write`](crate::Tensor::write) changes its inputs. The step's arguments are given to each
 /// replay: see [`Stream::replay_with`](crate::Stream::replay_with).
+/// Read-only copy of a graph's pinned `(header_bytes, optional_tables_bytes)`.
+pub type DynamicWorkBytes = (Vec<u8>, Option<Vec<u8>>);
+
 pub struct Graph {
     gpu: Gpu,
     state: State,
@@ -54,12 +57,15 @@ pub struct Graph {
     pub(crate) buffers: Vec<(RawDeviceBuffer, bool)>,
     /// Shared serial workspace leased per execution so idle executables pin no physical HBM.
     shared_workspace: Option<(Arc<crate::workspace::Workspace>, usize)>,
-    /// Optional fixed-address 4 KiB mapped/pinned dynamic state header (`tensor`, last committed
-    /// host shadow, and whether any graph op writes it on device).
-    dynamic_header: Option<(Tensor, Box<DynamicWorkHeader>, bool)>,
+    /// Its [`DynamicWorkHeader`] and tables, where the step has them.
+    dynamic_work: Option<DynamicWork>,
     /// That of its device, if it has collectives.
     pub(crate) network: Option<Arc<Network>>,
     plan: Arc<StepPlan>,
+    /// Number of times this graph was instantiated (`cuGraphInstantiate`).
+    build_count: u64,
+    /// Number of replays that invoked `rebind` (`cuGraphExecKernelNodeSetParams` / node updates).
+    rebind_count: u64,
 }
 
 /// CUDA is given addresses with each node, so a step with arguments has no graph before it is first given some.
@@ -395,7 +401,10 @@ impl StepPlan {
             let slot = &slots[id];
             let place = if let Some(tensor) = &slot.tensor {
                 Memory::At { start: tensor.storage().cu_deviceptr(), bytes: slot.bytes }
-            } else if slot.argument.is_some() || slot.dynamic_header || slot.frame != frame.id {
+            } else if slot.argument.is_some()
+                || slot.dynamic_slot != DynamicSlot::None
+                || slot.frame != frame.id
+            {
                 Memory::Elsewhere
             } else {
                 Memory::Workspace { bytes: slot.bytes, least: slot.least }
@@ -1096,24 +1105,56 @@ impl Graph {
         &self.plan
     }
 
-    /// Last committed host shadow of this graph's mapped/pinned [`DynamicWorkHeader`], if the step
-    /// requested [`Step::dynamic_work_header`].
+    /// Number of times this graph's executable has been instantiated.
+    pub fn build_count(&self) -> u64 {
+        self.build_count
+    }
+
+    /// Number of replays that patched moved buffer addresses on graph nodes via `rebind`.
+    pub fn rebind_count(&self) -> u64 {
+        self.rebind_count
+    }
+
+    /// The [`DynamicWorkHeader`] the last replay was given, where the step has one ([`Step::dynamic_work_header`]).
     pub fn dynamic_work_header(&self) -> Option<&DynamicWorkHeader> {
-        self.dynamic_header.as_ref().map(|(_, shadow, _)| shadow.as_ref())
+        self.dynamic_work.as_ref().map(|work| &*work.header)
     }
 
-    pub(crate) fn dynamic_header_tensor(&self) -> Option<&Tensor> {
-        self.dynamic_header.as_ref().map(|(tensor, _, _)| tensor)
+    /// Device addresses `(header_ptr, tables_ptr)` of the pinned dynamic-work buffers, read-only.
+    pub fn dynamic_work_addresses(&self) -> Option<(u64, Option<u64>)> {
+        self.dynamic_work.as_ref().map(|work| {
+            (
+                work.memory.storage().cu_deviceptr(),
+                work.tables.as_ref().map(|t| t.storage().cu_deviceptr()),
+            )
+        })
     }
 
-    pub(crate) fn dynamic_header_device_written(&self) -> bool {
-        self.dynamic_header.as_ref().is_some_and(|(_, _, written)| *written)
+    /// Read-only snapshot of the `(rows, stages, aux)` dynamic-work tables from the last replay.
+    pub fn dynamic_work_tables_snapshot(&self) -> Option<(&[RowKv], &[u32], &[u32])> {
+        self.dynamic_work
+            .as_ref()
+            .map(|work| (work.rows.as_slice(), work.stages.as_slice(), work.aux.as_slice()))
     }
 
-    pub(crate) fn commit_dynamic_work_shadow(&mut self, next: DynamicWorkHeader) {
-        if let Some((_, shadow, _)) = &mut self.dynamic_header {
-            **shadow = next;
-        }
+    /// Read-only copy of the live pinned `(header_bytes, tables_bytes)` once no replay writes them.
+    pub fn read_dynamic_work_bytes(&self) -> Result<Option<DynamicWorkBytes>, RuntimeError> {
+        let Some(work) = self.dynamic_work.as_ref() else {
+            return Ok(None);
+        };
+        let read_pinned = |tensor: &Tensor| -> Result<Vec<u8>, RuntimeError> {
+            let lease = tensor
+                .try_lease_pinned_read(0, tensor.storage().len_bytes())?
+                .ok_or_else(|| RuntimeError::Buffers("dynamic work pinned memory is busy".into()))?;
+            Ok(lease.as_slice().to_vec())
+        };
+        let hdr = read_pinned(&work.memory)?;
+        let tbl = work.tables.as_ref().map(read_pinned).transpose()?;
+        Ok(Some((hdr, tbl)))
+    }
+
+    pub(crate) fn dynamic_work_mut(&mut self) -> Option<&mut DynamicWork> {
+        self.dynamic_work.as_mut()
     }
 
     /// Where each slot is, of those that are memory and are known: after a replay, its arguments too.
@@ -1215,6 +1256,7 @@ impl Graph {
                     }
                     match rebind(&self.gpu, &self.layout, executable, uses, dirty)? {
                         RebindOutcome::Updated(updated) => {
+                            self.rebind_count += 1;
                             if let Some(prepared) = rebuild.as_deref_mut() {
                                 for (ext_idx, cap) in updated {
                                     prepared.captured_externals[ext_idx] = Some(cap);
@@ -1249,6 +1291,8 @@ impl Graph {
                             });
                             match rebuilt {
                                 Ok(BuiltParts { executable: new_run, uses: new_uses, users: new_users }) => {
+                                    self.build_count += 1;
+                                    self.rebind_count += 1;
                                     *executable = new_run;
                                     *uses = new_uses;
                                     *users = new_users;
@@ -1278,6 +1322,7 @@ impl Graph {
     fn build(&mut self) -> Result<(), RuntimeError> {
         if let State::Unbuilt(prepared) = std::mem::replace(&mut self.state, State::Lost) {
             self.state = prepared.build(&self.gpu, &self.layout, &self.plan, self.cancellation())?;
+            self.build_count += 1;
         }
         Ok(())
     }
@@ -1289,6 +1334,7 @@ impl Graph {
         let mut placements = step.placement.take().map(Vec::into_iter);
         let placement_token = step.placement_token();
         let flatten_counted = step.should_flatten_counted();
+        let dynamic_tables = step.dynamic_work_tables();
         let (slots, network, frame) = step.finish()?;
         if !of_device(&frame, gpu) {
             return Err(INVALID_CONTEXT.into());
@@ -1319,6 +1365,7 @@ impl Graph {
             may_host,
             placement_token,
             flatten_counted,
+            dynamic_tables,
         })
     }
 
@@ -1340,6 +1387,7 @@ impl Graph {
             communicators,
             placement_token,
             flatten_counted,
+            dynamic_tables,
             ..
         } = planned;
         let collective = !schedule.events.is_empty();
@@ -1358,16 +1406,20 @@ impl Graph {
                 written[slot] = true;
             }
         }
-        let mut dynamic_header = None;
-        if let Some(hdr_slot) = slots.iter().position(|s| s.dynamic_header) {
-            let hdr_tensor = gpu.pinned(BufferDType::U8, &[DYNAMIC_WORK_HEADER_BYTES as u64])?;
-            let init = DynamicWorkHeader::new();
-            let init_bytes = init.to_le_bytes();
-            let wrote = hdr_tensor.try_write_pinned_direct(&init_bytes)?;
-            debug_assert!(wrote, "newly allocated pinned header must be uncontested");
-            addresses[hdr_slot] = hdr_tensor.storage().cu_deviceptr();
-            buffers.push((hdr_tensor.storage().clone(), written[hdr_slot]));
-            dynamic_header = Some((hdr_tensor, Box::new(init), written[hdr_slot]));
+        let mut dynamic_work = None;
+        if let Some(hdr_slot) = slots.iter().position(|s| s.dynamic_slot == DynamicSlot::Header) {
+            let tbl_slot = slots.iter().position(|s| s.dynamic_slot == DynamicSlot::Tables);
+            let tables_written = tbl_slot.is_some_and(|s| written[s]);
+            let work = DynamicWork::new(gpu, dynamic_tables, written[hdr_slot], tables_written)?;
+            addresses[hdr_slot] = work.memory.storage().cu_deviceptr();
+            buffers.push((work.memory.storage().clone(), work.written));
+            if let Some(tables) = &work.tables {
+                if let Some(tbl_slot) = tbl_slot {
+                    addresses[tbl_slot] = tables.storage().cu_deviceptr();
+                }
+                buffers.push((tables.storage().clone(), work.tables_written));
+            }
+            dynamic_work = Some(work);
         }
         for &slot in &plan.slots {
             if let Some(bound) = &slots[slot].tensor {
@@ -1510,9 +1562,11 @@ impl Graph {
             arguments,
             buffers,
             shared_workspace,
-            dynamic_header,
+            dynamic_work,
             network,
             plan: Arc::new(plan),
+            build_count: 0,
+            rebind_count: 0,
         };
         Ok((graph, schedule))
     }
@@ -2014,6 +2068,89 @@ struct PlannedStep {
     may_host: bool,
     placement_token: Option<usize>,
     flatten_counted: bool,
+    dynamic_tables: DynamicWorkTables,
+}
+
+/// A graph's [`DynamicWorkHeader`] and the tables beside it, pinned and mapped, with what the last replay gave them.
+pub(crate) struct DynamicWork {
+    pub(crate) memory: Tensor,
+    pub(crate) header: Box<DynamicWorkHeader>,
+    /// Whether an operation of the graph writes the header, so that each replay writes it again.
+    pub(crate) written: bool,
+    pub(crate) tables: Option<Tensor>,
+    /// Whether an operation of the graph writes the tables, so that each replay writes them again.
+    pub(crate) tables_written: bool,
+    pub(crate) rows: Vec<RowKv>,
+    pub(crate) stages: Vec<u32>,
+    pub(crate) aux: Vec<u32>,
+    /// Preallocated scratch buffers reused across replays so patching allocates zero heap memory.
+    pub(crate) scratch_rows: Vec<RowKv>,
+    pub(crate) scratch_stages: Vec<u32>,
+    pub(crate) scratch_aux: Vec<u32>,
+    pub(crate) table_bytes_buf: Vec<u8>,
+}
+
+impl DynamicWork {
+    /// A header, zeroed but for its version and the tables it points to, which are zeroed.
+    fn new(
+        gpu: &Gpu,
+        capacity: DynamicWorkTables,
+        written: bool,
+        tables_written: bool,
+    ) -> Result<Self, RuntimeError> {
+        let rows = vec![RowKv::default(); capacity.rows as usize];
+        let (stages, aux) = (vec![0; capacity.stages as usize], vec![0; capacity.aux as usize]);
+        let mut header = DynamicWorkHeader::new();
+        let (stages_at, aux_at, total_bytes) = crate::runtime_abi::dynamic_work_table_layout(
+            capacity.rows,
+            capacity.stages,
+            capacity.aux,
+        );
+        let mut table_bytes_buf = Vec::with_capacity(total_bytes as usize);
+        let tables = if total_bytes > 0 {
+            write_table_bytes(&rows, &stages, &aux, &mut table_bytes_buf);
+            let tables = gpu.pinned_from_host(BufferDType::U8, &[total_bytes], &table_bytes_buf)?;
+            let base = tables.storage().cu_deviceptr();
+            (header.row_kv_table, header.row_kv_capacity) = (base, capacity.rows);
+            (header.stage_tiles_table, header.stage_tiles_capacity) = (base + stages_at, capacity.stages);
+            (header.aux_table, header.aux_capacity) = (base + aux_at, capacity.aux);
+            Some(tables)
+        } else {
+            None
+        };
+        let memory = gpu.pinned_from_host(BufferDType::U8, &[DYNAMIC_WORK_HEADER_BYTES as u64], &header.to_le_bytes())?;
+        Ok(Self {
+            memory,
+            header: Box::new(header),
+            written,
+            tables,
+            tables_written,
+            scratch_rows: rows.clone(),
+            scratch_stages: stages.clone(),
+            scratch_aux: aux.clone(),
+            rows,
+            stages,
+            aux,
+            table_bytes_buf,
+        })
+    }
+}
+
+/// Encodes tables' bytes as kernels read them (rows, then stage tiles, then aux words, little-endian)
+/// into reusable `out` without reallocating.
+pub(crate) fn write_table_bytes(rows: &[RowKv], stages: &[u32], aux: &[u32], out: &mut Vec<u8>) {
+    out.clear();
+    for row in rows {
+        out.extend_from_slice(&row.reads.to_le_bytes());
+        out.extend_from_slice(&row.start.to_le_bytes());
+        out.extend_from_slice(&row.page_offset.to_le_bytes());
+    }
+    for &s in stages {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    for &a in aux {
+        out.extend_from_slice(&a.to_le_bytes());
+    }
 }
 
 /// Collects every communicator referenced by `Action::Collective` in `frame` and nested bodies.
@@ -3488,13 +3625,10 @@ impl Touched {
     }
 }
 
-/// The dependencies among `frame.nodes[range]` that the bytes each touches where the plan placed them need, in place
-/// of the placement token of [`Step::serial_placement`], which orders every launch after the last: launches that
-/// touch none of each other's bytes run at once, while every RAW/WAR/WAW hazard stays an edge. Each operation touches
-/// what it names itself, a view's bytes, a partial fill's and each scratch view's rather than their tensor's whole,
-/// and a loop or conditional its child frame's envelope; real tokens (network, conditions, barriers, assembly) order
-/// as the plan does. Host transfers and external calls keep the plan's waits and their own order. Each access costs
-/// the spans it touches (`Hazards`), so a step written out turn by turn builds in `O(n log n)`.
+/// The waits of `frame.nodes[range]` under [`Step::serial_placement`]: each RAW/WAR/WAW hazard on the bytes an
+/// operation names (a view's, a partial fill's, each scratch view's, a loop's or conditional's child envelope) where
+/// the plan placed them, in place of the placement token's total order; real tokens order as the plan does, and host
+/// transfers and external calls keep the plan's waits and their own order.
 fn compute_physical_waits(
     frame: &Frame,
     plan: &StepPlan,
@@ -3673,7 +3807,7 @@ fn compute_pruned_nodes(
         let root = Slot::root(slots, slot);
         slots[root].tensor.is_none()
             && slots[root].argument.is_none()
-            && !slots[root].dynamic_header
+            && slots[root].dynamic_slot == DynamicSlot::None
             && slots[root].frame == frame.id
     };
 
@@ -3713,8 +3847,24 @@ fn compute_pruned_nodes(
                     pruned[nth] = true;
                     continue;
                 }
+                let (fr, fs, _) = slot_span(*from, None);
                 let (tr, ts, _) = slot_span(*to, None);
+                let src_fill = known_fills.iter().find_map(|&(kr, ks, kl, kb)| {
+                    (kr == fr && ks <= fs && fs + bytes <= ks + kl).then_some(kb)
+                });
+                if let Some(byte) = src_fill {
+                    let dst_same = known_fills.iter().any(|&(kr, ks, kl, kb)| {
+                        kr == tr && kb == byte && ks <= ts && ts + bytes <= ks + kl
+                    });
+                    if dst_same {
+                        pruned[nth] = true;
+                        continue;
+                    }
+                }
                 invalidate_fills(&mut known_fills, tr, ts, bytes);
+                if let Some(byte) = src_fill {
+                    known_fills.push((tr, ts, bytes, byte));
+                }
             }
             Action::Transfer { .. } | Action::External { .. } => {
                 known_fills.clear();

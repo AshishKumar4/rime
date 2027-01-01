@@ -57,6 +57,7 @@ pub(crate) struct EvalContext<'a> {
     pub(crate) context: Option<&'a crate::ffi::ExecutionContext>,
     pub(crate) ffi: Option<&'a crate::ffi::CompiledFfi>,
     pub(crate) run_id: i64,
+    pub(crate) dynamic_extents: &'a [u32],
 }
 
 /// Computes one operation of `program`, with all that is in its bodies. `ins` has its operands, then what its bodies
@@ -263,6 +264,12 @@ fn enter(
                 Op::Exchange(what) => exchange(program, what, &of, &ins, &to, peers, &node.results)?,
                 Op::PartitionId => vec![(peers.own() % program.partitions).to_le_bytes().to_vec()],
                 Op::ReplicaId => vec![(peers.own() / program.partitions).to_le_bytes().to_vec()],
+                Op::DynamicDim { slot, .. } => {
+                    let extent = eval_ctx.dynamic_extents.get(*slot).copied().ok_or_else(|| {
+                        Error::internal(format!("dynamic dimension slot {slot} missing at execution"))
+                    })?;
+                    vec![(extent as i32).to_le_bytes().to_vec()]
+                }
                 op => compute(program, op, &of, &ins, &to)?,
             };
             return Ok(Entered::Done(results.into_iter().map(Rc::new).collect()));

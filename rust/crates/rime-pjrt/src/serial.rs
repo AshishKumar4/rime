@@ -20,13 +20,14 @@ use rime_xla::loops::Pass;
 use rime_xla::wire::{ArchSuffix, DeviceTarget, ScratchZeroRegion};
 
 use crate::{BUILD, Error};
-use crate::compile::{Action, Compiled, Constant, Schedule, Stack, Step, Tensor, Until};
+use crate::compile::{Action, Compiled, Constant, Schedule, Stack, StageTilesPlan, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::{Code, Kernel, KernelCost, Launch};
 use crate::number::Element;
 use crate::program::{
-    Along, Binary, Body, Compare, Composite, CustomCall, CustomConfig, Dot, FfiAttr, Function, Gather, Grouped,
-    Literal, Node, Op, Origin, Param, Program, Scatter, Setting, Shape, Space, Unary,
+    Along, Binary, Body, Compare, Composite, CustomCall, CustomConfig, DimExpr, DimOp, Dot, DynamicInput, FfiAttr,
+    Function, Gather, Grouped, Literal, Node, Op, Origin, OutputDim, Param, Program, Scatter, Setting, Shape, Space,
+    Unary,
 };
 use crate::sharding::{Axis, Dim, Sharding, Split};
 
@@ -36,7 +37,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 26;
+const FORMAT: u32 = 27;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -517,12 +518,20 @@ macro_rules! variants {
     };
 }
 
+fields!(StageTilesPlan { expr, bound_0, units_per_row, dim0_lanes, threads_per_group, block_threads, max_grid });
 fields!(Compiled {
-    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku
+    program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku,
+    stage_tiles,
 });
 fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
-variants!(Constant { 0 => Literal(literal), 1 => Device, 2 => Replica });
+variants!(Constant {
+    0 => Literal(literal),
+    1 => Device,
+    2 => Replica,
+    3 => DynamicDim(slot),
+    4 => StageTiles(stage),
+});
 fields!(Step { action, reads, writes, definitions, assembling, recomputed });
 fields!(Stack { tensor, complete, suffix });
 variants!(Action {
@@ -680,7 +689,25 @@ fields!(Placement { local, exchanged, borrowed });
 fields!(Plan { waits, offsets, bytes, bound });
 fields!(Bound { tensors, bytes });
 
-fields!(Program { name, values, functions, main, bodies, replicas, partitions, origins, no_fusion, links });
+fields!(DynamicInput { param, dim, bound });
+variants!(DimOp {
+    0 => Input(slot),
+    1 => Const { value, element },
+    2 => Param(idx),
+    3 => Convert { src, element },
+    4 => Binary { op, lhs, rhs, element },
+    5 => Clamp { lo, x, hi, element },
+    6 => ExtentMax(a, b),
+});
+fields!(DimExpr { nodes, root });
+variants!(OutputDim {
+    0 => Host(expr),
+    1 => DeviceResult(result_idx),
+});
+fields!(Program {
+    name, values, functions, main, bodies, replicas, partitions, origins, no_fusion, links,
+    dynamic_inputs, output_dims, hidden_dim_outputs, dynamic_dim0,
+});
 fields!(Shape { element, dims });
 fields!(Function { name, body, params, results, spaces });
 fields!(Param { alias, donor, sharding, space });
@@ -735,6 +762,7 @@ variants!(Op {
     43 => CustomCall(call),
     44 => ReplicaId,
     45 => PropagationBarrier { forward, backward },
+    46 => DynamicDim { slot, bound },
 });
 fields!(CustomCall { target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases });
 variants!(CustomConfig { 0 => Opaque(bytes), 1 => Attrs(attrs) });

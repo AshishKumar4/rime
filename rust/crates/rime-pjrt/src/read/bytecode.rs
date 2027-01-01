@@ -207,10 +207,12 @@ impl<'a> Reader<'a> {
         self.module.types = vec![Type::Other("unread".into()); types.len()];
         // A complex type may come before the type of its parts, so it is named once all of them are read.
         let mut complex = Vec::new();
+        let mut tensor_encodings: Vec<(TypeId, usize)> = Vec::new();
         for (at, encoded) in types.into_iter().enumerate() {
-            let (read, parts) = self.ty(encoded)?;
+            let (read, parts, encoding) = self.ty(encoded)?;
             self.module.types[at] = read;
             complex.extend(parts.map(|parts| (at, parts)));
+            tensor_encodings.extend(encoding.map(|enc| (at, enc)));
         }
         for (at, parts) in complex {
             self.module.types[at] = Type::Element(format!("complex<{}>", self.element(parts)?));
@@ -219,6 +221,13 @@ impl<'a> Reader<'a> {
         for (at, encoded) in encoded.into_iter().enumerate() {
             let read = self.attr(at, encoded)?;
             self.module.attrs[at] = read;
+        }
+        for (at, enc) in tensor_encodings {
+            if let Attr::Bounds(bounds) = &self.module.attrs[enc]
+                && let Type::Tensor { bounds: slot, .. } = &mut self.module.types[at]
+            {
+                *slot = bounds.clone();
+            }
         }
         // Symbols are nested in others by naming them, so those that nest none come first.
         self.named.sort_by_key(|(_, named)| matches!(named, Named::Symbol(_, nested) if !nested.is_empty()));
@@ -263,36 +272,37 @@ impl<'a> Reader<'a> {
         present.then(|| self.known_attr(at)).transpose()
     }
 
-    /// The type that is encoded so, or of a complex number, the type of its parts.
-    fn ty(&mut self, Encoded { dialect, custom, mut data }: Encoded<'a>) -> Result<(Type, Option<TypeId>), Malformed> {
+    /// The type that is encoded so, optional complex part type, and optional tensor encoding attr.
+    fn ty(&mut self, Encoded { dialect, custom, mut data }: Encoded<'a>) -> Result<(Type, Option<TypeId>, Option<usize>), Malformed> {
         if !custom {
             let text = data.terminated()?;
-            return Parser::new(text, &mut self.module)?.lone_type().map(|ty| (ty, None));
+            return Parser::new(text, &mut self.module)?.lone_type().map(|ty| (ty, None, None));
         }
         let code = data.varint()?;
         let extents = |data: &mut Cursor<'a>| {
             data.list(|data| Ok(u64::try_from(data.signed()?).ok()))
         };
         let ids = |data: &mut Cursor<'a>| data.list(|data| self.type_id(data));
+        let mut encoding = None;
         let ty = match (dialect, code) {
             ("vhlo", 1) | ("builtin", 9) => {
                 let parts = self.type_id(&mut data)?;
-                return self.exhausted(&data, "a type").map(|()| (Type::Other("complex".into()), Some(parts)));
+                return self.exhausted(&data, "a type").map(|()| (Type::Other("complex".into()), Some(parts), None));
             }
             ("vhlo", 8) | ("builtin", 2) => Type::Function { inputs: ids(&mut data)?, results: ids(&mut data)? },
             ("vhlo", 20) | ("builtin", 13) => {
-                Type::Tensor { dims: extents(&mut data)?, element: self.type_id(&mut data)?, encoded: false }
+                Type::Tensor { dims: extents(&mut data)?, element: self.type_id(&mut data)?, bounds: Vec::new(), encoded: false }
             }
             ("vhlo", 21) | ("builtin", 14) => {
-                self.attr_id(&mut data)?;
-                Type::Tensor { dims: extents(&mut data)?, element: self.type_id(&mut data)?, encoded: true }
+                encoding = Some(self.attr_id(&mut data)?);
+                Type::Tensor { dims: extents(&mut data)?, element: self.type_id(&mut data)?, bounds: Vec::new(), encoded: true }
             }
             ("vhlo", 23) | ("builtin", 15) => Type::Tuple(ids(&mut data)?),
             ("vhlo", 22) => Type::Other("token".into()),
             ("vhlo", 33) => Type::Other("none".into()),
             ("vhlo", code) => match vhlo::element(code) {
                 Some(name) => Type::Element(name.into()),
-                None => return Ok((Type::Other(format!("VHLO type {code}")), None)),
+                None => return Ok((Type::Other(format!("VHLO type {code}")), None, None)),
             },
             ("builtin", 0) => {
                 let val = data.varint()?;
@@ -307,9 +317,9 @@ impl<'a> Reader<'a> {
             ("builtin", 6) => Type::Element("f64".into()),
             ("builtin", code @ 21..=32) => Type::Element(SMALL_FLOATS[code as usize - 21].into()),
             // Others say no more than that this module cannot be run, which naming them does better.
-            (dialect, code) => return Ok((Type::Other(format!("{dialect} type {code}")), None)),
+            (dialect, code) => return Ok((Type::Other(format!("{dialect} type {code}")), None, None)),
         };
-        self.exhausted(&data, "a type").map(|()| (ty, None))
+        self.exhausted(&data, "a type").map(|()| (ty, None, encoding))
     }
 
     fn element(&self, ty: TypeId) -> Result<&str, Malformed> {
@@ -407,6 +417,10 @@ impl<'a> Reader<'a> {
                 Attr::Dense(self.module.dense(ty, data.blob()?)?)
             }
             17 => Attr::Type(self.type_id(data)?),
+            18 => {
+                let raw = data.list(Cursor::signed)?;
+                Attr::Bounds(raw.into_iter().map(|b| u64::try_from(b).ok()).collect())
+            }
             21 => Attr::SubAxis { pre_size: data.signed()?, size: data.signed()? },
             // Structs, as the dictionaries that text has them as.
             22 => {

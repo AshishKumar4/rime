@@ -994,3 +994,62 @@ pub const fn control_loop_mode(within: u8, dynamic_or_once_if: bool) -> u8 {
 pub const fn control_conditional_mode(within: u8) -> u8 {
     if within == 1 { 2 } else { within }
 }
+
+/// Exact byte layout `(stages_off, aux_off, total_bytes)` of the dynamically-sized tables beside
+/// `DynamicWorkHeader` (`RowKv` 12-byte rows, then `u32` stage tile limits, then `u32` aux words).
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        ret.0 as nat == (rows as nat) * 12,
+        ret.1 as nat == (rows as nat) * 12 + (stages as nat) * 4,
+        ret.2 as nat == (rows as nat) * 12 + (stages as nat) * 4 + (aux as nat) * 4,
+        ret.0 % 4 == 0 && ret.1 % 4 == 0 && ret.2 % 4 == 0,
+        ret.0 <= ret.1 && ret.1 <= ret.2,
+))]
+pub const fn dynamic_work_table_layout(rows: u32, stages: u32, aux: u32) -> (u64, u64, u64) {
+    let stages_off: u64 = (rows as u64) * 12;
+    let aux_off: u64 = stages_off + (stages as u64) * 4;
+    let total: u64 = aux_off + (aux as u64) * 4;
+    (stages_off, aux_off, total)
+}
+
+/// Checked byte offset of `stage_tiles[index]` inside the dynamic-work tables allocation.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(off) => {
+                index < stages
+                    && off as nat == (rows as nat) * 12 + (index as nat) * 4
+                    && off % 4 == 0
+                    && (off as nat) + 4 <= (rows as nat) * 12 + (stages as nat) * 4
+                    && (off as nat) + 4 <= (rows as nat) * 12 + (stages as nat) * 4 + (aux as nat) * 4
+            }
+            None => index >= stages,
+        }
+))]
+pub const fn dynamic_work_stage_offset(rows: u32, stages: u32, aux: u32, index: u32) -> Option<u64> {
+    let _ = aux;
+    if index >= stages {
+        return None;
+    }
+    Some((rows as u64) * 12 + (index as u64) * 4)
+}
+
+/// Checked byte offset of `aux[index]` inside the dynamic-work tables allocation.
+#[cfg_attr(verus_keep_ghost, vstd::prelude::verus_spec(ret =>
+    ensures
+        match ret {
+            Some(off) => {
+                index < aux
+                    && off as nat == (rows as nat) * 12 + (stages as nat) * 4 + (index as nat) * 4
+                    && off % 4 == 0
+                    && (off as nat) + 4 <= (rows as nat) * 12 + (stages as nat) * 4 + (aux as nat) * 4
+            }
+            None => index >= aux,
+        }
+))]
+pub const fn dynamic_work_aux_offset(rows: u32, stages: u32, aux: u32, index: u32) -> Option<u64> {
+    if index >= aux {
+        return None;
+    }
+    Some((rows as u64) * 12 + (stages as u64) * 4 + (index as u64) * 4)
+}

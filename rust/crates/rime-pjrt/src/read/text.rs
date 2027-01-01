@@ -443,12 +443,18 @@ impl<'t, 'm> Parser<'t, 'm> {
         }
         let element = self.plain_type()?;
         let encoded = self.take(",")?;
-        if encoded {
-            self.skip_brackets()?;
+        let bounds = if encoded {
+            let attr = self.attr()?;
+            self.expect(">")?;
+            match &self.module.attrs[attr] {
+                Attr::Bounds(bounds) => bounds.clone(),
+                _ => Vec::new(),
+            }
         } else {
             self.expect(">")?;
-        }
-        let id = self.type_id(Type::Tensor { dims, element, encoded });
+            Vec::new()
+        };
+        let id = self.type_id(Type::Tensor { dims, element, bounds, encoded });
         if let Some(key) = simple_key {
             self.tensor_cache.insert(key, id);
         }
@@ -541,11 +547,16 @@ impl<'t, 'm> Parser<'t, 'm> {
             return Ok(Some(">"));
         }
         match self.token {
-            // Convolutions and output_operand_alias use custom parsers in `dialect_attr`.
+            // Convolutions, bounds/type_extensions, and output_operand_alias use custom parsers in `dialect_attr`.
             Token::Alias(name)
                 if name.starts_with("#stablehlo.")
-                    && name != "#stablehlo.conv"
-                    && name != "#stablehlo.output_operand_alias"
+                    && !matches!(
+                        name,
+                        "#stablehlo.conv"
+                            | "#stablehlo.output_operand_alias"
+                            | "#stablehlo.bounds"
+                            | "#stablehlo.type_extensions"
+                    )
                     && !self.aliases.contains_key(name) =>
             {
                 self.advance()?;
@@ -810,6 +821,38 @@ impl<'t, 'm> Parser<'t, 'm> {
         if !self.take("<")? {
             return Ok(Attr::Other(name.into()));
         }
+        // `#stablehlo.bounds<16, ?>`
+        if name == "stablehlo.bounds" {
+            let bounds = self.list(">", |parser| {
+                if parser.take("?")? {
+                    Ok(None)
+                } else {
+                    let n = parser.integer()?;
+                    u64::try_from(n)
+                        .map(Some)
+                        .map_err(|_| Malformed::new(format!("negative dimension bound {n}")))
+                }
+            })?;
+            return Ok(Attr::Bounds(bounds));
+        }
+        // `#stablehlo.type_extensions<bounds = [16, ?]>` / `#vhlo.type_extensions_v1<bounds = [16, -9223372036854775808]>`
+        if matches!(name, "stablehlo.type_extensions" | "vhlo.type_extensions_v1") {
+            let key = self.word("`bounds`")?;
+            if key != "bounds" {
+                return Err(Malformed::new(format!("unknown type_extensions field {key}")));
+            }
+            self.expect("=")?;
+            self.expect("[")?;
+            let bounds = self.list("]", |parser| {
+                if parser.take("?")? {
+                    Ok(None)
+                } else {
+                    Ok(u64::try_from(parser.integer()?).ok())
+                }
+            })?;
+            self.expect(">")?;
+            return Ok(Attr::Bounds(bounds));
+        }
         // `#stablehlo.channel_handle<handle = 1, type = 2>`, as a dictionary of the two.
         if name == "stablehlo.channel_handle" {
             let fields = self.list(">", |parser| {
@@ -866,8 +909,8 @@ impl<'t, 'm> Parser<'t, 'm> {
 
     /// The Shardy attribute `kind`; `short` where its brackets are open already.
     fn sdy_attr(&mut self, kind: &str, short: bool) -> Result<Option<Attr>, Malformed> {
-        if !short {
-            self.expect("<")?;
+        if !short && !self.take("<")? {
+            return Ok(None);
         }
         let attr = match kind {
             "mesh" => self.mesh()?,

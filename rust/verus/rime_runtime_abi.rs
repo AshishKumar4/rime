@@ -339,6 +339,42 @@ fn verify_peer_graph_pdl_and_control_lattice(
     }
 }
 
+/// Proves unbounded overflow-free layout, 4-byte alignment, disjointness, and in-bounds indexing
+/// for the dynamically-sized tables beside `DynamicWorkHeader` (rows, stage tiles, aux words).
+fn verify_dynamic_work_table_bounds(rows: u32, stages: u32, aux: u32, stage_idx: u32, aux_idx: u32) {
+    let (stages_off, aux_off, total) = dynamic_work_table_layout(rows, stages, aux);
+    assert(stages_off % 4 == 0 && aux_off % 4 == 0 && total % 4 == 0);
+    assert(stages_off <= aux_off && aux_off <= total);
+
+    match dynamic_work_stage_offset(rows, stages, aux, stage_idx) {
+        Some(off) => {
+            assert(stage_idx < stages);
+            assert(off % 4 == 0 && off >= stages_off && (off as nat) + 4 <= aux_off as nat);
+            assert((off as nat) + 4 <= total as nat);
+        }
+        None => assert(stage_idx >= stages),
+    }
+
+    match dynamic_work_aux_offset(rows, stages, aux, aux_idx) {
+        Some(off) => {
+            assert(aux_idx < aux);
+            assert(off % 4 == 0 && off >= aux_off && (off as nat) + 4 <= total as nat);
+        }
+        None => assert(aux_idx >= aux),
+    }
+
+    let (s_ex, a_ex, t_ex) = dynamic_work_table_layout(300, 70, 200);
+    assert(s_ex == 3600u64 && a_ex == 3880u64 && t_ex == 4680u64);
+    let s_last = dynamic_work_stage_offset(300, 70, 200, 69);
+    let s_oob = dynamic_work_stage_offset(300, 70, 200, 70);
+    let a_last = dynamic_work_aux_offset(300, 70, 200, 199);
+    let a_oob = dynamic_work_aux_offset(300, 70, 200, 200);
+    assert(s_last == Some(3876u64));
+    assert(s_oob.is_none());
+    assert(a_last == Some(4676u64));
+    assert(a_oob.is_none());
+}
+
 fn main() {}
 
 } // verus!

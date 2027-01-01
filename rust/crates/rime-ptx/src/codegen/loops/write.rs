@@ -11,7 +11,10 @@ use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
 use super::transpose::{self, TransposePlan};
 use super::{Parallelism, StreamGrid};
-use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, Unary, reduction_for};
+use super::{
+    Binary, Buffer, DynamicWorkGate, Fold, Index, Loops, LoopsError, LoopsLaunch, Node, Part,
+    Phases, Store, Ty, Unary, reduction_for,
+};
 use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::legalize::NvidiaTargetFacts;
 
@@ -34,27 +37,27 @@ pub(super) struct Written {
 }
 
 /// How the steps of a part are shared out.
-struct Shares {
+pub(super) struct Shares {
     /// The counter that vectors go along, and whether it is of the fold.
-    axis: Option<usize>,
-    folds: bool,
+    pub(super) axis: Option<usize>,
+    pub(super) folds: bool,
     /// Steps along it in one vector.
-    lanes: u64,
+    pub(super) lanes: u64,
     /// Threads the part takes.
-    threads: u64,
+    pub(super) threads: u64,
     /// Cooperative thread group size per row (`1` = independent thread, `WARP` = 32-thread warp,
     /// `BLOCK` = 256-thread CTA using `block_smem` bytes of dynamic shared memory).
-    group: u64,
+    pub(super) group: u64,
     /// Dynamic shared-memory bytes required by a CTA-wide block fold (`0` unless `group == BLOCK`).
-    block_smem: u64,
+    pub(super) block_smem: u64,
     /// Byte offset of the cross-warp broadcast slots inside `block_smem` (`0` unless `group == BLOCK`).
-    block_bcast_base: u64,
+    pub(super) block_bcast_base: u64,
     /// Threads with complete, contiguous loads in the fold's prefetch window.
-    streaming: Option<StreamGrid>,
+    pub(super) streaming: Option<StreamGrid>,
     /// Coalesced 2D tiled shared-memory transpose plan when active for this part.
-    tiled: Option<TransposePlan>,
+    pub(super) tiled: Option<TransposePlan>,
     /// CTA-aggregated small-bin integer histogram plan when active for this part.
-    histogram: Option<HistogramPlan>,
+    pub(super) histogram: Option<HistogramPlan>,
 }
 
 impl Shares {
@@ -1032,7 +1035,7 @@ pub(super) struct Body<'a> {
 /// The step each part of `shares` starts at, aligned to a whole CTA (`BLOCK`) for tiled SMEM
 /// transposes and CTA-wide block folds or a warp (`WARP`) for warp-shared folds, and the total
 /// steps of all parts.
-fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
+pub(super) fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     let mut starts = Vec::with_capacity(shares.len());
     let mut steps = Some(0u64);
     for part in shares {
@@ -1045,7 +1048,7 @@ fn laid_out(shares: &[Shares]) -> Result<(Vec<u64>, u64), LoopsError> {
     Ok((starts, steps))
 }
 
-fn distribution(loops: &Loops, device: Parallelism, allow_cta: bool) -> Vec<Shares> {
+pub(super) fn distribution(loops: &Loops, device: Parallelism, allow_cta: bool) -> Vec<Shares> {
     // Prefer scalar when the entire `Loops` already fits within one block (`<= BLOCK` threads),
     // retaining vector packing whenever scalar threads would exceed one block (including multipart
     // phases that pack into one block and multi-block layout loops below `device.resident`).
@@ -1176,7 +1179,17 @@ fn part_turns(part: &Part, shares: &Shares, steps: u64) -> u64 {
     shares.lanes.saturating_mul(folds.saturating_add(combined.saturating_mul(steps)))
 }
 
+#[allow(dead_code)]
 pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelism) -> Result<Written, LoopsError> {
+    write_with_launch(loops, facts, device, LoopsLaunch::default())
+}
+
+pub(super) fn write_with_launch(
+    loops: &Loops,
+    facts: &NvidiaTargetFacts,
+    device: Parallelism,
+    launch: LoopsLaunch,
+) -> Result<Written, LoopsError> {
     let shares = distribution(loops, device, true);
     let shared_bytes = shares
         .iter()
@@ -1199,13 +1212,14 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
                 .as_ref()
                 .is_some_and(|h| h.total_items.checked_add(s.threads).is_none_or(|m| m > u64::from(u32::MAX)))
         });
-    let (mut body, params) = Body::new(
+    let (mut body, params) = Body::new_with_launch(
         loops,
         (loops.inputs.len(), loops.outputs.len()),
         &loops.scalars,
         wide,
         device.sums,
         facts,
+        launch,
     );
     let (block, thread) = (body.out.reg(Bank::B32), body.out.reg(Bank::B32));
     body.out.put(format!("mov.u32 {block}, %ctaid.x;"));
@@ -1240,7 +1254,11 @@ pub(super) fn write(loops: &Loops, facts: &NvidiaTargetFacts, device: Parallelis
         body.out.put(format!("{next}:"));
         done = first + shares.threads;
     }
-    body.out.put(format!("{end}: ret;"));
+    body.out.put(format!("{end}:"));
+    if launch.uses_pdl {
+        body.out.put("griddepcontrol.launch_dependents;".into());
+    }
+    body.out.put("ret;".into());
     let registers = body.out.registers();
     // A thread takes one step of one part, or a vector of them, each element at a time where they are not aligned: for
     // each, it folds all the part's fold dimensions and goes over those after the fold, and tries again to combine each
@@ -1350,11 +1368,115 @@ impl<'a> Body<'a> {
         sums: bool,
         facts: &NvidiaTargetFacts,
     ) -> (Self, Vec<String>) {
+        Self::new_with_launch(
+            loops,
+            (inputs, outputs),
+            scalar_tys,
+            wide,
+            sums,
+            facts,
+            LoopsLaunch::default(),
+        )
+    }
+
+    pub(super) fn new_with_launch(
+        loops: &'a Loops,
+        (inputs, outputs): (usize, usize),
+        scalar_tys: &[Ty],
+        wide: bool,
+        sums: bool,
+        facts: &NvidiaTargetFacts,
+        launch: LoopsLaunch,
+    ) -> (Self, Vec<String>) {
         let mut out = Writer::new(facts.target_sm);
+        if launch.uses_pdl {
+            out.put("griddepcontrol.wait;".into());
+        }
         let named = |kind: &str, count: usize| (0..count).map(|nth| format!("{kind}{nth}")).collect::<Vec<_>>();
         let (inputs, outputs) = (named("in", inputs), named("out", outputs));
         let scalar_names = named("s", scalar_tys.len());
-        let params = [&inputs[..], &outputs[..], &scalar_names[..]].concat();
+        let mut params = [&inputs[..], &outputs[..], &scalar_names[..]].concat();
+        if let Some(gate) = launch.dynamic_work {
+            let dyn_name = match gate {
+                DynamicWorkGate::Header(_) => "p_dyn_hdr",
+                DynamicWorkGate::Word => "p_dyn_limit",
+                DynamicWorkGate::Linear(_) => "p_dyn_extent",
+            };
+            params.push(dyn_name.to_owned());
+            let cta = out.reg(Bank::B32);
+            out.put(format!("mov.u32 {cta}, %ctaid.x;"));
+            let raw_hdr = out.reg(Bank::B64);
+            out.put(format!("ld.param.u64 {raw_hdr}, [{dyn_name}];"));
+            let mut hdr = out.op(Bank::B64, "cvta.to.global.u64", &[&raw_hdr]);
+            let active = match gate {
+                DynamicWorkGate::Header(binding) => {
+                    if binding.tile_limit_offset > 0 {
+                        hdr = out.op(Bank::B64, "add.u64", &[&hdr, &binding.tile_limit_offset.to_string()]);
+                    }
+                    let limit = out.reg(Bank::B32);
+                    out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
+                    let p = out.reg(Bank::Pred);
+                    out.put(format!("setp.lt.u32 {p}, {cta}, {limit};"));
+                    p
+                }
+                DynamicWorkGate::Word => {
+                    let limit = out.reg(Bank::B32);
+                    out.put(format!("ld.global.u32 {limit}, [{hdr}];"));
+                    let p = out.reg(Bank::Pred);
+                    out.put(format!("setp.lt.u32 {p}, {cta}, {limit};"));
+                    p
+                }
+                DynamicWorkGate::Linear(g) => {
+                    let raw_ext = out.reg(Bank::B32);
+                    out.put(format!("ld.global.u32 {raw_ext}, [{hdr}];"));
+                    let ext = out.op(Bank::B64, "cvt.u64.u32", &[&raw_ext]);
+                    let rows = out.op(Bank::B64, "min.u64", &[&ext, &g.bound_0.to_string()]);
+                    let active_threads = if g.dim0_lanes <= 1 {
+                        let per_row = g.units_per_row * g.threads_per_group;
+                        if per_row == 1 {
+                            rows
+                        } else {
+                            out.op(Bank::B64, "mul.lo.u64", &[&rows, &per_row.to_string()])
+                        }
+                    } else {
+                        let units = if g.units_per_row == 1 {
+                            rows
+                        } else {
+                            out.op(Bank::B64, "mul.lo.u64", &[&rows, &g.units_per_row.to_string()])
+                        };
+                        let ceil_num = out.op(Bank::B64, "add.u64", &[&units, &(g.dim0_lanes - 1).to_string()]);
+                        let groups = if g.dim0_lanes.is_power_of_two() {
+                            out.op(
+                                Bank::B64,
+                                "shr.u64",
+                                &[&ceil_num, &g.dim0_lanes.trailing_zeros().to_string()],
+                            )
+                        } else {
+                            out.op(Bank::B64, "div.u64", &[&ceil_num, &g.dim0_lanes.to_string()])
+                        };
+                        if g.threads_per_group == 1 {
+                            groups
+                        } else {
+                            out.op(Bank::B64, "mul.lo.u64", &[&groups, &g.threads_per_group.to_string()])
+                        }
+                    };
+                    let cta64 = out.op(Bank::B64, "cvt.u64.u32", &[&cta]);
+                    let cta_thread = if g.block_threads == 1 {
+                        cta64
+                    } else {
+                        out.op(Bank::B64, "mul.lo.u64", &[&cta64, &g.block_threads.to_string()])
+                    };
+                    out.op(Bank::Pred, "setp.lt.u64", &[&cta_thread, &active_threads])
+                }
+            };
+            let active_lbl = out.label();
+            out.put(format!("@{active} bra {active_lbl};"));
+            if launch.uses_pdl {
+                out.put("griddepcontrol.launch_dependents;".into());
+            }
+            out.put("ret;".into());
+            out.put(format!("{active_lbl}:"));
+        }
         let mut pointer = |name: &String| {
             let at = out.reg(Bank::B64);
             out.put(format!("ld.param.u64 {at}, [{name}];"));

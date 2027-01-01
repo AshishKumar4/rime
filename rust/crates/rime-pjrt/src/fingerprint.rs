@@ -64,6 +64,9 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     main.spaces.iter().for_each(|space| out.write_str(space.name()));
     // What exchanges are priced by.
     out.write_str(&format!("{:?}", program.links));
+    if !program.dynamic_inputs.is_empty() || !program.output_dims.is_empty() {
+        out.write_str(&format!("{:?} {:?}", program.dynamic_inputs, program.output_dims));
+    }
     let nodes = program.bodies.iter().flat_map(|body| &body.nodes);
     let mut writer = Writer {
         program,
@@ -185,6 +188,11 @@ impl Writer<'_> {
             Op::Place(space) => self.out.write_str(&format!("place in {}", space.name())),
             Op::PartitionId => self.out.write_str("partition id"),
             Op::ReplicaId => self.out.write_str("replica id"),
+            Op::DynamicDim { slot, bound } => {
+                self.out.write_str("dynamic dim");
+                self.out.write_u64(*slot as u64);
+                self.out.write_u64(*bound);
+            }
             Op::After => self.out.write_str("after"),
             Op::Send { channel } | Op::Recv { channel } => {
                 self.out.write_str(if matches!(op, Op::Send { .. }) { "send" } else { "recv" });

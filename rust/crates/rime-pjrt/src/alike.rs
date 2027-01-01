@@ -168,7 +168,7 @@ impl Alike<'_> {
     /// Whether `node` computes the same bytes by its definition as on a device. Of integers it does, but for reductions:
     /// a device takes them in pieces, and what combines them need not be the same for any grouping.
     fn is_exact(&self, node: &Node, reads: &[Value]) -> bool {
-        !matches!(node.op, Op::Reduce { .. })
+        !matches!(node.op, Op::Reduce { .. } | Op::DynamicDim { .. })
             && reads.iter().chain(&node.results).all(|value| {
                 let element = self.program.values[*value].element;
                 element == Element::Pred || element.is_integer()

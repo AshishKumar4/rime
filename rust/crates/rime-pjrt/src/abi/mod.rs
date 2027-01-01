@@ -578,6 +578,8 @@ struct BufferHandle {
     memory: *mut PJRT_Memory,
     element_type: PJRT_Buffer_Type,
     dims: Vec<i64>,
+    unpadded_dims: OnceLock<Vec<i64>>,
+    dynamic_dim_indices: Vec<usize>,
     minor_to_major: Vec<i64>,
 }
 
@@ -797,17 +799,36 @@ impl BufferHandle {
     fn give_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
         let element_type = buffer.shape().element.code();
         let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
+        let unpadded_dims = OnceLock::new();
+        if let Some(known) = buffer.known_unpadded_dims() {
+            let _ = unpadded_dims.set(known.iter().map(|size| *size as i64).collect());
+        }
+        let dynamic_dim_indices: Vec<usize> = buffer.dynamic_dim_indices().to_vec();
         let minor_to_major = (0..dims.len() as i64).rev().collect();
-        Box::into_raw(Box::new(Self { buffer, device, memory, element_type, dims, minor_to_major })).cast()
+        Box::into_raw(Box::new(Self {
+            buffer,
+            device,
+            memory,
+            element_type,
+            dims,
+            unpadded_dims,
+            dynamic_dim_indices,
+            minor_to_major,
+        }))
+        .cast()
     }
 
     fn give_token_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
+        let unpadded_dims = OnceLock::new();
+        let _ = unpadded_dims.set(Vec::new());
         Box::into_raw(Box::new(Self {
             buffer,
             device,
             memory,
             element_type: PJRT_Buffer_Type_TOKEN,
             dims: Vec::new(),
+            unpadded_dims,
+            dynamic_dim_indices: Vec::new(),
             minor_to_major: Vec::new(),
         }))
         .cast()
@@ -1006,7 +1027,7 @@ impl ExecutableHandle {
             input_layouts: compiled.inputs.iter().map(|input| layout(&compiled.tensors[*input].shape)).collect(),
             output_layouts: outputs.iter().map(layout).collect(),
             input_shardings: Shardings::new(&compiled.splits.0),
-            output_shardings: Shardings::of_results(&compiled.splits.1),
+            output_shardings: Shardings::of_results(&compiled.splits.1[..compiled.user_outputs()]),
             cost_properties: OnceLock::new(),
             executable,
         }
@@ -2649,11 +2670,25 @@ functions! {
 
     fn buffer_unpadded_dims(args: PJRT_Buffer_UnpaddedDimensions_Args) {
         let buffer: &BufferHandle = behind((*args).buffer)?;
-        ((*args).unpadded_dims, (*args).num_dims) = (buffer.dims.as_ptr(), buffer.dims.len());
+        let unpadded = match buffer.unpadded_dims.get() {
+            Some(dims) => dims,
+            None => {
+                let resolved: Vec<i64> = buffer.buffer.unpadded_dims_result()?.iter().map(|s| *s as i64).collect();
+                let _ = buffer.unpadded_dims.set(resolved);
+                buffer.unpadded_dims.get().expect("just set")
+            }
+        };
+        ((*args).unpadded_dims, (*args).num_dims) = (unpadded.as_ptr(), unpadded.len());
     }
 
     fn buffer_dynamic_dims(args: PJRT_Buffer_DynamicDimensionIndices_Args) {
-        ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) = (null(), 0);
+        let buffer: &BufferHandle = behind((*args).buffer)?;
+        if buffer.dynamic_dim_indices.is_empty() {
+            ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) = (null(), 0);
+        } else {
+            ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) =
+                (buffer.dynamic_dim_indices.as_ptr(), buffer.dynamic_dim_indices.len());
+        }
     }
 
     fn buffer_layout(args: PJRT_Buffer_GetMemoryLayout_Args) {

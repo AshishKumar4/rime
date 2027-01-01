@@ -32,7 +32,7 @@ impl ApartState {
             .bodies
             .iter()
             .flat_map(|b| &b.nodes)
-            .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId | Op::ReplicaId))
+            .filter(|n| matches!(n.op, Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }))
             .flat_map(|n| n.results.iter().copied())
             .collect();
         let constants = named(program, &const_roots);
@@ -60,7 +60,7 @@ impl ApartState {
                         self.fixed.insert(v, val);
                     }
                 }
-                (Op::PartitionId | Op::ReplicaId, &[v]) => {
+                (Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }, &[v]) => {
                     self.constants.insert(v);
                 }
                 _ => {

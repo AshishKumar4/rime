@@ -84,6 +84,7 @@ enum UnitOp {
 enum OpKey {
     Unit(UnitOp),
     Constant(Literal),
+    DynamicDim(usize, u64),
     Iota(usize),
     Unary(Unary),
     Binary(Binary),
@@ -1619,6 +1620,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
         let mut converts: HashMap<Value, Value> = HashMap::new();
         let mut same_bytes: HashMap<Value, Value> = HashMap::new();
         let mut concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
+        let mut same_epoch_concats: HashMap<Value, (usize, Vec<Value>)> = HashMap::new();
         let mut slices: HashMap<Value, (Value, Vec<u64>, Vec<u64>)> = HashMap::new();
         let mut pads: HashMap<Value, (Value, Value, Vec<i64>, Vec<u64>)> = HashMap::new();
         let mut duses: HashMap<Value, (Value, Value, Vec<u64>)> = HashMap::new();
@@ -1644,6 +1646,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                 selects.clear();
                 converts.clear();
                 same_bytes.clear();
+                same_epoch_concats.clear();
                 slices.clear();
                 pads.clear();
                 rev_defs.clear();
@@ -2633,6 +2636,40 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                     record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
                 }
             }
+            // Flatten single-use nested same-axis `Concatenate` chains (`Concat([Concat(A..), B..])`)
+            // in the same barrier epoch so multi-level concat trees materialize once instead of
+            // writing and re-reading intermediate concat buffers.
+            if let Op::Concatenate { dim } = node.op {
+                let dst = node.results[0];
+                if !program.is_no_fusion(&node) && !hosted.contains(&dst) {
+                    let can_flatten = node.operands.iter().any(|&op| {
+                        total_uses.get(&op) == Some(&1)
+                            && !program.no_fusion.contains(&op)
+                            && !protected.contains(&op)
+                            && !hosted.contains(&op)
+                            && same_epoch_concats.get(&op).is_some_and(|(inner_dim, _)| *inner_dim == dim)
+                    });
+                    if can_flatten {
+                        let mut flat = Vec::with_capacity(node.operands.len());
+                        for &op in &node.operands {
+                            if total_uses.get(&op) == Some(&1)
+                                && !program.no_fusion.contains(&op)
+                                && !protected.contains(&op)
+                                && !hosted.contains(&op)
+                                && let Some((inner_dim, inner_ops)) = same_epoch_concats.get(&op)
+                                && *inner_dim == dim
+                            {
+                                flat.extend_from_slice(inner_ops);
+                            } else {
+                                flat.push(op);
+                            }
+                        }
+                        node.operands = flat;
+                        mark_order_dependent(&node, &mut order_dependent);
+                        record_order_edges(&node, program, &mut pure_operands, &mut barrier_peers);
+                    }
+                }
+            }
             // Cancel single-operand `Concatenate` and `Concatenate` that reassembles contiguous
             // stride-1 slices of one source tensor back into that exact tensor.
             if let Op::Concatenate { dim } = node.op {
@@ -2832,6 +2869,7 @@ pub(crate) fn simplify_preserving(program: &mut Program, protected: &HashSet<Val
                     && !hosted.contains(&node.results[0])
                 {
                     concats.insert(node.results[0], (dim, node.operands.clone()));
+                    same_epoch_concats.insert(node.results[0], (dim, node.operands.clone()));
                 }
                 if let (Op::Slice { start, stride }, &[src]) = (&node.op, &node.operands[..]) {
                     slices.insert(node.results[0], (src, start.clone(), stride.clone()));
@@ -2957,6 +2995,25 @@ pub(crate) fn propagate_same_origins(program: &mut Program, same: &HashMap<Value
         }
         if root == from {
             continue;
+        }
+        // Demand union for dynamic-dim0 gating: when `from` aliases `root` (via CSE or view
+        // forwarding), `root` must execute enough active rows to satisfy BOTH `root` and `from`.
+        // If `from` is static full-bound (absent from `dynamic_dim0`) or has a different dim 0,
+        // `root` must run all `bound_0` rows (remove from `dynamic_dim0`); if both are dynamic
+        // with matching dim 0, join via `DimExpr::extent_max`.
+        if !program.dynamic_dim0.is_empty() {
+            let compatible_dim0 = program.values[from].dims.first() == program.values[root].dims.first();
+            match (program.dynamic_dim0.get(&root).cloned(), program.dynamic_dim0.get(&from).cloned()) {
+                (Some(re), Some(fe)) if compatible_dim0 => {
+                    if re != fe {
+                        program.dynamic_dim0.insert(root, crate::program::DimExpr::extent_max(&re, &fe));
+                    }
+                }
+                (Some(_), _) => {
+                    program.dynamic_dim0.remove(&root);
+                }
+                (None, _) => {}
+            }
         }
         let Some(names) = program.origins.get(&from).map(|o| o.names.clone()) else {
             continue;
@@ -3213,6 +3270,7 @@ const fn is_pure_value_op(op: &Op) -> bool {
                 | Op::Same
                 | Op::PartitionId
                 | Op::ReplicaId
+                | Op::DynamicDim { .. }
         )
 }
 
@@ -3368,6 +3426,7 @@ fn op_key(program: &Program, op: &Op, bodies: &mut BodyInterner) -> OpKey {
         Op::Exchange(ex) => OpKey::Exchange(ex.clone()),
         Op::PartitionId => OpKey::Unit(UnitOp::PartitionId),
         Op::ReplicaId => OpKey::Unit(UnitOp::ReplicaId),
+        Op::DynamicDim { slot, bound } => OpKey::DynamicDim(*slot, *bound),
         Op::After => OpKey::Unit(UnitOp::After),
         Op::Send { channel } => OpKey::Send(*channel),
         Op::Recv { channel } => OpKey::Recv(*channel),
@@ -3459,6 +3518,7 @@ fn can_fold_op(program: &Program, node: &Node) -> bool {
             | Op::Manual { .. }
             | Op::PartitionId
             | Op::ReplicaId
+            | Op::DynamicDim { .. }
             | Op::Constrain(_)
             | Op::PropagationBarrier { .. }
             | Op::Place(_)

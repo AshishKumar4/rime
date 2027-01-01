@@ -1543,6 +1543,117 @@ theorem dynamic_work_header_replay_sound (limitAddr earlyAddr : Nat) (body : Lis
   rw [execDynWhile_eq limitAddr earlyAddr body hw hlim hearly (readU32 m limitAddr) 0 m (by omega),
     Nat.sub_zero, counted_loop_flatten_sound]
 
+/-- **Copy-of-Known-Fill Pruning Soundness** (`rime-runtime/src/graph.rs::compute_pruned_nodes`):
+when source `[src, src + len)` and destination `[dst, dst + len)` both hold the same known constant
+byte `val`, pruning `Action::Copy(src, dst, len)` preserves `GlobalMem` bit-for-bit on every byte. -/
+theorem prune_copy_known_fill_sound (src dst len : Nat) (val : UInt8) (m : GlobalMem)
+    (hsrc : ∀ a, inRange src len a → m a = val)
+    (hdst : ∀ a, inRange dst len a → m a = val) :
+    execAtomic (.copy src dst len) m = m := by
+  funext a
+  by_cases h : inRange dst len a
+  · simp only [execAtomic, h, ↓reduceIte]
+    have hsrc_in : inRange src len (src + (a - dst)) := by
+      rcases h with ⟨h1, h2⟩
+      exact ⟨Nat.le_add_right _ _, by omega⟩
+    rw [hsrc _ hsrc_in, hdst a h]
+  · simp only [execAtomic, h, ↓reduceIte]
+
+/-- **Known-Fill Propagation Through Copy** (`rime-runtime/src/graph.rs::compute_pruned_nodes`):
+copying a region filled with constant byte `val` produces a destination filled with `val`. -/
+theorem copy_propagates_known_fill_sound (src dst len : Nat) (val : UInt8) (m : GlobalMem)
+    (hsrc : ∀ a, inRange src len a → m a = val) :
+    ∀ a, inRange dst len a → execAtomic (.copy src dst len) m a = val := by
+  intro a h
+  simp only [execAtomic, h, ↓reduceIte]
+  have hsrc_in : inRange src len (src + (a - dst)) := by
+    rcases h with ⟨h1, h2⟩
+    exact ⟨Nat.le_add_right _ _, by omega⟩
+  exact hsrc _ hsrc_in
+
+/-- Sequential execution of CTAs `0..n` of a grid (`DynamicWorkGate` CTA-gated launch model). -/
+noncomputable def execCtas (ctaOp : Nat → AtomicOp) : Nat → GlobalMem → GlobalMem
+  | 0, m => m
+  | n + 1, m => execAtomic (ctaOp n) (execCtas ctaOp n m)
+
+private theorem execCtas_preserves_unwritten (ctaOp : Nat → AtomicOp)
+    (hw : ∀ c, (ctaOp c).WellBehaved) {lo hi a : Nat} (hle : lo ≤ hi)
+    (hno : ∀ c, lo ≤ c → c < hi → ¬ (ctaOp c).Writes a) (m : GlobalMem) :
+    execCtas ctaOp hi m a = execCtas ctaOp lo m a := by
+  induction hi with
+  | zero =>
+    have : lo = 0 := by omega
+    subst this
+    rfl
+  | succ k ih =>
+    by_cases hlt : lo ≤ k
+    · rw [execCtas, execAtomic_frame (hw k) _ (hno k hlt (Nat.lt_succ_self k))]
+      exact ih hlt (fun c h1 h2 => hno c h1 (Nat.lt_succ_of_lt h2))
+    · have : lo = k + 1 := by omega
+      subst this
+      rfl
+
+/-- **Dynamic-Work CTA-Gated Prefix Soundness** (`rime-ptx/src/codegen/loops` `DynamicWorkGate` +
+`LinearDim0Gate`): gating CTAs `ctaid.x >= activeCtas` to exit early (`ret;`) preserves bit-exact
+output bytes across the entire active prefix `[outBase, outBase + activeBytes)` whenever every CTA
+`c` writes within its tile `[outBase + c * tileBytes, outBase + (c + 1) * tileBytes)` and
+`activeBytes ≤ activeCtas * tileBytes` with `activeCtas ≤ maxGrid`. -/
+theorem dynamic_cta_gated_prefix_sound (ctaOp : Nat → AtomicOp)
+    (outBase tileBytes activeBytes activeCtas maxGrid : Nat)
+    (hw : ∀ c, (ctaOp c).WellBehaved)
+    (hdisj : ∀ c a, (ctaOp c).Writes a → inRange (outBase + c * tileBytes) tileBytes a)
+    (hle : activeCtas ≤ maxGrid)
+    (hcov : activeBytes ≤ activeCtas * tileBytes)
+    (m : GlobalMem) :
+    ∀ a, inRange outBase activeBytes a →
+      execCtas ctaOp activeCtas m a = execCtas ctaOp maxGrid m a := by
+  intro a ha
+  symm
+  apply execCtas_preserves_unwritten ctaOp hw hle
+  intro c hc _ hwrite
+  have htile := hdisj c a hwrite
+  rcases ha with ⟨_, ha_hi⟩
+  rcases htile with ⟨ht_lo, _⟩
+  have hmul : activeCtas * tileBytes ≤ c * tileBytes := Nat.mul_le_mul_right tileBytes hc
+  omega
+
+/-- Left-fold over elements `0..n` for a binary combiner `f`. -/
+def foldPrefix {α : Type} (f : α → α → α) (elem : Nat → α) : Nat → α → α
+  | 0, acc => acc
+  | n + 1, acc => f (foldPrefix f elem n acc) (elem n)
+
+private theorem foldPrefix_congr {α : Type} (f : α → α → α) {e1 e2 : Nat → α} :
+    ∀ n, (∀ i < n, e1 i = e2 i) → ∀ init, foldPrefix f e1 n init = foldPrefix f e2 n init
+  | 0, _, _ => rfl
+  | n + 1, h, init => by
+    simp only [foldPrefix]
+    rw [foldPrefix_congr f n (fun i hi => h i (Nat.lt_succ_of_lt hi)) init,
+      h n (Nat.lt_succ_self n)]
+
+/-- **Masked Bounded-Dynamic Reduction Soundness** (`rime-pjrt/src/program.rs::mask_dynamic_axes`):
+masking padding indices `i ≥ actual` to a right-neutral identity `neutral` before reducing over
+the static padded bound `0..bound` equals the exact reduction over `0..actual` for all
+`actual ≤ bound`. -/
+theorem masked_bounded_dynamic_reduce_sound {α : Type} (f : α → α → α)
+    (neutral : α) (hneutral : ∀ x, f x neutral = x)
+    (elem : Nat → α) (actual bound : Nat) (hle : actual ≤ bound) (init : α) :
+    foldPrefix f (fun i => if i < actual then elem i else neutral) bound init =
+      foldPrefix f elem actual init := by
+  induction bound with
+  | zero =>
+    have : actual = 0 := by omega
+    subst this
+    rfl
+  | succ k ih =>
+    by_cases hlt : actual ≤ k
+    · simp only [foldPrefix]
+      have hnot : ¬ (k < actual) := by omega
+      simp only [hnot, ↓reduceIte, hneutral]
+      exact ih hlt
+    · have heq : actual = k + 1 := by omega
+      subst heq
+      exact foldPrefix_congr f (k + 1) (fun i hi => by simp [hi]) init
+
 /-! ## Mechanical Zero-Axiom Audit (runs at `lake build Rime` time) -/
 
 section AxiomAudit
@@ -1588,7 +1699,11 @@ private def graphPruningAuditTheorems : List Name :=
     ``Rime.Semantics.GraphPruning.readU32_of_unwritten,
     ``Rime.Semantics.GraphPruning.execDynWhile_eq,
     ``Rime.Semantics.GraphPruning.execDynWhile_stops_after_early_exit,
-    ``Rime.Semantics.GraphPruning.dynamic_work_header_replay_sound ]
+    ``Rime.Semantics.GraphPruning.dynamic_work_header_replay_sound,
+    ``Rime.Semantics.GraphPruning.prune_copy_known_fill_sound,
+    ``Rime.Semantics.GraphPruning.copy_propagates_known_fill_sound,
+    ``Rime.Semantics.GraphPruning.dynamic_cta_gated_prefix_sound,
+    ``Rime.Semantics.GraphPruning.masked_bounded_dynamic_reduce_sound ]
 
 private def allowedPruningAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]

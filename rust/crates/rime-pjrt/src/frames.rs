@@ -164,6 +164,7 @@ impl Work {
             Doing::Node(Node { op: Op::Constant(literal), .. }) => Some(Constant::Literal(literal.clone())),
             Doing::Node(Node { op: Op::PartitionId, .. }) => Some(Constant::Device),
             Doing::Node(Node { op: Op::ReplicaId, .. }) => Some(Constant::Replica),
+            Doing::Node(Node { op: Op::DynamicDim { slot, .. }, .. }) => Some(Constant::DynamicDim(*slot)),
             _ => None,
         }
     }
@@ -177,6 +178,10 @@ pub enum Constant {
     Device,
     /// The replica coordinate (`device / partitions`) of the device running the program.
     Replica,
+    /// Runtime bounded-dynamic input extent `slot` (`S32[1]`), patched in `DynamicWorkHeader` aux table.
+    DynamicDim(usize),
+    /// Runtime active CTA count (`U32[1]`) for gated stage `stage`, patched in `DynamicWorkHeader` stages table.
+    StageTiles(usize),
 }
 
 /// What one device does, or the definition of each operation where there is no `device`, its kernels each summing in one
