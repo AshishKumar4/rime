@@ -7284,7 +7284,7 @@ mod tests {
                         let bl = comp.launches.last().unwrap();
                         assert_eq!(bl.cluster_dims, [0, 0, 0], "B300 {b}x{s} d128 bwd must select 1-CTA 128x128 tiled bwd");
                         assert_eq!(bl.block_dims, [512, 1, 1], "B300 {b}x{s} d128 bwd must select 512t 4-WG kernel");
-                        assert_eq!(bl.shared_memory_bytes, 231_424, "B300 {b}x{s} d128 bwd must emit 128x128 overlay layout");
+                        assert_eq!(bl.shared_memory_bytes, 232_448, "B300 {b}x{s} d128 bwd must emit 128x128 overlay layout");
                     }
                     if gpu == "B300" && d == 256 {
                         let bl = comp.launches.last().unwrap();

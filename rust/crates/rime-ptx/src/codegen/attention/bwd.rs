@@ -11275,17 +11275,15 @@ fn emit_hopper_bwd_phase1_p(
         emit_probs(body, true);
     }
     if spec.makes_key_grads() {
-        emit_two_row_fragment_store_smem(
-            body,
-            spec.dtype,
-            true,
-            p_swizzle,
-            spec.block_q,
-            tile_kv,
-            (grid, part),
-            "%r_p_addr",
-            "%f_s",
-        );
+        if super::tiled_core::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
+            super::tiled_core::emit_hopper_stmatrix_two_row_tile(
+                body, spec.dtype, p_swizzle, spec.block_q, tile_kv, (grid.cols, part), "%r_p_addr", "%f_s",
+            );
+        } else {
+            emit_two_row_fragment_store_smem(
+                body, spec.dtype, true, p_swizzle, spec.block_q, tile_kv, (grid, part), "%r_p_addr", "%f_s",
+            );
+        }
     }
     body.push(format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"));
     for idx in 0..s_groups * 4 {
@@ -11321,17 +11319,15 @@ fn emit_hopper_bwd_phase2_ds(
         }
     }
     f16_ds_hook(body, s_groups * 4);
-    emit_two_row_fragment_store_smem(
-        body,
-        spec.dtype,
-        true,
-        p_swizzle,
-        spec.block_q,
-        tile_kv,
-        (grid, part),
-        "%r_ds_addr",
-        "%f_dp",
-    );
+    if super::tiled_core::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
+        super::tiled_core::emit_hopper_stmatrix_two_row_tile(
+            body, spec.dtype, p_swizzle, spec.block_q, tile_kv, (grid.cols, part), "%r_ds_addr", "%f_dp",
+        );
+    } else {
+        emit_two_row_fragment_store_smem(
+            body, spec.dtype, true, p_swizzle, spec.block_q, tile_kv, (grid, part), "%r_ds_addr", "%f_dp",
+        );
+    }
     if pack_rs {
         emit_hopper_pack_rs(body, spec.dtype, tile_kv, "%f_dp", "%r_ds");
     }
@@ -12268,6 +12264,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
     };
     let emit_stage_dq_slice = |body: &mut Vec<String>, col0: u32, len: u32, reg_g0: u32, accumulate: bool, bank_width: u32| {
         let bank = dq_bank(bank_width);
+        if dq_swizzle == SwizzleMode::B128 && col0.is_multiple_of(32) && len.is_multiple_of(32) {
+            super::tiled_core::emit_hopper_b128_dq_stage_slice(
+                body, &bank, dq_stage_base, spec.block_q, col0, len, reg_g0, accumulate, f16_ds,
+            );
+            return;
+        }
         body.extend([
             format!("mul.lo.u32 %r_dq_line0, %r_local_q, {span};"),
             "shr.u32 %r_dq_y, %r_dq_line0, 3;".into(),
@@ -13071,7 +13073,7 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
             vec![
                 PtxRegDecl::named(
                     PtxType::Pred,
-                    &["%p_w0", "%p_prod", "%p_done", "%p_in_row", "%p_mask", "%p_m2"],
+                    &["%p_w0", "%p_prod", "%p_done", "%p_in_row", "%p_mask", "%p_m2", "%p_dq_odd"],
                 ),
                 PtxRegDecl::named(
                     PtxType::U32,
@@ -13132,11 +13134,12 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%r_dq_line0",
                         "%r_dq_l0",
                         "%r_dq_y",
+                        "%r_dq_y1",
                         "%r_dq_at",
                         "%r_dq_buf",
                     ],
                 ),
-                PtxRegDecl::named(PtxType::B32, &["%r_pack"]),
+                PtxRegDecl::named(PtxType::B32, &["%r_pack", "%r_stm0", "%r_stm1", "%r_stm2", "%r_stm3"]),
                 bwd_tma_u64_regs(&["%rd_tmap_dq", "%rd_desc_a", "%rd_desc_b", "%rd_bh_off", "%rd_out"]),
                 PtxRegDecl::named(
                     PtxType::F32,
@@ -13158,6 +13161,8 @@ pub(super) fn build_hopper_wgmma_attn_bwd_kernel(
                         "%f_ds_val",
                         "%f_dq_add0",
                         "%f_dq_add1",
+                        "%f_dq_s0",
+                        "%f_dq_s1",
                     ],
                 ),
             ],

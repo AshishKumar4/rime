@@ -1845,8 +1845,8 @@ ptxas: &Path, version: Version) -> Report {
                     packed_heads: 1,
                 };
                 for (tag, hd, dv, st, want_smem, want_tmem) in [
-                    ("d64_tiled128", 64u32, 64u32, 2u32, 149_504u32, 512u32),
-                    ("d128_tiled128", 128, 128, 1, 231_424, 512),
+                    ("d64_tiled128", 64u32, 64u32, 2u32, 150_528u32, 512u32),
+                    ("d128_tiled128", 128, 128, 1, 232_448, 512),
                     ("d192v32_asym230k", 192, 32, 1, 230_400, 512),
                 ] {
                     let lbl = format!("attn_bwd_{tag}_sm100a");

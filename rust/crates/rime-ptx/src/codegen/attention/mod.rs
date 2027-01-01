@@ -22,6 +22,7 @@ pub mod decode;
 pub mod indexer;
 pub mod plan;
 mod surface;
+pub(super) mod tiled_core;
 
 pub use bwd::{caller_two_passes, two_passes};
 pub(crate) use bwd::{WarpGrid, hopper_bwd_kv_split, hopper_bwd_staged_dk_rope_fits, hopper_bwd_two_walk_wide};
@@ -14546,7 +14547,7 @@ pub(crate) mod tests {
                 run_bwd6("Sm90a d64 bwd remap+fwd", &mk6("rime_c6_h_d64_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
             } else {
                 let k_kf128 = run_bwd6("Sm103a d128 128x128 tiled bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, true);
-                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 231_424), "D=128 128x128 must select 512t 231,424 B tiled 128x128 backward");
+                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 232_448), "D=128 128x128 must select 512t 232,448 B tiled 128x128 backward");
                 run_fwd6("Sm103a d128 256x128 3k2v corr fwd", &mk6("rime_c6_bw_d128_2wg", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 2), false, bshd_surf), 256, 128, 128, 64, 1);
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);
