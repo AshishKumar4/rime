@@ -2051,8 +2051,14 @@ pub fn lower_tiled_schedule(
     // across all sub-roles of each 128t WG, verify balanced dec >= inc > 0 against the entry budget,
     // emit convergent `setmaxnreg` per WG then warp-local sub-role dispatch, and keep terminal
     // paths permanently disjoint (zero C7507 rejoin).
+    struct WgRegGroup {
+        start: u32,
+        end: u32,
+        delta: Option<(bool, u32)>,
+        roles: Vec<u32>,
+    }
     let any_reg_target = schedule.roles.iter().any(|r| r.reg_target.is_some());
-    let mut wg_setmaxnreg_groups: Vec<(u32, u32, Option<(bool, u32)>, Vec<u32>)> = Vec::new();
+    let mut wg_setmaxnreg_groups: Vec<WgRegGroup> = Vec::new();
     let mut emits_setmaxnreg = false;
     if any_reg_target {
         if !supports_mbarrier_parity(target) {
@@ -2146,7 +2152,12 @@ pub fn lower_tiled_schedule(
             } else {
                 None
             };
-            wg_setmaxnreg_groups.push((wg_start, wg_end, delta, rids));
+            wg_setmaxnreg_groups.push(WgRegGroup {
+                start: wg_start,
+                end: wg_end,
+                delta,
+                roles: rids,
+            });
         }
         if any_delta {
             if total_inc == 0 || total_dec == 0 || total_inc > total_dec {
@@ -2376,23 +2387,23 @@ pub fn lower_tiled_schedule(
             if seg_idx == 1 {
                 // Level-1 dispatch into 128-thread warpgroup buckets so `setmaxnreg.{dec,inc}`
                 // executes convergently across each WG before optional Level-2 warp sub-role dispatch.
-                for (gi, &(wg_start, wg_end, _, _)) in wg_setmaxnreg_groups.iter().enumerate() {
-                    body.push(format!("setp.ge.u32 %p_r0, %r_tid, {wg_start};"));
-                    body.push(format!("setp.lt.u32 %p_r1, %r_tid, {wg_end};"));
+                for (gi, g) in wg_setmaxnreg_groups.iter().enumerate() {
+                    body.push(format!("setp.ge.u32 %p_r0, %r_tid, {};", g.start));
+                    body.push(format!("setp.lt.u32 %p_r1, %r_tid, {};", g.end));
                     body.push("and.pred %p_r0, %p_r0, %p_r1;".into());
                     body.push(format!("@%p_r0 bra L_WG_{gi};"));
                 }
                 body.push("ret;".into());
-                for (gi, &(_, _, delta, ref rids)) in wg_setmaxnreg_groups.iter().enumerate() {
+                for (gi, g) in wg_setmaxnreg_groups.iter().enumerate() {
                     body.push(format!("L_WG_{gi}:"));
-                    if let Some((raise, regs)) = delta {
+                    if let Some((raise, regs)) = g.delta {
                         let dir = if raise { "inc" } else { "dec" };
                         body.push(format!("setmaxnreg.{dir}.sync.aligned.u32 {regs};"));
                     }
-                    if rids.len() == 1 {
-                        body.push(format!("bra L_ROLE_{};", rids[0]));
+                    if g.roles.len() == 1 {
+                        body.push(format!("bra L_ROLE_{};", g.roles[0]));
                     } else {
-                        for &sub_rid in rids {
+                        for &sub_rid in &g.roles {
                             let sctx = role_of(sub_rid);
                             body.push(format!("setp.ge.u32 %p_r0, %r_tid, {};", sctx.span.start));
                             body.push(format!("setp.lt.u32 %p_r1, %r_tid, {};", sctx.span.end));
@@ -11815,8 +11826,10 @@ mod tests {
             ).expect("execute two-WG gapped TS-A");
             let got_c = read_f32s(&run_gap.buffers[3]);
             let got_p_rt: Vec<f32> = run_gap.buffers[4]
-                .chunks_exact(2)
-                .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&c| bf16_to_f32(u16::from_le_bytes(c)))
                 .collect();
             for r in [0usize, 31, 64, 127] {
                 for c in [0usize, 15, 63, 127] {
