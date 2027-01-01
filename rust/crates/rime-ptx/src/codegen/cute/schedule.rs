@@ -5689,7 +5689,7 @@ pub fn lower_tiled_schedule(
                                 && let ScheduleOp::BarrierArrive { barrier: ebar, scope: escp, tx_bytes: 0, .. } = schedule.ops[arr_idx]
                                 && let Some(rs) = ring_specs.get(&rid)
                                 && rs.empty_barrier == ebar
-                                && rs.stages >= 2
+                                && rs.stages >= 3
                                 && let Some(depth) = tma_ring::op_ring_cycle_depth(prog, arr_idx)
                             {
                                 pending_wgmma_ring_pipe = Some(WgmmaRingPipe {
@@ -14203,10 +14203,10 @@ mod tests {
             use rime_schedule::gemm_programs::{
                 HopperPingPongGemmConfig, build_tiled_hopper_pingpong_gemm_program,
             };
-            for (cluster_x, hm, hn, hk, pers, use_tma_store, out_dt) in [
-                (1u32, 128usize, 64usize, 192usize, None, false, ScalarDType::F32),
-                (2u32, 256usize, 64usize, 192usize, None, true, ScalarDType::Bf16),
-                (2u32, 512usize, 128usize, 128usize, Some(2u32), true, ScalarDType::Bf16),
+            for (cluster_x, hm, hn, hk, stages, pers, use_tma_store, out_dt) in [
+                (1u32, 128usize, 64usize, 192usize, 4u32, None, false, ScalarDType::F32),
+                (2u32, 256usize, 64usize, 256usize, 6u32, None, true, ScalarDType::Bf16),
+                (2u32, 512usize, 128usize, 256usize, 6u32, Some(2u32), true, ScalarDType::Bf16),
             ] {
                 let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
                     name: format!(
@@ -14219,7 +14219,7 @@ mod tests {
                     k: hk as u64,
                     tile_n: 64,
                     tile_k: 64,
-                    stages: 4,
+                    stages,
                     cluster_x,
                     shared_epilogue_bank: !use_tma_store,
                     use_tma_store,
