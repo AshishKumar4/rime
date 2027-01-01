@@ -9998,9 +9998,10 @@ mod tests {
             }
         }
 
-        // 1d. Uniform M128 pipelined A+B ring with `GenericStore(state)` -> deferred `Product(partial)`
-        //     -> `ScanStep(state, partial -> out)` -> `RingRelease -> BarrierArrive(empty)` -> `LoopEnd`
-        //     (verifies `pending_tcgen_wait` flushes right at loop exit BEFORE `emit_fused_drain` reads TMEM).
+        // 1d. Pipelined 2-role M128 A+B ring (no `setmaxnreg`) with `GenericStore(state)` -> deferred
+        //     `Product(partial)` -> `ScanStep(state, partial -> out)` -> `RingRelease -> BarrierArrive(empty)`
+        //     -> `LoopEnd` (verifies `pending_tcgen_wait` flushes right at loop exit BEFORE `emit_fused_drain`
+        //     reads TMEM).
         {
             let (fm, fn_, fk) = (128u64, 64u64, 128u64);
             let (ab, bb, cb) = (fm * 64 * 2, 64 * fn_ * 2, fm * fn_ * 4);
@@ -10017,33 +10018,49 @@ mod tests {
             let fops = vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-                ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 0 },
-                ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 },
+                ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 1 },
+                ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 1 },
                 ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: bb, role: 0, multicast_mask: 0 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-                ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 0 },
-                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: 128, n: 64, k: 64, cta_group: 1, role: 0 },
-                ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 0 },
-                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 0 },
-                ScheduleOp::BarrierArrive { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 6, m: 128, n: 64, k: 64, cta_group: 1, role: 1 },
+                ScheduleOp::ScanStep { state: 5, input: 6, output: 7, role: 1 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
-                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: cb, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: cb, role: 1, multicast_mask: 0 },
             ];
-            let mut fsched = KernelSchedule::uniform_single_role(
-                "p2_fused_deferred_tcgen_drain", KernelFamily::Gemm, LaunchVariant::Main, [1; 3], 128, fviews, fops,
-            );
-            fsched.barriers.push(rime_schedule::ir::BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true });
-            fsched.barriers.push(rime_schedule::ir::BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false });
-            fsched.rings.push(rime_schedule::ir::RingSpec {
-                id: 0, space: MemorySpace::Smem, stages: 2, bytes_per_stage: (ab + bb).next_multiple_of(128),
-                full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 0,
-            });
+            let fsched = KernelSchedule {
+                name: "p2_fused_deferred_tcgen_drain".into(),
+                family: KernelFamily::Gemm,
+                variant: LaunchVariant::Main,
+                precision: rime_schedule::ir::PrecisionMode::FastDefault,
+                grid: [1, 1, 1],
+                block: [256, 1, 1],
+                cluster: [1, 1, 1],
+                cta_group: 1,
+                roles: vec![
+                    rime_schedule::ir::RoleSpec { id: 0, kind: rime_schedule::ir::RoleKind::Producer, threads: 128, reg_target: None },
+                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: None },
+                ],
+                views: fviews,
+                barriers: vec![
+                    rime_schedule::ir::BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+                    rime_schedule::ir::BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                ],
+                rings: vec![rime_schedule::ir::RingSpec {
+                    id: 0, space: MemorySpace::Smem, stages: 2, bytes_per_stage: (ab + bb).next_multiple_of(128),
+                    full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 1,
+                }],
+                ops: fops,
+                requires_gradient_barrier: false,
+            };
             let mut fatts = BTreeMap::new();
             for idx in [5usize, 6, 9, 10, 11, 14, 15, 16] {
                 fatts.insert(idx, TileOpAttachment::RingCycle { loop_depth: 0 });
@@ -10068,7 +10085,7 @@ mod tests {
             let fta = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 0, rows: fm as u32, cols: fk as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
             let ftb = ParamVal::Swizzled(Box::new(ParamVal::Tma2d { buf: 1, rows: fk as u32, cols: fn_ as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }), TmaSwizzle::B128);
             let frun = crate::codegen::machine::launch::try_run_ptx_stmts(
-                flow.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 128,
+                flow.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 256,
                 flow.smem_bytes, &[("tma_arg_0", fta), ("tma_arg_1", ftb), ("p_ret_0", ParamVal::Buf(2))],
                 vec![bf16_bytes(&fa), bf16_bytes(&fb), vec![0u8; cb as usize]],
             ).unwrap();
