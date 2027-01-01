@@ -549,6 +549,148 @@ pub(crate) fn emit_tpu_chunk_decay(
     emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, res, "cd_cvt")
 }
 
+/// Scales a 2D `vector<m x n x f32>` by an optional scalar constant (`scale_bits != 1.0`) and
+/// optional row-broadcast `beta [m]` vector.
+#[allow(clippy::too_many_arguments)]
+fn emit_scale_and_beta_2d(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    mut val: String,
+    (m, n): (u64, u64),
+    scale_bits: u32,
+    beta_arg: Option<(&TensorView, &(String, String))>,
+    tag: &str,
+) -> Result<String, TpuLowerError> {
+    let mn_vty = format_mlir_vector(&[m, n], ScalarDType::F32);
+    if scale_bits != 1.0f32.to_bits() {
+        let scs = next_ssa(&format!("{tag}_ss"));
+        let scv = next_ssa(&format!("{tag}_sv"));
+        let sv = next_ssa(&format!("{tag}_sc"));
+        let _ = writeln!(out, "{indent}{scs} = arith.constant 0x{scale_bits:08X} : f32");
+        let _ = writeln!(out, "{indent}{scv} = vector.broadcast {scs} : f32 to {mn_vty}");
+        let _ = writeln!(out, "{indent}{sv} = arith.mulf {val}, {scv} : {mn_vty}");
+        val = sv;
+    }
+    if let Some((bv, bloc)) = beta_arg {
+        let b_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, bv, bloc, &format!("{tag}_b"))?;
+        let b2 = broadcast_row_to_2d_f32(out, indent, next_ssa, &b_f32, m, n, &format!("{tag}_b2"));
+        let bv2 = next_ssa(&format!("{tag}_mb"));
+        let _ = writeln!(out, "{indent}{bv2} = arith.mulf {val}, {b2} : {mn_vty}");
+        val = bv2;
+    }
+    Ok(val)
+}
+
+/// Splits `[C, Dk]` tensors `(Q, K, g)` into `nb` contiguous `[B, Dk]` sub-chunk blocks.
+#[allow(clippy::too_many_arguments)]
+fn extract_per_key_blocks(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    q_all: &str,
+    k_all: &str,
+    g_all: &str,
+    c: u64,
+    dk: u64,
+    b: u64,
+    nb: u64,
+    tag: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let cd_vty = format_mlir_vector(&[c, dk], ScalarDType::F32);
+    let bd_vty = format_mlir_vector(&[b, dk], ScalarDType::F32);
+    let mut q_blks = Vec::with_capacity(nb as usize);
+    let mut k_blks = Vec::with_capacity(nb as usize);
+    let mut g_blks = Vec::with_capacity(nb as usize);
+    for blk in 0..nb {
+        let off = blk * b;
+        if nb == 1 {
+            q_blks.push(q_all.to_string());
+            k_blks.push(k_all.to_string());
+            g_blks.push(g_all.to_string());
+        } else {
+            let qb = next_ssa(&format!("{tag}_qbl"));
+            let kb = next_ssa(&format!("{tag}_kbl"));
+            let gb = next_ssa(&format!("{tag}_gbl"));
+            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
+            q_blks.push(qb);
+            k_blks.push(kb);
+            g_blks.push(gb);
+        }
+    }
+    (q_blks, k_blks, g_blks)
+}
+
+/// Anchors block `a` at its first row `g_p = ga[0, :]` and computes `(gp2, eg_q, q_dec)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_per_key_anchor_q(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    qa: &str,
+    ga: &str,
+    dk: u64,
+    bd_vty: &str,
+    row1_dk_vty: &str,
+    exp_op: &str,
+    tag: &str,
+) -> (String, String, String) {
+    let gp1 = next_ssa(&format!("{tag}_gp1"));
+    let gp2 = next_ssa(&format!("{tag}_gp2"));
+    let dg_q = next_ssa(&format!("{tag}_dgq"));
+    let eg_q = next_ssa(&format!("{tag}_egq"));
+    let q_dec = next_ssa(&format!("{tag}_qdc"));
+    let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
+    let _ = writeln!(out, "{indent}{gp2} = vector.broadcast {gp1} : {row1_dk_vty} to {bd_vty}");
+    let _ = writeln!(out, "{indent}{dg_q} = arith.subf {ga}, {gp2} : {bd_vty}");
+    let _ = writeln!(out, "{indent}{eg_q} = {exp_op} {dg_q} : {bd_vty}");
+    let _ = writeln!(out, "{indent}{q_dec} = arith.mulf {qa}, {eg_q} : {bd_vty}");
+    (gp2, eg_q, q_dec)
+}
+
+/// Computes row-anchored diagonal block decay `(qr2, ok, eg)` for row `r` with mask BEFORE exp.
+#[allow(clippy::too_many_arguments)]
+fn emit_per_key_diag_decay(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    qa: &str,
+    ga: &str,
+    dr2: &str,
+    z_bd: &str,
+    r: u64,
+    dk: u64,
+    bd_vty: &str,
+    row1_dk_vty: &str,
+    bd_i32_vty: &str,
+    bd_i1_vty: &str,
+    cmp_diag: &str,
+    exp_op: &str,
+    tag: &str,
+) -> (String, String, String) {
+    let qr1 = next_ssa(&format!("{tag}_qr1"));
+    let qr2 = next_ssa(&format!("{tag}_qr2"));
+    let gr1 = next_ssa(&format!("{tag}_gr1"));
+    let gr2 = next_ssa(&format!("{tag}_gr2"));
+    let r_const = next_ssa(&format!("{tag}_rc"));
+    let ok = next_ssa(&format!("{tag}_ok"));
+    let diff = next_ssa(&format!("{tag}_df"));
+    let sdiff = next_ssa(&format!("{tag}_sdf"));
+    let eg = next_ssa(&format!("{tag}_eg"));
+    let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
+    let _ = writeln!(out, "{indent}{qr2} = vector.broadcast {qr1} : {row1_dk_vty} to {bd_vty}");
+    let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
+    let _ = writeln!(out, "{indent}{gr2} = vector.broadcast {gr1} : {row1_dk_vty} to {bd_vty}");
+    let _ = writeln!(out, "{indent}{r_const} = arith.constant dense<{r}> : {bd_i32_vty}");
+    let _ = writeln!(out, "{indent}{ok} = arith.cmpi {cmp_diag}, {dr2}, {r_const} : {bd_i32_vty}");
+    let _ = writeln!(out, "{indent}{diff} = arith.subf {gr2}, {ga} : {bd_vty}");
+    let _ = writeln!(out, "{indent}{sdiff} = arith.select {ok}, {diff}, {z_bd} : {bd_i1_vty}, {bd_vty}");
+    let _ = writeln!(out, "{indent}{eg} = {exp_op} {sdiff} : {bd_vty}");
+    (qr2, ok, eg)
+}
+
 /// Emits `ReduceKind::PerKeyIntraScores`: exact KDA 2D-decay intra-chunk score matrix `[C, C]`
 /// via overflow-safe sub-chunk anchored MXU matmuls on off-diagonal blocks (`a > b`, anchored at
 /// `g[a*B, :]` so both `g_i - g_p <= 0` and `g_p - g_j <= 0`) plus exact row-anchored diagonal
@@ -584,23 +726,8 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     let b_f32_vty = format_mlir_vector(&[b], ScalarDType::F32);
     let row1_b_vty = format_mlir_vector(&[1, b], ScalarDType::F32);
 
-    let mut q_all = emit_tpu_load_f32_vec(out, indent, next_ssa, src_v, src_loc, "pk_q")?;
-    if scale_bits != 1.0f32.to_bits() {
-        let scs = next_ssa("pk_scs");
-        let scv = next_ssa("pk_scv");
-        let qs = next_ssa("pk_qs");
-        let _ = writeln!(out, "{indent}{scs} = arith.constant 0x{scale_bits:08X} : f32");
-        let _ = writeln!(out, "{indent}{scv} = vector.broadcast {scs} : f32 to {cd_vty}");
-        let _ = writeln!(out, "{indent}{qs} = arith.mulf {q_all}, {scv} : {cd_vty}");
-        q_all = qs;
-    }
-    if let Some((bv, bloc)) = beta_arg {
-        let b_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, bv, bloc, "pk_b")?;
-        let b2 = broadcast_row_to_2d_f32(out, indent, next_ssa, &b_f32, c, dk, "pk_b2");
-        let qb = next_ssa("pk_qb");
-        let _ = writeln!(out, "{indent}{qb} = arith.mulf {q_all}, {b2} : {cd_vty}");
-        q_all = qb;
-    }
+    let q_raw = emit_tpu_load_f32_vec(out, indent, next_ssa, src_v, src_loc, "pk_q")?;
+    let q_all = emit_scale_and_beta_2d(out, indent, next_ssa, q_raw, (c, dk), scale_bits, beta_arg, "pk")?;
     let k_all = emit_tpu_load_f32_vec(out, indent, next_ssa, k_v, k_loc, "pk_k")?;
     let g_all = emit_tpu_load_f32_vec(out, indent, next_ssa, g_v, g_loc, "pk_g")?;
 
@@ -611,42 +738,14 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
     let z_b = next_ssa("pk_zb");
     let _ = writeln!(out, "{indent}{z_b} = arith.constant dense<0.0> : {b_f32_vty}");
 
-    // Extract per-block [B, Dk] slices once.
-    let mut q_blks = Vec::with_capacity(nb as usize);
-    let mut k_blks = Vec::with_capacity(nb as usize);
-    let mut g_blks = Vec::with_capacity(nb as usize);
-    for blk in 0..nb {
-        let off = blk * b;
-        if nb == 1 {
-            q_blks.push(q_all.clone());
-            k_blks.push(k_all.clone());
-            g_blks.push(g_all.clone());
-        } else {
-            let qb = next_ssa("pk_qbl");
-            let kb = next_ssa("pk_kbl");
-            let gb = next_ssa("pk_gbl");
-            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
-            q_blks.push(qb);
-            k_blks.push(kb);
-            g_blks.push(gb);
-        }
-    }
+    let (q_blks, k_blks, g_blks) =
+        extract_per_key_blocks(out, indent, next_ssa, &q_all, &k_all, &g_all, c, dk, b, nb, "pk");
 
     // 1. Off-diagonal strictly-lower blocks (a > b): anchored at g_p = g[a*B, :], 1 MXU matmul each.
     for a in 1..nb {
-        let ga = &g_blks[a as usize];
-        let gp1 = next_ssa("pk_gp1");
-        let gp2 = next_ssa("pk_gp2");
-        let dg_q = next_ssa("pk_dgq");
-        let eg_q = next_ssa("pk_egq");
-        let q_dec = next_ssa("pk_qdc");
-        let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
-        let _ = writeln!(out, "{indent}{gp2} = vector.broadcast {gp1} : {row1_dk_vty} to {bd_vty}");
-        let _ = writeln!(out, "{indent}{dg_q} = arith.subf {ga}, {gp2} : {bd_vty}");
-        let _ = writeln!(out, "{indent}{eg_q} = {exp_op} {dg_q} : {bd_vty}");
-        let _ = writeln!(out, "{indent}{q_dec} = arith.mulf {}, {eg_q} : {bd_vty}", q_blks[a as usize]);
+        let (gp2, _eg_q, q_dec) = emit_per_key_anchor_q(
+            out, indent, next_ssa, &q_blks[a as usize], &g_blks[a as usize], dk, &bd_vty, &row1_dk_vty, exp_op, "pk",
+        );
         for j in 0..a {
             let dg_k = next_ssa("pk_dgk");
             let eg_k = next_ssa("pk_egk");
@@ -683,30 +782,16 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             if strict && r == 0 {
                 continue;
             }
-            let qr1 = next_ssa("pk_qr1");
-            let qr2 = next_ssa("pk_qr2");
-            let gr1 = next_ssa("pk_gr1");
-            let gr2 = next_ssa("pk_gr2");
-            let r_const = next_ssa("pk_rc");
-            let ok = next_ssa("pk_ok");
-            let diff = next_ssa("pk_df");
-            let sdiff = next_ssa("pk_sdf");
-            let eg = next_ssa("pk_eg");
+            let (qr2, ok, eg) = emit_per_key_diag_decay(
+                out, indent, next_ssa, qa, ga, &dr2, &z_bd, r, dk, &bd_vty, &row1_dk_vty,
+                &bd_i32_vty, &bd_i1_vty, cmp_diag, exp_op, "pk",
+            );
             let kg = next_ssa("pk_kg");
             let prod = next_ssa("pk_pr");
             let mprod = next_ssa("pk_mpr");
             let rsum = next_ssa("pk_rs");
             let rsum1 = next_ssa("pk_rs1");
             let ins_r = next_ssa("pk_ir");
-            let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{qr2} = vector.broadcast {qr1} : {row1_dk_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{gr2} = vector.broadcast {gr1} : {row1_dk_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{r_const} = arith.constant dense<{r}> : {bd_i32_vty}");
-            let _ = writeln!(out, "{indent}{ok} = arith.cmpi {cmp_diag}, {dr2}, {r_const} : {bd_i32_vty}");
-            let _ = writeln!(out, "{indent}{diff} = arith.subf {gr2}, {ga} : {bd_vty}");
-            let _ = writeln!(out, "{indent}{sdiff} = arith.select {ok}, {diff}, {z_bd} : {bd_i1_vty}, {bd_vty}");
-            let _ = writeln!(out, "{indent}{eg} = {exp_op} {sdiff} : {bd_vty}");
             let _ = writeln!(out, "{indent}{kg} = arith.mulf {ka}, {eg} : {bd_vty}");
             let _ = writeln!(out, "{indent}{prod} = arith.mulf {qr2}, {kg} : {bd_vty}");
             let _ = writeln!(out, "{indent}{mprod} = arith.select {ok}, {prod}, {z_bd} : {bd_i1_vty}, {bd_vty}");
@@ -780,23 +865,8 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
     let row1_dk_vty = format_mlir_vector(&[1, dk], ScalarDType::F32);
     let dk_f32_vty = format_mlir_vector(&[dk], ScalarDType::F32);
 
-    let mut ds_all = emit_tpu_load_f32_vec(out, indent, next_ssa, ds_v, ds_loc, "pkg_ds")?;
-    if scale_bits != 1.0f32.to_bits() {
-        let scs = next_ssa("pkg_scs");
-        let scv = next_ssa("pkg_scv");
-        let dss = next_ssa("pkg_dss");
-        let _ = writeln!(out, "{indent}{scs} = arith.constant 0x{scale_bits:08X} : f32");
-        let _ = writeln!(out, "{indent}{scv} = vector.broadcast {scs} : f32 to {cc_vty}");
-        let _ = writeln!(out, "{indent}{dss} = arith.mulf {ds_all}, {scv} : {cc_vty}");
-        ds_all = dss;
-    }
-    if let Some((bv, bloc)) = beta_arg {
-        let b_f32 = emit_tpu_load_f32_vec(out, indent, next_ssa, bv, bloc, "pkg_b")?;
-        let b2 = broadcast_row_to_2d_f32(out, indent, next_ssa, &b_f32, c, c, "pkg_b2");
-        let dsb = next_ssa("pkg_dsb");
-        let _ = writeln!(out, "{indent}{dsb} = arith.mulf {ds_all}, {b2} : {cc_vty}");
-        ds_all = dsb;
-    }
+    let ds_raw = emit_tpu_load_f32_vec(out, indent, next_ssa, ds_v, ds_loc, "pkg_ds")?;
+    let mut ds_all = emit_scale_and_beta_2d(out, indent, next_ssa, ds_raw, (c, c), scale_bits, beta_arg, "pkg")?;
     if let Some((stv, stloc)) = starts_arg {
         let cc_i1_vty = format!("vector<{c}x{c}xi1>");
         let doc_id = emit_chunk_doc_ids_f32(out, indent, next_ssa, stv, stloc, c);
@@ -816,43 +886,16 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
     let z_dk = next_ssa("pkg_zdk");
     let _ = writeln!(out, "{indent}{z_dk} = arith.constant dense<0.0> : {dk_f32_vty}");
 
-    let mut q_blks = Vec::with_capacity(nb as usize);
-    let mut k_blks = Vec::with_capacity(nb as usize);
-    let mut g_blks = Vec::with_capacity(nb as usize);
+    let (q_blks, k_blks, g_blks) =
+        extract_per_key_blocks(out, indent, next_ssa, &q_all, &k_all, &g_all, c, dk, b, nb, "pkg");
     let mut dq_blks = vec![z_bd.clone(); nb as usize];
     let mut dk_blks = vec![z_bd.clone(); nb as usize];
-    for blk in 0..nb {
-        let off = blk * b;
-        if nb == 1 {
-            q_blks.push(q_all.clone());
-            k_blks.push(k_all.clone());
-            g_blks.push(g_all.clone());
-        } else {
-            let qb = next_ssa("pkg_qbl");
-            let kb = next_ssa("pkg_kbl");
-            let gb = next_ssa("pkg_gbl");
-            let _ = writeln!(out, "{indent}{qb} = vector.extract_strided_slice {q_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{kb} = vector.extract_strided_slice {k_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gb} = vector.extract_strided_slice {g_all} offsets = [{off}, 0], sizes = [{b}, {dk}], strides = [1, 1] : {cd_vty} to {bd_vty}");
-            q_blks.push(qb);
-            k_blks.push(kb);
-            g_blks.push(gb);
-        }
-    }
 
     // 1. Off-diagonal strictly-lower blocks (a > j): 2 MXU matmuls each.
     for a in 1..nb {
-        let ga = &g_blks[a as usize];
-        let gp1 = next_ssa("pkg_gp1");
-        let gp2 = next_ssa("pkg_gp2");
-        let dg_q = next_ssa("pkg_dgq");
-        let eg_q = next_ssa("pkg_egq");
-        let q_dec = next_ssa("pkg_qdc");
-        let _ = writeln!(out, "{indent}{gp1} = vector.extract_strided_slice {ga} offsets = [0, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
-        let _ = writeln!(out, "{indent}{gp2} = vector.broadcast {gp1} : {row1_dk_vty} to {bd_vty}");
-        let _ = writeln!(out, "{indent}{dg_q} = arith.subf {ga}, {gp2} : {bd_vty}");
-        let _ = writeln!(out, "{indent}{eg_q} = {exp_op} {dg_q} : {bd_vty}");
-        let _ = writeln!(out, "{indent}{q_dec} = arith.mulf {}, {eg_q} : {bd_vty}", q_blks[a as usize]);
+        let (gp2, eg_q, q_dec) = emit_per_key_anchor_q(
+            out, indent, next_ssa, &q_blks[a as usize], &g_blks[a as usize], dk, &bd_vty, &row1_dk_vty, exp_op, "pkg",
+        );
         for j in 0..a {
             let ds_ab = next_ssa("pkg_dsb");
             let dg_k = next_ssa("pkg_dgk");
@@ -915,15 +958,13 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let dsr1 = next_ssa("pkg_dr1");
             let dsr_c = next_ssa("pkg_drc");
             let dsr_2 = next_ssa("pkg_dr2");
-            let qr1 = next_ssa("pkg_qr1");
-            let qr2 = next_ssa("pkg_qr2");
-            let gr1 = next_ssa("pkg_gr1");
-            let gr2 = next_ssa("pkg_gr2");
-            let r_const = next_ssa("pkg_rc");
-            let ok = next_ssa("pkg_ok");
-            let diff = next_ssa("pkg_df");
-            let sdiff = next_ssa("pkg_sdf");
-            let eg = next_ssa("pkg_eg");
+            let _ = writeln!(out, "{indent}{dsr1} = vector.extract_strided_slice {ds_aa} offsets = [{r}, 0], sizes = [1, {b}], strides = [1, 1] : {bb_vty} to {row1_b_vty}");
+            let _ = writeln!(out, "{indent}{dsr_c} = vector.shape_cast {dsr1} : {row1_b_vty} to {b1_vty}");
+            let _ = writeln!(out, "{indent}{dsr_2} = vector.broadcast {dsr_c} : {b1_vty} to {bd_vty}");
+            let (qr2, ok, eg) = emit_per_key_diag_decay(
+                out, indent, next_ssa, qa, ga, &dr2, &z_bd, r, dk, &bd_vty, &row1_dk_vty,
+                &bd_i32_vty, &bd_i1_vty, cmp_diag, exp_op, "pkg",
+            );
             let w_bd = next_ssa("pkg_wbd");
             let w_m = next_ssa("pkg_wm");
             let dq_terms = next_ssa("pkg_dqt");
@@ -934,18 +975,6 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let dq_ins = next_ssa("pkg_dqi");
             let dk_inc = next_ssa("pkg_dki");
             let dk_sum = next_ssa("pkg_dks");
-            let _ = writeln!(out, "{indent}{dsr1} = vector.extract_strided_slice {ds_aa} offsets = [{r}, 0], sizes = [1, {b}], strides = [1, 1] : {bb_vty} to {row1_b_vty}");
-            let _ = writeln!(out, "{indent}{dsr_c} = vector.shape_cast {dsr1} : {row1_b_vty} to {b1_vty}");
-            let _ = writeln!(out, "{indent}{dsr_2} = vector.broadcast {dsr_c} : {b1_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{qr1} = vector.extract_strided_slice {qa} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{qr2} = vector.broadcast {qr1} : {row1_dk_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{gr1} = vector.extract_strided_slice {ga} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{gr2} = vector.broadcast {gr1} : {row1_dk_vty} to {bd_vty}");
-            let _ = writeln!(out, "{indent}{r_const} = arith.constant dense<{r}> : {bd_i32_vty}");
-            let _ = writeln!(out, "{indent}{ok} = arith.cmpi {cmp_diag}, {dr2}, {r_const} : {bd_i32_vty}");
-            let _ = writeln!(out, "{indent}{diff} = arith.subf {gr2}, {ga} : {bd_vty}");
-            let _ = writeln!(out, "{indent}{sdiff} = arith.select {ok}, {diff}, {z_bd} : {bd_i1_vty}, {bd_vty}");
-            let _ = writeln!(out, "{indent}{eg} = {exp_op} {sdiff} : {bd_vty}");
             let _ = writeln!(out, "{indent}{w_bd} = arith.mulf {dsr_2}, {eg} : {bd_vty}");
             let _ = writeln!(out, "{indent}{w_m} = arith.select {ok}, {w_bd}, {z_bd} : {bd_i1_vty}, {bd_vty}");
             let _ = writeln!(out, "{indent}{dq_terms} = arith.mulf {w_m}, {ka} : {bd_vty}");

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
     BarrierId, BufferId, KernelSchedule, MemorySpace, RingId, RoleId, ScheduleContractError,
-    ScheduleOp, TargetCapabilities, TensorView,
+    ScheduleOp, TargetCapabilities, TensorView, merge_hb,
 };
 use crate::tile_graph::TileOpAttachment;
 
@@ -117,15 +117,6 @@ pub(crate) struct ResolvedPhysicalSmem {
 
 fn conflict(detail: impl Into<String>) -> ScheduleContractError {
     ScheduleContractError::SmemOverlayConflict { detail: detail.into() }
-}
-
-fn merge_clock(dst: &mut BTreeMap<RoleId, usize>, src: &BTreeMap<RoleId, usize>) {
-    for (&r, &t) in src {
-        let e = dst.entry(r).or_insert(0);
-        if t > *e {
-            *e = t;
-        }
-    }
 }
 
 /// Expands `schedule.ops` into a deterministic 2-lap trace for every loop with `trip_count_hint > 1`
@@ -564,7 +555,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 | ScheduleOp::TmemDealloc { .. } => {
                     let mut merged = BTreeMap::new();
                     for (&r, m) in &role_hb {
-                        merge_clock(&mut merged, m);
+                        merge_hb(&mut merged, m);
                         let e = merged.entry(r).or_insert(0);
                         if tick > *e {
                             *e = tick;
@@ -597,14 +588,14 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         }
                     }
                     let snap = role_hb.get(&role).cloned().unwrap_or_default();
-                    merge_clock(bar_hb.entry((*barrier, *slot)).or_default(), &snap);
+                    merge_hb(bar_hb.entry((*barrier, *slot)).or_default(), &snap);
                     if let Some(&rid) = ring_by_full_bar.get(barrier) {
-                        merge_clock(ring_full_hb.entry((rid, *slot)).or_default(), &snap);
+                        merge_hb(ring_full_hb.entry((rid, *slot)).or_default(), &snap);
                     }
                 }
                 ScheduleOp::BarrierWait { barrier, slot, .. } => {
                     if let Some(snap) = bar_hb.get(&(*barrier, *slot)).cloned() {
-                        merge_clock(role_hb.entry(role).or_default(), &snap);
+                        merge_hb(role_hb.entry(role).or_default(), &snap);
                     }
                 }
                 ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
@@ -624,7 +615,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         last_write.insert(SmemRegion::Ring(*ring), (role, tick));
                     } else {
                         if let Some(snap) = ring_full_hb.get(&(*ring, *slot)).cloned() {
-                            merge_clock(role_hb.entry(role).or_default(), &snap);
+                            merge_hb(role_hb.entry(role).or_default(), &snap);
                         }
                         if let Some(vids) = ring_slot_views.get(&(*ring, *slot)) {
                             for &v in vids {
@@ -636,7 +627,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 ScheduleOp::RingRelease { ring, slot, for_producer, .. } => {
                     if *for_producer {
                         let snap = role_hb.get(&role).cloned().unwrap_or_default();
-                        merge_clock(ring_full_hb.entry((*ring, *slot)).or_default(), &snap);
+                        merge_hb(ring_full_hb.entry((*ring, *slot)).or_default(), &snap);
                     } else {
                         ring_active_slots.insert((*ring, *slot), false);
                         last_read_done

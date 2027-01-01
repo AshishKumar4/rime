@@ -4570,7 +4570,7 @@ fn add_bhsd_aux_staged_views(
     BhsdAuxViews { bias_g, mask_g, sinks_g, q_seg_g, kv_seg_g, q_start_g, bias_s, mask_s, sinks_s, q_seg_s, kv_seg_s, q_start_s }
 }
 
-fn push_copy(ops: &mut Vec<ScheduleOp>, views: &TileViews, src: BufferId, dst: BufferId) {
+pub(crate) fn push_copy(ops: &mut Vec<ScheduleOp>, views: &TileViews, src: BufferId, dst: BufferId) {
     let bytes = views.0[src as usize].bytes();
     ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role: 0, multicast_mask: 0 });
 }

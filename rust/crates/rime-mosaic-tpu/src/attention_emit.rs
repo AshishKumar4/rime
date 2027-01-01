@@ -39,16 +39,18 @@ pub(crate) struct TpuSoftmaxBwdGradViews<'a> {
     pub dbias: Option<(&'a TensorView, &'a (String, String))>,
 }
 
-/// Emits a 1D `vector<len x i32>` containing global coordinates `origin + [0, 1, ..., len - 1]`
-/// along `(gmem_view_id, axis)`, returning `(coords_1d_i32, global_dim)`.
-fn emit_global_axis_coords_i32(
+/// Emits N-D (`1D` or `2D`) global tile coordinates `origin + iota(iota_dim)` as `vector<...xi32>`
+/// via hardware-native `tpu.iota` (2D) or inline constant (1D), returning `(coords_i32, global_dim)`.
+#[allow(clippy::too_many_arguments)]
+fn emit_global_axis_coords_nd_i32(
     out: &mut String,
     indent: &str,
     next_ssa: &mut dyn FnMut(&str) -> String,
     ctx: &TpuCoordCtx<'_>,
     vid: BufferId,
     axis: usize,
-    len: u64,
+    shape: &[u64],
+    iota_dim: usize,
 ) -> Result<(String, u64), TpuLowerError> {
     let origin_i32 = if let Some(&tm) = ctx.tile_map_by_id.get(&vid) {
         emit_tpu_axis_offset(out, indent, next_ssa, vid, tm, axis, ctx.grid_coords, ctx.loop_ivs)?
@@ -60,23 +62,35 @@ fn emit_global_axis_coords_i32(
         .global_shapes
         .get(&vid)
         .and_then(|s| s.get(axis).copied())
-        .unwrap_or(len);
-    let i32_vty = format!("vector<{len}xi32>");
-    let step_i32 = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[len], 0, "cstep32");
+        .unwrap_or(shape[iota_dim]);
+    let vty = format_mlir_vector(shape, ScalarDType::I32);
+    let iota = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, shape, iota_dim, "cgio");
     let coords = if origin_i32 == "%c0_i32" {
-        step_i32
+        iota
     } else {
-        let orig_v = next_ssa("corig");
-        let sum = next_ssa("cpos");
-        let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {i32_vty}");
-        let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {step_i32} : {i32_vty}");
+        let orig_v = next_ssa("cgorig");
+        let sum = next_ssa("cgpos");
+        let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {vty}");
+        let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {iota} : {vty}");
         sum
     };
     Ok((coords, gdim))
 }
 
-/// Emits 2D global tile coordinates `origin + iota(dim)` directly as `vector<m x n x i32>` via
-/// hardware-native `tpu.iota`, avoiding BOTH `vector.step` and 1D `i1` reshapes/broadcasts.
+/// Emits a 1D `vector<len x i32>` containing global coordinates `origin + [0, 1, ..., len - 1]`.
+fn emit_global_axis_coords_i32(
+    out: &mut String,
+    indent: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    ctx: &TpuCoordCtx<'_>,
+    vid: BufferId,
+    axis: usize,
+    len: u64,
+) -> Result<(String, u64), TpuLowerError> {
+    emit_global_axis_coords_nd_i32(out, indent, next_ssa, ctx, vid, axis, &[len], 0)
+}
+
+/// Emits 2D global tile coordinates `origin + iota(dim)` directly as `vector<m x n x i32>`.
 #[allow(clippy::too_many_arguments)]
 fn emit_global_axis_coords_2d_i32(
     out: &mut String,
@@ -88,29 +102,7 @@ fn emit_global_axis_coords_2d_i32(
     (m, n): (u64, u64),
     dim: usize,
 ) -> Result<(String, u64), TpuLowerError> {
-    let origin_i32 = if let Some(&tm) = ctx.tile_map_by_id.get(&vid) {
-        emit_tpu_axis_offset(out, indent, next_ssa, vid, tm, axis, ctx.grid_coords, ctx.loop_ivs)?
-    } else {
-        "%c0_i32".to_string()
-    };
-    let gdim = ctx
-        .tiled_report
-        .global_shapes
-        .get(&vid)
-        .and_then(|s| s.get(axis).copied())
-        .unwrap_or(if dim == 0 { m } else { n });
-    let i32_2d_vty = format!("vector<{m}x{n}xi32>");
-    let iota = crate::layout::emit_tpu_iota_i32(out, indent, next_ssa, &[m, n], dim, "c2io");
-    let coords = if origin_i32 == "%c0_i32" {
-        iota
-    } else {
-        let orig_v = next_ssa("c2orig");
-        let sum = next_ssa("c2pos");
-        let _ = writeln!(out, "{indent}{orig_v} = vector.broadcast {origin_i32} : i32 to {i32_2d_vty}");
-        let _ = writeln!(out, "{indent}{sum} = arith.addi {orig_v}, {iota} : {i32_2d_vty}");
-        sum
-    };
-    Ok((coords, gdim))
+    emit_global_axis_coords_nd_i32(out, indent, next_ssa, ctx, vid, axis, &[m, n], dim)
 }
 
 /// Emits 1D `vector<m x i1>` in-bounds mask `q_global < Sq` when `q_bounds_from` has a ragged tail.

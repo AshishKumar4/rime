@@ -762,7 +762,7 @@ struct RingSlotFill {
     src_written: std::collections::BTreeMap<BufferId, u64>,
 }
 
-fn merge_hb(
+pub(crate) fn merge_hb(
     dst: &mut std::collections::BTreeMap<RoleId, usize>,
     src: &std::collections::BTreeMap<RoleId, usize>,
 ) {
