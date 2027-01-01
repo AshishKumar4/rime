@@ -404,7 +404,7 @@ pub const fn derive_row_norm_bwd_plan(
         } else if plain_bwd {
             48
         } else {
-            64
+            80
         };
         plan.launch.min_cta_per_sm = norm_single_reg_min_cta(
             plan.launch.threads_per_block,
