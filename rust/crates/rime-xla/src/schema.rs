@@ -1113,7 +1113,7 @@ pub(crate) struct DecodeOperandFlags {
 
 /// Resolved operand offsets for `rime.attention_decode_direct` and `rime.attention_decode_split_kv`,
 /// derived from [`DECODE_ORDERED_SLOTS`] so schema slots and both planners cannot drift.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DecodeOperandLayout {
     pub spans_at: usize,
     pub spans_end: usize,
@@ -1128,27 +1128,19 @@ pub(crate) struct DecodeOperandLayout {
 
 impl DecodeOperandLayout {
     pub(crate) fn resolve(flags: DecodeOperandFlags) -> Self {
-        let mut idx = 0usize;
-        let mut spans_at = 0usize;
-        let mut spans_end = 0usize;
-        let mut kv_lens_at = 0usize;
-        let mut table_at = 0usize;
-        let mut bias_at = 0usize;
-        let mut bias_end = 0usize;
-        let mut gate_at = 0usize;
-        let mut prologue_at = 0usize;
+        let mut out = Self::default();
         for &(slot, direct_only) in DECODE_ORDERED_SLOTS {
             match slot {
-                DecodeOperandSlot::SpanStarts => spans_at = idx,
+                DecodeOperandSlot::SpanStarts => out.spans_at = out.count,
                 DecodeOperandSlot::KvLens => {
-                    spans_end = idx;
-                    kv_lens_at = idx;
+                    out.spans_end = out.count;
+                    out.kv_lens_at = out.count;
                 }
-                DecodeOperandSlot::PageTable => table_at = idx,
-                DecodeOperandSlot::Bias => bias_at = idx,
-                DecodeOperandSlot::Sinks => bias_end = idx,
-                DecodeOperandSlot::Gate => gate_at = idx,
-                DecodeOperandSlot::QueryNorm => prologue_at = idx,
+                DecodeOperandSlot::PageTable => out.table_at = out.count,
+                DecodeOperandSlot::Bias => out.bias_at = out.count,
+                DecodeOperandSlot::Sinks => out.bias_end = out.count,
+                DecodeOperandSlot::Gate => out.gate_at = out.count,
+                DecodeOperandSlot::QueryNorm => out.prologue_at = out.count,
                 _ => {}
             }
             if direct_only && !flags.is_direct {
@@ -1179,9 +1171,9 @@ impl DecodeOperandLayout {
                 DecodeOperandSlot::QueryNorm => flags.has_query_norm,
                 DecodeOperandSlot::QueryCos | DecodeOperandSlot::QuerySin => flags.has_query_rope,
             };
-            idx += usize::from(present);
+            out.count += usize::from(present);
         }
-        Self { spans_at, spans_end, kv_lens_at, table_at, bias_at, bias_end, gate_at, prologue_at, count: idx }
+        out
     }
 }
 

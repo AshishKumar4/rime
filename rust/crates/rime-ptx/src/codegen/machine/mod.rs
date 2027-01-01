@@ -5860,25 +5860,28 @@ impl<'a> Machine<'a> {
                 let warp = &mut self.ctas[c].warps[w];
                 let now = warp.now;
                 let uniform = warp.touches.lanes == 0 && warp.partial.is_empty();
+                let copy_cta_sync = |clock: &mut Clock, known: &Clock| {
+                    for comp in cta_start..cta_end {
+                        if comp != own_comp {
+                            let time = at(&known.sync, comp);
+                            if time > 0 {
+                                raise(&mut clock.async_generic, comp, time);
+                            }
+                        }
+                    }
+                    for comp in tmem_start..tmem_end {
+                        let time = at(&known.sync, comp);
+                        if time > 0 {
+                            raise(&mut clock.async_generic_tmem, comp, time);
+                        }
+                    }
+                };
                 if uniform {
                     let known = warp.observed(mask);
                     warp.close_time();
                     warp.observe(mask, |clock| {
                         raise(&mut clock.async_generic, own_comp, now);
-                        for comp in cta_start..cta_end {
-                            if comp != own_comp {
-                                let time = at(&known.sync, comp);
-                                if time > 0 {
-                                    raise(&mut clock.async_generic, comp, time);
-                                }
-                            }
-                        }
-                        for comp in tmem_start..tmem_end {
-                            let time = at(&known.sync, comp);
-                            if time > 0 {
-                                raise(&mut clock.async_generic_tmem, comp, time);
-                            }
-                        }
+                        copy_cta_sync(clock, &known);
                     });
                 } else {
                     let per_lane: Vec<(usize, [u32; LANES], Clock)> = lanes(mask)
@@ -5892,20 +5895,7 @@ impl<'a> Machine<'a> {
                     for (lane, own_lanes, known) in per_lane {
                         warp.observe(1u32 << lane, |clock| {
                             clock.hear_async_generic_lanes(own_comp, own_lanes);
-                            for comp in cta_start..cta_end {
-                                if comp != own_comp {
-                                    let time = at(&known.sync, comp);
-                                    if time > 0 {
-                                        raise(&mut clock.async_generic, comp, time);
-                                    }
-                                }
-                            }
-                            for comp in tmem_start..tmem_end {
-                                let time = at(&known.sync, comp);
-                                if time > 0 {
-                                    raise(&mut clock.async_generic_tmem, comp, time);
-                                }
-                            }
+                            copy_cta_sync(clock, &known);
                         });
                     }
                 }
