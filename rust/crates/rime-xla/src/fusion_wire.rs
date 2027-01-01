@@ -2559,11 +2559,6 @@ mod tests {
                 &facts,
             )
             .unwrap();
-            let side_bytes = (2048u64 * 4) + (4 * 256 * 2);
-            let bw = rime_facts::catalog::target_for_sm(TargetSm::Sm103a)
-                .unwrap()
-                .memory_bandwidth
-                .unwrap();
 
             let mut decoded_bare_threads = Vec::new();
             for with_cotangent in [false, true] {
@@ -2743,10 +2738,10 @@ mod tests {
                         "BF16 Row cotangent hook must quote strictly cheaper than full 4-way d_streams ({q_bare_s} vs {full_dstreams_s})"
                     );
                 }
-                let expected_net_saved = (plain_norm_s - stats_norm_s) - ((q_fused_s - q_bare_s) + (side_bytes as f64) / bw);
+                let expected_net_saved = (plain_norm_s - stats_norm_s) - (q_fused_s - q_bare_s);
                 assert!(
                     (norm_rep.estimated_saved_seconds - expected_net_saved).abs() < 1e-12,
-                    "with_cotangent={with_cotangent}: quoted net_saved_s {} != Stage-4 emitted quote {expected_net_saved}",
+                    "with_cotangent={with_cotangent}: quoted net_saved_s {} != Stage-4 reconciled quote {expected_net_saved}",
                     norm_rep.estimated_saved_seconds
                 );
             }
@@ -5713,8 +5708,9 @@ mod tests {
         let target = sm103_target();
         let dot = || DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
         let sh = |dt, r, c| vec![Shape::new(dt, [r, c])];
-        let verify = |label: &str, g: &Graph, want_rets: usize, want_zeroed: &[u32]| {
-            let plan = rewrite_graph_admitted(g, target, &RewriteOptions::default()).unwrap();
+        let opt_in = RewriteOptions { use_cost_gate: false, ..RewriteOptions::default() };
+        let verify = |label: &str, g: &Graph, opts: &RewriteOptions, want_rets: usize, want_zeroed: &[u32]| {
+            let plan = rewrite_graph_admitted(g, target, opts).unwrap();
             let rep = plan
                 .replacements
                 .iter()
@@ -5731,7 +5727,21 @@ mod tests {
             }
         };
 
-        // 1. `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with materialized intermediate.
+        // 0. Blackwell TS TMEM `Gemm1 -> Gemm2` (`128x64 -> 128x64 -> 128x64`) auto-fuses under
+        //    default `RewriteOptions::default()` (`use_cost_gate: true`).
+        {
+            let mut tmem = Graph::default();
+            let a = tmem.push_node(Op::Parameter(0), vec![], sh(FusionDtype::Bf16, 128, 64)).1[0];
+            let w1 = tmem.push_node(Op::Parameter(1), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
+            let w2 = tmem.push_node(Op::Parameter(2), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
+            let h = tmem.push_node(Op::Dot(dot()), vec![a, w1], sh(FusionDtype::Bf16, 128, 64)).1[0];
+            let out = tmem.push_node(Op::Dot(dot()), vec![h, w2], sh(FusionDtype::F32, 128, 64)).1[0];
+            tmem.outputs = vec![out];
+            verify("tmem_gemm_chain_default", &tmem, &RewriteOptions::default(), 1, &[]);
+        }
+
+        // 1. `Gemm1 -> Silu -> Gemm2` (`128x64 -> 128x64 -> 128x64`) with materialized intermediate
+        //    (SMEM opt-in under `use_cost_gate: false`; default cost-gate keeps standalone).
         let mut mlp = Graph::default();
         let a = mlp.push_node(Op::Parameter(0), vec![], sh(FusionDtype::Bf16, 128, 64)).1[0];
         let w1 = mlp.push_node(Op::Parameter(1), vec![], sh(FusionDtype::Bf16, 64, 64)).1[0];
@@ -5742,7 +5752,7 @@ mod tests {
         let hb = mlp.push_node(Op::Convert, vec![m], sh(FusionDtype::Bf16, 128, 64)).1[0];
         let out = mlp.push_node(Op::Dot(dot()), vec![hb, w2], sh(FusionDtype::F32, 128, 64)).1[0];
         mlp.outputs = vec![out, hb];
-        verify("gemm_silu_gemm", &mlp, 2, &[]);
+        verify("gemm_silu_gemm", &mlp, &opt_in, 2, &[]);
 
         // 2. Real production multi-head GQA causal + sliding_window + softcap `rime.attention -> Gemm(W_o)`
         //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), plus negative escaping-LSE guard.
@@ -5784,13 +5794,13 @@ mod tests {
             let ya = att.push_node(Op::Dot(dot()), vec![o_2d, wo], sh(FusionDtype::F32, 128, 64)).1[0];
             att.outputs = if export_lse { vec![ya, att_res[1]] } else { vec![ya] };
             if export_lse {
-                let plan = rewrite_graph_admitted(&att, target, &RewriteOptions::default()).unwrap();
+                let plan = rewrite_graph_admitted(&att, target, &opt_in).unwrap();
                 assert!(
                     !plan.replacements.iter().any(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED),
                     "escaping log2 LSE must not fuse into natural-log FlashSoftmaxFinalize: {plan:?}"
                 );
             } else {
-                verify(if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" }, &att, 1, &[0]);
+                verify(if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" }, &att, &opt_in, 1, &[0]);
             }
         }
 
@@ -5832,7 +5842,7 @@ mod tests {
             sh(FusionDtype::F32, 128, 64),
         ).1[0];
         rec.outputs = vec![ry, r_res[1], r_res[2]];
-        verify("production_recurrence_chunk_o_gemm", &rec, 3, &[0]);
+        verify("production_recurrence_chunk_o_gemm", &rec, &opt_in, 3, &[0]);
     }
 
     /// Stage 5 `rewrite_graph_admitted` threads real Stage 4 `PlanResult::plan_seconds()` from

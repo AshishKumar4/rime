@@ -291,12 +291,14 @@ struct ScheduledWorkSummary {
     tf32_flops: f64,
     device_bytes: f64,
     l2_bytes: f64,
+    shared_bytes: f64,
 }
 
-/// Derives exact executed hardware FLOPs and GMEM/L2 traffic directly by walking `prog.schedule.ops`
-/// and `prog.schedule.views` across the CTA grid and loop trip counts. Automatically accounts for
-/// arbitrary `ExternalInput` ordering, M/N-axis weight and producer replication, Attention K/V tile
-/// replays per Q tile, multi-head `DrainMode::ReduceAdd` RMW traffic, and exact `Product` LHS dtype.
+/// Derives exact executed hardware FLOPs, GMEM/L2 traffic, and SMEM traffic directly by walking
+/// `prog.schedule.ops` and `prog.schedule.views` across the CTA grid and loop trip counts.
+/// Automatically accounts for arbitrary `ExternalInput` ordering, M/N-axis weight and producer
+/// replication, Attention K/V tile replays per Q tile, multi-head `DrainMode::ReduceAdd` RMW
+/// traffic, SMEM `Elementwise`/`Reduce`/`ScanStep` traffic, and exact `Product` LHS dtype.
 fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSummary {
     let grid = prog.schedule.grid;
     let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
@@ -308,12 +310,20 @@ fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSumm
     let mut fp8_flops = 0.0f64;
     let mut tf32_flops = 0.0f64;
     let mut l2_bytes = 0.0f64;
+    let mut shared_bytes = 0.0f64;
 
-    let gmem_view_bytes = |vid: u32| -> Option<f64> {
+    let space_view_bytes = |vid: u32, space: MemorySpace| -> Option<f64> {
         views
             .get(&vid)
-            .filter(|v| v.space == MemorySpace::Gmem)
+            .filter(|v| v.space == space)
             .map(|v| v.bytes() as f64)
+    };
+    let mut charge_view = |vid: u32, mult: f64, scale: f64| {
+        if let Some(b) = space_view_bytes(vid, MemorySpace::Gmem) {
+            l2_bytes += scale * b * mult * programs;
+        } else if let Some(b) = space_view_bytes(vid, MemorySpace::Smem) {
+            shared_bytes += scale * b * mult * programs;
+        }
     };
 
     for (op_idx, op) in prog.schedule.ops.iter().enumerate() {
@@ -326,20 +336,29 @@ fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSumm
                 let _ = loop_stack.pop();
                 loop_mult = loop_stack.iter().fold(1.0f64, |acc, &t| acc * (t as f64));
             }
-            ScheduleOp::Product { lhs, m, n, k, .. } => {
+            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
                 let fl = 2.0 * f64::from(*m) * f64::from(*n) * f64::from(*k) * loop_mult * programs;
                 match views.get(lhs).map(|v| v.dtype) {
                     Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => fp8_flops += fl,
                     Some(ScalarDType::F32) => tf32_flops += fl,
                     _ => std_flops += fl,
                 }
+                for &v in [lhs, rhs, acc] {
+                    if let Some(b) = space_view_bytes(v, MemorySpace::Smem) {
+                        shared_bytes += b * loop_mult * programs;
+                    }
+                }
             }
             ScheduleOp::AsyncCopy { src, dst, bytes, .. } => {
                 let tile_b = *bytes as f64;
-                if views.get(src).is_some_and(|v| v.space == MemorySpace::Gmem) {
-                    l2_bytes += tile_b * loop_mult * programs;
+                if let Some(v) = views.get(src) {
+                    match v.space {
+                        MemorySpace::Gmem => l2_bytes += tile_b * loop_mult * programs,
+                        MemorySpace::Smem => shared_bytes += tile_b * loop_mult * programs,
+                        _ => {}
+                    }
                 }
-                if views.get(dst).is_some_and(|v| v.space == MemorySpace::Gmem) {
+                if let Some(v) = views.get(dst) {
                     let rmw = if matches!(
                         prog.op_attachments.get(&op_idx),
                         Some(TileOpAttachment::Drain(DrainMode::ReduceAdd))
@@ -348,31 +367,30 @@ fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSumm
                     } else {
                         1.0
                     };
-                    l2_bytes += rmw * tile_b * loop_mult * programs;
+                    match v.space {
+                        MemorySpace::Gmem => l2_bytes += rmw * tile_b * loop_mult * programs,
+                        MemorySpace::Smem => shared_bytes += rmw * tile_b * loop_mult * programs,
+                        _ => {}
+                    }
                 }
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
                 for &inp in inputs {
-                    if let Some(b) = gmem_view_bytes(inp) {
-                        l2_bytes += b * loop_mult * programs;
-                    }
+                    charge_view(inp, loop_mult, 1.0);
                 }
-                if let Some(b) = gmem_view_bytes(*output) {
-                    l2_bytes += b * loop_mult * programs;
-                }
+                charge_view(*output, loop_mult, 1.0);
             }
             ScheduleOp::Reduce { src, dst, .. } => {
-                if let Some(b) = gmem_view_bytes(*src) {
-                    l2_bytes += b * loop_mult * programs;
-                }
-                if let Some(b) = gmem_view_bytes(*dst) {
-                    l2_bytes += b * loop_mult * programs;
-                }
+                charge_view(*src, loop_mult, 1.0);
+                charge_view(*dst, loop_mult, 1.0);
             }
-            ScheduleOp::GenericStore { dst, space: MemorySpace::Gmem, .. } => {
-                if let Some(b) = gmem_view_bytes(*dst) {
-                    l2_bytes += b * loop_mult * programs;
-                }
+            ScheduleOp::ScanStep { state, input, output, .. } => {
+                charge_view(*state, loop_mult, 2.0);
+                charge_view(*input, loop_mult, 1.0);
+                charge_view(*output, loop_mult, 1.0);
+            }
+            ScheduleOp::GenericStore { dst, .. } => {
+                charge_view(*dst, loop_mult, 1.0);
             }
             _ => {}
         }
@@ -395,6 +413,7 @@ fn scheduled_work(dag: &TiledFusedDag, prog: &TiledProgram) -> ScheduledWorkSumm
         tf32_flops,
         device_bytes,
         l2_bytes: l2_bytes.max(device_bytes),
+        shared_bytes,
     }
 }
 
@@ -464,7 +483,7 @@ fn estimate_tiled_fused_seconds(
         tf32_flops: sw.tf32_flops,
         device_bytes: sw.device_bytes,
         l2_bytes: sw.l2_bytes,
-        shared_bytes: (programs as f64) * f64::from(smem_bytes),
+        shared_bytes: sw.shared_bytes.max((programs as f64) * f64::from(smem_bytes)),
         kernels: 1.0,
         ..rime_facts::work::Work::default()
     };

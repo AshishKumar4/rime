@@ -27,11 +27,29 @@ use crate::program::{Binary, Body, Compare, Composite, Function, Literal, Node, 
 /// Test entry point exercising [`partition_unified`] with representative device parallelism.
 #[cfg(test)]
 pub(crate) fn recognize(program: &mut Program, device: &DeviceTarget, deterministic: bool) -> Result<(), Error> {
+    recognize_with_options(program, device, RewriteOptions { deterministic, ..RewriteOptions::default() })
+}
+
+#[cfg(test)]
+fn recognize_with_options(
+    program: &mut Program,
+    device: &DeviceTarget,
+    options: RewriteOptions,
+) -> Result<(), Error> {
     let parallel = rime_xla::loops::LoopTarget::new(device, None)
         .map_err(|why| Error::unimplemented(why.to_string()))?
         .parallelism();
     let kernels = Kernels::default();
-    let _ = partition_unified(program, device, &kernels, parallel, &HashSet::new(), &[], &HashMap::new(), deterministic)?;
+    let _ = partition_unified_with_options(
+        program,
+        device,
+        &kernels,
+        parallel,
+        &HashSet::new(),
+        &[],
+        &HashMap::new(),
+        options,
+    )?;
     Ok(())
 }
 
@@ -118,7 +136,29 @@ pub(crate) fn partition_unified(
     fresh_stacks: &HashMap<Value, Value>,
     deterministic: bool,
 ) -> Result<HashMap<Value, usize>, Error> {
-    let options = RewriteOptions { deterministic, ..RewriteOptions::default() };
+    partition_unified_with_options(
+        program,
+        device,
+        kernels,
+        parallel,
+        viewable,
+        main_aliases,
+        fresh_stacks,
+        RewriteOptions { deterministic, ..RewriteOptions::default() },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn partition_unified_with_options(
+    program: &mut Program,
+    device: &DeviceTarget,
+    kernels: &Kernels,
+    parallel: Parallelism,
+    viewable: &HashSet<Value>,
+    main_aliases: &[(Value, Value)],
+    fresh_stacks: &HashMap<Value, Value>,
+    options: RewriteOptions,
+) -> Result<HashMap<Value, usize>, Error> {
     let hosted = crate::spaces::hosted(program)?;
     let facts = rime_xla::loops::facts(device).ok();
     let main_body = program.main().body;
@@ -1367,8 +1407,10 @@ mod tests {
             "func.return"(%q, %z) : (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>) -> ()
           }) : () -> ()
         }) : () -> ()"#;
+        let opt_in = rime_fusion::RewriteOptions { use_cost_gate: false, ..Default::default() };
         let mut att_prog = Program::read(att_mlir.as_bytes()).expect("read production attention+gemm mlir");
-        super::recognize(&mut att_prog, &B200, false).expect("stage6 recognize attention+gemm");
+        super::recognize_with_options(&mut att_prog, &B200, opt_in.clone())
+            .expect("stage6 recognize attention+gemm");
         assert!(
             att_prog.bodies[att_prog.main().body].nodes.iter().any(|n| matches!(
                 &n.op,
@@ -1376,7 +1418,7 @@ mod tests {
             )),
             "Stage 6 must recognize production rime.attention->Gemm into rime.tiled_fused"
         );
-        let att_compiled = compile(Program::read(att_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+        let att_compiled = compile(att_prog, &Options::default(), &target)
             .expect("compile stage6 production attention+gemm");
         let att_launch = att_compiled.steps.iter().find_map(|s| match &s.action {
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED => Some(&k.launches[0]),
@@ -1406,7 +1448,8 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let mut rec_prog = Program::read(rec_mlir.as_bytes()).expect("read production chunk_o+gemm mlir");
-        super::recognize(&mut rec_prog, &B200, false).expect("stage6 recognize chunk_o+gemm");
+        super::recognize_with_options(&mut rec_prog, &B200, opt_in.clone())
+            .expect("stage6 recognize chunk_o+gemm");
         assert!(
             rec_prog.bodies[rec_prog.main().body].nodes.iter().any(|n| matches!(
                 &n.op,
@@ -1414,7 +1457,7 @@ mod tests {
             )),
             "Stage 6 must recognize production rime.recurrence_chunk_o->Gemm into rime.tiled_fused"
         );
-        let rec_compiled = compile(Program::read(rec_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+        let rec_compiled = compile(rec_prog, &Options::default(), &target)
             .expect("compile stage6 production chunk_o+gemm");
         let rec_launch = rec_compiled.steps.iter().find_map(|s| match &s.action {
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED => Some(&k.launches[0]),
@@ -1441,7 +1484,10 @@ mod tests {
           }) : () -> ()
         }) : () -> ()"#;
         let round_orig = Program::read(round_mlir.as_bytes()).expect("read round witness mlir");
-        let round_compiled = compile(round_orig.clone(), &Options::default(), &target).expect("compile round witness");
+        let mut round_opt = round_orig.clone();
+        super::recognize_with_options(&mut round_opt, &B200, opt_in.clone())
+            .expect("recognize round witness");
+        let round_compiled = compile(round_opt, &Options::default(), &target).expect("compile round witness");
         assert!(
             round_compiled.steps.iter().any(|s| matches!(
                 &s.action,
@@ -1477,41 +1523,36 @@ mod tests {
         //    `T = 128, NC = 2` (`C = 64`), `V = 0, H[0] = 0, H[1] = I, Q = I, W_o = I`:
         //    tokens `0..64` must read `H[0] = 0` (`Y = 0`) and tokens `64..128` must read
         //    `H[1] = I` (`Y = 1`), matching standalone `rime.recurrence_chunk_o + Gemm` bit-for-bit.
-        let mk_chunk_o_mlir = |no_fusion_dot: bool| {
-            let dot_attr = if no_fusion_dot {
-                " {mhlo.frontend_attributes = {rime_no_fusion = \"1\"}}"
-            } else {
-                ""
-            };
-            format!(
-                r#""builtin.module"() ({{
-              "func.func"() <{{sym_name = "main", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>, tensor<64x64xbf16>) -> tensor<128x64xf32>}}> ({{
-              ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>, %wo: tensor<64x64xbf16>):
-                %o = "stablehlo.composite"(%q, %k, %v, %h) <{{
-                  composite_attributes = {{decay = "none", delta_rule = false}},
-                  decomposition = @rec_fb, name = "rime.recurrence_chunk_o", version = 1 : i32
-                }}> : (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>
-                %o2 = "stablehlo.reshape"(%o) : (tensor<1x128x1x64xbf16>) -> tensor<128x64xbf16>
-                %y = "stablehlo.dot_general"(%o2, %wo) <{{
-                  dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
-                  precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
-                }}>{dot_attr} : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
-                "func.return"(%y) : (tensor<128x64xf32>) -> ()
-              }}) : () -> ()
-              "func.func"() <{{sym_name = "rec_fb", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>, sym_visibility = "private"}}> ({{
-              ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>):
-                "func.return"(%v) : (tensor<1x128x1x64xbf16>) -> ()
-              }}) : () -> ()
-            }}) : () -> ()"#
-            )
-        };
-        let co_fused = compile(Program::read(mk_chunk_o_mlir(false).as_bytes()).unwrap(), &Options::default(), &target)
+        let co_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>, %wo: tensor<64x64xbf16>):
+            %o = "stablehlo.composite"(%q, %k, %v, %h) <{
+              composite_attributes = {decay = "none", delta_rule = false},
+              decomposition = @rec_fb, name = "rime.recurrence_chunk_o", version = 1 : i32
+            }> : (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>
+            %o2 = "stablehlo.reshape"(%o) : (tensor<1x128x1x64xbf16>) -> tensor<128x64xbf16>
+            %y = "stablehlo.dot_general"(%o2, %wo) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "rec_fb", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>, sym_visibility = "private"}> ({
+          ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>):
+            "func.return"(%v) : (tensor<1x128x1x64xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut co_opt_prog = Program::read(co_mlir.as_bytes()).unwrap();
+        super::recognize_with_options(&mut co_opt_prog, &B200, opt_in)
+            .expect("recognize opt-in ChunkO+Gemm");
+        let co_fused = compile(co_opt_prog, &Options::default(), &target)
             .expect("compile fused ChunkO+Gemm");
         assert!(co_fused.steps.iter().any(|s| matches!(
             &s.action,
             crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
         )));
-        let co_standalone = compile(Program::read(mk_chunk_o_mlir(true).as_bytes()).unwrap(), &Options::default(), &target)
+        // Default `use_cost_gate: true` keeps SMEM/mma.sync ChunkO+Gemm on faster standalone kernels.
+        let co_standalone = compile(Program::read(co_mlir.as_bytes()).unwrap(), &Options::default(), &target)
             .expect("compile standalone ChunkO + Gemm");
         assert!(!co_standalone.steps.iter().any(|s| matches!(
             &s.action,
@@ -1534,8 +1575,10 @@ mod tests {
         let co_want = run(&co_standalone, &co_in);
         assert_eq!(co_got, co_want, "fused ChunkO->Gemm must match standalone ChunkO + Gemm bit-for-bit");
         let y_f32: Vec<f32> = co_got[0][0]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
             .collect();
         assert!(y_f32[..64 * 64].iter().all(|&v| v == 0.0), "chunk 0 (tokens 0..64) must read H[0]=0");
         assert!(y_f32[64 * 64..].iter().all(|&v| v == 1.0), "chunk 1 (tokens 64..128) must read H[1]=I");
