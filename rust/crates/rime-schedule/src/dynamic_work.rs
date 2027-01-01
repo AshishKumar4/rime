@@ -2,17 +2,6 @@
 //! active tiles, which the host patches before a replay instead of setting nodes or building a graph per shape. Its
 //! layout is an ABI shared by `rime-ptx` kernels and `rime-runtime`.
 
-#![forbid(unsafe_code)]`).
-//!
-//! Single source of truth for the fixed-address 4 KiB (`#[repr(C, align(64))]`) mapped/pinned
-//! device state header shared by `rime-schedule`, `rime-ptx` (`TiledProgram` persistent kernels),
-//! `rime-runtime` (`Graph` `<1 us` in-place replay patching and `WHILE`/`IF`/`SWITCH` conditionals),
-//! and `rime-pjrt`.
-//!
-//! On replay with unchanged tensor addresses, the host updates ONLY this header (direct mapped
-//! write when idle or stream-ordered copy when a prior replay is in-flight) with zero
-//! `cuGraphExecNodeSetParams` calls and zero per-shape graph duplication.
-
 #![forbid(unsafe_code)]
 
 /// Wire/ABI version of [`DynamicWorkHeader`].
