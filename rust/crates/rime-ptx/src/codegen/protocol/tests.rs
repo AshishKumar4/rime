@@ -5453,3 +5453,132 @@ fn sm103a_chunk_tma_and_single_stage_protocol_audit_matrix() {
     dq_sync.req.has_state_out = true;
     assert!(emit_recurrence_chunk_bwd_dq_dh_ptx(dq_sync).unwrap().formal_abi.tma_expectations.is_empty());
 }
+
+#[test]
+fn restricted_async_generic_proxy_fence_enforces_direction_warp_sync_and_tmem_epochs() {
+    use crate::codegen::attention::{
+        AttentionCodegenSpec, AttentionDirection, AttentionMask, AttentionSurface, emit_attention_ptx,
+    };
+    use crate::codegen::inst::{PtxInst, PtxStmt};
+
+    // 1. Real emitted `Tcgen05PairedKeys64` backward (`Sm103a`, `D=256`, `cta_group::2`) must
+    //    certify with the directional restricted proxy fence + `.relaxed.cluster` arrive pair, and
+    //    reject every broken mutation (dropped release fence, dropped acquire fence, dropped
+    //    preceding `bar.warp.sync`, or dropped `tcgen05.fence::before_thread_sync`).
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).expect("sm_103a facts");
+    let spec = AttentionCodegenSpec {
+        symbol: "pk64_restricted_proxy".into(),
+        target_sm: TargetSm::Sm103a,
+        direction: AttentionDirection::BackwardDkvDq,
+        dtype: MmaDType::Bf16,
+        block_q: 64,
+        block_kv: 128,
+        head_dim: 256,
+        value_dim: 256,
+        stages: 2,
+        cluster_ctas: 2,
+        allow_nonportable_cluster: false,
+        uses_cta_group_2: true,
+        uses_pdl: false,
+        mask: AttentionMask::Causal,
+        softcap: false,
+        gqa_ratio: 1,
+        swizzle: SwizzleMode::B128,
+        surface: AttentionSurface { separate_dq: true, ..AttentionSurface::default() },
+        kv_splits: 1,
+        packed_heads: 1,
+    };
+    let generated = emit_attention_ptx(&spec).expect("pk64 bwd emits");
+    let base = &generated.module.kernels[0];
+    assert!(
+        audit_protocol(base, &generated.formal_abi, facts, generated.turns).is_ok(),
+        "pk64 control must pass audit_protocol"
+    );
+    let base_stmts = base.body.stmts().expect("structured pk64 body");
+    let rel_idx = base_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::AsyncGenericFence { acquire: false }, .. }))
+        .expect("pk64 must emit restricted generic->async release fence");
+    let acq_idx = base_stmts
+        .iter()
+        .position(|s| matches!(s, PtxStmt::Op { inst: PtxInst::AsyncGenericFence { acquire: true }, .. }))
+        .expect("pk64 must emit restricted generic->async acquire fence");
+    let ws_idx = base_stmts[..rel_idx]
+        .iter()
+        .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::BarWarpSync { .. }, .. }))
+        .expect("bar.warp.sync must precede lane-0 restricted release fence");
+    let tmem_f_idx = base_stmts[..ws_idx]
+        .iter()
+        .rposition(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Fence { after_sync: false }, .. }))
+        .expect("tcgen05.fence::before_thread_sync must precede p_full warp sync");
+
+    let run_mut = |drop_idx: usize, label: &str| {
+        let mut mutated = base.clone();
+        let mut stmts = base_stmts.to_vec();
+        stmts.remove(drop_idx);
+        let rings = mutated.body.rings().to_vec();
+        mutated.body = crate::codegen::inst::PtxBody::from(stmts).with_rings(&rings);
+        mutated.body.samples = base.body.samples.clone();
+        let err = audit_protocol(&mutated, &generated.formal_abi, facts, generated.turns)
+            .expect_err(&format!("dropping {label} must fail protocol audit"));
+        assert!(!err.is_empty());
+    };
+    run_mut(rel_idx, "restricted generic->async release fence");
+    run_mut(acq_idx, "restricted generic->async acquire fence");
+    run_mut(ws_idx, "bar.warp.sync before lane-0 restricted release fence");
+    run_mut(tmem_f_idx, "tcgen05.fence::before_thread_sync before restricted release");
+
+    // 2. Directional restricted generic->async fence pair must NEVER publish generic SMEM writes
+    //    to a generic `ld.shared` consumer across `.relaxed.cluster` arrival.
+    let cluster_abi = FormalKernelAbi { required_cluster: [2, 1, 1], ..row_of_floats(2) };
+    let generic_read_err = audit_of(
+        TargetSm::Sm100a,
+        &[("in", PtxType::U64), ("out", PtxType::U64)],
+        &cluster_abi,
+        "ld.param.u64 %rd0, [out];
+             mov.u32 %r0, %tid.x;
+             mov.u32 %r_cta, %ctaid.x;
+             mov.u32 %r_bar, 0;
+             cvt.u64.u32 %rd_bar, %r_bar;
+             mov.f32 %f0, 0f00000000;
+             setp.eq.u32 %p0, %r0, 0;
+             setp.lt.u32 %p_w0, %r0, 32;
+             setp.ge.u32 %p_w1, %r0, 32;
+             setp.lt.u32 %p_w1_hi, %r0, 64;
+             and.pred %p_w1, %p_w1, %p_w1_hi;
+             @!%p0 bra L_INIT;
+             mbarrier.init.shared::cta.b64 [%r_bar], 2;
+             fence.mbarrier_init.release.cluster;
+             L_INIT: barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             @!%p_w0 bra L_CONS;
+             mov.u32 %r_dst, 256;
+             mul.lo.u32 %r_off, %r0, 4;
+             add.u32 %r_dst, %r_dst, %r_off;
+             st.shared.f32 [%r_dst], %f0;
+             bar.warp.sync 0xffffffff;
+             @!%p0 bra L_END;
+             fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;
+             mapa.shared::cluster.u64 %rd_pbar, %rd_bar, 0;
+             mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_pbar];
+             bra L_END;
+             L_CONS: @!%p_w1 bra L_END;
+             setp.ne.u32 %p_c1, %r_cta, 0;
+             @%p_c1 bra L_END;
+             L_WAIT: mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 %p1, [%r_bar], 0;
+             @!%p1 bra L_WAIT;
+             fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;
+             mov.u32 %r_dst, 256;
+             ld.shared.f32 %f0, [%r_dst];
+             L_END: barrier.cluster.arrive.release.aligned;
+             barrier.cluster.wait.acquire.aligned;
+             mad.lo.u32 %r_idx, %r_cta, 128, %r0;
+             mul.wide.u32 %rd1, %r_idx, 4;
+             add.u64 %rd1, %rd0, %rd1;
+             st.global.f32 [%rd1], %f0;
+             ret;"
+            .into(),
+    )
+    .expect_err("generic ld.shared must not observe writes through restricted async::generic fence + relaxed arrive");
+    assert!(generic_read_err.contains("a write"), "{generic_read_err}");
+}

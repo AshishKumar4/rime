@@ -8086,6 +8086,7 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     ]);
     wait_bar(&mut body, "%r_bar", "%r_par", true, "MMA_QC");
     body.extend([
+        "fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into(),
         "tcgen05.fence::after_thread_sync;".into(),
         "mad.lo.u32 %r_p_addr, %r_turn, 16384, %r_smem32;".into(),
         format!("add.u32 %r_p_addr, %r_p_addr, {p_t_off};"),
@@ -8357,22 +8358,19 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
             ]);
         }
     }
-    // Issue `fence.proxy.async.shared::cta` + `p_full` arrive BEFORE releasing `stats_empty` so
-    // `stats_empty`'s `SYNCS.ARRIVE` is never drained behind `MEMBAR.ALL.CTA`/`MEMBAR.ALL.GPU`
-    // and both CTA 0 (`release.cta` directly on local `p_full`) and `stats_empty` share one warp sync.
+    // Publish local `P_t`/`dS_t` + fenced TMEM reads via PTX 8.6+ directional restricted proxy
+    // release + `.relaxed.cluster` arrival (`MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S; SYNCS.ARRIVE.RED`,
+    // zero `MEMBAR.ALL.GPU` draining in-flight TMA copies), then release `stats_empty`.
     body.extend([
-        "fence.proxy.async.shared::cta;".into(),
         "tcgen05.fence::before_thread_sync;".into(),
         "bar.warp.sync 0xffffffff;".into(),
         "@!%p_l0 bra L_PK64_COMP_NEXT;".into(),
+        "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;".into(),
         "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
         format!("add.u32 %r_bar, %r_bar, {p_full_off};"),
-        "@%p_leader mbarrier.arrive.release.cta.shared::cta.b64 _, [%r_bar];".into(),
-        "@%p_leader bra L_PK64_COMP_PF_DONE;".into(),
         "cvt.u64.u32 %rd_ptr, %r_bar;".into(),
         "mapa.shared::cluster.u64 %rd_ptr, %rd_ptr, 0;".into(),
-        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_ptr];".into(),
-        "L_PK64_COMP_PF_DONE:".into(),
+        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_ptr];".into(),
     ]);
     if !pk_sparse_bits {
         body.extend([

@@ -6061,12 +6061,15 @@ fn build_blackwell_tcgen05_attn_kernel(
         ]);
     };
     // Arrives on the leader's barrier at register `bar` (a CTA of its own is its own leader).
+    // On 2-CTA pairs, use the directional restricted proxy release + `.relaxed.cluster` arrive so
+    // `ptxas` avoids `MEMBAR.ALL.GPU` draining in-flight K/V TMA copies every KV tile.
     let arrive_on_leader = |body: &mut Vec<String>, bar: &str| {
         if pair {
             body.extend([
+                "fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster;".into(),
                 format!("cvt.u64.u32 %rd_peer_bar, {bar};"),
                 "mapa.shared::cluster.u64 %rd_peer_bar, %rd_peer_bar, 0;".into(),
-                "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_peer_bar];".into(),
+                "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [%rd_peer_bar];".into(),
             ]);
         } else {
             body.push(format!("mbarrier.arrive.release.cta.shared::cta.b64 _, [{bar}];"));
@@ -6555,6 +6558,9 @@ fn build_blackwell_tcgen05_attn_kernel(
             }
             body.push(format!("add.u32 %r_bar, %r_smem32, {q_ready_off};"));
             wait(&mut body, "%r_bar", "0", "MMA_QP", true);
+            if pair {
+                body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
+            }
         }
         body.extend([
             format!("mov.u32 %r_idesc_qk, {idesc_qk};"),
@@ -6748,6 +6754,9 @@ fn build_blackwell_tcgen05_attn_kernel(
             format!("add.u32 %r_bar, %r_bar, {};", p_full_off + 8 * g * lookahead),
         ]);
         wait(&mut body, "%r_bar", "%r_round", &format!("MMA_P{g}"), true);
+        if pair {
+            body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
+        }
         // What the softmax did with the slot comes before the products that follow, a first walk's scores too.
         body.push("tcgen05.fence::after_thread_sync;".into());
         if split_kv_ring && g == 0 {
@@ -7551,8 +7560,10 @@ fn build_blackwell_tcgen05_attn_kernel(
         let tile = surface::QueryTile::Atoms { pitch: local_q, swizzle: spec.swizzle };
         // Every softmax warp cooperates across its 32 lanes over the CTA's `local_q` rows.
         surface::emit_query_prologue(&mut body, spec, ("%r_pl_tile", tile), (local_q, Some("%r_pl_base"), "%r_warp", 4 * consumers), "SM");
+        if !pair {
+            body.push("fence.proxy.async.shared::cta;".into());
+        }
         body.extend([
-            "fence.proxy.async.shared::cta;".into(),
             "bar.warp.sync 0xffffffff;".into(),
             "@!%p_l0 bra L_SM_QP_ARRIVED;".into(),
             format!("add.u32 %r_bar, %r_smem32, {q_ready_off};"),

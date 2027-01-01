@@ -95,6 +95,12 @@ struct Clock {
     proxy: Vec<u32>,
     cluster_proxy: Vec<u32>,
     tmem: Vec<u32>,
+    /// Unacquired CTA-local generic writes published by `fence.proxy.async::generic.release.sync_restrict::shared::cta.cluster`
+    /// and carried through `.relaxed` mbarrier arrivals until a matching `.acquire.sync_restrict::shared::cluster.cluster` fence.
+    async_generic: Vec<u32>,
+    async_generic_lanes: Vec<(u32, [u32; LANES])>,
+    /// `tmem_comp` epochs fenced by `tcgen05.fence::before_thread_sync` and released by the restricted fence pair.
+    async_generic_tmem: Vec<u32>,
     /// What had happened before, observed or not: an operation that proves nothing of what came before it still came
     /// after that. It says when an arrival can happen, and orders no access.
     over: Vec<u32>,
@@ -137,9 +143,38 @@ impl Clock {
         join(&mut self.sync, &from.sync);
         join(&mut self.proxy, &from.proxy);
         join(&mut self.cluster_proxy, &from.cluster_proxy);
+        join(&mut self.async_generic, &from.async_generic);
+        join(&mut self.async_generic_tmem, &from.async_generic_tmem);
+        for &(comp, times) in &from.async_generic_lanes {
+            self.hear_async_generic_lanes(comp, times);
+        }
         join(&mut self.over, &from.over);
         self.lanes.retain(|word| word.says_more_than(&self.over, &self.proxy, &self.cluster_proxy));
         from.lanes.iter().for_each(|word| self.hear(word));
+    }
+
+    /// Joins per-lane unacquired `async_generic` times for `comp`, promoting the warp minimum into `async_generic`.
+    fn hear_async_generic_lanes(&mut self, comp: u32, times: [u32; LANES]) {
+        let mut both = self
+            .async_generic_lanes
+            .iter()
+            .position(|(c, _)| *c == comp)
+            .map_or(times, |i| {
+                let mut prev = self.async_generic_lanes.swap_remove(i).1;
+                for l in 0..LANES {
+                    prev[l] = prev[l].max(times[l]);
+                }
+                prev
+            });
+        let whole = both.iter().copied().min().unwrap_or(0);
+        raise(&mut self.async_generic, comp, whole);
+        let floor = at(&self.async_generic, comp);
+        if both.iter().any(|&t| t > floor) {
+            for t in &mut both {
+                *t = (*t).max(floor);
+            }
+            self.async_generic_lanes.push((comp, both));
+        }
     }
 
     /// Takes over what `word` says, as well as what it says already.
@@ -4025,6 +4060,9 @@ impl<'a> Machine<'a> {
             proxy: known.proxy,
             cluster_proxy: known.cluster_proxy,
             tmem: Vec::new(),
+            async_generic: known.async_generic,
+            async_generic_lanes: known.async_generic_lanes,
+            async_generic_tmem: known.async_generic_tmem,
             over,
             lanes: known.lanes,
         };
@@ -4057,6 +4095,9 @@ impl<'a> Machine<'a> {
             proxy: Vec::new(),
             cluster_proxy: Vec::new(),
             tmem: Vec::new(),
+            async_generic: known.async_generic,
+            async_generic_lanes: known.async_generic_lanes,
+            async_generic_tmem: known.async_generic_tmem,
             over,
             lanes: Vec::new(),
         };
@@ -5801,6 +5842,58 @@ impl<'a> Machine<'a> {
                             raise(&mut clock.cluster_proxy, comp, time);
                         }
                     }
+                });
+                Ok(Next::Advance)
+            }
+            PtxInst::AsyncGenericFence { acquire: false } => {
+                // Directional generic->async release restricted to CTA-local `shared::cta` writes
+                // and already-fenced CTA-local TMEM epochs (`tcgen05.fence::before_thread_sync`),
+                // kept unacquired until a matching `.acquire.sync_restrict::shared::cluster.cluster`.
+                let warps = (self.ctas.len() * self.n_warps()) as u32;
+                let cta_start = (c * self.n_warps()) as u32;
+                let cta_end = cta_start + self.n_warps() as u32;
+                let own_comp = self.warp_comp(c, w);
+                let (tmem_start, tmem_end) = (warps + cta_start, warps + cta_end);
+                let warp = &mut self.ctas[c].warps[w];
+                let own_lanes: [u32; LANES] = std::array::from_fn(|l| warp.touches.until(l, mask, warp.now));
+                let known = warp.observed(mask);
+                warp.close_time();
+                warp.observe(mask, |clock| {
+                    clock.hear_async_generic_lanes(own_comp, own_lanes);
+                    for comp in cta_start..cta_end {
+                        if comp != own_comp {
+                            let time = at(&known.sync, comp);
+                            if time > 0 {
+                                raise(&mut clock.async_generic, comp, time);
+                            }
+                        }
+                    }
+                    for comp in tmem_start..tmem_end {
+                        let time = at(&known.sync, comp);
+                        if time > 0 {
+                            raise(&mut clock.async_generic_tmem, comp, time);
+                        }
+                    }
+                });
+                Ok(Next::Advance)
+            }
+            PtxInst::AsyncGenericFence { acquire: true } => {
+                // Directional generic->async acquire: promotes unacquired CTA-local generic writes
+                // into `proxy` (visible to async/tensor reads of each CTA's own SMEM, never generic
+                // loads and never cross-CTA `st.shared::cluster`) and promotes fenced TMEM epochs
+                // into `sync` (still requiring `tcgen05.fence::after_thread_sync` to reach `tmem`).
+                let warp = &mut self.ctas[c].warps[w];
+                warp.observe(mask, |clock| {
+                    join(&mut clock.proxy, &clock.async_generic);
+                    for (comp, times) in std::mem::take(&mut clock.async_generic_lanes) {
+                        clock.hear(&Word {
+                            comp,
+                            waited: [0; LANES],
+                            fenced: times,
+                            cluster_fenced: [0; LANES],
+                        });
+                    }
+                    join(&mut clock.sync, &clock.async_generic_tmem);
                 });
                 Ok(Next::Advance)
             }
