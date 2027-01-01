@@ -5,9 +5,9 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="2c430a6f8"
-HEAD_SHA="ca0bec1dd2562e5f50d67354880369efd2abbca1"
+HEAD_SHA="1d8eba9f032473e706e6f080569c7c08cebf362d"
 CORES="${NVGPU_LEAN_WORKERS:-16}"
-WORKERS_PER_JOB=4
+WORKERS_PER_JOB=2
 MAX_JOBS=$(( CORES / WORKERS_PER_JOB ))
 if [ "$MAX_JOBS" -lt 1 ]; then MAX_JOBS=1; fi
 echo "=== rime-scratch #8 probe: parent=$PARENT_SHA head=$HEAD_SHA cores=$CORES max_jobs=$MAX_JOBS workers=$WORKERS_PER_JOB ==="

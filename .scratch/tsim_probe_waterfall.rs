@@ -435,14 +435,7 @@ fn affected_waterfall_tsim_probe() {
                     .iter()
                     .map(|s| (step.workspace(BufferDType::U8, &[fixed_scratch_bytes(s)]).unwrap(), 0u64))
                     .collect();
-                step.launch_with_scratch(
-                    &kern,
-                    &args,
-                    &rets,
-                    &scratch,
-                    &[Scalar::U32(b as u32), Scalar::U32(t as u32), Scalar::U32(c as u32)],
-                )
-                .unwrap();
+                step.launch_with_scratch(&kern, &args, &rets, &scratch, &[]).unwrap();
                 let mut graph = gpu.compile(&mut stream, step).unwrap();
                 stream.replay(&mut graph).unwrap();
                 stream.synchronize().unwrap();
