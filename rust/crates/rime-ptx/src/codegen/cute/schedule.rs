@@ -12095,7 +12095,7 @@ mod tests {
             cl4_bad.schedule.cluster = [4, 1, 1];
             cl4_bad.tile_maps[0].global_shape = vec![512, 64];
             cl4_bad.tile_maps[1].global_shape = vec![64, 512];
-            cl4_bad.tile_maps[2].global_shape = vec![512, 512];
+            cl4_bad.tile_maps[2].global_shape = vec![512, 256];
             cl4_bad.op_attachments.insert(6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 0b11 });
             assert!(
                 matches!(
