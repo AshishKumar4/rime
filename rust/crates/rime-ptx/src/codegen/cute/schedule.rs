@@ -101,7 +101,7 @@ impl LoweredSchedule {
     /// Wraps an already-generated single-kernel artifact (from `rows` or `loops`) into a
     /// [`LoweredSchedule`] without per-product schedule ops.
     pub(crate) fn from_generated(
-        generated: crate::codegen::GeneratedKernel,
+        generated: crate::codegen::ir::GeneratedKernel,
         report: VerifiedReport,
     ) -> Self {
         let kernel = generated.module.kernels[0].clone();
