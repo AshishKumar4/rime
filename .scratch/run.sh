@@ -5,7 +5,7 @@ mkdir -p "$out"
 export OUT=$out NVGPU_LEAN_WORKERS=$(nproc)
 status=0
 export RUN_DIR=$PWD/.scratch
-sha=c02230e6a97f4f051ab5a88d3a6745904ef2510a
+sha=2727ef8fd19cb7ccf74c1217835cfb197dc0468d
 git fetch -q --depth=1 origin "$sha"
 git worktree add --detach "$RUNNER_TEMP/candidate" "$sha"
 cd "$RUNNER_TEMP/candidate"
@@ -46,6 +46,8 @@ part+=code(1331,1353)+'let form="delta_dropped"; let surface='+code(1443,1452).r
 part+='let sm=TargetSm::Sm89;let pdl=false;\n'+code(6487,6512)+code(6561,6570)+code(6591,6595)
 part+='let _=emit_recurrence_chunk_bwd_dq_dh_ptx(taped(RecurrenceKernelKind::ChunkBwdDqDh,DecayKind::PerHead)).unwrap();\n'
 part+='let sm=TargetSm::Sm90a;let own=true;let documents=true;\n'+code(6225,6235)
+part+=code(3610,3632)+'let sm=TargetSm::Sm80;let base_req=default_req(false);'+code(4323,4332)
+part+='let sm=TargetSm::Sm100a;let base_req=default_req(true);'+code(5392,5392)+code(5401,5432)+'}'
 Path('rust/crates/rime-ptx/tests/profile.rs').write_text(case[:case.index('fn resolve_ptxas()')]+'#[test] fn record() {\n'+part+'}\n')
 PY
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --test profile > "$out/build.log" 2>&1 || { tail -60 "$out/build.log"; exit 1; }
