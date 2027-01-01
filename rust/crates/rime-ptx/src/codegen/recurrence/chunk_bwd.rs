@@ -4909,9 +4909,14 @@ fn scale_inter_step_decay(
     super::lanes::emit_lane_sum(body, "%f_dtotal", "%f_tmp", 32);
     let (p_lo, p_hi, s_lo, s_hi) = (STAGE_F32[0], STAGE_F32[1], STAGE_F32[2], STAGE_F32[3]);
     if spec.step_exponents {
-        super::lanes::emit_warp_prefix_suffix_64_f32(
-            body, "%r_g_addr", p_lo, p_hi, s_lo, s_hi, "%f_gend", "%f_qv",
-        );
+        super::lanes::emit_warp_load_steps_64_f32(body, ("%r_g_addr", 0), false, p_lo, p_hi);
+        body.push(format!("mov.f32 {s_lo}, {p_lo};"));
+        body.push(format!("mov.f32 {s_hi}, {p_hi};"));
+        super::lanes::emit_warp_scan_64_f32(body, super::lanes::ScanDir::ForwardIncl, p_lo, p_hi, "%f_qv");
+        body.push(format!("mov.b32 %b_shfl_in, {p_hi};"));
+        body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff;".into());
+        body.push("mov.b32 %f_gend, %b_shfl_out;".into());
+        super::lanes::emit_warp_scan_64_f32(body, super::lanes::ScanDir::ReverseExcl, s_lo, s_hi, "%f_qv");
     } else {
         emit_query_exponent(body, ChunkReadout::After, &(rows - 1).to_string(), None, &["%f_gend"], "%r_gptr");
     }
