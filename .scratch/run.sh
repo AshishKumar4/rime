@@ -37,6 +37,10 @@ export NCCL_PATH=$site/nvidia/nccl
 sh tools/rust_toolchain.sh rustup component add clippy > /dev/null 2>&1
 step clippy env CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml \
   --all-targets --release --locked --keep-going
+for crate in rime-runtime rime-pjrt-cuda; do
+  step "clippy-$crate" env CARGO_BUILD_WARNINGS=deny sh tools/rust_toolchain.sh cargo clippy \
+    --manifest-path "rust/crates/$crate/Cargo.toml" --all-targets --locked --keep-going
+done
 step duplicates python3 tools/duplicates.py --base=a30d57c0d
 step test-schedule-fusion cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-schedule -p rime-fusion --lib
 step test-ptx cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --lib -- cute:: loops:: abi::

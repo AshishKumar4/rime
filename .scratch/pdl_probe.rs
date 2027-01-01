@@ -47,9 +47,11 @@ fn run(
         if let Ok(dir) = std::env::var("PDL_PROBE_PTX") {
             std::fs::write(format!("{dir}/{case}.{variant}.{sm}.ptx"), &ptx).unwrap();
         }
+        // The ABI names its PTX by digest: the parent's `loops` PTX is the head's without its `griddepcontrol` lines.
+        let mut abi = kernel.formal_abi.clone();
+        abi.ptx_blake3 = rime_ptx::codegen::abi::compute_ptx_blake3(&ptx);
         // SAFETY: rime-ptx emitted the PTX and its ABI together; the parent's only lacks `griddepcontrol` lines.
-        let loaded = unsafe { Kernel::load_ptx(gpu, &ptx, &kernel.symbol, &kernel.formal_abi, kernel.module.target_sm) }
-            .unwrap();
+        let loaded = unsafe { Kernel::load_ptx(gpu, &ptx, &kernel.symbol, &abi, kernel.module.target_sm) }.unwrap();
         for launch in 0..2 {
             eprintln!("=== CASE {case} {variant} launch {launch} ===");
             stream.run(loaded.launch(args, rets, scalars).unwrap()).unwrap();
@@ -196,7 +198,7 @@ fn dynamic_work_patch_cost() {
     step.repeat_dynamic_count(limit, None, |body| body.zero(zeroed)).unwrap();
     let mut graph = gpu.compile(&mut stream, step).unwrap();
     assert!(!graph.waits_for_host());
-    let rounds = 2000u64;
+    let rounds = 500u64;
     let mut timed = |patch: bool, stream: &mut Stream| {
         let mut calls = Vec::with_capacity(rounds as usize);
         for round in 0..rounds {
