@@ -2444,6 +2444,7 @@ mod tests {
 
         let mut hb_sum = crate::hook_ir::Builder::new(1);
         let l0 = hb_sum.lane(0).unwrap();
+        hb_sum.output(l0, crate::hook_ir::Dtype::Bf16).unwrap();
         hb_sum.output_summed(l0, 1).unwrap();
         let sum_canon = hb_sum.finish().unwrap().canonical();
         let bad_moe_sum = RaggedGroupedGemmConfig {
