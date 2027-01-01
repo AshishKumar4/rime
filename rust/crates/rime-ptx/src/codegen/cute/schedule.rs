@@ -1818,6 +1818,10 @@ pub fn lower_tiled_schedule_with(
         arg_starts.push(64);
     }
 
+    // A CTA the dynamic-work gate sends away writes none of its tiles, so no result is written whole: each starts at
+    // zeros, but one that is an operand's buffer, which keeps that operand's bytes where the gate left them (and so
+    // must be it).
+    let gated = dynamic_work.is_some();
     let mut allowed_aliases = Vec::with_capacity(ret_alias_pairs.len());
     for (in_id, ret_idx) in ret_alias_pairs {
         let Some(&arg_idx) = arg_id_to_slot.get(&in_id) else {
@@ -1828,8 +1832,14 @@ pub fn lower_tiled_schedule_with(
         allowed_aliases.push(AliasRule {
             arg_index: arg_idx,
             ret_index: ret_idx,
-            required: false,
+            required: gated,
         });
+    }
+    if gated {
+        let rets = u8::try_from(ret_specs.len())
+            .map_err(|_| ScheduleLowerError::UnsupportedFeature("output count exceeds 255".into()))?;
+        zeroed_ret_indices =
+            (0..rets).filter(|ret| !allowed_aliases.iter().any(|rule| rule.ret_index == *ret)).collect();
     }
 
     // Pack each producer fill's sorted view set (`BTreeSet<BufferId>`) at 16B alignment and size
@@ -12666,28 +12676,48 @@ mod tests {
             // at the end: a programmatic edge's producer and consumer both.
             let roles = crate::codegen::abi::ptx_entry_pdl_roles(&lowered.ptx_text, &lowered.kernel.name);
             assert!(roles.producer && roles.consumer, "{roles:?}");
-            // The header is the trailing argument: 4 KiB of bytes, 64-byte aligned.
+            // The header is the trailing argument: 4 KiB of bytes, 64-byte aligned. The CTAs the gate sends away
+            // write none of the result, so it starts at zeros.
             assert_eq!(lowered.abi.arg_specs.len(), 2);
             assert_eq!(lowered.abi.starts.args[1], 64);
-            let mut header = DynamicWorkHeader::new();
-            header.num_tiles_x = active;
-            let out = crate::codegen::machine::launch::try_run_ptx_stmts(
-                lowered.kernel.body.stmts().expect("parse dynamic work kernel"),
-                None,
-                [4, 1, 1],
-                [cluster_x, 1, 1],
-                32,
-                lowered.smem_bytes,
-                &buffer_params(["p_arg_0", "p_ret_0", "p_dyn_hdr"]),
-                vec![to_f32_bytes(&x), vec![0u8; 128 * 4], header.to_le_bytes().to_vec()],
-            )
-            .expect("run dynamic work kernel");
-            let got = read_f32s(&out.buffers[1]);
-            for (i, &v) in got.iter().enumerate() {
-                let want = if i < copied { x[i] } else { 0.0 };
-                assert_eq!(v, want, "cluster_x={cluster_x} active={active} element {i}");
+            assert_eq!(lowered.abi.zeroed_ret_indices, vec![0]);
+            // A replay of all four tiles, then one of `active` on the same result: as the runtime does before every
+            // launch (`Step::launch`), the results the ABI has start at zeros are zeroed, so the second leaves
+            // none of the first's tiles behind.
+            let mut result = vec![0xa5u8; 128 * 4];
+            for (tiles, copied) in [(4, 128), (active, copied)] {
+                for &ret in &lowered.abi.zeroed_ret_indices {
+                    assert_eq!(ret, 0);
+                    result.fill(0);
+                }
+                let mut header = DynamicWorkHeader::new();
+                header.num_tiles_x = tiles;
+                let out = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    lowered.kernel.body.stmts().expect("parse dynamic work kernel"),
+                    None,
+                    [4, 1, 1],
+                    [cluster_x, 1, 1],
+                    32,
+                    lowered.smem_bytes,
+                    &buffer_params(["p_arg_0", "p_ret_0", "p_dyn_hdr"]),
+                    vec![to_f32_bytes(&x), result, header.to_le_bytes().to_vec()],
+                )
+                .expect("run dynamic work kernel");
+                result = out.buffers[1].clone();
+                for (i, &v) in read_f32s(&result).iter().enumerate() {
+                    let want = if i < copied { x[i] } else { 0.0 };
+                    assert_eq!(v, want, "cluster_x={cluster_x} tiles={tiles} element {i}");
+                }
             }
         }
+        // In place, the result keeps its operand's bytes where the gate leaves them, so it must be the operand's
+        // buffer, and nothing zeroes it.
+        let mut in_place = program(1);
+        in_place.schedule.views[1].aliased_input = Some(0);
+        let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: false };
+        let lowered = lower_tiled_schedule_with(&in_place, TargetSm::Sm100a, launch).expect("in-place dynamic work");
+        assert_eq!(lowered.abi.allowed_aliases, vec![AliasRule { arg_index: 0, ret_index: 0, required: true }]);
+        assert!(lowered.abi.zeroed_ret_indices.is_empty());
         // An offset outside the header, or not a word's, lowers nothing; nor does a launch of dependents on a
         // target that has none.
         let invalid = DynamicWorkBinding { tile_limit_offset: 4095 };
