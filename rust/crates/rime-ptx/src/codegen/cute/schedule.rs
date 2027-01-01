@@ -809,7 +809,7 @@ fn emit_role_guard_enter(body: &mut Vec<String>, ctx: RoleCtx, guarded: bool, sk
 fn begin_packed_tmem_col_loop(
     body: &mut Vec<String>,
     span: RoleSpan,
-    slice: &product::TmemSlice,
+    slice: &TmemSlice,
     n_cols: u32,
     l_cp: &str,
     l_cpe: &str,
