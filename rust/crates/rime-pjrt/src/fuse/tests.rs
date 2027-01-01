@@ -5207,17 +5207,16 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
     }
 
     // 2c. Near-`u32::MAX` positive TGMM axes (`[3, u32::MAX]^T × [3, 2]` and `[2, 2]^T × [2, u32::MAX]`)
-    // compile cleanly across Ampere, Hopper, and Blackwell, and semantically evaluating both the
-    // emitted tile-grid setup and the last-tile vector-load bounds check (`gc = u32::MAX - 1`,
-    // aligned for 4-byte `ld.global.u32` on row 2) proves neither `%r_tm`/`%r_tn`/`%r_total_tiles`
-    // nor the vector tail bound wraps in `u32`.
+    // compile cleanly across Ampere, Hopper, and Blackwell, and launching the real emitted kernel
+    // through the typed `numbers::run` machine with the actual ABI `u32::MAX` scalar parameters
+    // proves tile-grid setup does not wrap to 0 (CTA 0 enters tile 0 and addresses operand/output
+    // memory instead of exiting immediately with zero accesses).
     for (spec, k_dim, m_dim, n_dim) in [
         ("sm_80:1", 3u64, u64::from(u32::MAX), 2u64),
         ("h100:1", 3u64, u64::from(u32::MAX), 2u64),
         ("b300:1", 3u64, u64::from(u32::MAX), 2u64),
         ("h100:1", 2u64, 2u64, u64::from(u32::MAX)),
     ] {
-        use rime_ptx::codegen::inst::{Imm, Operand, PtxInst, ScalarOp};
         let mut maker = Maker::new(207331);
         let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
         let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
@@ -5228,143 +5227,124 @@ fn k_major_unbatched_dots_use_single_group_tgmm_or_keep_b_kn() {
         target.memory = None;
         let compiled = compile(prog, &Options::default(), &target).expect("compile u32::MAX-width TGMM");
         assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "{spec}: expected TGMM");
-        let code = compiled
+        let (step, kernel) = compiled
             .steps
             .iter()
             .find_map(|s| match &s.action {
-                Action::Launch(k) => Some(&k.launches[0].code),
+                Action::Launch(k) => Some((s, k.as_ref())),
                 _ => None,
             })
-            .expect("tgmm code");
-        let (_, _, stmts) = entry(code);
-        let val = |op: &Operand, regs: &HashMap<String, u32>| -> Option<u32> {
-            match op {
-                Operand::Reg(r) => regs.get(r.as_str()).copied(),
-                Operand::Imm(Imm::Dec(v)) => u32::try_from(*v).ok(),
-                Operand::Imm(Imm::Hex(v)) => u32::try_from(*v).ok(),
-                _ => None,
-            }
-        };
-        let mut regs: HashMap<String, u32> = HashMap::from([
-            ("%r_N".to_owned(), m_dim as u32),
-            ("%r_K".to_owned(), n_dim as u32),
-            ("%r_G".to_owned(), 1u32),
-        ]);
-        for stmt in &stmts {
-            if let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt
-                && let [a, b] = srcs.as_slice()
-                && let (Some(x), Some(y)) = (val(a, &regs), val(b, &regs))
-            {
-                let out = match op {
-                    ScalarOp::AddU32 => x.wrapping_add(y),
-                    ScalarOp::SubU32 => x.wrapping_sub(y),
-                    ScalarOp::DivU32 => x / y,
-                    ScalarOp::MulLoU32 => x.wrapping_mul(y),
-                    _ => continue,
-                };
-                regs.insert(dst.as_str().to_owned(), out);
-                if dst.as_str() == "%r_total_tiles" {
-                    break;
+            .expect("tgmm step");
+        let launch = &kernel.launches[0];
+        let code = &launch.code;
+        let abi = &code.abi;
+        let scalars = launch.free_scalar_bindings().expect("tgmm free scalars");
+        let certified = abi
+            .eval_launch(code.target, &launch.args, &launch.rets, &scalars, None)
+            .expect("eval_launch on u32::MAX TGMM");
+        let (params, shared, body) = entry(code);
+        assert_eq!(params.len(), abi.param_roles.len());
+        let (_, scratches) = step.writes.split_at(step.writes.len() - kernel.scratch.len());
+        let mut buffers: Vec<Vec<u8>> = Vec::new();
+        let mut arguments: Vec<(&str, Argument)> = Vec::with_capacity(params.len());
+        for (param, binding) in params.iter().zip(certified.bindings()) {
+            let arg = match *binding {
+                KernelParamBinding::DeviceArg(nth) => {
+                    let tensor = step.reads[launch.operands[nth as usize] as usize];
+                    let bytes = compiled.tensors[tensor]
+                        .content(0, 1)
+                        .expect("constant arg content")
+                        .unwrap_or_default();
+                    let buf = buffers.len();
+                    buffers.push(bytes);
+                    Argument::Buffer { buffer: buf, first: 0 }
                 }
-            }
-        }
-        assert!(regs.get("%r_tm").copied().unwrap_or(0) > 0, "{spec} ({m_dim}x{n_dim}): %r_tm wrapped");
-        assert!(regs.get("%r_tn").copied().unwrap_or(0) > 0, "{spec} ({m_dim}x{n_dim}): %r_tn wrapped");
-        assert!(
-            regs.get("%r_total_tiles").copied().unwrap_or(0) > 0,
-            "{spec} ({m_dim}x{n_dim}): %r_total_tiles wrapped"
-        );
-        // On SM80 transposed-stage TGMM, semantically execute the exact vector-guard block
-        // directly preceding `ld.global.u32 %r_val` (before `L_LDSC_*` scalar fallback) with a
-        // 4-byte-aligned address (`ptr & 3 == 0`, as on row 2 of `[3, u32::MAX]`):
-        // `gc = u32::MAX - 1` must reject the 2-BF16 vector load while `gc = u32::MAX - 3` accepts.
-        if spec == "sm_80:1" {
-            use rime_ptx::codegen::inst::Space as PtxSpace;
-            use rime_ptx::codegen::ir::PtxType;
-            let vec_load = stmts
-                .iter()
-                .position(|s| {
-                    matches!(
-                        s,
-                        PtxStmt::Op {
-                            guard: None,
-                            inst: PtxInst::Load { space: PtxSpace::Global, ty: PtxType::U32, dst, .. }
-                        } if dst.first().map(|r| r.as_str()) == Some("%r_val")
-                    )
-                })
-                .expect("SM80 TGMM must emit vectorized ld.global.u32 %r_val");
-            let branch_idx = vec_load.checked_sub(1).expect("branch before vector load");
-            let guard_pred = match &stmts[branch_idx] {
-                PtxStmt::Op { guard: Some(g), inst: PtxInst::Bra { .. } } if g.negated => g.pred.as_str(),
-                other => panic!("expected negated guard branch before ld.global.u32, got {other:?}"),
-            };
-            let block_start = stmts[..branch_idx]
-                .iter()
-                .rposition(|s| matches!(s, PtxStmt::Label(_)) || matches!(s, PtxStmt::Op { inst: PtxInst::Bra { .. }, .. }))
-                .map_or(0, |i| i + 1);
-            let guard_block = &stmts[block_start..branch_idx];
-            let eval_vec_guard = |gc: u32, limit: u32| -> Option<bool> {
-                let mut r: HashMap<String, u32> = HashMap::from([
-                    ("%r_gc".to_owned(), gc),
-                    ("%r_N".to_owned(), limit),
-                    ("%rd_ep_ptr".to_owned(), 0x1000u32),
-                ]);
-                let mut p: HashMap<String, bool> = HashMap::new();
-                for stmt in guard_block {
-                    let PtxStmt::Op { guard: None, inst: PtxInst::Scalar { op, dst, srcs } } = stmt else {
-                        continue;
-                    };
-                    match (op, srcs.as_slice()) {
-                        (ScalarOp::AddU32, [a, b]) => {
-                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
-                                r.insert(dst.as_str().to_owned(), x.wrapping_add(y));
-                            }
+                KernelParamBinding::DeviceRet(_) => {
+                    let buf = buffers.len();
+                    buffers.push(Vec::new());
+                    Argument::Buffer { buffer: buf, first: 0 }
+                }
+                KernelParamBinding::TmaInput { spec: tspec, .. } => {
+                    let rank = tspec.rank as usize;
+                    let elem_bytes = tspec.data_type.element_bytes().expect("tma elem bytes") as u32;
+                    let mut global_dims = [1u32; 4];
+                    let mut box_dims = [1u32; 4];
+                    let mut strides_bytes = [0u64; 3];
+                    let mut stride = u64::from(elem_bytes);
+                    for d in 0..rank {
+                        box_dims[d] = tspec.box_dim[d].max(1);
+                        global_dims[d] = (tspec.global_dim[d].min(u64::from(box_dims[d])) as u32).max(1);
+                        if d > 0 {
+                            strides_bytes[d - 1] = stride;
                         }
-                        (ScalarOp::SubU32, [a, b]) => {
-                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
-                                r.insert(dst.as_str().to_owned(), x.wrapping_sub(y));
-                            }
-                        }
-                        (ScalarOp::AndB32, [a, b]) => {
-                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
-                                r.insert(dst.as_str().to_owned(), x & y);
-                            }
-                        }
-                        (ScalarOp::CvtU32U64, [a]) => {
-                            if let Some(x) = val(a, &r) {
-                                r.insert(dst.as_str().to_owned(), x);
-                            }
-                        }
-                        (ScalarOp::SetpLtU32, [a, b]) => {
-                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
-                                p.insert(dst.as_str().to_owned(), x < y);
-                            }
-                        }
-                        (ScalarOp::SetpLeU32, [a, b]) => {
-                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
-                                p.insert(dst.as_str().to_owned(), x <= y);
-                            }
-                        }
-                        (ScalarOp::SetpEqU32, [a, b]) => {
-                            if let (Some(x), Some(y)) = (val(a, &r), val(b, &r)) {
-                                p.insert(dst.as_str().to_owned(), x == y);
-                            }
-                        }
-                        (ScalarOp::AndPred, [Operand::Reg(a), Operand::Reg(b)]) => {
-                            if let (Some(&x), Some(&y)) = (p.get(a.as_str()), p.get(b.as_str())) {
-                                p.insert(dst.as_str().to_owned(), x && y);
-                            }
-                        }
-                        _ => {}
+                        stride = stride.saturating_mul(u64::from(global_dims[d])).next_multiple_of(16);
                     }
+                    let swizzle = match tspec.swizzle {
+                        TmaSwizzle::None => Swizzle::None,
+                        TmaSwizzle::B32 => Swizzle::B32,
+                        TmaSwizzle::B64 => Swizzle::B64,
+                        TmaSwizzle::B128 => Swizzle::B128,
+                        other => panic!("unexpected TMA swizzle {other:?}"),
+                    };
+                    let buf = buffers.len();
+                    buffers.push(vec![0u8; stride as usize]);
+                    Argument::Map(TensorMap {
+                        buffer: buf,
+                        rank: tspec.rank as u8,
+                        global_dims,
+                        box_dims,
+                        strides_bytes,
+                        element_bytes: elem_bytes,
+                        data_type: tspec.data_type,
+                        writable: false,
+                        swizzle,
+                    })
                 }
-                p.get(guard_pred).copied()
+                KernelParamBinding::TmaOutput { .. } => panic!("unexpected TMA output in TGMM"),
+                KernelParamBinding::ScalarU32(bits) | KernelParamBinding::ScalarF32Bits(bits) => {
+                    Argument::Word(u64::from(bits))
+                }
+                KernelParamBinding::ScalarU64(bits) | KernelParamBinding::ScalarF64Bits(bits) => Argument::Word(bits),
+                KernelParamBinding::Scratch(nth) => {
+                    let (scratch_idx, first) = launch.scratch[nth as usize];
+                    let tensor = scratches[scratch_idx as usize];
+                    let buf = buffers.len();
+                    buffers.push(vec![0u8; compiled.tensors[tensor].shape.bytes()]);
+                    Argument::Buffer { buffer: buf, first: first as usize }
+                }
             };
-            assert_eq!(eval_vec_guard(u32::MAX - 1, u32::MAX), Some(false), "gc=u32::MAX-1 must reject 2-BF16 vector load");
-            assert_eq!(eval_vec_guard(u32::MAX - 3, u32::MAX), Some(true), "gc=u32::MAX-3 must accept 2-BF16 vector load");
-            assert_eq!(eval_vec_guard(10, 11), Some(false), "gc=10, N=11 must reject 2-BF16 vector load");
-            assert_eq!(eval_vec_guard(10, 12), Some(true), "gc=10, N=12 must accept 2-BF16 vector load");
+            arguments.push((*param, arg));
         }
+        let shape = numbers::Shape {
+            grid: abi.required_cluster,
+            block: abi.required_block,
+            cluster: abi.required_cluster,
+            shared_bytes: abi.smem_bytes,
+            turns: 1,
+        };
+        let Err(err) = numbers::run(&body, shared, shape, &arguments, buffers) else {
+            panic!("{spec} ({m_dim}x{n_dim}): TGMM exited early with zero accesses (tile-grid wrapped to 0)");
+        };
+        assert!(
+            err.contains("touches bytes "),
+            "{spec} ({m_dim}x{n_dim}): expected tile-0 global access on zero-sized dummy buffer, got: {err}"
+        );
+    }
+
+    // 2d. SM80 transposed-stage TGMM odd/4B-aligned tail widths (`[4, 11]^T × [4, 2]` and
+    // `[3, 13]^T × [3, 2]`) execute bit-exact against `Op::Dot` through the real typed machine
+    // with zero out-of-bounds vector tail loads.
+    let sm80_dev = Target::cuda_offline("sm_80:1", &[]).expect("sm80 offline").device.expect("sm80 device");
+    for (seed, k_dim, m_dim, n_dim) in [(207332, 4u64, 11u64, 2u64), (207333, 3u64, 13u64, 2u64)] {
+        let mut maker = Maker::new(seed);
+        let a = maker.param(Element::Bf16, &[k_dim, m_dim]);
+        let b = maker.param(Element::Bf16, &[k_dim, n_dim]);
+        let dot = Dot { batch: Vec::new(), contract: vec![(0, 0)], accumulator: Some(Element::F32), tf32: false };
+        let y = maker.op(0, Op::Dot(dot), &[a, b], (Element::F32, &[m_dim, n_dim]));
+        let prog = maker.returns(&[y]);
+        let (compiled, found, want) = both_as(&prog, &mut maker.random, sm80_dev, false);
+        assert_eq!(launch_names(&compiled), vec![COMPOSITE_GROUPED_TGMM], "seed {seed}: expected TGMM");
+        assert_eq!(found, want, "seed {seed}: SM80 odd-tail TGMM diverged from Op::Dot");
     }
 
     // 3. Tiny L2-resident `[16, 16] × [16, 16]` on H100 must keep folding into `loops`, not launch TGMM.

@@ -932,6 +932,15 @@ fn apply_boundary_layouts(
     (norm_inputs, norm_outputs)
 }
 
+#[cfg(test)]
+pub(crate) fn finish(
+    local: Local,
+    (target, deterministic): (&Target, bool),
+    fingerprint: String,
+) -> Result<Compiled, Error> {
+    finish_with_layouts(local, (target, deterministic), (&[], &[]), fingerprint)
+}
+
 fn finish_with_layouts(
     mut local: Local,
     (target, deterministic): (&Target, bool),
