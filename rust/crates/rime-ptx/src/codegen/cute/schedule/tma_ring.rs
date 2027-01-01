@@ -84,8 +84,9 @@ pub(super) struct RingBinding {
     /// - when `dyn_cycle` is `None`: `ring_base + slot * bps + phys_off`.
     /// - when `dyn_cycle` is `Some(_)`: `ring_base + phys_off` (dynamic stage offset added at runtime).
     pub(super) static_off: u32,
-    /// `(loop_depth, stages, bytes_per_stage)` when driven by `TileOpAttachment::RingCycle`.
-    pub(super) dyn_cycle: Option<(u8, u32, u32)>,
+    /// `(loop_depth, stages, bytes_per_stage, outer_k_tiles)` when driven by
+    /// `TileOpAttachment::RingCycle` (`outer_k_tiles > 0` inside a `PersistentTileLoop`).
+    pub(super) dyn_cycle: Option<(u8, u32, u32, u64)>,
 }
 
 impl RingBinding {
@@ -109,6 +110,8 @@ pub(super) struct TmaSchedulePlan {
     pub(super) tmem_tma_multi_atom: bool,
     /// Maximum `atom_elems` loaded per `tcgen05.ld` chunk across `Tmem -> Gmem` TMA stores.
     pub(super) tmem_tma_max_chunk_cols: u32,
+    /// Non-zero `k_tiles` when a `TileOpAttachment::PersistentTileLoop` encloses a `RingCycle`.
+    pub(super) persistent_k_tiles: u64,
 }
 
 /// Checks with zero allocations and no grid-size cap whether any cluster in `sched.grid` contains
@@ -220,6 +223,9 @@ impl TmaSchedulePlan {
         let mut non_tma_gmem_views: BTreeSet<BufferId> = BTreeSet::new();
 
         for (&op_idx, att) in &prog.op_attachments {
+            if let TileOpAttachment::PersistentTileLoop { k_tiles, .. } = att {
+                plan.persistent_k_tiles = *k_tiles;
+            }
             if matches!(
                 att,
                 TileOpAttachment::RingCycle { .. }
@@ -689,11 +695,18 @@ impl TmaSchedulePlan {
             ));
             regs.push(PtxRegDecl::named(PtxType::U32, &["%r_tmac0_cur"]));
         }
+        if self.persistent_k_tiles > 0 {
+            regs.push(PtxRegDecl::named(
+                PtxType::U32,
+                &["%r_pwid", "%r_ppeer", "%r_psteps", "%r_bpar_tm"],
+            ));
+        }
     }
 }
 
-/// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)` from enclosing loop `%rd_lp{depth}`:
-/// - `idx = %rd_lp{depth} + offset`
+/// Computes rolling ring `(slot, parity)` into `(%r_rslot, %r_rpar)` from enclosing loop `%rd_lp{depth}`
+/// (plus `outer_k_tiles * %rd_lp0` when enclosed in a `PersistentTileLoop`):
+/// - `idx = outer_k_tiles * %rd_lp0 + %rd_lp{depth} + offset`
 /// - `%r_rslot = idx % stages` (bitmask when power of two)
 /// - `%r_rpar  = ((idx / stages) ^ phase_xor) & 1` (shift when power of two)
 pub(super) fn emit_ring_cursor(
@@ -703,10 +716,15 @@ pub(super) fn emit_ring_cursor(
     stages: u32,
     phase_xor: u32,
     sub_lap: u32,
+    outer_k_tiles: u64,
 ) {
-    // Use dedicated `%r_rcur` scratch so callers passing `%r_tmp` (e.g. `c_last` in `ChunkDecay`)
-    // into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
+    // Use dedicated `%r_rcur` / `%r_rpar` scratch so callers passing `%r_tmp` (e.g. `c_last` in
+    // `ChunkDecay`) into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
     body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{loop_depth};"));
+    if outer_k_tiles > 0 {
+        body.push("cvt.u32.u64 %r_rpar, %rd_lp0;".into());
+        body.push(format!("mad.lo.u32 %r_rcur, %r_rpar, {outer_k_tiles}, %r_rcur;"));
+    }
     if offset != 0 {
         body.push(format!("add.u32 %r_rcur, %r_rcur, {offset};"));
     }
@@ -736,8 +754,8 @@ pub(super) fn emit_ring_stage_offset(
     binding: RingBinding,
     dst_reg: &str,
 ) {
-    if let Some((depth, stages, bps)) = binding.dyn_cycle {
-        emit_ring_cursor(body, depth, binding.slot, stages, 0, 0);
+    if let Some((depth, stages, bps, outer_k)) = binding.dyn_cycle {
+        emit_ring_cursor(body, depth, binding.slot, stages, 0, 0, outer_k);
         body.push(format!("mul.lo.u32 {dst_reg}, %r_rslot, {bps};"));
     } else {
         body.push(format!("mov.u32 {dst_reg}, 0;"));
@@ -916,6 +934,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     static_slot: u32,
     stages: u32,
     dyn_depth: Option<u8>,
+    outer_k_tiles: u64,
     tx_bytes: u64,
     scope: Scope,
     paired: bool,
@@ -924,7 +943,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     let done = format!("L_TMA_TX_DONE_{op_idx}");
     emit_role_guard_enter(body, role_ctx, guarded, &skip);
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0);
+        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles);
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -966,13 +985,14 @@ pub(super) fn emit_tma_ring_load(
     static_slot: u32,
     stages: u32,
     dyn_depth: Option<u8>,
+    outer_k_tiles: u64,
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     multicast_mask: u16,
     cta_group: u8,
 ) -> Result<(), ScheduleLowerError> {
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0);
+        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles);
         body.push(format!("mad.lo.u32 %r_tma_dst, %r_rslot, {bps}, {};", ring_base + view_base_in_stage));
         body.push("add.u32 %r_tma_dst, %r_tma_dst, %r_smem;".into());
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));

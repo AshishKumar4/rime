@@ -290,6 +290,7 @@ pub(super) struct Products {
     pub(super) pre_zero_loops: BTreeMap<usize, Vec<usize>>,
     pub(super) matrix_aligns: BTreeMap<BufferId, u32>,
     pub(super) fused_loops: Vec<FusedKLoop>,
+    pub(super) reg_drain_copies: BTreeMap<usize, (usize, BufferId)>,
     pub(super) elided_smem_views: BTreeSet<BufferId>,
     pub(super) skipped_ops: BTreeSet<usize>,
 }
@@ -305,6 +306,9 @@ pub(super) struct Product {
     pub(super) a_tmem_src: Option<u32>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
+    /// True when `acc` lives in `MemorySpace::Reg` (explicit register accumulator drained by a
+    /// subsequent `AsyncCopy(reg -> gmem)` after loop exit / order barriers).
+    pub(super) reg_dst: bool,
     /// Enclosing loop depth when hardware TMEM/WGMMA holds the running accumulator natively.
     pub(super) native_accum_depth: Option<usize>,
     /// Enclosing loop depth when accumulation must read-modify-write `acc` on `lp{depth} > 0`.
@@ -848,6 +852,23 @@ impl Products {
                 } else {
                     (None, None, false)
                 };
+            let ScheduleOp::Product { acc: prod_acc, role: prod_role, .. } = schedule.ops[c.idx] else {
+                unreachable!()
+            };
+            let reg_dst = views[&prod_acc].space == MemorySpace::Reg;
+            if reg_dst && !wgmma_in_place_accum {
+                continue;
+            }
+            if reg_dst {
+                for (copy_idx, op) in schedule.ops.iter().enumerate() {
+                    if let ScheduleOp::AsyncCopy { src, dst, ring: None, role: c_role, .. } = *op
+                        && src == prod_acc
+                        && c_role == prod_role
+                    {
+                        result.reg_drain_copies.insert(copy_idx, (c.idx, dst));
+                    }
+                }
+            }
             result.by_op.insert(
                 c.idx,
                 Product {
@@ -861,6 +882,7 @@ impl Products {
                     a_tmem_src: c.a_tmem_src,
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
+                    reg_dst,
                     native_accum_depth,
                     store_accum_depth,
                     wgmma_in_place_accum,
@@ -2137,7 +2159,7 @@ impl Product {
                     }
                 }
             }
-            if !in_fused_loop {
+            if !in_fused_loop && !self.reg_dst {
                 if let Some((d, trips)) = final_iter_drain {
                     body.push(format!("setp.ne.u64 %p_done, %rd_lp{d}, {};", trips - 1));
                     body.push(format!("@%p_done bra L_PDR_SKIP_{op_idx};"));
@@ -2397,6 +2419,7 @@ impl Product {
             return Ok(());
         }
 
+        let skip_wg_drain = in_fused_loop || self.reg_dst;
         for column in (0..self.n).step_by(self.atom.n as usize) {
             let tag = format!("{op_idx}_{column}");
             let b_col = column / b_col_div;
@@ -2405,7 +2428,7 @@ impl Product {
             let bank = format!("%f_wg{n}_");
             emit_role_local_tid(body, ctx.span, "%r_i");
             body.push("shr.u32 %r_wg, %r_i, 7;".into());
-            if !in_fused_loop {
+            if !skip_wg_drain {
                 emit_wgmma_lane_coords(body);
             }
             let groups = ctx.span.threads / self.atom.threads();
@@ -2436,12 +2459,12 @@ impl Product {
                     );
                 });
                 emit_wgmma_commit(body);
-                if !(self.defer_wait && in_fused_loop) && !self.defer_wait {
+                if !(self.defer_wait && skip_wg_drain) && !self.defer_wait {
                     emit_wgmma_wait(body, 0);
                     emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
                         .map_err(ScheduleLowerError::Emit)?;
                 }
-                if !in_fused_loop {
+                if !skip_wg_drain {
                     if self.defer_wait {
                         emit_wgmma_wait(body, 0);
                         emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)

@@ -1689,6 +1689,9 @@ pub struct BlackwellWideGemmConfig {
     pub use_tma_store: bool,
     pub b_kn: bool,
     pub grid_remap: GridRemap,
+    /// Optional resident cluster-unit count for persistent multi-wave execution
+    /// (`TileOpAttachment::PersistentTileLoop`, e.g. `Some(74)` 2-CTA pairs on 148-SM B300).
+    pub persistent_workers: Option<u32>,
 }
 
 /// Builds a verified Blackwell explicit-TMEM multi-stage ring [`TiledProgram`] (`cta_group ∈ {1, 2}`,
@@ -1725,7 +1728,14 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let gx_raw = ceil_u32(cfg.m, local_m, 0, "BlackwellWideGemm M")?;
     // Round grid.x up to cluster_x multiple so every cluster is full.
     let gx = gx_raw.div_ceil(cfg.cluster_x) * cfg.cluster_x;
+    let gx_units = gx / cfg.cluster_x;
     let gy = ceil_u32(cfg.n, tn64, 1, "BlackwellWideGemm N")?;
+    let total_units = u64::from(gx_units).saturating_mul(u64::from(gy));
+    let pers_workers = cfg
+        .persistent_workers
+        .filter(|&w| w > 0 && u64::from(w) < total_units);
+    let k_depth = u32::from(pers_workers.is_some());
+    let k_depth_u8 = k_depth as u8;
     let k_tiles = cfg.k.div_ceil(tk64);
     let a_bytes = cfg.dtype.byte_size_of(local_m * tk64);
     let b_bytes = cfg.dtype.byte_size_of(local_n * tk64);
@@ -1753,14 +1763,14 @@ pub fn build_tiled_blackwell_dense_gemm_program(
             vec![cfg.k, cfg.n],
             vec![tk64, local_n],
             ["k", "n"],
-            vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 }],
+            vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(k_depth), step: tk64 }],
         )
     } else {
         (
             vec![cfg.n, cfg.k],
             vec![local_n, tk64],
             ["n", "k"],
-            vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 }],
+            vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 }],
         )
     };
     b_maps.extend(b_n_maps);
@@ -1781,7 +1791,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
             global_shape: vec![cfg.m, cfg.k],
             mappings: vec![
                 TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: local_m },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
             ],
         },
         ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
@@ -1821,15 +1831,35 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     ];
     let mut op_attachments = BTreeMap::new();
     let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
-        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
+        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: k_depth_u8 });
         ops.push(op);
     };
+    if let Some(workers) = pers_workers {
+        let waves = total_units.div_ceil(u64::from(workers));
+        let group_x = match cfg.grid_remap {
+            GridRemap::SwizzleGroup { group_x } | GridRemap::CausalBandPartition { group_x, .. } => {
+                group_x.max(1)
+            }
+            GridRemap::Identity => 1,
+        };
+        op_attachments.insert(
+            ops.len(),
+            TileOpAttachment::PersistentTileLoop {
+                tiles_m: gx_units,
+                tiles_n: gy,
+                group_x,
+                unit_ctas: cfg.cluster_x,
+                k_tiles,
+            },
+        );
+        ops.push(ScheduleOp::LoopStart { trip_count_hint: waves, role: 0 });
+    }
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: full_scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
     ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
-    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(k_depth_u8), drain: DrainMode::Store });
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
 
@@ -1862,20 +1892,28 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
     if cfg.use_tma_store {
         op_attachments.insert(drain_idx, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store });
-    } else if cfg.tile_n <= 128 {
+    } else if cfg.tile_n <= 128 && pers_workers.is_none() {
         op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+    }
+    if pers_workers.is_some() {
+        ops.push(ScheduleOp::LoopEnd { role: 0 });
     }
     if cfg.cta_group == 2 {
         ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 1 });
     }
     ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: 1 });
 
+    let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
+        ([workers * cfg.cluster_x, 1, 1], GridRemap::Identity)
+    } else {
+        ([gx, gy, 1], cfg.grid_remap)
+    };
     let schedule = KernelSchedule {
         name: cfg.name,
         family: KernelFamily::Gemm,
         variant: LaunchVariant::Main,
         precision: PrecisionMode::FastDefault,
-        grid: [gx, gy, 1],
+        grid: launch_grid,
         block: [256, 1, 1],
         cluster: [cfg.cluster_x, 1, 1],
         cta_group: cfg.cta_group,
@@ -1888,7 +1926,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     };
     let prog = TiledProgram {
         schedule,
-        grid_remap: cfg.grid_remap,
+        grid_remap: launch_remap,
         tile_maps,
         op_attachments,
         shared_backing: BTreeMap::new(),
@@ -2004,8 +2042,8 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     //  5, 6: Ring 1 SMEM A_1, B_1 (elided outside ring)
     //  7: GMEM A_wg1 [64, tile_k] at Grid(X)*128 + Const(64) (shares backing 0)
     //  8: GMEM C_wg1 [64, tile_n] at Grid(X)*128 + Const(64) (shares backing 2)
-    //  9, 10, 11: WG0 fused K-loop SMEM accum state/partial/scan (elided to 0 B by `detect_fused_k_loops`)
-    // 12, 13, 14: WG1 fused K-loop SMEM accum state/partial/scan (elided to 0 B by `detect_fused_k_loops`)
+    //  9: WG0 register accumulator [64, tile_n] (`MemorySpace::Reg` -> 0 B SMEM, drained after MMA order)
+    // 10: WG1 register accumulator [64, tile_n] (`MemorySpace::Reg` -> 0 B SMEM, drained after EPI order)
     // Zero SMEM accumulator staging: WGMMA accumulates in-place in `%f_wg*` across the entire
     // K-loop, signals MMA-order barrier 2 BEFORE draining, and overlaps WG0's GMEM epilogue drain
     // with WG1's WGMMA K-loop!
@@ -2019,12 +2057,8 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         b_smem1,
         TensorView::row_major(7, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(8, cfg.out_dtype, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
-        TensorView::row_major(9, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
-        TensorView::row_major(10, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
-        TensorView::row_major(11, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
-        TensorView::row_major(12, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
-        TensorView::row_major(13, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
-        TensorView::row_major(14, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
+        TensorView::row_major(9, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Reg, false),
+        TensorView::row_major(10, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Reg, false),
     ];
     let tile_maps = vec![
         ViewTileMap {
@@ -2118,9 +2152,8 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
         ops.push(op);
     };
-    // Turn 0 (WG0, rows [0..64)) fused zero-SMEM WGMMA K-loop on Ring 0: arrives on MMA-order
-    // barrier 2 IMMEDIATELY after K-loop completion so WG1 starts WGMMA while WG0 drains to GMEM!
-    ops.push(ScheduleOp::GenericStore { dst: 9, space: MemorySpace::Smem, role: 1 });
+    // Turn 0 (WG0, rows [0..64)) zero-SMEM register-accumulated WGMMA K-loop on Ring 0: arrives
+    // on MMA-order barrier 2 IMMEDIATELY after K-loop completion so WG1 starts WGMMA while WG0 drains!
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
@@ -2136,12 +2169,11 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         TileOpAttachment::ProductAccum {
             transpose_lhs: false,
             transpose_rhs: !cfg.b_kn,
-            accumulate_after_first: false,
+            accumulate_after_first: true,
             defer_wait: true,
         },
     );
-    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 10, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 1 });
-    ops.push(ScheduleOp::ScanStep { state: 9, input: 10, output: 11, role: 1 });
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 9, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope, slot: 0, tx_bytes: 0, masked_drain: false });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope, slot: 0, phase: 0 });
@@ -2149,9 +2181,8 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     ops.push(ScheduleOp::AsyncCopy { src: 9, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    // Turn 1 (WG1, rows [64..128)) waits MMA order barrier 2, executes fused WGMMA K-loop on Ring 1
-    // overlapped with WG0's GMEM drain, then waits EPI barrier 3 and drains directly to C_wg1.
-    ops.push(ScheduleOp::GenericStore { dst: 12, space: MemorySpace::Smem, role: 2 });
+    // Turn 1 (WG1, rows [64..128)) waits MMA order barrier 2, executes register-accumulated WGMMA
+    // K-loop on Ring 1 overlapped with WG0's GMEM drain, then waits EPI barrier 3 and drains to C_wg1.
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 });
@@ -2168,18 +2199,17 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         TileOpAttachment::ProductAccum {
             transpose_lhs: false,
             transpose_rhs: !cfg.b_kn,
-            accumulate_after_first: false,
+            accumulate_after_first: true,
             defer_wait: true,
         },
     );
-    ops.push(ScheduleOp::Product { lhs: 5, rhs: 6, acc: 13, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 2 });
-    ops.push(ScheduleOp::ScanStep { state: 12, input: 13, output: 14, role: 2 });
+    ops.push(ScheduleOp::Product { lhs: 5, rhs: 6, acc: 10, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 5, role: 2, scope, slot: 0, tx_bytes: 0, masked_drain: false });
     push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 5, role: 0, scope, slot: 0, phase: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 2 });
     ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
-    ops.push(ScheduleOp::AsyncCopy { src: 12, dst: 8, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
+    ops.push(ScheduleOp::AsyncCopy { src: 10, dst: 8, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
 
     let schedule = KernelSchedule {
         name: cfg.name,
@@ -2382,6 +2412,7 @@ mod tests {
                 use_tma_store,
                 b_kn: true,
                 grid_remap: GridRemap::SwizzleGroup { group_x: 4 },
+                persistent_workers: Some(74),
             })
             .expect("build_tiled_blackwell_dense_gemm_program");
             verify_all(&bw, TargetSm::Sm103a);

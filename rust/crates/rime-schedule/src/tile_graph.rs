@@ -535,6 +535,18 @@ pub enum TileOpAttachment {
     /// sharing `grid.y` with a wider projection, or cluster-padded grid dims): the backend MUST
     /// predicate OOB tiles and enforce per-element bounds (`views_needing_tail_bounds`).
     PredicatedOob,
+    /// Persistent multi-wave outer loop (`depth == 0`) mapping physical CTA workers
+    /// `0 .. grid[0] / unit_ctas` across `tiles_m * tiles_n` logical output tiles using exact
+    /// 2D L2-swizzled paneling (`group_x`), setting `%r_bx = tile_m * unit_ctas + peer_rank` and
+    /// `%r_by = tile_n` each wave and continuously advancing enclosed `RingCycle` cursors
+    /// (`global_step = wave * k_tiles + inner_k`) without draining rings or reallocating TMEM.
+    PersistentTileLoop {
+        tiles_m: u32,
+        tiles_n: u32,
+        group_x: u32,
+        unit_ctas: u32,
+        k_tiles: u64,
+    },
 }
 
 /// Scheduling partition strategy mapping logical `(group, tile)` K-reductions onto persistent
@@ -2296,8 +2308,70 @@ pub fn validate_tiled_program_with_access_plan(
                     });
                 }
             }
+            TileOpAttachment::PersistentTileLoop {
+                tiles_m,
+                tiles_n,
+                group_x,
+                unit_ctas,
+                k_tiles,
+            } => {
+                let ScheduleOp::LoopStart { trip_count_hint, .. } = *op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "PersistentTileLoop requires ScheduleOp::LoopStart".into(),
+                    });
+                };
+                if *tiles_m == 0
+                    || *tiles_n == 0
+                    || *group_x == 0
+                    || *unit_ctas == 0
+                    || *k_tiles == 0
+                    || sched.grid[1] != 1
+                    || sched.grid[2] != 1
+                    || !sched.grid[0].is_multiple_of(*unit_ctas)
+                    || *unit_ctas != sched.cluster[0].max(u32::from(sched.cta_group))
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "PersistentTileLoop requires positive dims, 1D persistent grid aligned to unit_ctas == cluster[0]".into(),
+                    });
+                }
+                let resident_workers = u64::from(sched.grid[0] / *unit_ctas);
+                let total_tiles = u64::from(*tiles_m).saturating_mul(u64::from(*tiles_n));
+                let want_waves = total_tiles.div_ceil(resident_workers.max(1));
+                if resident_workers == 0 || trip_count_hint != want_waves {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "PersistentTileLoop trip_count_hint ({trip_count_hint}) must equal ceil({total_tiles} / {resident_workers}) = {want_waves}"
+                        ),
+                    });
+                }
+            }
         }
     }
+
+    let persistent_loops: Vec<(usize, u32, u32, u32)> = prog
+        .op_attachments
+        .iter()
+        .filter_map(|(&idx, att)| match *att {
+            TileOpAttachment::PersistentTileLoop { tiles_m, tiles_n, unit_ctas, .. } => {
+                Some((idx, tiles_m, tiles_n, unit_ctas))
+            }
+            _ => None,
+        })
+        .collect();
+    if persistent_loops.len() > 1 {
+        return Err(TiledProgramError::InvalidAttachment {
+            op_idx: persistent_loops[1].0,
+            detail: "at most one PersistentTileLoop is permitted per TiledProgram".into(),
+        });
+    }
+    let eff_grid = if let Some(&(_, tm, tn, uc)) = persistent_loops.first() {
+        [tm.saturating_mul(uc), tn, 1]
+    } else {
+        sched.grid
+    };
 
     for idx in 0..sched.ops.len() {
         prog.visit_writes(idx, |id, mode| {
@@ -2583,20 +2657,20 @@ pub fn validate_tiled_program_with_access_plan(
             }
             let mut terms: Vec<(NormIndexSource, u64, u64)> = Vec::new();
             for (ga, step) in grid_steps {
-                let extent = u64::from(sched.grid[ga.index()]);
+                let extent = u64::from(eff_grid[ga.index()]);
                 if extent > 1 && step > 0 {
                     terms.push((NormIndexSource::Grid(ga), extent, step));
                 }
             }
             for ((ga, div), step) in grid_div_steps {
-                let extent = u64::from(sched.grid[ga.index()]);
+                let extent = u64::from(eff_grid[ga.index()]);
                 let div_extent = extent.saturating_sub(1) / u64::from(div) + 1;
                 if div_extent > 1 && step > 0 {
                     terms.push((NormIndexSource::GridDiv(ga, div), div_extent, step));
                 }
             }
             for ((ga, modulus), step) in grid_mod_steps {
-                let extent = u64::from(sched.grid[ga.index()]).min(u64::from(modulus));
+                let extent = u64::from(eff_grid[ga.index()]).min(u64::from(modulus));
                 if extent > 1 && step > 0 {
                     terms.push((NormIndexSource::GridMod(ga, modulus), extent, step));
                 }
@@ -2818,7 +2892,7 @@ pub fn validate_tiled_program_with_access_plan(
     // unwritten tail) from ONE normalized write map per GMEM output view.
     let active_grid_axes: Vec<GridAxis> = GridAxis::ALL
         .into_iter()
-        .filter(|&ga| sched.grid[ga.index()] > 1)
+        .filter(|&ga| eff_grid[ga.index()] > 1)
         .collect();
     let normalize_trips_set = |tm: &ViewTileMap,
                                trips_set: &BTreeSet<Vec<u64>>|
@@ -2868,7 +2942,7 @@ pub fn validate_tiled_program_with_access_plan(
             a
         };
         for (ga, entries) in by_grid {
-            let gext = u64::from(sched.grid[ga.index()]);
+            let gext = u64::from(eff_grid[ga.index()]);
             let max_idx = gext.saturating_sub(1);
             let max_val = entries.iter().fold(0u64, |acc, &(div, step)| {
                 acc.saturating_add((max_idx / div).saturating_mul(step))

@@ -1425,10 +1425,10 @@ fn emit_mbar_slot_addr(
     body: &mut Vec<String>,
     bar_base_off: u32,
     slot: u32,
-    dyn_cycle: Option<(u8, u32)>,
+    dyn_cycle: Option<(u8, u32, u64)>,
 ) {
-    if let Some((depth, stages)) = dyn_cycle {
-        tma_ring::emit_ring_cursor(body, depth, slot, stages, 0, 0);
+    if let Some((depth, stages, outer_k)) = dyn_cycle {
+        tma_ring::emit_ring_cursor(body, depth, slot, stages, 0, 0, outer_k);
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -1445,7 +1445,7 @@ fn flush_deferred_ring_arrivals(
     count: u32,
     bar_base_off: u32,
     fslot: u32,
-    dyn_cycle: Option<(u8, u32)>,
+    dyn_cycle: Option<(u8, u32, u64)>,
     scope: Scope,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
@@ -2321,6 +2321,19 @@ pub fn lower_tiled_schedule(
         }
     }
 
+    let persistent_loop: Option<(usize, u32, u32, u32, u32, u64)> =
+        prog.op_attachments.iter().find_map(|(&idx, att)| match *att {
+            TileOpAttachment::PersistentTileLoop {
+                tiles_m,
+                tiles_n,
+                group_x,
+                unit_ctas,
+                k_tiles,
+            } => Some((idx, tiles_m, tiles_n, group_x, unit_ctas, k_tiles)),
+            _ => None,
+        });
+    let persistent_k_tiles = persistent_loop.map_or(0u64, |p| p.5);
+
     let tmem_cell = if tmem.columns == 0 {
         None
     } else {
@@ -2334,6 +2347,18 @@ pub fn lower_tiled_schedule(
             needed: u64::from(smem.bytes()) + u64::from(bytes),
             limit: caps.max_smem_bytes,
         })?)
+    };
+    let tmem_peer_bar_off = if persistent_loop.is_some()
+        && tmem.columns != 0
+        && tmem.group == 2
+        && supports_mbarrier_parity(target)
+    {
+        Some(smem.tile(1, 8, 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+            needed: u64::from(smem.bytes()) + 8,
+            limit: caps.max_smem_bytes,
+        })?)
+    } else {
+        None
     };
 
     // Reuse ONE shared SMEM staging buffer across sequential wide (`N > 128`) `ReleaseBeforeStore` drains.
@@ -2375,6 +2400,7 @@ pub fn lower_tiled_schedule(
     let uses_grid_coords = schedule.grid != [1, 1, 1]
         || prog.grid_remap != GridRemap::Identity
         || sym_mirror_mode.is_some()
+        || persistent_loop.is_some()
         || prog.tile_maps.iter().any(|tm| {
             tm.mappings
                 .iter()
@@ -2431,6 +2457,17 @@ pub fn lower_tiled_schedule(
             &mut body, u32::from(tmem.group), "%p_r0", "L_TMEM_READY", "%r_saddr", tmem.columns,
         );
         products.init_tcgen(&mut body, cell);
+        if let Some(peer_bar_off) = tmem_peer_bar_off {
+            body.push("mov.u32 %r_bpar_tm, 0;".into());
+            body.push("setp.eq.u32 %p_r0, %r_tid, 0;".into());
+            body.push("@!%p_r0 bra L_TPBAR_INIT_DONE;".into());
+            body.push(format!("add.u32 %r_bar, %r_smem, {peer_bar_off};"));
+            emit_mbar_init(&mut body, "%r_bar", "2", Some("%p_leader"));
+            emit_mbar_init(&mut body, "%r_bar", "1", Some("!%p_leader"));
+            body.push("L_TPBAR_INIT_DONE:".into());
+            emit_fence_mbarrier_init_cluster(&mut body);
+            emit_cluster_barrier(&mut body);
+        }
         emit_bar_sync(&mut body, 0);
         body.push("ld.shared.u32 %r_tmem, [%r_saddr];".into());
     }
@@ -2594,14 +2631,18 @@ pub fn lower_tiled_schedule(
                     )));
                 }
                 ScheduleOp::LoopStart { role, .. } => {
+                    let is_pers = persistent_loop.is_some_and(|p| p.0 == op_idx);
+                    let in_pers = loop_stack.len() == 1
+                        && persistent_loop.is_some_and(|p| p.0 == loop_stack[0].0);
                     if let Some(&(_, lr, cross)) = loop_stack.last()
+                        && !in_pers
                         && (cross || lr != *role)
                     {
                         return Err(ScheduleLowerError::UnsupportedFeature(format!(
                             "op {op_idx}: nested loop across distinct roles ({lr} -> {role}) unsupported with setmaxnreg"
                         )));
                     }
-                    loop_stack.push((op_idx, *role, false));
+                    loop_stack.push((op_idx, *role, is_pers));
                 }
                 ScheduleOp::LoopEnd { role, .. } => {
                     let Some((ls, lr, cross)) = loop_stack.pop() else {
@@ -2620,14 +2661,19 @@ pub fn lower_tiled_schedule(
                 }
                 _ => {
                     let stack_len = loop_stack.len();
+                    let in_pers_inner = stack_len == 2
+                        && persistent_loop.is_some_and(|p| p.0 == loop_stack[0].0);
                     if let Some(&mut (ls, lr, ref mut cross)) = loop_stack.last_mut()
                         && lr != op.role()
                     {
-                        // Top-level producer/consumer ring loop spanning disjoint roles is supported
-                        // when depth == 1 and ring ops carry `RingCycle` / TMA barriers.
-                        if stack_len == 1
+                        // Top-level producer/consumer ring loop (or ring loop nested directly
+                        // inside `PersistentTileLoop`) spanning disjoint roles is supported when
+                        // ring ops carry `RingCycle` / TMA barriers.
+                        if (stack_len == 1 || in_pers_inner)
                             && (ls + 1..ep_start).any(|j| tma_ring::op_ring_cycle_depth(prog, j).is_some())
                         {
+                            *cross = true;
+                        } else if stack_len == 1 && persistent_loop.is_some_and(|p| p.0 == ls) {
                             *cross = true;
                         } else {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -3025,7 +3071,8 @@ pub fn lower_tiled_schedule(
                 }
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
                 let dyn_cycle = dyn_depth.and_then(|d| {
-                    tma_ring::ring_for_barrier(schedule, *barrier).map(|(_, stages, _)| (d, stages))
+                    tma_ring::ring_for_barrier(schedule, *barrier)
+                        .map(|(_, stages, _)| (d, stages, persistent_k_tiles))
                 });
                 let mcast_empty_issuer = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
                     (!is_full).then(|| tma_plan.ring_multicast_issuer(rid)).flatten()
@@ -3054,6 +3101,7 @@ pub fn lower_tiled_schedule(
                         *slot,
                         stages,
                         dyn_depth,
+                        persistent_k_tiles,
                         *tx_bytes,
                         *scope,
                         schedule.cta_group == 2,
@@ -3114,7 +3162,8 @@ pub fn lower_tiled_schedule(
                     }
                     let bar_spec = barrier_specs[&bar];
                     let flush_dyn = tma_ring::op_ring_cycle_depth(prog, op_idx).and_then(|d| {
-                        tma_ring::ring_for_barrier(schedule, bar).map(|(_, stages, _)| (d, stages))
+                        tma_ring::ring_for_barrier(schedule, bar)
+                            .map(|(_, stages, _)| (d, stages, persistent_k_tiles))
                     });
                     flush_deferred_ring_arrivals(
                         &mut body,
@@ -3130,14 +3179,21 @@ pub fn lower_tiled_schedule(
                     )?;
                 }
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
-                // When a rolling ring never wraps (`trips <= stages`), the lookahead producer
-                // `empty_barrier` wait (`stages <= lp + 1 < trips`) is statically unreachable;
-                // elide it so single-/short-K launches never emit dead waits in `audit_protocol`.
+                // When a rolling ring never wraps (`total_max_steps <= stages`), the lookahead
+                // producer `empty_barrier` wait (`stages <= step + 1 < total`) is statically
+                // unreachable; elide it so short-K launches never emit dead waits in `audit_protocol`.
                 if let Some(depth) = dyn_depth
                     && let Some((_, stages, false)) = tma_ring::ring_for_barrier(schedule, *barrier)
-                    && active_loop_trips.get(depth as usize).copied().unwrap_or(0) <= u64::from(stages)
                 {
-                    continue;
+                    let inner_trips = active_loop_trips.get(depth as usize).copied().unwrap_or(0);
+                    let max_steps = if persistent_k_tiles > 0 {
+                        active_loop_trips.first().copied().unwrap_or(1).saturating_mul(persistent_k_tiles)
+                    } else {
+                        inner_trips
+                    };
+                    if max_steps <= u64::from(stages) {
+                        continue;
+                    }
                 }
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                 // In paired 2-CTA TMA, both CTAs credit the pair leader's `full_barrier`, so
@@ -3164,16 +3220,33 @@ pub fn lower_tiled_schedule(
                     let l_rskip = format!("L_RWAIT_SKIP_{op_idx}");
                     if !is_full {
                         // Lookahead producer empty-barrier wait: only wait when next iteration
-                        // (`lp + 1`) will reuse a slot (`stages <= lp + 1 < trips`).
-                        let trips = active_loop_trips.get(depth as usize).copied().unwrap_or(0);
-                        body.push(format!("add.u64 %rd_tmp, %rd_lp{depth}, 1;"));
-                        body.push(format!("setp.lt.u64 %p_rskip, %rd_tmp, {stages};"));
-                        body.push(format!("@%p_rskip bra {l_rskip};"));
-                        body.push(format!("setp.ge.u64 %p_rskip, %rd_tmp, {trips};"));
-                        body.push(format!("@%p_rskip bra {l_rskip};"));
-                        tma_ring::emit_ring_cursor(&mut body, depth, 1, stages, u32::from(*phase), 1);
+                        // (`step + 1`) will reuse a slot (`stages <= step + 1 < total_steps`).
+                        if persistent_k_tiles > 0 {
+                            body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{depth};"));
+                            body.push("cvt.u32.u64 %r_rpar, %rd_lp0;".into());
+                            body.push(format!(
+                                "mad.lo.u32 %r_rcur, %r_rpar, {persistent_k_tiles}, %r_rcur;"
+                            ));
+                            body.push("add.u32 %r_rcur, %r_rcur, 1;".into());
+                            body.push(format!("setp.lt.u32 %p_rskip, %r_rcur, {stages};"));
+                            body.push(format!("@%p_rskip bra {l_rskip};"));
+                            body.push("setp.ge.u32 %p_rskip, %r_rcur, %r_psteps;".into());
+                            body.push(format!("@%p_rskip bra {l_rskip};"));
+                        } else {
+                            let trips = active_loop_trips.get(depth as usize).copied().unwrap_or(0);
+                            body.push(format!("add.u64 %rd_tmp, %rd_lp{depth}, 1;"));
+                            body.push(format!("setp.lt.u64 %p_rskip, %rd_tmp, {stages};"));
+                            body.push(format!("@%p_rskip bra {l_rskip};"));
+                            body.push(format!("setp.ge.u64 %p_rskip, %rd_tmp, {trips};"));
+                            body.push(format!("@%p_rskip bra {l_rskip};"));
+                        }
+                        tma_ring::emit_ring_cursor(
+                            &mut body, depth, 1, stages, u32::from(*phase), 1, persistent_k_tiles,
+                        );
                     } else {
-                        tma_ring::emit_ring_cursor(&mut body, depth, *slot, stages, u32::from(*phase), 0);
+                        tma_ring::emit_ring_cursor(
+                            &mut body, depth, *slot, stages, u32::from(*phase), 0, persistent_k_tiles,
+                        );
                     }
                     body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
                     body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
@@ -3262,7 +3335,7 @@ pub fn lower_tiled_schedule(
                                     ring: *ring,
                                     slot: *slot,
                                     static_off: base + phys_off,
-                                    dyn_cycle: Some((depth, stages, bps)),
+                                    dyn_cycle: Some((depth, stages, bps, persistent_k_tiles)),
                                 }
                             } else {
                                 tma_ring::RingBinding {
@@ -3306,7 +3379,7 @@ pub fn lower_tiled_schedule(
                         let bar_spec = barrier_specs[&bar];
                         let prod_ctx = role_of(prod_role);
                         let rel_dyn = tma_ring::op_ring_cycle_depth(prog, op_idx)
-                            .map(|d| (d, ring_specs[ring].stages));
+                            .map(|d| (d, ring_specs[ring].stages, persistent_k_tiles));
                         flush_deferred_ring_arrivals(
                             &mut body,
                             prod_ctx,
@@ -3345,10 +3418,12 @@ pub fn lower_tiled_schedule(
                 }
             }
             ScheduleOp::AsyncCopy { src, dst, ring, slot, bytes, multicast_mask, .. } => {
-                if let Some(&fl) = fused_by_direct_copy.get(&op_idx)
-                    && let Some(prod) = products.by_op.get(&fl.product_op)
+                if let Some((prod_op, dst_id)) = fused_by_direct_copy
+                    .get(&op_idx)
+                    .map(|fl| (fl.product_op, fl.drain_dst_view))
+                    .or_else(|| products.reg_drain_copies.get(&op_idx).copied())
+                    && let Some(prod) = products.by_op.get(&prod_op)
                 {
-                    let dst_id = fl.drain_dst_view;
                     let dst_v = view_by_id[&dst_id];
                     let dst_st = view_storage[&dst_id];
                     let dst_mapped = tile_map_by_id.contains_key(&dst_id);
@@ -3396,7 +3471,7 @@ pub fn lower_tiled_schedule(
                     let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
                     let _ = prod.emit_fused_drain(
                         &mut body,
-                        fl.product_op,
+                        prod_op,
                         role_ctx,
                         is_rbs,
                         rbs_shared_stage_off,
@@ -3432,6 +3507,7 @@ pub fn lower_tiled_schedule(
                                 *slot,
                                 ring_specs[&rid].stages,
                                 *ring_cycle_depth,
+                                persistent_k_tiles,
                                 tile_map_by_id.get(src).copied(),
                                 &active_loop_trips,
                                 *multicast_mask,
@@ -3487,6 +3563,41 @@ pub fn lower_tiled_schedule(
                             } else {
                                 seg_last_tmem_wait = None;
                             }
+                            if let Some(peer_bar_off) = tmem_peer_bar_off
+                                && !active_loops.is_empty()
+                            {
+                                body.push("tcgen05.fence::before_thread_sync;".into());
+                                emit_role_sync(&mut body, role_ctx)?;
+                                let l_tp_skip = format!("L_TPBAR_SKIP_{op_idx}");
+                                let l_tp_foll = format!("L_TPBAR_FOLL_{op_idx}");
+                                let l_tp_done = format!("L_TPBAR_DONE_{op_idx}");
+                                body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
+                                body.push(format!("@!%p_r0 bra {l_tp_skip};"));
+                                body.push(format!("add.u32 %r_bar, %r_smem, {peer_bar_off};"));
+                                body.push(format!("@!%p_leader bra {l_tp_foll};"));
+                                emit_mbar_arrive(&mut body, "%r_bar", Scope::Cluster, None, None)
+                                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                                emit_mbar_try_wait_spin(
+                                    &mut body,
+                                    &format!("L_TPBAR_W_{op_idx}"),
+                                    "%p_wait",
+                                    "%r_bar",
+                                    "%r_bpar_tm",
+                                    Scope::Cluster,
+                                )
+                                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                                body.push("xor.b32 %r_bpar_tm, %r_bpar_tm, 1;".into());
+                                body.push(format!("bra {l_tp_done};"));
+                                body.push(format!("{l_tp_foll}:"));
+                                body.push("mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+                                body.push(
+                                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r_bar];"
+                                        .into(),
+                                );
+                                body.push(format!("{l_tp_done}:"));
+                                body.push(format!("{l_tp_skip}:"));
+                                emit_role_sync(&mut body, role_ctx)?;
+                            }
                         }
                         _ => {
                             return Err(ScheduleLowerError::UnsupportedFeature(
@@ -3536,7 +3647,7 @@ pub fn lower_tiled_schedule(
                             ring: rid,
                             slot: rslot,
                             static_off: base + d_base,
-                            dyn_cycle: Some((depth, ring_specs[&rid].stages, bps)),
+                            dyn_cycle: Some((depth, ring_specs[&rid].stages, bps, persistent_k_tiles)),
                         }
                     } else {
                         tma_ring::RingBinding::static_only(base + rslot * bps + d_base)
@@ -4394,7 +4505,7 @@ pub fn lower_tiled_schedule(
                                 });
                             }
                         } else if matches!(product.atom.kind, rime_cute::MmaAtomKind::Wgmma)
-                            && in_fused_loop
+                            && (in_fused_loop || product.reg_dst)
                         {
                             pending_wgmma_wait = Some(PendingWgmma {
                                 input_views,
@@ -6368,6 +6479,75 @@ pub fn lower_tiled_schedule(
                         }
                     }
                 }
+                if let Some((_, tiles_m, tiles_n, group_x, unit_ctas, k_tiles)) =
+                    persistent_loop.filter(|p| p.0 == op_idx)
+                {
+                    let depth = active_loops.len();
+                    let id = loop_counter;
+                    loop_counter += 1;
+                    max_loop_depth = max_loop_depth.max(depth + 1);
+                    let resident_workers = schedule.grid[0] / unit_ctas;
+                    let total_tiles = u64::from(tiles_m).saturating_mul(u64::from(tiles_n));
+                    let total_tiles_u32 = u32::try_from(total_tiles).map_err(|_| {
+                        ScheduleLowerError::UnsupportedFeature("PersistentTileLoop total_tiles exceeds u32".into())
+                    })?;
+                    // Compute worker ID, cluster peer rank, and this worker's exact total K-steps.
+                    body.push("mov.u32 %r_tmp, %ctaid.x;".into());
+                    if unit_ctas == 1 {
+                        body.push("mov.u32 %r_pwid, %r_tmp;".into());
+                        body.push("mov.u32 %r_ppeer, 0;".into());
+                    } else if unit_ctas.is_power_of_two() {
+                        body.push(format!("shr.u32 %r_pwid, %r_tmp, {};", unit_ctas.trailing_zeros()));
+                        body.push(format!("and.b32 %r_ppeer, %r_tmp, {};", unit_ctas - 1));
+                    } else {
+                        body.push(format!("div.u32 %r_pwid, %r_tmp, {unit_ctas};"));
+                        body.push(format!("rem.u32 %r_ppeer, %r_tmp, {unit_ctas};"));
+                    }
+                    let l_pzero = format!("L_PZ_{id}");
+                    body.push("mov.u32 %r_psteps, 0;".into());
+                    body.push(format!("setp.ge.u32 %p_done, %r_pwid, {total_tiles_u32};"));
+                    body.push(format!("@%p_done bra {l_pzero};"));
+                    body.push(format!("sub.u32 %r_tmp, {}, %r_pwid;", total_tiles_u32 - 1));
+                    body.push(format!("div.u32 %r_tmp, %r_tmp, {resident_workers};"));
+                    body.push("add.u32 %r_tmp, %r_tmp, 1;".into());
+                    body.push(format!("mul.lo.u32 %r_psteps, %r_tmp, {k_tiles};"));
+                    body.push(format!("{l_pzero}:"));
+                    body.push(format!("mov.u64 %rd_lp{depth}, 0;"));
+                    body.push(format!("L_LP_{id}:"));
+                    body.push(format!("cvt.u32.u64 %r_tmp, %rd_lp{depth};"));
+                    body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {resident_workers}, %r_pwid;"));
+                    body.push(format!("setp.ge.u32 %p_done, %r_tmp, {total_tiles_u32};"));
+                    body.push(format!("@%p_done bra L_LPE_{id};"));
+                    // Exact 2D L2-swizzled panel bijection `linear -> (tile_m, tile_n)`.
+                    let grp = group_x.max(1);
+                    if tiles_m > 1 && tiles_n > 1 && grp > 1 && grp < tiles_m {
+                        let panel_tiles = grp * tiles_n;
+                        body.push(format!("div.u32 %r_off, %r_tmp, {panel_tiles};"));
+                        body.push(format!("rem.u32 %r_idx, %r_tmp, {panel_tiles};"));
+                        body.push(format!("mul.lo.u32 %r_off, %r_off, {grp};"));
+                        body.push(format!("sub.u32 %r_k, {tiles_m}, %r_off;"));
+                        body.push(format!("min.u32 %r_k, %r_k, {grp};"));
+                        body.push("div.u32 %r_by, %r_idx, %r_k;".into());
+                        body.push("rem.u32 %r_bx, %r_idx, %r_k;".into());
+                        body.push("add.u32 %r_bx, %r_bx, %r_off;".into());
+                    } else if tiles_m == 1 {
+                        body.push("mov.u32 %r_bx, 0;".into());
+                        body.push("mov.u32 %r_by, %r_tmp;".into());
+                    } else if tiles_n > 1 {
+                        body.push(format!("div.u32 %r_by, %r_tmp, {tiles_m};"));
+                        body.push(format!("rem.u32 %r_bx, %r_tmp, {tiles_m};"));
+                    } else {
+                        body.push("mov.u32 %r_bx, %r_tmp;".into());
+                        body.push("mov.u32 %r_by, 0;".into());
+                    }
+                    if unit_ctas > 1 {
+                        body.push(format!("mad.lo.u32 %r_bx, %r_bx, {unit_ctas}, %r_ppeer;"));
+                    }
+                    body.push("mov.u32 %r_bz, 0;".into());
+                    active_loops.push((id, depth as u32, trips));
+                    active_loop_trips.push(trips);
+                    continue;
+                }
                 if let Some(acp) = auto_cp_loops.get(&op_idx) {
                     if !hazards.is_empty() {
                         emit_bar_sync(&mut body, 0);
@@ -6418,7 +6598,7 @@ pub fn lower_tiled_schedule(
                             ring: acp.synth_ring_id,
                             slot: 0,
                             static_off: acp.base_off + c.stage_off,
-                            dyn_cycle: Some((depth as u8, 2, acp.stage_stride)),
+                            dyn_cycle: Some((depth as u8, 2, acp.stage_stride, 0)),
                         };
                         emit_cp_async_mapped_matrix_copy(
                             &mut body,
@@ -6455,7 +6635,7 @@ pub fn lower_tiled_schedule(
                                 ring: acp.synth_ring_id,
                                 slot: 0,
                                 static_off: acp.base_off + c.stage_off,
-                                dyn_cycle: Some((depth as u8, 2, acp.stage_stride)),
+                                dyn_cycle: Some((depth as u8, 2, acp.stage_stride, 0)),
                             },
                         );
                     }
@@ -12099,6 +12279,7 @@ mod tests {
                 use_tma_store: false,
                 b_kn: true,
                 grid_remap: GridRemap::Identity,
+                persistent_workers: None,
             })
             .expect("build_tiled_blackwell_dense_gemm_program");
             let lowered = NvidiaPtxLowerer
@@ -12200,6 +12381,7 @@ mod tests {
                 use_tma_store: true,
                 b_kn: true,
                 grid_remap: GridRemap::Identity,
+                persistent_workers: None,
             })
             .expect("build_tiled_blackwell_dense_gemm_program tma_store");
             let lowered = NvidiaPtxLowerer
@@ -12252,6 +12434,84 @@ mod tests {
                     let idx = (r * n + c) * 2;
                     let got_bits = u16::from_le_bytes([got[idx], got[idx + 1]]);
                     assert_eq!(got_bits, want_bits, "256x384 BF16 TMA Store mismatch at ({r}, {c})");
+                }
+            }
+        }
+
+        // 1c. Persistent multi-wave 2-CTA wide-N `256×384` BF16 TMA Store (`512×768×128`,
+        //     `persistent_workers: Some(2)` -> 2 clusters × 2 waves = 4 pair tiles): proves
+        //     continuous ring cursor across waves, 2-CTA TMEM peer empty barrier, `audit_protocol`,
+        //     and bit-exact BF16 output across every wave and tile.
+        {
+            let (m, n, k) = (512usize, 768usize, 128usize);
+            let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
+                name: "e2e_bw_2cta_256x384_pers_bf16".into(),
+                m: m as u64,
+                n: n as u64,
+                k: k as u64,
+                local_m: 128,
+                tile_n: 384,
+                tile_k: 64,
+                stages: 2,
+                cta_group: 2,
+                cluster_x: 2,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                use_tma_store: true,
+                b_kn: true,
+                grid_remap: GridRemap::SwizzleGroup { group_x: 2 },
+                persistent_workers: Some(2),
+            })
+            .expect("build_tiled_blackwell_dense_gemm_program persistent");
+            assert_eq!(prog.schedule.grid, [4, 1, 1], "persistent 2-worker 2-CTA grid must be [4,1,1]");
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(&prog, &TargetSm::Sm103a)
+                .expect("lower persistent Blackwell wide-N 2-CTA BF16");
+            let audited = audit_protocol(
+                &lowered.kernel,
+                &lowered.abi,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+                0,
+            )
+            .expect("audit_protocol persistent Blackwell wide-N 2-CTA");
+            assert!(
+                audited.defects.is_empty(),
+                "persistent wide-N 256x384 BF16 overlap defects: {:?}",
+                audited.defects
+            );
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| (((i * 3 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let tma_a = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_b = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 1, rows: k as u32, cols: n as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_c = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 2, rows: m as u32, cols: n as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                [4, 1, 1],
+                [2, 1, 1],
+                256,
+                lowered.smem_bytes,
+                &[("tma_arg_0", tma_a), ("tma_arg_1", tma_b), ("tma_ret_0", tma_c)],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+            )
+            .expect("run persistent Blackwell wide-N 2-CTA BF16");
+            let got = &run.buffers[2];
+            for r in [0usize, 127, 128, 255, 256, 383, 384, 511] {
+                for c in [0usize, 191, 192, 383, 384, 575, 576, 767] {
+                    let want_f32: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                    let want_bits = (want_f32.to_bits().wrapping_add(0x7fff + ((want_f32.to_bits() >> 16) & 1)) >> 16) as u16;
+                    let idx = (r * n + c) * 2;
+                    let got_bits = u16::from_le_bytes([got[idx], got[idx + 1]]);
+                    assert_eq!(got_bits, want_bits, "persistent 256x384 BF16 mismatch at ({r}, {c})");
                 }
             }
         }
