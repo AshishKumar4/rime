@@ -652,29 +652,36 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
       have holt : oi.val < schedule.ops.length := by
         simp only [alloc.vec.Vec.len, alloc.vec.Vec.length] at hlt ⊢; scalar_tac
       step as ⟨so, _⟩
+      have hcont (b : Bool) :
+          (do let oi1 ← oi + 1#usize; ok (ControlFlow.cont (b, oi1))) ⦃ res =>
+            match res with
+            | .done _ => True
+            | .cont st' => st'.2.val ≤ schedule.ops.length ∧
+                schedule.ops.length - st'.2.val < schedule.ops.length - oi.val ⦄ := by
+        step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | (simp only [WP.spec_ok]; exact ⟨by omega, by omega⟩)
       cases so with
       | AsyncCopy _ dst ring _ _ _ _ =>
         by_cases hd : dst = view_id
         · simp only [hd, ↓reduceIte]
           cases ring with
-          | none => simp [core.option.Option.is_some, Option.isSome_none, WP.spec_ok]
+          | none => simp [Option.isSome_none, WP.spec_ok]
           | some _ =>
-            simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+            simp only [Option.isSome_some, ↓reduceIte]
+            exact hcont true
         · simp only [hd, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+          exact hcont rw
       | ScanStep state _ output _ =>
         by_cases h1 : state = view_id
         · simp only [h1, ↓reduceIte, WP.spec_ok]
-        · simp only [h1]
+        · simp only [h1, ↓reduceIte]
           by_cases h2 : output = view_id
-          · simp only [h2, WP.spec_ok]
+          · simp only [h2, ↓reduceIte, WP.spec_ok]
           · simp only [h2, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+            exact hcont rw
       | _ =>
         first
-        | (step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩)
-        | (split <;> first | simp only [WP.spec_ok] | (step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩))
+        | exact hcont rw
+        | (split <;> first | simp only [WP.spec_ok] | exact hcont rw)
     · simp [WP.spec_ok]
   · exact Nat.zero_le _
 
