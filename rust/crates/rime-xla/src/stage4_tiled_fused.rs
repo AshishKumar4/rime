@@ -368,14 +368,6 @@ fn scheduled_work(
 ) -> ScheduledWorkSummary {
     let grid = prog.schedule.grid;
     let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
-    let threads_f = f64::from(
-        prog.schedule
-            .block
-            .iter()
-            .copied()
-            .fold(1u32, u32::saturating_mul)
-            .max(32),
-    );
     let views: HashMap<u32, &TensorView> = prog.schedule.views.iter().map(|v| (v.id, v)).collect();
     let any_hook_sfu = dag.stages.iter().any(|s| match &s.kind {
         FusedStageKind::Elementwise { hook_program } => hook_has_sfu(hook_program),
@@ -443,7 +435,6 @@ fn scheduled_work(
                     // `fma.rn.f32` loops (CUDA cores, never TF32 tensor cores).
                     let fmas = mf * nf * kf * loop_mult * programs;
                     summary.fused_multiply_adds += fmas;
-                    summary.chain.span += (mf * nf * kf / threads_f) * loop_mult;
                     let elem_b = lhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64)
                         + rhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64);
                     summary.shared_bytes += elem_b * mf * nf * kf * loop_mult * programs;
@@ -468,7 +459,6 @@ fn scheduled_work(
                         summary.chain.mma_products += mma_count;
                         summary.chain.mma_columns += mma_count * 8.0;
                         summary.operations += (mf * nf * kf / 16.0) * loop_mult * programs;
-                        summary.chain.span += (mf * nf / threads_f) * loop_mult;
                         summary.chain.barriers += loop_mult;
                     }
                 }
@@ -507,7 +497,6 @@ fn scheduled_work(
                         let elems = view_elems(*src).max(1.0);
                         summary.chain.whole_copies += loop_mult;
                         summary.chain.whole_copy_bytes += tile_b * loop_mult;
-                        summary.chain.span += (elems / threads_f) * loop_mult;
                         summary.operations += elems * loop_mult * programs;
                         summary.chain.barriers += loop_mult;
                     } else if ring.is_none() {
@@ -554,7 +543,6 @@ fn scheduled_work(
                 if any_hook_sfu {
                     summary.exponentials += out_elems * loop_mult * programs;
                 }
-                summary.chain.span += (out_elems / threads_f) * loop_mult;
                 summary.chain.barriers += loop_mult;
             }
             ScheduleOp::Reduce { src, dst, .. } => {
@@ -571,7 +559,6 @@ fn scheduled_work(
                 if any_hook_sfu {
                     summary.exponentials += view_elems(*dst).max(src_elems / 64.0) * loop_mult * programs;
                 }
-                summary.chain.span += (src_elems / threads_f) * loop_mult;
                 summary.chain.barriers += 2.0 * loop_mult;
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {
@@ -582,7 +569,6 @@ fn scheduled_work(
                 charge_view(&mut summary, *output, loop_mult, 1.0);
                 summary.operations += 4.0 * out_elems * loop_mult * programs;
                 summary.exponentials += out_elems * loop_mult * programs;
-                summary.chain.span += (out_elems / threads_f) * loop_mult;
                 summary.chain.barriers += loop_mult;
             }
             ScheduleOp::BarrierWait { .. } => {
