@@ -70,7 +70,6 @@ pub(super) struct Bwd128SmemLayout {
     pub k_bytes: u32,
     pub dq_half_bytes: u32,
     pub ds_overlaps_dq: bool,
-    pub total_bytes: u32,
 }
 
 /// Exact fast-path SMEM size for `128Q × 128K` (`D ∈ {64, 128}`) matching `verify_bwd128_tiled_layout`.
@@ -118,10 +117,13 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         TensorView::row_major(11, ScalarDType::Bf16, vec![128, 128], &["k", "q"], MemorySpace::Smem, false),
         TensorView::row_major(12, ScalarDType::F32, vec![64, d], &["q", "d"], MemorySpace::Smem, false),
         TensorView::row_major(13, ScalarDType::F32, vec![64, d], &["q", "d"], MemorySpace::Smem, false),
-        TensorView::row_major(14, ScalarDType::F32, vec![128, 128], &["k", "q"], MemorySpace::Tmem, false),
-        TensorView::row_major(15, ScalarDType::F32, vec![128, 128], &["k", "q"], MemorySpace::Tmem, false),
+        TensorView::row_major(14, ScalarDType::Bf16, vec![128, 128], &["k", "q"], MemorySpace::Tmem, false),
+        TensorView::row_major(15, ScalarDType::Bf16, vec![128, 128], &["k", "q"], MemorySpace::Tmem, false),
         TensorView::row_major(16, ScalarDType::F32, vec![128, d], &["k", "d"], MemorySpace::Tmem, false),
         TensorView::row_major(17, ScalarDType::F32, vec![128, d], &["k", "d"], MemorySpace::Tmem, false),
+        TensorView::row_major(18, ScalarDType::F32, vec![128, d], &["q", "d"], MemorySpace::Tmem, false),
+        TensorView::row_major(19, ScalarDType::F32, vec![128, 128], &["k", "q"], MemorySpace::Tmem, false),
+        TensorView::row_major(20, ScalarDType::F32, vec![128, 128], &["k", "q"], MemorySpace::Tmem, false),
     ];
     let roles = vec![
         RoleSpec { id: 0, kind: RoleKind::Consumer, threads: 128, reg_target: Some(144) },
@@ -171,6 +173,26 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
     ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 3 });
     ops.push(ScheduleOp::BarrierWait { barrier: 0, role: 4, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 4 });
+    let st_idx = ops.len();
+    ops.push(ScheduleOp::Product { lhs: 7, rhs: 9, acc: 19, m: 128, n: 128, k: head_cols, cta_group: 1, role: 4 });
+    atts.insert(
+        st_idx,
+        TileOpAttachment::TmemSliceSpec {
+            src: None,
+            dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 0, logical_columns: 128, layout: TmemColumnLayout::Contiguous }),
+            product_flags: Some((false, true, false, true)),
+        },
+    );
+    let dp_idx = ops.len();
+    ops.push(ScheduleOp::Product { lhs: 8, rhs: 10, acc: 20, m: 128, n: 128, k: head_cols, cta_group: 1, role: 4 });
+    atts.insert(
+        dp_idx,
+        TileOpAttachment::TmemSliceSpec {
+            src: None,
+            dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 128, logical_columns: 128, layout: TmemColumnLayout::Contiguous }),
+            product_flags: Some((false, true, false, true)),
+        },
+    );
     let dv_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: 14, rhs: 10, acc: 16, m: 128, n: head_cols, k: 128, cta_group: 1, role: 4 });
     atts.insert(
@@ -178,7 +200,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 0, logical_columns: 64, layout: GAPPED_HALF_K_128 }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 256, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, true, false, true)),
+            product_flags: Some((false, false, false, true)),
         },
     );
     let dk_idx = ops.len();
@@ -188,7 +210,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 128, logical_columns: 64, layout: GAPPED_HALF_K_128 }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 256 + head_cols, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, true, false, true)),
+            product_flags: Some((false, false, false, true)),
         },
     );
     // Role 2 writes `dS` [0..32 KiB) (after prior lap's `barrier 5` Panel-0 retirement), signals `barrier 2`.
@@ -198,8 +220,15 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
     // Role 4 waits `dS` ready, runs `dQ = dS @ K`, commits `barrier 3` (`TcgenCommit` retires `dS` read), releases `Q` ring.
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 4, scope: Scope::Cta, slot: 0, phase: 0 });
     let dq_idx = ops.len();
-    ops.push(ScheduleOp::Product { lhs: 11, rhs: 7, acc: 15, m: 128, n: head_cols, k: 128, cta_group: 1, role: 4 });
-    atts.insert(dq_idx, TileOpAttachment::ProductAccum { transpose_lhs: true, transpose_rhs: true, accumulate_after_first: false, defer_wait: true });
+    ops.push(ScheduleOp::Product { lhs: 11, rhs: 7, acc: 18, m: 128, n: head_cols, k: 128, cta_group: 1, role: 4 });
+    atts.insert(
+        dq_idx,
+        TileOpAttachment::TmemSliceSpec {
+            src: None,
+            dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 128, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
+            product_flags: Some((true, false, false, true)),
+        },
+    );
     let dq_com = ops.len();
     ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 4, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     atts.insert(dq_com, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 });
@@ -298,7 +327,6 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         k_bytes: tile_bytes as u32,
         dq_half_bytes: dq_half_bytes as u32,
         ds_overlaps_dq,
-        total_bytes,
     }
 }
 
@@ -1319,9 +1347,7 @@ pub(super) struct DqWsSmemLayout {
     pub q_off: u32,
     pub overlay_off: u32,
     pub v_ring_off: u32,
-    pub q_bytes: u32,
     pub k_bytes: u32,
-    pub total_bytes: u32,
 }
 
 /// Whether `spec` runs the warp-specialized 2-WG (`256t`, `dO`-in-TMEM, `3K+2V` ring) `BackwardDq` path.
@@ -1392,9 +1418,10 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         TensorView::row_major(9, ScalarDType::Bf16, vec![64, d], &["k", "d"], MemorySpace::Smem, false),
         TensorView::row_major(10, ScalarDType::F32, vec![128, d], &["q", "d"], MemorySpace::Smem, false),
         TensorView::row_major(11, ScalarDType::F32, vec![128, d], &["q", "d"], MemorySpace::Tmem, false),
-        TensorView::row_major(12, ScalarDType::F32, vec![128, d / 2], &["q", "d2"], MemorySpace::Tmem, false),
+        TensorView::row_major(12, ScalarDType::Bf16, vec![128, d], &["q", "d"], MemorySpace::Tmem, false),
         TensorView::row_major(13, ScalarDType::F32, vec![128, 64], &["q", "k"], MemorySpace::Tmem, false),
         TensorView::row_major(14, ScalarDType::F32, vec![128, 64], &["q", "k"], MemorySpace::Tmem, false),
+        TensorView::row_major(15, ScalarDType::Bf16, vec![128, 64], &["q", "k"], MemorySpace::Tmem, false),
     ];
     let roles = vec![
         RoleSpec { id: 0, kind: RoleKind::Consumer, threads: 128, reg_target: Some(208) },
@@ -1429,7 +1456,16 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
     ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 7, ring: None, slot: 0, bytes: q_bytes, role: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 4, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     ops.push(ScheduleOp::BarrierWait { barrier: 4, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
+    let do_cp = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 7, dst: 12, ring: None, slot: 0, bytes: q_bytes, role: 0, multicast_mask: 0 });
+    atts.insert(
+        do_cp,
+        TileOpAttachment::TmemSliceSpec {
+            src: None,
+            dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols, logical_columns: head_cols / 2, layout: TmemColumnLayout::Contiguous }),
+            product_flags: None,
+        },
+    );
     ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 5, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     ops.push(ScheduleOp::BarrierArrive { barrier: 7, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
@@ -1451,7 +1487,14 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
     ops.push(ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: false, role: 2 });
     let s_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: 6, rhs: 8, acc: 13, m: 128, n: 64, k: head_cols, cta_group: 1, role: 2 });
-    atts.insert(s_idx, TileOpAttachment::ProductAccum { transpose_lhs: false, transpose_rhs: false, accumulate_after_first: false, defer_wait: true });
+    atts.insert(
+        s_idx,
+        TileOpAttachment::TmemSliceSpec {
+            src: None,
+            dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols + head_cols / 2, logical_columns: 64, layout: TmemColumnLayout::Contiguous }),
+            product_flags: Some((false, true, false, true)),
+        },
+    );
     let dp_idx = ops.len();
     ops.push(ScheduleOp::Product { lhs: 12, rhs: 9, acc: 14, m: 128, n: 64, k: head_cols, cta_group: 1, role: 2 });
     atts.insert(
@@ -1459,17 +1502,17 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols, logical_columns: head_cols / 2, layout: TmemColumnLayout::Contiguous }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols + head_cols / 2 + 64, logical_columns: 64, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, false, false, true)),
+            product_flags: Some((false, true, false, true)),
         },
     );
     let dq_idx = ops.len();
-    ops.push(ScheduleOp::Product { lhs: 13, rhs: 8, acc: 11, m: 128, n: head_cols, k: 64, cta_group: 1, role: 2 });
+    ops.push(ScheduleOp::Product { lhs: 15, rhs: 8, acc: 11, m: 128, n: head_cols, k: 64, cta_group: 1, role: 2 });
     atts.insert(
         dq_idx,
         TileOpAttachment::TmemSliceSpec {
             src: Some(TmemSlicePlacement { alloc_id: 0, physical_base: head_cols + head_cols / 2, logical_columns: 32, layout: TmemColumnLayout::Contiguous }),
             dst: Some(TmemSlicePlacement { alloc_id: 0, physical_base: 0, logical_columns: head_cols, layout: TmemColumnLayout::Contiguous }),
-            product_flags: Some((false, true, false, true)),
+            product_flags: Some((false, false, false, true)),
         },
     );
     ops.push(ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 });
@@ -1542,9 +1585,7 @@ fn verify_dq_ws_tiled_layout(head_cols: u32, target_sm: TargetSm, tmem_columns: 
         q_off: off(SmemRegion::View(6)),
         overlay_off: off(SmemRegion::Ring(0)),
         v_ring_off: off(SmemRegion::Ring(1)),
-        q_bytes: q_bytes as u32,
         k_bytes: k_bytes as u32,
-        total_bytes: u32::try_from(plan.physical_smem_bytes.expect("physical layout resolved")).expect("smem total fits u32"),
     }
 }
 
