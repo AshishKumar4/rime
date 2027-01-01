@@ -1360,12 +1360,31 @@ pub(super) fn emit_tmem_drain_vec(
 }
 
 /// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
-/// `empty_barrier`) so a pipelined K-loop releases SMEM stages without stalling on `mbarrier.try_wait`.
-pub(super) fn emit_tcgen_empty_commit(body: &mut Vec<String>, cta_group: u8, tag: &str) {
-    let mcast = (cta_group == 2).then_some("%rh_mcast");
+/// `empty_barrier`), plus a peer-cluster arrival onto `issuer`'s `empty_barrier` when the ring
+/// carries multicast TMA loads (`mcast_issuer == Some(issuer)`), so pipelined K-loops release
+/// SMEM stages across all cluster recipients without stalling on `mbarrier.try_wait`.
+pub(super) fn emit_tcgen_empty_commit(
+    body: &mut Vec<String>,
+    cta_group: u8,
+    tag: &str,
+    mcast_issuer: Option<u32>,
+) {
     let done = format!("L_TCEMPTY_{tag}");
     body.push(format!("@!%p_mma bra {done};"));
-    emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    if let Some(issuer) = mcast_issuer {
+        // Single multicast `tcgen05.commit` with `(1 << rank) | (1 << issuer)` credits both this
+        // CTA's local `empty_barrier` and the multicast issuer's `empty_barrier` in one instruction
+        // (on `rank == issuer`, the mask reduces to `1 << issuer`, crediting once).
+        let issuer_bit = 1u32 << issuer;
+        body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+        body.push("shl.b32 %r_tmp, 1, %r_tmp;".into());
+        body.push(format!("or.b32 %r_tmp, %r_tmp, {issuer_bit};"));
+        body.push("cvt.u16.u32 %rh_tmamc, %r_tmp;".into());
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", Some("%rh_tmamc"));
+    } else {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    }
     body.push(format!("{done}:"));
 }
 
