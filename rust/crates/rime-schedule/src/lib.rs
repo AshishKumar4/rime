@@ -7,6 +7,7 @@
 //! refines their executed protocol against this IR. `#![forbid(unsafe_code)]` holds crate-wide.
 
 pub mod batched_graph;
+pub mod dynamic_work;
 pub mod fused_dag;
 pub mod hook_ir;
 pub mod ir;

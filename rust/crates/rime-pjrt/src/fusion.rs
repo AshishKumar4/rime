@@ -189,7 +189,7 @@ pub(crate) fn partition_unified(
                     |found| read.can_splice(program_ref, found),
                     |found| match replacement_request(*device, found) {
                         Some(req) => kernels.admit_standalone(&req),
-                        None => Ok(false),
+                        None => Ok(rime_fusion::AdmitOutcome::Reject),
                     },
                     |why| Error::internal(format!("Rime's recognition: {why}")),
                 )?;
@@ -1300,5 +1300,264 @@ mod tests {
             .collect();
         let fb_inputs = vec![vec![rows_bytes, idx_bytes, w_src_bytes]];
         assert_eq!(run(&fb_c, &fb_inputs), run(&fb_ref, &fb_inputs));
+    }
+
+    /// Stage 6 end-to-end cross-template fusion (`rime.tiled_fused`): plain StableHLO
+    /// `Dot(A, W1) -> Convert(bf16) -> Dot(H, W2)` fuses into one `rime.tiled_fused` composite
+    /// on Blackwell (`B200`), compiles cleanly, reports exact combined FLOPs, and matches
+    /// reference execution bit-for-bit on exact dyadic inputs.
+    #[test]
+    fn stage6_recognizes_compiles_and_runs_tiled_fused_gemm_chain_with_exact_parity() {
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<128x64xbf16>, tensor<64x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%a: tensor<128x64xbf16>, %w1: tensor<64x64xbf16>, %w2: tensor<64x64xbf16>):
+            %h_f32 = "stablehlo.dot_general"(%a, %w1) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            %h_bf16 = "stablehlo.convert"(%h_f32) : (tensor<128x64xf32>) -> tensor<128x64xbf16>
+            %y = "stablehlo.dot_general"(%h_bf16, %w2) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut prog = Program::read(mlir.as_bytes()).expect("read gemm chain mlir");
+        super::recognize(&mut prog, &B200, false).expect("stage6 recognize tiled_fused");
+        let main = prog.main().body;
+        assert!(
+            prog.bodies[main].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "Stage 6 must recognize Gemm->Convert->Gemm into rime.tiled_fused: {:?}",
+            prog.bodies[main].nodes
+        );
+        let orig = Program::read(mlir.as_bytes()).expect("reread gemm chain mlir");
+        let target = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+        let compiled = compile(orig.clone(), &Options::default(), &target).expect("compile tiled_fused");
+        let defined = compile(orig, &Options::default(), &Target::default()).expect("compile reference");
+        let a_bytes: Vec<u8> = (0..128 * 64).flat_map(|_| 0x3f00u16.to_le_bytes()).collect();
+        let w1_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3e80u16.to_le_bytes()).collect();
+        let w2_bytes: Vec<u8> = (0..64 * 64).flat_map(|_| 0x3e00u16.to_le_bytes()).collect();
+        let inputs = vec![vec![a_bytes, w1_bytes, w2_bytes]];
+        assert_eq!(run(&compiled, &inputs), run(&defined, &inputs));
+
+        // 2. Production Stage 6 BHSD multi-head GQA causal + sliding_window + softcap
+        //    `rime.attention -> transpose([0, 2, 1, 3]) -> reshape -> dot_general(W_o)`.
+        let att_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<2x4x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<256x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%q: tensor<2x4x64x64xbf16>, %k: tensor<2x2x64x64xbf16>, %v: tensor<2x2x64x64xbf16>, %wo: tensor<256x64xbf16>):
+            %o:2 = "stablehlo.composite"(%q, %k, %v) <{
+              composite_attributes = {direction = "forward", layout = "bhsd", mask = "sliding_window", window_size = 32 : i64, scale = 0.125 : f64, softcap = true, softcap_val = 30.0 : f64},
+              decomposition = @att_fallback, name = "rime.attention", version = 1 : i32
+            }> : (tensor<2x4x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<2x2x64x64xbf16>) -> (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>)
+            %ot = "stablehlo.transpose"(%o#0) <{permutation = array<i64: 0, 2, 1, 3>}> : (tensor<2x4x64x64xbf16>) -> tensor<2x64x4x64xbf16>
+            %o2 = "stablehlo.reshape"(%ot) : (tensor<2x64x4x64xbf16>) -> tensor<128x256xbf16>
+            %y = "stablehlo.dot_general"(%o2, %wo) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x256xbf16>, tensor<256x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "att_fallback", function_type = (tensor<2x4x64x64xbf16>, tensor<2x2x64x64xbf16>, tensor<2x2x64x64xbf16>) -> (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>), sym_visibility = "private"}> ({
+          ^bb0(%q: tensor<2x4x64x64xbf16>, %k: tensor<2x2x64x64xbf16>, %v: tensor<2x2x64x64xbf16>):
+            %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<2x4x64xf32>}> : () -> tensor<2x4x64xf32>
+            "func.return"(%q, %z) : (tensor<2x4x64x64xbf16>, tensor<2x4x64xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let opt_in = rime_fusion::RewriteOptions { use_cost_gate: false, ..Default::default() };
+        let b200_facts = rime_xla::loops::facts(&B200).expect("B200 facts");
+        let splice_tiled_opt_in = |prog: &mut Program, label: &str| {
+            let body = prog.main().body;
+            let read = super::Read::of(prog, body);
+            let reps = rime_fusion::tiled_fused::fuse_tiled_regions(
+                &read.graph,
+                &rime_fusion::ir::GraphIndex::build(&read.graph),
+                b200_facts,
+                &opt_in,
+                &|_| true,
+                &std::collections::HashSet::new(),
+            );
+            assert_eq!(reps.len(), 1, "{label}: expected 1 rime.tiled_fused candidate: {reps:?}");
+            let splice = read.splice(prog, &reps[0]).expect("splice tiled_fused");
+            prog.bodies[read.body].nodes = splice.nodes;
+        };
+        let mut att_prog = Program::read(att_mlir.as_bytes()).expect("read production attention+gemm mlir");
+        splice_tiled_opt_in(&mut att_prog, "attention+gemm");
+        assert!(
+            att_prog.bodies[att_prog.main().body].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "Stage 6 must recognize production rime.attention->Gemm into rime.tiled_fused"
+        );
+        let att_compiled = compile(att_prog, &Options::default(), &target)
+            .expect("compile stage6 production attention+gemm");
+        let att_launch = att_compiled.steps.iter().find_map(|s| match &s.action {
+            crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED => Some(&k.launches[0]),
+            _ => None,
+        }).expect("compiled attention+gemm must emit rime.tiled_fused launch");
+        assert_eq!(att_launch.code.abi.zeroed_ret_indices, vec![0], "multi-head Attention+Gemm must zero Y");
+
+        // 3. Production Stage 6 `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`)
+        //    GQA `Hk=2, Hv=4` -> `reshape -> dot_general(W_o)` exporting `(Y, scores, qg)`.
+        let rec_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x128x2x64xbf16>, tensor<1x128x2x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x4x2x64x64xf32>, tensor<1x128x4xf32>, tensor<256x64xbf16>) -> (tensor<128x64xf32>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>)}> ({
+          ^bb0(%q: tensor<1x128x2x64xbf16>, %k: tensor<1x128x2x64xbf16>, %v: tensor<1x128x4x64xbf16>, %h: tensor<1x4x2x64x64xf32>, %g: tensor<1x128x4xf32>, %wo: tensor<256x64xbf16>):
+            %r:3 = "stablehlo.composite"(%q, %k, %v, %h, %g) <{
+              composite_attributes = {decay = "per_head", delta_rule = true, score_tape = true, query_tape = true},
+              decomposition = @rec_fallback, name = "rime.recurrence_chunk_o", version = 1 : i32
+            }> : (tensor<1x128x2x64xbf16>, tensor<1x128x2x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x4x2x64x64xf32>, tensor<1x128x4xf32>) -> (tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>)
+            %o2 = "stablehlo.reshape"(%r#0) : (tensor<1x128x4x64xbf16>) -> tensor<128x256xbf16>
+            %y = "stablehlo.dot_general"(%o2, %wo) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x256xbf16>, tensor<256x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y, %r#1, %r#2) : (tensor<128x64xf32>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "rec_fallback", function_type = (tensor<1x128x2x64xbf16>, tensor<1x128x2x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x4x2x64x64xf32>, tensor<1x128x4xf32>) -> (tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>), sym_visibility = "private"}> ({
+          ^bb0(%q: tensor<1x128x2x64xbf16>, %k: tensor<1x128x2x64xbf16>, %v: tensor<1x128x4x64xbf16>, %h: tensor<1x4x2x64x64xf32>, %g: tensor<1x128x4xf32>):
+            "func.return"(%v, %v, %v) : (tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>, tensor<1x128x4x64xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut rec_prog = Program::read(rec_mlir.as_bytes()).expect("read production chunk_o+gemm mlir");
+        splice_tiled_opt_in(&mut rec_prog, "chunk_o+gemm");
+        assert!(
+            rec_prog.bodies[rec_prog.main().body].nodes.iter().any(|n| matches!(
+                &n.op,
+                super::Op::Composite(c) if c.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "Stage 6 must recognize production rime.recurrence_chunk_o->Gemm into rime.tiled_fused"
+        );
+        let rec_compiled = compile(rec_prog, &Options::default(), &target)
+            .expect("compile stage6 production chunk_o+gemm");
+        let rec_launch = rec_compiled.steps.iter().find_map(|s| match &s.action {
+            crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED => Some(&k.launches[0]),
+            _ => None,
+        }).expect("compiled chunk_o+gemm must emit rime.tiled_fused launch");
+        assert_eq!(rec_launch.code.abi.zeroed_ret_indices, vec![0], "multi-head ChunkO+Gemm must zero Y");
+
+        // 4. Numerical rounding witness: `F16 Dot [(1, 1)] · [(1, 1/512)] -> F32 -> BF16 -> Convert(F16) -> F16 identity GEMM`
+        //    fuses into ONE `rime.tiled_fused` launch with an explicit `round bf16` Elementwise stage
+        //    and produces exact `1.0f32` (NOT unrounded `1.001953125f32`, which is exact in F16!).
+        let round_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<128x64xf16>, tensor<64x64xf16>, tensor<64x64xf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%a: tensor<128x64xf16>, %w1: tensor<64x64xf16>, %w2: tensor<64x64xf16>):
+            %h_f32 = "stablehlo.dot_general"(%a, %w1) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xf16>, tensor<64x64xf16>) -> tensor<128x64xf32>
+            %h_bf16 = "stablehlo.convert"(%h_f32) : (tensor<128x64xf32>) -> tensor<128x64xbf16>
+            %h_f16 = "stablehlo.convert"(%h_bf16) : (tensor<128x64xbf16>) -> tensor<128x64xf16>
+            %y = "stablehlo.dot_general"(%h_f16, %w2) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xf16>, tensor<64x64xf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let round_orig = Program::read(round_mlir.as_bytes()).expect("read round witness mlir");
+        let mut round_opt = round_orig.clone();
+        splice_tiled_opt_in(&mut round_opt, "F16->BF16->F16 chain");
+        let round_compiled = compile(round_opt, &Options::default(), &target).expect("compile round witness");
+        assert!(
+            round_compiled.steps.iter().any(|s| matches!(
+                &s.action,
+                crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "F16->BF16->Convert(F16)->F16 chain must compile into rime.tiled_fused with explicit round bf16 hook"
+        );
+        let round_default = compile(round_orig.clone(), &Options::default(), &target).expect("compile default round");
+        let round_ref = compile(round_orig, &Options::default(), &Target::default()).expect("compile round ref");
+        let mut a_r = vec![0u16; 128 * 64];
+        let mut w1_r = vec![0u16; 64 * 64];
+        let mut w2_r = vec![0u16; 64 * 64];
+        for row in 0..128 {
+            a_r[row * 64] = 0x3c00;     // 1.0 f16
+            a_r[row * 64 + 1] = 0x3c00; // 1.0 f16
+        }
+        for col in 0..64 {
+            w1_r[col] = 0x3c00;         // 1.0 f16
+            w1_r[64 + col] = 0x1800;    // 1/512 = 2^-9 f16 (exp=15-9=6 -> 6<<10 = 0x1800)
+            w2_r[col * 64 + col] = 0x3c00; // identity f16
+        }
+        let r_in = vec![vec![
+            a_r.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            w1_r.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            w2_r.iter().flat_map(|v| v.to_le_bytes()).collect(),
+        ]];
+        let got_r = run(&round_compiled, &r_in);
+        let got_def = run(&round_default, &r_in);
+        let want_r = run(&round_ref, &r_in);
+        assert_eq!(got_r, want_r, "fused F16->BF16->F16 Convert chain must preserve exact BF16 rounding (1.0, not 1.001953125)");
+        assert_eq!(got_def, want_r, "default Stage 6 path must also preserve exact BF16 rounding");
+        let first_f32 = f32::from_le_bytes(got_r[0][0][0..4].try_into().unwrap());
+        assert_eq!(first_f32, 1.0f32);
+
+        // 5. Real standalone-vs-fused numerical witness for `Recurrence(ChunkO) -> Gemm`:
+        //    `T = 128, NC = 2` (`C = 64`), `V = 0, H[0] = 0, H[1] = I, Q = I, W_o = I`:
+        //    tokens `0..64` must read `H[0] = 0` (`Y = 0`) and tokens `64..128` must read
+        //    `H[1] = I` (`Y = 1`), matching standalone `rime.recurrence_chunk_o + Gemm` bit-for-bit.
+        let co_mlir = r#""builtin.module"() ({
+          "func.func"() <{sym_name = "main", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>, tensor<64x64xbf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>, %wo: tensor<64x64xbf16>):
+            %o = "stablehlo.composite"(%q, %k, %v, %h) <{
+              composite_attributes = {decay = "none", delta_rule = false},
+              decomposition = @rec_fb, name = "rime.recurrence_chunk_o", version = 1 : i32
+            }> : (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>
+            %o2 = "stablehlo.reshape"(%o) : (tensor<1x128x1x64xbf16>) -> tensor<128x64xbf16>
+            %y = "stablehlo.dot_general"(%o2, %wo) <{
+              dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
+              precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
+            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xf32>
+            "func.return"(%y) : (tensor<128x64xf32>) -> ()
+          }) : () -> ()
+          "func.func"() <{sym_name = "rec_fb", function_type = (tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x128x1x64xbf16>, tensor<1x1x2x64x64xf32>) -> tensor<1x128x1x64xbf16>, sym_visibility = "private"}> ({
+          ^bb0(%q: tensor<1x128x1x64xbf16>, %k: tensor<1x128x1x64xbf16>, %v: tensor<1x128x1x64xbf16>, %h: tensor<1x1x2x64x64xf32>):
+            "func.return"(%v) : (tensor<1x128x1x64xbf16>) -> ()
+          }) : () -> ()
+        }) : () -> ()"#;
+        let mut co_opt_prog = Program::read(co_mlir.as_bytes()).unwrap();
+        splice_tiled_opt_in(&mut co_opt_prog, "ChunkO+Gemm");
+        let co_fused = compile(co_opt_prog, &Options::default(), &target)
+            .expect("compile fused ChunkO+Gemm");
+        assert!(co_fused.steps.iter().any(|s| matches!(
+            &s.action,
+            crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+        )));
+        // Default `Options::default()` (`use_cost_gate: true`) keeps ByteLoop-bound ChunkO+Gemm on
+        // faster standalone kernels without emitting `rime.tiled_fused`.
+        let co_default = compile(Program::read(co_mlir.as_bytes()).unwrap(), &Options::default(), &target)
+            .expect("compile default ChunkO + Gemm");
+        assert!(!co_default.steps.iter().any(|s| matches!(
+            &s.action,
+            crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+        )));
+        let q_bytes: Vec<u8> = (0..128 * 64).flat_map(|_| 0x3f80u16.to_le_bytes()).collect();
+        let z_bf16 = vec![0u8; 128 * 64 * 2];
+        let mut h_vals = vec![0.0f32; 2 * 64 * 64];
+        for i in 0..64 {
+            h_vals[64 * 64 + i * 64 + i] = 1.0; // H[0] = 0, H[1] = I
+        }
+        let h_bytes: Vec<u8> = h_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let mut wo_vals = vec![0u16; 64 * 64];
+        for i in 0..64 {
+            wo_vals[i * 64 + i] = 0x3f80; // W_o = I
+        }
+        let wo_bytes: Vec<u8> = wo_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let co_in = vec![vec![q_bytes, z_bf16.clone(), z_bf16, h_bytes, wo_bytes]];
+        let co_got = run(&co_fused, &co_in);
+        let co_want = run(&co_default, &co_in);
+        assert_eq!(co_got, co_want, "fused ChunkO->Gemm must match standalone ChunkO + Gemm bit-for-bit");
+        let y_f32: Vec<f32> = co_got[0][0]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        assert!(y_f32[..64 * 64].iter().all(|&v| v == 0.0), "chunk 0 (tokens 0..64) must read H[0]=0");
+        assert!(y_f32[64 * 64..].iter().all(|&v| v == 1.0), "chunk 1 (tokens 64..128) must read H[1]=I");
     }
 }

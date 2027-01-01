@@ -578,6 +578,8 @@ pub enum RowOutputKind {
     Parted { parts: u16 },
     /// `[R, count]` per-row FP32 CTA-reduced output (`count >= 1`, consumes `count` program outputs).
     RowSums { count: u16 },
+    /// Rank-1 `[R]` scalar per-row FP32 CTA-reduced output (consumes 1 program output).
+    RowSumScalar,
 }
 
 /// Reduction / normalization kernel mode for [`TileOpAttachment::RowReduceProgram`].
@@ -692,12 +694,16 @@ pub enum TileOpAttachment {
         /// Maps each side of `post_program` to an input view in `ScheduleOp::Elementwise::inputs`.
         post_side_views: Vec<BufferId>,
         reduce: RowReduceMode,
-        /// Maps each auxiliary output view (`outputs[1..]`) to `(is_post, prog_out_idx)`.
+        /// Maps each auxiliary output view (`outputs[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
         aux_sources: Vec<(bool, u16)>,
         /// Optional SMEM single-load staging capacity in FP32 elements (`0` = stream only).
         stage_cap_elems: u32,
-        /// All output GMEM views (`[primary_out, aux0, ...]`).
+        /// All output GMEM views (`[primary_out, aux0, ..., stat_out?]`).
         outputs: Vec<BufferId>,
+        /// When true, appends a runtime `p_eps: F32` scalar parameter instead of baking `eps_bits`.
+        runtime_eps: bool,
+        /// When true, the trailing view in `outputs` is a rank-1 `[R]` F32 row statistic (`msq`).
+        stat_output: bool,
         accurate: bool,
         uses_pdl: bool,
         min_cta_per_sm: u32,
@@ -719,21 +725,35 @@ pub enum DynamicWorkAxis {
 }
 
 /// Optional runtime work-scaling & early-exit contract reading a fixed 4 KiB
-/// `DynamicWorkHeader` device buffer passed as an extra trailing `U64` kernel parameter
-/// (`p_dyn_work`). Enables `<1 µs` O(1) shape-polymorphic monolithic CUDA graph replay
-/// without per-shape graph duplication or per-node `cuGraphExecKernelNodeSetParams`.
+/// [`crate::dynamic_work::DynamicWorkHeader`] device buffer passed as an extra trailing `U64`
+/// kernel parameter (`p_dyn_hdr`, `U8[4096]`, 64-byte aligned). Enables `<1 µs` O(1)
+/// shape-polymorphic monolithic CUDA graph replay without per-shape graph duplication or
+/// per-node `cuGraphExecKernelNodeSetParams`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DynamicWorkBound {
-    /// Byte offset inside the 4 KiB `DynamicWorkHeader` storing the dynamic `u32` work
-    /// bound (e.g. `16` = `active_rows`, `20`/`24`/`28` = `num_tiles_{x,y,z}`,
-    /// `3200 + 4 * stage_id` = `stage_num_tiles[stage_id]`). Must be 4-byte aligned and `< 4096`.
+    /// Byte offset inside the 4 KiB [`crate::dynamic_work::DynamicWorkHeader`] storing the
+    /// dynamic `u32` work bound (e.g. [`crate::dynamic_work::OFF_ACTIVE_ROWS`],
+    /// [`crate::dynamic_work::OFF_NUM_TILES_X`], or
+    /// [`crate::dynamic_work::DynamicWorkHeader::stage_tiles_offset`]). Must be 4-byte aligned
+    /// and `< 4096`.
     pub count_offset: u32,
     /// Grid axis (or linear CTA index) clamped against the dynamic `u32` count.
     pub axis: DynamicWorkAxis,
-    /// Optional bit index (`0..32`) tested in `early_exit_mask` (header byte offset `40`):
-    /// when `(early_exit_mask & (1 << bit)) != 0`, the CTA/cluster exits immediately before
-    /// any TMEM allocation, cluster barrier, or global memory access.
+    /// Optional bit index (`0..32`) tested in `early_exit_mask`
+    /// ([`crate::dynamic_work::OFF_EARLY_EXIT_MASK`]): when `(early_exit_mask & (1 << bit)) != 0`,
+    /// the CTA/cluster exits immediately before any TMEM allocation, cluster barrier, or global
+    /// memory access.
     pub early_exit_bit: Option<u8>,
+}
+
+impl From<crate::dynamic_work::DynamicWorkBinding> for DynamicWorkBound {
+    fn from(binding: crate::dynamic_work::DynamicWorkBinding) -> Self {
+        Self {
+            count_offset: binding.tile_limit_offset,
+            axis: DynamicWorkAxis::X,
+            early_exit_bit: None,
+        }
+    }
 }
 
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
@@ -747,8 +767,9 @@ pub struct TiledProgram {
     /// Optional explicit physical shared-memory overlay layout, resolved and lifetime-checked into
     /// [`crate::ir::ScheduleAccessPlan`] without modifying Aeneas-verified `KernelSchedule`.
     pub physical_layout: Option<PhysicalSmemLayout>,
-    /// Optional runtime work-scaling / early-exit bound reading a 4 KiB `DynamicWorkHeader`
-    /// device buffer (appended as trailing `p_dyn_work` U64 kernel argument).
+    /// Optional runtime work-scaling / early-exit bound reading a 4 KiB
+    /// [`crate::dynamic_work::DynamicWorkHeader`] device buffer (appended as trailing
+    /// `p_dyn_hdr` `U8[4096]` U64 kernel argument, 64-byte aligned).
     pub dynamic_work: Option<DynamicWorkBound>,
 }
 
@@ -1284,10 +1305,13 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     if let Some(dw) = prog.dynamic_work {
-        if !dw.count_offset.is_multiple_of(4) || dw.count_offset >= 4096 {
+        if !dw.count_offset.is_multiple_of(4)
+            || (dw.count_offset as usize) + 4 > crate::dynamic_work::DYNAMIC_WORK_HEADER_BYTES
+        {
             return Err(TiledProgramError::InvalidDynamicWork(format!(
-                "count_offset={} must be 4-byte aligned and < 4096",
-                dw.count_offset
+                "count_offset={} must be 4-byte aligned and < {}",
+                dw.count_offset,
+                crate::dynamic_work::DYNAMIC_WORK_HEADER_BYTES,
             )));
         }
         if let Some(bit) = dw.early_exit_bit
@@ -2695,6 +2719,7 @@ pub fn validate_tiled_program_with_access_plan(
                 post_side_views,
                 aux_sources,
                 outputs,
+                stat_output,
                 min_cta_per_sm,
                 ..
             } => {
@@ -2728,10 +2753,10 @@ pub fn validate_tiled_program_with_access_plan(
                         detail: format!("RowReduceProgram outputs[0] ({}) must match Elementwise output ({output})", outputs[0]),
                     });
                 }
-                if aux_sources.len() + 1 != outputs.len() {
+                if aux_sources.len() + 1 + usize::from(*stat_output) != outputs.len() {
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
-                        detail: "RowReduceProgram aux_sources length must equal outputs.len() - 1".into(),
+                        detail: "RowReduceProgram aux_sources + stat_output length must equal outputs.len() - 1".into(),
                     });
                 }
                 let mut seen_outs = BTreeSet::new();
@@ -4971,7 +4996,6 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
     let p_s = views.add(cfg.io_dtype, vec![c.tq64, c.tk64], &["q", "k"], stage_space, false);
     let acc_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let pv_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
-    let acc_out_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let o_s = views.add(cfg.out_dtype, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let lse_s = views.add(ScalarDType::F32, vec![c.tq64], &["q"], stage_space, false);
 
@@ -5014,7 +5038,7 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
         }),
     );
     ops.push(ScheduleOp::Product { lhs: p_s, rhs: v_s, acc: pv_s, m: cfg.tile_q, n: c.d32, k: cfg.tile_kv, cta_group: 1, role: 0 });
-    ops.push(ScheduleOp::ScanStep { state: acc_s, input: pv_s, output: acc_out_s, role: 0 });
+    ops.push(ScheduleOp::ScanStep { state: acc_s, input: pv_s, output: acc_s, role: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
 
     let fin_idx = ops.len();
@@ -5862,12 +5886,13 @@ pub fn build_tiled_row_program(
     }
     let mut out_bindings = Vec::with_capacity(outputs.len());
     for &(dt, kind) in outputs {
-        let shape = match kind {
-            RowOutputKind::Row => vec![1, cols],
-            RowOutputKind::Parted { parts } => vec![1, cols.saturating_mul(u64::from(parts.max(1)))],
-            RowOutputKind::RowSums { count } => vec![1, u64::from(count.max(1))],
+        let (shape, names): (Vec<u64>, &[&str]) = match kind {
+            RowOutputKind::Row => (vec![1, cols], &["r", "c"]),
+            RowOutputKind::Parted { parts } => (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"]),
+            RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
+            RowOutputKind::RowSumScalar => (vec![1], &["r"]),
         };
-        let oid = views.add(dt, shape, &["r", "c"], MemorySpace::Gmem, true);
+        let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
         out_bindings.push((oid, kind));
     }
     if smem_bytes > 0 {
@@ -5917,22 +5942,25 @@ pub struct RowReduceProgramConfig {
     pub post_side_indices: Vec<usize>,
     /// `(dtype, is_1d_col_broadcast)` per kernel GMEM input view in exact ABI order.
     pub inputs: Vec<(ScalarDType, bool)>,
-    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ...]`).
+    /// Output GMEM view dtypes in exact ABI order (`[primary_out, aux0, ..., stat_out?]`).
     pub output_dtypes: Vec<ScalarDType>,
-    /// Maps each auxiliary output (`output_dtypes[1..]`) to `(is_post, prog_out_idx)`.
+    /// Maps each auxiliary output (`output_dtypes[1..1+aux_sources.len()]`) to `(is_post, prog_out_idx)`.
     pub aux_sources: Vec<(bool, u16)>,
     pub stage_cap_elems: u32,
     pub smem_bytes: u32,
+    pub runtime_eps: bool,
+    pub stat_output: bool,
 }
 
 /// Builds a device-agnostic multi-pass row-reduction [`TiledProgram`] (`pre_program` ->
-/// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`) lowered through `cute/schedule/rows.rs`.
+/// `RowReduceMode` -> `post_program`, e.g. `rime.row_chain`, `MhcCollapsedNorm`) lowered through
+/// `cute/schedule/rows.rs`.
 pub fn build_tiled_row_reduce_program(
     cfg: RowReduceProgramConfig,
 ) -> Result<TiledProgram, TiledProgramError> {
     if cfg.inputs.is_empty()
         || cfg.output_dtypes.is_empty()
-        || cfg.aux_sources.len() + 1 != cfg.output_dtypes.len()
+        || cfg.aux_sources.len() + 1 + usize::from(cfg.stat_output) != cfg.output_dtypes.len()
         || cfg.block_threads == 0
         || cfg.min_cta_per_sm == 0
     {
@@ -5969,8 +5997,13 @@ pub fn build_tiled_row_reduce_program(
     let pre_side_views = resolve_sides(&cfg.pre_side_indices)?;
     let post_side_views = resolve_sides(&cfg.post_side_indices)?;
     let mut out_ids = Vec::with_capacity(cfg.output_dtypes.len());
-    for &dt in &cfg.output_dtypes {
-        out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+    let row_out_count = cfg.output_dtypes.len() - usize::from(cfg.stat_output);
+    for (i, &dt) in cfg.output_dtypes.iter().enumerate() {
+        if i < row_out_count {
+            out_ids.push(views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, true));
+        } else {
+            out_ids.push(views.add(dt, vec![1], &["r"], MemorySpace::Gmem, true));
+        }
     }
     if cfg.smem_bytes > 0 {
         let words = u64::from(cfg.smem_bytes.div_ceil(4));
@@ -5989,6 +6022,8 @@ pub fn build_tiled_row_reduce_program(
             aux_sources: cfg.aux_sources,
             stage_cap_elems: cfg.stage_cap_elems,
             outputs: out_ids,
+            runtime_eps: cfg.runtime_eps,
+            stat_output: cfg.stat_output,
             accurate: cfg.accurate,
             uses_pdl: cfg.uses_pdl,
             min_cta_per_sm: cfg.min_cta_per_sm,

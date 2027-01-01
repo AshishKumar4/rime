@@ -270,7 +270,7 @@ pub struct GemmPlanRequest {
 }
 
 /// Certified hardware launch plan for dense or grouped Stage 4 GEMM kernels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GemmLaunchPlan {
     pub family: NvidiaIsaFamily,
     pub tile_m: u32,

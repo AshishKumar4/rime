@@ -72,6 +72,27 @@ pub enum ScheduleLowerError {
     Emit(String),
 }
 
+/// Concrete hardware execution path emitted by [`lower_tiled_schedule`] for a [`ScheduleOp::Product`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProductExecKind {
+    Tcgen05OrWgmma,
+    MmaSync,
+    ScalarFma,
+}
+
+/// Concrete hardware execution path emitted by [`lower_tiled_schedule`] for a [`ScheduleOp::AsyncCopy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopyExecKind {
+    /// Hardware asynchronous TMA (`cp.async.bulk.tensor` / `tma.store`) or `cp.async` copy.
+    HardwareAsync,
+    /// Vectorized Blackwell TMEM drain/stage (`tcgen05.ld` + `v4`/`f32` store, or `tcgen05.st`).
+    VectorizedTmem,
+    /// Element-wise F32 `DrainMode::ReduceAdd` (`red.global.add.f32`).
+    ElementReduceAdd,
+    /// Scalar byte-by-byte `ld.{global,shared}.u8` / `st.{global,shared}.u8` fallback loop.
+    ByteLoop { with_div_rem: bool },
+}
+
 /// Complete certified PTX kernel artifact lowered from one verified [`KernelSchedule`].
 #[derive(Debug, Clone)]
 pub struct LoweredSchedule {
@@ -82,6 +103,34 @@ pub struct LoweredSchedule {
     pub smem_bytes: u32,
     pub peak_tmem_columns: u32,
     pub report: VerifiedReport,
+    /// Per-`ScheduleOp::Product` op index execution path (single source of truth for mixed
+    /// tensor-core / `mma.sync` / scalar-FMA pricing).
+    pub product_exec_kinds: BTreeMap<usize, ProductExecKind>,
+    /// Per-`ScheduleOp::AsyncCopy` op index execution path (single source of truth for hardware
+    /// async/TMEM vs scalar byte-loop copy pricing).
+    pub copy_exec_kinds: BTreeMap<usize, CopyExecKind>,
+}
+
+impl LoweredSchedule {
+    /// Wraps an already-generated single-kernel artifact (from `rows` or `loops`) into a
+    /// [`LoweredSchedule`] without per-product schedule ops.
+    pub(crate) fn from_generated(
+        generated: crate::codegen::ir::GeneratedKernel,
+        report: VerifiedReport,
+    ) -> Self {
+        let kernel = generated.module.kernels[0].clone();
+        Self {
+            kernel,
+            module: generated.module,
+            ptx_text: generated.ptx_text,
+            abi: generated.formal_abi,
+            smem_bytes: generated.smem_bytes,
+            peak_tmem_columns: generated.tmem_columns,
+            report,
+            product_exec_kinds: BTreeMap::new(),
+            copy_exec_kinds: BTreeMap::new(),
+        }
+    }
 }
 
 /// NVIDIA PTX implementation of the device-agnostic [`ScheduleLowerer`] trait.
@@ -299,7 +348,7 @@ fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerE
         )));
     };
     let floor = if maj >= 10 {
-        (8, 8)
+        (8, 7)
     } else if maj == 9 {
         (8, 6)
     } else {
@@ -827,16 +876,16 @@ pub(super) fn push_dynamic_work_abi_param(
 ) -> Option<()> {
     let arg_u8 = u8::try_from(arg_specs.len()).ok()?;
     params.push(PtxParam {
-        name: "p_dyn_work".into(),
+        name: "p_dyn_hdr".into(),
         kind: PtxParamKind::Scalar(PtxType::U64),
     });
     param_roles.push(FormalParamRole::DeviceArg(arg_u8));
     scalar_rules.push(ScalarParamRule::Any);
     arg_specs.push(FormalBufferSpec {
-        dtype_mask: dtype_bit(BufferDType::U32),
+        dtype_mask: dtype_bit(BufferDType::U8),
         rank: Some(1),
         dims: [
-            DimConstraint::Fixed(1024),
+            DimConstraint::Fixed(rime_schedule::dynamic_work::DYNAMIC_WORK_HEADER_BYTES as u64),
             DimConstraint::AnyPos,
             DimConstraint::AnyPos,
             DimConstraint::AnyPos,
@@ -848,9 +897,10 @@ pub(super) fn push_dynamic_work_abi_param(
 }
 
 /// Emits `<1 µs` dynamic work-scaling and early-exit gating reading a fixed 4 KiB
-/// `DynamicWorkHeader` device buffer (`p_dyn_work`). Must execute BEFORE any TMEM allocation,
-/// cluster barrier, mbarrier init, or `setmaxnreg` split. When `cluster > 1`, rounds the CTA's
-/// work coordinate down to its cluster origin so all CTAs in a cluster exit or continue together.
+/// [`rime_schedule::dynamic_work::DynamicWorkHeader`] device buffer (`p_dyn_hdr`, `U8[4096]`,
+/// 64-byte aligned). Must execute BEFORE any TMEM allocation, cluster barrier, mbarrier init,
+/// or `setmaxnreg` split. When `cluster > 1`, rounds the CTA's work coordinate down to its
+/// cluster origin so all CTAs in a cluster exit or continue together.
 fn emit_dynamic_work_prelude(
     body: &mut Vec<String>,
     grid: [u32; 3],
@@ -859,11 +909,13 @@ fn emit_dynamic_work_prelude(
     dw: DynamicWorkBound,
 ) {
     let cluster_ctas = cluster[0] * cluster[1] * cluster[2];
-    body.push("ld.param.u64 %rd_dyn, [p_dyn_work];".into());
+    body.push("ld.param.u64 %rd_dyn, [p_dyn_hdr];".into());
     body.push("cvta.to.global.u64 %rd_dyn, %rd_dyn;".into());
     if let Some(bit) = dw.early_exit_bit {
-        // `DynamicWorkHeader::early_exit_mask` resides at byte offset 40.
-        body.push("ld.global.u32 %r_tmp, [%rd_dyn + 40];".into());
+        body.push(format!(
+            "ld.global.u32 %r_tmp, [%rd_dyn + {}];",
+            rime_schedule::dynamic_work::OFF_EARLY_EXIT_MASK
+        ));
         body.push(format!("and.b32 %r_tmp, %r_tmp, {};", 1u32 << bit));
         body.push("setp.ne.u32 %p_done, %r_tmp, 0;".into());
         body.push("@%p_done bra L_DYN_EXIT;".into());
@@ -1845,7 +1897,7 @@ pub fn lower_tiled_schedule(
     if prog.dynamic_work.is_some() {
         push_dynamic_work_abi_param(&mut params, &mut param_roles, &mut scalar_rules, &mut arg_specs)
             .ok_or_else(|| ScheduleLowerError::UnsupportedFeature("operand count exceeds 255".into()))?;
-        arg_starts.push(4);
+        arg_starts.push(64);
     }
 
     let mut allowed_aliases = Vec::with_capacity(ret_alias_pairs.len());
@@ -2560,6 +2612,8 @@ pub fn lower_tiled_schedule(
     let mut max_tmem_st_regs = 0u32;
     let mut used_h_pair = false;
     let mut used_vec_cp = false;
+    let mut product_exec_kinds: BTreeMap<usize, ProductExecKind> = BTreeMap::new();
+    let mut copy_exec_kinds: BTreeMap<usize, CopyExecKind> = BTreeMap::new();
 
     let ring_specs: BTreeMap<u32, &rime_schedule::ir::RingSpec> =
         schedule.rings.iter().map(|r| (r.id, r)).collect();
@@ -3286,6 +3340,7 @@ pub fn lower_tiled_schedule(
                 if let Some(TileOpAttachment::TmaTransfer { ring_cycle_depth, drain, defer_wait }) =
                     prog.op_attachments.get(&op_idx)
                 {
+                    copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     match (view_storage[src], view_storage[dst]) {
                         (ViewStorage::Tma { param_reg_idx, .. }, ViewStorage::Smem { .. }) => {
@@ -3492,12 +3547,14 @@ pub fn lower_tiled_schedule(
                             &mut body, CopyAtom::CpAsync { bytes: cp_w, cache_global: cp_w == 16 },
                             "%r_saddr", "%rd_a", pred.then_some("%r_tmp"),
                         );
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                         finish_cp_async_loop(
                             &mut body, span.threads, &l_cp, &l_cpe, role, *dst, active_loops.len(),
                             ring.map(|r| (role, r, *slot)), &mut dirty_cp_async_slots, &mut pending_unringed_cp,
                         );
                         deferred_cp = ring.is_none();
                     } else if drain_mode == DrainMode::ReduceAdd {
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::ElementReduceAdd);
                         if !copy_bytes.is_multiple_of(4) || !src_byte_off.is_multiple_of(src_eb) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                                 "ReduceAdd AsyncCopy op {op_idx} requires F32 element-aligned byte interval"
@@ -3581,6 +3638,10 @@ pub fn lower_tiled_schedule(
                         // Exact byte-interval raw copy `[src_byte_off .. src_byte_off + copy_bytes)`
                         // preserving raw element bits across all dtypes, mapped prefixes, and split
                         // ring copies (tail-out-of-bounds reads zero-pad, tail stores skip).
+                        copy_exec_kinds.insert(
+                            op_idx,
+                            CopyExecKind::ByteLoop { with_div_rem: src_eb > 1 || dst_eb > 1 },
+                        );
                         body.push(format!("{l_cp}:"));
                         body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
                         body.push(format!("@%p_done bra {l_cpe};"));
@@ -3677,6 +3738,7 @@ pub fn lower_tiled_schedule(
                             && src_byte_off.is_multiple_of(4)
                             && smem_dst_base.is_multiple_of(4);
                         if aligned_cp {
+                            copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                             let width: u8 = if copy_bytes.is_multiple_of(16)
                                 && src_byte_off.is_multiple_of(16)
                                 && smem_dst_base.is_multiple_of(16)
@@ -3712,6 +3774,10 @@ pub fn lower_tiled_schedule(
                             );
                             deferred_cp = ring.is_none();
                         } else {
+                            copy_exec_kinds.insert(
+                                op_idx,
+                                CopyExecKind::ByteLoop { with_div_rem: false },
+                            );
                             body.push(format!("{l_cp}:"));
                             body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
                             body.push(format!("@%p_done bra {l_cpe};"));
@@ -3725,6 +3791,7 @@ pub fn lower_tiled_schedule(
                         }
                     }
                     (ViewStorage::Tmem, ViewStorage::Gmem { .. } | ViewStorage::Smem { .. }) => {
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::VectorizedTmem);
                         if span.threads != 128 || !span.start.is_multiple_of(128) {
                             return Err(ScheduleLowerError::UnsupportedFeature(
                                 "TMEM drain requires a 128-thread warpgroup-aligned role".into(),
@@ -3893,6 +3960,7 @@ pub fn lower_tiled_schedule(
                         )?;
                     }
                     (ViewStorage::Smem { offset: src_off, .. }, ViewStorage::Tmem) => {
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::VectorizedTmem);
                         if span.threads != 128 || !span.start.is_multiple_of(128) || dst_v.shape.len() != 2 || dst_v.shape[0] != 128 {
                             return Err(ScheduleLowerError::UnsupportedFeature(
                                 "Smem -> TMEM stage requires 128-thread warpgroup-aligned [128, K] view".into(),
@@ -3976,6 +4044,10 @@ pub fn lower_tiled_schedule(
                     (ViewStorage::Smem { .. }, ViewStorage::Gmem { .. })
                     | (ViewStorage::Smem { .. }, ViewStorage::Smem { .. })
                     | (ViewStorage::Gmem { .. }, ViewStorage::Gmem { .. }) => {
+                        copy_exec_kinds.insert(
+                            op_idx,
+                            CopyExecKind::ByteLoop { with_div_rem: false },
+                        );
                         let src_ring = consumer_ring_view_off.get(src).copied();
                         let smem_src_base = match src_st {
                             ViewStorage::Smem { offset, .. } => Some(src_ring.map_or(offset, |b| b.static_off)),
@@ -4279,6 +4351,7 @@ pub fn lower_tiled_schedule(
                     _ => None,
                 };
                 if let Some(product) = products.by_op.get(&op_idx) {
+                    product_exec_kinds.insert(op_idx, ProductExecKind::Tcgen05OrWgmma);
                     let in_fused_loop = fused_by_product.contains_key(&op_idx);
                     consumer_ring_view_off.remove(acc);
                     let a_base = if matches!(lhs_st, ViewStorage::Smem { .. }) {
@@ -4430,6 +4503,7 @@ pub fn lower_tiled_schedule(
                     // supporting BF16 & F16 across sm_80..sm_120a, all 4 transpose combinations,
                     // arbitrary row/col SMEM majors, multi-warp CTAs, and SMEM/GMEM/tail/ReduceAdd
                     // accumulators. Every warp executes full-mask warp-uniform tiles.
+                    product_exec_kinds.insert(op_idx, ProductExecKind::MmaSync);
                     used_tc_mma = true;
                     consumer_ring_view_off.remove(acc);
                     let a_base = lhs_ring.map_or(lhs_smem_off, |b| b.static_off);
@@ -4558,6 +4632,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_tc};"));
                     body.push(format!("{l_tce}:"));
                 } else if matches!(acc_st, ViewStorage::Tmem) {
+                    product_exec_kinds.insert(op_idx, ProductExecKind::ScalarFma);
                     if !supports_tmem_ops(target)
                         || guarded
                         || span.threads != 128
@@ -4593,6 +4668,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_col};"));
                     body.push(format!("{l_cole}:"));
                 } else {
+                    product_exec_kinds.insert(op_idx, ProductExecKind::ScalarFma);
                     let mn = m.checked_mul(*n).ok_or_else(|| {
                         ScheduleLowerError::UnsupportedFeature("Product M*N overflows u32".into())
                     })?;
@@ -5786,9 +5862,11 @@ pub fn lower_tiled_schedule(
                 body.push("add.f32 %f_acc, %f_a, %f_b;".into());
                 let (sg2, sp2) = emit_view_elem_addr(&mut body, st_v, st_st, st_ring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr")?;
                 emit_store_elem_f32(&mut body, sg2, sp2, DrainMode::Store, if sg2 { "%rd_a" } else { "%r_saddr" }, st_v.dtype, "%f_acc")?;
-                consumer_ring_view_off.remove(output);
-                let (og, op_p) = emit_view_elem_addr(&mut body, out_v, out_st, None, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr")?;
-                emit_store_elem_f32(&mut body, og, op_p, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, "%f_acc")?;
+                if output != state || drain_mode != DrainMode::Store {
+                    consumer_ring_view_off.remove(output);
+                    let (og, op_p) = emit_view_elem_addr(&mut body, out_v, out_st, None, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr")?;
+                    emit_store_elem_f32(&mut body, og, op_p, drain_mode, if og { "%rd_a" } else { "%r_saddr" }, out_v.dtype, "%f_acc")?;
+                }
                 body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
                 body.push(format!("bra {l_s};"));
                 body.push(format!("{l_se}:"));
@@ -6528,6 +6606,8 @@ pub fn lower_tiled_schedule(
         smem_bytes,
         peak_tmem_columns: report.peak_tmem_columns,
         report,
+        product_exec_kinds,
+        copy_exec_kinds,
     })
 }
 
@@ -13036,14 +13116,17 @@ mod tests {
             let low = NvidiaPtxLowerer.lower_tiled(&prog, &TargetSm::Sm103a).unwrap();
             let aud = audit_protocol(&low.kernel, &low.abi, facts_bw, 0).unwrap();
             assert!(aud.defects.is_empty(), "2-CTA DynamicWorkBound defects: {:?}", aud.defects);
+            assert_eq!(low.kernel.params.last().map(|p| p.name.as_str()), Some("p_dyn_hdr"));
+            assert_eq!(low.abi.arg_specs.last().map(|s| s.dtype_mask), Some(dtype_bit(BufferDType::U8)));
+            assert_eq!(low.abi.starts.args.last().copied(), Some(64));
             let a = vec![1.0f32; (pm * 4 * pk) as usize];
             let b = vec![0.5f32; (pk * pn * 2) as usize];
             let sentinel = vec![-9.0f32; (pm * 4 * pn) as usize];
             for (limit, mask, c0_runs, c1_runs) in [(2u32, 0u32, true, false), (3u32, 0u32, true, true), (4u32, 1u32 << 2, false, false)] {
-                let mut hdr = vec![0u32; 1024];
-                hdr[20 / 4] = limit;
-                hdr[40 / 4] = mask;
-                let hdr_bytes: Vec<u8> = hdr.into_iter().flat_map(u32::to_le_bytes).collect();
+                let mut hdr = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+                hdr.num_tiles_x = limit;
+                hdr.early_exit_mask = mask;
+                let hdr_bytes = hdr.to_le_bytes().to_vec();
                 let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                     low.kernel.body.stmts().unwrap(), Some("smem_sched"), [4, 1, 1], [2, 1, 1], 128,
                     low.smem_bytes,
@@ -13051,7 +13134,7 @@ mod tests {
                         ("p_arg_0", ParamVal::Buf(0)),
                         ("p_arg_1", ParamVal::Buf(1)),
                         ("p_ret_0", ParamVal::Buf(2)),
-                        ("p_dyn_work", ParamVal::Buf(3)),
+                        ("p_dyn_hdr", ParamVal::Buf(3)),
                     ],
                     vec![bf16_bytes(&a), bf16_bytes(&b), to_f32_bytes(&sentinel), hdr_bytes],
                 ).unwrap();
@@ -13063,6 +13146,168 @@ mod tests {
                 assert_eq!(got[256 * 64], want1, "cluster1 row 256 (limit={limit}, mask={mask})");
                 assert_eq!(got[511 * 64 + 63], want1, "cluster1 row 511");
             }
+        }
+
+        // 4. `Attention -> Gemm` physical SMEM overlay + decreasing legal tile-budget ladder:
+        //    - BF16 `D=128, Sq=128, Skv=64, N=64` fits `128Q` inside B300 232,448 B via overlaid
+        //      dead KV views (`q/o`, `s/pv/y`, `acc/w`), lowers to native Blackwell `tcgen05`,
+        //      and matches exact FP64 attention+projection reference.
+        //    - BF16 `D=256, Sq=128, Skv=128, N=64` shrinks cleanly into `<= 232,448 B` instead
+        //      of accepting an over-budget candidate.
+        //    - An impossible SMEM budget (`8,192 B`) is rejected cleanly.
+        {
+            use rime_schedule::fused_dag::{
+                BridgePlacement, BridgeSpace, FusedBridge, FusedOutputSlot, FusedStage,
+                FusedStageKind, FusedTensorSlot, FusedValueRef, TILED_FUSED_DAG_VERSION,
+                TiledFusedDag, build_tiled_fused_program,
+            };
+            let mk_attn_dag = |sq: u64, skv: u64, d: u64, n: u64| TiledFusedDag {
+                version: TILED_FUSED_DAG_VERSION,
+                inputs: vec![
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 1, sq, d] },
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 1, skv, d] },
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![1, 1, skv, d] },
+                    FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![d, n] },
+                ],
+                outputs: vec![FusedOutputSlot {
+                    source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+                    dtype: ScalarDType::F32,
+                    shape: vec![sq, n],
+                    escapes: true,
+                }],
+                stages: vec![
+                    FusedStage {
+                        kind: FusedStageKind::Attention {
+                            heads_q: 1,
+                            heads_kv: 1,
+                            head_dim: d as u32,
+                            value_dim: d as u32,
+                            scale_bits: (1.0f32 / (d as f32).sqrt()).to_bits(),
+                            softcap_bits: 0,
+                            causal: false,
+                            window_left: None,
+                            window_right: None,
+                            has_bias: false,
+                            has_mask: false,
+                            has_sinks: false,
+                            has_seg_ids: false,
+                            bshd: false,
+                            lse_log2: false,
+                        },
+                        operands: vec![
+                            FusedValueRef::ExternalInput(0),
+                            FusedValueRef::ExternalInput(1),
+                            FusedValueRef::ExternalInput(2),
+                        ],
+                        result_dtypes: vec![ScalarDType::Bf16, ScalarDType::F32],
+                        result_shapes: vec![vec![1, 1, sq, d], vec![1, 1, sq]],
+                    },
+                    FusedStage {
+                        kind: FusedStageKind::Gemm {
+                            m: sq,
+                            n,
+                            k: d,
+                            transpose_a: false,
+                            transpose_b: false,
+                            accum_dtype: ScalarDType::F32,
+                            cta_group: 1,
+                        },
+                        operands: vec![
+                            FusedValueRef::StageOutput { stage: 0, output: 0 },
+                            FusedValueRef::ExternalInput(3),
+                        ],
+                        result_dtypes: vec![ScalarDType::F32],
+                        result_shapes: vec![vec![sq, n]],
+                    },
+                ],
+                bridges: vec![FusedBridge {
+                    producer_stage: 0,
+                    producer_output: 0,
+                    consumer_stage: 1,
+                    consumer_operand: 0,
+                    handoff_dtype: ScalarDType::Bf16,
+                    placement: BridgePlacement::OnChipOnly,
+                    space: BridgeSpace::Auto,
+                }],
+                accurate: false,
+            };
+
+            // (a) `D=128, Sq=128, Skv=64, N=64`: 128Q fits via physical overlay and uses tcgen05.
+            let dag128 = mk_attn_dag(128, 64, 128, 64);
+            let p128 = build_tiled_fused_program("b300_attn_gemm_d128_128q", &dag128, &caps_bw).unwrap();
+            assert!(p128.physical_layout.is_some());
+            assert!(
+                p128.schedule.ops.iter().any(|op| matches!(op, ScheduleOp::Product { m: 128, .. })),
+                "expected 128Q Blackwell tcgen05 tile on D=128"
+            );
+            let l128 = NvidiaPtxLowerer.lower_tiled(&p128, &TargetSm::Sm103a).unwrap();
+            assert!(u64::from(l128.smem_bytes) <= caps_bw.max_smem_bytes);
+            assert!(
+                l128.product_exec_kinds.values().all(|&k| k == ProductExecKind::Tcgen05OrWgmma),
+                "expected all products on tcgen05: {:?}",
+                l128.product_exec_kinds
+            );
+            let aud128 = audit_protocol(&l128.kernel, &l128.abi, facts_bw, 0).unwrap();
+            assert!(aud128.defects.is_empty(), "D=128 128Q Attention->Gemm defects: {:?}", aud128.defects);
+            let q128: Vec<f32> = (0..128 * 128).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625).collect();
+            let k128: Vec<f32> = (0..64 * 128).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.0625).collect();
+            let v128: Vec<f32> = (0..64 * 128).map(|i| (((i * 3 + 2) % 7) as f32 - 3.0) * 0.125).collect();
+            let w128: Vec<f32> = (0..128 * 64).map(|i| (((i * 11 + 5) % 9) as f32 - 4.0) * 0.0625).collect();
+            let run128 = crate::codegen::machine::launch::try_run_ptx_stmts(
+                l128.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                p128.schedule.grid,
+                [1, 1, 1],
+                128,
+                l128.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_arg_3", "p_ret_0"]),
+                vec![bf16_bytes(&q128), bf16_bytes(&k128), bf16_bytes(&v128), bf16_bytes(&w128), vec![0u8; 128 * 64 * 4]],
+            ).unwrap();
+            let got128 = read_f32s(&run128.buffers[4]);
+            let (qq, kq, vq, wq) = (
+                read_bf16s(&bf16_bytes(&q128)),
+                read_bf16s(&bf16_bytes(&k128)),
+                read_bf16s(&bf16_bytes(&v128)),
+                read_bf16s(&bf16_bytes(&w128)),
+            );
+            let scale = 1.0f64 / 128.0f64.sqrt();
+            for qr in [0usize, 63, 127] {
+                let mut scores = [0.0f64; 64];
+                let mut mx = f64::NEG_INFINITY;
+                for kr in 0..64 {
+                    let s: f64 = (0..128).map(|d| f64::from(qq[qr * 128 + d]) * f64::from(kq[kr * 128 + d])).sum::<f64>() * scale;
+                    scores[kr] = s;
+                    mx = mx.max(s);
+                }
+                let mut lsum = 0.0f64;
+                for s in &mut scores {
+                    *s = (*s - mx).exp();
+                    lsum += *s;
+                }
+                let mut o_row = [0.0f64; 128];
+                for d in 0..128 {
+                    let acc: f64 = (0..64).map(|kr| scores[kr] * f64::from(vq[kr * 128 + d])).sum();
+                    o_row[d] = f64::from(bf16_to_f32(f32_to_bf16((acc / lsum) as f32)));
+                }
+                for nc in [0usize, 31, 63] {
+                    let want: f64 = (0..128).map(|d| o_row[d] * f64::from(wq[d * 64 + nc])).sum();
+                    let err = (f64::from(got128[qr * 64 + nc]) - want).abs();
+                    assert!(err <= 0.05, "D=128 128Q Attention->Gemm ({qr},{nc}): got={} want={want}", got128[qr * 64 + nc]);
+                }
+            }
+
+            // (b) `D=256, Sq=128, Skv=128, N=64`: shrinks tile cleanly inside 232,448 B.
+            let dag256 = mk_attn_dag(128, 128, 256, 64);
+            let p256 = build_tiled_fused_program("b300_attn_gemm_d256", &dag256, &caps_bw).unwrap();
+            let l256 = NvidiaPtxLowerer.lower_tiled(&p256, &TargetSm::Sm103a).unwrap();
+            assert!(u64::from(l256.smem_bytes) <= caps_bw.max_smem_bytes);
+            let aud256 = audit_protocol(&l256.kernel, &l256.abi, facts_bw, 0).unwrap();
+            assert!(aud256.defects.is_empty(), "D=256 Attention->Gemm defects: {:?}", aud256.defects);
+
+            // (c) Impossible SMEM budget must error, never silently accept an over-budget tile.
+            let mut tiny_caps = caps_bw.clone();
+            tiny_caps.max_smem_bytes = 8192;
+            assert!(build_tiled_fused_program("too_small_attn_gemm", &dag256, &tiny_caps).is_err());
         }
     }
 }

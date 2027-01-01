@@ -12,10 +12,11 @@
 //!   CTA `RowSums` reduction with convergent warp-0 lane-parallel stores.
 
 use rime_facts::TargetSm;
+use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, OFF_EARLY_EXIT_MASK};
 use rime_schedule::ir::{ScalarDType, TargetCapabilities};
 use rime_schedule::tile_graph::{
-    DynamicWorkBound, GridRemap, RowOutputKind, RowReduceMode, TileOpAttachment, TiledProgram,
-    validate_tiled_program_with_access_plan,
+    DynamicWorkAxis, DynamicWorkBound, GridRemap, RowOutputKind, RowReduceMode, TileOpAttachment,
+    TiledProgram, validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::VerifiedReport;
 
@@ -29,7 +30,7 @@ use crate::codegen::hooks::emit::{
     emit_where_preloaded_entries, held_over,
 };
 use crate::codegen::hooks::{
-    Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, buffer_dtype, side_specs,
+    Axis, Coordinate, Dtype, Extent, Kind, Node, Program, Side, buffer_dtype, side_spec, side_specs,
 };
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
@@ -105,6 +106,7 @@ pub(crate) const fn row_map_out_to_kind(out: RowMapOut) -> RowOutputKind {
         RowMapOut::Row(_) => RowOutputKind::Row,
         RowMapOut::Parted { parts, .. } => RowOutputKind::Parted { parts },
         RowMapOut::RowSums { count, .. } => RowOutputKind::RowSums { count },
+        RowMapOut::RowSumScalar(_) => RowOutputKind::RowSumScalar,
     }
 }
 
@@ -122,7 +124,9 @@ struct DecodedRowProgram {
 
 fn validate_row_dynamic_work(dw: Option<DynamicWorkBound>) -> Result<(), RowSpecError> {
     if let Some(dw) = dw {
-        if !dw.count_offset.is_multiple_of(4) || dw.count_offset >= 4096 {
+        if !dw.count_offset.is_multiple_of(4)
+            || (dw.count_offset as usize) + 4 > DYNAMIC_WORK_HEADER_BYTES
+        {
             return Err(RowSpecError::InvalidChainConfig);
         }
         if dw.early_exit_bit.is_some_and(|b| b >= 32) {
@@ -142,20 +146,42 @@ fn push_dynamic_work_abi_param(
         .ok_or(RowSpecError::InvalidChainConfig)
 }
 
+fn set_dynamic_work_arg_start(formal_abi: &mut crate::codegen::abi::FormalKernelAbi, enabled: bool) {
+    if enabled {
+        let mut starts = vec![1u8; formal_abi.arg_specs.len()];
+        if let Some(last) = starts.last_mut() {
+            *last = 64;
+        }
+        formal_abi.starts.args = starts;
+    }
+}
+
 fn emit_row_dynamic_work_check(body: &mut Vec<String>, dw: Option<DynamicWorkBound>) {
     let Some(dw) = dw else { return };
-    body.push("ld.param.u64 %rd_dyn, [p_dyn_work]; cvta.to.global.u64 %rd_dyn, %rd_dyn;".into());
+    body.push("ld.param.u64 %rd_dyn, [p_dyn_hdr]; cvta.to.global.u64 %rd_dyn, %rd_dyn;".into());
     if let Some(bit) = dw.early_exit_bit {
-        body.push("ld.global.u32 %r_dw, [%rd_dyn + 40];".into());
+        body.push(format!("ld.global.u32 %r_dw, [%rd_dyn + {OFF_EARLY_EXIT_MASK}];"));
         body.push(format!("and.b32 %r_dw, %r_dw, {};", 1u32 << bit));
         body.push("setp.ne.u32 %p_oob, %r_dw, 0; @%p_oob bra L_exit;".into());
+    }
+    match dw.axis {
+        DynamicWorkAxis::X => body.push("mov.u32 %r_dw_ax, %ctaid.x;".into()),
+        DynamicWorkAxis::Y => body.push("mov.u32 %r_dw_ax, %ctaid.y;".into()),
+        DynamicWorkAxis::Z => body.push("mov.u32 %r_dw_ax, %ctaid.z;".into()),
+        DynamicWorkAxis::Linear => {
+            body.push("mov.u32 %r_dw_ax, %ctaid.z;".into());
+            body.push("mov.u32 %r_dw, %nctaid.y;".into());
+            body.push("mad.lo.u32 %r_dw_ax, %r_dw_ax, %r_dw, %ctaid.y;".into());
+            body.push("mov.u32 %r_dw, %nctaid.x;".into());
+            body.push("mad.lo.u32 %r_dw_ax, %r_dw_ax, %r_dw, %ctaid.x;".into());
+        }
     }
     if dw.count_offset == 0 {
         body.push("ld.global.u32 %r_dw, [%rd_dyn];".into());
     } else {
         body.push(format!("ld.global.u32 %r_dw, [%rd_dyn + {}];", dw.count_offset));
     }
-    body.push("setp.ge.u32 %p_oob, %r_row, %r_dw; @%p_oob bra L_exit;".into());
+    body.push("setp.ge.u32 %p_oob, %r_dw_ax, %r_dw; @%p_oob bra L_exit;".into());
 }
 
 fn decode_single_elem_op(
@@ -295,7 +321,7 @@ fn decode_row_program(
             return Err(RowSpecError::InvalidChainConfig);
         }
         let count = match kind {
-            RowOutputKind::Row => 1usize,
+            RowOutputKind::Row | RowOutputKind::RowSumScalar => 1usize,
             RowOutputKind::Parted { parts } => usize::from(parts),
             RowOutputKind::RowSums { count } => usize::from(count),
         };
@@ -327,6 +353,13 @@ fn decode_row_program(
                 }
                 total_rowsums += usize::from(count);
                 outputs.push(RowMapOut::RowSums { count, dtype: dt });
+            }
+            RowOutputKind::RowSumScalar => {
+                if dt.kind() != Kind::F32 {
+                    return Err(RowSpecError::InvalidChainConfig);
+                }
+                total_rowsums += 1;
+                outputs.push(RowMapOut::RowSumScalar(dt));
             }
         }
         offset += count;
@@ -371,9 +404,8 @@ fn row_program_legalize_dtype(program: &Program) -> ReductionIoDType {
 
 type RowAnchor = (usize, u8, u16);
 
-fn row_program_anchors(program: &Program) -> Result<(RowAnchor, RowAnchor), RowSpecError> {
-    let row_anchor = program
-        .sides()
+fn side_slice_anchors(sides: &[Side]) -> Result<(RowAnchor, RowAnchor), RowSpecError> {
+    let row_anchor = sides
         .iter()
         .enumerate()
         .find_map(|(i, s)| match s.index.row {
@@ -382,8 +414,7 @@ fn row_program_anchors(program: &Program) -> Result<(RowAnchor, RowAnchor), RowS
             _ => None,
         })
         .ok_or(RowSpecError::InvalidChainConfig)?;
-    let col_anchor = program
-        .sides()
+    let col_anchor = sides
         .iter()
         .enumerate()
         .find_map(|(i, s)| {
@@ -396,6 +427,10 @@ fn row_program_anchors(program: &Program) -> Result<(RowAnchor, RowAnchor), RowS
         })
         .ok_or(RowSpecError::InvalidChainConfig)?;
     Ok((row_anchor, col_anchor))
+}
+
+fn row_program_anchors(program: &Program) -> Result<(RowAnchor, RowAnchor), RowSpecError> {
+    side_slice_anchors(program.sides())
 }
 
 fn plan_decoded_row_program(
@@ -449,24 +484,34 @@ fn plan_decoded_row_program(
         scalar_rules.push(ScalarParamRule::Any);
         let mut dims = [DimConstraint::AnyPos; 5];
         dims[0] = rows_ext.whole();
-        dims[1] = match out {
-            RowMapOut::Row(_) => cols_ext.whole(),
-            RowMapOut::Parted { parts, .. } => cols_ext
-                .parts(parts)
-                .ok_or(RowSpecError::InvalidChainConfig)?,
-            RowMapOut::RowSums { count, .. } => DimConstraint::Fixed(u64::from(count)),
+        let rank = match out {
+            RowMapOut::Row(_) => {
+                dims[1] = cols_ext.whole();
+                2
+            }
+            RowMapOut::Parted { parts, .. } => {
+                dims[1] = cols_ext
+                    .parts(parts)
+                    .ok_or(RowSpecError::InvalidChainConfig)?;
+                2
+            }
+            RowMapOut::RowSums { count, .. } => {
+                dims[1] = DimConstraint::Fixed(u64::from(count));
+                2
+            }
+            RowMapOut::RowSumScalar(_) => 1,
         };
         let ret_spec = FormalBufferSpec {
             dtype_mask: dtype_bit(buffer_dtype(out.dtype())),
-            rank: Some(2),
+            rank: Some(rank),
             dims,
             same_dtype_as_arg: None,
         };
-        if !matches!(out, RowMapOut::RowSums { .. }) {
+        if out.row_sum_count().is_none() {
             let expected_parts = match out {
                 RowMapOut::Row(_) => 1u16,
                 RowMapOut::Parted { parts, .. } => parts,
-                RowMapOut::RowSums { .. } => unreachable!(),
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => unreachable!(),
             };
             for (arg_i, side) in program.sides().iter().enumerate() {
                 let same_geom = matches!(side.index.row, Axis::Block(1))
@@ -539,6 +584,7 @@ fn plan_decoded_row_program(
         smem_bytes,
     });
     formal_abi.allowed_aliases = allowed_aliases;
+    set_dynamic_work_arg_start(&mut formal_abi, dec.dynamic_work.is_some());
     plan_row_kernel(
         facts.target_sm,
         row_program_legalize_dtype(program),
@@ -853,7 +899,7 @@ fn emit_verified_row_program_kernel(
 
         let mut rs_slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
-            if let RowMapOut::RowSums { count, .. } = out {
+            if let Some((count, _)) = out.row_sum_count() {
                 for _ in 0..count {
                     vec_slot_dests.push(VecSlotDest::RowSum(rs_slot));
                     rs_slot += 1;
@@ -885,7 +931,7 @@ fn emit_verified_row_program_kernel(
                     }
                     u32::from(parts) * eb
                 }
-                RowMapOut::RowSums { .. } => unreachable!(),
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => unreachable!(),
             };
             vec_out_indices.push(out_idx);
             body.push(format!(
@@ -966,7 +1012,7 @@ fn emit_verified_row_program_kernel(
                     }
                     cursor += usize::from(parts);
                 }
-                RowMapOut::RowSums { .. } => {}
+                RowMapOut::RowSums { .. } | RowMapOut::RowSumScalar(_) => {}
             }
         }
         body.push(format!(
@@ -1013,6 +1059,11 @@ fn emit_verified_row_program_kernel(
                     k += 1;
                 }
             }
+            RowMapOut::RowSumScalar(_) => {
+                body.push(format!("add.f32 %f_rs{rs_slot}, %f_rs{rs_slot}, {};", out_regs[k]));
+                rs_slot += 1;
+                k += 1;
+            }
         }
     }
     body.push(format!("add.u64 %rd_col, %rd_col, {stride}; bra L_rm_col; L_rm_end:"));
@@ -1049,7 +1100,7 @@ fn emit_verified_row_program_kernel(
         }
         let mut slot = 0usize;
         for (out_idx, &out) in outputs.iter().enumerate() {
-            if let RowMapOut::RowSums { count, dtype } = out {
+            if let Some((count, dtype)) = out.row_sum_count() {
                 let count_u32 = u32::from(count);
                 if count_u32 == 1 {
                     body.push(format!("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_rm_rs_sk_{out_idx};"));
@@ -1100,7 +1151,7 @@ fn emit_verified_row_program_kernel(
         PtxRegDecl::named(
             PtxType::U32,
             if dec.dynamic_work.is_some() {
-                &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_dw"]
+                &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_dw", "%r_dw_ax"]
             } else {
                 &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col"]
             },
@@ -1176,8 +1227,10 @@ struct DecodedRowReduceProgram {
     post_prog: Program,
     post_side_args: Vec<usize>,
     reduce: RowReduceMode,
-    input_specs: Vec<(ReductionIoDType, bool)>,
-    output_dtypes: Vec<ReductionIoDType>,
+    input_sides: Vec<Side>,
+    vlen_io_dtype: ReductionIoDType,
+    legalize_dtype: ReductionIoDType,
+    row_output_dtypes: Vec<ReductionIoDType>,
     aux_sources: Vec<(bool, u16)>,
     threads: u32,
     warps: u32,
@@ -1185,6 +1238,8 @@ struct DecodedRowReduceProgram {
     reduce_scratch_bytes: u32,
     stage_cap_elems: u32,
     total_smem_bytes: u32,
+    runtime_eps: bool,
+    stat_output: bool,
     accurate: bool,
     uses_pdl: bool,
     dynamic_work: Option<DynamicWorkBound>,
@@ -1204,6 +1259,8 @@ fn decode_row_reduce_program(
         aux_sources,
         stage_cap_elems,
         outputs: out_views,
+        runtime_eps,
+        stat_output,
         accurate,
         uses_pdl,
         min_cta_per_sm,
@@ -1212,19 +1269,25 @@ fn decode_row_reduce_program(
     else {
         return Err(RowSpecError::InvalidChainConfig);
     };
-    let (pre_prog, post_prog) = if *uses_pdl && !facts.supports_pdl {
+    if *uses_pdl && !facts.supports_pdl {
         return Err(RowSpecError::PdlUnsupportedOnTarget);
-    } else {
-        validate_row_dynamic_work(prog.dynamic_work)?;
-        (
-            parse_and_validate_row_hook(pre_program, 0, facts)?,
-            parse_and_validate_row_hook(post_program, 3, facts)?,
-        )
-    };
+    }
+    validate_row_dynamic_work(prog.dynamic_work)?;
+    let pre_prog = parse_and_validate_row_hook(pre_program, 0, facts)?;
+    let post_prog = Program::parse(post_program).map_err(|_| RowSpecError::InvalidChainConfig)?;
+    if !matches!(post_prog.lanes(), 3 | 4) {
+        return Err(RowSpecError::InvalidChainConfig);
+    }
+    validate_row_program(&post_prog, post_prog.lanes(), facts)?;
+
+    let row_out_count = out_views
+        .len()
+        .checked_sub(usize::from(*stat_output))
+        .ok_or(RowSpecError::InvalidChainConfig)?;
     if op_inputs.is_empty()
-        || out_views.is_empty()
+        || row_out_count == 0
         || out_views[0] != op_output
-        || aux_sources.len() + 1 != out_views.len()
+        || aux_sources.len() + 1 != row_out_count
         || pre_side_views.len() != pre_prog.sides().len()
         || post_side_views.len() != post_prog.sides().len()
         || count_gmem_views(prog) != op_inputs.len() + out_views.len()
@@ -1232,8 +1295,8 @@ fn decode_row_reduce_program(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut seen_views = std::collections::BTreeSet::new();
-    let mut input_specs = Vec::with_capacity(op_inputs.len());
-    for (idx, &vid) in op_inputs.iter().enumerate() {
+    let mut input_views = Vec::with_capacity(op_inputs.len());
+    for &vid in op_inputs {
         if !seen_views.insert(vid) {
             return Err(RowSpecError::InvalidChainConfig);
         }
@@ -1243,27 +1306,29 @@ fn decode_row_reduce_program(
         if view.space != rime_schedule::ir::MemorySpace::Gmem || view.is_output {
             return Err(RowSpecError::InvalidChainConfig);
         }
-        let is_1d = match view.shape.len() {
-            1 if idx > 0 => true,
-            2 => false,
-            _ => return Err(RowSpecError::InvalidChainConfig),
-        };
-        input_specs.push((scalar_to_io_dtype(view.dtype)?, is_1d));
+        input_views.push(view);
     }
     if pre_prog.outputs()[0].dtype != Dtype::F32 {
         return Err(RowSpecError::InvalidChainConfig);
     }
-    let map_sides = |side_views: &[rime_schedule::ir::BufferId], hprog: &Program| -> Result<Vec<usize>, RowSpecError> {
+    let mut bound_sides: Vec<Option<Side>> = vec![None; op_inputs.len()];
+    let mut map_sides = |side_views: &[rime_schedule::ir::BufferId], hprog: &Program| -> Result<Vec<usize>, RowSpecError> {
         let mut mapped = Vec::with_capacity(side_views.len());
-        for (&sv, side) in side_views.iter().zip(hprog.sides()) {
+        for (&sv, &side) in side_views.iter().zip(hprog.sides()) {
             let arg_idx = op_inputs
                 .iter()
                 .position(|&id| id == sv)
                 .ok_or(RowSpecError::InvalidChainConfig)?;
-            let (io_dt, is_1d) = input_specs[arg_idx];
-            let expected_index = if is_1d { Index::COL } else { Index::ELEMENT };
-            if side.dtype != io_to_hook_dtype(io_dt) || side.index != expected_index {
+            let view = input_views[arg_idx];
+            if view.dtype != hook_dtype_to_scalar(side.dtype)
+                || (view.shape.len() == 1) != (side.index.rank() <= 1)
+            {
                 return Err(RowSpecError::InvalidChainConfig);
+            }
+            match bound_sides[arg_idx] {
+                None => bound_sides[arg_idx] = Some(side),
+                Some(prev) if prev == side => {}
+                Some(_) => return Err(RowSpecError::InvalidChainConfig),
             }
             mapped.push(arg_idx);
         }
@@ -1271,8 +1336,12 @@ fn decode_row_reduce_program(
     };
     let pre_side_args = map_sides(pre_side_views, &pre_prog)?;
     let post_side_args = map_sides(post_side_views, &post_prog)?;
+    let input_sides: Vec<Side> = bound_sides
+        .into_iter()
+        .map(|s| s.ok_or(RowSpecError::InvalidChainConfig))
+        .collect::<Result<_, _>>()?;
 
-    let mut output_dtypes = Vec::with_capacity(out_views.len());
+    let mut row_output_dtypes = Vec::with_capacity(row_out_count);
     for (out_idx, &oid) in out_views.iter().enumerate() {
         if !seen_views.insert(oid) {
             return Err(RowSpecError::InvalidChainConfig);
@@ -1280,10 +1349,16 @@ fn decode_row_reduce_program(
         let Some(view) = prog.schedule.views.iter().find(|v| v.id == oid) else {
             return Err(RowSpecError::InvalidChainConfig);
         };
-        if view.space != rime_schedule::ir::MemorySpace::Gmem
-            || !view.is_output
-            || view.shape.len() != 2
-        {
+        if view.space != rime_schedule::ir::MemorySpace::Gmem || !view.is_output {
+            return Err(RowSpecError::InvalidChainConfig);
+        }
+        if out_idx == row_out_count {
+            if view.shape.len() != 1 || view.dtype != ScalarDType::F32 {
+                return Err(RowSpecError::InvalidChainConfig);
+            }
+            continue;
+        }
+        if view.shape.len() != 2 {
             return Err(RowSpecError::InvalidChainConfig);
         }
         let io_dt = scalar_to_io_dtype(view.dtype)?;
@@ -1304,8 +1379,39 @@ fn decode_row_reduce_program(
         if expected_prog_out != io_to_hook_dtype(io_dt) {
             return Err(RowSpecError::InvalidChainConfig);
         }
-        output_dtypes.push(io_dt);
+        row_output_dtypes.push(io_dt);
     }
+
+    let col_varying_bytes = |hprog: &Program| -> Option<u32> {
+        hprog
+            .sides()
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.index.col,
+                    Axis::Block(_) | Axis::Part { .. } | Axis::Parts(_) | Axis::Member { .. }
+                )
+            })
+            .map(|s| s.dtype.bytes())
+            .min()
+    };
+    let vlen_bytes = col_varying_bytes(&pre_prog)
+        .or_else(|| col_varying_bytes(&post_prog))
+        .unwrap_or_else(|| row_output_dtypes[0].element_bytes());
+    let vlen_io_dtype = if vlen_bytes <= 2 {
+        ReductionIoDType::Bf16
+    } else {
+        ReductionIoDType::F32
+    };
+    let any_bf16 = input_sides.iter().any(|s| matches!(s.dtype, Dtype::Bf16))
+        || row_output_dtypes
+            .iter()
+            .any(|dt| matches!(dt, ReductionIoDType::Bf16));
+    let legalize_dtype = if any_bf16 {
+        ReductionIoDType::Bf16
+    } else {
+        ReductionIoDType::F32
+    };
 
     let threads = prog.schedule.block[0];
     if threads == 0 || !threads.is_multiple_of(32) || threads > facts.max_threads_per_block {
@@ -1323,7 +1429,13 @@ fn decode_row_reduce_program(
         return Err(RowSpecError::SmemBudgetInsufficient);
     }
     check_row_scratch_view(prog, total_smem_bytes)?;
-    check_param_budget(op_inputs.len() + out_views.len() + 2 + usize::from(prog.dynamic_work.is_some()))?;
+    check_param_budget(
+        op_inputs.len()
+            + out_views.len()
+            + 2
+            + usize::from(*runtime_eps)
+            + usize::from(prog.dynamic_work.is_some()),
+    )?;
     let min_cta_per_sm = validate_row_min_cta(threads, total_smem_bytes, *min_cta_per_sm, facts)?;
 
     Ok(DecodedRowReduceProgram {
@@ -1332,8 +1444,10 @@ fn decode_row_reduce_program(
         post_prog,
         post_side_args,
         reduce: *reduce,
-        input_specs,
-        output_dtypes,
+        input_sides,
+        vlen_io_dtype,
+        legalize_dtype,
+        row_output_dtypes,
         aux_sources: aux_sources.clone(),
         threads,
         warps,
@@ -1341,6 +1455,8 @@ fn decode_row_reduce_program(
         reduce_scratch_bytes,
         stage_cap_elems: *stage_cap_elems,
         total_smem_bytes,
+        runtime_eps: *runtime_eps,
+        stat_output: *stat_output,
         accurate: *accurate,
         uses_pdl: *uses_pdl,
         dynamic_work: prog.dynamic_work,
@@ -1351,34 +1467,45 @@ fn plan_decoded_row_reduce_program(
     dec: &DecodedRowReduceProgram,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
+    let ((r_idx, r_dim, r_div), (c_idx, c_dim, c_div)) = side_slice_anchors(&dec.input_sides)?;
+    let r_arg = u8::try_from(r_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
+    let c_arg = u8::try_from(c_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
+    let rows_ext = Extent::divided(r_arg, r_dim, r_div);
+    let cols_ext = Extent::divided(c_arg, c_dim, c_div);
     let d_any = DimConstraint::AnyPos;
-    let eq_r = DimConstraint::EqArgDim { arg: 0, dim: 0 };
-    let eq_c = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let mut params = Vec::with_capacity(dec.input_specs.len() + dec.output_dtypes.len() + 2);
+    let eq_r = rows_ext.whole();
+    let eq_c = cols_ext.whole();
+
+    let total_outs = dec.row_output_dtypes.len() + usize::from(dec.stat_output);
+    let mut params = Vec::with_capacity(dec.input_sides.len() + total_outs + 4);
     let mut param_roles = Vec::with_capacity(params.capacity());
     let mut scalar_rules = Vec::with_capacity(params.capacity());
-    let mut arg_specs = Vec::with_capacity(dec.input_specs.len());
-    for (idx, &(io_dt, is_1d)) in dec.input_specs.iter().enumerate() {
+    let mut arg_specs = Vec::with_capacity(dec.input_sides.len());
+    for (idx, side) in dec.input_sides.iter().enumerate() {
         let arg_u8 = u8::try_from(idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
         params.push(PtxParam { name: format!("p_hook_s{idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceArg(arg_u8));
         scalar_rules.push(ScalarParamRule::Any);
-        let (rank, dims) = if idx == 0 {
-            (Some(2), [d_any, d_any, d_any, d_any, d_any])
-        } else if is_1d {
-            (Some(1), [eq_c, d_any, d_any, d_any, d_any])
-        } else {
-            (Some(2), [eq_r, eq_c, d_any, d_any, d_any])
-        };
-        arg_specs.push(FormalBufferSpec {
-            dtype_mask: dtype_bit(io_to_buffer_dtype(io_dt)),
-            rank,
-            dims,
-            same_dtype_as_arg: None,
-        });
+        let mut spec = side_spec(side, rows_ext, cols_ext, d_any)
+            .ok_or(RowSpecError::InvalidChainConfig)?;
+        if idx == r_idx {
+            spec.dims[usize::from(r_dim)] = if r_div == 1 {
+                d_any
+            } else {
+                DimConstraint::MultipleOf(u32::from(r_div))
+            };
+        }
+        if idx == c_idx {
+            spec.dims[usize::from(c_dim)] = if c_div == 1 {
+                d_any
+            } else {
+                DimConstraint::MultipleOf(u32::from(c_div))
+            };
+        }
+        arg_specs.push(spec);
     }
-    let mut ret_specs = Vec::with_capacity(dec.output_dtypes.len());
-    for (out_idx, &io_dt) in dec.output_dtypes.iter().enumerate() {
+    let mut ret_specs = Vec::with_capacity(total_outs);
+    for (out_idx, &io_dt) in dec.row_output_dtypes.iter().enumerate() {
         let ret_u8 = u8::try_from(out_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
         params.push(PtxParam { name: format!("p_hook_o{out_idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
         param_roles.push(FormalParamRole::DeviceRet(ret_u8));
@@ -1390,34 +1517,75 @@ fn plan_decoded_row_reduce_program(
             same_dtype_as_arg: None,
         });
     }
+    if dec.stat_output {
+        let stat_idx = dec.row_output_dtypes.len();
+        let ret_u8 = u8::try_from(stat_idx).map_err(|_| RowSpecError::InvalidChainConfig)?;
+        params.push(PtxParam { name: format!("p_hook_o{stat_idx}"), kind: PtxParamKind::Scalar(PtxType::U64) });
+        param_roles.push(FormalParamRole::DeviceRet(ret_u8));
+        scalar_rules.push(ScalarParamRule::Any);
+        ret_specs.push(FormalBufferSpec {
+            dtype_mask: dtype_bit(crate::codegen::abi::BufferDType::F32),
+            rank: Some(1),
+            dims: [eq_r, d_any, d_any, d_any, d_any],
+            same_dtype_as_arg: None,
+        });
+    }
     params.push(PtxParam { name: "p_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     params.push(PtxParam { name: "p_cols".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
     param_roles.extend([FormalParamRole::ScalarU32, FormalParamRole::ScalarU32]);
     scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
+        if rows_ext.div == 1 {
+            ScalarParamRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
+        } else {
+            ScalarParamRule::EqArgDiv {
+                arg: rows_ext.arg,
+                dim: rows_ext.dim,
+                div: u32::from(rows_ext.div),
+            }
+        },
+        if cols_ext.div == 1 {
+            ScalarParamRule::EqArgDim { arg: cols_ext.arg, dim: cols_ext.dim }
+        } else {
+            ScalarParamRule::EqArgDiv {
+                arg: cols_ext.arg,
+                dim: cols_ext.dim,
+                div: u32::from(cols_ext.div),
+            }
+        },
     ]);
+    if dec.runtime_eps {
+        params.push(PtxParam { name: "p_eps".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
+        param_roles.push(FormalParamRole::ScalarF32);
+        scalar_rules.push(ScalarParamRule::Any);
+    }
     if dec.dynamic_work.is_some() {
         push_dynamic_work_abi_param(&mut params, &mut param_roles, &mut scalar_rules, &mut arg_specs)?;
     }
     check_param_budget(params.len())?;
 
-    let formal_abi = plain_row_abi(PlainRowAbi {
+    let grid0 = if rows_ext.div == 1 {
+        GridDimRule::EqArgDim { arg: rows_ext.arg, dim: rows_ext.dim }
+    } else {
+        GridDimRule::CeilDivArgDim {
+            arg: rows_ext.arg,
+            dim: rows_ext.dim,
+            div: u32::from(rows_ext.div),
+            mul: 1,
+        }
+    };
+    let mut formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
         arg_specs,
         ret_specs,
         threads_per_block: dec.threads,
-        grid_rules: [
-            GridDimRule::EqArgDim { arg: 0, dim: 0 },
-            GridDimRule::Fixed(1),
-            GridDimRule::Fixed(1),
-        ],
+        grid_rules: [grid0, GridDimRule::Fixed(1), GridDimRule::Fixed(1)],
         smem_bytes: dec.total_smem_bytes,
     });
+    set_dynamic_work_arg_start(&mut formal_abi, dec.dynamic_work.is_some());
     plan_row_kernel(
         facts.target_sm,
-        dec.input_specs[0].0,
+        dec.legalize_dtype,
         dec.threads,
         dec.min_cta_per_sm,
         dec.uses_pdl,
@@ -1547,7 +1715,12 @@ fn emit_verified_row_reduce_program_kernel(
     let planned = plan_decoded_row_reduce_program(&dec, facts)?;
     let threads = dec.threads;
     let warps = dec.warps;
-    let vlen = 16 / dec.input_specs[0].0.element_bytes();
+    let base_vlen = 16 / dec.vlen_io_dtype.element_bytes();
+    let vlen = if col_vector_entries(&dec.pre_prog, base_vlen).len() > 4 && base_vlen > 4 {
+        4
+    } else {
+        base_vlen
+    };
     let ex2 = if dec.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" };
     let stage_off = dec.reduce_scratch_bytes;
     let stage_cap_elems = dec.stage_cap_elems;
@@ -1565,39 +1738,50 @@ fn emit_verified_row_reduce_program_kernel(
     let has_pre_held = pre_held.iter().any(|&h| h);
 
     // Output slot mapping: `0` -> primary `p_hook_o0` (always from `post_prog` output 0),
-    // `1 + aux_i` -> `p_hook_o{1 + aux_i}` from `(is_post, prog_out_idx)`.
+    // `1 + aux_i` -> `p_hook_o{1 + aux_i}` from `(is_post, prog_out_idx)`,
+    // optional trailing `row_output_dtypes.len()` -> rank-1 `[R]` F32 statistic.
     let pre_aux_outs: Vec<(usize, usize, ReductionIoDType)> = dec
         .aux_sources
         .iter()
         .enumerate()
         .filter_map(|(i, &(is_post, p_idx))| {
-            (!is_post).then_some((1 + i, usize::from(p_idx), dec.output_dtypes[1 + i]))
+            (!is_post).then_some((1 + i, usize::from(p_idx), dec.row_output_dtypes[1 + i]))
         })
         .collect();
-    let mut post_outs: Vec<(usize, usize, ReductionIoDType)> = vec![(0, 0, dec.output_dtypes[0])];
+    let mut post_outs: Vec<(usize, usize, ReductionIoDType)> = vec![(0, 0, dec.row_output_dtypes[0])];
     for (i, &(is_post, p_idx)) in dec.aux_sources.iter().enumerate() {
         if is_post {
-            post_outs.push((1 + i, usize::from(p_idx), dec.output_dtypes[1 + i]));
+            post_outs.push((1 + i, usize::from(p_idx), dec.row_output_dtypes[1 + i]));
         }
     }
+    let post_reads_nrm = dec
+        .post_prog
+        .nodes()
+        .iter()
+        .any(|n| matches!(*n, Node::Lane(0)));
     let post_reads_pre = dec
         .post_prog
         .nodes()
         .iter()
         .any(|n| matches!(*n, Node::Lane(1)));
     let need_pre_in_p2 = post_reads_pre
-        || !matches!(dec.reduce, RowReduceMode::Sum | RowReduceMode::Max | RowReduceMode::Mean);
+        || (post_reads_nrm
+            && !matches!(dec.reduce, RowReduceMode::Sum | RowReduceMode::Max | RowReduceMode::Mean));
     let need_stage = stage_cap_elems > 0
         && (need_pre_in_p2 || matches!(dec.reduce, RowReduceMode::LayerNorm { .. } | RowReduceMode::Softmax));
+    let total_outs = dec.row_output_dtypes.len() + usize::from(dec.stat_output);
 
     let mut body = Vec::with_capacity(384);
     body.push("// Unified TiledProgram multi-pass row-reduction program (cute::schedule::rows)".into());
     if dec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    emit_load_side_ptrs(&mut body, dec.input_specs.len(), RowHookRole::Cotangent);
-    emit_load_output_ptrs(&mut body, dec.output_dtypes.len());
+    emit_load_side_ptrs(&mut body, dec.input_sides.len(), RowHookRole::Cotangent);
+    emit_load_output_ptrs(&mut body, total_outs);
     body.push("ld.param.u32 %r_rows, [p_rows]; ld.param.u32 %r_cols, [p_cols];".into());
+    if dec.runtime_eps {
+        body.push("ld.param.f32 %f_eps, [p_eps];".into());
+    }
     body.push("mov.u32 %r_row, %ctaid.x; setp.ge.u32 %p_oob, %r_row, %r_rows; @%p_oob bra L_exit;".into());
     emit_row_dynamic_work_check(&mut body, dec.dynamic_work);
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
@@ -1633,7 +1817,7 @@ fn emit_verified_row_reduce_program_kernel(
         &mut uses_coff2,
         &mut uses_coff4,
     );
-    for (out_idx, &dt) in dec.output_dtypes.iter().enumerate() {
+    for (out_idx, &dt) in dec.row_output_dtypes.iter().enumerate() {
         let eb = dt.element_bytes();
         if eb == 2 {
             uses_coff2 = true;
@@ -1702,13 +1886,19 @@ fn emit_verified_row_reduce_program_kernel(
         }
     };
     let emit_inv_std = |body: &mut Vec<String>, sum_reg: &str, eps_bits: u32| {
-        body.push(format!("mul.f32 %f_nrm, {sum_reg}, %f_inv_cols;"));
-        body.push(format!("add.f32 %f_nrm, %f_nrm, 0f{eps_bits:08x};"));
+        let eps_op = if dec.runtime_eps {
+            "%f_eps".to_string()
+        } else {
+            format!("0f{eps_bits:08x}")
+        };
         if dec.accurate {
-            body.push("sqrt.rn.f32 %f_nrm, %f_nrm;".into());
+            body.push(format!("div.rn.f32 %f_msq, {sum_reg}, %f_cols;"));
+            body.push(format!("add.f32 %f_msq, %f_msq, {eps_op};"));
+            body.push("sqrt.rn.f32 %f_nrm, %f_msq;".into());
             body.push("div.rn.f32 %f_inv_std, 0f3f800000, %f_nrm;".into());
         } else {
-            body.push("rsqrt.approx.ftz.f32 %f_inv_std, %f_nrm;".into());
+            body.push(format!("fma.rn.f32 %f_msq, {sum_reg}, %f_inv_cols, {eps_op};"));
+            body.push("rsqrt.approx.ftz.f32 %f_inv_std, %f_msq;".into());
         }
     };
 
@@ -1858,25 +2048,45 @@ fn emit_verified_row_reduce_program_kernel(
         RowReduceMode::Sum | RowReduceMode::Max => {}
     }
 
+    if dec.stat_output {
+        let stat_idx = dec.row_output_dtypes.len();
+        let stat_reg = match dec.reduce {
+            RowReduceMode::RmsNorm { .. } | RowReduceMode::LayerNorm { .. } => "%f_msq",
+            RowReduceMode::Softmax => "%f_sum",
+            RowReduceMode::Sum | RowReduceMode::Mean | RowReduceMode::Max => "%f_red0",
+        };
+        body.push("setp.eq.u32 %p_t0, %r_tid, 0; @!%p_t0 bra L_stat_skip;".into());
+        body.push(format!(
+            "mul.wide.u32 %rd_ptr, %r_row, 4; add.u64 %rd_ptr, {OUTPUT_REG}{stat_idx}, %rd_ptr; st.global.f32 [%rd_ptr], {stat_reg};"
+        ));
+        body.push("L_stat_skip:".into());
+    }
+
     // Pass 2: compute normalized/reduced value + run `post_program` + store primary & post-aux.
-    let emit_normed_elem = |body: &mut Vec<String>, vreg: &str| match dec.reduce {
-        RowReduceMode::Sum | RowReduceMode::Max | RowReduceMode::Mean => {
-            body.push("mov.f32 %f_nrm, %f_red0;".into());
+    let emit_normed_elem = |body: &mut Vec<String>, vreg: &str| {
+        if !post_reads_nrm {
+            return;
         }
-        RowReduceMode::RmsNorm { .. } => {
-            body.push(format!("mul.f32 %f_nrm, {vreg}, %f_inv_std;"));
-        }
-        RowReduceMode::LayerNorm { .. } => {
-            body.push(format!("sub.f32 %f_nrm, {vreg}, %f_mean;"));
-            body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
-        }
-        RowReduceMode::Softmax => {
-            body.push(format!("sub.f32 %f_nrm, {vreg}, %f_red0;"));
-            body.push("mul.f32 %f_nrm, %f_nrm, 0f3fb8aa3b;".into());
-            body.push(format!("{ex2} %f_nrm, %f_nrm;"));
-            body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
+        match dec.reduce {
+            RowReduceMode::Sum | RowReduceMode::Max | RowReduceMode::Mean => {
+                body.push("mov.f32 %f_nrm, %f_red0;".into());
+            }
+            RowReduceMode::RmsNorm { .. } => {
+                body.push(format!("mul.f32 %f_nrm, {vreg}, %f_inv_std;"));
+            }
+            RowReduceMode::LayerNorm { .. } => {
+                body.push(format!("sub.f32 %f_nrm, {vreg}, %f_mean;"));
+                body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
+            }
+            RowReduceMode::Softmax => {
+                body.push(format!("sub.f32 %f_nrm, {vreg}, %f_red0;"));
+                body.push("mul.f32 %f_nrm, %f_nrm, 0f3fb8aa3b;".into());
+                body.push(format!("{ex2} %f_nrm, %f_nrm;"));
+                body.push("mul.f32 %f_nrm, %f_nrm, %f_inv_std;".into());
+            }
         }
     };
+    let post_has_inv = dec.post_prog.lanes() == 4;
     emit_row_reduce_chunks(&mut body, "P2", chunk_cfg, false, |body, lanes| {
         if need_pre_in_p2 {
             emit_load_staged_or_reload(body, "P2", lanes, false);
@@ -1884,11 +2094,13 @@ fn emit_verified_row_reduce_program_kernel(
         if lanes == 1 {
             let vreg = if need_pre_in_p2 { "%f_v0" } else { "%f_red0" };
             emit_normed_elem(body, vreg);
+            let lane_arr = ["%f_nrm", vreg, "%f_red0", "%f_inv_std"];
+            let lane_slice = if post_has_inv { &lane_arr[..] } else { &lane_arr[..3] };
             let outs = run_prog(
                 body,
                 &dec.post_prog,
                 &post_side_refs,
-                &["%f_nrm", vreg, "%f_red0"],
+                lane_slice,
                 "%r_col",
                 &|_| true,
                 &[],
@@ -1905,11 +2117,13 @@ fn emit_verified_row_reduce_program_kernel(
                     "%f_red0".to_string()
                 };
                 emit_normed_elem(body, &vreg);
+                let lane_arr = ["%f_nrm", vreg.as_str(), "%f_red0", "%f_inv_std"];
+                let lane_slice = if post_has_inv { &lane_arr[..] } else { &lane_arr[..3] };
                 let outs = run_prog(
                     body,
                     &dec.post_prog,
                     &post_side_refs,
-                    &["%f_nrm", &vreg, "%f_red0"],
+                    lane_slice,
                     "%r_ce",
                     &|_| true,
                     &post_vec_entries,
@@ -1952,38 +2166,42 @@ fn emit_verified_row_reduce_program_kernel(
     for k in 0..post_vec_plan.anchors.len() {
         u64_regs.push(format!("%rd_post_vr{k}"));
     }
-    for out_idx in 0..dec.output_dtypes.len() {
+    for out_idx in 0..dec.row_output_dtypes.len() {
         u64_regs.push(format!("%rd_hkor{out_idx}"));
     }
     let u64_refs: Vec<&str> = u64_regs.iter().map(String::as_str).collect();
 
     let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_lane0", "%p_w0", "%p_inw"];
+    if dec.stat_output {
+        preds.push("%p_t0");
+    }
     let mut u32s = vec![
         "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_lane", "%r_warp", "%r_k", "%r_ce", "%r_col",
         "%r_smem_base", "%r_soff", "%r_saddr",
     ];
     if dec.dynamic_work.is_some() {
-        u32s.push("%r_dw");
+        u32s.extend(["%r_dw", "%r_dw_ax"]);
     }
     if need_stage {
         preds.push("%p_staged");
         u32s.push("%r_st_base");
+    }
+    let mut f32s = vec![
+        "%f_acc", "%f_red0", "%f_mean", "%f_var", "%f_msq", "%f_sum", "%f_cols", "%f_inv_cols",
+        "%f_inv_std", "%f_nrm", "%f_shfl", "%f_wacc",
+    ];
+    if dec.runtime_eps {
+        f32s.push("%f_eps");
     }
     let mut reg_decls = vec![
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::B32, &["%b_shfl_in", "%b_shfl_out"]),
         PtxRegDecl::named(PtxType::U32, &u32s),
         PtxRegDecl::named(PtxType::U64, &u64_refs),
-        PtxRegDecl::named(
-            PtxType::F32,
-            &[
-                "%f_acc", "%f_red0", "%f_mean", "%f_var", "%f_sum", "%f_cols", "%f_inv_cols",
-                "%f_inv_std", "%f_nrm", "%f_shfl", "%f_wacc",
-            ],
-        ),
+        PtxRegDecl::named(PtxType::F32, &f32s),
         PtxRegDecl::bank(PtxType::F32, "%f_v", vlen),
     ];
-    push_pack_out_reg_decls(&mut reg_decls, &dec.output_dtypes, vlen);
+    push_pack_out_reg_decls(&mut reg_decls, &dec.row_output_dtypes, vlen);
 
     finalize_planned_row_kernel(
         emitter,
@@ -2014,16 +2232,7 @@ pub(super) fn lower_tiled_row_program(
         emit_verified_row_program_kernel(prog, Emitter::RowMap, facts)
     }
     .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
-    let kernel = generated.module.kernels[0].clone();
-    Ok(LoweredSchedule {
-        kernel,
-        module: generated.module,
-        ptx_text: generated.ptx_text,
-        abi: generated.formal_abi,
-        smem_bytes: generated.smem_bytes,
-        peak_tmem_columns: generated.tmem_columns,
-        report,
-    })
+    Ok(LoweredSchedule::from_generated(generated, report))
 }
 
 #[cfg(test)]
@@ -2207,6 +2416,12 @@ mod tests {
         let p4_low = NvidiaPtxLowerer
             .lower_tiled(&p4_tiled, &TargetSm::Sm103a)
             .expect("lower Parts(4) RowProgram with DynamicWorkBound");
+        assert_eq!(p4_low.kernel.params.last().map(|p| p.name.as_str()), Some("p_dyn_hdr"));
+        assert_eq!(
+            p4_low.abi.arg_specs.last().map(|s| s.dtype_mask),
+            Some(dtype_bit(crate::codegen::abi::BufferDType::U8))
+        );
+        assert_eq!(p4_low.abi.starts.args.last().copied(), Some(64));
         let p4p = &p4_low.kernel.params;
         for (cols, active_rows, early_mask) in [(16usize, 2u32, 0u32), (19usize, 3u32, 0u32), (16usize, 4u32, 1u32 << 3)] {
             let rows = 4usize;
@@ -2218,10 +2433,10 @@ mod tests {
                     }
                 }
             }
-            let mut hdr = vec![0u32; 1024];
-            hdr[16 / 4] = active_rows;
-            hdr[40 / 4] = early_mask;
-            let hdr_bytes: Vec<u8> = hdr.into_iter().flat_map(u32::to_le_bytes).collect();
+            let mut hdr = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+            hdr.active_rows = active_rows;
+            hdr.early_exit_mask = early_mask;
+            let hdr_bytes = hdr.to_le_bytes().to_vec();
             let sentinel = vec![7.5f32; rows * cols];
             let res = run_ptx_grid(
                 &p4_low.ptx_text,
@@ -2249,6 +2464,42 @@ mod tests {
                     assert!((got[r * cols + c] - want).abs() <= 0.125, "Parts(4) dyn_work ({cols},{active_rows},{early_mask}) [{r},{c}]: got={} want={want}", got[r * cols + c]);
                 }
             }
+        }
+        // Verify non-X `DynamicWorkAxis::Y` is honored (grid.y = 0 runs when num_tiles_y = 1,
+        // exits when num_tiles_y = 0, regardless of active_rows = 4).
+        let p4_y = p4_tiled.with_dynamic_work(rime_schedule::tile_graph::DynamicWorkBound {
+            count_offset: rime_schedule::dynamic_work::OFF_NUM_TILES_Y,
+            axis: rime_schedule::tile_graph::DynamicWorkAxis::Y,
+            early_exit_bit: None,
+        });
+        let p4_y_low = NvidiaPtxLowerer
+            .lower_tiled(&p4_y, &TargetSm::Sm103a)
+            .expect("lower Parts(4) RowProgram with DynamicWorkAxis::Y");
+        for (tiles_y, runs) in [(0u32, false), (1u32, true)] {
+            let (rows, cols) = (2usize, 16usize);
+            let inp = vec![1.0f32; rows * 4 * cols];
+            let sentinel = vec![5.0f32; rows * cols];
+            let mut hdr = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+            hdr.active_rows = 4;
+            hdr.num_tiles_y = tiles_y;
+            let py = &p4_y_low.kernel.params;
+            let res = run_ptx_grid(
+                &p4_y_low.ptx_text,
+                [rows as u32, 1],
+                64,
+                0,
+                &[
+                    (py[0].name.as_str(), ParamVal::Buf(0)),
+                    (py[1].name.as_str(), ParamVal::Buf(1)),
+                    (py[2].name.as_str(), ParamVal::U32(rows as u32)),
+                    (py[3].name.as_str(), ParamVal::U32(cols as u32)),
+                    (py[4].name.as_str(), ParamVal::Buf(2)),
+                ],
+                vec![bf16_bytes(&inp), bf16_bytes(&sentinel), hdr.to_le_bytes().to_vec()],
+            );
+            let got = read_bf16s(&res.buffers[1]);
+            let want = if runs { 2.0 } else { 5.0 };
+            assert!(got.iter().all(|&v| (v - want).abs() <= 0.125), "axis=Y tiles_y={tiles_y}: got={got:?}");
         }
     }
 
@@ -2298,6 +2549,8 @@ mod tests {
                 aux_sources: vec![(false, 1)],
                 stage_cap_elems: stage_cap,
                 smem_bytes,
+                runtime_eps: false,
+                stat_output: false,
             })
             .expect("RowReduceProgram builds");
             let lowered = NvidiaPtxLowerer

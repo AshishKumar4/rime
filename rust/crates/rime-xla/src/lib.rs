@@ -35,6 +35,7 @@ pub mod stage4_attention;
 pub mod stage4_recurrence;
 pub mod stage4_bits;
 pub mod stage4_indexer;
+pub mod stage4_tiled_fused;
 pub mod stage4_walk;
 
 /// XLA `HloCustomCallInstruction` target lowered by Rime and folded into `CustomKernelThunk`.

@@ -1078,6 +1078,66 @@ impl Builder {
         self.add(Node::Select(predicate, a, b), kind)
     }
 
+    /// Replays all nodes of `sub` into `self`, mapping `Node::Lane(l)` -> `lane_vals[l]` and
+    /// `Node::Side(s)` / `Node::Entry(s, e)` through `side_map[s]` (either a single scalar side
+    /// `None` or a fixed part entry `Some(entry)` when lifting an elementwise sub-program onto a
+    /// packed `Axis::Parts` buffer). Returns `sub`'s output values (rounded to each output dtype).
+    pub fn inline_program(
+        &mut self,
+        sub: &Program,
+        lane_vals: &[Value],
+        side_map: &[(u8, Option<u16>)],
+    ) -> Result<Vec<Value>, HookError> {
+        if lane_vals.len() != usize::from(sub.lanes()) || side_map.len() != sub.sides().len() {
+            return Err(HookError::KindMismatch);
+        }
+        let mut remapped = Vec::with_capacity(sub.nodes().len());
+        for node in sub.nodes() {
+            let v = match *node {
+                Node::Lane(l) => lane_vals[usize::from(l)],
+                Node::Side(s) => match side_map[usize::from(s)] {
+                    (dst, None) => self.read(dst)?,
+                    (dst, Some(entry)) => self.entry(dst, entry)?,
+                },
+                Node::Entry(s, e) => {
+                    let (dst, fixed) = side_map[usize::from(s)];
+                    if fixed.is_some() {
+                        return Err(HookError::NoSuchEntry);
+                    }
+                    self.entry(dst, e)?
+                }
+                Node::Coordinate(c) => self.coordinate(c)?,
+                Node::Index(c) => self.index(c)?,
+                Node::Constant(bits) => self.constant_bits(bits)?,
+                Node::Integer(val) => self.integer(val)?,
+                Node::Unary(op, a) => self.unary(op, remapped[a.index()])?,
+                Node::Binary(op, a, b) => self.binary(op, remapped[a.index()], remapped[b.index()])?,
+                Node::Bits(op, a, b) => self.bits(op, remapped[a.index()], remapped[b.index()])?,
+                Node::Convert(op, a) => self.convert(op, remapped[a.index()])?,
+                Node::Compare(op, a, b) => self.compare(op, remapped[a.index()], remapped[b.index()])?,
+                Node::Logic(op, a, b) => self.logic(op, remapped[a.index()], remapped[b.index()])?,
+                Node::Not(a) => self.not(remapped[a.index()])?,
+                Node::Select(p, a, b) => {
+                    self.select(remapped[p.index()], remapped[a.index()], remapped[b.index()])?
+                }
+                Node::Round(dt, a) => self.round(dt, remapped[a.index()])?,
+                Node::RowSum(a) => self.row_sum(remapped[a.index()])?,
+            };
+            remapped.push(v);
+        }
+        let mut outs = Vec::with_capacity(sub.outputs().len());
+        for out in sub.outputs() {
+            let v = remapped[out.value.index()];
+            let rounded = if out.dtype.kind() == Kind::F32 && out.dtype != Dtype::F32 {
+                self.round(out.dtype, v)?
+            } else {
+                v
+            };
+            outs.push(rounded);
+        }
+        Ok(outs)
+    }
+
     pub fn round(&mut self, dtype: Dtype, a: Value) -> Result<Value, HookError> {
         let a = self.checked(a, Kind::F32)?;
         if dtype == Dtype::F8E8M0 {
