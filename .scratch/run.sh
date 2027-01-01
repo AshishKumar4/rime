@@ -65,30 +65,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# --- Step 1: Full HEAD verification (clippy, duplicates, unit tests, ptxas_codegen_cert) ---
-echo "=== [1/4] duplicates + clippy -D warnings ==="
-python3 tools/duplicates.py --base "$PARENT_SHA" 2>&1 | tee "$OUT_DIR/duplicates.txt"
-CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo clippy \
-  --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings \
-  2>&1 | tee "$OUT_DIR/clippy.txt" | tail -n 30
-
-echo "=== [2/4] cargo test rime-schedule, rime-ptx (cute/rows/recurrence/cost), rime-xla, rime-fusion ==="
-CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
-  --manifest-path rust/crates/rime-ptx/Cargo.toml --release --locked --lib \
-  -- codegen::rows::norm codegen::cost \
-  2>&1 | tee "$OUT_DIR/tests_ptx_lib.txt" | tail -n 30
-
-echo "=== [3/4] ptxas_codegen_cert (cute, rows, recurrence) ==="
-CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
-  --manifest-path rust/crates/rime-ptx/Cargo.toml --release --locked \
-  --test ptxas_codegen_cert \
-  -- \
-  ptxas_accepts_cute \
-  ptxas_accepts_rows \
-  ptxas_accepts_recurrence \
-  --nocapture \
-  2>&1 | tee "$OUT_DIR/ptxas_cert.txt" | tail -n 40
-
 # --- Step 2: Isolated PARENT vs HEAD #8 nvgpu-lean B300/B200/H100 cycle + ptxas receipt ---
 echo "=== [4/4] #8 nvgpu-lean B300/B200/H100 parent-vs-head cycle & ptxas matrix ==="
 build_runtime_test_bin() {

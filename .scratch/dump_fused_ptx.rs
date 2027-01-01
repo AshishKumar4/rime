@@ -150,7 +150,7 @@ fn dump_fused_dag_ptx_for_tsim() {
             FusedStage {
                 kind: FusedStageKind::Attention {
                     heads_q: 2, heads_kv: 2, head_dim: 64, value_dim: 64,
-                    scale_bits: (1.0f32 / 8.0).to_bits(), causal: true, softcap_bits: None,
+                    scale_bits: (1.0f32 / 8.0).to_bits(), causal: true, softcap_bits: 0,
                     window_left: None, window_right: None,
                     has_bias: false, has_mask: false, has_sinks: false, has_seg_ids: false,
                     bshd: true, lse_log2: false,

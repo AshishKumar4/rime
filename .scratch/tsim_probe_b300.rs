@@ -186,7 +186,7 @@ fn b300_waterfall_tsim_probe() {
                 2 => stream.run(load(&gpu, &kern).launch(&[&q, &k, &vn, &h_c, &g], &[&out], &[]).unwrap()).unwrap(),
                 3 => stream.run(load(&gpu, &kern).launch(&[&q, &k, &out, &w, &g], &[&dh_c, &dh0, &dv_o], &[]).unwrap()).unwrap(),
                 4 => stream.run(load(&gpu, &kern).launch(&[&q, &k, &vn, &out, &h_c, &dh_c, &dv_o, &g], &[&dq_o, &dk_o, &dw_o, &dg_o], &[]).unwrap()).unwrap(),
-                _ => stream.run(load(&gpu, &kern).launch(&[&k, &v, &beta, &g, &tmat, &dw_o, &dv_o], &[&dk_o, &dv_o, &db_o, &dg_o], &[]).unwrap()).unwrap(),
+                _ => stream.run(load(&gpu, &kern).launch(launch(&[&k, &v, &beta, &g, &tmat, &dw_o, &dv_o][&k, &v, &beta, &g, &tmat, &dw_o, &u], &[&dk_o, &dv_o, &db_o, &dg_o], &[]).unwrap()).unwrap(),
             }
         }
     }
