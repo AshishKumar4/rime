@@ -5154,15 +5154,7 @@ pub fn lower_tiled_schedule(
                     }
                     continue;
                 }
-                if let ReduceKind::ChunkDecay {
-                    g_view,
-                    starts_view,
-                    seq_bounds_from,
-                    scale_bits,
-                    mode,
-                    base2,
-                } = red_kind
-                {
+                if let ReduceKind::ChunkDecay { g_view, starts_view, seq_bounds_from, scale_bits, mode, base2 } = red_kind {
                     if starts_view.is_some() || seq_bounds_from.is_some() {
                         return Err(ScheduleLowerError::UnsupportedFeature(
                             "ChunkDecay starts_view/seq_bounds_from is not yet lowered on NVIDIA PTX".into(),

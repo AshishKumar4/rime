@@ -147,17 +147,7 @@ impl Matrix {
     }
 }
 
-// A tile may also feed a warp-level product. Use the same physical layout for
-// both paths, including the swizzled address of the second element in a transposed pair.
-pub(super) fn emit_pair(
-    body: &mut Vec<String>,
-    storage: ViewStorage,
-    base: u32,
-    dyn_reg: Option<&str>,
-    packed: bool,
-    row_bytes: u32,
-    dst: &str,
-) {
+fn emit_pair_smem_addr_lo(body: &mut Vec<String>, storage: ViewStorage, base: u32, dyn_reg: Option<&str>) {
     body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
     if let Some(matrix) = storage.matrix() {
         matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
@@ -170,18 +160,42 @@ pub(super) fn emit_pair(
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
     }
+}
+
+fn emit_pair_smem_addr_hi(
+    body: &mut Vec<String>,
+    storage: ViewStorage,
+    base: u32,
+    dyn_reg: Option<&str>,
+    row_bytes: u32,
+) {
+    match storage.matrix() {
+        Some(matrix) if matrix.swizzle != SwizzleMode::None => {
+            body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
+            matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
+        }
+        Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
+        None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
+    }
+}
+
+// A tile may also feed a warp-level product. Use the same physical layout for
+// both paths, including the swizzled address of the second element in a transposed pair.
+pub(super) fn emit_pair(
+    body: &mut Vec<String>,
+    storage: ViewStorage,
+    base: u32,
+    dyn_reg: Option<&str>,
+    packed: bool,
+    row_bytes: u32,
+    dst: &str,
+) {
+    emit_pair_smem_addr_lo(body, storage, base, dyn_reg);
     if packed {
         body.push(format!("ld.shared.b32 {dst}, [%r_saddr];"));
     } else {
         body.push("ld.shared.b16 %h_lo, [%r_saddr];".into());
-        match storage.matrix() {
-            Some(matrix) if matrix.swizzle != SwizzleMode::None => {
-                body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
-                matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
-            }
-            Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
-            None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
-        }
+        emit_pair_smem_addr_hi(body, storage, base, dyn_reg, row_bytes);
         body.push("ld.shared.b16 %h_hi, [%r_saddr];".into());
         body.push(format!("mov.b32 {dst}, {{%h_lo, %h_hi}};"));
     }
@@ -198,27 +212,9 @@ pub(super) fn emit_pair_store(
     src: &str,
 ) {
     body.push(format!("mov.b32 {{%h_lo, %h_hi}}, {src};"));
-    body.push("mul.lo.u32 %r_saddr, %r_idx, 2;".into());
-    if let Some(matrix) = storage.matrix() {
-        matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
-    } else {
-        if base != 0 {
-            body.push(format!("add.u32 %r_saddr, %r_saddr, {base};"));
-        }
-        if let Some(dr) = dyn_reg {
-            body.push(format!("add.u32 %r_saddr, %r_saddr, {dr};"));
-        }
-        body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
-    }
+    emit_pair_smem_addr_lo(body, storage, base, dyn_reg);
     body.push("st.shared.b16 [%r_saddr], %h_lo;".into());
-    match storage.matrix() {
-        Some(matrix) if matrix.swizzle != SwizzleMode::None => {
-            body.push(format!("mad.lo.u32 %r_saddr, %r_idx, 2, {row_bytes};"));
-            matrix.pack_addr_with_reg(body, "%r_saddr", base, dyn_reg);
-        }
-        Some(_) => body.push("add.u32 %r_saddr, %r_saddr, 16;".into()),
-        None => body.push(format!("add.u32 %r_saddr, %r_saddr, {row_bytes};")),
-    }
+    emit_pair_smem_addr_hi(body, storage, base, dyn_reg, row_bytes);
     body.push("st.shared.b16 [%r_saddr], %h_hi;".into());
 }
 
