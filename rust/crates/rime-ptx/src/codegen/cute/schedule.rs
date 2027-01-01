@@ -753,6 +753,118 @@ fn emit_store_elem_f32(
     Ok(())
 }
 
+/// Emits one symmetric upper-triangle + mirrored lower-triangle GMEM store for
+/// [`DrainMode::SymmetricMirror`] (`C[b?, r, c] = val (+ acc_in[b?, r, c])` when `r <= c`, and
+/// `C[b?, c, r] = val (+ acc_in[b?, c, r])` when `r < c`).
+#[allow(clippy::too_many_arguments)]
+fn emit_symmetric_mirror_store_f32(
+    body: &mut Vec<String>,
+    dst_v: &TensorView,
+    dst_st: ViewStorage,
+    acc_in: Option<(&TensorView, ViewStorage)>,
+    tiled: &TiledAddrCtx<'_>,
+    logical_idx_reg: &str,
+    val_reg: &str,
+    tag: &str,
+) -> Result<(), ScheduleLowerError> {
+    let ViewStorage::Gmem { param_reg_idx: out_param, .. } = dst_st else {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "DrainMode::SymmetricMirror requires a GMEM output view".into(),
+        ));
+    };
+    let Some(&tm) = tiled.tile_maps.get(&dst_v.id) else {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "DrainMode::SymmetricMirror requires a tiled output ViewTileMap".into(),
+        ));
+    };
+    let rank = dst_v.shape.len();
+    if rank != 2 && rank != 3 {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "DrainMode::SymmetricMirror requires rank 2 or 3 output, got rank {rank}"
+        )));
+    }
+    let (batch_ax, row_ax, col_ax) = if rank == 3 { (Some(0usize), 1usize, 2usize) } else { (None, 0usize, 1usize) };
+    let side_m = tm.global_shape[row_ax];
+    if tm.global_shape[col_ax] != side_m {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "DrainMode::SymmetricMirror requires square output [M, M], got {}x{}",
+            side_m, tm.global_shape[col_ax]
+        )));
+    }
+    let acc_param = match acc_in {
+        Some((av, ViewStorage::Gmem { param_reg_idx, .. })) => Some((av.dtype, param_reg_idx)),
+        Some(_) => {
+            return Err(ScheduleLowerError::UnsupportedFeature(
+                "DrainMode::SymmetricMirror accumulate input must reside in GMEM".into(),
+            ));
+        }
+        None => None,
+    };
+    let (tile_log_s, _) = view_strides_u32(dst_v)?;
+    let eb = u64::from(scalar_elem_bytes(dst_v.dtype));
+    let l_skip = format!("L_SYM_SKIP_{tag}");
+    body.push(format!("mov.u32 %r_lrem, {logical_idx_reg};"));
+    if let Some(b_ax) = batch_ax {
+        if dst_v.shape[b_ax] <= 1 {
+            body.push("mov.u32 %r_lcoord, 0;".into());
+        } else {
+            let ls = tile_log_s[b_ax];
+            body.push(format!("div.u32 %r_lcoord, %r_lrem, {ls};"));
+            body.push(format!("rem.u32 %r_lrem, %r_lrem, {ls};"));
+        }
+        body.push("cvt.u64.u32 %rd_gidx, %r_lcoord;".into());
+        emit_tile_axis_terms(body, tm, b_ax, "%rd_gidx", tiled.active_loop_trips)?;
+        body.push(format!("setp.lt.u64 %p_inb, %rd_gidx, {};", tm.global_shape[b_ax]));
+        body.push(format!("mul.lo.u64 %rd_gidx, %rd_gidx, {};", side_m.saturating_mul(side_m)));
+    } else {
+        body.push("mov.u64 %rd_gidx, 0;".into());
+        body.push("setp.eq.u32 %p_inb, %r_tid, %r_tid;".into());
+    }
+    let tile_cols = dst_v.shape[col_ax];
+    body.push(format!("div.u32 %r_lcoord, %r_lrem, {tile_cols};"));
+    body.push("cvt.u64.u32 %rd_lcoord, %r_lcoord;".into());
+    emit_tile_axis_terms(body, tm, row_ax, "%rd_lcoord", tiled.active_loop_trips)?;
+    body.push(format!("rem.u32 %r_lcoord, %r_lrem, {tile_cols};"));
+    body.push("cvt.u64.u32 %rd_tmp, %r_lcoord;".into());
+    emit_tile_axis_terms(body, tm, col_ax, "%rd_tmp", tiled.active_loop_trips)?;
+
+    body.push(format!("setp.lt.u64 %p_tchk, %rd_lcoord, {side_m};"));
+    body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
+    body.push(format!("setp.lt.u64 %p_tchk, %rd_tmp, {side_m};"));
+    body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
+    body.push("setp.le.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+    body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
+    body.push(format!("@!%p_inb bra {l_skip};"));
+
+    let emit_write = |body: &mut Vec<String>, r_reg: &str, c_reg: &str| -> Result<(), ScheduleLowerError> {
+        body.push(format!("mul.lo.u64 %rd_off, {r_reg}, {side_m};"));
+        body.push(format!("add.u64 %rd_off, %rd_off, {c_reg};"));
+        if batch_ax.is_some() {
+            body.push("add.u64 %rd_off, %rd_off, %rd_gidx;".into());
+        }
+        if eb != 1 {
+            body.push(format!("mul.lo.u64 %rd_off, %rd_off, {eb};"));
+        }
+        let store_val = if let Some((acc_dt, acc_p)) = acc_param {
+            body.push(format!("add.u64 %rd_a, %rd_buf{acc_p}, %rd_off;"));
+            emit_load_elem_f32(body, true, false, "%rd_a", acc_dt, "%f_b")?;
+            body.push(format!("add.f32 %f_b, {val_reg}, %f_b;"));
+            "%f_b"
+        } else {
+            val_reg
+        };
+        body.push(format!("add.u64 %rd_a, %rd_buf{out_param}, %rd_off;"));
+        emit_store_from_f32(body, true, "%rd_a", dst_v.dtype, store_val)
+    };
+
+    emit_write(body, "%rd_lcoord", "%rd_tmp")?;
+    body.push("setp.lt.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+    body.push(format!("@!%p_tchk bra {l_skip};"));
+    emit_write(body, "%rd_tmp", "%rd_lcoord")?;
+    body.push(format!("{l_skip}:"));
+    Ok(())
+}
+
 fn emit_kv_col_pred_inner(
     body: &mut Vec<String>,
     kv_tm: &ViewTileMap,
@@ -1106,6 +1218,7 @@ fn can_v4_f32_store(
     if dst_v.dtype != ScalarDType::F32
         || is_col_major_2d(dst_v)
         || drain_mode == DrainMode::ReduceAdd
+        || matches!(drain_mode, DrainMode::SymmetricMirror { .. })
         || !n_cols.is_multiple_of(4)
         || !dst_v.major_to_minor.iter().copied().eq(0..dst_v.shape.len() as u32)
         || dst_st.matrix().is_some()
@@ -1480,9 +1593,48 @@ pub fn lower_tiled_schedule(
         }
     }
 
+    // Detect `DrainMode::SymmetricMirror { self_operand, .. }`: when `self_operand` is true, the
+    // second GMEM input view fed into the symmetric product aliases operand 0 (single `p_arg_0` /
+    // `tma_arg_0` ABI entry, matching `rime.syrk`), and lower-triangle CTAs (`bx < by`) exit early.
+    let sym_mirror_mode = prog.op_attachments.values().find_map(|att| match *att {
+        TileOpAttachment::Drain(DrainMode::SymmetricMirror { accumulate, self_operand }) => {
+            Some((accumulate, self_operand))
+        }
+        _ => None,
+    });
+    let mut self_operand_alias: Option<(BufferId, BufferId)> = None;
+    if let Some((_, true)) = sym_mirror_mode {
+        let mut copy_src_of: BTreeMap<BufferId, BufferId> = BTreeMap::new();
+        for op in &schedule.ops {
+            if let ScheduleOp::AsyncCopy { src, dst, .. } = *op
+                && view_by_id[&src].space == MemorySpace::Gmem
+            {
+                copy_src_of.insert(dst, src);
+            }
+        }
+        for op in &schedule.ops {
+            if let ScheduleOp::Product { lhs, rhs, .. } = *op
+                && let (Some(&ga), Some(&gb)) = (copy_src_of.get(&lhs), copy_src_of.get(&rhs))
+                && ga != gb
+                && view_by_id[&ga].dtype == view_by_id[&gb].dtype
+                && tiled_report.global_shapes.get(&ga) == tiled_report.global_shapes.get(&gb)
+            {
+                self_operand_alias = Some((ga, gb));
+                break;
+            }
+        }
+    }
+
     for view in &schedule.views {
         match view.space {
             MemorySpace::Gmem => {
+                if let Some((ga, gb)) = self_operand_alias
+                    && view.id == gb
+                    && let Some(&st_a) = view_storage.get(&ga)
+                {
+                    view_storage.insert(gb, st_a);
+                    continue;
+                }
                 if view.rank() == 0 || view.rank() > 5 {
                     return Err(ScheduleLowerError::UnsupportedFeature(format!(
                         "GMEM view {} rank {} outside 1..=5",
@@ -1866,7 +2018,27 @@ pub fn lower_tiled_schedule(
             schedule.block[0]
         ));
     }
+    let uses_grid_coords = schedule.grid != [1, 1, 1]
+        || prog.grid_remap != GridRemap::Identity
+        || sym_mirror_mode.is_some()
+        || prog.tile_maps.iter().any(|tm| {
+            tm.mappings
+                .iter()
+                .any(|m| matches!(m.source, TileIndexSource::Grid(_)))
+        });
+    if uses_grid_coords {
+        emit_grid_remap_prologue(&mut body, schedule.grid, prog.grid_remap);
+    }
+    let has_syrk_early_exit = sym_mirror_mode.is_some() && cluster_ctas == 1;
+    if has_syrk_early_exit {
+        // Upper-triangle tile skipping (`bx < by` retires before TMEM alloc / mbarrier init).
+        body.push("setp.lt.u32 %p_done, %r_bx, %r_by;".into());
+        body.push("@%p_done bra L_SYRK_EARLY_EXIT;".into());
+    }
     for view in &schedule.views {
+        if self_operand_alias.is_some_and(|(_, gb)| view.id == gb) {
+            continue;
+        }
         match view_storage.get(&view.id).copied() {
             Some(ViewStorage::Gmem { param_reg_idx, is_output, slot_idx }) => {
                 let pname = if is_output {
@@ -1907,16 +2079,6 @@ pub fn lower_tiled_schedule(
         products.init_tcgen(&mut body, cell);
         emit_bar_sync(&mut body, 0);
         body.push("ld.shared.u32 %r_tmem, [%r_saddr];".into());
-    }
-    let uses_grid_coords = schedule.grid != [1, 1, 1]
-        || prog.grid_remap != GridRemap::Identity
-        || prog.tile_maps.iter().any(|tm| {
-            tm.mappings
-                .iter()
-                .any(|m| matches!(m.source, TileIndexSource::Grid(_)))
-        });
-    if uses_grid_coords {
-        emit_grid_remap_prologue(&mut body, schedule.grid, prog.grid_remap);
     }
 
     {
@@ -2429,7 +2591,11 @@ pub fn lower_tiled_schedule(
                     }
                 }
                 body.push(format!("{skip}:"));
-                if (bar_spec.scope == Scope::Cluster || mcast_ring.is_some()) && cluster_ctas > 1 {
+                let paired_ring_bar = schedule.cta_group == 2
+                    && tma_ring::ring_for_barrier(schedule, *barrier).is_some();
+                if (bar_spec.scope == Scope::Cluster || mcast_ring.is_some() || paired_ring_bar)
+                    && cluster_ctas > 1
+                {
                     emit_fence_mbarrier_init_cluster(&mut body);
                     emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                         .map_err(ScheduleLowerError::UnsupportedFeature)?;
@@ -2567,7 +2733,13 @@ pub fn lower_tiled_schedule(
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
                 let is_mcast_ring_bar = tma_ring::ring_for_barrier(schedule, *barrier)
                     .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some());
-                let wait_scope = if is_mcast_ring_bar { Scope::Cluster } else { *scope };
+                let is_paired_ring_bar = schedule.cta_group == 2
+                    && tma_ring::ring_for_barrier(schedule, *barrier).is_some();
+                let wait_scope = if is_mcast_ring_bar || is_paired_ring_bar {
+                    Scope::Cluster
+                } else {
+                    *scope
+                };
                 if let Some(depth) = dyn_depth
                     && let Some((_, stages, is_full)) = tma_ring::ring_for_barrier(schedule, *barrier)
                 {
@@ -2918,6 +3090,32 @@ pub fn lower_tiled_schedule(
                             ring.map(|r| (role, r, *slot)), &mut dirty_cp_async_slots, &mut pending_unringed_cp,
                         );
                         deferred_cp = ring.is_none();
+                    } else if matches!(drain_mode, DrainMode::SymmetricMirror { .. }) {
+                        if !copy_bytes.is_multiple_of(src_eb) || !src_byte_off.is_multiple_of(src_eb) {
+                            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                                "SymmetricMirror AsyncCopy op {op_idx} requires element-aligned byte interval"
+                            )));
+                        }
+                        let elems = copy_bytes / src_eb;
+                        let src_elem_off = src_byte_off / src_eb;
+                        body.push(format!("{l_cp}:"));
+                        body.push(format!("setp.ge.u32 %p_done, %r_i, {elems};"));
+                        body.push(format!("@%p_done bra {l_cpe};"));
+                        if src_elem_off > 0 {
+                            body.push(format!("add.u32 %r_k, %r_i, {src_elem_off};"));
+                        } else {
+                            body.push("mov.u32 %r_k, %r_i;".into());
+                        }
+                        let (sg, sp) = emit_view_elem_addr(
+                            &mut body, src_v, src_st, src_ring, &tiled_ctx, "%r_k", "%rd_a", "%r_saddr",
+                        )?;
+                        emit_load_elem_f32(&mut body, sg, sp, if sg { "%rd_a" } else { "%r_saddr" }, src_v.dtype, "%f_a")?;
+                        emit_symmetric_mirror_store_f32(
+                            &mut body, dst_v, dst_st, None, &tiled_ctx, "%r_i", "%f_a", &format!("CP_{op_idx}"),
+                        )?;
+                        body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
+                        body.push(format!("bra {l_cp};"));
+                        body.push(format!("{l_cpe}:"));
                     } else if drain_mode == DrainMode::ReduceAdd {
                         if !copy_bytes.is_multiple_of(4) || !src_byte_off.is_multiple_of(src_eb) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -3135,7 +3333,12 @@ pub fn lower_tiled_schedule(
                             *cur = (*cur).max(16);
                         }
                         let store_scalar = |b: &mut Vec<String>, reg: &str, _: u32| -> Result<(), ScheduleLowerError> {
-                            if dst_mapped || drain_mode == DrainMode::ReduceAdd {
+                            if matches!(drain_mode, DrainMode::SymmetricMirror { .. }) {
+                                b.push(format!("mad.lo.u32 %r_idx, %r_row, {n_cols}, %r_col;"));
+                                emit_symmetric_mirror_store_f32(
+                                    b, dst_v, dst_st, None, &tiled_ctx, "%r_idx", reg, &format!("TM_{op_idx}"),
+                                )
+                            } else if dst_mapped || drain_mode == DrainMode::ReduceAdd {
                                 b.push(format!("mad.lo.u32 %r_idx, %r_row, {n_cols}, %r_col;"));
                                 let (dg, dp) = emit_view_elem_addr(
                                     b, dst_v, dst_st, dst_ring_override, &tiled_ctx, "%r_idx", "%rd_a", "%r_saddr",
@@ -5279,6 +5482,29 @@ pub fn lower_tiled_schedule(
                     if same_phys {
                         body.push(format!("{l_zdone}:"));
                     }
+                } else if let DrainMode::SymmetricMirror { accumulate, .. } = drain_mode {
+                    let primary = inputs[0];
+                    let pv = view_by_id[&primary];
+                    let pst = view_storage[&primary];
+                    let pring = consumer_ring_view_off.get(&primary).copied();
+                    let (pg, pp) = emit_view_elem_addr(
+                        &mut body, pv, pst, pring, &tiled_ctx, "%r_i", "%rd_a", "%r_saddr",
+                    )?;
+                    emit_load_elem_f32(&mut body, pg, pp, if pg { "%rd_a" } else { "%r_saddr" }, pv.dtype, "%f_acc")?;
+                    let acc_in = if accumulate {
+                        let acc_id = *inputs.get(1).ok_or_else(|| {
+                            ScheduleLowerError::UnsupportedFeature(
+                                "SymmetricMirror accumulate=true requires second Elementwise input".into(),
+                            )
+                        })?;
+                        Some((view_by_id[&acc_id], view_storage[&acc_id]))
+                    } else {
+                        None
+                    };
+                    consumer_ring_view_off.remove(output);
+                    emit_symmetric_mirror_store_f32(
+                        &mut body, out_v, out_st, acc_in, &tiled_ctx, "%r_i", "%f_acc", &format!("EW_{op_idx}"),
+                    )?;
                 } else {
                     body.push("mov.f32 %f_acc, 0f00000000;".into());
                     for inp in inputs {
@@ -5537,6 +5763,12 @@ pub fn lower_tiled_schedule(
             emit_tmem_dealloc(&mut body, tmem.group, "%r_tmem", tmem.columns, None);
             body.push("L_TMEM_FREED:".into());
         }
+        if has_syrk_early_exit {
+            body.push("L_SYRK_EARLY_EXIT:".into());
+        }
+        body.push("ret;".into());
+    } else if has_syrk_early_exit {
+        body.push("L_SYRK_EARLY_EXIT:".into());
         body.push("ret;".into());
     }
 
@@ -11042,6 +11274,161 @@ mod tests {
                         want,
                         "BatchedGemm GQA broadcast mismatch at (b={b_idx}, r={r}, c={c})"
                     );
+                }
+            }
+        }
+
+        // 3. SYRK (`DrainMode::SymmetricMirror`: self-operand aliasing, upper-triangle skip,
+        //    mirrored lower store, 2D odd-tail asymmetric `accumulate=true` + 3D `a_km=true`)
+        //    and `ChainedGemm` (`P=2` unequal widths `N_0=16, N_1=12`, `has_bias=true`, `PredicatedOob`).
+        {
+            use rime_schedule::gemm_programs::{
+                ChainedGemmTiledConfig, SyrkTiledConfig, build_tiled_chained_gemm_program,
+                build_tiled_syrk_program,
+            };
+            let (sm, sk) = (19usize, 32usize);
+            let sprog = build_tiled_syrk_program(SyrkTiledConfig {
+                name: "e2e_syrk_2d_acc".into(),
+                batch: None,
+                m: sm as u64,
+                k: sk as u64,
+                tile: 16,
+                tile_k: 16,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::F32,
+                a_km: false,
+                accumulate: true,
+                stage_space: MemorySpace::Smem,
+                block_threads: 64,
+            })
+            .expect("build_tiled_syrk_program");
+            let slow = NvidiaPtxLowerer
+                .lower_tiled(&sprog, &TargetSm::Sm80)
+                .expect("lower SYRK 2D acc");
+            assert_eq!(
+                slow.abi.arg_specs.len(),
+                2,
+                "self_operand SYRK+accumulate must expose exactly 2 args (A, acc_in)"
+            );
+            let sa: Vec<f32> = (0..sm * sk).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let sacc: Vec<f32> = (0..sm * sm).map(|i| ((i * 11 + 5) % 13) as f32 * 0.125).collect();
+            let srun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                slow.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                sprog.schedule.grid,
+                [1; 3],
+                64,
+                slow.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+                vec![bf16_bytes(&sa), to_f32_bytes(&sacc), vec![0u8; sm * sm * 4]],
+            )
+            .expect("run SYRK 2D acc");
+            let sgot = read_f32s(&srun.buffers[2]);
+            for r in 0..sm {
+                for c in 0..sm {
+                    let dot: f32 = (0..sk).map(|kk| sa[r * sk + kk] * sa[c * sk + kk]).sum();
+                    let want = dot + sacc[r * sm + c];
+                    assert_eq!(sgot[r * sm + c], want, "SYRK 2D acc mismatch at ({r}, {c})");
+                }
+            }
+
+            let (sb, sbm, sbk) = (2usize, 16usize, 16usize);
+            let s3prog = build_tiled_syrk_program(SyrkTiledConfig {
+                name: "e2e_syrk_3d_akm".into(),
+                batch: Some(sb as u32),
+                m: sbm as u64,
+                k: sbk as u64,
+                tile: 16,
+                tile_k: 16,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::F32,
+                a_km: true,
+                accumulate: false,
+                stage_space: MemorySpace::Smem,
+                block_threads: 64,
+            })
+            .expect("build_tiled_syrk_program 3d");
+            let s3low = NvidiaPtxLowerer
+                .lower_tiled(&s3prog, &TargetSm::Sm80)
+                .expect("lower SYRK 3D akm");
+            assert_eq!(s3low.abi.arg_specs.len(), 1, "self_operand SYRK must expose 1 input arg");
+            let s3a: Vec<f32> = (0..sb * sbk * sbm).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let s3run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                s3low.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                s3prog.schedule.grid,
+                [1; 3],
+                64,
+                s3low.smem_bytes,
+                &buffer_params(["p_arg_0", "p_ret_0"]),
+                vec![bf16_bytes(&s3a), vec![0u8; sb * sbm * sbm * 4]],
+            )
+            .expect("run SYRK 3D akm");
+            let s3got = read_f32s(&s3run.buffers[1]);
+            for b in 0..sb {
+                for r in 0..sbm {
+                    for c in 0..sbm {
+                        let want: f32 = (0..sbk)
+                            .map(|kk| s3a[(b * sbk + kk) * sbm + r] * s3a[(b * sbk + kk) * sbm + c])
+                            .sum();
+                        assert_eq!(s3got[(b * sbm + r) * sbm + c], want, "SYRK 3D akm mismatch at ({b},{r},{c})");
+                    }
+                }
+            }
+
+            let (cm, ck, cn0, cn1) = (16usize, 16usize, 16usize, 12usize);
+            let cprog = build_tiled_chained_gemm_program(ChainedGemmTiledConfig {
+                name: "e2e_chained_unequal_bias".into(),
+                m: cm as u64,
+                k: ck as u64,
+                n_dims: vec![cn0 as u64, cn1 as u64],
+                tile_m: 16,
+                tile_n: 8,
+                tile_k: 16,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::F32,
+                has_bias: true,
+                stage_space: MemorySpace::Smem,
+                block_threads: 64,
+            })
+            .expect("build_tiled_chained_gemm_program");
+            let clow = NvidiaPtxLowerer
+                .lower_tiled(&cprog, &TargetSm::Sm80)
+                .expect("lower ChainedGemm unequal bias");
+            let cx: Vec<f32> = (0..cm * ck).map(|i| (((i * 3 + 2) % 7) as f32 - 3.0) * 0.25).collect();
+            let cw0: Vec<f32> = (0..cn0 * ck).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let cb0: Vec<f32> = (0..cn0).map(|i| (i as f32 - 4.0) * 0.125).collect();
+            let cw1: Vec<f32> = (0..cn1 * ck).map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25).collect();
+            let cb1: Vec<f32> = (0..cn1).map(|i| (i as f32 + 1.0) * 0.25).collect();
+            let crun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                clow.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                cprog.schedule.grid,
+                [1; 3],
+                64,
+                clow.smem_bytes,
+                &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_arg_3", "p_arg_4", "p_ret_1"]),
+                vec![
+                    bf16_bytes(&cx),
+                    bf16_bytes(&cw0),
+                    to_f32_bytes(&cb0),
+                    vec![0u8; cm * cn0 * 4],
+                    bf16_bytes(&cw1),
+                    to_f32_bytes(&cb1),
+                    vec![0u8; cm * cn1 * 4],
+                ],
+            )
+            .expect("run ChainedGemm unequal bias");
+            let cy0 = read_f32s(&crun.buffers[3]);
+            let cy1 = read_f32s(&crun.buffers[6]);
+            for r in 0..cm {
+                for c in 0..cn0 {
+                    let want: f32 = (0..ck).map(|kk| cx[r * ck + kk] * cw0[c * ck + kk]).sum::<f32>() + cb0[c];
+                    assert_eq!(cy0[r * cn0 + c], want, "ChainedGemm Y0 mismatch at ({r}, {c})");
+                }
+                for c in 0..cn1 {
+                    let want: f32 = (0..ck).map(|kk| cx[r * ck + kk] * cw1[c * ck + kk]).sum::<f32>() + cb1[c];
+                    assert_eq!(cy1[r * cn1 + c], want, "ChainedGemm Y1 mismatch at ({r}, {c})");
                 }
             }
         }

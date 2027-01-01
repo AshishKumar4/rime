@@ -10,11 +10,12 @@ use super::{
     emit_role_local_tid, emit_role_sync, emit_tmem_sync_barrier, is_col_major_2d, supports_tmem_ops,
 };
 use crate::codegen::cute::{
-    MmaAtom, MmaAtomKind, SwizzleMode, Tcgen05A, Tcgen05Kind, Tcgen05LdShape, Tcgen05Operands,
-    TiledMma, WgmmaA, emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld,
-    emit_tcgen05_mma, emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence,
-    emit_wgmma_wait, encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type,
-    smem_desc_template, swizzle_mn_major_lbo_sbo, tcgen05_idesc, wgmma_accum_regs,
+    MmaAtom, MmaAtomKind, SwizzleMode, Tcgen05A, Tcgen05Collector, Tcgen05Kind, Tcgen05LdShape,
+    Tcgen05Operands, TiledMma, WgmmaA, emit_smem_desc_u32_step, emit_tcgen05_commit,
+    emit_tcgen05_ld, emit_tcgen05_mma, emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit,
+    emit_wgmma_fence, emit_wgmma_wait, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
+    mma_operand_type, smem_desc_template, swizzle_mn_major_lbo_sbo, tcgen05_idesc,
+    wgmma_accum_regs,
 };
 use crate::codegen::ir::MmaDType;
 
@@ -1764,8 +1765,90 @@ impl Product {
                 }
                 let issue_done_lbl = format!("L_MMA_ISSUE_DONE_{op_idx}");
                 body.push(format!("@!%p_mma bra {issue_done_lbl};"));
-                for &(column, atom_n) in &n_atoms {
-                    emit_tcgen_col_issue(body, column, atom_n);
+                if n_atoms.len() > 1 && self.a_tmem_src.is_none() {
+                    // Interleave K-subtiles outside N-atoms so Blackwell's A-collector buffer
+                    // (`AFill -> AUse* -> ALastUse`) reuses each SMEM K-subtile of A across all
+                    // N-atoms, halving A SMEM read bandwidth on wide-N `256×384` and `256×512`.
+                    let a_mat = self.a_smem.expect("SS tcgen05 requires SMEM A");
+                    let n_cnt = n_atoms.len();
+                    let k_steps: Vec<u32> = (0..self.k).step_by(self.atom.k as usize).collect();
+                    let mut offs = Vec::with_capacity(k_steps.len() * n_cnt);
+                    for &k in &k_steps {
+                        let a_off = a_base + a_mat.offset(am, 0, k);
+                        for &(column, _) in &n_atoms {
+                            let b_col = column / b_col_div;
+                            offs.push((a_off, b_base + self.b.offset(bm, b_col, k)));
+                        }
+                    }
+                    let atom_specs: Vec<(TiledMma, u32, u32)> = n_atoms
+                        .iter()
+                        .map(|&(column, atom_n)| {
+                            let sub_atom = MmaAtom::tcgen05(
+                                mma_operand_type(self.dtype),
+                                self.cta_group,
+                                self.atom.m,
+                                atom_n,
+                                self.atom.k,
+                                false,
+                            );
+                            let tiled = TiledMma::new(sub_atom, [1; 3], [1, 1, self.k / self.atom.k])
+                                .expect("whole K atoms");
+                            let idesc = tcgen05_idesc(sub_atom, self.dtype, am, bm, None);
+                            (tiled, idesc, self.tmem_dst.map_or(0, |start| start + column))
+                        })
+                        .collect();
+                    let mut last_idesc: Option<u32> = None;
+                    if let Some(depth) = self.native_accum_depth {
+                        body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
+                    } else {
+                        body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
+                    }
+                    emit_smem_desc_u32_step(
+                        body,
+                        smem_base_reg,
+                        a_extra_reg,
+                        (a_desc, b_desc),
+                        &offs,
+                        |body, step_i, a, b| {
+                            let k_i = (step_i as usize) / n_cnt;
+                            let ai = (step_i as usize) % n_cnt;
+                            if ai == 0 && k_i == 1 {
+                                body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
+                            }
+                            let (tiled, idesc, tmem_col) = atom_specs[ai];
+                            if last_idesc != Some(idesc) {
+                                body.push(format!("mov.u32 %r_idesc, {idesc};"));
+                                last_idesc = Some(idesc);
+                            }
+                            body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
+                            let collector = if ai == 0 {
+                                Tcgen05Collector::AFill
+                            } else if ai + 1 < n_cnt {
+                                Tcgen05Collector::AUse
+                            } else {
+                                Tcgen05Collector::ALastUse
+                            };
+                            emit_tcgen05_mma(
+                                body,
+                                tiled,
+                                Tcgen05Operands {
+                                    pred: None,
+                                    d_tmem: "%r_tcd",
+                                    a: Tcgen05A::SmemDesc(a),
+                                    b_desc: b,
+                                    idesc_reg: "%r_idesc",
+                                    acc_pred: "%p_acc",
+                                    scale_tmem: None,
+                                    kind: tc_kind,
+                                    collector: Some(collector),
+                                },
+                            );
+                        },
+                    );
+                } else {
+                    for &(column, atom_n) in &n_atoms {
+                        emit_tcgen_col_issue(body, column, atom_n);
+                    }
                 }
                 body.push(format!("{issue_done_lbl}:"));
             } else {

@@ -142,8 +142,10 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
         }
     };
 
-    let (al_g, al_s, al_gn, al_sn, al_gs, al_maps) = mk_a_spec(GridAxis::X);
-    let (ar_g, ar_s, ar_gn, ar_sn, ar_gs, ar_maps) = mk_a_spec(GridAxis::Y);
+    // Map `m` (row tile `mt`) to `Grid(Y)` and `n` (col tile `nt`) to `Grid(X)` matching standard
+    // GEMM convention: upper triangle is `bx >= by`, so lower-triangle CTAs (`bx < by`) exit early.
+    let (al_g, al_s, al_gn, al_sn, al_gs, al_maps) = mk_a_spec(GridAxis::Y);
+    let (ar_g, ar_s, ar_gn, ar_sn, ar_gs, ar_maps) = mk_a_spec(GridAxis::X);
     let (c_g, c_gn, c_gs, c_maps) = if batched {
         (
             vec![1, t64, t64],
@@ -151,8 +153,8 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
             vec![b64, cfg.m, cfg.m],
             vec![
                 TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Z), step: 1 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: t64 },
-                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: t64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: t64 },
+                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::X), step: t64 },
             ],
         )
     } else {
@@ -161,8 +163,8 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
             &["m", "n"][..],
             vec![cfg.m, cfg.m],
             vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: t64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: t64 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: t64 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: t64 },
             ],
         )
     };
