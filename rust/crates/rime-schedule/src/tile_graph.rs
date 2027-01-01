@@ -731,6 +731,8 @@ impl RowReduceStats {
 /// Dimensional layout of a kernel GMEM input view in [`RowReduceProgramConfig`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RowInputAxis {
+    /// C contiguous elements for each of the `parts` independently indexed streams.
+    Parted { parts: u16 },
     Elem2D,
     Col1D,
     Row1D,
@@ -7275,6 +7277,7 @@ fn row_inputs(views: &mut TileViews, inputs: &[(ScalarDType, RowInputAxis)], col
         RowInputAxis::Col1D => views.add(dt, vec![cols], &["c"], MemorySpace::Gmem, false),
         RowInputAxis::Row1D => views.add(dt, vec![1], &["r"], MemorySpace::Gmem, false),
         RowInputAxis::Elem2D => views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, false),
+        RowInputAxis::Parted { parts } => views.add(dt, vec![1, parts.into(), cols], &["r", "p", "c"], MemorySpace::Gmem, false),
     }).collect()
 }
 

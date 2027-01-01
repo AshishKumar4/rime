@@ -681,7 +681,7 @@ fn build_mhc_collapsed_fwd_tiled_program(
             .declare(io_dt, st_idx)
             .map_err(|_| RowSpecError::InvalidChainConfig)?;
         let pres = stream_weights(&mut pre_b, s_u16).map_err(|_| RowSpecError::InvalidChainConfig)?;
-        inputs.push((hook_dtype_to_scalar(io_dt), RowInputAxis::Elem2D));
+        inputs.push((hook_dtype_to_scalar(io_dt), crate::codegen::cute::schedule::rows::hook_side_input_axis(st_idx)));
         inputs.push((rime_schedule::ir::ScalarDType::F32, RowInputAxis::Elem2D));
         pre_side_indices.extend([0, 1]);
         if spec.has_weight {
@@ -906,7 +906,7 @@ fn build_mhc_collapsed_bwd_tiled_program(
     let mut inputs: Vec<(ScalarDType, RowInputAxis)> = Vec::new();
     let streams_arg = hooks.formed.is_none().then(|| {
         let idx = inputs.len();
-        inputs.push((hook_dtype_to_scalar(io_dt), RowInputAxis::Elem2D));
+        inputs.push((hook_dtype_to_scalar(io_dt), crate::codegen::cute::schedule::rows::hook_side_input_axis(st_idx)));
         idx
     });
     let pre_arg = inputs.len();

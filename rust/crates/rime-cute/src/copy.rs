@@ -31,7 +31,7 @@ pub struct BoxLayout {
 
 impl BoxLayout {
     pub fn project(height: u32, box_height: u32, packed: u32, split: bool) -> Option<Self> {
-        if box_height == 0 || packed == 0 || !height.is_multiple_of(box_height)
+        if height == 0 || box_height == 0 || packed == 0 || !height.is_multiple_of(box_height)
             || !box_height.is_multiple_of(packed)
         {
             return None;
@@ -615,6 +615,22 @@ impl TmaTiledSpec {
 mod tests {
     use super::*;
     use crate::layout::IntTuple;
+
+    #[test]
+    fn packed_tensor_boxes_cover_each_row_once() {
+        for (height, box_height, pack) in [(128, 32, 4), (64, 64, 8), (96, 24, 3), (32, 16, 1)] {
+            for split in [false, true] {
+                let layout = BoxLayout::project(height, box_height, pack, split).unwrap();
+                assert_eq!(layout.panels * layout.rows * pack, height);
+                assert_eq!(layout.pitch, layout.rows * pack);
+                assert_eq!(layout.box_rows * pack, box_height);
+                assert_eq!(layout.panels, if split { height / box_height } else { 1 });
+            }
+        }
+        for (height, box_height, pack) in [(0, 8, 2), (32, 0, 4), (32, 8, 0), (31, 8, 1), (32, 8, 3)] {
+            assert!(BoxLayout::project(height, box_height, pack, false).is_none());
+        }
+    }
 
     #[test]
     fn tiled_copy_partitions_128x64_bf16_without_collisions() {

@@ -102,7 +102,9 @@ const fn scalar_to_io_dtype(dt: ScalarDType) -> Result<ReductionIoDType, RowSpec
 
 pub(crate) fn hook_side_input_axis(index: Index) -> rime_schedule::tile_graph::RowInputAxis {
     use rime_schedule::tile_graph::RowInputAxis;
-    if index.rank() <= 1 {
+    if let Axis::Part { count, .. } | Axis::Parts(count) = index.col {
+        RowInputAxis::Parted { parts: count }
+    } else if index.rank() <= 1 {
         if index.row != Axis::Broadcast && index.col == Axis::Broadcast {
             RowInputAxis::Row1D
         } else {
@@ -275,6 +277,10 @@ fn map_row_sides(
             RowInputAxis::Col1D => &["c"],
             RowInputAxis::Row1D => &["r"],
             RowInputAxis::Elem2D => &["r", "c"],
+            RowInputAxis::Parted { parts } => {
+                if view.shape.get(1) != Some(&u64::from(parts)) { return Err(RowSpecError::InvalidChainConfig); }
+                &["r", "p", "c"]
+            }
         };
         if view.dtype != hook_dtype_to_scalar(side.dtype) || view.dim_names.as_slice() != axes
             || bound[idx].is_some_and(|prev| prev != side)
@@ -651,6 +657,22 @@ fn finish_row(
 
 type PreloadedEntry = ((u8, u16), u32);
 
+/// Keep one vector of output values and one accumulator per row sum
+/// alongside the induction and reduction registers.
+fn vector_register_budget(threads: u32, facts: NvidiaTargetFacts, rows: usize, sums: usize) -> usize {
+    let regs = crate::codegen::rows::hooked::target_thread_reg_budget(threads, facts) as usize;
+    regs.saturating_sub(ROW_CONTROL_REGISTERS as usize + rows * 4 + sums)
+}
+
+fn preload_entries(program: &Program, width: u32, budget: usize) -> Vec<PreloadedEntry> {
+    let mut words = 0;
+    col_vector_entries(program, width).into_iter().take_while(|&((side, _), _)| {
+        let bytes = program.sides()[usize::from(side)].dtype.bytes() * width;
+        words += 2 + bytes.min(16).div_ceil(4) as usize;
+        words <= budget
+    }).collect()
+}
+
 fn run_hook_program_at(
     body: &mut Vec<String>,
     program: &Program,
@@ -895,14 +917,11 @@ fn emit_verified_row_program_kernel(
 
     let price_opts = row_map_price_opts(program, outputs);
     let (vlen, _) = row_map_vec_width_and_regs(price_opts, stride, facts);
-    let mut vec_entries = if vlen > 1 {
+    let vec_entries = if vlen > 1 {
         col_vector_entries(program, vlen)
     } else {
         Vec::new()
     };
-    if vec_entries.len() > 8 {
-        vec_entries.clear();
-    }
     let vec_side_plan = VecSidePlan::from_entries(program, &vec_entries);
     let can_vec = vlen > 1;
     let held = row_held_over(program, 0);
@@ -1741,17 +1760,12 @@ fn emit_verified_row_reduce_program_kernel(
     let post_side_regs: Vec<String> = dec.post_side_args.iter().map(|i| format!("%hks{i}")).collect();
     let post_side_refs: Vec<&str> = post_side_regs.iter().map(String::as_str).collect();
 
-    let mut pre_vec_entries = col_vector_entries(&dec.pre_prog, vlen);
-    if pre_vec_entries.len() > 8 {
-        pre_vec_entries.clear();
-    }
-    let mut post_vec_entries = dec
+    let available = vector_register_budget(dec.threads, facts, dec.row_outputs.len(), 0);
+    let pre_vec_entries = preload_entries(&dec.pre_prog, vlen, available);
+    let post_vec_entries = dec
         .post_prog
         .as_ref()
-        .map_or_else(Vec::new, |p| col_vector_entries(p, vlen));
-    if post_vec_entries.len() > 8 {
-        post_vec_entries.clear();
-    }
+        .map_or_else(Vec::new, |p| preload_entries(p, vlen, available));
     let pre_vec_plan = VecSidePlan::from_entries(&dec.pre_prog, &pre_vec_entries);
     let post_vec_plan = dec.post_prog.as_ref().map_or_else(
         || VecSidePlan { anchors: Vec::new(), entries: Vec::new() },
@@ -2860,11 +2874,12 @@ fn emit_verified_row_persistent_reduce_kernel(
             | PersistentOutDesc::ColPartial { .. } => {}
         }
     }
+    let available = vector_register_budget(threads, facts, pack_slots_count, dec.total_rowsums);
     let vlen = if wpr_multi {
         u32::from(dec.wpr_multi_elems)
     } else if wpr_1warp && dec.row_width_hint > 0 && dec.row_width_hint.is_multiple_of(32) {
         (dec.row_width_hint / 32).clamp(1, 8)
-    } else if dec.total_rowsums > 8 || pack_slots_count > 8 {
+    } else if available == 0 {
         1
     } else {
         16 / min_col_bytes.max(2)
@@ -2936,10 +2951,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         if vlen <= 1 {
             return (Vec::new(), Vec::new());
         }
-        let raw = col_vector_entries(hprog, vlen);
-        if raw.len() > 8 {
-            return (Vec::new(), Vec::new());
-        }
+        let raw = preload_entries(hprog, vlen, available);
         let mut per_row = Vec::new();
         let mut all_pre = Vec::new();
         let mut f32_off = cta_f32_slots;
@@ -2986,15 +2998,13 @@ fn emit_verified_row_persistent_reduce_kernel(
 
     let p1_vec_entries_gen = dec.pass1_prog.as_ref().map_or_else(Vec::new, |p| {
         if can_vec_p1 {
-            let e = col_vector_entries(p, vlen);
-            if e.len() > 8 { Vec::new() } else { e }
+            preload_entries(p, vlen, available)
         } else {
             Vec::new()
         }
     });
     let p2_vec_entries_gen = if can_vec_p2 {
-        let e = col_vector_entries(&dec.pass2_prog, vlen);
-        if e.len() > 8 { Vec::new() } else { e }
+        preload_entries(&dec.pass2_prog, vlen, available)
     } else {
         Vec::new()
     };
