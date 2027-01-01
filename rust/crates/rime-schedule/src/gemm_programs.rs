@@ -865,22 +865,24 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     }
     let tn64 = u64::from(cfg.tile_n);
     let tk64 = u64::from(cfg.tile_k);
-    let gx_raw = ceil_u32(cfg.m, 128, 0, "HopperPingPong M")?;
+    let gx_raw = ceil_u32(cfg.m, 64, 0, "HopperPingPong M")?;
     let gx = gx_raw.div_ceil(cfg.cluster_x) * cfg.cluster_x;
     let gy = ceil_u32(cfg.n, tn64, 1, "HopperPingPong N")?;
     let k_tiles = cfg.k.div_ceil(tk64);
 
     // Exhaustively certify the ordered 2-WG ping-pong LTS for this ring depth & cluster geometry.
     let pp_cfg = PingPongConfig {
-        stages: cfg.stages as usize,
-        cluster_ctas: cfg.cluster_x as usize,
+        stages: cfg.stages,
+        in_flight: 1,
+        cluster_ctas: cfg.cluster_x,
         peer_sliced_b: cfg.cluster_x == 2,
-        shared_epilogue_bank: cfg.shared_epilogue_bank,
-        turn_k_steps: vec![k_tiles.min(4) as usize; 3],
+        private_epi_banks: !cfg.shared_epilogue_bank,
+        tx_bytes_per_step: cfg.dtype.byte_size_of((64 + tn64) * tk64),
     };
-    if let Err(why) = model_check_ping_pong(&pp_cfg) {
+    let steps = [k_tiles.min(4) as u32; 3];
+    if let Err(why) = model_check_ping_pong(pp_cfg, &steps, 4096) {
         return Err(TiledProgramError::InvalidGridRemap(format!(
-            "HopperPingPong protocol verification failed: {why}"
+            "HopperPingPong protocol verification failed: {why:?}"
         )));
     }
 
@@ -919,7 +921,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     let views = vec![
         TensorView::row_major(0, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(1, cfg.dtype, b_tshape, &b_names, MemorySpace::Gmem, false),
-        TensorView::row_major(2, ScalarDType::F32, vec![128, tn64], &["m", "n"], MemorySpace::Gmem, true),
+        TensorView::row_major(2, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
         a_smem,
         b_smem,
         TensorView::row_major(5, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Smem, false),
@@ -930,7 +932,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
             view_id: 0,
             global_shape: vec![cfg.m, cfg.k],
             mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 64 },
                 TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
             ],
         },
@@ -939,7 +941,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
             view_id: 2,
             global_shape: vec![cfg.m, cfg.n],
             mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 64 },
                 TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
             ],
         },

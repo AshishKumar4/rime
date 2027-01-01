@@ -1909,7 +1909,7 @@ pub fn validate_tiled_program_with_access_plan(
                             detail: format!("DrainMode::SymmetricMirror requires GMEM output view {dst}"),
                         });
                     }
-                    let Some(tm) = tile_map_by_view.get(&dst) else {
+                    let Some(tm) = prog.tile_maps.iter().find(|m| m.view_id == dst) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
                             detail: format!("DrainMode::SymmetricMirror requires ViewTileMap for view {dst}"),
