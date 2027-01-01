@@ -3218,6 +3218,7 @@ mod tests {
                 ViewTileMap { view_id: 1, global_shape: vec![256], mappings: vec![rime_schedule::tile_graph::TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
             ],
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         };
         assert!(matches!(
             MosaicTpuLowerer.lower_tiled(&direct_hbm_ew, &TargetSm::TpuV6e),
@@ -3436,6 +3437,7 @@ mod tests {
                 ViewTileMap { view_id: 2, global_shape: vec![384], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
             ],
             op_attachments: BTreeMap::new(),
+            physical_layout: None,
         }
     }
 

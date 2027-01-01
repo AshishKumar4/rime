@@ -268,7 +268,9 @@ pub(super) struct Product {
     k: u32,
     pub(super) n: u32,
     a_smem: Option<Matrix>,
-    pub(super) a_tmem_src: Option<u32>,
+    /// Per-K-step physical TMEM start column for Blackwell TS-form (`lhs` in TMEM), resolved
+    /// through `TmemSlice::physical_col` to preserve gapped half-K layouts (`P^T: 0,8,16,24,64..`).
+    pub(super) a_tmem_cols: Option<Vec<u32>>,
     b: Matrix,
     pub(super) tmem_dst: Option<u32>,
     /// Enclosing loop depth when hardware TMEM/WGMMA holds the running accumulator natively.
@@ -338,6 +340,10 @@ pub(super) fn product_attachment_flags(
             accumulate_after_first,
             defer_wait,
         }) => (*transpose_lhs, *transpose_rhs, *accumulate_after_first, *defer_wait),
+        Some(TileOpAttachment::TmemSliceSpec {
+            product_flags: Some((tl, tr, acc, defer)),
+            ..
+        }) => (*tl, *tr, *acc, *defer),
         _ => (false, false, false, false),
     }
 }
@@ -415,7 +421,7 @@ impl Products {
             m: u32,
             k: u32,
             n: u32,
-            a_tmem_src: Option<u32>,
+            a_tmem_cols: Option<Vec<u32>>,
             tmem_dst: Option<u32>,
             accumulate_after_first: bool,
             defer_wait: bool,
@@ -485,7 +491,7 @@ impl Products {
 
             let operand = mma_operand_type(dtype);
             let mut tmem_dst = None;
-            let mut a_tmem_src = None;
+            let mut a_tmem_cols: Option<Vec<u32>> = None;
 
             let atom = if target == TargetSm::Sm90a
                 && cta_group == 1
@@ -501,9 +507,11 @@ impl Products {
                     .unwrap();
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
             } else if supports_tmem_ops(target)
-                && (!ctx.is_partial() || (cta_group == 1 && ctx.span.start.is_multiple_of(128)))
                 && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
-                && ctx.span.threads == 128
+                && ((ctx.span.threads == 128 && ctx.span.start.is_multiple_of(128)
+                    && (!ctx.is_partial() || cta_group == 1 || tmem.slices.contains_key(&idx)))
+                    || (ctx.span.threads == 32 && ctx.span.start.is_multiple_of(32)
+                        && tmem.slices.contains_key(&idx)))
                 && (m == 128 || (cta_group == 2 && m == 64))
                 && cta_group == schedule.cta_group
             {
@@ -523,15 +531,28 @@ impl Products {
                 else {
                     continue;
                 };
+                let atom_k = dtype.tcgen05_k();
                 if a_is_tmem {
                     if a_mn || layout_b {
                         continue;
                     }
                     let Some(lhs_slice) = tmem.lhs_slices.get(&idx) else { continue };
-                    if !lhs_slice.gaps.is_empty() {
+                    let k_cols_step = atom_k / 2;
+                    let mut cols = Vec::with_capacity((k / atom_k) as usize);
+                    let mut atoms_ok = true;
+                    for i in 0..(k / atom_k) {
+                        let c0 = i * k_cols_step;
+                        let p0 = lhs_slice.physical_col(c0);
+                        if (1..k_cols_step).any(|j| lhs_slice.physical_col(c0 + j) != p0 + j) {
+                            atoms_ok = false;
+                            break;
+                        }
+                        cols.push(p0);
+                    }
+                    if !atoms_ok {
                         continue;
                     }
-                    a_tmem_src = Some(lhs_slice.start);
+                    a_tmem_cols = Some(cols);
                 }
                 if let Some(slice) = tmem.slices.get(&idx) {
                     // Explicit TMEM accumulators use contiguous column layout (1-CTA or single-atom M=128 2-CTA).
@@ -554,7 +575,7 @@ impl Products {
                     result.uses_ts_tmem = true;
                 }
                 let atom_m = if paired { m * 2 } else { 128 };
-                MmaAtom::tcgen05(operand, cta_group, atom_m, width, dtype.tcgen05_k(), false)
+                MmaAtom::tcgen05(operand, cta_group, atom_m, width, atom_k, false)
             } else {
                 continue;
             };
@@ -581,7 +602,7 @@ impl Products {
                 m,
                 k,
                 n,
-                a_tmem_src,
+                a_tmem_cols,
                 tmem_dst,
                 accumulate_after_first: acc_after_first,
                 defer_wait,
@@ -599,7 +620,7 @@ impl Products {
 
         for c in cands {
             let _ = (c.a_align_cap, c.b_align_cap);
-            let a_smem = c.a_tmem_src.is_none().then(|| matrices[&c.lhs]);
+            let a_smem = c.a_tmem_cols.is_none().then(|| matrices[&c.lhs]);
             let b_mat = matrices[&c.rhs];
             if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) && c.tmem_dst.is_none() {
                 let drain_w = if c.cta_group == 2 && (c.m == 64 || c.atom.n < c.n) {
@@ -658,7 +679,7 @@ impl Products {
                     k: c.k,
                     n: c.n,
                     a_smem,
-                    a_tmem_src: c.a_tmem_src,
+                    a_tmem_cols: c.a_tmem_cols,
                     b: b_mat,
                     tmem_dst: c.tmem_dst,
                     native_accum_depth,
@@ -674,6 +695,7 @@ impl Products {
         for (op_idx, op) in schedule.ops.iter().enumerate() {
             if let ScheduleOp::AsyncCopy { src, .. } = *op
                 && views[&src].space == MemorySpace::Tmem
+                && views[&src].dtype == ScalarDType::F32
                 && let Some(slice) = tmem.slices.get(&op_idx)
             {
                 let n_cols = views[&src].shape.get(1).copied().unwrap_or(1) as u32;
@@ -1072,14 +1094,15 @@ impl Products {
     }
 }
 
-/// Role-scoped TMEM synchronization barrier: uses named `emit_role_sync` inside a warp-specialized
-/// partial 1-CTA role (avoiding CTA-wide `bar.sync 0` deadlock with producer warps), else whole CTA/cluster.
+/// Role-scoped TMEM synchronization barrier: uses named `emit_role_sync` (warp sync for 32t
+/// sub-roles, counted `barrier.sync` for 128t WGs) inside ANY partial role — avoiding CTA-wide
+/// `bar.sync 0` or cluster-wide barriers inside a detached 32t MMA issuer or 128t consumer WG.
 pub(super) fn emit_tmem_role_sync(
     body: &mut Vec<String>,
     cta_group: u8,
     ctx: RoleCtx,
 ) -> Result<(), ScheduleLowerError> {
-    if ctx.is_partial() && cta_group == 1 {
+    if ctx.is_partial() {
         body.push("tcgen05.fence::before_thread_sync;".into());
         emit_role_sync(body, ctx)?;
         body.push("tcgen05.fence::after_thread_sync;".into());
@@ -1413,6 +1436,27 @@ pub(super) fn emit_tmem_drain_vec(
     Ok(())
 }
 
+/// Emits an explicit Blackwell `tcgen05.commit` onto `%r_bar` on the same elected MMA issuer lane
+/// (`%p_mma`), supporting local (`cta_group=1`), paired 2-CTA (`cta_group=2` -> `%rh_mcast`), or
+/// explicit cluster multicast bitmask (`multicast_mask != 0`).
+pub(super) fn emit_tcgen_commit_bar(
+    body: &mut Vec<String>,
+    cta_group: u8,
+    tag: &str,
+    multicast_mask: u16,
+) {
+    let done = format!("L_TCCOM_{tag}");
+    body.push(format!("@!%p_mma bra {done};"));
+    if multicast_mask != 0 {
+        body.push(format!("mov.u16 %rh_tmamc, {multicast_mask};"));
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", Some("%rh_tmamc"));
+    } else {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
+    }
+    body.push(format!("{done}:"));
+}
+
 /// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
 /// `empty_barrier`), plus a peer-cluster arrival onto `issuer`'s `empty_barrier` when the ring
 /// carries multicast TMA loads (`mcast_issuer == Some(issuer)`), so pipelined K-loops release
@@ -1604,18 +1648,18 @@ impl Product {
                 } else {
                     body.push("setp.ne.u32 %p_acc, %r_tid, %r_tid;".into());
                 }
-                if let Some(a_tmem_start) = self.a_tmem_src {
-                    // TS-form: A resides in TMEM (`8` columns per 16-element BF16/F16 K-step).
+                if let Some(ref a_tmem_cols) = self.a_tmem_cols {
+                    // TS-form: A resides in TMEM (`8` contiguous physical columns per K16 step,
+                    // preserving inter-half gaps via `TmemSlice::physical_col`).
                     let b_offs: Vec<(u32, u32)> = (0..self.k)
                         .step_by(self.atom.k as usize)
                         .map(|k| (0u32, b_base + self.b.offset(bm, b_col, k)))
                         .collect();
-                    let k_cols_step = self.atom.k / 2;
                     emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
                         if i == 1 {
                             body.push("setp.eq.u32 %p_acc, %r_tid, %r_tid;".into());
                         }
-                        let a_col = a_tmem_start + i * k_cols_step;
+                        let a_col = a_tmem_cols[i as usize];
                         body.push(format!("add.u32 %r_tca, %r_tmem, {a_col};"));
                         emit_tcgen05_mma(
                             body,
@@ -1663,11 +1707,12 @@ impl Product {
             };
 
             if defer_here {
-                // Deferred TMEM product: defer `tcgen05.commit` until either an async ring
-                // `empty_barrier` release or the single final `%r_tcbar` flush, eliminating
-                // intra-loop MMA-on-MMA stalls while still covering all N atoms with one commit.
+                // Deferred TMEM product: defer `tcgen05.commit` until either an explicit
+                // `TcgenCommit` barrier arrival, an async ring `empty_barrier` release, or the
+                // single final `%r_tcbar` flush, eliminating intra-loop MMA-on-MMA stalls while
+                // covering all N atoms with one commit.
                 body.push(format!("mov.u32 %r_idesc, {idesc};"));
-                if self.cta_group == 2 {
+                if self.cta_group == 2 && !ctx.is_partial() {
                     emit_cluster_barrier(body);
                 }
                 if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
@@ -1685,7 +1730,7 @@ impl Product {
                 for column in (0..self.n).step_by(self.atom.n as usize) {
                     let tag = format!("{op_idx}_{column}");
                     body.push(format!("mov.u32 %r_idesc, {idesc};"));
-                    if self.cta_group == 2 {
+                    if self.cta_group == 2 && !ctx.is_partial() {
                         emit_cluster_barrier(body);
                     }
                     if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
