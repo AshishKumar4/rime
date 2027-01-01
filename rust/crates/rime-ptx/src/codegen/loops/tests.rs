@@ -7622,4 +7622,76 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
         let want: Vec<f32> = (0..len).map(|j| (i as f32) * 0.25 + j as f32 + (i + 1) as f32).collect();
         assert_eq!(got, want, "320-buffer output pair {i} mismatch");
     }
+
+    // Verify `AbiError` reports full `u16` parameter ordinal (>= 256, e.g. slot 300, NOT truncated 44).
+    use crate::codegen::abi::{AbiError, validate_stage4_launch_against_abi};
+    use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
+    let contract = BufferContract { dtype: BufferDType::F32, rank: 1, dims: [len, 0, 0, 0, 0] };
+    let arg_contracts = vec![contract; n_pairs];
+    let ret_contracts = vec![contract; n_pairs];
+    let launch = kernel
+        .formal_abi
+        .eval_launch(TargetSm::Sm100a, &arg_contracts, &ret_contracts, &[], None)
+        .expect("eval_launch on 320-buffer ABI");
+    let mut bad_bindings = launch.bindings().to_vec();
+    bad_bindings[300] = KernelParamBinding::ScalarU32(0);
+    let err = validate_stage4_launch_against_abi(
+        &kernel.formal_abi,
+        &bad_bindings,
+        TargetSm::Sm100a,
+        &arg_contracts,
+        &ret_contracts,
+        launch.grid(),
+        kernel.formal_abi.required_block,
+        kernel.formal_abi.required_cluster,
+        kernel.formal_abi.smem_bytes,
+        None,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, AbiError::BindingMismatch { param: 300, .. }),
+        "expected BindingMismatch at param 300, got {err:?}"
+    );
+
+    // Verify `parameterize_loops_with_extra_inputs` accounts for hidden dynamic-work gate slot (`+1`)
+    // when hoisting constants right at the 512-param boundary (254 in + 255 out + 3 hoisted scalars = 512).
+    let make_edge_loops = |base: f32| {
+        let mut parts = Vec::with_capacity(255);
+        for i in 0..254 {
+            let c = if i < 3 { base + i as f32 } else { 1.0 };
+            parts.push(Part {
+                dims: vec![len],
+                nodes: vec![
+                    Node::Load { input: i, at: Index::dim(0) },
+                    Node::Const(Ty::F32, c.to_bits() as u64),
+                    Node::Binary(Binary::Add, 0, 1),
+                ],
+                fold: None,
+                stores: vec![Store::new(i, Index::dim(0), 2)],
+            });
+        }
+        parts.push(Part {
+            dims: vec![len],
+            nodes: vec![Node::Load { input: 0, at: Index::dim(0) }],
+            fold: None,
+            stores: vec![Store::new(254, Index::dim(0), 0)],
+        });
+        Loops {
+            inputs: vec![buffer(Ty::F32, len); 254],
+            outputs: vec![buffer(Ty::F32, len); 255],
+            parts,
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+    let l1 = make_edge_loops(10.0);
+    let l2 = make_edge_loops(20.0);
+    assert!(
+        parameterize_loops(&[&l1, &l2]).iter().all(Option::is_some),
+        "254 in + 255 out + 3 scalars = 512 fits without gate slot"
+    );
+    assert!(
+        parameterize_loops_with_extra_inputs(&[&l1, &l2], 1).iter().all(Option::is_none),
+        "254 in + 1 gate + 255 out + 3 scalars = 513 must decline hoisting so emit_planned_with_launch never fails TooLarge"
+    );
 }

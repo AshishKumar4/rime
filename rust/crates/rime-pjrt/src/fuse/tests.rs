@@ -16961,6 +16961,233 @@ fn bounded_dynamic_phase2_ops_end_to_end() {
     let gpu_big0 = run_with_dynamic_extents(&c_big_gpu, &held_big, &[0, 0], None).expect("PTX exec big reduce actual=0");
     assert_eq!(f32::from_le_bytes(gpu_big0[0][0][..4].try_into().unwrap()), 100.0, "parallel GPU reduce actual=0 must return init float");
     assert_eq!(i32::from_le_bytes(gpu_big0[0][1][..4].try_into().unwrap()), 7, "parallel GPU reduce actual=0 must return init int");
+
+    // 6. Round-1 witnesses:
+    //    (a) `ui32::MAX` starts on DynamicSlice & dynamic-`from` DUS must clamp to logical end (not wrap to -1 -> 0);
+    //    (b) `ui8` index 100 on actual=300 (bound 304) must not truncate `hi`/`lim` (`299->43`, `300->44`);
+    //    (c) `ui8` padded scatter into `[256]` must not write real row 255 (`0xff`);
+    //    (d) empty index vectors `[B, 0]` scattering `[B]` into scalar `into` (both `add` and overwrite at `actual=0`);
+    //    (e) paired batch axes `[B, 8]` with `[B, 1]` indices on axis 0 (`actual B=3, bound 4`) for Gather & Scatter;
+    //    (f) 2D `[2, ?]` reduce along axis 1 via scalar `func.call @add` (vectorized post-init lifting).
+    let mlir_r1_wide = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (
+          tensor<?xf32, #stablehlo.bounds<8>>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<?xf32, #stablehlo.bounds<304>>,
+          tensor<1xui8>,
+          tensor<256xf32>,
+          tensor<?xui8, #stablehlo.bounds<4>>,
+          tensor<?xf32, #stablehlo.bounds<4>>
+        ) -> (
+          tensor<2xf32>,
+          tensor<?xf32, #stablehlo.bounds<8>>,
+          tensor<1xf32>,
+          tensor<?xf32, #stablehlo.bounds<304>>,
+          tensor<256xf32>
+        ),
+        sym_name = "main"
+      }> ({
+      ^bb0(
+        %x: tensor<?xf32, #stablehlo.bounds<8>>,
+        %from: tensor<?xf32, #stablehlo.bounds<4>>,
+        %big: tensor<?xf32, #stablehlo.bounds<304>>,
+        %idx100: tensor<1xui8>,
+        %t256: tensor<256xf32>,
+        %u8idx: tensor<?xui8, #stablehlo.bounds<4>>,
+        %u8upd: tensor<?xf32, #stablehlo.bounds<4>>
+      ):
+        %umax = "stablehlo.constant"() <{value = dense<4294967295> : tensor<ui32>}> : () -> tensor<ui32>
+        %ds = "stablehlo.dynamic_slice"(%x, %umax) <{slice_sizes = array<i64: 2>}> : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<ui32>) -> tensor<2xf32>
+        %dus = "stablehlo.dynamic_update_slice"(%x, %from, %umax) : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<?xf32, #stablehlo.bounds<4>>, tensor<ui32>) -> tensor<?xf32, #stablehlo.bounds<8>>
+        %g300 = "stablehlo.gather"(%big, %idx100) <{
+          dimension_numbers = #stablehlo.gather<collapsed_slice_dims = [0], index_vector_dim = 1, start_index_map = [0]>,
+          slice_sizes = array<i64: 1>
+        }> : (tensor<?xf32, #stablehlo.bounds<304>>, tensor<1xui8>) -> tensor<1xf32>
+        %one = "stablehlo.constant"() <{value = dense<[5.0]> : tensor<1xf32>}> : () -> tensor<1xf32>
+        %sc300 = "stablehlo.scatter"(%big, %idx100, %one) <{
+          scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>
+        }> ({
+        ^add1(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<?xf32, #stablehlo.bounds<304>>, tensor<1xui8>, tensor<1xf32>) -> tensor<?xf32, #stablehlo.bounds<304>>
+        %sc256 = "stablehlo.scatter"(%t256, %u8idx, %u8upd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>
+        }> ({
+        ^add2(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<256xf32>, tensor<?xui8, #stablehlo.bounds<4>>, tensor<?xf32, #stablehlo.bounds<4>>) -> tensor<256xf32>
+        "func.return"(%ds, %dus, %g300, %sc300, %sc256) : (
+          tensor<2xf32>,
+          tensor<?xf32, #stablehlo.bounds<8>>,
+          tensor<1xf32>,
+          tensor<?xf32, #stablehlo.bounds<304>>,
+          tensor<256xf32>
+        ) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let exec_r1w = client.compile(mlir_r1_wide.as_bytes(), &[]).expect("compile r1 wide indices");
+    let big_vals: Vec<f32> = (0..304).map(|i| i as f32).collect();
+    let b_x = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![8] }, vec![4], vec![0], &f32_bytes(&[10.0, 20.0, 30.0, 40.0, 999.0, 999.0, 999.0, 999.0])).unwrap();
+    let b_fr = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![2], vec![0], &f32_bytes(&[77.0, 88.0, 555.0, 555.0])).unwrap();
+    let b_big = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![304] }, vec![300], vec![0], &f32_bytes(&big_vals)).unwrap();
+    let b_i100 = client.buffer(0, Space::Device, Shape { element: Element::U8, dims: vec![1] }, &[100u8]).unwrap();
+    let b_t256 = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![256] }, &f32_bytes(&vec![0.0; 256])).unwrap();
+    let b_u8i = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::U8, dims: vec![4] }, vec![2], vec![0], &[1u8, 2u8, 255u8, 255u8]).unwrap();
+    let b_u8u = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![2], vec![0], &f32_bytes(&[11.0, 22.0, 999.0, 999.0])).unwrap();
+    let (outs_r1w, ev_r1w) = exec_r1w.execute(&[&b_x, &b_fr, &b_big, &b_i100, &b_t256, &b_u8i, &b_u8u], &[], &[]).unwrap().pop().unwrap();
+    ev_r1w.wait().unwrap();
+    assert_eq!(read_f32s(&outs_r1w[0]), vec![30.0, 40.0], "ui32::MAX dynamic_slice must clamp to end [30,40], not 0");
+    assert_eq!(&read_f32s(&outs_r1w[1])[..4], &[10.0, 20.0, 77.0, 88.0], "ui32::MAX dynamic-from DUS must clamp to end");
+    assert_eq!(read_f32s(&outs_r1w[2]), vec![100.0], "ui8 gather index 100 on actual=300 must not truncate 299->43");
+    assert_eq!(read_f32s(&outs_r1w[3])[100], 105.0, "ui8 scatter index 100 on actual=300 must not truncate 300->44");
+    let got256 = read_f32s(&outs_r1w[4]);
+    assert_eq!(got256[1], 11.0);
+    assert_eq!(got256[2], 22.0);
+    assert_eq!(got256[255], 0.0, "padded ui8 scatter into [256] must not corrupt real row 255");
+
+    // Empty index vector `[B, 0]` scatter into scalar (add + overwrite at actual=0),
+    // paired batch axes `[B, 8]` + `[B, 1]` Gather & Scatter, and `[2, ?]` reduce via scalar `func.call @add`.
+    let mlir_r1_batch_call = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<f32>, tensor<f32>) -> tensor<f32>,
+        sym_name = "scalar_add",
+        sym_visibility = "private"
+      }> ({
+      ^bb0(%a: tensor<f32>, %b: tensor<f32>):
+        %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+        "func.return"(%s) : (tensor<f32>) -> ()
+      }) : () -> ()
+      "func.func"() <{
+        function_type = (
+          tensor<f32>,
+          tensor<?x0xi32, #stablehlo.bounds<4, ?>>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<?x8xf32, #stablehlo.bounds<4, ?>>,
+          tensor<?x1xi32, #stablehlo.bounds<4, ?>>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<2x?xf32, #stablehlo.bounds<?, 8>>
+        ) -> (
+          tensor<f32>,
+          tensor<f32>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<?x8xf32, #stablehlo.bounds<4, ?>>,
+          tensor<2xf32>
+        ),
+        sym_name = "main"
+      }> ({
+      ^bb0(
+        %sc_in: tensor<f32>,
+        %empty_idx: tensor<?x0xi32, #stablehlo.bounds<4, ?>>,
+        %empty_upd: tensor<?xf32, #stablehlo.bounds<4>>,
+        %bat_src: tensor<?x8xf32, #stablehlo.bounds<4, ?>>,
+        %bat_idx: tensor<?x1xi32, #stablehlo.bounds<4, ?>>,
+        %bat_upd: tensor<?xf32, #stablehlo.bounds<4>>,
+        %mat: tensor<2x?xf32, #stablehlo.bounds<?, 8>>
+      ):
+        %sc_add = "stablehlo.scatter"(%sc_in, %empty_idx, %empty_upd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<index_vector_dim = 1>
+        }> ({
+        ^add(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<f32>, tensor<?x0xi32, #stablehlo.bounds<4, ?>>, tensor<?xf32, #stablehlo.bounds<4>>) -> tensor<f32>
+        %sc_ow = "stablehlo.scatter"(%sc_in, %empty_idx, %empty_upd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<index_vector_dim = 1>
+        }> ({
+        ^rep(%a: tensor<f32>, %b: tensor<f32>):
+          "stablehlo.return"(%b) : (tensor<f32>) -> ()
+        }) : (tensor<f32>, tensor<?x0xi32, #stablehlo.bounds<4, ?>>, tensor<?xf32, #stablehlo.bounds<4>>) -> tensor<f32>
+        %bg = "stablehlo.gather"(%bat_src, %bat_idx) <{
+          dimension_numbers = #stablehlo.gather<
+            collapsed_slice_dims = [1],
+            operand_batching_dims = [0],
+            start_indices_batching_dims = [0],
+            start_index_map = [1],
+            index_vector_dim = 1
+          >,
+          slice_sizes = array<i64: 1, 1>
+        }> : (tensor<?x8xf32, #stablehlo.bounds<4, ?>>, tensor<?x1xi32, #stablehlo.bounds<4, ?>>) -> tensor<?xf32, #stablehlo.bounds<4>>
+        %bs = "stablehlo.scatter"(%bat_src, %bat_idx, %bat_upd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<
+            inserted_window_dims = [1],
+            input_batching_dims = [0],
+            scatter_indices_batching_dims = [0],
+            scatter_dims_to_operand_dims = [1],
+            index_vector_dim = 1
+          >
+        }> ({
+        ^addb(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<?x8xf32, #stablehlo.bounds<4, ?>>, tensor<?x1xi32, #stablehlo.bounds<4, ?>>, tensor<?xf32, #stablehlo.bounds<4>>) -> tensor<?x8xf32, #stablehlo.bounds<4, ?>>
+        %c10 = "stablehlo.constant"() <{value = dense<10.0> : tensor<f32>}> : () -> tensor<f32>
+        %red = "stablehlo.reduce"(%mat, %c10) <{dimensions = array<i64: 1>}> ({
+        ^rcomb(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "func.call"(%a, %b) <{callee = @scalar_add}> : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<2x?xf32, #stablehlo.bounds<?, 8>>, tensor<f32>) -> tensor<2xf32>
+        "func.return"(%sc_add, %sc_ow, %bg, %bs, %red) : (
+          tensor<f32>,
+          tensor<f32>,
+          tensor<?xf32, #stablehlo.bounds<4>>,
+          tensor<?x8xf32, #stablehlo.bounds<4, ?>>,
+          tensor<2xf32>
+        ) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let exec_r1b = client.compile(mlir_r1_batch_call.as_bytes(), &[]).expect("compile r1 empty-idx + paired-batch + call-reduce");
+    let b_sc = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: Vec::new() }, &5.0f32.to_le_bytes()).unwrap();
+    let b_eidx2 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::S32, dims: vec![4, 0] }, vec![2, 0], vec![0], &[]).unwrap();
+    let b_eupd2 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![2], vec![0], &f32_bytes(&[10.0, 20.0, 999.0, 999.0])).unwrap();
+    let bat_src_vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
+    let b_bsrc = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4, 8] }, vec![3, 8], vec![0], &f32_bytes(&bat_src_vals)).unwrap();
+    let b_bidx = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::S32, dims: vec![4, 1] }, vec![3, 1], vec![0], &i32_bytes(&[2, 5, 7, 0])).unwrap();
+    let b_bupd = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![3], vec![0], &f32_bytes(&[100.0, 200.0, 300.0, 999.0])).unwrap();
+    let mat_vals = [
+        1.0f32, 2.0, 3.0, 999.0, 999.0, 999.0, 999.0, 999.0,
+        4.0, 5.0, 6.0, 999.0, 999.0, 999.0, 999.0, 999.0,
+    ];
+    let b_mat = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![2, 8] }, vec![2, 3], vec![1], &f32_bytes(&mat_vals)).unwrap();
+    let (outs_r1b, ev_r1b) = exec_r1b.execute(&[&b_sc, &b_eidx2, &b_eupd2, &b_bsrc, &b_bidx, &b_bupd, &b_mat], &[], &[]).unwrap().pop().unwrap();
+    ev_r1b.wait().unwrap();
+    assert_eq!(read_f32s(&outs_r1b[0]), vec![35.0], "[B,0] scatter add must mask padded updates (5 + 10 + 20 = 35)");
+    assert_eq!(read_f32s(&outs_r1b[1]), vec![10.0], "[B,0] scatter overwrite at actual=2 takes valid slice");
+    assert_eq!(outs_r1b[2].unpadded_dims(), &[3], "paired batch Gather must preserve B=3, not min(B,1)=1");
+    assert_eq!(&read_f32s(&outs_r1b[2])[..3], &[2.0, 13.0, 23.0]);
+    assert_eq!(outs_r1b[3].unpadded_dims(), &[3, 8]);
+    let got_bs = read_f32s(&outs_r1b[3]);
+    assert_eq!(got_bs[2], 102.0);
+    assert_eq!(got_bs[8 + 5], 213.0);
+    assert_eq!(got_bs[16 + 7], 323.0);
+    assert_eq!(got_bs[24], 24.0, "padded batch row 3 must stay untouched by scatter");
+    assert_eq!(read_f32s(&outs_r1b[4]), vec![16.0, 25.0], "2D reduce via scalar func.call @add must lift post-init onto vector");
+
+    // Empty `[0, 0]` overwrite + `actual=0` for `func.call @add` reduce:
+    let b_eidx0 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::S32, dims: vec![4, 0] }, vec![0, 0], vec![0], &[]).unwrap();
+    let b_eupd0 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![4] }, vec![0], vec![0], &f32_bytes(&[999.0; 4])).unwrap();
+    let b_mat0 = client.buffer_with_dynamic_dims(0, Space::Device, Shape { element: Element::F32, dims: vec![2, 8] }, vec![2, 0], vec![1], &f32_bytes(&mat_vals)).unwrap();
+    let (outs_r1b0, ev_r1b0) = exec_r1b.execute(&[&b_sc, &b_eidx0, &b_eupd0, &b_bsrc, &b_bidx, &b_bupd, &b_mat0], &[], &[]).unwrap().pop().unwrap();
+    ev_r1b0.wait().unwrap();
+    assert_eq!(read_f32s(&outs_r1b0[0]), vec![5.0], "[B,0] scatter add at actual=0 keeps scalar");
+    assert_eq!(read_f32s(&outs_r1b0[1]), vec![5.0], "[B,0] scatter overwrite at actual=0 keeps scalar");
+    assert_eq!(read_f32s(&outs_r1b0[4]), vec![10.0, 10.0], "reduce via func.call @add at actual=0 returns init");
+
+    // Malformed dynamic sort/reduce comparator arity must return Error::Invalid, not panic!
+    let bad_sort_mlir = r#""builtin.module"() ({
+      "func.func"() <{function_type = (tensor<?xf32, #stablehlo.bounds<4>>) -> tensor<?xf32, #stablehlo.bounds<4>>, sym_name = "main"}> ({
+      ^bb0(%x: tensor<?xf32, #stablehlo.bounds<4>>):
+        %s = "stablehlo.sort"(%x) <{dimension = 0 : i64}> ({
+        ^cmp(%a: tensor<f32>):
+          %c = "stablehlo.constant"() <{value = dense<false> : tensor<i1>}> : () -> tensor<i1>
+          "stablehlo.return"(%c) : (tensor<i1>) -> ()
+        }) : (tensor<?xf32, #stablehlo.bounds<4>>) -> tensor<?xf32, #stablehlo.bounds<4>>
+        "func.return"(%s) : (tensor<?xf32, #stablehlo.bounds<4>>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    assert!(Program::read(bad_sort_mlir.as_bytes()).is_err(), "malformed dynamic sort arity must return Err, not panic");
 }
 
 #[test]
@@ -17020,4 +17247,15 @@ fn phase2_loops_fusion_320buf_cross_fence_and_concat_reshape() {
     near(&got3, &want3, &c3);
     assert_eq!(launch_names(&c3), vec!["loops"], "nested concat-through-reshape must flatten to 1 launch");
     assert_eq!(c3.workspace, 0, "flattened concat-through-reshape must use 0 workspace bytes");
+
+    // 4. 255-input Concatenate fits in ONE single `loops` kernel under lifted `fits_buffer_abi`
+    //    (255 inputs + 1 output = 256 params <= 512, no split at 254).
+    let mut m4 = Maker::new(207604);
+    let parts255: Vec<Value> = (0..255).map(|_| m4.param(Element::F32, &[4])).collect();
+    let cat255 = m4.op(0, Op::Concatenate { dim: 0 }, &parts255, (Element::F32, &[255 * 4]));
+    let prog4 = m4.returns(&[cat255]);
+    let (c4, got4, want4) = both_on(&prog4, &mut Random(207604), B200);
+    near(&got4, &want4, &c4);
+    assert_eq!(launch_names(&c4), vec!["loops"], "255-input concat must emit 1 loops launch without splitting at 254");
+    assert_eq!(c4.workspace, 0);
 }

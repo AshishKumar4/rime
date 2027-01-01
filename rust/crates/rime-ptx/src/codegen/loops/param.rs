@@ -181,7 +181,7 @@ fn shift_part(part: &mut Part, delta: usize) {
 /// for a group of structurally matching `Loops` instances, returning `None` if all instances
 /// are already identical, if hoisting would break 16-byte vector alignment, or if hoisting
 /// exceeds parameter limits or legality checks.
-fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
+fn hoist_loops_group(instances: &[&Loops], extra_inputs: usize) -> Option<(Loops, Vec<Vec<u64>>)> {
     if instances.len() < 2 || instances.iter().all(|each| *each == instances[0]) {
         return None;
     }
@@ -341,7 +341,7 @@ fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
         return None;
     }
     template.scalars.extend(pool.types.iter().copied());
-    if !fits_buffer_abi(template.inputs.len(), template.outputs.len(), template.scalars.len()) {
+    if !fits_buffer_abi(template.inputs.len() + extra_inputs, template.outputs.len(), template.scalars.len()) {
         return None;
     }
     check(&template).ok()?;
@@ -349,9 +349,12 @@ fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
 }
 
 /// Finds groups of structurally identical `Loops` in `items` that differ only in scalar
-/// constants or affine index offsets, returning for each item either `Some((template, scalars))`
-/// sharing one kernel across its group, or `None` when left unparameterized.
-pub fn parameterize_loops(items: &[&Loops]) -> Vec<Option<(Loops, Vec<u64>)>> {
+/// constants or affine index offsets, reserving `extra_inputs` hidden input parameter slots
+/// (e.g. `1` for dynamic-work header gating) against the kernel ABI budget.
+pub fn parameterize_loops_with_extra_inputs(
+    items: &[&Loops],
+    extra_inputs: usize,
+) -> Vec<Option<(Loops, Vec<u64>)>> {
     let mut out = vec![None; items.len()];
     let mut groups: HashMap<LoopsSkeleton, Vec<usize>> = HashMap::new();
     for (idx, loops) in items.iter().enumerate() {
@@ -359,7 +362,7 @@ pub fn parameterize_loops(items: &[&Loops]) -> Vec<Option<(Loops, Vec<u64>)>> {
     }
     for indices in groups.into_values() {
         let group: Vec<&Loops> = indices.iter().map(|&idx| items[idx]).collect();
-        let Some((template, scalars)) = hoist_loops_group(&group) else {
+        let Some((template, scalars)) = hoist_loops_group(&group, extra_inputs) else {
             continue;
         };
         for (idx, vals) in indices.into_iter().zip(scalars) {
@@ -367,6 +370,13 @@ pub fn parameterize_loops(items: &[&Loops]) -> Vec<Option<(Loops, Vec<u64>)>> {
         }
     }
     out
+}
+
+/// Finds groups of structurally identical `Loops` in `items` that differ only in scalar
+/// constants or affine index offsets, returning for each item either `Some((template, scalars))`
+/// sharing one kernel across its group, or `None` when left unparameterized.
+pub fn parameterize_loops(items: &[&Loops]) -> Vec<Option<(Loops, Vec<u64>)>> {
+    parameterize_loops_with_extra_inputs(items, 0)
 }
 
 /// Finds groups of structurally identical `Phases` in `items` that differ only in per-phase
@@ -391,7 +401,7 @@ pub fn parameterize_phases(items: &[&Phases]) -> Vec<Option<(Phases, Vec<u64>)>>
             let group: Vec<&Loops> = indices.iter().map(|&idx| &items[idx].phases[p]).collect();
             if group.iter().all(|&each| each == first_phase) {
                 new_phases.push(first_phase.clone());
-            } else if let Some((tpl, per_call)) = hoist_loops_group(&group) {
+            } else if let Some((tpl, per_call)) = hoist_loops_group(&group, 0) {
                 any_hoisted = true;
                 new_phases.push(tpl);
                 for (dst, vals) in call_scalars.iter_mut().zip(per_call) {

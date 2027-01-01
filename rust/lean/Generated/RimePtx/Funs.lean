@@ -5315,21 +5315,22 @@ def codegen.abi.eval_tma_spec
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
   Result (core.result.Result rime_cute.copy.TmaTiledSpec codegen.abi.AbiError)
   := do
+  let param ← lift (UScalar.cast .U16 exp.param_index)
   let rank ← lift (UScalar.cast .Usize buffer.rank)
   if buffer.rank != exp.rank
   then
-    ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible
-      exp.param_index buffer.rank buffer.dtype))
+    ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible param
+      buffer.rank buffer.dtype))
   else
     if rank = 0#usize
     then
-      ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible
-        exp.param_index buffer.rank buffer.dtype))
+      ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible param
+        buffer.rank buffer.dtype))
     else
       if rank > 4#usize
       then
-        ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible
-          exp.param_index buffer.rank buffer.dtype))
+        ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible param
+          buffer.rank buffer.dtype))
       else
         let i ← rank - 1#usize
         let i1 ← Array.index_usize buffer.dims i
@@ -5339,7 +5340,7 @@ def codegen.abi.eval_tma_spec
         match o with
         | none =>
           ok (core.result.Result.Err (codegen.abi.AbiError.TmaIncompatible
-            exp.param_index buffer.rank buffer.dtype))
+            param buffer.rank buffer.dtype))
         | some inner =>
           let r ←
             rime_cute.copy.TmaDataType.inner_extent_bytes exp.data_type inner
@@ -5348,8 +5349,7 @@ def codegen.abi.eval_tma_spec
             let o1 ← codegen.abi.tensor_map_extents buffer inner bytes
             match o1 with
             | none =>
-              ok (core.result.Result.Err (codegen.abi.AbiError.TmaIllegal
-                exp.param_index
+              ok (core.result.Result.Err (codegen.abi.AbiError.TmaIllegal param
                 rime_cute.copy.TmaSpecError.ArithmeticOverflow))
             | some p =>
               let (global_dim, global_stride_bytes) := p
@@ -5385,16 +5385,16 @@ def codegen.abi.eval_tma_spec
                   })
               | core.result.Result.Err error =>
                 ok (core.result.Result.Err (codegen.abi.AbiError.TmaIllegal
-                  exp.param_index error))
+                  param error))
           | core.result.Result.Err error =>
-            ok (core.result.Result.Err (codegen.abi.AbiError.TmaIllegal
-              exp.param_index error))
+            ok (core.result.Result.Err (codegen.abi.AbiError.TmaIllegal param
+              error))
 
 /-- [rime_ptx::codegen::abi::eval_tma_param]: loop body 0:
     Source: 'crates/rime-ptx/src/codegen/abi.rs' -/
 @[rust_loop_body]
 def codegen.abi.eval_tma_param_loop.body
-  (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
+  (abi : codegen.abi.FormalKernelAbi) (param : Std.U16)
   (found : Option codegen.abi.FormalTmaExpectation) (i : Std.Usize) :
   Result (ControlFlow ((Option codegen.abi.FormalTmaExpectation) × Std.Usize)
     (Option codegen.abi.FormalTmaExpectation))
@@ -5408,12 +5408,12 @@ def codegen.abi.eval_tma_param_loop.body
       let fte ←
         alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
           codegen.abi.FormalTmaExpectation) abi.tma_expectations i
-      let found1 ←
-        if fte.param_index = param
-        then ok (some fte)
-        else ok found
-      let i2 ← i + 1#usize
-      ok (cont (found1, i2))
+      let i2 ← lift (UScalar.cast .U16 fte.param_index)
+      let found1 ← if i2 = param
+                     then ok (some fte)
+                     else ok found
+      let i3 ← i + 1#usize
+      ok (cont (found1, i3))
     else ok (done found)
   else ok (done found)
 
@@ -5421,7 +5421,7 @@ def codegen.abi.eval_tma_param_loop.body
     Source: 'crates/rime-ptx/src/codegen/abi.rs' -/
 @[rust_loop]
 def codegen.abi.eval_tma_param_loop
-  (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
+  (abi : codegen.abi.FormalKernelAbi) (param : Std.U16)
   (found : Option codegen.abi.FormalTmaExpectation) (i : Std.Usize) :
   Result (Option codegen.abi.FormalTmaExpectation)
   := do
@@ -5433,7 +5433,7 @@ def codegen.abi.eval_tma_param_loop
 /-- [rime_ptx::codegen::abi::eval_tma_param]:
     Source: 'crates/rime-ptx/src/codegen/abi.rs' -/
 def codegen.abi.eval_tma_param
-  (abi : codegen.abi.FormalKernelAbi) (param : Std.U8)
+  (abi : codegen.abi.FormalKernelAbi) (param : Std.U16)
   (buffer : codegen.tma.BufferContract) (target : rime_facts.TargetSm) :
   Result (core.result.Result rime_cute.copy.TmaTiledSpec codegen.abi.AbiError)
   := do
@@ -5460,7 +5460,7 @@ def codegen.abi.eval_param
   let rule ←
     alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice
       codegen.abi.ScalarParamRule) abi.scalar_rules param
-  let param1 ← lift (UScalar.cast .U8 param)
+  let param1 ← lift (UScalar.cast .U16 param)
   match role with
   | codegen.abi.FormalParamRole.DeviceArg a =>
     let i ← lift (UScalar.cast .Usize a)

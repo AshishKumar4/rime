@@ -5360,7 +5360,7 @@ impl Pass<'_, '_> {
         let few = asked.iter().all(|(group, _, _)| {
             let Group { asks, results, .. } = &self.groups[*group];
             let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
-            asks.len() - 1 + more + results.len() <= MOST_BUFFERS
+            fits_buffer_abi(asks.len() - 1 + more, results.len(), 0)
         });
         if is_free(&node.op) {
             return few;
@@ -5611,9 +5611,8 @@ impl Pass<'_, '_> {
     /// The parts of `node`'s result, each from one operand, or from one of several nodes that join as many as fit.
     fn concatenate(&mut self, dim: usize, node: &Node, result: &Shape) {
         let operands: Vec<Value> = node.operands.iter().copied().filter(|value| self.shape(*value).count() > 0).collect();
-        // One is its result.
-        if operands.len() >= MOST_BUFFERS {
-            let joined: Vec<Node> = operands.chunks(MOST_BUFFERS - 1).map(|some| {
+        if !fits_buffer_abi(operands.len(), 1, 0) {
+            let joined: Vec<Node> = operands.chunks(MOST_BUFFERS).map(|some| {
                 let size = some.iter().map(|value| self.shape(*value).dims[dim]).sum();
                 let mut dims = result.dims.clone();
                 dims[dim] = size;
@@ -6055,7 +6054,7 @@ impl Pass<'_, '_> {
             self.fold_plan(inputs, &place(at, &turn), (&own, over), (count, steps));
         let Group { asks, results, updates, .. } = &self.groups[group];
         let more = inputs.iter().chain(inits).filter(|value| !asks.contains(value)).count();
-        let few = asks.len().saturating_sub(1) + more + extra_buffers + results.len() <= MOST_BUFFERS;
+        let few = fits_buffer_abi(asks.len().saturating_sub(1) + more + extra_buffers, results.len(), 0);
         // A thread that goes over a row by itself reads and writes it a column at a time, apart from its
         // neighbours', and what is updated in place is read before any of it is stored, which turns after a fold
         // are not.

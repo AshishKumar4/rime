@@ -1987,15 +1987,15 @@ pub enum AbiError {
     GridOutOfRange { axis: u8, extent: u64, max: u32 },
     GridSplitsCluster { axis: u8, extent: u64, cluster: u32 },
     /// The rule names a missing dimension, does not divide exactly, or overflows the parameter.
-    ScalarUndefined { param: u8, rule: ScalarParamRule },
+    ScalarUndefined { param: u16, rule: ScalarParamRule },
     /// A caller-chosen scalar is absent or of another type than the parameter.
-    FreeScalarMissing { param: u8, role: FormalParamRole },
+    FreeScalarMissing { param: u16, role: FormalParamRole },
     FreeScalarsUnused { given: u32, used: u32 },
-    BufferMissing { param: u8, role: FormalParamRole },
-    TmaExpectationMissing { param: u8 },
+    BufferMissing { param: u16, role: FormalParamRole },
+    TmaExpectationMissing { param: u16 },
     /// The buffer's rank or dtype has no tensor map of the shape the kernel copies.
-    TmaIncompatible { param: u8, rank: u8, dtype: BufferDType },
-    TmaIllegal { param: u8, error: TmaSpecError },
+    TmaIncompatible { param: u16, rank: u8, dtype: BufferDType },
+    TmaIllegal { param: u16, error: TmaSpecError },
     AliasNotAllowed { arg: u8, ret: u8 },
     AliasMissing { arg: u8, ret: u8 },
     BlockMismatch { got: [u32; 3], expected: [u32; 3] },
@@ -2003,7 +2003,7 @@ pub enum AbiError {
     SmemMismatch { got: u32, expected: u32 },
     GridMismatch { got: [u32; 3], expected: [u32; 3] },
     BindingCount { got: u32, expected: u32 },
-    BindingMismatch { param: u8, role: FormalParamRole },
+    BindingMismatch { param: u16, role: FormalParamRole },
 }
 
 impl std::fmt::Display for AbiError {
@@ -2377,7 +2377,7 @@ fn eval_tma_spec(
     buffer: BufferContract,
     target: TargetSm,
 ) -> Result<TmaTiledSpec, AbiError> {
-    let param = exp.param_index;
+    let param = exp.param_index as u16;
     let incompatible = AbiError::TmaIncompatible {
         param,
         rank: buffer.rank,
@@ -2424,14 +2424,14 @@ fn eval_tma_spec(
 
 fn eval_tma_param(
     abi: &FormalKernelAbi,
-    param: u8,
+    param: u16,
     buffer: BufferContract,
     target: TargetSm,
 ) -> Result<TmaTiledSpec, AbiError> {
     let mut found: Option<FormalTmaExpectation> = None;
     let mut i = 0usize;
     while found.is_none() && i < abi.tma_expectations.len() {
-        if abi.tma_expectations[i].param_index == param {
+        if abi.tma_expectations[i].param_index as u16 == param {
             found = Some(abi.tma_expectations[i]);
         }
         i += 1;
@@ -2453,7 +2453,7 @@ fn eval_param(
 ) -> Result<KernelParamBinding, AbiError> {
     let role = abi.param_roles[param];
     let rule = abi.scalar_rules[param];
-    let param = param as u8;
+    let param = param as u16;
     let missing = AbiError::BufferMissing { param, role };
     match role {
         FormalParamRole::DeviceArg(a) if (a as usize) < args.len() => {
@@ -2690,7 +2690,7 @@ pub fn validate_stage4_launch_against_abi(
     for (param, (&got, &expected)) in bindings.iter().zip(&launch.bindings).enumerate() {
         if !same_binding(got, expected) {
             return Err(AbiError::BindingMismatch {
-                param: param as u8,
+                param: param as u16,
                 role: abi.param_roles[param],
             });
         }

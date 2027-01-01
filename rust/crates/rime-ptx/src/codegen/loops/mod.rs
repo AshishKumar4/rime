@@ -33,7 +33,7 @@ use rime_facts::TargetSm;
 use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, DynamicWorkBinding};
 
 pub use index::Index;
-pub use param::{parameterize_loops, parameterize_phases};
+pub use param::{parameterize_loops, parameterize_loops_with_extra_inputs, parameterize_phases};
 pub use sort::{Pass, Sort, passes, passes_for};
 pub use tiled::{LoopsTiledLowerer, loops_to_tiled_program, tiled_program_to_loops};
 

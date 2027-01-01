@@ -2552,7 +2552,7 @@ impl Placer<'_> {
         for ((work_idx, linear), entry) in gated_indices
             .into_iter()
             .zip(gated_linear)
-            .zip(rime_xla::loops::parameterize_loops(&gated_refs))
+            .zip(rime_ptx::codegen::loops::parameterize_loops_with_extra_inputs(&gated_refs, 1))
         {
             if let Some((template, scalars)) = entry {
                 bound[work_idx] = Some((Plain::GatedLoops(template, linear), scalars));

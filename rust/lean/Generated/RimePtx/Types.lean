@@ -480,25 +480,25 @@ inductive codegen.abi.AbiError where
 | GridOutOfRange : Std.U8 → Std.U64 → Std.U32 → codegen.abi.AbiError
 | GridSplitsCluster : Std.U8 → Std.U64 → Std.U32 → codegen.abi.AbiError
 | ScalarUndefined :
-  Std.U8 →
+  Std.U16 →
   codegen.abi.ScalarParamRule →
   codegen.abi.AbiError
 | FreeScalarMissing :
-  Std.U8 →
+  Std.U16 →
   codegen.abi.FormalParamRole →
   codegen.abi.AbiError
 | FreeScalarsUnused : Std.U32 → Std.U32 → codegen.abi.AbiError
 | BufferMissing :
-  Std.U8 →
+  Std.U16 →
   codegen.abi.FormalParamRole →
   codegen.abi.AbiError
-| TmaExpectationMissing : Std.U8 → codegen.abi.AbiError
+| TmaExpectationMissing : Std.U16 → codegen.abi.AbiError
 | TmaIncompatible :
-  Std.U8 →
+  Std.U16 →
   Std.U8 →
   codegen.tma.BufferDType →
   codegen.abi.AbiError
-| TmaIllegal : Std.U8 → rime_cute.copy.TmaSpecError → codegen.abi.AbiError
+| TmaIllegal : Std.U16 → rime_cute.copy.TmaSpecError → codegen.abi.AbiError
 | AliasNotAllowed : Std.U8 → Std.U8 → codegen.abi.AbiError
 | AliasMissing : Std.U8 → Std.U8 → codegen.abi.AbiError
 | BlockMismatch :
@@ -516,7 +516,7 @@ inductive codegen.abi.AbiError where
   codegen.abi.AbiError
 | BindingCount : Std.U32 → Std.U32 → codegen.abi.AbiError
 | BindingMismatch :
-  Std.U8 →
+  Std.U16 →
   codegen.abi.FormalParamRole →
   codegen.abi.AbiError
 
