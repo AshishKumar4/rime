@@ -362,6 +362,15 @@ fn finalize_tiled_fused_candidate(
         return None;
     }
     let prog = build_tiled_fused_program("probe", &dag, ctx.caps).ok()?;
+    // Under default cost-gated auto-fusion (`use_cost_gate: true`), admit only chains whose
+    // lowered schedule keeps the intermediate on hardware-peak tensor memory (`MemorySpace::Tmem`).
+    // SMEM / legacy `mma.sync` chains stay opt-in (`use_cost_gate: false` or explicit
+    // `rime.tiled_fused`) until `build_tiled_fused_program` lowers them onto tensor memory.
+    if ctx.options.use_cost_gate
+        && !prog.schedule.views.iter().any(|v| v.space == MemorySpace::Tmem)
+    {
+        return None;
+    }
     let gmem_in = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && !v.is_output).count();
     let gmem_out = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count();
     if gmem_in != operand_vals.len() || gmem_out != result_vals.len() {

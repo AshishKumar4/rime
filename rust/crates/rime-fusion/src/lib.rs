@@ -1731,17 +1731,16 @@ fn run_single_round(
                         claimed.extend(dep.replaced_nodes.iter().copied());
                     }
                     on_group_committed(&grp.deps, &grp.prod);
-                    let per_member = candidates[sel_idx].saved_seconds;
+                    let group_total =
+                        candidates[sel_idx].saved_seconds * ((1 + grp.deps.len()) as f64);
                     let mut prod = grp.prod.clone();
-                    if per_member > 1e-12 {
-                        prod.estimated_saved_seconds = per_member;
+                    if group_total > 1e-12 {
+                        prod.estimated_saved_seconds = group_total;
                     }
                     replacements.push(prod);
                     for dep in &grp.deps {
                         let mut dep_won = dep.clone();
-                        if per_member > 1e-12 {
-                            dep_won.estimated_saved_seconds = per_member;
-                        }
+                        dep_won.estimated_saved_seconds = 0.0;
                         replacements.push(dep_won);
                     }
                 }
@@ -6902,14 +6901,8 @@ mod tests {
         g.outputs = vec![g2[0]];
 
         let opts = RewriteOptions::default();
-        let run_with_quotes = |epi_s: f64, pro_s: f64, tiled_s: Option<f64>| {
+        let run_with_quotes = |epi_s: f64, pro_s: f64| {
             rewrite_graph_with_admission(&g, facts, &opts, |rep| {
-                if rep.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME {
-                    return match tiled_s {
-                        Some(s) => AdmitOutcome::admitted(Some(s)),
-                        None => AdmitOutcome::Reject,
-                    };
-                }
                 let has_epi = rep.attrs.iter().any(|(k, _)| k == "hook");
                 let has_pro = rep.attrs.iter().any(|(k, _)| k == "prologue_a");
                 let secs = if has_epi {
@@ -6924,7 +6917,7 @@ mod tests {
         };
 
         // 1. Both hooked kernels quote slower than `bare (50 us) + T_raw(Silu)` -> MILP rejects both.
-        let both_slow = run_with_quotes(150e-6, 150e-6, None);
+        let both_slow = run_with_quotes(150e-6, 150e-6);
         assert!(
             both_slow.replacements.is_empty(),
             "slower plan_seconds() hooks must be rejected under use_cost_gate: {:?}",
@@ -6932,19 +6925,41 @@ mod tests {
         );
 
         // 2. GEMM_1 epilogue faster than GEMM_2 prologue_a -> GEMM_1 absorbs Silu.
-        let epi_wins = run_with_quotes(49e-6, 51e-6, None);
+        let epi_wins = run_with_quotes(49e-6, 51e-6);
         assert_eq!(epi_wins.replacements.len(), 1);
         assert_eq!(epi_wins.replacements[0].anchor, n_g1);
         assert!(epi_wins.replacements[0].attrs.iter().any(|(k, _)| k == "hook"));
 
         // 3. GEMM_2 prologue_a faster than GEMM_1 epilogue -> GEMM_2 absorbs Silu (no greedy theft!).
-        let pro_wins = run_with_quotes(51e-6, 49e-6, None);
+        let pro_wins = run_with_quotes(51e-6, 49e-6);
         assert_eq!(pro_wins.replacements.len(), 1);
         assert_eq!(pro_wins.replacements[0].anchor, n_g2);
         assert!(pro_wins.replacements[0].attrs.iter().any(|(k, _)| k == "prologue_a"));
 
-        // 4. Cross-template `rime.tiled_fused` (85 us < 50 + 49 = 99 us) beats both single-GEMM hooks.
-        let tiled_wins = run_with_quotes(49e-6, 49e-6, Some(85e-6));
+        // 4. Cross-template Blackwell TS TMEM `rime.tiled_fused` (`Gemm1 -> Gemm2`, 85 us < 50 + 50 us)
+        //    beats two separate GEMMs under default `use_cost_gate: true` when quoted faster.
+        let mut tg = Graph::default();
+        let sh_t = Shape::new(Dtype::Bf16, [128, 64]);
+        let sh_tw = Shape::new(Dtype::Bf16, [64, 64]);
+        let t_attrs = vec![("b_layout".into(), AttrVal::Str("kn".into()))];
+        let (_, tx) = tg.push_node(Op::Parameter(0), vec![], vec![sh_t.clone()]);
+        let (_, tw1) = tg.push_node(Op::Parameter(1), vec![], vec![sh_tw.clone()]);
+        let (_, tw2) = tg.push_node(Op::Parameter(2), vec![], vec![sh_tw]);
+        let (_, tg1) = tg.push_node(
+            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: t_attrs.clone() },
+            vec![tx[0], tw1[0]],
+            vec![sh_t],
+        );
+        let (_, tg2) = tg.push_node(
+            Op::Composite { name: "rime.gemm".into(), version: 1, attrs: t_attrs },
+            vec![tg1[0], tw2[0]],
+            vec![Shape::new(Dtype::F32, [128, 64])],
+        );
+        tg.outputs = vec![tg2[0]];
+        let tiled_wins = rewrite_graph_with_admission(&tg, facts, &opts, |rep| {
+            let s = if rep.composite_name == tiled_fused::COMPOSITE_TILED_FUSED_NAME { 85e-6 } else { 50e-6 };
+            AdmitOutcome::admitted(Some(s))
+        });
         assert_eq!(tiled_wins.replacements.len(), 1);
         assert_eq!(tiled_wins.replacements[0].composite_name, tiled_fused::COMPOSITE_TILED_FUSED_NAME);
 
