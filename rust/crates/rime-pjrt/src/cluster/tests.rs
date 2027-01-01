@@ -109,3 +109,71 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
     stopped.recv().unwrap();
     drop(peer);
 }
+
+#[test]
+fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
+    use crate::client::Client;
+    use crate::host::Host;
+    use crate::program::{Element, Shape, Space};
+
+    let mlir = r#""builtin.module"() ({
+      "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> : () -> ()
+      "func.func"() <{
+        arg_attrs = [{sdy.sharding = #sdy.sharding<@mesh, [{"x"}]>}],
+        function_type = (tensor<?xf32, #stablehlo.bounds<8>>) -> (tensor<f32>, tensor<i32>),
+        sym_name = "main"
+      }> ({
+      ^bb0(%x: tensor<?xf32, #stablehlo.bounds<8>>):
+        %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+        %sum = "stablehlo.reduce"(%x, %z) <{dimensions = array<i64: 0>}> ({
+        ^add(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<?xf32, #stablehlo.bounds<8>>, tensor<f32>) -> tensor<f32>
+        %sz = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<?xf32, #stablehlo.bounds<8>>) -> tensor<i32>
+        "func.return"(%sum, %sz) : (tensor<f32>, tensor<i32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 2 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+
+    let store = Bootstrap::default();
+    let f32_bytes = |xs: &[f32]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let results = thread::scope(|scope| {
+        let store_ref = &store;
+        let workers = [0i32, 1i32].map(|process| {
+            scope.spawn(move || {
+                let client = Client::join(Host::new(1), process, 2, None, store_ref)
+                    .expect("connect distributed Host client");
+                let exec = client.compile(mlir.as_bytes(), &[]).expect("compile sharded bounded-dynamic");
+                let local_dev = exec.local_devices()[0];
+                // Global actual = 6 across 2 hosts (shard bound = 4 per host):
+                // host 0 has 4 active elements [1, 2, 3, 4], host 1 has 2 active [5, 6] + poison [999, 999].
+                let (actual, vals) = if process == 0 {
+                    (4u64, [1.0f32, 2.0, 3.0, 4.0])
+                } else {
+                    (2u64, [5.0f32, 6.0, 999.0, 999.0])
+                };
+                let arg = client
+                    .buffer_with_dynamic_dims(
+                        local_dev,
+                        Space::Device,
+                        Shape { element: Element::F32, dims: vec![4] },
+                        vec![actual],
+                        vec![0],
+                        &f32_bytes(&vals),
+                    )
+                    .expect("create sharded dyn buffer");
+                let (outs, ev) = exec.execute(&[&arg], &[], &[]).expect("execute distributed").pop().unwrap();
+                ev.wait().expect("wait distributed");
+                let mut sum_raw = [0u8; 4];
+                let mut sz_raw = [0u8; 4];
+                outs[0].read(0, &mut sum_raw).unwrap();
+                outs[1].read(0, &mut sz_raw).unwrap();
+                (f32::from_le_bytes(sum_raw), i32::from_le_bytes(sz_raw))
+            })
+        });
+        workers.map(|w| w.join().unwrap())
+    });
+    // Exact global sum 1+2+3+4+5+6 = 21.0 (excluding 999.0 poison on host 1) and global size = 6 on BOTH hosts!
+    assert_eq!(results[0], (21.0, 6));
+    assert_eq!(results[1], (21.0, 6));
+}

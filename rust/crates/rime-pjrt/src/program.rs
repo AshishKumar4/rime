@@ -563,6 +563,10 @@ pub struct CustomCall {
     pub result_tokens: Vec<bool>,
     /// `(result_index, operand_index)` pairs from `output_operand_aliases`.
     pub aliases: Vec<(usize, usize)>,
+    /// Logical dimensions per operand when wrapped by non-row-major `operand_layouts` (empty if all canonical).
+    pub operand_logical_dims: Vec<Option<Vec<u64>>>,
+    /// Logical dimensions per result when wrapped by non-row-major `result_layouts` (empty if all canonical).
+    pub result_logical_dims: Vec<Option<Vec<u64>>>,
 }
 
 /// Configuration attached to a [`CustomCall`].
@@ -873,11 +877,32 @@ enum ShapeElem {
 type DynDimMask = Vec<(usize, usize)>;
 type CallResSpec = (usize, usize, Option<usize>);
 
+#[derive(Clone, Debug)]
+enum ValueSlot {
+    Leaf(Value),
+    Tuple(Vec<ValueSlot>),
+}
+
+impl ValueSlot {
+    fn flatten(&self, out: &mut Vec<Value>) {
+        match self {
+            Self::Leaf(v) => out.push(*v),
+            Self::Tuple(items) => {
+                for item in items {
+                    item.flatten(out);
+                }
+            }
+        }
+    }
+}
+
+type CustomLayoutPair = (Vec<Option<Vec<usize>>>, Vec<Option<Vec<usize>>>);
+
 /// Bodies still to be filled, each from a block of the module.
 struct Builder {
     module: Module,
-    /// The shape of each of the module's values; tokens and such have none.
-    shapes: Vec<Option<Value>>,
+    /// Flattened value slot (single leaf or recursive tuple) for each MLIR value.
+    slots: Vec<Option<ValueSlot>>,
     /// Shapes and per-axis dynamism flags by type, so that each is worked out once.
     known: HashMap<TypeId, (Shape, Vec<bool>)>,
     /// Per-axis bounded-dynamic flags for each value in `self.values`.
@@ -913,6 +938,12 @@ struct Builder {
     pending_set_dim: Option<(usize, Value)>,
     pending_shape_vec: Option<Value>,
     pending_dynamic_dim_override: Option<Value>,
+    /// Non-row-major dense layouts recorded on the current `stablehlo.custom_call`.
+    pending_custom_layouts: Option<CustomLayoutPair>,
+    /// Validated multi-op `stablehlo.scatter` spec awaiting `Op::While` lowering in `composed`.
+    pending_multi_scatter: Option<Scatter>,
+    /// Set by `composed` helpers that already applied bounded-dynamic semantics directly.
+    handled_dynamic: bool,
     symbols: BTreeMap<String, usize>,
     /// The operation that defines each function, by its number.
     defined: Vec<OpId>,
@@ -950,7 +981,7 @@ fn invalid<T>(why: impl Into<String>) -> Result<T, Error> {
 
 impl Builder {
     fn new(module: Module) -> Self {
-        let shapes = vec![None; module.values.len()];
+        let slots = vec![None; module.values.len()];
         let (known, symbols, open) = (HashMap::new(), BTreeMap::new(), VecDeque::new());
         let (values, bodies, meshes) = (Vec::new(), Vec::new(), Meshes::default());
         let (splats, defined, origins) = (HashMap::new(), Vec::new(), BTreeMap::new());
@@ -962,7 +993,7 @@ impl Builder {
         let (replicas, partitions) = (1, 1);
         Self {
             module,
-            shapes,
+            slots,
             known,
             val_dynamic: Vec::new(),
             dynamic_inputs: Vec::new(),
@@ -982,6 +1013,9 @@ impl Builder {
             pending_set_dim: None,
             pending_shape_vec: None,
             pending_dynamic_dim_override: None,
+            pending_custom_layouts: None,
+            pending_multi_scatter: None,
+            handled_dynamic: false,
             symbols,
             defined,
             origins,
@@ -1373,16 +1407,85 @@ impl Builder {
         Ok(self.shape_info(ty)?.map(|(shape, _)| shape))
     }
 
-    /// The value here of the module's value `value`, which is defined now.
-    fn define(&mut self, value: ValueId) -> Result<Value, Error> {
-        let ty = self.module.values[value];
+    fn leaf_count(&self, ty: TypeId) -> usize {
+        match &self.module.types[ty] {
+            Type::Tuple(items) => items.iter().map(|&sub| self.leaf_count(sub)).sum(),
+            _ => 1,
+        }
+    }
+
+    fn flatten_type_is_tensor(&self, ty: TypeId, out: &mut Vec<bool>) {
+        match &self.module.types[ty] {
+            Type::Tuple(items) => {
+                for &sub in items {
+                    self.flatten_type_is_tensor(sub, out);
+                }
+            }
+            Type::Tensor { .. } => out.push(true),
+            _ => out.push(false),
+        }
+    }
+
+    fn tuple_leaf_offset(&self, mut ty: TypeId, indices: &[i64]) -> Option<(usize, usize)> {
+        let mut offset = 0usize;
+        for &raw in indices {
+            let idx = usize::try_from(raw).ok()?;
+            let Type::Tuple(items) = &self.module.types[ty] else {
+                return None;
+            };
+            if idx >= items.len() {
+                return None;
+            }
+            for &prev in &items[..idx] {
+                offset += self.leaf_count(prev);
+            }
+            ty = items[idx];
+        }
+        Some((offset, self.leaf_count(ty)))
+    }
+
+    fn define_type(&mut self, ty: TypeId) -> Result<ValueSlot, Error> {
+        if let Type::Tuple(items) = self.module.types[ty].clone() {
+            let mut children = Vec::with_capacity(items.len());
+            for sub in items {
+                children.push(self.define_type(sub)?);
+            }
+            return Ok(ValueSlot::Tuple(children));
+        }
         let Some((shape, dynamic)) = self.shape_info(ty)? else {
             return Err(Error::unimplemented(format!("values of type {:?}", self.module.types[ty])));
         };
         self.values.push(shape);
         self.val_dynamic.push(dynamic);
-        self.shapes[value] = Some(self.values.len() - 1);
-        Ok(self.values.len() - 1)
+        Ok(ValueSlot::Leaf(self.values.len() - 1))
+    }
+
+    fn slot_matches_type(&mut self, slot: &ValueSlot, ty: TypeId) -> Result<bool, Error> {
+        match (slot, self.module.types[ty].clone()) {
+            (ValueSlot::Tuple(children), Type::Tuple(items)) => {
+                if children.len() != items.len() {
+                    return Ok(false);
+                }
+                for (child, sub) in children.iter().zip(items) {
+                    if !self.slot_matches_type(child, sub)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            (ValueSlot::Leaf(v), _) => Ok(self.shape(ty)?.as_ref() == Some(&self.values[*v])),
+            _ => Ok(false),
+        }
+    }
+
+    /// Defines the module's value `value` (flattening nested `tuple<...>` into leaf values).
+    fn define(&mut self, value: ValueId) -> Result<Vec<Value>, Error> {
+        let ty = self.module.values[value];
+        let slot = self.define_type(ty)?;
+        let mut flat = Vec::new();
+        slot.flatten(&mut flat);
+        self.slots[value] = Some(slot);
+        Ok(flat)
     }
 
     fn fresh_value(&mut self, shape: Shape) -> Value {
@@ -1418,10 +1521,16 @@ impl Builder {
         let Attr::Type(ty) = *self.value(op, "function_type")? else {
             return self.unfit(op, "function_type");
         };
-        let Type::Function { inputs, results } = &self.module.types[ty] else {
+        let Type::Function { inputs, results } = self.module.types[ty].clone() else {
             return self.unfit(op, "function_type");
         };
         let (n_inputs, n_results) = (inputs.len(), results.len());
+        let mut res_offsets = Vec::with_capacity(n_results);
+        let mut total_res_leaves = 0usize;
+        for &rty in &results {
+            res_offsets.push((total_res_leaves, self.leaf_count(rty)));
+            total_res_leaves += self.leaf_count(rty);
+        }
         let attrs = |name: &str, count: usize| -> Result<Vec<Vec<(String, AttrId)>>, Error> {
             let Some(attr) = self.attr(op, name) else {
                 return Ok(vec![Vec::new(); count]);
@@ -1451,27 +1560,61 @@ impl Builder {
             }
         };
         let mut params = Vec::with_capacity(n_inputs);
-        for attrs in attrs("arg_attrs", n_inputs)? {
+        for (in_ty, attrs) in inputs.iter().zip(attrs("arg_attrs", n_inputs)?) {
+            let leaves = self.leaf_count(*in_ty);
             let alias = match field(&attrs, "tf.aliasing_output").map(|attr| &self.module.attrs[attr]) {
                 None => None,
-                Some(Attr::Integer { value, .. }) if (0..n_results as i64).contains(value) => Some(*value as usize),
+                Some(Attr::Integer { value, .. }) if (0..n_results as i64).contains(value) => {
+                    let (off, rleaves) = res_offsets[*value as usize];
+                    if leaves != 1 || rleaves != 1 {
+                        return invalid("tf.aliasing_output requires non-tuple argument and result");
+                    }
+                    Some(off)
+                }
                 Some(_) => return invalid("an argument is to become a result that there is none of"),
             };
             let donor = attrs.iter().any(|(name, attr)| {
                 name == "jax.buffer_donor" && matches!(self.module.attrs[*attr], Attr::Bool(true) | Attr::Unit)
             });
-            params.push(Param { alias, donor, sharding: sharding(&attrs)?, space: space(&attrs)? });
+            let sp = space(&attrs)?;
+            let sh = if leaves == 1 {
+                sharding(&attrs)?
+            } else {
+                if sharding(&attrs)?.is_some() {
+                    return invalid("tuple function argument cannot carry a single tensor sharding");
+                }
+                None
+            };
+            for _ in 0..leaves {
+                params.push(Param { alias, donor, sharding: sh.clone(), space: sp });
+            }
         }
         let result_attrs = attrs("res_attrs", n_results)?;
-        let results = result_attrs.iter().map(|attrs| sharding(attrs)).collect::<Result<_, _>>()?;
-        let spaces = result_attrs.iter().map(|attrs| space(attrs)).collect::<Result<_, _>>()?;
+        let mut flat_results = Vec::with_capacity(total_res_leaves);
+        let mut spaces = Vec::with_capacity(total_res_leaves);
+        for (res_ty, attrs) in results.iter().zip(&result_attrs) {
+            let leaves = self.leaf_count(*res_ty);
+            let sp = space(attrs)?;
+            let sh = if leaves == 1 {
+                sharding(attrs)?
+            } else {
+                if sharding(attrs)?.is_some() {
+                    return invalid("tuple function result cannot carry a single tensor sharding");
+                }
+                None
+            };
+            for _ in 0..leaves {
+                flat_results.push(sh.clone());
+                spaces.push(sp);
+            }
+        }
         let mut aliased: Vec<usize> = params.iter().filter_map(|param| param.alias).collect();
         aliased.sort_unstable();
         if aliased.windows(2).any(|pair| pair[0] == pair[1]) {
             return invalid("two arguments are to become one result");
         }
         let body = self.region(op, 0)?;
-        Ok(Function { name, body, params, results, spaces })
+        Ok(Function { name, body, params, results: flat_results, spaces })
     }
 
     fn intern_dim_op(&mut self, op: DimOp) -> usize {
@@ -1615,7 +1758,10 @@ impl Builder {
         let prev = std::mem::replace(&mut self.in_scalar_combiner, scalar_combiner);
         let args = self.module.blocks[block].args.clone();
         let res = (|| {
-            let mut defined_args: Vec<Value> = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
+            let mut defined_args: Vec<Value> = Vec::with_capacity(args.len());
+            for arg in args {
+                defined_args.extend(self.define(arg)?);
+            }
             let mut while_body_mask: Option<DynDimMask> = None;
             let mut call_func_idx: Option<usize> = None;
             if self.main_body == Some(body) {
@@ -1753,12 +1899,59 @@ impl Builder {
             return invalid("a body returns nothing");
         };
         for op in ops {
+            let op_name = self.module.ops[*op].name.as_str();
+            if op_name == "stablehlo.tuple" {
+                let &[res_id] = self.module.ops[*op].results.as_slice() else {
+                    return invalid("stablehlo.tuple must have one result");
+                };
+                let op_ids = self.module.ops[*op].operands.clone();
+                let mut children = Vec::with_capacity(op_ids.len());
+                for vid in op_ids {
+                    let slot = self.slots[vid]
+                        .clone()
+                        .ok_or_else(|| Error::invalid("a value is used before it is defined"))?;
+                    children.push(slot);
+                }
+                let tuple_slot = ValueSlot::Tuple(children);
+                let res_ty = self.module.values[res_id];
+                if !self.slot_matches_type(&tuple_slot, res_ty)? {
+                    return invalid("stablehlo.tuple result type does not match operands");
+                }
+                self.slots[res_id] = Some(tuple_slot);
+                continue;
+            }
+            if op_name == "stablehlo.get_tuple_element" {
+                let (&[arg_id], &[res_id]) = (
+                    self.module.ops[*op].operands.as_slice(),
+                    self.module.ops[*op].results.as_slice(),
+                ) else {
+                    return invalid("stablehlo.get_tuple_element must have one operand and one result");
+                };
+                let idx = usize::try_from(self.integer(*op, "index")?)
+                    .map_err(|_| Error::invalid("negative stablehlo.get_tuple_element index"))?;
+                let Some(ValueSlot::Tuple(children)) = self.slots[arg_id].as_ref() else {
+                    return invalid("stablehlo.get_tuple_element operand is not a tuple");
+                };
+                let child = children
+                    .get(idx)
+                    .cloned()
+                    .ok_or_else(|| Error::invalid("stablehlo.get_tuple_element index out of range"))?;
+                let res_ty = self.module.values[res_id];
+                if !self.slot_matches_type(&child, res_ty)? {
+                    return invalid("stablehlo.get_tuple_element result type does not match tuple element");
+                }
+                self.slots[res_id] = Some(child);
+                continue;
+            }
             let at = self.bodies[body].nodes.len();
             self.pending_map = None;
             self.pending_transfer = None;
             self.pending_set_dim = None;
             self.pending_shape_vec = None;
             self.pending_dynamic_dim_override = None;
+            self.pending_custom_layouts = None;
+            self.pending_multi_scatter = None;
+            self.handled_dynamic = false;
             let node = self.node(*op)?;
             if let Some(map_body) = self.pending_map.take() {
                 self.maps.insert((body, at), map_body);
@@ -1768,10 +1961,15 @@ impl Builder {
             }
             self.record_roundtrip_manual(body, at, *op, &node)?;
             let mut nodes = self.composed(*op, node)?;
+            let skip_dyn = std::mem::take(&mut self.handled_dynamic);
             let mut dyn_nodes = Vec::with_capacity(nodes.len());
             for node in nodes.drain(..) {
                 self.track_scalar_and_shape_metadata(&node);
-                let mut expanded = self.apply_dynamic_semantics(*op, node)?;
+                let mut expanded = if skip_dyn {
+                    vec![node]
+                } else {
+                    self.apply_dynamic_semantics(*op, node)?
+                };
                 for n in &expanded {
                     let splat = match (&n.op, &n.operands[..]) {
                         (Op::Constant(literal), _) if literal.splat => Some(literal.bytes.clone()),
@@ -1791,19 +1989,45 @@ impl Builder {
     }
 
     fn operands(&self, op: OpId) -> Result<Vec<Value>, Error> {
-        let known = self.module.ops[op].operands.iter().map(|value| self.shapes[*value]);
-        known.collect::<Option<_>>().ok_or_else(|| Error::invalid("a value is used before it is defined"))
+        let mut flat = Vec::with_capacity(self.module.ops[op].operands.len());
+        for &value in &self.module.ops[op].operands {
+            let slot = self.slots[value]
+                .as_ref()
+                .ok_or_else(|| Error::invalid("a value is used before it is defined"))?;
+            slot.flatten(&mut flat);
+        }
+        Ok(flat)
     }
 
     // --- operations ---------------------------------------------------------------------------
 
     fn node(&mut self, op: OpId) -> Result<Node, Error> {
+        let name = self.module.ops[op].name.clone();
+        let allows_tuples = matches!(
+            name.as_str(),
+            "func.call"
+                | "stablehlo.while"
+                | "stablehlo.if"
+                | "stablehlo.case"
+                | "stablehlo.optimization_barrier"
+                | "stablehlo.custom_call"
+                | "stablehlo.composite"
+        );
+        if !allows_tuples {
+            for &vid in self.module.ops[op].operands.iter().chain(&self.module.ops[op].results) {
+                if matches!(self.module.types[self.module.values[vid]], Type::Tuple(_)) {
+                    return invalid(format!("{name} does not accept tuple values"));
+                }
+            }
+        }
         let operands = self.operands(op)?;
-        let results = self.module.ops[op].results.clone();
-        let results: Vec<Value> = results.into_iter().map(|value| self.define(value)).collect::<Result<_, _>>()?;
+        let raw_results = self.module.ops[op].results.clone();
+        let mut results = Vec::with_capacity(raw_results.len());
+        for value in raw_results {
+            results.extend(self.define(value)?);
+        }
         let ins: Vec<Shape> = operands.iter().map(|value| self.values[*value].clone()).collect();
         let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
-        let name = self.module.ops[op].name.clone();
         let found = self.op(op, &name, &operands, &ins, &outs)?;
         // A shape query folds before partitioning: it measures the logical tensor, not a
         // device's shard. Keeping a data edge here would keep that entire tensor alive.
@@ -1816,6 +2040,7 @@ impl Builder {
             Op::Broadcast { .. } if name == "stablehlo.dynamic_broadcast_in_dim" => vec![operands[0]],
             Op::Iota { .. } if name == "stablehlo.dynamic_iota" => Vec::new(),
             Op::Reshape if name == "stablehlo.dynamic_reshape" => vec![operands[0]],
+            Op::Slice { .. } if name == "stablehlo.real_dynamic_slice" => vec![operands[0]],
             Op::Gather(_) if name == "stablehlo.dynamic_gather" => vec![operands[0], operands[1]],
             Op::Pad { .. } if name == "stablehlo.dynamic_pad" => vec![operands[0], operands[1]],
             Op::Binary(Binary::Multiply) if name == "chlo.square" => vec![operands[0], operands[0]],
@@ -1875,6 +2100,73 @@ impl Builder {
             let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
             maker.grouped(kind, &node, tf32);
             done = Some(maker.nodes);
+        }
+        if let Some((op_layouts, res_layouts)) = self.pending_custom_layouts.take()
+            && let Op::CustomCall(mut call) = node.op
+        {
+            let mut prefix = Vec::new();
+            let mut suffix = Vec::new();
+            let mut operands = node.operands;
+            let mut results = node.results;
+            let mut op_logical = vec![None; operands.len()];
+            let mut res_logical = vec![None; results.len()];
+            for (i, m2m_opt) in op_layouts.into_iter().enumerate() {
+                if let Some(m2m) = m2m_opt {
+                    let logical_shape = self.values[operands[i]].clone();
+                    let p = crate::options::major_to_minor(&m2m);
+                    let phys_dims = crate::options::permute_dims(&logical_shape.dims, &m2m);
+                    let phys_val = self.fresh_value(Shape { element: logical_shape.element, dims: phys_dims });
+                    prefix.push(Node {
+                        op: Op::transpose(p, &logical_shape.dims),
+                        operands: vec![operands[i]],
+                        results: vec![phys_val],
+                        captures: Vec::new(),
+                    });
+                    operands[i] = phys_val;
+                    op_logical[i] = Some(logical_shape.dims);
+                }
+            }
+            for (j, m2m_opt) in res_layouts.into_iter().enumerate() {
+                if let Some(m2m) = m2m_opt {
+                    let orig_res = results[j];
+                    let logical_shape = self.values[orig_res].clone();
+                    let p = crate::options::major_to_minor(&m2m);
+                    let inv_p = crate::options::inverse_perm(&p);
+                    let phys_dims = crate::options::permute_dims(&logical_shape.dims, &m2m);
+                    let phys_res = self.fresh_value(Shape { element: logical_shape.element, dims: phys_dims.clone() });
+                    results[j] = phys_res;
+                    res_logical[j] = Some(logical_shape.dims);
+                    suffix.push(Node {
+                        op: Op::transpose(inv_p, &phys_dims),
+                        operands: vec![phys_res],
+                        results: vec![orig_res],
+                        captures: Vec::new(),
+                    });
+                }
+            }
+            if op_logical.iter().any(Option::is_some) {
+                call.operand_logical_dims = op_logical;
+            }
+            if res_logical.iter().any(Option::is_some) {
+                call.result_logical_dims = res_logical;
+            }
+            prefix.push(Node { op: Op::CustomCall(call), operands, results, captures: node.captures });
+            prefix.extend(suffix);
+            self.values[known..].iter().try_for_each(Shape::check)?;
+            while self.val_dynamic.len() < self.values.len() {
+                let rank = self.values[self.val_dynamic.len()].dims.len();
+                self.val_dynamic.push(vec![false; rank]);
+            }
+            return Ok(prefix);
+        }
+        if let Some(scatter) = self.pending_multi_scatter.take() {
+            let lowered = self.lower_multi_op_scatter(op, &node, scatter)?;
+            self.values[known..].iter().try_for_each(Shape::check)?;
+            while self.val_dynamic.len() < self.values.len() {
+                let rank = self.values[self.val_dynamic.len()].dims.len();
+                self.val_dynamic.push(vec![false; rank]);
+            }
+            return Ok(lowered);
         }
         let name = match &node.op {
             Op::Unknown(_) if self.module.ops[op].name == "stablehlo.custom_call" => "stablehlo.custom_call",
@@ -2349,6 +2641,56 @@ impl Builder {
             ("chlo.scan", operands, results) => {
                 done = Some(self.chlo_scan(op, operands, results)?);
             }
+            (
+                "chlo.erf" | "chlo.erfc" | "chlo.erf_inv" | "chlo.asin" | "chlo.acos" | "chlo.atan"
+                | "chlo.sinh" | "chlo.cosh" | "chlo.asinh" | "chlo.acosh" | "chlo.atanh" | "chlo.conj",
+                [x],
+                [result],
+            ) => {
+                let short = name.strip_prefix("chlo.").expect("chlo prefix");
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                done = maker.chlo_unary(short, *x, *result).then_some(maker.nodes);
+            }
+            ("chlo.next_after", [x, y], [result]) => {
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                done = maker.chlo_next_after(*x, *y, *result).then_some(maker.nodes);
+            }
+            ("chlo.top_k", [operand], [vals, idxs]) => {
+                let k = u64::try_from(self.integer(op, "k")?).map_err(|_| Error::invalid("negative chlo.top_k k"))?;
+                let largest = match self.attr(op, "largest").map(|a| &self.module.attrs[a]) {
+                    None => true,
+                    Some(Attr::Bool(b)) => *b,
+                    _ => return self.unfit(op, "largest"),
+                };
+                let sh = shape(self, *operand);
+                let Some(&last_dim) = sh.dims.last() else {
+                    return invalid("chlo.top_k requires rank >= 1");
+                };
+                let mut want_dims = sh.dims.clone();
+                *want_dims.last_mut().expect("non-empty") = k;
+                if k > last_dim
+                    || !sh.element.is_number()
+                    || shape(self, *vals) != (Shape { element: sh.element, dims: want_dims.clone() })
+                    || shape(self, *idxs) != (Shape { element: Element::S32, dims: want_dims })
+                {
+                    return invalid("chlo.top_k operand/result shapes do not match k");
+                }
+                let mut maker = Maker { values: &mut self.values, bodies: &mut self.bodies, nodes: Vec::new() };
+                maker.chlo_top_k(*operand, k, largest, [*vals, *idxs]);
+                done = Some(maker.nodes);
+            }
+            ("stablehlo.real_dynamic_slice", [_, _, _, _], [_]) => {
+                done = Some(self.lower_real_dynamic_slice(&node)?);
+            }
+            ("stablehlo.dynamic_pad", [_, _, _, _, _], [_]) => {
+                done = Some(self.lower_dynamic_pad(&node)?);
+            }
+            ("stablehlo.dynamic_gather", [_, _, _], [_]) => {
+                done = Some(self.lower_dynamic_gather(op, &node)?);
+            }
+            ("stablehlo.einsum", [_, _], [_]) | ("stablehlo.unary_einsum", [_], [_]) => {
+                done = Some(self.lower_einsum(op, &node)?);
+            }
             ("stablehlo.convolution", [x, kernel], [result])
             | ("stablehlo.dynamic_conv", [x, kernel, _], [result]) => {
                 let pad_override = if name == "stablehlo.dynamic_conv" {
@@ -2625,6 +2967,25 @@ impl Builder {
                     }
                     _ => misshapen(),
                 },
+                "chlo.constant_like" => match (ins, outs) {
+                    ([one], [out]) if one.dims == out.dims => self.constant_like(op, out),
+                    _ => misshapen(),
+                },
+                "chlo.erf" | "chlo.erfc" | "chlo.erf_inv" | "chlo.asin" | "chlo.acos" | "chlo.atan"
+                | "chlo.sinh" | "chlo.cosh" | "chlo.asinh" | "chlo.acosh" | "chlo.atanh" | "chlo.conj" => {
+                    match (ins, outs) {
+                        ([one], [out]) if one == out => Ok(Op::Unknown(name.into())),
+                        _ => misshapen(),
+                    }
+                }
+                "chlo.next_after" => match (ins, outs) {
+                    ([a, b], [out]) if a == b && a == out => Ok(Op::Unknown(name.into())),
+                    _ => misshapen(),
+                },
+                "chlo.top_k" => match (ins, outs) {
+                    ([_], [_, _]) => Ok(Op::Unknown(name.into())),
+                    _ => misshapen(),
+                },
                 "builtin.unrealized_conversion_cast" => if ins == outs { Ok(Op::Same) } else { misshapen() },
                 "sdy.sharding_constraint" | "sdy.reshard" => {
                     if ins.len() != 1 || ins != outs {
@@ -2854,6 +3215,39 @@ impl Builder {
                 (fits && from.element == to.element).then(|| Op::transpose(dims, &from.dims))
             }
             ("slice", [from], [to]) => self.slice(op, from, to)?,
+            ("real_dynamic_slice", [from, start_v, limit_v, stride_v], [to])
+                if from.element == to.element
+                    && from.dims.len() == to.dims.len()
+                    && [start_v, limit_v, stride_v]
+                        .iter()
+                        .all(|s| s.dims == [from.dims.len() as u64] && s.element.is_integer()) =>
+            {
+                let any_dyn = !self.value_dyn_dims(raw_operands[0]).is_empty()
+                    || self
+                        .module
+                        .ops[op]
+                        .results
+                        .first()
+                        .and_then(|&vid| self.slots[vid].as_ref())
+                        .is_some_and(|slot| {
+                            let mut flat = Vec::new();
+                            slot.flatten(&mut flat);
+                            flat.iter()
+                                .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
+                        });
+                if !any_dyn
+                    && let (Some(start), Some(limit), Some(stride)) = (
+                        self.const_ints_of(raw_operands[1]),
+                        self.const_ints_of(raw_operands[2]),
+                        self.const_ints_of(raw_operands[3]),
+                    )
+                    && let Some(slice_op) = self.slice_with(from, to, start, limit, stride)
+                {
+                    Some(slice_op)
+                } else {
+                    return Ok(Op::Unknown(name.into()));
+                }
+            }
             ("concatenate", [first, ..], [to]) => {
                 let dim = self.dim(op, "dimension", first.dims.len())?;
                 // All alike but for their extent along `dim`, which adds up.
@@ -2871,18 +3265,38 @@ impl Builder {
             }
             ("pad", [from, with], [to]) => self.pad(op, from, with, to)?,
             ("dynamic_pad", [from, with, low_v, high_v, interior_v], [to])
-                if [low_v, high_v, interior_v]
-                    .iter()
-                    .all(|s| s.dims == [from.dims.len() as u64] && s.element.is_integer()) =>
+                if from.element == to.element
+                    && *with == Shape::scalar(from.element)
+                    && from.dims.len() == to.dims.len()
+                    && [low_v, high_v, interior_v]
+                        .iter()
+                        .all(|s| s.dims == [from.dims.len() as u64] && s.element.is_integer()) =>
             {
-                let (Some(low), Some(high), Some(interior)) = (
-                    self.const_ints_of(raw_operands[2]),
-                    self.const_ints_of(raw_operands[3]),
-                    self.const_ints_of(raw_operands[4]),
-                ) else {
+                let any_dyn = !self.value_dyn_dims(raw_operands[0]).is_empty()
+                    || self
+                        .module
+                        .ops[op]
+                        .results
+                        .first()
+                        .and_then(|&vid| self.slots[vid].as_ref())
+                        .is_some_and(|slot| {
+                            let mut flat = Vec::new();
+                            slot.flatten(&mut flat);
+                            flat.iter()
+                                .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
+                        });
+                if !any_dyn
+                    && let (Some(low), Some(high), Some(interior)) = (
+                        self.const_ints_of(raw_operands[2]),
+                        self.const_ints_of(raw_operands[3]),
+                        self.const_ints_of(raw_operands[4]),
+                    )
+                    && let Some(pad_op) = self.pad_with(from, with, to, low, high, interior)?
+                {
+                    Some(pad_op)
+                } else {
                     return Ok(Op::Unknown(name.into()));
-                };
-                self.pad_with(from, with, to, low, high, interior)?
+                }
             }
             ("reverse", [from], [to]) => {
                 let dims = self.dims(op, "dimensions", from.dims.len())?;
@@ -2896,23 +3310,47 @@ impl Builder {
             ("dynamic_gather", [from, starts, sizes_v], [to])
                 if sizes_v.dims == [from.dims.len() as u64] && sizes_v.element.is_integer() =>
             {
-                let Some(raw_sizes) = self.const_ints_of(raw_operands[2]) else {
+                let out_has_dyn = self
+                    .module
+                    .ops[op]
+                    .results
+                    .first()
+                    .and_then(|&vid| self.slots[vid].as_ref())
+                    .is_some_and(|slot| {
+                        let mut flat = Vec::new();
+                        slot.flatten(&mut flat);
+                        flat.iter()
+                            .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
+                    });
+                if !out_has_dyn
+                    && let Some(raw_sizes) = self.const_ints_of(raw_operands[2])
+                    && let Some(gather_op) = self.gather_with_sizes(op, from, starts, to, raw_sizes)?
+                {
+                    Some(gather_op)
+                } else {
                     return Ok(Op::Unknown(name.into()));
-                };
-                self.gather_with_sizes(op, from, starts, to, raw_sizes)?
+                }
             }
             ("torch_index_select", [from, index], [to]) => self.torch_index_select(op, from, index, to)?,
             ("scatter", [into, starts, updates], [to]) if into == to => {
                 if self.is_first(op) {
                     Some(Op::Same)
                 } else {
-                    let by = match (self.combiner(op, 0, true), self.is_second(op)) {
-                        _ if into.count() == 0 || updates.count() == 0 => None,
-                        (_, true) => None,
-                        (Some(by), _) => Some(by),
-                        _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),
-                    };
-                    self.scatter(op, into, starts, updates, by)?
+                    match (self.combiner(op, 0, true), self.is_second(op)) {
+                        _ if into.count() == 0 || updates.count() == 0 => self.scatter(op, into, starts, updates, None)?,
+                        (_, true) => self.scatter(op, into, starts, updates, None)?,
+                        (Some(by), _) => self.scatter(op, into, starts, updates, Some(by))?,
+                        (None, false) => {
+                            if let Some(other) = self.other_than_each(op) {
+                                return Ok(Op::Unknown(format!("{name} by {other}")));
+                            }
+                            let Some(Op::Scatter(spec)) = self.scatter(op, into, starts, updates, None)? else {
+                                return misshapen();
+                            };
+                            self.pending_multi_scatter = Some(spec);
+                            return Ok(Op::Unknown(name.into()));
+                        }
+                    }
                 }
             }
             ("sort", [first, ..], _) if ins == outs => {
@@ -3261,9 +3699,13 @@ impl Builder {
     fn slice(&self, op: OpId, from: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
         let (start, limit) = (self.integers(op, "start_indices")?, self.integers(op, "limit_indices")?);
         let stride = self.integers(op, "strides")?;
+        Ok(self.slice_with(from, to, start, limit, stride))
+    }
+
+    fn slice_with(&self, from: &Shape, to: &Shape, start: Vec<i64>, limit: Vec<i64>, stride: Vec<i64>) -> Option<Op> {
         let rank = from.dims.len();
         if [start.len(), limit.len(), stride.len(), to.dims.len()] != [rank; 4] || from.element != to.element {
-            return Ok(None);
+            return None;
         }
         let mut fits = true;
         for i in 0..rank {
@@ -3271,7 +3713,42 @@ impl Builder {
             fits &= inside && to.dims[i] == ((limit[i] - start[i]) as u64).div_ceil(stride[i] as u64);
         }
         let unsigned = |items: Vec<i64>| items.into_iter().map(|item| item as u64).collect();
-        Ok(fits.then(|| Op::Slice { start: unsigned(start), stride: unsigned(stride) }))
+        fits.then(|| Op::Slice { start: unsigned(start), stride: unsigned(stride) })
+    }
+
+    fn constant_like(&self, op: OpId, out: &Shape) -> Result<Op, Error> {
+        let attr = self.value(op, "value")?;
+        let mut bytes = vec![0u8; out.element.bytes()];
+        match attr {
+            Attr::Bool(b) => Number::Int(i64::from(*b)).write(out.element, &mut bytes),
+            Attr::Integer { value, .. } => Number::Int(*value).write(out.element, &mut bytes),
+            Attr::Float { ty, bits } => {
+                let Some(val) = self.float(*ty, *bits) else {
+                    return self.unfit(op, "value");
+                };
+                Number::Float(val).write(out.element, &mut bytes);
+            }
+            Attr::Dense(dense) => {
+                let Type::Tensor { dims, element, .. } = &self.module.types[dense.ty] else {
+                    return self.unfit(op, "value");
+                };
+                let count = dims.iter().try_fold(1u64, |n, d| n.checked_mul((*d)?));
+                let Some(src_el) = self.attr_element(*element) else {
+                    return self.unfit(op, "value");
+                };
+                if count != Some(1) || dense.bytes.len() < src_el.bytes() {
+                    return self.unfit(op, "value");
+                }
+                Number::read(src_el, &dense.bytes[..src_el.bytes()]).write(out.element, &mut bytes);
+            }
+            _ => return self.unfit(op, "value"),
+        }
+        let lit = if out.count() == 0 {
+            Literal { bytes: Vec::new(), splat: false }
+        } else {
+            Literal { bytes, splat: true }
+        };
+        Ok(Op::Constant(lit))
     }
 
     fn pad(&self, op: OpId, from: &Shape, with: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
@@ -3936,7 +4413,7 @@ impl Builder {
         self.bodies.push(Body { args: body_args, nodes: prelude_nodes, results: Vec::new() });
         let while_body = self.bodies.len() - 1;
         for (&arg_id, val) in block_args.iter().zip(in_slices.into_iter().chain(carry_args)) {
-            self.shapes[arg_id] = Some(val);
+            self.slots[arg_id] = Some(ValueSlot::Leaf(val));
         }
         let body_results = self.fill_ops(while_body, block)?;
         let (out_slices, next_carries) = body_results.split_at(outputs.len());
@@ -4363,7 +4840,7 @@ impl Builder {
 
     /// Parses an external `stablehlo.custom_call` (typed XLA FFI `api_version = 4` or legacy
     /// untyped `api_version <= 3`).
-    fn custom_call(&self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
+    fn custom_call(&mut self, op: OpId, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
         let target = self.text(op, "call_target_name")?;
         if let Some(called) = self.attr(op, "called_computations")
             && matches!(&self.module.attrs[called], Attr::Array(items) if !items.is_empty())
@@ -4392,10 +4869,16 @@ impl Builder {
             self.attr(op, "has_side_effect").map(|id| &self.module.attrs[id]),
             Some(Attr::Bool(true))
         );
-        let operand_tokens: Vec<bool> =
-            self.module.ops[op].operands.iter().map(|&v| !self.is_tensor_value(v)).collect();
-        let result_tokens: Vec<bool> =
-            self.module.ops[op].results.iter().map(|&v| !self.is_tensor_value(v)).collect();
+        let mut op_is_tensor = Vec::with_capacity(ins.len());
+        for &v in &self.module.ops[op].operands {
+            self.flatten_type_is_tensor(self.module.values[v], &mut op_is_tensor);
+        }
+        let mut res_is_tensor = Vec::with_capacity(outs.len());
+        for &v in &self.module.ops[op].results {
+            self.flatten_type_is_tensor(self.module.values[v], &mut res_is_tensor);
+        }
+        let operand_tokens: Vec<bool> = op_is_tensor.into_iter().map(|t| !t).collect();
+        let result_tokens: Vec<bool> = res_is_tensor.into_iter().map(|t| !t).collect();
         let layout_array = |name: &str| -> Result<Option<&[AttrId]>, Error> {
             let Some(id) = self.attr(op, name) else {
                 return Ok(None);
@@ -4412,29 +4895,36 @@ impl Builder {
             op_layouts = None;
             res_layouts = None;
         }
-        for (attr_name, layouts, shapes, tokens) in [
-            ("operand_layouts", op_layouts, ins, &operand_tokens),
-            ("result_layouts", res_layouts, outs, &result_tokens),
-        ] {
-            if let Some(items) = layouts {
-                if items.len() != shapes.len() {
+        let parse_layouts = |attr_name: &str,
+                             layouts: Option<&[AttrId]>,
+                             shapes: &[Shape],
+                             tokens: &[bool]|
+         -> Result<Vec<Option<Vec<usize>>>, Error> {
+            let mut parsed = vec![None; shapes.len()];
+            let Some(items) = layouts else {
+                return Ok(parsed);
+            };
+            if items.len() != shapes.len() {
+                return self.unfit(op, attr_name);
+            }
+            for (((&item, shape), &is_token), slot) in items.iter().zip(shapes).zip(tokens).zip(&mut parsed) {
+                let Some(order) = self.listed(item) else {
                     return self.unfit(op, attr_name);
-                }
-                for ((&item, shape), &is_token) in items.iter().zip(shapes).zip(tokens) {
-                    let Some(order) = self.listed(item) else {
+                };
+                if is_token {
+                    if !order.is_empty() {
                         return self.unfit(op, attr_name);
-                    };
-                    if is_token {
-                        if !order.is_empty() {
-                            return self.unfit(op, attr_name);
-                        }
-                    } else if !order.iter().copied().eq((0..shape.dims.len() as i64).rev()) {
-                        return Err(Error::unimplemented(format!(
-                            "stablehlo.custom_call to {target} with non-row-major {attr_name}"
-                        )));
                     }
+                } else {
+                    *slot = crate::options::validate_minor_to_major(&order, shape.dims.len())?;
                 }
             }
+            Ok(parsed)
+        };
+        let parsed_op_layouts = parse_layouts("operand_layouts", op_layouts, ins, &operand_tokens)?;
+        let parsed_res_layouts = parse_layouts("result_layouts", res_layouts, outs, &result_tokens)?;
+        if parsed_op_layouts.iter().any(Option::is_some) || parsed_res_layouts.iter().any(Option::is_some) {
+            self.pending_custom_layouts = Some((parsed_op_layouts, parsed_res_layouts));
         }
         if let Some(tilings) = layout_array("result_tilings")?
             && !tilings.is_empty()
@@ -4459,6 +4949,20 @@ impl Builder {
             let Attr::Array(items) = &self.module.attrs[id] else {
                 return self.unfit(op, "output_operand_aliases");
             };
+            let raw_ops = &self.module.ops[op].operands;
+            let raw_res = &self.module.ops[op].results;
+            let mut op_offsets = Vec::with_capacity(raw_ops.len());
+            let mut acc_o = 0usize;
+            for &v in raw_ops {
+                op_offsets.push(acc_o);
+                acc_o += self.leaf_count(self.module.values[v]);
+            }
+            let mut res_offsets = Vec::with_capacity(raw_res.len());
+            let mut acc_r = 0usize;
+            for &v in raw_res {
+                res_offsets.push(acc_r);
+                acc_r += self.leaf_count(self.module.values[v]);
+            }
             for &item in items {
                 let Attr::OutputOperandAlias {
                     output_tuple_indices,
@@ -4468,22 +4972,48 @@ impl Builder {
                 else {
                     return self.unfit(op, "output_operand_aliases");
                 };
-                if !operand_tuple_indices.is_empty() {
+                let raw_op_idx = usize::try_from(*operand_index).map_err(|_| {
+                    Error::invalid("negative operand_index in output_operand_aliases")
+                })?;
+                if raw_op_idx >= raw_ops.len() {
                     return self.unfit(op, "output_operand_aliases");
                 }
-                let res_idx = if output_tuple_indices.is_empty() && outs.len() == 1 {
-                    0usize
-                } else if output_tuple_indices.len() == 1 {
-                    usize::try_from(output_tuple_indices[0]).map_err(|_| {
+                let Some((op_sub_off, op_leaves)) =
+                    self.tuple_leaf_offset(self.module.values[raw_ops[raw_op_idx]], operand_tuple_indices)
+                else {
+                    return self.unfit(op, "output_operand_aliases");
+                };
+                let (res_idx, res_leaves) = if raw_res.len() == 1
+                    && matches!(self.module.types[self.module.values[raw_res[0]]], Type::Tuple(_))
+                {
+                    let Some((r_off, r_leaves)) =
+                        self.tuple_leaf_offset(self.module.values[raw_res[0]], output_tuple_indices)
+                    else {
+                        return self.unfit(op, "output_operand_aliases");
+                    };
+                    (r_off, r_leaves)
+                } else if output_tuple_indices.is_empty() && raw_res.len() == 1 {
+                    (0usize, self.leaf_count(self.module.values[raw_res[0]]))
+                } else if let Some((&first, rest)) = output_tuple_indices.split_first() {
+                    let r_raw = usize::try_from(first).map_err(|_| {
                         Error::invalid("negative output_tuple_index in output_operand_aliases")
-                    })?
+                    })?;
+                    if r_raw >= raw_res.len() {
+                        return self.unfit(op, "output_operand_aliases");
+                    }
+                    let Some((sub_off, r_leaves)) =
+                        self.tuple_leaf_offset(self.module.values[raw_res[r_raw]], rest)
+                    else {
+                        return self.unfit(op, "output_operand_aliases");
+                    };
+                    (res_offsets[r_raw] + sub_off, r_leaves)
                 } else {
                     return self.unfit(op, "output_operand_aliases");
                 };
-                let op_idx = usize::try_from(*operand_index).map_err(|_| {
-                    Error::invalid("negative operand_index in output_operand_aliases")
-                })?;
-                if res_idx >= outs.len()
+                let op_idx = op_offsets[raw_op_idx] + op_sub_off;
+                if op_leaves != 1
+                    || res_leaves != 1
+                    || res_idx >= outs.len()
                     || op_idx >= ins.len()
                     || operand_tokens[op_idx]
                     || result_tokens[res_idx]
@@ -4526,6 +5056,8 @@ impl Builder {
             operand_tokens,
             result_tokens,
             aliases,
+            operand_logical_dims: Vec::new(),
+            result_logical_dims: Vec::new(),
         })))
     }
 
@@ -6889,6 +7421,1144 @@ impl Builder {
                 self.module.ops[op].name
             ))),
         }
+    }
+
+    fn emit_s64_const(&mut self, value: i64, out: &mut Vec<Node>) -> Value {
+        let v = self.fresh_value(Shape::scalar(Element::S64));
+        out.push(Node {
+            op: Op::Constant(Literal { bytes: value.to_le_bytes().to_vec(), splat: true }),
+            operands: Vec::new(),
+            results: vec![v],
+            captures: Vec::new(),
+        });
+        let id = self.intern_dim_op(DimOp::Const { value, element: Element::S64 });
+        self.host_exprs.insert(v, id);
+        v
+    }
+
+    fn ensure_s64(&mut self, val: Value, out: &mut Vec<Node>) -> Value {
+        if self.values[val].element == Element::S64 {
+            return val;
+        }
+        let c = self.fresh_value(Shape::scalar(Element::S64));
+        out.push(Node { op: Op::Convert, operands: vec![val], results: vec![c], captures: Vec::new() });
+        if let Some(&src_id) = self.host_exprs.get(&val) {
+            let conv_id = self.intern_dim_op(DimOp::Convert { src: src_id, element: Element::S64 });
+            self.host_exprs.insert(c, conv_id);
+        }
+        c
+    }
+
+    fn emit_s64_binary(&mut self, op: Binary, lhs: Value, rhs: Value, out: &mut Vec<Node>) -> Value {
+        let res = self.fresh_value(Shape::scalar(Element::S64));
+        out.push(Node { op: Op::Binary(op), operands: vec![lhs, rhs], results: vec![res], captures: Vec::new() });
+        if let (Some(&a), Some(&b)) = (self.host_exprs.get(&lhs), self.host_exprs.get(&rhs)) {
+            let id = self.intern_dim_op(DimOp::Binary { op, lhs: a, rhs: b, element: Element::S64 });
+            self.host_exprs.insert(res, id);
+        }
+        res
+    }
+
+    /// Extracts element `idx` from 1D integer tensor `vec_val` as an `S64` scalar, preserving
+    /// `host_exprs` whenever `vec_val` comes from tracked constants or `shape_vec_elems`.
+    fn extract_vec_elem_s64(&mut self, vec_val: Value, idx: usize, out: &mut Vec<Node>) -> Value {
+        if let Some(elems) = self.shape_vec_elems_of(vec_val)
+            && let Some(elem) = elems.get(idx).copied()
+        {
+            return match elem {
+                ShapeElem::Static(c) => self.emit_s64_const(c, out),
+                ShapeElem::Dynamic(v) => self.ensure_s64(v, out),
+            };
+        }
+        let el = self.values[vec_val].element;
+        let sl = self.fresh_value(Shape { element: el, dims: vec![1] });
+        out.push(Node {
+            op: Op::Slice { start: vec![idx as u64], stride: vec![1] },
+            operands: vec![vec_val],
+            results: vec![sl],
+            captures: Vec::new(),
+        });
+        let sc = self.fresh_value(Shape::scalar(el));
+        out.push(Node { op: Op::Reshape, operands: vec![sl], results: vec![sc], captures: Vec::new() });
+        self.ensure_s64(sc, out)
+    }
+
+    /// Gathers `input` along axis `dim` using 1D `S64` `indices` (`[new_len]`).
+    fn gather_1d_axis(&mut self, input: Value, dim: usize, indices: Value, out: &mut Vec<Node>) -> Value {
+        let in_sh = self.values[input].clone();
+        let new_len = self.values[indices].dims[0];
+        let mut out_dims = in_sh.dims.clone();
+        out_dims[dim] = new_len;
+        let from = (0..in_sh.dims.len())
+            .map(|k| {
+                if k == dim {
+                    Along { start: Some(0), at: None, size: 1 }
+                } else {
+                    Along { start: None, at: Some(k), size: in_sh.dims[k] }
+                }
+            })
+            .collect();
+        let res = self.fresh_value(Shape { element: in_sh.element, dims: out_dims });
+        out.push(Node {
+            op: Op::Gather(Gather { from, starts: vec![Some(dim)] }),
+            operands: vec![input, indices],
+            results: vec![res],
+            captures: Vec::new(),
+        });
+        res
+    }
+
+    /// Lowers `stablehlo.real_dynamic_slice(operand, start_indices, limit_indices, strides)` via
+    /// per-axis 1D `Op::Gather` with dynamic clamping and exact bounded-dynamic output extent tracking.
+    fn lower_real_dynamic_slice(&mut self, node: &Node) -> Result<Vec<Node>, Error> {
+        let [operand, start_v, limit_v, stride_v] = node.operands[..] else {
+            return invalid("stablehlo.real_dynamic_slice requires 4 operands");
+        };
+        let [res] = node.results[..] else {
+            return invalid("stablehlo.real_dynamic_slice requires 1 result");
+        };
+        let in_sh = self.values[operand].clone();
+        let out_sh = self.values[res].clone();
+        let rank = in_sh.dims.len();
+        let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        let zero_s = self.emit_s64_const(0, &mut out);
+        let one_s = self.emit_s64_const(1, &mut out);
+        let mut starts = Vec::with_capacity(rank);
+        let mut strides = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let st = self.extract_vec_elem_s64(start_v, d, &mut out);
+            let lim = self.extract_vec_elem_s64(limit_v, d, &mut out);
+            let strd = self.extract_vec_elem_s64(stride_v, d, &mut out);
+            if out_flags.get(d).copied().unwrap_or(false) {
+                let raw_diff = self.emit_s64_binary(Binary::Subtract, lim, st, &mut out);
+                let diff = self.emit_s64_binary(Binary::Maximum, raw_diff, zero_s, &mut out);
+                let strd_m1 = self.emit_s64_binary(Binary::Subtract, strd, one_s, &mut out);
+                let num = self.emit_s64_binary(Binary::Add, diff, strd_m1, &mut out);
+                let safe_strd = self.emit_s64_binary(Binary::Maximum, strd, one_s, &mut out);
+                let sz_s64 = self.emit_s64_binary(Binary::Divide, num, safe_strd, &mut out);
+                let sz_s32 = self.ensure_s32(sz_s64, &mut out);
+                self.dim_sizes.insert((res, d), sz_s32);
+            }
+            starts.push(st);
+            strides.push(strd);
+        }
+        if out_sh.count() == 0 {
+            out.push(Node {
+                op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
+                operands: Vec::new(),
+                results: vec![res],
+                captures: Vec::new(),
+            });
+            self.handled_dynamic = true;
+            return Ok(out);
+        }
+        if in_sh.count() == 0 {
+            return invalid("stablehlo.real_dynamic_slice cannot produce non-empty output from empty operand");
+        }
+        let mut cur = operand;
+        for d in 0..rank {
+            let out_len = out_sh.dims[d];
+            let len_sh = Shape { element: Element::S64, dims: vec![out_len] };
+            let iota_d = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Iota { dim: 0 }, operands: Vec::new(), results: vec![iota_d], captures: Vec::new() });
+            let st_b = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![starts[d]], results: vec![st_b], captures: Vec::new() });
+            let strd_b = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![strides[d]], results: vec![strd_b], captures: Vec::new() });
+            let prod = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Binary(Binary::Multiply), operands: vec![iota_d, strd_b], results: vec![prod], captures: Vec::new() });
+            let mut coord = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Binary(Binary::Add), operands: vec![st_b, prod], results: vec![coord], captures: Vec::new() });
+            let in_sz = match self.dim_sizes.get(&(operand, d)).copied() {
+                Some(sz) => self.ensure_s64(sz, &mut out),
+                None => self.emit_s64_const(in_sh.dims[d] as i64, &mut out),
+            };
+            let hi_raw = self.emit_s64_binary(Binary::Subtract, in_sz, one_s, &mut out);
+            let hi = self.emit_s64_binary(Binary::Maximum, hi_raw, zero_s, &mut out);
+            let clamped = self.fresh_value(len_sh);
+            out.push(Node { op: Op::Clamp, operands: vec![zero_s, coord, hi], results: vec![clamped], captures: Vec::new() });
+            coord = clamped;
+            cur = self.gather_1d_axis(cur, d, coord, &mut out);
+        }
+        out.push(Node { op: Op::Same, operands: vec![cur], results: vec![res], captures: Vec::new() });
+        self.handled_dynamic = true;
+        Ok(out)
+    }
+
+    /// Lowers runtime-dynamic `stablehlo.dynamic_pad(operand, pad_val, low, high, interior)` via
+    /// per-axis coordinate validation + 1D `Op::Gather` + `Op::Select`.
+    fn lower_dynamic_pad(&mut self, node: &Node) -> Result<Vec<Node>, Error> {
+        let [operand, pad_val, low_v, high_v, int_v] = node.operands[..] else {
+            return invalid("stablehlo.dynamic_pad requires 5 operands");
+        };
+        let [res] = node.results[..] else {
+            return invalid("stablehlo.dynamic_pad requires 1 result");
+        };
+        let in_sh = self.values[operand].clone();
+        let out_sh = self.values[res].clone();
+        let rank = in_sh.dims.len();
+        let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        let zero_s = self.emit_s64_const(0, &mut out);
+        let one_s = self.emit_s64_const(1, &mut out);
+        let mut lows = Vec::with_capacity(rank);
+        let mut ints = Vec::with_capacity(rank);
+        let mut in_szs = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let low_d = self.extract_vec_elem_s64(low_v, d, &mut out);
+            let high_d = self.extract_vec_elem_s64(high_v, d, &mut out);
+            let int_d = self.extract_vec_elem_s64(int_v, d, &mut out);
+            let in_sz_d = match self.dim_sizes.get(&(operand, d)).copied() {
+                Some(sz) => self.ensure_s64(sz, &mut out),
+                None => self.emit_s64_const(in_sh.dims[d] as i64, &mut out),
+            };
+            if out_flags.get(d).copied().unwrap_or(false) {
+                let in_m1_raw = self.emit_s64_binary(Binary::Subtract, in_sz_d, one_s, &mut out);
+                let in_m1 = self.emit_s64_binary(Binary::Maximum, in_m1_raw, zero_s, &mut out);
+                let gaps = self.emit_s64_binary(Binary::Multiply, in_m1, int_d, &mut out);
+                let spread = self.emit_s64_binary(Binary::Add, in_sz_d, gaps, &mut out);
+                let with_lo = self.emit_s64_binary(Binary::Add, spread, low_d, &mut out);
+                let raw_out = self.emit_s64_binary(Binary::Add, with_lo, high_d, &mut out);
+                let out_sz = self.emit_s64_binary(Binary::Maximum, raw_out, zero_s, &mut out);
+                let out_s32 = self.ensure_s32(out_sz, &mut out);
+                self.dim_sizes.insert((res, d), out_s32);
+            }
+            lows.push(low_d);
+            ints.push(int_d);
+            in_szs.push(in_sz_d);
+        }
+        if out_sh.count() == 0 {
+            out.push(Node {
+                op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
+                operands: Vec::new(),
+                results: vec![res],
+                captures: Vec::new(),
+            });
+            self.handled_dynamic = true;
+            return Ok(out);
+        }
+        if in_sh.count() == 0 {
+            out.push(Node {
+                op: Op::Broadcast { dims: Vec::new() },
+                operands: vec![pad_val],
+                results: vec![res],
+                captures: Vec::new(),
+            });
+            self.handled_dynamic = true;
+            return Ok(out);
+        }
+        let mut cur = operand;
+        let mut axis_valids = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let out_len = out_sh.dims[d];
+            let len_sh = Shape { element: Element::S64, dims: vec![out_len] };
+            let pred_sh = Shape { element: Element::Pred, dims: vec![out_len] };
+            let o = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Iota { dim: 0 }, operands: Vec::new(), results: vec![o], captures: Vec::new() });
+            let low_b = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![lows[d]], results: vec![low_b], captures: Vec::new() });
+            let zero_b = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![zero_s], results: vec![zero_b], captures: Vec::new() });
+            let rel = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Binary(Binary::Subtract), operands: vec![o, low_b], results: vec![rel], captures: Vec::new() });
+            let ge0 = self.fresh_value(pred_sh.clone());
+            out.push(Node { op: Op::Compare(Compare::Ge), operands: vec![rel, zero_b], results: vec![ge0], captures: Vec::new() });
+            let safe_rel = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Select, operands: vec![ge0, rel, zero_b], results: vec![safe_rel], captures: Vec::new() });
+            let step_s = self.emit_s64_binary(Binary::Add, ints[d], one_s, &mut out);
+            let safe_step = self.emit_s64_binary(Binary::Maximum, step_s, one_s, &mut out);
+            let step_b = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![safe_step], results: vec![step_b], captures: Vec::new() });
+            let rem = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Binary(Binary::Remainder), operands: vec![safe_rel, step_b], results: vec![rem], captures: Vec::new() });
+            let quot = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Binary(Binary::Divide), operands: vec![safe_rel, step_b], results: vec![quot], captures: Vec::new() });
+            let rem_zero = self.fresh_value(pred_sh.clone());
+            out.push(Node { op: Op::Compare(Compare::Eq), operands: vec![rem, zero_b], results: vec![rem_zero], captures: Vec::new() });
+            let in_sz_b = self.fresh_value(len_sh.clone());
+            out.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![in_szs[d]], results: vec![in_sz_b], captures: Vec::new() });
+            let lt_in = self.fresh_value(pred_sh.clone());
+            out.push(Node { op: Op::Compare(Compare::Lt), operands: vec![quot, in_sz_b], results: vec![lt_in], captures: Vec::new() });
+            let v1 = self.fresh_value(pred_sh.clone());
+            out.push(Node { op: Op::Binary(Binary::And), operands: vec![ge0, rem_zero], results: vec![v1], captures: Vec::new() });
+            let valid_d = self.fresh_value(pred_sh);
+            out.push(Node { op: Op::Binary(Binary::And), operands: vec![v1, lt_in], results: vec![valid_d], captures: Vec::new() });
+            let hi_bound = self.emit_s64_const((in_sh.dims[d] - 1) as i64, &mut out);
+            let clamped = self.fresh_value(len_sh);
+            out.push(Node { op: Op::Clamp, operands: vec![zero_s, quot, hi_bound], results: vec![clamped], captures: Vec::new() });
+            cur = self.gather_1d_axis(cur, d, clamped, &mut out);
+            axis_valids.push((d, valid_d));
+        }
+        let full_pred_sh = Shape { element: Element::Pred, dims: out_sh.dims.clone() };
+        let mut all_valid: Option<Value> = None;
+        for (d, valid_d) in axis_valids {
+            let bcast = self.fresh_value(full_pred_sh.clone());
+            out.push(Node {
+                op: Op::Broadcast { dims: vec![d] },
+                operands: vec![valid_d],
+                results: vec![bcast],
+                captures: Vec::new(),
+            });
+            all_valid = Some(match all_valid {
+                None => bcast,
+                Some(prev) => {
+                    let both = self.fresh_value(full_pred_sh.clone());
+                    out.push(Node {
+                        op: Op::Binary(Binary::And),
+                        operands: vec![prev, bcast],
+                        results: vec![both],
+                        captures: Vec::new(),
+                    });
+                    both
+                }
+            });
+        }
+        let pad_bcast = self.fresh_value(out_sh);
+        out.push(Node {
+            op: Op::Broadcast { dims: Vec::new() },
+            operands: vec![pad_val],
+            results: vec![pad_bcast],
+            captures: Vec::new(),
+        });
+        if let Some(mask) = all_valid {
+            out.push(Node { op: Op::Select, operands: vec![mask, cur, pad_bcast], results: vec![res], captures: Vec::new() });
+        } else {
+            out.push(Node { op: Op::Same, operands: vec![cur], results: vec![res], captures: Vec::new() });
+        }
+        self.handled_dynamic = true;
+        Ok(out)
+    }
+
+    /// Lowers runtime-dynamic `stablehlo.dynamic_gather(operand, start_indices, slice_sizes)` via
+    /// point-coordinate `Op::Gather` so dynamic slice windows never over-clamp against padded bounds.
+    fn lower_dynamic_gather(&mut self, op: OpId, node: &Node) -> Result<Vec<Node>, Error> {
+        let [from, starts, sizes_v] = node.operands[..] else {
+            return invalid("stablehlo.dynamic_gather requires 3 operands");
+        };
+        let [res] = node.results[..] else {
+            return invalid("stablehlo.dynamic_gather requires 1 result");
+        };
+        let from_sh = self.values[from].clone();
+        let starts_sh = self.values[starts].clone();
+        let out_sh = self.values[res].clone();
+        let (rank, places) = (from_sh.dims.len(), starts_sh.dims.len());
+        let offsets = self.dims(op, "offset_dims", out_sh.dims.len())?;
+        let dropped = self.dims(op, "collapsed_slice_dims", rank)?;
+        let batch = self.dims(op, "operand_batching_dims", rank)?;
+        let paired = self.dims(op, "start_indices_batching_dims", places)?;
+        let map = self.dims(op, "start_index_map", rank)?;
+        let along = if self.attr(op, "index_vector_dim").is_some() { self.integer(op, "index_vector_dim")? } else { 0 };
+        let Some(along) = usize::try_from(along).ok().filter(|&a| a <= places) else {
+            return invalid("stablehlo.dynamic_gather has invalid index_vector_dim");
+        };
+        let mut outer = (0..out_sh.dims.len()).filter(|dim| !offsets.contains(dim));
+        let own: Vec<Option<usize>> = (0..places).map(|dim| if dim == along { None } else { outer.next() }).collect();
+        let mut inner = offsets.iter().copied();
+        let alike = |dim: Option<usize>, size: u64| dim.is_some_and(|dim| out_sh.dims[dim] == size);
+        let numbers = starts_sh.dims.get(along).copied().unwrap_or(1);
+        let mut fits = from_sh.element == out_sh.element
+            && matches!(starts_sh.element.class(), Class::Signed | Class::Unsigned)
+            && offsets.is_sorted()
+            && map.len() as u64 == numbers
+            && batch.len() == paired.len()
+            && own.iter().zip(&starts_sh.dims).enumerate().all(|(d, (o, sz))| d == along || alike(*o, *sz));
+        let mut parts = Vec::with_capacity(rank);
+        let mut is_batch = vec![false; rank];
+        for (dim, &whole) in from_sh.dims.iter().enumerate() {
+            let start = map.iter().position(|&other| other == dim);
+            let pair = batch.iter().position(|&other| other == dim).and_then(|nth| paired.get(nth));
+            let drops = dropped.contains(&dim);
+            let at = match pair {
+                Some(place) => {
+                    is_batch[dim] = true;
+                    own[*place]
+                }
+                None if drops => None,
+                None => inner.next(),
+            };
+            let size = if pair.is_some() || drops { 1 } else { at.map_or(0, |d| out_sh.dims[d]) };
+            fits &= size <= whole && if pair.is_some() {
+                start.is_none() && !drops && alike(at, whole)
+            } else {
+                drops || at.is_some()
+            };
+            parts.push(Along { start, at, size });
+        }
+        fits &= outer.next().is_none() && inner.next().is_none();
+        if !fits {
+            return invalid("stablehlo.dynamic_gather operand/result shapes do not match dimension numbers");
+        }
+        let mut out = Vec::new();
+        let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+        let mut slice_szs = Vec::with_capacity(rank);
+        for d in 0..rank {
+            let sz_s64 = self.extract_vec_elem_s64(sizes_v, d, &mut out);
+            if !is_batch[d]
+                && let Some(out_d) = parts[d].at
+                && out_flags.get(out_d).copied().unwrap_or(false)
+            {
+                let sz_s32 = self.ensure_s32(sz_s64, &mut out);
+                self.dim_sizes.insert((res, out_d), sz_s32);
+            }
+            slice_szs.push(sz_s64);
+        }
+        for (sd, &out_d_opt) in own.iter().enumerate() {
+            if let Some(out_d) = out_d_opt
+                && let Some(&sz) = self.dim_sizes.get(&(starts, sd))
+            {
+                self.dim_sizes.insert((res, out_d), sz);
+            }
+        }
+        if out_sh.count() == 0 {
+            out.push(Node {
+                op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
+                operands: Vec::new(),
+                results: vec![res],
+                captures: Vec::new(),
+            });
+            self.handled_dynamic = true;
+            return Ok(out);
+        }
+        if from_sh.count() == 0 {
+            return invalid("stablehlo.dynamic_gather cannot gather non-empty result from empty operand");
+        }
+        let point_axes: Vec<usize> = (0..rank).filter(|&d| parts[d].start.is_some()).collect();
+        if point_axes.is_empty() {
+            out.push(Node {
+                op: Op::Gather(Gather { from: parts, starts: own }),
+                operands: vec![from, starts],
+                results: vec![res],
+                captures: Vec::new(),
+            });
+            self.handled_dynamic = true;
+            return Ok(out);
+        }
+        let starts_s64 = if starts_sh.element == Element::S64 {
+            starts
+        } else {
+            let src_starts = if starts_sh.element == Element::U64 {
+                let lo = self.fresh_value(Shape::scalar(Element::U64));
+                out.push(Node {
+                    op: Op::Constant(Literal { bytes: 0u64.to_le_bytes().to_vec(), splat: true }),
+                    operands: Vec::new(),
+                    results: vec![lo],
+                    captures: Vec::new(),
+                });
+                let hi = self.fresh_value(Shape::scalar(Element::U64));
+                out.push(Node {
+                    op: Op::Constant(Literal { bytes: (i64::MAX as u64).to_le_bytes().to_vec(), splat: true }),
+                    operands: Vec::new(),
+                    results: vec![hi],
+                    captures: Vec::new(),
+                });
+                let clamped = self.fresh_value(starts_sh.clone());
+                out.push(Node {
+                    op: Op::Clamp,
+                    operands: vec![lo, starts, hi],
+                    results: vec![clamped],
+                    captures: Vec::new(),
+                });
+                clamped
+            } else {
+                starts
+            };
+            let w = self.fresh_value(Shape { element: Element::S64, dims: starts_sh.dims.clone() });
+            out.push(Node { op: Op::Convert, operands: vec![src_starts], results: vec![w], captures: Vec::new() });
+            w
+        };
+        let zero_s = self.emit_s64_const(0, &mut out);
+        let one_s = self.emit_s64_const(1, &mut out);
+        let out_s64_sh = Shape { element: Element::S64, dims: out_sh.dims.clone() };
+        let non_offset_out_dims: Vec<usize> = own.iter().flatten().copied().collect();
+        let mut coord_slices = Vec::with_capacity(point_axes.len());
+        let mut new_parts = parts.clone();
+        for (p_slot, &d) in point_axes.iter().enumerate() {
+            let slot = parts[d].start.expect("point axis has start");
+            let squeezed = if along < places {
+                let mut sl_start = vec![0u64; places];
+                sl_start[along] = slot as u64;
+                let mut sl_dims = starts_sh.dims.clone();
+                sl_dims[along] = 1;
+                let sl = self.fresh_value(Shape { element: Element::S64, dims: sl_dims });
+                out.push(Node {
+                    op: Op::Slice { start: sl_start, stride: vec![1; places] },
+                    operands: vec![starts_s64],
+                    results: vec![sl],
+                    captures: Vec::new(),
+                });
+                let sq_dims: Vec<u64> = starts_sh
+                    .dims
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| i != along)
+                    .map(|(_, &e)| e)
+                    .collect();
+                let sq = self.fresh_value(Shape { element: Element::S64, dims: sq_dims });
+                out.push(Node { op: Op::Reshape, operands: vec![sl], results: vec![sq], captures: Vec::new() });
+                sq
+            } else {
+                starts_s64
+            };
+            let start_b = if self.values[squeezed].dims == out_sh.dims
+                && non_offset_out_dims.iter().copied().eq(0..out_sh.dims.len())
+            {
+                squeezed
+            } else {
+                let b = self.fresh_value(out_s64_sh.clone());
+                out.push(Node {
+                    op: Op::Broadcast { dims: non_offset_out_dims.clone() },
+                    operands: vec![squeezed],
+                    results: vec![b],
+                    captures: Vec::new(),
+                });
+                b
+            };
+            let in_sz = match self.dim_sizes.get(&(from, d)).copied() {
+                Some(sz) => self.ensure_s64(sz, &mut out),
+                None => self.emit_s64_const(from_sh.dims[d] as i64, &mut out),
+            };
+            let hi_raw = self.emit_s64_binary(Binary::Subtract, in_sz, slice_szs[d], &mut out);
+            let hi = self.emit_s64_binary(Binary::Maximum, hi_raw, zero_s, &mut out);
+            let clamped_start = self.fresh_value(out_s64_sh.clone());
+            out.push(Node {
+                op: Op::Clamp,
+                operands: vec![zero_s, start_b, hi],
+                results: vec![clamped_start],
+                captures: Vec::new(),
+            });
+            let coord = if let Some(at_d) = parts[d].at {
+                let iota = self.fresh_value(out_s64_sh.clone());
+                out.push(Node { op: Op::Iota { dim: at_d }, operands: Vec::new(), results: vec![iota], captures: Vec::new() });
+                let sum = self.fresh_value(out_s64_sh.clone());
+                out.push(Node {
+                    op: Op::Binary(Binary::Add),
+                    operands: vec![clamped_start, iota],
+                    results: vec![sum],
+                    captures: Vec::new(),
+                });
+                let in_hi_raw = self.emit_s64_binary(Binary::Subtract, in_sz, one_s, &mut out);
+                let in_hi = self.emit_s64_binary(Binary::Maximum, in_hi_raw, zero_s, &mut out);
+                let final_c = self.fresh_value(out_s64_sh.clone());
+                out.push(Node { op: Op::Clamp, operands: vec![zero_s, sum, in_hi], results: vec![final_c], captures: Vec::new() });
+                final_c
+            } else {
+                clamped_start
+            };
+            let mut ext_dims = out_sh.dims.clone();
+            ext_dims.push(1);
+            let reshaped = self.fresh_value(Shape { element: Element::S64, dims: ext_dims });
+            out.push(Node { op: Op::Reshape, operands: vec![coord], results: vec![reshaped], captures: Vec::new() });
+            coord_slices.push(reshaped);
+            new_parts[d] = Along { start: Some(p_slot), at: None, size: 1 };
+        }
+        let coords = if coord_slices.len() == 1 {
+            coord_slices[0]
+        } else {
+            let mut cat_dims = out_sh.dims.clone();
+            cat_dims.push(coord_slices.len() as u64);
+            let c = self.fresh_value(Shape { element: Element::S64, dims: cat_dims });
+            out.push(Node {
+                op: Op::Concatenate { dim: out_sh.dims.len() },
+                operands: coord_slices,
+                results: vec![c],
+                captures: Vec::new(),
+            });
+            c
+        };
+        let mut new_starts: Vec<Option<usize>> = (0..out_sh.dims.len()).map(Some).collect();
+        new_starts.push(None);
+        out.push(Node {
+            op: Op::Gather(Gather { from: new_parts, starts: new_starts }),
+            operands: vec![from, coords],
+            results: vec![res],
+            captures: Vec::new(),
+        });
+        self.handled_dynamic = true;
+        Ok(out)
+    }
+
+    /// Lowers a `stablehlo.scatter` with an arbitrary multi-op elementwise scalar combiner body
+    /// into a deterministic counted `Op::While` loop over update elements, applying the lifted
+    /// scalar combiner onto each addressed window and gating out-of-bounds or padded updates.
+    fn lower_multi_op_scatter(
+        &mut self,
+        op: OpId,
+        node: &Node,
+        scatter: Scatter,
+    ) -> Result<Vec<Node>, Error> {
+        let [into, starts, updates] = node.operands[..] else {
+            return invalid("stablehlo.scatter requires 3 operands");
+        };
+        let [res] = node.results[..] else {
+            return invalid("stablehlo.scatter requires 1 result");
+        };
+        let comb_body = self.scalar_region(op, 0)?;
+        self.fill_body_now(comb_body)?;
+        self.fill_transitive_calls(comb_body)?;
+        for (d, s) in self.value_dyn_dims(into) {
+            self.dim_sizes.insert((res, d), s);
+        }
+        let into_sh = self.values[into].clone();
+        let starts_sh = self.values[starts].clone();
+        let upd_sh = self.values[updates].clone();
+        if into_sh.count() == 0 || upd_sh.count() == 0 {
+            self.handled_dynamic = true;
+            return Ok(vec![Node { op: Op::Same, operands: vec![into], results: vec![res], captures: Vec::new() }]);
+        }
+        let into_rank = into_sh.dims.len();
+        let upd_rank = upd_sh.dims.len();
+        let placed: Vec<usize> = scatter.starts.iter().flatten().copied().collect();
+        let mut dyn_win_upd_dims: Vec<usize> = Vec::new();
+        for ud in 0..upd_rank {
+            if !placed.contains(&ud) && self.dim_sizes.contains_key(&(updates, ud)) {
+                dyn_win_upd_dims.push(ud);
+            }
+        }
+        let mut iter_upd_dims: Vec<usize> = Vec::with_capacity(placed.len() + dyn_win_upd_dims.len());
+        iter_upd_dims.extend_from_slice(&placed);
+        iter_upd_dims.extend_from_slice(&dyn_win_upd_dims);
+        let placed_sizes: Vec<u64> = placed.iter().map(|&ud| upd_sh.dims[ud]).collect();
+        let iter_sizes: Vec<u64> = iter_upd_dims.iter().map(|&ud| upd_sh.dims[ud]).collect();
+        let batch_count: u64 = placed_sizes.iter().product::<u64>().max(1);
+        let total_iters: u64 = iter_sizes.iter().product::<u64>().max(1);
+        let mut win_dims = vec![1u64; into_rank];
+        let mut win_order: Vec<usize> = Vec::new();
+        for (d, along) in scatter.to.iter().enumerate() {
+            if let Some(ud) = along.at
+                && !placed.contains(&ud)
+                && !dyn_win_upd_dims.contains(&ud)
+            {
+                win_dims[d] = upd_sh.dims[ud];
+                win_order.push(ud);
+            }
+        }
+        let mut out = Vec::new();
+        let upd_perm: Vec<usize> = iter_upd_dims.iter().chain(&win_order).copied().collect();
+        let upd_reordered = if upd_perm.is_sorted() {
+            updates
+        } else {
+            let perm_dims: Vec<u64> = upd_perm.iter().map(|&d| upd_sh.dims[d]).collect();
+            let t = self.fresh_value(Shape { element: upd_sh.element, dims: perm_dims });
+            out.push(Node {
+                op: Op::transpose(upd_perm, &upd_sh.dims),
+                operands: vec![updates],
+                results: vec![t],
+                captures: Vec::new(),
+            });
+            t
+        };
+        let mut flat_upd_dims = vec![total_iters];
+        flat_upd_dims.extend(win_order.iter().map(|&ud| upd_sh.dims[ud]));
+        let upd_flat = self.fresh_value(Shape { element: upd_sh.element, dims: flat_upd_dims.clone() });
+        out.push(Node { op: Op::Reshape, operands: vec![upd_reordered], results: vec![upd_flat], captures: Vec::new() });
+
+        let idx_dim = scatter.starts.iter().position(Option::is_none);
+        let num_slots = idx_dim.map_or(1, |vdim| starts_sh.dims[vdim]);
+        let starts_flat = if num_slots > 0 {
+            let st_order: Vec<usize> = (0..starts_sh.dims.len())
+                .filter(|&d| Some(d) != idx_dim)
+                .chain(idx_dim)
+                .collect();
+            let st_reordered = if st_order.is_sorted() {
+                starts
+            } else {
+                let st_pdims: Vec<u64> = st_order.iter().map(|&d| starts_sh.dims[d]).collect();
+                let t = self.fresh_value(Shape { element: starts_sh.element, dims: st_pdims });
+                out.push(Node {
+                    op: Op::transpose(st_order, &starts_sh.dims),
+                    operands: vec![starts],
+                    results: vec![t],
+                    captures: Vec::new(),
+                });
+                t
+            };
+            let st_2d = self.fresh_value(Shape { element: starts_sh.element, dims: vec![batch_count, num_slots] });
+            out.push(Node { op: Op::Reshape, operands: vec![st_reordered], results: vec![st_2d], captures: Vec::new() });
+            if starts_sh.element == Element::S64 {
+                st_2d
+            } else {
+                let c = self.fresh_value(Shape { element: Element::S64, dims: vec![batch_count, num_slots] });
+                out.push(Node { op: Op::Convert, operands: vec![st_2d], results: vec![c], captures: Vec::new() });
+                c
+            }
+        } else {
+            starts
+        };
+
+        let zero_s64 = self.emit_s64_const(0, &mut out);
+        let mut into_sz_s64 = Vec::with_capacity(into_rank);
+        for d in 0..into_rank {
+            let sz = match self.dim_sizes.get(&(into, d)).copied() {
+                Some(v) => self.ensure_s64(v, &mut out),
+                None => self.emit_s64_const(into_sh.dims[d] as i64, &mut out),
+            };
+            into_sz_s64.push(sz);
+        }
+        let mut iter_dyn_sz: Vec<Option<Value>> = Vec::with_capacity(iter_upd_dims.len());
+        for &ud in &iter_upd_dims {
+            let sz = self.dim_sizes.get(&(updates, ud)).copied().map(|v| self.ensure_s64(v, &mut out));
+            iter_dyn_sz.push(sz);
+        }
+
+        // Condition body: `(i, acc) -> i < total_iters`.
+        let c_i = self.fresh_value(Shape::scalar(Element::S64));
+        let c_acc = self.fresh_value(into_sh.clone());
+        let c_lim = self.fresh_value(Shape::scalar(Element::S64));
+        let c_pred = self.fresh_value(Shape::scalar(Element::Pred));
+        let cond_nodes = vec![
+            Node {
+                op: Op::Constant(Literal { bytes: (total_iters as i64).to_le_bytes().to_vec(), splat: true }),
+                operands: Vec::new(),
+                results: vec![c_lim],
+                captures: Vec::new(),
+            },
+            Node { op: Op::Compare(Compare::Lt), operands: vec![c_i, c_lim], results: vec![c_pred], captures: Vec::new() },
+        ];
+        let cond_body = self.bodies.len();
+        self.bodies.push(Body { args: vec![c_i, c_acc], nodes: cond_nodes, results: vec![c_pred] });
+
+        // Loop body: `(i, acc) -> (i + 1, next_acc)`.
+        let b_i = self.fresh_value(Shape::scalar(Element::S64));
+        let b_acc = self.fresh_value(into_sh.clone());
+        let mut b_nodes = Vec::new();
+        let b_zero = self.emit_s64_const(0, &mut b_nodes);
+        let b_one = self.emit_s64_const(1, &mut b_nodes);
+        let b_true = self.fresh_value(Shape::scalar(Element::Pred));
+        b_nodes.push(Node {
+            op: Op::Constant(Literal { bytes: vec![1], splat: true }),
+            operands: Vec::new(),
+            results: vec![b_true],
+            captures: Vec::new(),
+        });
+
+        // Unravel `b_i` across `iter_sizes` into per-iter coordinates.
+        let mut iter_coords = vec![b_zero; iter_sizes.len()];
+        let mut rem_i = b_i;
+        for k in (0..iter_sizes.len()).rev() {
+            let extent = iter_sizes[k] as i64;
+            if extent <= 1 {
+                iter_coords[k] = b_zero;
+            } else {
+                let ext_c = self.emit_s64_const(extent, &mut b_nodes);
+                let coord = self.emit_s64_binary(Binary::Remainder, rem_i, ext_c, &mut b_nodes);
+                rem_i = self.emit_s64_binary(Binary::Divide, rem_i, ext_c, &mut b_nodes);
+                iter_coords[k] = coord;
+            }
+        }
+        // Validate dynamic batch/window coordinates against their logical extents.
+        let mut all_valid = b_true;
+        for (k, &dyn_sz_opt) in iter_dyn_sz.iter().enumerate() {
+            if let Some(dyn_sz) = dyn_sz_opt {
+                let lt = self.fresh_value(Shape::scalar(Element::Pred));
+                b_nodes.push(Node {
+                    op: Op::Compare(Compare::Lt),
+                    operands: vec![iter_coords[k], dyn_sz],
+                    results: vec![lt],
+                    captures: Vec::new(),
+                });
+                let both = self.fresh_value(Shape::scalar(Element::Pred));
+                b_nodes.push(Node {
+                    op: Op::Binary(Binary::And),
+                    operands: vec![all_valid, lt],
+                    results: vec![both],
+                    captures: Vec::new(),
+                });
+                all_valid = both;
+            }
+        }
+        // Compute flat `batch_idx` from `iter_coords[..placed.len()]`.
+        let mut batch_idx = b_zero;
+        for k in 0..placed.len() {
+            let ext_c = self.emit_s64_const(placed_sizes[k] as i64, &mut b_nodes);
+            let shifted = self.emit_s64_binary(Binary::Multiply, batch_idx, ext_c, &mut b_nodes);
+            batch_idx = self.emit_s64_binary(Binary::Add, shifted, iter_coords[k], &mut b_nodes);
+        }
+
+        // Compute per-operand-axis `pos_d` and check full StableHLO window bounds.
+        let mut pos_vals = Vec::with_capacity(into_rank);
+        for d in 0..into_rank {
+            let along = scatter.to[d];
+            let base = if let Some(slot) = along.start {
+                let slot_c = self.emit_s64_const(slot as i64, &mut b_nodes);
+                let sl = self.fresh_value(Shape { element: Element::S64, dims: vec![1, 1] });
+                b_nodes.push(Node {
+                    op: Op::DynamicSlice,
+                    operands: vec![starts_flat, batch_idx, slot_c],
+                    results: vec![sl],
+                    captures: Vec::new(),
+                });
+                let sc = self.fresh_value(Shape::scalar(Element::S64));
+                b_nodes.push(Node { op: Op::Reshape, operands: vec![sl], results: vec![sc], captures: Vec::new() });
+                sc
+            } else if let Some(ud) = along.at
+                && let Some(pk) = placed.iter().position(|&p| p == ud)
+            {
+                iter_coords[pk]
+            } else {
+                b_zero
+            };
+            // Check StableHLO whole-window bounds `0 <= base <= into_sz[d] - actual_win_sz`.
+            let (win_sz_check, pos_d) = if let Some(ud) = along.at
+                && let Some(dk) = dyn_win_upd_dims.iter().position(|&w| w == ud)
+            {
+                let ik = placed.len() + dk;
+                let dyn_w = iter_dyn_sz[ik].expect("dynamic window dim has size");
+                let pos = self.emit_s64_binary(Binary::Add, base, iter_coords[ik], &mut b_nodes);
+                (dyn_w, pos)
+            } else {
+                let static_w = self.emit_s64_const(win_dims[d] as i64, &mut b_nodes);
+                (static_w, base)
+            };
+            let ge0 = self.fresh_value(Shape::scalar(Element::Pred));
+            b_nodes.push(Node { op: Op::Compare(Compare::Ge), operands: vec![base, b_zero], results: vec![ge0], captures: Vec::new() });
+            let max_base = self.emit_s64_binary(Binary::Subtract, into_sz_s64[d], win_sz_check, &mut b_nodes);
+            let le_hi = self.fresh_value(Shape::scalar(Element::Pred));
+            b_nodes.push(Node { op: Op::Compare(Compare::Le), operands: vec![base, max_base], results: vec![le_hi], captures: Vec::new() });
+            let in_d = self.fresh_value(Shape::scalar(Element::Pred));
+            b_nodes.push(Node { op: Op::Binary(Binary::And), operands: vec![ge0, le_hi], results: vec![in_d], captures: Vec::new() });
+            let next_v = self.fresh_value(Shape::scalar(Element::Pred));
+            b_nodes.push(Node { op: Op::Binary(Binary::And), operands: vec![all_valid, in_d], results: vec![next_v], captures: Vec::new() });
+            all_valid = next_v;
+            pos_vals.push(pos_d);
+        }
+        let win_sh = Shape { element: into_sh.element, dims: win_dims.clone() };
+        let old_slice = if into_rank == 0 {
+            b_acc
+        } else {
+            let mut ds_ops = Vec::with_capacity(1 + into_rank);
+            ds_ops.push(b_acc);
+            ds_ops.extend_from_slice(&pos_vals);
+            let s = self.fresh_value(win_sh.clone());
+            b_nodes.push(Node { op: Op::DynamicSlice, operands: ds_ops, results: vec![s], captures: Vec::new() });
+            s
+        };
+
+        let mut upd_ds_ops = vec![upd_flat, b_i];
+        upd_ds_ops.resize(1 + flat_upd_dims.len(), b_zero);
+        let mut upd_sl_dims = flat_upd_dims;
+        upd_sl_dims[0] = 1;
+        let upd_sl = self.fresh_value(Shape { element: upd_sh.element, dims: upd_sl_dims });
+        b_nodes.push(Node { op: Op::DynamicSlice, operands: upd_ds_ops, results: vec![upd_sl], captures: Vec::new() });
+        let upd_slice = self.fresh_value(win_sh.clone());
+        b_nodes.push(Node { op: Op::Reshape, operands: vec![upd_sl], results: vec![upd_slice], captures: Vec::new() });
+
+        let mut scalar_bcasts = HashMap::new();
+        let mut visiting = vec![comb_body];
+        let comb_clone = self.bodies[comb_body].clone();
+        let lifted = lift_scalar_body_values(
+            &mut self.values,
+            &self.bodies,
+            &self.functions,
+            &comb_clone,
+            &[old_slice, upd_slice],
+            &win_dims,
+            &mut scalar_bcasts,
+            &mut visiting,
+            &mut b_nodes,
+            &mut |_, _| {},
+        )?;
+        let Some(mut comb_outs) = lifted else {
+            return Err(Error::unimplemented("stablehlo.scatter with non-elementwise combiner"));
+        };
+        if comb_outs.len() != 1 {
+            return invalid("stablehlo.scatter combiner must return one value");
+        }
+        let combined = comb_outs.remove(0);
+        let written = self.fresh_value(win_sh);
+        b_nodes.push(Node {
+            op: Op::Select,
+            operands: vec![all_valid, combined, old_slice],
+            results: vec![written],
+            captures: Vec::new(),
+        });
+        let next_acc = if into_rank == 0 {
+            written
+        } else {
+            let mut dus_ops = Vec::with_capacity(2 + into_rank);
+            dus_ops.push(b_acc);
+            dus_ops.push(written);
+            dus_ops.extend_from_slice(&pos_vals);
+            let next = self.fresh_value(into_sh);
+            b_nodes.push(Node { op: Op::DynamicUpdateSlice, operands: dus_ops, results: vec![next], captures: Vec::new() });
+            next
+        };
+        let next_i = self.emit_s64_binary(Binary::Add, b_i, b_one, &mut b_nodes);
+        let loop_body = self.bodies.len();
+        self.bodies.push(Body { args: vec![b_i, b_acc], nodes: b_nodes, results: vec![next_i, next_acc] });
+
+        let end_i = self.fresh_value(Shape::scalar(Element::S64));
+        out.push(Node {
+            op: Op::While { condition: cond_body, body: loop_body },
+            operands: vec![zero_s64, into],
+            results: vec![end_i, res],
+            captures: Vec::new(),
+        });
+        self.handled_dynamic = true;
+        Ok(out)
+    }
+
+    /// Collapses any repeated subscript label within a single einsum operand via diagonal `Op::Gather`
+    /// (e.g. `"ii->"` trace or `"iij->ij"`), returning `(deduped_value, unique_labels)`.
+    fn einsum_dedup_operand(
+        &mut self,
+        mut val: Value,
+        mut labels: Vec<u8>,
+        out: &mut Vec<Node>,
+    ) -> Result<(Value, Vec<u8>), Error> {
+        loop {
+            let Some((first, dup)) = (0..labels.len()).find_map(|i| {
+                (i + 1..labels.len()).find(|&j| labels[j] == labels[i]).map(|j| (i, j))
+            }) else {
+                return Ok((val, labels));
+            };
+            let sh = self.values[val].clone();
+            let extent = sh.dims[first];
+            if sh.dims[dup] != extent {
+                return invalid("einsum repeated subscript dimensions disagree");
+            }
+            // Gather diagonal `(first, dup)` into axis `first`, removing axis `dup`.
+            let mut new_dims = sh.dims.clone();
+            new_dims.remove(dup);
+            let mut new_labels = labels.clone();
+            new_labels.remove(dup);
+            if extent == 0 || sh.count() == 0 {
+                let empty = self.fresh_value(Shape { element: sh.element, dims: new_dims });
+                out.push(Node {
+                    op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
+                    operands: Vec::new(),
+                    results: vec![empty],
+                    captures: Vec::new(),
+                });
+                val = empty;
+                labels = new_labels;
+                continue;
+            }
+            let iota = self.fresh_value(Shape { element: Element::S64, dims: vec![extent] });
+            out.push(Node { op: Op::Iota { dim: 0 }, operands: Vec::new(), results: vec![iota], captures: Vec::new() });
+            let col = self.fresh_value(Shape { element: Element::S64, dims: vec![extent, 1] });
+            out.push(Node { op: Op::Reshape, operands: vec![iota], results: vec![col], captures: Vec::new() });
+            let coords = self.fresh_value(Shape { element: Element::S64, dims: vec![extent, 2] });
+            out.push(Node {
+                op: Op::Concatenate { dim: 1 },
+                operands: vec![col, col],
+                results: vec![coords],
+                captures: Vec::new(),
+            });
+            let mut from = Vec::with_capacity(sh.dims.len());
+            for (d, &sz) in sh.dims.iter().enumerate() {
+                if d == first {
+                    from.push(Along { start: Some(0), at: None, size: 1 });
+                } else if d == dup {
+                    from.push(Along { start: Some(1), at: None, size: 1 });
+                } else {
+                    let out_d = if d < dup { d } else { d - 1 };
+                    from.push(Along { start: None, at: Some(out_d), size: sz });
+                }
+            }
+            let diag = self.fresh_value(Shape { element: sh.element, dims: new_dims });
+            out.push(Node {
+                op: Op::Gather(Gather { from, starts: vec![Some(first), None] }),
+                operands: vec![val, coords],
+                results: vec![diag],
+                captures: Vec::new(),
+            });
+            val = diag;
+            labels = new_labels;
+        }
+    }
+
+    /// Reduces `val` by `Binary::Add` over `reduce_dims`, returning `(reduced_val, remaining_labels)`.
+    fn einsum_reduce_sum(
+        &mut self,
+        val: Value,
+        labels: Vec<u8>,
+        reduce_dims: Vec<usize>,
+        out: &mut Vec<Node>,
+    ) -> (Value, Vec<u8>) {
+        if reduce_dims.is_empty() {
+            return (val, labels);
+        }
+        let sh = self.values[val].clone();
+        let kept_dims: Vec<u64> = sh
+            .dims
+            .iter()
+            .enumerate()
+            .filter(|(d, _)| !reduce_dims.contains(d))
+            .map(|(_, &sz)| sz)
+            .collect();
+        let kept_labels: Vec<u8> = labels
+            .into_iter()
+            .enumerate()
+            .filter(|(d, _)| !reduce_dims.contains(d))
+            .map(|(_, c)| c)
+            .collect();
+        let a = self.fresh_value(Shape::scalar(sh.element));
+        let b = self.fresh_value(Shape::scalar(sh.element));
+        let sum = self.fresh_value(Shape::scalar(sh.element));
+        let body = self.bodies.len();
+        self.bodies.push(Body {
+            args: vec![a, b],
+            nodes: vec![Node { op: Op::Binary(Binary::Add), operands: vec![a, b], results: vec![sum], captures: Vec::new() }],
+            results: vec![sum],
+        });
+        let init = self.fresh_value(Shape::scalar(sh.element));
+        out.push(Node {
+            op: Op::Constant(Literal { bytes: vec![0; sh.element.bytes()], splat: true }),
+            operands: Vec::new(),
+            results: vec![init],
+            captures: Vec::new(),
+        });
+        let res = self.fresh_value(Shape { element: sh.element, dims: kept_dims });
+        out.push(Node {
+            op: Op::Reduce { dims: reduce_dims, body },
+            operands: vec![val, init],
+            results: vec![res],
+            captures: Vec::new(),
+        });
+        (res, kept_labels)
+    }
+
+    /// Lowers `stablehlo.einsum` and `stablehlo.unary_einsum` into diagonal `Op::Gather` +
+    /// `Op::Reduce(Add)` + `Op::Dot` + `Op::Transpose`.
+    fn lower_einsum(&mut self, op: OpId, node: &Node) -> Result<Vec<Node>, Error> {
+        let config = self.text(op, "einsum_config")?;
+        let Some((lhs_all, out_str)) = config.split_once("->") else {
+            return invalid("einsum_config must contain '->'");
+        };
+        let is_labels = |s: &str| s.bytes().all(|b| b.is_ascii_alphabetic());
+        if !is_labels(out_str) {
+            return invalid(format!("invalid einsum output subscripts `{out_str}`"));
+        }
+        let out_labels: Vec<u8> = out_str.bytes().collect();
+        if (0..out_labels.len()).any(|i| out_labels[i + 1..].contains(&out_labels[i])) {
+            return invalid("einsum output subscripts must be unique");
+        }
+        let [res] = node.results[..] else {
+            return invalid("einsum requires 1 result");
+        };
+        let out_sh = self.values[res].clone();
+        if !out_sh.element.is_number() || out_labels.len() != out_sh.dims.len() {
+            return invalid("einsum result shape does not match subscripts");
+        }
+        let mut out = Vec::new();
+        let (cur_val, cur_labels) = match &node.operands[..] {
+            &[a] => {
+                let in_str = lhs_all.strip_prefix(',').unwrap_or(lhs_all);
+                if !is_labels(in_str) || in_str.len() != self.values[a].dims.len() {
+                    return invalid(format!("invalid unary_einsum subscripts `{config}`"));
+                }
+                if self.values[a].element != out_sh.element {
+                    return invalid("unary_einsum operand and result types differ");
+                }
+                let (a_val, a_labels) = self.einsum_dedup_operand(a, in_str.bytes().collect(), &mut out)?;
+                let red: Vec<usize> = a_labels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !out_labels.contains(c))
+                    .map(|(d, _)| d)
+                    .collect();
+                self.einsum_reduce_sum(a_val, a_labels, red, &mut out)
+            }
+            &[a, b] => {
+                let Some((a_str, b_str)) = lhs_all.split_once(',') else {
+                    return invalid(format!("invalid binary einsum subscripts `{config}`"));
+                };
+                if !is_labels(a_str)
+                    || !is_labels(b_str)
+                    || a_str.len() != self.values[a].dims.len()
+                    || b_str.len() != self.values[b].dims.len()
+                {
+                    return invalid(format!("invalid binary einsum subscripts `{config}`"));
+                }
+                if !self.values[a].element.is_number() || !self.values[b].element.is_number() {
+                    return invalid("einsum requires numeric operands");
+                }
+                let (a_val, a_labels) = self.einsum_dedup_operand(a, a_str.bytes().collect(), &mut out)?;
+                let (b_val, b_labels) = self.einsum_dedup_operand(b, b_str.bytes().collect(), &mut out)?;
+                let red_a: Vec<usize> = a_labels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !b_labels.contains(c) && !out_labels.contains(c))
+                    .map(|(d, _)| d)
+                    .collect();
+                let red_b: Vec<usize> = b_labels
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !a_labels.contains(c) && !out_labels.contains(c))
+                    .map(|(d, _)| d)
+                    .collect();
+                let (a_val, a_labels) = self.einsum_reduce_sum(a_val, a_labels, red_a, &mut out);
+                let (b_val, b_labels) = self.einsum_reduce_sum(b_val, b_labels, red_b, &mut out);
+                let a_dims = self.values[a_val].dims.clone();
+                let b_dims = self.values[b_val].dims.clone();
+                let mut batch = Vec::new();
+                let mut contract = Vec::new();
+                let mut dot_labels = Vec::new();
+                let mut dot_dims = Vec::new();
+                for (i, &c) in a_labels.iter().enumerate() {
+                    if let Some(j) = b_labels.iter().position(|&bc| bc == c) {
+                        if a_dims[i] != b_dims[j] {
+                            return invalid("einsum shared subscript dimensions disagree");
+                        }
+                        if out_labels.contains(&c) {
+                            batch.push((i, j));
+                            dot_labels.push(c);
+                            dot_dims.push(a_dims[i]);
+                        } else {
+                            contract.push((i, j));
+                        }
+                    }
+                }
+                for (i, &c) in a_labels.iter().enumerate() {
+                    if !b_labels.contains(&c) {
+                        dot_labels.push(c);
+                        dot_dims.push(a_dims[i]);
+                    }
+                }
+                for (j, &c) in b_labels.iter().enumerate() {
+                    if !a_labels.contains(&c) {
+                        dot_labels.push(c);
+                        dot_dims.push(b_dims[j]);
+                    }
+                }
+                let dot_res = self.fresh_value(Shape { element: out_sh.element, dims: dot_dims });
+                out.push(Node {
+                    op: Op::Dot(Dot { batch, contract, accumulator: None, tf32: true }),
+                    operands: vec![a_val, b_val],
+                    results: vec![dot_res],
+                    captures: Vec::new(),
+                });
+                (dot_res, dot_labels)
+            }
+            _ => return invalid("einsum requires 1 or 2 operands"),
+        };
+        if cur_labels.len() != out_labels.len() {
+            return invalid("einsum output subscripts do not match surviving dimensions");
+        }
+        let mut perm = Vec::with_capacity(out_labels.len());
+        for &c in &out_labels {
+            let Some(pos) = cur_labels.iter().position(|&x| x == c) else {
+                return invalid("einsum output subscript missing from operands");
+            };
+            perm.push(pos);
+        }
+        let cur_dims = self.values[cur_val].dims.clone();
+        let expected_dims: Vec<u64> = perm.iter().map(|&p| cur_dims[p]).collect();
+        if expected_dims != out_sh.dims {
+            return invalid("einsum output shape does not match operand dimensions");
+        }
+        if perm.is_sorted() {
+            out.push(Node { op: Op::Same, operands: vec![cur_val], results: vec![res], captures: Vec::new() });
+        } else {
+            out.push(Node {
+                op: Op::transpose(perm, &cur_dims),
+                operands: vec![cur_val],
+                results: vec![res],
+                captures: Vec::new(),
+            });
+        }
+        Ok(out)
     }
 }
 

@@ -817,19 +817,45 @@ impl Part {
         if (0..self.nodes.len()).any(|nth| reached[nth] && matches!(self.nodes[nth], Node::Beside(_))) {
             return malformed("only the joining of two threads' shares of a fold takes another's");
         }
-        // The fold is over when results are stored.
-        let inside_fold = self.turned_by(&|dim| self.zone(dim) == Zone::Fold);
-        if self.stores.iter().flat_map(ends).any(|node| inside_fold.get(node).is_none_or(|inside| *inside)) {
-            return malformed("a part stores what is only known inside its fold");
-        }
-        for Store { output, at, of, when, by, unique } in &self.stores {
+        let fold_counter_dep = self.turned_by(&|dim| self.zone(dim) == Zone::Fold);
+        let then_counter_dep = self.turned_by(&|dim| self.zone(dim) == Zone::Then);
+        let held_or_beside_dep = self.depends_on_held_or_beside();
+        let fold_stores = self.fold_store_flags_with(&fold_counter_dep);
+        for (nth, Store { output, at, of, when, by, unique }) in self.stores.iter().enumerate() {
+            let store_ends = ends(&self.stores[nth]);
+            if fold_stores[nth] {
+                let at_uses_then = at.depends(&|atom| match atom {
+                    index::Atom::Dim(d) => self.zone(*d) == Zone::Then,
+                    index::Atom::Start(n, _) => then_counter_dep.get(*n).copied().unwrap_or(true),
+                    _ => false,
+                });
+                let at_uses_held = at.depends(&|atom| match atom {
+                    index::Atom::Start(n, _) => held_or_beside_dep.get(*n).copied().unwrap_or(true),
+                    _ => false,
+                });
+                let ends_bad = store_ends.iter().any(|&node| {
+                    then_counter_dep.get(node).copied().unwrap_or(true)
+                        || held_or_beside_dep.get(node).copied().unwrap_or(true)
+                });
+                if self.fold.is_none()
+                    || by.is_some()
+                    || when.is_some()
+                    || at_uses_then
+                    || at_uses_held
+                    || ends_bad
+                    || !self.is_fold_apart(at)
+                {
+                    return malformed("a part stores what is only known inside its fold");
+                }
+            } else if store_ends.iter().any(|&node| fold_counter_dep.get(node).copied().unwrap_or(true)) {
+                return malformed("a part stores what is only known inside its fold");
+            }
             let Some(buffer) = loops.outputs.get(*output) else {
                 return malformed("a part stores to no output");
             };
             if is_start(of) || types.get(*of) != Some(&buffer.ty) {
                 return malformed(format!("a part stores {of} as another type than output {output} has"));
             }
-            // What a store names of the fold's counters is refused above, and those after it go round as its own do.
             if !inside(at, &extents, buffer.count, self.nodes.len()) {
                 return malformed(format!("a part stores {of} outside output {output}"));
             }
@@ -844,6 +870,44 @@ impl Part {
             }
         }
         Ok(())
+    }
+
+    /// Whether each node depends transitively on `Node::Held(_)` or `Node::Beside(_)`.
+    fn depends_on_held_or_beside(&self) -> Vec<bool> {
+        let mut dep = vec![false; self.nodes.len()];
+        for (nth, node) in self.nodes.iter().enumerate() {
+            dep[nth] = matches!(node, Node::Held(_) | Node::Beside(_))
+                || write::operands(node).into_iter().any(|op| dep[op]);
+        }
+        dep
+    }
+
+    fn fold_store_flags_with(&self, fold_counter_dep: &[bool]) -> Vec<bool> {
+        if self.fold.is_none() {
+            return vec![false; self.stores.len()];
+        }
+        self.stores
+            .iter()
+            .map(|store| {
+                let at_uses_fold = store.at.depends(&|atom| match atom {
+                    index::Atom::Dim(d) => self.zone(*d) == Zone::Fold,
+                    index::Atom::Start(n, _) => fold_counter_dep.get(*n).copied().unwrap_or(false),
+                    _ => false,
+                });
+                let of_uses_fold = fold_counter_dep.get(store.of).copied().unwrap_or(false);
+                let when_uses_fold = store.when.is_some_and(|w| fold_counter_dep.get(w).copied().unwrap_or(false));
+                at_uses_fold || of_uses_fold || when_uses_fold
+            })
+            .collect()
+    }
+
+    /// Whether each store of `self` executes inside stage 0 of the part's fold (`Zone::Fold`).
+    pub(super) fn fold_store_flags(&self) -> Vec<bool> {
+        if self.fold.is_none() {
+            return vec![false; self.stores.len()];
+        }
+        let fold_counter_dep = self.turned_by(&|dim| self.zone(dim) == Zone::Fold);
+        self.fold_store_flags_with(&fold_counter_dep)
     }
 
     /// Whether each node may be another when a counter that `is` moves.
@@ -874,9 +938,8 @@ impl Part {
         reached
     }
 
-    /// Whether `at` is another place in every step, and at each turn after its fold.
-    fn is_apart(&self, at: &Index) -> bool {
-        let stepping = |dim: usize| self.zone(dim) != Zone::Fold;
+    /// Whether `at` is another place in every step of counters satisfying `stepping`.
+    fn is_apart_in(&self, at: &Index, stepping: impl Fn(usize) -> bool) -> bool {
         let turned = self.turned_by(&stepping);
         let extents = self.extents();
         let mut moves = Vec::with_capacity(at.terms.len());
@@ -898,6 +961,16 @@ impl Part {
                 reach += u128::from(by) * u128::from(extent - 1);
                 u128::from(by) > before
             })
+    }
+
+    /// Whether `at` is another place in every step, and at each turn after its fold.
+    fn is_apart(&self, at: &Index) -> bool {
+        self.is_apart_in(at, |dim| self.zone(dim) != Zone::Fold)
+    }
+
+    /// Whether `at` is another place in every `(Own, Fold)` iteration inside stage 0 of a fold.
+    fn is_fold_apart(&self, at: &Index) -> bool {
+        self.is_apart_in(at, |dim| self.zone(dim) != Zone::Then)
     }
 
     /// Takes away dimensions of one step, and makes one of neighbours that every index counts through as one.
@@ -991,10 +1064,19 @@ impl Loops {
         let extents = part.extents();
         let counters: Vec<Index> = (0..part.dims.len()).map(Index::dim).collect();
         let linear = Index::ravel(&counters, &part.dims).over(&extents);
+        let fold_stores = part.fold_store_flags();
+        let linear_fold = part.fold.as_ref().map(|_| {
+            let fold_counters: Vec<Index> = (0..extents.len()).map(Index::dim).collect();
+            Index::ravel(&fold_counters, &extents).over(&extents)
+        });
         // Unconditional 1:1 linear stores (`by: None, when: None`) write distinct elements per step
         // regardless of the scatter-only `unique` flag (which `Open::put` leaves `false`).
-        part.stores.iter().all(|s| {
-            s.by.is_none() && s.when.is_none() && s.at.over(&extents) == linear
+        part.stores.iter().enumerate().all(|(nth, s)| {
+            s.by.is_none()
+                && s.when.is_none()
+                && (s.at.over(&extents) == linear
+                    || (fold_stores[nth]
+                        && linear_fold.as_ref().is_some_and(|lf| s.at.over(&extents) == *lf)))
         })
     }
 
@@ -1149,14 +1231,36 @@ impl Loops {
         let extents: Vec<Vec<u64>> = parts.iter().map(Part::extents).collect();
         parts.iter().enumerate().all(|(nth, part)| {
             let ext = &extents[nth];
+            let fold_stores = part.fold_store_flags();
             let mut places = part
                 .stores
                 .iter()
-                .filter(|store| store.output == output)
-                .map(|store| store.at.over(ext));
-            let place = places.next().filter(|place| {
-                places.all(|other| other == *place)
-                    && part.is_apart(place)
+                .enumerate()
+                .filter(|(_, store)| store.output == output)
+                .map(|(s_idx, store)| (fold_stores[s_idx], store.at.over(ext)));
+            let place = places.next().filter(|(is_fold, place)| {
+                let fold_alias_ok = !*is_fold
+                    || (part.fold.as_ref().is_none_or(|f| f.stage_count() <= 1 && f.then.is_empty())
+                        && {
+                            let post_roots: Vec<usize> = part
+                                .stores
+                                .iter()
+                                .enumerate()
+                                .filter(|&(s_idx, _)| !fold_stores[s_idx])
+                                .flat_map(|(_, s)| s.at.starts().into_iter().chain([s.of]).chain(s.when))
+                                .collect();
+                            let post_reached = part.reached(&post_roots);
+                            !part.nodes.iter().enumerate().any(|(n_idx, node)| {
+                                post_reached[n_idx] && matches!(node, Node::Load { input: from, .. } if *from == input)
+                            })
+                        });
+                fold_alias_ok
+                    && places.all(|(other_fold, other)| other_fold == *is_fold && other == *place)
+                    && if *is_fold {
+                        part.is_fold_apart(place)
+                    } else {
+                        part.is_apart(place)
+                    }
                     && parts.iter().enumerate().all(|(other_nth, other_part)| {
                         other_nth == nth
                             || other_part
@@ -1166,7 +1270,7 @@ impl Loops {
                                 .all(|store| place.disjoint(ext, &store.at.over(&extents[other_nth]), &extents[other_nth]))
                     })
             });
-            let own = |at: &Index| place.as_ref().is_some_and(|store| at.over(ext) == *store);
+            let own = |at: &Index| place.as_ref().is_some_and(|(_, store)| at.over(ext) == *store);
             part.nodes.iter().all(|node| !matches!(node, Node::Load { input: from, at } if *from == input && !own(at)))
         })
     }

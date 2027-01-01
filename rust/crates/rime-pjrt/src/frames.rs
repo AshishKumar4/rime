@@ -122,6 +122,11 @@ impl Work {
         ) || (matches!(self.doing, Doing::Zero) && !self.reads.is_empty())
     }
 
+    /// Whether this fence synchronizes with peer devices (NCCL / cross-rank collective).
+    pub(crate) fn is_collective_fence(&self) -> bool {
+        matches!(self.doing, Doing::Exchange(_) | Doing::Agreed { .. })
+    }
+
     /// Whether this fence can observe external host/token state (preventing cross-fence hoisting
     /// of even data-disjoint loops). Pure GPU collectives, loops, branches, and barriers whose
     /// full tensor spans are tracked are soft fences across which strictly data-independent loops

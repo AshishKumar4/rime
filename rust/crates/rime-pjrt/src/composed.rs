@@ -4,6 +4,7 @@
 //! What they become computes the same elements, so whatever is known of the others, how they are split over devices and
 //! computed in loops, is known of these too.
 
+pub(crate) mod chlo;
 pub(crate) mod dot;
 mod eigh;
 mod orderly;

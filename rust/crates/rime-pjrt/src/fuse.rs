@@ -2396,6 +2396,7 @@ impl Fuser<'_> {
                     continue;
                 }
                 if self.shape(r).dims == fold_part.dims
+                    && put.at.counters().into_iter().all(|d| d < rows)
                     && put.at.over(&fold_part.dims) == identity_at
                     && (put.of != (r, own_at.clone()) || fold_part.known.contains_key(&put.of))
                 {
@@ -3426,23 +3427,24 @@ impl EpochReads {
     }
 }
 
-/// Earliest fence index (`0..=total_fences`) reachable from each work's consumers.
-/// Keeping horizontal `beside()` merges within one consumer-fence epoch prevents a tiny scalar
-/// feeding an early collective/barrier from pinning multi-GiB future-layer loops into the same
-/// kernel (and conversely prevents large future-layer loops from stalling early collectives).
-fn consumer_fence_epoch(
+/// Earliest fence index (`0..=total_fences`) matching `is_fence` reachable from each work's
+/// consumers. Keeping horizontal `beside()` merges within one consumer-fence epoch prevents a
+/// tiny scalar feeding an early collective/barrier from pinning multi-GiB future-layer loops
+/// into the same kernel (and conversely prevents future-layer loops from stalling collectives).
+fn consumer_fence_epoch_for(
     work: &[Work],
     spans: &[WorkSpans],
     results: &[Value],
     views: &Views,
     program: &Program,
+    is_fence: impl Fn(&Work) -> bool,
 ) -> Vec<usize> {
     let n = work.len();
     let mut fence_before = Vec::with_capacity(n + 1);
     let mut fences = 0usize;
     for w in work {
         fence_before.push(fences);
-        if w.is_fence() {
+        if is_fence(w) {
             fences += 1;
         }
     }
@@ -3452,7 +3454,7 @@ fn consumer_fence_epoch(
     let mut zero_epochs: HashMap<Value, usize> = HashMap::new();
     let mut epoch = vec![total_fences; n];
     for idx in (0..n).rev() {
-        let ep = if work[idx].is_fence() {
+        let ep = if is_fence(&work[idx]) {
             fence_before[idx]
         } else {
             let mut earliest = usize::MAX;
@@ -3589,13 +3591,14 @@ impl BesideIndex {
 struct JoinedSlot {
     work: Work,
     epoch: usize,
+    collective_epoch: usize,
     depth: usize,
     int_write_bytes: u64,
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins an
 /// earlier open loop slot that neither it nor anything between them conflicts with, preferring
-/// shared-read slots (including across soft fences when no intervening fence consumes the slot).
+/// shared-read slots (including across soft fences when no intervening collective consumes the slot).
 fn beside(
     work: Vec<Work>,
     results: &[Value],
@@ -3607,7 +3610,9 @@ fn beside(
         .iter()
         .map(|w| WorkSpans::of(w, alias_of, views, program))
         .collect();
-    let epochs = consumer_fence_epoch(&work, &initial_spans, results, views, program);
+    let epochs = consumer_fence_epoch_for(&work, &initial_spans, results, views, program, Work::is_fence);
+    let collective_epochs =
+        consumer_fence_epoch_for(&work, &initial_spans, results, views, program, Work::is_collective_fence);
     let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
     let mut joined: Vec<JoinedSlot> = Vec::with_capacity(work.len());
     let mut joined_spans: Vec<WorkSpans> = Vec::with_capacity(work.len());
@@ -3615,22 +3620,38 @@ fn beside(
     let mut hard_seg_start = 0usize;
     let mut seg_start = 0usize;
     let mut loops_run_start = 0usize;
-    let mut curr_fence_idx = 0usize;
+    let mut curr_collective_idx = 0usize;
 
-    'next: for ((next, next_span), next_epoch) in work.into_iter().zip(initial_spans).zip(epochs) {
+    'next: for (((next, next_span), next_epoch), next_collective_epoch) in
+        work.into_iter().zip(initial_spans).zip(epochs).zip(collective_epochs)
+    {
         if next.is_fence() {
             let hard = next.is_hard_fence(program);
             let idx = joined.len();
-            curr_fence_idx += 1;
+            if next.is_collective_fence() {
+                curr_collective_idx += 1;
+            }
             if hard {
                 index.clear();
-                joined.push(JoinedSlot { work: next, epoch: next_epoch, depth: 0, int_write_bytes: 0 });
+                joined.push(JoinedSlot {
+                    work: next,
+                    epoch: next_epoch,
+                    collective_epoch: next_collective_epoch,
+                    depth: 0,
+                    int_write_bytes: 0,
+                });
                 joined_spans.push(next_span);
                 hard_seg_start = joined.len();
             } else {
                 index.spans.insert(idx, &next_span);
                 index.clear_segment();
-                joined.push(JoinedSlot { work: next, epoch: next_epoch, depth: 0, int_write_bytes: 0 });
+                joined.push(JoinedSlot {
+                    work: next,
+                    epoch: next_epoch,
+                    collective_epoch: next_collective_epoch,
+                    depth: 0,
+                    int_write_bytes: 0,
+                });
                 joined_spans.push(next_span);
             }
             seg_start = joined.len();
@@ -3641,11 +3662,6 @@ fn beside(
             .writes
             .iter()
             .filter(|&&w| !result_roots.contains(&views.viewed(w).0))
-            .map(|&w| program.values[w].bytes() as u64)
-            .fold(0u64, u64::saturating_add);
-        let next_total_write_bytes: u64 = next
-            .writes
-            .iter()
             .map(|&w| program.values[w].bytes() as u64)
             .fold(0u64, u64::saturating_add);
         let mut next_depth = 0usize;
@@ -3789,8 +3805,10 @@ fn beside(
             // Cross-fence shared-read horizontal fusion (prioritized ahead of disjoint same-segment
             // packing so heavy loops sharing inputs across unrelated soft fences eliminate duplicate
             // HBM reads instead of packing into unrelated 0-shared-byte loops): requires zero
-            // RAW/WAR/WAW hazards across `(at..next)`, no intervening fence consuming `joined[at]`
-            // (`joined[at].epoch >= curr_fence_idx`), and `next_total_write_bytes <= shared_bytes`.
+            // RAW/WAR/WAW hazards across `(at..next)`, no intervening collective consuming
+            // `joined[at]` (`joined[at].collective_epoch >= curr_collective_idx`), and workspace
+            // growth bounded by saved read bytes (`next_int_write_bytes <= shared_bytes`, so
+            // zero-workspace donated/frame-result updates merge freely across soft barriers).
             if chosen.is_none()
                 && hoist_zeros.is_empty()
                 && min_cross_at < seg_start
@@ -3804,7 +3822,7 @@ fn beside(
                     }
                     if let Some(set) = index.shared_across_fences.get(&r) {
                         for &at in set.range(min_cross_at..seg_start) {
-                            if joined[at].epoch >= curr_fence_idx {
+                            if joined[at].collective_epoch >= curr_collective_idx {
                                 *cross_scores.entry(at).or_default() += r_bytes;
                             }
                         }
@@ -3813,7 +3831,7 @@ fn beside(
                 if !cross_scores.is_empty() {
                     let mut ranked: Vec<(u64, usize)> = cross_scores
                         .into_iter()
-                        .filter(|&(_, bytes)| bytes > 0 && next_total_write_bytes <= bytes)
+                        .filter(|&(_, bytes)| bytes > 0 && next_int_write_bytes <= bytes)
                         .map(|(at, bytes)| (bytes, at))
                         .collect();
                     ranked.sort_unstable_by(|a, b| b.cmp(a));
@@ -3929,6 +3947,7 @@ fn beside(
                 joined_spans[at] = WorkSpans::of(&merged, alias_of, views, program);
                 joined[at].work = merged;
                 joined[at].epoch = joined[at].epoch.min(next_epoch);
+                joined[at].collective_epoch = joined[at].collective_epoch.min(next_collective_epoch);
                 joined[at].depth = joined[at].depth.max(next_depth);
                 joined[at].int_write_bytes = joined[at].int_write_bytes.saturating_add(next_int_write_bytes);
                 if !hoist_zeros.is_empty() {
@@ -3967,6 +3986,7 @@ fn beside(
         joined.push(JoinedSlot {
             work: next,
             epoch: next_epoch,
+            collective_epoch: next_collective_epoch,
             depth: next_depth,
             int_write_bytes: next_int_write_bytes,
         });
@@ -4519,23 +4539,27 @@ impl Pass<'_, '_> {
             }
         }
         let joins = !asked.is_empty() && self.can_join(node, &asked, &results[0], needed);
-        // Multi-output fusion: when `result` actually has a second reader (`needed` or `asked.len()
-        // > 1`) and would otherwise materialize a standalone root launch, compute and store it
-        // inside its unique earliest linear consumer loop (never into a pure linear copy) when
-        // fence-free, donation-safe, and workspace-neutral. Keep pure `Reshape`/`Bitcast`/`Slice`
-        // views standalone so `Fuser::finish` turns them into zero-copy `views.same`/`views.within`.
+        // Multi-output fusion: when `result` actually has a second reader (`needed` or another
+        // consumer part) and would otherwise materialize a standalone root launch, compute and
+        // store it inside its unique earliest bijective consumer part (non-folding, non-chained
+        // fold via native in-fold store, or chained `(fold, then)` storing in `then` or `fold`)
+        // when fence-free, donation-safe, and workspace-neutral. Keep pure `Reshape`/`Bitcast`/
+        // `Slice` views standalone so `Fuser::finish` turns them into zero-copy views.
         if (needed || (!joins && asked.len() > 1))
             && crate::apart::renamed(node, &self.fuser.program.values).is_none()
             && !matches!(node.op, Op::Slice { .. })
             && (!matches!(node.op, Op::Concatenate { .. }) || self.side_by_side(node))
-            && let Some((group, part, at)) = self.stores_where_asked(node, &asked, &results[0])
+            && let Some((group, part, inline_ats, store_at)) =
+                self.stores_where_asked(node, &asked, &results[0], needed)
         {
             let result = node.results[0];
             self.groups[group].asks.remove(&result);
-            self.compute((group, part), node, at.clone());
+            for at in inline_ats {
+                self.compute((group, part), node, at);
+            }
             let Group { parts, results: stored, .. } = &mut self.groups[group];
             stored.push(result);
-            parts[part].put(stored.len() - 1, Index::ravel(&at, &results[0].dims), (result, at));
+            parts[part].put(stored.len() - 1, Index::ravel(&store_at, &results[0].dims), (result, store_at));
             if let Some(old) = self.alias_of.get(&self.fuser.views.is(result)).copied() {
                 self.note_update(old, self.group_rev_pos[group]);
             }
@@ -5016,12 +5040,6 @@ impl Pass<'_, '_> {
         }
     }
 
-    /// Whether `open` walks `of` bijectively in linear element order (identical shapes or
-    /// pure reshape), with no fold, broadcast expansion, or transposition.
-    fn is_linear_grid(open: &Open, at: &[Index], of: &Shape) -> bool {
-        open.fold.is_none() && Self::is_bijective_grid(open, at, of)
-    }
-
     /// Collects transitive stored leaves reachable from `roots` through non-stored operations
     /// (stopping at `needed`, pre-indexed non-loop reads `pre_needed`, `Making::Stored`, multi-use
     /// `Making::Heavy` materialization boundaries, or unknown values). Returns `(leaves, visited,
@@ -5077,16 +5095,19 @@ impl Pass<'_, '_> {
         (leaves, visited, reindexed_roots)
     }
 
-    /// Picks the unique earliest forward-order linear consumer `(group, part, at)` in `asked` that
-    /// can compute and store `node`'s needed `result` as an additional output without crossing a
-    /// fence, breaking a zero-copy frame donation, clobbering an updated operand, or increasing
-    /// live workspace across intervening work.
+    /// Picks the unique earliest forward-order bijective consumer `(group, part)` in `asked`
+    /// (non-folding, non-chained fold via native in-fold store, or chained `(fold, then)` with
+    /// single-zone or dual `(at_fold, at_then)` asks) that can compute and store `node`'s needed
+    /// `result` as an additional output without crossing a fence, breaking a zero-copy frame
+    /// donation, clobbering an updated operand, or increasing live workspace across intervening
+    /// work. Returns `(group, part, inline_ats, store_at)`.
     fn stores_where_asked(
         &self,
         node: &Node,
         asked: &[(usize, usize, Vec<Index>)],
         of: &Shape,
-    ) -> Option<(usize, usize, Vec<Index>)> {
+        needed: bool,
+    ) -> Option<(usize, usize, Vec<Vec<Index>>, Vec<Index>)> {
         let [result] = &node.results[..] else {
             return None;
         };
@@ -5100,17 +5121,23 @@ impl Pass<'_, '_> {
         }
         // Largest `group_rev_pos` is the earliest consumer in forward execution order.
         let best_rev = asked.iter().map(|(g, _, _)| self.group_rev_pos[*g]).max()?;
-        let mut earliest: Option<&(usize, usize, Vec<Index>)> = None;
-        for entry in asked {
-            if self.group_rev_pos[entry.0] == best_rev {
-                if earliest.is_some() {
-                    return None;
+        let mut target: Option<(usize, usize)> = None;
+        let mut target_ats: Vec<Vec<Index>> = Vec::new();
+        for (g, p, at) in asked {
+            if self.group_rev_pos[*g] == best_rev {
+                match target {
+                    None => target = Some((*g, *p)),
+                    Some((tg, tp)) if tg == *g && tp == *p => {}
+                    Some(_) => return None,
                 }
-                earliest = Some(entry);
+                if !target_ats.contains(at) {
+                    target_ats.push(at.clone());
+                }
             }
         }
-        let (group, part, at) = earliest?;
-        if self.is_pure_linear_copy_of(*group, *part, at, *result, of) {
+        let (group, part) = target?;
+        // Never materialize a dead store when no reader exists outside `(group, part)`.
+        if !needed && asked.iter().all(|&(g, p, _)| (g, p) == (group, part)) {
             return None;
         }
         let elsewhere_rev = self
@@ -5118,21 +5145,85 @@ impl Pass<'_, '_> {
             .get(&self.fuser.views.is(*result))
             .copied()
             .unwrap_or(0);
-        if elsewhere_rev >= best_rev || self.group_fence_epoch[*group] != self.fences_seen {
+        if elsewhere_rev >= best_rev || self.group_fence_epoch[group] != self.fences_seen {
             return None;
         }
-        let Group { parts, results, updates, asks, .. } = &self.groups[*group];
-        if updates.is_some()
-            || results.iter().any(|r| self.fuser.hosted.contains(r))
-            || !Self::is_linear_grid(&parts[*part], at, of)
-        {
+        let Group { parts, results, updates, asks, .. } = &self.groups[group];
+        if updates.is_some() || results.iter().any(|r| self.fuser.hosted.contains(r)) {
             return None;
         }
+        let open = &parts[part];
+        let store_at = match (&open.fold, target_ats.as_slice()) {
+            (None, [at]) => {
+                if self.is_pure_linear_copy_of(group, part, at, *result, of)
+                    || !Self::is_bijective_grid(open, at, of)
+                {
+                    return None;
+                }
+                at.clone()
+            }
+            (Some(fold), [at]) if fold.then.is_empty() => {
+                if !Self::is_bijective_grid(open, at, of) {
+                    return None;
+                }
+                at.clone()
+            }
+            (Some(fold), [at]) => {
+                let fold_start = open.dims.len();
+                let then_start = fold_start + fold.dims.len();
+                if Self::is_subgrid_bijective(at, of, &open.dims, &fold.then, then_start)
+                    || Self::is_subgrid_bijective(at, of, &open.dims, &fold.dims, fold_start)
+                {
+                    at.clone()
+                } else {
+                    return None;
+                }
+            }
+            (Some(fold), [a, b]) if !fold.then.is_empty() => {
+                if matches!(node.op, Op::Gather(_)) {
+                    return None;
+                }
+                let fold_start = open.dims.len();
+                let then_start = fold_start + fold.dims.len();
+                if Self::is_subgrid_bijective(a, of, &open.dims, &fold.dims, fold_start)
+                    && Self::is_subgrid_bijective(b, of, &open.dims, &fold.then, then_start)
+                {
+                    b.clone()
+                } else if Self::is_subgrid_bijective(b, of, &open.dims, &fold.dims, fold_start)
+                    && Self::is_subgrid_bijective(a, of, &open.dims, &fold.then, then_start)
+                {
+                    a.clone()
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
         let more = node.operands.iter().filter(|value| !asks.contains(value)).count();
         if !fits_buffer_abi(asks.len().saturating_sub(1) + more, results.len() + 1, 0) {
             return None;
         }
         let (leaves, visited, reindexed_roots) = self.trace_operand_leaves(&node.operands);
+        // For dual `(at_fold, at_then)` evaluation inside a chained fold, bound extra leaf reads
+        // by `2 * out_bytes` so non-`FoldCache` rows never increase HBM traffic (`2*R + W <= R + 3*W`).
+        if target_ats.len() > 1 {
+            let out_count = of.count();
+            let extra_leaf_bytes: u128 = leaves
+                .iter()
+                .filter(|l| !asks.contains(l))
+                .map(|&l| {
+                    let sh = self.shape(l);
+                    if sh.count() <= 1 {
+                        0
+                    } else {
+                        (sh.count().min(out_count) as u128).saturating_mul(sh.element.bytes() as u128)
+                    }
+                })
+                .fold(0u128, u128::saturating_add);
+            if extra_leaf_bytes > 2u128.saturating_mul(of.bytes() as u128) {
+                return None;
+            }
+        }
         // Reject if any direct or transitive operand (or its viewed root) is mutated strictly
         // before `group` in forward order (`u > best_rev`), including earlier frame donations.
         let updated_before = |v: Value| {
@@ -5157,15 +5248,21 @@ impl Pass<'_, '_> {
             if donated_inputs.iter().any(|root| reindexed_roots.contains(root)) {
                 return None;
             }
-            let mut cand = self.groups[*group].clone();
+            let mut cand = self.groups[group].clone();
             cand.asks.remove(result);
             let operand_shapes = self.shapes(&node.operands);
-            let extra_asks = cand.parts[*part].compute(node, at.clone(), &operand_shapes, of);
-            for (v, _) in extra_asks {
-                cand.asks.insert(v);
+            for at in &target_ats {
+                let extra_asks = cand.parts[part].compute(node, at.clone(), &operand_shapes, of);
+                for (v, _) in extra_asks {
+                    cand.asks.insert(v);
+                }
             }
             cand.results.push(*result);
-            cand.parts[*part].put(cand.results.len() - 1, Index::ravel(at, &of.dims), (*result, at.clone()));
+            cand.parts[part].put(
+                cand.results.len() - 1,
+                Index::ravel(&store_at, &of.dims),
+                (*result, store_at.clone()),
+            );
             let (loops, reads, writes, folded) = self.fuser.lower_group(cand);
             let cand_work = Work { reads, writes, doing: Doing::Loops(Box::new(loops)), folded };
             if !can_alias_all(&cand_work, &self.alias_of, &self.fuser.views, self.fuser.program) {
@@ -5176,7 +5273,7 @@ impl Pass<'_, '_> {
         // credit `of.bytes()` ONLY when `result` actually lives in workspace (not a caller-owned
         // frame output) and measure extended workspace across BOTH immediate operands and
         // transitive stored leaves resolved to their viewed allocation roots.
-        if self.group_emitted_epoch[*group] != self.emitted_work {
+        if self.group_emitted_epoch[group] != self.emitted_work {
             let saved_workspace_bytes = if self.frame_results.contains(result)
                 || self.frame_results.contains(&self.fuser.views.is(*result))
             {
@@ -5214,7 +5311,7 @@ impl Pass<'_, '_> {
                 return None;
             }
         }
-        Some((*group, *part, at.clone()))
+        Some((group, part, target_ats, store_at))
     }
 
     /// Whether `(group, part, at)` is a single-part pure linear copy of `result` that `copied_from`
@@ -5463,9 +5560,6 @@ impl Pass<'_, '_> {
                     })
                     .fold(0u128, u128::saturating_add);
                 let out_bytes = of.bytes() as u128;
-                if needed {
-                    return inlined_reads <= k.saturating_mul(out_bytes);
-                }
                 let total_leaf_bytes: u128 = leaves
                     .iter()
                     .map(|&l| leaf_bytes(l))

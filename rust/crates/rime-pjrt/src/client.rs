@@ -788,8 +788,25 @@ impl Client {
         let devices = self.devices_for(asked.devices_count()?, &devices)?;
         // Compiled under other options, or where its devices had more memory than the assigned devices have: compiled
         // again as it would be here.
-        let alike = (asked.replicas, asked.partitions, &asked.inputs, &asked.outputs, asked.deterministic)
-            == (own.replicas, own.partitions, &own.inputs, &own.outputs, own.deterministic);
+        let alike = (
+            asked.replicas,
+            asked.partitions,
+            &asked.inputs,
+            &asked.outputs,
+            asked.deterministic,
+            &asked.argument_layouts,
+            &asked.result_layouts,
+            asked.tupled_arguments,
+        ) == (
+            own.replicas,
+            own.partitions,
+            &own.inputs,
+            &own.outputs,
+            own.deterministic,
+            &own.argument_layouts,
+            &own.result_layouts,
+            own.tupled_arguments,
+        );
         let target = self.backend.target();
         let (limit, _) = target.memory_for(&devices);
         let fits = limit.is_none_or(|most| compiled.bytes() <= most);
@@ -806,12 +823,7 @@ impl Client {
             let digest = crate::fingerprint::fingerprint(&Program::read(&made_code)?, &options, target);
             let fp = rime_canon::framing::to_hex(&digest);
             if compiled.fingerprint != fp {
-                if let Some(owned) = Arc::get_mut(&mut compiled) {
-                    owned.fingerprint = fp;
-                } else {
-                    let recompiled = compile(Program::read(&made_code)?, &options, self.backend.target())?;
-                    compiled = Arc::new(recompiled);
-                }
+                Arc::make_mut(&mut compiled).fingerprint = fp;
             }
         }
         self.load(compiled, (made_code, given), devices)
@@ -849,6 +861,19 @@ impl Client {
     /// A tensor in `device`'s memory `space` with these elements, in row-major order.
     pub fn buffer(&self, device: i64, space: Space, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
         Buffer::holding(&self.backend, (device, space), shape, bytes)
+    }
+
+    /// A tensor in `device`'s memory `space` stored with dense `minor_to_major` layout (`None` = row-major),
+    /// where `bytes` are already ordered in that physical layout.
+    pub fn buffer_with_layout(
+        &self,
+        device: i64,
+        space: Space,
+        shape: Shape,
+        minor_to_major: Option<Vec<usize>>,
+        bytes: &[u8],
+    ) -> Result<Buffer, Error> {
+        Ok(Buffer::holding(&self.backend, (device, space), shape, bytes)?.with_layout(minor_to_major))
     }
 
     /// A padded bounded-dynamic tensor in `device`'s memory `space` with backing storage `shape`,
@@ -890,8 +915,18 @@ impl Client {
 
     /// An uninitialized tensor of `shape` in `device`'s memory `space`.
     pub fn uninitialized(&self, device: i64, space: Space, shape: Shape) -> Result<Buffer, Error> {
+        self.uninitialized_with_layout(device, space, shape, None)
+    }
+
+    pub fn uninitialized_with_layout(
+        &self,
+        device: i64,
+        space: Space,
+        shape: Shape,
+        minor_to_major: Option<Vec<usize>>,
+    ) -> Result<Buffer, Error> {
         let memory = self.backend.allocate(device, space, shape.bytes())?;
-        Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))))
+        Ok(Buffer::new(&self.backend, shape, (device, space), memory, Event::over(Ok(()))).with_layout(minor_to_major))
     }
 
     /// A tensor in `device`'s memory `space` carrying a failed readiness future without allocating memory.
@@ -899,18 +934,56 @@ impl Client {
         Buffer::error(&self.backend, shape, (device, space), error)
     }
 
+    pub fn error_buffer_with_layout(
+        &self,
+        device: i64,
+        space: Space,
+        shape: Shape,
+        minor_to_major: Option<Vec<usize>>,
+        error: Error,
+    ) -> Buffer {
+        Buffer::error(&self.backend, shape, (device, space), error).with_layout(minor_to_major)
+    }
+
     /// Creates a placeholder alias buffer fulfilled asynchronously via the returned [`AliasFulfill`].
     pub fn create_alias_buffer(&self, device: i64, space: Space, shape: Shape) -> (Buffer, AliasFulfill) {
-        Buffer::alias(&self.backend, shape, (device, space))
+        self.create_alias_buffer_with_layout(device, space, shape, None)
+    }
+
+    pub fn create_alias_buffer_with_layout(
+        &self,
+        device: i64,
+        space: Space,
+        shape: Shape,
+        minor_to_major: Option<Vec<usize>>,
+    ) -> (Buffer, AliasFulfill) {
+        Buffer::alias_with_layout(&self.backend, shape, (device, space), minor_to_major)
     }
 
     /// Creates a streaming async host-to-device transfer manager for `shapes` on `(device, space)`.
     pub fn create_async_h2d_manager(&self, device: i64, space: Space, shapes: Vec<Shape>) -> AsyncH2DManager {
+        let entries = shapes.into_iter().map(|shape| (shape, None)).collect();
+        self.create_async_h2d_manager_with_layouts(device, space, entries)
+    }
+
+    pub fn create_async_h2d_manager_with_layouts(
+        &self,
+        device: i64,
+        space: Space,
+        shapes: Vec<(Shape, Option<Vec<usize>>)>,
+    ) -> AsyncH2DManager {
         let slots = shapes
             .into_iter()
-            .map(|shape| {
-                let (buffer, fulfill) = self.create_alias_buffer(device, space, shape.clone());
-                Mutex::new(TransferSlot { shape, staging: None, buffer: Some(buffer), fulfill: Some(fulfill) })
+            .map(|(shape, minor_to_major)| {
+                let (buffer, fulfill) =
+                    self.create_alias_buffer_with_layout(device, space, shape.clone(), minor_to_major.clone());
+                Mutex::new(TransferSlot {
+                    shape,
+                    minor_to_major,
+                    staging: None,
+                    buffer: Some(buffer),
+                    fulfill: Some(fulfill),
+                })
             })
             .collect();
         AsyncH2DManager { backend: Arc::clone(&self.backend), device, space, slots, metadata: Mutex::default() }
@@ -925,8 +998,19 @@ impl Client {
         address: u64,
         (release, stream): (Release, Option<u64>),
     ) -> Result<Buffer, Error> {
+        self.view_with_layout((device, space), shape, None, address, (release, stream))
+    }
+
+    pub fn view_with_layout(
+        &self,
+        (device, space): (i64, Space),
+        shape: Shape,
+        minor_to_major: Option<Vec<usize>>,
+        address: u64,
+        (release, stream): (Release, Option<u64>),
+    ) -> Result<Buffer, Error> {
         let (memory, ready) = self.backend.view((device, space), (address, shape.bytes()), release, stream)?;
-        Ok(Buffer::new(&self.backend, shape, (device, space), memory, ready))
+        Ok(Buffer::new(&self.backend, shape, (device, space), memory, ready).with_layout(minor_to_major))
     }
 }
 
@@ -1225,6 +1309,7 @@ pub struct AliasFulfill {
     slot: Arc<AliasSlot>,
     backend: Arc<dyn Backend>,
     shape: Shape,
+    minor_to_major: Option<Vec<usize>>,
     device: i64,
     space: Space,
     done: bool,
@@ -1238,10 +1323,15 @@ impl AliasFulfill {
             self.slot.set_error(err.clone());
             return Err(err);
         }
-        if source.device != self.device || source.space != self.space || source.shape != self.shape {
+        if source.device != self.device
+            || source.space != self.space
+            || source.shape != self.shape
+            || source.minor_to_major != self.minor_to_major
+        {
             let err = Error::invalid(format!(
-                "alias fulfillment buffer ({:?} on device {} {}) does not match alias ({:?} on device {} {})",
-                source.shape, source.device, source.space.name(), self.shape, self.device, self.space.name(),
+                "alias fulfillment buffer ({:?} layout {:?} on device {} {}) does not match alias ({:?} layout {:?} on device {} {})",
+                source.shape, source.minor_to_major, source.device, source.space.name(),
+                self.shape, self.minor_to_major, self.device, self.space.name(),
             ));
             self.slot.set_error(err.clone());
             return Err(err);
@@ -1424,6 +1514,7 @@ pub enum MetadataValue {
 
 struct TransferSlot {
     shape: Shape,
+    minor_to_major: Option<Vec<usize>>,
     staging: Option<Vec<u8>>,
     buffer: Option<Buffer>,
     fulfill: Option<AliasFulfill>,
@@ -1460,6 +1551,10 @@ impl AsyncH2DManager {
 
     pub fn buffer_size(&self, index: usize) -> Result<usize, Error> {
         Ok(lock(self.slot(index)?).shape.bytes())
+    }
+
+    pub fn buffer_layout(&self, index: usize) -> Result<Option<Vec<usize>>, Error> {
+        Ok(lock(self.slot(index)?).minor_to_major.clone())
     }
 
     pub fn retrieve_buffer(&self, index: usize) -> Result<Buffer, Error> {
@@ -1635,6 +1730,8 @@ enum DynDims {
 pub struct Buffer {
     backend: Arc<dyn Backend>,
     shape: Shape,
+    /// Non-canonical dense `minor_to_major` device layout (`None` = canonical row-major).
+    minor_to_major: Option<Vec<usize>>,
     /// Logical unpadded dimensions when this buffer carries bounded-dynamic axes (`len == shape.dims.len()`).
     dyn_dims: Option<DynDims>,
     /// Sorted indices of dynamic dimensions on this buffer.
@@ -1678,15 +1775,26 @@ impl Buffer {
     }
 
     fn alias(backend: &Arc<dyn Backend>, shape: Shape, place: (i64, Space)) -> (Self, AliasFulfill) {
-        Self::alias_with_ready(backend, shape, place, Event::default())
+        Self::alias_with_ready_and_layout(backend, shape, place, Event::default(), None)
     }
 
-    fn alias_with_ready(
+    fn alias_with_layout(
+        backend: &Arc<dyn Backend>,
+        shape: Shape,
+        place: (i64, Space),
+        minor_to_major: Option<Vec<usize>>,
+    ) -> (Self, AliasFulfill) {
+        Self::alias_with_ready_and_layout(backend, shape, place, Event::default(), minor_to_major)
+    }
+
+    fn alias_with_ready_and_layout(
         backend: &Arc<dyn Backend>,
         shape: Shape,
         (device, space): (i64, Space),
         ready: Event,
+        minor_to_major: Option<Vec<usize>>,
     ) -> (Self, AliasFulfill) {
+        let minor_to_major = minor_to_major.filter(|order| !crate::options::is_canonical_minor_to_major(order));
         let slot = Arc::new(AliasSlot::with_ready(ready.clone()));
         let buf = Self::with_backing(
             backend,
@@ -1695,8 +1803,17 @@ impl Buffer {
             Backing::Alias(AliasRef::new(Arc::clone(&slot))),
             ready,
             false,
-        );
-        let fulfill = AliasFulfill { slot, backend: Arc::clone(backend), shape, device, space, done: false };
+        )
+        .with_layout(minor_to_major.clone());
+        let fulfill = AliasFulfill {
+            slot,
+            backend: Arc::clone(backend),
+            shape,
+            minor_to_major,
+            device,
+            space,
+            done: false,
+        };
         (buf, fulfill)
     }
 
@@ -1712,6 +1829,7 @@ impl Buffer {
         Self {
             backend: Arc::clone(backend),
             shape,
+            minor_to_major: None,
             dyn_dims: None,
             dynamic_dim_indices: Vec::new(),
             device,
@@ -1723,7 +1841,18 @@ impl Buffer {
         }
     }
 
+    pub(crate) fn with_layout(mut self, minor_to_major: Option<Vec<usize>>) -> Self {
+        self.minor_to_major = minor_to_major.filter(|order| !crate::options::is_canonical_minor_to_major(order));
+        self
+    }
+
+    /// Non-canonical dense `minor_to_major` device layout, or `None` for canonical row-major.
+    pub fn minor_to_major(&self) -> Option<&[usize]> {
+        self.minor_to_major.as_deref()
+    }
+
     fn copy_dynamic_dims_from(&mut self, src: &Self) {
+        self.minor_to_major.clone_from(&src.minor_to_major);
         self.dyn_dims.clone_from(&src.dyn_dims);
         self.dynamic_dim_indices.clone_from(&src.dynamic_dim_indices);
     }
@@ -1960,10 +2089,12 @@ impl Buffer {
             (guard.as_ref().ok_or_else(deleted)?.clone(), self.ready.clone())
         };
         match backing.gate(&ready, self.host_gated) {
-            Gate::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)),
+            Gate::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)
+                .with_layout(self.minor_to_major.clone())),
             Gate::Pending(gate) => {
                 let backend = Arc::clone(&self.backend);
-                let (mut out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
+                let (mut out_buf, fulfill) =
+                    Self::alias_with_layout(&backend, self.shape.clone(), (device, space), self.minor_to_major.clone());
                 out_buf.copy_dynamic_dims_from(self);
                 gate.on_internal(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
@@ -2007,6 +2138,10 @@ impl Buffer {
     /// Metadata-only zero-copy bitcast to `shape` (exact same on-device byte size), donating this
     /// buffer and transferring ownership of its underlying memory to the returned buffer.
     pub fn bitcast(&self, shape: Shape) -> Result<Self, Error> {
+        self.bitcast_with_layout(shape, None)
+    }
+
+    pub fn bitcast_with_layout(&self, shape: Shape, minor_to_major: Option<Vec<usize>>) -> Result<Self, Error> {
         if shape.bytes() != self.shape.bytes() {
             return Err(Error::invalid(format!(
                 "cannot bitcast buffer of {} bytes to {:?} ({} bytes)",
@@ -2020,7 +2155,15 @@ impl Buffer {
         backing.require_no_external("cannot bitcast a buffer")?;
         let handed = memory.take().expect("checked above");
         drop(memory);
-        Ok(Self::with_backing(&self.backend, shape, (self.device, self.space), handed, self.ready.clone(), self.host_gated))
+        Ok(Self::with_backing(
+            &self.backend,
+            shape,
+            (self.device, self.space),
+            handed,
+            self.ready.clone(),
+            self.host_gated,
+        )
+        .with_layout(minor_to_major))
     }
 
     /// Donates this buffer into a new handle whose readiness waits on both this buffer's producer
@@ -2194,7 +2337,7 @@ impl Executable {
 
     pub(crate) fn execute_with(
         &self,
-        invocation: Invocation,
+        mut invocation: Invocation,
         args: &[&Buffer],
         keep: &[i64],
         transfers: &[Arc<dyn Transfers>],
@@ -2233,7 +2376,8 @@ impl Executable {
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
             let rank_idx = nth / inputs.len();
-            let wanted = &tensors[inputs[own]].shape;
+            let wanted = self.compiled.input_logical_shape(own);
+            let expected_layout = self.compiled.input_layout(own);
             if !same(&arg.backend, backend) {
                 return Err(Error::invalid(format!("argument {own} is of another client than the program")));
             }
@@ -2247,6 +2391,13 @@ impl Executable {
                 return Err(Error::invalid(format!(
                     "argument {own} is {dims:?} {element} on device {}, and the program takes {:?} {} on device {device}",
                     arg.device, wanted.dims, wanted.element
+                )));
+            }
+            if arg.minor_to_major() != expected_layout {
+                return Err(Error::invalid(format!(
+                    "argument {own} has layout {:?}, and the program expects {:?}",
+                    arg.minor_to_major(),
+                    expected_layout
                 )));
             }
             let unpadded = arg.unpadded_dims_result()?;
@@ -2269,7 +2420,7 @@ impl Executable {
                     arg.device, wanted.dims, wanted.element
                 )));
             }
-            if arg.shape == *wanted {
+            if arg.shape == wanted {
                 for &(slot, dim) in &param_dyn_axes {
                     let local_bound = wanted.dims[dim];
                     let actual = unpadded[dim];
@@ -2282,6 +2433,7 @@ impl Executable {
                 }
             } else if let &[(slot, 0)] = param_dyn_axes.as_slice()
                 && aliases[own].is_none()
+                && arg.minor_to_major.is_none()
             {
                 // Repack outermost-dynamic buffer from its local logical dim 0 against the local
                 // shard bound `wanted.dims[0]` so active bytes never exceed local padded storage.
@@ -2312,33 +2464,79 @@ impl Executable {
                 )));
             }
         }
-        // Derive global logical extents from per-rank local shard extents, separating global SPMD
-        // coordinates (for `Op::DynamicDim`, `get_dimension_size`, and global-offset `Op::Iota`
-        // masks) from rank-local shard bounds and prefix repacking.
+        // Derive global logical extents from per-rank local shard extents across all devices
+        // (gathering across hosts on the open invocation entry meeting when distributed),
+        // separating global SPMD coordinates (`Op::DynamicDim`, `get_dimension_size`, global
+        // `Op::Iota` masks) from rank-local shard bounds and prefix repacking.
+        let total_ranks = self.devices.len();
+        let mut all_local_extents: Vec<Vec<u64>> = vec![vec![0u64; dyn_inputs.len()]; total_ranks];
+        let mut local_rank_of: Vec<Option<usize>> = vec![None; total_ranks];
+        for (rank_idx, row) in local_extents.iter().enumerate() {
+            let gr = global_rank(rank_idx);
+            if gr < total_ranks {
+                all_local_extents[gr].clone_from(row);
+                local_rank_of[gr] = Some(rank_idx);
+            }
+        }
+        if !dyn_inputs.is_empty() && invocation.distributed() {
+            let mut mine = Vec::with_capacity(self.local.len() * (4 + dyn_inputs.len() * 8));
+            for (rank_idx, row) in local_extents.iter().enumerate() {
+                let gr = u32::try_from(global_rank(rank_idx))
+                    .map_err(|_| Error::internal("global rank overflows u32"))?;
+                mine.extend_from_slice(&gr.to_le_bytes());
+                for &ext in row {
+                    mine.extend_from_slice(&ext.to_le_bytes());
+                }
+            }
+            let gathered = invocation.exchange_entry(mine)?;
+            let entry_bytes = 4 + dyn_inputs.len() * 8;
+            let mut seen = vec![false; total_ranks];
+            for chunk in gathered {
+                if chunk.len() % entry_bytes != 0 {
+                    return Err(Error::internal("corrupted distributed dynamic extent payload"));
+                }
+                for rec in chunk.chunks_exact(entry_bytes) {
+                    let gr = u32::from_le_bytes(rec[0..4].try_into().expect("4 bytes")) as usize;
+                    if gr >= total_ranks || seen[gr] {
+                        return Err(Error::internal("duplicate or out-of-range distributed rank extent"));
+                    }
+                    seen[gr] = true;
+                    for (slot, word) in rec[4..].chunks_exact(8).enumerate() {
+                        all_local_extents[gr][slot] =
+                            u64::from_le_bytes(word.try_into().expect("8 bytes"));
+                    }
+                }
+            }
+            if seen.iter().any(|&s| !s) {
+                return Err(Error::internal("missing distributed rank dynamic extent"));
+            }
+        }
         for (slot, di) in dyn_inputs.iter().enumerate() {
             let split = self.compiled.splits.0.get(di.param).and_then(Option::as_ref);
             let shard_count = split.and_then(|s| s.counts.get(di.dim).copied()).unwrap_or(1);
-            let local_bound = tensors[inputs[di.param]].shape.dims[di.dim];
+            let local_bound = self.compiled.input_logical_shape(di.param).dims[di.dim];
             if shard_count <= 1 {
-                let expected = local_extents[0][slot];
-                for (rank_idx, row) in local_extents.iter().enumerate() {
+                let expected = all_local_extents[0][slot];
+                for row in &all_local_extents {
                     if row[slot] != expected {
                         return Err(Error::invalid(format!(
                             "replicated dynamic input {} dim {} disagrees across ranks ({} vs {})",
                             di.param, di.dim, expected, row[slot]
                         )));
                     }
-                    dynamic_extents[rank_idx][slot] = u32::try_from(expected).map_err(|_| {
-                        Error::invalid(format!(
-                            "argument {} dynamic dim {} extent {expected} overflows u32",
-                            di.param, di.dim
-                        ))
-                    })?;
+                }
+                let e32 = u32::try_from(expected).map_err(|_| {
+                    Error::invalid(format!(
+                        "argument {} dynamic dim {} extent {expected} overflows u32",
+                        di.param, di.dim
+                    ))
+                })?;
+                for row in &mut dynamic_extents {
+                    row[slot] = e32;
                 }
             } else {
                 let mut groups: ShardGroupMap = ShardGroupMap::new();
-                for rank_idx in 0..self.local.len() {
-                    let gr = global_rank(rank_idx);
+                for gr in 0..total_ranks {
                     let mut key_places = split
                         .and_then(|s| s.places.get(gr).cloned())
                         .unwrap_or_default();
@@ -2347,28 +2545,29 @@ impl Executable {
                         *p = 0;
                     }
                     let share = split.and_then(|s| s.shares.get(gr).copied()).unwrap_or(0);
-                    groups.entry((key_places, share)).or_default().push((rank_idx, shard_pos));
+                    groups.entry((key_places, share)).or_default().push((gr, shard_pos));
                 }
                 let mut agreed_global: Option<u64> = None;
                 for members in groups.values() {
                     if members.len() as u64 != shard_count {
-                        return Err(Error::unimplemented(
-                            "sharded bounded-dynamic input requires all shards of the dynamic axis on this host",
-                        ));
+                        return Err(Error::invalid(format!(
+                            "sharded argument {} dim {} expected {shard_count} shards, found {}",
+                            di.param, di.dim, members.len()
+                        )));
                     }
-                    let global_actual: u64 = members.iter().map(|&(r, _)| local_extents[r][slot]).sum();
+                    let global_actual: u64 = members.iter().map(|&(gr, _)| all_local_extents[gr][slot]).sum();
                     if global_actual > di.bound {
                         return Err(Error::invalid(format!(
                             "sharded argument {} dim {} global extent {global_actual} exceeds global bound {}",
                             di.param, di.dim, di.bound
                         )));
                     }
-                    for &(r, shard_pos) in members {
+                    for &(gr, shard_pos) in members {
                         let expected_local = global_actual.saturating_sub(shard_pos * local_bound).min(local_bound);
-                        if local_extents[r][slot] != expected_local {
+                        if all_local_extents[gr][slot] != expected_local {
                             return Err(Error::invalid(format!(
                                 "sharded argument {} dim {} shard {shard_pos} extent {} disagrees with contiguous global extent {global_actual}",
-                                di.param, di.dim, local_extents[r][slot]
+                                di.param, di.dim, all_local_extents[gr][slot]
                             )));
                         }
                     }
@@ -2388,8 +2587,10 @@ impl Executable {
                             di.param, di.dim
                         ))
                     })?;
-                    for &(r, _) in members {
-                        dynamic_extents[r][slot] = g32;
+                    for &(gr, _) in members {
+                        if let Some(local_idx) = local_rank_of[gr] {
+                            dynamic_extents[local_idx][slot] = g32;
+                        }
                     }
                 }
             }
@@ -2586,7 +2787,9 @@ impl Executable {
                 .zip(spaces)
                 .enumerate()
                 .map(|(out_idx, ((memory, shape), space))| {
-                    let buf = Buffer::new(backend, shape.clone(), (device, *space), Arc::clone(memory), public_end.clone());
+                    let out_layout = self.compiled.output_layout(out_idx).map(<[usize]>::to_vec);
+                    let buf = Buffer::new(backend, shape.clone(), (device, *space), Arc::clone(memory), public_end.clone())
+                        .with_layout(out_layout);
                     let plan = output_dyn_meta.get(rank_idx).and_then(|r| r.get(out_idx)).and_then(Option::as_ref);
                     attach_output_dyn_plan(buf, plan, &public_end, |hidden_idx, slot| {
                         let _ = slot.set(Arc::clone(&outputs[hidden_idx]));
@@ -2683,7 +2886,9 @@ impl Executable {
             let mut dev_fulfills = Vec::with_capacity(user_shapes.len());
             let mut dev_hidden: Vec<(usize, HiddenMemSlot)> = Vec::new();
             for (out_idx, (shape, &space)) in user_shapes.iter().zip(spaces).enumerate() {
-                let (buf, fulfill) = Buffer::alias_with_ready(backend, shape.clone(), (device, space), done.clone());
+                let out_layout = self.compiled.output_layout(out_idx).map(<[usize]>::to_vec);
+                let (buf, fulfill) =
+                    Buffer::alias_with_ready_and_layout(backend, shape.clone(), (device, space), done.clone(), out_layout);
                 let plan = output_dyn_meta.get(rank_idx).and_then(|r| r.get(out_idx)).and_then(Option::as_ref);
                 let buf = attach_output_dyn_plan(buf, plan, &done, |hidden_idx, slot| {
                     dev_hidden.push((hidden_idx, slot));

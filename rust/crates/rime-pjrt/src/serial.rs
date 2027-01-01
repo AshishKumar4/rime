@@ -37,7 +37,7 @@ const TOPOLOGY_DOMAIN: &str = "rime.pjrt.topology";
 const TOPOLOGY_FORMAT: u32 = 2;
 
 /// The layout of what follows the domain, which changes whenever a type here does.
-const FORMAT: u32 = 27;
+const FORMAT: u32 = 28;
 
 /// What an executable was made from and for, beside its program.
 #[derive(Debug, PartialEq, Eq)]
@@ -521,7 +521,7 @@ macro_rules! variants {
 fields!(StageTilesPlan { expr, bound_0, units_per_row, dim0_lanes, threads_per_group, block_threads, max_grid });
 fields!(Compiled {
     program, steps, schedule, workspace, external, tensors, inputs, outputs, results, splits, aliases, fingerprint, sku,
-    stage_tiles,
+    stage_tiles, input_layouts, output_layouts,
 });
 fields!(Tensor { shape, constant, space, in_workspace, origin, within });
 fields!(Origin { name, source, names });
@@ -764,7 +764,10 @@ variants!(Op {
     45 => PropagationBarrier { forward, backward },
     46 => DynamicDim { slot, bound },
 });
-fields!(CustomCall { target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases });
+fields!(CustomCall {
+    target, api_version, has_side_effect, config, operand_tokens, result_tokens, aliases,
+    operand_logical_dims, result_logical_dims,
+});
 variants!(CustomConfig { 0 => Opaque(bytes), 1 => Attrs(attrs) });
 variants!(FfiAttr {
     0 => Scalar { element, bytes },

@@ -2079,9 +2079,15 @@ fn core_pjrt_buffer_bitcast_uninitialized_clear_stats_and_topology_kind_ids() {
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: src }));
     get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: cast }));
 
-    // 4. Device_ClearMemoryStats returns Unimplemented on Host (matching Device_MemoryStats).
-    let (_, clear_err) = ask!(Device_ClearMemoryStats(PJRT_Device_ClearMemoryStats_Args { device: dev0 }));
-    assert_eq!(clear_err.unwrap_err().0, PJRT_Error_Code_UNIMPLEMENTED);
+    // 4. Device_MemoryStats reports live/peak usage on Host, and Device_ClearMemoryStats resets peak.
+    let stats_before = get!(Device_MemoryStats(PJRT_Device_MemoryStats_Args { device: dev0 }));
+    assert_eq!(stats_before.bytes_in_use, 0);
+    assert!(stats_before.peak_bytes_in_use_is_set);
+    assert!(stats_before.peak_bytes_in_use >= 16);
+    get!(Device_ClearMemoryStats(PJRT_Device_ClearMemoryStats_Args { device: dev0 }));
+    let stats_after = get!(Device_MemoryStats(PJRT_Device_MemoryStats_Args { device: dev0 }));
+    assert_eq!(stats_after.bytes_in_use, 0);
+    assert_eq!(stats_after.peak_bytes_in_use, 0);
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }
 
@@ -4302,5 +4308,241 @@ fn pjrt_c_api_bounded_dynamic_unpadded_and_dynamic_dims() {
         get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: in_buf }));
     }
     get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: if_loaded }));
+    get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
+}
+
+#[test]
+fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
+    let client = open();
+    let devs = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
+    let device = list(devs.devices, devs.num_devices)[0];
+    let layouts_ext = extension::<PJRT_Layouts_Extension>(PJRT_Extension_Type_Layouts);
+
+    let serialize_layout = |layout: *mut PJRT_Layouts_MemoryLayout| -> String {
+        let mut s: PJRT_Layouts_MemoryLayout_Serialize_Args = unsafe { std::mem::zeroed() };
+        s.struct_size = size_of::<PJRT_Layouts_MemoryLayout_Serialize_Args>();
+        s.layout = layout;
+        assert_eq!(outcome(unsafe { layouts_ext.PJRT_Layouts_MemoryLayout_Serialize.unwrap()(&raw mut s) }), Ok(()));
+        let text = unsafe { std::slice::from_raw_parts(s.serialized_bytes.cast::<u8>(), s.serialized_bytes_size) };
+        let out = std::str::from_utf8(text).expect("utf8 layout").to_owned();
+        unsafe { s.serialized_layout_deleter.unwrap()(s.serialized_layout) };
+        out
+    };
+
+    // 1. Caller-chosen column-major [2, 3] argument layout (`{0,1}`) and non-canonical 3D [2, 1, 3]
+    //    result layout (`{1,0,2}`), round-tripped through Serialize/DeserializeAndLoad.
+    let mlir = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<2x3xf32>) -> tensor<2x1x3xf32>,
+        sym_name = "main"
+      }> ({
+      ^bb0(%x: tensor<2x3xf32>):
+        %two = "stablehlo.constant"() <{value = dense<2.0> : tensor<2x3xf32>}> : () -> tensor<2x3xf32>
+        %y = "stablehlo.multiply"(%x, %two) : (tensor<2x3xf32>, tensor<2x3xf32>) -> tensor<2x3xf32>
+        %r = "stablehlo.reshape"(%y) : (tensor<2x3xf32>) -> tensor<2x1x3xf32>
+        "func.return"(%r) : (tensor<2x1x3xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let arg_shape = crate::options::write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
+    let res_shape = crate::options::write_shape_proto_with_layout(11, &[2, 1, 3], Some(&[1, 0, 2]), Some(0));
+    let mut build_opts = Vec::new();
+    crate::options::write_bytes_field(&mut build_opts, 2, &res_shape);
+    let mut compile_opts = Vec::new();
+    crate::options::write_bytes_field(&mut compile_opts, 1, &arg_shape);
+    crate::options::write_bytes_field(&mut compile_opts, 3, &build_opts);
+
+    let prog = mlir_program(mlir);
+    let loaded = get!(Client_Compile(PJRT_Client_Compile_Args {
+        client,
+        program: &raw const prog,
+        compile_options: compile_opts.as_ptr().cast(),
+        compile_options_size: compile_opts.len(),
+    }))
+    .executable;
+
+    // Serialize + DeserializeAndLoad preserves caller-chosen layouts.
+    let exec_handle = get!(LoadedExecutable_GetExecutable(PJRT_LoadedExecutable_GetExecutable_Args {
+        loaded_executable: loaded,
+    }))
+    .executable;
+    let mut p_args: PJRT_Layouts_PJRT_Executable_GetParameterLayouts_Args = unsafe { std::mem::zeroed() };
+    p_args.struct_size = size_of::<PJRT_Layouts_PJRT_Executable_GetParameterLayouts_Args>();
+    p_args.executable = exec_handle;
+    assert_eq!(outcome(unsafe { layouts_ext.PJRT_Layouts_PJRT_Executable_GetParameterLayouts.unwrap()(&raw mut p_args) }), Ok(()));
+    assert_eq!(serialize_layout(list(p_args.layouts, p_args.num_parameters)[0]), "{0,1}");
+    let mut o_args: PJRT_Layouts_PJRT_Executable_GetOutputLayouts_Args = unsafe { std::mem::zeroed() };
+    o_args.struct_size = size_of::<PJRT_Layouts_PJRT_Executable_GetOutputLayouts_Args>();
+    o_args.executable = exec_handle;
+    assert_eq!(outcome(unsafe { layouts_ext.PJRT_Layouts_PJRT_Executable_GetOutputLayouts.unwrap()(&raw mut o_args) }), Ok(()));
+    assert_eq!(serialize_layout(list(o_args.layouts, o_args.num_outputs)[0]), "{1,0,2}");
+
+    let ser = get!(Executable_Serialize(PJRT_Executable_Serialize_Args { executable: exec_handle }));
+    let ser_bytes = unsafe { std::slice::from_raw_parts(ser.serialized_bytes.cast::<u8>(), ser.serialized_bytes_size) }.to_vec();
+    unsafe { ser.serialized_executable_deleter.unwrap()(ser.serialized_executable) };
+    get!(Executable_Destroy(PJRT_Executable_Destroy_Args { executable: exec_handle }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: loaded }));
+
+    let reloaded = get!(Executable_DeserializeAndLoad(PJRT_Executable_DeserializeAndLoad_Args {
+        client,
+        serialized_executable: ser_bytes.as_ptr().cast(),
+        serialized_executable_size: ser_bytes.len(),
+    }))
+    .loaded_executable;
+
+    // Upload row-major host `[1, 2, 3; 4, 5, 6]` into a column-major `{0,1}` device buffer.
+    let host_in = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+    let dims_2x3 = [2i64, 3];
+    let col_m2m = [0i64, 1];
+    let col_dev_layout = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: col_m2m.as_ptr(),
+                minor_to_major_size: col_m2m.len(),
+                tile_dims: null_mut(),
+                tile_dim_sizes: null_mut(),
+                num_tiles: 0,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+    };
+    let in_made = get!(Client_BufferFromHostBuffer(PJRT_Client_BufferFromHostBuffer_Args {
+        client,
+        data: host_in.as_ptr().cast(),
+        type_: Element::F32.code(),
+        dims: dims_2x3.as_ptr(),
+        num_dims: dims_2x3.len(),
+        device_layout: (&raw const col_dev_layout).cast_mut(),
+        device,
+    }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: in_made.done_with_host_buffer }));
+    let in_buf = in_made.buffer;
+    let in_l = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args { buffer: in_buf })).layout;
+    assert_eq!(list(unsafe { in_l.value.tiled.minor_to_major }, unsafe { in_l.value.tiled.minor_to_major_size }), &[0, 1]);
+    let mut bl_args: PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args = unsafe { std::mem::zeroed() };
+    bl_args.struct_size = size_of::<PJRT_Layouts_PJRT_Buffer_MemoryLayout_Args>();
+    bl_args.buffer = in_buf;
+    assert_eq!(outcome(unsafe { layouts_ext.PJRT_Layouts_PJRT_Buffer_MemoryLayout.unwrap()(&raw mut bl_args) }), Ok(()));
+    assert_eq!(serialize_layout(bl_args.layout), "{0,1}");
+    let mut d_args: PJRT_Layouts_MemoryLayout_Destroy_Args = unsafe { std::mem::zeroed() };
+    d_args.struct_size = size_of::<PJRT_Layouts_MemoryLayout_Destroy_Args>();
+    d_args.layout = bl_args.layout;
+    assert_eq!(outcome(unsafe { layouts_ext.PJRT_Layouts_MemoryLayout_Destroy.unwrap()(&raw mut d_args) }), Ok(()));
+
+    // Passing a canonical row-major buffer to a column-major executable fails cleanly.
+    let bad_row_buf = buffer(client, &host_in, &[2, 3], &[]);
+    let mut exec_opts = PJRT_ExecuteOptions {
+        struct_size: size_of::<PJRT_ExecuteOptions>(),
+        ..unsafe { std::mem::zeroed() }
+    };
+    let mut bad_arg_list = [bad_row_buf];
+    let mut bad_arg_lists = [bad_arg_list.as_mut_ptr()];
+    let mut bad_out = [null_mut()];
+    let mut bad_out_lists = [bad_out.as_mut_ptr()];
+    let (_, mismatch_res) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
+        executable: reloaded,
+        options: &raw mut exec_opts,
+        argument_lists: bad_arg_lists.as_mut_ptr(),
+        num_devices: 1,
+        num_args: 1,
+        output_lists: bad_out_lists.as_mut_ptr(),
+    }));
+    assert_eq!(mismatch_res.unwrap_err().0, PJRT_Error_Code_INVALID_ARGUMENT);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: bad_row_buf }));
+
+    let out_buf = run(reloaded, &raw mut exec_opts, in_buf);
+    let out_l = get!(Buffer_GetMemoryLayout(PJRT_Buffer_GetMemoryLayout_Args { buffer: out_buf })).layout;
+    assert_eq!(list(unsafe { out_l.value.tiled.minor_to_major }, unsafe { out_l.value.tiled.minor_to_major_size }), &[1, 0, 2]);
+    // Reading to default row-major host layout unpermutes to exact logical `[2, 4, 6, 8, 10, 12]`.
+    assert_eq!(values(out_buf), vec![2.0, 4.0, 6.0, 8.0, 10.0, 12.0]);
+    // Reading directly into matching `{1,0,2}` host layout hits contiguous order (`[2, 8, 4, 10, 6, 12]`).
+    let out_m2m = [1i64, 0, 2];
+    let matching_host = PJRT_Buffer_MemoryLayout {
+        struct_size: size_of::<PJRT_Buffer_MemoryLayout>(),
+        extension_start: null_mut(),
+        value: PJRT_Buffer_MemoryLayout_Value {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: size_of::<PJRT_Buffer_MemoryLayout_Tiled>(),
+                extension_start: null_mut(),
+                minor_to_major: out_m2m.as_ptr(),
+                minor_to_major_size: out_m2m.len(),
+                tile_dims: null_mut(),
+                tile_dim_sizes: null_mut(),
+                num_tiles: 0,
+            },
+        },
+        type_: PJRT_Buffer_MemoryLayout_Type_Tiled,
+    };
+    let mut raw_out = [0.0f32; 6];
+    let rd = get!(Buffer_ToHostBuffer(PJRT_Buffer_ToHostBuffer_Args {
+        src: out_buf,
+        host_layout: (&raw const matching_host).cast_mut(),
+        dst: raw_out.as_mut_ptr().cast(),
+        dst_size: size_of_val(&raw_out),
+    }));
+    get!(Event_Await(PJRT_Event_Await_Args { event: rd.event }));
+    get!(Event_Destroy(PJRT_Event_Destroy_Args { event: rd.event }));
+    assert_eq!(raw_out, [2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: out_buf }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: in_buf }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: reloaded }));
+
+    // 2. Typed XLA FFI `custom_call` with column-major `operand_layouts`/`result_layouts`:
+    //    handler observes logical dims `[2, 3]` while raw bytes arrive in col-major order.
+    unsafe extern "C" fn col_major_ffi(frame: *mut XLA_FFI_CallFrame) -> *mut XLA_FFI_Error {
+        // SAFETY: valid execute call frame with 1 F32[2,3] arg and 1 F32[2,3] ret.
+        unsafe {
+            let arg = &*(*(*frame).args.args).cast::<XLA_FFI_Buffer>();
+            let ret = &*(*(*frame).rets.rets).cast::<XLA_FFI_Buffer>();
+            let arg_dims = std::slice::from_raw_parts(arg.dims, arg.rank as usize);
+            let ret_dims = std::slice::from_raw_parts(ret.dims, ret.rank as usize);
+            assert_eq!(arg_dims, &[2, 3], "FFI operand dims must stay logical [2, 3]");
+            assert_eq!(ret_dims, &[2, 3], "FFI result dims must stay logical [2, 3]");
+            let src = std::slice::from_raw_parts(arg.data.cast::<f32>(), 6);
+            let dst = std::slice::from_raw_parts_mut(ret.data.cast::<f32>(), 6);
+            // Input `[1,2,3; 4,5,6]` in col-major order must be `[1,4,2,5,3,6]`.
+            assert_eq!(src, &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+            for i in 0..6 {
+                dst[i] = src[i] + 10.0 * (i as f32);
+            }
+            null_mut()
+        }
+    }
+    let ffi_ext = extension::<PJRT_FFI_Extension>(PJRT_Extension_Type_FFI);
+    let target_name = "rime_test_col_major_ffi";
+    let platform = "Host";
+    let mut reg: PJRT_FFI_Register_Handler_Args = unsafe { std::mem::zeroed() };
+    reg.struct_size = size_of::<PJRT_FFI_Register_Handler_Args>();
+    reg.target_name = target_name.as_ptr().cast();
+    reg.target_name_size = target_name.len();
+    reg.platform_name = platform.as_ptr().cast();
+    reg.platform_name_size = platform.len();
+    reg.handler = col_major_ffi as *mut c_void;
+    assert_eq!(outcome(unsafe { ffi_ext.register_handler.unwrap()(&raw mut reg) }), Ok(()));
+
+    let cc_mlir = r#""builtin.module"() ({
+      "func.func"() <{function_type = (tensor<2x3xf32>) -> tensor<2x3xf32>, sym_name = "main"}> ({
+      ^bb0(%x: tensor<2x3xf32>):
+        %y = "stablehlo.custom_call"(%x) <{
+          api_version = 4 : i32,
+          call_target_name = "rime_test_col_major_ffi",
+          operand_layouts = [dense<[0, 1]> : tensor<2xindex>],
+          result_layouts = [dense<[0, 1]> : tensor<2xindex>]
+        }> : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        "func.return"(%y) : (tensor<2x3xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+    let cc_prog = mlir_program(cc_mlir);
+    let cc_exec = get!(Client_Compile(PJRT_Client_Compile_Args { client, program: &raw const cc_prog })).executable;
+    let cc_in = buffer(client, &host_in, &[2, 3], &[]);
+    let cc_out = run(cc_exec, &raw mut exec_opts, cc_in);
+    // Col-major written `[1, 14, 22, 35, 43, 56]` unpermuted back to row-major `[2, 3]` -> `[1, 22, 43, 14, 35, 56]`.
+    assert_eq!(values(cc_out), vec![1.0, 22.0, 43.0, 14.0, 35.0, 56.0]);
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: cc_out }));
+    get!(Buffer_Destroy(PJRT_Buffer_Destroy_Args { buffer: cc_in }));
+    get!(LoadedExecutable_Destroy(PJRT_LoadedExecutable_Destroy_Args { executable: cc_exec }));
     get!(Client_Destroy(PJRT_Client_Destroy_Args { client }));
 }

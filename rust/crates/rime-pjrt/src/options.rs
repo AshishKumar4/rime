@@ -17,6 +17,14 @@ pub struct Options {
     /// Whether runs are to agree to the bit, each sum taken in one order: what XLA's `xla_gpu_deterministic_ops` and
     /// `xla_gpu_exclude_nondeterministic_ops` ask (`DebugOptions` fields 148 and 297, xla/xla.proto).
     pub deterministic: bool,
+    /// Caller-chosen dense `minor_to_major` layouts for `main` arguments (`None` = canonical row-major).
+    /// Empty when every argument uses the canonical row-major layout.
+    pub argument_layouts: Vec<Option<Vec<usize>>>,
+    /// Caller-chosen dense `minor_to_major` layouts for `main` user outputs (`None` = canonical row-major).
+    /// Empty when every output uses the canonical row-major layout.
+    pub result_layouts: Vec<Option<Vec<usize>>>,
+    /// Whether `CompileOptionsProto.parameter_is_tupled_arguments` was set.
+    pub tupled_arguments: bool,
 }
 
 /// Some of a list: all or none of it where one thing is said, and else as is said of each.
@@ -50,6 +58,9 @@ impl Default for Options {
             inputs: Which::default(),
             outputs: Which::default(),
             deterministic: false,
+            argument_layouts: Vec::new(),
+            result_layouts: Vec::new(),
+            tupled_arguments: false,
         }
     }
 }
@@ -141,26 +152,91 @@ pub(crate) fn write_packed_varint_field(out: &mut Vec<u8>, field_number: u8, val
     write_bytes_field(out, field_number, &packed);
 }
 
+/// Whether `minor_to_major` is the canonical row-major order `[rank - 1, ..., 0]`.
+pub(crate) fn is_canonical_minor_to_major(minor_to_major: &[usize]) -> bool {
+    minor_to_major.iter().copied().eq((0..minor_to_major.len()).rev())
+}
+
+/// Validates that `raw` is a permutation of `0..rank`, returning `None` for canonical row-major
+/// and `Some(minor_to_major)` for a non-canonical dense permutation.
+pub(crate) fn validate_minor_to_major(raw: &[i64], rank: usize) -> Result<Option<Vec<usize>>, Error> {
+    if raw.len() != rank {
+        return Err(Error::invalid(format!("{raw:?} is no order of {rank} dimensions")));
+    }
+    let mut seen = vec![false; rank];
+    let mut order = Vec::with_capacity(rank);
+    for &d in raw {
+        let idx = usize::try_from(d)
+            .ok()
+            .filter(|&i| i < rank)
+            .ok_or_else(|| Error::invalid(format!("{raw:?} is no order of {rank} dimensions")))?;
+        if std::mem::replace(&mut seen[idx], true) {
+            return Err(Error::invalid(format!("{raw:?} is no order of {rank} dimensions")));
+        }
+        order.push(idx);
+    }
+    Ok((!is_canonical_minor_to_major(&order)).then_some(order))
+}
+
+/// Major-to-minor dimension order `p` (`p[i] = minor_to_major[rank - 1 - i]`).
+pub(crate) fn major_to_minor(minor_to_major: &[usize]) -> Vec<usize> {
+    minor_to_major.iter().rev().copied().collect()
+}
+
+/// Inverse permutation `inv` satisfying `inv[perm[i]] == i`.
+pub(crate) fn inverse_perm(perm: &[usize]) -> Vec<usize> {
+    let mut inv = vec![0usize; perm.len()];
+    for (i, &p) in perm.iter().enumerate() {
+        inv[p] = i;
+    }
+    inv
+}
+
+/// Physical row-major extents corresponding to logical `dims` stored with `minor_to_major`.
+pub(crate) fn permute_dims(dims: &[u64], minor_to_major: &[usize]) -> Vec<u64> {
+    major_to_minor(minor_to_major).into_iter().map(|d| dims[d]).collect()
+}
+
+/// Logical extents corresponding to physical row-major `phys_dims` stored with `minor_to_major`.
+pub(crate) fn unpermute_dims(phys_dims: &[u64], minor_to_major: &[usize]) -> Vec<u64> {
+    let inv = inverse_perm(&major_to_minor(minor_to_major));
+    inv.into_iter().map(|i| phys_dims[i]).collect()
+}
+
 /// Serializes an `xla::ShapeProto` (`xla/xla_data.proto`):
 /// `2: PrimitiveType element_type`, `3: repeated int64 dimensions`,
 /// `5: LayoutProto layout { 1: repeated int64 minor_to_major, 8: int64 memory_space }`.
 ///
 /// Pass `memory_space = None` for layout-less token shapes; pass `Some(ms)` (`0` for device,
-/// `5` for pinned host) for canonical row-major array shapes (always emitting field `5`, even
-/// when empty for a scalar in memory space 0, so `Shape::FromProto` preserves `has_layout()`).
-pub(crate) fn write_shape_proto(element_type: i32, dims: &[u64], memory_space: Option<i64>) -> Vec<u8> {
+/// `5` for pinned host) for dense array shapes (always emitting field `5`, even when empty for a
+/// scalar in memory space 0, so `Shape::FromProto` preserves `has_layout()`).
+pub(crate) fn write_shape_proto_with_layout(
+    element_type: i32,
+    dims: &[u64],
+    minor_to_major: Option<&[usize]>,
+    memory_space: Option<i64>,
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(dims.len() * 4 + 24);
     write_varint_field(&mut out, 2, element_type as u64);
     write_packed_varint_field(&mut out, 3, dims.iter().copied());
     if let Some(ms) = memory_space {
         let mut layout = Vec::with_capacity(dims.len() * 2 + 12);
-        write_packed_varint_field(&mut layout, 1, (0..dims.len() as u64).rev());
+        match minor_to_major {
+            Some(order) => write_packed_varint_field(&mut layout, 1, order.iter().map(|&d| d as u64)),
+            None => write_packed_varint_field(&mut layout, 1, (0..dims.len() as u64).rev()),
+        }
         write_varint_field(&mut layout, 8, ms as u64);
         write_varint(&mut out, (5u64 << 3) | 2);
         write_varint(&mut out, layout.len() as u64);
         out.extend_from_slice(&layout);
     }
     out
+}
+
+/// Canonical row-major convenience wrapper around [`write_shape_proto_with_layout`].
+#[cfg(test)]
+pub(crate) fn write_shape_proto(element_type: i32, dims: &[u64], memory_space: Option<i64>) -> Vec<u8> {
+    write_shape_proto_with_layout(element_type, dims, None, memory_space)
 }
 
 /// Decoded `xla::ShapeProto`: `(element_type, dimensions, optional (minor_to_major, memory_space))`.
@@ -354,15 +430,18 @@ fn truths(field: &Field<'_>, into: &mut Which) -> Result<(), Error> {
     Ok(())
 }
 
-/// Returns whether a serialized `xla::ShapeProto` (array or recursive tuple) carries only
-/// canonical row-major layouts (empty `tiles`, empty `dim_level_types`, and `minor_to_major`
-/// equal to `[rank - 1, ..., 0]` when present).
-fn is_canonical_row_major_shape_proto(message: &[u8]) -> Result<bool, Error> {
+/// Extracts dense `minor_to_major` layouts from a serialized `xla::ShapeProto` (flattening nested
+/// tuple shapes recursively). Appends `None` for each canonical row-major or layout-less leaf and
+/// `Some(minor_to_major)` for each non-canonical dense permutation; refuses tiled, sparse, packed,
+/// or padded layouts as unimplemented.
+fn read_dense_shape_layouts(message: &[u8], out: &mut Vec<Option<Vec<usize>>>) -> Result<(), Error> {
+    let mut element_type = 0u64;
     let mut dims = Vec::new();
     let mut tuple_shapes: Vec<&[u8]> = Vec::new();
     let mut layout_bytes: Option<&[u8]> = None;
     fields(message, |number, field| {
         match (number, field) {
+            (2, Field::Number(v)) => element_type = v,
             (3, f) => numbers(&f, &mut dims)?,
             (4, Field::Bytes(sub)) => tuple_shapes.push(sub),
             (5, Field::Bytes(l)) => layout_bytes = Some(l),
@@ -370,23 +449,23 @@ fn is_canonical_row_major_shape_proto(message: &[u8]) -> Result<bool, Error> {
         }
         Ok(())
     })?;
-    if !tuple_shapes.is_empty() {
+    // `xla::PrimitiveType::TUPLE == 13` (including empty tuple `tuple<>`).
+    if !tuple_shapes.is_empty() || element_type == 13 {
         for sub in tuple_shapes {
-            if !is_canonical_row_major_shape_proto(sub)? {
-                return Ok(false);
-            }
+            read_dense_shape_layouts(sub, out)?;
         }
-        return Ok(true);
+        return Ok(());
     }
     let Some(layout) = layout_bytes else {
-        return Ok(true);
+        out.push(None);
+        return Ok(());
     };
     let mut minor_to_major = Vec::new();
-    let mut non_canonical = false;
+    let mut non_dense = false;
     fields(layout, |number, field| {
         match (number, field) {
             (1, f) => numbers(&f, &mut minor_to_major)?,
-            // Memory space (8) and default unpadded tail alignment (16 = 0 | 1) are canonical.
+            // Memory space (8) and default unpadded tail alignment (16 = 0 | 1) are dense.
             (8, Field::Number(_)) => {}
             (16, Field::Number(0 | 1)) => {}
             (9, Field::Number(0)) => {}
@@ -394,46 +473,55 @@ fn is_canonical_row_major_shape_proto(message: &[u8]) -> Result<bool, Error> {
                 let mut levels = Vec::new();
                 numbers(&Field::Bytes(packed), &mut levels)?;
                 if levels.iter().any(|&v| v != 0) {
-                    non_canonical = true;
+                    non_dense = true;
                 }
             }
             (6, Field::Bytes([])) => {}
             // Reject packed `element_size_in_bits` (7), padded `tail_padding_alignment_in_elements`
             // (16 > 1), non-empty `tiles` (6), sparse/non-dense dims, or any other non-default field.
-            _ => non_canonical = true,
+            _ => non_dense = true,
         }
         Ok(())
     })?;
-    if non_canonical {
-        return Ok(false);
+    if non_dense {
+        return Err(Error::unimplemented("non-dense layouts chosen by the caller"));
     }
     if minor_to_major.is_empty() {
-        return Ok(dims.is_empty());
+        if dims.is_empty() {
+            out.push(None);
+            return Ok(());
+        }
+        return Err(Error::unimplemented("layouts without minor_to_major chosen by the caller"));
     }
-    Ok(minor_to_major.len() == dims.len()
-        && minor_to_major.iter().copied().eq((0..dims.len() as i64).rev()))
+    out.push(validate_minor_to_major(&minor_to_major, dims.len())?);
+    Ok(())
 }
 
 impl Options {
-    /// Reads a serialized `CompileOptionsProto`. What it asks of XLA alone is left aside; what would change what
-    /// the program takes or returns is refused, while canonical row-major caller layouts are accepted.
+    /// Reads a serialized `CompileOptionsProto`, preserving dense caller-chosen argument/result
+    /// layouts, `parameter_is_tupled_arguments`, replica/partition counts, device assignment, and
+    /// determinism flags.
     pub fn read(message: &[u8]) -> Result<Self, Error> {
         let mut options = Self::default();
         fields(message, |number, field| {
             match (number, field) {
                 (1, Field::Bytes(layout)) if !layout.is_empty() => {
-                    if !is_canonical_row_major_shape_proto(layout)? {
-                        return Err(Error::unimplemented("layouts chosen by the caller"));
-                    }
+                    read_dense_shape_layouts(layout, &mut options.argument_layouts)?;
                 }
-                (2, Field::Number(tupled)) if tupled != 0 => {
-                    return Err(Error::unimplemented("arguments given as one tuple"));
+                (2, Field::Number(tupled)) => {
+                    options.tupled_arguments = tupled != 0;
                 }
                 (3, Field::Bytes(build)) => options.read_build(build)?,
                 _ => {}
             }
             Ok(())
         })?;
+        if options.argument_layouts.iter().all(Option::is_none) {
+            options.argument_layouts.clear();
+        }
+        if options.result_layouts.iter().all(Option::is_none) {
+            options.result_layouts.clear();
+        }
         Ok(options)
     }
 
@@ -443,9 +531,8 @@ impl Options {
         fields(message, |number, field| {
             match (number, field) {
                 (2, Field::Bytes(layout)) if !layout.is_empty() => {
-                    if !is_canonical_row_major_shape_proto(layout)? {
-                        return Err(Error::unimplemented("layouts chosen by the caller"));
-                    }
+                    self.result_layouts.clear();
+                    read_dense_shape_layouts(layout, &mut self.result_layouts)?;
                 }
                 (3, Field::Bytes(debug)) => self.read_debug(debug)?,
                 (4, Field::Number(replicas)) => self.replicas = count(replicas)?,
@@ -522,7 +609,7 @@ mod tests {
         let options = Options::read(&[&[0x1a, build.len() as u8][..], &build].concat()).expect("options");
         assert_eq!([0, 1, 2].map(|nth| options.outputs.has(nth)), [true, false, false]);
         assert_eq!([0, 1, 2].map(|nth| options.inputs.has(nth)), [true, true, true]);
-        assert!(Options::read(&[0x10, 1]).is_err());
+        assert!(Options::read(&[0x10, 1]).expect("tupled args").tupled_arguments);
         assert!(Options::read(&[0x1a, 2, 0x20, 0]).is_err());
     }
 
@@ -591,8 +678,8 @@ mod tests {
         let token = write_shape_proto(17, &[], None);
         assert_eq!(read_shape_proto(&token).expect("token shape"), (17, vec![], None));
 
-        // Canonical row-major argument/result layouts are accepted in CompileOptionsProto;
-        // non-row-major minor_to_major layouts remain refused.
+        // Canonical row-major argument/result layouts normalize to empty; non-canonical dense
+        // `minor_to_major` permutations are preserved; non-dense/tiled/padded layouts are refused.
         let mut opts_ok = Vec::new();
         write_bytes_field(&mut opts_ok, 1, &arr);
         let mut build_ok = Vec::new();
@@ -600,15 +687,15 @@ mod tests {
         write_bytes_field(&mut opts_ok, 3, &build_ok);
         assert_eq!(Options::read(&opts_ok), Ok(Options::default()));
 
-        let mut col_major = Vec::new();
-        write_varint_field(&mut col_major, 2, 11);
-        write_packed_varint_field(&mut col_major, 3, [2, 3]);
-        let mut col_layout = Vec::new();
-        write_packed_varint_field(&mut col_layout, 1, [0, 1]);
-        write_bytes_field(&mut col_major, 5, &col_layout);
-        let mut opts_bad = Vec::new();
-        write_bytes_field(&mut opts_bad, 1, &col_major);
-        assert_eq!(Options::read(&opts_bad).unwrap_err().code, crate::Code::Unimplemented);
+        let col_major = write_shape_proto_with_layout(11, &[2, 3], Some(&[0, 1]), Some(0));
+        let mut opts_col = Vec::new();
+        write_bytes_field(&mut opts_col, 1, &col_major);
+        let mut build_col = Vec::new();
+        write_bytes_field(&mut build_col, 2, &col_major);
+        write_bytes_field(&mut opts_col, 3, &build_col);
+        let parsed_col = Options::read(&opts_col).expect("dense col-major layouts");
+        assert_eq!(parsed_col.argument_layouts, vec![Some(vec![0, 1])]);
+        assert_eq!(parsed_col.result_layouts, vec![Some(vec![0, 1])]);
 
         // Packed `element_size_in_bits` (field 7) and padded `tail_padding_alignment_in_elements` (field 16 > 1)
         // must be refused as non-canonical caller layouts.

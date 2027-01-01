@@ -13,7 +13,7 @@ use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::Kernel;
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Schedule {
     Host(Plan),
     /// Ranks with the same accesses share a plan for every loop and

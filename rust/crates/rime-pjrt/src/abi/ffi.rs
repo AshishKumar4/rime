@@ -1257,11 +1257,11 @@ struct BufferMeta {
 }
 
 impl BufferMeta {
-    fn from_shape(shape: &Shape, is_token: bool) -> Self {
+    fn from_shape(shape: &Shape, is_token: bool, logical_dims: Option<&[u64]>) -> Self {
         if is_token {
             return Self { dtype: XLA_FFI_DataType_TOKEN, dims: Box::new([]), bytes: 0 };
         }
-        let dims: Vec<i64> = shape.dims.iter().map(|&d| d as i64).collect();
+        let dims: Vec<i64> = logical_dims.unwrap_or(&shape.dims).iter().map(|&d| d as i64).collect();
         Self { dtype: shape.element.xla_ffi_dtype(), dims: dims.into_boxed_slice(), bytes: shape.bytes() }
     }
 }
@@ -1403,12 +1403,20 @@ pub(crate) fn instantiate(
     let operands: Vec<BufferMeta> = operand_shapes
         .iter()
         .zip(&call.operand_tokens)
-        .map(|(s, &tok)| BufferMeta::from_shape(s, tok))
+        .enumerate()
+        .map(|(i, (s, &tok))| {
+            let logical = call.operand_logical_dims.get(i).and_then(Option::as_deref);
+            BufferMeta::from_shape(s, tok, logical)
+        })
         .collect();
     let results: Vec<BufferMeta> = result_shapes
         .iter()
         .zip(&call.result_tokens)
-        .map(|(s, &tok)| BufferMeta::from_shape(s, tok))
+        .enumerate()
+        .map(|(i, (s, &tok))| {
+            let logical = call.result_logical_dims.get(i).and_then(Option::as_deref);
+            BufferMeta::from_shape(s, tok, logical)
+        })
         .collect();
 
     if call.api_version == 4 {

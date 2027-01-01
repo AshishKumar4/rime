@@ -33,7 +33,7 @@ use crate::frames::{Doing, Frame, Turns, Work, frames};
 use crate::fuse::{Fuser, Views};
 use crate::kernel::{Kernel, Kernels, Plain};
 use crate::number::Element;
-use crate::options::Options;
+use crate::options::{Options, inverse_perm, is_canonical_minor_to_major, major_to_minor, permute_dims, unpermute_dims};
 use crate::partition::{Local, Speeds, partition};
 use crate::program::{Binary, Node, Op, Origin, Param, Program, Shape, Space, Value};
 use crate::sharding::Split;
@@ -505,7 +505,7 @@ impl StageTilesPlan {
 }
 
 /// A program ready to run.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Compiled {
     pub program: Program,
     pub steps: Vec<Step>,
@@ -519,8 +519,7 @@ pub struct Compiled {
     /// The tensor of each argument and of each result.
     pub inputs: Vec<usize>,
     pub outputs: Vec<usize>,
-    /// The shapes of its results. One that takes over an argument's memory has as many bytes, and may be of another
-    /// shape and type.
+    /// The logical shapes of its results (with physical storage in `tensors[outputs[i]]` per `output_layouts`).
     pub results: Vec<Shape>,
     /// The part of each argument and of each result that each device has, where that is not all of it. All shapes here
     /// are of those parts.
@@ -532,6 +531,10 @@ pub struct Compiled {
     pub(crate) sku: Option<String>,
     /// Per-stage active-CTA evaluators for dynamic-work-gated `Loops` launches, indexed by `Constant::StageTiles`.
     pub stage_tiles: Vec<StageTilesPlan>,
+    /// Non-canonical dense `minor_to_major` layouts for `main` inputs (empty when all canonical).
+    pub input_layouts: Vec<Option<Vec<usize>>>,
+    /// Non-canonical dense `minor_to_major` layouts for `main` user outputs (empty when all canonical).
+    pub output_layouts: Vec<Option<Vec<usize>>>,
 }
 
 /// Memory that steps work on.
@@ -702,6 +705,45 @@ pub(crate) fn fit(program: &Program, options: &Options) -> Result<(), Error> {
         let (asked, own) = (options.partitions, program.partitions);
         return Err(Error::invalid(format!("a program for {own} partitions is to be compiled for {asked}")));
     }
+    let main_body = program.body_of(program.main);
+    if !options.argument_layouts.is_empty() {
+        if options.argument_layouts.len() != main_body.args.len() {
+            return Err(Error::invalid(format!(
+                "{} argument layouts for a program with {} arguments",
+                options.argument_layouts.len(),
+                main_body.args.len(),
+            )));
+        }
+        for (i, layout) in options.argument_layouts.iter().enumerate() {
+            if let Some(order) = layout {
+                let rank = program.values[main_body.args[i]].dims.len();
+                if order.len() != rank {
+                    return Err(Error::invalid(format!(
+                        "argument {i} layout {order:?} does not match rank {rank}"
+                    )));
+                }
+            }
+        }
+    }
+    if !options.result_layouts.is_empty() {
+        let user_outputs = main_body.results.len().saturating_sub(program.hidden_dim_outputs);
+        if options.result_layouts.len() != user_outputs {
+            return Err(Error::invalid(format!(
+                "{} result layouts for a program with {user_outputs} outputs",
+                options.result_layouts.len(),
+            )));
+        }
+        for (i, layout) in options.result_layouts.iter().enumerate() {
+            if let Some(order) = layout {
+                let rank = program.values[main_body.results[i]].dims.len();
+                if order.len() != rank {
+                    return Err(Error::invalid(format!(
+                        "result {i} layout {order:?} does not match rank {rank}"
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -749,7 +791,13 @@ fn each_way(
         }
         tries.push(local);
         for local in tries {
-            if let Some(taken) = take(finish(local, (target, options.deterministic), fingerprint.clone())?) {
+            let compiled = finish_with_layouts(
+                local,
+                (target, options.deterministic),
+                (&options.argument_layouts, &options.result_layouts),
+                fingerprint.clone(),
+            )?;
+            if let Some(taken) = take(compiled) {
                 return Ok(Some(taken));
             }
         }
@@ -786,13 +834,117 @@ fn main_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<
         .collect()
 }
 
+/// Wraps `main` inputs and user outputs with fusible boundary `Op::Transpose` nodes whenever the
+/// caller requested non-canonical dense `minor_to_major` layouts, keeping internal computation in
+/// canonical row-major order and exposing normalized layout tables.
+fn apply_boundary_layouts(
+    program: &mut Program,
+    arg_layouts: &[Option<Vec<usize>>],
+    res_layouts: &[Option<Vec<usize>>],
+) -> (Vec<Option<Vec<usize>>>, Vec<Option<Vec<usize>>>) {
+    let main_body = program.main().body;
+    let user_outputs = program.bodies[main_body].results.len().saturating_sub(program.hidden_dim_outputs);
+    let mut norm_inputs: Vec<Option<Vec<usize>>> = Vec::new();
+    if !arg_layouts.is_empty() {
+        let mut prefix = Vec::new();
+        let orig_args = program.bodies[main_body].args.clone();
+        norm_inputs.reserve(orig_args.len());
+        for (i, &logical_arg) in orig_args.iter().enumerate() {
+            let custom = arg_layouts
+                .get(i)
+                .and_then(Option::as_ref)
+                .filter(|m2m| !is_canonical_minor_to_major(m2m))
+                .cloned();
+            if let Some(m2m) = custom {
+                let logical_shape = program.values[logical_arg].clone();
+                let p = major_to_minor(&m2m);
+                let inv_p = inverse_perm(&p);
+                let phys_dims = permute_dims(&logical_shape.dims, &m2m);
+                let phys_shape = Shape { element: logical_shape.element, dims: phys_dims.clone() };
+                let phys_arg = program.values.len();
+                program.values.push(phys_shape);
+                program.bodies[main_body].args[i] = phys_arg;
+                prefix.push(Node {
+                    op: Op::transpose(inv_p, &phys_dims),
+                    operands: vec![phys_arg],
+                    results: vec![logical_arg],
+                    captures: Vec::new(),
+                });
+                norm_inputs.push(Some(m2m));
+            } else {
+                norm_inputs.push(None);
+            }
+        }
+        if !prefix.is_empty() {
+            let old = std::mem::take(&mut program.bodies[main_body].nodes);
+            prefix.extend(old);
+            program.bodies[main_body].nodes = prefix;
+        }
+        if norm_inputs.iter().all(Option::is_none) {
+            norm_inputs.clear();
+        }
+    }
+    let mut norm_outputs: Vec<Option<Vec<usize>>> = Vec::new();
+    if !res_layouts.is_empty() {
+        norm_outputs.reserve(user_outputs);
+        for j in 0..user_outputs {
+            let custom = res_layouts
+                .get(j)
+                .and_then(Option::as_ref)
+                .filter(|m2m| !is_canonical_minor_to_major(m2m))
+                .cloned();
+            if let Some(m2m) = custom {
+                let logical_res = program.bodies[main_body].results[j];
+                let logical_shape = program.values[logical_res].clone();
+                let p = major_to_minor(&m2m);
+                let phys_dims = permute_dims(&logical_shape.dims, &m2m);
+                let phys_shape = Shape { element: logical_shape.element, dims: phys_dims };
+                let phys_res = program.values.len();
+                program.values.push(phys_shape);
+                program.bodies[main_body].nodes.push(Node {
+                    op: Op::transpose(p.clone(), &logical_shape.dims),
+                    operands: vec![logical_res],
+                    results: vec![phys_res],
+                    captures: Vec::new(),
+                });
+                program.bodies[main_body].results[j] = phys_res;
+                if p.first() == Some(&0)
+                    && let Some(expr) = program.dynamic_dim0.get(&logical_res).cloned()
+                {
+                    program.dynamic_dim0.insert(phys_res, expr);
+                }
+                if let Some(origin) = program.origins.get(&logical_res).cloned() {
+                    program.origins.insert(phys_res, origin);
+                }
+                norm_outputs.push(Some(m2m));
+            } else {
+                norm_outputs.push(None);
+            }
+        }
+        if norm_outputs.iter().all(Option::is_none) {
+            norm_outputs.clear();
+        }
+    }
+    (norm_inputs, norm_outputs)
+}
+
 /// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
 /// to the bit (`deterministic`).
 pub(crate) fn finish(
-    mut local: Local,
+    local: Local,
     (target, deterministic): (&Target, bool),
     fingerprint: String,
 ) -> Result<Compiled, Error> {
+    finish_with_layouts(local, (target, deterministic), (&[], &[]), fingerprint)
+}
+
+fn finish_with_layouts(
+    mut local: Local,
+    (target, deterministic): (&Target, bool),
+    (arg_layouts, res_layouts): (&[Option<Vec<usize>>], &[Option<Vec<usize>>]),
+    fingerprint: String,
+) -> Result<Compiled, Error> {
+    let (input_layouts, output_layouts) = apply_boundary_layouts(&mut local.program, arg_layouts, res_layouts);
     // What Rime's recognition finds of its kernels becomes their composites, before products are put in their order:
     // of each layer of a scan, written out turn by turn, as of a program that has its layers apart.
     let viewable = viewable(&local.program);
@@ -881,7 +1033,7 @@ pub(crate) fn finish(
         views = fuser.views;
         crate::simplify::propagate_same_origins(&mut local.program, &views.same);
     }
-    place(local, main, views, (hosted, stacks), (target, loops.as_ref()), fingerprint)
+    place(local, main, views, (hosted, stacks), (target, loops.as_ref()), (input_layouts, output_layouts), fingerprint)
 }
 
 type ReadSlot = (usize, usize);
@@ -2836,6 +2988,25 @@ impl Compiled {
         self.results.len().saturating_sub(self.program.hidden_dim_outputs)
     }
 
+    /// Non-canonical dense `minor_to_major` layout expected for input `index`, or `None` for canonical row-major.
+    pub fn input_layout(&self, index: usize) -> Option<&[usize]> {
+        self.input_layouts.get(index).and_then(Option::as_deref)
+    }
+
+    /// Non-canonical dense `minor_to_major` layout produced for user output `index`, or `None` for canonical row-major.
+    pub fn output_layout(&self, index: usize) -> Option<&[usize]> {
+        self.output_layouts.get(index).and_then(Option::as_deref)
+    }
+
+    /// Logical shape of input `index` (unpermuted from physical storage when `input_layout(index)` is set).
+    pub fn input_logical_shape(&self, index: usize) -> Shape {
+        let phys = &self.tensors[self.inputs[index]].shape;
+        match self.input_layout(index) {
+            Some(m2m) => Shape { element: phys.element, dims: unpermute_dims(&phys.dims, m2m) },
+            None => phys.clone(),
+        }
+    }
+
     /// A sharded computation can be entirely local on every rank.
     /// Only actual exchanges need a distributed submission order.
     pub fn communicates(&self) -> bool {
@@ -2867,6 +3038,7 @@ fn place(
     views: Views,
     (hosted, stacks): (HashSet<Value>, stacks::Stacks),
     (target, device): (&Target, Option<&LoopTarget>),
+    (input_layouts, output_layouts): (Vec<Option<Vec<usize>>>, Vec<Option<Vec<usize>>>),
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;
@@ -2953,7 +3125,18 @@ fn place(
         });
     }
     let outputs: Vec<usize> = goals.iter().map(|goal| goal.tensor).collect();
-    let results = main.results.iter().map(|value| program.values[*value].clone()).collect();
+    let results: Vec<Shape> = main
+        .results
+        .iter()
+        .enumerate()
+        .map(|(j, value)| {
+            let phys = &program.values[*value];
+            match output_layouts.get(j).and_then(Option::as_deref) {
+                Some(m2m) => Shape { element: phys.element, dims: unpermute_dims(&phys.dims, m2m) },
+                None => phys.clone(),
+            }
+        })
+        .collect();
     let steps = placer.steps(main, &goals, index)?;
     let (steps, schedule) = if target.device.is_some() {
         placer.held(steps, target.memory, &speeds)?
@@ -2981,6 +3164,8 @@ fn place(
         fingerprint,
         sku: target.sku(),
         stage_tiles,
+        input_layouts,
+        output_layouts,
     })
 }
 

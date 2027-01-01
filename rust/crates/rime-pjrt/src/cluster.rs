@@ -378,6 +378,26 @@ impl Invocation {
 
     pub(crate) fn launch_id(&self) -> i32 { self.launch }
 
+    /// Exchanges per-process metadata on the already-open `entry` meeting before `admit`/`instance`.
+    /// Any earlier local validation error drops `Invocation` and emits `Leave { failed: true }`,
+    /// unblocking peer processes without deadlock.
+    pub(crate) fn exchange_entry(&mut self, mine: Vec<u8>) -> Result<Vec<Vec<u8>>, Error> {
+        let Some((across, entry)) = self.entry.as_ref() else {
+            return Ok(vec![mine]);
+        };
+        let group = (0..across.participants.len() as u32).collect();
+        let message = Message::Gather { group, result: None, mine };
+        match entry.submit(across.process, message, false) {
+            Ok((all, _)) => Ok(all),
+            Err(err) => {
+                if let Some((across, entry)) = self.entry.take() {
+                    entry.notify(across.process, Message::Leave { failed: true });
+                }
+                Err(err)
+            }
+        }
+    }
+
     fn agree(&mut self, mine: Vec<u8>, ordered: bool) -> Submission {
         let Some((across, entry)) = self.entry.take() else { return Ok((Vec::new(), None)) };
         let group = (0..across.participants.len() as u32).collect();

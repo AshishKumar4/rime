@@ -34,6 +34,12 @@ pub(crate) fn fingerprint(program: &Program, options: &Options, target: &Target)
     selected.clone().for_each(|device| out.write_i64(*device));
     out.write_str(&format!("{:?} {:?}", options.inputs, options.outputs));
     out.write_bool(options.deterministic);
+    if !options.argument_layouts.is_empty() || !options.result_layouts.is_empty() || options.tupled_arguments {
+        out.write_str(&format!(
+            "{:?} {:?} {}",
+            options.argument_layouts, options.result_layouts, options.tupled_arguments
+        ));
+    }
     out.write_bool(target.device.is_some());
     if let Some(device) = &target.device {
         out.write_str(target.sku().as_deref().unwrap_or_default());
@@ -304,6 +310,9 @@ impl Writer<'_> {
                 for &(r, o) in &call.aliases {
                     self.out.write_u64(r as u64);
                     self.out.write_u64(o as u64);
+                }
+                if !call.operand_logical_dims.is_empty() || !call.result_logical_dims.is_empty() {
+                    self.out.write_str(&format!("{:?} {:?}", call.operand_logical_dims, call.result_logical_dims));
                 }
             }
             Op::Unknown(name) => {

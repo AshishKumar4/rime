@@ -6,6 +6,7 @@
 
 use std::collections::BinaryHeap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
 
 use crate::Error;
@@ -16,26 +17,75 @@ use crate::cluster::{Invocation, Team};
 use crate::exchange::Peers;
 use crate::program::Space;
 
+#[derive(Default)]
+struct HostStats {
+    in_use: AtomicU64,
+    peak: AtomicU64,
+}
+
+impl HostStats {
+    fn add(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now = self.in_use.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes);
+        self.peak.fetch_max(now, Ordering::Relaxed);
+    }
+
+    fn sub(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        self.in_use.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> (u64, u64) {
+        let in_use = self.in_use.load(Ordering::Relaxed);
+        let peak = self.peak.load(Ordering::Relaxed).max(in_use);
+        (in_use, peak)
+    }
+
+    fn clear_peak(&self) {
+        let in_use = self.in_use.load(Ordering::Relaxed);
+        self.peak.store(in_use, Ordering::Relaxed);
+    }
+}
+
 /// The host, as several devices.
 pub struct Host {
     target: Target,
+    stats: Vec<Arc<HostStats>>,
 }
 
 impl Host {
     pub fn new(devices: u16) -> Self {
-        Self { target: Target { devices: (0..devices.into()).collect(), ..Target::default() } }
+        let count = usize::from(devices);
+        Self {
+            target: Target { devices: (0..devices.into()).collect(), ..Target::default() },
+            stats: (0..count).map(|_| Arc::default()).collect(),
+        }
     }
 }
 
-struct HostMemory(RwLock<Vec<u8>>);
+struct HostMemory {
+    bytes: RwLock<Vec<u8>>,
+    len: u64,
+    stats: Arc<HostStats>,
+}
+
+impl Drop for HostMemory {
+    fn drop(&mut self) {
+        self.stats.sub(self.len);
+    }
+}
 
 impl Memory for HostMemory {
     fn len(&self) -> usize {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).len()
+        self.bytes.read().unwrap_or_else(PoisonError::into_inner).len()
     }
 
     fn write(&self, bytes: &[u8]) -> Result<Event, Error> {
-        let mut memory = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        let mut memory = self.bytes.write().unwrap_or_else(PoisonError::into_inner);
         if memory.len() != bytes.len() {
             return Err(Error::internal(format!("{} bytes for a buffer of {}", bytes.len(), memory.len())));
         }
@@ -44,7 +94,7 @@ impl Memory for HostMemory {
     }
 
     fn read(&self, at: usize, into: &mut [u8]) -> Result<(), Error> {
-        let memory = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        let memory = self.bytes.read().unwrap_or_else(PoisonError::into_inner);
         let part = memory.get(at..).and_then(|rest| rest.get(..into.len()));
         into.copy_from_slice(part.ok_or_else(|| Error::internal("a read past the end of a buffer"))?);
         Ok(())
@@ -52,7 +102,7 @@ impl Memory for HostMemory {
 
     /// Its bytes never move: nothing resizes them.
     fn address(&self) -> u64 {
-        self.0.read().unwrap_or_else(PoisonError::into_inner).as_ptr().expose_provenance() as u64
+        self.bytes.read().unwrap_or_else(PoisonError::into_inner).as_ptr().expose_provenance() as u64
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -136,17 +186,35 @@ impl Backend for Host {
         "host"
     }
 
-    /// The host's memory is the operating system's to say of.
-    fn memory(&self, _: i64) -> Result<Option<Held>, Error> {
-        Ok(None)
+    fn memory(&self, device: i64) -> Result<Option<Held>, Error> {
+        let local = self.target.topology.local(device)?;
+        let (in_use, peak) = self.stats[local].snapshot();
+        let limit = self.target.memory_of(device).unwrap_or(i64::MAX as u64);
+        Ok(Some(Held {
+            in_use,
+            peak: Some(peak),
+            limit,
+            pool: None,
+            reserved: None,
+            peak_allocated: Some(peak),
+        }))
+    }
+
+    fn clear_memory_stats(&self, device: i64) -> Result<(), Error> {
+        let local = self.target.topology.local(device)?;
+        self.stats[local].clear_peak();
+        Ok(())
     }
 
     /// The host's memory, whichever the device's is to be.
     fn allocate(&self, device: i64, _: Space, bytes: usize) -> Result<Arc<dyn Memory>, Error> {
-        self.target.topology.local(device)?;
+        let local = self.target.topology.local(device)?;
         // Its devices' memory is the host's.
         let held = eval::zeroed(bytes).map_err(|_| Error::exhausted(format!("no memory for {bytes} bytes of a device's")))?;
-        Ok(Arc::new(HostMemory(RwLock::new(held))))
+        let stats = Arc::clone(&self.stats[local]);
+        let len = bytes as u64;
+        stats.add(len);
+        Ok(Arc::new(HostMemory { bytes: RwLock::new(held), len, stats }))
     }
 
     /// The host's memory there, as its devices' memory is; the host has no streams to wait for.

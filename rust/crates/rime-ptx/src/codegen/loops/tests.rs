@@ -7695,3 +7695,180 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
         "254 in + 1 gate + 255 out + 3 scalars = 513 must decline hoisting so emit_planned_with_launch never fails TooLarge"
     );
 }
+
+#[test]
+fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, Space};
+
+    let count_vec_stores = |k: &GeneratedKernel| -> usize {
+        k.module.kernels[0]
+            .body
+            .stmts()
+            .expect("parse PTX")
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s,
+                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. }
+                        if src.len() >= 2
+                )
+            })
+            .count()
+    };
+
+    // 1. Warp-shared BF16 fold `[rows, cols]` computing `sum(x + y)` AND storing `x + y` via
+    //    native stage-0 in-fold store (`Zone::Fold`), verified across Sm80/Sm90a/Sm100a/Sm103a
+    //    and emulated on both 16B-aligned (`shift = 0`) and unaligned (`shift = 2`) offsets.
+    let make_warp_fold_store = |rows: u64, cols: u64| {
+        let elem_at = Index::dim(0).times(cols as i64).plus(&Index::dim(1));
+        Loops {
+            inputs: vec![buffer(Ty::Bf16, rows * cols), buffer(Ty::Bf16, rows * cols)],
+            outputs: vec![buffer(Ty::F32, rows), buffer(Ty::Bf16, rows * cols)],
+            parts: vec![Part {
+                dims: vec![rows],
+                nodes: vec![
+                    Node::Const(Ty::F32, 0),                       // 0: init 0.0
+                    Node::Held(0),                                 // 1: acc
+                    Node::Beside(0),                               // 2: peer acc
+                    load(0, elem_at.clone()),                      // 3: x[r, c]
+                    load(1, elem_at.clone()),                      // 4: y[r, c]
+                    Node::Binary(Binary::Add, 3, 4),               // 5: x + y (Bf16)
+                    Node::Convert(Ty::F32, 5),                     // 6: f32(x + y)
+                    Node::Binary(Binary::Add, 1, 6),               // 7: acc + f32(x + y)
+                    Node::Binary(Binary::Add, 1, 2),               // 8: join acc + peer
+                ],
+                fold: Some(Fold::new(vec![cols], vec![0], vec![7], vec![8], Vec::new())),
+                stores: vec![
+                    Store::new(0, Index::dim(0), 1),               // post-fold row sum
+                    Store::new(1, elem_at, 5),                     // in-fold residual store
+                ],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        }
+    };
+    let warp_loops = make_warp_fold_store(8, 256);
+    for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
+        let k = emit(&warp_loops, sm).unwrap_or_else(|e| panic!("emit warp in-fold store on {sm:?}: {e:?}"));
+        assert!(
+            count_vec_stores(&k) >= 1,
+            "warp in-fold BF16 store on {sm:?} must emit vectorized global stores"
+        );
+    }
+    let x_h: Vec<u16> = (0..(8 * 256)).map(|i| f32_to_bf16(((i % 11) as f32 - 5.0) * 0.25)).collect();
+    let y_h: Vec<u16> = (0..(8 * 256)).map(|i| f32_to_bf16(((i % 7) as f32 - 3.0) * 0.5)).collect();
+    let to_bytes = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let mut want_res = Vec::with_capacity(8 * 256);
+    let mut want_sum = vec![0.0f32; 8];
+    for r in 0..8 {
+        for c in 0..256 {
+            let idx = r * 256 + c;
+            let xf = f32::from_bits(u32::from(x_h[idx]) << 16);
+            let yf = f32::from_bits(u32::from(y_h[idx]) << 16);
+            let rb = f32_to_bf16(xf + yf);
+            want_res.push(rb);
+            want_sum[r] += f32::from_bits(u32::from(rb) << 16);
+        }
+    }
+    for shift in [0u64, 2] {
+        let out = run(&warp_loops, &[to_bytes(&x_h), to_bytes(&y_h)], shift);
+        assert_eq!(halves(&out[1]), want_res, "warp in-fold residual parity at shift={shift}");
+        let got_sum = read(&out[0]);
+        for r in 0..8 {
+            assert!((got_sum[r] - want_sum[r]).abs() < 1e-4, "warp row {r} sum mismatch at shift={shift}");
+        }
+    }
+
+    // 2. CTA-wide (`BLOCK = 256`) cooperative fold `[2, 2048]` BF16 with in-fold store.
+    let cta_loops = make_warp_fold_store(2, 2048);
+    let x_cta: Vec<u16> = (0..(2 * 2048)).map(|i| f32_to_bf16(((i % 9) as f32 - 4.0) * 0.125)).collect();
+    let y_cta: Vec<u16> = (0..(2 * 2048)).map(|i| f32_to_bf16(((i % 5) as f32 - 2.0) * 0.25)).collect();
+    let out_cta = run(&cta_loops, &[to_bytes(&x_cta), to_bytes(&y_cta)], 0);
+    for idx in 0..(2 * 2048) {
+        let xf = f32::from_bits(u32::from(x_cta[idx]) << 16);
+        let yf = f32::from_bits(u32::from(y_cta[idx]) << 16);
+        assert_eq!(halves(&out_cta[1])[idx], f32_to_bf16(xf + yf), "CTA in-fold residual idx={idx}");
+    }
+
+    // 3. Non-cooperative fold with vector remainder (`[4, 10]` F32, `lanes=4, rest=2`) + in-fold store.
+    let elem_at_10 = Index::dim(0).times(10).plus(&Index::dim(1));
+    let tail_loops = Loops {
+        inputs: vec![buffer(Ty::F32, 40), buffer(Ty::F32, 40)],
+        outputs: vec![buffer(Ty::F32, 4), buffer(Ty::F32, 40)],
+        parts: vec![Part {
+            dims: vec![4],
+            nodes: vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, elem_at_10.clone()),
+                load(1, elem_at_10.clone()),
+                Node::Binary(Binary::Add, 2, 3),
+                Node::Binary(Binary::Add, 1, 4),
+            ],
+            fold: Some(Fold::alone(vec![10], vec![0], vec![5])),
+            stores: vec![Store::new(0, Index::dim(0), 1), Store::new(1, elem_at_10, 4)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    let a40: Vec<f32> = (0..40).map(|i| (i as f32) * 0.5).collect();
+    let b40: Vec<f32> = (0..40).map(|i| (i as f32) * 0.25 + 1.0).collect();
+    let out40 = run(&tail_loops, &[floats(&a40), floats(&b40)], 0);
+    let want40: Vec<f32> = a40.iter().zip(&b40).map(|(a, b)| a + b).collect();
+    assert_eq!(read(&out40[1]), want40, "non-coop remainder in-fold store parity");
+    for r in 0..4 {
+        let sum: f32 = want40[r * 10..(r + 1) * 10].iter().sum();
+        assert!((read(&out40[0])[r] - sum).abs() < 1e-4);
+    }
+
+    // 4. In-place alias safety: 1-stage non-`then` fold store aliasing `out1 -> in0` is valid,
+    //    whereas a multi-stage fold store aliasing `out1 -> in0` is rejected (`can_update == false`).
+    let mut single_stage_inplace = tail_loops.clone();
+    single_stage_inplace.in_place = vec![(1, 0)];
+    assert!(single_stage_inplace.can_update(1, 0), "1-stage matching-index in-fold store may alias in0");
+    let out_ip = run(&single_stage_inplace, &[floats(&a40), floats(&b40)], 0);
+    assert_eq!(read(&out_ip[1]), want40, "in-place 1-stage in-fold store parity");
+
+    let elem_at_ms = Index::dim(0).times(10).plus(&Index::dim(1));
+    let multi_stage = Loops {
+        inputs: vec![buffer(Ty::F32, 40)],
+        outputs: vec![buffer(Ty::F32, 4), buffer(Ty::F32, 40)],
+        parts: vec![Part {
+            dims: vec![4],
+            nodes: vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                Node::Held(1),
+                load(0, elem_at_ms.clone()),
+                Node::Binary(Binary::Add, 1, 3),
+                Node::Binary(Binary::Subtract, 3, 1),
+                Node::Binary(Binary::Add, 2, 5),
+            ],
+            fold: Some(Fold::staged(vec![10], vec![0, 0], vec![4, 6], Vec::new(), Vec::new(), vec![1, 2])),
+            stores: vec![Store::new(0, Index::dim(0), 2), Store::new(1, elem_at_ms, 3)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    assert!(!multi_stage.can_update(1, 0), "multi-stage in-fold store must reject in-place aliasing");
+
+    // 5. Malformed fold stores (missing fold dim or reading `Held`) remain rejected.
+    let bad_store = Loops {
+        inputs: vec![buffer(Ty::F32, 40)],
+        outputs: vec![buffer(Ty::F32, 4)],
+        parts: vec![Part {
+            dims: vec![4],
+            nodes: vec![
+                Node::Const(Ty::F32, 0),
+                Node::Held(0),
+                load(0, Index::dim(0).times(10).plus(&Index::dim(1))),
+                Node::Binary(Binary::Add, 1, 2),
+            ],
+            fold: Some(Fold::alone(vec![10], vec![0], vec![3])),
+            stores: vec![Store::new(0, Index::dim(0), 2)],
+        }],
+        in_place: Vec::new(),
+        scalars: Vec::new(),
+    };
+    assert!(emit(&bad_store, TargetSm::Sm100a).is_err(), "fold-only value stored to non-fold index must fail");
+}
