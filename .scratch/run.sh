@@ -22,14 +22,19 @@ sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --locked
   -p rime-schedule -p rime-mosaic-tpu -p rime-ptx -p rime-py --all-targets -- -D warnings \
   2>&1 | tee "$OUT_DIR/clippy.txt" | tail -n 20
 
-echo "=== 3. build rime wheel + verify OpenXLA Mosaic dialect + real libtpu compile-only (v5e & v6e) ==="
+echo "=== 3. verify OpenXLA Mosaic dialect + real libtpu compile-only (v5e & v6e) ==="
 export UV_LINK_MODE=copy
 uv venv -p 3.12 "$RUNNER_TEMP/py"
 export VIRTUAL_ENV="$RUNNER_TEMP/py"
 export PATH="$VIRTUAL_ENV/bin:$PATH"
-uv pip install --python "$VIRTUAL_ENV/bin/python" maturin pytest jax jaxlib libtpu
-sh tools/rust_toolchain.sh maturin develop --manifest-path rust/crates/rime-py/Cargo.toml --release --locked \
+uv pip install --python "$VIRTUAL_ENV/bin/python" pytest jax jaxlib libtpu
+sh tools/rust_toolchain.sh cargo build --manifest-path rust/Cargo.toml --release --locked -p rime-py \
   2>&1 | tee "$OUT_DIR/maturin.txt" | tail -n 15
+PKG_DIR="$RUNNER_TEMP/rime_pkg"
+mkdir -p "$PKG_DIR/rime"
+cp "${CARGO_TARGET_DIR}/release/lib_rime.so" "$PKG_DIR/rime/_rime.abi3.so"
+printf 'from . import _rime\nfrom ._rime import *\n' > "$PKG_DIR/rime/__init__.py"
+export PYTHONPATH="$PKG_DIR"
 "$VIRTUAL_ENV/bin/pytest" -v tests/test_stage34_codegen.py -k test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect \
   2>&1 | tee "$OUT_DIR/mosaic_py.txt"
 "$VIRTUAL_ENV/bin/python" - <<'PY' 2>&1 | tee "$OUT_DIR/libtpu_compile.txt"
