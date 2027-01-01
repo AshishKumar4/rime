@@ -5419,9 +5419,8 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     let async_v = prefetch && !hoist_v && !qk_ring;
     let do_off_in_dk = if in_output { pairs.shared() * vq * eb } else { 0 };
     // When `overlay_h_ds` (`!prefetch && single && !striped`, e.g. B300 `Dk=Dv=128` at `114,944 B`
-    // = 2 CTAs/SM) leaves `[do_off_in_dk .. c*dk*4)` unused in `%r_dk_addr` until `dK`, pipeline
-    // ALL FIVE 16 KiB token loads (`dV_new`, `dO`, `V_new`, `Q`, `K`) via async `cp.async.cg`
-    // overlapped behind `StatePairs::stage`, `dQ`, `pairs.finish`, and `g` with 0 extra SMEM.
+    // = 2 CTAs/SM) leaves `[do_off_in_dk .. c*dk*4)` unused in `%r_dk_addr` until `dK`,
+    // stage the output adjoint concurrently with the first value tile.
     let overlay_async = !prefetch
         && single
         && !striped
@@ -5647,27 +5646,15 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     if req.delta_rule {
         body.push("add.u64 %rd_dvn_v, %rd_dvn_c, %rd_voff_16;".into());
     }
-    if prefetch && !hoist_do {
-        // In the order the products read them, while the state pairs stage: the delta rule's value adjoint,
-        // the output's adjoint, and without the delta rule the new values.
+    if (prefetch && !hoist_do) || overlay_async {
+        // In issue order, stage both independent operands while the state pairs load.
         if req.delta_rule {
             copied(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNP");
         }
-        body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
-        copied(&mut body, "%rd_do_v", "%r_do_addr", "DOP");
-        if !req.delta_rule {
-            copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
-        }
-    } else if overlay_async {
-        // Launch `dV_new` -> `%r_sa_addr` (if delta), `dO` -> upper `%r_dk_addr`, and (if linear)
-        // `V_new` -> `%r_sa_addr` BEFORE `StatePairs::stage` so all overlap the 64 KiB H/dH loads.
-        if req.delta_rule {
-            copied(&mut body, "%rd_dvn_v", "%r_sa_addr", "DVNP");
-        }
-        if do_off_in_dk == 0 {
-            body.push("mov.u32 %r_do_addr, %r_dk_addr;".into());
-        } else {
+        if overlay_async {
             body.push(format!("add.u32 %r_do_addr, %r_dk_addr, {do_off_in_dk};"));
+        } else {
+            body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
         }
         copied(&mut body, "%rd_do_v", "%r_do_addr", "DOP");
         if !req.delta_rule {
@@ -5705,7 +5692,7 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             body.push("mov.u64 %rd_dst, %rd_dw_c;".into());
         }
         product(&mut body, "%r_dw_addr", SmemAccumMode::Sub, false, dk, ("%r_sa_addr", "%r_sb_addr", ""), true);
-        if async_v || overlay_async {
+        if async_v {
             // The new values replace the value adjoint, which the product has read, while the next one runs.
             copied(&mut body, "%rd_vn_v", "%r_sa_addr", "VNP");
         }
@@ -5716,16 +5703,16 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         arrived(&mut body, 1);
         body.push(format!("add.u32 %r_do_addr, %r_smem_base, {};", layout.do_off));
     } else if overlay_async {
-        arrived(&mut body, 1);
+        arrived(&mut body, u32::from(!req.delta_rule));
     } else if !prefetch {
         tokens(&mut body, "%rd_do_v", "%r_sa_addr", "DOV");
     }
-    // When `async_v || overlay_async` runs `arrived(0)` immediately after `dQ`, `arrived` already
-    // runs `bar.sync 0`; when `!prefetch && !overlay_async`, `tokens` writes `%r_sb_addr` (`H_c`).
-    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", ""), !(async_v || overlay_async));
-    if async_v || overlay_async {
+    let pending_values = async_v || (overlay_async && !req.delta_rule);
+    product(&mut body, "%r_dq_addr", SmemAccumMode::Add, false, dk, (output, "%r_sb_addr", ""), !pending_values);
+    if pending_values {
         arrived(&mut body, 0);
     } else if !hoist_v {
+        // The value adjoint occupied this slot until dW consumed it.
         tokens(&mut body, "%rd_vn_v", values, "VNV");
     }
     if striped {
@@ -5747,32 +5734,37 @@ pub(super) fn build_chunk_bwd_wy_key_body(
     body.push(format!("add.u32 %r_voff, %r_voff, {vq};"));
     body.push("bra L_VLOOP;".into());
     body.push("L_VLOOP_END:".into());
-    if overlay_async {
-        // `%r_sa_addr` (`V_new`) retired at `dK`'s trailing barrier: launch `Q` `cp.async` now so
-        // it overlaps `pairs.finish` + `g` staging, then launch `K` into retired `%r_sb_addr`.
-        head(&mut body, hk, "%r_hk", width, io_eb, &["q", "k"]);
-        emit_copy_rows(&mut body, "%rd_q_c", "%r_sa_addr", c, dk * eb, dk * eb, token_stride(hk, width) * u64::from(eb), core_matrix,
-                       Tail::Zeros("%r_valid"), threads, "QC");
-    }
     if decays {
         // `%r_sb_addr` (`sb_off`) is retired after `L_VLOOP` and spans `>= dk * 4` bytes, keeping
         // any hoisted `V_new` at `%r_sa_addr` intact across stripes.
         pairs.finish(&mut body, "%r_sb_addr");
-        if overlay_async {
-            emit_copy_rows(&mut body, "%rd_k_c", "%r_sb_addr", c, dk * eb, dk * eb, token_stride(hk, width) * u64::from(eb), core_matrix,
-                           Tail::Zeros("%r_valid"), threads, "KC");
-            emit_cp_async_commit(&mut body);
-        }
         // Only now can the exponents replace the last packed adjoint.
         let per_head = req.decay == DecayKind::PerHead;
         head(&mut body, hv, "%r_h", if per_head { 1 } else { width }, 4, &["g", "dg"]);
         if per_head {
-            emit_stage_chunk_head_vec(
-                &mut body,
-                ("%rd_g_c", None, "%r_g_addr"),
-                (hv, !spec.step_exponents, spec.step_exponents),
-                "L_G_DONE",
-            );
+            body.push(format!("setp.lt.u32 %p_in, %r_tid, {c};"));
+            body.push("@!%p_in bra L_G_DONE;".into());
+            body.push("shl.b32 %r_soff, %r_tid, 2;".into());
+            body.push("add.u32 %r_saddr, %r_g_addr, %r_soff;".into());
+            if spec.step_exponents {
+                body.push("setp.lt.u32 %p_rowok, %r_tid, %r_valid;".into());
+                body.push("cvt.u64.u32 %rd_off, %r_tid;".into());
+                body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", token_stride(hv, 1) * 4));
+                body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
+                body.push("mov.f32 %f_tmp, 0f00000000;".into());
+                body.push("@%p_rowok ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                body.push(format!("mul.f32 %f_tmp, %f_tmp, {};", super::lanes::LOG2_E_F32_HEX));
+                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+            } else {
+                // A tail's tokens past its last hold the last one's exponent: no decay past it.
+                body.push("min.u32 %r_tmp, %r_tid, %r_last;".into());
+                body.push("cvt.u64.u32 %rd_off, %r_tmp;".into());
+                body.push(format!("mul.lo.u64 %rd_off, %rd_off, {};", token_stride(hv, 1) * 4));
+                body.push("add.u64 %rd_ptr, %rd_g_c, %rd_off;".into());
+                body.push("ld.global.f32 %f_tmp, [%rd_ptr];".into());
+                body.push("st.shared.f32 [%r_saddr], %f_tmp;".into());
+            }
+            body.push("L_G_DONE:".into());
             if spec.step_exponents && documents {
                 super::heads::emit_zero_mid_chunk_resets(&mut body, "%r_g_addr");
             }
@@ -5780,17 +5772,11 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             emit_stage_tile(&mut body, Staged::Exponents, "%rd_g_c", "%r_g_addr", (c, "%r_last"), (dk, dk),
                             token_stride(hv, width), false, threads, "GPKD");
         }
-        if !overlay_async {
-            body.push("bar.sync 0;".into());
-        }
-    } else if overlay_async {
-        emit_copy_rows(&mut body, "%rd_k_c", "%r_sb_addr", c, dk * eb, dk * eb, token_stride(hk, width) * u64::from(eb), core_matrix,
-                       Tail::Zeros("%r_valid"), threads, "KC");
-        emit_cp_async_commit(&mut body);
+        body.push("bar.sync 0;".into());
     }
 
     // Only a direct dW store needs a token pointer beside the packed adjoint.
-    if !prefetch && !overlay_async {
+    if !prefetch {
         head(&mut body, hk, "%r_hk", width, io_eb, &["q", "k"]);
     }
     head(&mut body, hv, "%r_h", width, io_eb, if held_dw { &["dq", "dk", "dw"] } else { &["dq", "dk"] });
@@ -5817,8 +5803,6 @@ pub(super) fn build_chunk_bwd_wy_key_body(
         // Copied into their own tiles while the products ran, and waited on before reading.
         body.push(format!("add.u32 %r_sa_addr, %r_smem_base, {};", layout.q_off));
         body.push(format!("add.u32 %r_sb_addr, %r_smem_base, {};", layout.k_off));
-    } else if overlay_async {
-        arrived(&mut body, 0);
     } else {
         emit_stage_tile(
             &mut body, Staged::spec_tokens(spec), "%rd_q_c", "%r_sa_addr", (c, "%r_valid"), (dk, dk), token_stride(hk, width),

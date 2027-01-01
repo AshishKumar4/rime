@@ -107,6 +107,13 @@ impl Coordinates for Surface<'_> {
             LaneLayout::Columns => emit_128_comp_role_setup(body, spec),
             LaneLayout::RegisterPairs { split } => emit_hopper_fa3_role_setup(body, spec, first, split),
             LaneLayout::SharedPanel => emit_128_dsdq_role_setup(body),
+            LaneLayout::Interleaved => {
+                tb::emit_load_global_ptr(body, "%rd_lse_base", "ptr_lse");
+                if spec.keeps_tail() {
+                    tb::emit_load_global_ptr(body, "%rd_lse_tail", "ptr_lse_tail");
+                }
+                emit_d_rows_base(body, spec);
+            }
         }
     }
 

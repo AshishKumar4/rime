@@ -383,7 +383,7 @@ pub(crate) fn emit_b128_smem_v4_row_io(
 
 /// Emits packed dual-FP32 (`fma.rn.f32x2` / `add.rn.f32x2` + `ex2` + 4-way packed sum) and one
 /// wide `STTM.x32` (`%r_p0..31`) for 64 BF16/F16 probabilities starting at score column `col_base`.
-pub(crate) fn emit_blackwell_fwd_p64_f32x2(
+pub(crate) fn emit_tmem_probabilities_f32x2(
     body: &mut Vec<String>,
     dtype: MmaDType,
     fused_scale: bool,
@@ -435,30 +435,30 @@ pub(crate) fn emit_f32x2_scale_regs(body: &mut Vec<String>, bank: &str, base: u3
     }
 }
 
-/// Returns whether [`emit_hopper_stmatrix_two_row_tile`] applies to a Hopper TMA-swizzled 16-bit store.
-pub(crate) fn can_hopper_stmatrix_two_row(
+/// Returns whether [`emit_two_row_stmatrix`] applies to a TMA-swizzled 16-bit store.
+pub(crate) fn supports_two_row_stmatrix(
     dtype: MmaDType,
     swizzle: SwizzleMode,
-    tile_kv: u32,
+    tile_cols: u32,
     part: u32,
 ) -> bool {
     if !matches!(dtype, MmaDType::Bf16 | MmaDType::F16) || !part.is_multiple_of(16) {
         return false;
     }
-    let atom = tma_atom_bytes(dtype, swizzle, tile_kv);
+    let atom = tma_atom_bytes(dtype, swizzle, tile_cols);
     atom >= 32 && ((part * 2).is_multiple_of(atom) || (part * 2) < atom)
 }
 
 /// Packs WGMMA Table-139 FP32 fragments into BF16/F16 and stores into TMA-swizzled SMEM via `stmatrix.m8n8.x4`.
-pub(crate) fn emit_hopper_stmatrix_two_row_tile(
+pub(crate) fn emit_two_row_stmatrix(
     body: &mut Vec<String>,
     (dtype, swizzle): (MmaDType, SwizzleMode),
-    (rows, tile_kv): (u32, u32),
+    (rows, tile_cols): (u32, u32),
     (grid_cols, part): (u32, u32),
     (dst_base_reg, val_prefix): (&str, &str),
 ) {
     let cvt = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
-    let atom = tma_atom_bytes(dtype, swizzle, tile_kv);
+    let atom = tma_atom_bytes(dtype, swizzle, tile_cols);
     let part_bytes = part * 2;
     let wcol_in_atom = grid_cols > 1 && part_bytes < atom;
     body.extend([

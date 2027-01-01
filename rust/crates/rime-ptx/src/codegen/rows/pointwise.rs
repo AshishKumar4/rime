@@ -110,14 +110,18 @@ pub(crate) struct MhcStreamMixLaunch {
     pub live_regs: u32,
 }
 
-/// Whether `MhcStreamMix` lowers through the unified `TiledProgram` (`TileOpAttachment::RowProgram`)
-/// compiler (all multi-stream `S in 2..=4` forward/backward/param-grad/squares cases and `S in 5..=8`
-/// without `emit_param_grads`, hoisting `mix`/`rate` in registers with zero SMEM staging).
-pub(crate) const fn mhc_stream_mix_uses_tiled(
-    spec: MhcStreamMixSpec,
-    opts: MhcStreamMixOptions,
+/// Hoist the mixing matrix only if its live slots fit the register budget
+/// with two independent sets of resident row workers. Parameter gradients
+/// also hold a row sum per matrix/rate entry and both input vectors.
+fn mhc_stream_mix_uses_tiled(
+    spec: MhcStreamMixSpec, opts: MhcStreamMixOptions, facts: NvidiaTargetFacts,
 ) -> bool {
-    spec.streams >= 1 && (spec.streams <= 6 || (spec.streams <= 8 && !opts.emit_param_grads))
+    let streams = u64::from(spec.streams);
+    let entries = streams * (streams + 1);
+    let budget = facts.thread_registers.div_ceil(2)
+        .saturating_sub(crate::codegen::rows::plan::ROW_CONTROL_REGISTERS);
+    let accumulators = if opts.emit_param_grads { entries.saturating_add(2 * streams) } else { 0 };
+    streams > 0 && entries.saturating_add(accumulators) <= u64::from(budget)
 }
 
 /// Derives the complete `MhcStreamMix` launch plan (unpinned warp selection when
@@ -132,7 +136,7 @@ pub(crate) fn plan_mhc_stream_mix_launch(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let s_cnt = spec.streams;
-    let use_tiled = mhc_stream_mix_uses_tiled(spec, opts);
+    let use_tiled = mhc_stream_mix_uses_tiled(spec, opts, facts);
     let mix_stride = mhc_mix_smem_stride(s_cnt, opts);
     let mix_elems = s_cnt
         .checked_mul(mix_stride)
@@ -1690,7 +1694,7 @@ pub fn plan_mhc_stream_mix_with_options(
     opts: MhcStreamMixOptions,
     facts: NvidiaTargetFacts,
 ) -> Result<PlannedRowKernel, RowSpecError> {
-    if mhc_stream_mix_uses_tiled(spec, opts) {
+    if mhc_stream_mix_uses_tiled(spec, opts, facts) {
         let tiled = build_mhc_stream_mix_tiled_program(spec, opts, facts)?;
         return plan_tiled_row_program(&tiled, facts);
     }
@@ -1709,7 +1713,7 @@ pub fn emit_mhc_stream_mix_ptx_with_options(
     opts: MhcStreamMixOptions,
     facts: NvidiaTargetFacts,
 ) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    if mhc_stream_mix_uses_tiled(spec, opts) {
+    if mhc_stream_mix_uses_tiled(spec, opts, facts) {
         let tiled = build_mhc_stream_mix_tiled_program(spec, opts, facts)?;
         return emit_tiled_row_program_kernel(&tiled, Emitter::MhcStreamMix, facts);
     }

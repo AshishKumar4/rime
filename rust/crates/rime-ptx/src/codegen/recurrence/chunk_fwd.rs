@@ -1638,12 +1638,11 @@ fn plan_chunk_fwd_h_internal(
     };
     let blocks = heads * u64::from(dv / bv);
     let base_tier = smem_cta_tier(layout.total_bytes);
-    let needed_tier = base_tier.min(blocks.div_ceil(u64::from(facts.multiprocessors)).max(1) as u32);
     let max_buffers = spec.stages(4);
     if stages == 2 && max_buffers > 2 {
         for cand_s in (3..=max_buffers).rev() {
             if let Some(cand_layout) = build_layout(bv, cand_s)
-                && smem_cta_tier(cand_layout.total_bytes) >= needed_tier
+                && smem_cta_tier(cand_layout.total_bytes) >= base_tier
                 && let Some(cand_grid) =
                     super::state_grid(facts, THREADS, cand_layout.total_bytes, 0, blocks, (dk, bv, min_stacked))
                 && cand_grid.waves <= base_grid.waves
@@ -1672,7 +1671,7 @@ fn plan_chunk_fwd_h_internal(
         let vn_bytes = align_up(CHUNK * bv * 2, TILE_ALIGNMENT);
         let cand_total = cand_off.saturating_add(vn_bytes);
         if cand_total <= facts.max_smem_bytes
-            && smem_cta_tier(cand_total) >= needed_tier
+            && smem_cta_tier(cand_total) >= base_tier
             && let Some(cand_grid) =
                 super::state_grid(facts, THREADS, cand_total, 0, blocks, (dk, bv, min_stacked))
             && cand_grid.waves <= base_grid.waves

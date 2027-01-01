@@ -4768,7 +4768,7 @@ fn dependent_products_of_different_tiles_overlap() {
             stmts,
             values + 1,
             "L_MUTANT_WAIT:
-                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_b;
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_bar], %r_round;
                  @!%p_wait bra L_MUTANT_WAIT;",
         );
     });
@@ -4798,28 +4798,20 @@ fn buffers_nothing_uses_are_reported() {
 fn stores_that_hold_tensor_memory_are_reported() {
     let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
         // Delay the consumer role's TMEM release barrier until after its global stores.
-        let first_store = stmts
-            .iter()
-            .position(|s| {
-                matches!(
-                    inst(s),
-                    Some(
-                        PtxInst::Store { space: crate::codegen::inst::Space::Global, .. }
-                            | PtxInst::TmaStore { .. }
-                    )
-                )
-            })
-            .expect("consumer global store");
-        let fence_before = (0..first_store)
-            .rev()
+        let last_load = stmts.iter().rposition(|s| matches!(inst(s), Some(PtxInst::Tcgen05Wait { store: false })))
+            .expect("the last tensor load is complete");
+        let fence_before = (last_load..stmts.len())
             .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Fence { after_sync: false })))
             .expect("fence before TMEM release");
-        let fence_after = (fence_before..first_store)
+        let fence_after = (fence_before..stmts.len())
             .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Fence { after_sync: true })))
             .expect("fence after TMEM release");
-        let ret_pos = (first_store..stmts.len())
+        let ret_pos = (fence_after..stmts.len())
             .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Ret)))
             .expect("consumer ret");
+        assert!(stmts[fence_after..ret_pos].iter().any(|s| matches!(
+            inst(s), Some(PtxInst::Store { space: crate::codegen::inst::Space::Global, .. } | PtxInst::TmaStore { .. })
+        )));
         let rel: Vec<PtxStmt> = stmts.drain(fence_before..=fence_after).collect();
         let insert_at = ret_pos - rel.len();
         stmts.splice(insert_at..insert_at, rel);

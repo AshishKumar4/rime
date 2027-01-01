@@ -100,7 +100,6 @@ const fn scalar_to_io_dtype(dt: ScalarDType) -> Result<ReductionIoDType, RowSpec
     }
 }
 
-/// Converts a `RowMapOut` descriptor to its device-agnostic `RowOutputKind`.
 pub(crate) fn hook_side_input_axis(index: Index) -> rime_schedule::tile_graph::RowInputAxis {
     use rime_schedule::tile_graph::RowInputAxis;
     if index.rank() <= 1 {
@@ -267,21 +266,17 @@ fn map_row_sides(
     bound: &mut [Option<Side>],
     ids: &[rime_schedule::ir::BufferId],
     program: &Program,
-    allow_parts: bool,
 ) -> Result<Vec<usize>, RowSpecError> {
     ids.iter().zip(program.sides()).map(|(&id, &side)| {
         let idx = inputs.iter().position(|&v| v == id).ok_or(RowSpecError::InvalidChainConfig)?;
         let view = views[idx];
-        let valid = match view.shape.len() {
-            1 => match view.dim_names.first().map(String::as_str) {
-                Some("c") => side.index.row == Axis::Broadcast && side.index.col != Axis::Broadcast,
-                Some("r") => side.index.row != Axis::Broadcast && side.index.col == Axis::Broadcast,
-                _ => side.index.rank() <= 1,
-            },
-            2 => side.index.rank() == 2 && !matches!(side.index.col, Axis::Part { .. }),
-            _ => false,
+        use rime_schedule::tile_graph::RowInputAxis;
+        let axes: &[&str] = match hook_side_input_axis(side.index) {
+            RowInputAxis::Col1D => &["c"],
+            RowInputAxis::Row1D => &["r"],
+            RowInputAxis::Elem2D => &["r", "c"],
         };
-        if view.dtype != hook_dtype_to_scalar(side.dtype) || (!allow_parts && !valid)
+        if view.dtype != hook_dtype_to_scalar(side.dtype) || view.dim_names.as_slice() != axes
             || bound[idx].is_some_and(|prev| prev != side)
         {
             return Err(RowSpecError::InvalidChainConfig);
@@ -400,7 +395,7 @@ fn side_slice_anchors(sides: &[Side]) -> Result<(RowAnchor, RowAnchor), RowSpecE
         .iter()
         .enumerate()
         .find_map(|(i, s)| match s.index.row {
-            Axis::Block(1) => Some((i, 0u8, 1u16)),
+            Axis::Block(1) | Axis::Member { span: 1, .. } => Some((i, 0u8, 1u16)),
             Axis::Part { count, .. } | Axis::Parts(count) => Some((i, 0u8, count)),
             _ => None,
         })
@@ -409,9 +404,9 @@ fn side_slice_anchors(sides: &[Side]) -> Result<(RowAnchor, RowAnchor), RowSpecE
         .iter()
         .enumerate()
         .find_map(|(i, s)| {
-            let col_dim = u8::try_from(s.index.rank().checked_sub(1)?).ok()?;
+            let col_dim = u8::try_from(Index { col: Axis::Broadcast, ..s.index }.rank()).ok()?;
             match s.index.col {
-                Axis::Block(1) => Some((i, col_dim, 1u16)),
+                Axis::Block(1) | Axis::Member { span: 1, .. } => Some((i, col_dim, 1u16)),
                 Axis::Part { count, .. } | Axis::Parts(count) => Some((i, col_dim, count)),
                 _ => None,
             }
@@ -1340,7 +1335,7 @@ fn decode_row_reduce_program(
         return Err(RowSpecError::InvalidChainConfig);
     }
     let mut bound_sides: Vec<Option<Side>> = vec![None; op_inputs.len()];
-    let mut map_sides = |ids: &[u32], p: &Program| map_row_sides(op_inputs, &input_views, &mut bound_sides, ids, p, false);
+    let mut map_sides = |ids: &[u32], p: &Program| map_row_sides(op_inputs, &input_views, &mut bound_sides, ids, p);
     let pre_side_args = map_sides(pre_side_views, &pre_prog)?;
     let post_side_args = match &post_prog {
         Some(p) => map_sides(post_side_views, p)?,
@@ -2085,7 +2080,7 @@ fn emit_verified_row_reduce_program_kernel(
             body.push("bra L_P1_END;".into());
             body.push("L_P1_GEN:".into());
         }
-        emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
+        emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, pre_aux_outs.is_empty(), |body, lanes| {
             let ltag = if lanes == 1 { "S" } else { "V" };
             emit_eval_pre(body, lanes, true, true);
             if need_stage {
@@ -2599,7 +2594,7 @@ fn decode_row_persistent_reduce_program(
     let mut seen_views = std::collections::BTreeSet::new();
     let input_views = collect_unique_gmem_input_views(prog, op_inputs, &mut seen_views)?;
     let mut bound_sides: Vec<Option<Side>> = vec![None; op_inputs.len()];
-    let mut map_sides = |ids: &[u32], p: &Program| map_row_sides(op_inputs, &input_views, &mut bound_sides, ids, p, true);
+    let mut map_sides = |ids: &[u32], p: &Program| map_row_sides(op_inputs, &input_views, &mut bound_sides, ids, p);
     let pass1_side_args = match &pass1_prog {
         Some(p) => map_sides(pass1_side_views, p)?,
         None => Vec::new(),
@@ -3324,7 +3319,7 @@ fn emit_verified_row_persistent_reduce_kernel(
         body.push(format!("mul.wide.u32 %rd_row_step, %r_ncta, {warps};"));
         body.push("@%p_smem bra L_row_loop;".into());
         body.push("setp.eq.u32 %p_w0, %r_warp, 0;".into());
-        body.push("cvt.u64.u32 %rd_tmp, %r_cta; selp.u64 %rd_row, %rd_tmp, %rd_rows, %p_w0;".into());
+        body.push("cvt.u64.u32 %rd_tmp, %r_cta; selp.b64 %rd_row, %rd_tmp, %rd_rows, %p_w0;".into());
         body.push("cvt.u64.u32 %rd_row_step, %r_ncta;".into());
     }
 

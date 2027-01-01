@@ -45,6 +45,7 @@ pub(crate) enum LaneLayout {
     PairedRows,
     RegisterPairs { split: bool },
     SharedPanel,
+    Interleaved,
 }
 
 pub(crate) struct Domain<'a> {

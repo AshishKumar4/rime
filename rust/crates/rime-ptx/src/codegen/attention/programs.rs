@@ -166,12 +166,12 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         (RoleKind::Producer, 32, Some(80)), (RoleKind::Producer, 32, Some(80)),
     ]);
     let [
-        b_k_full, b_k_empty, b_v_full, b_v_empty, b_q_full, b_q_empty, b_do_full, b_do_empty,
+        b_kv_full, b_kv_empty, b_q_full, b_q_empty, b_do_full, b_do_empty,
         b_lse_full, b_lse_empty, b_d_full, b_d_empty, b_s_full, b_p_full, b_dp_full, b_ds_tmem,
         b_ds_tmem_wg2, b_dk_done, b_dq_done, b_ds_smem, b_dq_full, b_dq_tmem_empty, b_dq_smem,
         b_ds_smem_empty, b_dq_smem_empty,
     ] = b.bars([
-        (Scope::Cta, 1, true), (Scope::Cta, 1, false), (Scope::Cta, 1, true), (Scope::Cta, 1, false),
+        (Scope::Cta, 1, true), (Scope::Cta, 1, false),
         (Scope::Cta, 1, true), (Scope::Cta, 1, false), (Scope::Cta, 1, true), (Scope::Cta, 1, false),
         (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
         (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
@@ -179,8 +179,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
         (Scope::Cta, 1, false),
     ]);
-    let r_k_held = b.ring(1, tile_bytes, b_k_full, b_k_empty, r_ld, r_mma);
-    let r_v_held = b.ring(1, tile_bytes, b_v_full, b_v_empty, r_ld, r_mma);
+    let r_kv_held = b.ring(1, 2 * tile_bytes, b_kv_full, b_kv_empty, r_ld, r_mma);
     let r_q = b.ring(2, tile_bytes, b_q_full, b_q_empty, r_ld, r_mma);
     let r_do = b.ring(1, tile_bytes, b_do_full, b_do_empty, r_ld, r_mma);
     let r_lse = b.ring(2, lse_stage_bytes, b_lse_full, b_lse_empty, r_st, r_comp);
@@ -188,10 +187,8 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
 
     b.init_all_bars(r_comp);
     b.tmem_alloc(r_comp, 512);
-    b.fill(r_k_held, Fixed(0), &[(k_g, k_s, None)]);
-    b.fill(r_v_held, Fixed(0), &[(v_g, v_s, None)]);
-    b.consume(r_k_held, Fixed(0));
-    b.consume(r_v_held, Fixed(0));
+    b.fill(r_kv_held, Fixed(0), &[(k_g, k_s, None), (v_g, v_s, None)]);
+    b.consume(r_kv_held, Fixed(0));
 
     b.loop_start_domain(r_comp, 2, LoopDomain { walk_order: kf_loop_mode(spec).0, tile_step: 128, runtime_bounded: true, sparse: None, ping_pong_wgs: false });
     b.fill(r_q, Cycling(0), &[(q_g, q_s, None)]);
@@ -286,8 +283,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     wait_cycled_all(&mut b, &[(b_do_empty, r_ld, Scope::Cta), (b_q_empty, r_ld, Scope::Cta), (b_lse_empty, r_st, Scope::Cta), (b_d_empty, r_st, Scope::Cta)]);
     b.loop_end(r_comp);
 
-    b.release(r_k_held, Fixed(0));
-    b.release(r_v_held, Fixed(0));
+    b.release(r_kv_held, Fixed(0));
     b.tcgen_commit(b_dk_done, r_mma, Scope::Cta, 0);
     b.bar_arrive(b_dq_done, r_tdq, Scope::Cta, 0);
     b.bar_wait(b_dk_done, r_comp, Scope::Cta);
@@ -319,8 +315,7 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         super::projection::Outputs { value: Some(dv_g), query: None },
         [Some(q_s), Some(k_s), Some(v_s), Some(do_s), Some(dq_p0_s)],
         slab_members(&[
-            (SmemRegion::Ring(r_k_held), 0, tile_bytes),
-            (SmemRegion::Ring(r_v_held), tile_bytes, tile_bytes),
+            (SmemRegion::Ring(r_kv_held), 0, 2 * tile_bytes),
             (SmemRegion::Ring(r_q), 2 * tile_bytes, 2 * tile_bytes),
             (SmemRegion::Ring(r_do), 4 * tile_bytes, tile_bytes),
             (SmemRegion::View(ds_s), overlay_off, ds_bytes),
@@ -448,7 +443,7 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, max_smem_
         [Some(q_s), Some(k_s), Some(v_s), Some(do_s), None],
         slab_members(&[
             (SmemRegion::Ring(r_q_held), 0, q_bytes),
-            (SmemRegion::Ring(r_do_held), q_bytes, q_bytes),
+            (SmemRegion::Ring(r_do_held), q_bytes + k_bytes, q_bytes),
             (SmemRegion::Ring(r_k), q_bytes, 3 * k_bytes),
             (SmemRegion::Ring(r_v), q_bytes + 3 * k_bytes, 2 * k_bytes),
             (SmemRegion::View(dq_ep_s), q_bytes, dq_ep_bytes),
@@ -948,6 +943,7 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
         b.reg(ScalarDType::F32, vec![128, bq], &["k", "q"]),
         b.reg(ScalarDType::Bf16, vec![128, bq], &["k", "q"]),
     );
+    let reg_ds = b.reg(ScalarDType::Bf16, vec![128, bq], &["k", "q"]);
     let [reg_dv, reg_dk, reg_dq] = [([128, d], ["k", "d"]), ([128, d], ["k", "d"]), ([bq, d], ["q", "d"])]
         .map(|(s, a)| b.reg(ScalarDType::F32, s.to_vec(), &a));
     let [b_ds_full, b_ds_empty, b_dq_full, b_dq_empty, b_dq_done] = b.bars([(Scope::Cta, 1, false); 5]);
@@ -963,12 +959,12 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
         lse_view: c.lse_s, lse_tail_view: c.lse_tail_s, dst_tmem_slice: None,
     });
     b.product_accum((reg_p, c.do_s, reg_dv), (128, head_cols, block_q), c.r_comp, (false, false, true, true));
-    b.reduce(reg_dp, reg_p, 0, c.r_comp, ReduceKind::SoftmaxBwdFromProbs {
+    b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxBwdFromProbs {
         p_view: reg_p, d_view: c.d_s, dst_tmem_slice: None,
     });
-    b.stage(r_ds, Cycling(0), &[(reg_p, ds_s, Some(FragmentMap::Transpose))]);
+    b.stage(r_ds, Cycling(0), &[(reg_ds, ds_s, Some(FragmentMap::Transpose))]);
     b.proxy_fence(c.r_comp);
-    b.product_accum((reg_p, c.q_s, reg_dk), (128, head_cols, block_q), c.r_comp, (false, false, true, true));
+    b.product_accum((reg_ds, c.q_s, reg_dk), (128, head_cols, block_q), c.r_comp, (false, false, true, true));
     b.publish(r_ds, Cycling(0));
     b.consume(r_ds, Cycling(0));
     b.product_accum((ds_s, c.k_s, reg_dq), (block_q, head_cols, 128), c.r_comp, (false, false, false, true));

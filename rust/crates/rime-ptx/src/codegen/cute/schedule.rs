@@ -1427,7 +1427,8 @@ fn emit_mirrored_store(
     let done = format!("L_REFLECT_{}", body.len());
     body.extend([
         "setp.gt.u64 %p_tchk, %rd_lcoord, %rd_gidx;".into(),
-        format!("setp.ge.or.u64 %p_tchk, %rd_gidx, {side}, %p_tchk;"),
+        format!("@%p_tchk bra {done};"),
+        format!("setp.ge.u64 %p_tchk, %rd_gidx, {side};"),
         format!("@%p_tchk bra {done};"),
     ]);
     for (reflected, row, column) in [(false, "%rd_lcoord", "%rd_gidx"), (true, "%rd_gidx", "%rd_lcoord")] {
@@ -5113,6 +5114,7 @@ fn lower_tiled_schedule_impl(
                         (Some(TileOpAttachment::FragmentCopy { map, .. }), ScheduleOp::AsyncCopy { src, dst, .. }) => {
                             match (view_by_id[src].space, view_by_id[dst].space, map) {
                                 (MemorySpace::Tmem, MemorySpace::Smem, FragmentMap::Identity | FragmentMap::SplitRows { .. }) => LaneLayout::SharedPanel,
+                                (MemorySpace::Gmem, _, FragmentMap::InterleaveRows { .. }) => LaneLayout::Interleaved,
                                 (MemorySpace::Gmem, _, FragmentMap::Negate { .. }) => {
                                     if vector_inputs.insert((rid, *src)) {
                                         builder::emit_load_global_ptr(&mut body, &format!("%rd_input{src}"), ext_iface.as_ref().unwrap().view_bindings[src].param_name);
@@ -5600,7 +5602,8 @@ fn lower_tiled_schedule_impl(
                     let fuse_into_op_guard = !uniform
                         && wg_waits.len() == 1
                         && op_sub_wg == Some(wg_waits[0].0)
-                        && ((products.reg_drain_copies.contains_key(&op_idx) && !is_reg_tma_copy)
+                        && ((products.reg_drain_copies.contains_key(&op_idx) && !is_reg_tma_copy
+                            && !matches!(prog.op_attachment(op_idx), Some(TileOpAttachment::FragmentCopy { .. })))
                             || products.by_op.contains_key(&op_idx));
                     if uniform {
                         product::emit_wgmma_wait_flush(&mut body, wg_waits[0].1, true)?;

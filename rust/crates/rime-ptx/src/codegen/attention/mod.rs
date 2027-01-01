@@ -8045,7 +8045,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.b64 %rd_rsum0, {%f_row_sum, %f_row_sum};".into(),
             "mov.b64 %rd_rsum1, {%f_row_sum, %f_row_sum};".into(),
         ]);
-        crate::codegen::cute::schedule::builder::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
+        crate::codegen::cute::schedule::builder::emit_tmem_probabilities_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
         if skip_dead_warps {
             body.push("L_SM_WAIT_O:".into());
         }
@@ -8084,7 +8084,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "mov.b64 %rd_tmp2, {%f_tmp, %f_tmp};".into(),
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
-            crate::codegen::cute::schedule::builder::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
+            crate::codegen::cute::schedule::builder::emit_tmem_probabilities_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
         } else if skip_dead_warps {
             body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
         }
@@ -19471,7 +19471,7 @@ pub(crate) mod tests {
         let cases = [
             ("bw_ws_dq_d256", make_spec("mut_ws_dq", TargetSm::Sm103a, AttentionDirection::BackwardDq, 128, 64, 256, 2, 1, false, dense)),
             ("bw_128x128_d128", make_spec("mut_128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 128, 2, 1, false, dense)),
-            ("bw_pair64q_d128", make_spec("mut_pair64q", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 64, 128, 128, 2, 2, true, dense)),
+            ("bw_pair64q_d128", make_spec("mut_pair64q", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 128, 2, 2, true, dense)),
             ("bw_pk64_dense_d256", make_spec("mut_pk64_d", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 64, 128, 256, 2, 2, true, two_pass_dkv)),
             ("bw_pk64_sparse_d256", make_spec("mut_pk64_s", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 64, 128, 256, 2, 2, true, sparse_dkv)),
             ("hopper_fa3_d128", make_spec("mut_h_d128", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 128, 128, 2, 1, false, dense)),

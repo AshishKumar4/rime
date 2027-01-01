@@ -8,7 +8,7 @@ use crate::ir::{
     BarrierSpec, KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, PrecisionMode,
     RingSpec, RoleKind, RoleSpec, ScalarDType, ScheduleOp, Scope, SwizzleMode, TensorView,
 };
-use crate::protocol::{PingPongConfig, model_check_ping_pong};
+use crate::protocol::PingPongConfig;
 use crate::tile_graph::{
     DrainMode, GridAxis, GridRemap, TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram,
     TiledProgramError, ViewTileMap,
@@ -811,12 +811,11 @@ pub fn build_cluster_product(cfg: ClusterProduct) -> Result<TiledProgram, TiledP
             private_epi_banks: !shared_epilogue_bank,
             tx_bytes_per_step: cfg.dtype.byte_size_of((64 + tn64) * tk64),
         };
-        let steps = [k_tiles.min(4) as u32; 3];
-        if let Err(why) = model_check_ping_pong(pp_cfg, &steps, 4096) {
-            return Err(TiledProgramError::InvalidGridRemap(format!(
-                "HopperPingPong protocol verification failed: {why:?}"
-            )));
-        }
+        // Validate the actual geometry here. The finite interleaving model is
+        // exercised independently of kernel construction in protocol tests.
+        pp_cfg.validate().map_err(|why| TiledProgramError::InvalidGridRemap(
+            format!("invalid alternating product pipeline: {why:?}"),
+        ))?;
 
         for id in [3, 4, 0, 2] {
             let mut alias = views[id].clone();

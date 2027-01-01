@@ -5,7 +5,9 @@ use rime_schedule::physical_layout::TmemColumnLayout;
 
 pub(crate) const BWD128_HDR_BYTES: u32 = 3072;
 pub(crate) const DQWS_HDR_BYTES: u32 = 2048;
-pub(crate) const PAIR64Q_HDR_BYTES: u32 = 2048;
+// Two 64-row statistic panels, per-warp handoff slots, 24 common barriers
+// plus four for the second column stage, and the tensor memory control word.
+const PAIR64Q_HDR_BYTES: u32 = align_up(2 * KF_STATS_STAGE_BYTES + 16 + (384 / 32 + 24 + 4) * 8 + 16, 128);
 pub(crate) const GAPPED_HALF_K_128: TmemColumnLayout = TmemColumnLayout::GappedHalfK { half_cols: 32, stride: 64 };
 
 pub(crate) const fn blackwell_bwd_128x128_smem_const(head_cols: u32, max_smem_bytes: u32) -> Option<u32> {
@@ -8916,8 +8918,8 @@ fn emit_hopper_bwd_phase1_p(
         emit_probs(body, true);
     }
     if spec.makes_key_grads() {
-        if crate::codegen::cute::schedule::builder::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
-            crate::codegen::cute::schedule::builder::emit_hopper_stmatrix_two_row_tile(
+        if crate::codegen::cute::schedule::builder::supports_two_row_stmatrix(spec.dtype, p_swizzle, tile_kv, part) {
+            crate::codegen::cute::schedule::builder::emit_two_row_stmatrix(
                 body, (spec.dtype, p_swizzle), (spec.block_q, tile_kv), (grid.cols, part), ("%r_p_addr", "%f_s"),
             );
         } else {
@@ -8960,8 +8962,8 @@ fn emit_hopper_bwd_phase2_ds(
         }
     }
     f16_ds_hook(body, s_groups * 4);
-    if crate::codegen::cute::schedule::builder::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
-        crate::codegen::cute::schedule::builder::emit_hopper_stmatrix_two_row_tile(
+    if crate::codegen::cute::schedule::builder::supports_two_row_stmatrix(spec.dtype, p_swizzle, tile_kv, part) {
+        crate::codegen::cute::schedule::builder::emit_two_row_stmatrix(
             body, (spec.dtype, p_swizzle), (spec.block_q, tile_kv), (grid.cols, part), ("%r_ds_addr", "%f_dp"),
         );
     } else {
