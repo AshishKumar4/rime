@@ -1807,7 +1807,8 @@ pub(super) fn emit_wgmma_reg_tma_store(
     }
 
     let ep_groups = vp.atom_elems / 8;
-    let overlap_waves = !active_loop_trips.is_empty() && buf_cnt >= 2;
+    let overlap_waves = active_loop_trips.len() == 1 && buf_cnt >= 2;
+    let dynamic_slot_wrap = overlap_waves && !vp.num_atoms.is_multiple_of(buf_cnt);
     for ai in 0..vp.num_atoms {
         if ai >= buf_cnt || overlap_waves {
             let wdone = format!("L_REG_TMA_W_{op_idx}_{ai}");
@@ -1816,11 +1817,33 @@ pub(super) fn emit_wgmma_reg_tma_store(
             });
             emit_wg_sync(body, &format!("W_{ai}"))?;
         }
-        let dst_off_rel = (ai % buf_cnt) * wg_chunk_bytes;
-        if dst_off_rel == 0 {
-            body.push("mov.u32 %r_tma_dst, %r_tmarow;".into());
+        // When overlapping TMA stores across persistent waves with non-aligned atom counts
+        // (e.g. BF16 N=192 -> 3 B128 atoms across 2 staging buffers), rotate by the cumulative
+        // issue index `(wave * num_atoms + ai) % buf_cnt` so wave `w+1` never overwrites the
+        // still-in-flight final buffer from wave `w`.
+        if dynamic_slot_wrap {
+            body.push("cvt.u32.u64 %r_tmp, %rd_lp0;".into());
+            if buf_cnt == 2 {
+                body.push("and.b32 %r_tmp, %r_tmp, 1;".into());
+                if ai % 2 == 1 {
+                    body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
+                }
+            } else {
+                body.push(format!("mad.lo.u32 %r_tmp, %r_tmp, {}, {ai};", vp.num_atoms));
+                if buf_cnt.is_power_of_two() {
+                    body.push(format!("and.b32 %r_tmp, %r_tmp, {};", buf_cnt - 1));
+                } else {
+                    body.push(format!("rem.u32 %r_tmp, %r_tmp, {buf_cnt};"));
+                }
+            }
+            body.push(format!("mad.lo.u32 %r_tma_dst, %r_tmp, {wg_chunk_bytes}, %r_tmarow;"));
         } else {
-            body.push(format!("add.u32 %r_tma_dst, %r_tmarow, {dst_off_rel};"));
+            let dst_off_rel = (ai % buf_cnt) * wg_chunk_bytes;
+            if dst_off_rel == 0 {
+                body.push("mov.u32 %r_tma_dst, %r_tmarow;".into());
+            } else {
+                body.push(format!("add.u32 %r_tma_dst, %r_tmarow, {dst_off_rel};"));
+            }
         }
         let g_start = ai * ep_groups;
         match dst_dtype {

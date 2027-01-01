@@ -5852,6 +5852,15 @@ fn build_ws_tcgen05_kernel(
         };
         if has_tma_producer && is_gmm {
             let emit_gmm_b_tma = |body: &mut Vec<String>, a_map: &str, b_map: &str, bcol_reg: &str, tag: &str| {
+                // `emit_gmm_tma_atoms` advances its K-coordinate cursor across multi-atom tiles;
+                // copy onto `%r_kcoord_b` whenever `a_gather4` runs afterwards so A reads from the
+                // original K coordinate rather than an advanced cursor.
+                let b_kreg = if a_gather4 {
+                    body.push("mov.u32 %r_kcoord_b, %r_kcoord;".into());
+                    "%r_kcoord_b"
+                } else {
+                    "%r_kcoord"
+                };
                 emit_gmm_tma_atoms(
                     body,
                     req.dtype,
@@ -5862,7 +5871,7 @@ fn build_ws_tcgen05_kernel(
                     (a_uses_tma && !a_gather4, b_uses_tma),
                     "%r_sbase",
                     "%r_bbase",
-                    "%r_kcoord",
+                    b_kreg,
                     "%r_arow",
                     bcol_reg,
                     gw,

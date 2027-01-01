@@ -953,7 +953,7 @@ fn derive_batched_raw_plan(
     spec: BatchedGemmSpec,
     facts: NvidiaTargetFacts,
     split_policy: BatchedSplitPolicy,
-) -> Result<(u32, u32, GemmPlanRequest, GemmLaunchPlan, SwizzleMode), EmitError<GemmPlanError>> {
+) -> Result<(u32, u32, GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), EmitError<GemmPlanError>> {
     let Some(b_batch) = spec.effective_b_batch() else {
         return Err(GemmPlanError::InvalidDimensions.into());
     };
@@ -1275,7 +1275,7 @@ fn prepare_batched_pair(
     {
         return Ok(None);
     }
-    let Ok((_, b_group, _, raw_plan, _)) =
+    let Ok((b_batch, b_group, _, raw_plan, _)) =
         derive_batched_raw_plan(spec, facts, BatchedSplitPolicy::OrderedPair)
     else {
         return Ok(None);

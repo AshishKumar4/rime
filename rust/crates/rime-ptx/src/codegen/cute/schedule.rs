@@ -4223,6 +4223,14 @@ pub fn lower_tiled_schedule(
                 body.push(format!("mov.u32 %r_rp{ci}, 0;"));
             }
         }
+        let td_env = TmemDrainCompletionEnv {
+            prog,
+            schedule,
+            op_indices: &op_indices,
+            tmem_rings: &tmem_rings,
+            barrier_offsets: &barrier_offsets,
+            tmem_peer_bar_off,
+        };
         for (seg_pos, op_idx) in op_indices.iter().copied().enumerate() {
             if products.skipped_ops.contains(&op_idx) || auto_cp_skipped_ops.contains(&op_idx) {
                 continue;
@@ -4974,15 +4982,6 @@ pub fn lower_tiled_schedule(
                         let outer_k = ring_outer_k(depth);
                         let tracked = tracked_ring_idx.get(ring).copied();
                         emit_role_guard_enter(&mut body, role_ctx, guarded, &pre_skip);
-                        if in_disjoint_role
-                            && !is_tmem_ring_empty
-                            && active_loops
-                                .iter()
-                                .any(|l| l.3 == Some(AsyncLoopKind::TmaProducer))
-                        {
-                            body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
-                            body.push(format!("@!%p_r0 bra {l_rskip};"));
-                        }
                         if persistent_k_tiles > 0 && depth > 0 {
                             body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{depth};"));
                             body.push("cvt.u32.u64 %r_rpar, %rd_lp0;".into());
@@ -5173,15 +5172,18 @@ pub fn lower_tiled_schedule(
                                 "Reg -> GMEM TmaTransfer missing SMEM staging allocation".into(),
                             )
                         })?;
-                        let wg_bar0 = u32::try_from(role_ctx.idx + 1).map_err(|_| {
+                        // Allocate two WG-private named barrier IDs strictly outside the role
+                        // barrier range `1..=schedule.roles.len()` (and below CTA barrier 15) so
+                        // 128-thread WG syncs never collide with 256-thread role syncs at LoopEnd.
+                        let wg_bar0 = u32::try_from(schedule.roles.len() + 1).map_err(|_| {
                             ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
                         })?;
-                        let wg_bar1 = u32::try_from(schedule.roles.len() + 1).map_err(|_| {
+                        let wg_bar1 = u32::try_from(schedule.roles.len() + 2).map_err(|_| {
                             ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
                         })?;
                         if role_ctx.span.threads == 256 && wg_bar1 >= 15 {
                             return Err(ScheduleLowerError::UnsupportedFeature(
-                                "256t per-WG Reg -> GMEM TMA store requires a spare named barrier (< 15)".into(),
+                                "256t per-WG Reg -> GMEM TMA store requires two spare named barriers (< 15)".into(),
                             ));
                         }
                         let tma_reg = format!("%rd_buf{param_reg_idx}");
@@ -5203,7 +5205,7 @@ pub fn lower_tiled_schedule(
                             &active_loop_trips,
                             *drain,
                         )?;
-                        if !active_loop_trips.is_empty() && buf_cnt >= 2 {
+                        if active_loop_trips.len() == 1 && buf_cnt >= 2 {
                             pending_reg_tma_exit_drain =
                                 Some((role_ctx, active_loops.len(), op_idx));
                         }
@@ -5350,14 +5352,6 @@ pub fn lower_tiled_schedule(
                                 &active_loop_trips,
                                 *drain,
                             )?;
-                            let td_env = TmemDrainCompletionEnv {
-                                prog,
-                                schedule,
-                                op_indices: &op_indices,
-                                tmem_rings: &tmem_rings,
-                                barrier_offsets: &barrier_offsets,
-                                tmem_peer_bar_off,
-                            };
                             emit_tmem_drain_completion(
                                 &mut body, &td_env, (seg_pos, op_idx), role_ctx, &ring_outer_k,
                                 !active_loops.is_empty(), wait_pos, true,
@@ -5853,31 +5847,14 @@ pub fn lower_tiled_schedule(
                         } else {
                             drain_wait = product::emit_tmem_drain_vec(
                                 &mut body,
-                                &format!("CP_{op_idx}"),
-                                tmem.group,
-                                role_ctx,
-                                0,
-                                drain_n,
-                                0,
-                                active_tmem_turn_reg,
-                                layout_b_delta,
-                                layout_f,
-                                Some(slice),
-                                is_rbs,
-                                is_rbs.then_some(rbs_shared_stage_off).flatten(),
+                                &format!("CP_{op_idx}"), tmem.group, role_ctx, 0, drain_n, 0,
+                                active_tmem_turn_reg, layout_b_delta, layout_f, Some(slice),
+                                is_rbs, is_rbs.then_some(rbs_shared_stage_off).flatten(),
                                 store_scalar,
                                 v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                                 None,
                             )?;
                         }
-                        let td_env = TmemDrainCompletionEnv {
-                            prog,
-                            schedule,
-                            op_indices: &op_indices,
-                            tmem_rings: &tmem_rings,
-                            barrier_offsets: &barrier_offsets,
-                            tmem_peer_bar_off,
-                        };
                         emit_tmem_drain_completion(
                             &mut body, &td_env, (seg_pos, op_idx), role_ctx, &ring_outer_k,
                             !active_loops.is_empty(), drain_wait, matches!(dst_st, ViewStorage::Gmem { .. }),
@@ -8073,28 +8050,12 @@ pub fn lower_tiled_schedule(
                             &mut body,
                             &format!("TMHK_{op_idx}"),
                             tmem.group,
-                            role_ctx,
-                            0,
-                            drain_n,
-                            0,
-                            active_tmem_turn_reg,
-                            layout_b_delta,
-                            layout_f,
-                            Some(slice),
-                            false,
-                            None,
+                            role_ctx, 0, drain_n, 0, active_tmem_turn_reg,
+                            layout_b_delta, layout_f, Some(slice), false, None,
                             store_tmem_hook,
                             (vec_len == Some(4)).then_some(&store_quad_hook as product::StoreQuadFn<'_>),
                             (vec_len == Some(8)).then_some(&store_oct_hook as product::StoreOctFn<'_>),
                         )?;
-                        let td_env = TmemDrainCompletionEnv {
-                            prog,
-                            schedule,
-                            op_indices: &op_indices,
-                            tmem_rings: &tmem_rings,
-                            barrier_offsets: &barrier_offsets,
-                            tmem_peer_bar_off,
-                        };
                         emit_tmem_drain_completion(
                             &mut body, &td_env, (seg_pos, op_idx), role_ctx, &ring_outer_k,
                             !active_loops.is_empty(), wait_pos, matches!(out_st, ViewStorage::Gmem { .. }),
@@ -8773,12 +8734,13 @@ pub fn lower_tiled_schedule(
             // immediately after the final `tcgen05.wait::ld` and before the final global stores
             // (`OverlapRule::ReleaseBeforeStore`).
             if tmem.columns != 0 {
-                let dealloc_bar = (schedule.roles.len() + 1).min(15);
+                let dealloc_bar =
+                    (schedule.roles.len() + if reg_tma_stage.is_empty() { 1 } else { 3 }).min(15);
                 let mut rel = Vec::new();
                 rel.push("tcgen05.fence::before_thread_sync;".into());
                 rel.push(format!("barrier.sync {dealloc_bar}, {total_threads};"));
                 rel.push("tcgen05.fence::after_thread_sync;".into());
-                if tmem.group == 2 {
+                if tmem.group == 2 || cluster_ctas > 1 {
                     emit_cluster_barrier(&mut rel);
                 }
                 if role_of(rid).span.start == 0 {
@@ -8792,6 +8754,11 @@ pub fn lower_tiled_schedule(
                 } else {
                     body.extend(rel);
                 }
+            } else if cluster_ctas > 1 {
+                // Converge the cluster before any CTA exits so peer remote `mapa` arrivals
+                // (e.g. terminal Hopper `WgmmaRingPipe` empty-barrier releases) never target an
+                // already-exited CTA's distributed SMEM.
+                emit_cluster_barrier(&mut body);
             }
             body.push("ret;".into());
         } else {
@@ -8802,6 +8769,9 @@ pub fn lower_tiled_schedule(
         if tmem.columns != 0 {
             let mut rel = Vec::new();
             emit_tmem_sync_barrier(&mut rel, tmem.group);
+            if cluster_ctas > 1 && tmem.group != 2 {
+                emit_cluster_barrier(&mut rel);
+            }
             rel.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
             rel.push("@!%p_r0 bra L_TMEM_FREED;".into());
             emit_tmem_dealloc(&mut rel, tmem.group, "%r_tmem", tmem.columns, None);
@@ -8811,6 +8781,8 @@ pub fn lower_tiled_schedule(
             } else {
                 body.extend(rel);
             }
+        } else if cluster_ctas > 1 {
+            emit_cluster_barrier(&mut body);
         }
         if has_syrk_early_exit {
             body.push("L_SYRK_EARLY_EXIT:".into());
@@ -15035,7 +15007,7 @@ mod tests {
             .expect("audit 2x2 A-multicast 2-turn persistent");
             assert!(mc_aud.defects.is_empty(), "2x2 A-multicast defects: {:?}", mc_aud.defects);
             let ma: Vec<f32> = (0..512 * 128).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
-            let mb: Vec<f32> = (0..128 * 256).map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25).collect();
+            let mb: Vec<f32> = (0..128 * 256).map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25).collect();
             let mc_a_box_rows = mc_low.abi.tma_expectations[0].box_dim[1];
             assert_eq!(mc_a_box_rows, 64, "2x2 peer-sliced A TMA box_rows must be local_m/2");
             let mc_c_box_rows = mc_low.abi.tma_expectations[2].box_dim[1];
@@ -15059,129 +15031,74 @@ mod tests {
                 256,
                 mc_low.smem_bytes,
                 &[("tma_arg_0", tma_ma), ("tma_arg_1", tma_mb), ("tma_ret_0", tma_mc)],
-                vec![bf16_bytes(&ma), bf16_bytes(&mb), vec![0u8; 512 * 256 * 2]],
+                vec![bf16_bytes(&ma), bf16_bytes(&mb), vec![0xADu8; 512 * 256 * 2]],
             )
             .expect("run 2x2 A-multicast 2-turn persistent");
+            let mut m_nonzero = false;
             for r in [0usize, 63, 64, 127, 128, 255, 256, 384, 511] {
                 for c in [0usize, 63, 127, 128, 191, 255] {
                     let dot: f32 = (0..128).map(|kk| ma[r * 128 + kk] * mb[kk * 256 + c]).sum();
+                    if dot != 0.0 {
+                        m_nonzero = true;
+                    }
                     let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
                     let idx = (r * 256 + c) * 2;
                     let got_bits = u16::from_le_bytes([mrun.buffers[2][idx], mrun.buffers[2][idx + 1]]);
                     assert_eq!(got_bits, want_bits, "2x2 A-multicast mismatch at ({r},{c})");
                 }
             }
+            assert!(m_nonzero, "2x2 A-multicast witness must test non-zero outputs");
         }
 
-        // 10. Hopper 2-CTA clustered 2-WG Cooperative (`256×128 st=4`, shared B multicast,
-        //     `WgmmaRingPipe` `wait_group 1` + relaxed cluster arrive, 256t `stmatrix.x4` 2D TMA store,
-        //     2-wave persistent `512×128×192`): verifies 0 audit defects and bit-exact BF16 output!
+        // 10. Hopper 2-CTA clustered 2-WG Cooperative (`256×128 st=4`, `256×192 st=3` odd-atom
+        //     2-wave persistent wrap, and `256×128` `b_kn=false` `SplitOuterRows`): verifies 0
+        //     audit defects, disjoint WG/role named barriers, cluster exit sync, and bit-exact
+        //     non-zero BF16 outputs over sentinel-filled destination buffers.
         {
             use rime_schedule::gemm_programs::{
                 HopperCoopGemmConfig, build_tiled_hopper_coop_gemm_program,
             };
-            let hc_prog = build_tiled_hopper_coop_gemm_program(HopperCoopGemmConfig {
-                name: "e2e_hopper_coop_256x128_cl2_p2".into(),
-                m: 512,
-                n: 128,
-                k: 192,
-                tile_n: 128,
-                tile_k: 64,
-                stages: 4,
-                cluster_x: 2,
-                use_tma_store: true,
-                dtype: ScalarDType::Bf16,
-                out_dtype: ScalarDType::Bf16,
-                b_kn: true,
-                grid_remap: GridRemap::SwizzleGroup { group_x: 2 },
-                persistent_workers: Some(1),
-            })
-            .expect("build Hopper 2-WG cooperative");
-            let hc_low = NvidiaPtxLowerer
-                .lower_tiled(&hc_prog, &TargetSm::Sm90a)
-                .expect("lower Hopper 2-WG cooperative");
-            let hc_aud = audit_protocol(
-                &hc_low.kernel,
-                &hc_low.abi,
-                NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(),
-                0,
-            )
-            .expect("audit Hopper 2-WG cooperative");
-            assert!(hc_aud.defects.is_empty(), "Hopper 2-WG coop defects: {:?}", hc_aud.defects);
-            let ha: Vec<f32> = (0..512 * 192).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
-            let hb: Vec<f32> = (0..192 * 128).map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25).collect();
-            let tma_ha = ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d { buf: 0, rows: 512, cols: 192, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
-                TmaSwizzle::B128,
-            );
-            let tma_hb = ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d { buf: 1, rows: 192, cols: 128, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
-                TmaSwizzle::B128,
-            );
-            let tma_hc = ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d { buf: 2, rows: 512, cols: 128, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
-                TmaSwizzle::B128,
-            );
-            let hrun = crate::codegen::machine::launch::try_run_ptx_stmts(
-                hc_low.kernel.body.stmts().unwrap(),
-                Some("smem_sched"),
-                hc_prog.schedule.grid,
-                hc_prog.schedule.cluster,
-                384,
-                hc_low.smem_bytes,
-                &[("tma_arg_0", tma_ha), ("tma_arg_1", tma_hb), ("tma_ret_0", tma_hc)],
-                vec![bf16_bytes(&ha), bf16_bytes(&hb), vec![0u8; 512 * 128 * 2]],
-            )
-            .expect("run Hopper 2-WG cooperative");
-            for r in [0usize, 63, 64, 127, 128, 255, 256, 383, 384, 511] {
-                for c in [0usize, 31, 63, 64, 95, 127] {
-                    let dot: f32 = (0..192).map(|kk| ha[r * 192 + kk] * hb[kk * 128 + c]).sum();
-                    let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
-                    let idx = (r * 128 + c) * 2;
-                    let got_bits = u16::from_le_bytes([hrun.buffers[2][idx], hrun.buffers[2][idx + 1]]);
-                    assert_eq!(got_bits, want_bits, "Hopper 2-WG coop mismatch at ({r},{c})");
-                }
-            }
-            // Also verify `PeerSliceMcast::SplitOuterRows` on BOTH `b_kn=true` odd-atom `N=192`
-            // (`box_rows=32` along K) and `b_kn=false` K-major `B[128, 128]` (`box_rows=64` along N).
-            for (tag, n_dim, b_kn, b_rows, b_cols, b_box_r) in [
-                ("e2e_hopper_coop_256x192_kn", 192u64, true, 192u32, 192u32, 32u32),
-                ("e2e_hopper_coop_256x128_nk", 128u64, false, 128u32, 192u32, 64u32),
+            for (tag, hm, n_dim, stages, b_kn, b_rows, b_cols, b_box_r, pers, remap) in [
+                ("e2e_hopper_coop_256x128_cl2_p2", 512u64, 128u64, 4u32, true, 192u32, 128u32, 64u32, Some(1u32), GridRemap::SwizzleGroup { group_x: 2 }),
+                ("e2e_hopper_coop_256x192_kn_p2", 512, 192, 3, true, 192, 192, 32, Some(1), GridRemap::Identity),
+                ("e2e_hopper_coop_256x128_nk", 256, 128, 3, false, 128, 192, 64, None, GridRemap::Identity),
             ] {
                 let prog = build_tiled_hopper_coop_gemm_program(HopperCoopGemmConfig {
                     name: tag.into(),
-                    m: 256,
+                    m: hm,
                     n: n_dim,
                     k: 192,
                     tile_n: n_dim as u32,
                     tile_k: 64,
-                    stages: 3,
+                    stages,
                     cluster_x: 2,
                     use_tma_store: true,
                     dtype: ScalarDType::Bf16,
                     out_dtype: ScalarDType::Bf16,
                     b_kn,
-                    grid_remap: GridRemap::Identity,
-                    persistent_workers: None,
+                    grid_remap: remap,
+                    persistent_workers: pers,
                 })
-                .expect("build Hopper coop SplitOuterRows");
+                .expect("build Hopper 2-WG cooperative");
                 let low = NvidiaPtxLowerer
                     .lower_tiled(&prog, &TargetSm::Sm90a)
-                    .expect("lower Hopper coop SplitOuterRows");
+                    .expect("lower Hopper 2-WG cooperative");
                 let aud = audit_protocol(
                     &low.kernel,
                     &low.abi,
                     NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(),
                     0,
                 )
-                .expect("audit Hopper coop SplitOuterRows");
+                .expect("audit Hopper 2-WG cooperative");
                 assert!(aud.defects.is_empty(), "{tag} defects: {:?}", aud.defects);
-                let a_buf: Vec<f32> = (0..256 * 192).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+                let hm_u = hm as usize;
+                let n_u = n_dim as usize;
+                let a_buf: Vec<f32> = (0..hm_u * 192).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
                 let b_buf: Vec<f32> = (0..(b_rows as usize) * (b_cols as usize))
-                    .map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25)
+                    .map(|i| (((i * 5 + 2) % 9) as f32 - 4.0) * 0.25)
                     .collect();
                 let tma_a = ParamVal::Swizzled(
-                    Box::new(ParamVal::Tma2d { buf: 0, rows: 256, cols: 192, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                    Box::new(ParamVal::Tma2d { buf: 0, rows: hm as u32, cols: 192, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
                     TmaSwizzle::B128,
                 );
                 let tma_b = ParamVal::Swizzled(
@@ -15189,7 +15106,7 @@ mod tests {
                     TmaSwizzle::B128,
                 );
                 let tma_c = ParamVal::Swizzled(
-                    Box::new(ParamVal::Tma2d { buf: 2, rows: 256, cols: n_dim as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                    Box::new(ParamVal::Tma2d { buf: 2, rows: hm as u32, cols: n_dim as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
                     TmaSwizzle::B128,
                 );
                 let run = crate::codegen::machine::launch::try_run_ptx_stmts(
@@ -15200,23 +15117,32 @@ mod tests {
                     384,
                     low.smem_bytes,
                     &[("tma_arg_0", tma_a), ("tma_arg_1", tma_b), ("tma_ret_0", tma_c)],
-                    vec![bf16_bytes(&a_buf), bf16_bytes(&b_buf), vec![0u8; 256 * (n_dim as usize) * 2]],
+                    vec![bf16_bytes(&a_buf), bf16_bytes(&b_buf), vec![0xADu8; hm_u * n_u * 2]],
                 )
-                .expect("run Hopper coop SplitOuterRows");
-                let n_u = n_dim as usize;
-                for r in [0usize, 63, 64, 127, 128, 191, 192, 255] {
+                .expect("run Hopper 2-WG cooperative");
+                let mut any_nonzero = false;
+                let check_rows: &[usize] = if hm_u == 512 {
+                    &[0, 63, 64, 127, 128, 255, 256, 383, 384, 511]
+                } else {
+                    &[0, 63, 64, 127, 128, 191, 192, 255]
+                };
+                for &r in check_rows {
                     for c in [0usize, 31, 63, 64, 127, n_u - 1] {
                         let dot: f32 = if b_kn {
                             (0..192).map(|kk| a_buf[r * 192 + kk] * b_buf[kk * n_u + c]).sum()
                         } else {
                             (0..192).map(|kk| a_buf[r * 192 + kk] * b_buf[c * 192 + kk]).sum()
                         };
+                        if dot != 0.0 {
+                            any_nonzero = true;
+                        }
                         let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
                         let idx = (r * n_u + c) * 2;
                         let got_bits = u16::from_le_bytes([run.buffers[2][idx], run.buffers[2][idx + 1]]);
                         assert_eq!(got_bits, want_bits, "{tag} mismatch at ({r},{c})");
                     }
                 }
+                assert!(any_nonzero, "{tag} witness must test non-zero outputs");
             }
         }
     }

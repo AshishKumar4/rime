@@ -1866,44 +1866,26 @@ impl Stage4ProjPlan {
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
         let (mut cur, target_sm, max_smem_bytes, sm_count) =
             read_plan_header(bytes, MAGIC_STAGE4_PROJ_PLAN, "stage4_proj")?;
-        let direction: ProjDirection = cur.read_wire()?;
-        let recipe: ProjRecipe = cur.read_wire()?;
-        let form: ProjForm = cur.read_wire()?;
-        let activation: ProjActivation = cur.read_wire()?;
-        let io_dtype: ReductionIoDType = cur.read_wire()?;
-        let out_dtype: ReductionIoDType = cur.read_wire()?;
-        let grad_dtype: ReductionIoDType = cur.read_wire()?;
-        let grad_dtype_up: ReductionIoDType = cur.read_wire()?;
-        let grad_dtype_down: ReductionIoDType = cur.read_wire()?;
-        let rounded_to: Option<ReductionIoDType> = cur.read_wire()?;
-        let banks = cur.read_u8()?;
-        let m = cur.read_u32()?;
-        let k = cur.read_u32()?;
-        let n = cur.read_u32()?;
-        let n_down = cur.read_u32()?;
-        let groups = cur.read_u32()?;
-        let flags = cur.read_flags_u16(11, "Stage4ProjPlan")?;
-        cur.finish()?;
         let mut plan = Self {
             target_sm,
             max_smem_bytes,
             sm_count,
-            direction,
-            recipe,
-            form,
-            activation,
-            io_dtype,
-            out_dtype,
-            grad_dtype,
-            grad_dtype_up,
-            grad_dtype_down,
-            rounded_to,
-            banks,
-            m,
-            k,
-            n,
-            n_down,
-            groups,
+            direction: cur.read_wire()?,
+            recipe: cur.read_wire()?,
+            form: cur.read_wire()?,
+            activation: cur.read_wire()?,
+            io_dtype: cur.read_wire()?,
+            out_dtype: cur.read_wire()?,
+            grad_dtype: cur.read_wire()?,
+            grad_dtype_up: cur.read_wire()?,
+            grad_dtype_down: cur.read_wire()?,
+            rounded_to: cur.read_wire()?,
+            banks: cur.read_u8()?,
+            m: cur.read_u32()?,
+            k: cur.read_u32()?,
+            n: cur.read_u32()?,
+            n_down: cur.read_u32()?,
+            groups: cur.read_u32()?,
             grouped: false,
             save_codes: false,
             keep_activation: false,
@@ -1916,6 +1898,8 @@ impl Stage4ProjPlan {
             uses_pdl: false,
             standalone_scratch_tma: false,
         };
+        let flags = cur.read_flags_u16(11, "Stage4ProjPlan")?;
+        cur.finish()?;
         plan.apply_flags_u16(flags);
         plan.validate().map_err(XlaError::Wire)?;
         Ok(plan)
@@ -2570,21 +2554,16 @@ pub(crate) fn plan_stage4_proj_composite_detailed(
                         formal_abi: pair.sums.formal_abi,
                         ptx_version: pair.sums.isa_plan.ptx_version,
                         args: sums_args,
-                        rets: Vec::new(),
-                        arg_views: Vec::new(),
-                        ret_views: Vec::new(),
+                        rets: Vec::new(), arg_views: Vec::new(), ret_views: Vec::new(),
                         scratch_bindings: vec![(s_idx, 0)],
                         zeroed_scratch_regions: zeroed,
                     });
                     stages.push(PlannedStageOwned {
                         formal_abi: pair.finish.formal_abi,
                         ptx_version: pair.finish.isa_plan.ptx_version,
-                        args: finish_args,
-                        rets: launch.rets,
-                        arg_views: Vec::new(),
-                        ret_views: launch.ret_views,
-                        scratch_bindings: vec![(s_idx, 0)],
-                        zeroed_scratch_regions: Vec::new(),
+                        args: finish_args, rets: launch.rets,
+                        arg_views: Vec::new(), ret_views: launch.ret_views,
+                        scratch_bindings: vec![(s_idx, 0)], zeroed_scratch_regions: Vec::new(),
                     });
                 } else {
                     let planned = match gplan.plan_kernel() {

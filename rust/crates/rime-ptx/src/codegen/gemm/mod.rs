@@ -14145,29 +14145,32 @@ mod tests {
         //        (`L_B128_VEC_WSA`), both matching FP32 truth including negative & OOB rows.
         //    (b) 2-CTA `GroupedTgmm` `GatheredBoth` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
         //        including negative, `>= M_src`, and past-part OOB rows.
-        for &(tk_req, expect_g4, gk) in &[(64u32, true, 128usize), (256u32, false, 256usize)] {
+        for &(tk_req, expect_g4, gk, b_kn) in &[
+            (64u32, true, 128usize, false),
+            (128, true, 256, false),
+            (128, true, 256, true),
+            (256, false, 256, false),
+        ] {
             let (gm_src, gm_out, gn, gg) = (100usize, 260usize, 128usize, 2usize);
-            let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(
-                test_grouped_spec(
-                    TargetSm::Sm100a,
-                    GemmPlanRequest {
-                        output_dtype: GemmOutputDType::F32,
-                        gather_mode: GemmGatherMode::GatheredRows,
-                        requested_tile_m: 256,
-                        requested_tile_n: 128,
-                        requested_tile_k: tk_req,
-                        ..base_req(GemmKernelKind::GroupedGmm, gm_out as u32, gn as u32, gk as u32, gg as u32)
-                    },
-                ),
-                sm100_2cta,
-            )
-            .unwrap();
+            let mut g4_spec = test_grouped_spec(
+                TargetSm::Sm100a,
+                GemmPlanRequest {
+                    output_dtype: GemmOutputDType::F32,
+                    gather_mode: GemmGatherMode::GatheredRows,
+                    requested_tile_m: 256,
+                    requested_tile_n: 128,
+                    requested_tile_k: tk_req,
+                    ..base_req(GemmKernelKind::GroupedGmm, gm_out as u32, gn as u32, gk as u32, gg as u32)
+                },
+            );
+            g4_spec.b_kn = b_kn;
+            let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(g4_spec, sm100_2cta).unwrap();
             if expect_g4 {
                 assert!(
                     g4_gmm_k.ptx_text.contains(
                         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
                     ),
-                    "2-CTA gathered GMM (tk={tk_req}) must emit .tile::gather4.cta_group::2"
+                    "2-CTA gathered GMM (tk={tk_req} b_kn={b_kn}) must emit .tile::gather4.cta_group::2"
                 );
                 assert_eq!(g4_gmm_k.formal_abi.tma_expectations[0].box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
             } else {
@@ -14185,7 +14188,12 @@ mod tests {
             for g in 0..gg {
                 for c in 0..gn {
                     for k in 0..gk {
-                        gw[(g * gn + c) * gk + k] = if g == 0 { 0.5 } else { -0.5 } * (((c + k) % 5) as f32 * 0.25 + 0.25);
+                        let v = if g == 0 { 0.5 } else { -0.5 } * (((c + k) % 5) as f32 * 0.25 + 0.25);
+                        if b_kn {
+                            gw[(g * gk + k) * gn + c] = v;
+                        } else {
+                            gw[(g * gn + c) * gk + k] = v;
+                        }
                     }
                 }
             }
@@ -14198,6 +14206,7 @@ mod tests {
             } else {
                 ("p_a", ParamVal::Buf(0))
             };
+            let (w_rows, w_cols) = if b_kn { (gk as u32, gn as u32) } else { (gn as u32, gk as u32) };
             let g4_gmm_res = run_ptx_grid(
                 &g4_gmm_k.ptx_text,
                 [2, 1],
@@ -14211,8 +14220,8 @@ mod tests {
                             Box::new(ParamVal::Tma3d {
                                 buf: 1,
                                 batches: gg as u32,
-                                rows: gn as u32,
-                                cols: gk as u32,
+                                rows: w_rows,
+                                cols: w_cols,
                                 box_rows: g4_w_exp.box_dim[1],
                                 box_cols: g4_w_exp.box_dim[0],
                                 elem_bytes: 2,
@@ -14248,8 +14257,13 @@ mod tests {
                         let sr = idx as usize;
                         (0..gk)
                             .map(|k| {
+                                let wv = if b_kn {
+                                    gw[(g * gk + k) * gn + c]
+                                } else {
+                                    gw[(g * gn + c) * gk + k]
+                                };
                                 bf16_to_f32(f32_to_bf16(ga[sr * gk + k])) as f64
-                                    * bf16_to_f32(f32_to_bf16(gw[(g * gn + c) * gk + k])) as f64
+                                    * bf16_to_f32(f32_to_bf16(wv)) as f64
                             })
                             .sum()
                     };

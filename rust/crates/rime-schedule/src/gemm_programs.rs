@@ -201,50 +201,96 @@ fn push_tma_ring_k_loop(
     ops.push(ScheduleOp::LoopEnd { role: spec.loop_role });
 }
 
-struct GemmProgramFinish {
-    name: String,
-    grid: [u32; 3],
-    block: [u32; 3],
-    cluster: [u32; 3],
-    cta_group: u8,
-    roles: Vec<RoleSpec>,
-    views: Vec<TensorView>,
+struct SingleRingWs {
     barriers: Vec<BarrierSpec>,
     rings: Vec<RingSpec>,
+    roles: Vec<RoleSpec>,
     ops: Vec<ScheduleOp>,
-    grid_remap: GridRemap,
-    tile_maps: Vec<ViewTileMap>,
-    op_attachments: BTreeMap<usize, TileOpAttachment>,
-    shared_backing: BTreeMap<u32, u32>,
 }
 
-fn finish_gemm_program(fin: GemmProgramFinish) -> Result<TiledProgram, TiledProgramError> {
+fn single_ring_ws_scaffold(
+    stages: u32,
+    stage_bytes: u64,
+    consumer_threads: u32,
+    consumer_regs: u32,
+    tmem_cols: Option<u32>,
+) -> SingleRingWs {
+    let barriers = vec![
+        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
+        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+    ];
+    let rings = vec![RingSpec {
+        id: 0,
+        space: MemorySpace::Smem,
+        stages,
+        bytes_per_stage: stage_bytes,
+        full_barrier: 0,
+        empty_barrier: 1,
+        producer_role: 0,
+        consumer_role: 1,
+    }];
+    let roles = vec![
+        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: consumer_threads, reg_target: Some(consumer_regs) },
+    ];
+    let mut ops = vec![
+        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+    ];
+    if let Some(cols) = tmem_cols {
+        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols, cta_group: 1, role: 1 });
+    }
+    SingleRingWs { barriers, rings, roles, ops }
+}
+
+type SchedParts = (Vec<RoleSpec>, Vec<TensorView>, Vec<BarrierSpec>, Vec<RingSpec>, Vec<ScheduleOp>);
+type ProgParts = (GridRemap, Vec<ViewTileMap>, BTreeMap<usize, TileOpAttachment>, BTreeMap<u32, u32>);
+
+fn finish_gemm_program(
+    name: String,
+    dims: [[u32; 3]; 3],
+    cta_group: u8,
+    sched_parts: SchedParts,
+    prog_parts: ProgParts,
+) -> Result<TiledProgram, TiledProgramError> {
+    let [grid, block, cluster] = dims;
+    let (roles, views, barriers, rings, ops) = sched_parts;
+    let (grid_remap, tile_maps, op_attachments, shared_backing) = prog_parts;
     let schedule = KernelSchedule {
-        name: fin.name,
+        name,
         family: KernelFamily::Gemm,
         variant: LaunchVariant::Main,
         precision: PrecisionMode::FastDefault,
-        grid: fin.grid,
-        block: fin.block,
-        cluster: fin.cluster,
-        cta_group: fin.cta_group,
-        roles: fin.roles,
-        views: fin.views,
-        barriers: fin.barriers,
-        rings: fin.rings,
-        ops: fin.ops,
+        grid,
+        block,
+        cluster,
+        cta_group,
+        roles,
+        views,
+        barriers,
+        rings,
+        ops,
         requires_gradient_barrier: false,
     };
     let prog = TiledProgram {
         schedule,
-        grid_remap: fin.grid_remap,
-        tile_maps: fin.tile_maps,
-        op_attachments: fin.op_attachments,
-        shared_backing: fin.shared_backing,
+        grid_remap,
+        tile_maps,
+        op_attachments,
+        shared_backing,
         physical_layout: None,
     };
     crate::tile_graph::validate_tiled_program(&prog)?;
     Ok(prog)
+}
+
+struct SyrkBaseViews {
+    views: Vec<TensorView>,
+    tile_maps: Vec<ViewTileMap>,
+    c_g: Vec<u64>,
+    c_gn: &'static [&'static str],
+    c_gs: Vec<u64>,
+    c_maps: Vec<TileDimMap>,
 }
 
 fn syrk_gmem_and_stage_views(
@@ -255,7 +301,7 @@ fn syrk_gmem_and_stage_views(
     dtypes: (ScalarDType, ScalarDType),
     stage_space: MemorySpace,
     swizzle: SwizzleMode,
-) -> (Vec<TensorView>, Vec<ViewTileMap>, Vec<u64>, &'static [&'static str], Vec<u64>, Vec<TileDimMap>) {
+) -> SyrkBaseViews {
     let (m, k) = dims;
     let (t64, tk64) = tile_tk;
     let (dtype, out_dtype) = dtypes;
@@ -357,7 +403,7 @@ fn syrk_gmem_and_stage_views(
         ViewTileMap { view_id: 1, global_shape: ar_gs, mappings: ar_maps },
         ViewTileMap { view_id: 2, global_shape: c_gs.clone(), mappings: c_maps.clone() },
     ];
-    (views, tile_maps, c_g, c_gn, c_gs, c_maps)
+    SyrkBaseViews { views, tile_maps, c_g, c_gn, c_gs, c_maps }
 }
 
 // =================================================================================================
@@ -400,7 +446,7 @@ pub fn build_tiled_syrk_program(cfg: SyrkTiledConfig) -> Result<TiledProgram, Ti
         });
     }
     let gz = cfg.batch.unwrap_or(1);
-    let (mut views, mut tile_maps, c_g, c_gn, c_gs, c_maps) = syrk_gmem_and_stage_views(
+    let SyrkBaseViews { mut views, mut tile_maps, c_g, c_gn, c_gs, c_maps } = syrk_gmem_and_stage_views(
         cfg.batch,
         (cfg.m, cfg.k),
         (t64, tk64),
@@ -518,7 +564,7 @@ pub fn build_tiled_syrk_pipelined_program(
     let out_bytes = cfg.out_dtype.byte_size_of(t64 * t64);
     let tmem_cols = cfg.tile.next_power_of_two().clamp(32, 512);
 
-    let (mut views, mut tile_maps, c_g, c_gn, c_gs, c_maps) = syrk_gmem_and_stage_views(
+    let SyrkBaseViews { mut views, mut tile_maps, c_g, c_gn, c_gs, c_maps } = syrk_gmem_and_stage_views(
         cfg.batch,
         (cfg.m, cfg.k),
         (t64, tk64),
@@ -538,55 +584,24 @@ pub fn build_tiled_syrk_pipelined_program(
         None
     };
 
-    let barriers = vec![
-        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-    ];
-    let rings = vec![RingSpec {
-        id: 0,
-        space: MemorySpace::Smem,
-        stages: cfg.stages,
-        bytes_per_stage: stage_bytes,
-        full_barrier: 0,
-        empty_barrier: 1,
-        producer_role: 0,
-        consumer_role: 1,
-    }];
-    let roles = vec![
-        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: cfg.consumer_threads, reg_target: Some(cfg.consumer_regs) },
-    ];
-
-    let mut ops = vec![
-        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-    ];
-    if cfg.use_tmem {
-        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
-    }
+    let SingleRingWs { barriers, rings, roles, mut ops } = single_ring_ws_scaffold(
+        cfg.stages,
+        stage_bytes,
+        cfg.consumer_threads,
+        cfg.consumer_regs,
+        cfg.use_tmem.then_some(tmem_cols),
+    );
     let mut op_attachments = BTreeMap::new();
     push_tma_ring_k_loop(
         &mut ops,
         &mut op_attachments,
         TmaRingKLoop {
-            k_tiles,
-            k_depth: 0,
-            ring: 0,
-            full_barrier: 0,
-            empty_barrier: 1,
-            full_scope: Scope::Cta,
-            empty_scope: Scope::Cta,
-            loop_role: 0,
-            consumer_role: 1,
+            k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
+            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
             loads: vec![(0, 3, a_bytes, 0), (1, 4, a_bytes, 0)],
             products: vec![RingLoopProduct::Accum {
-                lhs: 3,
-                rhs: 4,
-                acc: 5,
-                mnk: [cfg.tile, cfg.tile, cfg.tile_k],
-                cta_group: 1,
-                transpose_lhs: cfg.a_km,
-                transpose_rhs: !cfg.a_km,
+                lhs: 3, rhs: 4, acc: 5, mnk: [cfg.tile, cfg.tile, cfg.tile_k], cta_group: 1,
+                transpose_lhs: cfg.a_km, transpose_rhs: !cfg.a_km,
             }],
         },
     );
@@ -601,22 +616,13 @@ pub fn build_tiled_syrk_pipelined_program(
         ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
     }
 
-    finish_gemm_program(GemmProgramFinish {
-        name: cfg.name,
-        grid: [g_side, g_side, gz],
-        block: [128 + cfg.consumer_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles,
-        views,
-        barriers,
-        rings,
-        ops,
-        grid_remap: GridRemap::Identity,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::from([(1, 0)]),
-    })
+    finish_gemm_program(
+        cfg.name,
+        [[g_side, g_side, gz], [128 + cfg.consumer_threads, 1, 1], [1, 1, 1]],
+        1,
+        (roles, views, barriers, rings, ops),
+        (GridRemap::Identity, tile_maps, op_attachments, BTreeMap::from([(1, 0)])),
+    )
 }
 
 struct ChainedGmemViews {
@@ -934,32 +940,14 @@ pub fn build_tiled_chained_gemm_pipelined_program(
         .then(|| bias_hook_canonical(cfg.out_dtype, "ChainedGemmPipelined"))
         .transpose()?;
 
-    let barriers = vec![
-        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-    ];
-    let rings = vec![RingSpec {
-        id: 0,
-        space: MemorySpace::Smem,
-        stages: cfg.stages,
-        bytes_per_stage: stage_bytes,
-        full_barrier: 0,
-        empty_barrier: 1,
-        producer_role: 0,
-        consumer_role: 1,
-    }];
-    let roles = vec![
-        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: cfg.consumer_threads, reg_target: Some(cfg.consumer_regs) },
-    ];
-
-    let mut ops = vec![
-        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-    ];
-    if cfg.use_tmem {
-        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: total_tmem_cols, cta_group: 1, role: 1 });
-    } else {
+    let SingleRingWs { barriers, rings, roles, mut ops } = single_ring_ws_scaffold(
+        cfg.stages,
+        stage_bytes,
+        cfg.consumer_threads,
+        cfg.consumer_regs,
+        cfg.use_tmem.then_some(total_tmem_cols),
+    );
+    if !cfg.use_tmem {
         for &st in &acc_views {
             ops.push(ScheduleOp::GenericStore { dst: st, space: MemorySpace::Smem, role: 1 });
         }
@@ -975,24 +963,16 @@ pub fn build_tiled_chained_gemm_pipelined_program(
             let mnk = [cfg.tile_m, cfg.tile_n, cfg.tile_k];
             if cfg.use_tmem {
                 RingLoopProduct::Accum {
-                    lhs: x_smem,
-                    rhs: w_smems[p],
-                    acc: acc_views[p],
-                    mnk,
-                    cta_group: 1,
-                    transpose_lhs: false,
-                    transpose_rhs: true,
+                    lhs: x_smem, rhs: w_smems[p], acc: acc_views[p], mnk, cta_group: 1,
+                    transpose_lhs: false, transpose_rhs: true,
                 }
             } else {
                 RingLoopProduct::Scan {
-                    lhs: x_smem,
-                    rhs: w_smems[p],
+                    lhs: x_smem, rhs: w_smems[p],
                     part: part_smem_opt.expect("Hopper shared partial SMEM"),
                     state: acc_views[p],
                     scan: scan_smem_opt.expect("Hopper shared scan SMEM"),
-                    mnk,
-                    transpose_lhs: false,
-                    transpose_rhs: true,
+                    mnk, transpose_lhs: false, transpose_rhs: true,
                 }
             }
         })
@@ -1001,54 +981,32 @@ pub fn build_tiled_chained_gemm_pipelined_program(
         &mut ops,
         &mut op_attachments,
         TmaRingKLoop {
-            k_tiles,
-            k_depth: 0,
-            ring: 0,
-            full_barrier: 0,
-            empty_barrier: 1,
-            full_scope: Scope::Cta,
-            empty_scope: Scope::Cta,
-            loop_role: 0,
-            consumer_role: 1,
-            loads,
-            products,
+            k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
+            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
+            loads, products,
         },
     );
     push_chained_drains(
         &mut ops,
         &mut op_attachments,
         ChainedDrainSpec {
-            n_dims: &cfg.n_dims,
-            max_n,
-            accs: &acc_views,
-            b_gmems: &b_gmems,
-            y_gmems: &y_gmems,
+            n_dims: &cfg.n_dims, max_n, accs: &acc_views, b_gmems: &b_gmems, y_gmems: &y_gmems,
             bias_hook: bias_hook.as_deref(),
             direct_copy: cfg.use_tmem || cfg.out_dtype == ScalarDType::F32,
-            c_bytes,
-            role: 1,
+            c_bytes, role: 1,
         },
     );
     if cfg.use_tmem {
         ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: total_tmem_cols, cta_group: 1, role: 1 });
     }
 
-    finish_gemm_program(GemmProgramFinish {
-        name: cfg.name,
-        grid: [gx, gy, 1],
-        block: [128 + cfg.consumer_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles,
-        views,
-        barriers,
-        rings,
-        ops,
-        grid_remap: GridRemap::Identity,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::new(),
-    })
+    finish_gemm_program(
+        cfg.name,
+        [[gx, gy, 1], [128 + cfg.consumer_threads, 1, 1], [1, 1, 1]],
+        1,
+        (roles, views, barriers, rings, ops),
+        (GridRemap::Identity, tile_maps, op_attachments, BTreeMap::new()),
+    )
 }
 
 struct BatchedBaseLayout {
@@ -1370,6 +1328,12 @@ pub fn build_tiled_batched_gemm_program(
 #[derive(Debug, Clone)]
 pub struct BatchedGemmPipelinedConfig {
     pub name: String,
+    pub dtype: ScalarDType,
+    pub out_dtype: ScalarDType,
+    pub a_km: bool,
+    pub b_kn: bool,
+    pub use_tmem: bool,
+    pub use_tma_store: bool,
     pub batch: u32,
     pub b_batch: u32,
     pub m: u64,
@@ -1383,12 +1347,6 @@ pub struct BatchedGemmPipelinedConfig {
     /// When `true` with `splits > 1`, stores disjoint `[batch * splits, M, N]` F32 partials for
     /// deterministic 2-launch reduction instead of atomic `DrainMode::ReduceAdd`.
     pub ordered_partials: bool,
-    pub dtype: ScalarDType,
-    pub out_dtype: ScalarDType,
-    pub a_km: bool,
-    pub b_kn: bool,
-    pub use_tmem: bool,
-    pub use_tma_store: bool,
     pub consumer_threads: u32,
     pub consumer_regs: u32,
     /// Optional canonical `rime-hooks` epilogue program applied directly to the F32 accumulator.
@@ -1430,55 +1388,24 @@ pub fn build_tiled_batched_gemm_pipelined_program(
     views.push(TensorView::row_major(acc_id, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], acc_space, false));
     let side_ids = append_batched_hook_sides(&mut views, &mut tile_maps, &cfg.hook_sides, &c_mappings, (tm64, tn64));
 
-    let barriers = vec![
-        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-    ];
-    let rings = vec![RingSpec {
-        id: 0,
-        space: MemorySpace::Smem,
-        stages: cfg.stages,
-        bytes_per_stage: stage_bytes,
-        full_barrier: 0,
-        empty_barrier: 1,
-        producer_role: 0,
-        consumer_role: 1,
-    }];
-    let roles = vec![
-        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: cfg.consumer_threads, reg_target: Some(cfg.consumer_regs) },
-    ];
-
-    let mut ops = vec![
-        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-    ];
-    if cfg.use_tmem {
-        ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
-    }
+    let SingleRingWs { barriers, rings, roles, mut ops } = single_ring_ws_scaffold(
+        cfg.stages,
+        stage_bytes,
+        cfg.consumer_threads,
+        cfg.consumer_regs,
+        cfg.use_tmem.then_some(tmem_cols),
+    );
     let mut op_attachments = BTreeMap::new();
     push_tma_ring_k_loop(
         &mut ops,
         &mut op_attachments,
         TmaRingKLoop {
-            k_tiles,
-            k_depth: 0,
-            ring: 0,
-            full_barrier: 0,
-            empty_barrier: 1,
-            full_scope: Scope::Cta,
-            empty_scope: Scope::Cta,
-            loop_role: 0,
-            consumer_role: 1,
+            k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
+            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
             loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, 0)],
             products: vec![RingLoopProduct::Accum {
-                lhs: 3,
-                rhs: 4,
-                acc: acc_id,
-                mnk: [cfg.tile_m, cfg.tile_n, cfg.tile_k],
-                cta_group: 1,
-                transpose_lhs: cfg.a_km,
-                transpose_rhs: !cfg.b_kn,
+                lhs: 3, rhs: 4, acc: acc_id, mnk: [cfg.tile_m, cfg.tile_n, cfg.tile_k], cta_group: 1,
+                transpose_lhs: cfg.a_km, transpose_rhs: !cfg.b_kn,
             }],
         },
     );
@@ -1508,22 +1435,13 @@ pub fn build_tiled_batched_gemm_pipelined_program(
         ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: 1, role: 1 });
     }
 
-    finish_gemm_program(GemmProgramFinish {
-        name: cfg.name,
-        grid,
-        block: [128 + cfg.consumer_threads, 1, 1],
-        cluster: [1, 1, 1],
-        cta_group: 1,
-        roles,
-        views,
-        barriers,
-        rings,
-        ops,
-        grid_remap: cfg.grid_remap,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::new(),
-    })
+    finish_gemm_program(
+        cfg.name,
+        [grid, [128 + cfg.consumer_threads, 1, 1], [1, 1, 1]],
+        1,
+        (roles, views, barriers, rings, ops),
+        (cfg.grid_remap, tile_maps, op_attachments, BTreeMap::new()),
+    )
 }
 
 // =================================================================================================
@@ -1803,33 +1721,49 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     } else {
         ([gx, gy, 1], cfg.grid_remap)
     };
-    finish_gemm_program(GemmProgramFinish {
-        name: cfg.name,
-        grid: launch_grid,
-        block: [256, 1, 1],
-        cluster: [cx_phys, bw_a_peers, 1],
-        cta_group: cfg.cta_group,
-        roles,
-        views,
-        barriers,
-        rings,
-        ops,
-        grid_remap: launch_remap,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::new(),
-    })
+    finish_gemm_program(
+        cfg.name,
+        [launch_grid, [256, 1, 1], [cx_phys, bw_a_peers, 1]],
+        cfg.cta_group,
+        (roles, views, barriers, rings, ops),
+        (launch_remap, tile_maps, op_attachments, BTreeMap::new()),
+    )
 }
 
-fn hopper_b_spec(
-    n: u64,
-    k: u64,
-    tn64: u64,
-    tk64: u64,
+struct HopperGridMaps {
+    gx_units: u32,
+    gy: u32,
+    total_units: u64,
+    pers_workers: Option<u32>,
     k_depth: u32,
+    k_tiles: u64,
+    b_tshape: Vec<u64>,
+    b_names: [&'static str; 2],
+    tile_maps: Vec<ViewTileMap>,
+    launch_grid: [u32; 3],
+    launch_remap: GridRemap,
+}
+
+fn hopper_grid_and_maps(
+    dims: [u64; 3],
+    tile_nk: (u32, u32),
+    cluster_x: u32,
     b_kn: bool,
-) -> (Vec<u64>, Vec<u64>, [&'static str; 2], Vec<TileDimMap>) {
-    if b_kn {
+    persistent_workers: Option<u32>,
+    grid_remap: GridRemap,
+    label: &str,
+) -> Result<HopperGridMaps, TiledProgramError> {
+    let [m, n, k] = dims;
+    let (tn64, tk64) = (u64::from(tile_nk.0), u64::from(tile_nk.1));
+    let gx_raw = ceil_u32(m, 128, 0, label)?;
+    let gx = gx_raw.div_ceil(cluster_x) * cluster_x;
+    let gx_units = gx / cluster_x;
+    let gy = ceil_u32(n, tn64, 1, label)?;
+    let total_units = u64::from(gx_units).saturating_mul(u64::from(gy));
+    let pers_workers = persistent_workers.filter(|&w| w > 0 && u64::from(w) < total_units);
+    let k_depth = u32::from(pers_workers.is_some());
+    let k_tiles = k.div_ceil(tk64);
+    let (b_gshape, b_tshape, b_names, b_maps) = if b_kn {
         (
             vec![k, n],
             vec![tk64, tn64],
@@ -1849,6 +1783,72 @@ fn hopper_b_spec(
                 TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
             ],
         )
+    };
+    let tile_maps = vec![
+        ViewTileMap {
+            view_id: 0,
+            global_shape: vec![m, k],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
+                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
+            ],
+        },
+        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
+        ViewTileMap {
+            view_id: 2,
+            global_shape: vec![m, n],
+            mappings: vec![
+                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
+                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+            ],
+        },
+    ];
+    let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
+        ([workers * cluster_x, 1, 1], GridRemap::Identity)
+    } else {
+        ([gx, gy, 1], grid_remap)
+    };
+    Ok(HopperGridMaps {
+        gx_units,
+        gy,
+        total_units,
+        pers_workers,
+        k_depth,
+        k_tiles,
+        b_tshape,
+        b_names,
+        tile_maps,
+        launch_grid,
+        launch_remap,
+    })
+}
+
+fn push_hopper_reg_drain_and_end(
+    ops: &mut Vec<ScheduleOp>,
+    op_attachments: &mut BTreeMap<usize, TileOpAttachment>,
+    src_dst_role: (u32, u32, u32),
+    c_bytes: u64,
+    use_tma_store: bool,
+    close_persistent: bool,
+) {
+    let drain_idx = ops.len();
+    ops.push(ScheduleOp::AsyncCopy {
+        src: src_dst_role.0,
+        dst: src_dst_role.1,
+        ring: None,
+        slot: 0,
+        bytes: c_bytes,
+        role: src_dst_role.2,
+        multicast_mask: 0,
+    });
+    if use_tma_store {
+        op_attachments.insert(
+            drain_idx,
+            TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false },
+        );
+    }
+    if close_persistent {
+        ops.push(ScheduleOp::LoopEnd { role: 0 });
     }
 }
 
@@ -1892,19 +1892,15 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
             detail: "HopperPingPong requires cluster_x in {1, 2}, stages >= 2, positive k/tile_n/tile_k".into(),
         });
     }
-    let tn64 = u64::from(cfg.tile_n);
-    let tk64 = u64::from(cfg.tile_k);
-    let gx_raw = ceil_u32(cfg.m, 128, 0, "HopperPingPong M")?;
-    let gx = gx_raw.div_ceil(cfg.cluster_x) * cfg.cluster_x;
-    let gx_units = gx / cfg.cluster_x;
-    let gy = ceil_u32(cfg.n, tn64, 1, "HopperPingPong N")?;
-    let total_units = u64::from(gx_units).saturating_mul(u64::from(gy));
-    let pers_workers = cfg
-        .persistent_workers
-        .filter(|&w| w > 0 && u64::from(w) < total_units);
-    let k_depth = u32::from(pers_workers.is_some());
+    let (tn64, tk64) = (u64::from(cfg.tile_n), u64::from(cfg.tile_k));
+    let HopperGridMaps {
+        gx_units, gy, total_units, pers_workers, k_depth, k_tiles,
+        b_tshape, b_names, mut tile_maps, launch_grid, launch_remap,
+    } = hopper_grid_and_maps(
+        [cfg.m, cfg.n, cfg.k], (cfg.tile_n, cfg.tile_k), cfg.cluster_x,
+        cfg.b_kn, cfg.persistent_workers, cfg.grid_remap, "HopperPingPong",
+    )?;
     let k_depth_u8 = k_depth as u8;
-    let k_tiles = cfg.k.div_ceil(tk64);
 
     let pp_cfg = PingPongConfig {
         stages: cfg.stages,
@@ -1926,7 +1922,6 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     let c_bytes = cfg.out_dtype.byte_size_of(64 * tn64);
     let mut a_smem0 = TensorView::row_major(3, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Smem, false);
     a_smem0.swizzle = SwizzleMode::B128;
-    let (b_gshape, b_tshape, b_names, b_maps) = hopper_b_spec(cfg.n, cfg.k, tn64, tk64, k_depth, cfg.b_kn);
     let mut b_smem0 = TensorView::row_major(4, cfg.dtype, b_tshape.clone(), &b_names, MemorySpace::Smem, false);
     b_smem0.swizzle = best_tma_swizzle(cfg.dtype.byte_size_of(b_tshape[1]));
     let mut a_smem1 = a_smem0.clone();
@@ -1938,33 +1933,13 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         TensorView::row_major(0, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(1, cfg.dtype, b_tshape, &b_names, MemorySpace::Gmem, false),
         TensorView::row_major(2, cfg.out_dtype, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
-        a_smem0,
-        b_smem0,
-        a_smem1,
-        b_smem1,
+        a_smem0, b_smem0, a_smem1, b_smem1,
         TensorView::row_major(7, cfg.dtype, vec![64, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(8, cfg.out_dtype, vec![64, tn64], &["m", "n"], MemorySpace::Gmem, true),
         TensorView::row_major(9, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Reg, false),
         TensorView::row_major(10, ScalarDType::F32, vec![64, tn64], &["m", "n"], MemorySpace::Reg, false),
     ];
-    let tile_maps = vec![
-        ViewTileMap {
-            view_id: 0,
-            global_shape: vec![cfg.m, cfg.k],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
-            ],
-        },
-        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
-        ViewTileMap {
-            view_id: 2,
-            global_shape: vec![cfg.m, cfg.n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        },
+    tile_maps.extend([
         ViewTileMap {
             view_id: 7,
             global_shape: vec![cfg.m, cfg.k],
@@ -1983,7 +1958,7 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
                 TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
             ],
         },
-    ];
+    ]);
 
     let stages_per_ring = (cfg.stages / 2).max(1);
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
@@ -2017,73 +1992,38 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         .collect();
     let mut op_attachments = BTreeMap::new();
     push_persistent_tile_loop(
-        &mut ops,
-        &mut op_attachments,
-        pers_workers,
-        total_units,
-        (gx_units, gy),
-        cfg.grid_remap,
-        (cfg.cluster_x, k_tiles),
+        &mut ops, &mut op_attachments, pers_workers, total_units,
+        (gx_units, gy), cfg.grid_remap, (cfg.cluster_x, k_tiles),
     );
-    // Turn 0 (WG0, rows [0..64)) on Ring 0: arrives on MMA-order barrier 2 immediately after K-loop.
     push_tma_ring_k_loop(
         &mut ops,
         &mut op_attachments,
         TmaRingKLoop {
-            k_tiles,
-            k_depth: k_depth_u8,
-            ring: 0,
-            full_barrier: 0,
-            empty_barrier: 1,
-            full_scope: Scope::Cta,
-            empty_scope: Scope::Cta,
-            loop_role: 1,
-            consumer_role: 1,
+            k_tiles, k_depth: k_depth_u8, ring: 0, full_barrier: 0, empty_barrier: 1,
+            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 1, consumer_role: 1,
             loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, b_mcast)],
             products: vec![RingLoopProduct::Accum {
-                lhs: 3,
-                rhs: 4,
-                acc: 9,
-                mnk: [64, cfg.tile_n, cfg.tile_k],
-                cta_group: 1,
-                transpose_lhs: false,
-                transpose_rhs: !cfg.b_kn,
+                lhs: 3, rhs: 4, acc: 9, mnk: [64, cfg.tile_n, cfg.tile_k], cta_group: 1,
+                transpose_lhs: false, transpose_rhs: !cfg.b_kn,
             }],
         },
     );
     ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    let c_drain_0 = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: 9, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
-    if cfg.use_tma_store {
-        op_attachments.insert(c_drain_0, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false });
-    }
+    push_hopper_reg_drain_and_end(&mut ops, &mut op_attachments, (9, 2, 1), c_bytes, cfg.use_tma_store, false);
     if cfg.shared_epilogue_bank {
         ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     }
-    // Turn 1 (WG1, rows [64..128)) waits MMA-order barrier 2, executes on Ring 1 overlapped with WG0's drain.
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     push_tma_ring_k_loop(
         &mut ops,
         &mut op_attachments,
         TmaRingKLoop {
-            k_tiles,
-            k_depth: k_depth_u8,
-            ring: 1,
-            full_barrier: 4,
-            empty_barrier: 5,
-            full_scope: Scope::Cta,
-            empty_scope: Scope::Cta,
-            loop_role: 2,
-            consumer_role: 2,
+            k_tiles, k_depth: k_depth_u8, ring: 1, full_barrier: 4, empty_barrier: 5,
+            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 2, consumer_role: 2,
             loads: vec![(7, 5, a_bytes, 0), (1, 6, b_bytes, b_mcast)],
             products: vec![RingLoopProduct::Accum {
-                lhs: 5,
-                rhs: 6,
-                acc: 10,
-                mnk: [64, cfg.tile_n, cfg.tile_k],
-                cta_group: 1,
-                transpose_lhs: false,
-                transpose_rhs: !cfg.b_kn,
+                lhs: 5, rhs: 6, acc: 10, mnk: [64, cfg.tile_n, cfg.tile_k], cta_group: 1,
+                transpose_lhs: false, transpose_rhs: !cfg.b_kn,
             }],
         },
     );
@@ -2094,36 +2034,15 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         ops.push(ScheduleOp::BarrierArrive { barrier: 6, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
         ops.push(ScheduleOp::BarrierWait { barrier: 6, role: 1, scope: Scope::Cta, slot: 0, phase: 0 });
     }
-    let c_drain_1 = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: 10, dst: 8, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
-    if cfg.use_tma_store {
-        op_attachments.insert(c_drain_1, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false });
-    }
-    if pers_workers.is_some() {
-        ops.push(ScheduleOp::LoopEnd { role: 0 });
-    }
+    push_hopper_reg_drain_and_end(&mut ops, &mut op_attachments, (10, 8, 2), c_bytes, cfg.use_tma_store, pers_workers.is_some());
 
-    let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
-        ([workers * cfg.cluster_x, 1, 1], GridRemap::Identity)
-    } else {
-        ([gx, gy, 1], cfg.grid_remap)
-    };
-    finish_gemm_program(GemmProgramFinish {
-        name: cfg.name,
-        grid: launch_grid,
-        block: [384, 1, 1],
-        cluster: [cfg.cluster_x, 1, 1],
-        cta_group: 1,
-        roles,
-        views,
-        barriers,
-        rings,
-        ops,
-        grid_remap: launch_remap,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::from([(7, 0), (8, 2)]),
-    })
+    finish_gemm_program(
+        cfg.name,
+        [launch_grid, [384, 1, 1], [cfg.cluster_x, 1, 1]],
+        1,
+        (roles, views, barriers, rings, ops),
+        (launch_remap, tile_maps, op_attachments, BTreeMap::from([(7, 0), (8, 2)])),
+    )
 }
 
 // =================================================================================================
@@ -2133,6 +2052,10 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
 #[derive(Debug, Clone)]
 pub struct HopperCoopGemmConfig {
     pub name: String,
+    pub dtype: ScalarDType,
+    pub out_dtype: ScalarDType,
+    pub b_kn: bool,
+    pub use_tma_store: bool,
     pub m: u64,
     pub n: u64,
     pub k: u64,
@@ -2141,10 +2064,6 @@ pub struct HopperCoopGemmConfig {
     pub stages: u32,
     /// `1` (single CTA `128×N`) or `2` (2-CTA cluster B-multicast `256×N`).
     pub cluster_x: u32,
-    pub use_tma_store: bool,
-    pub dtype: ScalarDType,
-    pub out_dtype: ScalarDType,
-    pub b_kn: bool,
     pub grid_remap: GridRemap,
     pub persistent_workers: Option<u32>,
 }
@@ -2162,19 +2081,15 @@ pub fn build_tiled_hopper_coop_gemm_program(
             detail: "HopperCoop requires cluster_x in {1, 2}, stages >= 2, tile_n in 1..=256, positive k/tile_k".into(),
         });
     }
-    let tn64 = u64::from(cfg.tile_n);
-    let tk64 = u64::from(cfg.tile_k);
-    let gx_raw = ceil_u32(cfg.m, 128, 0, "HopperCoop M")?;
-    let gx = gx_raw.div_ceil(cfg.cluster_x) * cfg.cluster_x;
-    let gx_units = gx / cfg.cluster_x;
-    let gy = ceil_u32(cfg.n, tn64, 1, "HopperCoop N")?;
-    let total_units = u64::from(gx_units).saturating_mul(u64::from(gy));
-    let pers_workers = cfg
-        .persistent_workers
-        .filter(|&w| w > 0 && u64::from(w) < total_units);
-    let k_depth = u32::from(pers_workers.is_some());
+    let (tn64, tk64) = (u64::from(cfg.tile_n), u64::from(cfg.tile_k));
+    let HopperGridMaps {
+        gx_units, gy, total_units, pers_workers, k_depth, k_tiles,
+        b_tshape, b_names, tile_maps, launch_grid, launch_remap,
+    } = hopper_grid_and_maps(
+        [cfg.m, cfg.n, cfg.k], (cfg.tile_n, cfg.tile_k), cfg.cluster_x,
+        cfg.b_kn, cfg.persistent_workers, cfg.grid_remap, "HopperCoop",
+    )?;
     let k_depth_u8 = k_depth as u8;
-    let k_tiles = cfg.k.div_ceil(tk64);
 
     let a_bytes = cfg.dtype.byte_size_of(128 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
@@ -2182,7 +2097,6 @@ pub fn build_tiled_hopper_coop_gemm_program(
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let mut a_smem = TensorView::row_major(3, cfg.dtype, vec![128, tk64], &["m", "k"], MemorySpace::Smem, false);
     a_smem.swizzle = best_tma_swizzle(cfg.dtype.byte_size_of(tk64));
-    let (b_gshape, b_tshape, b_names, b_maps) = hopper_b_spec(cfg.n, cfg.k, tn64, tk64, k_depth, cfg.b_kn);
     let mut b_smem = TensorView::row_major(4, cfg.dtype, b_tshape.clone(), &b_names, MemorySpace::Smem, false);
     b_smem.swizzle = best_tma_swizzle(cfg.dtype.byte_size_of(b_tshape[1]));
 
@@ -2190,117 +2104,39 @@ pub fn build_tiled_hopper_coop_gemm_program(
         TensorView::row_major(0, cfg.dtype, vec![128, tk64], &["m", "k"], MemorySpace::Gmem, false),
         TensorView::row_major(1, cfg.dtype, b_tshape, &b_names, MemorySpace::Gmem, false),
         TensorView::row_major(2, cfg.out_dtype, vec![128, tn64], &["m", "n"], MemorySpace::Gmem, true),
-        a_smem,
-        b_smem,
+        a_smem, b_smem,
         TensorView::row_major(5, ScalarDType::F32, vec![128, tn64], &["m", "n"], MemorySpace::Reg, false),
     ];
-    let tile_maps = vec![
-        ViewTileMap {
-            view_id: 0,
-            global_shape: vec![cfg.m, cfg.k],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(k_depth), step: tk64 },
-            ],
-        },
-        ViewTileMap { view_id: 1, global_shape: b_gshape, mappings: b_maps },
-        ViewTileMap {
-            view_id: 2,
-            global_shape: vec![cfg.m, cfg.n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        },
-    ];
-    let barriers = vec![
-        BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: true },
-        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-    ];
-    let rings = vec![RingSpec {
-        id: 0,
-        space: MemorySpace::Smem,
-        stages: cfg.stages,
-        bytes_per_stage: stage_bytes,
-        full_barrier: 0,
-        empty_barrier: 1,
-        producer_role: 0,
-        consumer_role: 1,
-    }];
-    let roles = vec![
-        RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 256, reg_target: Some(232) },
-    ];
+    let SingleRingWs { barriers, rings, roles, mut ops } =
+        single_ring_ws_scaffold(cfg.stages, stage_bytes, 256, 232, None);
     let b_mcast = if cfg.cluster_x == 2 { 0b11 } else { 0 };
-    let mut ops = vec![
-        ScheduleOp::BarrierInit { barrier: 0, role: 0 },
-        ScheduleOp::BarrierInit { barrier: 1, role: 0 },
-    ];
     let mut op_attachments = BTreeMap::new();
     push_persistent_tile_loop(
-        &mut ops,
-        &mut op_attachments,
-        pers_workers,
-        total_units,
-        (gx_units, gy),
-        cfg.grid_remap,
-        (cfg.cluster_x, k_tiles),
+        &mut ops, &mut op_attachments, pers_workers, total_units,
+        (gx_units, gy), cfg.grid_remap, (cfg.cluster_x, k_tiles),
     );
     push_tma_ring_k_loop(
         &mut ops,
         &mut op_attachments,
         TmaRingKLoop {
-            k_tiles,
-            k_depth: k_depth_u8,
-            ring: 0,
-            full_barrier: 0,
-            empty_barrier: 1,
-            full_scope: Scope::Cta,
-            empty_scope: Scope::Cta,
-            loop_role: 1,
-            consumer_role: 1,
+            k_tiles, k_depth: k_depth_u8, ring: 0, full_barrier: 0, empty_barrier: 1,
+            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 1, consumer_role: 1,
             loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, b_mcast)],
             products: vec![RingLoopProduct::Accum {
-                lhs: 3,
-                rhs: 4,
-                acc: 5,
-                mnk: [128, cfg.tile_n, cfg.tile_k],
-                cta_group: 1,
-                transpose_lhs: false,
-                transpose_rhs: !cfg.b_kn,
+                lhs: 3, rhs: 4, acc: 5, mnk: [128, cfg.tile_n, cfg.tile_k], cta_group: 1,
+                transpose_lhs: false, transpose_rhs: !cfg.b_kn,
             }],
         },
     );
-    let drain_idx = ops.len();
-    ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
-    if cfg.use_tma_store {
-        op_attachments.insert(drain_idx, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false });
-    }
-    if pers_workers.is_some() {
-        ops.push(ScheduleOp::LoopEnd { role: 0 });
-    }
+    push_hopper_reg_drain_and_end(&mut ops, &mut op_attachments, (5, 2, 1), c_bytes, cfg.use_tma_store, pers_workers.is_some());
 
-    let (launch_grid, launch_remap) = if let Some(workers) = pers_workers {
-        ([workers * cfg.cluster_x, 1, 1], GridRemap::Identity)
-    } else {
-        ([gx, gy, 1], cfg.grid_remap)
-    };
-    finish_gemm_program(GemmProgramFinish {
-        name: cfg.name,
-        grid: launch_grid,
-        block: [384, 1, 1],
-        cluster: [cfg.cluster_x, 1, 1],
-        cta_group: 1,
-        roles,
-        views,
-        barriers,
-        rings,
-        ops,
-        grid_remap: launch_remap,
-        tile_maps,
-        op_attachments,
-        shared_backing: BTreeMap::new(),
-    })
+    finish_gemm_program(
+        cfg.name,
+        [launch_grid, [384, 1, 1], [cfg.cluster_x, 1, 1]],
+        1,
+        (roles, views, barriers, rings, ops),
+        (launch_remap, tile_maps, op_attachments, BTreeMap::new()),
+    )
 }
 
 #[cfg(test)]

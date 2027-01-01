@@ -4246,14 +4246,27 @@ fn tma_ring_service_slices(
             let l2_f = l2_cap as f64;
             let in_eb = f64::from(req.dtype.element_bits()) / 8.0;
             let out_eb = f64::from(req.output_dtype.element_bytes());
-            let a_tot = f64::from(req.m) * f64::from(req.k) * in_eb;
-            let b_tot = f64::from(req.groups.max(1)) * f64::from(req.n) * f64::from(req.k) * in_eb;
-            let c_tot = f64::from(req.m) * f64::from(req.n) * out_eb;
+            let (non_gathered, total_bytes) = match req.kind {
+                GemmKernelKind::GroupedTgmm => {
+                    let a_tot = f64::from(req.m) * f64::from(req.n) * in_eb;
+                    let b_tot = f64::from(req.m) * f64::from(req.k) * in_eb;
+                    let c_tot =
+                        f64::from(req.groups.max(1)) * f64::from(req.n) * f64::from(req.k) * out_eb;
+                    (c_tot, a_tot + b_tot + c_tot)
+                }
+                _ => {
+                    let a_tot = f64::from(req.m) * f64::from(req.k) * in_eb;
+                    let b_tot =
+                        f64::from(req.groups.max(1)) * f64::from(req.n) * f64::from(req.k) * in_eb;
+                    let c_tot = f64::from(req.m) * f64::from(req.n) * out_eb;
+                    (b_tot + c_tot, a_tot + b_tot + c_tot)
+                }
+            };
             let ratio = 7.21 / 4.82;
-            if b_tot + c_tot > l2_f {
+            if non_gathered > l2_f {
                 ratio
-            } else if a_tot + b_tot + c_tot > l2_f {
-                1.0 + (ratio - 1.0) * (1.0 - l2_f / (a_tot + b_tot + c_tot))
+            } else if total_bytes > l2_f {
+                1.0 + (ratio - 1.0) * (1.0 - l2_f / total_bytes)
             } else {
                 1.0
             }

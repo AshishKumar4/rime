@@ -405,6 +405,9 @@ pub(crate) fn emit_gmm_tma_atoms(
             cute::emit_tma_copy(body, 3, tma_mode, b_dst, b_map, &[k_reg, n_reg, g_reg]);
         }
     };
+    if !load_a && (b_kn_swz.is_some() || !load_b) {
+        return;
+    }
     if let Some(tag) = loop_tag.filter(|_| num_atoms > 1 && b_kn_swz.is_none() && (load_a || load_b)) {
         body.push("mov.u32 %r_tmp, 0;".into());
         if load_a {
