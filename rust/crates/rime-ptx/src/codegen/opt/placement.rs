@@ -9,8 +9,14 @@ use crate::codegen::inst::{Imm, ScalarOp as S};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::semantics::{low, mul_lo};
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Stride {
+    Literal(u64),
+    Invariant(Id),
+}
+
 /// Hoist header-invariant values. Maintain products of a basic induction
-/// variable by a constant using the same modular step on every back edge.
+/// variable by an invariant using the same modular step on every back edge.
 pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
     let blocks = &mut code.blocks;
     let regs = &mut code.regs;
@@ -60,28 +66,51 @@ pub(super) fn loops(code: &mut Function, facts: NvidiaTargetFacts) {
                 continue;
             }
             observed.extend(s.reads.iter().copied());
-            if allowed && matches!(op, S::MulLoU32 | S::MulLoU64)
-                && let [Arg::Reg(iv), Arg::Imm(stride)] = srcs.as_slice()
-                && let Some(&(add, step, at)) = steps.get(iv)
-                && (*op == S::MulLoU32) == (add == S::AddU32)
-                && (lp.header != lp.latch || i < at)
-                && !stride.bits().is_power_of_two() && cost + words <= facts.thread_registers
-                && let Some(copy) = mov(regs.ty[*dst])
-            {
-                let width = if *op == S::MulLoU32 { 32 } else { 64 };
-                let key = (*iv, low(width, stride.bits()), regs.ty[*dst]);
-                let acc = *products.entry(key).or_insert_with(|| {
-                    cost += words;
-                    let acc = regs.fresh(regs.ty[*dst]);
-                    pre.push(Op::scalar(*op, acc, srcs.clone()));
-                    let delta = mul_lo(width, step, stride.bits());
-                    latch.push(Op::scalar(add, acc, vec![Arg::Reg(acc), Arg::Imm(Imm::Dec(delta))]));
-                    acc
-                });
-                keep.push(Op::scalar(copy, *dst, vec![Arg::Reg(acc)]));
-            } else {
+            let width = op.typing().result.bits;
+            let product = |iv: &Arg, by: &Arg| {
+                let Arg::Reg(iv) = iv else { return None };
+                let &(add, step, at) = steps.get(iv)?;
+                if (*op == S::MulLoU32) != (add == S::AddU32) || (lp.header == lp.latch && i >= at) {
+                    return None;
+                }
+                let factor = match by {
+                    Arg::Imm(n) if !n.bits().is_power_of_two() => Stride::Literal(low(width, n.bits())),
+                    Arg::Reg(r) if !writes.contains_key(r) => Stride::Invariant(*r),
+                    _ => return None,
+                };
+                Some((*iv, factor, add, low(width, step)))
+            };
+            let Some((iv, by, add, step)) = (match srcs.as_slice() {
+                [x, y] if allowed && matches!(op, S::MulLoU32 | S::MulLoU64) => product(x, y).or_else(|| product(y, x)),
+                _ => None,
+            }) else {
                 keep.push(s);
-            }
+                continue;
+            };
+            let ty = regs.ty[*dst];
+            let price = if matches!(by, Stride::Invariant(_)) && step != 1 { 2 * words } else { words };
+            let key = (iv, by, ty);
+            let Some(copy) = mov(ty).filter(|_| products.contains_key(&key) || cost + price <= facts.thread_registers) else {
+                keep.push(s);
+                continue;
+            };
+            let acc = *products.entry(key).or_insert_with(|| {
+                cost += price;
+                let acc = regs.fresh(ty);
+                pre.push(Op::scalar(*op, acc, srcs.clone()));
+                let delta = match by {
+                    Stride::Literal(n) => Arg::Imm(Imm::Dec(mul_lo(width, step, n))),
+                    Stride::Invariant(r) if step == 1 => Arg::Reg(r),
+                    Stride::Invariant(r) => {
+                        let delta = regs.fresh(ty);
+                        pre.push(Op::scalar(*op, delta, vec![Arg::Reg(r), Arg::Imm(Imm::Dec(step))]));
+                        Arg::Reg(delta)
+                    }
+                };
+                latch.push(Op::scalar(add, acc, vec![Arg::Reg(acc), delta]));
+                acc
+            });
+            keep.push(Op::scalar(copy, *dst, vec![Arg::Reg(acc)]));
         }
         *header = keep;
         for (b, insert) in [(lp.entry, pre), (lp.latch, latch)] {

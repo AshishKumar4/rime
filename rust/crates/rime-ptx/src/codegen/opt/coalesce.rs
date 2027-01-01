@@ -6,8 +6,8 @@ use std::collections::{BinaryHeap, HashMap};
 
 use super::analysis::live_out;
 use super::cfg::Function;
-use super::ir::{Id, Inst, Op, Registers};
-use crate::codegen::inst::Access;
+use super::ir::{Arg, Id, Inst, Op, Registers};
+use crate::codegen::inst::{Access, ScalarOp};
 use crate::codegen::ir::PtxType;
 
 /// Includes loop carried values: a final copy out of a dying temporary can
@@ -15,11 +15,29 @@ use crate::codegen::ir::PtxType;
 fn share_outputs(ops: &mut Vec<Op>, regs: &Registers, last: &HashMap<Id, usize>) {
     let mut out: Vec<Op> = Vec::with_capacity(ops.len());
     for (i, s) in ops.drain(..).enumerate() {
-        if let Some((dst, src)) = s.copy(regs)
-            && !regs.fixed.contains(&dst)
+        // ld.u16 may write a widened register. If all that survives
+        // is its low half, let the load define the half-register directly.
+        let transfer = match &s.inst {
+            Inst::Scalar { op: ScalarOp::CvtU16U32, dst, srcs }
+                if s.guard.is_none() && matches!(regs.ty[*dst], PtxType::B16 | PtxType::U16) =>
+            {
+                match srcs.as_slice() {
+                    [Arg::Reg(src)] => Some((*dst, *src, true)),
+                    _ => None,
+                }
+            }
+            _ => s.copy(regs).map(|(dst, src)| (dst, src, false)),
+        };
+        if let Some((dst, src, half)) = transfer
+            && (half || !regs.fixed.contains(&dst))
             && last.get(&src) == Some(&i)
             && let Some(prev) = out.last_mut()
-            && prev.guard.is_none() && matches!(prev.inst, Inst::Scalar { dst: r, .. } if r == src)
+            && prev.guard.is_none() && prev.writes == [src]
+            && match prev.inst {
+                Inst::Scalar { .. } => !half,
+                Inst::Load { ty, .. } => if half { ty == PtxType::U16 } else { regs.ty[dst] == ty },
+                _ => false,
+            }
         {
             *prev = Op::map(None, &prev.inst, |access, &r| if access == Access::Def { dst } else { r });
             continue;

@@ -53,6 +53,35 @@ structure Allocation (cfg : Nat → Point) (live : Nat → Nat → Prop) (color 
   separate : ∀ pc args r, live ((cfg pc).choose args).next r →
     ∀ d v, (d, v) ∈ ((cfg pc).choose args).writes → color d = color r → d = r
 
+/-- Closed intervals, as in the allocator. A source and a destination at
+the same instruction overlap, even if that is the source's final use.
+Nonlocal names keep their own color, so only local intervals need bounds. -/
+structure Intervals (color : Nat → Nat) where
+  first : Nat → Nat
+  last : Nat → Nat
+  reuse : ∀ a b, a ≠ b → color a = color b → last a < first b ∨ last b < first a
+
+/-- The backward transfer `reads ∪ (liveOut \\ definiteWrites)` and strict
+interval expiry imply the three obligations of the execution theorem.
+A guard which may be false cannot contribute a definite write. -/
+theorem interval_allocation (cfg : Nat → Point) (live : Nat → Nat → Prop)
+    (color : Nat → Nat) (ranges : Intervals color) (kill : Nat → Nat → Prop)
+    (gen : ∀ pc r, r ∈ (cfg pc).reads → live pc r)
+    (propagate : ∀ pc args r, live ((cfg pc).choose args).next r → ¬ kill pc r → live pc r)
+    (definite : ∀ pc r, kill pc r → ∀ args, written id r ((cfg pc).choose args).writes ≠ none)
+    (bounds : ∀ pc args r, live ((cfg pc).choose args).next r ∨
+      (∃ v, (r, v) ∈ ((cfg pc).choose args).writes) →
+      ranges.first r ≤ pc ∧ pc ≤ ranges.last r) : Allocation cfg live color := by
+  refine ⟨gen, ?_, ?_⟩
+  · intro pc args r h hnone
+    exact propagate pc args r h (fun hk => definite pc r hk args hnone)
+  · intro pc args r h d v hd he
+    have hr := bounds pc args r (.inl h)
+    have hw := bounds pc args d (.inr ⟨v, hd⟩)
+    by_contra ne
+    have := ranges.reuse d r ne he
+    omega
+
 theorem read_after_write (color : Nat → Nat) (ws : Writes) (r : Nat)
     (sep : ∀ d v, (d, v) ∈ ws → color d = color r → d = r) :
     written color (color r) ws = written id r ws := by
@@ -84,7 +113,7 @@ theorem allocation_trace (cfg : Nat → Point) (live : Nat → Nat → Prop) (co
     apply ih
     intro r hr
     unfold commit
-    rw [read_after_write color _ r (ok.separate pc _ r hr)]
+    rw [read_after_write color (evaluate (cfg pc) id src).writes r (ok.separate pc _ r hr)]
     cases h : written id r (evaluate (cfg pc) id src).writes with
     | some => rfl
     | none => exact agree r (ok.liveThrough pc _ r hr h)
@@ -100,9 +129,39 @@ theorem dead_transfer (live : Nat → Prop) (ws : Writes) (rf : File)
     | cons hd tl ih =>
       obtain ⟨d, v⟩ := hd
       have ne : d ≠ r := fun e => dead d v (List.mem_cons_self ..) (e.symm ▸ hr)
-      simp only [written, id_eq, if_neg ne]
+      simp only [written, id_eq, ite_eq_right ne]
       exact ih (fun x y hy => dead x y (List.mem_cons_of_mem _ hy))
   simp [commit, empty]
+
+/-- The straight-line prefix shared by the two unique-predecessor arms.
+The outputs of every load and every pure operation are read before the
+next instruction. The branch itself has no memory or register effects. -/
+def execute : List Point → File → File × List (List UInt64)
+  | [], rf => (rf, [])
+  | p :: ps, rf =>
+    let e := evaluate p id rf
+    let rest := execute ps (commit id rf e.writes)
+    (rest.1, e.event :: rest.2)
+
+theorem guard_survives (xs : List Point) (rf : File) (g : Nat)
+    (untouched : ∀ p ∈ xs, ∀ args v, (g, v) ∉ (p.choose args).writes) :
+    (execute xs rf).1 g = rf g := by
+  induction xs generalizing rf with
+  | nil => rfl
+  | cons p ps ih =>
+    change (execute ps (commit id rf (evaluate p id rf).writes)).1 g = rf g
+    rw [ih _ (fun q h => untouched q (List.mem_cons_of_mem _ h))]
+    apply dead_transfer (fun r => r = g) _ _ _ g rfl
+    intro d v hd he
+    subst d
+    exact untouched p (List.mem_cons_self ..) _ v hd
+
+/-- The selected successor and the prefix's event stream agree after
+hoisting. Each arm sees exactly the register state it previously saw. -/
+theorem hoist_common_prefix (xs : List Point) (rf : File) (g : Nat) (choose : UInt64 → Nat)
+    (untouched : ∀ p ∈ xs, ∀ args v, (g, v) ∉ (p.choose args).writes) :
+    (choose ((execute xs rf).1 g), execute xs rf) = (choose (rf g), execute xs rf) := by
+  rw [guard_survives xs rf g untouched]
 
 /-- Version numbers count *all* writes, including may-writes. When an
 expression's operand stamps survive a suffix, its inputs still agree at
@@ -199,8 +258,10 @@ theorem cancel_swizzle (s : rime_cute.swizzle.Swizzle) (x : Std.U32)
   intro r hr
   exact (hr.2 fit).1.trans (ht.2 fit).2
 
+#print axioms interval_allocation
 #print axioms allocation_trace
 #print axioms dead_transfer
+#print axioms hoist_common_prefix
 #print axioms available
 #print axioms preserve_cuts
 #print axioms thread_part_last

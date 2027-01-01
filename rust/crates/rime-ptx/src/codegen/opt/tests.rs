@@ -86,7 +86,9 @@ fn loop_back_edges_aliases_and_conditional_writes_are_observable() {
         mov.u32 %r3, %r1;
         L:
         mul.lo.u32 %r4, %r2, 13;
-        add.u32 %r5, %r3, %r4;
+        mul.lo.u32 %r11, %r0, %r2;
+        add.u32 %r12, %r4, %r11;
+        add.u32 %r5, %r3, %r12;
         mov.u32 %r3, %r5;
         add.u32 %r2, %r2, 1;
         setp.lt.u32 %p0, %r2, %r0;
@@ -100,7 +102,10 @@ fn loop_back_edges_aliases_and_conditional_writes_are_observable() {
         @%p1 mov.u32 %r6, %r1;
         add.u32 %r8, %r7, %r6;
         st.global.u32 [%d2], %r8;
-    ", |body| assert_eq!(scalar_count(body, ScalarOp::MulLoU32), 0));
+    ", |body| {
+        let loop_body = body.iter().position(|s| matches!(s, PtxStmt::Label(_))).unwrap();
+        assert_eq!(scalar_count(&body[loop_body..], ScalarOp::MulLoU32), 0);
+    });
 }
 
 #[test]
@@ -220,4 +225,19 @@ fn overwriting_one_packed_field_changes_the_word() {
         mov.b32 %r2, {%h0, %h1};
         st.global.u32 [%d1], %r2;
     ", |body| assert!(body.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Pack { .. }, .. }))));
+}
+
+#[test]
+fn narrow_load_can_feed_a_packed_result() {
+    compare_all("
+        mov.u32 %r2, tile;
+        mad.lo.u32 %r3, %r1, 4, %r2;
+        st.shared.u32 [%r3], %r1;
+        bar.sync 0;
+        ld.shared.u16 %r4, [%r3];
+        cvt.u16.u32 %h0, %r4;
+        cvt.u16.u32 %h1, %r0;
+        mov.b32 %r5, {%h0, %h1};
+        st.global.u32 [%d1], %r5;
+    ", |body| assert_eq!(scalar_count(body, ScalarOp::CvtU16U32), 1));
 }
