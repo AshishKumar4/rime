@@ -2041,6 +2041,60 @@ fn lower_tiled_schedule_impl(
         barrier_specs.insert(bar.id, bar);
         barrier_slots.insert(bar.id, 1);
     }
+    // Derive ping-pong 2-WG loop metadata (`ping_pong_turn_bars`, `op_in_ping_pong_loop`,
+    // `ping_pong_sparse_dom`) directly from `LoopDomain { ping_pong_wgs: true }`.
+    let mut op_in_ping_pong_loop: Vec<bool> = vec![false; schedule.ops.len()];
+    let mut ping_pong_turn_bars: BTreeMap<u32, u8> = BTreeMap::new();
+    let mut ping_pong_sparse_dom: Option<(u32, u32)> = None;
+    {
+        let mut pp_stack: Vec<(u8, bool)> = Vec::new();
+        for (oi, op) in schedule.ops.iter().enumerate() {
+            match *op {
+                ScheduleOp::LoopStart { .. } => {
+                    let dom = match prog.op_attachment(oi) {
+                        Some(TileOpAttachment::LoopDomain(d)) => Some(*d),
+                        _ => None,
+                    };
+                    let is_pp = dom.is_some_and(|d| d.ping_pong_wgs);
+                    let is_sp = is_pp && dom.is_some_and(|d| d.sparse_bits);
+                    pp_stack.push((if is_pp { pp_stack.len() as u8 } else { u8::MAX }, is_sp));
+                }
+                ScheduleOp::LoopEnd { .. } => {
+                    pp_stack.pop();
+                }
+                _ => {
+                    if let Some(&(pp_d, is_sp)) = pp_stack.iter().rev().find(|&&(d, _)| d != u8::MAX) {
+                        op_in_ping_pong_loop[oi] = true;
+                        match *op {
+                            ScheduleOp::BarrierArrive { barrier, .. }
+                            | ScheduleOp::BarrierWait { barrier, .. }
+                                if tma_ring::ring_for_barrier(schedule, barrier).is_none() =>
+                            {
+                                ping_pong_turn_bars.entry(barrier).or_insert(pp_d);
+                            }
+                            ScheduleOp::RingAcquire { ring, for_producer: true, role, .. }
+                                if is_sp
+                                    && ping_pong_sparse_dom.is_none()
+                                    && tma_plan.ring_cycle_depth(ring).is_some() =>
+                            {
+                                let stages = schedule
+                                    .rings
+                                    .iter()
+                                    .find(|r| r.id == ring)
+                                    .map_or(2, |r| r.stages);
+                                ping_pong_sparse_dom = Some((stages, role));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for &bid in ping_pong_turn_bars.keys() {
+        let entry = barrier_slots.entry(bid).or_insert(1);
+        *entry = (*entry).max(2);
+    }
     let mut deferred_tx_ring_barriers: BTreeSet<u32> = BTreeSet::new();
     for ring in &schedule.rings {
         if ring.space != MemorySpace::Smem {
@@ -2129,10 +2183,74 @@ fn lower_tiled_schedule_impl(
         }
     }
 
+    // Coalesce adjacent `TcgenCommit` pairs targeting barriers with identical scope, arrival count
+    // (1), slot count, multicast mask, and `(dyn_depth, stages)` (e.g. `pk_stages == 2` aliasing
+    // `b_qr_empty -> b_s_full` and `b_qc_empty -> b_p_empty`, cutting 4 -> 2 `UTCBAR`/tile).
+    let mut coalesced_tcgen_bar: BTreeMap<u32, u32> = BTreeMap::new();
+    if supports_tmem_ops(target) {
+        let mut arrive_count: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut role_tc_ops: BTreeMap<u32, Vec<usize>> = BTreeMap::new();
+        for (oi, op) in schedule.ops.iter().enumerate() {
+            if let ScheduleOp::BarrierArrive { barrier, .. } = *op {
+                *arrive_count.entry(barrier).or_insert(0) += 1;
+            }
+            if !matches!(op, ScheduleOp::RingRelease { for_producer: false, .. }) {
+                role_tc_ops.entry(op.role()).or_default().push(oi);
+            }
+        }
+        let tc_dyn_cycle = |oi: usize, bid: u32| -> Option<(u8, u32)> {
+            let dyn_d = tma_ring::op_ring_cycle_depth(prog, oi).or_else(|| {
+                tma_ring::ring_for_barrier(schedule, bid)
+                    .and_then(|(rid, _, is_full)| (!is_full).then(|| tma_plan.ring_cycle_depth(rid)).flatten())
+            });
+            dyn_d
+                .and_then(|d| tma_ring::ring_for_barrier(schedule, bid).map(|(_, st, _)| (d, st)))
+                .or_else(|| ping_pong_turn_bars.get(&bid).map(|&d| (d, 2u32)))
+        };
+        for ops in role_tc_ops.values() {
+            for win in ops.windows(2) {
+                let (oi1, oi2) = (win[0], win[1]);
+                if let (
+                    ScheduleOp::BarrierArrive { barrier: b1, scope: s1, slot: 0, tx_bytes: 0, .. },
+                    ScheduleOp::BarrierArrive { barrier: b2, scope: s2, slot: 0, tx_bytes: 0, .. },
+                    Some(&TileOpAttachment::TcgenCommit { cta_group: cg1, multicast_mask: m1 }),
+                    Some(&TileOpAttachment::TcgenCommit { cta_group: cg2, multicast_mask: m2 }),
+                ) = (
+                    &schedule.ops[oi1],
+                    &schedule.ops[oi2],
+                    prog.op_attachment(oi1),
+                    prog.op_attachment(oi2),
+                ) && b1 != b2
+                    && s1 == s2
+                    && cg1 == cg2
+                    && m1 == m2
+                    && arrive_count.get(b1).copied() == Some(1)
+                    && arrive_count.get(b2).copied() == Some(1)
+                    && barrier_specs[b1].expected_arrivals == 1
+                    && barrier_specs[b2].expected_arrivals == 1
+                    && barrier_slots.get(b1) == barrier_slots.get(b2)
+                    && !tma_ring::ring_for_barrier(schedule, *b1)
+                        .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some())
+                    && !tma_ring::ring_for_barrier(schedule, *b2)
+                        .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some())
+                    && let Some(c1) = tc_dyn_cycle(oi1, *b1)
+                    && tc_dyn_cycle(oi2, *b2) == Some(c1)
+                    && !coalesced_tcgen_bar.contains_key(b1)
+                    && !coalesced_tcgen_bar.contains_key(b2)
+                {
+                    coalesced_tcgen_bar.insert(*b1, *b2);
+                }
+            }
+        }
+    }
+
     let mut barrier_offsets: BTreeMap<u32, u32> = BTreeMap::new();
     let mut barrier_parity_reg: BTreeMap<(u32, u32), usize> = BTreeMap::new();
     let mut total_bar_slots = 0u32;
     for bar in &schedule.barriers {
+        if coalesced_tcgen_bar.contains_key(&bar.id) {
+            continue;
+        }
         let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
         for s in 0..slots {
             let pidx = barrier_parity_reg.len();
@@ -2178,9 +2296,15 @@ fn lower_tiled_schedule_impl(
             })?;
             let mut cursor = tail_base + rel_bar;
             for bar in &schedule.barriers {
+                if coalesced_tcgen_bar.contains_key(&bar.id) {
+                    continue;
+                }
                 barrier_offsets.insert(bar.id, cursor);
                 let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
                 cursor = cursor.saturating_add(slots * 8);
+            }
+            for (&victim, &target_bar) in &coalesced_tcgen_bar {
+                barrier_offsets.insert(victim, barrier_offsets[&target_bar]);
             }
         }
         let cell = if tmem_cell_bytes > 0 {
@@ -2209,9 +2333,15 @@ fn lower_tiled_schedule_impl(
                 })?;
             let mut cursor = base_bar_off;
             for bar in &schedule.barriers {
+                if coalesced_tcgen_bar.contains_key(&bar.id) {
+                    continue;
+                }
                 barrier_offsets.insert(bar.id, cursor);
                 let slots = barrier_slots.get(&bar.id).copied().unwrap_or(1);
                 cursor = cursor.saturating_add(slots * 8);
+            }
+            for (&victim, &target_bar) in &coalesced_tcgen_bar {
+                barrier_offsets.insert(victim, barrier_offsets[&target_bar]);
             }
         }
         if tmem_cell_bytes == 0 {
@@ -2664,7 +2794,13 @@ fn lower_tiled_schedule_impl(
                     });
                 let is_def_tx = deferred_tx_ring_barriers.contains(&barrier);
                 let sp = role_of(role).span;
-                let eff_threads = if prog.op_sub_wg(oi).is_some() { 128 } else { sp.threads };
+                let eff_threads = if prog.op_sub_wg(oi).is_some()
+                    || (op_in_ping_pong_loop[oi] && sp.threads == 256)
+                {
+                    128
+                } else {
+                    sp.threads
+                };
                 let w = if !is_tc
                     && !is_tma_full
                     && !is_mcast_empty
@@ -2735,12 +2871,15 @@ fn lower_tiled_schedule_impl(
             }
         }
     }
-    // Derive sparse-bits ring & sentinel completion barriers directly from any `LoopDomain { sparse_bits: true }`.
+    // Derive sparse-bits ring & sentinel completion barriers directly from any non-ping-pong `LoopDomain { sparse_bits: true }`.
     let mut sparse_k_ring: Option<u32> = None;
     let mut sparse_s_dp_bars: Option<(u32, u32)> = None;
     for (ls_idx, op) in schedule.ops.iter().enumerate() {
         if matches!(op, ScheduleOp::LoopStart { .. })
-            && matches!(prog.op_attachments.get(&ls_idx), Some(TileOpAttachment::LoopDomain(d)) if d.sparse_bits)
+            && matches!(
+                prog.op_attachments.get(&ls_idx),
+                Some(TileOpAttachment::LoopDomain(d)) if d.sparse_bits && !d.ping_pong_wgs
+            )
         {
             let mut depth_s = 1usize;
             let mut tc_non_ring: Vec<u32> = Vec::new();
@@ -2927,6 +3066,30 @@ fn lower_tiled_schedule_impl(
                 )
             )
         });
+    let pk_sparse_aux: Option<attention::ops::Pk64SparseAux> =
+        match (ping_pong_sparse_dom, attn_spec, aux_smem_off) {
+            (Some((stages, _)), Some(aspec), Some(aux_off)) => {
+                Some(attention::ops::Pk64SparseAux::at(aux_off, total_threads, stages, aspec.tile_tokens()))
+            }
+            _ => None,
+        };
+    // Ping-pong 2-turn SMEM views (`P_t` + `dS_t`, 16 KiB per turn) written by `SoftmaxBwdJoint { turn_mode: 2 }`
+    // and consumed by `r_mma` at dynamic offset `(lp0 & 1) * 16384`.
+    let mut ping_pong_smem_views: BTreeMap<BufferId, (u8, u32)> = BTreeMap::new();
+    for (oi, op) in schedule.ops.iter().enumerate() {
+        if let ScheduleOp::Reduce { dst, .. } = *op
+            && let Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+                p_view,
+                turn_mode: 2,
+                p_tmem_slice: None,
+                ds_tmem_slice: None,
+                ..
+            })) = prog.op_attachment(oi)
+        {
+            ping_pong_smem_views.insert(*p_view, (0, 16_384));
+            ping_pong_smem_views.insert(dst, (0, 16_384));
+        }
+    }
     let pair_ds_dq_off: Option<u32> = prog.op_attachments.values().find_map(|a| {
         if let Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
             ds_dq_view: Some(dv),
@@ -3074,6 +3237,7 @@ fn lower_tiled_schedule_impl(
                         aux_smem_off.unwrap_or(0),
                         schedule.cta_group,
                         products.tcgen_issuer_tid,
+                        ping_pong_sparse_dom.map(|(stages, _)| stages),
                     );
                 }
                 // Level-1 dispatch into 128-thread warpgroup buckets so `setmaxnreg.{dec,inc}`
@@ -3124,6 +3288,9 @@ fn lower_tiled_schedule_impl(
                 if is_detached_2cta_mma {
                     has_role_exit_label = true;
                     body.push(format!("@!%p_leader bra L_ROLE_EXIT_{rid};"));
+                    if !ping_pong_turn_bars.is_empty() {
+                        body.push(format!("@!%p_mma bra L_ROLE_EXIT_{rid};"));
+                    }
                 }
                 let role_runs_dq_bwd = op_indices.iter().any(|&oi| {
                     matches!(
@@ -3205,7 +3372,12 @@ fn lower_tiled_schedule_impl(
                     attention::ops::emit_dq_compute_role_setup(&mut body, aspec, role_of(rid).span.start);
                 }
                 if role_runs_pair_comp {
-                    attention::ops::emit_pair_comp_role_setup(&mut body, aspec, pair_ds_dq_off);
+                    attention::ops::emit_pair_comp_role_setup(
+                        &mut body,
+                        aspec,
+                        pair_ds_dq_off,
+                        ping_pong_sparse_dom.is_some(),
+                    );
                 }
                 if role_runs_pair_dq {
                     attention::ops::emit_pair_dq_role_setup(&mut body, aspec);
@@ -3259,34 +3431,201 @@ fn lower_tiled_schedule_impl(
                 }
             }
         }
-        for (seg_pos, op_idx) in op_indices.iter().copied().enumerate() {
+        enum RoleStep {
+            Op(usize, usize, usize),
+            MmaPrologue(usize, bool),
+            MmaLoopHead(usize, bool),
+            MmaAfterLa(usize),
+            MmaLoopFoot(usize, bool, Option<u32>),
+        }
+        let mut role_steps: Vec<RoleStep> = Vec::new();
+        let mut built_mma_pipeline = false;
+        if let Some(rid) = seg_role
+            && attn_spec.is_some()
+            && schedule.cta_group == 2
+            && products.uses_tcgen
+            && role_of(rid).span.threads == 32
+            && role_of(rid).span.start == products.tcgen_issuer_tid
+            && !ping_pong_turn_bars.is_empty()
+            && let Some(ls_pos) = op_indices
+                .iter()
+                .position(|&oi| matches!(schedule.ops[oi], ScheduleOp::LoopStart { .. }))
+            && let Some(le_pos) = op_indices
+                .iter()
+                .rposition(|&oi| matches!(schedule.ops[oi], ScheduleOp::LoopEnd { .. }))
+            && ls_pos < le_pos
+        {
+            let ls_oi = op_indices[ls_pos];
+            let le_oi = op_indices[le_pos];
+            if let Some(TileOpAttachment::LoopDomain(dom)) = prog.op_attachment(ls_oi)
+                && dom.ping_pong_wgs
+            {
+                let body_slice = &op_indices[ls_pos + 1..le_pos];
+                if let Some(split) = body_slice.iter().position(|&oi| {
+                    matches!(
+                        schedule.ops[oi],
+                        ScheduleOp::BarrierWait { barrier, .. } if ping_pong_turn_bars.contains_key(&barrier)
+                    )
+                }) && split > 0
+                    && split < body_slice.len()
+                {
+                    let id = loop_counter;
+                    loop_counter += 1;
+                    max_loop_depth = max_loop_depth.max(1);
+                    for (p, &oi) in op_indices[..ls_pos].iter().enumerate() {
+                        role_steps.push(RoleStep::Op(oi, 0, p));
+                    }
+                    role_steps.push(RoleStep::MmaPrologue(id, dom.sparse_bits));
+                    for (k, &oi) in body_slice[..split].iter().enumerate() {
+                        role_steps.push(RoleStep::Op(oi, 1, ls_pos + 1 + k));
+                    }
+                    role_steps.push(RoleStep::MmaLoopHead(id, dom.sparse_bits));
+                    for (k, &oi) in body_slice[..split].iter().enumerate() {
+                        role_steps.push(RoleStep::Op(oi, 0, ls_pos + 1 + k));
+                    }
+                    role_steps.push(RoleStep::MmaAfterLa(id));
+                    for (k, &oi) in body_slice[split..].iter().enumerate() {
+                        role_steps.push(RoleStep::Op(oi, 0, ls_pos + 1 + split + k));
+                    }
+                    let pl_rid = post_loop_label_op
+                        .filter(|&(pl_op, _)| pl_op == le_oi)
+                        .map(|(_, r)| r);
+                    role_steps.push(RoleStep::MmaLoopFoot(id, dom.sparse_bits, pl_rid));
+                    for (k, &oi) in op_indices[le_pos + 1..].iter().enumerate() {
+                        role_steps.push(RoleStep::Op(oi, 0, le_pos + 1 + k));
+                    }
+                    built_mma_pipeline = true;
+                }
+            }
+        }
+        if !built_mma_pipeline {
+            for (p, &oi) in op_indices.iter().enumerate() {
+                role_steps.push(RoleStep::Op(oi, 0, p));
+            }
+        }
+        for step in &role_steps {
+            let (op_idx, lbl_salt, seg_pos) = match *step {
+                RoleStep::Op(oi, salt, p) => (oi, salt, p),
+                RoleStep::MmaPrologue(id, is_sp) => {
+                    body.push("mov.u64 %rd_lp0, 0;".into());
+                    if is_sp
+                        && let Some(pk_aux) = pk_sparse_aux
+                    {
+                        attention::ops::emit_pk64_sparse_mma_probe(
+                            &mut body,
+                            pk_aux,
+                            0,
+                            false,
+                            &format!("L_LPE_{id}"),
+                            &format!("P0_{id}"),
+                        );
+                    }
+                    continue;
+                }
+                RoleStep::MmaLoopHead(id, is_sp) => {
+                    body.push(format!("L_LP_{id}:"));
+                    let nola = format!("L_MMA_NOLA_{id}");
+                    if is_sp
+                        && let Some(pk_aux) = pk_sparse_aux
+                    {
+                        attention::ops::emit_pk64_sparse_mma_probe(
+                            &mut body,
+                            pk_aux,
+                            0,
+                            true,
+                            &nola,
+                            &format!("LA_{id}"),
+                        );
+                    } else {
+                        body.extend([
+                            "add.u64 %rd_tmp, %rd_lp0, 1;".into(),
+                            "cvt.u32.u64 %r_step_a, %rd_tmp;".into(),
+                            "setp.ge.u32 %p_done, %r_step_a, %r_tiles;".into(),
+                            format!("@%p_done bra {nola};"),
+                        ]);
+                    }
+                    body.push("add.u64 %rd_lp0, %rd_lp0, 1;".into());
+                    continue;
+                }
+                RoleStep::MmaAfterLa(id) => {
+                    body.extend([
+                        "sub.u64 %rd_lp0, %rd_lp0, 1;".into(),
+                        format!("L_MMA_NOLA_{id}:"),
+                    ]);
+                    continue;
+                }
+                RoleStep::MmaLoopFoot(id, is_sp, pl_rid) => {
+                    body.push("add.u64 %rd_lp0, %rd_lp0, 1;".into());
+                    if is_sp {
+                        body.push(format!("@%p_has_next bra L_LP_{id};"));
+                    } else {
+                        body.extend([
+                            "cvt.u32.u64 %r_step_a, %rd_lp0;".into(),
+                            "setp.lt.u32 %p_done, %r_step_a, %r_tiles;".into(),
+                            format!("@%p_done bra L_LP_{id};"),
+                        ]);
+                    }
+                    body.push(format!("L_LPE_{id}:"));
+                    if let Some(r) = pl_rid {
+                        body.push(format!("L_POST_LOOP_{r}:"));
+                    }
+                    continue;
+                }
+            };
+            let lbl_id = op_idx + lbl_salt * schedule.ops.len();
             if products.skipped_ops.contains(&op_idx) {
                 continue;
             }
+            let mut deferred_p_empty_wait: Option<(u32, Scope, u8)> = None;
             if let Some(rwaits) = reuse_waits_before.get(&(seg_idx, op_idx))
                 && supports_mbarrier_parity(target)
             {
+                let is_pp_joint_reduce = matches!(
+                    prog.op_attachment(op_idx),
+                    Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint { turn_mode: 2, .. }))
+                );
                 for (wi, &(wbar, wscope, wdepth, r_sub_wg)) in rwaits.iter().enumerate() {
+                    if is_pp_joint_reduce && ping_pong_turn_bars.contains_key(&wbar) {
+                        deferred_p_empty_wait = Some((barrier_offsets[&wbar], wscope, wdepth));
+                        continue;
+                    }
                     let off = barrier_offsets[&wbar];
-                    let pidx = barrier_parity_reg[&(wbar, 0)];
-                    let l_rskip = format!("L_REUSE_SKIP_{op_idx}_{wi}");
+                    let l_rskip = format!("L_REUSE_SKIP_{lbl_id}_{wi}");
                     if let Some(wg) = r_sub_wg {
                         body.push(format!("setp.ne.u32 %p_r0, %r_wg_idx, {wg};"));
                         body.push(format!("@%p_r0 bra {l_rskip};"));
                     }
-                    body.push(format!("setp.eq.u64 %p_rskip, %rd_lp{wdepth}, 0;"));
-                    body.push(format!("@%p_rskip bra {l_rskip};"));
-                    body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
-                    emit_mbar_try_wait_spin(
-                        &mut body,
-                        &format!("L_REUSE_W_{op_idx}_{wi}"),
-                        "%p_wait",
-                        "%r_bar",
-                        &format!("%r_bpar{pidx}"),
-                        wscope,
-                    )
-                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                    body.push(format!("xor.b32 %r_bpar{pidx}, %r_bpar{pidx}, 1;"));
+                    if ping_pong_turn_bars.contains_key(&wbar) {
+                        body.push(format!("setp.lt.u64 %p_rskip, %rd_lp{wdepth}, 2;"));
+                        body.push(format!("@%p_rskip bra {l_rskip};"));
+                        tma_ring::emit_ring_cursor(&mut body, wdepth, 0, 2, 0, 1);
+                        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {off};"));
+                        body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
+                        emit_mbar_try_wait_spin(
+                            &mut body,
+                            &format!("L_REUSE_W_{lbl_id}_{wi}"),
+                            "%p_wait",
+                            "%r_bar",
+                            "%r_rpar",
+                            wscope,
+                        )
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                    } else {
+                        let pidx = barrier_parity_reg[&(wbar, 0)];
+                        body.push(format!("setp.eq.u64 %p_rskip, %rd_lp{wdepth}, 0;"));
+                        body.push(format!("@%p_rskip bra {l_rskip};"));
+                        body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
+                        emit_mbar_try_wait_spin(
+                            &mut body,
+                            &format!("L_REUSE_W_{lbl_id}_{wi}"),
+                            "%p_wait",
+                            "%r_bar",
+                            &format!("%r_bpar{pidx}"),
+                            wscope,
+                        )
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                        body.push(format!("xor.b32 %r_bpar{pidx}, %r_bpar{pidx}, 1;"));
+                    }
                     if restricted_cluster_bars.contains(&wbar) && supports_tmem_ops(target) {
                         body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
                     }
@@ -3311,7 +3650,7 @@ fn lower_tiled_schedule_impl(
                 active_loop_trips: &active_loop_trips,
             };
             let op = &schedule.ops[op_idx];
-            let skip = format!("L_OP_SKIP_{op_idx}");
+            let skip = format!("L_OP_SKIP_{lbl_id}");
             // Inside a disjoint `setmaxnreg` role segment, replicated `LoopStart`/`LoopEnd`
             // envelopes sync on the enclosing segment's own role rather than `op.role()`.
             let role = seg_role.unwrap_or_else(|| op.role());
@@ -3534,6 +3873,9 @@ fn lower_tiled_schedule_impl(
                     }
                     continue;
                 }
+                if coalesced_tcgen_bar.contains_key(barrier) {
+                    continue;
+                }
                 let bar_spec = barrier_specs[barrier];
                 let base_off = barrier_offsets[barrier];
                 let slots = barrier_slots.get(barrier).copied().unwrap_or(1);
@@ -3588,7 +3930,9 @@ fn lower_tiled_schedule_impl(
                 body.push(format!("{skip}:"));
                 let is_cluster_init = (bar_spec.scope == Scope::Cluster || mcast_ring.is_some()) && cluster_ctas > 1;
                 let next_is_cta_bar_init = !is_cluster_init
-                    && op_indices.get(seg_pos + 1).is_some_and(|&ni| {
+                    && op_indices[seg_pos + 1..].iter().find(|&&ni| {
+                        !matches!(schedule.ops[ni], ScheduleOp::BarrierInit { barrier: nb, .. } if coalesced_tcgen_bar.contains_key(&nb))
+                    }).is_some_and(|&ni| {
                         matches!(schedule.ops[ni], ScheduleOp::BarrierInit { barrier: nb, .. }
                             if barrier_specs[&nb].scope == Scope::Cta
                                 && !tma_ring::ring_for_barrier(schedule, nb)
@@ -3611,7 +3955,7 @@ fn lower_tiled_schedule_impl(
                     emit_legacy_mbar_fallback(target, has_partial_role, *scope, &mut body, &mut hazards)?;
                     continue;
                 }
-                if deferred_tx_ring_barriers.contains(barrier) {
+                if deferred_tx_ring_barriers.contains(barrier) || coalesced_tcgen_bar.contains_key(barrier) {
                     continue;
                 }
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx).or_else(|| {
@@ -3623,9 +3967,11 @@ fn lower_tiled_schedule_impl(
                         })
                         .flatten()
                 });
-                let dyn_cycle = dyn_depth.and_then(|d| {
-                    tma_ring::ring_for_barrier(schedule, *barrier).map(|(_, stages, _)| (d, stages))
-                });
+                let dyn_cycle = dyn_depth
+                    .and_then(|d| {
+                        tma_ring::ring_for_barrier(schedule, *barrier).map(|(_, stages, _)| (d, stages))
+                    })
+                    .or_else(|| ping_pong_turn_bars.get(barrier).map(|&d| (d, 2u32)));
                 let mcast_empty_issuer = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
                     (!is_full).then(|| tma_plan.ring_multicast_issuer(rid)).flatten()
                 });
@@ -3641,7 +3987,7 @@ fn lower_tiled_schedule_impl(
                     let eff_cg = if cg_override == 0 { schedule.cta_group } else { cg_override };
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
-                    product::emit_tcgen_commit_bar(&mut body, eff_cg, &format!("{op_idx}"), multicast_mask);
+                    product::emit_tcgen_commit_bar(&mut body, eff_cg, &format!("{lbl_id}"), multicast_mask);
                     // Ownership of these deferred MMA completions transfers to `(barrier, slot)`
                     // (verified through downstream `BarrierWait` in `physical_layout.rs`).
                     pending_tcgen_waits.retain(|p| p.role_ctx.id != role);
@@ -3797,7 +4143,7 @@ fn lower_tiled_schedule_impl(
                 // only the pair leader polls it (paired `tcgen05` consumes both CTAs' SMEM and
                 // wakes the follower via multicast `%r_tcbar`).
                 let paired_tma_full = is_tma_bar && schedule.cta_group == 2;
-                let paired_skip = format!("L_PTMA_WAIT_{op_idx}");
+                let paired_skip = format!("L_PTMA_WAIT_{lbl_id}");
                 if paired_tma_full {
                     body.push(format!("@!%p_leader bra {paired_skip};"));
                 }
@@ -3805,11 +4151,12 @@ fn lower_tiled_schedule_impl(
                 let is_mcast_ring_bar = tma_ring::ring_for_barrier(schedule, *barrier)
                     .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some());
                 let wait_scope = if is_mcast_ring_bar { Scope::Cluster } else { *scope };
-                if let Some(depth) = dyn_depth
-                    && let Some((_, stages, is_full)) = tma_ring::ring_for_barrier(schedule, *barrier)
-                {
+                let dyn_wait_cycle = dyn_depth
+                    .and_then(|d| tma_ring::ring_for_barrier(schedule, *barrier).map(|(_, stages, is_full)| (d, stages, is_full)))
+                    .or_else(|| ping_pong_turn_bars.get(barrier).map(|&d| (d, 2u32, true)));
+                if let Some((depth, stages, is_full)) = dyn_wait_cycle {
                     let bar_base = barrier_offsets[barrier];
-                    let l_rskip = format!("L_RWAIT_SKIP_{op_idx}");
+                    let l_rskip = format!("L_RWAIT_SKIP_{lbl_id}");
                     if !is_full {
                         // Lookahead producer empty-barrier wait: only wait when next iteration
                         // (`lp + 1`) will reuse a slot (`stages <= lp + 1 < trips`).
@@ -3827,7 +4174,7 @@ fn lower_tiled_schedule_impl(
                     body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
                     emit_mbar_try_wait_spin(
                         &mut body,
-                        &format!("L_WAIT_{op_idx}"),
+                        &format!("L_WAIT_{lbl_id}"),
                         "%p_wait",
                         "%r_bar",
                         "%r_rpar",
@@ -3843,7 +4190,7 @@ fn lower_tiled_schedule_impl(
                     body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
                     emit_mbar_try_wait_spin(
                         &mut body,
-                        &format!("L_WAIT_{op_idx}"),
+                        &format!("L_WAIT_{lbl_id}"),
                         "%p_wait",
                         "%r_bar",
                         &format!("%r_bpar{pidx}"),
@@ -3960,6 +4307,12 @@ fn lower_tiled_schedule_impl(
                         && let Some(aux_off) = aux_smem_off
                     {
                         attention::ops::emit_sparse_stage_kv_write(&mut body, edepth, stages, aux_off);
+                    } else if let Some((_, scan_role)) = ping_pong_sparse_dom
+                        && role == scan_role
+                        && let Some(pk_aux) = pk_sparse_aux
+                        && let Some(aspec) = attn_spec
+                    {
+                        attention::ops::emit_pk64_sparse_publish(&mut body, aspec, pk_aux, op_idx, edepth);
                     }
                     if guarded {
                         body.push(format!("{skip}:"));
@@ -5062,6 +5415,16 @@ fn lower_tiled_schedule_impl(
                     product_exec_kinds.insert(op_idx, ProductExecKind::Tcgen05OrWgmma);
                     let in_fused_loop = fused_by_product.contains_key(&op_idx);
                     consumer_ring_view_off.remove(acc);
+                    let lhs_ring = lhs_ring.or_else(|| {
+                        let &(pp_d, pp_stride) = ping_pong_smem_views.get(lhs)?;
+                        let ViewStorage::Smem { offset, .. } = lhs_st else { return None };
+                        Some(tma_ring::RingBinding {
+                            ring: u32::MAX,
+                            slot: 0,
+                            static_off: offset,
+                            dyn_cycle: Some((pp_d, 2, pp_stride)),
+                        })
+                    });
                     let a_base = if matches!(lhs_st, ViewStorage::Smem { .. }) {
                         lhs_st.smem_base(lhs_ring.map(|b| b.static_off))
                     } else {
@@ -5135,7 +5498,7 @@ fn lower_tiled_schedule_impl(
                     };
                     product.emit(
                         &mut body,
-                        op_idx,
+                        lbl_id,
                         role_ctx,
                         (a_base, rhs_st.smem_base(rhs_ring.map(|b| b.static_off))),
                         (smem_base_reg, a_extra_reg),
@@ -5520,6 +5883,8 @@ fn lower_tiled_schedule_impl(
                         lse_tail_ring,
                         d_ring,
                         pair_smem_dsts,
+                        deferred_p_empty_wait,
+                        ping_pong_sparse_dom.is_some(),
                         aux_smem_off.unwrap_or(0),
                     )?;
                     if let Some(l) = red_sub_skip {
@@ -7046,7 +7411,18 @@ fn lower_tiled_schedule_impl(
                     && let Some(aspec) = attn_spec
                 {
                     let rk = role_kinds.get(&role).copied().unwrap_or(rime_schedule::ir::RoleKind::Uniform);
-                    attention::ops::emit_attention_loop_start(&mut body, aspec, dom, rk, id, depth as u32);
+                    let is_scanner = ping_pong_sparse_dom.is_some_and(|(_, sr)| sr == role);
+                    attention::ops::emit_attention_loop_start(
+                        &mut body,
+                        aspec,
+                        dom,
+                        rk,
+                        span.threads,
+                        is_scanner,
+                        pk_sparse_aux,
+                        id,
+                        depth as u32,
+                    );
                 } else {
                     body.push(format!("mov.u64 %rd_lp{depth}, 0;"));
                     body.push(format!("L_LP_{id}:"));
@@ -7091,10 +7467,12 @@ fn lower_tiled_schedule_impl(
                     }
                     if let Some(dom) = loop_dom
                         && dom.runtime_bounded
-                        && attn_spec.is_some()
+                        && let Some(aspec) = attn_spec
                     {
                         let rk = role_kinds.get(&role).copied().unwrap_or(rime_schedule::ir::RoleKind::Uniform);
+                        let is_scanner = ping_pong_sparse_dom.is_some_and(|(_, sr)| sr == role);
                         let sentinel = if dom.sparse_bits
+                            && !dom.ping_pong_wgs
                             && rk == rime_schedule::ir::RoleKind::Producer
                             && let Some(k_rid) = sparse_k_ring
                             && let Some(aux_off) = aux_smem_off
@@ -7109,7 +7487,18 @@ fn lower_tiled_schedule_impl(
                         } else {
                             None
                         };
-                        attention::ops::emit_attention_loop_end(&mut body, dom, rk, id, depth, sentinel);
+                        attention::ops::emit_attention_loop_end(
+                            &mut body,
+                            aspec,
+                            dom,
+                            rk,
+                            span.threads,
+                            is_scanner,
+                            pk_sparse_aux,
+                            id,
+                            depth,
+                            sentinel,
+                        );
                     } else {
                         body.push(format!("add.u64 %rd_lp{depth}, %rd_lp{depth}, 1;"));
                         body.push(format!("bra L_LP_{id};"));
@@ -7408,6 +7797,7 @@ fn lower_tiled_schedule_impl(
             uses_128_bwd,
             uses_hopper_bwd,
             uses_pair_bwd,
+            ping_pong_sparse_dom.is_some(),
         );
         dedup_reg_decls(&mut reg_decls);
     }

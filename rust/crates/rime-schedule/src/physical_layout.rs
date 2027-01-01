@@ -911,9 +911,6 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         let awaited = role_awaited_mmas.entry(role).or_default();
                         for &mid in ids {
                             awaited.insert(mid);
-                            for &reg in &all_mmas[&mid].smem_reads {
-                                last_read_done.entry(reg).or_default().insert(role, tick);
-                            }
                         }
                     }
                 }
@@ -932,9 +929,6 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                 let awaited = role_awaited_mmas.entry(role).or_default();
                                 for &mid in ids {
                                     awaited.insert(mid);
-                                    for &reg in &all_mmas[&mid].smem_reads {
-                                        last_read_done.entry(reg).or_default().insert(role, tick);
-                                    }
                                 }
                             }
                         }
@@ -1074,6 +1068,9 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         reg_acc,
                     },
                 );
+                for &r in &reads {
+                    last_read_done.entry(r).or_default().insert(role, tick);
+                }
                 uncommitted_mma.entry(role).or_default().push(mid);
             } else {
                 for &r in &reads {
