@@ -2797,8 +2797,8 @@ fn derive_chunk_fwd_o_layout_with(
     let by_key = matches!(decay, DecayKind::PerKeyDim);
     let q_off = tiles.tile(CHUNK, dk_tile, elem_bytes)?;
     let s_off = tiles.tile(CHUNK, CHUNK, elem_bytes)?;
-    // PerHead `g` (`256 B`) and `beta` (`256 B`) fit inside the `1,024 B` header (`256..768`)
-    // beside the 16 B mbarrier pair, avoiding 1..2 KiB of alignment padding.
+    // PerHead `g` (`256 B`, or `512 B` with `step_exponents` raw+prefix) and `beta` (`256 B`)
+    // pack inside the `1,024 B` header (`256..768` and `768..1024`) beside the 16 B mbarrier pair.
     let header_scalars = !streamed && !by_key;
     let g_off = if streamed {
         tiles.tile(CHUNK, gate_columns(decay, key_dim, 1), 4)?
@@ -2822,7 +2822,7 @@ fn derive_chunk_fwd_o_layout_with(
     let beta_off = if !gated {
         0
     } else if header_scalars {
-        512
+        768
     } else {
         tiles.tile(CHUNK, 1, 4)?
     };
@@ -3417,7 +3417,7 @@ pub fn emit_recurrence_chunk_fwd_o_ptx_with_facts(
         //    export) and `H` staging.
         let g_bytes = match req.decay {
             DecayKind::None => 0,
-            DecayKind::PerHead => c * 4,
+            DecayKind::PerHead => if spec.step_exponents { c * 8 } else { c * 4 },
             DecayKind::PerKeyDim => c * dk * 4,
         };
         let vn_disjoint_g = g_bytes == 0

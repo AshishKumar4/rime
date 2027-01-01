@@ -2720,8 +2720,44 @@ mod tests {
             (striped, layout.ds_off > layout.sb_off, layout.k_off > layout.q_off, has_cp_async_16)
         };
         let head = DecayKind::PerHead;
-        // A B300's single value block of its keys whole lays its state over its scores and copies nothing ahead.
+        // A B300's single value block of its keys whole lays its state over its scores:
+        // Dk=64 leaves no free upper dK half for `dO` (no `overlay_async`), while Dk=128 Dv=128
+        // pipelines all five 16 KiB loads via `overlay_async` `cp.async.cg` with zero extra SMEM.
         assert_eq!(launch(TargetSm::Sm103a, head, 64, 128, 128), (false, true, false, false));
+        assert_eq!(launch(TargetSm::Sm103a, head, 128, 128, 128), (false, true, false, true));
+        // B300 Dk=Dv=128 GDN occupancy tiers: `cfwd_o` `DisjointH` fits 3 CTAs/SM (`<= 76,800 B`),
+        // `cfwd_wu` `v_overlaps_a` fits 5 CTAs/SM (`<= 45,670 B`), and single-CTA/SM walk rings
+        // (`B=1, Hv=32` -> 128 CTAs on 160 SMs) promote `cfwd_h` to 4 stages and `cbwd_dqdh` to 3.
+        {
+            let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            let mk_b300_req = |kind, heads, seq| RecurrencePlanRequest {
+                kind, dtype: MmaDType::Bf16, decay: head, delta_rule: true, batch: 1, seq_len: seq,
+                num_heads: heads, key_dim: 128, value_dim: 128, conv_width: 0, has_skip: false,
+                has_silu: false, has_bias: false, has_state_in: false, has_state_out: false,
+                accurate: false, uses_pdl: false, requested_chunk_size: 64, requested_value_block: 0,
+            };
+            let o_spec = ChunkRecurrenceBwdSpec {
+                token_tape: true,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkOutput, 32, 4096))
+            };
+            let o_plan = chunk_fwd::plan_recurrence_chunk_fwd_o_with_facts(o_spec, sm103).unwrap();
+            assert!(o_plan.formal_abi.smem_bytes <= 76_800, "cfwd_o DisjointH must fit 3 CTAs/SM on B300: {}", o_plan.formal_abi.smem_bytes);
+            let wu_spec = ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkIntra, 32, 4096));
+            let wu_plan = chunk_fwd::plan_recurrence_chunk_fwd_wu_with_facts(wu_spec, sm103).unwrap();
+            assert!(wu_plan.formal_abi.smem_bytes <= 45_670, "cfwd_wu v_overlaps_a must fit 5 CTAs/SM on B300: {}", wu_plan.formal_abi.smem_bytes);
+            let h_spec = ChunkRecurrenceBwdSpec {
+                token_tape: true,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkState, 32, 4096))
+            };
+            let h_plan = chunk_fwd::plan_recurrence_chunk_fwd_h_with_facts(h_spec, sm103).unwrap();
+            assert!(h_plan.launch_plan.unwrap().stages >= 4, "cfwd_h single-CTA/SM walk should promote to 4 stages: {:?}", h_plan.launch_plan);
+            let dq_spec = ChunkRecurrenceBwdSpec {
+                token_tape: true,
+                ..ChunkRecurrenceBwdSpec::plain(TargetSm::Sm103a, ReductionIoDType::Bf16, mk_b300_req(RecurrenceKernelKind::ChunkBwdDqDh, 32, 4096))
+            };
+            let dq_plan = plan_recurrence_chunk_bwd_dq_dh_with_facts(dq_spec, sm103).unwrap();
+            assert!(dq_plan.launch_plan.unwrap().stages >= 3, "cbwd_dqdh single-CTA/SM walk should promote to 3 stages: {:?}", dq_plan.launch_plan);
+        }
         // Keys in stripes keep their scores and copy ahead into tiles of their own: a B300's of a keywise decay,
         // whose whole keys' layout exceeds its shared memory, an A100's, and an A10's (`Dv=16` double-buffers `(Q, K)`).
         assert_eq!(launch(TargetSm::Sm103a, DecayKind::PerKeyDim, 256, 128, 128), (true, false, true, true));

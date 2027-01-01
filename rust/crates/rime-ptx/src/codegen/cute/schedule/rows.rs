@@ -1955,19 +1955,16 @@ fn emit_verified_row_reduce_program_kernel(
     };
 
     // Pass 1: evaluate `pre_program` (+ write pre-aux once) + optionally stage FP32 + reduce.
+    // Single-pass reductions (`RmsNorm`/`Sum`/`Max`/`Mean`) keep `cols <= threads * vlen`
+    // (aligned multiples of `vlen`) register-resident in `%f_v0..vlen-1`, eliminating both SMEM
+    // staging traffic and Pass-2 reloads while keeping identical per-thread reduction order.
+    let can_single_reg = !matches!(dec.reduce, RowReduceMode::LayerNorm { .. } | RowReduceMode::Softmax);
     let init_acc = match dec.reduce {
         RowReduceMode::Max | RowReduceMode::Softmax => "0fff800000",
         _ => "0f00000000",
     };
     body.push(format!("mov.f32 %f_acc, {init_acc};"));
-    emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
-        let ltag = if lanes == 1 { "S" } else { "V" };
-        emit_eval_pre(body, lanes, true, true);
-        if need_stage {
-            body.push(format!("@!%p_staged bra L_P1_NOST_{ltag};"));
-            emit_smem_stage_f32_io(body, lanes, true);
-            body.push(format!("L_P1_NOST_{ltag}:"));
-        }
+    let emit_reduce_lanes = |body: &mut Vec<String>, lanes: usize| {
         for e in 0..lanes {
             match dec.reduce {
                 RowReduceMode::Sum | RowReduceMode::Mean | RowReduceMode::LayerNorm { .. } => {
@@ -1981,6 +1978,38 @@ fn emit_verified_row_reduce_program_kernel(
                 }
             }
         }
+    };
+    if can_single_reg {
+        let max_single_cols = u64::from(threads) * u64::from(vlen);
+        body.push(format!("setp.le.u64 %p_single, %rd_cols, {max_single_cols};"));
+        body.push("setp.eq.u64 %p_done, %rd_vlim, %rd_cols;".into());
+        body.push("and.pred %p_single, %p_single, %p_done;".into());
+        body.push("and.pred %p_single, %p_single, %p_vec;".into());
+        body.push("@!%p_single bra L_P1_GEN;".into());
+        body.push(format!("mul.wide.u32 %rd_c, %r_tid, {vlen};"));
+        body.push("setp.lt.u64 %p_active, %rd_c, %rd_vlim;".into());
+        body.push("@!%p_active bra L_P1_END;".into());
+        body.push("cvt.u32.u64 %r_col, %rd_c;".into());
+        if uses_coff2 {
+            body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
+        }
+        if uses_coff4 {
+            body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
+        }
+        emit_eval_pre(&mut body, vlen as usize, true, true);
+        emit_reduce_lanes(&mut body, vlen as usize);
+        body.push("bra L_P1_END;".into());
+        body.push("L_P1_GEN:".into());
+    }
+    emit_row_reduce_chunks(&mut body, "P1", chunk_cfg, true, |body, lanes| {
+        let ltag = if lanes == 1 { "S" } else { "V" };
+        emit_eval_pre(body, lanes, true, true);
+        if need_stage {
+            body.push(format!("@!%p_staged bra L_P1_NOST_{ltag};"));
+            emit_smem_stage_f32_io(body, lanes, true);
+            body.push(format!("L_P1_NOST_{ltag}:"));
+        }
+        emit_reduce_lanes(body, lanes);
     });
 
     let red_op = match dec.reduce {
@@ -2087,6 +2116,48 @@ fn emit_verified_row_reduce_program_kernel(
         }
     };
     let post_has_inv = dec.post_prog.lanes() == 4;
+    let emit_post_vec = |body: &mut Vec<String>| {
+        for e in 0..vlen {
+            emit_col_elem_idx(body, e);
+            emit_preload_vec_chunk_at_elem(body, &dec.post_prog, &post_vec_plan, "%rd_post_vr", vlen, e);
+            let vreg = if need_pre_in_p2 {
+                format!("%f_v{e}")
+            } else {
+                "%f_red0".to_string()
+            };
+            emit_normed_elem(body, &vreg);
+            let lane_arr = ["%f_nrm", vreg.as_str(), "%f_red0", "%f_inv_std"];
+            let lane_slice = if post_has_inv { &lane_arr[..] } else { &lane_arr[..3] };
+            let outs = run_prog(
+                body,
+                &dec.post_prog,
+                &post_side_refs,
+                lane_slice,
+                "%r_ce",
+                &|_| true,
+                &post_vec_entries,
+                e,
+            );
+            for &(out_idx, p_idx, dt) in &post_outs {
+                emit_pack_hook_out_elem(body, out_idx, dt, e, &outs[p_idx]);
+            }
+        }
+        emit_store_vec_outs(body, &post_outs);
+    };
+    if can_single_reg {
+        body.push("@!%p_single bra L_P2_GEN;".into());
+        body.push("@!%p_active bra L_P2_END;".into());
+        body.push("cvt.u32.u64 %r_col, %rd_c;".into());
+        if uses_coff2 {
+            body.push("shl.b64 %rd_coff2, %rd_c, 1;".into());
+        }
+        if uses_coff4 {
+            body.push("shl.b64 %rd_coff4, %rd_c, 2;".into());
+        }
+        emit_post_vec(&mut body);
+        body.push("bra L_P2_END;".into());
+        body.push("L_P2_GEN:".into());
+    }
     emit_row_reduce_chunks(&mut body, "P2", chunk_cfg, false, |body, lanes| {
         if need_pre_in_p2 {
             emit_load_staged_or_reload(body, "P2", lanes, false);
@@ -2108,32 +2179,7 @@ fn emit_verified_row_reduce_program_kernel(
             );
             emit_store_scalar_outs(body, &post_outs, &outs);
         } else {
-            for e in 0..vlen {
-                emit_col_elem_idx(body, e);
-                emit_preload_vec_chunk_at_elem(body, &dec.post_prog, &post_vec_plan, "%rd_post_vr", vlen, e);
-                let vreg = if need_pre_in_p2 {
-                    format!("%f_v{e}")
-                } else {
-                    "%f_red0".to_string()
-                };
-                emit_normed_elem(body, &vreg);
-                let lane_arr = ["%f_nrm", vreg.as_str(), "%f_red0", "%f_inv_std"];
-                let lane_slice = if post_has_inv { &lane_arr[..] } else { &lane_arr[..3] };
-                let outs = run_prog(
-                    body,
-                    &dec.post_prog,
-                    &post_side_refs,
-                    lane_slice,
-                    "%r_ce",
-                    &|_| true,
-                    &post_vec_entries,
-                    e,
-                );
-                for &(out_idx, p_idx, dt) in &post_outs {
-                    emit_pack_hook_out_elem(body, out_idx, dt, e, &outs[p_idx]);
-                }
-            }
-            emit_store_vec_outs(body, &post_outs);
+            emit_post_vec(body);
         }
     });
 
@@ -2172,6 +2218,9 @@ fn emit_verified_row_reduce_program_kernel(
     let u64_refs: Vec<&str> = u64_regs.iter().map(String::as_str).collect();
 
     let mut preds = vec!["%p_oob", "%p_done", "%p_vec", "%p_lane0", "%p_w0", "%p_inw"];
+    if can_single_reg {
+        preds.extend(["%p_single", "%p_active"]);
+    }
     if dec.stat_output {
         preds.push("%p_t0");
     }

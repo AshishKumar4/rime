@@ -679,8 +679,15 @@ fn emit_tc_offdiag(
         } else {
             let d_lo = ["%f_g16_0", "%f_g16_1", "%f_g16_2", "%f_g16_3"];
             let d_hi = ["%f_g16_4", "%f_g16_5", "%f_g16_6", "%f_g16_7"];
-            let a_regs = ["%r_a0", "%r_a1", "%r_a2", "%r_a3"];
-            let load_a_slot = |body: &mut Vec<String>, slot: u32| {
+            let a_buf = [
+                ["%r_a0", "%r_a1", "%r_a2", "%r_a3"],
+                ["%r_a4", "%r_a5", "%r_a6", "%r_a7"],
+            ];
+            let b_buf = [
+                ["%r_b0", "%r_b1", "%r_b2", "%r_b3"],
+                ["%r_b4", "%r_b5", "%r_b6", "%r_b7"],
+            ];
+            let load_a_slot = |body: &mut Vec<String>, slot: u32, dst: &[&str; 4]| {
                 let (base_off, phys_rows, scratch_bytes) = if ho.scratch_pitch == CHUNK {
                     (ho.scratch_off + slot * 2048, 16, 128)
                 } else {
@@ -695,9 +702,9 @@ fn emit_tc_offdiag(
                     "%r_lm_atrow"
                 };
                 emit_tile_addr(body, core, "%r_da", row_reg, "%r_ac", phys_rows, scratch_bytes);
-                emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, &a_regs, "%r_saddr");
+                emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose: true }, dst, "%r_saddr");
             };
-            let load_b_ds = |body: &mut Vec<String>, j: u32, transpose: bool| {
+            let load_b_ds = |body: &mut Vec<String>, j: u32, transpose: bool, dst: &[&str; 4]| {
                 body.push(format!("add.u32 %r_da, %r_smem_base, {};", ho.ds16_off));
                 let (row_base, col_base) = if transpose {
                     ("%r_lm_arow", "%r_lm_acol")
@@ -711,27 +718,42 @@ fn emit_tc_offdiag(
                     body.push(format!("add.u32 %r_ac, {col_base}, {};", j * 32));
                 }
                 emit_tile_addr(body, core, "%r_da", "%r_br", "%r_ac", CHUNK, CHUNK * 2);
-                emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose }, &["%r_b0", "%r_b1", "%r_b2", "%r_b3"], "%r_saddr");
+                emit_ldmatrix(body, CopyAtom::LdMatrix { matrices: 4, transpose }, dst, "%r_saddr");
             };
+            // Double-buffer `ldmatrix.x4` (`%r_a0..7`, `%r_b0..7`) across both `dQ` and `dK`
+            // sub-chunks, overlapping initial loads with `load_anchor_g` and `dK` loads with `drain_16`.
+            load_a_slot(body, 0, &a_buf[0]);
+            load_b_ds(body, 0, false, &b_buf[0]);
             load_anchor_g(body);
             for r in d_lo.iter().chain(&d_hi) {
                 body.push(format!("mov.f32 {r}, 0f00000000;"));
             }
             for j in 0..s {
-                load_a_slot(body, j);
-                load_b_ds(body, j, false);
-                emit_mma_sync_atom(body, MmaDType::Bf16, &d_lo, &a_regs, &["%r_b0", "%r_b1"], &d_lo, MmaSyncScale::None);
-                emit_mma_sync_atom(body, MmaDType::Bf16, &d_hi, &a_regs, &["%r_b2", "%r_b3"], &d_hi, MmaSyncScale::None);
+                let cur = (j & 1) as usize;
+                let nxt = cur ^ 1;
+                if j + 1 < s {
+                    load_a_slot(body, j + 1, &a_buf[nxt]);
+                    load_b_ds(body, j + 1, false, &b_buf[nxt]);
+                } else {
+                    load_a_slot(body, s, &a_buf[nxt]);
+                    load_b_ds(body, 0, true, &b_buf[nxt]);
+                }
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_lo, &a_buf[cur], &[b_buf[cur][0], b_buf[cur][1]], &d_lo, MmaSyncScale::None);
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_hi, &a_buf[cur], &[b_buf[cur][2], b_buf[cur][3]], &d_hi, MmaSyncScale::None);
             }
             drain_16(body, 0, row_s, false);
-            load_a_slot(body, s);
+            let a_s = &a_buf[(s & 1) as usize];
             for j in 0..s {
+                let b_cur = ((s + j) & 1) as usize;
+                let b_nxt = b_cur ^ 1;
                 for r in d_lo.iter().chain(&d_hi) {
                     body.push(format!("mov.f32 {r}, 0f00000000;"));
                 }
-                load_b_ds(body, j, true);
-                emit_mma_sync_atom(body, MmaDType::Bf16, &d_lo, &a_regs, &["%r_b0", "%r_b1"], &d_lo, MmaSyncScale::None);
-                emit_mma_sync_atom(body, MmaDType::Bf16, &d_hi, &a_regs, &["%r_b2", "%r_b3"], &d_hi, MmaSyncScale::None);
+                if j + 1 < s {
+                    load_b_ds(body, j + 1, true, &b_buf[b_nxt]);
+                }
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_lo, a_s, &[b_buf[b_cur][0], b_buf[b_cur][1]], &d_lo, MmaSyncScale::None);
+                emit_mma_sync_atom(body, MmaDType::Bf16, &d_hi, a_s, &[b_buf[b_cur][2], b_buf[b_cur][3]], &d_hi, MmaSyncScale::None);
                 drain_16(body, 0, j * 16, true);
             }
             body.push("bar.sync 0;".into());
