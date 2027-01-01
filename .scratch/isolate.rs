@@ -7,7 +7,7 @@
         code.lower(&mut second);
         let a=first.body.stmts()?;
         let b=second.body.stmts()?;
-        assert_eq!(a.len(),b.len());
+        if a.len()==b.len() && second.reg_decls.len() <= kernel.reg_decls.len() {
         let mut groups=std::collections::BTreeMap::<String,Vec<usize>>::new();
         for (i,(x,y)) in a.iter().zip(b).enumerate() {
             if x==y {continue;}
@@ -27,4 +27,5 @@
                 std::fs::write(path,module.emit_text().unwrap()).unwrap();
             }
         }
+    }
     }

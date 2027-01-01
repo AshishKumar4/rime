@@ -5,7 +5,7 @@ mkdir -p "$out"
 export OUT=$out NVGPU_LEAN_WORKERS=$(nproc)
 status=0
 export RUN_DIR=$PWD/.scratch
-sha=48ce67a0616b3f987b987b7902124453681d55e9
+sha=c02230e6a97f4f051ab5a88d3a6745904ef2510a
 git fetch -q --depth=1 origin "$sha"
 git worktree add --detach "$RUNNER_TEMP/candidate" "$sha"
 cd "$RUNNER_TEMP/candidate"
@@ -38,22 +38,15 @@ p.write_text(s[:start]+body+s[end:])
 cfg=p.with_name('cfg.rs')
 cfg.write_text(cfg.read_text().replace('pub fn lower(self,', 'pub fn lower(&self,').replace('for block in self.blocks {','for block in self.blocks.iter().cloned() {').replace('#[derive(Default)]','#[derive(Clone, Default)]'))
 case=Path('rust/crates/rime-ptx/tests/ptxas_codegen_cert.rs').read_text()
-attention=case[case.index('        let kind = if dir ==',case.index('// Blackwell `cta_group::2` single-pass 128x128 backward')):]
-attention=attention[:attention.index('        check_clean_cubin(')]
-sort=case[case.index('                let nodes = [0, 1].map(|input|',case.index('("sort_large",')):]
-sort=sort[:sort.index('                check_clean_cubin(')]
-Path('rust/crates/rime-ptx/tests/profile.rs').write_text(case[:case.index('fn resolve_ptxas()')]+'''
-#[test] fn record() {
- let (sm,dir,bq,bkv,hd,st,cg2,split_grads)=(TargetSm::Sm90a,AttentionDirection::BackwardDkvDq,64u32,128u32,128u32,2u32,false,true);
-'''+attention+'''
- let sm=TargetSm::Sm120a;
- let facts=NvidiaTargetFacts::for_sm(sm).unwrap(); let label="sort";
- let of=vec![Ty::U8]; let lines=1u64; let left=3u64<<30;
- let pass=loops::passes(left,left,1,&facts).unwrap()[0];
-'''+sort+'''
- let row=emit_mhc_stream_mix_ptx_with_options(MhcStreamMixSpec{target_sm:sm, io_dtype:ReductionIoDType::Bf16,branch_dtype:ReductionIoDType::Bf16,kind:StreamMixKind::MemoryBlend,streams:4,backward:true,uses_pdl:true,threads_per_block:256,row_width_hint:2560}, MhcStreamMixOptions::default(), facts).unwrap();
-}
-''')
+lines=case.splitlines(keepends=True)
+def code(i,j): return ''.join(lines[i-1:j])
+part=code(2201,2201)+code(2205,2232)+'\n}\n'
+part+='let (label,sm,bq,bkv,hd,swz)=("attn_bwd_sm80",TargetSm::Sm80,64u32,64u32,64u32,SwizzleMode::None);\n'
+part+=code(1331,1353)+'let form="delta_dropped"; let surface='+code(1443,1452).rstrip().rstrip(',')+';\n'+code(1530,1532)
+part+='let sm=TargetSm::Sm89;let pdl=false;\n'+code(6487,6512)+code(6561,6570)+code(6591,6595)
+part+='let _=emit_recurrence_chunk_bwd_dq_dh_ptx(taped(RecurrenceKernelKind::ChunkBwdDqDh,DecayKind::PerHead)).unwrap();\n'
+part+='let sm=TargetSm::Sm90a;let own=true;let documents=true;\n'+code(6225,6235)
+Path('rust/crates/rime-ptx/tests/profile.rs').write_text(case[:case.index('fn resolve_ptxas()')]+'#[test] fn record() {\n'+part+'}\n')
 PY
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --test profile > "$out/build.log" 2>&1 || { tail -60 "$out/build.log"; exit 1; }
 python3 - <<'PY'
@@ -68,7 +61,7 @@ def run(kv):
     h,p=kv
     sm=next(l.split()[1] for l in p.read_text().splitlines() if l.startswith('.target'))
     res=subprocess.run([os.environ['DEW_PTXAS'],'--gpu-name='+sm,'-v',p,'-o','/dev/null'],capture_output=True,text=True)
-    res.check_returncode();print("DETAIL",p.name,h[:12],next(x.strip() for x in res.stderr.splitlines() if "spill stores" in x),flush=True)
+    res.check_returncode();print("DETAIL",p.name,h[:12],next(x.strip() for x in res.stderr.splitlines() if "Used " in x),flush=True)
 with concurrent.futures.ThreadPoolExecutor(max_workers=int(os.environ['NVGPU_LEAN_WORKERS'])) as pool:list(pool.map(run,unique.items()))
 PY
 if (( status )); then tail -55 "$out/targeted.txt"; fi
