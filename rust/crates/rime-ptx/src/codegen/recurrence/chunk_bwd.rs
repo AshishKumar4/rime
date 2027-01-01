@@ -3450,7 +3450,9 @@ pub fn emit_scaled_query_adjoint(
     // Copies the operands of a chunk (`emit_load_chunk`: its tokens `%r_valid_ld`, fewer than `C` in a tail, and
     // its last): `Q_c`, `K_c` and `W_c` of `[C, dk_pad]`, `dO_c[C, bv]` and `g_c`.
     let sync_ring = !uses_tma && spec.mixed_whole() && plan.stages == 1;
-    let async_scalar = !spec.step_exponents;
+    // With one reused stage a scalar copy cannot be in flight across
+    // the delayed matrix loads. Feed it directly to the same shared tile.
+    let async_scalar = !spec.step_exponents && (!has_delayed || plan.stages > 1);
     let copies = if sync_ring {
         Copies::Sync
     } else if !uses_tma {

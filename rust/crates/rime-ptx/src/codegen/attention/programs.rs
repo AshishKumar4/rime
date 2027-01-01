@@ -7,7 +7,10 @@ use rime_schedule::ir::{
     SwizzleMode,
 };
 use rime_schedule::physical_layout::{SmemRegion, SmemSlabMember, TmemColumnLayout, TmemSlicePlacement};
-use rime_schedule::tile_graph::{FragmentMap, FragmentTurn, LoopDomain, LoopWalkOrder, ReduceKind, SparseTraversal};
+use rime_schedule::tile_graph::{
+    FragmentMap, FragmentTurn, LogNormalizer, LoopDomain, LoopWalkOrder, ProbabilityInput,
+    ProbabilityStore, ReduceKind, SparseTraversal,
+};
 
 use crate::codegen::attention::bwd::{
     self, GAPPED_HALF_K_128, KF_STATS_STAGE_BYTES, Pair64qTileSizes,
@@ -215,18 +218,19 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
         b.tcgen_commit(b_do_empty, r_mma, Scope::Cta, 0);
     };
     if !spec.softcap {
-        b.reduce(t_s, t_p, 0, r_comp, ReduceKind::SoftmaxBwdProbs {
-        lse_view: lse_s, lse_tail_view: lse_tail_s, dst_tmem_slice: Some(gapped_128(0)),
-    });
+        b.reduce(t_s, t_p, 0, r_comp, ReduceKind::Normalize {
+            stats: LogNormalizer { value: lse_s, residual: lse_tail_s }, dst_tmem_slice: Some(gapped_128(0)),
+        });
         b.release(r_lse, Cycling(0));
         b.bar_arrive_cycled(b_lse_empty, r_comp, Scope::Cta, 0, 0);
         b.bar_arrive(b_p_full, r_comp, Scope::Cta, 0);
         emit_dv_mma(&mut b);
         b.bar_wait(b_dp_full, r_comp, Scope::Cta);
         b.consume(r_d, Cycling(0));
-        b.reduce(t_dp, t_ds, 0, r_comp, ReduceKind::SoftmaxBwdFromProbs {
-        p_view: t_p, d_view: d_s, dst_tmem_slice: Some(gapped_128(128)),
-    });
+        b.reduce(t_dp, t_ds, 0, r_comp, ReduceKind::SoftmaxPullback {
+            probability: ProbabilityInput::Saved(t_p),
+            d_view: d_s, dst_tmem_slice: Some(gapped_128(128)),
+        });
         b.release(r_d, Cycling(0));
         b.bar_arrive_cycled(b_d_empty, r_comp, Scope::Cta, 0, 0);
         b.bar_arrive(b_ds_tmem, r_comp, Scope::Cta, 0);
@@ -234,9 +238,12 @@ pub(crate) fn build_blackwell_128x128_bwd_tiled(spec: &AttentionCodegenSpec) -> 
     } else {
         b.bar_wait(b_dp_full, r_comp, Scope::Cta);
         b.consume(r_d, Cycling(0));
-        b.reduce(t_s, t_ds, 0, r_comp, ReduceKind::SoftmaxBwdJoint {
-            dp_view: t_dp, p_view: t_p, lse_view: lse_s, d_view: d_s, lse_tail_view: lse_tail_s,
-            turn: FragmentTurn::Fixed(0), peer_view: None, p_tmem_slice: Some(gapped_128(0)), ds_tmem_slice: Some(gapped_128(128)),
+        b.reduce(t_s, t_ds, 0, r_comp, ReduceKind::SoftmaxPullback {
+            probability: ProbabilityInput::Recompute {
+                gradient: t_dp, stats: LogNormalizer { value: lse_s, residual: lse_tail_s },
+                save: Some(ProbabilityStore { view: t_p, tmem: Some(gapped_128(0)), peer: None, turn: FragmentTurn::Fixed(0) }),
+            },
+            d_view: d_s, dst_tmem_slice: Some(gapped_128(128)),
         });
         b.release(r_lse, Cycling(0));
         b.bar_arrive_cycled(b_lse_empty, r_comp, Scope::Cta, 0, 0);
@@ -402,8 +409,12 @@ pub(crate) fn build_blackwell_ws_dq_tiled(spec: &AttentionCodegenSpec, max_smem_
 
     b.bar_wait(b_s_full, r_wg0, Scope::Cta);
     b.bar_wait(b_dp_full, r_wg0, Scope::Cta);
-    b.reduce(t_s, t_ds, 1, r_wg0, ReduceKind::SoftmaxBwdDsOnly {
-        dp_view: t_dp, lse_view: lse_g, d_view: d_row_g, lse_tail_view: lse_tail_g, dst_tmem_slice: Some(contig(s_base, 32)),
+    b.reduce(t_s, t_ds, 1, r_wg0, ReduceKind::SoftmaxPullback {
+        probability: ProbabilityInput::Recompute {
+            gradient: t_dp, stats: LogNormalizer { value: lse_g, residual: lse_tail_g },
+            save: None,
+        },
+        d_view: d_row_g, dst_tmem_slice: Some(contig(s_base, 32)),
     });
     b.bar_arrive(b_ds_full, r_wg0, Scope::Cta, 0);
 
@@ -559,9 +570,12 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
 
     b.consume(r_st0, Cycling(0));
     b.bar_wait(b_s0_full, r_comp, Scope::Cluster);
-    b.reduce(t_s0, ds_t0_s, 0, r_comp, ReduceKind::SoftmaxBwdJoint {
-        dp_view: t_dp0, p_view: p_t0_s, lse_view: st0_s, d_view: st0_s, lse_tail_view: None,
-        peer_view: Some(ds_dq_s), turn: FragmentTurn::Fixed(0), p_tmem_slice: None, ds_tmem_slice: None,
+    b.reduce(t_s0, ds_t0_s, 0, r_comp, ReduceKind::SoftmaxPullback {
+        probability: ProbabilityInput::Recompute {
+            gradient: t_dp0, stats: LogNormalizer { value: st0_s, residual: None },
+            save: Some(ProbabilityStore { view: p_t0_s, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(0) }),
+        },
+        d_view: st0_s, dst_tmem_slice: None,
     });
     b.bar_arrive(b_p0_full, r_comp, Scope::Cluster, 0);
     b.release(r_st0, Cycling(0));
@@ -593,9 +607,12 @@ pub(crate) fn build_blackwell_pair_64q_bwd_tiled(spec: &AttentionCodegenSpec, ma
             b.bar_wait(b_p0_empty, r_comp, Scope::Cluster);
             b.proxy_fence(r_comp);
         }
-        b.reduce(t_s1, ds_t1_s, 0, r_comp, ReduceKind::SoftmaxBwdJoint {
-        dp_view: t_dp1, p_view: p_t1_s, lse_view: st1_s, d_view: st1_s, lse_tail_view: None,
-        peer_view: Some(ds_dq_s), turn: FragmentTurn::Fixed(1), p_tmem_slice: None, ds_tmem_slice: None,
+        b.reduce(t_s1, ds_t1_s, 0, r_comp, ReduceKind::SoftmaxPullback {
+        probability: ProbabilityInput::Recompute {
+            gradient: t_dp1, stats: LogNormalizer { value: st1_s, residual: None },
+            save: Some(ProbabilityStore { view: p_t1_s, tmem: None, peer: Some(ds_dq_s), turn: FragmentTurn::Fixed(1) }),
+        },
+        d_view: st1_s, dst_tmem_slice: None,
     });
         b.proxy_fence_scope(r_comp, Scope::Cluster);
         b.bar_arrive(b_p1_full, r_comp, Scope::Cluster, 0);
@@ -784,9 +801,12 @@ pub(crate) fn build_blackwell_pk64_bwd_tiled(spec: &AttentionCodegenSpec) -> Pla
 
     b.consume(r_stats, Cycling(0));
     b.bar_wait(b_s_full, r_comp, Scope::Cluster);
-    b.reduce(t_s0, ds_t_s, 0, r_comp, ReduceKind::SoftmaxBwdJoint {
-        dp_view: t_dp0, p_view: p_t_s, lse_view: st_s, d_view: st_s, lse_tail_view: None,
-        peer_view: None, turn: FragmentTurn::Alternating, p_tmem_slice: None, ds_tmem_slice: None,
+    b.reduce(t_s0, ds_t_s, 0, r_comp, ReduceKind::SoftmaxPullback {
+        probability: ProbabilityInput::Recompute {
+            gradient: t_dp0, stats: LogNormalizer { value: st_s, residual: None },
+            save: Some(ProbabilityStore { view: p_t_s, tmem: None, peer: None, turn: FragmentTurn::Alternating }),
+        },
+        d_view: st_s, dst_tmem_slice: None,
     });
     b.bar_arrive(b_p_full, r_comp, Scope::Cluster, 0);
     b.release(r_stats, Cycling(0));
@@ -954,12 +974,13 @@ pub(crate) fn build_hopper_fa3_bwd_tiled(spec: &AttentionCodegenSpec, eff_stages
     b.product_accum((c.k_s, c.q_s, reg_s), (128, block_q, head_cols), c.r_comp, (false, true, false, true));
     b.product_accum((c.v_s, c.do_s, reg_dp), (128, block_q, head_cols), c.r_comp, (false, true, false, true));
     b.consume(c.r_stats, Cycling(0));
-    b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::SoftmaxBwdProbs {
-        lse_view: c.lse_s, lse_tail_view: c.lse_tail_s, dst_tmem_slice: None,
+    b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::Normalize {
+        stats: LogNormalizer { value: c.lse_s, residual: c.lse_tail_s }, dst_tmem_slice: None,
     });
     b.product_accum((reg_p, c.do_s, reg_dv), (128, head_cols, block_q), c.r_comp, (false, false, true, true));
-    b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxBwdFromProbs {
-        p_view: reg_p, d_view: c.d_s, dst_tmem_slice: None,
+    b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
+        probability: ProbabilityInput::Saved(reg_p),
+        d_view: c.d_s, dst_tmem_slice: None,
     });
     b.stage(r_ds, Cycling(0), &[(reg_ds, ds_s, Some(FragmentMap::Transpose))]);
     b.proxy_fence(c.r_comp);
@@ -1042,8 +1063,8 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.sub_wg_last(1);
     b.consume(c.r_stats, Cycling(0));
 
-    b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::SoftmaxBwdProbs {
-        lse_view: c.lse_s, lse_tail_view: c.lse_tail_s, dst_tmem_slice: None,
+    b.reduce(reg_s, reg_p, 0, c.r_comp, ReduceKind::Normalize {
+        stats: LogNormalizer { value: c.lse_s, residual: c.lse_tail_s }, dst_tmem_slice: None,
     });
     b.sub_wg_last(0);
     b.fragment_copy((reg_s, p_f32_s), c.r_comp, FragmentMap::RowXor, None);
@@ -1052,8 +1073,9 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.sub_wg_last(1);
     b.product_accum((reg_p, c.do_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, true));
     b.sub_wg_last(0);
-    b.reduce(reg_dp, reg_p, 0, c.r_comp, ReduceKind::SoftmaxBwdFromProbs {
-        p_view: reg_s, d_view: c.d_s, dst_tmem_slice: None,
+    b.reduce(reg_dp, reg_p, 0, c.r_comp, ReduceKind::SoftmaxPullback {
+        probability: ProbabilityInput::Saved(reg_s),
+        d_view: c.d_s, dst_tmem_slice: None,
     });
     b.sub_wg_last(1);
     if let Some((_, _, ds_s, _, _)) = dq_views {

@@ -394,19 +394,9 @@ pub(crate) fn emit_tmem_probabilities_f32x2(
     let cvt = if dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
     for g8 in 0..8u32 {
         let r0 = col_base + g8 * 8;
-        for p in 0..4u32 {
-            let c = r0 + p * 2;
-            body.push(format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1));
-            if fused_scale {
-                body.push(format!("fma.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_s_eff2, %rd_tmp2;"));
-            } else {
-                body.push(format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_tmp2;"));
-            }
-            body.push(format!("mov.b64 {{%f_s{c}, %f_s{}}}, %rd_v{p};", c + 1));
-        }
-        for i in 0..8u32 {
-            body.push(format!("{ex2} %f_s{}, %f_s{};", r0 + i, r0 + i));
-        }
+        super::softmax::emit_f32x2_scale_ex2_8(
+            body, "%f_s", r0, fused_scale.then_some("%rd_s_eff2"), ["%rd_tmp2"; 4], None, ex2,
+        );
         for p in 0..4u32 {
             let c = r0 + p * 2;
             let acc = if (p & 1) == 0 { "%rd_rsum0" } else { "%rd_rsum1" };

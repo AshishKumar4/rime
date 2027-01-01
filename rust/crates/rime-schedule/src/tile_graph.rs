@@ -210,6 +210,37 @@ impl AttentionScoreConfig {
     }
 }
 
+/// A base-2 log normalizer and the optional residual discarded when it was rounded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LogNormalizer {
+    pub value: BufferId,
+    pub residual: Option<BufferId>,
+}
+
+/// Save reconstructed probabilities for another consumer. Paired row
+/// partitions may also publish the transposed gradient to a peer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ProbabilityStore {
+    pub view: BufferId,
+    pub tmem: Option<TmemSlicePlacement>,
+    pub peer: Option<BufferId>,
+    pub turn: FragmentTurn,
+}
+
+/// A pullback can reuse a live probability fragment or compute it from
+/// logits and the same normalizer used by a stand-alone normalization.
+/// With saved probabilities the primary reduction input is dP. Otherwise
+/// that input supplies logits and `gradient` supplies dP.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProbabilityInput {
+    Saved(BufferId),
+    Recompute {
+        gradient: BufferId,
+        stats: LogNormalizer,
+        save: Option<ProbabilityStore>,
+    },
+}
+
 /// Reduction semantics attached to a [`ScheduleOp::Reduce`] inside a [`TiledProgram`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ReduceKind {
@@ -254,33 +285,11 @@ pub enum ReduceKind {
     },
     /// Base-2 normalization and its pullback. The reduction axis identifies the
     /// varying dimension of the logits, the other dimension indexes statistics.
-    SoftmaxBwdDsOnly {
-        dp_view: BufferId,
-        lse_view: BufferId,
-        d_view: BufferId,
-        lse_tail_view: Option<BufferId>,
-        dst_tmem_slice: Option<TmemSlicePlacement>,
-    },
-    SoftmaxBwdProbs {
-        lse_view: BufferId,
-        lse_tail_view: Option<BufferId>,
-        dst_tmem_slice: Option<TmemSlicePlacement>,
-    },
-    SoftmaxBwdFromProbs {
-        p_view: BufferId,
+    Normalize { stats: LogNormalizer, dst_tmem_slice: Option<TmemSlicePlacement> },
+    SoftmaxPullback {
+        probability: ProbabilityInput,
         d_view: BufferId,
         dst_tmem_slice: Option<TmemSlicePlacement>,
-    },
-    SoftmaxBwdJoint {
-        dp_view: BufferId,
-        p_view: BufferId,
-        lse_view: BufferId,
-        d_view: BufferId,
-        lse_tail_view: Option<BufferId>,
-        peer_view: Option<BufferId>,
-        turn: FragmentTurn,
-        p_tmem_slice: Option<TmemSlicePlacement>,
-        ds_tmem_slice: Option<TmemSlicePlacement>,
     },
     /// Post-KV-loop FlashAttention forward finalization anchored on
     /// `ScheduleOp::Reduce { src: acc_unnorm [M, Dv], dst: o_norm [M, Dv], axis: 1 }`:
@@ -428,6 +437,29 @@ pub struct SoftmaxBackward {
 }
 
 impl ReduceKind {
+    pub fn probability_store(self) -> Option<ProbabilityStore> {
+        match self {
+            Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { save, .. }, .. } => save,
+            _ => None,
+        }
+    }
+
+    pub fn normalizer(self) -> Option<LogNormalizer> {
+        match self {
+            Self::Normalize { stats, .. }
+            | Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { stats, .. }, .. } => Some(stats),
+            _ => None,
+        }
+    }
+
+    pub fn probability_operand(self) -> Option<BufferId> {
+        match self {
+            Self::SoftmaxPullback { probability: ProbabilityInput::Saved(view), .. }
+            | Self::SoftmaxPullback { probability: ProbabilityInput::Recompute { gradient: view, .. }, .. } => Some(view),
+            _ => None,
+        }
+    }
+
     pub fn softmax_backward(self) -> Option<SoftmaxBackward> {
         match self {
             Self::SoftmaxBwdAccumD {
@@ -496,27 +528,18 @@ impl ReduceKind {
                     visit(id, false)?;
                 }
             }
-            Self::SoftmaxBwdDsOnly { dp_view, lse_view, d_view, lse_tail_view, .. } => {
-                for id in [dp_view, lse_view, d_view].into_iter().chain(lse_tail_view) {
-                    read(id)?;
+            Self::Normalize { .. } | Self::SoftmaxPullback { .. } => {
+                if let Some(view) = self.probability_operand() {
+                    read(view)?;
                 }
-            }
-            Self::SoftmaxBwdProbs { lse_view, lse_tail_view, .. } => {
-                for id in std::iter::once(lse_view).chain(lse_tail_view) {
-                    read(id)?;
+                if let Some(stats) = self.normalizer() {
+                    read(stats.value)?;
+                    if let Some(tail) = stats.residual { read(tail)?; }
                 }
-            }
-            Self::SoftmaxBwdFromProbs { p_view, d_view, .. } => {
-                read(p_view)?;
-                read(d_view)?;
-            }
-            Self::SoftmaxBwdJoint { dp_view, p_view, lse_view, d_view, lse_tail_view, peer_view, .. } => {
-                for id in [dp_view, lse_view, d_view].into_iter().chain(lse_tail_view) {
-                    read(id)?;
-                }
-                visit(p_view, false)?;
-                if let Some(id) = peer_view {
-                    visit(id, false)?;
+                if let Self::SoftmaxPullback { d_view, .. } = self { read(d_view)?; }
+                if let Some(store) = self.probability_store() {
+                    visit(store.view, false)?;
+                    if let Some(peer) = store.peer { visit(peer, false)?; }
                 }
             }
             Self::FlashSoftmaxFinalize { max_view, sum_view, lse_view, sinks_view, .. } => {
@@ -1539,15 +1562,15 @@ impl TiledProgram {
                         | ReduceKind::GatedRmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
                         ReduceKind::RmsNormBwd { dw_view, .. } => dw_view.into_iter().for_each(aux),
                         ReduceKind::PerKeyIntraGrad { dk_view, .. } => aux(dk_view),
-                        ReduceKind::SoftmaxBwdJoint { p_view, peer_view, .. } => {
-                            aux(p_view);
-                            peer_view.into_iter().for_each(aux);
+                        ReduceKind::SoftmaxPullback { .. } => {
+                            if let Some(store) = kind.probability_store() {
+                                aux(store.view);
+                                store.peer.into_iter().for_each(aux);
+                            }
                         }
-                        ReduceKind::SoftmaxBwdFromProbs { .. }
-                        | ReduceKind::Sum
+                        ReduceKind::Sum
                         | ReduceKind::Max
-                        | ReduceKind::SoftmaxBwdDsOnly { .. }
-                        | ReduceKind::SoftmaxBwdProbs { .. }
+                        | ReduceKind::Normalize { .. }
                         | ReduceKind::ChunkDecay { .. }
                         | ReduceKind::ChunkCumsum { .. }
                         | ReduceKind::UnitLowerTriSolve
@@ -2313,14 +2336,13 @@ pub fn validate_tiled_program_with_access_plan(
                             });
                         }
                     }
-                } else if matches!(kind, ReduceKind::SoftmaxBwdDsOnly { .. } | ReduceKind::SoftmaxBwdProbs { .. }
-                    | ReduceKind::SoftmaxBwdFromProbs { .. } | ReduceKind::SoftmaxBwdJoint { .. })
-                {
+                } else if matches!(kind, ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. }) {
                     let bad = |detail| TiledProgramError::InvalidAttachment { op_idx: *op_idx, detail };
                     let view = |id| sched.views.iter().find(|v| v.id == id)
                         .ok_or_else(|| bad(format!("missing softmax fragment {id}")));
                     let shape = &view(src)?.shape;
-                    let expected_axis = u32::from(matches!(kind, ReduceKind::SoftmaxBwdDsOnly { .. }));
+                    let row_major = matches!(kind, ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Recompute { save: None, .. }, .. });
+                    let expected_axis = u32::from(row_major);
                     if axis != expected_axis || shape.len() != 2 {
                         return Err(bad(format!("invalid softmax fragment shape {shape:?} or reduction axis {axis}")));
                     }
@@ -2332,31 +2354,20 @@ pub fn validate_tiled_program_with_access_plan(
                         Ok(())
                     };
                     matrix(dst)?;
-                    let (lse, delta, tail) = match *kind {
-                        ReduceKind::SoftmaxBwdDsOnly { dp_view, lse_view, d_view, lse_tail_view, .. } => {
-                            matrix(dp_view)?;
-                            (Some(lse_view), Some(d_view), lse_tail_view)
-                        }
-                        ReduceKind::SoftmaxBwdProbs { lse_view, lse_tail_view, .. } =>
-                            (Some(lse_view), None, lse_tail_view),
-                        ReduceKind::SoftmaxBwdFromProbs { p_view, d_view, .. } => {
-                            matrix(p_view)?;
-                            (None, Some(d_view), None)
-                        }
-                        ReduceKind::SoftmaxBwdJoint { dp_view, p_view, lse_view, d_view, lse_tail_view, peer_view, turn, .. } => {
-                            matrix(dp_view)?;
-                            matrix(p_view)?;
-                            if let Some(peer) = peer_view {
-                                let v = view(peer)?;
-                                if !matches!(turn, FragmentTurn::Fixed(i) if i < sched.cta_group)
-                                    || v.space != MemorySpace::Smem || v.shape != [shape[0] * u64::from(sched.cta_group), shape[1]] {
-                                    return Err(bad(format!("invalid peer projection {peer}")));
-                                }
+                    if let Some(view) = kind.probability_operand() { matrix(view)?; }
+                    if let Some(store) = kind.probability_store() {
+                        matrix(store.view)?;
+                        if let Some(peer) = store.peer {
+                            let v = view(peer)?;
+                            if !matches!(store.turn, FragmentTurn::Fixed(i) if i < sched.cta_group)
+                                || v.space != MemorySpace::Smem || v.shape != [shape[0] * u64::from(sched.cta_group), shape[1]] {
+                                return Err(bad(format!("invalid peer projection {peer}")));
                             }
-                            (Some(lse_view), Some(d_view), lse_tail_view)
                         }
-                        _ => unreachable!(),
-                    };
+                    }
+                    let stats = kind.normalizer();
+                    let (lse, tail) = (stats.map(|s| s.value), stats.and_then(|s| s.residual));
+                    let delta = if let ReduceKind::SoftmaxPullback { d_view, .. } = *kind { Some(d_view) } else { None };
                     let packed = lse == delta && tail.is_none();
                     for id in [lse, delta, tail].into_iter().flatten() {
                         let v = view(id)?;

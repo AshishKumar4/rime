@@ -9,18 +9,18 @@ use super::tma_ring::RingBinding;
 use super::{ScheduleLowerError, TmemSlice};
 use crate::codegen::cute;
 use rime_schedule::ir::{BufferId, ScalarDType, Scope, TensorView};
-use rime_schedule::tile_graph::{FragmentTurn, ReduceKind, TileMask};
+use rime_schedule::tile_graph::{FragmentTurn, ProbabilityInput, ProbabilityStore, ReduceKind, TileMask};
 
 fn emit_softcap_z(body: &mut Vec<String>, spec: &Domain<'_>, sr: &str, z: &str) {
     let div = if spec.exact_softcap { "div.rn.f32" } else { "div.approx.f32" };
     body.push(format!("{div} {z}, {sr}, %f_cap;"));
 }
 
-fn emit_f32x2_scale_ex2_8(
+pub(super) fn emit_f32x2_scale_ex2_8(
     body: &mut Vec<String>,
     bank: &str,
     r0: u32,
-    scale2: &str,
+    scale2: Option<&str>,
     lse: [&str; 4],
     lt: Option<[&str; 4]>,
     ex2: &str,
@@ -29,7 +29,10 @@ fn emit_f32x2_scale_ex2_8(
         let c = r0 + p * 2;
         body.extend([
             format!("mov.b64 %rd_v{p}, {{{bank}{c}, {bank}{}}};", c + 1),
-            format!("fma.rn.f32x2 %rd_v{p}, %rd_v{p}, {scale2}, {};", lse[p as usize]),
+            match scale2 {
+                Some(scale) => format!("fma.rn.f32x2 %rd_v{p}, %rd_v{p}, {scale}, {};", lse[p as usize]),
+                None => format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, {};", lse[p as usize]),
+            },
         ]);
     }
     if let Some(lt) = lt {
@@ -425,11 +428,11 @@ pub(super) fn emit_softmax_gradient(
     let r_p32_ref: Vec<&str> = r_p32.iter().map(String::as_str).collect();
     let req_sl = |sl: Option<&TmemSlice>, msg: &str| sl.map(|s| s.start).ok_or_else(|| ScheduleLowerError::Emit(msg.into()));
     match kind {
-        ReduceKind::SoftmaxBwdDsOnly { .. } => {
+        ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Recompute { save: None, .. }, .. } => {
             let (s_col, dp_col, ds_col) = (
-                req_sl(s_slice, "SoftmaxBwdDsOnly requires TMEM src slice")?,
-                req_sl(aux_slice, "SoftmaxBwdDsOnly requires TMEM dp_view slice")?,
-                req_sl(dst_slice, "SoftmaxBwdDsOnly requires TMEM dst slice")?,
+                req_sl(s_slice, "pullback requires TMEM src slice")?,
+                req_sl(aux_slice, "pullback requires TMEM dp_view slice")?,
+                req_sl(dst_slice, "pullback requires TMEM dst slice")?,
             );
             let aux = IndexSlots::at(aux_off);
             let fast_vis = spec.fast_mask;
@@ -447,7 +450,7 @@ pub(super) fn emit_softmax_gradient(
                 cute::emit_tcgen05_wait_ld(body);
                 for g8 in 0..4u32 {
                     let (r0, c8) = (g8 * 8, col_base + g8 * 8);
-                    emit_f32x2_scale_ex2_8(body, "%f_s", r0, "%rd_dq_sc2", ["%rd_dq_nlse2"; 4], spec.residual.then_some(["%rd_dq_nlt2"; 4]), ex2);
+                    emit_f32x2_scale_ex2_8(body, "%f_s", r0, Some("%rd_dq_sc2"), ["%rd_dq_nlse2"; 4], spec.residual.then_some(["%rd_dq_nlt2"; 4]), ex2);
                     for p in 0..4u32 {
                         let c = r0 + p * 2;
                         body.extend([
@@ -487,7 +490,7 @@ pub(super) fn emit_softmax_gradient(
             }
             emit_tmem_st_p32(body, s_col, ds_col, "%r_tmem_s_row", false, &r_p32_ref);
         }
-        ReduceKind::SoftmaxBwdProbs { .. } if s_slice.is_none() => {
+        ReduceKind::Normalize { .. } if s_slice.is_none() => {
             let (block_q, s_groups) = (spec.tile_rows, spec.tile_rows / 8);
             let (s_bank, p_bank) = (format!("%f_rv{}_", src_v.id), format!("%r_rv{}_", dst_v.id));
             emit_stats_addr(body, "%r_lse_addr", lse_ring, Some("%r_q_col_off"));
@@ -554,10 +557,10 @@ pub(super) fn emit_softmax_gradient(
                 }
             }
         }
-        ReduceKind::SoftmaxBwdFromProbs { .. } if s_slice.is_none() => {
+        ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Saved(_), .. } if s_slice.is_none() => {
             let (block_q, s_groups) = (spec.tile_rows, spec.tile_rows / 8);
             let (dp_bank, dst_bank) = (format!("%f_rv{}_", src_v.id), format!("%r_rv{}_", dst_v.id));
-            let (p_vid, p_dt) = p_view_info.ok_or_else(|| ScheduleLowerError::Emit("Hopper SoftmaxBwdFromProbs requires p_view".into()))?;
+            let (p_vid, p_dt) = p_view_info.ok_or_else(|| ScheduleLowerError::Emit("register pullback requires p_view".into()))?;
             let unpack_p = p_dt != ScalarDType::F32;
             let p_bank = format!("%{}_rv{p_vid}_", if unpack_p { "r" } else { "f" });
             emit_stats_addr(body, "%r_d_addr", d_ring, Some("%r_q_col_off"));
@@ -623,10 +626,10 @@ pub(super) fn emit_softmax_gradient(
             }
             emit_pack_bf16_quads(body, block_q, &dp_bank, &dst_bank);
         }
-        ReduceKind::SoftmaxBwdProbs { .. } => {
+        ReduceKind::Normalize { .. } => {
             let (s_col, dst_col) = (
-                req_sl(s_slice, "SoftmaxBwdProbs requires TMEM src slice")?,
-                req_sl(dst_slice, "SoftmaxBwdProbs requires TMEM dst slice")?,
+                req_sl(s_slice, "normalization requires TMEM src slice")?,
+                req_sl(dst_slice, "normalization requires TMEM dst slice")?,
             );
             body.push("add.u32 %r_q_tok, %r_q, %r_wg_q_off;".into());
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);
@@ -648,7 +651,7 @@ pub(super) fn emit_softmax_gradient(
                     if spec.residual {
                         emit_load_stats_v2_b64(body, "%rd_lt", "%r_lt_addr", c8);
                     }
-                    emit_f32x2_scale_ex2_8(body, "%f_p", c8, "%rd_scale2", ["%rd_l0", "%rd_l1", "%rd_l2", "%rd_l3"], spec.residual.then_some(["%rd_lt0", "%rd_lt1", "%rd_lt2", "%rd_lt3"]), ex2);
+                    emit_f32x2_scale_ex2_8(body, "%f_p", c8, Some("%rd_scale2"), ["%rd_l0", "%rd_l1", "%rd_l2", "%rd_l3"], spec.residual.then_some(["%rd_lt0", "%rd_lt1", "%rd_lt2", "%rd_lt3"]), ex2);
                     let skip_lbl = format!("L_128_PM_{op_idx}_{half}_{g8}");
                     body.push(format!("@%p_vm bra {skip_lbl};"));
                     for i in 0..8u32 {
@@ -668,10 +671,10 @@ pub(super) fn emit_softmax_gradient(
             }
             emit_tmem_st_p32(body, s_col, dst_col, "%r_tmem_s_row", true, &r_p32_ref);
         }
-        ReduceKind::SoftmaxBwdFromProbs { .. } => {
+        ReduceKind::SoftmaxPullback { probability: ProbabilityInput::Saved(_), .. } => {
             let (dp_col, dst_col) = (
-                req_sl(s_slice, "SoftmaxBwdFromProbs requires TMEM dp slice")?,
-                req_sl(dst_slice, "SoftmaxBwdFromProbs requires TMEM dst slice")?,
+                req_sl(s_slice, "pullback requires TMEM dp slice")?,
+                req_sl(dst_slice, "pullback requires TMEM dst slice")?,
             );
             emit_tmem_row_at(body, "%r_tmem_dp_row", dp_col, true);
             emit_stats_wg_addr(body, "%r_d_addr", d_ring);
@@ -741,12 +744,15 @@ pub(super) fn emit_softmax_gradient(
             }
             emit_tmem_st_p32(body, dp_col, dst_col, "%r_tmem_dp_row", true, &r_p32_ref);
         }
-        ReduceKind::SoftmaxBwdJoint { p_tmem_slice: None, ds_tmem_slice: None, turn, .. } => {
+        ReduceKind::SoftmaxPullback {
+            probability: ProbabilityInput::Recompute { save: Some(ProbabilityStore { tmem: None, turn, .. }), .. },
+            dst_tmem_slice: None, ..
+        } => {
             let (s_col, dp_col) = (
-                req_sl(s_slice, "Pair SoftmaxBwdJoint requires TMEM s slice")?,
-                req_sl(aux_slice, "Pair SoftmaxBwdJoint requires TMEM dp slice")?,
+                req_sl(s_slice, "Pair pullback requires TMEM s slice")?,
+                req_sl(aux_slice, "Pair pullback requires TMEM dp slice")?,
             );
-            let (p_off, ds_off, ds_dq_off) = pair_smem_dsts.ok_or_else(|| ScheduleLowerError::Emit("Pair SoftmaxBwdJoint requires SMEM p/ds offsets".into()))?;
+            let (p_off, ds_off, ds_dq_off) = pair_smem_dsts.ok_or_else(|| ScheduleLowerError::Emit("Pair pullback requires SMEM p/ds offsets".into()))?;
             emit_stats_addr(body, "%r_st_addr", lse_ring, None);
             body.extend(["shl.b32 %r_step_a, %r_half, 7;".into(), "add.u32 %r_st_addr, %r_st_addr, %r_step_a;".into()]);
             if turn == FragmentTurn::Alternating {
@@ -807,10 +813,13 @@ pub(super) fn emit_softmax_gradient(
                 },
             );
         }
-        ReduceKind::SoftmaxBwdJoint { .. } => {
+        ReduceKind::SoftmaxPullback {
+            probability: ProbabilityInput::Recompute { save: Some(ProbabilityStore { tmem: Some(_), .. }), .. },
+            dst_tmem_slice: Some(_), ..
+        } => {
             let (s_col, dp_col) = (
-                req_sl(s_slice, "SoftmaxBwdJoint requires TMEM s slice")?,
-                req_sl(aux_slice, "SoftmaxBwdJoint requires TMEM dp slice")?,
+                req_sl(s_slice, "pullback requires TMEM s slice")?,
+                req_sl(aux_slice, "pullback requires TMEM dp slice")?,
             );
             body.push("add.u32 %r_q_tok, %r_q, %r_wg_q_off;".into());
             emit_tmem_row_at(body, "%r_tmem_s_row", s_col, true);

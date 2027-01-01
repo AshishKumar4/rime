@@ -4302,15 +4302,12 @@ fn lower_tiled_schedule_impl(
     }
     let role_kinds: BTreeMap<u32, rime_schedule::ir::RoleKind> =
         schedule.roles.iter().map(|r| (r.id, r.kind)).collect();
-    let has_peer_cluster_stores = prog.op_attachments.values().any(|a| {
-        matches!(
-            a.unwrap_wrappers(),
-            Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
-                peer_view: Some(_),
-                ..
-            }))
-        )
-    });
+    let saved = |att: &TileOpAttachment| match att.unwrap_wrappers() {
+        Some(TileOpAttachment::Reduce(kind)) => kind.probability_store(),
+        _ => None,
+    };
+    let peer_view = prog.op_attachments.values().filter_map(saved).find_map(|store| store.peer);
+    let has_peer_cluster_stores = peer_view.is_some();
     let runtime = prog.op_attachments.values().find_map(|a| match a.unwrap_wrappers() {
         Some(TileOpAttachment::LoopDomain(d)) if d.runtime_bounded => Some(*d),
         _ => None,
@@ -4335,29 +4332,19 @@ fn lower_tiled_schedule_impl(
     let mut ping_pong_smem_views: BTreeMap<BufferId, (u8, u32)> = BTreeMap::new();
     for (oi, op) in schedule.ops.iter().enumerate() {
         if let ScheduleOp::Reduce { dst, .. } = *op
-            && let Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
-                p_view,
-                turn: rime_schedule::tile_graph::FragmentTurn::Alternating,
-                p_tmem_slice: None,
-                ds_tmem_slice: None,
-                ..
-            })) = prog.op_attachment(oi)
+            && let Some(store) = prog.op_attachment(oi).and_then(saved)
+            && store.turn == rime_schedule::tile_graph::FragmentTurn::Alternating
+            && store.tmem.is_none()
         {
-            ping_pong_smem_views.insert(*p_view, (0, 16_384));
-            ping_pong_smem_views.insert(dst, (0, 16_384));
+            let stride = (view_by_id[&store.view].bytes() + view_by_id[&dst].bytes()) as u32;
+            for id in [store.view, dst] {
+                ping_pong_smem_views.insert(id, (0, stride));
+            }
         }
     }
-    let pair_peer_off: Option<u32> = prog.op_attachments.values().find_map(|a| {
-        if let Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
-            peer_view: Some(dv),
-            ..
-        })) = a.unwrap_wrappers()
-            && let Some(ViewStorage::Smem { offset, .. }) = view_storage.get(dv).copied()
-        {
-            Some(offset)
-        } else {
-            None
-        }
+    let pair_peer_off = peer_view.and_then(|id| match view_storage[&id] {
+        ViewStorage::Smem { offset, .. } => Some(offset),
+        _ => None,
     });
     let pdl_exit_role = schedule
         .roles
@@ -5089,12 +5076,18 @@ fn lower_tiled_schedule_impl(
                     use fragment::LaneLayout;
                     use rime_schedule::tile_graph::FragmentMap;
                     let layout = match (prog.op_attachment(oi), &schedule.ops[oi]) {
-                        (Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdDsOnly { .. })), _) => LaneLayout::Row,
-                        (Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint { p_tmem_slice: None, .. })), _) => LaneLayout::PairedColumns,
-                        (Some(TileOpAttachment::Reduce(
-                            ReduceKind::SoftmaxBwdProbs { .. } | ReduceKind::SoftmaxBwdFromProbs { .. } | ReduceKind::SoftmaxBwdJoint { .. }
-                        )), ScheduleOp::Reduce { src, .. }) => {
-                            if view_by_id[src].space == MemorySpace::Reg { LaneLayout::RegisterPairs { split } } else { LaneLayout::Columns }
+                        (Some(TileOpAttachment::Reduce(kind @ (
+                            ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. }
+                        ))), ScheduleOp::Reduce { src, axis, .. }) => {
+                            if *axis == 1 {
+                                LaneLayout::Row
+                            } else if kind.probability_store().is_some_and(|s| s.tmem.is_none()) {
+                                LaneLayout::PairedColumns
+                            } else if view_by_id[src].space == MemorySpace::Reg {
+                                LaneLayout::RegisterPairs { split }
+                            } else {
+                                LaneLayout::Columns
+                            }
                         }
                         (Some(TileOpAttachment::FragmentCopy { map, .. }), ScheduleOp::AsyncCopy { src, dst, .. }) => {
                             match (view_by_id[src].space, view_by_id[dst].space, map) {
@@ -5309,10 +5302,8 @@ fn lower_tiled_schedule_impl(
             if let Some(rwaits) = reuse_waits_before.get(&(seg_idx, op_idx))
                 && supports_mbarrier_parity(target)
             {
-                let is_pp_joint_reduce = matches!(
-                    prog.op_attachment(op_idx),
-                    Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint { turn: rime_schedule::tile_graph::FragmentTurn::Alternating, .. }))
-                );
+                let is_pp_joint_reduce = prog.op_attachment(op_idx).and_then(saved)
+                    .is_some_and(|s| s.turn == rime_schedule::tile_graph::FragmentTurn::Alternating);
                 for (wi, &(w_role, wbar, wscope, wdepth, r_sub_wg)) in rwaits.iter().enumerate() {
                     let min_reuse = if ping_pong_turn_bars.contains_key(&wbar) { 2 } else { 1 };
                     if domain.is_some_and(|s| s.max_tiles <= min_reuse) {
@@ -8383,10 +8374,7 @@ fn lower_tiled_schedule_impl(
                 }
                 if matches!(
                     red_kind,
-                    ReduceKind::SoftmaxBwdDsOnly { .. }
-                        | ReduceKind::SoftmaxBwdProbs { .. }
-                        | ReduceKind::SoftmaxBwdFromProbs { .. }
-                        | ReduceKind::SoftmaxBwdJoint { .. }
+                    ReduceKind::Normalize { .. } | ReduceKind::SoftmaxPullback { .. }
                 ) {
                     let Some(coords) = domain else {
                         return Err(ScheduleLowerError::UnsupportedFeature(
@@ -8400,29 +8388,21 @@ fn lower_tiled_schedule_impl(
                         };
                         (off, consumer_ring_view_off.get(&vid).copied())
                     };
-                    let (lse_ring, lse_tail_ring, d_ring, p_view_info) = match red_kind {
-                        ReduceKind::SoftmaxBwdProbs { lse_view, lse_tail_view, .. } => (
-                            Some(smem_info(lse_view)),
-                            lse_tail_view.map(smem_info),
-                            None,
-                            None,
-                        ),
-                        ReduceKind::SoftmaxBwdFromProbs { p_view, d_view, .. } => (
-                            None,
-                            None,
-                            Some(smem_info(d_view)),
-                            Some((p_view, view_by_id[&p_view].dtype)),
-                        ),
-                        ReduceKind::SoftmaxBwdJoint { lse_view, lse_tail_view, d_view, .. } => (
-                            Some(smem_info(lse_view)),
-                            lse_tail_view.map(smem_info),
-                            Some(smem_info(d_view)),
-                            None,
-                        ),
-                        _ => (None, None, None, None),
+                    let stats = red_kind.normalizer();
+                    let lse_ring = stats.map(|s| smem_info(s.value));
+                    let lse_tail_ring = stats.and_then(|s| s.residual.map(smem_info));
+                    let (d_ring, p_view_info) = match red_kind {
+                        ReduceKind::SoftmaxPullback { probability, d_view, .. } => {
+                            let p = match probability {
+                                rime_schedule::tile_graph::ProbabilityInput::Saved(id) => Some((id, view_by_id[&id].dtype)),
+                                _ => None,
+                            };
+                            (Some(smem_info(d_view)), p)
+                        }
+                        _ => (None, None),
                     };
                     let keep_f32_p_in_src = src_v.space == MemorySpace::Reg
-                        && matches!(red_kind, ReduceKind::SoftmaxBwdProbs { .. })
+                        && matches!(red_kind, ReduceKind::Normalize { .. })
                         && op_indices[seg_pos + 1..].iter().any(|&fut_oi| {
                             matches!(
                                 schedule.ops[fut_oi],
@@ -8441,30 +8421,15 @@ fn lower_tiled_schedule_impl(
                         emit_sub_wg_guard(&mut body, span, wg, &l);
                         l
                     });
-                    let pair_smem_dsts = match red_kind {
-                        ReduceKind::SoftmaxBwdJoint {
-                            p_view,
-                            peer_view,
-                            p_tmem_slice: None,
-                            ds_tmem_slice: None,
-                            ..
-                        } => {
-                            let p_off = match view_storage.get(&p_view).copied() {
-                                Some(ViewStorage::Smem { offset, .. }) => offset,
-                                _ => 0,
+                    let pair_smem_dsts = red_kind.probability_store()
+                        .filter(|out| out.tmem.is_none())
+                        .map(|out| {
+                            let offset = |id| match view_storage[&id] {
+                                ViewStorage::Smem { offset, .. } => Ok(offset),
+                                _ => Err(ScheduleLowerError::Emit(format!("view {id} requires a shared panel"))),
                             };
-                            let ds_off = match view_storage.get(dst).copied() {
-                                Some(ViewStorage::Smem { offset, .. }) => offset,
-                                _ => 0,
-                            };
-                            let peer_off = peer_view.and_then(|dv| match view_storage.get(&dv).copied() {
-                                Some(ViewStorage::Smem { offset, .. }) => Some(offset),
-                                _ => None,
-                            });
-                            Some((p_off, ds_off, peer_off))
-                        }
-                        _ => None,
-                    };
+                            Ok::<_, ScheduleLowerError>((offset(out.view)?, offset(*dst)?, out.peer.map(offset).transpose()?))
+                        }).transpose()?;
                     softmax::emit_softmax_gradient(
                         &mut body,
                         coords,

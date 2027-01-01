@@ -4623,7 +4623,7 @@ fn a_ring_that_waits_for_each_load_is_serial() {
     }
 }
 
-fn split_ring_gemm(target_sm: TargetSm) -> GeneratedKernel {
+fn split_ring_gemm(target_sm: TargetSm, rows: u32) -> GeneratedKernel {
     use crate::codegen::gemm::{BatchedGemmSpec, GemmEpilogue, GemmOutputDType, emit_batched_gemm_ptx};
     emit_batched_gemm_ptx(BatchedGemmSpec {
         target_sm,
@@ -4632,7 +4632,7 @@ fn split_ring_gemm(target_sm: TargetSm) -> GeneratedKernel {
         epilogue: GemmEpilogue::Plain,
         batch: 1,
         b_batch: 0,
-        m: 128,
+        m: rows,
         n: 64,
         k: 128,
         a_km: false,
@@ -4694,7 +4694,7 @@ fn a_recurrent_sum_is_not_a_serial_tile_copy() {
 
 #[test]
 fn a_product_may_not_wait_for_products_it_does_not_need() {
-    let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
+    let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a, 128), TargetSm::Sm100a, |stmts, _| {
         // Wait for each product right after its K-loop ring-release commit.
         let commit = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
         let mbar_reg = match inst(&stmts[commit]) {
@@ -4796,7 +4796,9 @@ fn buffers_nothing_uses_are_reported() {
 
 #[test]
 fn stores_that_hold_tensor_memory_are_reported() {
-    let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
+    // A 64-row product drains directly into global stores. A full 128-row
+    // product stages its values for TMA, freeing TMEM before the bulk store.
+    let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a, 64), TargetSm::Sm100a, |stmts, _| {
         // Delay the consumer role's TMEM release barrier until after its global stores.
         let last_load = stmts.iter().rposition(|s| matches!(inst(s), Some(PtxInst::Tcgen05Wait { store: false })))
             .expect("the last tensor load is complete");
@@ -4810,7 +4812,7 @@ fn stores_that_hold_tensor_memory_are_reported() {
             .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Ret)))
             .expect("consumer ret");
         assert!(stmts[fence_after..ret_pos].iter().any(|s| matches!(
-            inst(s), Some(PtxInst::Store { space: crate::codegen::inst::Space::Global, .. } | PtxInst::TmaStore { .. })
+            inst(s), Some(PtxInst::Store { space: crate::codegen::inst::Space::Global, .. })
         )));
         let rel: Vec<PtxStmt> = stmts.drain(fence_before..=fence_after).collect();
         let insert_at = ret_pos - rel.len();

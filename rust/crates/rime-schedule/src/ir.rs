@@ -758,8 +758,7 @@ pub struct ScheduleAccessPlan {
     /// Live TMEM slice binding for `ScheduleOp::Product::lhs` when `lhs` resides in
     /// `MemorySpace::Tmem` (Blackwell `tcgen05.mma` TS-form).
     pub tmem_lhs_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
-    /// Live TMEM slice binding for an auxiliary TMEM input on `ScheduleOp::Reduce` (e.g., `dp_view`
-    /// in `SoftmaxBwdDsOnly` or `p_view` in `SoftmaxBwdFromProbs`).
+    /// A pullback's saved probabilities or gradient alongside its primary input.
     pub tmem_aux_bindings: std::collections::BTreeMap<usize, TmemSliceBinding>,
     /// Authoritative publication site (`op_idx` of either an early `BarrierWait` or
     /// `RingRelease(for_producer: true)`) where deferred full-ring barrier arrivals flush:
@@ -2010,10 +2009,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     red_att,
                     Some(
                         crate::tile_graph::ReduceKind::SoftmaxBwdGrad { .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdProbs { .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { .. }
+                            | crate::tile_graph::ReduceKind::Normalize { .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxFinalize { .. }
                             | crate::tile_graph::ReduceKind::FlashSoftmaxSinkBwd { .. }
                             | crate::tile_graph::ReduceKind::RmsNorm { .. }
@@ -2351,10 +2348,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                         }
                     }
                     Some(
-                        k @ (crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }
-                        | crate::tile_graph::ReduceKind::SoftmaxBwdProbs { .. }
-                        | crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. }
-                        | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { .. }
+                        k @ (crate::tile_graph::ReduceKind::Normalize { .. }
+                        | crate::tile_graph::ReduceKind::SoftmaxPullback { .. }
                         | crate::tile_graph::ReduceKind::ChunkCumsum { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraScores { .. }
                         | crate::tile_graph::ReduceKind::PerKeyIntraGrad { .. }
@@ -2402,26 +2397,16 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     hb.check_tmem_read(sb, sv.id, role, epoch)?;
                     plan.tmem_lhs_bindings.insert(op_idx, sb);
                 }
-                if let Some(aux_tmem_r) = match red_att {
-                    Some(
-                        crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { dp_view, .. }
-                        | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { dp_view, .. },
-                    ) => Some(dp_view),
-                    Some(crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { p_view, .. }) => Some(p_view),
-                    _ => None,
-                } && let Some(&ab) = tmem_view_owner.get(&aux_tmem_r)
+                if let Some(aux_tmem_r) = red_att.and_then(crate::tile_graph::ReduceKind::probability_operand)
+                    && let Some(&ab) = tmem_view_owner.get(&aux_tmem_r)
                 {
                     hb.check_tmem_read(ab, aux_tmem_r, role, epoch)?;
                     plan.tmem_aux_bindings.insert(op_idx, ab);
                 }
-                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint {
-                    p_view,
-                    p_tmem_slice,
-                    ..
-                }) = red_att
-                {
+                let saved = red_att.and_then(crate::tile_graph::ReduceKind::probability_store);
+                if let Some(crate::tile_graph::ProbabilityStore { view: p_view, tmem: p_tmem_slice, .. }) = saved {
                     let pv = find_view(p_view)?;
-                    check_writable(pv, "SoftmaxBwdJoint p_view")?;
+                    check_writable(pv, "saved probability")?;
                     if pv.space == MemorySpace::Tmem
                         && let Some(p_pl) = p_tmem_slice
                     {
@@ -2436,7 +2421,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             p_pl,
                             p_want,
                             matches!(pv.dtype, ScalarDType::Bf16 | ScalarDType::F16),
-                            "Reduce SoftmaxBwdJoint p_view",
+                            "Reduce saved probability",
                         )?;
                         hb.check_tmem_write(pb, p_view, role, epoch)?;
                         commit_tmem_write(
@@ -2451,10 +2436,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 if dv.space == MemorySpace::Tmem {
                     let explicit_dst = match red_att {
                         Some(
-                            crate::tile_graph::ReduceKind::SoftmaxBwdDsOnly { dst_tmem_slice, .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdProbs { dst_tmem_slice, .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { dst_tmem_slice, .. }
-                            | crate::tile_graph::ReduceKind::SoftmaxBwdJoint { ds_tmem_slice: dst_tmem_slice, .. },
+                            crate::tile_graph::ReduceKind::Normalize { dst_tmem_slice, .. }
+                            | crate::tile_graph::ReduceKind::SoftmaxPullback { dst_tmem_slice, .. },
                         ) => dst_tmem_slice,
                         _ => None,
                     };
@@ -2483,7 +2466,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint { peer_view: Some(ddv), .. }) = red_att {
+                if let Some(ddv) = saved.and_then(|output| output.peer) {
                     let wv = find_view(ddv)?;
                     hb.check_write(wv, role, epoch, None)?;
                     consumer_active.remove(&ddv);
