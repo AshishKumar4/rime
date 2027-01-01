@@ -36,7 +36,7 @@ pub use mma::{
     tcgen05_idesc, wgmma_accum_regs,
 };
 pub use schedule::{
-    LoweredSchedule, NvidiaPtxLowerer, ScheduleLowerError, lower_tiled_schedule,
+    LoweredSchedule, NvidiaPtxLowerer, ProductExecKind, ScheduleLowerError, lower_tiled_schedule,
     lower_verified_schedule,
 };
 pub use sync::{

@@ -20,8 +20,8 @@ use rime_fusion::tiled_fused::{decode_dag_hex, target_capabilities_for};
 #[cfg(not(miri))]
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::certify::{EmitError, certify_kernel};
-use rime_ptx::codegen::cute::{LoweredSchedule, lower_tiled_schedule};
-use rime_ptx::codegen::inst::{PtxInst, PtxStmt};
+use rime_ptx::codegen::cute::{LoweredSchedule, ProductExecKind, lower_tiled_schedule};
+use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::legalize::{LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::ratchet::Emitter;
 use rime_schedule::fused_dag::{
@@ -284,38 +284,6 @@ pub fn dag_flops(dag: &TiledFusedDag) -> (f64, f64, f64) {
     (std_flops, fp8_flops, tf32_flops)
 }
 
-/// Hardware execution profile extracted directly from the lowered [`LoweredSchedule`] PTX AST.
-#[derive(Debug, Clone, Copy, Default)]
-struct LoweredExecProfile {
-    has_tcgen05_or_wgmma: bool,
-    has_mma_sync: bool,
-    has_async_copy: bool,
-}
-
-impl LoweredExecProfile {
-    fn from_lowered(lowered: &LoweredSchedule) -> Self {
-        let mut p = Self::default();
-        if let Ok(stmts) = lowered.kernel.body.stmts() {
-            for stmt in stmts {
-                let PtxStmt::Op { inst, .. } = stmt else {
-                    continue;
-                };
-                match inst {
-                    PtxInst::Tcgen05Mma { .. } | PtxInst::WgmmaMma { .. } => {
-                        p.has_tcgen05_or_wgmma = true;
-                    }
-                    PtxInst::MmaSync { .. } => p.has_mma_sync = true,
-                    PtxInst::CpAsync { .. }
-                    | PtxInst::TmaLoad { .. }
-                    | PtxInst::BulkLoad { .. } => p.has_async_copy = true,
-                    _ => {}
-                }
-            }
-        }
-        p
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 struct ScheduledWorkSummary {
     std_flops: f64,
@@ -358,13 +326,13 @@ fn hook_has_sfu(hook: &str) -> bool {
     })
 }
 
-/// Derives exact executed hardware work (tensor-core vs scalar FMA, SFU/pointwise/reduce ops,
-/// GMEM/L2/SMEM traffic, and per-CTA latency [`rime_facts::work::Chain`]) directly by walking
-/// `prog.schedule.ops`, `prog.schedule.views`, and the actual lowered instruction path `profile`.
+/// Derives exact executed hardware work (per-product tensor-core vs `mma.sync` vs scalar FMA,
+/// per-copy hardware TMA/`cp.async` vs scalar loop, SFU/pointwise/reduce ops, and GMEM/L2/SMEM
+/// traffic) directly from `prog.schedule.{ops, views}` and `lowered`'s exact per-op emission kinds.
 fn scheduled_work(
     dag: &TiledFusedDag,
     prog: &TiledProgram,
-    profile: &LoweredExecProfile,
+    lowered: &LoweredSchedule,
 ) -> ScheduledWorkSummary {
     let grid = prog.schedule.grid;
     let programs = f64::from(grid[0].max(1)) * f64::from(grid[1].max(1)) * f64::from(grid[2].max(1));
@@ -419,37 +387,42 @@ fn scheduled_work(
                 let kf = f64::from(*k);
                 let lhs_dt = views.get(lhs).map(|v| v.dtype);
                 let rhs_dt = views.get(rhs).map(|v| v.dtype);
-                let is_tc_pair = matches!(
-                    (lhs_dt, rhs_dt),
-                    (Some(ScalarDType::Bf16), Some(ScalarDType::Bf16))
-                        | (Some(ScalarDType::F16), Some(ScalarDType::F16))
-                        | (
-                            Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2),
-                            Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2)
-                        )
-                );
-                let is_scalar_fma =
-                    !is_tc_pair || (!profile.has_tcgen05_or_wgmma && !profile.has_mma_sync);
-                if is_scalar_fma {
-                    // `cute/schedule.rs` lowers F32 / unsupported-dtype products as scalar
-                    // `fma.rn.f32` loops (CUDA cores, never TF32 tensor cores).
-                    let fmas = mf * nf * kf * loop_mult * programs;
-                    summary.fused_multiply_adds += fmas;
-                    let elem_b = lhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64)
-                        + rhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64);
-                    summary.shared_bytes += elem_b * mf * nf * kf * loop_mult * programs;
-                    summary.chain.barriers += loop_mult;
-                } else {
-                    let fl = 2.0 * mf * nf * kf * loop_mult * programs;
-                    match lhs_dt {
-                        Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => summary.fp8_flops += fl,
-                        _ => summary.std_flops += fl,
+                let exec_kind = lowered
+                    .product_exec_kinds
+                    .get(&op_idx)
+                    .copied()
+                    .unwrap_or(ProductExecKind::ScalarFma);
+                match exec_kind {
+                    ProductExecKind::ScalarFma => {
+                        // `cute/schedule.rs` lowered this product via scalar `fma.rn.f32` loops
+                        // (CUDA cores, never TF32 or tensor cores).
+                        let fmas = mf * nf * kf * loop_mult * programs;
+                        summary.fused_multiply_adds += fmas;
+                        let elem_b = lhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64)
+                            + rhs_dt.map_or(4.0, |d| d.byte_size_of(1) as f64);
+                        summary.shared_bytes += elem_b * mf * nf * kf * loop_mult * programs;
+                        summary.chain.barriers += loop_mult;
                     }
-                    if profile.has_tcgen05_or_wgmma {
+                    ProductExecKind::Tcgen05OrWgmma => {
+                        let fl = 2.0 * mf * nf * kf * loop_mult * programs;
+                        match lhs_dt {
+                            Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => {
+                                summary.fp8_flops += fl;
+                            }
+                            _ => summary.std_flops += fl,
+                        }
                         let k_steps = (kf / 16.0).max(1.0) * loop_mult;
                         summary.chain.products += k_steps;
                         summary.chain.columns += (nf / 8.0).max(1.0) * k_steps;
-                    } else {
+                    }
+                    ProductExecKind::MmaSync => {
+                        let fl = 2.0 * mf * nf * kf * loop_mult * programs;
+                        match lhs_dt {
+                            Some(ScalarDType::F8E4M3 | ScalarDType::F8E5M2) => {
+                                summary.fp8_flops += fl;
+                            }
+                            _ => summary.std_flops += fl,
+                        }
                         // Legacy warp-level `mma.sync` on SMEM tiles (unpipelined vs tcgen05/wgmma):
                         // account for per-MMA latency, ldmatrix/addressing overhead, and SMEM drain.
                         let mma_count = (mf / 16.0).ceil().max(1.0)
@@ -492,7 +465,7 @@ fn scheduled_work(
                     }
                 }
                 if src_space == Some(MemorySpace::Gmem) {
-                    if !profile.has_async_copy {
+                    if !lowered.hw_async_copy_ops.contains(&op_idx) {
                         in_async_batch = false;
                         let elems = view_elems(*src).max(1.0);
                         summary.chain.whole_copies += loop_mult;
@@ -612,8 +585,7 @@ pub fn tiled_fused_flops(plan: &Stage4TiledFusedPlan) -> Result<(f64, f64), XlaE
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
     let built = build_and_lower_tiled_fused(&plan.dag, facts)
         .map_err(|reason| emission_failure(COMPOSITE_TILED_FUSED, EmitError::Internal(reason)))?;
-    let profile = LoweredExecProfile::from_lowered(&built.1);
-    let sw = scheduled_work(&plan.dag, &built.0, &profile);
+    let sw = scheduled_work(&plan.dag, &built.0, &built.1);
     let hardware_flops =
         sw.std_flops + sw.fp8_flops + sw.tf32_flops + 2.0 * sw.fused_multiply_adds;
     Ok((model_flops, hardware_flops))
@@ -656,8 +628,7 @@ fn estimate_tiled_fused_seconds(
         .div_ceil(u64::from(facts.multiprocessors.max(1)));
     let resident = i64::from(hw_resident).min(i64::try_from(per_sm).unwrap_or(i64::MAX).max(1));
 
-    let profile = LoweredExecProfile::from_lowered(lowered);
-    let sw = scheduled_work(dag, prog, &profile);
+    let sw = scheduled_work(dag, prog, lowered);
     let work = rime_facts::work::Work {
         flops: sw.std_flops,
         fp8_flops: sw.fp8_flops,
@@ -1100,10 +1071,95 @@ mod tests {
             assert_eq!(desc.arithmetic, Some("f32"), "scalar F32 tiled_fused must not be labeled tf32");
             let b300_facts = device_facts(TargetSm::Sm103a, b300.smem_per_block_optin, b300.sm_count).unwrap();
             let built_f32 = build_and_lower_tiled_fused(&f32_dag, b300_facts).unwrap();
-            let prof_f32 = LoweredExecProfile::from_lowered(&built_f32.1);
-            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &prof_f32);
+            assert!(
+                built_f32.1.product_exec_kinds.values().all(|&k| k == ProductExecKind::ScalarFma),
+                "F32 RowReduce->Gemm must record ScalarFma per product: {:?}",
+                built_f32.1.product_exec_kinds
+            );
+            let sw_f32 = scheduled_work(&f32_dag, &built_f32.0, &built_f32.1);
             assert_eq!(sw_f32.tf32_flops, 0.0, "scalar F32 product must never charge tf32_flops");
             assert!(sw_f32.fused_multiply_adds > 0.0 && sw_f32.shuffles > 0.0 && sw_f32.exponentials > 0.0);
+
+            // 2c. Mixed tensor-core + scalar-FMA chain witness: BF16 attention (`Sq=64, Skv=40, D=64`)
+            //     + projection (`W_o [64, 64]`) where QK (`K=64`) and projection (`K=64`) use tensor
+            //     cores while PV (`K=40`, `40 % 16 != 0`) falls back to scalar `fma.rn.f32`:
+            //     per-op `product_exec_kinds` must price QK/proj as tensor FLOPs and PV strictly
+            //     as scalar `fused_multiply_adds` (never mispricing PV as tensor FLOPs).
+            let mut mix_dag = fused_dag_2stage(
+                vec![
+                    slot(ScalarDType::Bf16, &[1, 1, 64, 64]),
+                    slot(ScalarDType::Bf16, &[1, 1, 40, 64]),
+                    slot(ScalarDType::Bf16, &[1, 1, 40, 64]),
+                    slot(ScalarDType::Bf16, &[64, 64]),
+                ],
+                vec![64, 64],
+                vec![
+                    FusedStage {
+                        kind: FusedStageKind::Attention {
+                            causal: false,
+                            softcap_bits: 0,
+                            window_left: None,
+                            window_right: None,
+                            has_bias: false,
+                            has_mask: false,
+                            has_sinks: false,
+                            has_seg_ids: false,
+                            bshd: false,
+                            heads_q: 1,
+                            heads_kv: 1,
+                            head_dim: 64,
+                            value_dim: 64,
+                            scale_bits: 0.125f32.to_bits(),
+                        },
+                        operands: vec![
+                            FusedValueRef::ExternalInput(0),
+                            FusedValueRef::ExternalInput(1),
+                            FusedValueRef::ExternalInput(2),
+                        ],
+                        result_dtypes: vec![ScalarDType::Bf16],
+                        result_shapes: vec![vec![1, 1, 64, 64]],
+                    },
+                    gemm_stage_2d(
+                        64,
+                        64,
+                        64,
+                        FusedValueRef::StageOutput { stage: 0, output: 0 },
+                        FusedValueRef::ExternalInput(3),
+                        ScalarDType::F32,
+                    ),
+                ],
+                BridgeSpace::Smem,
+            );
+            mix_dag.bridges[0].placement = BridgePlacement::OnChipOnly;
+            let built_mix = build_and_lower_tiled_fused(&mix_dag, b300_facts).unwrap();
+            let has_tc = built_mix
+                .1
+                .product_exec_kinds
+                .values()
+                .any(|&k| matches!(k, ProductExecKind::Tcgen05OrWgmma | ProductExecKind::MmaSync));
+            let has_scalar = built_mix
+                .1
+                .product_exec_kinds
+                .values()
+                .any(|&k| k == ProductExecKind::ScalarFma);
+            assert!(
+                has_tc && has_scalar,
+                "mixed Sq=64,Skv=40,D=64 BF16 attention+proj must record both tensor-core and scalar-FMA products: {:?}",
+                built_mix.1.product_exec_kinds
+            );
+            let sw_mix = scheduled_work(&mix_dag, &built_mix.0, &built_mix.1);
+            let want_pv_fmas = 64.0 * 64.0 * 40.0;
+            let want_tc_flops = 2.0 * (64.0 * 40.0 * 64.0 + 64.0 * 64.0 * 64.0);
+            assert!(
+                (sw_mix.fused_multiply_adds - want_pv_fmas).abs() < 1e-3,
+                "PV (K=40) must be priced strictly as scalar FMAs ({want_pv_fmas}), got {}",
+                sw_mix.fused_multiply_adds
+            );
+            assert!(
+                (sw_mix.std_flops - want_tc_flops).abs() < 1e-3,
+                "QK + projection must be priced as tensor FLOPs ({want_tc_flops}), got {}",
+                sw_mix.std_flops
+            );
         }
 
         // 3. Production multi-head GQA causal + sliding-window + softcap `Attention -> Gemm`

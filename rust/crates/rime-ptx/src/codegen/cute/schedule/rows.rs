@@ -1863,6 +1863,8 @@ pub(super) fn lower_tiled_row_program(
         smem_bytes: generated.smem_bytes,
         peak_tmem_columns: generated.tmem_columns,
         report,
+        product_exec_kinds: std::collections::BTreeMap::new(),
+        hw_async_copy_ops: std::collections::BTreeSet::new(),
     })
 }
 
