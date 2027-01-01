@@ -1660,6 +1660,7 @@ pub(super) fn emit_tmem_tma_store(
 pub(super) fn emit_wgmma_reg_tma_store(
     body: &mut Vec<String>,
     role_ctx: RoleCtx,
+    wg_bar_ids: (u32, u32),
     op_idx: usize,
     atom_n: u32,
     tma_reg: &str,
@@ -1736,10 +1737,10 @@ pub(super) fn emit_wgmma_reg_tma_store(
             let bd = format!("L_REG_TMA_BD_{op_idx}_{tag}");
             b.push(format!("setp.ge.u32 %p_done, %r_tid, {};", role_ctx.span.start + 128));
             b.push(format!("@%p_done bra {b1};"));
-            b.push("barrier.sync 13, 128;".into());
+            b.push(format!("barrier.sync {}, 128;", wg_bar_ids.0));
             b.push(format!("bra {bd};"));
             b.push(format!("{b1}:"));
-            b.push("barrier.sync 14, 128;".into());
+            b.push(format!("barrier.sync {}, 128;", wg_bar_ids.1));
             b.push(format!("{bd}:"));
             Ok(())
         } else {

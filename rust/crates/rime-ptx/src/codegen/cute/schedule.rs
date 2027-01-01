@@ -4970,9 +4970,15 @@ pub fn lower_tiled_schedule(
                                 "Reg -> GMEM TmaTransfer missing SMEM staging allocation".into(),
                             )
                         })?;
-                        if role_ctx.span.threads == 256 && schedule.roles.len() >= 12 {
+                        let wg_bar0 = u32::try_from(role_ctx.idx + 1).map_err(|_| {
+                            ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
+                        })?;
+                        let wg_bar1 = u32::try_from(schedule.roles.len() + 1).map_err(|_| {
+                            ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
+                        })?;
+                        if role_ctx.span.threads == 256 && wg_bar1 >= 15 {
                             return Err(ScheduleLowerError::UnsupportedFeature(
-                                "256t per-WG Reg -> GMEM TMA store requires named barriers 13..14 free".into(),
+                                "256t per-WG Reg -> GMEM TMA store requires a spare named barrier (< 15)".into(),
                             ));
                         }
                         let tma_reg = format!("%rd_buf{param_reg_idx}");
@@ -4980,6 +4986,7 @@ pub fn lower_tiled_schedule(
                         tma_ring::emit_wgmma_reg_tma_store(
                             &mut body,
                             role_ctx,
+                            (wg_bar0, wg_bar1),
                             op_idx,
                             prod.atom.n,
                             &tma_reg,

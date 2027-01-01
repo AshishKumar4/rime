@@ -8,7 +8,8 @@
 
 use rime_facts::TargetSm;
 use rime_schedule::gemm_programs::{
-    BlackwellWideGemmConfig, build_tiled_blackwell_dense_gemm_program,
+    BlackwellWideGemmConfig, HopperCoopGemmConfig, build_tiled_blackwell_dense_gemm_program,
+    build_tiled_hopper_coop_gemm_program,
 };
 use rime_schedule::ir::ScalarDType;
 use rime_schedule::tile_graph::{GridRemap, TiledScheduleLowerer};
@@ -4926,6 +4927,140 @@ fn lower_dense_tiled_blackwell(
     Ok(lowered)
 }
 
+/// Total ring steps executed per worker CTA on `build_tiled_hopper_coop_gemm_program`,
+/// matching its exact cluster-rounded grid and persistent wave count (`LiveBuffers`).
+fn tiled_hopper_coop_ring_steps(spec: Stage4GemmSpec, plan: GemmLaunchPlan) -> u64 {
+    let cl = u64::from(plan.cluster_ctas.max(1));
+    let tn64 = u64::from(plan.tile_n.max(1));
+    let tk64 = u64::from(plan.tile_k.max(1));
+    let gx_units = u64::from(spec.req.m).div_ceil(128).div_ceil(cl);
+    let gy = u64::from(spec.req.n).div_ceil(tn64);
+    let total_units = gx_units.saturating_mul(gy);
+    let workers = u64::from((plan.active_ctas / plan.cluster_ctas.max(1)).max(1));
+    let waves = if plan.persistent && workers < total_units {
+        total_units.div_ceil(workers)
+    } else {
+        1
+    };
+    let k_tiles = u64::from(spec.req.k).div_ceil(tk64);
+    waves.saturating_mul(k_tiles)
+}
+
+/// Whether a planned Stage 4 plain Hopper 2-WG Cooperative dense kernel (`128×{128,192,256}` `cl=1`
+/// or `256×{128,192,256}` `cl=2`) routes cleanly through [`build_tiled_hopper_coop_gemm_program`]
+/// (symmetric peer-sliced `B` multicast, branchless 2-WG WGMMA, lock-free per-WG relaxed empty
+/// barrier, and per-WG 64-row `stmatrix.x4` TMA store).
+fn dense_uses_tiled_hopper_coop(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    facts: NvidiaTargetFacts,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> bool {
+    if !matches!(launch, Launch::Whole)
+        || !matches!(plan.exec_family(), NvidiaIsaFamily::HopperWgmmaTma)
+        || !matches!(spec.req.kind, GemmKernelKind::Dense)
+        || !matches!(spec.req.scale_mode, GemmScaleMode::None)
+        || !matches!(spec.req.epilogue, GemmEpilogue::Plain)
+        || plan.pingpong
+        || plan.warpgroups != 2
+        || !plan.uses_tma
+        || !plan.b_uses_tma
+        || !matches!(plan.cluster_ctas, 1 | 2)
+        || plan.tile_m != 128 * plan.cluster_ctas
+        || !matches!(plan.tile_n, 128 | 192 | 256)
+        || plan.stages < 2
+        || spec.req.m < plan.tile_m
+        || !matches!(spec.req.dtype, MmaDType::Bf16 | MmaDType::F16)
+        || !matches!(
+            spec.req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+        || !hooks.is_empty()
+        || spec.b_parts != 1
+        || spec.req.accumulate
+        || spec.req.accurate
+        || spec.req.uses_pdl
+        || spec.req.uses_clc
+        || plan.splits != 1
+        || spec.epilogue_scales.any()
+    {
+        return false;
+    }
+    let ring_steps = tiled_hopper_coop_ring_steps(spec, plan);
+    if ring_steps < 2 {
+        return false;
+    }
+    let eff_stages = u64::from(plan.stages).min(ring_steps).max(2);
+    let stage_bytes = (128u64 + u64::from(plan.tile_n)) * u64::from(plan.tile_k) * 2;
+    let out_eb = super::epilogue::epilogue_side_elem_bytes(spec.req.output_dtype);
+    let out_row_bytes = u64::from(spec.req.n).saturating_mul(u64::from(out_eb));
+    let use_tma_store = out_row_bytes >= 128 && out_row_bytes.is_multiple_of(16);
+    if !use_tma_store {
+        return false;
+    }
+    let min_ep_smem = 16_384u64;
+    let total_need = eff_stages.saturating_mul(stage_bytes).next_multiple_of(1024) + min_ep_smem + 512;
+    total_need <= u64::from(facts.max_smem_bytes)
+}
+
+fn lower_dense_tiled_hopper_coop(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    kernel_name: String,
+) -> Result<LoweredSchedule, EmitError<GemmPlanError>> {
+    let dtype = match spec.req.dtype {
+        MmaDType::Bf16 => ScalarDType::Bf16,
+        MmaDType::F16 => ScalarDType::F16,
+        _ => return Err(GemmPlanError::TileUnsupportedOnFamily.into()),
+    };
+    let out_dtype = match spec.req.output_dtype {
+        GemmOutputDType::Bf16 => ScalarDType::Bf16,
+        GemmOutputDType::F16 => ScalarDType::F16,
+        GemmOutputDType::F32 => ScalarDType::F32,
+        _ => return Err(GemmPlanError::TileUnsupportedOnFamily.into()),
+    };
+    let ring_steps = tiled_hopper_coop_ring_steps(spec, plan)
+        .min(u64::from(u32::MAX)) as u32;
+    let eff_stages = plan.stages.min(ring_steps.max(2)).max(2);
+    let prog = build_tiled_hopper_coop_gemm_program(HopperCoopGemmConfig {
+        name: kernel_name,
+        m: u64::from(spec.req.m),
+        n: u64::from(spec.req.n),
+        k: u64::from(spec.req.k),
+        tile_n: plan.tile_n,
+        tile_k: plan.tile_k,
+        stages: eff_stages,
+        cluster_x: plan.cluster_ctas,
+        use_tma_store: true,
+        dtype,
+        out_dtype,
+        b_kn: spec.b_kn,
+        grid_remap: GridRemap::SwizzleGroup {
+            group_x: plan.grid_block_n.max(1),
+        },
+        persistent_workers: plan
+            .persistent
+            .then(|| (plan.active_ctas / plan.cluster_ctas.max(1)).max(1)),
+    })
+    .map_err(|e| EmitError::Internal(format!("build_tiled_hopper_coop_gemm_program: {e:?}")))?;
+    let mut lowered = NvidiaPtxLowerer
+        .lower_tiled(&prog, &spec.target_sm)
+        .map_err(|e| EmitError::Internal(format!("lower Hopper Coop TiledProgram: {e:?}")))?;
+    let b_n_dim = u8::from(spec.b_kn);
+    if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
+        ret0.dims = [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ];
+    }
+    lowered.abi.validate_self().map_err(EmitError::Internal)?;
+    Ok(lowered)
+}
+
 /// The whole product, or the sums feeding `finish`, of the admitted dense product `spec` (`admit_dense`) planned on a
 /// target of `facts`: the kernel its request costs least on (`cheapest_gemm_request_for_layout`).
 fn plan_dense(
@@ -5045,7 +5180,9 @@ fn plan_dense(
         ep_tag,
     );
     let narrow_ep = super::ring::blackwell_epilogue_narrow(spec.req, plan);
-    let tiled_wn_tag = if dense_uses_tiled_blackwell(spec, plan, hooks, launch) {
+    let use_tiled_bw = dense_uses_tiled_blackwell(spec, plan, hooks, launch);
+    let use_tiled_hc = !use_tiled_bw && dense_uses_tiled_hopper_coop(spec, plan, facts, hooks, launch);
+    let tiled_wn_tag = if use_tiled_bw || use_tiled_hc {
         format!("_twn_{}x{}x{}", spec.req.m, spec.req.n, spec.req.k)
     } else {
         String::new()
@@ -5089,8 +5226,12 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
-    if dense_uses_tiled_blackwell(spec, plan, hooks, launch) {
-        let lowered = lower_dense_tiled_blackwell(spec, plan, kernel_name)?;
+    if use_tiled_bw || use_tiled_hc {
+        let lowered = if use_tiled_bw {
+            lower_dense_tiled_blackwell(spec, plan, kernel_name)?
+        } else {
+            lower_dense_tiled_hopper_coop(spec, plan, kernel_name)?
+        };
         let mut plan_mut = plan;
         plan_mut.smem_bytes = lowered.smem_bytes;
         plan_mut.tmem_columns = lowered.peak_tmem_columns;
@@ -5173,16 +5314,24 @@ fn emit_dense(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
-    if !ordered_planes && dense_uses_tiled_blackwell(spec, plan, hooks, Launch::Whole) {
-        let lowered = lower_dense_tiled_blackwell(spec, plan, kernel_name)?;
-        return certify_kernel(
-            Emitter::PersistentGemm,
-            facts,
-            planned.isa_plan,
-            lowered.peak_tmem_columns,
-            lowered.kernel,
-            lowered.abi,
-        );
+    if !ordered_planes {
+        let lowered = if dense_uses_tiled_blackwell(spec, plan, hooks, Launch::Whole) {
+            Some(lower_dense_tiled_blackwell(spec, plan, kernel_name.clone())?)
+        } else if dense_uses_tiled_hopper_coop(spec, plan, facts, hooks, Launch::Whole) {
+            Some(lower_dense_tiled_hopper_coop(spec, plan, kernel_name.clone())?)
+        } else {
+            None
+        };
+        if let Some(lowered) = lowered {
+            return certify_kernel(
+                Emitter::PersistentGemm,
+                facts,
+                planned.isa_plan,
+                lowered.peak_tmem_columns,
+                lowered.kernel,
+                lowered.abi,
+            );
+        }
     }
     let mut kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {

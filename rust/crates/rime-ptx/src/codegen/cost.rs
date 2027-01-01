@@ -4041,14 +4041,59 @@ fn tma_ring_service_slices(
         },
         _ => 0,
     };
+    // Bytes issued via `gather4` (priced by `gather_latency` below rather than linear bulk TMA).
+    let g4_bytes = match req.kind {
+        GemmKernelKind::GroupedGmm if gather4_insts > 0 => {
+            u64::from(local_a_rows).saturating_mul(placed_row).saturating_mul(slice_ops_u64)
+        }
+        GemmKernelKind::GroupedTgmm if gather4_insts > 0 => match TgmmLoads::planned(*req, *plan, reads) {
+            TgmmLoads::MnMajor { a, b } => {
+                let a_b = if a.gather4 { u64::from(local_a_rows).saturating_mul(placed_row) } else { 0 };
+                let b_b = if b.gather4 { u64::from(local_b_rows).saturating_mul(placed_row) } else { 0 };
+                a_b.saturating_add(b_b).saturating_mul(slice_ops_u64)
+            }
+            _ => 0,
+        },
+        _ => 0,
+    };
+    let bulk_tma_bytes = tma_bytes.saturating_sub(g4_bytes);
+    let bulk_tma_busy_s = match tma_per_cta_kcycle {
+        Some(rate) if bulk_tma_bytes > 0 => {
+            (crate::codegen::legalize::div_ceil_u64(bulk_tma_bytes.saturating_mul(1000), rate) as f64)
+                / boost_clock_hz
+        }
+        _ => 0.0,
+    };
     if gather4_insts > 0
         && let Some((g4_fixed, g4_per_inst)) = target.spec().gather_latency()
     {
-        let g4_busy = (gather4_insts as f64) * g4_per_inst * (ctas_per_sm as f64);
-        if g4_busy > load_busy_s {
-            load_busy_s = g4_busy;
-        }
-        load_done_s = load_done_s.max(g4_fixed + g4_busy);
+        // Documented B200 gather4 HBM-vs-L2 scaling (`catalog.rs`: 7.21 ns HBM-resident vs 4.82 ns
+        // L2-resident): when streaming B + C or the whole operand footprint exceeds L2 capacity,
+        // the gathered table spills out of L2 into HBM. Serialize `gather4` with bulk TMA on the
+        // SM's single TMA engine (`bulk_tma_busy_s + g4_busy`) rather than assuming two TMA units.
+        let hbm_scale = if let Some(l2_cap) = target.spec().l2_bytes.filter(|&b| b > 0) {
+            let l2_f = l2_cap as f64;
+            let in_eb = f64::from(req.dtype.element_bits()) / 8.0;
+            let out_eb = f64::from(req.output_dtype.element_bytes());
+            let a_tot = f64::from(req.m) * f64::from(req.k) * in_eb;
+            let b_tot = f64::from(req.groups.max(1)) * f64::from(req.n) * f64::from(req.k) * in_eb;
+            let c_tot = f64::from(req.m) * f64::from(req.n) * out_eb;
+            let ratio = 7.21 / 4.82;
+            if b_tot + c_tot > l2_f {
+                ratio
+            } else if a_tot + b_tot + c_tot > l2_f {
+                1.0 + (ratio - 1.0) * (1.0 - l2_f / (a_tot + b_tot + c_tot))
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let g4_busy = (gather4_insts as f64) * (g4_per_inst * hbm_scale) * (ctas_per_sm as f64);
+        let tma_pipe_s = bulk_tma_busy_s + g4_busy;
+        let l2_busy_s = (l2_busy as f64) / boost_clock_hz;
+        load_busy_s = l2_busy_s.max(tma_pipe_s);
+        load_done_s = load_done_s.max(g4_fixed + tma_pipe_s);
     }
     if let Some(relay_cyc) = pinned.and_then(|p| p.sync_cluster_mbarrier_latency) {
         let relay_s = f64::from(relay_cyc) / boost_clock_hz;

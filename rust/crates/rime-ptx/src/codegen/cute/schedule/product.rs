@@ -2690,6 +2690,55 @@ impl Product {
                 emit_wgmma_lane_coords(body);
             }
             let groups = ctx.span.threads / self.atom.threads();
+            let a_row_stride = if groups == 2 && self.m == 2 * self.atom.m {
+                a_mat
+                    .offset(am, self.atom.m, 0)
+                    .checked_sub(a_mat.offset(am, 0, 0))
+            } else {
+                None
+            };
+            let uniform_wg_stride = a_row_stride.filter(|&stride| {
+                skip_wg_drain
+                    && (0..self.k)
+                        .step_by(self.atom.k as usize)
+                        .all(|k| a_mat.offset(am, self.atom.m, k) == a_mat.offset(am, 0, k) + stride)
+            });
+            if let Some(stride) = uniform_wg_stride {
+                // Branchless 2-WG cooperative WGMMA: fold `%r_wg * stride` into A's SMEM base so
+                // both warpgroups execute ONE compact WGMMA body without duplicating instructions.
+                let offs: Vec<(u32, u32)> = (0..self.k)
+                    .step_by(self.atom.k as usize)
+                    .map(|k| (a_base + a_mat.offset(am, 0, k), b_base + self.b.offset(bm, b_col, k)))
+                    .collect();
+                if let Some(ex) = a_extra_reg {
+                    body.push(format!("mad.lo.u32 %r_row, %r_wg, {stride}, {ex};"));
+                } else {
+                    body.push(format!("mul.lo.u32 %r_row, %r_wg, {stride};"));
+                }
+                emit_wgmma_fence(body);
+                emit_smem_desc_u32_step(body, smem_base_reg, Some("%r_row"), (a_desc, b_desc), &offs, |body, i, a, b| {
+                    let scale_d = i != 0 || self.wgmma_in_place_accum;
+                    emit_wgmma_atom(
+                        body,
+                        self.atom,
+                        self.dtype,
+                        WgmmaA::SmemDesc(a),
+                        b,
+                        &bank,
+                        0,
+                        scale_d,
+                        am,
+                        bm,
+                    );
+                });
+                emit_wgmma_commit(body);
+                if !self.defer_wait {
+                    emit_wgmma_wait(body, 0);
+                    emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                        .map_err(ScheduleLowerError::Emit)?;
+                }
+                continue;
+            }
             for tile in 0..self.m / self.atom.m {
                 let row = tile * self.atom.m;
                 let offs: Vec<(u32, u32)> = (0..self.k)
