@@ -161,14 +161,9 @@ impl Stream {
         self.submit_given(graph, executable, ws_lease, arguments, host)
     }
 
-    /// Replays a shape-polymorphic `graph` after patching its fixed-address 4 KiB mapped/pinned
-    /// [`DynamicWorkHeader`](crate::DynamicWorkHeader) in place with zero
-    /// `cuGraphExecKernelNodeSetParams` calls when argument addresses do not change.
-    ///
-    /// When no GPU stream holds an active lease on the header, writes directly to host-mapped
-    /// pinned memory (`<1 us`, zero CUDA driver upload calls); when a prior replay is still
-    /// in-flight on this stream, enqueues a stream-ordered bump-slab upload before the launch so
-    /// back-to-back replays never race.
+    /// Replays `graph` after `patch` changes its [`DynamicWorkHeader`](crate::DynamicWorkHeader): no node is set
+    /// again. Where no replay still reads the header, the host writes its mapped memory directly; otherwise the new
+    /// header is uploaded on the stream, after the replays before it.
     pub fn replay_with_dynamic_work(
         &mut self,
         graph: &mut Graph,

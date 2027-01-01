@@ -1557,10 +1557,9 @@ impl Step {
         self.add_loop(condition, Until::Turns(count), start, body, advance)
     }
 
-    /// Runs `body` dynamically on device up to `*limit` (`U32[1]`, e.g. a [`Self::dynamic_work_field`]
-    /// view into `OFF_DECODE_STEPS` or `OFF_LOOP_PASSES`), halting early whenever optional
-    /// `*early_exit` (`U32[1]`) becomes non-zero — inside a single `CU_GRAPH_COND_TYPE_WHILE` node
-    /// with zero host syncs and zero `cuGraphExecNodeSetParams` on replay.
+    /// Runs `body` on device while fewer turns than `*limit` (a `U32[1]`, such as a [`Self::dynamic_work_field`])
+    /// have run and `*early_exit`, where given, is zero: one `CU_GRAPH_COND_TYPE_WHILE` node, which reads both again
+    /// before every turn.
     pub fn repeat_dynamic_count(
         &mut self,
         limit: Value,

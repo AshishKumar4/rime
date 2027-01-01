@@ -1,4 +1,8 @@
-//! Shape-polymorphic monolithic CUDA graph dynamic state header (`#![forbid(unsafe_code)]`).
+//! The 4 KiB (`#[repr(C, align(64))]`) header a step's graph reads its shape from: trip counts, early exit, branch and
+//! active tiles, which the host patches before a replay instead of setting nodes or building a graph per shape. Its
+//! layout is an ABI shared by `rime-ptx` kernels and `rime-runtime`.
+
+#![forbid(unsafe_code)]`).
 //!
 //! Single source of truth for the fixed-address 4 KiB (`#[repr(C, align(64))]`) mapped/pinned
 //! device state header shared by `rime-schedule`, `rime-ptx` (`TiledProgram` persistent kernels),
@@ -198,9 +202,8 @@ impl DynamicWorkHeader {
     }
 }
 
-/// Optional binding attached to a [`crate::tile_graph::TiledProgram`] instructing `cute/schedule`
-/// to append a read-only `*const DynamicWorkHeader` kernel parameter and gate idle CTAs at entry
-/// (`ctaid.x >= hdr[tile_limit_offset] => exit in ~20 ns`).
+/// The header word a tiled kernel's CTAs are gated against: `cute/schedule` appends the header as a trailing
+/// argument, and CTAs (whole clusters) at or past the word's count return at entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DynamicWorkBinding {
     /// Byte offset of the `u32` active-CTA limit inside [`DynamicWorkHeader`]

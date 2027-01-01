@@ -3488,13 +3488,10 @@ impl Touched {
     }
 }
 
-/// The dependencies among `frame.nodes[range]` that the bytes each touches where the plan placed them need, in place
-/// of the placement token of [`Step::serial_placement`], which orders every launch after the last: launches that
-/// touch none of each other's bytes run at once, while every RAW/WAR/WAW hazard stays an edge. Each operation touches
-/// what it names itself, a view's bytes, a partial fill's and each scratch view's rather than their tensor's whole,
-/// and a loop or conditional its child frame's envelope; real tokens (network, conditions, barriers, assembly) order
-/// as the plan does. Host transfers and external calls keep the plan's waits and their own order. Each access costs
-/// the spans it touches (`Hazards`), so a step written out turn by turn builds in `O(n log n)`.
+/// The waits of `frame.nodes[range]` under [`Step::serial_placement`]: each RAW/WAR/WAW hazard on the bytes an
+/// operation names (a view's, a partial fill's, each scratch view's, a loop's or conditional's child envelope) where
+/// the plan placed them, in place of the placement token's total order; real tokens order as the plan does, and host
+/// transfers and external calls keep the plan's waits and their own order.
 fn compute_physical_waits(
     frame: &Frame,
     plan: &StepPlan,
