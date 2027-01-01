@@ -5114,29 +5114,17 @@ pub fn build_tiled_block_quant_2d_128(
             outputs,
         },
     );
-    let schedule = KernelSchedule {
-        name: cfg.name,
-        family: KernelFamily::Rows,
-        variant: LaunchVariant::Main,
-        grid: [1, 1, 1],
-        block: [256, 1, 1],
-        cluster: [1, 1, 1],
-        roles: vec![crate::ir::RoleSpec { id: 0, kind: crate::ir::RoleKind::General, threads: 256 }],
-        views: views.views,
-        rings: Vec::new(),
-        tmem_allocs: Vec::new(),
+    tiled_program(
+        cfg.name,
+        (KernelFamily::Reduction, LaunchVariant::Main),
+        [1, 1, 1],
+        256,
+        views.0,
         ops,
-        precision: crate::ir::PrecisionMode::Default,
-        requires_warp_specialization: false,
-        requires_persistent: false,
-        requires_pdl: cfg.uses_pdl,
-    };
-    Ok(TiledProgram {
-        schedule,
-        grid_remap: GridRemap::Identity,
-        tile_maps: Vec::new(),
+        GridRemap::Identity,
+        Vec::new(),
         op_attachments,
-    })
+    )
 }
 
 /// Configuration for [`build_tiled_row_reduce_program`].
