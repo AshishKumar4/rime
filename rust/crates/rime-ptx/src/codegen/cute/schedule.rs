@@ -4569,7 +4569,7 @@ fn lower_tiled_schedule_impl(
                     if tmem.columns != 0 && supports_tmem_ops(target) {
                         body.push("tcgen05.fence::after_thread_sync;".into());
                     }
-                    if tma_plan.uses_tma {
+                    if tma_plan.uses_tma || products.uses_tcgen || products.uses_wgmma {
                         emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                             .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     }
@@ -4794,6 +4794,7 @@ fn lower_tiled_schedule_impl(
                     ScheduleOp::BarrierInit { .. }
                         | ScheduleOp::BarrierArrive { .. }
                         | ScheduleOp::BarrierWait { .. }
+                        | ScheduleOp::ProxyFence { .. }
                         | ScheduleOp::RematBarrier { .. }
                         | ScheduleOp::TmemAlloc { .. }
                         | ScheduleOp::TmemDealloc { .. }
