@@ -4113,9 +4113,9 @@ mod tests {
 
         // 3. Dynamic ragged MoE GMM (with fused SiLU Hook + transpose_b) & TGMM across v5e/v6e/tpu7x.
         let mut hb = rime_schedule::hook_ir::Builder::new(1);
-        let l0 = hb.lane(0);
-        let silu = hb.unary(rime_schedule::hook_ir::Unary::Silu, l0);
-        hb.output(silu, rime_schedule::hook_ir::Dtype::Bf16);
+        let l0 = hb.lane(0).unwrap();
+        let silu = hb.unary(rime_schedule::hook_ir::Unary::Silu, l0).unwrap();
+        hb.output(silu, rime_schedule::hook_ir::Dtype::Bf16).unwrap();
         let silu_canon = hb.finish().unwrap().canonical();
 
         for target in [TargetSm::TpuV5e, TargetSm::TpuV6e, TargetSm::Tpu7x] {
