@@ -18,20 +18,21 @@ export BINDGEN_EXTRA_CLANG_ARGS="-isystem $GCC_INC"
 export DEW_RUST_HOME="$RUNNER_TEMP/highs_home"
 mkdir -p "$DEW_RUST_HOME"
 
-run_case() {
-  local name="$1"; shift
-  echo "=== $name ==="
-  if "$@" > ".scratch/out/${name}.log" 2>&1; then
-    echo "PASS $name"
-  else
-    tail -n 45 ".scratch/out/${name}.log"
-    echo "FAIL $name"
-  fi
-}
+echo "=== duplicates ==="
+if python3 tools/duplicates.py --base 2c430a6f8 > .scratch/out/duplicates.log 2>&1; then
+  echo "PASS duplicates"
+else
+  tail -n 20 .scratch/out/duplicates.log
+  echo "FAIL duplicates"
+fi
 
-run_case runtime_sh sh rust/crates/rime-runtime/test.sh
-run_case clippy_all cargo clippy --manifest-path rust/Cargo.toml \
-  -p rime-ptx -p rime-fusion -p rime-xla -p rime-pjrt -p rime-runtime -p rime-pjrt-cuda --lib -- -D warnings
+echo "=== runtime_sh ==="
+if sh rust/crates/rime-runtime/test.sh > .scratch/out/runtime_sh.log 2>&1; then
+  echo "PASS runtime_sh"
+else
+  tail -n 45 .scratch/out/runtime_sh.log
+  echo "FAIL runtime_sh"
+fi
 
 echo "=== setup nvgpu-lean bundle ==="
 (
@@ -41,42 +42,61 @@ echo "=== setup nvgpu-lean bundle ==="
   tar xzf bundle.tar.gz
 ) > .scratch/out/nvgpu_setup.log 2>&1
 
-echo "=== build head + parent ab_half_scatter ==="
-mkdir -p rust/crates/rime-pjrt-cuda/examples
-cp .scratch/ab_half_scatter.rs rust/crates/rime-pjrt-cuda/examples/ab_half_scatter.rs
-cargo build --manifest-path rust/Cargo.toml -p rime-pjrt-cuda --example ab_half_scatter --release > .scratch/out/build_head_ab.log 2>&1
-cp "$CARGO_TARGET_DIR/release/examples/ab_half_scatter" "$RUNNER_TEMP/ab_head"
+inject_probe() {
+  python3 - "$1" .scratch/ab_half_scatter_snippet.rs << 'PY'
+import pathlib, sys
+dev = pathlib.Path(sys.argv[1])
+snip = pathlib.Path(sys.argv[2]).read_text()
+txt = dev.read_text()
+idx = txt.rfind("}")
+assert idx != -1
+dev.write_text(txt[:idx] + "\n" + snip)
+PY
+}
+
+echo "=== build head + parent probe test binaries ==="
+HEAD_WT="$RUNNER_TEMP/head_wt"
+git worktree add --detach "$HEAD_WT" HEAD > .scratch/out/wt.log 2>&1
+inject_probe "$HEAD_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
+HEAD_BIN=$(cargo test --manifest-path "$HEAD_WT/rust/Cargo.toml" -p rime-pjrt-cuda --lib --release --no-run --message-format=json 2> .scratch/out/build_head_ab.log | python3 -c 'import json,sys
+for l in sys.stdin:
+    d=json.loads(l)
+    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rime-pjrt-cuda" and d.get("executable"):
+        print(d["executable"])
+' | tail -n 1)
+cp "$HEAD_BIN" "$RUNNER_TEMP/ab_head"
+git worktree remove --force "$HEAD_WT" || true
 
 PARENT_WT="$RUNNER_TEMP/parent_wt"
-git worktree add --detach "$PARENT_WT" 2c430a6f8 > .scratch/out/wt.log 2>&1
-mkdir -p "$PARENT_WT/rust/crates/rime-pjrt-cuda/examples"
-cp .scratch/ab_half_scatter.rs "$PARENT_WT/rust/crates/rime-pjrt-cuda/examples/ab_half_scatter.rs"
-cargo build --manifest-path "$PARENT_WT/rust/Cargo.toml" -p rime-pjrt-cuda --example ab_half_scatter --release > .scratch/out/build_parent_ab.log 2>&1
-cp "$CARGO_TARGET_DIR/release/examples/ab_half_scatter" "$RUNNER_TEMP/ab_parent"
+git worktree add --detach "$PARENT_WT" 2c430a6f8 >> .scratch/out/wt.log 2>&1
+inject_probe "$PARENT_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
+PARENT_BIN=$(cargo test --manifest-path "$PARENT_WT/rust/Cargo.toml" -p rime-pjrt-cuda --lib --release --no-run --message-format=json 2> .scratch/out/build_parent_ab.log | python3 -c 'import json,sys
+for l in sys.stdin:
+    d=json.loads(l)
+    if d.get("reason")=="compiler-artifact" and d.get("target",{}).get("name")=="rime-pjrt-cuda" and d.get("executable"):
+        print(d["executable"])
+' | tail -n 1)
+cp "$PARENT_BIN" "$RUNNER_TEMP/ab_parent"
 git worktree remove --force "$PARENT_WT" || true
 
 echo "=== run parent & head B200 emulated A/B in parallel ==="
 OUT_ABS=$(cd .scratch/out/ab_ptx && pwd)
 (
-  export NVGPU_LEAN_GPU=b200
-  export NVGPU_LEAN_TIMED=rime_loops
-  export NVGPU_LEAN_VERBOSE=1
-  export NVGPU_LEAN_WORKERS=6
+  export NVGPU_LEAN_GPU=b200 NVGPU_LEAN_TIMED=rime_loops NVGPU_LEAN_VERBOSE=1 NVGPU_LEAN_WORKERS=6
+  export AB_TAG=parent AB_OUT_DIR="$OUT_ABS" AB_RUN_GPU=1
   . "$RUNNER_TEMP/nvgpu-lean/env.sh"
-  "$RUNNER_TEMP/ab_parent" parent "$OUT_ABS" gpu > .scratch/out/ab_parent_run.log 2>&1
+  "$RUNNER_TEMP/ab_parent" --ignored --nocapture ab_half_scatter_probe > .scratch/out/ab_parent_run.log 2>&1
 ) &
 PID_P=$!
 (
-  export NVGPU_LEAN_GPU=b200
-  export NVGPU_LEAN_TIMED=rime_loops
-  export NVGPU_LEAN_VERBOSE=1
-  export NVGPU_LEAN_WORKERS=6
+  export NVGPU_LEAN_GPU=b200 NVGPU_LEAN_TIMED=rime_loops NVGPU_LEAN_VERBOSE=1 NVGPU_LEAN_WORKERS=6
+  export AB_TAG=head AB_OUT_DIR="$OUT_ABS" AB_RUN_GPU=1
   . "$RUNNER_TEMP/nvgpu-lean/env.sh"
-  "$RUNNER_TEMP/ab_head" head "$OUT_ABS" gpu > .scratch/out/ab_head_run.log 2>&1
+  "$RUNNER_TEMP/ab_head" --ignored --nocapture ab_half_scatter_probe > .scratch/out/ab_head_run.log 2>&1
 ) &
 PID_H=$!
-wait "$PID_P" && echo "PASS ab_parent" || echo "FAIL ab_parent"
-wait "$PID_H" && echo "PASS ab_head" || echo "FAIL ab_head"
+wait "$PID_P" && echo "PASS ab_parent" || { tail -n 30 .scratch/out/ab_parent_run.log; echo "FAIL ab_parent"; }
+wait "$PID_H" && echo "PASS ab_head" || { tail -n 30 .scratch/out/ab_head_run.log; echo "FAIL ab_head"; }
 
 echo "=== ptxas 13.4 + sibling hash A/B ==="
 {

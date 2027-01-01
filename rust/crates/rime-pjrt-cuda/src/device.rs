@@ -3456,26 +3456,30 @@ mod tests {
             "func.return"(%r) : (tensor<1xui32>) -> ()
           }) : () -> ()
         }) : () -> ()"#;
+        let copy_select_steps = |comp: &Compiled| -> Vec<Operation> {
+            let mut steps = comp.steps.clone();
+            let sel = steps
+                .iter()
+                .find_map(|s| match s.action {
+                    Action::Loop { until: Until::Select(sel), .. } => Some(sel),
+                    _ => None,
+                })
+                .expect("2-arm case must emit Until::Select");
+            let writer = steps
+                .iter_mut()
+                .find(|s| s.writes.contains(&sel))
+                .expect("selector writer step");
+            writer.action = Action::Copy;
+            writer.reads = vec![comp.inputs[0]];
+            writer.writes = vec![sel];
+            steps
+        };
         let compiled_case = client.compile(cond_mlir, &[]).unwrap();
         let compiled = compiled_case.compiled();
-        let mut steps = compiled.steps.clone();
-        let sel_tensor = steps
-            .iter()
-            .find_map(|s| match s.action {
-                Action::Loop { until: Until::Select(sel), .. } => Some(sel),
-                _ => None,
-            })
-            .expect("2-arm case must emit Until::Select");
-        let sel_writer = steps
-            .iter_mut()
-            .find(|s| s.writes.contains(&sel_tensor))
-            .expect("selector writer step");
         // Stand-in driver does not execute PTX loops; lower the real `compiled.steps` through
         // `Writer` + `Step` with the selector copied directly from input 0 so `1u32` selects
         // `arm0` (`when_nonzero`) and `0u32` selects `arm1` (`when_zero`).
-        sel_writer.action = Action::Copy;
-        sel_writer.reads = vec![compiled.inputs[0]];
-        sel_writer.writes = vec![sel_tensor];
+        let steps = copy_select_steps(compiled);
 
         let cuda = Cuda::open().expect("open cuda");
         let dev = cuda.device(0).expect("device 0");
@@ -3672,40 +3676,43 @@ mod tests {
         assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg + 2, "moved argument re-captures child graph once");
 
         // Argument-bound `COMMAND_BUFFER_COMPATIBLE` GPU FFI custom calls inside dynamic control
-        // (`stablehlo.if`) also defer capture until first argument binding, resolve the enclosing
-        // conditional to `Control::Device` (`!waits_for_host()`), skip re-capture on unchanged
-        // pointers, and update the nested child graph in place on pointer relocation.
+        // (`stablehlo.case` -> `Until::Select`) also defer capture until first argument binding,
+        // resolve the enclosing conditional to `Control::Device` (`!waits_for_host()`), skip
+        // re-capture on unchanged pointers, and update the nested child graph in place on pointer
+        // relocation.
         {
             let arg_if_mlir = br#""builtin.module"() ({
-              "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
-              ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
-                %out = "stablehlo.if"(%p) ({
+              "func.func"() <{sym_name = "main", function_type = (tensor<i32>, tensor<4xf32>) -> tensor<4xf32>}> ({
+              ^bb0(%k: tensor<i32>, %x: tensor<4xf32>):
+                %out = "stablehlo.case"(%k) ({
                   "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
                 }, {
                   %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
                   "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
-                }) : (tensor<i1>) -> tensor<4xf32>
+                }) : (tensor<i32>) -> tensor<4xf32>
                 "func.return"(%out) : (tensor<4xf32>) -> ()
               }) : () -> ()
             }) : () -> ()"#;
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let prog_arg_if = client.compile(arg_if_mlir, &[]).expect("compile argument-bound captured FFI in if");
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "deferred capture must not fire at compile");
-            let arg_if_step = build_test_step(prog_arg_if.compiled(), &prog_arg_if.compiled().steps);
+            let comp_if = prog_arg_if.compiled();
+            let if_steps = copy_select_steps(comp_if);
+            let arg_if_step = build_test_step(comp_if, &if_steps);
             assert!(!arg_if_step.has_host_work(), "argument-bound FFI in if must have zero host splits");
             assert!(arg_if_step.has_captured_externals(), "argument-bound FFI in if must capture");
             let mut arg_if_graph = dev.gpu.compile(&mut stream, arg_if_step).unwrap();
-            let pred_false_t = dev.gpu.from_host(&mut stream, BufferDType::U8, &[1], &[0u8]).unwrap();
+            let sel_arm1 = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &0u32.to_le_bytes()).unwrap();
             let if_out = dev.gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
-            stream.replay_with(&mut arg_if_graph, &[&pred_false_t, &arg_in1, &if_out], None).unwrap();
+            stream.replay_with(&mut arg_if_graph, &[&sel_arm1, &arg_in1, &if_out], None).unwrap();
             stream.synchronize().unwrap();
             assert!(!arg_if_graph.waits_for_host(), "pure-GPU argument-bound FFI inside if must resolve to Control::Device");
             assert_eq!(if_out.to_host::<u8>(&mut stream).unwrap(), bytes1);
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "first bind inside if captures once");
-            stream.replay_with(&mut arg_if_graph, &[&pred_false_t, &arg_in1, &if_out], None).unwrap();
+            stream.replay_with(&mut arg_if_graph, &[&sel_arm1, &arg_in1, &if_out], None).unwrap();
             stream.synchronize().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "unchanged args inside if must not re-capture");
-            stream.replay_with(&mut arg_if_graph, &[&pred_false_t, &arg_in2, &if_out], None).unwrap();
+            stream.replay_with(&mut arg_if_graph, &[&sel_arm1, &arg_in2, &if_out], None).unwrap();
             stream.synchronize().unwrap();
             assert_eq!(if_out.to_host::<u8>(&mut stream).unwrap(), bytes2, "relocated args inside if must update child graph");
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "relocated args inside if re-capture once");
