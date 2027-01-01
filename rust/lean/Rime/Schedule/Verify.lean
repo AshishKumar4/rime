@@ -660,21 +660,21 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
           | none => simp [core.option.Option.is_some, Option.isSome_none, WP.spec_ok]
           | some _ =>
             simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩
+            step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
         · simp only [hd, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩
+          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
       | ScanStep state _ output _ =>
         by_cases h1 : state = view_id
         · simp only [h1, ↓reduceIte, WP.spec_ok]
-        · simp only [h1, ↓reduceIte]
+        · simp only [h1]
           by_cases h2 : output = view_id
-          · simp only [h2, ↓reduceIte, WP.spec_ok]
+          · simp only [h2, WP.spec_ok]
           · simp only [h2, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩
+            step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
       | _ =>
         first
-        | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩)
-        | (split <;> first | simp only [WP.spec_ok] | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩))
+        | (step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩)
+        | (split <;> first | simp only [WP.spec_ok] | (step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩))
     · simp [WP.spec_ok]
   · exact Nat.zero_le _
 
