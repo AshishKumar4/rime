@@ -1493,7 +1493,7 @@ mod tests {
             b200_facts,
             &opt_in,
             &|_| true,
-            &mut std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
         );
         assert_eq!(round_reps.len(), 1, "tiled_fused must recognize F16->BF16->F16 chain: {round_reps:?}");
         let splice = round_read.splice(&mut round_opt, &round_reps[0]).expect("splice tiled_fused round");
