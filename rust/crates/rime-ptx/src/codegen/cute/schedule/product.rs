@@ -2013,7 +2013,7 @@ impl Product {
                     }
                 }
             }
-            if !in_fused_loop && !self.wgmma_in_place_accum {
+            if !in_fused_loop {
                 self.emit_mma_sync_drain(body, ctx, store)?;
             }
             return Ok(());
