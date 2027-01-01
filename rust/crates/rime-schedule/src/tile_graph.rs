@@ -2647,7 +2647,11 @@ pub fn validate_tiled_program_with_access_plan(
         let is_pred = mask_depth > 0
             || matches!(
                 prog.op_attachments.get(&op_idx),
-                Some(TileOpAttachment::PredicatedOob | TileOpAttachment::TmaTransfer { .. })
+                Some(
+                    TileOpAttachment::PredicatedOob
+                        | TileOpAttachment::TmaTransfer { .. }
+                        | TileOpAttachment::Hook { .. }
+                )
             );
         let mut mark = |vid: BufferId, is_write: bool| {
             let allow_pred = is_pred

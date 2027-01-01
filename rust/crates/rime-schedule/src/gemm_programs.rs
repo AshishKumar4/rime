@@ -578,16 +578,7 @@ pub fn build_tiled_chained_gemm_program(
     }
     if cfg.has_bias {
         for &np in &cfg.n_dims {
-            let b = add_view(ScalarDType::F32, vec![tn64], &["n"], MemorySpace::Gmem, false);
-            tile_maps.push(ViewTileMap {
-                view_id: b,
-                global_shape: vec![np],
-                mappings: vec![TileDimMap {
-                    axis: 0,
-                    source: TileIndexSource::Grid(GridAxis::Y),
-                    step: tn64,
-                }],
-            });
+            let b = add_view(ScalarDType::F32, vec![np], &["n"], MemorySpace::Gmem, false);
             b_gmems.push(b);
         }
     }
