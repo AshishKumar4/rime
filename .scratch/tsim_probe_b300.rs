@@ -142,12 +142,12 @@ fn b300_waterfall_tsim_probe() {
                 continue;
             }
             let kern = match code {
-                0 => emit_recurrence_chunk_fwd_wu_ptx(mk_spec(RecurrenceKernelKind::ChunkFwdWu)).unwrap(),
-                1 => emit_recurrence_chunk_fwd_h_ptx(mk_spec(RecurrenceKernelKind::ChunkFwdH)).unwrap(),
-                2 => emit_recurrence_chunk_fwd_o_ptx(mk_spec(RecurrenceKernelKind::ChunkFwdO)).unwrap(),
+                0 => emit_recurrence_chunk_fwd_wu_ptx(mk_spec(RecurrenceKernelKind::ChunkIntra)).unwrap(),
+                1 => emit_recurrence_chunk_fwd_h_ptx(mk_spec(RecurrenceKernelKind::ChunkState)).unwrap(),
+                2 => emit_recurrence_chunk_fwd_o_ptx(mk_spec(RecurrenceKernelKind::ChunkOutput)).unwrap(),
                 3 => emit_recurrence_chunk_bwd_dq_dh_ptx(mk_spec(RecurrenceKernelKind::ChunkBwdDqDh)).unwrap(),
                 4 => emit_recurrence_chunk_bwd_wy_key_ptx(mk_spec(RecurrenceKernelKind::ChunkBwdWyKey)).unwrap(),
-                _ => emit_recurrence_chunk_wu_bwd_ptx(mk_spec(RecurrenceKernelKind::ChunkWuBwd)).unwrap(),
+                _ => emit_recurrence_chunk_wu_bwd_ptx(mk_spec(RecurrenceKernelKind::ChunkIntra)).unwrap(),
             };
             let h = ptx_hex16(&kern);
             maybe_dump_ptx(&name, &kern.ptx_text);
