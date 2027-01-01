@@ -5451,7 +5451,15 @@ fn lower_tiled_schedule_impl(
                 if restricted_cluster_bars.contains(barrier) && supports_tmem_ops(target) {
                     body.push("fence.proxy.async::generic.acquire.sync_restrict::shared::cluster.cluster;".into());
                 }
-                if access_plan.tcgen_commit_barriers.contains(barrier) && supports_tmem_ops(target) {
+                if supports_tmem_ops(target)
+                    && (access_plan.tcgen_commit_barriers.contains(barrier)
+                        || (tmem.columns != 0
+                            && !is_tma_bar
+                            && !is_tmem_ring_empty
+                            && tmem_full_l0_skip.is_none()
+                            && !tma_ring::ring_for_barrier(schedule, *barrier)
+                                .is_some_and(|(rid, _, _)| tma_ring::ring_is_tma(&tma_plan, rid))))
+                {
                     body.push("tcgen05.fence::after_thread_sync;".into());
                 }
                 if let Some(l) = sub_wg_wait_skip {
