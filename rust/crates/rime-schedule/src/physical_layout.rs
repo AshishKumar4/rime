@@ -174,7 +174,7 @@ fn op_smem_regions(
 ) -> (Vec<SmemRegion>, Vec<SmemRegion>) {
     let mut reads = Vec::new();
     let mut writes = Vec::new();
-    let mut push_unique = |list: &mut Vec<SmemRegion>, reg: SmemRegion| {
+    let push_unique = |list: &mut Vec<SmemRegion>, reg: SmemRegion| {
         if !list.contains(&reg) {
             list.push(reg);
         }
