@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -116,6 +117,28 @@ def test_highs_archive_stage_mirror_repair_and_stage_to(tmp_path: Path) -> None:
     assert stage_copy.read_bytes() == good_bytes
     dup_stage = _run_resolver("stage", str(pin), str(home), str(kept), "--stage-to", str(stage_copy))
     assert dup_stage.returncode != 0 and str(stage_copy) in dup_stage.stderr
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX permission bits")
+def test_highs_archive_publishes_into_a_shared_mirror_what_its_group_can_evict(tmp_path: Path) -> None:
+    """A publish into a cold mirror under a group's umask (0002, a node's tasks') makes its directories the
+    group's to write, so the mirror's evictor, another user of the group, can unlink the archive."""
+    good_bytes, good_sha = _make_sample_tar_gz(tmp_path / "good.tar.gz", b"MIT License\n")
+    pin = _write_pin(tmp_path / "highs_pin.txt", good_sha)
+    home, source, mirror = tmp_path / "home", tmp_path / "source", tmp_path / "mirror"
+    (source / "highs").mkdir(parents=True)
+    (source / "highs" / f"highs-{COMMIT}.tar.gz").write_bytes(good_bytes)
+    mirror.mkdir()
+    assert _run_resolver("stage", str(pin), str(home), str(source)).returncode == 0
+    umask = os.umask(0o002)
+    try:
+        published = _run_resolver("stage", str(pin), str(home), str(mirror), "--publish-mirror")
+    finally:
+        os.umask(umask)
+    assert published.returncode == 0, published.stderr
+    assert (mirror / "highs" / f"highs-{COMMIT}.tar.gz").read_bytes() == good_bytes
+    made = [path for path in mirror.rglob("*") if path.is_dir()]
+    assert made and all(path.stat().st_mode & stat.S_IWGRP for path in made), made
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX signal and /dev/fd curl-shim semantics")
