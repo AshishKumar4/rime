@@ -4,8 +4,8 @@ REPO_PWD="$(pwd)"
 OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
-PARENT_SHA="d5ca11ede"
-HEAD_SHA="22b6197d6"
+PARENT_SHA="a30d57c0d"
+HEAD_SHA="61f12b4bc"
 BOOKED="${NVGPU_LEAN_WORKERS:-16}"
 if [ "$BOOKED" -ge 28 ]; then
   WORKERS_PER_JOB=4
@@ -65,8 +65,25 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# --- Step 1: Fast Rust unit tests + clippy on HEAD ---
+echo "=== [1/2] Rust unit tests + clippy on HEAD ($HEAD_SHA) ==="
+(cd "$REPO_PWD" && CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo clippy \
+  --manifest-path rust/Cargo.toml -p rime-schedule -p rime-ptx -p rime-xla -p rime-mosaic-tpu \
+  --all-targets -- -D warnings) > "$OUT_DIR/clippy_head.txt" 2>&1
+(cd "$REPO_PWD" && CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
+  --manifest-path rust/Cargo.toml -p rime-schedule --locked) > "$OUT_DIR/test_schedule.txt" 2>&1
+(cd "$REPO_PWD" && CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
+  --manifest-path rust/Cargo.toml -p rime-ptx --lib --locked -- \
+  codegen::cute::schedule:: codegen::rows:: codegen::recurrence::) > "$OUT_DIR/test_ptx.txt" 2>&1
+(cd "$REPO_PWD" && CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
+  --manifest-path rust/Cargo.toml -p rime-xla --lib --locked -- \
+  fusion_wire:: stage4_rows:: stage4_recurrence:: schema::) > "$OUT_DIR/test_xla.txt" 2>&1
+(cd "$REPO_PWD" && CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
+  --manifest-path rust/Cargo.toml -p rime-mosaic-tpu --locked) > "$OUT_DIR/test_tpu.txt" 2>&1
+echo "=== [1/2] ALL RUST TESTS + CLIPPY GREEN ==="
+
 # --- Step 2: Isolated PARENT vs HEAD #8 nvgpu-lean B300/B200/H100 cycle + ptxas receipt ---
-echo "=== [4/4] #8 nvgpu-lean B300/B200/H100 parent-vs-head cycle & ptxas matrix ==="
+echo "=== [2/2] #8 nvgpu-lean B300/B200/H100 parent-vs-head cycle & ptxas matrix ==="
 build_runtime_test_bin() {
   local workdir="$1"
   local test_name="$2"
@@ -209,11 +226,13 @@ if [ "$pool_fail" -ne 0 ]; then
   exit 1
 fi
 
-python3 - "$OUT_DIR" <<'PY'
+python3 - "$OUT_DIR" "$PARENT_SHA" "$HEAD_SHA" <<'PY'
 import re, sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
+parent_sha = sys.argv[2]
+head_sha = sys.argv[3]
 
 def parse_case(path: Path):
     if not path.exists():
@@ -224,7 +243,7 @@ def parse_case(path: Path):
     cycles = sum(int(x) for x in hits) if hits else None
     return (hm.group(1) if hm else None), cycles
 
-lines = ["=== #8 SUMMARY (parent d5ca11ede vs head 577406738) ==="]
+lines = [f"=== #8 SUMMARY (parent {parent_sha} vs head {head_sha}) ==="]
 lines.append("")
 lines.append("--- SAME_PTX (skipped tsim) ---")
 lines.extend((out / "same_ptx.txt").read_text().splitlines())
@@ -234,24 +253,30 @@ lines.extend((out / "ptxas_diff.txt").read_text().splitlines())
 lines.append("")
 lines.append("--- CHANGED_PTX PARENT vs HEAD CYCLES ---")
 regressions = []
+missing = []
 for row in (out / "jobs_head.txt").read_text().splitlines():
     if not row.strip():
         continue
     gpu, case = row.split()
     ph, pc = parse_case(out / f"case_parent_{gpu}_{case}.txt")
     hh, hc = parse_case(out / f"case_head_{gpu}_{case}.txt")
-    if pc and hc:
+    if pc is not None and hc is not None and pc > 0 and hc > 0:
         pct = (hc - pc) / pc * 100.0
         flag = "  <-- >2% REGRESSION!" if pct > 2.0 else ""
         if pct > 2.0:
-            regressions.append(f"{gpu} {case}: {pct:+.2f}%")
+            regressions.append(f"{gpu} {case}: {pct:+.2f}% ({pc} -> {hc})")
         lines.append(f"{gpu:4s} {case:36s} parent={pc:8d} ({ph}) head={hc:8d} ({hh}) delta={pct:+6.2f}%{flag}")
     else:
-        lines.append(f"{gpu:4s} {case:36s} parent={pc} ({ph}) head={hc} ({hh})")
+        missing.append(f"{gpu} {case}: parent={pc} head={hc}")
+        lines.append(f"{gpu:4s} {case:36s} parent={pc} ({ph}) head={hc} ({hh})  <-- MISSING CYCLES!")
 
 summary = "\n".join(lines) + "\n"
 (out / "summary.txt").write_text(summary)
 print(summary)
+if missing:
+    print("MISSING CYCLES DETECTED:", missing)
+    sys.exit(1)
 if regressions:
     print("REGRESSIONS >2% DETECTED:", regressions)
+    sys.exit(1)
 PY

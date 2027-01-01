@@ -16,10 +16,17 @@ use rime_ptx::codegen::recurrence::{
     emit_recurrence_chunk_bwd_dq_dh_ptx,
 };
 use rime_ptx::codegen::reduction::ReductionIoDType;
+use rime_ptx::codegen::rows::gated_read::{
+    GatedReadHooks, GatedReadSpec, emit_gated_read_ptx_with_facts,
+};
 use rime_ptx::codegen::rows::norm::{emit_row_norm_bwd_ptx, emit_row_norm_fwd_ptx};
 use rime_ptx::codegen::rows::plan::{
-    GateActivation, GateForm, GatherRowKind, GatherRowSpec, ResidualMode, RowNormEpilogue,
-    RowNormKind, RowNormSpec,
+    GateActivation, GateForm, GatherRowKind, GatherRowSpec, MhcCollapsedNormSpec, MhcStreamMixSpec,
+    ResidualMode, RowNormEpilogue, RowNormKind, RowNormSpec, StreamMixKind,
+};
+use rime_ptx::codegen::rows::pointwise::{
+    MhcStreamMixOptions, emit_mhc_collapsed_norm_ptx_with_facts,
+    emit_mhc_stream_mix_ptx_with_options,
 };
 use rime_ptx::codegen::rows::quantize::emit_gather_row_ptx;
 use rime_ptx::codegen::rows::row_map::{RowMapOut, RowMapSpec, emit_row_map_ptx_with_facts};
@@ -89,17 +96,18 @@ fn b300_waterfall_tsim_probe() {
     let facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
 
     // --- 1. Chunked GDN (PerHead) + KDA (PerKeyDim) recurrence (all 6 stages) ---
-    let rec_configs: &[(&str, u64, u64, u64, u64, u64, DecayKind, bool)] = &[
-        ("gdn_b1_t512_d128", 1, 512, 16, 32, 128, DecayKind::PerHead, false),
-        ("gdn_b1_t512_d128_se", 1, 512, 16, 32, 128, DecayKind::PerHead, true),
-        ("gdn_b1_t256_d256", 1, 256, 8, 16, 256, DecayKind::PerHead, false),
-        ("kda_b1_t256_d128", 1, 256, 16, 16, 128, DecayKind::PerKeyDim, false),
+    let rec_configs: &[(&str, u64, u64, u64, u64, u64, DecayKind, bool, bool)] = &[
+        ("gdn_b1_t512_d128_tape", 1, 512, 16, 32, 128, DecayKind::PerHead, false, true),
+        ("gdn_b1_t512_d128_se", 1, 512, 16, 32, 128, DecayKind::PerHead, true, true),
+        ("gdn_b1_t256_d256", 1, 256, 8, 16, 256, DecayKind::PerHead, false, false),
+        ("kda_b1_t256_d128", 1, 256, 16, 16, 128, DecayKind::PerKeyDim, false, true),
     ];
-    for &(cfg_tag, b, t, hk, hv, d, decay, step_exp) in rec_configs {
+    for &(cfg_tag, b, t, hk, hv, d, decay, step_exp, token_tape) in rec_configs {
         let nc = t / 64;
         let mk_spec = |kind| ChunkRecurrenceBwdSpec {
             requested_key_heads: hk as u32,
             step_exponents: step_exp,
+            token_tape,
             ..ChunkRecurrenceBwdSpec::plain(
                 target_sm,
                 ReductionIoDType::Bf16,
@@ -168,8 +176,9 @@ fn b300_waterfall_tsim_probe() {
             let g = gpu.zeros(&mut stream, BufferDType::F32, &g_shape).unwrap();
             let w = gpu.zeros(&mut stream, BufferDType::Bf16, &[b, t, hv, d]).unwrap();
             let u = gpu.zeros(&mut stream, BufferDType::Bf16, &[b, t, hv, d]).unwrap();
-            let h_c = gpu.zeros(&mut stream, BufferDType::F32, &[b, hv, nc, d, d]).unwrap();
-            let dh_c = gpu.zeros(&mut stream, BufferDType::F32, &[b, hv, nc, d, d]).unwrap();
+            let tape_dt = if token_tape { BufferDType::Bf16 } else { BufferDType::F32 };
+            let h_c = gpu.zeros(&mut stream, tape_dt, &[b, hv, nc, d, d]).unwrap();
+            let dh_c = gpu.zeros(&mut stream, tape_dt, &[b, hv, nc, d, d]).unwrap();
             let dh0 = gpu.zeros(&mut stream, BufferDType::F32, &[b, hv, d, d]).unwrap();
             let vn = gpu.zeros(&mut stream, BufferDType::Bf16, &[b, t, hv, d]).unwrap();
             let out = gpu.zeros(&mut stream, BufferDType::Bf16, &[b, t, hv, d]).unwrap();
@@ -379,6 +388,134 @@ fn b300_waterfall_tsim_probe() {
             let wgt = gpu.zeros(&mut stream, BufferDType::F32, &[r, u64::from(routes)]).unwrap();
             let out = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
             stream.run(load(&gpu, &gk).launch(&[&rows_buf, &tbl, &wgt], &[&out], &[]).unwrap()).unwrap();
+        }
+    }
+
+    // --- 3b. Collapsed TiledProgram Row families: MhcStreamMix, GatedRead, MhcCollapsedNorm ---
+    for &(tag, bwd, pg) in &[
+        ("rows_mhcmix_s4_fwd_d2560", false, false),
+        ("rows_mhcmix_s4_bwd_pg_d2560", true, true),
+    ] {
+        if !want_case(tag) {
+            continue;
+        }
+        let mk = emit_mhc_stream_mix_ptx_with_options(
+            MhcStreamMixSpec {
+                target_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                branch_dtype: ReductionIoDType::Bf16,
+                kind: StreamMixKind::MhcResidualMix,
+                streams: 4,
+                backward: bwd,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: c as u32,
+            },
+            MhcStreamMixOptions { emit_param_grads: pg, ..Default::default() },
+            facts,
+        )
+        .unwrap();
+        let h = ptx_hex16(&mk);
+        maybe_dump_ptx(tag, &mk.ptx_text);
+        if dump_only() {
+            eprintln!("HASH {tag} blake3={h} smem={} tpb={}", mk.smem_bytes, mk.threads_per_block);
+            continue;
+        }
+        eprintln!("=== CASE {tag} blake3={h} smem={} tpb={} ===", mk.smem_bytes, mk.threads_per_block);
+        let lanes = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+        let mix = gpu.zeros(&mut stream, BufferDType::F32, &[r, 16]).unwrap();
+        let rate = gpu.zeros(&mut stream, BufferDType::F32, &[r, 4]).unwrap();
+        let br = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
+        if !bwd {
+            let out = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+            stream.run(load(&gpu, &mk).launch(&[&lanes, &mix, &rate, &br], &[&out], &[]).unwrap()).unwrap();
+        } else {
+            let dout = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+            let dl = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+            let dbr = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
+            let dm = gpu.zeros(&mut stream, BufferDType::F32, &[r, 16]).unwrap();
+            let dr = gpu.zeros(&mut stream, BufferDType::F32, &[r, 4]).unwrap();
+            stream
+                .run(load(&gpu, &mk).launch(&[&dout, &mix, &rate, &lanes, &br], &[&dl, &dbr, &dm, &dr], &[]).unwrap())
+                .unwrap();
+        }
+    }
+    for &(tag, bwd) in &[("rows_gated_read_w4_fwd_d2560", false), ("rows_gated_read_w4_bwd_d2560", true)] {
+        if !want_case(tag) {
+            continue;
+        }
+        let gk = emit_gated_read_ptx_with_facts(
+            GatedReadSpec {
+                target_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                up_dtype: ReductionIoDType::Bf16,
+                out_dtype: ReductionIoDType::Bf16,
+                ways: 4,
+                run_cols: 0,
+                backward: bwd,
+                has_other: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: c as u32,
+            },
+            GatedReadHooks::default(),
+            facts,
+        )
+        .unwrap();
+        let h = ptx_hex16(&gk);
+        maybe_dump_ptx(tag, &gk.ptx_text);
+        if dump_only() {
+            eprintln!("HASH {tag} blake3={h} smem={} tpb={}", gk.smem_bytes, gk.threads_per_block);
+            continue;
+        }
+        eprintln!("=== CASE {tag} blake3={h} smem={} tpb={} ===", gk.smem_bytes, gk.threads_per_block);
+        let up = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+        let st = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+        if !bwd {
+            let out = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
+            stream.run(load(&gpu, &gk).launch(&[&up, &st], &[&out], &[]).unwrap()).unwrap();
+        } else {
+            let dr = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
+            let dup = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+            let dst = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+            stream.run(load(&gpu, &gk).launch(&[&up, &st, &dr], &[&dup, &dst], &[]).unwrap()).unwrap();
+        }
+    }
+    if want_case("rows_mhc_collapsed_s4_fwd_d2560") {
+        let mk = emit_mhc_collapsed_norm_ptx_with_facts(
+            MhcCollapsedNormSpec {
+                target_sm,
+                io_dtype: ReductionIoDType::Bf16,
+                streams: 4,
+                has_weight: true,
+                weight_offset: false,
+                after_cast: false,
+                backward: false,
+                has_read_cotangent: false,
+                accurate: false,
+                uses_pdl: false,
+                threads_per_block: 0,
+                row_width_hint: c as u32,
+            },
+            facts,
+        )
+        .unwrap();
+        let h = ptx_hex16(&mk);
+        maybe_dump_ptx("rows_mhc_collapsed_s4_fwd_d2560", &mk.ptx_text);
+        if dump_only() {
+            eprintln!("HASH rows_mhc_collapsed_s4_fwd_d2560 blake3={h} smem={} tpb={}", mk.smem_bytes, mk.threads_per_block);
+        } else {
+            eprintln!("=== CASE rows_mhc_collapsed_s4_fwd_d2560 blake3={h} smem={} tpb={} ===", mk.smem_bytes, mk.threads_per_block);
+            let st = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, 4 * c]).unwrap();
+            let pre = gpu.zeros(&mut stream, BufferDType::F32, &[r, 4]).unwrap();
+            let w = gpu.zeros(&mut stream, BufferDType::Bf16, &[c]).unwrap();
+            let y = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
+            let rd = gpu.zeros(&mut stream, BufferDType::Bf16, &[r, c]).unwrap();
+            let msq = gpu.zeros(&mut stream, BufferDType::F32, &[r]).unwrap();
+            stream
+                .run(load(&gpu, &mk).launch(&[&st, &pre, &w], &[&y, &rd, &msq], &[Scalar::F32(1e-6)]).unwrap())
+                .unwrap();
         }
     }
 
