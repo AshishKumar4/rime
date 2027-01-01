@@ -481,19 +481,18 @@ fn reconcile_component_scores<P>(
         }
         let r = find(&mut parent, ci);
         let (all_exact, all_product) = comp_clocks[&r];
-        let raw = if !use_cost_gate {
-            sc.fallback
-        } else if all_exact {
+        let measured_raw = if all_exact {
             sc.exact.unwrap_or(sc.fallback)
         } else if all_product {
             sc.product.unwrap_or(sc.fallback)
         } else {
             sc.fallback
         };
-        if let Some(total) = score_for_milp(raw, use_cost_gate) {
+        let objective_raw = if use_cost_gate { measured_raw } else { sc.fallback };
+        if let Some(total) = score_for_milp(objective_raw, use_cost_gate) {
             let denom = sc.group_size.max(1) as f64;
             candidates[ci].saved_seconds = total / denom;
-            raw_totals[ci] = raw;
+            raw_totals[ci] = measured_raw;
             keep[ci] = true;
         } else if let Some(gid) = candidates[ci].atomic_group {
             bad_groups.insert(gid);
