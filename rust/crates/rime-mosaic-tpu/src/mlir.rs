@@ -1644,24 +1644,24 @@ fn emit_v5e_smem_1d_tail_xfer(
         emit_tpu_sync_dma(out, &sub, next_ssa, sm_ssa, sm_ty, &hsq, &hsq_ty);
     } else {
         emit_tpu_sync_dma(out, &sub, next_ssa, &hsq, &hsq_ty, sm_ssa, sm_ty);
+        let _ = writeln!(out, "{sub}vector.store {zvec}, {}[%c0] : {}, {vty}", vmem_loc.0, vmem_loc.1);
+        let _ = writeln!(out, "{sub}scf.for {iv} = %c0 to {c_tl} step %c1 {{");
         let acc = next_ssa("v5ac");
-        let res = next_ssa("v5rs");
-        let _ = writeln!(out, "{sub}{res} = scf.for {iv} = %c0 to {c_tl} step %c1 iter_args({acc} = {zvec}) -> ({vty}) {{");
         let sv_s = next_ssa("v5sv");
         let vb = next_ssa("v5vb");
         let ti32 = next_ssa("v5t3");
         let tiv = next_ssa("v5tv");
         let eq = next_ssa("v5eq");
         let nx = next_ssa("v5nx");
+        let _ = writeln!(out, "{li}{acc} = vector.load {}[%c0] : {}, {vty}", vmem_loc.0, vmem_loc.1);
         let _ = writeln!(out, "{li}{sv_s} = memref.load {sm_ssa}[{sm_idx}] : {sm_ty}");
         let _ = writeln!(out, "{li}{vb} = vector.broadcast {sv_s} : {elem} to {vty}");
         let _ = writeln!(out, "{li}{ti32} = arith.index_cast {iv} : index to i32");
         let _ = writeln!(out, "{li}{tiv} = vector.broadcast {ti32} : i32 to {i32_1d}");
         let _ = writeln!(out, "{li}{eq} = arith.cmpi eq, {iota}, {tiv} : {i32_1d}");
         let _ = writeln!(out, "{li}{nx} = arith.select {eq}, {vb}, {acc} : {i1_1d}, {vty}");
-        let _ = writeln!(out, "{li}scf.yield {nx} : {vty}");
+        let _ = writeln!(out, "{li}vector.store {nx}, {}[%c0] : {}, {vty}", vmem_loc.0, vmem_loc.1);
         let _ = writeln!(out, "{sub}}}");
-        let _ = writeln!(out, "{sub}vector.store {res}, {}[%c0] : {}, {vty}", vmem_loc.0, vmem_loc.1);
     }
     let _ = writeln!(out, "{indent}}}");
     Ok(())
