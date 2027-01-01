@@ -2064,7 +2064,7 @@ struct Prepared {
     /// Synthetic zero-byte compute serialization token from `Step::serial_compute()`, relaxed at
     /// graph-build time into exact physical-interval RAW/WAR/WAW dependencies.
     compute_slot: Option<usize>,
-    /// Whether compact statically counted loops flatten into the parent `CUgraph`.
+    /// Whether counted loops the device would turn are written out instead ([`Step::flatten_counted_loops`]).
     flatten_counted: bool,
     groups: Boundaries,
     /// The graph of its run's first piece, made before any rank waits for another, as one that cannot be made fails by
@@ -3376,12 +3376,71 @@ fn is_skipped_condition_op(
     )
 }
 
-/// Computes exact physical-interval + logical-token dependency edges over `frame.nodes[range]`
-/// from the already-placed [`StepPlan`] and [`Layout`], relaxing ONLY the synthetic zero-byte
-/// `compute_slot` token from [`Step::serial_compute`] so physically disjoint compute launches
-/// execute concurrently across SMs inside one monolithic `CUgraphExec` while preserving 100% of
-/// RAW/WAR/WAW hazards on placed workspace bytes, child-frame envelopes, argument spans, fixed
-/// buffers, real tokens (`network`, `condition`, `barrier`, `assembly`), and external calls.
+/// The last writer of each byte of one address space, and the ops that read it since, as disjoint spans
+/// ([`compute_physical_waits`]): an access finds what it must wait for in the spans it touches alone.
+#[derive(Default)]
+struct Hazards {
+    /// Each span by its first byte: its end, the op that last wrote it, and the ops that have read it since.
+    spans: std::collections::BTreeMap<u64, (u64, Option<usize>, Vec<usize>)>,
+}
+
+impl Hazards {
+    /// Has a span start at `at`, splitting the one across it.
+    fn split(&mut self, at: u64) {
+        let Some((&start, &(end, writer, ref readers))) = self.spans.range(..at).next_back() else {
+            return;
+        };
+        if end <= at {
+            return;
+        }
+        let readers = readers.clone();
+        self.spans.insert(start, (at, writer, readers.clone()));
+        self.spans.insert(at, (end, writer, readers));
+    }
+
+    /// `op` reads `[start, end)`: it waits for the last writer of each byte, and the next writer of any byte waits for it.
+    fn read(&mut self, (start, end): (u64, u64), op: usize, waits: &mut Vec<usize>) {
+        self.split(start);
+        self.split(end);
+        let mut at = start;
+        let mut unwritten = Vec::new();
+        for (&first, (last, writer, readers)) in self.spans.range_mut(start..end) {
+            if first > at {
+                unwritten.push((at, first));
+            }
+            waits.extend(*writer);
+            readers.push(op);
+            at = *last;
+        }
+        if at < end {
+            unwritten.push((at, end));
+        }
+        for (first, last) in unwritten {
+            self.spans.insert(first, (last, None, vec![op]));
+        }
+    }
+
+    /// `op` writes `[start, end)`: it waits for the last writer and every reader since of each byte, and becomes
+    /// their last writer.
+    fn write(&mut self, (start, end): (u64, u64), op: usize, waits: &mut Vec<usize>) {
+        self.split(start);
+        self.split(end);
+        let covered: Vec<u64> = self.spans.range(start..end).map(|(&first, _)| first).collect();
+        for first in covered {
+            let (_, writer, readers) = self.spans.remove(&first).expect("a span just listed");
+            waits.extend(writer);
+            waits.extend(readers);
+        }
+        self.spans.insert(start, (end, Some(op), Vec::new()));
+    }
+}
+
+/// Exact dependencies among `frame.nodes[range]` from the bytes each touches where the plan placed them, in place of
+/// the synthetic compute token of [`Step::serial_compute`], which orders every launch after the last: physically
+/// disjoint launches then run at once, while every RAW/WAR/WAW hazard on placed workspace, child-frame envelopes,
+/// argument views, fixed tensors and the header stays an edge, as do real tokens (network, conditions, barriers,
+/// assembly). Host transfers and external calls keep the plan's waits and their own order. Each access costs the
+/// spans it touches (`Hazards`), so a step written out turn by turn builds in `O(n log n)`.
 fn compute_physical_waits(
     frame: &Frame,
     plan: &StepPlan,
@@ -3391,65 +3450,42 @@ fn compute_physical_waits(
     control: &[Control],
     suppress_cond_test: Option<usize>,
 ) -> Vec<Vec<usize>> {
-    #[derive(Clone, Copy)]
-    enum PhysRes {
-        Addr(u64, u64),
-        Arg(usize, u64, u64),
-        Token(usize),
-    }
-    struct SpanEntry {
-        start: u64,
-        len: u64,
-        node: usize,
-    }
     let slots = &layout.slots;
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); frame.nodes.len()];
-    let mut phys_writers: Vec<SpanEntry> = Vec::new();
-    let mut phys_readers: Vec<SpanEntry> = Vec::new();
-    let mut arg_writers: HashMap<usize, Vec<SpanEntry>> = HashMap::new();
-    let mut arg_readers: HashMap<usize, Vec<SpanEntry>> = HashMap::new();
-    let mut tok_writer: HashMap<usize, usize> = HashMap::new();
-    let mut tok_readers: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Placed device addresses, each argument's bytes from its start, and zero-byte tokens.
+    let mut placed = Hazards::default();
+    let mut arguments: HashMap<usize, Hazards> = HashMap::new();
+    let mut tokens: HashMap<usize, (Option<usize>, Vec<usize>)> = HashMap::new();
     let mut last_external: Option<usize> = None;
-
-    let mut resources: Vec<(PhysRes, bool)> = Vec::new();
     for nth in range.clone() {
         let node = &frame.nodes[nth];
         if is_skipped_condition_op(&node.action, control, suppress_cond_test) {
             continue;
         }
-        resources.clear();
-        let mut deps: Vec<usize> = Vec::new();
-        let is_external = matches!(node.action, Action::External { .. } | Action::Transfer { .. });
-        if is_external {
-            // Keep external calls / host transfers conservatively ordered against prior plan waits
-            // and earlier external calls (preserving callback-owned scratch and stream semantics).
-            for &w in &plan.plan.waits[nth] {
-                if range.contains(&w) {
-                    deps.push(w);
-                }
-            }
-            if let Some(prev) = last_external {
-                deps.push(prev);
-            }
+        let mut waits: Vec<usize> = Vec::new();
+        if matches!(node.action, Action::External { .. } | Action::Transfer { .. }) {
+            // Host transfers and external calls keep the plan's order (callback-owned scratch, stream semantics).
+            waits.extend(plan.plan.waits[nth].iter().copied().filter(|w| range.contains(w)));
+            waits.extend(last_external);
             last_external = Some(nth);
         }
         for access in &plan.program.ops[nth] {
-            let t = access.tensor;
-            let writes = access.writes();
+            let (t, writes) = (access.tensor, access.writes());
+            let touch = |hazards: &mut Hazards, first: u64, bytes: u64, waits: &mut Vec<usize>| {
+                let span = (first, first + bytes);
+                if writes { hazards.write(span, nth, waits) } else { hazards.read(span, nth, waits) }
+            };
             if t >= plan.slots.len() {
-                if let Memory::Workspace { bytes, .. } = plan.program.tensors[t]
-                    && bytes > 0
-                {
-                    resources.push((PhysRes::Addr(plan.local_base + plan.plan.offsets[t], bytes), writes));
-                }
-                if let Memory::Workspace { bytes, .. } = plan.collective.tensors[t]
-                    && bytes > 0
-                {
-                    resources.push((
-                        PhysRes::Addr(plan.collective_base + plan.collective_plan.offsets[t], bytes),
-                        writes,
-                    ));
+                // A child frame's envelope, in either arena.
+                for (memory, base, offsets) in [
+                    (&plan.program.tensors[t], plan.local_base, &plan.plan.offsets),
+                    (&plan.collective.tensors[t], plan.collective_base, &plan.collective_plan.offsets),
+                ] {
+                    if let Memory::Workspace { bytes, .. } = *memory
+                        && bytes > 0
+                    {
+                        touch(&mut placed, base + offsets[t], bytes, &mut waits);
+                    }
                 }
                 continue;
             }
@@ -3458,103 +3494,26 @@ fn compute_physical_waits(
                 continue;
             }
             let bytes = slots[slot].bytes;
-            if let Some(arg_root) = Slot::argument_root(slots, slot) {
-                if bytes > 0 {
-                    let off = slots[slot].within.map_or(0, |(_, o)| o);
-                    resources.push((PhysRes::Arg(arg_root, off, bytes), writes));
+            if bytes == 0 {
+                let (writer, readers) = tokens.entry(slot).or_default();
+                waits.extend(*writer);
+                if writes {
+                    waits.append(readers);
+                    *writer = Some(nth);
                 } else {
-                    resources.push((PhysRes::Token(slot), writes));
+                    readers.push(nth);
                 }
-            } else if bytes > 0 {
-                resources.push((PhysRes::Addr(layout.addresses[slot], bytes), writes));
+            } else if let Some(root) = Slot::argument_root(slots, slot) {
+                let first = slots[slot].within.map_or(0, |(_, at)| at);
+                touch(arguments.entry(root).or_default(), first, bytes, &mut waits);
             } else {
-                resources.push((PhysRes::Token(slot), writes));
+                touch(&mut placed, layout.addresses[slot], bytes, &mut waits);
             }
         }
-
-        // Collect all RAW/WAR/WAW predecessors.
-        for &(res, writes) in &resources {
-            match res {
-                PhysRes::Addr(start, len) => {
-                    for e in &phys_writers {
-                        if rime_graph::overlap(e.start, e.len, start, len) {
-                            deps.push(e.node);
-                        }
-                    }
-                    if writes {
-                        for e in &phys_readers {
-                            if rime_graph::overlap(e.start, e.len, start, len) {
-                                deps.push(e.node);
-                            }
-                        }
-                    }
-                }
-                PhysRes::Arg(root, start, len) => {
-                    if let Some(ws) = arg_writers.get(&root) {
-                        for e in ws {
-                            if rime_graph::overlap(e.start, e.len, start, len) {
-                                deps.push(e.node);
-                            }
-                        }
-                    }
-                    if writes && let Some(rs) = arg_readers.get(&root) {
-                        for e in rs {
-                            if rime_graph::overlap(e.start, e.len, start, len) {
-                                deps.push(e.node);
-                            }
-                        }
-                    }
-                }
-                PhysRes::Token(slot) => {
-                    if let Some(&w) = tok_writer.get(&slot) {
-                        deps.push(w);
-                    }
-                    if writes && let Some(rs) = tok_readers.get(&slot) {
-                        deps.extend_from_slice(rs);
-                    }
-                }
-            }
-        }
-        deps.sort_unstable();
-        deps.dedup();
-        out[nth] = deps;
-
-        // Update active frontiers, retiring fully covered prior writers/readers to keep frontiers tight.
-        for &(res, writes) in &resources {
-            match res {
-                PhysRes::Addr(start, len) => {
-                    if writes {
-                        let end = start + len;
-                        phys_writers.retain(|e| !(start <= e.start && e.start + e.len <= end));
-                        phys_readers.retain(|e| !(start <= e.start && e.start + e.len <= end));
-                        phys_writers.push(SpanEntry { start, len, node: nth });
-                    } else {
-                        phys_readers.push(SpanEntry { start, len, node: nth });
-                    }
-                }
-                PhysRes::Arg(root, start, len) => {
-                    if writes {
-                        let end = start + len;
-                        let ws = arg_writers.entry(root).or_default();
-                        ws.retain(|e| !(start <= e.start && e.start + e.len <= end));
-                        ws.push(SpanEntry { start, len, node: nth });
-                        if let Some(rs) = arg_readers.get_mut(&root) {
-                            rs.retain(|e| !(start <= e.start && e.start + e.len <= end));
-                        }
-                    } else {
-                        arg_readers.entry(root).or_default().push(SpanEntry { start, len, node: nth });
-                    }
-                }
-                PhysRes::Token(slot) => {
-                    if writes {
-                        tok_writer.insert(slot, nth);
-                        tok_readers.remove(&slot);
-                    } else {
-                        tok_readers.entry(slot).or_default().push(nth);
-                    }
-                }
-            }
-        }
+        waits.sort_unstable();
+        waits.dedup();
+        waits.retain(|&w| w != nth);
+        out[nth] = waits;
     }
     out
 }
@@ -4079,40 +4038,6 @@ fn may_run_on_host(frame: &Frame) -> bool {
     max_possible_control(frame) == Control::Host
 }
 
-fn count_frame_ops(frame: &Frame) -> usize {
-    frame
-        .nodes
-        .iter()
-        .map(|n| match &n.action {
-            Action::Loop { body, .. } => 1 + count_frame_ops(body),
-            Action::Conditional { bodies, .. } => 1 + bodies.iter().map(count_frame_ops).sum::<usize>(),
-            _ => 1,
-        })
-        .sum()
-}
-
-fn frame_has_dynamic_control(frame: &Frame) -> bool {
-    frame.nodes.iter().any(|n| match &n.action {
-        Action::Loop { until: Until::Zero(_) | Until::OnceIf(_) | Until::DynamicCount { .. }, .. }
-        | Action::Conditional { .. }
-        | Action::Transfer { .. }
-        | Action::External { capture: false, .. } => true,
-        Action::Loop { body, .. } => frame_has_dynamic_control(body),
-        _ => false,
-    })
-}
-
-/// Flattens compact statically counted loops (e.g. 4-pass recurrence or 5-step Newton-Schulz)
-/// directly into the parent `CUgraph` instead of emitting `CU_GRAPH_COND_TYPE_WHILE` + 1-thread
-/// `count` kernels + counter memsets, preserving `Control::Device` to enclosing parents so outer
-/// conditionals/loops never promote to `Control::Host`.
-fn should_flatten_counted_loop(turns: u32, body: &Frame) -> bool {
-    turns > 0
-        && turns <= 16
-        && !frame_has_dynamic_control(body)
-        && (turns as usize).saturating_mul(count_frame_ops(body)) <= 256
-}
-
 /// Visit each capture once in execution order. The strongest constraint in a body also applies
 /// to the enclosing loop. Sibling loops retain their own choices.
 fn controls(
@@ -4141,10 +4066,11 @@ fn controls(
             Action::Loop { condition, until, body, .. } => {
                 let within = controls(body, captured, captured_externals, loops, flatten_counted);
                 let mode = within.enclosing_loop(until);
-                loops[*condition] = if flatten_counted
-                    && mode == Control::Device
-                    && matches!(until, Until::Turns(t) if should_flatten_counted_loop(*t, body))
-                {
+                // A counted loop the device could turn is written out instead (`Step::flatten_counted_loops`):
+                // its turns are the launches it runs anyway, without a count kernel and a conditional
+                // relaunch each, and edges (programmatic ones too) join each turn to the next. Its
+                // enclosing loops and conditionals see it as one of the device's.
+                loops[*condition] = if flatten_counted && mode == Control::Device && matches!(until, Until::Turns(_)) {
                     Control::Written
                 } else {
                     mode
