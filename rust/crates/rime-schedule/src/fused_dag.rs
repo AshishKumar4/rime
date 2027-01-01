@@ -1165,6 +1165,7 @@ fn build_gemm_chain_program(
         ops.push(ScheduleOp::TmemAlloc { alloc_id: 0, columns: cols_stage1, cta_group: 1, role: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 4, ring: None, slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 5, ring: None, slot: 0, bytes: w1_bytes, role: 0, multicast_mask: 0 });
+        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         let p1_op = ops.len();
         ops.push(ScheduleOp::Product { lhs: 4, rhs: 5, acc: h_f32_tmem, m: tm as u32, n: tn1 as u32, k: tk1 as u32, cta_group: 1, role: 0 });
         if tb1 {
@@ -1192,9 +1193,6 @@ fn build_gemm_chain_program(
             ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: mg, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         }
         ops.push(ScheduleOp::TmemAlloc { alloc_id: 1, columns: cols_stage2, cta_group: 1, role: 0 });
-        // Overlap `W2` global-to-SMEM `cp.async.cg` with `STTM` (`h_cast_s -> h_tmem`), flushing
-        // right before `Product(h_tmem, w2_s)` so `NeededWaits` stays strictly satisfied.
-        ops.push(ScheduleOp::AsyncCopy { src: 2, dst: w2_s, ring: None, slot: 0, bytes: w2_bytes, role: 0, multicast_mask: 0 });
         ops.push(ScheduleOp::AsyncCopy { src: h_cast_s, dst: h_tmem, ring: None, slot: 0, bytes: h_dt_bytes, role: 0, multicast_mask: 0 });
         let p2_op = ops.len();
         ops.push(ScheduleOp::Product { lhs: h_tmem, rhs: w2_s, acc: o_tmem, m: tm as u32, n: tn2 as u32, k: tn1 as u32, cta_group: 1, role: 0 });

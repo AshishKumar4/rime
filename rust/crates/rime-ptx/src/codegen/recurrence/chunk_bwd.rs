@@ -2857,19 +2857,27 @@ pub(super) fn derive_dq_dh_layout(
             split_tiles = Some((hi_off, lo_off));
         }
     }
-    // Promote dense 16-bit reverse walks beyond 2 stages (up to 4) whenever free SMEM permits
-    // deeper TMA/cp.async pipelining without increasing SM wave count (e.g., 1 CTA/SM underfilled
-    // grids where `B*Hv*(Dv/bv) <= SMs`). Relocate persistent buffers before the contiguous ring so
-    // `StepRing.stage_stride = layout.total_bytes - layout.g_off == stage_span` holds for every stage.
+    // Promote dense 16-bit reverse walks beyond 2 stages (up to 4) whenever all ring operands
+    // live inside the ring (no delayed `%r_dbar` buffer) and deeper pipelining preserves per-SM
+    // CTA occupancy tier and wave count. Relocate persistent buffers before the contiguous ring
+    // so `StepRing.stage_stride = layout.total_bytes - layout.g_off == stage_span` holds cleanly.
+    let has_delayed_layout = layout.do_off == layout.w_off
+        || (req.delta_rule && !staged_w)
+        || (spec.is_some_and(|s| s.score_tape) && !staged_s);
     if !striped
         && !is_tf32
         && !g_in_header
+        && !has_delayed_layout
         && plan.stages == 2
         && spec.is_none_or(|s| s.requested_chunks == 0)
     {
         let stage_end = if staged_s { layout.dh_f32_off } else { layout.s_off };
         let stage_span = stage_end.saturating_sub(layout.g_off);
         let persistent_bytes = layout.total_bytes.saturating_sub(stage_end);
+        let smem_cta_tier = |bytes: u32| -> u32 {
+            facts.smem_per_sm / bytes.saturating_add(facts.reserved_smem_per_cta).max(1)
+        };
+        let base_tier = smem_cta_tier(plan.smem_bytes);
         if stage_span > 0
             && stage_span == plan.smem_bytes.saturating_sub(layout.total_bytes)
             && let Some(base_grid) = super::state_grid(
@@ -2885,6 +2893,7 @@ pub(super) fn derive_dq_dh_layout(
                 let ring_off = layout.g_off.saturating_add(persistent_bytes);
                 let cand_smem = ring_off.saturating_add(stage_span.saturating_mul(cand_stages));
                 if cand_smem <= facts.max_smem_bytes
+                    && smem_cta_tier(cand_smem) >= base_tier
                     && let Some(cand_grid) = super::state_grid(
                         facts,
                         plan.threads_per_block,

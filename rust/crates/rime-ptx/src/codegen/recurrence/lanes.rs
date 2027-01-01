@@ -195,46 +195,7 @@ pub(super) fn emit_span_quad_16_f32(
     body.push(format!("mov.f32 {}, %f_tmp;", out[0]));
 }
 
-/// Computes in-register 64-element inclusive prefix sums `(p_lo, p_hi)`, exclusive reverse suffix
-/// sums `(s_lo, s_hi)`, and whole-chunk `total` across one 32-lane warp from base-2 steps `s[0..64]`
-/// at `g_addr` with zero extra SMEM and zero CTA barriers.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn emit_warp_prefix_suffix_64_f32(
-    body: &mut Vec<String>,
-    g_addr: &str,
-    p_lo: &str,
-    p_hi: &str,
-    s_lo: &str,
-    s_hi: &str,
-    total: &str,
-    scratch_top: &str,
-) {
-    body.push("shl.b32 %r_soff, %r_lane, 2;".into());
-    body.push(format!("add.u32 %r_saddr, {g_addr}, %r_soff;"));
-    body.push(format!("ld.shared.f32 {p_lo}, [%r_saddr];"));
-    body.push(format!("ld.shared.f32 {p_hi}, [%r_saddr + 128];"));
-    body.push(format!("mov.f32 {s_lo}, {p_lo};"));
-    body.push(format!("mov.f32 {s_hi}, {p_hi};"));
-    emit_warp_scan_up_f32(body, p_lo, "%f_tmp", "%r_lane", 16);
-    emit_warp_scan_up_f32(body, p_hi, "%f_tmp", "%r_lane", 16);
-    body.push(format!("mov.b32 %b_shfl_in, {p_lo};"));
-    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff;".into());
-    body.push("mov.b32 %f_tmp, %b_shfl_out;".into());
-    body.push(format!("add.f32 {p_hi}, {p_hi}, %f_tmp;"));
-    body.push(format!("mov.b32 %b_shfl_in, {p_hi};"));
-    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 31, 31, 0xffffffff;".into());
-    body.push(format!("mov.b32 {total}, %b_shfl_out;"));
-    emit_warp_scan_down_f32(body, s_hi, "%f_tmp", "%r_lane", 32);
-    body.push(format!("mov.b32 %b_shfl_in, {s_hi};"));
-    body.push("shfl.sync.idx.b32 %b_shfl_out, %b_shfl_in, 0, 31, 0xffffffff;".into());
-    body.push(format!("mov.b32 {scratch_top}, %b_shfl_out;"));
-    emit_warp_shift_down1_f32(body, s_hi, s_hi, "%r_lane", 32);
-    emit_warp_scan_down_f32(body, s_lo, "%f_tmp", "%r_lane", 32);
-    emit_warp_shift_down1_f32(body, s_lo, s_lo, "%r_lane", 32);
-    body.push(format!("add.f32 {s_lo}, {s_lo}, {scratch_top};"));
-}
-
-/// Reads element `row_reg` (`0..64`, uniform across the warp) from warp-distributed 64-element
+/// Reads element `row_reg` (`0..64`, per-lane or uniform) from warp-distributed 64-element
 /// `(lo_reg, hi_reg)` registers into `dst_reg`.
 pub(super) fn emit_warp_lookup_64_f32(
     body: &mut Vec<String>,
