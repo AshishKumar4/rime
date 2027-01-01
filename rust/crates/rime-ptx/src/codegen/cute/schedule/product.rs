@@ -1369,16 +1369,21 @@ pub(super) fn emit_tcgen_empty_commit(
     tag: &str,
     mcast_issuer: Option<u32>,
 ) {
-    let mcast = (cta_group == 2).then_some("%rh_mcast");
     let done = format!("L_TCEMPTY_{tag}");
     body.push(format!("@!%p_mma bra {done};"));
-    emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
     if let Some(issuer) = mcast_issuer {
+        // Single multicast `tcgen05.commit` with `(1 << rank) | (1 << issuer)` credits both this
+        // CTA's local `empty_barrier` and the multicast issuer's `empty_barrier` in one instruction
+        // (on `rank == issuer`, the mask reduces to `1 << issuer`, crediting once).
+        let issuer_bit = 1u32 << issuer;
         body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
-        body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
-        body.push(format!("@%p_tma bra {done};"));
-        body.push(format!("mapa.shared::cluster.u32 %r_tmp, %r_bar, {issuer};"));
-        emit_tcgen05_commit(body, cta_group, None, "%r_tmp", None);
+        body.push("shl.b32 %r_tmp, 1, %r_tmp;".into());
+        body.push(format!("or.b32 %r_tmp, %r_tmp, {issuer_bit};"));
+        body.push("cvt.u16.u32 %rh_tmamc, %r_tmp;".into());
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", Some("%rh_tmamc"));
+    } else {
+        let mcast = (cta_group == 2).then_some("%rh_mcast");
+        emit_tcgen05_commit(body, cta_group, None, "%r_bar", mcast);
     }
     body.push(format!("{done}:"));
 }
