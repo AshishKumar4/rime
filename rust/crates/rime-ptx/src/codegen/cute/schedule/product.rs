@@ -2592,13 +2592,7 @@ impl Product {
                             } else {
                                 body.push(format!("add.u32 %r_tcd, %r_tmem, {tmem_col};"));
                             }
-                            let collector = if ai == 0 {
-                                Some(crate::codegen::inst::Tcgen05Collector::AFill)
-                            } else if ai + 1 == n_cnt {
-                                Some(crate::codegen::inst::Tcgen05Collector::ALastUse)
-                            } else {
-                                Some(crate::codegen::inst::Tcgen05Collector::AUse)
-                            };
+                            // Note: leave `collector: None` until `nvgpu-lean` models `UTCHMMA[2CTA] [A_KEEP]`.
                             emit_tcgen05_mma(
                                 body,
                                 tiled,
@@ -2611,7 +2605,7 @@ impl Product {
                                     acc_pred: "%p_acc",
                                     scale_tmem: None,
                                     kind: tc_kind,
-                                    collector,
+                                    collector: None,
                                 },
                             );
                         },

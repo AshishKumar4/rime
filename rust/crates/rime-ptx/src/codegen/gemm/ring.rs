@@ -2864,6 +2864,16 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
     }
     // Keep separate alignment checks (not bit-OR combined) so `protocol.rs`'s abstract
     // interpreter retains exact pointer/stride alignment facts across all ABI-wide checks.
+    // For plain stores (`!dense_split_k && add_in.is_none()`), run Phase A unconditionally first
+    // so the cold unaligned/partial fallback `L_BWS_FALL` drains from warp-local SMEM via one
+    // tiny rolled loop instead of duplicating 64-col unrolled scalar stores across every chunk
+    // (cutting `GroupedGmm` SASS size by >3× to fit L1 instruction cache).
+    let rolled_smem_fall = add_in.is_none()
+        && !dense_split_k
+        && matches!(
+            out_dtype,
+            GemmOutputDType::F32 | GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F8E4M3
+        );
     for sub in 0..n_subs {
         let sub_off = sub * sub_elems;
         if sub_off == 0 {
@@ -2872,6 +2882,19 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             body.push(format!("add.u32 %r_dst, {col_base_reg}, {sub_off};"));
         }
         let fall_lbl = format!("L_BWS_FALL_{tag}_{sub}");
+        let slice = &regs[sub_off as usize..(sub_off + sub_elems) as usize];
+        if rolled_smem_fall {
+            emit_blackwell_smem_epilogue_phase_a(
+                body,
+                if layout_b { 128 } else { local_m },
+                "%r_lane",
+                slice,
+                stage_dtype,
+                "%r_sbase",
+                &format!("W_{tag}_{sub}"),
+            );
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
         emit_blackwell_vec_bounds_and_align_guard(
             body, "%r_dst", ldo_reg, sub_elems, elem_bytes, align_mask, out_ptr, al_reg, &fall_lbl,
         );
@@ -2882,18 +2905,19 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
             body.push(format!("@!%p_col_ok bra {fall_lbl};"));
         }
 
-        // 1. Phase A: zero-bank-conflict warp-local SMEM staging.
-        let slice = &regs[sub_off as usize..(sub_off + sub_elems) as usize];
-        emit_blackwell_smem_epilogue_phase_a(
-            body,
-            if layout_b { 128 } else { local_m },
-            "%r_lane",
-            slice,
-            stage_dtype,
-            "%r_sbase",
-            &format!("W_{tag}_{sub}"),
-        );
-        body.push("bar.warp.sync 0xffffffff;".into());
+        // 1. Phase A: zero-bank-conflict warp-local SMEM staging (already emitted above for `rolled_smem_fall`).
+        if !rolled_smem_fall {
+            emit_blackwell_smem_epilogue_phase_a(
+                body,
+                if layout_b { 128 } else { local_m },
+                "%r_lane",
+                slice,
+                stage_dtype,
+                "%r_sbase",
+                &format!("W_{tag}_{sub}"),
+            );
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
 
         // 2. Phase B: coalesced global reads/writes (`2/4/8` lanes × `vec_bytes`/lane per row).
         body.push(format!("and.b32 %r_off, %r_lane, {};", vecs - 1));
@@ -3306,34 +3330,116 @@ pub(super) fn emit_blackwell_smem_coalesced_stores(
                 }
             }
         }
-        body.push("bar.warp.sync 0xffffffff;".into());
+        if !rolled_smem_fall {
+            body.push("bar.warp.sync 0xffffffff;".into());
+        }
         body.push(format!("bra L_BWS_DONE_{tag}_{sub};"));
         body.push(format!("L_BWS_FALL_{tag}_{sub}:"));
-        if let Some(add) = add_in {
-            for (i, reg) in slice.iter().enumerate() {
-                body.push(format!("add.u32 %r_c1, %r_dst, {i};"));
-                body.push(format!("setp.lt.u32 %p_col_ok, %r_c1, {ldo_reg};"));
-                body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
-                body.push(format!("@!%p_store bra L_BWA_F_{tag}_{sub}_{i};"));
-                crate::codegen::gemm::epilogue::emit_accumulated(
-                    body, reg, out_dtype, add.ptr(), row_reg, "%r_c1", ldo_reg,
-                );
-                body.push(format!("L_BWA_F_{tag}_{sub}_{i}:"));
+        if rolled_smem_fall {
+            let elems_per_v4 = 16 / elem_bytes;
+            let vecs_per_row = sub_bytes / 16;
+            let done_lbl = format!("L_BWS_DONE_{tag}_{sub}");
+            let v_lbl = format!("L_BWS_FV_{tag}_{sub}");
+            let s_lbl = format!("L_BWS_FS_{tag}_{sub}");
+            let sl_lbl = format!("L_BWS_FSL_{tag}_{sub}");
+            let n_lbl = format!("L_BWS_FN_{tag}_{sub}");
+            body.push(format!("@!%p_row_ok bra {done_lbl};"));
+            emit_blackwell_epilogue_row_xor(body, swz, "%r_lane", "%r_ep_gv");
+            body.push(format!("shl.b32 %r_ep_rb, %r_lane, {row_shift};"));
+            body.push("add.u32 %r_ep_rb, %r_ep_rb, %r_sbase;".into());
+            body.push("mov.u32 %r_lr, 0;".into());
+            body.push(format!("{v_lbl}:"));
+            body.push(".pragma \"nounroll\";".into());
+            body.push(format!("mad.lo.u32 %r_c1, %r_lr, {elems_per_v4}, %r_dst;"));
+            body.push(format!("setp.ge.u32 %p_col_ok, %r_c1, {ldo_reg};"));
+            body.push(format!("@%p_col_ok bra {done_lbl};"));
+            body.push("xor.b32 %r_tmp, %r_ep_gv, %r_lr;".into());
+            body.push("shl.b32 %r_tmp, %r_tmp, 4;".into());
+            body.push("add.u32 %r_tcol, %r_ep_rb, %r_tmp;".into());
+            body.push(format!("mul.wide.u32 %rd_ep_off, {row_reg}, {ldo_reg};"));
+            body.push("cvt.u64.u32 %rd_ep_ptr, %r_c1;".into());
+            body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+            if eb_shift > 0 {
+                body.push(format!("shl.b64 %rd_ep_off, %rd_ep_off, {eb_shift};"));
             }
+            body.push(format!("add.u64 {ptr_reg}, {out_ptr}, %rd_ep_off;"));
+            body.push(format!("add.u32 %r_tmp, %r_c1, {elems_per_v4};"));
+            body.push(format!("setp.le.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+            body.push(format!("cvt.u32.u64 %r_tmp, {ptr_reg};"));
+            body.push("and.b32 %r_tmp, %r_tmp, 15;".into());
+            body.push("setp.eq.u32 %p_store, %r_tmp, 0;".into());
+            body.push("and.pred %p_store, %p_store, %p_col_ok;".into());
+            body.push(format!("@!%p_store bra {s_lbl};"));
+            body.push("ld.shared.v4.b32 {%r_pk0,%r_pk1,%r_pk2,%r_pk3}, [%r_tcol];".into());
+            body.push(format!("st.global.v4.b32 [{ptr_reg}], {{%r_pk0,%r_pk1,%r_pk2,%r_pk3}};"));
+            body.push(format!("bra {n_lbl};"));
+            body.push(format!("{s_lbl}:"));
+            body.push("mov.u32 %r_off, 0;".into());
+            body.push(format!("{sl_lbl}:"));
+            body.push(".pragma \"nounroll\";".into());
+            body.push("add.u32 %r_tmp, %r_c1, %r_off;".into());
+            body.push(format!("setp.ge.u32 %p_col_ok, %r_tmp, {ldo_reg};"));
+            body.push(format!("@%p_col_ok bra {done_lbl};"));
+            if eb_shift > 0 {
+                body.push(format!("shl.b32 %r_tmp, %r_off, {eb_shift};"));
+                body.push("add.u32 %r_ep_s, %r_tcol, %r_tmp;".into());
+                body.push("cvt.u64.u32 %rd_ep_off, %r_tmp;".into());
+            } else {
+                body.push("add.u32 %r_ep_s, %r_tcol, %r_off;".into());
+                body.push("cvt.u64.u32 %rd_ep_off, %r_off;".into());
+            }
+            body.push(format!("add.u64 %rd_ep_off, {ptr_reg}, %rd_ep_off;"));
+            match out_dtype {
+                GemmOutputDType::F32 => {
+                    body.push("ld.shared.f32 %f_ep_tmp, [%r_ep_s];".into());
+                    body.push("st.global.f32 [%rd_ep_off], %f_ep_tmp;".into());
+                }
+                GemmOutputDType::Bf16 | GemmOutputDType::F16 => {
+                    body.push("ld.shared.b16 %h0, [%r_ep_s];".into());
+                    body.push("st.global.b16 [%rd_ep_off], %h0;".into());
+                }
+                GemmOutputDType::F8E4M3 => {
+                    body.push("ld.shared.u8 %r_tmp, [%r_ep_s];".into());
+                    body.push("st.global.u8 [%rd_ep_off], %r_tmp;".into());
+                }
+                _ => unreachable!(),
+            }
+            body.push("add.u32 %r_off, %r_off, 1;".into());
+            body.push(format!("setp.lt.u32 %p_col_ok, %r_off, {elems_per_v4};"));
+            body.push(format!("@%p_col_ok bra {sl_lbl};"));
+            body.push(format!("{n_lbl}:"));
+            body.push("add.u32 %r_lr, %r_lr, 1;".into());
+            body.push(format!("setp.lt.u32 %p_col_ok, %r_lr, {vecs_per_row};"));
+            body.push(format!("@%p_col_ok bra {v_lbl};"));
+            body.push(format!("{done_lbl}:"));
+            body.push("bar.warp.sync 0xffffffff;".into());
+        } else {
+            if let Some(add) = add_in {
+                for (i, reg) in slice.iter().enumerate() {
+                    body.push(format!("add.u32 %r_c1, %r_dst, {i};"));
+                    body.push(format!("setp.lt.u32 %p_col_ok, %r_c1, {ldo_reg};"));
+                    body.push("and.pred %p_store, %p_row_ok, %p_col_ok;".into());
+                    body.push(format!("@!%p_store bra L_BWA_F_{tag}_{sub}_{i};"));
+                    crate::codegen::gemm::epilogue::emit_accumulated(
+                        body, reg, out_dtype, add.ptr(), row_reg, "%r_c1", ldo_reg,
+                    );
+                    body.push(format!("L_BWA_F_{tag}_{sub}_{i}:"));
+                }
+            }
+            emit_coalesced_row_stores(
+                body,
+                slice,
+                out_dtype,
+                dense_split_k,
+                vec_red,
+                out_ptr,
+                row_reg,
+                "%r_dst",
+                ldo_reg,
+                &format!("{tag}_{sub}"),
+            );
+            body.push(format!("L_BWS_DONE_{tag}_{sub}:"));
         }
-        emit_coalesced_row_stores(
-            body,
-            slice,
-            out_dtype,
-            dense_split_k,
-            vec_red,
-            out_ptr,
-            row_reg,
-            "%r_dst",
-            ldo_reg,
-            &format!("{tag}_{sub}"),
-        );
-        body.push(format!("L_BWS_DONE_{tag}_{sub}:"));
     }
 }
 
