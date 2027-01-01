@@ -2080,7 +2080,6 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                                 0, 0, dt_name, sku, 1.0 / (128.0 ** 0.5),
                                 out_dtype=dt_name, causal=causal_flag, bias=(2, 4, dt_name),
                             )
-                            assert "vector.step" not in res_bo["mlir_text"]
                             bo_out = as_kernel(res_bo, ctx)
                             assert [v.shape for v in bo_out] == [(2, 4, 384, 128), (2, 4, 384)]
                             assert [v.dtype for v in bo_out] == [jdt, jax.numpy.float32]
@@ -2166,6 +2165,24 @@ def test_schedule_lower_tpu_mlir_verifies_under_mosaic_dialect() -> None:
                 transpose_b=True,
             )
             assert as_kernel(res_rtgmm, ctx)[0].shape == (8, 512, 512)
+            res_rm257 = rime.schedule_lower_tpu_ragged_gmm(
+                "tpu_ragged_gmm_257", 4, 257, 256, 256, "bf16", sku,
+            )
+            assert as_kernel(res_rm257, ctx)[0].shape == (257, 256)
+            res_bwd_f32o = rime.schedule_lower_tpu_chunk_gdn_bwd(
+                "tpu_gdn_bwd_f32o", 1, 2, 2, 256, 64, 64, "bf16", sku,
+                chunk_size=128, out_dtype="f32",
+            )
+            assert res_bwd_f32o["inputs"][3]["dtype"] == "f32"
+            assert as_kernel(res_bwd_f32o, ctx)[0].shape == (1, 2, 256, 64)
+            with pytest.raises(ValueError):
+                rime.schedule_lower_tpu_chunk_gdn_fwd(
+                    "bad_rope", 1, 2, 2, 256, 64, 64, "bf16", sku, prologue_has_rope=True,
+                )
+            with pytest.raises(ValueError):
+                rime.schedule_lower_tpu_chunk_gdn_bwd(
+                    "bad_cum_auto", 1, 2, 2, 256, 64, 64, "bf16", sku, input_is_cumsum=True,
+                )
 
         # P0 21575 (XAM-7): Canonical Tile-Graph Hook op lowers & verifies under OpenXLA Mosaic dialect.
         hb = rime.HookBuilder(1)

@@ -137,10 +137,37 @@ impl BatchedChunkRecurrenceConfig {
         let dk32 = u32::try_from(self.key_dim).map_err(|_| invalid("key_dim overflows u32".into()))?;
         let dv32 = u32::try_from(self.value_dim).map_err(|_| invalid("value_dim overflows u32".into()))?;
         let num_chunks = self.seq_len.div_ceil(c64);
+        if self.ring_stages > 2 {
+            return Err(invalid(format!(
+                "batched chunk recurrence supports ring_stages in 0..=2, got {}",
+                self.ring_stages
+            )));
+        }
         let grid_b = u32::try_from(self.batch).map_err(|_| invalid("batch overflows u32".into()))?;
         let _ = grid_b;
         Ok((c64, dk32, dv32, gqa_group, num_chunks, self.chunk_size))
     }
+}
+
+fn resolve_recurrence_use_rings(
+    ring_stages: u32,
+    num_chunks: u64,
+    seq_len: u64,
+    c64: u64,
+    stage_space: MemorySpace,
+) -> Result<bool, TiledProgramError> {
+    if ring_stages <= 1 {
+        return Ok(false);
+    }
+    if stage_space != MemorySpace::Vmem || num_chunks < 2 || !seq_len.is_multiple_of(c64) {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: format!(
+                "pinned ring_stages={ring_stages} requires Vmem staging, >=2 chunks, and seq_len ({seq_len}) divisible by chunk_size ({c64})"
+            ),
+        });
+    }
+    Ok(true)
 }
 
 fn head_source(is_k_head: bool, gqa_group: u32) -> TileIndexSource {
@@ -384,6 +411,7 @@ fn emit_wy_or_ssd_v_eff(
     (c32, dk32, dv32): (u32, u32, u32),
     (k_s, v_s, h_state_s): (BufferId, BufferId, BufferId),
     (g_cum_s, beta_s, starts_s): (Option<BufferId>, Option<BufferId>, Option<BufferId>),
+    seq_bounds_from: Option<(BufferId, usize)>,
     wy_fwd: Option<&WyForwardViews>,
     ssd_v_scaled_s: Option<BufferId>,
 ) -> BufferId {
@@ -391,11 +419,11 @@ fn emit_wy_or_ssd_v_eff(
     if let Some(wf) = wy_fwd {
         push_reduce(
             ops, atts, k_s, wf.k_beta, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         push_reduce(
             ops, atts, v_s, wf.v_beta, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         if cfg.decay == DecayAxis::PerKeyDim {
             push_reduce(
@@ -417,6 +445,7 @@ fn emit_wy_or_ssd_v_eff(
                 ReduceKind::ChunkDecay {
                     g_view: g_cum_s,
                     starts_view: starts_s,
+                    seq_bounds_from,
                     scale_bits: one_bits,
                     mode: ChunkDecayMode::StrictCausalIntra,
                     base2: cfg.base2,
@@ -429,6 +458,7 @@ fn emit_wy_or_ssd_v_eff(
             ReduceKind::ChunkDecay {
                 g_view: g_cum_s,
                 starts_view: starts_s,
+                seq_bounds_from,
                 scale_bits: one_bits,
                 mode: ChunkDecayMode::RowForward,
                 base2: cfg.base2,
@@ -446,7 +476,7 @@ fn emit_wy_or_ssd_v_eff(
     } else if let Some(vs_scaled) = ssd_v_scaled_s {
         push_reduce(
             ops, atts, v_s, vs_scaled, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         vs_scaled
     } else {
@@ -463,6 +493,7 @@ fn emit_intra_scores(
     (c32, dk32): (u32, u32),
     (q_s, k_s, s_raw_s, s_dec_s): (BufferId, BufferId, Option<BufferId>, BufferId),
     (g_cum_s, starts_s): (Option<BufferId>, Option<BufferId>),
+    seq_bounds_from: Option<(BufferId, usize)>,
 ) {
     if cfg.decay == DecayAxis::PerKeyDim {
         push_reduce(
@@ -485,6 +516,7 @@ fn emit_intra_scores(
             ReduceKind::ChunkDecay {
                 g_view: g_cum_s,
                 starts_view: starts_s,
+                seq_bounds_from,
                 scale_bits: cfg.scale_bits,
                 mode: ChunkDecayMode::CausalIntra,
                 base2: cfg.base2,
@@ -746,11 +778,9 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     };
     let k_dec_s = views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
 
-    // Enable 2-stage VMEM DMA double-buffering on full-chunk multi-chunk loops when requested.
-    let use_rings = cfg.ring_stages >= 2
-        && num_chunks >= 2
-        && t.is_multiple_of(c64)
-        && stage_space == MemorySpace::Vmem;
+    let use_rings = resolve_recurrence_use_rings(cfg.ring_stages, num_chunks, t, c64, stage_space)?;
+    let seq_axis = if cfg.bthd { 1 } else { 2 };
+    let seq_bounds_from = (!t.is_multiple_of(c64)).then_some((q_g, seq_axis));
     let mut rb = StagedRingBuilder::new();
     if use_rings {
         rb.add_ring(&views, q_g, q_in_s, cfg.ring_stages);
@@ -862,7 +892,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     // Delta rule WY transform or SSD beta scaling -> v_eff_s
     let v_eff_s = emit_wy_or_ssd_v_eff(
         &mut ops, &mut atts, &cfg, (c32, dk32, dv32), (k_s, v_s, h_cast_s),
-        (g_cum_s, beta_s, starts_s), wy.as_ref(), ssd_v_scaled_s,
+        (g_cum_s, beta_s, starts_s), seq_bounds_from, wy.as_ref(), ssd_v_scaled_s,
     );
 
     // Output O = (Q * scale * exp(g)) @ H_c + S @ V_eff
@@ -871,13 +901,14 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
         ReduceKind::ChunkDecay {
             g_view: g_cum_s,
             starts_view: starts_s,
+            seq_bounds_from,
             scale_bits: cfg.scale_bits,
             mode: ChunkDecayMode::RowForward,
             base2: cfg.base2,
         },
     );
     push_product(&mut ops, &mut atts, q_dec_s, h_cast_s, o_inter_s, (c32, dv32, dk32), (false, false));
-    emit_intra_scores(&mut ops, &mut atts, &cfg, (c32, dk32), (q_s, k_s, s_raw_s, s_dec_s), (g_cum_s, starts_s));
+    emit_intra_scores(&mut ops, &mut atts, &cfg, (c32, dk32), (q_s, k_s, s_raw_s, s_dec_s), (g_cum_s, starts_s), seq_bounds_from);
     push_product(&mut ops, &mut atts, s_dec_s, v_eff_s, o_intra_s, (c32, dv32, c32), (false, false));
     push_binop(&mut ops, &mut atts, o_inter_s, o_intra_s, o_f32_s, ElementwiseBinOp::Add);
     if let Some(ep) = cfg.epilogue_norm {
@@ -902,6 +933,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
         ReduceKind::ChunkDecay {
             g_view: g_cum_s,
             starts_view: starts_s,
+            seq_bounds_from,
             scale_bits: one_bits,
             mode: ChunkDecayMode::RowToTerminal,
             base2: cfg.base2,
@@ -913,6 +945,7 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
         ReduceKind::ChunkDecay {
             g_view: g_cum_s,
             starts_view: starts_s,
+            seq_bounds_from,
             scale_bits: one_bits,
             mode: ChunkDecayMode::TileTerminal,
             base2: cfg.base2,
@@ -961,11 +994,11 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     let mut views = TileViews::default();
     let mut tile_maps = Vec::new();
 
-    // GMEM inputs
+    // GMEM inputs: `dO` matches forward `O`'s `cfg.out_dtype` ABI.
     let q_g = add_4d_seq_view(&mut views, &mut tile_maps, cfg.io_dtype, b, hk, t, dk, c64, cfg.bthd, true, gqa_group, lpr, false);
     let k_g = add_4d_seq_view(&mut views, &mut tile_maps, cfg.io_dtype, b, hk, t, dk, c64, cfg.bthd, true, gqa_group, lpr, false);
     let v_g = add_4d_seq_view(&mut views, &mut tile_maps, cfg.io_dtype, b, hv, t, dv, c64, cfg.bthd, false, 1, lpr, false);
-    let do_g = add_4d_seq_view(&mut views, &mut tile_maps, cfg.io_dtype, b, hv, t, dv, c64, cfg.bthd, false, 1, lpr, false);
+    let do_g = add_4d_seq_view(&mut views, &mut tile_maps, cfg.out_dtype, b, hv, t, dv, c64, cfg.bthd, false, 1, lpr, false);
     let hc_g = add_4d_chunk_tape_view(&mut views, &mut tile_maps, cfg.io_dtype, b, hv, num_chunks, dk, dv, lpr, false)?;
     let dhf_g = add_4d_state_view(&mut views, &mut tile_maps, ScalarDType::F32, b, hv, dk, dv, false);
     let g_g = match cfg.decay {
@@ -996,7 +1029,12 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     let q_s = views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
     let k_s = views.add(cfg.io_dtype, vec![c64, dk], &["c", "dk"], stage_space, false);
     let v_s = views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false);
-    let do_s = views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false);
+    let do_s = views.add(cfg.out_dtype, vec![c64, dv], &["c", "dv"], stage_space, false);
+    let do_io_s = if cfg.out_dtype != cfg.io_dtype {
+        views.add(cfg.io_dtype, vec![c64, dv], &["c", "dv"], stage_space, false)
+    } else {
+        do_s
+    };
     let hc_s = views.add(cfg.io_dtype, vec![dk, dv], &["dk", "dv"], stage_space, false);
     let (g_in_s, g_cum_s, beta_s, starts_s) =
         alloc_decay_staged_views(&mut views, &cfg, c64, dk, stage_space);
@@ -1067,10 +1105,9 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         .then(|| views.add(ScalarDType::F32, vec![dk, dv], &["dk", "dv"], stage_space, false));
     let dbeta_s = cfg.has_beta.then(|| views.add(ScalarDType::F32, vec![c64], &["c"], stage_space, false));
 
-    let use_rings = cfg.ring_stages >= 2
-        && num_chunks >= 2
-        && t.is_multiple_of(c64)
-        && stage_space == MemorySpace::Vmem;
+    let use_rings = resolve_recurrence_use_rings(cfg.ring_stages, num_chunks, t, c64, stage_space)?;
+    let seq_axis = if cfg.bthd { 1 } else { 2 };
+    let seq_bounds_from = (!t.is_multiple_of(c64)).then_some((q_g, seq_axis));
     let mut rb = StagedRingBuilder::new();
     if use_rings {
         rb.add_ring(&views, q_g, q_s, cfg.ring_stages);
@@ -1130,37 +1167,40 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         );
     }
     ops.push(ScheduleOp::elementwise(vec![dh_s], dh_cast_s, 0));
+    if do_io_s != do_s {
+        ops.push(ScheduleOp::elementwise(vec![do_s], do_io_s, 0));
+    }
 
     // Recompute V_eff (and WY T, W, U when delta_rule) in VMEM via shared forward WY builder.
     let v_eff_s = emit_wy_or_ssd_v_eff(
         &mut ops, &mut atts, &cfg, (c32, dk32, dv32), (k_s, v_s, hc_s),
-        (g_cum_s, beta_s, starts_s), wy_fwd.as_ref(), ssd_v_scaled_s,
+        (g_cum_s, beta_s, starts_s), seq_bounds_from, wy_fwd.as_ref(), ssd_v_scaled_s,
     );
 
     // Recompute S, Q_dec, K_dec
     push_reduce(
         &mut ops, &mut atts, q_s, q_dec_s, 1,
-        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::RowForward, base2: cfg.base2 },
+        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::RowForward, base2: cfg.base2 },
     );
     push_reduce(
         &mut ops, &mut atts, k_s, k_dec_s, 1,
-        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: one_bits, mode: ChunkDecayMode::RowToTerminal, base2: cfg.base2 },
+        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowToTerminal, base2: cfg.base2 },
     );
-    emit_intra_scores(&mut ops, &mut atts, &cfg, (c32, dk32), (q_s, k_s, s_raw_s, s_dec_s), (g_cum_s, starts_s));
+    emit_intra_scores(&mut ops, &mut atts, &cfg, (c32, dk32), (q_s, k_s, s_raw_s, s_dec_s), (g_cum_s, starts_s), seq_bounds_from);
 
     // dV_new = S^T @ dO + K_dec @ dH_next
-    push_product(&mut ops, &mut atts, s_dec_s, do_s, dv_intra_s, (c32, dv32, c32), (true, false));
+    push_product(&mut ops, &mut atts, s_dec_s, do_io_s, dv_intra_s, (c32, dv32, c32), (true, false));
     push_product(&mut ops, &mut atts, k_dec_s, dh_cast_s, dv_inter_s, (c32, dv32, dk32), (false, false));
     push_binop(&mut ops, &mut atts, dv_intra_s, dv_inter_s, dv_new_f32_s, ElementwiseBinOp::Add);
     ops.push(ScheduleOp::elementwise(vec![dv_new_f32_s], dv_new_cast_s, 0));
 
     // dQ & dK (inter + intra)
-    push_product(&mut ops, &mut atts, do_s, hc_s, dq_raw_inter_s, (c32, dk32, dv32), (false, true));
+    push_product(&mut ops, &mut atts, do_io_s, hc_s, dq_raw_inter_s, (c32, dk32, dv32), (false, true));
     push_reduce(
         &mut ops, &mut atts, dq_raw_inter_s, dq_inter_s, 1,
-        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::RowForward, base2: cfg.base2 },
+        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::RowForward, base2: cfg.base2 },
     );
-    push_product(&mut ops, &mut atts, do_s, v_eff_s, dm_raw_s, (c32, c32, dv32), (false, true));
+    push_product(&mut ops, &mut atts, do_io_s, v_eff_s, dm_raw_s, (c32, c32, dv32), (false, true));
     if cfg.decay == DecayAxis::PerKeyDim {
         push_reduce(
             &mut ops, &mut atts, dm_raw_s, dq_intra_s, 1,
@@ -1180,7 +1220,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         let dsd = ds_dec_s.expect("ds_dec");
         push_reduce(
             &mut ops, &mut atts, dm_raw_s, dsd, 1,
-            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::CausalIntra, base2: cfg.base2 },
+            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: cfg.scale_bits, mode: ChunkDecayMode::CausalIntra, base2: cfg.base2 },
         );
         push_product(&mut ops, &mut atts, dsd, k_s, dq_intra_s, (c32, dk32, c32), (false, false));
         push_product(&mut ops, &mut atts, dsd, q_s, dk_intra_s, (c32, dk32, c32), (true, false));
@@ -1194,7 +1234,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     push_product(&mut ops, &mut atts, v_eff_s, dh_cast_s, dk_raw_inter_s, (c32, dk32, dv32), (false, true));
     push_reduce(
         &mut ops, &mut atts, dk_raw_inter_s, dk_inter_s, 1,
-        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: one_bits, mode: ChunkDecayMode::RowToTerminal, base2: cfg.base2 },
+        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::RowToTerminal, base2: cfg.base2 },
     );
     push_binop(&mut ops, &mut atts, dk_inter_s, dk_intra_s, dk_base_s, ElementwiseBinOp::Add);
 
@@ -1208,19 +1248,19 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     // Carry dH_from_out = exp(g_last) * dH_next + Q_dec^T @ dO
     push_reduce(
         &mut ops, &mut atts, dh_s, dh_carry_s, 1,
-        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: one_bits, mode: ChunkDecayMode::TileTerminal, base2: cfg.base2 },
+        ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::TileTerminal, base2: cfg.base2 },
     );
-    push_product(&mut ops, &mut atts, q_dec_s, do_s, dh_qdo_s, (dk32, dv32, c32), (true, false));
+    push_product(&mut ops, &mut atts, q_dec_s, do_io_s, dh_qdo_s, (dk32, dv32, c32), (true, false));
     push_binop(&mut ops, &mut atts, dh_carry_s, dh_qdo_s, dh_out_s, ElementwiseBinOp::Add);
 
     if let (Some(hds), Some(dgc), Some(dgt)) = (h_dec_s, dg_cum_s, dg_term_s) {
         push_reduce(
             &mut ops, &mut atts, hc_s, hds, 1,
-            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: one_bits, mode: ChunkDecayMode::TileTerminal, base2: cfg.base2 },
+            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::TileTerminal, base2: cfg.base2 },
         );
         push_reduce(
             &mut ops, &mut atts, dgc, dgt, 0,
-            ReduceKind::TerminalGradAccum { k_view: k_s, dk_inter_view: dk_inter_s, h_dec_view: hds, dh_next_view: dh_s, starts_view: starts_s },
+            ReduceKind::TerminalGradAccum { k_view: k_s, dk_inter_view: dk_inter_s, h_dec_view: hds, dh_next_view: dh_s, starts_view: starts_s, seq_bounds_from },
         );
     }
 
@@ -1266,7 +1306,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         } else {
             push_reduce(
                 &mut ops, &mut atts, da_sum_s, da_dec_s, 1,
-                ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: one_bits, mode: ChunkDecayMode::StrictCausalIntra, base2: cfg.base2 },
+                ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: one_bits, mode: ChunkDecayMode::StrictCausalIntra, base2: cfg.base2 },
             );
             push_product(&mut ops, &mut atts, da_dec_s, k_s, dkb_a_s, (c32, dk32, c32), (false, false));
             push_product(&mut ops, &mut atts, da_dec_s, k_beta_s, dk_a_s, (c32, dk32, c32), (true, false));
@@ -1275,12 +1315,12 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         // dK_beta = -dkg_pos * exp(g) + dkb_a; dK = dk_base + dk_a + dK_beta * beta
         push_reduce(
             &mut ops, &mut atts, dkg_s, dkg_dec_s, 1,
-            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, scale_bits: neg_one_bits, mode: ChunkDecayMode::RowForward, base2: cfg.base2 },
+            ReduceKind::ChunkDecay { g_view: g_cum_s, starts_view: starts_s, seq_bounds_from, scale_bits: neg_one_bits, mode: ChunkDecayMode::RowForward, base2: cfg.base2 },
         );
         push_binop(&mut ops, &mut atts, dkg_dec_s, dkb_a_s, dkb_tot_s, ElementwiseBinOp::Add);
         push_reduce(
             &mut ops, &mut atts, dkb_tot_s, dk_beta_scaled_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         push_binop(&mut ops, &mut atts, dk_a_s, dk_beta_scaled_s, dk_wy_s, ElementwiseBinOp::Add);
         push_binop(&mut ops, &mut atts, dk_base_s, dk_wy_s, dk_final_s, ElementwiseBinOp::Add);
@@ -1288,7 +1328,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         // dV = dvb * beta; dbeta = sum_d(dkb_tot * K) + sum_d(dvb * V)
         push_reduce(
             &mut ops, &mut atts, dvb_s, dv_out_s, 1,
-            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+            ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
         );
         if let Some(dbs) = dbeta_s {
             push_reduce(&mut ops, &mut atts, dkb_tot_s, dbs, 1, ReduceKind::RowDotSum { rhs_view: k_s, scale_bits: one_bits, add_to_dst: false, per_col: false });
@@ -1307,7 +1347,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         if let Some(dbs) = dbeta_s {
             push_reduce(
                 &mut ops, &mut atts, dv_new_f32_s, dv_out_s, 1,
-                ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
+                ReduceKind::ChunkDecay { g_view: beta_s, starts_view: None, seq_bounds_from: None, scale_bits: one_bits, mode: ChunkDecayMode::RowScale, base2: false },
             );
             push_reduce(&mut ops, &mut atts, dv_new_f32_s, dbs, 1, ReduceKind::RowDotSum { rhs_view: v_s, scale_bits: one_bits, add_to_dst: false, per_col: false });
         } else {
@@ -1339,6 +1379,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
                 ReduceKind::ChunkDecay {
                     g_view: None,
                     starts_view: None,
+                    seq_bounds_from: None,
                     scale_bits: std::f32::consts::LN_2.to_bits(),
                     mode: ChunkDecayMode::RowScale,
                     base2: false,
@@ -1417,17 +1458,29 @@ pub fn build_tiled_ragged_grouped_gemm_program(
     };
     let gs_g = views.add(ScalarDType::I32, vec![e64], &["e"], MemorySpace::Gmem, false);
     let mut inputs = vec![a_g, b_g, gs_g];
+    if let Some(ref canon) = cfg.epilogue_hook {
+        let hprog = crate::hook_ir::Program::parse(canon)
+            .map_err(|e| invalid(format!("invalid RaggedGroupedGemm epilogue_hook: {e}")))?;
+        if hprog.lanes() != 1 || hprog.outputs().len() != 1 || hprog.outputs()[0].summed.is_some() {
+            return Err(invalid(
+                "RaggedGroupedGemm epilogue_hook requires 1 lane and 1 unsummarized output".into(),
+            ));
+        }
+        if cfg.hook_sides.len() != hprog.sides().len() {
+            return Err(invalid(format!(
+                "RaggedGroupedGemm hook_sides len {} != epilogue_hook declared sides {}",
+                cfg.hook_sides.len(),
+                hprog.sides().len()
+            )));
+        }
+    } else if !cfg.hook_sides.is_empty() {
+        return Err(invalid("RaggedGroupedGemm hook_sides require epilogue_hook".into()));
+    }
     for (dt, sh) in &cfg.hook_sides {
         let names = vec!["d"; sh.len()];
         inputs.push(views.add(*dt, sh.clone(), &names, MemorySpace::Gmem, false));
     }
     let (tm64, tn64, tk64) = (u64::from(cfg.tile_m), u64::from(cfg.tile_n), u64::from(cfg.tile_k));
-    if !cfg.total_tokens.is_multiple_of(tm64) {
-        return Err(invalid(format!(
-            "RaggedGroupedGemm requires total_tokens={} divisible by tile_m={tm64} for aligned M-tile HBM DMA",
-            cfg.total_tokens
-        )));
-    }
     let grid = if cfg.is_tgmm {
         let gk = u32::try_from(cfg.k.div_ceil(tk64))
             .map_err(|_| invalid("K grid overflows u32".into()))?;
@@ -1435,7 +1488,7 @@ pub fn build_tiled_ragged_grouped_gemm_program(
             .map_err(|_| invalid("N grid overflows u32".into()))?;
         [cfg.num_experts, gk, gn]
     } else {
-        let gm = u32::try_from(cfg.total_tokens / tm64)
+        let gm = u32::try_from(cfg.total_tokens.div_ceil(tm64))
             .map_err(|_| invalid("M grid overflows u32".into()))?;
         let gn = u32::try_from(cfg.n.div_ceil(tn64))
             .map_err(|_| invalid("N grid overflows u32".into()))?;
@@ -1517,133 +1570,857 @@ pub fn build_tiled_ragged_grouped_gemm_program(
 mod tests {
     use super::*;
 
+    /// Executes an actual emitted chunked-recurrence [`TiledProgram`] (`build_tiled_batched_chunk_recurrence_{fwd,bwd}`)
+    /// op-by-op in f64 (matching `mlir.rs` / `recurrence_emit.rs` exact ragged-tail zero-padding,
+    /// dynamic `last_live` terminal extraction, and pre-`exp` cross-document gating) so backward
+    /// gradients are verified directly against finite differences of the executed forward program.
+    fn eval_recurrence_tiled_program(
+        prog: &TiledProgram,
+        input_bufs: &[Vec<f64>],
+    ) -> Vec<Vec<f64>> {
+        let sched = &prog.schedule;
+        let views: BTreeMap<BufferId, &TensorView> = sched.views.iter().map(|v| (v.id, v)).collect();
+        let tmaps: BTreeMap<BufferId, &ViewTileMap> =
+            prog.tile_maps.iter().map(|m| (m.view_id, m)).collect();
+        let gshape_of = |vid: BufferId| -> Vec<usize> {
+            tmaps
+                .get(&vid)
+                .map(|m| m.global_shape.iter().map(|&d| d as usize).collect())
+                .unwrap_or_else(|| views[&vid].shape.iter().map(|&d| d as usize).collect())
+        };
+        let numel = |sh: &[usize]| -> usize { sh.iter().product::<usize>().max(1) };
+
+        let mut gmem: BTreeMap<BufferId, Vec<f64>> = BTreeMap::new();
+        let mut in_idx = 0usize;
+        let mut out_ids = Vec::new();
+        for v in &sched.views {
+            if v.space == MemorySpace::Gmem {
+                let gsh = gshape_of(v.id);
+                if v.is_output {
+                    gmem.insert(v.id, vec![0.0; numel(&gsh)]);
+                    out_ids.push(v.id);
+                } else {
+                    assert_eq!(
+                        input_bufs[in_idx].len(),
+                        numel(&gsh),
+                        "input {in_idx} (view {}) len mismatch for {:?}",
+                        v.id,
+                        gsh
+                    );
+                    gmem.insert(v.id, input_bufs[in_idx].clone());
+                    in_idx += 1;
+                }
+            }
+        }
+        assert_eq!(in_idx, input_bufs.len(), "input count mismatch");
+
+        let strides = |sh: &[usize]| -> Vec<usize> {
+            let mut st = vec![1usize; sh.len()];
+            for i in (0..sh.len().saturating_sub(1)).rev() {
+                st[i] = st[i + 1] * sh[i + 1];
+            }
+            st
+        };
+        let origins_for = |vid: BufferId, grid: [usize; 3], loops: &[(usize, usize)]| -> Vec<usize> {
+            let rank = views[&vid].shape.len();
+            let mut offs = vec![0usize; rank];
+            if let Some(tm) = tmaps.get(&vid) {
+                for m in &tm.mappings {
+                    let v = match m.source {
+                        TileIndexSource::Grid(ga) => grid[ga.index()],
+                        TileIndexSource::GridDiv { axis: ga, div } => grid[ga.index()] / div as usize,
+                        TileIndexSource::Loop(d) => loops[d as usize].0,
+                        TileIndexSource::LoopReverse(d) => {
+                            let (iv, trips) = loops[d as usize];
+                            trips - 1 - iv
+                        }
+                    };
+                    offs[m.axis] += v * m.step as usize;
+                }
+            }
+            offs
+        };
+        let valid_rows_of = |seq_bounds_from: Option<(BufferId, usize)>,
+                             tile_c: usize,
+                             grid: [usize; 3],
+                             loops: &[(usize, usize)]|
+         -> usize {
+            let Some((bv, axis)) = seq_bounds_from else {
+                return tile_c;
+            };
+            let gdim = gshape_of(bv)[axis];
+            let orig = origins_for(bv, grid, loops)[axis];
+            gdim.saturating_sub(orig).min(tile_c)
+        };
+        let doc_ids_of = |starts_view: Option<BufferId>, c: usize, locals: &BTreeMap<BufferId, Vec<f64>>| -> Option<Vec<i64>> {
+            let sv = starts_view?;
+            let st = &locals[&sv];
+            let mut d = vec![0i64; c];
+            let mut acc = 0i64;
+            for i in 0..c {
+                if st[i] != 0.0 {
+                    acc += 1;
+                }
+                d[i] = acc;
+            }
+            Some(d)
+        };
+        let apply_exp = |x: f64, base2: bool| if base2 { x.exp2() } else { x.exp() };
+
+        for gz in 0..sched.grid[2] as usize {
+            for gy in 0..sched.grid[1] as usize {
+                for gx in 0..sched.grid[0] as usize {
+                    let grid = [gx, gy, gz];
+                    let mut locals: BTreeMap<BufferId, Vec<f64>> = BTreeMap::new();
+                    for v in &sched.views {
+                        if v.space != MemorySpace::Gmem {
+                            let sh: Vec<usize> = v.shape.iter().map(|&d| d as usize).collect();
+                            locals.insert(v.id, vec![0.0; numel(&sh)]);
+                        }
+                    }
+                    let mut loops: Vec<(usize, usize)> = Vec::new();
+                    let mut loop_starts: Vec<usize> = Vec::new();
+                    let mut pc = 0usize;
+                    while pc < sched.ops.len() {
+                        let att = prog.op_attachments.get(&pc);
+                        match &sched.ops[pc] {
+                            ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                                let trips = *trip_count_hint as usize;
+                                if trips == 0 {
+                                    let mut depth = 1usize;
+                                    pc += 1;
+                                    while depth > 0 {
+                                        match sched.ops[pc] {
+                                            ScheduleOp::LoopStart { .. } => depth += 1,
+                                            ScheduleOp::LoopEnd { .. } => depth -= 1,
+                                            _ => {}
+                                        }
+                                        pc += 1;
+                                    }
+                                    continue;
+                                }
+                                loops.push((0, trips));
+                                loop_starts.push(pc);
+                            }
+                            ScheduleOp::LoopEnd { .. } => {
+                                let (iv, trips) = loops.last_mut().unwrap();
+                                *iv += 1;
+                                if *iv < *trips {
+                                    pc = *loop_starts.last().unwrap() + 1;
+                                    continue;
+                                }
+                                loops.pop();
+                                loop_starts.pop();
+                            }
+                            ScheduleOp::GenericStore { dst, .. } => {
+                                locals.get_mut(dst).unwrap().fill(0.0);
+                            }
+                            ScheduleOp::AsyncCopy { src, dst, .. } => {
+                                let sv = views[src];
+                                let dv = views[dst];
+                                if sv.space == MemorySpace::Gmem && dv.space != MemorySpace::Gmem {
+                                    let gsh = gshape_of(*src);
+                                    let gst = strides(&gsh);
+                                    let tsh: Vec<usize> = sv.shape.iter().map(|&d| d as usize).collect();
+                                    let tst = strides(&tsh);
+                                    let offs = origins_for(*src, grid, &loops);
+                                    let n = numel(&tsh);
+                                    let mut out = vec![0.0; n];
+                                    let src_buf = &gmem[src];
+                                    for flat in 0..n {
+                                        let mut rem = flat;
+                                        let mut gflat = 0usize;
+                                        let mut in_b = true;
+                                        for ax in 0..tsh.len() {
+                                            let coord = rem / tst[ax];
+                                            rem %= tst[ax];
+                                            let gc = offs[ax] + coord;
+                                            if gc >= gsh[ax] {
+                                                in_b = false;
+                                                break;
+                                            }
+                                            gflat += gc * gst[ax];
+                                        }
+                                        if in_b {
+                                            out[flat] = src_buf[gflat];
+                                        }
+                                    }
+                                    locals.insert(*dst, out);
+                                } else if sv.space != MemorySpace::Gmem && dv.space == MemorySpace::Gmem {
+                                    let gsh = gshape_of(*dst);
+                                    let gst = strides(&gsh);
+                                    let tsh: Vec<usize> = dv.shape.iter().map(|&d| d as usize).collect();
+                                    let tst = strides(&tsh);
+                                    let offs = origins_for(*dst, grid, &loops);
+                                    let n = numel(&tsh);
+                                    let radd = matches!(att, Some(TileOpAttachment::Drain(DrainMode::ReduceAdd)));
+                                    let src_buf = &locals[src];
+                                    let dst_buf = gmem.get_mut(dst).unwrap();
+                                    for flat in 0..n {
+                                        let mut rem = flat;
+                                        let mut gflat = 0usize;
+                                        let mut in_b = true;
+                                        for ax in 0..tsh.len() {
+                                            let coord = rem / tst[ax];
+                                            rem %= tst[ax];
+                                            let gc = offs[ax] + coord;
+                                            if gc >= gsh[ax] {
+                                                in_b = false;
+                                                break;
+                                            }
+                                            gflat += gc * gst[ax];
+                                        }
+                                        if in_b {
+                                            if radd {
+                                                dst_buf[gflat] += src_buf[flat];
+                                            } else {
+                                                dst_buf[gflat] = src_buf[flat];
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    let v = locals[src].clone();
+                                    locals.insert(*dst, v);
+                                }
+                            }
+                            ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
+                                let (tl, tr) = match att {
+                                    Some(TileOpAttachment::Product { transpose_lhs, transpose_rhs }) => {
+                                        (*transpose_lhs, *transpose_rhs)
+                                    }
+                                    _ => (false, false),
+                                };
+                                let (m, n, k) = (*m as usize, *n as usize, *k as usize);
+                                let a = &locals[lhs];
+                                let b = &locals[rhs];
+                                let mut out = vec![0.0; m * n];
+                                for r in 0..m {
+                                    for c in 0..n {
+                                        let mut s = 0.0;
+                                        for kk in 0..k {
+                                            let av = if tl { a[kk * m + r] } else { a[r * k + kk] };
+                                            let bv = if tr { b[c * k + kk] } else { b[kk * n + c] };
+                                            s += av * bv;
+                                        }
+                                        out[r * n + c] = s;
+                                    }
+                                }
+                                locals.insert(*acc, out);
+                            }
+                            ScheduleOp::Elementwise { inputs, output, .. } => {
+                                let out = match att {
+                                    None => locals[&inputs[0]].clone(),
+                                    Some(TileOpAttachment::ElementwiseOp(op)) => {
+                                        let a = &locals[&inputs[0]];
+                                        let b = &locals[&inputs[1]];
+                                        a.iter()
+                                            .zip(b)
+                                            .map(|(&x, &y)| match op {
+                                                ElementwiseOp::Add => x + y,
+                                                ElementwiseOp::Sub => x - y,
+                                                ElementwiseOp::Mul => x * y,
+                                            })
+                                            .collect()
+                                    }
+                                    other => panic!("unexpected Elementwise attachment {other:?}"),
+                                };
+                                locals.insert(*output, out);
+                            }
+                            ScheduleOp::Reduce { src, dst, .. } => {
+                                let Some(TileOpAttachment::Reduce(kind)) = att else {
+                                    panic!("Reduce missing attachment at op {pc}");
+                                };
+                                let sv = views[src];
+                                let dv = views[dst];
+                                match kind {
+                                    ReduceKind::ChunkCumsum { starts_view, base2, reverse } => {
+                                        let c = sv.shape[0] as usize;
+                                        let cols = if sv.shape.len() == 2 { sv.shape[1] as usize } else { 1 };
+                                        let inp = &locals[src];
+                                        let starts = starts_view.map(|id| locals[&id].clone());
+                                        let scale = if *base2 { std::f64::consts::LOG2_E } else { 1.0 };
+                                        let mut out = vec![0.0; c * cols];
+                                        for col in 0..cols {
+                                            let mut acc = 0.0;
+                                            if *reverse {
+                                                for r in (0..c).rev() {
+                                                    acc += inp[r * cols + col] * scale;
+                                                    out[r * cols + col] = acc;
+                                                    if starts.as_ref().is_some_and(|st| st[r] != 0.0) {
+                                                        acc = 0.0;
+                                                    }
+                                                }
+                                            } else {
+                                                for r in 0..c {
+                                                    if starts.as_ref().is_some_and(|st| st[r] != 0.0) {
+                                                        acc = 0.0;
+                                                    }
+                                                    acc += inp[r * cols + col] * scale;
+                                                    out[r * cols + col] = acc;
+                                                }
+                                            }
+                                        }
+                                        locals.insert(*dst, out);
+                                    }
+                                    ReduceKind::ChunkDecay {
+                                        g_view,
+                                        starts_view,
+                                        seq_bounds_from,
+                                        scale_bits,
+                                        mode,
+                                        base2,
+                                    } => {
+                                        let sc = f32::from_bits(*scale_bits) as f64;
+                                        let sbuf = &locals[src];
+                                        if *mode == ChunkDecayMode::RowScale && g_view.is_none() && starts_view.is_none() {
+                                            let out: Vec<f64> = sbuf.iter().map(|&x| x * sc).collect();
+                                            locals.insert(*dst, out);
+                                        } else {
+                                            let (m, n) = (sv.shape[0] as usize, sv.shape[1] as usize);
+                                            let vr = valid_rows_of(*seq_bounds_from, m, grid, &loops);
+                                            let last_live = vr.saturating_sub(1);
+                                            let doc = doc_ids_of(*starts_view, m, &locals);
+                                            let mut out = vec![0.0; m * n];
+                                            match mode {
+                                                ChunkDecayMode::CausalIntra | ChunkDecayMode::StrictCausalIntra => {
+                                                    let strict = *mode == ChunkDecayMode::StrictCausalIntra;
+                                                    let g = g_view.map(|id| &locals[&id]);
+                                                    for r in 0..m {
+                                                        for c in 0..m {
+                                                            let ok = r < vr
+                                                                && (if strict { c < r } else { c <= r })
+                                                                && doc.as_ref().is_none_or(|d| d[r] == d[c]);
+                                                            if ok {
+                                                                let dec = g.map_or(1.0, |gv| apply_exp(gv[r] - gv[c], *base2));
+                                                                out[r * m + c] = sbuf[r * m + c] * sc * dec;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                ChunkDecayMode::RowScale => {
+                                                    let b = g_view.map(|id| &locals[&id]);
+                                                    for r in 0..m {
+                                                        let bv = b.map_or(1.0, |bv| bv[r]);
+                                                        for c in 0..n {
+                                                            out[r * n + c] = sbuf[r * n + c] * sc * bv;
+                                                        }
+                                                    }
+                                                }
+                                                ChunkDecayMode::RowForward => {
+                                                    let g = g_view.map(|id| (views[&id], &locals[&id]));
+                                                    for r in 0..m {
+                                                        let live_doc = doc.as_ref().is_none_or(|d| d[r] == 0);
+                                                        for c in 0..n {
+                                                            let dec = match g {
+                                                                Some((gv, gb)) if gv.shape.len() == 1 => apply_exp(gb[r], *base2),
+                                                                Some((_, gb)) => apply_exp(gb[r * n + c], *base2),
+                                                                None => 1.0,
+                                                            };
+                                                            out[r * n + c] = if live_doc { sbuf[r * n + c] * sc * dec } else { 0.0 };
+                                                        }
+                                                    }
+                                                }
+                                                ChunkDecayMode::RowToTerminal => {
+                                                    let g = g_view.map(|id| (views[&id], &locals[&id]));
+                                                    for r in 0..m {
+                                                        let live = r < vr
+                                                            && doc.as_ref().is_none_or(|d| d[r] == d[last_live]);
+                                                        for c in 0..n {
+                                                            if live {
+                                                                let dec = match g {
+                                                                    Some((gv, gb)) if gv.shape.len() == 1 => {
+                                                                        apply_exp(gb[last_live] - gb[r], *base2)
+                                                                    }
+                                                                    Some((_, gb)) => {
+                                                                        apply_exp(gb[last_live * n + c] - gb[r * n + c], *base2)
+                                                                    }
+                                                                    None => 1.0,
+                                                                };
+                                                                out[r * n + c] = sbuf[r * n + c] * sc * dec;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                ChunkDecayMode::TileTerminal => {
+                                                    let g = g_view.map(|id| (views[&id], &locals[&id]));
+                                                    let g_rows = g.map_or(m, |(gv, _)| gv.shape[0] as usize);
+                                                    let vr_g = valid_rows_of(*seq_bounds_from, g_rows, grid, &loops);
+                                                    let ll_g = vr_g.saturating_sub(1);
+                                                    let doc_g = doc_ids_of(*starts_view, g_rows, &locals);
+                                                    let same_doc = doc_g.as_ref().is_none_or(|d| d[ll_g] == 0);
+                                                    for r in 0..m {
+                                                        for c in 0..n {
+                                                            if same_doc {
+                                                                let dec = match g {
+                                                                    Some((gv, gb)) if gv.shape.len() == 1 => apply_exp(gb[ll_g], *base2),
+                                                                    Some((_, gb)) => apply_exp(gb[ll_g * m + r], *base2),
+                                                                    None => 1.0,
+                                                                };
+                                                                out[r * n + c] = sbuf[r * n + c] * sc * dec;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            locals.insert(*dst, out);
+                                        }
+                                    }
+                                    ReduceKind::UnitLowerTriSolve => {
+                                        let c = sv.shape[0] as usize;
+                                        let a = &locals[src];
+                                        let mut t = vec![0.0; c * c];
+                                        for i in 0..c {
+                                            t[i * c + i] = 1.0;
+                                            for j in 0..i {
+                                                let mut s = 0.0;
+                                                for k in j..i {
+                                                    s -= a[i * c + k] * t[k * c + j];
+                                                }
+                                                t[i * c + j] = s;
+                                            }
+                                        }
+                                        locals.insert(*dst, t);
+                                    }
+                                    ReduceKind::RowDotSum { rhs_view, scale_bits, add_to_dst, per_col } => {
+                                        let (m, n) = (sv.shape[0] as usize, sv.shape[1] as usize);
+                                        let sc = f32::from_bits(*scale_bits) as f64;
+                                        let a = &locals[src];
+                                        let b = &locals[rhs_view];
+                                        let mut out = if *add_to_dst {
+                                            locals[dst].clone()
+                                        } else {
+                                            vec![0.0; if *per_col { m * n } else { m }]
+                                        };
+                                        for r in 0..m {
+                                            if *per_col {
+                                                for c in 0..n {
+                                                    out[r * n + c] += a[r * n + c] * b[r * n + c] * sc;
+                                                }
+                                            } else {
+                                                let mut s = 0.0;
+                                                for c in 0..n {
+                                                    s += a[r * n + c] * b[r * n + c];
+                                                }
+                                                out[r] += s * sc;
+                                            }
+                                        }
+                                        locals.insert(*dst, out);
+                                    }
+                                    ReduceKind::TerminalGradAccum {
+                                        k_view,
+                                        dk_inter_view,
+                                        h_dec_view,
+                                        dh_next_view,
+                                        starts_view,
+                                        seq_bounds_from,
+                                    } => {
+                                        let (c, dk) = (views[k_view].shape[0] as usize, views[k_view].shape[1] as usize);
+                                        let dv_dim = views[h_dec_view].shape[1] as usize;
+                                        let per_col = dv.shape.len() == 2;
+                                        let vr = valid_rows_of(*seq_bounds_from, c, grid, &loops);
+                                        let last_live = vr.saturating_sub(1);
+                                        let doc = doc_ids_of(*starts_view, c, &locals);
+                                        let k = &locals[k_view];
+                                        let dki = &locals[dk_inter_view];
+                                        let hdec = &locals[h_dec_view];
+                                        let dhn = &locals[dh_next_view];
+                                        let mut out = locals[src].clone();
+                                        let same_doc_term = doc.as_ref().is_none_or(|d| d[last_live] == 0);
+                                        if per_col {
+                                            for d in 0..dk {
+                                                let mut term = 0.0;
+                                                if same_doc_term {
+                                                    for v in 0..dv_dim {
+                                                        term += hdec[d * dv_dim + v] * dhn[d * dv_dim + v];
+                                                    }
+                                                }
+                                                for r in 0..vr {
+                                                    if doc.as_ref().is_none_or(|dd| dd[r] == dd[last_live]) {
+                                                        term += dki[r * dk + d] * k[r * dk + d];
+                                                    }
+                                                }
+                                                out[last_live * dk + d] += term;
+                                            }
+                                        } else {
+                                            let mut term = 0.0;
+                                            if same_doc_term {
+                                                for idx in 0..dk * dv_dim {
+                                                    term += hdec[idx] * dhn[idx];
+                                                }
+                                            }
+                                            for r in 0..vr {
+                                                if doc.as_ref().is_none_or(|dd| dd[r] == dd[last_live]) {
+                                                    for d in 0..dk {
+                                                        term += dki[r * dk + d] * k[r * dk + d];
+                                                    }
+                                                }
+                                            }
+                                            out[last_live] += term;
+                                        }
+                                        locals.insert(*dst, out);
+                                    }
+                                    ReduceKind::PerKeyIntraScores {
+                                        k_view,
+                                        g_view,
+                                        beta_view,
+                                        starts_view,
+                                        scale_bits,
+                                        strict,
+                                        base2,
+                                    } => {
+                                        let (c, dk) = (sv.shape[0] as usize, sv.shape[1] as usize);
+                                        let sc = f32::from_bits(*scale_bits) as f64;
+                                        let q = &locals[src];
+                                        let k = &locals[k_view];
+                                        let g = &locals[g_view];
+                                        let beta = beta_view.map(|id| &locals[&id]);
+                                        let doc = doc_ids_of(*starts_view, c, &locals);
+                                        // Mirror `recurrence_emit.rs` exact B=min(16,C) sub-chunk anchored
+                                        // evaluation (pre-exp doc gating) in f32 precision to catch any
+                                        // overflow/NaN (`exp(+95) -> inf -> 0*inf = NaN`)!
+                                        let b = 16.min(c);
+                                        let nb = c / b;
+                                        let mut out = vec![0.0; c * c];
+                                        for a in 0..nb {
+                                            for j in 0..=a {
+                                                if a > j {
+                                                    let p = a * b;
+                                                    for r in 0..b {
+                                                        let gi = p + r;
+                                                        let bf = beta.map_or(1.0, |bv| bv[gi]);
+                                                        for cc in 0..b {
+                                                            let gj = j * b + cc;
+                                                            let mut dot = 0.0f64;
+                                                            for d in 0..dk {
+                                                                let ok_q = doc.as_ref().is_none_or(|dd| dd[gi] == dd[p]);
+                                                                let ok_k = doc.as_ref().is_none_or(|dd| dd[gj] == dd[p]);
+                                                                let dq = if ok_q { g[gi * dk + d] - g[p * dk + d] } else { 0.0 };
+                                                                let dkv = if ok_k { g[p * dk + d] - g[gj * dk + d] } else { 0.0 };
+                                                                let eq = (apply_exp(dq, *base2) as f32) as f64;
+                                                                let ek = (apply_exp(dkv, *base2) as f32) as f64;
+                                                                let qd = if ok_q { q[gi * dk + d] * sc * bf * eq } else { 0.0 };
+                                                                let kd = if ok_k { k[gj * dk + d] * ek } else { 0.0 };
+                                                                assert!(qd.is_finite() && kd.is_finite(), "PerKeyIntraScores non-finite qd/kd at ({gi},{gj},{d})");
+                                                                dot += qd * kd;
+                                                            }
+                                                            out[gi * c + gj] = dot;
+                                                        }
+                                                    }
+                                                } else {
+                                                    let p = a * b;
+                                                    for r in 0..b {
+                                                        let gi = p + r;
+                                                        let bf = beta.map_or(1.0, |bv| bv[gi]);
+                                                        for cc in 0..b {
+                                                            let gj = p + cc;
+                                                            let ok = (if *strict { cc < r } else { cc <= r })
+                                                                && doc.as_ref().is_none_or(|dd| dd[gi] == dd[gj]);
+                                                            let mut dot = 0.0;
+                                                            for d in 0..dk {
+                                                                let diff = if ok { g[gi * dk + d] - g[gj * dk + d] } else { 0.0 };
+                                                                let eg = (apply_exp(diff, *base2) as f32) as f64;
+                                                                let term = if ok { q[gi * dk + d] * sc * bf * k[gj * dk + d] * eg } else { 0.0 };
+                                                                assert!(term.is_finite(), "PerKeyIntraScores diag non-finite at ({gi},{gj},{d})");
+                                                                dot += term;
+                                                            }
+                                                            out[gi * c + gj] = dot;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        locals.insert(*dst, out);
+                                    }
+                                    ReduceKind::PerKeyIntraGrad {
+                                        dk_dst,
+                                        q_view,
+                                        k_view,
+                                        g_view,
+                                        beta_view,
+                                        starts_view,
+                                        scale_bits,
+                                        strict,
+                                        base2,
+                                    } => {
+                                        let (c, dk) = (dv.shape[0] as usize, dv.shape[1] as usize);
+                                        let sc = f32::from_bits(*scale_bits) as f64;
+                                        let ds = &locals[src];
+                                        let q = &locals[q_view];
+                                        let k = &locals[k_view];
+                                        let g = &locals[g_view];
+                                        let beta = beta_view.map(|id| &locals[&id]);
+                                        let doc = doc_ids_of(*starts_view, c, &locals);
+                                        let b = 16.min(c);
+                                        let nb = c / b;
+                                        let mut dq = vec![0.0; c * dk];
+                                        let mut dko = vec![0.0; c * dk];
+                                        for a in 0..nb {
+                                            for j in 0..=a {
+                                                let p = a * b;
+                                                for r in 0..b {
+                                                    let gi = p + r;
+                                                    let bf = beta.map_or(1.0, |bv| bv[gi]);
+                                                    for cc in 0..b {
+                                                        let gj = j * b + cc;
+                                                        let ok = if a > j {
+                                                            doc.as_ref().is_none_or(|dd| dd[gi] == dd[p] && dd[gj] == dd[p])
+                                                        } else {
+                                                            (if *strict { cc < r } else { cc <= r })
+                                                                && doc.as_ref().is_none_or(|dd| dd[gi] == dd[gj])
+                                                        };
+                                                        let dsv = if ok { ds[gi * c + gj] * sc * bf } else { 0.0 };
+                                                        for d in 0..dk {
+                                                            let diff = if ok { g[gi * dk + d] - g[gj * dk + d] } else { 0.0 };
+                                                            let eg = (apply_exp(diff, *base2) as f32) as f64;
+                                                            assert!(eg.is_finite(), "PerKeyIntraGrad non-finite eg at ({gi},{gj},{d})");
+                                                            if ok {
+                                                                dq[gi * dk + d] += dsv * k[gj * dk + d] * eg;
+                                                                dko[gj * dk + d] += dsv * q[gi * dk + d] * eg;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        locals.insert(*dst, dq);
+                                        locals.insert(*dk_dst, dko);
+                                    }
+                                    other => panic!("unexpected ReduceKind {other:?} in recurrence IR executor"),
+                                }
+                            }
+                            _ => {}
+                        }
+                        pc += 1;
+                    }
+                }
+            }
+        }
+        out_ids.into_iter().map(|id| gmem.remove(&id).unwrap()).collect()
+    }
+
     #[test]
-    fn batched_chunk_bwd_decay_grad_scaling_and_fused_bwd_guard() {
+    fn batched_chunk_ir_execution_fd_ragged_kda_and_contracts() {
         let base_cfg = BatchedChunkRecurrenceConfig {
             batch: 1,
             num_k_heads: 1,
             num_v_heads: 1,
             seq_len: 16,
-            chunk_size: 16,
-            key_dim: 8,
-            value_dim: 8,
+            chunk_size: 8,
+            key_dim: 4,
+            value_dim: 4,
             io_dtype: ScalarDType::F32,
             out_dtype: ScalarDType::F32,
             decay: DecayAxis::PerHead,
             delta_rule: false,
             bthd: false,
-            scale_bits: 1.0f32.to_bits(),
+            scale_bits: 0.5f32.to_bits(),
             base2: true,
             input_is_cumsum: false,
             has_beta: false,
             has_initial_state: false,
-            emit_chunk_states: false,
+            emit_chunk_states: true,
             has_starts: false,
             epilogue_norm: None,
             prologue_qknorm_rope: None,
             ring_stages: 1,
         };
 
-        // 1. Raw decay + base2=true: backward reverse cumsum must be UNSCALED (`base2: false`)
-        //    so `dL/dg_raw` equals finite-difference truth (never inflated by `LOG2_E = 1.4427x`).
-        let raw_b2 = build_tiled_batched_chunk_recurrence_bwd("bwd_raw_b2", base_cfg, MemorySpace::Vmem, 1).unwrap();
-        let rev_cs: Vec<_> = raw_b2.op_attachments.values().filter_map(|a| match a {
-            TileOpAttachment::Reduce(ReduceKind::ChunkCumsum { base2, reverse: true, .. }) => Some(*base2),
-            _ => None,
-        }).collect();
-        assert_eq!(rev_cs, vec![false], "raw decay backward reverse cumsum must have base2=false (unscaled)");
+        // 1. Execute ACTUAL emitted fwd + bwd TiledPrograms across SSD, GDN, and KDA in both
+        //    raw-decay (`base2=true`) and pre-cumulated (`input_is_cumsum=true, base2=true`) modes,
+        //    verifying exact `dL/dg` parity against central finite differences of executed fwd!
+        for (decay, delta_rule, has_beta, input_is_cumsum) in [
+            (DecayAxis::PerHead, false, false, false), // SSD raw base2
+            (DecayAxis::PerHead, false, false, true),  // SSD pre-cum base2
+            (DecayAxis::PerHead, true, true, false),   // GDN raw base2
+            (DecayAxis::PerKeyDim, true, true, false), // KDA raw base2
+            (DecayAxis::PerKeyDim, true, true, true),  // KDA pre-cum base2
+        ] {
+            let cfg = BatchedChunkRecurrenceConfig {
+                decay,
+                delta_rule,
+                has_beta,
+                input_is_cumsum,
+                ..base_cfg
+            };
+            let fwd = build_tiled_batched_chunk_recurrence_fwd("ir_fwd", cfg, MemorySpace::Vmem, 1).unwrap();
+            let bwd = build_tiled_batched_chunk_recurrence_bwd("ir_bwd", cfg, MemorySpace::Vmem, 1).unwrap();
+            let t = cfg.seq_len as usize;
+            let c = cfg.chunk_size as usize;
+            let (dk, dv) = (cfg.key_dim as usize, cfg.value_dim as usize);
+            let q: Vec<f64> = (0..t * dk).map(|i| (((i * 7 + 3) % 11) as f64 - 5.0) * 0.12).collect();
+            let k: Vec<f64> = (0..t * dk).map(|i| (((i * 5 + 1) % 9) as f64 - 4.0) * 0.11).collect();
+            let v: Vec<f64> = (0..t * dv).map(|i| (((i * 3 + 2) % 13) as f64 - 6.0) * 0.1).collect();
+            let g_cols = if decay == DecayAxis::PerKeyDim { dk } else { 1 };
+            let mut g = vec![0.0; t * g_cols];
+            for ch in 0..(t / c) {
+                for col in 0..g_cols {
+                    let mut acc = 0.0;
+                    for r in 0..c {
+                        let raw = -0.05 - (((ch * 13 + r * 7 + col * 3) % 5) as f64) * 0.04;
+                        if input_is_cumsum {
+                            acc += raw * std::f64::consts::LOG2_E;
+                            g[(ch * c + r) * g_cols + col] = acc;
+                        } else {
+                            g[(ch * c + r) * g_cols + col] = raw;
+                        }
+                    }
+                }
+            }
+            let beta: Vec<f64> = (0..t).map(|i| 0.2 + ((i % 5) as f64) * 0.08).collect();
+            let d_out: Vec<f64> = (0..t * dv).map(|i| (((i * 11 + 5) % 7) as f64 - 3.0) * 0.15).collect();
+            let d_ht: Vec<f64> = (0..dk * dv).map(|i| (((i * 3 + 1) % 5) as f64 - 2.0) * 0.2).collect();
 
-        // 2. Pre-cumulated base-2 decay (`input_is_cumsum=true, base2=true`): must scale `dg` by `LN_2` once.
-        for decay in [DecayAxis::PerHead, DecayAxis::PerKeyDim] {
-            let cum_b2 = build_tiled_batched_chunk_recurrence_bwd(
-                "bwd_cum_b2",
-                BatchedChunkRecurrenceConfig { decay, input_is_cumsum: true, base2: true, ..base_cfg },
-                MemorySpace::Vmem,
-                1,
-            ).unwrap();
+            let run_fwd = |g_in: &[f64]| -> Vec<Vec<f64>> {
+                let mut ins = vec![q.clone(), k.clone(), v.clone(), g_in.to_vec()];
+                if has_beta {
+                    ins.push(beta.clone());
+                }
+                eval_recurrence_tiled_program(&fwd, &ins)
+            };
+            let fwd_outs = run_fwd(&g);
+            let h_chunks = &fwd_outs[2];
+            let mut bwd_ins = vec![q.clone(), k.clone(), v.clone(), d_out.clone(), g.clone()];
+            if has_beta {
+                bwd_ins.push(beta.clone());
+            }
+            bwd_ins.push(h_chunks.clone());
+            bwd_ins.push(d_ht.clone());
+            let bwd_outs = eval_recurrence_tiled_program(&bwd, &bwd_ins);
+            let dg = &bwd_outs[3];
+            let loss_of = |g_in: &[f64]| -> f64 {
+                let outs = run_fwd(g_in);
+                let lo: f64 = outs[0].iter().zip(&d_out).map(|(a, b)| a * b).sum();
+                let lh: f64 = outs[1].iter().zip(&d_ht).map(|(a, b)| a * b).sum();
+                lo + lh
+            };
+            let eps = 1e-6;
+            for idx in 0..g.len() {
+                let mut gp = g.clone();
+                let mut gm = g.clone();
+                gp[idx] += eps;
+                gm[idx] -= eps;
+                let fd = (loss_of(&gp) - loss_of(&gm)) / (2.0 * eps);
+                assert!(
+                    (dg[idx] - fd).abs() < 1e-5,
+                    "IR FD mismatch ({decay:?} delta={delta_rule} cum={input_is_cumsum}) dg[{idx}]: got {} vs fd {fd}",
+                    dg[idx]
+                );
+            }
+        }
+
+        // 2. Ragged pre-cumulated `T=192, C=128` SSD (`H0=1, K=0, g2=-1` at last live token of
+        //    each chunk): executed IR must yield `H_final == 0.25` (NOT 0.5) and exact terminal
+        //    `dg[191]` (NOT 0.0)!
+        {
+            let rcfg = BatchedChunkRecurrenceConfig {
+                seq_len: 192,
+                chunk_size: 128,
+                key_dim: 2,
+                value_dim: 2,
+                decay: DecayAxis::PerHead,
+                delta_rule: false,
+                base2: true,
+                input_is_cumsum: true,
+                has_beta: false,
+                has_initial_state: true,
+                emit_chunk_states: true,
+                ..base_cfg
+            };
+            let rfwd = build_tiled_batched_chunk_recurrence_fwd("rag_fwd", rcfg, MemorySpace::Vmem, 1).unwrap();
+            let rbwd = build_tiled_batched_chunk_recurrence_bwd("rag_bwd", rcfg, MemorySpace::Vmem, 1).unwrap();
+            let q = vec![0.0; 192 * 2];
+            let k = vec![0.0; 192 * 2];
+            let v = vec![0.0; 192 * 2];
+            let mut g = vec![-0.5; 192];
+            g[127] = -1.0; // chunk 0 last live token
+            g[191] = -1.0; // chunk 1 ragged last live token (index 63 inside 128-row chunk!)
+            let h0 = vec![1.0; 4];
+            let outs = eval_recurrence_tiled_program(&rfwd, &[q.clone(), k.clone(), v.clone(), g.clone(), h0.clone()]);
+            for (i, &hv) in outs[1].iter().enumerate() {
+                assert!((hv - 0.25).abs() < 1e-12, "ragged T=192 C=128 H_final[{i}]: got {hv}, want 0.25");
+            }
+            let d_out = vec![0.0; 192 * 2];
+            let d_ht = vec![1.0; 4];
+            let bouts = eval_recurrence_tiled_program(
+                &rbwd,
+                &[q.clone(), k.clone(), v.clone(), d_out, g.clone(), outs[2].clone(), d_ht],
+            );
+            // Loss = sum(H_final) = 4 * 2^(g[127] + g[191]) -> dL/dg[191] = 4 * 0.25 * ln(2) = ln(2).
             assert!(
-                cum_b2.op_attachments.values().any(|a| matches!(
-                    a,
-                    TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
-                        g_view: None,
-                        starts_view: None,
-                        scale_bits,
-                        mode: ChunkDecayMode::RowScale,
-                        base2: false,
-                    }) if *scale_bits == std::f32::consts::LN_2.to_bits()
-                )),
-                "pre-cumulated base2=true backward ({decay:?}) must scale dg by LN_2"
+                (bouts[3][191] - std::f64::consts::LN_2).abs() < 1e-6,
+                "ragged terminal dg[191]: got {}, want ln(2)={}",
+                bouts[3][191],
+                std::f64::consts::LN_2
             );
         }
 
-        // 3. Finite-difference f64 reference check proving exact chain-rule factors:
-        //    - raw `g_raw` with forward `exp2(cumsum(g_raw) * LOG2_E)` -> unscaled reverse cumsum (`1.0`);
-        //    - pre-cumulated `g_b2` with forward `exp2(g_b2)` -> `LN_2 * dL/d(g_cum_nat)`.
-        let q = [0.4f64, -0.3, 0.7, 0.2];
-        let k = [0.5f64, 0.6, -0.2, 0.8];
-        let v = [1.0f64, -0.5, 0.3, 0.9];
-        let d_out = [0.2f64, -0.4, 0.6, 0.5];
-        let g_raw = [-0.2f64, -0.3, -0.1, -0.25];
-        let loss_raw = |gr: &[f64; 4]| -> f64 {
-            let mut gc = [0.0f64; 4];
-            let mut s = 0.0;
-            for i in 0..4 {
-                s += gr[i];
-                gc[i] = s * std::f64::consts::LOG2_E;
-            }
-            let mut tot = 0.0;
-            for i in 0..4 {
-                for j in 0..=i {
-                    tot += d_out[i] * q[i] * k[j] * v[j] * (gc[i] - gc[j]).exp2();
+        // 3. Packed KDA `C=128` (`first 96 raw g=-1.0`, `starts[96]=1`): cross-doc pairs must be
+        //    gated BEFORE `exp` so ZERO `exp(+95) -> inf -> 0*inf = NaN` occurs in fwd or bwd!
+        {
+            let kcfg = BatchedChunkRecurrenceConfig {
+                seq_len: 128,
+                chunk_size: 128,
+                key_dim: 4,
+                value_dim: 4,
+                decay: DecayAxis::PerKeyDim,
+                delta_rule: true,
+                base2: false,
+                input_is_cumsum: false,
+                has_beta: true,
+                has_starts: true,
+                has_initial_state: false,
+                emit_chunk_states: true,
+                ..base_cfg
+            };
+            let kfwd = build_tiled_batched_chunk_recurrence_fwd("pk_kda_fwd", kcfg, MemorySpace::Vmem, 1).unwrap();
+            let kbwd = build_tiled_batched_chunk_recurrence_bwd("pk_kda_bwd", kcfg, MemorySpace::Vmem, 1).unwrap();
+            let q: Vec<f64> = (0..128 * 4).map(|i| (((i * 3 + 1) % 7) as f64 - 3.0) * 0.1).collect();
+            let k: Vec<f64> = (0..128 * 4).map(|i| (((i * 5 + 2) % 9) as f64 - 4.0) * 0.1).collect();
+            let v: Vec<f64> = (0..128 * 4).map(|i| (((i * 7 + 3) % 11) as f64 - 5.0) * 0.1).collect();
+            let mut g = vec![-0.1; 128 * 4];
+            for r in 0..96 {
+                for d in 0..4 {
+                    g[r * 4 + d] = -1.0; // accumulates to -96 before doc boundary at token 96!
                 }
             }
-            tot
-        };
-        let mut dgc_nat = [0.0f64; 4];
-        let mut g_nat = [0.0f64; 4];
-        let mut s = 0.0;
-        for i in 0..4 {
-            s += g_raw[i];
-            g_nat[i] = s;
-        }
-        for i in 0..4 {
-            for j in 0..=i {
-                let term = d_out[i] * q[i] * k[j] * v[j] * (g_nat[i] - g_nat[j]).exp();
-                dgc_nat[i] += term;
-                dgc_nat[j] -= term;
+            let beta = vec![0.25; 128];
+            let mut starts = vec![0.0; 128];
+            starts[96] = 1.0;
+            let kouts = eval_recurrence_tiled_program(
+                &kfwd,
+                &[q.clone(), k.clone(), v.clone(), g.clone(), beta.clone(), starts.clone()],
+            );
+            assert!(kouts[0].iter().all(|x| x.is_finite()), "packed KDA fwd O contains NaN/inf");
+            assert!(kouts[1].iter().all(|x| x.is_finite()), "packed KDA fwd H_final contains NaN/inf");
+            let d_out = vec![0.1; 128 * 4];
+            let d_ht = vec![0.1; 16];
+            let kbouts = eval_recurrence_tiled_program(
+                &kbwd,
+                &[q, k, v, d_out, g, beta, starts, kouts[2].clone(), d_ht],
+            );
+            for (oi, buf) in kbouts.iter().enumerate() {
+                assert!(buf.iter().all(|x| x.is_finite()), "packed KDA bwd output {oi} contains NaN/inf");
             }
-        }
-        let eps = 1e-6;
-        for i in 0..4 {
-            let mut gp = g_raw;
-            let mut gm = g_raw;
-            gp[i] += eps;
-            gm[i] -= eps;
-            let fd = (loss_raw(&gp) - loss_raw(&gm)) / (2.0 * eps);
-            let rev_unscaled: f64 = dgc_nat[i..].iter().sum();
-            assert!((rev_unscaled - fd).abs() < 1e-9, "raw decay grad[{i}]: got {rev_unscaled} vs fd {fd}");
-        }
-        let g_b2 = [g_nat[0] * std::f64::consts::LOG2_E, g_nat[1] * std::f64::consts::LOG2_E, g_nat[2] * std::f64::consts::LOG2_E, g_nat[3] * std::f64::consts::LOG2_E];
-        let loss_b2 = |gb: &[f64; 4]| -> f64 {
-            let mut tot = 0.0;
-            for i in 0..4 {
-                for j in 0..=i {
-                    tot += d_out[i] * q[i] * k[j] * v[j] * (gb[i] - gb[j]).exp2();
-                }
-            }
-            tot
-        };
-        for i in 0..4 {
-            let mut gp = g_b2;
-            let mut gm = g_b2;
-            gp[i] += eps;
-            gm[i] -= eps;
-            let fd = (loss_b2(&gp) - loss_b2(&gm)) / (2.0 * eps);
-            let analytic = dgc_nat[i] * std::f64::consts::LN_2;
-            assert!((analytic - fd).abs() < 1e-9, "pre-cumulated base2 grad[{i}]: got {analytic} vs fd {fd}");
         }
 
-        // 4. Fused prologue/epilogue backward options must be explicitly rejected (never silently dropped).
+        // 4. Mixed `io_dtype=BF16` + `out_dtype=F32` backward `dO` ABI must take `F32` (matching `O`).
+        let mixed_cfg = BatchedChunkRecurrenceConfig {
+            io_dtype: ScalarDType::Bf16,
+            out_dtype: ScalarDType::F32,
+            ..base_cfg
+        };
+        let mixed_bwd = build_tiled_batched_chunk_recurrence_bwd("mixed_bwd", mixed_cfg, MemorySpace::Vmem, 1).unwrap();
+        let gmem_ins: Vec<_> = mixed_bwd
+            .schedule
+            .views
+            .iter()
+            .filter(|v| v.space == MemorySpace::Gmem && !v.is_output)
+            .collect();
+        assert_eq!(gmem_ins[0].dtype, ScalarDType::Bf16, "q must be BF16");
+        assert_eq!(gmem_ins[3].dtype, ScalarDType::F32, "dO must match out_dtype=F32");
+
+        // 5. Explicit rejections: fused bwd options, unsupported ring_stages > 2, pinned ring_stages=2
+        //    on ragged tail, MoE output_summed hook, and mismatched MoE hook_sides.
         let bad_ep = BatchedChunkRecurrenceConfig {
             epilogue_norm: Some(GatedRmsNormConfig { eps_bits: 1e-6f32.to_bits(), activation: GateActivation::Silu, has_weight: true }),
             ..base_cfg
@@ -1654,5 +2431,33 @@ mod tests {
             ..base_cfg
         };
         assert!(build_tiled_batched_chunk_recurrence_bwd("bad_pr", bad_pr, MemorySpace::Vmem, 1).is_err());
+        let bad_rs3 = BatchedChunkRecurrenceConfig { ring_stages: 3, ..base_cfg };
+        assert!(build_tiled_batched_chunk_recurrence_fwd("bad_rs3", bad_rs3, MemorySpace::Vmem, 1).is_err());
+        let bad_rag_rs2 = BatchedChunkRecurrenceConfig { seq_len: 192, chunk_size: 128, ring_stages: 2, ..base_cfg };
+        assert!(build_tiled_batched_chunk_recurrence_fwd("bad_rag_rs2", bad_rag_rs2, MemorySpace::Vmem, 1).is_err());
+
+        let mut hb_sum = crate::hook_ir::Builder::new(1);
+        let l0 = hb_sum.lane(0).unwrap();
+        hb_sum.output_summed(l0, crate::hook_ir::Dtype::F32, crate::hook_ir::Sum::Row).unwrap();
+        let sum_canon = hb_sum.finish().unwrap().canonical();
+        let bad_moe_sum = RaggedGroupedGemmConfig {
+            num_experts: 2, total_tokens: 128, k: 128, n: 128, tile_m: 128, tile_n: 128, tile_k: 128,
+            io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16, is_tgmm: false, transpose_b: false,
+            epilogue_hook: Some(sum_canon), hook_sides: Vec::new(),
+        };
+        assert!(build_tiled_ragged_grouped_gemm_program("bad_sum", bad_moe_sum, 1).is_err());
+
+        let mut hb_side = crate::hook_ir::Builder::new(1);
+        let l0 = hb_side.lane(0).unwrap();
+        let s0 = hb_side.side(crate::hook_ir::Dtype::F32, crate::hook_ir::Index::COL).unwrap();
+        let add = hb_side.binary(crate::hook_ir::Binary::Add, l0, s0).unwrap();
+        hb_side.output(add, crate::hook_ir::Dtype::Bf16).unwrap();
+        let side_canon = hb_side.finish().unwrap().canonical();
+        let bad_moe_sides = RaggedGroupedGemmConfig {
+            num_experts: 2, total_tokens: 128, k: 128, n: 128, tile_m: 128, tile_n: 128, tile_k: 128,
+            io_dtype: ScalarDType::Bf16, out_dtype: ScalarDType::Bf16, is_tgmm: false, transpose_b: false,
+            epilogue_hook: Some(side_canon), hook_sides: Vec::new(),
+        };
+        assert!(build_tiled_ragged_grouped_gemm_program("bad_sides", bad_moe_sides, 1).is_err());
     }
 }
