@@ -1832,6 +1832,7 @@ fn codegen_emit_gated_read_ptx<'py>(
     per_row_46_mae=false,
     row_width_hint=0,
     ceil_pow2_scale=false,
+    block_2d_128=false,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn codegen_emit_block_quantize_ptx<'py>(
@@ -1862,6 +1863,7 @@ fn codegen_emit_block_quantize_ptx<'py>(
     per_row_46_mae: bool,
     row_width_hint: u32,
     ceil_pow2_scale: bool,
+    block_2d_128: bool,
 ) -> PyResult<Bound<'py, PyDict>> {
     let fmt = match format {
         "mxfp8" => BlockQuantFormat::MxFp8,
@@ -1906,6 +1908,7 @@ fn codegen_emit_block_quantize_ptx<'py>(
         per_row_46_mae,
         row_width_hint,
         ceil_pow2_scale,
+        block_2d_128,
     };
     let generated = emit_block_quantize_ptx_with_options(spec, opts, facts)
         .map_err(|err| emit_err("block quantize", err))?;

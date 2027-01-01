@@ -5609,6 +5609,70 @@ mod tests {
                 assert_eq!(res_dual.buffers[1], want_rc, "dual ceil_pow2_scale row codes mismatch");
                 assert_eq!(res_dual.buffers[4], want_cs, "dual ceil_pow2_scale col scales mismatch");
                 assert_eq!(res_dual.buffers[3], want_cc, "dual ceil_pow2_scale col codes mismatch");
+
+                // 2D 128x128 block FP8 quantization (`block_2d_128=true`, dual_orientation=true,
+                // tiled row & col scales): single CTA caches 128x128 in SMEM, computes one
+                // DeepGEMM `ceil_pow2(max(amax, 1e-4) / 448)` scale per 128x128 block, and emits
+                // bit-exact row + transposed K-major E4M3 codes and 512B tiled scales.
+                let k_2d = emit_block_quantize_ptx_with_options(
+                    BlockQuantizeSpec {
+                        dual_orientation: true,
+                        tiled_scales: true,
+                        tiled_scales_col: true,
+                        ..base_bq
+                    },
+                    BlockQuantizeOptions { block_2d_128: true, ..Default::default() },
+                    f,
+                )
+                .unwrap();
+                let aud_2d = crate::codegen::protocol::audit_protocol(
+                    &k_2d.module.kernels[0], &k_2d.formal_abi, f, k_2d.turns,
+                )
+                .expect("block_2d_128 dual protocol audit");
+                assert!(aud_2d.defects.is_empty(), "block_2d_128 defects: {:?}", aud_2d.defects);
+                let mut x_2d = vec![0.0f32; 128 * 128];
+                for r in 0..128usize {
+                    for c in 0..128usize {
+                        x_2d[r * 128 + c] = (((r * 17 + c * 13) % 41) as f32 - 20.0) * 0.25;
+                    }
+                }
+                x_2d[73 * 128 + 111] = -300.0; // sets 2D block amax = 300 -> ceil_pow2(300/448) = 1.0 (e=127)
+                let amax_2d = 300.0f32.max(1e-4);
+                let ratio_2d = amax_2d * (1.0f32 / 448.0f32);
+                let stored_2d = ((ratio_2d.to_bits() + 0x007f_ffff) & 0xff80_0000) >> 23;
+                let stored_u8 = stored_2d.min(254) as u8;
+                let inv_2d = f32::from_bits((254 - stored_2d.min(254)) << 23);
+                let res_2d = run_ptx_grid(
+                    &k_2d.ptx_text,
+                    [1, 1],
+                    k_2d.threads_per_block,
+                    k_2d.smem_bytes,
+                    &[
+                        ("p_x", ParamVal::Buf(0)),
+                        ("p_codes_r", ParamVal::Buf(1)),
+                        ("p_scales_r", ParamVal::Buf(2)),
+                        ("p_codes_c", ParamVal::Buf(3)),
+                        ("p_scales_c", ParamVal::Buf(4)),
+                        ("p_rows", ParamVal::U32(128)),
+                        ("p_cols", ParamVal::U32(128)),
+                    ],
+                    vec![
+                        f32_bytes(&x_2d),
+                        vec![0u8; 128 * 128],
+                        vec![0u8; 512],
+                        vec![0u8; 128 * 128],
+                        vec![0u8; 512],
+                    ],
+                );
+                assert_eq!(res_2d.buffers[2], vec![stored_u8; 512], "block_2d_128 row tiled scales");
+                assert_eq!(res_2d.buffers[4], vec![stored_u8; 512], "block_2d_128 col tiled scales");
+                for r in 0..128usize {
+                    for c in 0..128usize {
+                        let want = f32_to_e4m3fn_satfinite(x_2d[r * 128 + c] * inv_2d);
+                        assert_eq!(res_2d.buffers[1][r * 128 + c], want, "2d128 row code ({r},{c})");
+                        assert_eq!(res_2d.buffers[3][c * 128 + r], want, "2d128 col code ({r},{c})");
+                    }
+                }
             }
             // Bit-exact simulator check for NVFP4 multi-term residual slices (`[0, 1, 0]`)
             // against `bits.nvfp4_slices` Dekker-split reference on Blackwell (`sm_100a`).

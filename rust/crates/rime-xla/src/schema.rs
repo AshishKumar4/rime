@@ -407,6 +407,7 @@ const BLOCK_QUANTIZE_ATTRS: &[AttrSpec] = &[
     opt_str_none("kept_dtype", IO_DTYPE_NAMES),
     opt_u32("scale_group_blocks", 1),
     opt_bool("ceil_pow2_scale", false),
+    opt_bool("block_2d_128", false),
     opt_i64_list("slices"),
     opt_bool("per_row_46_mae", false),
     opt_bool("slice_planes", false),
