@@ -10003,7 +10003,7 @@ mod tests {
         //     -> `LoopEnd` (verifies `pending_tcgen_wait` flushes right at loop exit BEFORE `emit_fused_drain`
         //     reads TMEM).
         {
-            let (fm, fn_, fk) = (128u64, 64u64, 128u64);
+            let (fm, fn_, fk) = (128u64, 64u64, 192u64);
             let (ab, bb, cb) = (fm * 64 * 2, 64 * fn_ * 2, fm * fn_ * 4);
             let fviews = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![fm, 64], &["m", "k"], MemorySpace::Gmem, false),
@@ -10020,7 +10020,7 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::GenericStore { dst: 5, space: MemorySpace::Smem, role: 1 },
                 ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 1 },
-                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 3, role: 0 },
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: ab + bb, masked_drain: false },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: ab, role: 0, multicast_mask: 0 },
