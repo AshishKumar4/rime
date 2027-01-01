@@ -8052,7 +8052,19 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.b64 %rd_rsum0, {%f_row_sum, %f_row_sum};".into(),
             "mov.b64 %rd_rsum1, {%f_row_sum, %f_row_sum};".into(),
         ]);
+        // End the partial sums' lifetime immediately after the last 64-column
+        // tensor store so they do not overlap the output rescale unnecessarily.
+        let finish_sum = |body: &mut Vec<String>| {
+            body.extend([
+                "add.rn.f32x2 %rd_rsum0, %rd_rsum0, %rd_rsum1;".into(),
+                "mov.b64 {%f_row_sum, %f_rsum1}, %rd_rsum0;".into(),
+                "add.f32 %f_row_sum, %f_row_sum, %f_rsum1;".into(),
+            ]);
+        };
         crate::codegen::cute::schedule::builder::emit_tmem_probabilities_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
+        if spec.block_kv == 64 {
+            finish_sum(&mut body);
+        }
         if skip_dead_warps {
             body.push("L_SM_WAIT_O:".into());
         }
@@ -8094,12 +8106,8 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
             crate::codegen::cute::schedule::builder::emit_tmem_probabilities_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
+            finish_sum(&mut body);
         }
-        body.extend([
-            "add.rn.f32x2 %rd_rsum0, %rd_rsum0, %rd_rsum1;".into(),
-            "mov.b64 {%f_row_sum, %f_rsum1}, %rd_rsum0;".into(),
-            "add.f32 %f_row_sum, %f_row_sum, %f_rsum1;".into(),
-        ]);
         crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
         body.push("tcgen05.fence::before_thread_sync;".into());
         if skip_dead_warps {
