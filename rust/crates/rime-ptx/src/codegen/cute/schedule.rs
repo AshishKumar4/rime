@@ -15046,12 +15046,16 @@ mod tests {
             let b_bytes = tile_k * (tile_n / 2) * 2;
             let c_bytes = local_m * tile_n * 2;
             let stage_bytes = (a_bytes + b_bytes).next_multiple_of(128);
+            let mut a_s = TensorView::row_major(3, ScalarDType::Bf16, vec![local_m, tile_k], &["m", "k"], MemorySpace::Smem, false);
+            a_s.swizzle = rime_cute::SwizzleMode::B128;
+            let mut b_s = TensorView::row_major(4, ScalarDType::Bf16, vec![tile_k, tile_n / 2], &["k", "n"], MemorySpace::Smem, false);
+            b_s.swizzle = rime_cute::SwizzleMode::B128;
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![local_m, tile_k], &["m", "k"], MemorySpace::Gmem, false),
                 TensorView::row_major(1, ScalarDType::Bf16, vec![tile_k, tile_n / 2], &["k", "n"], MemorySpace::Gmem, false),
                 TensorView::row_major(2, ScalarDType::Bf16, vec![local_m, tile_n], &["m", "n"], MemorySpace::Gmem, true),
-                TensorView::row_major(3, ScalarDType::Bf16, vec![local_m, tile_k], &["m", "k"], MemorySpace::Smem, false),
-                TensorView::row_major(4, ScalarDType::Bf16, vec![tile_k, tile_n / 2], &["k", "n"], MemorySpace::Smem, false),
+                a_s,
+                b_s,
                 TensorView::row_major(5, ScalarDType::F32, vec![local_m, tile_n], &["m", "n"], MemorySpace::Tmem, false),
             ];
             let ops = vec![
@@ -15073,8 +15077,8 @@ mod tests {
                 ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 256, k: 64, cta_group: 2, role: 1 },
                 ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
-                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
@@ -15096,8 +15100,8 @@ mod tests {
                 ],
                 views,
                 barriers: vec![
-                    BarrierSpec { id: 0, scope: Scope::Cluster, expected_arrivals: 2, track_tx_bytes: true },
-                    BarrierSpec { id: 1, scope: Scope::Cluster, expected_arrivals: 1, track_tx_bytes: false },
+                    BarrierSpec { id: 0, scope: Scope::Cluster, expected_arrivals: 1, track_tx_bytes: true },
+                    BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
                 ],
                 rings: vec![RingSpec {
                     id: 0, space: MemorySpace::Smem, stages,
@@ -15216,6 +15220,11 @@ mod tests {
             let bb = 64u64 * 64 * 2;
             let cb = 64u64 * 64 * 2;
             let stage_b = (ab + bb).next_multiple_of(128);
+            let mk_s = |id, n0, n1| {
+                let mut v = TensorView::row_major(id, ScalarDType::Bf16, vec![64, 64], &[n0, n1], MemorySpace::Smem, false);
+                v.swizzle = rime_cute::SwizzleMode::B128;
+                v
+            };
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![64, 64], &["m", "k"], MemorySpace::Gmem, false), // A0 backing
                 TensorView::row_major(1, ScalarDType::Bf16, vec![64, 64], &["m", "k"], MemorySpace::Gmem, false), // A1 alias -> 0
@@ -15223,10 +15232,10 @@ mod tests {
                 TensorView::row_major(3, ScalarDType::Bf16, vec![64, 64], &["k", "n"], MemorySpace::Gmem, false), // B1 alias -> 2
                 TensorView::row_major(4, ScalarDType::Bf16, vec![64, 64], &["m", "n"], MemorySpace::Gmem, true),  // C0 backing
                 TensorView::row_major(5, ScalarDType::Bf16, vec![64, 64], &["m", "n"], MemorySpace::Gmem, true),  // C1 alias -> 4
-                TensorView::row_major(6, ScalarDType::Bf16, vec![64, 64], &["m", "k"], MemorySpace::Smem, false), // A0_s
-                TensorView::row_major(7, ScalarDType::Bf16, vec![64, 64], &["k", "n"], MemorySpace::Smem, false), // B0_s
-                TensorView::row_major(8, ScalarDType::Bf16, vec![64, 64], &["m", "k"], MemorySpace::Smem, false), // A1_s
-                TensorView::row_major(9, ScalarDType::Bf16, vec![64, 64], &["k", "n"], MemorySpace::Smem, false), // B1_s
+                mk_s(6, "m", "k"),
+                mk_s(7, "k", "n"),
+                mk_s(8, "m", "k"),
+                mk_s(9, "k", "n"),
                 TensorView::row_major(10, ScalarDType::F32, vec![64, 64], &["m", "n"], MemorySpace::Reg, false),  // Acc0
                 TensorView::row_major(11, ScalarDType::F32, vec![64, 64], &["m", "n"], MemorySpace::Reg, false),  // Acc1
             ];
