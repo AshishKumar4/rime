@@ -184,9 +184,9 @@ theorem single_turn_tmem_cols_spec
   by_cases h0 : tile_n = 0#u32
   · simp only [h0, ↓reduceIte, WP.spec_ok]
   · simp only [h0, ↓reduceIte]
-    by_cases h256 : tile_n > 256#u32
-    · simp only [h256, ↓reduceIte, WP.spec_ok]
-    · simp only [h256, ↓reduceIte]
+    by_cases h512 : tile_n > 512#u32
+    · simp only [h512, ↓reduceIte, WP.spec_ok]
+    · simp only [h512, ↓reduceIte]
       step as ⟨bm, _⟩
       cases bm
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
@@ -3436,31 +3436,53 @@ private theorem blackwell_select_raw_tile_spec
       · simp only [↓reduceIte]; step
     apply WP.spec_bind hlie
     intro rows_lie _
-    refine WP.spec_bind (Pₘ := fun p => p.1 = facts) ?_ (fun p hp => ?_)
+    refine WP.spec_bind (Pₘ := fun p => p.1 = req.dtype ∧ p.2.1 = facts) ?_ (fun p hp => ?_)
     · by_cases h256 : eff_n ≥ 256#u32
       · simp only [h256, ↓reduceIte]
-        step as ⟨i, _⟩
-        step as ⟨pad256, _⟩
-        step as ⟨i1, _⟩
-        step as ⟨pad64, _⟩
-        step as ⟨i2, _⟩
-        step as ⟨tiles256, _⟩
-        step as ⟨i3, _⟩
-        step as ⟨i4, _⟩
-        by_cases hle : i3 ≤ i4
-        · simp only [hle, ↓reduceIte]
-          step as ⟨i5, _⟩
-          by_cases hlt : i5 < facts.multiprocessors
-          · simp only [hlt, ↓reduceIte, bind_ok, WP.spec_ok]
-          · simp only [hlt, ↓reduceIte, bind_ok, WP.spec_ok]
-        · simp only [hle, ↓reduceIte, WP.spec_ok]
+        have hmd :
+            (match req.dtype with
+             | .Bf16 => ok (.Bf16, false) | .F16 => ok (.F16, false)
+             | .Tf32 => ok (.Tf32, true) | .F8E4M3 => ok (.F8E4M3, false)
+             | .F8E5M2 => ok (.F8E5M2, false) | .NvFp4 => ok (.NvFp4, false)
+             | .MxFp4 => ok (.MxFp4, false)) ⦃ (q : codegen.ir.MmaDType × Bool) => q.1 = req.dtype ⦄ := by
+          cases req.dtype <;> simp only [WP.spec_ok]
+        apply WP.spec_bind hmd
+        rintro ⟨md1, b_tf32⟩ hmd1
+        dsimp only at hmd1
+        refine WP.spec_bind (Pₘ := fun q => q.1 = facts) ?_ (fun q hq => ?_)
+        · cases b_tf32
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            step as ⟨i, _⟩
+            step as ⟨pad256, _⟩
+            step as ⟨i1, _⟩
+            step as ⟨pad64, _⟩
+            step as ⟨i2, _⟩
+            step as ⟨tiles256, _⟩
+            step as ⟨i3, _⟩
+            step as ⟨i4, _⟩
+            by_cases hle : i3 ≤ i4
+            · simp only [hle, ↓reduceIte]
+              step as ⟨i5, _⟩
+              by_cases hlt : i5 < facts.multiprocessors
+              · simp only [hlt, ↓reduceIte, bind_ok, WP.spec_ok]
+              · simp only [hlt, ↓reduceIte, bind_ok, WP.spec_ok]
+            · simp only [hle, ↓reduceIte, WP.spec_ok]
+          · simp only [↓reduceIte]
+            by_cases h128 : eff_n ≥ 128#u32
+            · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
+            · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
+        obtain ⟨ntf, i_tn⟩ := q
+        dsimp only at hq
+        exact (WP.spec_ok _).mpr ⟨hmd1, hq⟩
       · simp only [h256, ↓reduceIte]
         by_cases h128 : eff_n ≥ 128#u32
-        · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
-        · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]
-    obtain ⟨facts0, eff_tn⟩ := p
-    dsimp only at hp
+        · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]; exact ⟨trivial, trivial⟩
+        · simp only [h128, ↓reduceIte, bind_ok, WP.spec_ok]; exact ⟨trivial, trivial⟩
+    obtain ⟨md, facts0, eff_tn⟩ := p
+    obtain ⟨hmd, hf0⟩ := hp
+    dsimp only at hmd hf0
     subst facts0
+    subst md
     have hb3_gmm :
         (match gkk with
          | .Dense => ok false | .GroupedGmm => ok true | .GroupedTgmm => ok false
@@ -3725,6 +3747,97 @@ private theorem blackwell_is_layout_b_spec
   · simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
     exact ⟨False.elim, fun h => by cases h.1⟩
 
+@[step]
+private theorem blackwell_plain_dense_tma_base_spec
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
+    (b_parts : Std.U8) :
+    codegen.gemm.plan.blackwell_plain_dense_tma_base req facts b_parts ⦃ b =>
+      b = true →
+        req.kind = .Dense ∧
+        req.scale_mode = .None ∧
+        facts.family = .BlackwellTcgen05Tmem ∧
+        facts.supports_tma = true ⦄ := by
+  unfold codegen.gemm.plan.blackwell_plain_dense_tma_base
+  cases req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  any_goals (intro h; cases h)
+  cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  any_goals (intro h; cases h)
+  cases facts.family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  any_goals (intro h; cases h)
+  cases facts.supports_tma
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
+  simp only [↓reduceIte]
+  cases req.output_dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  any_goals (intro h; cases h)
+  all_goals
+    cases req.epilogue <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    all_goals first | (intro h; exact False.elim h) | (intro _; exact ⟨trivial, trivial, trivial, trivial⟩)
+
+@[step]
+private theorem blackwell_dense_wide_n_eligible_spec
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts)
+    (b_parts : Std.U8) :
+    codegen.gemm.plan.blackwell_dense_wide_n_eligible req facts b_parts ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.blackwell_dense_wide_n_eligible
+  step as ⟨b, _⟩
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  · simp only [↓reduceIte]
+    cases facts.supports_cta_group_2
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [↓reduceIte]
+      cases req.dtype <;> simp only [WP.spec_ok]
+
+@[step]
+private theorem blackwell_dc_max_tile_n_spec
+    (req : codegen.gemm.plan.GemmPlanRequest) (facts : codegen.legalize.NvidiaTargetFacts) :
+    codegen.gemm.plan.blackwell_dc_max_tile_n req facts ⦃ mt => mt.val ≤ 512 ⦄ := by
+  unfold codegen.gemm.plan.blackwell_dc_max_tile_n
+  have hwide : ∀ (gsm : codegen.gemm.plan.GemmScaleMode),
+      (do
+        let b1 ← codegen.gemm.plan.blackwell_dense_wide_n_eligible { req with scale_mode := gsm } facts 1#u8
+        if b1 = true then
+          if req.requested_tile_n = 384#u32 then
+            if req.requested_tile_m = 0#u32 then ok 512#u32
+            else if req.requested_tile_m = 256#u32 then ok 512#u32 else ok 256#u32
+          else if req.requested_tile_n = 512#u32 then
+            if req.requested_tile_m = 0#u32 then ok 512#u32
+            else if req.requested_tile_m = 256#u32 then ok 512#u32 else ok 256#u32
+          else ok 256#u32
+        else ok 256#u32) ⦃ mt => mt.val ≤ 512 ⦄ := by
+    intro gsm
+    step as ⟨b1⟩
+    cases b1
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; decide
+    · simp only [↓reduceIte]
+      split_ifs <;> simp only [WP.spec_ok] <;> decide
+  apply WP.spec_bind (Pₘ := fun (_ : codegen.gemm.plan.GemmScaleMode × Bool) => True)
+  · cases req.scale_mode <;> simp only [WP.spec_ok]
+  rintro ⟨gsm, b⟩ _
+  show (if b = true then _ else _) ⦃ _ ⦄
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte]; exact hwide gsm
+  · simp only [↓reduceIte, WP.spec_ok]; decide
+
+@[step]
+private theorem blackwell_dc_tile_n_valid_spec
+    (tm tn raw_cg max_tn : Std.U32) (dtype : codegen.ir.MmaDType) :
+    codegen.gemm.plan.blackwell_dc_tile_n_valid tm tn raw_cg max_tn dtype ⦃ b =>
+      b = true → tn.val > 0 ∧ tn.val ≤ max_tn.val ⦄ := by
+  unfold codegen.gemm.plan.blackwell_dc_tile_n_valid
+  by_cases h0 : tn = 0#u32
+  · simp only [h0, ↓reduceIte, WP.spec_ok]; intro h; cases h
+  simp only [h0, ↓reduceIte]
+  by_cases hgt : tn > max_tn
+  · simp only [hgt, ↓reduceIte, WP.spec_ok]; intro h; cases h
+  simp only [hgt, ↓reduceIte]
+  have hok : tn.val > 0 ∧ tn.val ≤ max_tn.val := by scalar_tac
+  by_cases hle : tn <= 256#u32
+  · simp only [hle, ↓reduceIte, WP.spec_ok]; intro _; exact hok
+  · simp only [hle, ↓reduceIte]
+    step as ⟨b, _⟩
+    exact hok
+
 set_option maxHeartbeats 800000 in
 @[step]
 private theorem derive_blackwell_dc_tile_cluster_spec
@@ -3735,7 +3848,7 @@ private theorem derive_blackwell_dc_tile_cluster_spec
       | .Err _ => True
       | .Ok res =>
         let (tm, tn, cg, cl, wg, _) := res
-        tm.val ≥ 32 ∧ tn.val ≥ 8 ∧ tn.val ≤ 256 ∧
+        tm.val ≥ 32 ∧ tn.val ≥ 8 ∧ tn.val ≤ 512 ∧
         (cg.val = 1 ∨ cg.val = 2) ∧
         1 ≤ cl.val ∧ cl.val ≤ 4 ∧
         (wg.val = 1 ∨ wg.val = 2) ∧
@@ -3757,32 +3870,16 @@ private theorem derive_blackwell_dc_tile_cluster_spec
     · simp only [↓reduceIte, WP.spec_ok]
   apply WP.spec_bind hnm
   rintro ⟨gsm, needs_m128⟩ _
-  have hb1 :
-      (match gsm with
-       | .None => ok false | .StepScales1x128 => ok true
-       | .BlockScaledMxFp8 => ok false | .BlockScaledNvFp4 => ok false
-       | .WeightOnlyMxFp8 => ok false | .WeightOnlyNvFp4 => ok false) ⦃ _ => True ⦄ := by
-    cases gsm <;> simp only [WP.spec_ok]
-  apply WP.spec_bind hb1
-  intro b1 _
-  have hmt : (if b1 = true then ok 128#u32 else ok 256#u32) ⦃ mt => mt.val ≤ 256 ⦄ := by
-    cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok] <;> decide
-  apply WP.spec_bind hmt
-  intro max_tn hmax_tn
+  step as ⟨max_tn, hmax_tn⟩
   apply WP.spec_bind (blackwell_select_raw_tile_spec { req with scale_mode := gsm } facts)
   rintro ⟨tm, tn, raw_cg⟩ ⟨hcg_12, hcg_nd, _⟩
   dsimp only at hcg_12 hcg_nd
-  show (if tn = 0#u32 then _ else _) ⦃ _ ⦄
-  by_cases htn0 : tn = 0#u32
-  · simp only [htn0, ↓reduceIte, WP.spec_ok]
-  simp only [htn0, ↓reduceIte]
-  by_cases htn_max : tn > max_tn
-  · simp only [htn_max, ↓reduceIte, WP.spec_ok]
-  simp only [htn_max, ↓reduceIte]
-  have htn_pos : tn.val > 0 := by scalar_tac
-  have htn_le256 : tn.val ≤ 256 := by
-    have : tn.val ≤ max_tn.val := by scalar_tac
-    omega
+  step as ⟨valid_tn, hvalid_tn⟩
+  cases valid_tn
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  simp only [↓reduceIte]
+  obtain ⟨htn_pos, htn_le_max⟩ := hvalid_tn rfl
+  have htn_le512 : tn.val ≤ 512 := by omega
   apply WP.spec_bind (bq_min_tile_n_spec req.epilogue req.output_dtype false true)
   intro min_2cta_tn _
   apply WP.spec_bind (Pₘ := fun (p : codegen.gemm.plan.GemmKernelKind × codegen.gemm.plan.GemmScaleMode × Bool) =>
@@ -3869,7 +3966,7 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         | .Err _ => True
         | .Ok res =>
           let (tm', tn', cg', cl', wg', _) := res
-          tm'.val ≥ 32 ∧ tn'.val ≥ 8 ∧ tn'.val ≤ 256 ∧
+          tm'.val ≥ 32 ∧ tn'.val ≥ 8 ∧ tn'.val ≤ 512 ∧
           (cg'.val = 1 ∨ cg'.val = 2) ∧ 1 ≤ cl'.val ∧ cl'.val ≤ 4 ∧
           (wg'.val = 1 ∨ wg'.val = 2) ∧ (¬ KindAllows2Cta req.kind → cg'.val = 1) ∧
           (cl'.val > 1 → facts.multiprocessors.val ≥ cl'.val) ⦄ := by
@@ -3906,7 +4003,7 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         have htn_mod : tn.val % n_align.val = 0 := by simpa [core.num.U32.is_multiple_of] using hbm
         have htn_ge8 : tn.val ≥ 8 := by
           rcases hna_v with h | h <;> (rw [h] at htn_mod; omega)
-        exact ⟨htm_ge, htn_ge8, htn_le256, hcg, hcl1, hcl4, Or.inl rfl, hnd, hcap⟩
+        exact ⟨htm_ge, htn_ge8, htn_le512, hcg, hcl1, hcl4, Or.inl rfl, hnd, hcap⟩
   have hfinish : ∀ (cg cl : Std.U32),
       (cg.val = 1 ∨ cg.val = 2) → 1 ≤ cl.val → cl.val ≤ 4 →
       (¬ KindAllows2Cta req.kind → cg.val = 1) →
@@ -3941,7 +4038,7 @@ private theorem derive_blackwell_dc_tile_cluster_spec
         | .Err _ => True
         | .Ok res =>
           let (tm', tn', cg', cl', wg', _) := res
-          tm'.val ≥ 32 ∧ tn'.val ≥ 8 ∧ tn'.val ≤ 256 ∧
+          tm'.val ≥ 32 ∧ tn'.val ≥ 8 ∧ tn'.val ≤ 512 ∧
           (cg'.val = 1 ∨ cg'.val = 2) ∧ 1 ≤ cl'.val ∧ cl'.val ≤ 4 ∧
           (wg'.val = 1 ∨ wg'.val = 2) ∧ (¬ KindAllows2Cta req.kind → cg'.val = 1) ∧
           (cl'.val > 1 → facts.multiprocessors.val ≥ cl'.val) ⦄ := by
@@ -4639,7 +4736,7 @@ private theorem derive_gemm_family_tile_cluster_spec
       | .Ok res =>
         let (tm, tn, cg, cl, wg, _) := res
         tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-        (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 256) ∧
+        (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
         (cg.val = 1 ∨ cg.val = 2) ∧
         1 ≤ cl.val ∧ cl.val ≤ 4 ∧
         (wg.val = 1 ∨ wg.val = 2) ∧
@@ -4692,7 +4789,7 @@ private theorem derive_gemm_family_tile_cluster_spec
         | .Ok res =>
           let (tm, tn, cg, cl, wg, _) := res
           tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-          (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 256) ∧
+          (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
           (cg.val = 1 ∨ cg.val = 2) ∧
           1 ≤ cl.val ∧ cl.val ≤ 4 ∧
           (wg.val = 1 ∨ wg.val = 2) ∧
@@ -4724,7 +4821,7 @@ private theorem derive_gemm_family_tile_cluster_spec
         else ok (core.result.Result.Ok (tm, tn, cg, cl, wg, pp))) ⦃ _ ⦄
         have hok :
             tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-            (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma = .BlackwellTcgen05Tmem → tn.val ≤ 256) ∧
+            (codegen.legalize.NvidiaIsaFamily.HopperWgmmaTma = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
             (cg.val = 1 ∨ cg.val = 2) ∧
             1 ≤ cl.val ∧ cl.val ≤ 4 ∧
             (wg.val = 1 ∨ wg.val = 2) ∧
@@ -4796,7 +4893,7 @@ private theorem derive_gemm_family_tile_spec
       | .Ok res =>
         let (tm, tn, cg, cl, wg, _) := res
         tm.val ≥ 32 ∧ tn.val ≥ 8 ∧
-        (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 256) ∧
+        (exec_family = .BlackwellTcgen05Tmem → tn.val ≤ 512) ∧
         (cg.val = 1 ∨ cg.val = 2) ∧
         1 ≤ cl.val ∧ cl.val ≤ 4 ∧
         (wg.val = 1 ∨ wg.val = 2) ∧
@@ -5061,7 +5158,7 @@ def BlackwellDenseSwappedAb (req : codegen.gemm.plan.GemmPlanRequest)
   p.family = .BlackwellTcgen05Tmem ∧
   ((p.cluster_ctas.val = 1 ∧ p.uses_cta_group_2 = false ∧ p.tile_n.val = 128 ∧
     (p.tile_m.val = 8 ∨ p.tile_m.val = 16 ∨ p.tile_m.val = 32)) ∨
-   (p.cluster_ctas.val = 2 ∧ p.uses_cta_group_2 = true ∧ p.tile_n.val = 256 ∧
+   ((p.cluster_ctas.val = 2 ∨ p.cluster_ctas.val = 4) ∧ p.uses_cta_group_2 = true ∧ p.tile_n.val = 256 ∧
     (p.tile_m.val = 16 ∨ p.tile_m.val = 32 ∨ p.tile_m.val = 64)))
 
 /-- Certified hardware-legality invariant satisfied by every accepted `GemmLaunchPlan` across all
@@ -5866,6 +5963,18 @@ private theorem block_scale_sf_slots_spec
       (step as ⟨slots, _⟩; split_ifs <;> simp only [WP.spec_ok] <;> scalar_tac)
 
 @[step]
+private theorem block_scale_sfb_chunks_spec (tile_n : Std.U32) :
+    codegen.gemm.plan.block_scale_sfb_chunks tile_n ⦃ s => s.val ≤ 4 ⦄ := by
+  unfold codegen.gemm.plan.block_scale_sfb_chunks
+  step as ⟨raw, _⟩
+  by_cases h1 : raw < 1#u32
+  · simp only [h1, ↓reduceIte, WP.spec_ok]; decide
+  · simp only [h1, ↓reduceIte]
+    by_cases h4 : raw > 4#u32
+    · simp only [h4, ↓reduceIte, WP.spec_ok]; decide
+    · simp only [h4, ↓reduceIte, WP.spec_ok]; scalar_tac
+
+@[step]
 private theorem block_scale_smem_bytes_per_stage_spec
     (req : codegen.gemm.plan.GemmPlanRequest)
     (exec_family : codegen.legalize.NvidiaIsaFamily) (uses_tma : Bool)
@@ -5880,13 +5989,10 @@ private theorem block_scale_smem_bytes_per_stage_spec
     by_cases h0 : slots = 0#u32
     · simp only [h0, ↓reduceIte, WP.spec_ok]
     · simp only [h0, ↓reduceIte]
-      have hsfb : (if tile_n > 128#u32 then ok 2#u32 else ok 1#u32) ⦃ s => s.val ≤ 2 ⦄ := by
-        split_ifs <;> simp only [WP.spec_ok] <;> decide
-      apply WP.spec_bind hsfb
-      intro sfb_chunks hsfb_le
+      step as ⟨sfb_chunks, hsfb_le⟩
       have h1 : 1 + sfb_chunks.val ≤ U32.max := by rw [U32.max_eq]; omega
       step as ⟨i, hi⟩
-      have hprod : slots.val * i.val ≤ 128 * 3 := Nat.mul_le_mul hsl_le (by omega)
+      have hprod : slots.val * i.val ≤ 128 * 5 := Nat.mul_le_mul hsl_le (by omega)
       have h2 : slots.val * i.val ≤ U32.max := by rw [U32.max_eq]; omega
       step as ⟨i1, hi1⟩
       have h3 : i1.val * 512 ≤ U32.max := by rw [U32.max_eq]; omega
@@ -5916,10 +6022,7 @@ private theorem block_scale_tmem_cols_spec
   cases needs
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   · simp only [↓reduceIte]
-    have hsfb : (if tile_n > 128#u32 then ok 2#u32 else ok 1#u32) ⦃ s => s.val ≤ 2 ⦄ := by
-      split_ifs <;> simp only [WP.spec_ok] <;> decide
-    apply WP.spec_bind hsfb
-    intro sfb_chunks hsfb_le
+    step as ⟨sfb_chunks, hsfb_le⟩
     step as ⟨slots, hsl_le⟩
     have heff : (if slots = 0#u32 then ok 1#u32 else ok slots) ⦃ e => e.val ≤ 128 ⦄ := by
       by_cases h0 : slots = 0#u32
@@ -5931,7 +6034,7 @@ private theorem block_scale_tmem_cols_spec
     step as ⟨i, hi⟩
     have h2 : 4 + i.val ≤ U32.max := by rw [U32.max_eq]; omega
     step as ⟨i1, hi1⟩
-    have hprod : eff_slots.val * i1.val ≤ 128 * 12 := Nat.mul_le_mul heff_le (by omega)
+    have hprod : eff_slots.val * i1.val ≤ 128 * 20 := Nat.mul_le_mul heff_le (by omega)
     have h3 : eff_slots.val * i1.val ≤ U32.max := by rw [U32.max_eq]; omega
     step as ⟨_, _⟩
 
@@ -6176,13 +6279,32 @@ private theorem tgmm_mn_reads_supported_spec (reads : codegen.gemm.plan.GemmRead
 private theorem tgmm_mn_atom_swizzle_spec
     (f : codegen.legalize.NvidiaIsaFamily) (dtype : codegen.ir.MmaDType) (columns : Std.U32) :
     codegen.gemm.plan.tgmm_mn_atom_swizzle f dtype columns ⦃ _ => True ⦄ := by
+  have hfallback :
+      (do
+        let o ← codegen.gemm.plan.gemm_n_minor_swizzle f dtype columns .B128
+        match o with
+        | none => ok none
+        | some swizzle =>
+          let b ← codegen.gemm.plan.gemm_tma_swizzle_legal f dtype columns swizzle
+          if b = true then ok o else ok none) ⦃ _ => True ⦄ := by
+    step as ⟨o, _⟩
+    cases o with
+    | none => simp only [WP.spec_ok]
+    | some sw =>
+      step as ⟨b, _⟩
+      cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   unfold codegen.gemm.plan.tgmm_mn_atom_swizzle
-  step as ⟨o, _⟩
-  cases o with
-  | none => simp only [WP.spec_ok]
-  | some sw =>
-    step as ⟨b, _⟩
-    cases b <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+  cases f <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+  · exact hfallback
+  · exact hfallback
+  · cases dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
+    any_goals exact hfallback
+    by_cases h32 : columns ≥ 32#u32
+    · simp only [h32, ↓reduceIte]
+      step as ⟨b2, _⟩
+      cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · simp only [h32, ↓reduceIte, WP.spec_ok]
+  · exact hfallback
 
 @[step]
 private theorem tgmm_mn_atom_swizzles_spec
@@ -6217,6 +6339,19 @@ private theorem gemm_tma_swizzle_legal_of_mma_sync (f : codegen.legalize.NvidiaI
     codegen.gemm.plan.gemm_tma_swizzle_legal f dtype tile_k swizzle = ok true := by
   unfold codegen.gemm.plan.gemm_tma_swizzle_legal
   cases f <;> simp_all [TensorCores]
+
+@[step]
+private theorem gemm_n_minor_box_n_spec
+    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (epilogue : codegen.gemm.plan.GemmEpilogue) (local_n : Std.U32) :
+    codegen.gemm.plan.gemm_n_minor_box_n exec_family epilogue local_n ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.gemm_n_minor_box_n
+  step as ⟨gated, _⟩
+  cases gated
+  · simp only [Bool.false_eq_true, ↓reduceIte]
+    cases exec_family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    split_ifs <;> simp only [WP.spec_ok]
+  · simp only [↓reduceIte]; step
 
 /-- What TMA loads, for a K-minor B: only what the caller lets it, both operands or neither, and into boxes that a
 swizzle fits or that are one piece of 16 bytes wide. Without tensor cores it loads all it may. -/
@@ -6260,27 +6395,61 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       step as ⟨gathers⟩
       step as ⟨g_a, _⟩
       step as ⟨g_b, _⟩
-      apply WP.spec_bind (Pₘ := fun (b2 : Bool) => b2 = true → rows.a_tma = true)
+      have hb2 :
+          (match f with
+           | .AmpereAdaMmaSync => ok false
+           | .HopperWgmmaTma => ok false
+           | .BlackwellTcgen05Tmem => ok true
+           | .BlackwellConsumerMmaTma => ok false) ⦃ _ => True ⦄ := by
+        cases f <;> simp only [WP.spec_ok]
+      apply WP.spec_bind hb2
+      intro b2 _
+      have htf32 :
+          (if b2 = true then
+             match req1.dtype with
+             | .Bf16 => ok false | .F16 => ok false | .Tf32 => ok true
+             | .F8E4M3 => ok false | .F8E5M2 => ok false
+             | .NvFp4 => ok false | .MxFp4 => ok false
+           else ok false) ⦃ _ => True ⦄ := by
+        cases b2
+        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+        · simp only [↓reduceIte]; cases req1.dtype <;> simp only [WP.spec_ok]
+      apply WP.spec_bind htf32
+      intro tf32_atom32b _
+      apply WP.spec_bind (Pₘ := fun (b3 : Bool) => b3 = true → rows.a_tma = true)
       · cases ha_t : rows.a_tma
         · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
         · simp only [↓reduceIte]
-          cases g_a
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro _; trivial
-          · simp only [↓reduceIte]
-            apply WP.spec_mono (tgmm_gather4_ok_spec f a_swz tile_k)
-            intro _ _ _; trivial
-      intro b2 hb2
+          cases tf32_atom32b
+          · simp only [Bool.false_eq_true, ↓reduceIte]
+            cases a_swz <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+            · intro h; cases h
+            all_goals
+              cases g_a
+              · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro _; trivial
+              · simp only [↓reduceIte]
+                apply WP.spec_mono (tgmm_gather4_ok_spec f _ tile_k)
+                intro _ _ _; trivial
+          · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
+      intro b3 hb3
       cases rows.b_tma
       · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-        exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
+        exact ⟨hb3, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
       · simp only [↓reduceIte]
-        cases g_b
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          exact ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
-        · simp only [↓reduceIte]
-          apply WP.spec_bind (tgmm_gather4_ok_spec f b_swz tile_k)
-          intro _ _
-          exact (WP.spec_ok _).mpr ⟨hb2, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
+        cases tf32_atom32b
+        · simp only [Bool.false_eq_true, ↓reduceIte]
+          cases b_swz <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+          · exact ⟨hb3, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
+          all_goals
+            cases g_b
+            · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+              exact ⟨hb3, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
+            · simp only [↓reduceIte]
+              apply WP.spec_bind (tgmm_gather4_ok_spec f _ tile_k)
+              intro _ _
+              exact (WP.spec_ok _).mpr ⟨hb3, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, rfl, rfl⟩
+        · simp only [↓reduceIte, WP.spec_ok]
+          exact ⟨hb3, fun _ _ h => absurd hmn_t h, fun h => absurd hmn_t h, trivial, trivial⟩
   simp only [Bool.false_eq_true, ↓reduceIte]
   apply WP.spec_bind hbox
   rintro box_fits ⟨hlegal, hsync⟩
@@ -6292,13 +6461,7 @@ private theorem gemm_loaded_rows_spec (req : codegen.gemm.plan.GemmPlanRequest)
       · simp
       · simp only [↓reduceIte]
         refine WP.spec_mono (P₀ := fun (_ : Bool) => True) ?_ (fun _ _ h => by cases h)
-        step as ⟨gated, _⟩
-        apply WP.spec_bind (Pₘ := fun (_ : Std.U32) => True)
-        · cases gated
-          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-          · simp only [↓reduceIte]
-            step
-        intro box_n _
+        step as ⟨box_n⟩
         step as ⟨o⟩
         cases o with
         | none => simp only [WP.spec_ok]
@@ -7321,6 +7484,86 @@ private theorem blackwell_epilogue_smem_box_spec
   · simp only [hsp, ↓reduceIte]
     exact WP.spec_mono (hcg_arm gkk god) hvac
 
+@[step]
+private theorem blackwell_tiled_epilogue_smem_override_spec
+    (req : codegen.gemm.plan.GemmPlanRequest)
+    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (tile : Std.U32 × Std.U32 × Std.U32 × Std.U32)
+    (loaded : Bool × Bool × Bool) (avail : Std.U32) :
+    codegen.gemm.plan.blackwell_tiled_epilogue_smem_override req exec_family tile loaded avail ⦃ b =>
+      b.val ≤ avail.val ⦄ := by
+  rcases tile with ⟨tile_m, tile_n, cta_group, splits⟩
+  rcases loaded with ⟨a_tma, b_tma, raw_elements_both⟩
+  unfold codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+  step as ⟨b⟩
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [↓reduceIte]
+  cases (cta_group != 2#u32)
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  cases (tile_m != 256#u32)
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  cases raw_elements_both
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [↓reduceIte]
+  by_cases hsp : splits > 1#u32
+  · simp only [hsp, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [hsp, ↓reduceIte]
+  cases req.accumulate
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  cases req.accurate
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  cases req.uses_pdl
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  cases req.uses_clc
+  swap
+  · simp only [↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [Bool.false_eq_true, ↓reduceIte]
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases req.epilogue <;> simp only [WP.spec_ok]
+  intro b1 _
+  cases b1
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [↓reduceIte]
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases req.scale_mode <;> simp only [WP.spec_ok]
+  intro b2 _
+  cases b2
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [↓reduceIte]
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases req.dtype <;> simp only [WP.spec_ok]
+  intro b3 _
+  cases b3
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [↓reduceIte]
+  apply WP.spec_bind (Pₘ := fun (_ : Bool) => True)
+  · cases req.output_dtype <;> simp only [WP.spec_ok]
+  intro b4 _
+  cases b4
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  simp only [↓reduceIte]
+  by_cases h128 : tile_n ≥ 128#u32
+  · simp only [h128, ↓reduceIte]
+    step as ⟨b5, _⟩
+    cases b5
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+    · simp only [↓reduceIte]
+      by_cases ha : avail ≥ 24576#u32
+      · simp only [ha, ↓reduceIte, WP.spec_ok]; scalar_tac
+      · simp only [ha, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+  · simp only [h128, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
+
 private theorem u32_saturating_sub_val (x y : Std.U32) :
     (core.num.U32.saturating_sub x y).val = x.val - y.val := by
   simp only [core.num.U32.saturating_sub, UScalar.saturating_sub, UScalar.val, BitVec.toNat_ofNat]
@@ -7646,8 +7889,24 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
               exact WP.spec_mono (hep avail) (fun _ h _ => ⟨by omega, by omega⟩)
           intro ep_bytes hfit
           exact hring_deduct ep_bytes hfit
-        have hring_bw (ep : codegen.gemm.plan.GemmRows → Std.U32 → Result Std.U32)
-            (hep : ∀ ld avail, ep ld avail ⦃ b => b.val ≤ avail.val ⦄) :
+        have hbw_tiled_ov (gkk : codegen.gemm.plan.GemmKernelKind)
+            (raw_both : Bool) (avail : Std.U32) :
+            codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+              { req with kind := gkk } .BlackwellTcgen05Tmem
+              (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail ⦃ b =>
+              b.val ≤ avail.val ⦄ :=
+          blackwell_tiled_epilogue_smem_override_spec
+            { req with kind := gkk } .BlackwellTcgen05Tmem
+            (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail
+        have hbw_ep (gkk : codegen.gemm.plan.GemmKernelKind) (ld : codegen.gemm.plan.GemmRows) (avail : Std.U32) :
+            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+              { req with kind := gkk } .BlackwellTcgen05Tmem tile_m tile_n cta_group splits
+              ld.a_tma ld.b_tma avail ⦃ b => b.val ≤ avail.val ⦄ :=
+          WP.spec_mono
+            (blackwell_epilogue_and_prefix_smem_spec { req with kind := gkk } .BlackwellTcgen05Tmem
+              tile_m tile_n cta_group splits ld.a_tma ld.b_tma avail)
+            (fun _ h => h.1)
+        have hring_bw (gkk : codegen.gemm.plan.GemmKernelKind) :
             (do
               let avail ← codegen.gemm.plan.epilogue_min_ring_avail facts.max_smem_bytes raw 4#u32
               let ep_bytes ←
@@ -7655,12 +7914,35 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
                   let (loaded1, ep4) ←
                     if avail = 0#u32 then ok (loaded, 0#u32)
                     else do
-                      let ep41 ← ep loaded avail
-                      ok (loaded, ep41)
+                      let (ro, b4) ←
+                        match loaded.a_raw with
+                        | .Elements _ => ok (loaded.a_raw, true)
+                        | .Packed _ _ => ok (loaded.a_raw, false)
+                      let (ro1, raw_both) ←
+                        if b4 = true then
+                          match loaded.b_raw with
+                          | .Elements _ => ok (loaded.b_raw, true)
+                          | .Packed _ _ => ok (loaded.b_raw, false)
+                        else ok (loaded.b_raw, false)
+                      let tiled_ep ←
+                        codegen.gemm.plan.blackwell_tiled_epilogue_smem_override
+                          { req with kind := gkk } .BlackwellTcgen05Tmem
+                          (tile_m, tile_n, cta_group, splits) (loaded.a_tma, loaded.b_tma, raw_both) avail
+                      let i ←
+                        if tiled_ep > 0#u32 then ok tiled_ep
+                        else
+                          codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                            { req with kind := gkk } .BlackwellTcgen05Tmem
+                            tile_m tile_n cta_group splits loaded.a_tma loaded.b_tma avail
+                      ok ({ loaded with a_raw := ro, b_raw := ro1 }, i)
                   if ep4 > 0#u32 then ok ep4
                   else do
                     let avail3 ← codegen.gemm.plan.epilogue_min_ring_avail facts.max_smem_bytes raw 3#u32
-                    if avail3 = 0#u32 then ok 0#u32 else ep loaded1 avail3
+                    if avail3 = 0#u32 then ok 0#u32
+                    else
+                      codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
+                        { req with kind := gkk } .BlackwellTcgen05Tmem
+                        tile_m tile_n cta_group splits loaded1.a_tma loaded1.b_tma avail3
               if ep_bytes > 0#u32 then do
                 let i ← ep_bytes + 1024#u32
                 if facts.max_smem_bytes > i then facts.max_smem_bytes - ep_bytes
@@ -7677,8 +7959,31 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
               · simp only [ha0, ↓reduceIte]
                 have hapos : avail.val > 0 := by scalar_tac
                 have h1 := hav_fit hapos
-                apply WP.spec_bind (hep loaded avail)
-                intro ep41 hep41
+                have hro :
+                    (match loaded.a_raw with
+                     | .Elements _ => ok (loaded.a_raw, true)
+                     | .Packed _ _ => ok (loaded.a_raw, false)) ⦃ _ => True ⦄ := by
+                  cases loaded.a_raw <;> simp only [WP.spec_ok]
+                apply WP.spec_bind hro
+                rintro ⟨ro, b4⟩ _
+                have hro1 :
+                    (if b4 = true then
+                       match loaded.b_raw with
+                       | .Elements _ => ok (loaded.b_raw, true)
+                       | .Packed _ _ => ok (loaded.b_raw, false)
+                     else ok (loaded.b_raw, false)) ⦃ _ => True ⦄ := by
+                  cases b4
+                  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+                  · simp only [↓reduceIte]; cases loaded.b_raw <;> simp only [WP.spec_ok]
+                apply WP.spec_bind hro1
+                rintro ⟨ro1, raw_both⟩ _
+                apply WP.spec_bind (hbw_tiled_ov gkk raw_both avail)
+                intro tiled_ep htiled_le
+                apply WP.spec_bind (Pₘ := fun i : Std.U32 => i.val ≤ avail.val)
+                · by_cases ht0 : tiled_ep > 0#u32
+                  · simp only [ht0, ↓reduceIte, WP.spec_ok]; exact htiled_le
+                  · simp only [ht0, ↓reduceIte]; exact hbw_ep gkk loaded avail
+                intro i hi
                 simp only [WP.spec_ok]; intro _; exact ⟨by omega, by omega⟩
             rintro ⟨loaded1, ep4⟩ hfit4
             dsimp only at hfit4
@@ -7693,7 +7998,7 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
               · simp only [ha3, ↓reduceIte]
                 have ha3pos : avail3.val > 0 := by scalar_tac
                 have h3 := hav3_fit ha3pos
-                exact WP.spec_mono (hep loaded1 avail3) (fun _ h _ => ⟨by omega, by omega⟩)
+                exact WP.spec_mono (hbw_ep gkk loaded1 avail3) (fun _ h _ => ⟨by omega, by omega⟩)
           intro ep_bytes hfit
           exact hring_deduct ep_bytes hfit
         have hamp_inner :
@@ -7762,14 +8067,6 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
           by_cases ha0 : atom > 0#u32
           · simp only [ha0, ↓reduceIte, WP.spec_ok]; exact hep_le
           · simp only [ha0, ↓reduceIte, WP.spec_ok]; exact Nat.zero_le _
-        have hbw_ep (gkk : codegen.gemm.plan.GemmKernelKind) (ld : codegen.gemm.plan.GemmRows) (avail : Std.U32) :
-            codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-              { req with kind := gkk } .BlackwellTcgen05Tmem tile_m tile_n cta_group splits
-              ld.a_tma ld.b_tma avail ⦃ b => b.val ≤ avail.val ⦄ :=
-          WP.spec_mono
-            (blackwell_epilogue_and_prefix_smem_spec { req with kind := gkk } .BlackwellTcgen05Tmem
-              tile_m tile_n cta_group splits ld.a_tma ld.b_tma avail)
-            (fun _ h => h.1)
         cases f
         · rw [ite_eq_left hr0]; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
           cases req.kind <;> simp only [↓reduceIte, hr0] <;> exact hamp_inner
@@ -7782,15 +8079,9 @@ private theorem gemm_ring_spec (req : codegen.gemm.plan.GemmPlanRequest)
         · rw [ite_eq_left hr0]; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
           cases req.kind <;> simp only [bind_ok, uncurry, Bool.false_eq_true, ↓reduceIte, hr0, WP.spec_ok]
           all_goals try exact le_refl _
-          · exact hring_bw (fun ld avail => codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-              { req with kind := .Dense } .BlackwellTcgen05Tmem tile_m tile_n cta_group splits
-              ld.a_tma ld.b_tma avail) (hbw_ep .Dense)
-          · exact hring_bw (fun ld avail => codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-              { req with kind := .GroupedGmm } .BlackwellTcgen05Tmem tile_m tile_n cta_group splits
-              ld.a_tma ld.b_tma avail) (hbw_ep .GroupedGmm)
-          · exact hring_bw (fun ld avail => codegen.gemm.plan.blackwell_epilogue_and_prefix_smem
-              { req with kind := .GroupedTgmm } .BlackwellTcgen05Tmem tile_m tile_n cta_group splits
-              ld.a_tma ld.b_tma avail) (hbw_ep .GroupedTgmm)
+          · exact hring_bw .Dense
+          · exact hring_bw .GroupedGmm
+          · exact hring_bw .GroupedTgmm
         · rw [ite_eq_left hr0]; simp only [bind_ok, Bool.false_eq_true, ↓reduceIte]
           cases req.kind <;> simp only [↓reduceIte, hr0, WP.spec_ok] <;> exact le_refl _
       · rw [ite_eq_right hr0, ite_eq_right hr0]; exact (WP.spec_ok _).mpr (le_refl facts.max_smem_bytes.val)
@@ -8507,7 +8798,7 @@ private theorem gemm_grid_spec (req : codegen.gemm.plan.GemmPlanRequest)
     (f : codegen.legalize.NvidiaIsaFamily) (facts : codegen.legalize.NvidiaTargetFacts)
     (tile_m tile_n tile_k cta_group cluster_ctas : Std.U32) (persistent stage_split_cap : Bool)
     (hm : req.m.val > 0) (hn : req.n.val > 0) (hk : req.k.val > 0)
-    (htm : 8 ≤ tile_m.val) (htn : 8 ≤ tile_n.val) (htn_bw : f = .BlackwellTcgen05Tmem → tile_n.val ≤ 256)
+    (htm : 8 ≤ tile_m.val) (htn : 8 ≤ tile_n.val) (htn_bw : f = .BlackwellTcgen05Tmem → tile_n.val ≤ 512)
     (htk : 1 ≤ tile_k.val)
     (hcl1 : 1 ≤ cluster_ctas.val) (hcl2 : cluster_ctas.val ≤ 8) :
     codegen.gemm.plan.gemm_grid req f facts (tile_m, tile_n, tile_k, cta_group, cluster_ctas) persistent stage_split_cap ⦃ r =>
@@ -12082,32 +12373,34 @@ private theorem blackwell_dense_swapped_ab_eligible_spec
         facts.supports_tma = true ∧
         req.uses_clc = false ⦄ := by
   unfold codegen.gemm.plan.blackwell_dense_swapped_ab_eligible
-  cases req.kind <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  any_goals (intro h; cases h)
-  cases req.scale_mode <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  any_goals (intro h; cases h)
-  cases facts.family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  any_goals (intro h; cases h)
-  cases facts.supports_tma
-  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
-  simp only [↓reduceIte]
-  cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-  any_goals (intro h; cases h)
-  all_goals
-    cases req.output_dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-    any_goals (intro h; cases h)
-    all_goals
-      cases req.epilogue <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-      any_goals (intro h; cases h)
+  step as ⟨b, hb⟩
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; exact False.elim h
+  · simp only [↓reduceIte]
+    obtain ⟨hk, hsc, hfam, htma⟩ := hb rfl
+    have hacc :
+        (if req.accumulate = true then ok false else ok (¬ req.uses_clc)) ⦃ b =>
+          b = true →
+            req.kind = .Dense ∧ req.scale_mode = .None ∧
+            facts.family = .BlackwellTcgen05Tmem ∧ facts.supports_tma = true ∧
+            req.uses_clc = false ⦄ := by
       cases req.accumulate
       · simp only [Bool.false_eq_true, ↓reduceIte]
         cases req.uses_clc
-        · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro _; exact ⟨trivial, trivial, trivial, trivial, trivial⟩
-        · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
-      · simp only [↓reduceIte, WP.spec_ok]; intro h; cases h
+        · simp only [WP.spec_ok]; intro _; exact ⟨hk, hsc, hfam, htma, trivial⟩
+        · simp only [WP.spec_ok]; intro h; exact absurd h (by decide)
+      · simp only [↓reduceIte, WP.spec_ok]; intro h; exact False.elim h
+    cases req.dtype <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
+    · exact hacc
+    · exact hacc
+    · exact hacc
+    · exact hacc
+    · exact hacc
+    · intro h; exact False.elim h
+    · intro h; exact False.elim h
 
 def swappedAbCtaGroupNat (req : codegen.gemm.plan.GemmPlanRequest) (requested_cluster : Std.U32) : ℕ :=
-  if requested_cluster.val = 2 ∨
+  if requested_cluster.val = 2 ∨ requested_cluster.val = 4 ∨
      (requested_cluster.val = 0 ∧ req.requested_tile_n.val = 256 ∧
       (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32)) then 2 else 1
 
@@ -12123,6 +12416,12 @@ private theorem swapped_ab_cta_group_spec
     rw [hv]; simp only [true_or, ↓reduceIte]; exact ⟨trivial, Or.inr trivial⟩
   simp only [h2, ↓reduceIte]
   have hne2 : requested_cluster.val ≠ 2 := fun h => h2 (UScalar.eq_of_val_eq h)
+  by_cases h4 : requested_cluster = 4#u32
+  · simp only [h4, ↓reduceIte]; rw [WP.spec_ok]
+    have hv : (4#u32 : U32).val = 4 := rfl
+    rw [hv]; simp only [true_or, or_true, ↓reduceIte]; exact ⟨rfl, Or.inr rfl⟩
+  simp only [h4, ↓reduceIte]
+  have hne4 : requested_cluster.val ≠ 4 := fun h => h4 (UScalar.eq_of_val_eq h)
   by_cases h0 : requested_cluster = 0#u32
   · simp only [h0, ↓reduceIte]
     have h0v : (0#u32 : U32).val = 0 := rfl
@@ -12145,31 +12444,38 @@ private theorem swapped_ab_cta_group_spec
       · simp only [Bool.false_eq_true, ↓reduceIte]; rw [WP.spec_ok]
         have hnot : ¬(req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32) := fun h => by
           have := hb.mpr h; cases this
-        have hcond : ¬((0#u32 : U32).val = 2 ∨ (0#u32 : U32).val = 0 ∧ (256#u32 : U32).val = 256 ∧
+        have hcond : ¬((0#u32 : U32).val = 2 ∨ (0#u32 : U32).val = 4 ∨
+            (0#u32 : U32).val = 0 ∧ (256#u32 : U32).val = 256 ∧
             (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32)) := by
-          rw [h0v, hnv]; rintro (h | ⟨_, _, h⟩)
+          rw [h0v, hnv]; rintro (h | h | ⟨_, _, h⟩)
+          · exact absurd h (by decide)
           · exact absurd h (by decide)
           · exact hnot h
         rw [ite_eq_right hcond]; exact ⟨rfl, Or.inl rfl⟩
       · simp only [↓reduceIte]; rw [WP.spec_ok]
         have hyes := hb.mp rfl
-        have hcond : (0#u32 : U32).val = 2 ∨ (0#u32 : U32).val = 0 ∧ (256#u32 : U32).val = 256 ∧
-            (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32) := Or.inr ⟨h0v, hnv, hyes⟩
+        have hcond : (0#u32 : U32).val = 2 ∨ (0#u32 : U32).val = 4 ∨
+            (0#u32 : U32).val = 0 ∧ (256#u32 : U32).val = 256 ∧
+            (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32) := Or.inr (Or.inr ⟨h0v, hnv, hyes⟩)
         rw [ite_eq_left hcond]; exact ⟨rfl, Or.inr rfl⟩
     · simp only [hn, ↓reduceIte]; rw [WP.spec_ok]
       have hnen : req.requested_tile_n.val ≠ 256 := fun h => hn (UScalar.eq_of_val_eq h)
-      have hcond : ¬((0#u32 : U32).val = 2 ∨ (0#u32 : U32).val = 0 ∧ req.requested_tile_n.val = 256 ∧
+      have hcond : ¬((0#u32 : U32).val = 2 ∨ (0#u32 : U32).val = 4 ∨
+          (0#u32 : U32).val = 0 ∧ req.requested_tile_n.val = 256 ∧
           (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32)) := by
-        rw [h0v]; rintro (h | ⟨_, h, _⟩)
+        rw [h0v]; rintro (h | h | ⟨_, h, _⟩)
+        · exact absurd h (by decide)
         · exact absurd h (by decide)
         · exact hnen h
       rw [ite_eq_right hcond]; exact ⟨rfl, Or.inl rfl⟩
   · simp only [h0, ↓reduceIte]; rw [WP.spec_ok]
     have hne0 : requested_cluster.val ≠ 0 := fun h => h0 (UScalar.eq_of_val_eq h)
-    have hcond : ¬(requested_cluster.val = 2 ∨ requested_cluster.val = 0 ∧ req.requested_tile_n.val = 256 ∧
+    have hcond : ¬(requested_cluster.val = 2 ∨ requested_cluster.val = 4 ∨
+        requested_cluster.val = 0 ∧ req.requested_tile_n.val = 256 ∧
         (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32)) := by
-      rintro (h | ⟨h, _, _⟩)
+      rintro (h | h | ⟨h, _, _⟩)
       · exact hne2 h
+      · exact hne4 h
       · exact hne0 h
     rw [ite_eq_right hcond]; exact ⟨rfl, Or.inl rfl⟩
 
@@ -12209,6 +12515,45 @@ private theorem is_swapped_ab_request_spec
   simp only [bind_ok, ↓reduceIte]
   have hna : ¬ isPackedRaw (.Elements dt_a) := by simp [isPackedRaw]
   have hnb : ¬ isPackedRaw (.Elements dt_b) := by simp [isPackedRaw]
+  by_cases hcl4 : requested_cluster = 4#u32
+  · simp only [hcl4, ↓reduceIte]
+    have hnat4 : swappedAbCtaGroupNat req 4#u32 = 2 := by
+      unfold swappedAbCtaGroupNat
+      have hv : (4#u32 : U32).val = 4 := rfl
+      rw [hv]; simp
+    cases facts.supports_cta_group_2
+    · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    simp only [↓reduceIte]
+    by_cases hpc4 : facts.portable_cluster_ctas >= 4#u32
+    · simp only [hpc4, ↓reduceIte]
+      cases req.persistent
+      · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
+      simp only [↓reduceIte]
+      by_cases hn256 : req.n > 256#u32
+      · simp only [hn256, ↓reduceIte]
+        step as ⟨i0, _⟩
+        by_cases hi0 : i0 > 0#u32
+        · simp only [hi0, ↓reduceIte]
+          apply WP.spec_bind (Pₘ := fun (b3 : Bool) => b3 = true →
+            req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32 ∨ req.requested_tile_m.val = 64)
+          · generalize req.requested_tile_m = tm
+            split
+            · simp only [WP.spec_ok]; intro _; exact Or.inr (Or.inl (by decide))
+            · simp only [WP.spec_ok]; intro _; exact Or.inr (Or.inr (by decide))
+            · simp only [WP.spec_ok]; intro h; cases h
+          intro b3 hb3
+          cases b3
+          · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]; intro h; cases h
+          simp only [↓reduceIte]
+          generalize req.requested_tile_n = tn
+          split
+          · simp only [WP.spec_ok]; intro _; exact ⟨hd, hsm, hfam, hclc, hna, hnb, Or.inr ⟨hnat4, hb3 rfl⟩⟩
+          · simp only [WP.spec_ok]; intro _; exact ⟨hd, hsm, hfam, hclc, hna, hnb, Or.inr ⟨hnat4, hb3 rfl⟩⟩
+          · simp only [WP.spec_ok]; intro h; cases h
+        · simp only [hi0, ↓reduceIte, WP.spec_ok]; intro h; cases h
+      · simp only [hn256, ↓reduceIte, WP.spec_ok]; intro h; cases h
+    · simp only [hpc4, ↓reduceIte, WP.spec_ok]; intro h; cases h
+  simp only [hcl4, ↓reduceIte]
   step as ⟨cg0, hcg0_eq, hcg0_v⟩
   by_cases h2 : cg0 = 2#u32
   · simp only [h2, ↓reduceIte]
@@ -12444,6 +12789,19 @@ private theorem plan_blackwell_dense_swapped_ab_spec
       | .Ok p => GemmPlanOk p req facts ∧ BlackwellDenseSwappedAb req p ∧ p.uses_tma = true ∧ p.b_uses_tma = true ⦄ := by
   unfold codegen.gemm.plan.plan_blackwell_dense_swapped_ab
   step as ⟨cg, hcg_eq, hcg_12⟩
+  apply WP.spec_bind (Pₘ := fun (cl : Std.U32) =>
+    (cg.val = 1 → cl.val = 1) ∧ (cg.val = 2 → cl.val = 2 ∨ cl.val = 4) ∧
+    1 ≤ cl.val ∧ cl.val ≤ 4)
+  · by_cases h4 : requested_cluster = 4#u32
+    · simp only [h4, ↓reduceIte]
+      by_cases hc2 : cg = 2#u32
+      · simp only [hc2, ↓reduceIte, WP.spec_ok]
+        exact ⟨fun h => absurd h (by decide), fun _ => Or.inr rfl, by decide, by decide⟩
+      · simp only [hc2, ↓reduceIte, WP.spec_ok]
+        exact ⟨fun h => h, fun h => Or.inl h, by omega, by omega⟩
+    · simp only [h4, ↓reduceIte, WP.spec_ok]
+      exact ⟨fun h => h, fun h => Or.inl h, by omega, by omega⟩
+  intro cluster_ctas ⟨hcl_1, hcl_2, hcl_lo, hcl_hi⟩
   have hcg_cases : (cg.val = 1 ∧ (req.requested_tile_m.val = 8 ∨ req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32)) ∨
       (cg.val = 2 ∧ (req.requested_tile_m.val = 16 ∨ req.requested_tile_m.val = 32 ∨ req.requested_tile_m.val = 64)) := by
     rw [hcg_eq]; exact hcg_tm
@@ -12488,10 +12846,10 @@ private theorem plan_blackwell_dense_swapped_ab_spec
   cases b2
   · simp only [Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
   simp only [↓reduceIte]
-  have htn_bounds : 8 ≤ tile_n.val ∧ tile_n.val ≤ 256 := by
+  have htn_bounds : 8 ≤ tile_n.val ∧ tile_n.val ≤ 512 := by
     have h128 : (128#u32 : U32).val = 128 := rfl; omega
-  apply WP.spec_bind (gemm_grid_spec req facts.family facts req.requested_tile_m tile_n tile_k cg cg
-    req.persistent false hm hn hk htm8 htn_bounds.1 (fun _ => htn_bounds.2) htk_s (by omega) (by omega))
+  apply WP.spec_bind (gemm_grid_spec req facts.family facts req.requested_tile_m tile_n tile_k cg cluster_ctas
+    req.persistent false hm hn hk htm8 htn_bounds.1 (fun _ => htn_bounds.2) htk_s hcl_lo (by omega))
   intro r_grid hgrid
   cases r_grid with
   | Err _ => simp only [try_branch_err, bind_ok, try_from_residual_err, WP.spec_ok]
@@ -12543,7 +12901,7 @@ private theorem plan_blackwell_dense_swapped_ab_spec
   step as ⟨smem_bytes, hsm_eq⟩
   have hswab : BlackwellDenseSwappedAb req {
       family := facts.family, tile_m := req.requested_tile_m, tile_n, tile_k,
-      stages, cluster_ctas := cg, uses_cta_group_2 := decide (cg = 2#u32),
+      stages, cluster_ctas, uses_cta_group_2 := decide (cg = 2#u32),
       warpgroups := 1#u32, threads_per_block := 256#u32, stage_stride_bytes, smem_bytes,
       tmem_columns, tmem_turns, grid_block_n, pingpong := false, persistent := req.persistent,
       uses_clc := false, uses_tma := true, b_uses_tma := true, splits, swizzle, active_ctas } := by
@@ -12551,15 +12909,15 @@ private theorem plan_blackwell_dense_swapped_ab_spec
     dsimp only
     have h128 : (128#u32 : U32).val = 128 := rfl
     rcases hcg_cases with ⟨h1, hm_c⟩ | ⟨h2, hm_c⟩
-    · left; refine ⟨h1, ?_, by omega, hm_c⟩
+    · left; refine ⟨hcl_1 h1, ?_, by omega, hm_c⟩
       rw [decide_eq_false_iff_not]; intro heq; rw [heq] at h1; exact absurd h1 (by decide)
-    · right; refine ⟨h2, ?_, by omega, hm_c⟩
+    · right; refine ⟨hcl_2 h2, ?_, by omega, hm_c⟩
       rw [decide_eq_true_eq]; exact UScalar.eq_of_val_eq h2
   have hnot_wo : ¬ WeightOnly req.scale_mode := by simp [WeightOnly, hsm]
   have htc_f : TensorCores facts.family := Or.inr hfam
   have hturns_ok :
       ¬ GemmTmemTakesTurns req facts.family (decide (cg = 2#u32)) req.requested_tile_m.val tile_n.val
-          cg.val splits.val active_ctas.val req.persistent →
+          cluster_ctas.val splits.val active_ctas.val req.persistent →
       tmem_turns.val = 1 := by
     intro hnt
     apply hsingle
@@ -12794,6 +13152,18 @@ private theorem gemm_try_double_ctas_spec
       exact hdouble (Or.inr rfl)
   · simp only [↓reduceIte]
     exact hdouble (Or.inl rfl)
+
+@[step]
+private theorem tile_requires_both_tma_spec
+    (exec_family : codegen.legalize.NvidiaIsaFamily)
+    (cta_group cluster_ctas tile_n : Std.U32) :
+    codegen.gemm.plan.tile_requires_both_tma exec_family cta_group cluster_ctas tile_n ⦃ _ => True ⦄ := by
+  unfold codegen.gemm.plan.tile_requires_both_tma
+  step as ⟨i, _⟩
+  by_cases h : i > 1#u32
+  · simp only [h, ↓reduceIte, WP.spec_ok]
+  · simp only [h, ↓reduceIte]
+    cases exec_family <;> simp only [bind_ok, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
 
 set_option maxHeartbeats 1600000 in
 private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPlanRequest)
@@ -13229,8 +13599,8 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
   have hcont :
       (f = .HopperWgmmaTma → cluster_ctas.val = 2 → loaded.b_tma = true) →
       (do
-        let i ← codegen.gemm.plan.blackwell_a_mcast_peers_of f cta_group cluster_ctas
-        if i > 1#u32 then
+        let b4 ← codegen.gemm.plan.tile_requires_both_tma f cta_group cluster_ctas tile_n
+        if b4 = true then
           if loaded.a_tma = true then
             if loaded.b_tma = true then
               let r5 ← codegen.gemm.plan.gemm_threads req f facts warpgroups loaded.a_tma
@@ -13402,16 +13772,16 @@ private theorem plan_gemm_rows_cluster_once_spec (req : codegen.gemm.plan.GemmPl
               req.kind ≠ .GroupedTgmm →
               p.stages.val ≤ pinnedRingKCapNat req.k.val p.tile_k.val p.splits.val (isDenseKind req.kind)) ⦄ := by
     intro hhop_b
-    step as ⟨i_peers, _⟩
-    by_cases hgt : i_peers > 1#u32
-    · rw [ite_eq_left hgt]
+    step as ⟨b_need⟩
+    cases b_need
+    · simp only [Bool.false_eq_true, ↓reduceIte]; exact hbody hhop_b
+    · simp only [↓reduceIte]
       by_cases hat : loaded.a_tma = true
       · rw [ite_eq_left hat]
         by_cases hbt : loaded.b_tma = true
         · rw [ite_eq_left hbt]; exact hbody hhop_b
         · rw [ite_eq_right hbt]; exact (WP.spec_ok _).mpr trivial
       · rw [ite_eq_right hat]; exact (WP.spec_ok _).mpr trivial
-    · rw [ite_eq_right hgt]; exact hbody hhop_b
   clear hbody
   apply WP.spec_bind (Pₘ := fun b3 : Bool => b3 = true ↔ f = .HopperWgmmaTma)
   · cases f <;> rw [WP.spec_ok] <;> constructor <;> intro h <;> first | rfl | cases h

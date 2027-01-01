@@ -537,7 +537,7 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
         operands: vec![tensor(Dtype::Bf16, &[2048, 512]), tensor(Dtype::Bf16, &[512, 2048])],
         results: vec![tensor(Dtype::Bf16, &[2048, 2048])],
         expect_tma: 3,
-        expect_bindings: vec![Operand(0), Operand(1), Res(0), ScalarU32(2048), ScalarU32(2048), ScalarU32(512)],
+        expect_bindings: vec![Operand(0), Operand(1), Res(0)],
         ..kn.clone()
     };
     kn_b300.attrs.push(("requested_tile_m".into(), AttrValue::I64(256)));
@@ -2925,10 +2925,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             }],
             expect_bindings: vec![
                 Operand(0),
-                Operand(1),
                 Res(0),
-                ScalarU32(256),
-                ScalarU32(128),
+                Operand(1),
             ],
         },
         CertCase {
@@ -2968,11 +2966,6 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
                 Res(0),
                 Res(1),
                 Res(2),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarU32(256),
-                ScalarU32(128),
-                ScalarU32(128),
             ],
         },
         CertCase {
@@ -2996,12 +2989,8 @@ fn certify_rime_xla_composites_part(part_index: usize, total_parts: usize) {
             expect_bindings: vec![
                 Operand(0),
                 Operand(1),
-                Operand(2),
                 Res(0),
-                ScalarU32(4),
-                ScalarU32(128),
-                ScalarU32(128),
-                ScalarU32(128),
+                Operand(2),
             ],
         },
         // B300 NVFP4 dense 8192x4096x4096 -> 2-CTA 256x256x256, >=4 stages, batched TMEM scales.

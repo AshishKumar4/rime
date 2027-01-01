@@ -915,7 +915,7 @@ pub fn emit_splitk_gemv_ptx_hooked(
         // lies, made the product's element by the program at its row and depth, and multiplied by X's.
         let hooked = Hooked::of(read.program, Role::B);
         let lanes: Vec<String> = match read.stored {
-            Stored::Elements(_) => vec!["%f_w1".into()],
+            Stored::Elements(_) | Stored::SignedI8 => vec!["%f_w1".into()],
             Stored::Packed(packing) => (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect(),
         };
         let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();

@@ -1998,9 +1998,7 @@ fn emit_resolve_tile_row_inner(
             body.push(format!("add.u32 {lr_reg}, {base_row}, {lr_reg};"));
             body.push(format!("setp.lt.u32 %p_r_in, {lr_reg}, {row_lim};"));
             body.push("and.pred %p_r_in, %p_r_in, %p_k_in;".into());
-            // The table's entry loaded under the row's predicate, no branch around it: a tile's rows' loads, each
-            // its own piece's, issue together rather than each after the last's (row 20047: a gathered decode's
-            // copies waited for sixteen loads in turn a step).
+            // Load the gather-table entry under the row predicate without branching so tile row loads overlap.
             body.push("mov.u32 %r_src_row, 0;".into());
             body.push(format!("mul.wide.u32 %rd_ep_off, {lr_reg}, 4;"));
             body.push(format!("add.u64 %rd_ep_ptr, {gather_ptr}, %rd_ep_off;"));
@@ -2673,11 +2671,7 @@ pub(crate) fn emit_pdl_consumer_exit(body: &mut Vec<String>, uses_pdl: bool, con
     body.push("ret;".into());
 }
 
-/// An N-minor B as an `mma.sync` stage holds it (`B[K, N]`, a 16-bit element's): the tile's `[tile_k, tile_n]` rows
-/// as they lie, each copied by `cp.async` (`emit_stage_rowmajor_tile_to_smem`, `StageLayout::Swizzled`), and
-/// each fragment read across its rows by `ldmatrix.trans`. Copied through a transpose element by element, a step
-/// waited for every load of its tile in turn and read each a row of N apart (an A100's 64-row decode products 50
-/// times slower than its tensor cores, row 20047).
+/// N-minor 16-bit `B[K, N]` staged row-major via `cp.async` and read transposed by `ldmatrix.trans`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct NMinorB {
     /// The tile's columns, a row of the stage.

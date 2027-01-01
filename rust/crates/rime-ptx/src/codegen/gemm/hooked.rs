@@ -268,6 +268,7 @@ impl Packing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stored {
     Elements(MmaDType),
+    SignedI8,
     Packed(Packing),
 }
 
@@ -276,6 +277,7 @@ impl Stored {
     pub const fn raw(self) -> RawOperand {
         match self {
             Stored::Elements(dtype) => RawOperand::Elements(dtype),
+            Stored::SignedI8 => RawOperand::Elements(MmaDType::F8E4M3),
             Stored::Packed(packing) => RawOperand::Packed { group: packing.group, words: packing.words },
         }
     }
@@ -284,6 +286,7 @@ impl Stored {
     pub const fn buffer_mask(self) -> u16 {
         match self {
             Stored::Elements(dtype) => mma_dtype_mask(dtype),
+            Stored::SignedI8 => dtype_bit(BufferDType::S8),
             Stored::Packed(_) => dtype_bit(BufferDType::U32),
         }
     }
@@ -292,7 +295,7 @@ impl Stored {
     /// its groups' words; none where a packing's counts exceed what the ABI states.
     pub fn depth_rule(self, arg: u8, dim: u8) -> Option<DimConstraint> {
         match self {
-            Stored::Elements(_) => Some(DimConstraint::EqArgDim { arg, dim }),
+            Stored::Elements(_) | Stored::SignedI8 => Some(DimConstraint::EqArgDim { arg, dim }),
             Stored::Packed(packing) => Some(DimConstraint::MulDivArgDim {
                 arg,
                 dim,
@@ -435,7 +438,7 @@ impl<'a> Hooks<'a> {
             Stored::Packed(packing) => {
                 packing.group != 0 && req.k.is_multiple_of(packing.group) && read.stored.raw().row_bytes(req.k).is_some()
             }
-            Stored::Elements(_) => true,
+            Stored::Elements(_) | Stored::SignedI8 => true,
         };
         if ![self.a, self.b].into_iter().flatten().all(packed_rows_fit) {
             return Err(GemmPlanError::ProgramUnfit);
@@ -538,6 +541,7 @@ impl Read<'_> {
                 let bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
                 body.push(format!("mul.lo.u32 {dst}, {k}, {bytes};"));
             }
+            Stored::SignedI8 => body.push(format!("mov.u32 {dst}, {k};")),
             // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
             Stored::Packed(packing) => packing.emit_bytes_of(body, k, dst),
         }
@@ -557,6 +561,7 @@ impl Read<'_> {
         let kept = element_type(req.dtype);
         let lanes: Vec<Kind> = match self.stored {
             Stored::Elements(dtype) if element_type(dtype).is_some() => vec![Kind::F32],
+            Stored::SignedI8 => vec![Kind::F32],
             Stored::Packed(packing) if packing.tiles() && req.k.is_multiple_of(packing.group) => {
                 packing.planes().map(|_| Kind::U32).collect()
             }

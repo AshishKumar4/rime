@@ -735,6 +735,15 @@ pub(crate) fn emit_load_in(body: &mut Vec<String>, space: &str, dtype: Dtype, ad
     }
 }
 
+/// Loads one signed 8-bit integer from `space` (`global` or `shared`) at `address` and widens
+/// it to FP32 in `dst` via sign-extending shifts (`%hkr3` `.u32` and `%hkw0` `.b32`).
+pub(crate) fn emit_load_s8_in(body: &mut Vec<String>, space: &str, address: &str, dst: &str) {
+    body.push(format!("ld.{space}.u8 {INDEX}3, [{address}];"));
+    body.push(format!("shl.b32 {PAIR}0, {INDEX}3, 24;"));
+    body.push(format!("shr.s32 {PAIR}0, {PAIR}0, 24;"));
+    body.push(format!("cvt.rn.f32.s32 {dst}, {PAIR}0;"));
+}
+
 /// `%hkd0`, the 64-bit global byte address of `(row, col)` in a `[_, cols]` buffer of `dtype` at `base`.
 pub(crate) fn emit_stored_address(
     body: &mut Vec<String>,

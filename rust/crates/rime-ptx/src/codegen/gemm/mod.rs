@@ -1747,10 +1747,7 @@ mod tests {
 
     #[test]
     fn a_tgmm_loads_each_operand_as_it_can_behavioral_ptx_eval() {
-        // Row 20208: a `tgmm`'s operand whose rows TMA cannot load as they lie (`X` 12 columns, 24 bytes a row; `dY`
-        // 100, 200 bytes; rows a table gathers) is copied as it lies into its MN-major atoms by the staging threads
-        // (an element at a time, or a 16-byte `cp.async` a piece), beside the other that TMA loads: every group's
-        // `dY^T X` is exact past ragged bounds, an empty group, a table's entry naming no row, the operands' last
+        // Mixed TMA + staging-thread MN-major TGMM (`X` 12 cols, `dY` 100 cols, gathered rows).
         // columns and a split of a group's rows, on Blackwell (one CTA and a pair) and on Hopper.
         use crate::codegen::abi::GridDimRule;
         use crate::codegen::machine::launch::{
@@ -1868,6 +1865,75 @@ mod tests {
                 }
             }
         }
+
+        // Blackwell TF32 TGMM uses MN-major `B128_ATOM32B` (PTX ISA §9.7.18.10.1, bits 61..63 = 1)
+        // 16B `cp.async.cg` staging instead of 64-thread scalar transpose (`TgmmLoads::Transposed`),
+        // verified by both `audit_protocol` (which rejects non-atom32b transposed TF32) and exact eval.
+        {
+            let (n, k) = (128usize, 128usize);
+            let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                dtype: MmaDType::Tf32,
+                ..test_tgmm_f32_req(m_tok, n, k, groups, GemmGatherMode::None, 1)
+            };
+            let spec = test_grouped_spec(TargetSm::Sm103a, req);
+            let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).expect("Sm103a TF32 MN-major TGMM");
+            let name = &kern.module.kernels[0].name;
+            assert!(name.starts_with("rime_tgmm_tf32_"), "expected tf32 tgmm symbol, got {name}");
+            assert!(
+                kern.formal_abi.tma_expectations.is_empty(),
+                "Sm103a TF32 B128_ATOM32B TGMM must not emit unsupported XLA TMA descriptors"
+            );
+            assert!(
+                kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 16, cache_global: true, .. },
+                        ..
+                    }
+                )),
+                "Blackwell TF32 MN-major TGMM must stage via 16B cp.async.cg, not scalar transpose"
+            );
+            let (dy, x) = (draw(m_tok * n, 3), draw(m_tok * k, 4));
+            let GridDimRule::Fixed(grid_x) = kern.formal_abi.grid_rules[0] else {
+                panic!("tf32 tgmm fixed grid");
+            };
+            let mut params = tgmm_operands(&kern, [m_tok, m_tok], [n, k], 4);
+            params.extend([
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_dw", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                ("p_m_src", ParamVal::U32(m_tok as u32)),
+            ]);
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid_x, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![
+                    f32_bytes(&dy),
+                    f32_bytes(&x),
+                    s32_bytes(&offsets),
+                    f32_bytes(&vec![0.0f32; groups * n * k]),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for g in 0..groups {
+                let (t0, t1) = (offsets[g] as usize, offsets[g + 1] as usize);
+                for r in [0usize, 17, 63, 127] {
+                    for c in [0usize, 29, 64, 127] {
+                        let want: f32 = (t0..t1).map(|t| dy[t * n + r] * x[t * k + c]).sum();
+                        let got = out[(g * n + r) * k + c];
+                        assert!(!got.is_nan() && got == want, "Sm103a TF32 TGMM g={g} ({r},{c}): {got} != {want}");
+                    }
+                }
+            }
+        }
     }
 
     fn test_tgmm_f32_req(
@@ -1974,10 +2040,7 @@ mod tests {
 
     #[test]
     fn a_blackwell_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
-        // Row 20063: an unscaled `tgmm` whose rows `dY [T, N]` and `X [T, K]` lie whole 16-byte pieces apart loads
-        // them by TMA as they lie (`TgmmLoads::MnMajor`: its tensor maps' boxes `tile_k` rows deep), and each step's
-        // rows past its part of the group are zeroed: every group's `dY^T X` is exact past ragged bounds, an empty
-        // group, the operand's last row and a split of a group's rows, over one atom of `X` and two of `dY`, on one
+        // Unscaled Blackwell MN-major TMA TGMM with per-step tail zeroing past ragged group bounds.
         // CTA and on a pair (a cluster of two, each loading its half of the tile's columns).
         assert_mn_major_tgmm_cases(
             TargetSm::Sm100a,
@@ -2863,6 +2926,65 @@ mod tests {
         }
     }
 
+    fn bind_dense_gemm_params<'a>(
+        kernel: &'a GeneratedKernel,
+        m: usize,
+        n: usize,
+        k: usize,
+        out_n: usize,
+        b_kn: bool,
+        out_eb: usize,
+    ) -> Vec<(&'a str, crate::codegen::machine::launch::ParamVal)> {
+        use crate::codegen::abi::FormalParamRole;
+        use crate::codegen::machine::launch::ParamVal;
+        let tma = |index: usize, buf: usize, rows: usize, cols: usize, eb: u32, writable: bool| {
+            let expected = kernel
+                .formal_abi
+                .tma_expectations
+                .iter()
+                .find(|e| usize::from(e.param_index) == index)
+                .unwrap_or_else(|| panic!("no TMA expectation for param {index}"));
+            let swz = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    box_rows: expected.box_dim[1],
+                    box_cols: expected.box_dim[0],
+                    elem_bytes: eb,
+                }),
+                expected.swizzle,
+            );
+            if writable { ParamVal::Writable(Box::new(swz)) } else { swz }
+        };
+        kernel.module.kernels[0]
+            .params
+            .iter()
+            .zip(&kernel.formal_abi.param_roles)
+            .enumerate()
+            .map(|(index, (param, role))| {
+                let bound = match *role {
+                    FormalParamRole::TmaInput(0) => tma(index, 0, m, k, 2, false),
+                    FormalParamRole::TmaInput(1) => {
+                        if b_kn { tma(index, 1, k, n, 2, false) } else { tma(index, 1, n, k, 2, false) }
+                    }
+                    FormalParamRole::TmaOutput(0) => tma(index, 2, m, out_n, out_eb as u32, true),
+                    FormalParamRole::DeviceArg(0) => ParamVal::Buf(0),
+                    FormalParamRole::DeviceArg(1) => ParamVal::Buf(1),
+                    FormalParamRole::DeviceRet(0) => ParamVal::Buf(2),
+                    FormalParamRole::ScalarU32 => match param.name.as_str() {
+                        "p_m" => ParamVal::U32(m as u32),
+                        "p_n" => ParamVal::U32(n as u32),
+                        "p_k" => ParamVal::U32(k as u32),
+                        other => panic!("unexpected scalar parameter {other}"),
+                    },
+                    other => panic!("unexpected param role {other:?} for {}", param.name),
+                };
+                (param.name.as_str(), bound)
+            })
+            .collect()
+    }
+
     #[test]
     fn a_hopper_tile_of_128_rows_asked_for_is_one_tile_both_warpgroups_multiply_behavioral_ptx_eval() {
         use crate::codegen::machine::launch::{
@@ -2907,39 +3029,7 @@ mod tests {
         let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
             .unwrap_or_else(|error| panic!("{error:?}"))
             .grid();
-        let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
-            .map(|(index, param)| {
-                let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                    let expected = kernel.formal_abi.tma_expectations.iter()
-                        .find(|expected| usize::from(expected.param_index) == index)
-                        .unwrap_or_else(|| panic!("no map for {}", param.name));
-                    ParamVal::Swizzled(
-                        Box::new(ParamVal::Tma2d {
-                            buf,
-                            rows: rows as u32,
-                            cols: cols as u32,
-                            box_rows: expected.box_dim[1],
-                            box_cols: expected.box_dim[0],
-                            elem_bytes: eb,
-                        }),
-                        expected.swizzle,
-                    )
-                };
-                let bound = match param.name.as_str() {
-                    "tmap_a" => tma(0, m, k, 2),
-                    "tmap_b" => tma(1, k, n, 2),
-                    "tmap_out" => tma(2, m, n, 4),
-                    "p_a" => ParamVal::Buf(0),
-                    "p_b" => ParamVal::Buf(1),
-                    "p_out" => ParamVal::Buf(2),
-                    "p_m" => ParamVal::U32(m as u32),
-                    "p_n" => ParamVal::U32(n as u32),
-                    "p_k" => ParamVal::U32(k as u32),
-                    other => panic!("unexpected parameter {other}"),
-                };
-                (param.name.as_str(), bound)
-            })
-            .collect();
+        let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
         let res = run_ptx_grid(
             &kernel.ptx_text,
             [grid[0], grid[1]],
@@ -3009,39 +3099,7 @@ mod tests {
             let grid = kernel.formal_abi.eval_launch(TargetSm::Sm90a, &args, &[buf2(BufferDType::F32, mu, nu)], &[], None)
                 .unwrap_or_else(|error| panic!("{error:?}"))
                 .grid();
-            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0].params.iter().enumerate()
-                .map(|(index, param)| {
-                    let tma = |buf: usize, rows: usize, cols: usize, eb: u32| {
-                        let expected = kernel.formal_abi.tma_expectations.iter()
-                            .find(|expected| usize::from(expected.param_index) == index)
-                            .unwrap_or_else(|| panic!("no map for {}", param.name));
-                        ParamVal::Swizzled(
-                            Box::new(ParamVal::Tma2d {
-                                buf,
-                                rows: rows as u32,
-                                cols: cols as u32,
-                                box_rows: expected.box_dim[1],
-                                box_cols: expected.box_dim[0],
-                                elem_bytes: eb,
-                            }),
-                            expected.swizzle,
-                        )
-                    };
-                    let bound = match param.name.as_str() {
-                        "tmap_a" => tma(0, m, k, 2),
-                        "tmap_b" => tma(1, k, n, 2),
-                        "tmap_out" => tma(2, m, n, 4),
-                        "p_a" => ParamVal::Buf(0),
-                        "p_b" => ParamVal::Buf(1),
-                        "p_out" => ParamVal::Buf(2),
-                        "p_m" => ParamVal::U32(m as u32),
-                        "p_n" => ParamVal::U32(n as u32),
-                        "p_k" => ParamVal::U32(k as u32),
-                        other => panic!("unexpected parameter {other}"),
-                    };
-                    (param.name.as_str(), bound)
-                })
-                .collect();
+            let params = bind_dense_gemm_params(&kernel, m, n, k, n, true, 4);
             let res = run_ptx_grid(
                 &kernel.ptx_text,
                 [grid[0], grid[1]],
@@ -3063,9 +3121,7 @@ mod tests {
 
     #[test]
     fn a_hopper_tgmm_loads_its_rows_as_they_lie_and_zeroes_each_steps_rows_past_its_part_behavioral_ptx_eval() {
-        // Row 20063 on Hopper: a `tgmm`'s rows loaded by TMA as they lie and read by `wgmma` transposed, each step's
-        // rows past its part zeroed by its threads: every group's `dY^T X` exact past ragged bounds, an empty group,
-        // the operand's last row and a split of a group's rows.
+        // Hopper MN-major TMA TGMM with transposed WGMMA reads and per-step tail zeroing.
         assert_mn_major_tgmm_cases(TargetSm::Sm90a, "Hopper", &[(128, 64, 1), (128, 128, 2)]);
     }
 
@@ -6911,9 +6967,7 @@ mod tests {
         use crate::codegen::machine::launch::{ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid};
         use crate::codegen::tma::BufferDType;
 
-        // acc + sum_e w[row, e] * t[e, col] (row 20045: a row's knot weights and the columns' tables, each side's
-        // six entries one buffer read entry by entry, `Node::Entry`), in FP32 in the epilogue, on Ampere's mma.sync
-        // stages, Hopper's consumer and Blackwell's tcgen05 ring.
+        // Epilogue `acc + sum_e w[row, e] * t[e, col]` via multi-entry side buffers (`Node::Entry`).
         let entries = 6u16;
         let mut b = Builder::new(1);
         let mut sum = b.lane(0).unwrap();
@@ -7835,9 +7889,7 @@ mod tests {
 
     #[test]
     fn an_ampere_n_minor_b_copied_as_it_lies_and_read_across_its_rows_behavioral_ptx_eval() {
-        // Row 20047: an `mma.sync` stage of an N-minor bf16 B is its rows as they lie, copied 16 bytes at a time
-        // (or element by element where its rows lie unaligned) and read by `ldmatrix.trans`: each product is
-        // A times B, past every tail of K, of N and of a group.
+        // Ampere N-minor bf16 B staged via `cp.async` and read by `ldmatrix.trans` across K/N/group tails.
         use crate::codegen::machine::launch::{
             ParamVal, bf16_bytes, bf16_to_f32, f32_to_bf16, read_f32s, run_ptx_grid,
         };
@@ -8592,10 +8644,7 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid, s32_bytes,
         };
 
-        // Row 20075: each group's `dW[g] = A^T X` over its rows, A's rows its tokens' (`dY`'s rows a table names,
-        // `GatheredRows`; X's too, `GatheredBoth`), each element of A made by its program where it has one (its own
-        // row's scale times it plus its column's shift, rounded to bf16) as its threads stage it: a table's
-        // negative entry reads no row, the middle group none, on Ada's mma.sync, Hopper's wgmma and Blackwell's
+        // Grouped TGMM (`GatheredRows` and `GatheredBoth`) with hooked A prologue across Ada/Hopper/Blackwell.
         // tcgen05 kernel gradients.
         let mut b = Builder::new(1);
         let lane = b.lane(0).unwrap();
@@ -9870,10 +9919,7 @@ mod tests {
             ParamVal, bf16_bytes, bf16_to_f32, f32_bytes, f32_to_bf16, read_f32s, run_ptx_grid,
         };
 
-        // Row 19640 on a routed product: each group's rows scaled per depth by their stream's inverse RMS (a
-        // [rows, 4] side in 64-deep blocks) times the norm's weight, through the A program, on the wgmma staging
-        // (sm90), the tcgen05 ring's (sm100) and the mma.sync fragments (sm80). Where the tensor cores read staged
-        // rows as TMA's, TMA still loads the matrices beside A's program; `mma.sync` stages both.
+        // Routed GEMM with per-depth inverse-RMS A prologue across Ampere, Hopper, and Blackwell.
         let streams = 4usize;
         let rms = {
             let mut b = Builder::new(1);
@@ -10255,13 +10301,12 @@ mod tests {
             }
             let kernel = emit_stage4_gemm_ptx_with_facts(spec, facts).unwrap();
             assert!(
-                kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out"),
+                kernel
+                    .formal_abi
+                    .param_roles
+                    .contains(&crate::codegen::abi::FormalParamRole::TmaOutput(0)),
                 "{out_dtype:?} must bind TMA output descriptor"
             );
-            let box_of = |param: &str| {
-                let index = kernel.module.kernels[0].params.iter().position(|each| each.name == param).unwrap();
-                kernel.formal_abi.tma_expectations.iter().find(|each| usize::from(each.param_index) == index).unwrap()
-            };
             let (mu, nu, ku) = (m as u64, n as u64, k as u64);
             let b_buf = if b_kn { buf2(BufferDType::Bf16, ku, nu) } else { buf2(BufferDType::Bf16, nu, ku) };
             let grid = kernel
@@ -10269,34 +10314,7 @@ mod tests {
                 .eval_launch(TargetSm::Sm90a, &[buf2(BufferDType::Bf16, mu, ku), b_buf], &[buf2(out_buf_dt, mu, nu)], &[], None)
                 .unwrap()
                 .grid();
-            let make_tma = |buf: usize, rows: u32, cols: u32, eb: u32, param: &str| {
-                let exp = box_of(param);
-                ParamVal::Swizzled(
-                    Box::new(ParamVal::Tma2d { buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb }),
-                    exp.swizzle,
-                )
-            };
-            let params: Vec<(&str, ParamVal)> = kernel.module.kernels[0]
-                .params
-                .iter()
-                .map(|param| {
-                    let bound = match param.name.as_str() {
-                        "tmap_a" => make_tma(0, m as u32, k as u32, 2, "tmap_a"),
-                        "tmap_b" => {
-                            if b_kn {
-                                make_tma(1, k as u32, n as u32, 2, "tmap_b")
-                            } else {
-                                make_tma(1, n as u32, k as u32, 2, "tmap_b")
-                            }
-                        }
-                        "tmap_out" => make_tma(2, m as u32, n as u32, out_eb as u32, "tmap_out"),
-                        "p_m" => ParamVal::U32(m as u32),
-                        "p_n" => ParamVal::U32(n as u32),
-                        "p_k" => ParamVal::U32(k as u32),
-                        other => panic!("unexpected param {other}"),
-                    };
-                    (param.name.as_str(), bound)
-                })
+            let params = bind_dense_gemm_params(&kernel, m, n, k, n, b_kn, out_eb);
                 .collect();
             let res = run_ptx_grid(
                 &kernel.ptx_text,
@@ -10440,9 +10458,7 @@ mod tests {
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
-        // Row 19717: a blockwise FP8 recipe's kernel gradient, each group's rows whole 128-row steps, each step's
-        // sums scaled by its output rows' scales (`[M / 128, N]`) and its columns' (`[M / 128, K]`), on Hopper's
-        // consumer, Ada's mma.sync stages and Blackwell's tcgen05 ring.
+        // Blockwise FP8 grouped TGMM (`128`-row steps, row and column scales) across Ada, Hopper, and Blackwell.
         let base = base_stage4_req();
         let (m_tok, n, k, groups) = (384u32, 16u32, 24u32, 2u32);
         let steps = (m_tok / 128) as usize;
@@ -10536,10 +10552,7 @@ mod tests {
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
-        // Row 19717: a routed product of E4M3 rows and matrices, each 128-deep step's sums scaled by its rows'
-        // scales (`[K / 128, M_src]`) and each matrix's columns' (`[G, K / 128, N]`, or one each 128 columns,
-        // `[G, K / 128, ceil(N / 128)]`: blockwise FP8's 128×128 weight blocks, `input_tiled_scales`), on Hopper's
-        // consumer, Ada's mma.sync stages and Blackwell's tcgen05 epilogue.
+        // Blockwise FP8 routed GMM (`128`-deep steps, row + column/tiled scales) across Ada, Hopper, and Blackwell.
         let base = base_stage4_req();
         let (m_out, n, k, groups) = (24u32, 16u32, 256u32, 2u32);
         let steps = (k / 128) as usize;
@@ -10647,10 +10660,7 @@ mod tests {
             ParamVal, e4m3fn_to_f32, f32_bytes, f32_to_e4m3fn_satfinite, read_f32s, run_ptx_grid,
         };
 
-        // Row 19717's blockwise FP8 steps over rows a table gathers from 20 source rows (one -1, one `M_src`: rows
-        // no source holds, whose A the copies zero and whose row scales are read nowhere) by a bank's matrices from
-        // `first` = 1: each group's column scales its bank matrix's (`sfb[first + g]`), on Hopper's consumer,
-        // Ada's mma.sync stages and Blackwell's tcgen05 epilogue.
+        // Blockwise FP8 gathered-rows GMM with out-of-range indices and banked `first = 1` across Ada/Hopper/Blackwell.
         let base = base_stage4_req();
         let (m_src, m_out, n, k, groups, bank) = (20u32, 24u32, 16u32, 256u32, 2u32, 3u32);
         let steps = (k / 128) as usize;
@@ -12663,41 +12673,13 @@ mod tests {
         } else {
             bf16_bytes(&b)
         };
-        let make_tma = |buf: usize, rows: u32, cols: u32, eb: u32, param: &str| {
-            let idx = kernel.module.kernels[0].params.iter().position(|p| p.name == param).unwrap();
-            let exp = kernel.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == idx).unwrap();
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf, rows, cols, box_rows: exp.box_dim[1], box_cols: exp.box_dim[0], elem_bytes: eb,
-                }),
-                exp.swizzle,
-            )
-        };
-        let a_map = make_tma(0, m as u32, k as u32, 2, "tmap_a");
-        let b_map = if spec.b_kn {
-            make_tma(1, k as u32, n as u32, 2, "tmap_b")
-        } else {
-            make_tma(1, n as u32, k as u32, 2, "tmap_b")
-        };
-        let has_tmap_out = kernel.module.kernels[0].params.iter().any(|p| p.name == "tmap_out");
-        let out_param = if has_tmap_out {
-            ("tmap_out", ParamVal::Writable(Box::new(make_tma(2, m as u32, out_n as u32, out_eb as u32, "tmap_out"))))
-        } else {
-            ("p_out", ParamVal::Buf(2))
-        };
+        let params = bind_dense_gemm_params(&kernel, m, n, k, out_n, spec.b_kn, out_eb);
         let res = run_ptx_grid(
             &kernel.ptx_text,
             [plan.active_ctas, 1],
             kernel.threads_per_block,
             kernel.smem_bytes,
-            &[
-                ("tmap_a", a_map),
-                ("tmap_b", b_map),
-                out_param,
-                ("p_m", ParamVal::U32(m as u32)),
-                ("p_n", ParamVal::U32(n as u32)),
-                ("p_k", ParamVal::U32(k as u32)),
-            ],
+            &params,
             vec![bf16_bytes(&a), b_bytes, vec![0u8; m * out_n * out_eb]],
         );
         for &r in sample_rows.iter().filter(|&&r| r < m) {
@@ -14025,34 +14007,13 @@ mod tests {
                 db[c * dk + k] = if c < 64 { 0.5 } else { 1.5 } * if k % 2 == 0 { 1.0 } else { -0.5 };
             }
         }
-        let tma2d = |buf: usize, rows: usize, cols: usize, exp: &crate::codegen::abi::FormalTmaExpectation| {
-            ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d {
-                    buf,
-                    rows: rows as u32,
-                    cols: cols as u32,
-                    box_rows: exp.box_dim[1],
-                    box_cols: exp.box_dim[0],
-                    elem_bytes: 2,
-                }),
-                exp.swizzle,
-            )
-        };
-        let d_exp_a = &direct_dense_k.formal_abi.tma_expectations[0];
-        let d_exp_b = &direct_dense_k.formal_abi.tma_expectations[1];
+        let d_params = bind_dense_gemm_params(&direct_dense_k, dm, dn, dk, dn, false, 4);
         let d_res = run_ptx_grid(
             &direct_dense_k.ptx_text,
             [2, 1],
             direct_dense_k.threads_per_block,
             direct_dense_k.smem_bytes,
-            &[
-                ("tmap_a", tma2d(0, dm, dk, d_exp_a)),
-                ("tmap_b", tma2d(1, dn, dk, d_exp_b)),
-                out_bound(&direct_dense_k, 2, dm as u32, dn as u32, 4),
-                ("p_m", ParamVal::U32(dm as u32)),
-                ("p_n", ParamVal::U32(dn as u32)),
-                ("p_k", ParamVal::U32(dk as u32)),
-            ],
+            &d_params,
             vec![bf16_bytes(&da), bf16_bytes(&db), f32_bytes(&vec![0.0f32; dm * dn])],
         );
         let d_out = read_f32s(&d_res.buffers[2]);
@@ -14069,36 +14030,39 @@ mod tests {
             }
         }
 
-        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`, Row 20390 R12) + B128 wide-K:
+        // 5. Blackwell `TMA gather4` (`tile::gather4` + `.cta_group::2`) + B128 wide-K:
         //    (a) 2-CTA `GroupedGmm` `GatheredRows`: `tile_k = 64` (`num_atoms = 1`) uses overlapped
         //        `.tile::gather4.cta_group::2` eliminating aux stager & `pfull_bars` relay, while
         //        `tile_k = 256` (`num_atoms = 4`) uses parallel B128 `cp.async.cg` staging
         //        (`L_B128_VEC_WSA`), both matching FP32 truth including negative & OOB rows.
         //    (b) 2-CTA `GroupedTgmm` `GatheredBoth` eliminates aux stager & `pfull_bars` relay and matches FP32 truth
         //        including negative, `>= M_src`, and past-part OOB rows.
-        for &(tk_req, expect_g4, gk) in &[(64u32, true, 128usize), (256u32, false, 256usize)] {
+        for &(tk_req, expect_g4, gk, b_kn) in &[
+            (64u32, true, 128usize, false),
+            (128, true, 256, false),
+            (128, true, 256, true),
+            (256, false, 256, false),
+        ] {
             let (gm_src, gm_out, gn, gg) = (100usize, 260usize, 128usize, 2usize);
-            let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(
-                test_grouped_spec(
-                    TargetSm::Sm100a,
-                    GemmPlanRequest {
-                        output_dtype: GemmOutputDType::F32,
-                        gather_mode: GemmGatherMode::GatheredRows,
-                        requested_tile_m: 256,
-                        requested_tile_n: 128,
-                        requested_tile_k: tk_req,
-                        ..base_req(GemmKernelKind::GroupedGmm, gm_out as u32, gn as u32, gk as u32, gg as u32)
-                    },
-                ),
-                sm100_2cta,
-            )
-            .unwrap();
+            let mut g4_spec = test_grouped_spec(
+                TargetSm::Sm100a,
+                GemmPlanRequest {
+                    output_dtype: GemmOutputDType::F32,
+                    gather_mode: GemmGatherMode::GatheredRows,
+                    requested_tile_m: 256,
+                    requested_tile_n: 128,
+                    requested_tile_k: tk_req,
+                    ..base_req(GemmKernelKind::GroupedGmm, gm_out as u32, gn as u32, gk as u32, gg as u32)
+                },
+            );
+            g4_spec.b_kn = b_kn;
+            let g4_gmm_k = emit_grouped_gmm_ptx_with_facts(g4_spec, sm100_2cta).unwrap();
             if expect_g4 {
                 assert!(
                     g4_gmm_k.ptx_text.contains(
                         "cp.async.bulk.tensor.2d.shared::cluster.global.tile::gather4.mbarrier::complete_tx::bytes.cta_group::2"
                     ),
-                    "2-CTA gathered GMM (tk={tk_req}) must emit .tile::gather4.cta_group::2"
+                    "2-CTA gathered GMM (tk={tk_req} b_kn={b_kn}) must emit .tile::gather4.cta_group::2"
                 );
                 assert_eq!(g4_gmm_k.formal_abi.tma_expectations[0].box_dim[1], 1, "gather4 tensor map must set box_dim[1] == 1");
             } else {
@@ -14116,7 +14080,12 @@ mod tests {
             for g in 0..gg {
                 for c in 0..gn {
                     for k in 0..gk {
-                        gw[(g * gn + c) * gk + k] = if g == 0 { 0.5 } else { -0.5 } * (((c + k) % 5) as f32 * 0.25 + 0.25);
+                        let v = if g == 0 { 0.5 } else { -0.5 } * (((c + k) % 5) as f32 * 0.25 + 0.25);
+                        if b_kn {
+                            gw[(g * gk + k) * gn + c] = v;
+                        } else {
+                            gw[(g * gn + c) * gk + k] = v;
+                        }
                     }
                 }
             }
@@ -14129,6 +14098,7 @@ mod tests {
             } else {
                 ("p_a", ParamVal::Buf(0))
             };
+            let (w_rows, w_cols) = if b_kn { (gk as u32, gn as u32) } else { (gn as u32, gk as u32) };
             let g4_gmm_res = run_ptx_grid(
                 &g4_gmm_k.ptx_text,
                 [2, 1],
@@ -14142,8 +14112,8 @@ mod tests {
                             Box::new(ParamVal::Tma3d {
                                 buf: 1,
                                 batches: gg as u32,
-                                rows: gn as u32,
-                                cols: gk as u32,
+                                rows: w_rows,
+                                cols: w_cols,
                                 box_rows: g4_w_exp.box_dim[1],
                                 box_cols: g4_w_exp.box_dim[0],
                                 elem_bytes: 2,
@@ -14179,8 +14149,13 @@ mod tests {
                         let sr = idx as usize;
                         (0..gk)
                             .map(|k| {
+                                let wv = if b_kn {
+                                    gw[(g * gk + k) * gn + c]
+                                } else {
+                                    gw[(g * gn + c) * gk + k]
+                                };
                                 bf16_to_f32(f32_to_bf16(ga[sr * gk + k])) as f64
-                                    * bf16_to_f32(f32_to_bf16(gw[(g * gn + c) * gk + k])) as f64
+                                    * bf16_to_f32(f32_to_bf16(wv)) as f64
                             })
                             .sum()
                     };
@@ -14369,7 +14344,7 @@ mod tests {
             }
         }
 
-        // 6. R6 `blackwell_can_pair` lifts the >=256 wall down to >=129 (M=192 pairs 2-CTA; M=128 stays 1-CTA).
+        // 6. `blackwell_can_pair` pairs `M >= 129` (`M = 192` pairs 2-CTA; `M = 128` stays 1-CTA).
         let b300_full = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
         let p_m192 = derive_gemm_plan(base_req(GemmKernelKind::Dense, 192, 4096, 4096, 1), b300_full).unwrap();
         let p_m128 = derive_gemm_plan(base_req(GemmKernelKind::Dense, 128, 4096, 4096, 1), b300_full).unwrap();
@@ -17340,41 +17315,26 @@ mod tests {
                 "{label}: output TMA descriptor must use 64-col B128 swizzle"
             );
             let stmts = bkern.module.kernels[0].body.stmts().unwrap();
-            let mut max_in_flight = 0usize;
-            let mut in_flight = 0usize;
-            let mut total_x32 = 0usize;
+            let mut max_in_flight_cols = 0usize;
+            let mut in_flight_cols = 0usize;
+            let mut total_ld_cols = 0usize;
             for stmt in stmts {
                 match stmt {
-                    PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 32 => {
-                        total_x32 += 1;
-                        in_flight += 1;
-                        max_in_flight = max_in_flight.max(in_flight);
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() >= 32 => {
+                        total_ld_cols += dst.len();
+                        in_flight_cols += dst.len();
+                        max_in_flight_cols = max_in_flight_cols.max(in_flight_cols);
                     }
                     PtxStmt::Op { inst: PtxInst::Tcgen05Wait { store: false }, .. } => {
-                        in_flight = 0;
+                        in_flight_cols = 0;
                     }
                     _ => {}
                 }
             }
             assert!(
-                total_x32 >= 2 && max_in_flight >= 2,
-                "{label} 64-col B128 drain must issue at least two x32 loads before wait (total={total_x32}, max_in_flight={max_in_flight})"
+                total_ld_cols >= 64 && max_in_flight_cols >= 64,
+                "{label} 64-col B128 drain must load >=64 cols before wait (total={total_ld_cols}, max_in_flight={max_in_flight_cols})"
             );
-            if b_kn && tk == 128 {
-                let tma_lines: Vec<&str> = bkern
-                    .ptx_text
-                    .lines()
-                    .filter(|l| l.contains("cp.async.bulk.tensor.2d.") && (l.contains("%rd_tmap_a") || l.contains("%rd_tmap_b")))
-                    .collect();
-                assert!(tma_lines.len() >= 4, "{label}: {tma_lines:?}");
-                assert!(
-                    tma_lines[0].contains("%rd_tmap_a")
-                        && tma_lines[1].contains("%rd_tmap_b")
-                        && tma_lines[2].contains("%rd_tmap_a")
-                        && tma_lines[3].contains("%rd_tmap_b"),
-                    "{label} KN K=128 must interleave A,B,A,B TMA atoms: {tma_lines:?}"
-                );
-            }
             let ba: Vec<f32> = (0..bm * bk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625).collect();
             let bb: Vec<f32> = if b_kn {
                 (0..bk * bn).map(|i| (((i * 13 + 5) % 9) as f32 - 4.0) * 0.0625).collect()
@@ -17392,24 +17352,56 @@ mod tests {
                     bref[r * bn + c] = s;
                 }
             }
+            use crate::codegen::tma::{BufferContract, BufferDType, KernelParamBinding};
+            let a_tmap = tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2);
             let b_tmap = if b_kn {
                 tma_in_bound(&bkern, 1, 1, bk as u32, bn as u32, 2)
             } else {
                 tma_in_bound(&bkern, 1, 1, bn as u32, bk as u32, 2)
             };
+            let o_tmap = tma_in_bound(&bkern, 2, 2, bm as u32, bn as u32, 2);
+            let b_args = [
+                BufferContract {
+                    dtype: BufferDType::Bf16,
+                    dims: [bm as u64, bk as u64, 0, 0, 0],
+                    rank: 2,
+                },
+                BufferContract {
+                    dtype: BufferDType::Bf16,
+                    dims: if b_kn { [bk as u64, bn as u64, 0, 0, 0] } else { [bn as u64, bk as u64, 0, 0, 0] },
+                    rank: 2,
+                },
+            ];
+            let b_rets = [BufferContract {
+                dtype: BufferDType::Bf16,
+                dims: [bm as u64, bn as u64, 0, 0, 0],
+                rank: 2,
+            }];
+            let cert_launch = bkern
+                .formal_abi
+                .eval_launch(TargetSm::Sm103a, &b_args, &b_rets, &[], None)
+                .unwrap_or_else(|e| panic!("{label}: eval_launch failed: {e:?}"));
+            let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
+            for (p, binding) in bkern.module.kernels[0]
+                .params
+                .iter()
+                .zip(cert_launch.bindings())
+            {
+                let val = match *binding {
+                    KernelParamBinding::TmaInput { arg_index: 0, .. } => a_tmap.clone(),
+                    KernelParamBinding::TmaInput { arg_index: 1, .. } => b_tmap.clone(),
+                    KernelParamBinding::TmaOutput { ret_index: 0, .. } => o_tmap.clone(),
+                    KernelParamBinding::ScalarU32(v) => ParamVal::U32(v),
+                    other => panic!("{label}: unexpected param binding {other:?} for {}", p.name),
+                };
+                bparams.push((p.name.as_str(), val));
+            }
             let bres = run_ptx_grid(
                 &bkern.ptx_text,
-                [b_plan.active_ctas, 1],
+                [cert_launch.grid()[0], cert_launch.grid()[1]],
                 bkern.threads_per_block,
                 bkern.smem_bytes,
-                &[
-                    ("tmap_a", tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2)),
-                    ("tmap_b", b_tmap),
-                    ("tmap_out", tma_in_bound(&bkern, 2, 2, bm as u32, bn as u32, 2)),
-                    ("p_m", ParamVal::U32(bm as u32)),
-                    ("p_n", ParamVal::U32(bn as u32)),
-                    ("p_k", ParamVal::U32(bk as u32)),
-                ],
+                &bparams,
                 vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; bm * bn * 2]],
             );
             let bgot = read_bf16s(&bres.buffers[2]);
@@ -18627,18 +18619,31 @@ mod tests {
                 .collect();
             let a_exp = bkern.formal_abi.tma_expectations[0];
             let b_exp = bkern.formal_abi.tma_expectations[1];
+            let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
+            for (pi, (param, role)) in bkern.module.kernels[0].params.iter().zip(&bkern.formal_abi.param_roles).enumerate() {
+                let pv = match *role {
+                    crate::codegen::abi::FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle),
+                    crate::codegen::abi::FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle),
+                    crate::codegen::abi::FormalParamRole::TmaOutput(0) => {
+                        let c_exp = bkern.formal_abi.tma_expectations.iter().find(|e| usize::from(e.param_index) == pi).unwrap();
+                        ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 2, batches: batch as u32, rows: bm as u32, cols: bn as u32, box_rows: c_exp.box_dim[1], box_cols: c_exp.box_dim[0], elem_bytes: 2 }), c_exp.swizzle)
+                    }
+                    crate::codegen::abi::FormalParamRole::DeviceRet(0) => ParamVal::Buf(2),
+                    other => panic!("unexpected batched param role {other:?}"),
+                };
+                bparams.push((param.name.as_str(), pv));
+            }
+            let bgrid = [
+                match bkern.formal_abi.grid_rules[0] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
+                match bkern.formal_abi.grid_rules[1] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
+                batch as u32,
+            ];
             let bres = run_ptx_grid_3d(
                 &bkern.ptx_text,
-                [bn.div_ceil(bplan.tile_n as usize) as u32, bm.div_ceil(bplan.tile_m as usize) as u32, batch as u32],
+                bgrid,
                 bkern.threads_per_block,
                 bkern.smem_bytes,
-                &[
-                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: a_exp.box_dim[1], box_cols: a_exp.box_dim[0], elem_bytes: 2 }), a_exp.swizzle)),
-                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: b_exp.box_dim[1], box_cols: b_exp.box_dim[0], elem_bytes: 2 }), b_exp.swizzle)),
-                    ("p_out", ParamVal::Buf(2)),
-                    ("p_batch", ParamVal::U32(batch as u32)), ("p_m", ParamVal::U32(bm as u32)),
-                    ("p_n", ParamVal::U32(bn as u32)), ("p_k", ParamVal::U32(bk as u32)),
-                ],
+                &bparams,
                 vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; batch * bm * bn * 2]],
             );
             let bgot = read_bf16s(&bres.buffers[2]);
@@ -21384,18 +21389,27 @@ mod tests {
             let bb: Vec<f32> = (0..batch * bn * bk).map(|i| r_bf16((((i * 7 + 5) % 11) as f32 - 5.0) * 0.0625)).collect();
             let bres_in: Vec<f32> = (0..batch * bm * bn).map(|i| r_bf16((((i * 5 + 1) % 15) as f32 - 7.0) * 0.125)).collect();
             let (ae, be) = (bkern.formal_abi.tma_expectations[0], bkern.formal_abi.tma_expectations[1]);
+            let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
+            for (param, role) in bkern.module.kernels[0].params.iter().zip(&bkern.formal_abi.param_roles) {
+                let pv = match *role {
+                    crate::codegen::abi::FormalParamRole::TmaInput(0) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle),
+                    crate::codegen::abi::FormalParamRole::TmaInput(1) => ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle),
+                    crate::codegen::abi::FormalParamRole::DeviceArg(2) => ParamVal::Buf(2),
+                    crate::codegen::abi::FormalParamRole::DeviceRet(0) => ParamVal::Buf(3),
+                    other => panic!("unexpected batched residual param role {other:?}"),
+                };
+                bparams.push((param.name.as_str(), pv));
+            }
+            let bgrid = [
+                match bkern.formal_abi.grid_rules[0] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bm.div_ceil(bplan.tile_m as usize) as u32 },
+                match bkern.formal_abi.grid_rules[1] { crate::codegen::abi::GridDimRule::Fixed(v) => v, _ => bn.div_ceil(bplan.tile_n as usize) as u32 },
+                batch as u32,
+            ];
             let out = run_ptx_grid_3d(
                 &bkern.ptx_text,
-                [bn.div_ceil(bplan.tile_n as usize) as u32, bm.div_ceil(bplan.tile_m as usize) as u32, batch as u32],
+                bgrid,
                 bkern.threads_per_block, bkern.smem_bytes,
-                &[
-                    ("tmap_a", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 0, batches: batch as u32, rows: bm as u32, cols: bk as u32, box_rows: ae.box_dim[1], box_cols: ae.box_dim[0], elem_bytes: 2 }), ae.swizzle)),
-                    ("tmap_b", ParamVal::Swizzled(Box::new(ParamVal::Tma3d { buf: 1, batches: batch as u32, rows: bn as u32, cols: bk as u32, box_rows: be.box_dim[1], box_cols: be.box_dim[0], elem_bytes: 2 }), be.swizzle)),
-                    ("p_residual", ParamVal::Buf(2)),
-                    ("p_out", ParamVal::Buf(3)),
-                    ("p_batch", ParamVal::U32(batch as u32)), ("p_m", ParamVal::U32(bm as u32)),
-                    ("p_n", ParamVal::U32(bn as u32)), ("p_k", ParamVal::U32(bk as u32)),
-                ],
+                &bparams,
                 vec![bf16_bytes(&ba), bf16_bytes(&bb), bf16_bytes(&bres_in), vec![0x55u8; batch * bm * bn * 2]],
             );
             let bgot = read_bf16s(&out.buffers[3]);

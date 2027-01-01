@@ -50,7 +50,7 @@ use crate::codegen::gemm::persistent::{
     finish_threads, hopper_smem_epilogue, parts_taken, tma_up,
 };
 use crate::codegen::gemm::plan::GemmReads;
-use crate::codegen::hooks::emit::{defect, emit_load_in};
+use crate::codegen::hooks::emit::{defect, emit_load_in, emit_load_s8_in};
 use crate::codegen::hooks::{Dtype, Extent};
 use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmLaunchPlan, GemmOutputDType, GemmPlanError,
@@ -73,7 +73,7 @@ use crate::codegen::ir::{
     swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
-use crate::codegen::tma::{BufferDType, emit_tma_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
+use crate::codegen::tma::{BufferDType, emit_swizzle, tma_atom_bytes, tma_atom_subtile_offset};
 
 /// Initializes per-warpgroup Hopper epilogue SMEM base and `stmatrix`/row offsets.
 fn emit_hopper_ep_smem_base(
@@ -405,6 +405,9 @@ pub(crate) fn emit_gmm_tma_atoms(
             cute::emit_tma_copy(body, 3, tma_mode, b_dst, b_map, &[k_reg, n_reg, g_reg]);
         }
     };
+    if !load_a && (b_kn_swz.is_some() || !load_b) {
+        return;
+    }
     if let Some(tag) = loop_tag.filter(|_| num_atoms > 1 && b_kn_swz.is_none() && (load_a || load_b)) {
         body.push("mov.u32 %r_tmp, 0;".into());
         if load_a {
@@ -4308,14 +4311,7 @@ pub fn plan_grouped_gmm_called(
         {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
-        if is_block_scaled_in
-            && spec.b_parts == 2
-            && (!matches!(ef, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                || !matches!(req.epilogue, GemmEpilogue::Plain)
-                || !plan.b_uses_tma
-                || !req.n.is_multiple_of(2)
-                || !(req.n / 2).is_multiple_of(plan.tile_n))
-        {
+        if !super::persistent::plain_parted_bs_admitted(spec.b_parts, req, ef, *plan) {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         if call.k_parted && !k_parted_supported(spec, *plan, ef, hooks) {
@@ -4328,9 +4324,7 @@ pub fn plan_grouped_gmm_called(
         }
         hooks.sums_on(ef, plan, req)?;
         hooks.read_on(!spec.b_kn || b_kn_swz.is_some())?;
-        // A block's own `cp.async` ring (no copying warpgroup beside it, `plan::copies_beside`) drains at each of a CTA's
-        // tiles before it fills for the next: the protocol audit rejects that bubble wherever its launches hold many deep
-        // tiles, which a packed operand's pinned K and blockwise FP8's 128-deep steps give it (row 19773).
+        // Single-warpgroup `cp.async` rings drain between tiles, which fails protocol audit on deep packed stages.
         let own_ring = matches!(ef, NvidiaIsaFamily::AmpereAdaMmaSync | NvidiaIsaFamily::BlackwellConsumerMmaTma)
             && !plan.b_uses_tma
             && plan.threads_per_block < 256;
@@ -4609,6 +4603,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
     (read_a, read_b): (Option<StagedRead<'a>>, Option<StagedRead<'a>>),
     first: (&'a str, &'a str),
 ) -> [(MnRows, MnCopy<'a>, char); 2] {
+    let atom32b = matches!(req.dtype, MmaDType::Tf32);
     [
         (a, MnCopy {
             src: "%rd_dy",
@@ -4618,6 +4613,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
             first: first.0,
             columns: columns.0,
             swizzle: a.swizzle,
+            atom32b,
             at: 0,
             aligned: gemm_row_stride_tma_aligned(req.dtype, req.n),
             row_align: mn_row_byte_align(req.dtype, req.n),
@@ -4630,6 +4626,7 @@ pub(crate) fn tgmm_mn_copies<'a>(
             first: first.1,
             columns: columns.1,
             swizzle: b.swizzle,
+            atom32b,
             at: a_bytes,
             aligned: gemm_row_stride_tma_aligned(req.dtype, req.k),
             row_align: mn_row_byte_align(req.dtype, req.k),
@@ -4728,10 +4725,11 @@ pub(crate) fn emit_tgmm_transpose_stage(
     ] {
         // An element read through a program lies as its own type, the program making the product's.
         let stored = read.and_then(|read| match read.stored {
-            Stored::Elements(dtype) => element_type(dtype),
+            Stored::Elements(dtype) => element_type(dtype).map(Some),
+            Stored::SignedI8 => Some(None),
             Stored::Packed(_) => None,
         });
-        let load_bytes = stored.map_or(elem_bytes, |dtype| dtype.bytes());
+        let load_bytes = stored.map_or(elem_bytes, |dtype| dtype.map_or(1, Dtype::bytes));
         let vec_cols: u32 = if read.is_none()
             && elem_bytes < 4
             && tile_cols.is_multiple_of(4 / elem_bytes)
@@ -4911,7 +4909,10 @@ pub(crate) fn emit_tgmm_transpose_stage(
             (Some(read), Some(stored)) => {
                 // The element widened, its program at its row (where it lies, a table's entry where gathered)
                 // and column, the made element rounded to the product's type.
-                emit_load_in(body, "global", stored, "%rd_ep_ptr", "%f_tg_e");
+                match stored {
+                    Some(dt) => emit_load_in(body, "global", dt, "%rd_ep_ptr", "%f_tg_e"),
+                    None => emit_load_s8_in(body, "global", "%rd_ep_ptr", "%f_tg_e"),
+                }
                 let element = Element {
                     row: "%r_gt",
                     col: "%r_gc",
@@ -4954,12 +4955,9 @@ pub(crate) fn emit_tgmm_transpose_stage(
 }
 
 /// How a `tgmm`'s operands reach its stages: loaded by TMA K-major, as block-scaled codes lie transposed (`KMajor`);
-/// each a `[tile_k, columns]` box of its rows MN-major (`MnMajor`, `a`'s atoms `dY`'s and `b`'s `X`'s), which both
-/// tensor cores' descriptors read untransposed, loaded by TMA where its rows lie (`MnRows::tma`) and else copied as
-/// they lie by the staging threads (rows a table gathers, rows not whole 16-byte pieces apart:
-/// `emit_tgmm_mn_rows_copy`); or copied through a transpose by the staging threads (`Transposed`): rows a program
-/// reads (`tgmm_reads`), or a type no MN-major descriptor of the family reads. Copied through a transpose, a B300's
-/// step of 64 rows waited on 64 threads' scalar loads in turn, 0.16% of its tensor cores' rate (row 20063).
+/// `[tile_k, columns]` MN-major boxes (`MnMajor`, read untransposed by tensor-core descriptors),
+/// loaded via TMA (`MnRows::tma`) or staged verbatim (`emit_tgmm_mn_rows_copy`), or staged through
+/// a transpose (`Transposed`) for hooked operands or dtypes without MN-major descriptors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TgmmLoads {
     KMajor,
@@ -5034,6 +5032,8 @@ pub(crate) struct MnCopy<'a> {
     pub(crate) first: &'a str,
     pub(crate) columns: u32,
     pub(crate) swizzle: SwizzleMode,
+    /// When `true`, swizzles with `Swizzle::B128_ATOM32B` (PTX ISA §9.7.18.10.1 for MN-major TF32).
+    pub(crate) atom32b: bool,
     /// Its first byte in the stage.
     pub(crate) at: u32,
     /// Whether its rows lie whole 16-byte pieces apart (`gemm_row_stride_tma_aligned` of its columns a row).
@@ -5086,12 +5086,18 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
 ) {
     let elem_bytes = dtype.checked_tile_bytes(1).unwrap_or(1);
     let stored = op.read.and_then(|read| match read.stored {
-        Stored::Elements(dt) => element_type(dt),
+        Stored::Elements(dt) => element_type(dt).map(Some),
+        Stored::SignedI8 => Some(None),
         Stored::Packed(_) => None,
     });
-    let load_bytes = stored.map_or(elem_bytes, |dt| dt.bytes());
+    let load_bytes = stored.map_or(elem_bytes, |dt| dt.map_or(1, Dtype::bytes));
     let per_piece = 16 / elem_bytes;
     let atom = stage_atom_bytes(dtype, op.swizzle, op.columns);
+    let swz_functor = if op.atom32b {
+        rime_cute::Swizzle::B128_ATOM32B
+    } else {
+        op.swizzle.swizzle()
+    };
     let cp_bytes = asynchronous.then(|| op.cp_async_bytes()).flatten();
     if let Some(copy_bytes) = cp_bytes {
         let copy_elems = copy_bytes / elem_bytes;
@@ -5101,108 +5107,135 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
         // Contiguous `copy_bytes`-wide lane mapping (`row_pieces` lanes per row): eliminates strided
         // half-width cache-line gaps for 4B/8B-aligned rows (e.g. K=260 BF16 -> 16 contiguous 8B lanes
         // = one 128B cache line per half-warp) and hoists invariant columns, strides, and swizzles.
-        if op.gathered.is_none()
+        // Supports both `threads >= row_pieces` (`col_passes = 1`, multiple rows per iter) and
+        // `row_pieces > threads` (`col_passes = row_pieces / threads <= 4`, e.g. 32t copier on
+        // `tile_n = 256` 8B-aligned K=260 rows -> 2 hoisted passes × 8 unrolled rows).
+        let fast_shape = if op.gathered.is_none()
             && threads.is_multiple_of(row_pieces)
             && tile_k.is_multiple_of(threads / row_pieces)
         {
-            let rows_per_iter = threads / row_pieces;
+            Some((1u32, threads / row_pieces))
+        } else if op.gathered.is_none()
+            && row_pieces > threads
+            && row_pieces.is_multiple_of(threads)
+            && (row_pieces / threads) <= 4
+        {
+            Some((row_pieces / threads, 1u32))
+        } else {
+            None
+        };
+        if let Some((col_passes, rows_per_iter)) = fast_shape {
             let gcd8 = 1u32 << rows_per_iter.trailing_zeros().min(3);
             let unroll = 8 / gcd8;
-            let unroll_swz = unroll <= 4 && tile_k.is_multiple_of(rows_per_iter * unroll);
-            if row_pieces.is_power_of_two() {
-                body.push(format!("shr.u32 %r_mc_row, %r_tid, {};", row_pieces.trailing_zeros()));
-                body.push(format!("and.b32 %r_mc_ck, %r_tid, {};", row_pieces - 1));
-            } else {
-                body.push(format!("div.u32 %r_mc_row, %r_tid, {row_pieces};"));
-                body.push(format!("rem.u32 %r_mc_ck, %r_tid, {row_pieces};"));
-            }
-            body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {copy_elems}, {};", op.first));
-            body.push(format!("setp.lt.u32 %p_mc_v, %r_mc_col, {};", op.extent));
-            body.push(format!("sub.u32 %r_mc_e, {}, %r_mc_col;", op.extent));
-            body.push(format!("min.u32 %r_mc_e, %r_mc_e, {copy_elems};"));
-            if elem_bytes > 1 {
-                body.push(format!("mul.lo.u32 %r_mc_e, %r_mc_e, {elem_bytes};"));
-            }
-            body.push("selp.u32 %r_mc_e, %r_mc_e, 0, %p_mc_v;".into());
-            body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
-            body.push("selp.u32 %r_mc_col, %r_mc_col, 0, %p_mc_v;".into());
-            body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
-            body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
-            body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
-            if elem_bytes > 1 {
-                body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
-            }
-            body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
-            body.push(format!("selp.b64 %rd_mc_src, %rd_mc_src, {}, %p_mc_v;", op.src));
-            body.push(format!(
-                "mul.wide.u32 %rd_mc_ep, {}, {};",
-                op.extent,
-                rows_per_iter * elem_bytes
-            ));
-            body.push("selp.b64 %rd_mc_ep, %rd_mc_ep, 0, %p_mc_v;".into());
-            body.push(format!("shl.b32 %r_mc_n, %r_mc_ck, {copy_shift};"));
-            body.push(format!("shr.u32 %r_mc_at, %r_mc_n, {};", atom.trailing_zeros()));
-            body.push(format!("and.b32 %r_mc_n, %r_mc_n, {};", atom - 1));
-            body.push(format!("mad.lo.u32 %r_mc_at, %r_mc_at, {}, {stage};", tile_k * atom));
-            if op.at > 0 {
-                body.push(format!("add.u32 %r_mc_at, %r_mc_at, {};", op.at));
-            }
-            body.push("mov.u32 %r_mc_i, 0;".into());
-            if unroll_swz {
-                for u in 0..unroll {
-                    let dst_reg = format!("%r_mc_w{u}");
-                    if u == 0 {
-                        body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_row, {atom}, %r_mc_n;"));
+            let unroll_swz = unroll <= 8 && tile_k.is_multiple_of(rows_per_iter * unroll);
+            for pass in 0..col_passes {
+                let ptag = if col_passes == 1 {
+                    tag.to_string()
+                } else {
+                    format!("{tag}_P{pass}")
+                };
+                if col_passes > 1 {
+                    body.push("mov.u32 %r_mc_row, 0;".into());
+                    if pass == 0 {
+                        body.push("mov.u32 %r_mc_ck, %r_tid;".into());
                     } else {
-                        body.push(format!("add.u32 %r_mc_dst, %r_mc_row, {};", u * rows_per_iter));
-                        body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_dst, {atom}, %r_mc_n;"));
+                        body.push(format!("add.u32 %r_mc_ck, %r_tid, {};", pass * threads));
                     }
-                    emit_tma_swizzle(body, &dst_reg, "%r_mc_dst", op.swizzle);
-                    body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_mc_at;"));
+                } else if row_pieces.is_power_of_two() {
+                    body.push(format!("shr.u32 %r_mc_row, %r_tid, {};", row_pieces.trailing_zeros()));
+                    body.push(format!("and.b32 %r_mc_ck, %r_tid, {};", row_pieces - 1));
+                } else {
+                    body.push(format!("div.u32 %r_mc_row, %r_tid, {row_pieces};"));
+                    body.push(format!("rem.u32 %r_mc_ck, %r_tid, {row_pieces};"));
                 }
-                let step_rows = unroll * rows_per_iter;
-                let step_bytes = step_rows * atom;
-                if tile_k > step_rows {
-                    body.push(format!("L_MC_{tag}:"));
+                body.push(format!("mad.lo.u32 %r_mc_col, %r_mc_ck, {copy_elems}, {};", op.first));
+                body.push(format!("setp.lt.u32 %p_mc_v, %r_mc_col, {};", op.extent));
+                body.push(format!("sub.u32 %r_mc_e, {}, %r_mc_col;", op.extent));
+                body.push(format!("min.u32 %r_mc_e, %r_mc_e, {copy_elems};"));
+                if elem_bytes > 1 {
+                    body.push(format!("mul.lo.u32 %r_mc_e, %r_mc_e, {elem_bytes};"));
                 }
-                for u in 0..unroll {
-                    let dst_reg = format!("%r_mc_w{u}");
+                body.push("selp.u32 %r_mc_e, %r_mc_e, 0, %p_mc_v;".into());
+                body.push(format!("add.u32 %r_mc_tok, {step}, %r_mc_row;"));
+                body.push("selp.u32 %r_mc_col, %r_mc_col, 0, %p_mc_v;".into());
+                body.push(format!("mul.wide.u32 %rd_mc_off, %r_mc_tok, {};", op.extent));
+                body.push("cvt.u64.u32 %rd_mc_src, %r_mc_col;".into());
+                body.push("add.u64 %rd_mc_off, %rd_mc_off, %rd_mc_src;".into());
+                if elem_bytes > 1 {
+                    body.push(format!("mul.lo.u64 %rd_mc_off, %rd_mc_off, {elem_bytes};"));
+                }
+                body.push(format!("add.u64 %rd_mc_src, {}, %rd_mc_off;", op.src));
+                body.push(format!("selp.b64 %rd_mc_src, %rd_mc_src, {}, %p_mc_v;", op.src));
+                body.push(format!(
+                    "mul.wide.u32 %rd_mc_ep, {}, {};",
+                    op.extent,
+                    rows_per_iter * elem_bytes
+                ));
+                body.push("selp.b64 %rd_mc_ep, %rd_mc_ep, 0, %p_mc_v;".into());
+                body.push(format!("shl.b32 %r_mc_n, %r_mc_ck, {copy_shift};"));
+                body.push(format!("shr.u32 %r_mc_at, %r_mc_n, {};", atom.trailing_zeros()));
+                body.push(format!("and.b32 %r_mc_n, %r_mc_n, {};", atom - 1));
+                body.push(format!("mad.lo.u32 %r_mc_at, %r_mc_at, {}, {stage};", tile_k * atom));
+                if op.at > 0 {
+                    body.push(format!("add.u32 %r_mc_at, %r_mc_at, {};", op.at));
+                }
+                body.push("mov.u32 %r_mc_i, 0;".into());
+                if unroll_swz {
+                    for u in 0..unroll {
+                        let dst_reg = format!("%r_mc_w{u}");
+                        if u == 0 {
+                            body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_row, {atom}, %r_mc_n;"));
+                        } else {
+                            body.push(format!("add.u32 %r_mc_dst, %r_mc_row, {};", u * rows_per_iter));
+                            body.push(format!("mad.lo.u32 {dst_reg}, %r_mc_dst, {atom}, %r_mc_n;"));
+                        }
+                        emit_swizzle(body, &dst_reg, "%r_mc_dst", swz_functor);
+                        body.push(format!("add.u32 {dst_reg}, {dst_reg}, %r_mc_at;"));
+                    }
+                    let step_rows = unroll * rows_per_iter;
+                    let step_bytes = step_rows * atom;
+                    if tile_k > step_rows {
+                        body.push(format!("L_MC_{ptag}:"));
+                    }
+                    for u in 0..unroll {
+                        let dst_reg = format!("%r_mc_w{u}");
+                        body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
+                        body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
+                        body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
+                        cute::emit_cp_async(body, atom_op, &dst_reg, "%rd_mc_off", Some("%r_mc_n"));
+                        if tile_k > step_rows || u + 1 < unroll {
+                            body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
+                            body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
+                        }
+                        if tile_k > step_rows {
+                            body.push(format!("add.u32 {dst_reg}, {dst_reg}, {step_bytes};"));
+                        }
+                    }
+                    if tile_k > step_rows {
+                        body.push(format!("add.u32 %r_mc_i, %r_mc_i, {step_rows};"));
+                        body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
+                        body.push(format!("@%p_mc bra L_MC_{ptag};"));
+                    }
+                } else {
+                    body.push(format!("mad.lo.u32 %r_mc_w0, %r_mc_row, {atom}, %r_mc_n;"));
+                    if tile_k > rows_per_iter {
+                        body.push(format!("L_MC_{ptag}:"));
+                    }
+                    body.push("mov.u32 %r_mc_dst, %r_mc_w0;".into());
+                    emit_swizzle(body, "%r_mc_dst", "%r_mc_col", swz_functor);
+                    body.push("add.u32 %r_mc_dst, %r_mc_dst, %r_mc_at;".into());
                     body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
                     body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
                     body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
-                    cute::emit_cp_async(body, atom_op, &dst_reg, "%rd_mc_off", Some("%r_mc_n"));
-                    if tile_k > step_rows || u + 1 < unroll {
+                    cute::emit_cp_async(body, atom_op, "%r_mc_dst", "%rd_mc_off", Some("%r_mc_n"));
+                    if tile_k > rows_per_iter {
+                        body.push(format!("add.u32 %r_mc_w0, %r_mc_w0, {};", rows_per_iter * atom));
                         body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
                         body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
+                        body.push(format!("add.u32 %r_mc_i, %r_mc_i, {rows_per_iter};"));
+                        body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
+                        body.push(format!("@%p_mc bra L_MC_{ptag};"));
                     }
-                    if tile_k > step_rows {
-                        body.push(format!("add.u32 {dst_reg}, {dst_reg}, {step_bytes};"));
-                    }
-                }
-                if tile_k > step_rows {
-                    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {step_rows};"));
-                    body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
-                    body.push(format!("@%p_mc bra L_MC_{tag};"));
-                }
-            } else {
-                body.push(format!("mad.lo.u32 %r_mc_w0, %r_mc_row, {atom}, %r_mc_n;"));
-                if tile_k > rows_per_iter {
-                    body.push(format!("L_MC_{tag}:"));
-                }
-                body.push("mov.u32 %r_mc_dst, %r_mc_w0;".into());
-                emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_col", op.swizzle);
-                body.push("add.u32 %r_mc_dst, %r_mc_dst, %r_mc_at;".into());
-                body.push("setp.lt.u32 %p_mc, %r_mc_tok, %r_send;".into());
-                body.push("selp.u32 %r_mc_n, %r_mc_e, 0, %p_mc;".into());
-                body.push(format!("selp.b64 %rd_mc_off, %rd_mc_src, {}, %p_mc;", op.src));
-                cute::emit_cp_async(body, atom_op, "%r_mc_dst", "%rd_mc_off", Some("%r_mc_n"));
-                if tile_k > rows_per_iter {
-                    body.push(format!("add.u32 %r_mc_w0, %r_mc_w0, {};", rows_per_iter * atom));
-                    body.push(format!("add.u32 %r_mc_tok, %r_mc_tok, {rows_per_iter};"));
-                    body.push("add.u64 %rd_mc_src, %rd_mc_src, %rd_mc_ep;".into());
-                    body.push(format!("add.u32 %r_mc_i, %r_mc_i, {rows_per_iter};"));
-                    body.push(format!("setp.lt.u32 %p_mc, %r_mc_i, {tile_k};"));
-                    body.push(format!("@%p_mc bra L_MC_{tag};"));
                 }
             }
             return;
@@ -5243,7 +5276,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
     body.push(format!("shr.u32 %r_mc_at, %r_mc_dst, {};", atom.trailing_zeros()));
     body.push(format!("and.b32 %r_mc_dst, %r_mc_dst, {};", atom - 1));
     body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_row, {atom}, %r_mc_dst;"));
-    emit_tma_swizzle(body, "%r_mc_dst", "%r_mc_n", op.swizzle);
+    emit_swizzle(body, "%r_mc_dst", "%r_mc_n", swz_functor);
     body.push(format!("mad.lo.u32 %r_mc_dst, %r_mc_at, {}, %r_mc_dst;", tile_k * atom));
     body.push(format!("add.u32 %r_mc_dst, %r_mc_dst, {stage};"));
     if op.at > 0 {
@@ -5348,7 +5381,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 let pair_out = if made_as == Dtype::Bf16 { "bf16x2" } else { "f16x2" };
                 for w in 0..4u32 {
                     let word = format!("%r_mc_w{w}");
-                    if stored == Dtype::Bf16 {
+                    if stored == Some(Dtype::Bf16) {
                         body.push(format!("shl.b32 %r_mc_e, {word}, 16;"));
                         body.push("mov.b32 %f_tg_e, %r_mc_e;".into());
                     } else {
@@ -5360,7 +5393,7 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                     read.hooked.load_col_vector_sides(body, current, &vec_sides, 2 * w, tag);
                     let made0 = emit_el_pre(body, 2 * w);
                     body.push(format!("mov.f32 %f_mc_lo, {made0};"));
-                    if stored == Dtype::Bf16 {
+                    if stored == Some(Dtype::Bf16) {
                         body.push(format!("and.b32 %r_mc_e, {word}, 0xFFFF0000;"));
                         body.push("mov.b32 %f_tg_e, %r_mc_e;".into());
                     } else {
@@ -5385,7 +5418,10 @@ pub(crate) fn emit_tgmm_mn_rows_copy(
                 } else {
                     body.push("mov.u64 %rd_mc_ep, %rd_mc_src;".into());
                 }
-                emit_load_in(body, "global", stored, "%rd_mc_ep", "%f_tg_e");
+                match stored {
+                    Some(dt) => emit_load_in(body, "global", dt, "%rd_mc_ep", "%f_tg_e"),
+                    None => emit_load_s8_in(body, "global", "%rd_mc_ep", "%f_tg_e"),
+                }
                 let made = emit_el(body);
                 emit_tgmm_made_element(body, made_as, &made);
                 match elem_bytes {
@@ -5471,6 +5507,7 @@ pub(crate) fn tgmm_copy_registers() -> [PtxRegDecl; 7] {
             &[
                 "%r_mc_i", "%r_mc_row", "%r_mc_ck", "%r_mc_tok", "%r_mc_col", "%r_mc_dst", "%r_mc_at", "%r_mc_n",
                 "%r_mc_e", "%r_mc_w0", "%r_mc_w1", "%r_mc_w2", "%r_mc_w3",
+                "%r_mc_w4", "%r_mc_w5", "%r_mc_w6", "%r_mc_w7",
             ],
         ),
         PtxRegDecl::named(PtxType::U64, &["%rd_mc_off", "%rd_mc_src", "%rd_mc_ep"]),

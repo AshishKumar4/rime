@@ -407,6 +407,28 @@ fn build_linear_ce_fwd_abi(
     Ok((params, abi))
 }
 
+/// Swizzles 2D launch coordinates `(ctaid.x = vocab tile, ctaid.y = row tile)` into 16-row
+/// M-fastest horizontal bands so concurrent CTAs share each `W_vocab` tile in L2 (cutting
+/// `[V, K]` HBM reads up to 16× without changing `FormalKernelAbi::grid_rules`).
+fn emit_lce_swizzled_tile_coords(body: &mut Vec<String>) {
+    body.extend([
+        "mov.u32 %r_nt, %ctaid.x;".into(),
+        "mov.u32 %r_mt, %ctaid.y;".into(),
+        "mov.u32 %r_arow, %nctaid.x;".into(),
+        "mov.u32 %r_bcol, %nctaid.y;".into(),
+        "mad.lo.u32 %r_kcoord, %r_mt, %r_arow, %r_nt;".into(),
+        "shl.b32 %r_nt, %r_arow, 4;".into(),
+        "div.u32 %r_mt, %r_kcoord, %r_nt;".into(),
+        "rem.u32 %r_kcoord, %r_kcoord, %r_nt;".into(),
+        "shl.b32 %r_mt, %r_mt, 4;".into(),
+        "sub.u32 %r_bcol, %r_bcol, %r_mt;".into(),
+        "min.u32 %r_bcol, %r_bcol, 16;".into(),
+        "div.u32 %r_nt, %r_kcoord, %r_bcol;".into(),
+        "rem.u32 %r_arow, %r_kcoord, %r_bcol;".into(),
+        "add.u32 %r_mt, %r_mt, %r_arow;".into(),
+    ]);
+}
+
 /// Emits 2D TMA loads for A `[rows_a, tile_k]` and W `[rows_b, tile_k]` in `LinearCe`.
 #[allow(clippy::too_many_arguments)]
 fn emit_lce_tma_2d(
@@ -549,8 +571,7 @@ fn build_linear_ce_blackwell(
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     body.push("shr.u32 %r_warp, %r_tid, 5;".into());
-    body.push("mov.u32 %r_nt, %ctaid.x;".into());
-    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    emit_lce_swizzled_tile_coords(&mut body);
     staging.emit_ring_start(&mut body, plan);
     body.push("bar.sync 0;".into());
     body.push("ld.shared.u32 %r_tmem, [%r_taddr];".into());
@@ -696,7 +717,7 @@ fn build_linear_ce_blackwell(
             if smem_ep.is_some() {
                 body.push("add.u32 %r_zcol, %r_bcol, %r_ch_off;".into());
                 emit_blackwell_smem_coalesced_stores(
-                    body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false,
+                    body, smem_ep, plan.tile_m, false, &drain_regs, logit_out_dtype, false, false, true,
                     "%rd_out_z", None, "%r_grow", "%r_arow", "%r_zcol", "%r_V", "%r_M", false,
                     &format!("LCE_{tag}"),
                 );
@@ -965,8 +986,7 @@ fn build_linear_ce_hopper(
     body.push("and.b32 %r_twg, %r_tid, 127;".into());
     body.push("setp.lt.u32 %p_rel, %r_twg, 1;".into());
     body.push("shr.u32 %r_wg, %r_tid, 7;".into());
-    body.push("mov.u32 %r_nt, %ctaid.x;".into());
-    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    emit_lce_swizzled_tile_coords(&mut body);
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {};", plan.tile_n));
     body.push("mov.u64 %rd_smem, smem_pool;".into());
@@ -1301,8 +1321,7 @@ fn build_linear_ce_mma_sync(
     }
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
-    body.push("mov.u32 %r_nt, %ctaid.x;".into());
-    body.push("mov.u32 %r_mt, %ctaid.y;".into());
+    emit_lce_swizzled_tile_coords(&mut body);
     body.push(format!("mul.lo.u32 %r_arow, %r_mt, {};", plan.tile_m));
     body.push(format!("mul.lo.u32 %r_bcol, %r_nt, {};", plan.tile_n));
     body.push("mov.u64 %rd_smem, smem_pool;".into());

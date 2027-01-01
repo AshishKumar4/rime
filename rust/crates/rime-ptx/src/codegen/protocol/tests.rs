@@ -4695,16 +4695,20 @@ fn a_recurrent_sum_is_not_a_serial_tile_copy() {
 #[test]
 fn a_product_may_not_wait_for_products_it_does_not_need() {
     let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
-        // Wait for each product right after issuing it.
+        // Wait for each product right after its K-loop ring-release commit.
         let commit = all(stmts, |i| matches!(i, PtxInst::Tcgen05Commit { .. }))[0];
+        let mbar_reg = match inst(&stmts[commit]) {
+            Some(PtxInst::Tcgen05Commit { bar, .. }) => bar.base.clone(),
+            _ => unreachable!(),
+        };
         insert(
             stmts,
             commit + 1,
-            "@%p_ring_last bra L_MUTANT_NEXT;
-                 L_MUTANT_WAIT:
-                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [%r_mma_bar], %r_par;
-                 @!%p_wait bra L_MUTANT_WAIT;
-                 L_MUTANT_NEXT:",
+            &format!(
+                "L_MUTANT_WAIT:
+                 mbarrier.try_wait.parity.acquire.cta.shared::cta.b64 %p_wait, [{mbar_reg}], %r_rpar;
+                 @!%p_wait bra L_MUTANT_WAIT;"
+            ),
         );
     });
     assert_eq!(broken, [OverlapRule::NeededWaits]);
@@ -4793,15 +4797,32 @@ fn buffers_nothing_uses_are_reported() {
 #[test]
 fn stores_that_hold_tensor_memory_are_reported() {
     let broken = newly_broken(&split_ring_gemm(TargetSm::Sm100a), TargetSm::Sm100a, |stmts, _| {
-        // Free tensor memory at the very end instead of after the last load from it.
-        let freed = label(stmts, "L_TMEM_FREED");
-        let fence = |i: &usize| {
-            matches!(inst(&stmts[*i]), Some(PtxInst::Tcgen05Fence { after_sync: false }))
-        };
-        let start = (0..freed).rev().find(fence).expect("the fence before the release");
-        let free: Vec<PtxStmt> = stmts.drain(start..=freed).collect();
-        let end = stmts.len() - 1;
-        stmts.splice(end..end, free);
+        // Delay the consumer role's TMEM release barrier until after its global stores.
+        let first_store = stmts
+            .iter()
+            .position(|s| {
+                matches!(
+                    inst(s),
+                    Some(
+                        PtxInst::Store { space: crate::codegen::inst::Space::Global, .. }
+                            | PtxInst::TmaStore { .. }
+                    )
+                )
+            })
+            .expect("consumer global store");
+        let fence_before = (0..first_store)
+            .rev()
+            .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Fence { after_sync: false })))
+            .expect("fence before TMEM release");
+        let fence_after = (fence_before..first_store)
+            .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Tcgen05Fence { after_sync: true })))
+            .expect("fence after TMEM release");
+        let ret_pos = (first_store..stmts.len())
+            .find(|&i| matches!(inst(&stmts[i]), Some(PtxInst::Ret)))
+            .expect("consumer ret");
+        let rel: Vec<PtxStmt> = stmts.drain(fence_before..=fence_after).collect();
+        let insert_at = ret_pos - rel.len();
+        stmts.splice(insert_at..insert_at, rel);
     });
     assert_eq!(broken, [OverlapRule::ReleaseBeforeStore]);
 }

@@ -17,7 +17,7 @@
 use crate::codegen::cute::{self, CopyAtom};
 use crate::codegen::gemm::epilogue::{TileRowSource, emit_resolve_tile_row};
 use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, Packing, Plane, Read, Role, Stored, element_type};
-use crate::codegen::hooks::emit::{Run, defect, emit_load, emit_load_in};
+use crate::codegen::hooks::emit::{Run, defect, emit_load, emit_load_in, emit_load_s8_in};
 use crate::codegen::hooks::{Binary, Coordinate, Node, Program, Value};
 use crate::codegen::gemm::plan::{GemmLaunchPlan, RawOperand, raw_operand_bytes};
 use crate::codegen::gemm::ring::RawSlots;
@@ -219,11 +219,28 @@ fn element_bytes(dtype: MmaDType) -> u32 {
     dtype.checked_tile_bytes(1).unwrap_or(1)
 }
 
+/// Unpacked element type staged for a prologue hook (`Stored::Elements` or `Stored::SignedI8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StoredElem {
+    Mma(MmaDType),
+    SignedI8,
+}
+
+impl StoredElem {
+    fn bytes(self) -> u32 {
+        match self {
+            Self::Mma(dt) => element_bytes(dt),
+            Self::SignedI8 => 1,
+        }
+    }
+}
+
 /// Raw words of `stored` elements one placed column of 16 bytes of `placed` ones is made from: none of a packed
 /// operand's, whose codes are read where each lies.
 fn read_words(stored: Stored, placed: MmaDType) -> u32 {
     match stored {
         Stored::Elements(stored) => 16 / element_bytes(placed) * element_bytes(stored) / 4,
+        Stored::SignedI8 => 16 / element_bytes(placed) / 4,
         Stored::Packed(_) => 0,
     }
 }
@@ -620,14 +637,15 @@ impl StagedRows<'_> {
         settle_threads: u32,
     ) {
         let stored = match read.stored {
-            Stored::Elements(stored) => stored,
+            Stored::Elements(stored) => StoredElem::Mma(stored),
+            Stored::SignedI8 => StoredElem::SignedI8,
             Stored::Packed(packing) => {
                 return self.emit_settle_packed(
                     body, stage, thread, place, read, packing, placed, coords, k, hw_e2m1, settle_threads,
                 );
             }
         };
-        let (stored_bytes, placed_bytes) = (element_bytes(stored), element_bytes(placed));
+        let (stored_bytes, placed_bytes) = (stored.bytes(), element_bytes(placed));
         let elements = 16 / placed_bytes;
         let words = read_words(read.stored, placed);
         body.push(format!("sub.u32 %r_sg_klast, {k}, 1;"));
@@ -1329,6 +1347,13 @@ pub(crate) fn emit_read_lanes(
                 None => defect(body, "a GEMM operand read through a program lies as packed elements"),
             }
         }
+        Stored::SignedI8 => {
+            body.push(format!("mul.wide.u32 %rd_sg_off, {row}, {k};"));
+            body.push(format!("cvt.u64.u32 %rd_sg_at, {depth};"));
+            body.push("add.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
+            body.push(format!("add.u64 %rd_sg_at, {base}, %rd_sg_off;"));
+            emit_load_s8_in(body, "global", "%rd_sg_at", lanes[0]);
+        }
         Stored::Packed(packing) => {
             // Its row's words, `K / group * words` of them; each stream's word and code at the depth.
             // Whole groups first: K is a whole number of them (`Stored::depth_rule`).
@@ -1648,6 +1673,11 @@ pub(crate) fn emit_issue_read_tile(
             body.push(format!("mul.lo.u32 %r_sg_rfirst, {k0}, {bytes};"));
             bytes
         }
+        Stored::SignedI8 => {
+            body.push(format!("mov.u32 %r_sg_rstride, {k};"));
+            body.push(format!("mov.u32 %r_sg_rfirst, {k0};"));
+            1
+        }
         Stored::Packed(packing) => {
             packing.emit_bytes_of(body, k, "%r_sg_rstride");
             packing.emit_bytes_of(body, k0, "%r_sg_rfirst");
@@ -1774,7 +1804,7 @@ pub(crate) fn fragment_read_step_fixed(
                 && fits(k_step)
                 && fits(k_step + half)
         }
-        Stored::Elements(_) => false,
+        Stored::Elements(_) | Stored::SignedI8 => false,
     }
 }
 
@@ -1844,7 +1874,7 @@ pub(crate) fn emit_read_fragment(
     let per_reg = 4 / element_bytes(placed);
     let half = 4 * per_reg;
     let lanes: Vec<String> = match read.stored {
-        Stored::Elements(_) => vec!["%f_sg_e15".into()],
+        Stored::Elements(_) | Stored::SignedI8 => vec!["%f_sg_e15".into()],
         Stored::Packed(packing) => (0..packing.planes().count()).map(|p| format!("%r_sg_code{p}")).collect(),
     };
     let lanes: Vec<&str> = lanes.iter().map(String::as_str).collect();
@@ -1977,6 +2007,10 @@ pub(crate) fn emit_read_fragment(
                             None => defect(body, "a GEMM operand read through a program lies as packed elements"),
                         }
                     }
+                    Stored::SignedI8 => {
+                        body.push("add.u32 %r_sg_wi, %r_sg_k0, %r_sg_rrow;".into());
+                        emit_load_s8_in(body, "shared", "%r_sg_wi", lanes[0]);
+                    }
                     Stored::Packed(packing) => {
                         // Past K, the step's first group's codes, which the rows hold (zero whatever they make).
                         body.push(format!("mul.lo.u32 %r_sg_kw, %r_sg_g0, {};", packing.group));
@@ -2002,9 +2036,23 @@ pub(crate) fn emit_read_fragment(
 }
 
 /// The element of `stored` at byte `offset` of the raw words `%r_sg_ro*`, widened to FP32 in `dst`.
-fn emit_widen(body: &mut Vec<String>, stored: MmaDType, offset: u32, dst: &str) {
+fn emit_widen(body: &mut Vec<String>, stored: StoredElem, offset: u32, dst: &str) {
     let word = format!("%r_sg_ro{}", offset / 4);
     let shift = 8 * (offset % 4);
+    let stored = match stored {
+        StoredElem::SignedI8 => {
+            let left = 24 - shift;
+            if left == 0 {
+                body.push(format!("shr.s32 %r_sg_pa, {word}, 24;"));
+            } else {
+                body.push(format!("shl.b32 %r_sg_pa, {word}, {left};"));
+                body.push("shr.s32 %r_sg_pa, %r_sg_pa, 24;".into());
+            }
+            body.push(format!("cvt.rn.f32.s32 {dst}, %r_sg_pa;"));
+            return;
+        }
+        StoredElem::Mma(dt) => dt,
+    };
     match stored {
         MmaDType::Tf32 => body.push(format!("mov.b32 {dst}, {word};")),
         MmaDType::Bf16 => {
@@ -2098,12 +2146,9 @@ enum Settle {
 pub(crate) struct Staging<'a> {
     dtype: MmaDType,
     tile_k: u32,
-    /// Registers with K, optional `(M, a_row)` where A lies M-minor, and optional N (plus default
-    /// `b_col` register) where B lies N-minor.
+    /// Registers with K and optional N where B lies N-minor.
     k: &'a str,
-    m: Option<(&'a str, &'a str)>,
     n: Option<&'a str>,
-    n_col: Option<&'a str>,
     stages: u32,
     /// Whether TMA loads the other operand. It may only once the products have read the stage, and the rows of a step
     /// are fetched right after that. If all operands are fetched, that only takes a raw slot whose rows have moved on.
@@ -2132,9 +2177,7 @@ impl<'a> Staging<'a> {
             dtype,
             tile_k,
             k,
-            m: None,
             n,
-            n_col: None,
             stages,
             beside_tma,
             raw,
@@ -2147,19 +2190,6 @@ impl<'a> Staging<'a> {
     /// Configures how many producer threads run settle (`HOPPER_SETTLE_THREADS` on Hopper warps 1..3).
     pub(crate) fn with_settle_threads(mut self, settle_threads: u32) -> Self {
         self.settle_threads = settle_threads;
-        self
-    }
-
-    /// Configures `(m_dim, a_row)` registers when an M-minor A (`[B, K, M]`) is staged.
-    pub(crate) fn with_m_minor(mut self, m_dim: &'a str, a_row: &'a str) -> Self {
-        self.m = Some((m_dim, a_row));
-        self
-    }
-
-    /// Overrides the starting column register for N-minor B when fetched through [`emit_split_ring`]
-    /// or [`emit_producer`].
-    pub(crate) fn with_n_col(mut self, b_col: &'a str) -> Self {
-        self.n_col = Some(b_col);
         self
     }
 
@@ -2204,19 +2234,6 @@ impl<'a> Staging<'a> {
         } else {
             body.push(format!("ld.param.u64 %rd_sg_base{i}, [p_{name}];"));
             body.push(format!("cvta.to.global.u64 %rd_sg_base{i}, %rd_sg_base{i};"));
-        }
-    }
-
-    /// Moves the address of each operand on to batch `batch`, `rows` being how many it has in each.
-    pub(crate) fn emit_batch(&self, body: &mut Vec<String>, operands: &[(&str, &str)]) {
-        if self.is_empty() {
-            return;
-        }
-        for (i, &(batch, rows)) in operands.iter().enumerate() {
-            body.push(format!("mul.wide.u32 %rd_sg_off, {rows}, %r_sg_kstride;"));
-            body.push(format!("cvt.u64.u32 %rd_sg_at, {batch};"));
-            body.push("mul.lo.u64 %rd_sg_off, %rd_sg_off, %rd_sg_at;".into());
-            body.push(format!("add.u64 %rd_sg_base{i}, %rd_sg_base{i}, %rd_sg_off;"));
         }
     }
 
@@ -2367,32 +2384,6 @@ impl<'a> Staging<'a> {
         self.add(from, rows, self.tile_k, at, settle, tag, (read, Along::K));
     }
 
-    /// Adds an A that lies M-minor (`[B, K, M]`), `rows_m` of it at byte `at` of a stage with
-    /// swizzle `m_minor`, or transposed K-minor with `k_minor` where tensor cores require K-major.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_m_minor(
-        &mut self,
-        base: &'a str,
-        rows_m: u32,
-        at: u32,
-        m_minor: Option<SwizzleMode>,
-        k_minor: SwizzleMode,
-        tag: &'a str,
-    ) {
-        self.add_mn_minor_part(
-            base,
-            "%r_sg_mstride",
-            "%r_sg_mfirst",
-            rows_m,
-            rows_m,
-            at,
-            m_minor,
-            k_minor,
-            tag,
-            (None, Along::K),
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn add_mn_minor_part(
         &mut self,
@@ -2480,9 +2471,6 @@ impl<'a> Staging<'a> {
             }
         };
         stride("%r_sg_kstride", self.k);
-        if let Some((m, _)) = self.m {
-            stride("%r_sg_mstride", m);
-        }
         if let Some(n) = self.n {
             stride("%r_sg_nstride", n);
         }
@@ -2521,14 +2509,8 @@ impl<'a> Staging<'a> {
     ) {
         let row_bytes = self.dtype.checked_tile_bytes(self.tile_k).unwrap_or(0);
         body.push(format!("mul.lo.u32 %r_sg_kfirst, {step}, {row_bytes};"));
-        if self.m.is_some() || self.n.is_some() {
-            body.push(format!("mul.lo.u32 %r_sg_krow, {step}, {};", self.tile_k));
-        }
-        if let Some((_, a_row)) = self.m {
-            body.push(format!("mul.lo.u32 %r_sg_mfirst, {a_row}, {};", self.elem_bytes()));
-        }
         if self.n.is_some() {
-            let b_col = self.n_col.unwrap_or(b_col);
+            body.push(format!("mul.lo.u32 %r_sg_krow, {step}, {};", self.tile_k));
             body.push(format!("mul.lo.u32 %r_sg_nfirst, {b_col}, {};", self.elem_bytes()));
             body.push(format!("mad.lo.u32 %r_sg_nfirst_u, {half}, {}, %r_sg_nfirst;", self.elem_bytes()));
         }
@@ -2538,9 +2520,13 @@ impl<'a> Staging<'a> {
                 packing.emit_bytes_of(body, self.k, "%r_sg_rstride");
                 body.push(format!("mul.lo.u32 %r_sg_rfirst, {step}, {};", self.tile_k));
                 packing.emit_bytes_of(body, "%r_sg_rfirst", "%r_sg_rfirst");
-            } else if let Some(StagedRead { stored: Stored::Elements(stored), .. }) = rows.read {
+            } else if let Some(StagedRead { stored, .. }) = rows.read {
                 // Strides and first bytes of rows lying as their own type, for this operand alone.
-                let bytes = element_bytes(stored);
+                let bytes = match stored {
+                    Stored::Elements(dt) => element_bytes(dt),
+                    Stored::SignedI8 => 1,
+                    Stored::Packed(_) => unreachable!(),
+                };
                 match rows.along {
                     Along::K => {
                         body.push(format!("mul.lo.u32 %r_sg_rstride, {}, {bytes};", self.k));
@@ -3498,6 +3484,154 @@ mod tests {
                             );
                         }
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_gmm_signed_i8_kn_banked_column_scales_exact() {
+        use crate::codegen::gemm::epilogue::GemmEpilogueScales;
+        use crate::codegen::gemm::grouped::{GroupedCall, GroupedGemmSpec, emit_grouped_gmm_ptx_called};
+        use crate::codegen::gemm::hooked::{Hooks, Read, Stored};
+        use crate::codegen::gemm::plan::{
+            GemmEpilogue, GemmGatherMode, GemmKernelKind, GemmOutputDType, GemmPlanRequest, GemmScaleMode,
+        };
+        use crate::codegen::hooks::{Builder, Dtype};
+        use crate::codegen::machine::launch::{ParamVal, bf16_bytes, f32_bytes, read_f32s, run_ptx_grid, s32_bytes};
+
+        // Identity s8 -> bf16 prologue_b (no sides); exact FP32 per-column scaling runs in the
+        // epilogue via `has_b_column_scales = true` indexed at `first + g`.
+        let mut pb = Builder::new(1);
+        let lane = pb.lane(0).unwrap();
+        pb.output(lane, Dtype::Bf16).unwrap();
+        let id_prog = pb.finish().unwrap();
+
+        let (groups, bank_groups, first_off) = (2usize, 5usize, 2usize);
+        let (m, n, k) = (8usize, 64usize, 64usize);
+        let offsets = [0i32, 3, m as i32];
+        let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 1) % 9) as f32 - 4.0) * 0.25).collect();
+        // Signed i8 weights laid out [bank_groups, K, N] (`b_kn = true`) spanning negative and positive codes.
+        let w_s8: Vec<i8> = (0..bank_groups * k * n)
+            .map(|i| (((i * 37 + 13) % 251) as i32 - 125) as i8)
+            .collect();
+        let w_bytes: Vec<u8> = w_s8.iter().map(|&v| v as u8).collect();
+        let col_scales: Vec<f32> = (0..bank_groups * n)
+            .map(|i| (((i * 7 + 3) % 11) as f32 + 1.0) * 0.0625)
+            .collect();
+
+        for target_sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
+            let mut facts = NvidiaTargetFacts::for_sm(target_sm).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                kind: GemmKernelKind::GroupedGmm,
+                dtype: MmaDType::Bf16,
+                output_dtype: GemmOutputDType::F32,
+                epilogue: GemmEpilogue::Plain,
+                scale_mode: GemmScaleMode::None,
+                gather_mode: GemmGatherMode::None,
+                m: m as u32,
+                n: n as u32,
+                k: k as u32,
+                groups: groups as u32,
+                accumulate: false,
+                tiled_scales: false,
+                persistent: true,
+                uses_pdl: false,
+                uses_clc: false,
+                accurate: false,
+                requested_tile_m: 0,
+                requested_tile_n: 0,
+                requested_tile_k: 0,
+                requested_stages: 0,
+                requested_splits: 0,
+            };
+            let spec = GroupedGemmSpec {
+                target_sm,
+                req,
+                round_pre_act: false,
+                b_kn: true,
+                b_parts: 1,
+                epilogue_scales: GemmEpilogueScales {
+                    has_b_column_scales: true,
+                    ..GemmEpilogueScales::default()
+                },
+                input_tiled_scales: false,
+            };
+            let call = GroupedCall {
+                hooks: Hooks {
+                    b: Some(Read { stored: Stored::SignedI8, program: &id_prog }),
+                    ..Hooks::default()
+                },
+                first: true,
+                ..GroupedCall::default()
+            };
+            let kern = emit_grouped_gmm_ptx_called(spec, facts, call)
+                .unwrap_or_else(|e| panic!("emit s8 kn banked grouped_gmm on {target_sm}: {e:?}"));
+            let plan = kern.formal_abi.grid_rules[0];
+            let crate::codegen::abi::GridDimRule::Fixed(active_ctas) = plan else {
+                panic!("expected fixed persistent grid");
+            };
+            let a_tma = kern.formal_abi.tma_expectations.iter().find(|e| e.param_index == 0);
+            let a_param = if let Some(exp) = a_tma {
+                ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d {
+                        buf: 0,
+                        rows: m as u32,
+                        cols: k as u32,
+                        box_rows: exp.box_dim[1],
+                        box_cols: exp.box_dim[0],
+                        elem_bytes: 2,
+                    }),
+                    exp.swizzle,
+                )
+            } else {
+                ParamVal::Buf(0)
+            };
+            let mut params = vec![
+                (if a_tma.is_some() { "tmap_a" } else { "p_a" }, a_param),
+                ("p_w", ParamVal::Buf(1)),
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_b_col_scales", ParamVal::Buf(3)),
+                ("p_first", ParamVal::Buf(4)),
+                ("p_out", ParamVal::Buf(5)),
+                ("p_groups", ParamVal::U32(groups as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_src", ParamVal::U32(m as u32)),
+                ("p_m_out", ParamVal::U32(m as u32)),
+                ("p_bank", ParamVal::U32(bank_groups as u32)),
+            ];
+            params.retain(|(name, _)| kern.module.kernels[0].params.iter().any(|p| p.name == *name));
+            let run = run_ptx_grid(
+                &kern.ptx_text,
+                [active_ctas, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![
+                    bf16_bytes(&a),
+                    w_bytes.clone(),
+                    s32_bytes(&offsets),
+                    f32_bytes(&col_scales),
+                    s32_bytes(&[first_off as i32]),
+                    vec![0u8; m * n * 4],
+                ],
+            );
+            let got = read_f32s(&run.buffers[5]);
+            for row in 0..m {
+                let g = usize::from(row >= offsets[1] as usize);
+                let bg = first_off + g;
+                for col in 0..n {
+                    let dot: f64 = (0..k)
+                        .map(|kk| f64::from(a[row * k + kk]) * f64::from(w_s8[(bg * k + kk) * n + col]))
+                        .sum();
+                    let want = dot * f64::from(col_scales[bg * n + col]);
+                    let val = f64::from(got[row * n + col]);
+                    assert!(
+                        (val - want).abs() <= 1e-2 * want.abs().max(1.0),
+                        "{target_sm} s8 kn banked mismatch at ({row},{col}): got={val} want={want}"
+                    );
                 }
             }
         }
