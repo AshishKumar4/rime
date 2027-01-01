@@ -819,7 +819,7 @@ mod tests;
 #[cfg(test)]
 mod probe {
     use super::*;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, HashMap, HashSet};
     use std::fmt::Write as _;
 
     /// What step `s` is, in a word or two.
@@ -967,6 +967,62 @@ mod probe {
                 let before = c.steps[..*i].iter().rev().find(|p| p.writes.iter().any(|w| s.reads.contains(w))).map(label).unwrap_or_default();
                 let after = c.steps[*i + 1..].iter().find(|n| n.reads.iter().any(|r| s.writes.contains(r))).map(label).unwrap_or_default();
                 println!("  {:7.3} GiB #{i} after[{before}] then[{after}] R[{}] W[{}]", bytes / 1073741824.0, show(&s.reads), show(&s.writes));
+            }
+            // Which heavy `loops` kernels sharing inputs are independent (no RAW path either way), and how many
+            // fences lie between them: the bytes horizontal fusion could save.
+            let n = c.steps.len();
+            let words = n.div_ceil(64);
+            let mut reach = vec![0u64; n * words];
+            let mut last_writer: HashMap<usize, usize> = HashMap::new();
+            for (j, s) in c.steps.iter().enumerate() {
+                for r in &s.reads {
+                    if let Some(&i) = last_writer.get(&Tensor::root(&c.tensors, *r)) {
+                        reach[j * words + i / 64] |= 1 << (i % 64);
+                        for w in 0..words {
+                            let bits = reach[i * words + w];
+                            reach[j * words + w] |= bits;
+                        }
+                    }
+                }
+                for w in &s.writes {
+                    last_writer.insert(Tensor::root(&c.tensors, *w), j);
+                }
+            }
+            let depends = |j: usize, i: usize| reach[j * words + i / 64] >> (i % 64) & 1 == 1;
+            let fence = |s: &Step| matches!(s.action, Action::Barrier | Action::Exchange(..) | Action::Peer(..) | Action::Loop { .. } | Action::CustomCall(_) | Action::Transfer { .. });
+            let mut fences_before = vec![0usize; n + 1];
+            for (k, s) in c.steps.iter().enumerate() {
+                fences_before[k + 1] = fences_before[k] + usize::from(fence(s));
+            }
+            let roots = |s: &Step| s.reads.iter().map(|r| Tensor::root(&c.tensors, *r)).collect::<HashSet<_>>();
+            let pool: Vec<usize> = heavy.iter().take(400).map(|h| h.1).collect();
+            let (mut same_region, mut across, mut dependent) = (0.0f64, 0.0f64, 0.0f64);
+            let mut shown = 0;
+            for (x, &a) in pool.iter().enumerate() {
+                let ra = roots(&c.steps[a]);
+                for &b in &pool[x + 1..] {
+                    let (i, j) = (a.min(b), a.max(b));
+                    let shared: f64 = roots(&c.steps[b]).intersection(&ra).map(|t| c.tensors[*t].shape.bytes() as f64).sum();
+                    if shared < 268435456.0 {
+                        continue;
+                    }
+                    if depends(j, i) {
+                        dependent += shared;
+                    } else if fences_before[j] == fences_before[i + 1] {
+                        same_region += shared;
+                    } else {
+                        across += shared;
+                    }
+                    if shown < 30 && !depends(j, i) {
+                        shown += 1;
+                        println!("  INDEPENDENT #{i} #{j} share {:.2} GiB, {} fences between", shared / 1073741824.0, fences_before[j] - fences_before[i + 1]);
+                    }
+                }
+            }
+            println!("shared-input bytes among heavy loops pairs: dependent {:.1} GiB, independent same region {:.1} GiB, independent across fences {:.1} GiB",
+                dependent / 1073741824.0, same_region / 1073741824.0, across / 1073741824.0);
+            for (a, b) in [(6352usize, 6506usize), (6506, 6528), (6352, 6528)] {
+                println!("  #{a} -> #{b}: depends {}", depends(b, a));
             }
             let total: f64 = heavy.iter().map(|h| h.0).sum();
             let top40: f64 = heavy.iter().take(40).map(|h| h.0).sum();
