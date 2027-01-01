@@ -1602,8 +1602,7 @@ fn can_wgmma_2d_pair_store(
 
 fn emit_wgmma_2d_row_pair_stores(
     body: &mut Vec<String>,
-    dst_v: &TensorView,
-    param_reg_idx: usize,
+    (dst_v, param_reg_idx): (&TensorView, usize),
     tm: &ViewTileMap,
     needs_tail: bool,
     active_loop_trips: &[u64],
@@ -3631,17 +3630,16 @@ pub fn lower_tiled_schedule(
                         // Top-level producer/consumer loop (or inner loop nested directly inside
                         // `PersistentTileLoop`) spanning disjoint roles is supported when
                         // synchronized by `RingCycle` / TMA / explicit mbarriers.
-                        if (stack_len == 1 || in_pers_inner)
+                        if ((stack_len == 1 || in_pers_inner)
                             && (ls + 1..ep_start).any(|j| {
                                 tma_ring::op_ring_cycle_depth(prog, j).is_some()
                                     || matches!(
                                         schedule.ops[j],
                                         ScheduleOp::BarrierArrive { .. } | ScheduleOp::BarrierWait { .. }
                                     )
-                            })
+                            }))
+                            || (stack_len == 1 && persistent_loop.is_some_and(|p| p.0 == ls))
                         {
-                            *cross = true;
-                        } else if stack_len == 1 && persistent_loop.is_some_and(|p| p.0 == ls) {
                             *cross = true;
                         } else {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -3956,8 +3954,9 @@ pub fn lower_tiled_schedule(
         }
     }
 
+    type LoopRingAdvances = BTreeMap<(usize, Option<u32>), Vec<(usize, u32)>>;
     let mut tracked_ring_idx: BTreeMap<u32, usize> = BTreeMap::new();
-    let mut tracked_loop_advances: BTreeMap<(usize, Option<u32>), Vec<(usize, u32)>> = BTreeMap::new();
+    let mut tracked_loop_advances: LoopRingAdvances = BTreeMap::new();
     if tma_plan.uses_ring_cycle {
         let mut lstack: Vec<(usize, u8, u64)> = Vec::new();
         let mut inner_loops: Vec<(usize, usize, u8, u64)> = Vec::new();
@@ -3986,11 +3985,11 @@ pub fn lower_tiled_schedule(
             let mut eligible = true;
             for &(ls, le, ldepth, trips) in &inner_loops {
                 let mut roles_seen: BTreeSet<u32> = BTreeSet::new();
-                for j in (ls + 1)..le {
+                for (j, op_j) in schedule.ops.iter().enumerate().take(le).skip(ls + 1) {
                     let Some(op_d) = tma_ring::op_ring_cycle_depth(prog, j) else {
                         continue;
                     };
-                    let hits = match schedule.ops[j] {
+                    let hits = match *op_j {
                         ScheduleOp::RingAcquire { ring: rid, .. }
                         | ScheduleOp::RingRelease { ring: rid, .. }
                         | ScheduleOp::AsyncCopy { ring: Some(rid), .. } => rid == ring.id,
@@ -4005,7 +4004,7 @@ pub fn lower_tiled_schedule(
                             eligible = false;
                             break;
                         }
-                        roles_seen.insert(schedule.ops[j].role());
+                        roles_seen.insert(op_j.role());
                     }
                 }
                 if !eligible {
@@ -5244,8 +5243,7 @@ pub fn lower_tiled_schedule(
                         };
                         emit_wgmma_2d_row_pair_stores(
                             b,
-                            dst_v,
-                            param_reg_idx,
+                            (dst_v, param_reg_idx),
                             tile_map_by_id[&dst_id],
                             tiled_report.views_needing_tail_bounds.contains(&dst_id),
                             &active_loop_trips,
@@ -5353,7 +5351,7 @@ pub fn lower_tiled_schedule(
                                 *drain,
                             )?;
                             emit_tmem_drain_completion(
-                                &mut body, &td_env, (seg_pos, op_idx), role_ctx, &ring_outer_k,
+                                &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
                                 !active_loops.is_empty(), wait_pos, true,
                                 &mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait,
                             )?;
@@ -5839,7 +5837,7 @@ pub fn lower_tiled_schedule(
                                     Some(slice),
                                     false,
                                     None,
-                                    &store_scalar,
+                                    store_scalar,
                                     v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                                     None,
                                 )?;
@@ -5856,7 +5854,7 @@ pub fn lower_tiled_schedule(
                             )?;
                         }
                         emit_tmem_drain_completion(
-                            &mut body, &td_env, (seg_pos, op_idx), role_ctx, &ring_outer_k,
+                            &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
                             !active_loops.is_empty(), drain_wait, matches!(dst_st, ViewStorage::Gmem { .. }),
                             &mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait,
                         )?;
@@ -8057,7 +8055,7 @@ pub fn lower_tiled_schedule(
                             (vec_len == Some(8)).then_some(&store_oct_hook as product::StoreOctFn<'_>),
                         )?;
                         emit_tmem_drain_completion(
-                            &mut body, &td_env, (seg_pos, op_idx), role_ctx, &ring_outer_k,
+                            &mut body, &td_env, (seg_pos, op_idx), role_ctx, ring_outer_k,
                             !active_loops.is_empty(), wait_pos, matches!(out_st, ViewStorage::Gmem { .. }),
                             &mut spliced_tmem_empty_arrives, &mut seg_last_tmem_wait,
                         )?;

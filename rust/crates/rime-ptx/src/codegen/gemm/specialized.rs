@@ -663,16 +663,17 @@ fn prepare_chained_gemm_tiled(
                     <= u64::from(facts.max_smem_bytes)
             })
         };
-        if !fits_min(stride) && plan.tile_k >= 32 {
-            if let Ok(half) = derive_gemm_plan(
+        if !fits_min(stride)
+            && plan.tile_k >= 32
+            && let Ok(half) = derive_gemm_plan(
                 GemmPlanRequest { requested_tile_k: plan.tile_k / 2, ..cand_req },
                 facts,
-            ) {
-                let half_stride = stage_stride_of(half);
-                if fits_min(half_stride) {
-                    plan = half;
-                    stride = half_stride;
-                }
+            )
+        {
+            let half_stride = stage_stride_of(half);
+            if fits_min(half_stride) {
+                plan = half;
+                stride = half_stride;
             }
         }
         if let Some(st) = stride
@@ -949,11 +950,19 @@ fn batched_plan_request(spec: BatchedGemmSpec, facts: NvidiaTargetFacts) -> Gemm
     }
 }
 
+struct BatchedRawPlan {
+    b_batch: u32,
+    b_group: u32,
+    req: GemmPlanRequest,
+    raw_plan: GemmLaunchPlan,
+    b_kn_swz: Option<SwizzleMode>,
+}
+
 fn derive_batched_raw_plan(
     spec: BatchedGemmSpec,
     facts: NvidiaTargetFacts,
     split_policy: BatchedSplitPolicy,
-) -> Result<(u32, u32, GemmPlanRequest, GemmLaunchPlan, Option<SwizzleMode>), EmitError<GemmPlanError>> {
+) -> Result<BatchedRawPlan, EmitError<GemmPlanError>> {
     let Some(b_batch) = spec.effective_b_batch() else {
         return Err(GemmPlanError::InvalidDimensions.into());
     };
@@ -965,7 +974,7 @@ fn derive_batched_raw_plan(
         (spec.a_km, spec.b_kn),
         split_policy,
     )?;
-    Ok((b_batch, spec.batch / b_batch, req, raw_plan, b_kn_swz))
+    Ok(BatchedRawPlan { b_batch, b_group: spec.batch / b_batch, req, raw_plan, b_kn_swz })
 }
 
 fn prepare_batched_gemm_tiled(
@@ -987,7 +996,7 @@ fn prepare_batched_gemm_tiled(
     } else {
         BatchedSplitPolicy::Atomic
     };
-    let (b_batch, b_group, req, mut raw_plan, b_kn_swz) =
+    let BatchedRawPlan { b_batch, b_group, req, mut raw_plan, b_kn_swz } =
         derive_batched_raw_plan(spec, facts, split_policy)?;
     raw_plan.threads_per_block = specialized_threads_per_block(&raw_plan);
     let bg_out_tiles = u64::from(spec.batch)
@@ -1275,7 +1284,7 @@ fn prepare_batched_pair(
     {
         return Ok(None);
     }
-    let Ok((b_batch, b_group, _, raw_plan, _)) =
+    let Ok(BatchedRawPlan { b_batch, b_group, raw_plan, .. }) =
         derive_batched_raw_plan(spec, facts, BatchedSplitPolicy::OrderedPair)
     else {
         return Ok(None);

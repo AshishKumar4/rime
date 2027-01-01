@@ -31,7 +31,7 @@ use rime_ptx::codegen::hooks::{
 use rime_ptx::codegen::ir::MmaDType;
 use rime_ptx::codegen::reduction::ReductionIoDType;
 use rime_ptx::codegen::rows::{
-    BlockQuantFormat, BlockQuantizeOptions, BlockQuantizeSpec, RowMapOut, RowMapSpec,
+    BlockQuantFormat, BlockQuantizeSpec, RowMapOut, RowMapSpec,
     emit_block_quantize_ptx_with_options, emit_row_map_ptx_with_facts,
     plan_block_quantize_with_options, plan_row_map_with_facts,
 };
@@ -1991,7 +1991,7 @@ impl Stage4ProjPlan {
 }
 
 struct DwGemmInputs {
-    dw_kind: GemmStageKind,
+    dw_kind: GemmKernelKind,
     x: (LaunchSlot, LaunchSlot),
     dy: (LaunchSlot, LaunchSlot),
     dw_res: LaunchSlot,
@@ -2446,7 +2446,7 @@ impl PlannedStageOwned {
 }
 
 fn slot_input_from_launch(
-    emitted: rime_ptx::codegen::ir::EmittedKernel,
+    emitted: rime_ptx::codegen::ir::GeneratedKernel,
     launch: ProjLaunch,
 ) -> Stage4SlotInput {
     Stage4SlotInput {
@@ -2462,14 +2462,16 @@ fn slot_input_from_launch(
     }
 }
 
+type SplitPairScratch = (u32, Vec<ScratchZeroRegion>, Vec<LaunchSlot>, Vec<LaunchSlot>);
+
 fn alloc_split_pair_scratch(
     pipe: &mut ProjPipeline,
     scratch_bytes: u64,
     zero_scratch: bool,
     launch_args: &[LaunchSlot],
-    sums_operands: &[u8],
-    finish_operands: &[u8],
-) -> Result<(u32, Vec<ScratchZeroRegion>, Vec<LaunchSlot>, Vec<LaunchSlot>), XlaError> {
+    sums_operands: &[u32],
+    finish_operands: &[u32],
+) -> Result<SplitPairScratch, XlaError> {
     let s_idx = u32::try_from(pipe.scratch_buffers.len())
         .map_err(|_| XlaError::Wire("proj split scratch count overflow".into()))?;
     pipe.scratch_buffers.push(ScratchBufferSpec { size_bytes: scratch_bytes, align_bytes: 16 });
@@ -2543,12 +2545,8 @@ pub(crate) fn plan_stage4_proj_composite_detailed(
                 };
                 if let Some(pair) = pair {
                     let (s_idx, zeroed, sums_args, finish_args) = alloc_split_pair_scratch(
-                        &mut pipe,
-                        pair.scratch_bytes,
-                        pair.zero_scratch,
-                        &launch.args,
-                        &pair.sums_operands,
-                        &pair.finish_operands,
+                        &mut pipe, pair.scratch_bytes, pair.zero_scratch,
+                        &launch.args, &pair.sums_operands, &pair.finish_operands,
                     )?;
                     stages.push(PlannedStageOwned {
                         formal_abi: pair.sums.formal_abi,
@@ -2661,12 +2659,8 @@ pub fn compile_stage4_proj_kernel(req: &CompileKernelRequest) -> Result<Compiled
                     .map_err(|e| emission_failure(plan.composite_name(), e))?
                 {
                     let (s_idx, zeroed, sums_args, finish_args) = alloc_split_pair_scratch(
-                        &mut pipe,
-                        pair.scratch_bytes,
-                        pair.zero_scratch,
-                        &launch.args,
-                        &pair.sums_operands,
-                        &pair.finish_operands,
+                        &mut pipe, pair.scratch_bytes, pair.zero_scratch,
+                        &launch.args, &pair.sums_operands, &pair.finish_operands,
                     )?;
                     inputs.push(Stage4SlotInput {
                         emitted: pair.sums,

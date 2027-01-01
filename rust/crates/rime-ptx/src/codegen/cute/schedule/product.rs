@@ -1317,24 +1317,23 @@ impl Products {
             }
             self.skipped_ops.insert(fl.init_op);
             self.skipped_ops.insert(fl.scan_op);
-            if let Some(c_idx) = fl.direct_copy_op {
-                if let Some(prod) = self.by_op.get(&fl.product_op)
-                    && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
-                {
-                    let drain_w = if prod.cta_group == 2 && prod.m == 64 { prod.n / 2 } else { prod.n };
-                    let is_rbs = matches!(
-                        attachments.get(&c_idx),
-                        Some(TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))
-                    );
-                    record_tmem_drain_budget(
-                        c_idx,
-                        drain_w,
-                        is_rbs,
-                        false,
-                        &mut self.max_tmem_drain_regs,
-                        &mut self.rbs_smem_stage_bytes,
-                    );
-                }
+            if let Some(c_idx) = fl.direct_copy_op
+                && let Some(prod) = self.by_op.get(&fl.product_op)
+                && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
+            {
+                let drain_w = if prod.cta_group == 2 && prod.m == 64 { prod.n / 2 } else { prod.n };
+                let is_rbs = matches!(
+                    attachments.get(&c_idx),
+                    Some(TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))
+                );
+                record_tmem_drain_budget(
+                    c_idx,
+                    drain_w,
+                    is_rbs,
+                    false,
+                    &mut self.max_tmem_drain_regs,
+                    &mut self.rbs_smem_stage_bytes,
+                );
             }
         }
         self.fused_loops = planned_loops;
@@ -1511,13 +1510,6 @@ pub(super) type StoreQuadFn<'a> =
 pub(super) type StoreOctFn<'a> =
     &'a dyn Fn(&mut Vec<String>, [&str; 8], u32) -> Result<(), ScheduleLowerError>;
 
-/// Emits a vectorized `tcgen05.ld.sync.aligned.32x32b.x{rep}.b32` drain of `n_cols` FP32 columns
-/// starting at TMEM column `tmem_col_start` (or fragmented `slice`) into `store`.
-/// When `release_before_store` is true:
-/// - for `n_cols <= 128` (contiguous or fragmented): loads ALL columns into `%f_tld*`, waits once,
-///   and releases TMEM via `emit_tmem_sync_barrier` strictly BEFORE any destination store;
-/// - for `n_cols > 128` (contiguous or fragmented): buffers ALL columns into `rbs_smem_off` SMEM,
-///   releases TMEM via `emit_tmem_sync_barrier`, and ONLY THEN drains SMEM into destination stores.
 /// Single owner for paired Layout B (`cta_group == 2, rows == 64`) and Layout F
 /// (`cta_group == 1, rows == 64`) TMEM drain geometry: returns `(drain_cols, layout_b_half1_delta, layout_f)`.
 pub(super) const fn paired_tmem_drain_geometry(

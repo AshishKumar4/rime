@@ -220,14 +220,8 @@ fn single_ring_ws_scaffold(
         BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
     ];
     let rings = vec![RingSpec {
-        id: 0,
-        space: MemorySpace::Smem,
-        stages,
-        bytes_per_stage: stage_bytes,
-        full_barrier: 0,
-        empty_barrier: 1,
-        producer_role: 0,
-        consumer_role: 1,
+        id: 0, space: MemorySpace::Smem, stages, bytes_per_stage: stage_bytes,
+        full_barrier: 0, empty_barrier: 1, producer_role: 0, consumer_role: 1,
     }];
     let roles = vec![
         RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
@@ -585,26 +579,18 @@ pub fn build_tiled_syrk_pipelined_program(
     };
 
     let SingleRingWs { barriers, rings, roles, mut ops } = single_ring_ws_scaffold(
-        cfg.stages,
-        stage_bytes,
-        cfg.consumer_threads,
-        cfg.consumer_regs,
-        cfg.use_tmem.then_some(tmem_cols),
+        cfg.stages, stage_bytes, cfg.consumer_threads, cfg.consumer_regs, cfg.use_tmem.then_some(tmem_cols),
     );
     let mut op_attachments = BTreeMap::new();
-    push_tma_ring_k_loop(
-        &mut ops,
-        &mut op_attachments,
-        TmaRingKLoop {
-            k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
-            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
-            loads: vec![(0, 3, a_bytes, 0), (1, 4, a_bytes, 0)],
-            products: vec![RingLoopProduct::Accum {
-                lhs: 3, rhs: 4, acc: 5, mnk: [cfg.tile, cfg.tile, cfg.tile_k], cta_group: 1,
-                transpose_lhs: cfg.a_km, transpose_rhs: !cfg.a_km,
-            }],
-        },
-    );
+    push_tma_ring_k_loop(&mut ops, &mut op_attachments, TmaRingKLoop {
+        k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
+        full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
+        loads: vec![(0, 3, a_bytes, 0), (1, 4, a_bytes, 0)],
+        products: vec![RingLoopProduct::Accum {
+            lhs: 3, rhs: 4, acc: 5, mnk: [cfg.tile, cfg.tile, cfg.tile_k], cta_group: 1,
+            transpose_lhs: cfg.a_km, transpose_rhs: !cfg.a_km,
+        }],
+    });
 
     let drain_idx = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: out_bytes, role: 1, multicast_mask: 0 });
@@ -1336,12 +1322,12 @@ pub struct BatchedGemmPipelinedConfig {
     pub use_tma_store: bool,
     pub batch: u32,
     pub b_batch: u32,
-    pub m: u64,
-    pub n: u64,
-    pub k: u64,
     pub tile_m: u32,
     pub tile_n: u32,
     pub tile_k: u32,
+    pub m: u64,
+    pub n: u64,
+    pub k: u64,
     pub stages: u32,
     pub splits: u32,
     /// When `true` with `splits > 1`, stores disjoint `[batch * splits, M, N]` F32 partials for
@@ -1389,26 +1375,19 @@ pub fn build_tiled_batched_gemm_pipelined_program(
     let side_ids = append_batched_hook_sides(&mut views, &mut tile_maps, &cfg.hook_sides, &c_mappings, (tm64, tn64));
 
     let SingleRingWs { barriers, rings, roles, mut ops } = single_ring_ws_scaffold(
-        cfg.stages,
-        stage_bytes,
-        cfg.consumer_threads,
-        cfg.consumer_regs,
-        cfg.use_tmem.then_some(tmem_cols),
+        cfg.stages, stage_bytes, cfg.consumer_threads, cfg.consumer_regs, cfg.use_tmem.then_some(tmem_cols),
     );
     let mut op_attachments = BTreeMap::new();
-    push_tma_ring_k_loop(
-        &mut ops,
-        &mut op_attachments,
-        TmaRingKLoop {
-            k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
-            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
-            loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, 0)],
-            products: vec![RingLoopProduct::Accum {
-                lhs: 3, rhs: 4, acc: acc_id, mnk: [cfg.tile_m, cfg.tile_n, cfg.tile_k], cta_group: 1,
-                transpose_lhs: cfg.a_km, transpose_rhs: !cfg.b_kn,
-            }],
-        },
-    );
+    let k_loop = TmaRingKLoop {
+        k_tiles, k_depth: 0, ring: 0, full_barrier: 0, empty_barrier: 1,
+        full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 0, consumer_role: 1,
+        loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, 0)],
+        products: vec![RingLoopProduct::Accum {
+            lhs: 3, rhs: 4, acc: acc_id, mnk: [cfg.tile_m, cfg.tile_n, cfg.tile_k], cta_group: 1,
+            transpose_lhs: cfg.a_km, transpose_rhs: !cfg.b_kn,
+        }],
+    };
+    push_tma_ring_k_loop(&mut ops, &mut op_attachments, k_loop);
 
     if let Some(canon) = cfg.epilogue_hook {
         let mut ew_in = vec![acc_id];
@@ -2115,19 +2094,16 @@ pub fn build_tiled_hopper_coop_gemm_program(
         &mut ops, &mut op_attachments, pers_workers, total_units,
         (gx_units, gy), cfg.grid_remap, (cfg.cluster_x, k_tiles),
     );
-    push_tma_ring_k_loop(
-        &mut ops,
-        &mut op_attachments,
-        TmaRingKLoop {
-            k_tiles, k_depth: k_depth_u8, ring: 0, full_barrier: 0, empty_barrier: 1,
-            full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 1, consumer_role: 1,
-            loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, b_mcast)],
-            products: vec![RingLoopProduct::Accum {
-                lhs: 3, rhs: 4, acc: 5, mnk: [128, cfg.tile_n, cfg.tile_k], cta_group: 1,
-                transpose_lhs: false, transpose_rhs: !cfg.b_kn,
-            }],
-        },
-    );
+    let coop_k_loop = TmaRingKLoop {
+        k_tiles, k_depth: k_depth_u8, ring: 0, full_barrier: 0, empty_barrier: 1,
+        full_scope: Scope::Cta, empty_scope: Scope::Cta, loop_role: 1, consumer_role: 1,
+        loads: vec![(0, 3, a_bytes, 0), (1, 4, b_bytes, b_mcast)],
+        products: vec![RingLoopProduct::Accum {
+            lhs: 3, rhs: 4, acc: 5, mnk: [128, cfg.tile_n, cfg.tile_k], cta_group: 1,
+            transpose_lhs: false, transpose_rhs: !cfg.b_kn,
+        }],
+    };
+    push_tma_ring_k_loop(&mut ops, &mut op_attachments, coop_k_loop);
     push_hopper_reg_drain_and_end(&mut ops, &mut op_attachments, (5, 2, 1), c_bytes, cfg.use_tma_store, pers_workers.is_some());
 
     finish_gemm_program(
