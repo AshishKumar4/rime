@@ -107,7 +107,6 @@ pub(crate) enum TiledAttentionKind {
 #[derive(Debug, Clone)]
 pub(crate) struct VerifiedAttentionProgram {
     pub(crate) kind: TiledAttentionKind,
-    pub(crate) program: TiledProgram,
     pub(crate) access_plan: ScheduleAccessPlan,
     pub(crate) handles: TiledAttentionHandles,
     pub(crate) tma_boxes: TmaAttentionBoxes,
@@ -429,7 +428,6 @@ impl TiledScheduleBuilder {
         };
         VerifiedAttentionProgram {
             kind,
-            program,
             access_plan,
             handles,
             tma_boxes,

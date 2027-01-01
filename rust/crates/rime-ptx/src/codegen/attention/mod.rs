@@ -425,7 +425,7 @@ impl AttentionCodegenSpec {
         matches!(self.direction, AttentionDirection::BackwardDkvDq) && !self.surface.dq_only
     }
 
-    fn single_visit(&self) -> Option<SingleVisit> {
+    pub(crate) fn single_visit(&self) -> Option<SingleVisit> {
         if !self.backward() || self.uses_cta_group_2 || self.surface.delta || bwd::walk_adds_dq(self) {
             return None;
         }
@@ -1153,7 +1153,7 @@ impl PlannedAttentionKernel {
 /// running, so these columns must fit before it.
 pub(crate) struct SingleVisit {
     pub columns: u32,
-    dq: u32,
+    pub(crate) dq: u32,
 }
 
 impl SingleVisit {
@@ -1555,6 +1555,7 @@ pub fn plan_attention_with_facts(
         }
     }
     let tiled = programs::plan_tiled_attention_program(&normalized_spec, plan.family, facts, smem_bytes);
+    let smem_bytes = tiled.as_ref().map_or(smem_bytes, |t| t.smem_bytes);
     let (formal_abi, samples) = build_attention_formal_abi(
         &normalized_spec,
         &plan,

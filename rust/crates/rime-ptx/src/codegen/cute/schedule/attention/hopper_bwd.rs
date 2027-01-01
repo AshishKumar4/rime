@@ -14,7 +14,7 @@ use crate::codegen::ir::{
     swizzle_lbo_sbo, swizzle_mn_major_lbo_sbo,
 };
 use crate::codegen::tma::{
-    TmaCopy, emit_tma_desc, emit_tma_expect_tx, emit_tma_tile_atoms_copy,
+    TmaCopy, emit_elected_tma_issue, emit_tma_expect_tx, emit_tma_tile_atoms_copy,
     emit_tma_tile_atoms_offset, tma_atom_loop_registers, tma_atom_subtile_offset,
 };
 

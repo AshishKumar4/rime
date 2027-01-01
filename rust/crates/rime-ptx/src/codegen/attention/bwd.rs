@@ -38,12 +38,13 @@ pub(crate) const fn blackwell_bwd_128x128_smem_const(head_cols: u32, max_smem_by
 }
 
 pub(crate) fn blackwell_ws_dq_surface_disallowed(surface: &AttentionSurface) -> bool {
-    surface.bias.is_some()
-        || surface.sinks.is_some()
-        || surface.deterministic
-        || surface.output_only
-        || surface.packed_heads_unsupported_ws_dq()
-        || surface.spans.is_some_and(|s| s.ids || s.runs != 1 || !s.bits)
+    surface.split_grads
+        || surface.bias.is_some()
+        || surface.dropout.is_some()
+        || (surface.output_only && surface.spans.is_some())
+        || surface.fill
+        || surface.spans.is_some_and(|s| s.runs > 1 || s.ids)
+        || surface.key_id_heads.is_some_and(|n| n > 1)
 }
 
 pub(crate) fn blackwell_ws_dq_cfg(
@@ -231,7 +232,7 @@ use rime_cute::{ComposedLayout, SmemStorage};
 
 use crate::codegen::attention::surface::{self, AttentionSurface, Side};
 use crate::codegen::attention::plan::{
-    band_scratch_bytes, dq_asym_staged, dq_packs_ds_in_tmem, hopper_bwd_consumers, hopper_dq_buf_bytes,
+    band_scratch_bytes, dq_asym_staged, hopper_bwd_consumers, hopper_dq_buf_bytes,
     hopper_fitted_dq_buf_bytes, hopper_reduces_dq, query_slot_bytes,
     split_bf16_128_bwd, wide_heads,
 };
@@ -253,8 +254,8 @@ use crate::codegen::prefetch::{
     Copies, Emit, StepRing, emit_shared_ring, insert_tmem_free, with_ring_registers,
 };
 use crate::codegen::tma::{
-    TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_expect_tx, emit_tma_tile_atoms,
-    emit_tma_tile_atoms_copy, emit_tma_tile_atoms_offset, emit_tma_tile_atoms_rolled,
+    TmaCopy, emit_elected_tma_issue, emit_smem_ld_addr, emit_tma_tile_atoms,
+    emit_tma_tile_atoms_offset, emit_tma_tile_atoms_rolled,
     target_reduces_vectors, tma_atom_bytes, tma_atom_loop_registers, tma_atom_subtile_offset,
 };
 
@@ -262,7 +263,7 @@ pub(crate) const LN2_F32_HEX: &str = "0f3F317218";
 
 /// Materializes one 64-bit TMA descriptor pointer inside an elected loader branch so it does not occupy
 /// 2 uniform registers across softmax/MMA mainloops on SM100.
-fn emit_tma_desc(body: &mut Vec<String>, reg: &str, sym: &str) {
+pub(crate) fn emit_tma_desc(body: &mut Vec<String>, reg: &str, sym: &str) {
     body.push(format!("mov.u64 {reg}, {sym};"));
     body.push(format!("cvta.param.u64 {reg}, {reg};"));
 }

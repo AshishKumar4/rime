@@ -8,17 +8,21 @@ use rime_schedule::ir::Scope;
 
 use super::{self as tc, VerifiedAttentionProgram};
 use crate::codegen::attention::bwd::*;
+use crate::codegen::attention::plan::dq_packs_ds_in_tmem;
 use crate::codegen::attention::surface::{self, Side};
 use crate::codegen::attention::{
     self as attn, AttentionCodegenSpec, AttentionMask, attention_params, effective_local_swizzle,
+    lanes_of_four,
 };
 use crate::codegen::cute;
 use crate::codegen::ir::{
     KernelDirectives, MmaDType, PtxKernel, PtxRegDecl, PtxType, SwizzleMode, align_up,
+    emit_tcgen05_local_row_map,
 };
 use crate::codegen::legalize::NvidiaIsaFamily;
+use crate::codegen::prefetch::insert_tmem_free;
 use crate::codegen::tma::{
-    TmaCopy, emit_smem_ld_addr, emit_tma_desc, emit_tma_expect_tx, emit_tma_tile_atoms_copy,
+    TmaCopy, emit_elected_tma_issue, emit_tma_expect_tx, emit_tma_tile_atoms_copy,
     emit_tma_tile_atoms_offset, emit_tma_tile_atoms_rolled, tma_atom_loop_registers,
     tma_atom_subtile_offset,
 };
@@ -91,7 +95,9 @@ struct Bwd128SmemLayout {
     ds_off: u32,
     dq_p0_off: u32,
     dq_p1_off: u32,
-    tile_bytes: u32,
+    k_bytes: u32,
+    dq_half_bytes: u32,
+    ds_overlaps_dq: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -201,15 +207,19 @@ pub(super) fn lower_128x128(
     let head_cols = spec.head_cols();
     let tmem_columns = verified.tmem_columns;
     let threads_per_block = verified.threads_per_block;
+    let ds_off = verified.req_offset(verified.handles.ds_region);
+    let dq_p0_off = verified.req_offset(verified.handles.dq_region);
     let lay = Bwd128SmemLayout {
         k_off: verified.req_offset(verified.handles.k_region),
         v_off: verified.req_offset(verified.handles.v_region),
         q_slots_off: verified.req_offset(verified.handles.q_region),
         do_off: verified.req_offset(verified.handles.do_region),
-        ds_off: verified.req_offset(verified.handles.ds_region),
-        dq_p0_off: verified.req_offset(verified.handles.dq_region),
+        ds_off,
+        dq_p0_off,
         dq_p1_off: verified.req_offset(verified.handles.dq_p1_region),
-        tile_bytes: 128 * head_cols * 2,
+        k_bytes: 128 * head_cols * 2,
+        dq_half_bytes: 64 * head_cols * 4,
+        ds_overlaps_dq: dq_p0_off < ds_off + 32_768,
     };
     let (dv_tmem_off, dk_tmem_off) = (256u32, 256 + head_cols);
     let (walk_order, causal_remap, ex2) = kf_loop_mode(spec);
