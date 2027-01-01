@@ -11673,7 +11673,7 @@ mod tests {
             use rime_schedule::gemm_programs::{
                 HopperPingPongGemmConfig, build_tiled_hopper_pingpong_gemm_program,
             };
-            for (cluster_x, hm, hn, hk) in [(1u32, 128usize, 64usize, 128usize), (2u32, 256usize, 64usize, 192usize)] {
+            for (cluster_x, hm, hn, hk) in [(1u32, 128usize, 64usize, 192usize), (2u32, 256usize, 64usize, 192usize)] {
                 let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
                     name: format!("e2e_hopper_pingpong_cl{cluster_x}"),
                     m: hm as u64,
