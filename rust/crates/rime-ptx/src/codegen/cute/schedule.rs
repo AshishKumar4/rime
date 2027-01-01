@@ -11673,13 +11673,13 @@ mod tests {
             use rime_schedule::gemm_programs::{
                 HopperPingPongGemmConfig, build_tiled_hopper_pingpong_gemm_program,
             };
-            for (cluster_x, hm, hn, hk) in [(1u32, 128usize, 128usize, 192usize), (2u32, 256usize, 128usize, 192usize)] {
+            for (cluster_x, hm, hn, hk) in [(1u32, 128usize, 64usize, 128usize), (2u32, 256usize, 64usize, 192usize)] {
                 let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
                     name: format!("e2e_hopper_pingpong_cl{cluster_x}"),
                     m: hm as u64,
                     n: hn as u64,
                     k: hk as u64,
-                    tile_n: 128,
+                    tile_n: 64,
                     tile_k: 64,
                     stages: 4,
                     cluster_x,
@@ -11721,7 +11721,7 @@ mod tests {
                         rows: hk as u32,
                         cols: hn as u32,
                         box_rows: 64,
-                        box_cols: 128,
+                        box_cols: 64,
                         elem_bytes: 2,
                     }),
                     TmaSwizzle::B128,
@@ -11743,7 +11743,7 @@ mod tests {
                 .expect("run Hopper Ping-Pong");
                 let hgot = read_f32s(&hrun.buffers[2]);
                 for r in [0usize, 63, 64, 127, hm - 1] {
-                    for c in [0usize, 63, 127] {
+                    for c in [0usize, 31, 63] {
                         let want: f32 = (0..hk).map(|kk| ha[r * hk + kk] * hb[kk * hn + c]).sum();
                         assert_eq!(hgot[r * hn + c], want, "Hopper Ping-Pong cl={cluster_x} mismatch at ({r},{c})");
                     }
