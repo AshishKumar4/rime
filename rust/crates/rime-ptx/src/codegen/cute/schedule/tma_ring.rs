@@ -1343,6 +1343,10 @@ pub(super) fn emit_tmem_tma_store(
             };
             let pass_row_off = if is_layout_b { 0 } else { rp * vp.outer_rows };
             emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
+                // Keep `cp.async.bulk.commit_group` 1-to-1 with `issue_idx % buf_cnt` even when
+                // an OOB tail skips the TMA copy (empty commit group per PTX §9.7.8.24.6), so
+                // `wait_group.read (buf_cnt - 1)` never retires early and overwrites a live buffer.
+                let l_commit = format!("L_TMEM_TMA_C_{op_idx}_{ai}_{rp}");
                 let c1 = if pass_row_off == 0 {
                     "%r_tmac1"
                 } else {
@@ -1351,7 +1355,7 @@ pub(super) fn emit_tmem_tma_store(
                 };
                 if let Some(gm) = global_rows {
                     b.push(format!("setp.ge.u32 %p_done, {c1}, {gm};"));
-                    b.push(format!("@%p_done bra {sdone};"));
+                    b.push(format!("@%p_done bra {l_commit};"));
                 }
                 let c0 = if pass_out_col == 0 {
                     "%r_tmac0"
@@ -1361,10 +1365,11 @@ pub(super) fn emit_tmem_tma_store(
                 };
                 if let Some(gn) = global_cols {
                     b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
-                    b.push(format!("@%p_done bra {sdone};"));
+                    b.push(format!("@%p_done bra {l_commit};"));
                 }
                 let coords = [c0, c1, "%r_tmac2"];
                 emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
+                b.push(format!("{l_commit}:"));
                 b.push("cp.async.bulk.commit_group;".into());
             });
         }

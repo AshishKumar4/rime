@@ -1424,6 +1424,22 @@ pub(super) type StoreOctFn<'a> =
 ///   and releases TMEM via `emit_tmem_sync_barrier` strictly BEFORE any destination store;
 /// - for `n_cols > 128` (contiguous or fragmented): buffers ALL columns into `rbs_smem_off` SMEM,
 ///   releases TMEM via `emit_tmem_sync_barrier`, and ONLY THEN drains SMEM into destination stores.
+/// Single owner for paired Layout B (`cta_group == 2, rows == 64`) and Layout F
+/// (`cta_group == 1, rows == 64`) TMEM drain geometry: returns `(drain_cols, layout_b_half1_delta, layout_f)`.
+pub(super) const fn paired_tmem_drain_geometry(
+    cta_group: u8,
+    rows: u32,
+    n_cols: u32,
+) -> (u32, Option<u32>, bool) {
+    if cta_group == 2 && rows == 64 {
+        (n_cols / 2, Some(n_cols / 2), false)
+    } else if cta_group == 1 && rows == 64 {
+        (n_cols, None, true)
+    } else {
+        (n_cols, None, false)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_tmem_drain_vec(
     body: &mut Vec<String>,
@@ -1433,6 +1449,7 @@ pub(super) fn emit_tmem_drain_vec(
     col_base: u32,
     n_cols: u32,
     tmem_col_offset: u32,
+    tmem_turn_reg: Option<&str>,
     layout_b_half1_delta: Option<u32>,
     layout_f: bool,
     slice: Option<&TmemSlice>,
@@ -1483,6 +1500,9 @@ pub(super) fn emit_tmem_drain_vec(
             body.push("shr.u32 %r_row, %r_i, 5;".into());
             body.push("shl.b32 %r_off, %r_row, 21;".into());
             body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+            if let Some(tr) = tmem_turn_reg {
+                body.push(format!("add.u32 %r_off, %r_off, {tr};"));
+            }
             if tmem_start != 0 {
                 body.push(format!("add.u32 %r_off, %r_off, {tmem_start};"));
             }
@@ -1530,7 +1550,11 @@ pub(super) fn emit_tmem_drain_vec(
         // Phase 2: Release TMEM strictly BEFORE any destination store.
         emit_tmem_role_sync(body, cta_group, ctx)?;
         // Phase 3: Drain staged SMEM into destination.
-        body.push("mov.u32 %r_row, %r_i;".into());
+        if layout_b_half1_delta.is_some() {
+            body.push("and.b32 %r_row, %r_i, 63;".into());
+        } else {
+            body.push("mov.u32 %r_row, %r_i;".into());
+        }
         body.push("mov.u32 %r_tcidx, 0;".into());
         body.push(format!("L_TDR2_{tag}:"));
         body.push(format!("mad.lo.u32 %r_saddr, %r_i, {n_cols}, %r_tcidx;"));
@@ -1539,24 +1563,29 @@ pub(super) fn emit_tmem_drain_vec(
             body.push(format!("add.u32 %r_saddr, %r_saddr, {stage_off};"));
         }
         body.push("add.u32 %r_saddr, %r_saddr, %r_smem;".into());
+        let emit_rbs_col = |body: &mut Vec<String>| {
+            if let Some(delta) = layout_b_half1_delta {
+                body.push("shr.u32 %r_tmp, %r_i, 6;".into());
+                body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
+                if col_base != 0 {
+                    body.push(format!("add.u32 %r_col, %r_col, {col_base};"));
+                }
+            } else if col_base == 0 {
+                body.push("mov.u32 %r_col, %r_tcidx;".into());
+            } else {
+                body.push(format!("add.u32 %r_col, %r_tcidx, {col_base};"));
+            }
+        };
         if let Some(quad_fn) = store_quad
             && n_cols.is_multiple_of(4)
         {
             body.push("ld.shared.v4.f32 {%f_tld0, %f_tld1, %f_tld2, %f_tld3}, [%r_saddr];".into());
-            if col_base == 0 {
-                body.push("mov.u32 %r_col, %r_tcidx;".into());
-            } else {
-                body.push(format!("add.u32 %r_col, %r_tcidx, {col_base};"));
-            }
+            emit_rbs_col(body);
             quad_fn(body, ["%f_tld0", "%f_tld1", "%f_tld2", "%f_tld3"], 0)?;
             body.push("add.u32 %r_tcidx, %r_tcidx, 4;".into());
         } else {
             body.push("ld.shared.f32 %f_acc, [%r_saddr];".into());
-            if col_base == 0 {
-                body.push("mov.u32 %r_col, %r_tcidx;".into());
-            } else {
-                body.push(format!("add.u32 %r_col, %r_tcidx, {col_base};"));
-            }
+            emit_rbs_col(body);
             store_scalar(body, "%f_acc", 0)?;
             body.push("add.u32 %r_tcidx, %r_tcidx, 1;".into());
         }
@@ -1630,6 +1659,9 @@ pub(super) fn emit_tmem_drain_vec(
     body.push("shr.u32 %r_row, %r_i, 5;".into());
     body.push("shl.b32 %r_off, %r_row, 21;".into());
     body.push("or.b32 %r_off, %r_off, %r_tmem;".into());
+    if let Some(tr) = tmem_turn_reg {
+        body.push(format!("add.u32 %r_off, %r_off, {tr};"));
+    }
     if tmem_start != 0 {
         body.push(format!("add.u32 %r_off, %r_off, {tmem_start};"));
     }
@@ -1992,9 +2024,8 @@ impl Product {
         store_wgmma_row_pairs: Option<StoreWgmmaRowPairsFn<'_>>,
     ) -> Result<Option<usize>, ScheduleLowerError> {
         if matches!(self.atom.kind, MmaAtomKind::Tcgen05 { .. }) {
-            let layout_b_delta = (self.cta_group == 2 && self.m == 64).then_some(self.n / 2);
-            let layout_f = self.cta_group == 1 && self.m == 64;
-            let drain_w = if layout_b_delta.is_some() { self.n / 2 } else { self.n };
+            let (drain_w, layout_b_delta, layout_f) =
+                paired_tmem_drain_geometry(self.cta_group, self.m, self.n);
             let wait_pos = emit_tmem_drain_vec(
                 body,
                 &format!("FUSED_{op_idx}"),
@@ -2003,6 +2034,7 @@ impl Product {
                 0,
                 drain_w,
                 0,
+                None,
                 layout_b_delta,
                 layout_f,
                 None,
@@ -2478,6 +2510,7 @@ impl Product {
                                     c_base,
                                     w,
                                     tmem_off,
+                                    None,
                                     delta,
                                     layout_f,
                                     None,
