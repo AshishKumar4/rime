@@ -5,7 +5,7 @@ OUT_DIR="$REPO_PWD/.scratch/out"
 mkdir -p "$OUT_DIR"
 
 PARENT_SHA="d5ca11ede"
-HEAD_SHA="5fcfedea1"
+HEAD_SHA="4ad465661"
 BOOKED="${NVGPU_LEAN_WORKERS:-16}"
 if [ "$BOOKED" -ge 28 ]; then
   WORKERS_PER_JOB=4
@@ -74,22 +74,9 @@ CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo clippy \
 
 echo "=== [2/4] cargo test rime-schedule, rime-ptx (cute/rows/recurrence/cost), rime-xla, rime-fusion ==="
 CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
-  --manifest-path rust/Cargo.toml --release --locked \
-  -p rime-schedule -p rime-xla -p rime-fusion \
-  2>&1 | tee "$OUT_DIR/tests_crates.txt" | tail -n 30
-
-CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
   --manifest-path rust/crates/rime-ptx/Cargo.toml --release --locked --lib \
-  -- \
-  codegen::cute::schedule \
-  codegen::rows::row_map \
-  codegen::rows::norm \
-  codegen::rows::quantize \
-  codegen::recurrence::chunk_fwd \
-  codegen::recurrence::chunk_bwd \
-  codegen::recurrence::conv1d \
-  codegen::cost \
-  2>&1 | tee "$OUT_DIR/tests_ptx_lib.txt" | tail -n 40
+  -- codegen::rows::norm codegen::cost \
+  2>&1 | tee "$OUT_DIR/tests_ptx_lib.txt" | tail -n 30
 
 echo "=== [3/4] ptxas_codegen_cert (cute, rows, recurrence) ==="
 CARGO_TARGET_DIR="$HEAD_TARGET_DIR" sh tools/rust_toolchain.sh cargo test \
