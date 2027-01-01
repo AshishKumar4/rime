@@ -962,23 +962,13 @@ mod tests {
         let dy = vec![1.0f32; rows * d];
         let msq = vec![1.0f32; rows];
         let w_mhc = vec![1.0f32; d];
-        let mhc_res = run_ptx_grid(
-            &mhc.ptx_text,
-            [1, 1], // 1 CTA processes both rows -> exercises `pre_base` reuse across rows!
-            32,
-            mhc.smem_bytes,
-            &[
-                ("p_streams", ParamVal::Buf(0)),
-                ("p_pre", ParamVal::Buf(1)),
-                ("p_dy", ParamVal::Buf(2)),
-                ("p_msq", ParamVal::Buf(3)),
-                ("p_w", ParamVal::Buf(4)),
-                ("p_dstreams", ParamVal::Buf(5)),
-                ("p_dpre", ParamVal::Buf(6)),
-                ("p_dw", ParamVal::Buf(7)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(d as u32)),
-            ],
+        let mhc_res = run_row_abi(
+            &mhc,
+            [1, 1], // 1 CTA processes both rows -> exercises persistent row reuse!
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)],
+            &[rows as u32, d as u32],
+            &[],
             vec![
                 f32_bytes(&streams_in),
                 f32_bytes(&pre),
@@ -1009,23 +999,13 @@ mod tests {
         })
         .unwrap();
         let d = 32usize;
-        let ga_res = run_ptx_grid(
-            &ga_bwd.ptx_text,
+        let ga_res = run_row_abi(
+            &ga_bwd,
             [1, 1],
-            32,
-            ga_bwd.smem_bytes,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_w", ParamVal::Buf(3)),
-                ("p_gate", ParamVal::Buf(4)),
-                ("p_dx", ParamVal::Buf(5)),
-                ("p_dgate", ParamVal::Buf(6)),
-                ("p_dw", ParamVal::Buf(7)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(d as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)],
+            &[1, d as u32],
+            &[],
             vec![
                 f32_bytes(&vec![1.0; d]),
                 f32_bytes(&vec![1.0; d]),
@@ -1057,22 +1037,13 @@ mod tests {
         })
         .unwrap();
         let alt: Vec<f32> = (0..d).map(|i| if i % 2 == 0 { 1.0 } else { -1.0 }).collect();
-        let ln_res = run_ptx_grid(
-            &ln_bwd.ptx_text,
+        let ln_res = run_row_abi(
+            &ln_bwd,
             [1, 1],
-            32,
-            ln_bwd.smem_bytes,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_stat1", ParamVal::Buf(3)),
-                ("p_w", ParamVal::Buf(4)),
-                ("p_dx", ParamVal::Buf(5)),
-                ("p_dw", ParamVal::Buf(6)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(d as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6)],
+            &[1, d as u32],
+            &[],
             vec![
                 bf16_bytes(&alt),
                 bf16_bytes(&alt),
@@ -1112,22 +1083,13 @@ mod tests {
             ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
-        let ln_ir_res = run_ptx_grid(
-            &ln_ir_bwd.ptx_text,
+        let ln_ir_res = run_row_abi(
+            &ln_ir_bwd,
             [1, 1],
-            32,
-            ln_ir_bwd.smem_bytes,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_stat1", ParamVal::Buf(3)),
-                ("p_w", ParamVal::Buf(4)),
-                ("p_dx", ParamVal::Buf(5)),
-                ("p_dw", ParamVal::Buf(6)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(d as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6)],
+            &[1, d as u32],
+            &[],
             vec![
                 bf16_bytes(&alt),
                 bf16_bytes(&alt),
@@ -3693,19 +3655,13 @@ mod tests {
             ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::Bf16)
         })
         .unwrap();
-        let rn_res = run_ptx_grid(
-            &rn_bwd.ptx_text,
+        let rn_res = run_row_abi(
+            &rn_bwd,
             [1, 1],
-            rn_bwd.threads_per_block,
-            rn_bwd.smem_bytes,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_dx", ParamVal::Buf(3)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(d_rn as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2)],
+            &[ParamVal::Buf(3)],
+            &[1, d_rn as u32],
+            &[],
             vec![
                 bf16_bytes(&x_rn),
                 bf16_bytes(&dy_rn),
@@ -3816,22 +3772,13 @@ mod tests {
         let d_stream: Vec<f32> = (0..rows * cols)
             .map(|i| bf16_to_f32(f32_to_bf16((((i * 13 + 5) % 53) as f32 - 26.0) * 0.03)))
             .collect();
-        let res_bwd = run_ptx_grid(
-            &bwd_inj.ptx_text,
+        let res_bwd = run_row_abi(
+            &bwd_inj,
             [rows as u32, 1],
-            bwd_inj.threads_per_block,
-            bwd_inj.smem_bytes,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_ds", ParamVal::Buf(3)),
-                ("p_branch", ParamVal::Buf(4)),
-                ("p_dx", ParamVal::Buf(5)),
-                ("p_dinject", ParamVal::Buf(6)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6)],
+            &[rows as u32, cols as u32],
+            &[],
             vec![
                 res_fwd.buffers[1].clone(),
                 f32_bytes(&d_inv),
@@ -3933,21 +3880,13 @@ mod tests {
             let s = RowNormSpec { accurate, inverse_rounded, ..full_spec };
             let bwd_inv = emit_row_norm_bwd_ptx_with_operands(s, inv_ops, facts).unwrap();
             assert!(bwd_inv.symbol.starts_with("rime_rows_rmsnorm_bwd_bf16_"));
-            let res_bwd_inv = run_ptx_grid(
-                &bwd_inv.ptx_text,
+            let res_bwd_inv = run_row_abi(
+                &bwd_inv,
                 [rows as u32, 1],
-                bwd_inv.threads_per_block,
-                bwd_inv.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_dy", ParamVal::Buf(1)),
-                    ("p_stat0", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_dx", ParamVal::Buf(4)),
-                    ("p_dw", ParamVal::Buf(5)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
+                &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3)],
+                &[ParamVal::Buf(4), ParamVal::Buf(5)],
+                &[rows as u32, cols as u32],
+                &[],
                 vec![
                     bf16_bytes(&x),
                     bf16_bytes(&dy),
@@ -5121,23 +5060,13 @@ mod tests {
         );
         let got_y = read_f32s(&mhc_f_res.buffers[4]);
         let got_msq = read_f32s(&mhc_f_res.buffers[6]);
-        let mhc_b_res = run_ptx_grid(
-            &k_mhc_b.ptx_text,
+        let mhc_b_res = run_row_abi(
+            &k_mhc_b,
             [1, 1],
-            k_mhc_b.threads_per_block,
-            k_mhc_b.smem_bytes,
-            &[
-                ("p_streams", ParamVal::Buf(0)),
-                ("p_pre", ParamVal::Buf(1)),
-                ("p_dy", ParamVal::Buf(2)),
-                ("p_msq", ParamVal::Buf(3)),
-                ("p_w", ParamVal::Buf(4)),
-                ("p_dstreams", ParamVal::Buf(5)),
-                ("p_dpre", ParamVal::Buf(6)),
-                ("p_dw", ParamVal::Buf(7)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)],
+            &[rows as u32, cols as u32],
+            &[],
             vec![
                 bf16_bytes(&st_vals),
                 f32_bytes(&pre_vals),
@@ -6709,21 +6638,13 @@ mod tests {
             };
             let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
             let ctas = 2u32;
-            let res = run_ptx_grid(
-                &k.ptx_text,
+            let res = run_row_abi(
+                &k,
                 [ctas, 1],
-                k.threads_per_block,
-                k.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_dy", ParamVal::Buf(1)),
-                    ("p_stat0", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_dx", ParamVal::Buf(4)),
-                    ("p_dw", ParamVal::Buf(5)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
+                &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3)],
+                &[ParamVal::Buf(4), ParamVal::Buf(5)],
+                &[rows as u32, cols as u32],
+                &[],
                 vec![
                     bf16_bytes(&x),
                     bf16_bytes(&dy),
@@ -6820,24 +6741,20 @@ mod tests {
                 ..fwd_spec
             };
             let kb = emit_mhc_collapsed_norm_ptx_with_facts(bwd_spec, b200).unwrap();
-            let rb = run_ptx_grid(
-                &kb.ptx_text,
+            let rb = run_row_abi(
+                &kb,
                 [rows as u32, 1],
-                kb.threads_per_block,
-                kb.smem_bytes,
                 &[
-                    ("p_streams", ParamVal::Buf(0)),
-                    ("p_pre", ParamVal::Buf(1)),
-                    ("p_w", ParamVal::Buf(2)),
-                    ("p_dy", ParamVal::Buf(3)),
-                    ("p_msq", ParamVal::Buf(4)),
-                    ("p_dread", ParamVal::Buf(5)),
-                    ("p_dstreams", ParamVal::Buf(6)),
-                    ("p_dpre", ParamVal::Buf(7)),
-                    ("p_dw", ParamVal::Buf(8)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ParamVal::Buf(0),
+                    ParamVal::Buf(1),
+                    ParamVal::Buf(3),
+                    ParamVal::Buf(4),
+                    ParamVal::Buf(2),
+                    ParamVal::Buf(5),
                 ],
+                &[ParamVal::Buf(6), ParamVal::Buf(7), ParamVal::Buf(8)],
+                &[rows as u32, cols as u32],
+                &[],
                 vec![
                     bf16_bytes(&streams),
                     f32_bytes(&pre),
@@ -6923,21 +6840,13 @@ mod tests {
                 ..base_rms_spec(TargetSm::Sm100a, ReductionIoDType::F32)
             };
             let k = emit_row_norm_bwd_ptx_with_facts(spec, b200).unwrap();
-            let res = run_ptx_grid(
-                &k.ptx_text,
+            let res = run_row_abi(
+                &k,
                 [1, 1],
-                k.threads_per_block,
-                k.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_dy", ParamVal::Buf(1)),
-                    ("p_stat0", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_dx", ParamVal::Buf(4)),
-                    ("p_dw", ParamVal::Buf(5)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
+                &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3)],
+                &[ParamVal::Buf(4), ParamVal::Buf(5)],
+                &[rows as u32, cols as u32],
+                &[],
                 vec![
                     f32_bytes(&x),
                     f32_bytes(&dy),
@@ -7032,23 +6941,13 @@ mod tests {
                 ],
             );
             assert_eq!(read_f32s(&rf.buffers[3]), vec![0.0; 4], "fwd weight_first (3*7)*(1/3) must equal 7.0");
-            let rb = run_ptx_grid(
-                &kb.ptx_text,
+            let rb = run_row_abi(
+                &kb,
                 [1, 1],
-                kb.threads_per_block,
-                kb.smem_bytes,
-                &[
-                    ("p_streams", ParamVal::Buf(0)),
-                    ("p_pre", ParamVal::Buf(1)),
-                    ("p_w", ParamVal::Buf(2)),
-                    ("p_dy", ParamVal::Buf(3)),
-                    ("p_msq", ParamVal::Buf(4)),
-                    ("p_dstreams", ParamVal::Buf(5)),
-                    ("p_dpre", ParamVal::Buf(6)),
-                    ("p_dw", ParamVal::Buf(7)),
-                    ("p_rows", ParamVal::U32(1)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
-                ],
+                &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(3), ParamVal::Buf(4), ParamVal::Buf(2)],
+                &[ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)],
+                &[1, cols as u32],
+                &[],
                 vec![
                     f32_bytes(&[3.0; 4]),
                     f32_bytes(&[1.0]),
@@ -7104,23 +7003,13 @@ mod tests {
                     (s / (c_run as f64) + eps) as f32
                 })
                 .collect();
-            let res4 = run_ptx_grid(
-                &kb_wpr4.ptx_text,
+            let res4 = run_row_abi(
+                &kb_wpr4,
                 [ctas_g, 1],
-                kb_wpr4.threads_per_block,
-                kb_wpr4.smem_bytes,
-                &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_dy", ParamVal::Buf(1)),
-                    ("p_stat0", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_gate", ParamVal::Buf(4)),
-                    ("p_dx", ParamVal::Buf(5)),
-                    ("p_dgate", ParamVal::Buf(6)),
-                    ("p_dw", ParamVal::Buf(7)),
-                    ("p_rows", ParamVal::U32(r_g as u32)),
-                    ("p_cols", ParamVal::U32(c_run as u32)),
-                ],
+                &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+                &[ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)],
+                &[r_g as u32, c_run as u32],
+                &[],
                 vec![
                     x_b,
                     dy_b,
@@ -7221,23 +7110,13 @@ mod tests {
             meanl[r] = m as f32;
             varl[r] = v as f32;
         }
-        let rl = run_ptx_grid(
-            &kl.ptx_text,
+        let rl = run_row_abi(
+            &kl,
             [ctas_l, 1],
-            kl.threads_per_block,
-            kl.smem_bytes,
-            &[
-                ("p_x", ParamVal::Buf(0)),
-                ("p_dy", ParamVal::Buf(1)),
-                ("p_stat0", ParamVal::Buf(2)),
-                ("p_stat1", ParamVal::Buf(3)),
-                ("p_w", ParamVal::Buf(4)),
-                ("p_dx", ParamVal::Buf(5)),
-                ("p_dw", ParamVal::Buf(6)),
-                ("p_db", ParamVal::Buf(7)),
-                ("p_rows", ParamVal::U32(r_l as u32)),
-                ("p_cols", ParamVal::U32(c_l as u32)),
-            ],
+            &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+            &[ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)],
+            &[r_l as u32, c_l as u32],
+            &[],
             vec![
                 f32_bytes(&xl),
                 f32_bytes(&dyl),
@@ -7769,39 +7648,44 @@ mod tests {
             // 16B-aligned) to prove `emit_bwd_or_base_ptrs` catches misaligned hook outputs alone.
             let run_bwd = |misalign_hko_only: bool| {
                 let hko_pad = if misalign_hko_only { 2usize } else { 0usize };
-                let mut params: Vec<(&str, ParamVal)> = Vec::new();
+                let mut args: Vec<ParamVal> = Vec::new();
+                let mut rets: Vec<ParamVal> = Vec::new();
                 let mut bufs: Vec<Vec<u8>> = Vec::new();
-                let mut add_buf = |name: &'static str, data: Vec<u8>, off: usize| -> usize {
+                let mut add_arg = |data: Vec<u8>, off: usize| -> usize {
                     let idx = bufs.len();
                     bufs.push(data);
-                    params.push((name, if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) }));
+                    args.push(if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) });
                     idx
                 };
-                add_buf("p_x", x_b.clone(), 0);
-                add_buf("p_dy", dy_b.clone(), 0);
+                let mut add_ret = |data: Vec<u8>, off: usize| -> usize {
+                    let idx = bufs.len();
+                    bufs.push(data);
+                    rets.push(if off > 0 { ParamVal::BufFrom(idx, off) } else { ParamVal::Buf(idx) });
+                    idx
+                };
+                add_arg(x_b.clone(), 0);
+                add_arg(dy_b.clone(), 0);
                 if is_ln {
-                    add_buf("p_stat0", f32_bytes(&mean), 0);
-                    add_buf("p_stat1", f32_bytes(&msq), 0);
+                    add_arg(f32_bytes(&mean), 0);
+                    add_arg(f32_bytes(&msq), 0);
                 } else {
-                    add_buf("p_stat0", f32_bytes(&msq), 0);
+                    add_arg(f32_bytes(&msq), 0);
                 }
-                add_buf("p_w", w_b.clone(), 0);
+                add_arg(w_b.clone(), 0);
                 if is_gated {
-                    add_buf("p_gate", g_b.clone(), 0);
+                    add_arg(g_b.clone(), 0);
                 }
-                add_buf("p_hook_s0", dres_b.clone(), 0);
+                add_arg(dres_b.clone(), 0);
                 if two_out {
-                    add_buf("p_hook_s1", rsc_b.clone(), 0);
+                    add_arg(rsc_b.clone(), 0);
                 }
-                let dx_idx = (!omit_dx).then(|| add_buf("p_dx", vec![0xFFu8; rows * cols * 2], 0));
-                let dg_idx = is_gated.then(|| add_buf("p_dgate", vec![0xFFu8; rows * cols * 2], 0));
-                let dw_idx = add_buf("p_dw", vec![0xFFu8; (ctas as usize) * cols * 4], 0);
-                let db_idx = is_ln.then(|| add_buf("p_db", vec![0xFFu8; (ctas as usize) * cols * 4], 0));
-                let hko0_idx = add_buf("p_hook_o0", vec![0xFFu8; hko_pad + rows * cols * 2], hko_pad);
-                let hko1_idx = two_out.then(|| add_buf("p_hook_o1", vec![0xFFu8; rows * cols * 4], 0));
-                params.push(("p_rows", ParamVal::U32(rows as u32)));
-                params.push(("p_cols", ParamVal::U32(cols as u32)));
-                let res = run_ptx_grid(&k.ptx_text, [ctas, 1], k.threads_per_block, k.smem_bytes, &params, bufs);
+                let dx_idx = (!omit_dx).then(|| add_ret(vec![0xFFu8; rows * cols * 2], 0));
+                let dg_idx = is_gated.then(|| add_ret(vec![0xFFu8; rows * cols * 2], 0));
+                let dw_idx = add_ret(vec![0xFFu8; (ctas as usize) * cols * 4], 0);
+                let db_idx = is_ln.then(|| add_ret(vec![0xFFu8; (ctas as usize) * cols * 4], 0));
+                let hko0_idx = add_ret(vec![0xFFu8; hko_pad + rows * cols * 2], hko_pad);
+                let hko1_idx = two_out.then(|| add_ret(vec![0xFFu8; rows * cols * 4], 0));
+                let res = run_row_abi(&k, [ctas, 1], &args, &rets, &[rows as u32, cols as u32], &[], bufs);
                 (res, hko_pad, dx_idx, dg_idx, dw_idx, db_idx, hko0_idx, hko1_idx)
             };
 
@@ -7949,22 +7833,16 @@ mod tests {
                 let msq: Vec<f32> = (0..rows)
                     .map(|r| (x[r * cols..(r + 1) * cols].iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / (cols as f64) + eps) as f32)
                     .collect();
-                let res = run_ptx_grid(
-                    &k_mix.ptx_text,
+                let res = run_row_abi(
+                    &k_mix,
                     [1, 1],
-                    k_mix.threads_per_block,
-                    k_mix.smem_bytes,
+                    &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
                     &[
-                        ("p_x", ParamVal::Buf(0)),
-                        ("p_dy", ParamVal::Buf(1)),
-                        ("p_stat0", ParamVal::Buf(2)),
-                        ("p_w", ParamVal::Buf(3)),
-                        ("p_hook_s0", ParamVal::Buf(4)),
-                        ("p_dw", ParamVal::Buf(5)),
-                        ("p_hook_o0", if hko_off > 0 { ParamVal::BufFrom(6, hko_off) } else { ParamVal::Buf(6) }),
-                        ("p_rows", ParamVal::U32(rows as u32)),
-                        ("p_cols", ParamVal::U32(cols as u32)),
+                        ParamVal::Buf(5),
+                        if hko_off > 0 { ParamVal::BufFrom(6, hko_off) } else { ParamVal::Buf(6) },
                     ],
+                    &[rows as u32, cols as u32],
+                    &[],
                     vec![
                         f32_bytes(&x),
                         f32_bytes(&dy),
@@ -8112,26 +7990,23 @@ mod tests {
                     let exp_y = (ypre + (eb[j] as f64)) * (ef[j] as f64);
                     assert!(((got_y[j] as f64) - exp_y).abs() < 2e-2 * exp_y.abs().max(1.0), "stream fwd pad={side_pad} [{j}]");
                 }
-                let bwd_res = run_ptx_grid(
-                    &k_bwd.ptx_text,
+                let bwd_res = run_row_abi(
+                    &k_bwd,
                     [1, 1],
-                    k_bwd.threads_per_block,
-                    k_bwd.smem_bytes,
                     &[
-                        ("p_x", ParamVal::Buf(0)),
-                        ("p_dy", ParamVal::Buf(1)),
-                        ("p_stat0", ParamVal::Buf(2)),
-                        ("p_w", ParamVal::Buf(3)),
-                        ("p_hook_a0", ParamVal::Buf(4)),
-                        ("p_hook_a1", if side_pad > 0 { ParamVal::BufFrom(5, side_pad) } else { ParamVal::Buf(5) }),
-                        ("p_hook_s0", ParamVal::Buf(6)),
-                        ("p_hook_s1", if side_pad > 0 { ParamVal::BufFrom(7, side_pad) } else { ParamVal::Buf(7) }),
-                        ("p_hook_s2", if side_pad > 0 { ParamVal::BufFrom(8, side_pad) } else { ParamVal::Buf(8) }),
-                        ("p_dw", ParamVal::Buf(9)),
-                        ("p_hook_o0", ParamVal::Buf(10)),
-                        ("p_rows", ParamVal::U32(rows as u32)),
-                        ("p_cols", ParamVal::U32(cols as u32)),
+                        ParamVal::Buf(0),
+                        ParamVal::Buf(1),
+                        ParamVal::Buf(2),
+                        ParamVal::Buf(3),
+                        ParamVal::Buf(4),
+                        if side_pad > 0 { ParamVal::BufFrom(5, side_pad) } else { ParamVal::Buf(5) },
+                        ParamVal::Buf(6),
+                        if side_pad > 0 { ParamVal::BufFrom(7, side_pad) } else { ParamVal::Buf(7) },
+                        if side_pad > 0 { ParamVal::BufFrom(8, side_pad) } else { ParamVal::Buf(8) },
                     ],
+                    &[ParamVal::Buf(9), ParamVal::Buf(10)],
+                    &[rows as u32, cols as u32],
+                    &[],
                     vec![
                         x_b.clone(),
                         dy_b.clone(),
@@ -8651,39 +8526,36 @@ mod tests {
                        bufs: Vec<Vec<u8>>,
                        rows: usize,
                        cols: usize| {
-            let mut params: Vec<(&str, ParamVal)> = if formed {
+            let args: Vec<ParamVal> = if formed {
                 vec![
-                    ("p_pre", ParamVal::Buf(0)),
-                    ("p_dy", ParamVal::Buf(1)),
-                    ("p_msq", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_hook_a0", ParamVal::Buf(4)),
-                    ("p_hook_a1", ParamVal::Buf(4)),
+                    ParamVal::Buf(0),
+                    ParamVal::Buf(1),
+                    ParamVal::Buf(2),
+                    ParamVal::Buf(3),
+                    ParamVal::Buf(4),
+                    ParamVal::Buf(4),
                 ]
             } else {
                 vec![
-                    ("p_streams", ParamVal::Buf(0)),
-                    ("p_pre", ParamVal::Buf(1)),
-                    ("p_dy", ParamVal::Buf(2)),
-                    ("p_msq", ParamVal::Buf(3)),
-                    ("p_w", ParamVal::Buf(4)),
+                    ParamVal::Buf(0),
+                    ParamVal::Buf(1),
+                    ParamVal::Buf(2),
+                    ParamVal::Buf(3),
+                    ParamVal::Buf(4),
                 ]
             };
-            if let Some(off) = o0_off {
+            let mut rets: Vec<ParamVal> = if let Some(off) = o0_off {
                 let o0 = if off == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off) };
-                params.extend([("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", o0)]);
+                let mut r = vec![ParamVal::Buf(5), ParamVal::Buf(6), o0];
                 if bufs.len() > 8 {
-                    params.push(("p_hook_o1", ParamVal::Buf(8)));
+                    r.push(ParamVal::Buf(8));
                 }
+                r
             } else {
-                params.extend([
-                    ("p_dstreams", ParamVal::Buf(5)),
-                    ("p_dpre", ParamVal::Buf(6)),
-                    ("p_dw", ParamVal::Buf(7)),
-                ]);
-            }
-            params.extend([("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32))]);
-            run_ptx_grid(&k.ptx_text, [rows as u32, 1], k.threads_per_block, k.smem_bytes, &params, bufs)
+                vec![ParamVal::Buf(5), ParamVal::Buf(6), ParamVal::Buf(7)]
+            };
+            let _ = &mut rets;
+            run_row_abi(k, [rows as u32, 1], &args, &rets, &[rows as u32, cols as u32], &[], bufs)
         };
         // and `read = [1.0, 2^-12 × 7]` gives `sumsq = 1.0` under 8-wide grouping vs `> 1.0` under
         // scalar threads; also check unaligned `C = 12` so scalar fallback agrees bit-for-bit too.
@@ -8951,16 +8823,18 @@ mod tests {
                 let run_4rs = |off_dp: usize, off_rs: usize| {
                     let st4 = bf16_bytes(&vec![0.5f32; rows * 4 * cols]);
                     let pre4 = f32_bytes(&[0.25, 0.5, 0.75, 1.0, 1.0, 0.75, 0.5, 0.25]);
-                    let params = [
-                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
-                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
-                        ("p_dpre", if off_dp == 0 { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, off_dp) }),
-                        ("p_dw", ParamVal::Buf(6)), ("p_hook_o0", ParamVal::Buf(7)),
-                        ("p_hook_o1", if off_rs == 0 { ParamVal::Buf(8) } else { ParamVal::BufFrom(8, off_rs) }),
-                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
-                    ];
-                    run_ptx_grid(
-                        &kb_4rs.ptx_text, [rows as u32, 1], kb_4rs.threads_per_block, kb_4rs.smem_bytes, &params,
+                    run_row_abi(
+                        &kb_4rs,
+                        [rows as u32, 1],
+                        &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+                        &[
+                            if off_dp == 0 { ParamVal::Buf(5) } else { ParamVal::BufFrom(5, off_dp) },
+                            ParamVal::Buf(6),
+                            ParamVal::Buf(7),
+                            if off_rs == 0 { ParamVal::Buf(8) } else { ParamVal::BufFrom(8, off_rs) },
+                        ],
+                        &[rows as u32, cols as u32],
+                        &[],
                         vec![
                             st4, pre4, dy_b.clone(), msq_b.clone(), w_b.clone(),
                             vec![0x5Au8; off_dp + rows * 4 * 4], vec![0u8; rows * cols * 4],
@@ -9004,15 +8878,17 @@ mod tests {
                 let run_16fp8 = |off_rs: usize| {
                     let st16 = bf16_bytes(&(0..rows * 16 * cols).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect::<Vec<_>>());
                     let pre16 = f32_bytes(&(0..rows * 16).map(|i| 0.1 + 0.05 * ((i % 5) as f32)).collect::<Vec<_>>());
-                    let params = [
-                        ("p_streams", ParamVal::Buf(0)), ("p_pre", ParamVal::Buf(1)),
-                        ("p_dy", ParamVal::Buf(2)), ("p_msq", ParamVal::Buf(3)), ("p_w", ParamVal::Buf(4)),
-                        ("p_dpre", ParamVal::Buf(5)), ("p_dw", ParamVal::Buf(6)),
-                        ("p_hook_o0", if off_rs == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off_rs) }),
-                        ("p_rows", ParamVal::U32(rows as u32)), ("p_cols", ParamVal::U32(cols as u32)),
-                    ];
-                    run_ptx_grid(
-                        &kb_16fp8.ptx_text, [rows as u32, 1], kb_16fp8.threads_per_block, kb_16fp8.smem_bytes, &params,
+                    run_row_abi(
+                        &kb_16fp8,
+                        [rows as u32, 1],
+                        &[ParamVal::Buf(0), ParamVal::Buf(1), ParamVal::Buf(2), ParamVal::Buf(3), ParamVal::Buf(4)],
+                        &[
+                            ParamVal::Buf(5),
+                            ParamVal::Buf(6),
+                            if off_rs == 0 { ParamVal::Buf(7) } else { ParamVal::BufFrom(7, off_rs) },
+                        ],
+                        &[rows as u32, cols as u32],
+                        &[],
                         vec![
                             st16, pre16, dy_b.clone(), msq_b.clone(), w_b.clone(),
                             vec![0u8; rows * 16 * 4], vec![0u8; rows * cols * 4],
@@ -11756,24 +11632,20 @@ mod tests {
         let w: Vec<f32> = (0..4 * cols).map(|i| 0.8 + ((i % 13) as f32) * 0.05).collect();
         let msq: Vec<f32> = (0..rows).map(|r| 0.5 + (r as f32) * 0.1).collect();
         let run_seam = |k: &crate::codegen::ir::GeneratedKernel| {
-            run_ptx_grid(
-                &k.ptx_text,
+            run_row_abi(
+                k,
                 [ctas as u32, 1],
-                k.threads_per_block,
-                k.smem_bytes,
                 &[
-                    ("p_x", ParamVal::Buf(0)),
-                    ("p_dy", ParamVal::Buf(1)),
-                    ("p_stat0", ParamVal::Buf(2)),
-                    ("p_w", ParamVal::Buf(3)),
-                    ("p_ds", ParamVal::Buf(4)),
-                    ("p_branch", ParamVal::Buf(5)),
-                    ("p_dx", ParamVal::Buf(6)),
-                    ("p_dinject", ParamVal::Buf(7)),
-                    ("p_dw", ParamVal::Buf(8)),
-                    ("p_rows", ParamVal::U32(rows as u32)),
-                    ("p_cols", ParamVal::U32(cols as u32)),
+                    ParamVal::Buf(0),
+                    ParamVal::Buf(1),
+                    ParamVal::Buf(2),
+                    ParamVal::Buf(3),
+                    ParamVal::Buf(4),
+                    ParamVal::Buf(5),
                 ],
+                &[ParamVal::Buf(6), ParamVal::Buf(7), ParamVal::Buf(8)],
+                &[rows as u32, cols as u32],
+                &[],
                 vec![
                     bf16_bytes(&x),
                     bf16_bytes(&dy),

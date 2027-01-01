@@ -2679,7 +2679,8 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                     });
                 }
                 let extra_row_outs: Vec<BufferId> = match op_att {
-                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. }) => {
+                    Some(crate::tile_graph::TileOpAttachment::RowProgram { outputs, .. })
+                    | Some(crate::tile_graph::TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                         outputs.iter().map(|&(oid, _)| oid).collect()
                     }
                     Some(crate::tile_graph::TileOpAttachment::RowReduceProgram { outputs, .. }) => {

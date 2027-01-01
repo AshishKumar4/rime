@@ -667,6 +667,9 @@ pub enum RowOutputKind {
     RowSums { count: u16 },
     /// Rank-1 `[R]` scalar per-row FP32 CTA-reduced output (consumes 1 program output).
     RowSumScalar,
+    /// Persistent per-CTA `[G, C]` FP32 column-partial sum output (`dim 0` constrained to
+    /// `MultipleOf(period)` on the first `ColPartial`, `EqRetDim` on subsequent ones).
+    ColPartial { period: u32 },
 }
 
 /// Reduction / normalization kernel mode for [`TileOpAttachment::RowReduceProgram`].
@@ -898,6 +901,30 @@ pub enum TileOpAttachment {
         /// When true, runs an FP8 E4M3 absmax + quantize Pass 2 writing `outputs[0]` (`F8E4M3Fn`)
         /// and trailing `[R]` F32 absmax scale output.
         fp8_scale_output: bool,
+        accurate: bool,
+        uses_pdl: bool,
+        min_cta_per_sm: u32,
+        row_width_hint: u32,
+    },
+    /// Unified persistent grid-stride 1- or 2-pass row-reduction + column-partial program
+    /// (`pass1_program` -> `num_row_reds` sum reductions -> `pass2_program` / optional
+    /// `single_reg_pass2_program`) supporting arbitrary `RowOutputKind` outputs including
+    /// persistent per-CTA `ColPartial { period }` accumulators in registers, SMEM, or GMEM.
+    RowPersistentReduce {
+        pass1_program: String,
+        pass1_side_views: Vec<BufferId>,
+        pass2_program: String,
+        pass2_side_views: Vec<BufferId>,
+        single_reg_pass2_program: String,
+        single_reg_pass2_side_views: Vec<BufferId>,
+        num_row_reds: u8,
+        carried_count: u8,
+        outputs: Vec<(BufferId, RowOutputKind)>,
+        stage_smem_bytes: u32,
+        warp_per_row: bool,
+        single_reg_eligible: bool,
+        single_reg_col_align: u32,
+        wpr_multi_elems: u8,
         accurate: bool,
         uses_pdl: bool,
         min_cta_per_sm: u32,
@@ -1476,7 +1503,8 @@ impl TiledProgram {
             ScheduleOp::GenericStore { dst, .. } | ScheduleOp::AsyncCopy { dst, .. } => write(dst, mode),
             ScheduleOp::Product { acc, .. } => write(acc, mode),
             ScheduleOp::Elementwise { output, .. } => match attachment {
-                Some(TileOpAttachment::RowProgram { outputs, .. }) => {
+                Some(TileOpAttachment::RowProgram { outputs, .. })
+                | Some(TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                     for &(oid, _) in outputs {
                         write(oid, mode);
                     }
@@ -3567,10 +3595,105 @@ pub fn validate_tiled_program_with_access_plan(
                             detail: format!("RowProgram output view {oid} must be a GMEM output"),
                         });
                     }
-                    if matches!(kind, RowOutputKind::Parted { parts: 0 } | RowOutputKind::RowSums { count: 0 }) {
+                    if matches!(
+                        kind,
+                        RowOutputKind::Parted { parts: 0 }
+                            | RowOutputKind::RowSums { count: 0 }
+                            | RowOutputKind::ColPartial { .. }
+                    ) {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: format!("RowProgram output view {oid} requires positive parts/count"),
+                            detail: format!("RowProgram output view {oid} has invalid kind"),
+                        });
+                    }
+                }
+            }
+            TileOpAttachment::RowPersistentReduce {
+                pass1_program,
+                pass1_side_views,
+                pass2_program,
+                pass2_side_views,
+                single_reg_pass2_program,
+                single_reg_pass2_side_views,
+                num_row_reds,
+                outputs,
+                min_cta_per_sm,
+                ..
+            } => {
+                let ScheduleOp::Elementwise { inputs, output, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowPersistentReduce attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                if pass2_program.trim().is_empty()
+                    || (*num_row_reds > 0 && pass1_program.trim().is_empty())
+                    || (*num_row_reds == 0 && !pass1_program.trim().is_empty())
+                    || *num_row_reds > 2
+                    || outputs.is_empty()
+                    || *min_cta_per_sm == 0
+                {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowPersistentReduce requires valid pass1/pass2 programs, outputs, and min_cta_per_sm >= 1".into(),
+                    });
+                }
+                if single_reg_pass2_program.trim().is_empty() && !single_reg_pass2_side_views.is_empty() {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "RowPersistentReduce single_reg_pass2_side_views requires single_reg_pass2_program".into(),
+                    });
+                }
+                for &sv in pass1_side_views
+                    .iter()
+                    .chain(pass2_side_views.iter())
+                    .chain(single_reg_pass2_side_views.iter())
+                {
+                    if !inputs.contains(&sv) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce side view {sv} not in Elementwise inputs"),
+                        });
+                    }
+                }
+                if outputs[0].0 != *output {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "RowPersistentReduce outputs[0] ({}) must match Elementwise output ({output})",
+                            outputs[0].0
+                        ),
+                    });
+                }
+                let mut seen_outs = BTreeSet::new();
+                for &(oid, kind) in outputs {
+                    if !seen_outs.insert(oid) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce duplicates output view {oid}"),
+                        });
+                    }
+                    let Some(ov) = sched.views.iter().find(|v| v.id == oid) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce unknown output view {oid}"),
+                        });
+                    };
+                    if ov.space != MemorySpace::Gmem || !ov.is_output {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce output view {oid} must be a GMEM output"),
+                        });
+                    }
+                    if matches!(
+                        kind,
+                        RowOutputKind::Parted { parts: 0 }
+                            | RowOutputKind::RowSums { count: 0 }
+                            | RowOutputKind::ColPartial { period: 0 }
+                    ) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("RowPersistentReduce output view {oid} requires positive parts/count/period"),
                         });
                     }
                 }
@@ -3990,7 +4113,8 @@ pub fn validate_tiled_program_with_access_plan(
                 reads.extend(inputs.iter().copied());
                 refs.push(*output);
                 match prog.op_attachment(op_idx) {
-                    Some(TileOpAttachment::RowProgram { outputs, .. }) => {
+                    Some(TileOpAttachment::RowProgram { outputs, .. })
+                    | Some(TileOpAttachment::RowPersistentReduce { outputs, .. }) => {
                         for &(oid, _) in outputs {
                             if oid != *output {
                                 refs.push(oid);
@@ -7154,6 +7278,12 @@ pub fn build_tiled_row_program(
             RowOutputKind::Parted { parts } => (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"]),
             RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
             RowOutputKind::RowSumScalar => (vec![1], &["r"]),
+            RowOutputKind::ColPartial { .. } => {
+                return Err(TiledProgramError::InvalidGlobalShape {
+                    view: 0,
+                    detail: "RowProgram does not support ColPartial outputs".into(),
+                });
+            }
         };
         let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
         out_bindings.push((oid, kind));
@@ -7302,6 +7432,135 @@ pub fn build_tiled_row_reduce_program(
             warp_per_row: cfg.warp_per_row,
             precomputed_sum_view,
             fp8_scale_output: cfg.fp8_scale_output,
+            accurate: cfg.accurate,
+            uses_pdl: cfg.uses_pdl,
+            min_cta_per_sm: cfg.min_cta_per_sm,
+            row_width_hint: cfg.row_width_hint,
+        },
+    );
+    tiled_program(
+        cfg.name,
+        (KernelFamily::Reduction, cfg.variant),
+        [1, 1, 1],
+        cfg.block_threads,
+        views.0,
+        ops,
+        GridRemap::Identity,
+        Vec::new(),
+        op_attachments,
+    )
+}
+
+/// Configuration for [`build_tiled_row_persistent_reduce_program`].
+#[derive(Debug, Clone)]
+pub struct RowPersistentReduceConfig {
+    pub name: String,
+    pub variant: LaunchVariant,
+    pub block_threads: u32,
+    pub min_cta_per_sm: u32,
+    pub row_width_hint: u32,
+    pub accurate: bool,
+    pub uses_pdl: bool,
+    pub pass1_program: String,
+    pub pass1_side_indices: Vec<usize>,
+    pub pass2_program: String,
+    pub pass2_side_indices: Vec<usize>,
+    pub single_reg_pass2_program: String,
+    pub single_reg_pass2_side_indices: Vec<usize>,
+    pub num_row_reds: u8,
+    pub carried_count: u8,
+    /// `(dtype, layout)` per kernel GMEM input view in exact ABI order.
+    pub inputs: Vec<(ScalarDType, RowInputAxis)>,
+    /// `(dtype, kind)` per kernel GMEM output view in exact ABI order.
+    pub outputs: Vec<(ScalarDType, RowOutputKind)>,
+    pub stage_smem_bytes: u32,
+    pub smem_bytes: u32,
+    pub warp_per_row: bool,
+    pub single_reg_eligible: bool,
+    pub single_reg_col_align: u32,
+    pub wpr_multi_elems: u8,
+}
+
+/// Builds a device-agnostic persistent row-reduction + column-partial [`TiledProgram`] lowered
+/// through `cute/schedule/rows.rs`.
+pub fn build_tiled_row_persistent_reduce_program(
+    cfg: RowPersistentReduceConfig,
+) -> Result<TiledProgram, TiledProgramError> {
+    if cfg.inputs.is_empty()
+        || cfg.outputs.is_empty()
+        || cfg.pass2_program.trim().is_empty()
+        || cfg.block_threads == 0
+        || cfg.min_cta_per_sm == 0
+    {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "RowPersistentReduce requires non-empty inputs/outputs, pass2_program, and positive threads/min_cta".into(),
+        });
+    }
+    let cols = u64::from(cfg.row_width_hint.max(1));
+    let mut views = TileViews::default();
+    let mut input_ids = Vec::with_capacity(cfg.inputs.len());
+    for &(dt, axis) in &cfg.inputs {
+        let id = match axis {
+            RowInputAxis::Col1D => views.add(dt, vec![cols], &["c"], MemorySpace::Gmem, false),
+            RowInputAxis::Row1D => views.add(dt, vec![1], &["r"], MemorySpace::Gmem, false),
+            RowInputAxis::Elem2D => views.add(dt, vec![1, cols], &["r", "c"], MemorySpace::Gmem, false),
+        };
+        input_ids.push(id);
+    }
+    let resolve_sides = |indices: &[usize]| -> Result<Vec<BufferId>, TiledProgramError> {
+        indices
+            .iter()
+            .map(|&idx| {
+                input_ids
+                    .get(idx)
+                    .copied()
+                    .ok_or_else(|| TiledProgramError::InvalidGlobalShape {
+                        view: 0,
+                        detail: format!("RowPersistentReduce side index {idx} out of range"),
+                    })
+            })
+            .collect()
+    };
+    let pass1_side_views = resolve_sides(&cfg.pass1_side_indices)?;
+    let pass2_side_views = resolve_sides(&cfg.pass2_side_indices)?;
+    let single_reg_pass2_side_views = resolve_sides(&cfg.single_reg_pass2_side_indices)?;
+    let mut out_bindings = Vec::with_capacity(cfg.outputs.len());
+    for &(dt, kind) in &cfg.outputs {
+        let (shape, names): (Vec<u64>, &[&str]) = match kind {
+            RowOutputKind::Row | RowOutputKind::ColPartial { .. } => (vec![1, cols], &["r", "c"]),
+            RowOutputKind::Parted { parts } => {
+                (vec![1, cols.saturating_mul(u64::from(parts.max(1)))], &["r", "c"])
+            }
+            RowOutputKind::RowSums { count } => (vec![1, u64::from(count.max(1))], &["r", "c"]),
+            RowOutputKind::RowSumScalar => (vec![1], &["r"]),
+        };
+        let oid = views.add(dt, shape, names, MemorySpace::Gmem, true);
+        out_bindings.push((oid, kind));
+    }
+    if cfg.smem_bytes > 0 {
+        let words = u64::from(cfg.smem_bytes.div_ceil(4));
+        views.add(ScalarDType::U32, vec![words], &["s"], MemorySpace::Smem, false);
+    }
+    let ops = vec![ScheduleOp::elementwise(input_ids, out_bindings[0].0, 0)];
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(
+        0,
+        TileOpAttachment::RowPersistentReduce {
+            pass1_program: cfg.pass1_program,
+            pass1_side_views,
+            pass2_program: cfg.pass2_program,
+            pass2_side_views,
+            single_reg_pass2_program: cfg.single_reg_pass2_program,
+            single_reg_pass2_side_views,
+            num_row_reds: cfg.num_row_reds,
+            carried_count: cfg.carried_count,
+            outputs: out_bindings,
+            stage_smem_bytes: cfg.stage_smem_bytes,
+            warp_per_row: cfg.warp_per_row,
+            single_reg_eligible: cfg.single_reg_eligible,
+            single_reg_col_align: cfg.single_reg_col_align,
+            wpr_multi_elems: cfg.wpr_multi_elems,
             accurate: cfg.accurate,
             uses_pdl: cfg.uses_pdl,
             min_cta_per_sm: cfg.min_cta_per_sm,

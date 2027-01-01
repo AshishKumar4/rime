@@ -165,16 +165,18 @@ pub struct Run {
     pub length: u16,
 }
 
-/// Whether each of `program`'s nodes takes one value at every element of `run`: none reading a lane, which
-/// each element holds its own of, the coordinate along the run, or a side at a place that moves along it. A
-/// side broadcast along the run's coordinate or read at one slot of it keeps its place, and one laid in blocks
-/// along it keeps it where a block is a whole number of runs long, the run starting at a multiple of its length.
-/// A family runs the held nodes once at the run's first element and the rest at each (`emit_where`).
-pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
+/// Whether each of `program`'s nodes takes one value at every element of `run`, treating any lane
+/// whose index bit is set in `invariant_lane_mask` as constant across `run` (e.g. per-row
+/// reduction statistics `[sum0, sum1, cols, inv_cols]` during a column walk).
+pub fn held_over_with_invariant_lanes(
+    program: &Program,
+    run: Run,
+    invariant_lane_mask: u64,
+) -> Vec<bool> {
     let mut held: Vec<bool> = Vec::with_capacity(program.nodes().len());
     for node in program.nodes() {
         let own = match *node {
-            Node::Lane(_) => false,
+            Node::Lane(lane) => u32::from(lane) < 64 && ((invariant_lane_mask >> lane) & 1) != 0,
             Node::Side(side) | Node::Entry(side, _) => {
                 let index = program.sides()[usize::from(side)].index;
                 let along = if run.along == Coordinate::Col { index.col } else { index.row };
@@ -192,6 +194,15 @@ pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
         held.push(own && operands_held);
     }
     held
+}
+
+/// Whether each of `program`'s nodes takes one value at every element of `run`: none reading a lane, which
+/// each element holds its own of, the coordinate along the run, or a side at a place that moves along it. A
+/// side broadcast along the run's coordinate or read at one slot of it keeps its place, and one laid in blocks
+/// along it keeps it where a block is a whole number of runs long, the run starting at a multiple of its length.
+/// A family runs the held nodes once at the run's first element and the rest at each (`emit_where`).
+pub fn held_over(program: &Program, run: Run) -> Vec<bool> {
+    held_over_with_invariant_lanes(program, run, 0)
 }
 
 /// The register `value`'s node writes (`emit`), which a family reads a held value from (`held_over`).

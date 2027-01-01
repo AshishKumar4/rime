@@ -472,6 +472,18 @@ pub(super) fn attachment_touches(att: &TileOpAttachment, vid: BufferId) -> (bool
             pre_side_views.contains(&vid) || post_side_views.contains(&vid),
             outputs.contains(&vid),
         ),
+        TileOpAttachment::RowPersistentReduce {
+            pass1_side_views,
+            pass2_side_views,
+            single_reg_pass2_side_views,
+            outputs,
+            ..
+        } => (
+            pass1_side_views.contains(&vid)
+                || pass2_side_views.contains(&vid)
+                || single_reg_pass2_side_views.contains(&vid),
+            outputs.iter().any(|&(v, _)| v == vid),
+        ),
         _ => (false, false),
     }
 }

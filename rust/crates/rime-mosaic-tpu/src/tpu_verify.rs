@@ -294,6 +294,7 @@ pub fn verify_tiled_tpu_program(
         if let Some(op) = match att {
             TileOpAttachment::RowProgram { .. } => Some("TileOpAttachment::RowProgram"),
             TileOpAttachment::RowReduceProgram { .. } => Some("TileOpAttachment::RowReduceProgram"),
+            TileOpAttachment::RowPersistentReduce { .. } => Some("TileOpAttachment::RowPersistentReduce"),
             TileOpAttachment::PredicatedOob => Some("TileOpAttachment::PredicatedOob"),
             TileOpAttachment::PersistentTileLoop { .. } => Some("TileOpAttachment::PersistentTileLoop"),
             TileOpAttachment::LoopDomain(_) => Some("TileOpAttachment::LoopDomain"),

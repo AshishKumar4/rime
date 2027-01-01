@@ -2263,14 +2263,20 @@ fn lower_tiled_schedule_impl(
     let schedule = &prog.schedule;
     let tiled_report = validate_tiled_program_with_access_plan(prog, Some(&access_plan))?;
     if !smem_only
-        && prog
-            .op_attachments
-            .values()
-            .any(|att| matches!(att.unwrap_wrappers(), Some(TileOpAttachment::RowProgram { .. } | TileOpAttachment::RowReduceProgram { .. })))
+        && prog.op_attachments.values().any(|att| {
+            matches!(
+                att.unwrap_wrappers(),
+                Some(
+                    TileOpAttachment::RowProgram { .. }
+                        | TileOpAttachment::RowReduceProgram { .. }
+                        | TileOpAttachment::RowPersistentReduce { .. }
+                )
+            )
+        })
     {
         if dynamic_work.is_some() {
             return Err(ScheduleLowerError::UnsupportedFeature(
-                "DynamicWorkBinding is not supported on RowProgram/RowReduceProgram lowering".into(),
+                "DynamicWorkBinding is not supported on RowProgram/RowReduceProgram/RowPersistentReduce lowering".into(),
             ));
         }
         // A row program carries its own `uses_pdl`; the launch's asks for it too.
@@ -2278,7 +2284,8 @@ fn lower_tiled_schedule_impl(
             let mut pdl = prog.clone();
             for att in pdl.op_attachments.values_mut() {
                 if let TileOpAttachment::RowProgram { uses_pdl, .. }
-                | TileOpAttachment::RowReduceProgram { uses_pdl, .. } = att
+                | TileOpAttachment::RowReduceProgram { uses_pdl, .. }
+                | TileOpAttachment::RowPersistentReduce { uses_pdl, .. } = att
                 {
                     *uses_pdl = true;
                 }

@@ -83,52 +83,6 @@ pub(crate) fn emit_branch_unless_vector_aligned(body: &mut Vec<String>, ptr_u64:
     body.push(format!("@%p_low bra {unaligned};"));
 }
 
-/// Scalar load from shared memory (`saddr_u32`) into `dst_f32`.
-pub fn emit_smem_scalar_load_to_f32(
-    body: &mut Vec<String>,
-    dst_f32: &str,
-    saddr_u32: &str,
-    io_dtype: ReductionIoDType,
-) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.push(format!("ld.shared.f32 {dst_f32}, [{saddr_u32}];"));
-        }
-        ReductionIoDType::Bf16 => {
-            body.push(format!("ld.shared.u16 %uh0, [{saddr_u32}];"));
-            body.push("cvt.u32.u16 %r_cvt, %uh0;".into());
-            body.push("shl.b32 %r_cvt, %r_cvt, 16;".into());
-            body.push(format!("mov.b32 {dst_f32}, %r_cvt;"));
-        }
-        ReductionIoDType::F16 => {
-            body.push(format!("ld.shared.b16 %h0, [{saddr_u32}];"));
-            body.push(format!("cvt.f32.f16 {dst_f32}, %h0;"));
-        }
-    }
-}
-
-/// Scalar store from `src_f32` to shared memory (`saddr_u32`).
-pub fn emit_smem_scalar_store_from_f32(
-    body: &mut Vec<String>,
-    saddr_u32: &str,
-    src_f32: &str,
-    io_dtype: ReductionIoDType,
-) {
-    match io_dtype {
-        ReductionIoDType::F32 => {
-            body.push(format!("st.shared.f32 [{saddr_u32}], {src_f32};"));
-        }
-        ReductionIoDType::Bf16 => {
-            body.push(format!("cvt.rn.bf16.f32 %h0, {src_f32};"));
-            body.push(format!("st.shared.b16 [{saddr_u32}], %h0;"));
-        }
-        ReductionIoDType::F16 => {
-            body.push(format!("cvt.rn.f16.f32 %h0, {src_f32};"));
-            body.push(format!("st.shared.b16 [{saddr_u32}], %h0;"));
-        }
-    }
-}
-
 fn emit_unpack_b32s_to_f32s(
     body: &mut Vec<String>,
     words: &[&str],
