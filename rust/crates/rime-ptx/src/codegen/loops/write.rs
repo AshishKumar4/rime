@@ -18,12 +18,10 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 /// Bytes of the widest load and store.
 pub(super) const VECTOR: u64 = 16;
 
-/// Whether `loops` kernels on `facts` should emit Hopper/Blackwell Programmatic Dependent Launch
-/// (`griddepcontrol.wait` / `griddepcontrol.launch_dependents`) instructions.
-pub(super) fn loops_supports_pdl(facts: &NvidiaTargetFacts) -> bool {
+/// Whether `loops` kernels on `facts` launch dependents programmatically (`griddepcontrol.wait` before their
+/// first access, `griddepcontrol.launch_dependents` as they end): wherever the target's architecture does.
+pub(super) const fn loops_supports_pdl(facts: &NvidiaTargetFacts) -> bool {
     facts.supports_pdl
-        && facts.target_sm.is_arch_accelerated()
-        && crate::codegen::abi::target_supports_pdl(facts.target_sm)
 }
 
 pub(super) struct Written {

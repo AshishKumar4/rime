@@ -226,7 +226,7 @@ impl DynamicWorkBinding {
 
     /// Validates 4-byte alignment and in-bounds range inside the 4 KiB header.
     pub const fn is_valid(&self) -> bool {
-        self.tile_limit_offset % 4 == 0
+        self.tile_limit_offset.is_multiple_of(4)
             && (self.tile_limit_offset as usize) + 4 <= DYNAMIC_WORK_HEADER_BYTES
     }
 }

@@ -8,6 +8,7 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::PtxStmt;
+use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
@@ -702,6 +703,15 @@ fn in_one_part(name: &str, attrs: &mut Vec<(String, AttrValue)>) -> Result<(), E
     Ok(())
 }
 
+/// Whether kernels for `target` launch dependents programmatically (`griddepcontrol`): its architecture's
+/// legality, as `loops` kernels read it (`NvidiaTargetFacts::supports_pdl`).
+fn launches_dependents(target: &DeviceTarget) -> bool {
+    target
+        .to_target_sm()
+        .and_then(|sm| NvidiaTargetFacts::for_sm(sm).ok())
+        .is_some_and(|facts| facts.supports_pdl)
+}
+
 /// Builds the `RegionPlanRequest` for `wanted` on `target`, enforcing single-part accumulation when
 /// `deterministic` is requested. Returns `Ok(Err(why))` if any operand or result element type has
 /// no kernel wire dtype, and `Err` for invalid deterministic split requests.
@@ -728,16 +738,10 @@ fn plan_request(
             in_one_part(&name, &mut attrs)?;
         }
     }
-    // Default Programmatic Dependent Launch (`uses_pdl = true`) on Hopper/Blackwell accelerated
-    // targets (`sm_90a+`, driver PTX >= 8.6) for every Stage 4 schema supporting `uses_pdl`
-    // (except `rime.tiled_fused`, whose schedule lowerer does not emit `griddepcontrol` yet),
-    // unlocking hardware `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` overlap across monolithic graphs.
-    let target_pdl = target.sm_major >= 9
-        && target.arch_suffix == rime_xla::wire::ArchSuffix::Accelerated
-        && (target.driver_ptx_major > 8
-            || (target.driver_ptx_major == 8 && target.driver_ptx_minor >= 6));
-    if target_pdl
-        && name != COMPOSITE_TILED_FUSED
+    // Every kernel of a target that launches dependents programmatically does (`uses_pdl`, where its
+    // composite takes it and asks nothing else): the runtime's CUDA graph then joins consecutive
+    // kernels by programmatic edges, each launching as the one before it ends, as `loops` kernels do.
+    if launches_dependents(target)
         && !attrs.iter().any(|(k, _)| k == "uses_pdl")
         && schema_for(&name).is_some_and(|s| s.attrs.iter().any(|a| a.name == "uses_pdl"))
     {
@@ -882,6 +886,8 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
         "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
         "persistent" => matches!(value, AttrValue::Bool(true)),
         "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
+        // How it launches, not what it computes: the loops folding it launch the same way (`plan_request`).
+        "uses_pdl" => true,
         _ => false,
     });
     let vector = matches!((&request.operands[..], &request.results[..]), ([_, _], [out])

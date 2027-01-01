@@ -922,7 +922,7 @@ fn parse_attention_for_tiled_fused(attrs: &[(String, AttrVal)]) -> Option<Parsed
 }
 
 /// Pattern 3: production rank-4 BHSD or BSHD `rime.attention` (`direction="forward"|"fwd"`,
-/// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, non-escaping `lse`)
+/// multi-head/GQA, `full`/`causal`/`sliding_window`, optional `softcap`, optionally escaping base-2 `lse`)
 /// feeding `[Convert?] -> [Transpose(0,2,1,3)?] -> Reshape([B*Sq, Hq*Dv]) -> [Convert?] -> Gemm(W_o)`.
 fn try_fuse_attention_gemm(
     ctx: &TiledFusedCtx<'_>,
@@ -1029,10 +1029,19 @@ fn try_fuse_attention_gemm(
     replaced.push(att_id);
     let rep_set: HashSet<NodeId> = replaced.iter().copied().collect();
 
-    // `rime.attention` exports base-2 `log2` LSE whereas `FlashSoftmaxFinalize` currently emits
-    // natural-log `ln` LSE; decline whenever `lse` (or any extra auxiliary result) escapes.
-    if att.results.iter().skip(1).any(|&res| value_escapes(index, res, &rep_set)) {
+    // An escaping LSE (a training step keeps it for the backward pass) is a second output, written as
+    // `rime.attention` exports it: base 2 (`lse_log2`), `[B, Hq, Sq]` in both layouts. Any other
+    // escaping auxiliary result declines.
+    if att.results.iter().skip(2).any(|&res| value_escapes(index, res, &rep_set)) {
         return None;
+    }
+    let lse = att.results.get(1).copied().filter(|&res| value_escapes(index, res, &rep_set));
+    let lse_shape = vec![batch, heads_q, seq_q];
+    if let Some(lse) = lse {
+        let sh = graph.value_shape(lse);
+        if sh.dtype != Dtype::F32 || sh.dims.iter().product::<u64>() != lse_shape.iter().product::<u64>() {
+            return None;
+        }
     }
 
     let operand_vals = [q_val, k_val, v_val, wo_gemm.rhs];
@@ -1055,14 +1064,28 @@ fn try_fuse_attention_gemm(
     } else {
         BridgePlacement::OnChipOnly
     };
+    let mut outputs = vec![FusedOutputSlot {
+        source: FusedValueRef::StageOutput { stage: 1, output: 0 },
+        dtype: wo_gemm.out_dtype,
+        shape: vec![wo_gemm.m, wo_gemm.n],
+        escapes: true,
+    }];
+    let mut result_vals = vec![wo_gemm.out];
+    let (mut result_dtypes, mut result_shapes) = (vec![handoff_dtype], vec![out_shape_4d]);
+    if let Some(lse) = lse {
+        outputs.push(FusedOutputSlot {
+            source: FusedValueRef::StageOutput { stage: 0, output: 1 },
+            dtype: ScalarDType::F32,
+            shape: graph.value_shape(lse).dims.clone(),
+            escapes: true,
+        });
+        result_vals.push(lse);
+        result_dtypes.push(ScalarDType::F32);
+        result_shapes.push(lse_shape);
+    }
     let dag = two_stage_dag(
         inputs,
-        vec![FusedOutputSlot {
-            source: FusedValueRef::StageOutput { stage: 1, output: 0 },
-            dtype: wo_gemm.out_dtype,
-            shape: vec![wo_gemm.m, wo_gemm.n],
-            escapes: true,
-        }],
+        outputs,
         [
             FusedStage {
                 kind: FusedStageKind::Attention {
@@ -1080,15 +1103,15 @@ fn try_fuse_attention_gemm(
                     has_sinks: false,
                     has_seg_ids: false,
                     bshd,
-                    lse_log2: false,
+                    lse_log2: lse.is_some(),
                 },
                 operands: vec![
                     FusedValueRef::ExternalInput(0),
                     FusedValueRef::ExternalInput(1),
                     FusedValueRef::ExternalInput(2),
                 ],
-                result_dtypes: vec![handoff_dtype],
-                result_shapes: vec![out_shape_4d],
+                result_dtypes,
+                result_shapes,
             },
             gemm_stage(
                 wo_gemm,
@@ -1105,7 +1128,7 @@ fn try_fuse_attention_gemm(
         wo_gemm.node_id,
         replaced,
         &operand_vals,
-        &[wo_gemm.out],
+        &result_vals,
         dag,
         eff_deterministic,
     )
@@ -1522,9 +1545,9 @@ mod tests {
         }
 
         // 2. Real production multi-head GQA causal + sliding_window (`window_size=5 -> window_left=4`)
-        //    + softcap `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)` (BHSD & BSHD), plus
-        //    escaping-LSE rejection guard.
-        for (bshd, export_lse) in [(false, false), (true, false), (false, true)] {
+        //    + softcap `rime.attention -> [Transpose] -> Reshape -> Gemm(W_o)` (BHSD & BSHD), with and
+        //    without its base-2 LSE escaping (a second result of the fused kernel).
+        for (bshd, export_lse) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut g = Graph::default();
             let q_sh = if bshd { [2u64, 64, 4, 64] } else { [2, 4, 64, 64] };
             let kv_sh = if bshd { [2u64, 64, 2, 64] } else { [2, 2, 64, 64] };
@@ -1568,19 +1591,23 @@ mod tests {
             let idx = GraphIndex::build(&g);
             let claimed = HashSet::new();
             let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed);
+            assert_eq!(reps.len(), 1, "production Attention->Gemm (bshd={bshd}, lse={export_lse}) must fuse: {reps:?}");
+            let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
+            assert!(matches!(
+                dag.stages[0].kind,
+                FusedStageKind::Attention {
+                    heads_q: 4, heads_kv: 2, head_dim: 64, causal: true,
+                    window_left: Some(4), bshd: got_bshd, lse_log2, ..
+                } if got_bshd == bshd && lse_log2 == export_lse
+            ));
+            assert_eq!(dag.bridges[0].placement, BridgePlacement::ReduceAcrossGrid);
+            // The LSE, where it escapes, is the kernel's second result, from the attention stage.
+            let want_results = if export_lse { vec![Some(y[0]), Some(att_out[1])] } else { vec![Some(y[0])] };
+            assert_eq!(reps[0].results.iter().map(|r| r.value).collect::<Vec<_>>(), want_results);
+            assert_eq!(dag.outputs.len(), want_results.len());
             if export_lse {
-                assert!(reps.is_empty(), "escaping log2 LSE must decline cleanly");
-            } else {
-                assert_eq!(reps.len(), 1, "production Attention->Gemm (bshd={bshd}) must fuse: {reps:?}");
-                let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
-                assert!(matches!(
-                    dag.stages[0].kind,
-                    FusedStageKind::Attention {
-                        heads_q: 4, heads_kv: 2, head_dim: 64, causal: true,
-                        window_left: Some(4), bshd: got_bshd, ..
-                    } if got_bshd == bshd
-                ));
-                assert_eq!(dag.bridges[0].placement, BridgePlacement::ReduceAcrossGrid);
+                assert_eq!(dag.outputs[1].source, FusedValueRef::StageOutput { stage: 0, output: 1 });
+                assert_eq!(dag.outputs[1].dtype, ScalarDType::F32);
             }
         }
 
