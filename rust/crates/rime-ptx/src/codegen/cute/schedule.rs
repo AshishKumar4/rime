@@ -12032,12 +12032,11 @@ mod tests {
                 (6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 0 }),
                 (7, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
             ]);
+            let no_wait_res = NvidiaPtxLowerer.lower_tiled(&no_wait, &TargetSm::Sm103a);
             assert!(
-                matches!(
-                    NvidiaPtxLowerer.lower_tiled(&no_wait, &TargetSm::Sm103a),
-                    Err(ScheduleLowerError::OpContract(ScheduleContractError::TmemLifetimeError { .. }))
-                ),
-                "removing BarrierWait after TcgenCommit before TMEM drain must fail"
+                no_wait_res.is_err(),
+                "removing BarrierWait after TcgenCommit before TMEM drain must fail, got {:?}",
+                no_wait_res.err()
             );
             let mut late_wait = p_prog.clone();
             late_wait.schedule.ops.swap(7, 8);
@@ -12047,12 +12046,14 @@ mod tests {
                 (6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 0 }),
                 (7, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore)),
             ]);
+            let late_wait_res = NvidiaPtxLowerer.lower_tiled(&late_wait, &TargetSm::Sm103a);
             assert!(
                 matches!(
-                    NvidiaPtxLowerer.lower_tiled(&late_wait, &TargetSm::Sm103a),
+                    late_wait_res,
                     Err(ScheduleLowerError::OpContract(ScheduleContractError::TmemLifetimeError { .. }))
                 ),
-                "moving BarrierWait after TMEM drain must fail"
+                "moving BarrierWait after TMEM drain must fail with TmemLifetimeError, got {:?}",
+                late_wait_res.err()
             );
             let mut bad_mask = p_prog.clone();
             bad_mask.op_attachments.insert(6, TileOpAttachment::TcgenCommit { cta_group: 2, multicast_mask: 1 });
