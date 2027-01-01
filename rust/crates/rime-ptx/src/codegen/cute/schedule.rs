@@ -11848,7 +11848,7 @@ mod tests {
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
                 ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 4, role: 0, multicast_mask: 0 },
-                ScheduleOp::ClusterPeerRelease { alloc_id: 0, role: 0 },
+                ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 2, role: 0 },
             ];
             let mut p_sched = KernelSchedule::uniform_single_role(
