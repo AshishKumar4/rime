@@ -3575,7 +3575,7 @@ pub fn lower_tiled_schedule(
                                 body.push(format!("@!%p_r0 bra {l_tp_skip};"));
                                 body.push(format!("add.u32 %r_bar, %r_smem, {peer_bar_off};"));
                                 body.push(format!("@!%p_leader bra {l_tp_foll};"));
-                                emit_mbar_arrive(&mut body, "%r_bar", Scope::Cluster, None, None)
+                                emit_mbar_arrive(&mut body, "%r_bar", Scope::Cta, None, None)
                                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
                                 emit_mbar_try_wait_spin(
                                     &mut body,
@@ -3589,9 +3589,10 @@ pub fn lower_tiled_schedule(
                                 body.push("xor.b32 %r_bpar_tm, %r_bpar_tm, 1;".into());
                                 body.push(format!("bra {l_tp_done};"));
                                 body.push(format!("{l_tp_foll}:"));
-                                body.push("mapa.shared::cluster.u32 %r_bar, %r_bar, %r_clrank;".into());
+                                body.push("cvt.u64.u32 %rd_tmp, %r_bar;".into());
+                                body.push("mapa.shared::cluster.u64 %rd_tmp, %rd_tmp, %r_clrank;".into());
                                 body.push(
-                                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%r_bar];"
+                                    "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [%rd_tmp];"
                                         .into(),
                                 );
                                 body.push(format!("{l_tp_done}:"));
