@@ -1078,7 +1078,10 @@ pub(crate) fn emit_tpu_inline_f32_hook(
     }
     let f32_vty = format_mlir_vector(tshape, ScalarDType::F32);
     let i32_vty = format_mlir_vector(tshape, ScalarDType::I32);
-    let i1_vty = format_mlir_vector(tshape, ScalarDType::Bool);
+    let i1_vty = format!(
+        "vector<{}xi1>",
+        tshape.iter().map(u64::to_string).collect::<Vec<_>>().join("x")
+    );
     let mut vals: Vec<(String, Kind)> = Vec::with_capacity(hprog.nodes().len());
     for &node in hprog.nodes() {
         let pair = match node {
