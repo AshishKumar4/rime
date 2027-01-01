@@ -462,8 +462,18 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         let mut ring_view_holder: BTreeMap<BufferId, RingId> = BTreeMap::new();
         let mut ring_slot_views: BTreeMap<(RingId, u32), BTreeSet<BufferId>> = BTreeMap::new();
         let mut ring_by_full_bar: BTreeMap<BarrierId, RingId> = BTreeMap::new();
+        let mut ring_by_empty_bar: BTreeMap<BarrierId, RingId> = BTreeMap::new();
+        let bar_expected_one: BTreeSet<BarrierId> = schedule
+            .barriers
+            .iter()
+            .filter(|b| b.expected_arrivals == 1)
+            .map(|b| b.id)
+            .collect();
         for r in &schedule.rings {
             ring_by_full_bar.insert(r.full_barrier, r.id);
+            if bar_expected_one.contains(&r.empty_barrier) {
+                ring_by_empty_bar.insert(r.empty_barrier, r.id);
+            }
         }
 
         // One queue entry per PTX `cp.async.bulk.commit_group` (holding all regions touched by
@@ -708,7 +718,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                         }
                     }
                 }
-                ScheduleOp::BarrierArrive { barrier, scope, slot, .. } => {
+                ScheduleOp::BarrierArrive { barrier, scope, slot, tx_bytes, .. } => {
                     if let Some(&TileOpAttachment::TcgenCommit { cta_group: cg_ov, multicast_mask }) = att {
                         let eff_cg = if cg_ov == 0 { schedule.cta_group } else { cg_ov };
                         if eff_cg != schedule.cta_group {
@@ -774,6 +784,37 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                 slot_entry.push(mid);
                             }
                         }
+                    } else if *tx_bytes == 0
+                        && let Some(&rid) = ring_by_empty_bar.get(barrier)
+                        && let Some(ids) = uncommitted_mma.get(&role)
+                    {
+                        // Mirror `schedule.rs` automatic `tcgen05.commit` handoff onto a ring's
+                        // count-1 `empty_barrier`: transfer `Ring(rid)` SMEM read ownership to
+                        // `(empty_barrier, slot)` while keeping TMEM accumulator ownership intact.
+                        let ring_reg = SmemRegion::Ring(rid);
+                        let mut moved = false;
+                        for &mid in ids {
+                            if let Some(rec) = all_mmas.get_mut(&mid)
+                                && rec.smem_reads.contains(&ring_reg)
+                            {
+                                rec.smem_reads.retain(|&r| r != ring_reg);
+                                moved = true;
+                            }
+                        }
+                        if moved {
+                            let ring_mid = next_mma_id;
+                            next_mma_id += 1;
+                            all_mmas.insert(
+                                ring_mid,
+                                PendingMmaRecord {
+                                    smem_reads: vec![ring_reg],
+                                    lhs_tmem: None,
+                                    acc_tmem: None,
+                                },
+                            );
+                            active_committed_mmas.insert(ring_mid);
+                            committed_by_bar.entry((*barrier, *slot)).or_default().push(ring_mid);
+                        }
                     }
                     let snap = role_hb.get(&role).cloned().unwrap_or_default();
                     merge_hb(bar_hb.entry((*barrier, *slot)).or_default(), &snap);
@@ -803,6 +844,25 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 }
                 ScheduleOp::RingAcquire { ring, slot, for_producer, .. } => {
                     if *for_producer {
+                        // Producer `RingAcquire` waits on the ring's `empty_barrier` before refilling.
+                        if let Some(r_spec) = ring_by_id.get(ring) {
+                            let eb = (r_spec.empty_barrier, *slot);
+                            if let Some(snap) = bar_hb.get(&eb).cloned() {
+                                merge_hb(role_hb.entry(role).or_default(), &snap);
+                            }
+                            if let Some(gs) = bar_awaited_mmas.get(&eb).cloned() {
+                                role_awaited_mmas.entry(role).or_default().extend(gs);
+                            }
+                            if let Some(ids) = committed_by_bar.get(&eb) {
+                                let awaited = role_awaited_mmas.entry(role).or_default();
+                                for &mid in ids {
+                                    awaited.insert(mid);
+                                    for &reg in &all_mmas[&mid].smem_reads {
+                                        last_read_done.entry(reg).or_default().insert(role, tick);
+                                    }
+                                }
+                            }
+                        }
                         check_write_against(
                             SmemRegion::Ring(*ring),
                             role,
