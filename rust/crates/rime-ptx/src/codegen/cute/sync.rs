@@ -149,6 +149,40 @@ pub fn emit_cluster_peer_mbar_arrive_relaxed(
     ));
 }
 
+/// Maps `local_bar_u32` onto the dynamic cluster CTA rank in `peer_rank_u32` and executes
+/// `mbarrier.arrive.release.cluster.shared::cluster.b64`.
+pub fn emit_cluster_peer_mbar_arrive_reg(
+    body: &mut Vec<String>,
+    local_bar_u32: &str,
+    peer_rank_u32: &str,
+    peer_u64_tmp: &str,
+) {
+    body.push(format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"));
+    body.push(format!(
+        "mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, {peer_rank_u32};"
+    ));
+    body.push(format!(
+        "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"
+    ));
+}
+
+/// Maps `local_bar_u32` onto the dynamic cluster CTA rank in `peer_rank_u32` and executes
+/// `mbarrier.arrive.relaxed.cluster.shared::cluster.b64` (zero `MEMBAR.ALL.GPU`).
+pub fn emit_cluster_peer_mbar_arrive_reg_relaxed(
+    body: &mut Vec<String>,
+    local_bar_u32: &str,
+    peer_rank_u32: &str,
+    peer_u64_tmp: &str,
+) {
+    body.push(format!("cvt.u64.u32 {peer_u64_tmp}, {local_bar_u32};"));
+    body.push(format!(
+        "mapa.shared::cluster.u64 {peer_u64_tmp}, {peer_u64_tmp}, {peer_rank_u32};"
+    ));
+    body.push(format!(
+        "mbarrier.arrive.relaxed.cluster.shared::cluster.b64 _, [{peer_u64_tmp}];"
+    ));
+}
+
 /// Emits a parity spin-wait loop on a CTA-local mbarrier (`shared::cta`) with `cta` or `cluster`
 /// acquire semantics.
 pub fn emit_mbar_try_wait_spin(

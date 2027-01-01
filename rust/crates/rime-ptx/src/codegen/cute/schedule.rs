@@ -50,6 +50,7 @@ use super::copy::{
 };
 use super::sync::{
     emit_bar_sync, emit_cluster_barrier, emit_cluster_peer_mbar_arrive,
+    emit_cluster_peer_mbar_arrive_reg, emit_cluster_peer_mbar_arrive_reg_relaxed,
     emit_cluster_peer_mbar_arrive_relaxed, emit_fence_mbarrier_init_cluster, emit_mbar_arrive,
     emit_mbar_init, emit_mbar_try_wait_spin, emit_proxy_fence, emit_tmem_dealloc,
     emit_tmem_sync_barrier, emit_warp_sync,
@@ -3887,6 +3888,7 @@ pub fn lower_tiled_schedule(
         tracked: Option<usize>,
         scope: Scope,
         mcast_empty_issuer: Option<u32>,
+        peer_sliced_mcast: bool,
         is_tma_ring: bool,
         loop_depth: usize,
     }
@@ -3932,7 +3934,15 @@ pub fn lower_tiled_schedule(
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
         emit_mbar_arrive(body, "%r_bar", p.scope, None, None)
             .map_err(ScheduleLowerError::UnsupportedFeature)?;
-        if let Some(issuer) = p.mcast_empty_issuer {
+        if p.peer_sliced_mcast {
+            body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+            body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
+            if p.is_tma_ring {
+                emit_cluster_peer_mbar_arrive_reg_relaxed(body, "%r_bar", "%r_tmp", "%rd_tmp");
+            } else {
+                emit_cluster_peer_mbar_arrive_reg(body, "%r_bar", "%r_tmp", "%rd_tmp");
+            }
+        } else if let Some(issuer) = p.mcast_empty_issuer {
             body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
             body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
             body.push(format!("@%p_tma bra {skip_lbl};"));
@@ -4213,7 +4223,9 @@ pub fn lower_tiled_schedule(
                 let base_off = barrier_offsets[barrier];
                 let slots = barrier_slots.get(barrier).copied().unwrap_or(1);
                 let mcast_ring = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
-                    tma_plan.ring_multicast_issuer(rid).map(|iss| (iss, is_full))
+                    tma_plan
+                        .ring_multicast_issuer(rid)
+                        .map(|iss| (iss, is_full, tma_plan.peer_sliced_mcast_rings.contains(&rid)))
                 });
                 for s in 0..slots {
                     if let Some(&pidx) = barrier_parity_reg.get(&(*barrier, s)) {
@@ -4240,17 +4252,25 @@ pub fn lower_tiled_schedule(
                 } else {
                     bar_spec.expected_arrivals
                 };
-                if let Some((issuer, false)) = mcast_ring {
+                if let Some((issuer, false, peer_sliced)) = mcast_ring {
                     let leader_cnt = base_arr.checked_mul(cluster_ctas).ok_or_else(|| {
                         ScheduleLowerError::UnsupportedFeature("multicast empty_barrier arrival count overflow".into())
                     })?;
-                    body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
-                    body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
-                    for s in 0..slots {
-                        let off = base_off + s * 8;
-                        body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
-                        emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), Some("%p_tma"));
-                        emit_mbar_init(&mut body, "%r_bar", &base_arr.to_string(), Some("!%p_tma"));
+                    if peer_sliced {
+                        for s in 0..slots {
+                            let off = base_off + s * 8;
+                            body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
+                            emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), None);
+                        }
+                    } else {
+                        body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+                        body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
+                        for s in 0..slots {
+                            let off = base_off + s * 8;
+                            body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
+                            emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), Some("%p_tma"));
+                            emit_mbar_init(&mut body, "%r_bar", &base_arr.to_string(), Some("!%p_tma"));
+                        }
                     }
                 } else if is_paired_a_mcast_empty {
                     let peer_cnt = base_arr.saturating_mul(2);
@@ -4312,9 +4332,21 @@ pub fn lower_tiled_schedule(
                 let mcast_empty_issuer = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
                     (!is_full).then(|| tma_plan.ring_multicast_issuer(rid)).flatten()
                 });
+                let is_peer_sliced_mcast_empty = tma_ring::ring_for_barrier(schedule, *barrier)
+                    .is_some_and(|(rid, _, is_full)| !is_full && tma_plan.peer_sliced_mcast_rings.contains(&rid));
                 let paired_a_mcast_empty_mask = tma_ring::ring_for_barrier(schedule, *barrier)
-                    .filter(|&(rid, _, is_full)| !is_full && tma_plan.paired_a_mcast_rings.contains(&rid))
-                    .map(|_| 0x000fu16);
+                    .filter(|&(rid, _, is_full)| {
+                        !is_full
+                            && (tma_plan.paired_a_mcast_rings.contains(&rid)
+                                || tma_plan.peer_sliced_mcast_rings.contains(&rid))
+                    })
+                    .map(|(rid, _, _)| {
+                        if tma_plan.paired_a_mcast_rings.contains(&rid) {
+                            0x000fu16
+                        } else {
+                            0x0003u16
+                        }
+                    });
                 if let Some(&TileOpAttachment::TcgenCommit { cta_group: cg_override, multicast_mask }) =
                     prog.op_attachments.get(&op_idx)
                 {
@@ -4470,7 +4502,15 @@ pub fn lower_tiled_schedule(
                 emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
                 emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
                     .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                if let Some(issuer) = mcast_empty_issuer {
+                if is_peer_sliced_mcast_empty {
+                    body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+                    body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
+                    if is_hopper_2wg_empty {
+                        emit_cluster_peer_mbar_arrive_reg_relaxed(&mut body, "%r_bar", "%r_tmp", "%rd_tmp");
+                    } else {
+                        emit_cluster_peer_mbar_arrive_reg(&mut body, "%r_bar", "%r_tmp", "%rd_tmp");
+                    }
+                } else if let Some(issuer) = mcast_empty_issuer {
                     body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
                     body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
                     body.push(format!("@%p_tma bra {skip};"));
@@ -4930,6 +4970,11 @@ pub fn lower_tiled_schedule(
                                 "Reg -> GMEM TmaTransfer missing SMEM staging allocation".into(),
                             )
                         })?;
+                        if role_ctx.span.threads == 256 && schedule.roles.len() >= 12 {
+                            return Err(ScheduleLowerError::UnsupportedFeature(
+                                "256t per-WG Reg -> GMEM TMA store requires named barriers 13..14 free".into(),
+                            ));
+                        }
                         let tma_reg = format!("%rd_buf{param_reg_idx}");
                         emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                         tma_ring::emit_wgmma_reg_tma_store(
@@ -6143,6 +6188,7 @@ pub fn lower_tiled_schedule(
                                     tracked: tracked_ring_idx.get(&rid).copied(),
                                     scope: escp,
                                     mcast_empty_issuer: tma_plan.ring_multicast_issuer(rid),
+                                    peer_sliced_mcast: tma_plan.peer_sliced_mcast_rings.contains(&rid),
                                     is_tma_ring: tma_ring::ring_is_tma(&tma_plan, rid),
                                     loop_depth: active_loops.len(),
                                 });
@@ -15200,7 +15246,7 @@ mod tests {
                 TmaSwizzle::B128,
             );
             let tma_hc = ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d { buf: 2, rows: 512, cols: 128, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                Box::new(ParamVal::Tma2d { buf: 2, rows: 512, cols: 128, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
                 TmaSwizzle::B128,
             );
             let hrun = crate::codegen::machine::launch::try_run_ptx_stmts(
@@ -15221,6 +15267,82 @@ mod tests {
                     let idx = (r * 128 + c) * 2;
                     let got_bits = u16::from_le_bytes([hrun.buffers[2][idx], hrun.buffers[2][idx + 1]]);
                     assert_eq!(got_bits, want_bits, "Hopper 2-WG coop mismatch at ({r},{c})");
+                }
+            }
+            // Also verify `PeerSliceMcast::SplitOuterRows` on BOTH `b_kn=true` odd-atom `N=192`
+            // (`box_rows=32` along K) and `b_kn=false` K-major `B[128, 128]` (`box_rows=64` along N).
+            for (tag, n_dim, b_kn, b_rows, b_cols, b_box_r) in [
+                ("e2e_hopper_coop_256x192_kn", 192u64, true, 128u32, 192u32, 32u32),
+                ("e2e_hopper_coop_256x128_nk", 128u64, false, 128u32, 128u32, 64u32),
+            ] {
+                let prog = build_tiled_hopper_coop_gemm_program(HopperCoopGemmConfig {
+                    name: tag.into(),
+                    m: 256,
+                    n: n_dim,
+                    k: 128,
+                    tile_n: n_dim as u32,
+                    tile_k: 64,
+                    stages: 3,
+                    cluster_x: 2,
+                    use_tma_store: true,
+                    dtype: ScalarDType::Bf16,
+                    out_dtype: ScalarDType::Bf16,
+                    b_kn,
+                    grid_remap: GridRemap::Identity,
+                    persistent_workers: None,
+                })
+                .expect("build Hopper coop SplitOuterRows");
+                let low = NvidiaPtxLowerer
+                    .lower_tiled(&prog, &TargetSm::Sm90a)
+                    .expect("lower Hopper coop SplitOuterRows");
+                let aud = audit_protocol(
+                    &low.kernel,
+                    &low.abi,
+                    NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(),
+                    0,
+                )
+                .expect("audit Hopper coop SplitOuterRows");
+                assert!(aud.defects.is_empty(), "{tag} defects: {:?}", aud.defects);
+                let a_buf: Vec<f32> = (0..256 * 128).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+                let b_buf: Vec<f32> = (0..(b_rows as usize) * (b_cols as usize))
+                    .map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25)
+                    .collect();
+                let tma_a = ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d { buf: 0, rows: 256, cols: 128, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                    TmaSwizzle::B128,
+                );
+                let tma_b = ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d { buf: 1, rows: b_rows, cols: b_cols, box_rows: b_box_r, box_cols: 64, elem_bytes: 2 }),
+                    TmaSwizzle::B128,
+                );
+                let tma_c = ParamVal::Swizzled(
+                    Box::new(ParamVal::Tma2d { buf: 2, rows: 256, cols: n_dim as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                    TmaSwizzle::B128,
+                );
+                let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    low.kernel.body.stmts().unwrap(),
+                    Some("smem_sched"),
+                    prog.schedule.grid,
+                    prog.schedule.cluster,
+                    384,
+                    low.smem_bytes,
+                    &[("tma_arg_0", tma_a), ("tma_arg_1", tma_b), ("tma_ret_0", tma_c)],
+                    vec![bf16_bytes(&a_buf), bf16_bytes(&b_buf), vec![0u8; 256 * (n_dim as usize) * 2]],
+                )
+                .expect("run Hopper coop SplitOuterRows");
+                let n_u = n_dim as usize;
+                for r in [0usize, 63, 64, 127, 128, 191, 192, 255] {
+                    for c in [0usize, 31, 63, 64, 127, n_u - 1] {
+                        let dot: f32 = if b_kn {
+                            (0..128).map(|kk| a_buf[r * 128 + kk] * b_buf[kk * n_u + c]).sum()
+                        } else {
+                            (0..128).map(|kk| a_buf[r * 128 + kk] * b_buf[c * 128 + kk]).sum()
+                        };
+                        let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
+                        let idx = (r * n_u + c) * 2;
+                        let got_bits = u16::from_le_bytes([run.buffers[2][idx], run.buffers[2][idx + 1]]);
+                        assert_eq!(got_bits, want_bits, "{tag} mismatch at ({r},{c})");
+                    }
                 }
             }
         }
