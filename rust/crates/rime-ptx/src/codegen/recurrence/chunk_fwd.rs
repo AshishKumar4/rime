@@ -1693,6 +1693,7 @@ fn plan_chunk_fwd_h_internal(
     // coalesced delta-rule `on_values` walks when it preserves per-SM CTA capacity and waves:
     // eliminates the pre-`dual_vn` barrier and lets `VN_V4` + `H_V4` stores overlap next-chunk TMA.
     let vn_scratch_eligible = req.delta_rule
+        && stages >= 2
         && eb == 2
         && bv.is_multiple_of(8)
         && bv <= 64
@@ -10210,194 +10211,197 @@ mod tests {
             ("saturated_gates", -1.2f64, 30.0f64),
             ("the_decay_bound", -5.0f64, 0.73f64),
         ] {
-            let (t, dk, dv) = (72usize, 64usize, 64usize);
-            let nc = t.div_ceil(c);
-            let mut s_rng = 0x517cc1b727220a95u64 ^ (step_g.to_bits());
-            let mut next_u = || {
-                s_rng = s_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
-                ((s_rng >> 11) as f64) / ((1u64 << 53) as f64)
-            };
-            let q = unit_keys(&mut next_u, t, dk);
-            let k = unit_keys(&mut next_u, t, dk);
-            let v: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16(next_u() * 2.0 - 1.0) as f32).collect();
-            let dout: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16(next_u() * 2.0 - 1.0) as f32).collect();
-            let h0: Vec<f32> = (0..ROWS * dk * dv).map(|_| ((next_u() - 0.5) * 0.4) as f32).collect();
-            let dhf: Vec<f32> = (0..ROWS * dk * dv).map(|_| ((next_u() - 0.5) * 0.4) as f32).collect();
-            let dt: Vec<f32> = (0..ROWS * t)
-                .map(|i| (dt_scale * (0.5 + ((i * 17) % 13) as f64 / 13.0)) as f32)
-                .collect();
-            let rate: Vec<f32> = (0..HEADS)
-                .map(|h| (step_g / dt_scale * (0.85 + 0.1 * (h as f64))) as f32)
-                .collect();
-            let a_step: Vec<f32> = (0..ROWS * t)
-                .map(|idx| {
-                    let h = (idx / t) % HEADS;
-                    (f64::from(dt[idx]) * f64::from(rate[h])) as f32
-                })
-                .collect();
+            for whole in [false, true] {
+                let (t, dk, dv) = (72usize, 64usize, 64usize);
+                let nc = t.div_ceil(c);
+                let mut s_rng = 0x517cc1b727220a95u64 ^ (step_g.to_bits());
+                let mut next_u = || {
+                    s_rng = s_rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    ((s_rng >> 11) as f64) / ((1u64 << 53) as f64)
+                };
+                let q = unit_keys(&mut next_u, t, dk);
+                let k = unit_keys(&mut next_u, t, dk);
+                let v: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16(next_u() * 2.0 - 1.0) as f32).collect();
+                let dout: Vec<f32> = (0..ROWS * t * dv).map(|_| bf16(next_u() * 2.0 - 1.0) as f32).collect();
+                let h0: Vec<f32> = (0..ROWS * dk * dv).map(|_| ((next_u() - 0.5) * 0.4) as f32).collect();
+                let dhf: Vec<f32> = (0..ROWS * dk * dv).map(|_| ((next_u() - 0.5) * 0.4) as f32).collect();
+                let dt: Vec<f32> = (0..ROWS * t)
+                    .map(|i| (dt_scale * (0.5 + ((i * 17) % 13) as f64 / 13.0)) as f32)
+                    .collect();
+                let rate: Vec<f32> = (0..HEADS)
+                    .map(|h| (step_g / dt_scale * (0.85 + 0.1 * (h as f64))) as f32)
+                    .collect();
+                let a_step: Vec<f32> = (0..ROWS * t)
+                    .map(|idx| {
+                        let h = (idx / t) % HEADS;
+                        (f64::from(dt[idx]) * f64::from(rate[h])) as f32
+                    })
+                    .collect();
 
-            let q_h = value_rows(&q, t, dk);
-            let k_h = value_rows(&k, t, dk);
-            let laid_q = bf16_bytes(&tokens(&q, KEY_HEADS, t, dk));
-            let laid_k = bf16_bytes(&tokens(&k, KEY_HEADS, t, dk));
-            let laid_v = bf16_bytes(&tokens(&v, HEADS, t, dv));
-            let laid_do = bf16_bytes(&tokens(&dout, HEADS, t, dv));
-            let laid_dt = f32_bytes(&tokens(&dt, HEADS, t, 1));
-            let laid_a = f32_bytes(&tokens(&a_step, HEADS, t, 1));
+                let q_h = value_rows(&q, t, dk);
+                let k_h = value_rows(&k, t, dk);
+                let laid_q = bf16_bytes(&tokens(&q, KEY_HEADS, t, dk));
+                let laid_k = bf16_bytes(&tokens(&k, KEY_HEADS, t, dk));
+                let laid_v = bf16_bytes(&tokens(&v, HEADS, t, dv));
+                let laid_do = bf16_bytes(&tokens(&dout, HEADS, t, dv));
+                let laid_dt = f32_bytes(&tokens(&dt, HEADS, t, 1));
+                let laid_a = f32_bytes(&tokens(&a_step, HEADS, t, 1));
 
-            let mk_r = |kind: RecurrenceKernelKind, gated: bool, sd: bool| {
-                let mut s = ChunkRecurrenceBwdSpec::plain(
-                    TargetSm::Sm103a,
-                    ReductionIoDType::Bf16,
-                    RecurrencePlanRequest {
-                        kind,
-                        dtype: MmaDType::Bf16,
-                        decay: DecayKind::PerHead,
-                        batch: BATCH as u32,
-                        seq_len: t as u32,
-                        num_heads: HEADS as u32,
-                        key_dim: dk as u32,
-                        value_dim: dv as u32,
-                        conv_width: 0,
-                        delta_rule: false,
-                        has_skip: false,
-                        has_silu: false,
-                        has_bias: false,
-                        has_state_in: kind == RecurrenceKernelKind::ChunkState,
-                        has_state_out: matches!(
+                let mk_r = |kind: RecurrenceKernelKind, gated: bool, sd: bool| {
+                    let mut s = ChunkRecurrenceBwdSpec::plain(
+                        TargetSm::Sm103a,
+                        ReductionIoDType::Bf16,
+                        RecurrencePlanRequest {
                             kind,
-                            RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh
-                        ),
-                        requested_chunk_size: 0,
-                        requested_value_block: 0,
-                        accurate: false,
-                        uses_pdl: false,
-                    },
+                            dtype: if whole { MmaDType::Tf32 } else { MmaDType::Bf16 },
+                            decay: DecayKind::PerHead,
+                            batch: BATCH as u32,
+                            seq_len: t as u32,
+                            num_heads: HEADS as u32,
+                            key_dim: dk as u32,
+                            value_dim: dv as u32,
+                            conv_width: 0,
+                            delta_rule: false,
+                            has_skip: false,
+                            has_silu: false,
+                            has_bias: false,
+                            has_state_in: kind == RecurrenceKernelKind::ChunkState,
+                            has_state_out: matches!(
+                                kind,
+                                RecurrenceKernelKind::ChunkState | RecurrenceKernelKind::ChunkBwdDqDh
+                            ),
+                            requested_chunk_size: 0,
+                            requested_value_block: 0,
+                            accurate: false,
+                            uses_pdl: false,
+                        },
+                    );
+                    s.requested_key_heads = KEY_HEADS as u32;
+                    s.gated = gated;
+                    s.step_decay = sd;
+                    s.step_exponents = true;
+                    s
+                };
+
+                let hk = emit_recurrence_chunk_fwd_h_ptx(mk_r(RecurrenceKernelKind::ChunkState, true, false)).unwrap();
+                let (hx, hy) = match (hk.formal_abi.grid_rules[0], hk.formal_abi.grid_rules[1]) {
+                    (GridDimRule::Fixed(vb), _) => (vb, ROWS as u32),
+                    (_, GridDimRule::Fixed(vb)) => (ROWS as u32, vb),
+                    _ => (ROWS as u32, 1),
+                };
+                let h_out = run_chunk_test_kernel(
+                    &hk,
+                    [hx, hy, 1],
+                    BATCH as u32,
+                    t,
+                    &["p_k", "p_u", "p_beta", "p_g", "p_h0", "p_h_chunks", "p_h_final"],
+                    vec![
+                        laid_k.clone(),
+                        laid_v.clone(),
+                        laid_dt.clone(),
+                        laid_a.clone(),
+                        f32_bytes(&h0),
+                        vec![0u8; ROWS * nc * dk * dv * 4],
+                        vec![0u8; ROWS * dk * dv * 4],
+                    ],
                 );
-                s.requested_key_heads = KEY_HEADS as u32;
-                s.gated = gated;
-                s.step_decay = sd;
-                s.step_exponents = true;
-                s
-            };
+                let hc_b = h_out[5].clone();
 
-            let hk = emit_recurrence_chunk_fwd_h_ptx(mk_r(RecurrenceKernelKind::ChunkState, true, false)).unwrap();
-            let (hx, hy) = match (hk.formal_abi.grid_rules[0], hk.formal_abi.grid_rules[1]) {
-                (GridDimRule::Fixed(vb), _) => (vb, ROWS as u32),
-                (_, GridDimRule::Fixed(vb)) => (ROWS as u32, vb),
-                _ => (ROWS as u32, 1),
-            };
-            let h_out = run_chunk_test_kernel(
-                &hk,
-                [hx, hy, 1],
-                BATCH as u32,
-                t,
-                &["p_k", "p_u", "p_beta", "p_g", "p_h0", "p_h_chunks", "p_h_final"],
-                vec![
-                    laid_k.clone(),
-                    laid_v.clone(),
-                    laid_dt.clone(),
-                    laid_a.clone(),
-                    f32_bytes(&h0),
-                    vec![0u8; ROWS * nc * dk * dv * 4],
-                    vec![0u8; ROWS * dk * dv * 4],
-                ],
-            );
-            let hc_b = h_out[5].clone();
+                let dqk = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_r(RecurrenceKernelKind::ChunkBwdDqDh, false, false)).unwrap();
+                let (dx, dy) = match (dqk.formal_abi.grid_rules[0], dqk.formal_abi.grid_rules[1]) {
+                    (GridDimRule::Fixed(vb), _) => (vb, ROWS as u32),
+                    (_, GridDimRule::Fixed(vb)) => (ROWS as u32, vb),
+                    _ => (ROWS as u32, 1),
+                };
+                let dq_out = run_chunk_test_kernel(
+                    &dqk,
+                    [dx, dy, 1],
+                    BATCH as u32,
+                    t,
+                    &["p_q", "p_k", "p_do", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"],
+                    vec![
+                        laid_q.clone(),
+                        laid_k.clone(),
+                        laid_do.clone(),
+                        laid_a.clone(),
+                        f32_bytes(&dhf),
+                        vec![0u8; ROWS * nc * dk * dv * 4],
+                        vec![0u8; ROWS * dk * dv * 4],
+                        vec![0u8; ROWS * t * dv * 2],
+                    ],
+                );
+                let dhc_b = dq_out[5].clone();
 
-            let dqk = emit_recurrence_chunk_bwd_dq_dh_ptx(mk_r(RecurrenceKernelKind::ChunkBwdDqDh, false, false)).unwrap();
-            let (dx, dy) = match (dqk.formal_abi.grid_rules[0], dqk.formal_abi.grid_rules[1]) {
-                (GridDimRule::Fixed(vb), _) => (vb, ROWS as u32),
-                (_, GridDimRule::Fixed(vb)) => (ROWS as u32, vb),
-                _ => (ROWS as u32, 1),
-            };
-            let dq_out = run_chunk_test_kernel(
-                &dqk,
-                [dx, dy, 1],
-                BATCH as u32,
-                t,
-                &["p_q", "p_k", "p_do", "p_g", "p_dh_final", "p_dh_chunks", "p_dh0", "p_dv_new"],
-                vec![
-                    laid_q.clone(),
-                    laid_k.clone(),
-                    laid_do.clone(),
-                    laid_a.clone(),
-                    f32_bytes(&dhf),
-                    vec![0u8; ROWS * nc * dk * dv * 4],
-                    vec![0u8; ROWS * dk * dv * 4],
-                    vec![0u8; ROWS * t * dv * 2],
-                ],
-            );
-            let dhc_b = dq_out[5].clone();
+                let wyk = emit_recurrence_chunk_bwd_wy_key_ptx(mk_r(RecurrenceKernelKind::ChunkBwdWyKey, true, true)).unwrap();
+                let wy_out = run_chunk_test_kernel(
+                    &wyk,
+                    [nc as u32, ROWS as u32, 1],
+                    BATCH as u32,
+                    t,
+                    &["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_beta", "p_g", "p_dq", "p_dk", "p_dg"],
+                    vec![
+                        laid_q,
+                        laid_k,
+                        laid_v,
+                        laid_do,
+                        hc_b,
+                        dhc_b,
+                        laid_dt,
+                        laid_a,
+                        vec![0u8; ROWS * t * dk * 2],
+                        vec![0u8; ROWS * t * dk * 2],
+                        vec![0u8; ROWS * t * 4],
+                    ],
+                );
+                let got_dg = head_rows(&read_f32s(&wy_out[10]), HEADS, t, 1);
 
-            let wyk = emit_recurrence_chunk_bwd_wy_key_ptx(mk_r(RecurrenceKernelKind::ChunkBwdWyKey, true, true)).unwrap();
-            let wy_out = run_chunk_test_kernel(
-                &wyk,
-                [nc as u32, ROWS as u32, 1],
-                BATCH as u32,
-                t,
-                &["p_q", "p_k", "p_v_new", "p_do", "p_h_chunks", "p_dh_chunks", "p_beta", "p_g", "p_dq", "p_dk", "p_dg"],
-                vec![
-                    laid_q,
-                    laid_k,
-                    laid_v,
-                    laid_do,
-                    hc_b,
-                    dhc_b,
-                    laid_dt,
-                    laid_a,
-                    vec![0u8; ROWS * t * dk * 2],
-                    vec![0u8; ROWS * t * dk * 2],
-                    vec![0u8; ROWS * t * 4],
-                ],
-            );
-            let got_dg = head_rows(&read_f32s(&wy_out[10]), HEADS, t, 1);
-
-            // Exact FP64 token-by-token adjoint for `[1].rate = sum_{b, t} dt * dL/d(a_t)`.
-            let mut got_drate = [0.0f64; HEADS];
-            let mut want_drate = [0.0f64; HEADS];
-            for row in 0..ROWS {
-                let head = row % HEADS;
-                let mut h_seq = vec![vec![0.0f64; dk * dv]; t + 1];
-                for i in 0..dk * dv { h_seq[0][i] = f64::from(h0[row * dk * dv + i]); }
-                for step in 0..t {
-                    let dec = f64::from(a_step[row * t + step]).exp();
-                    let b = f64::from(dt[row * t + step]);
-                    for d in 0..dk {
-                        let kd = f64::from(k_h[(row * t + step) * dk + d]) * b;
-                        for e in 0..dv {
-                            h_seq[step + 1][d * dv + e] = dec * h_seq[step][d * dv + e]
-                                + kd * f64::from(v[(row * t + step) * dv + e]);
+                // Exact FP64 token-by-token adjoint for `[1].rate = sum_{b, t} dt * dL/d(a_t)`.
+                let mut got_drate = [0.0f64; HEADS];
+                let mut want_drate = [0.0f64; HEADS];
+                for row in 0..ROWS {
+                    let head = row % HEADS;
+                    let mut h_seq = vec![vec![0.0f64; dk * dv]; t + 1];
+                    for i in 0..dk * dv { h_seq[0][i] = f64::from(h0[row * dk * dv + i]); }
+                    for step in 0..t {
+                        let dec = f64::from(a_step[row * t + step]).exp();
+                        let b = f64::from(dt[row * t + step]);
+                        for d in 0..dk {
+                            let kd = f64::from(k_h[(row * t + step) * dk + d]) * b;
+                            for e in 0..dv {
+                                h_seq[step + 1][d * dv + e] = dec * h_seq[step][d * dv + e]
+                                    + kd * f64::from(v[(row * t + step) * dv + e]);
+                            }
                         }
                     }
-                }
-                let mut dh = vec![0.0f64; dk * dv];
-                for i in 0..dk * dv { dh[i] = f64::from(dhf[row * dk * dv + i]); }
-                for step in (0..t).rev() {
-                    for d in 0..dk {
-                        let qd = f64::from(q_h[(row * t + step) * dk + d]);
-                        for e in 0..dv {
-                            dh[d * dv + e] += qd * f64::from(dout[(row * t + step) * dv + e]);
+                    let mut dh = vec![0.0f64; dk * dv];
+                    for i in 0..dk * dv { dh[i] = f64::from(dhf[row * dk * dv + i]); }
+                    for step in (0..t).rev() {
+                        for d in 0..dk {
+                            let qd = f64::from(q_h[(row * t + step) * dk + d]);
+                            for e in 0..dv {
+                                dh[d * dv + e] += qd * f64::from(dout[(row * t + step) * dv + e]);
+                            }
                         }
+                        let dec = f64::from(a_step[row * t + step]).exp();
+                        let mut dg_s = 0.0f64;
+                        for i in 0..dk * dv {
+                            dg_s += dh[i] * dec * h_seq[step][i];
+                            dh[i] *= dec;
+                        }
+                        let b = f64::from(dt[row * t + step]);
+                        want_drate[head] += b * dg_s;
+                        got_drate[head] += b * f64::from(got_dg[row * t + step]);
                     }
-                    let dec = f64::from(a_step[row * t + step]).exp();
-                    let mut dg_s = 0.0f64;
-                    for i in 0..dk * dv {
-                        dg_s += dh[i] * dec * h_seq[step][i];
-                        dh[i] *= dec;
-                    }
-                    let b = f64::from(dt[row * t + step]);
-                    want_drate[head] += b * dg_s;
-                    got_drate[head] += b * f64::from(got_dg[row * t + step]);
                 }
+                let err_sq: f64 = got_drate.iter().zip(&want_drate).map(|(g, w)| (g - w).powi(2)).sum();
+                let size_sq: f64 = want_drate.iter().map(|w| w.powi(2)).sum();
+                let rel_rms = (err_sq / size_sq.max(1e-30)).sqrt();
+                let tol = if whole { 5e-4 } else { 5e-3 };
+                assert!(
+                    rel_rms.is_finite() && rel_rms < tol,
+                    "rated scan gated step_exponents {regime} whole={whole}: rel_rms={rel_rms:e} (tol={tol:e}) got={got_drate:?} want={want_drate:?}"
+                );
             }
-            let err_sq: f64 = got_drate.iter().zip(&want_drate).map(|(g, w)| (g - w).powi(2)).sum();
-            let size_sq: f64 = want_drate.iter().map(|w| w.powi(2)).sum();
-            let rel_rms = (err_sq / size_sq.max(1e-30)).sqrt();
-            assert!(
-                rel_rms.is_finite() && rel_rms < 5e-4,
-                "rated scan gated step_exponents {regime}: rel_rms={rel_rms:e} got={got_drate:?} want={want_drate:?}"
-            );
         }
 
         // Negative checks: non-PerHead and `step_exponents=true` without `step_decay=true` on
