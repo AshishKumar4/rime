@@ -284,7 +284,7 @@ fn b300_waterfall_tsim_probe() {
         residual: ResidualMode::None,
         gate_form: GateForm::None,
         gate_activation: GateActivation::Silu,
-        epilogue: RowNormEpilogue::None,
+        epilogue: RowNormEpilogue::Plain,
         has_weight: true,
         has_bias: false,
         weight_offset: false,
