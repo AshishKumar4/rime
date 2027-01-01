@@ -1406,7 +1406,7 @@ theorem readLeNat_congr {m1 m2 : GlobalMem} : ∀ (k addr : Nat),
   | 0, _, _ => rfl
   | k + 1, addr, h => by
     have h0 : m1 addr = m2 addr := by simpa using h 0 (by omega)
-    have hrest := readLeNat_congr k (addr + 1) fun i hi => by
+    have hrest := readLeNat_congr (m1 := m1) (m2 := m2) k (addr + 1) fun i hi => by
       have hi' := h (i + 1) (by omega)
       rwa [show addr + (i + 1) = addr + 1 + i by omega] at hi'
     simp only [readLeNat, h0, hrest]
@@ -1454,16 +1454,16 @@ theorem execDynWhile_eq (limitAddr earlyAddr : Nat) (body : List AtomicOp)
     · by_cases hi : i < readU32 m limitAddr
       · have hc : i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0 := And.intro hi hz
         have hle' : readU32 (execGraph body m) limitAddr ≤ i + 1 + fuel := by omega
-        rw [if_pos hc, ih (i + 1) (execGraph body m) hle', hL, hE, if_pos hz, if_pos hz]
+        rw [ite_eq_left hc, ih (i + 1) (execGraph body m) hle', hL, hE, ite_eq_left hz, ite_eq_left hz]
         have hstep : readU32 m limitAddr - i = (readU32 m limitAddr - (i + 1)) + 1 := by omega
         rw [hstep]
         rfl
       · have hc : ¬ (i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0) := fun h => hi h.1
         have h0 : readU32 m limitAddr - i = 0 := by omega
-        rw [if_neg hc, if_pos hz, h0]
+        rw [ite_eq_right hc, ite_eq_left hz, h0]
         rfl
     · have hc : ¬ (i < readU32 m limitAddr ∧ readU32 m earlyAddr = 0) := fun h => hz h.2
-      rw [if_neg hc, if_neg hz]
+      rw [ite_eq_right hc, ite_eq_right hz]
 
 /-- **Shape-Polymorphic `DynamicWorkHeader` In-Place Replay Soundness**: one compiled monolithic
 graph whose dynamic loop reads its trip count and early exit from the header the host patched before
