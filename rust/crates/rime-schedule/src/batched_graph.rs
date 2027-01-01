@@ -1362,7 +1362,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
         } else if cfg.base2 {
             // Caller passed already-cumulative base-2 `g_cum_b2`, where forward uses `2^(g_cum_b2)`:
             // `d(2^u)/du = ln(2) * 2^u`, so scale `dL/d(g_cum_nat)` by `LN_2` once.
-            let axis = usize::from(per_col);
+            let axis = u32::from(per_col);
             push_reduce(
                 &mut ops, &mut atts, dgt, dgo, axis,
                 ReduceKind::ChunkDecay {
