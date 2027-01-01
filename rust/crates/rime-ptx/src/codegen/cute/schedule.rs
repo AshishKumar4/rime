@@ -1921,6 +1921,30 @@ struct DeferredArrivalBar {
     slot: u32,
     dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
     scope: Scope,
+    cluster_ctas: u32,
+}
+
+/// Emits a CTA-local arrival on `%r_bar` (`shared::cta` 32-bit address), remapping through
+/// `mapa.shared::cluster.u64` to the owning CTA rank when `scope == Scope::Cluster && cluster_ctas > 1`
+/// so `mbarrier.arrive.release.cluster.shared::cluster.b64` always receives a legal `mapa` address.
+fn emit_local_mbar_arrive(
+    body: &mut Vec<String>,
+    scope: Scope,
+    cluster_ctas: u32,
+) -> Result<(), ScheduleLowerError> {
+    if scope == Scope::Cluster {
+        if cluster_ctas > 1 {
+            body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
+            emit_cluster_peer_mbar_arrive_reg(body, "%r_bar", "%r_tmp", "%rd_tmp");
+            Ok(())
+        } else {
+            emit_mbar_arrive(body, "%r_bar", Scope::Cta, None, None)
+                .map_err(ScheduleLowerError::UnsupportedFeature)
+        }
+    } else {
+        emit_mbar_arrive(body, "%r_bar", scope, None, None)
+            .map_err(ScheduleLowerError::UnsupportedFeature)
+    }
 }
 
 fn flush_deferred_ring_arrivals(
@@ -1932,7 +1956,7 @@ fn flush_deferred_ring_arrivals(
     target: DeferredArrivalBar,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
-    let DeferredArrivalBar { base_off: bar_base_off, slot: fslot, dyn_cycle, scope } = target;
+    let DeferredArrivalBar { base_off: bar_base_off, slot: fslot, dyn_cycle, scope, cluster_ctas } = target;
     if count == 0 {
         return Ok(());
     }
@@ -1943,8 +1967,7 @@ fn flush_deferred_ring_arrivals(
     body.push(format!("@!%p_r0 bra {skip_label};"));
     emit_mbar_slot_addr(body, bar_base_off, fslot, dyn_cycle);
     for _ in 0..count {
-        emit_mbar_arrive(body, "%r_bar", scope, None, None)
-            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        emit_local_mbar_arrive(body, scope, cluster_ctas)?;
     }
     body.push(format!("{skip_label}:"));
     Ok(())
@@ -2438,6 +2461,11 @@ fn lower_tiled_schedule_impl(
             .sum::<u64>();
         smem_est += u64::from(tma_plan.tmem_tma_stage_bytes) * 2
             + u64::from(products.rbs_smem_stage_bytes.values().copied().max().unwrap_or(0))
+            + products
+                .atom32b_shadow_mats
+                .keys()
+                .map(|vid| view_by_id[vid].bytes().next_multiple_of(128))
+                .sum::<u64>()
             + (schedule.barriers.len() as u64) * 64
             + 1024;
 
@@ -3417,6 +3445,21 @@ fn lower_tiled_schedule_impl(
         None
     };
 
+    // Allocate 128B-aligned second SMEM layouts (`B128_ATOM32B`) for views used in both standard
+    // swizzle (K-major / non-TF32) and MN-major TF32 `tcgen05` roles (e.g. row-major `X @ X`).
+    let mut atom32b_shadow_off: BTreeMap<BufferId, u32> = BTreeMap::new();
+    for &vid in products.atom32b_shadow_mats.keys() {
+        let bytes = u32::try_from(view_by_id[&vid].bytes()).map_err(|_| ScheduleLowerError::SmemOverflow {
+            needed: view_by_id[&vid].bytes(),
+            limit: caps.max_smem_bytes,
+        })?;
+        let off = smem.tile(1, bytes.max(1), 1).map_err(|_| ScheduleLowerError::SmemOverflow {
+            needed: u64::from(smem.bytes()).saturating_add(u64::from(bytes)),
+            limit: caps.max_smem_bytes,
+        })?;
+        atom32b_shadow_off.insert(vid, off);
+    }
+
     let smem_bytes = smem.bytes();
     if u64::from(smem_bytes) > caps.max_smem_bytes {
         return Err(ScheduleLowerError::SmemOverflow {
@@ -3969,6 +4012,50 @@ fn lower_tiled_schedule_impl(
             }
         }
     }
+    // Centralize named hardware barrier ID allocation (`0` = CTA-wide `bar.sync 0`,
+    // `1..=schedule.roles.len()` = per-role `emit_role_sync`) so concurrent `(role, wg)` SubWg
+    // arrives, per-role 256t `Reg -> GMEM` TMA staging, and CTA-wide TMEM exit cleanup always
+    // receive strictly disjoint barrier IDs within hardware's 16-barrier space (`0..=15`).
+    let mut next_named_bar = u32::try_from(schedule.roles.len() + 1).map_err(|_| {
+        ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
+    })?;
+    let mut alloc_named_bar = |what: &str| -> Result<u32, ScheduleLowerError> {
+        if next_named_bar > 15 {
+            return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                "{what} requires a spare named barrier (<= 15; hardware provides 0..=15)"
+            )));
+        }
+        let id = next_named_bar;
+        next_named_bar += 1;
+        Ok(id)
+    };
+    let mut sub_wg_arrive_bars: BTreeMap<(u32, u8), u32> = BTreeMap::new();
+    for (oi, op) in schedule.ops.iter().enumerate() {
+        if let ScheduleOp::BarrierArrive { barrier, role, .. } = *op
+            && !deferred_tx_ring_barriers.contains(&barrier)
+            && !coalesced_tcgen_bar.contains_key(&barrier)
+            && !warp_arrive_barriers.contains_key(&barrier)
+            && !matches!(prog.op_attachment(oi), Some(TileOpAttachment::TcgenCommit { .. }))
+            && let Some(wg) = prog.op_sub_wg(oi)
+            && !sub_wg_arrive_bars.contains_key(&(role, wg))
+        {
+            let id = alloc_named_bar("SubWg BarrierArrive")?;
+            sub_wg_arrive_bars.insert((role, wg), id);
+        }
+    }
+    let mut reg_tma_wg_bars: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    for &role in reg_tma_stage.keys() {
+        if role_of(role).span.threads == 256 {
+            let b0 = alloc_named_bar("256t per-WG Reg -> GMEM TMA store")?;
+            let b1 = alloc_named_bar("256t per-WG Reg -> GMEM TMA store")?;
+            reg_tma_wg_bars.insert(role, (b0, b1));
+        }
+    }
+    let tmem_dealloc_bar: Option<u32> = if emits_setmaxnreg && tmem.columns != 0 && !has_in_role_tmem_dealloc {
+        Some(alloc_named_bar("TMEM exit cleanup")?)
+    } else {
+        None
+    };
     // Identify `Scope::Cluster` warp-arrived barriers eligible for PTX 8.6+ directional restricted
     // release + `.relaxed.cluster` arrival (zero `MEMBAR.ALL.GPU`), excluding barriers preceded
     // by an explicit `ProxyFence { scope: Scope::Cluster }` in the same role.
@@ -4064,7 +4151,20 @@ fn lower_tiled_schedule_impl(
     }
     // Persistent wave-overlap (`cp.async.bulk.wait_group.read N-1` without in-loop `wait_group 0`)
     // is only sound when a TMA drain op is the sole user of its staging buffer in that top-level
-    // `depth == 0` loop and no other op in that loop consumes its GMEM destination.
+    // `depth == 0` loop, no other op in that loop consumes its GMEM destination, and (for CTA-shared
+    // `tmem_tma_stage`) no other disjoint `setmaxnreg` segment concurrently uses `tmem_tma_stage`.
+    let mut tmem_tma_segments: BTreeSet<usize> = BTreeSet::new();
+    for (s_idx, (_, seg_ops)) in emit_segments.iter().enumerate() {
+        for &oi in seg_ops {
+            if let ScheduleOp::AsyncCopy { src, dst, .. } = schedule.ops[oi]
+                && matches!(prog.op_attachment(oi), Some(TileOpAttachment::TmaTransfer { .. }))
+                && matches!(view_storage.get(&src), Some(ViewStorage::Tmem))
+                && matches!(view_storage.get(&dst), Some(ViewStorage::Tma { .. }))
+            {
+                tmem_tma_segments.insert(s_idx);
+            }
+        }
+    }
     let mut allow_tmem_tma_overlap: BTreeSet<(usize, usize)> = BTreeSet::new();
     let mut allow_reg_tma_overlap: BTreeSet<(usize, usize)> = BTreeSet::new();
     for (s_idx, (s_role, seg_ops)) in emit_segments.iter().enumerate() {
@@ -4103,7 +4203,7 @@ fn lower_tiled_schedule_impl(
                                             .is_some_and(|a| product::attachment_touches(a, dst) != (false, false)))
                             })
                         };
-                        if tmem_tma_ops.len() == 1 {
+                        if tmem_tma_ops.len() == 1 && tmem_tma_segments.len() == 1 {
                             let (cand, dst) = tmem_tma_ops[0];
                             if dst_is_untouched(cand, dst) {
                                 allow_tmem_tma_overlap.insert((s_idx, cand));
@@ -4557,8 +4657,7 @@ fn lower_tiled_schedule_impl(
         }
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", p.bar_base_off));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
-        emit_mbar_arrive(body, "%r_bar", p.scope, None, None)
-            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+        emit_local_mbar_arrive(body, p.scope, cluster_ctas)?;
         if p.peer_sliced_mcast {
             body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
             body.push("xor.b32 %r_tmp, %r_tmp, 1;".into());
@@ -4792,6 +4891,8 @@ fn lower_tiled_schedule_impl(
                             && products.by_op.get(&op_idx).is_some_and(|np| {
                                 np.defer_wait
                                     && np.cta_group == p.cta_group
+                                    && !np.a_atom32b_shadow
+                                    && !np.b_atom32b_shadow
                                     && matches!(np.atom.kind, rime_cute::MmaAtomKind::Tcgen05 { .. })
                             }) =>
                     {
@@ -5030,6 +5131,7 @@ fn lower_tiled_schedule_impl(
                     && mcast_ring.is_none()
                     && !is_paired_a_mcast_empty
                     && !is_paired_tmem_empty
+                    && !deferred_tx_ring_barriers.contains(barrier)
                     && !tma_ring::ring_for_barrier(schedule, *barrier)
                         .is_some_and(|(rid, _, _)| tma_ring::ring_is_tma(&tma_plan, rid))
                     && !tmem_rings.values().any(|tr| tr.full_barrier == *barrier || tr.empty_barrier == *barrier)
@@ -5356,12 +5458,7 @@ fn lower_tiled_schedule_impl(
                     body.push("and.b32 %r_tmp, %r_tid, 31;".into());
                     body.push("setp.eq.u32 %p_r0, %r_tmp, 0;".into());
                 } else if let Some(wg) = op_sub_wg {
-                    let wg_bar = schedule.roles.len() + 1 + usize::from(wg);
-                    if wg_bar >= 15 {
-                        return Err(ScheduleLowerError::UnsupportedFeature(
-                            "SubWg BarrierArrive requires a spare named barrier (< 15)".into(),
-                        ));
-                    }
+                    let wg_bar = sub_wg_arrive_bars[&(role, wg)];
                     body.push(format!("barrier.sync {wg_bar}, 128;"));
                     body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start + u32::from(wg) * 128));
                 } else {
@@ -5384,8 +5481,7 @@ fn lower_tiled_schedule_impl(
                         ]);
                     }
                 } else {
-                    emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
-                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                    emit_local_mbar_arrive(&mut body, *scope, cluster_ctas)?;
                 }
                 if is_peer_sliced_mcast_empty {
                     body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
@@ -5456,6 +5552,7 @@ fn lower_tiled_schedule_impl(
                             slot: fslot,
                             dyn_cycle: flush_dyn,
                             scope: bar_spec.scope,
+                            cluster_ctas,
                         },
                         &mut hazards,
                     )?;
@@ -5854,6 +5951,7 @@ fn lower_tiled_schedule_impl(
                                 slot: fslot,
                                 dyn_cycle: rel_dyn,
                                 scope: bar_spec.scope,
+                                cluster_ctas,
                             },
                             &mut hazards,
                         )?;
@@ -5922,20 +6020,7 @@ fn lower_tiled_schedule_impl(
                                 "Reg -> GMEM TmaTransfer missing SMEM staging allocation".into(),
                             )
                         })?;
-                        // Allocate two WG-private named barrier IDs strictly outside the role
-                        // barrier range `1..=schedule.roles.len()` (and below CTA barrier 15) so
-                        // 128-thread WG syncs never collide with 256-thread role syncs at LoopEnd.
-                        let wg_bar0 = u32::try_from(schedule.roles.len() + 1).map_err(|_| {
-                            ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
-                        })?;
-                        let wg_bar1 = u32::try_from(schedule.roles.len() + 2).map_err(|_| {
-                            ScheduleLowerError::UnsupportedFeature("role barrier id overflow".into())
-                        })?;
-                        if role_ctx.span.threads == 256 && wg_bar1 >= 15 {
-                            return Err(ScheduleLowerError::UnsupportedFeature(
-                                "256t per-WG Reg -> GMEM TMA store requires two spare named barriers (< 15)".into(),
-                            ));
-                        }
+                        let (wg_bar0, wg_bar1) = reg_tma_wg_bars.get(&role).copied().unwrap_or((0, 0));
                         if op_sub_wg.is_some() {
                             return Err(ScheduleLowerError::UnsupportedFeature(
                                 "SubWg is not supported on Reg -> GMEM TmaTransfer".into(),
@@ -6709,65 +6794,25 @@ fn lower_tiled_schedule_impl(
                         let store_oct_closure = |b: &mut Vec<String>, regs: [&str; 8], _: u32| {
                             emit_store_vec_f32(b, quad_dst, &tiled_ctx, &regs)
                         };
-                        let (drain_n, layout_b_delta, layout_f) =
-                            product::paired_tmem_drain_geometry(tmem.group, src_v.shape[0] as u32, n_cols);
-                        let mut drain_wait: Option<usize> = None;
-                        if tmem.group == 2 && layout_b_delta.is_none() && n_cols > 256 && slice.gaps.is_empty() {
-                            let split_segs = product::tcgen_split_b_drain_segments(n_cols);
-                            if is_rbs {
-                                drain_wait = product::emit_tmem_drain_vec(
-                                    &mut body,
-                                    &format!("CP_{op_idx}"),
-                                    tmem.group,
-                                    role_ctx,
-                                    0,
-                                    n_cols,
-                                    0,
-                                    active_tmem_turn_reg,
-                                    None,
-                                    false,
-                                    Some(slice),
-                                    true,
-                                    rbs_shared_stage_off,
-                                    Some(&split_segs),
-                                    store_scalar,
-                                    v4_ok.then_some(&store_quad_closure as product::StoreQuadFn<'_>),
-                                    oct_ok.then_some(&store_oct_closure as product::StoreOctFn<'_>),
-                                )?;
-                            } else {
-                                for (si, (tmem_off, out_col, seg_w)) in split_segs.into_iter().enumerate() {
-                                    drain_wait = product::emit_tmem_drain_vec(
-                                        &mut body,
-                                        &format!("CP_{op_idx}_S{si}"),
-                                        tmem.group,
-                                        role_ctx,
-                                        out_col,
-                                        seg_w,
-                                        tmem_off,
-                                        active_tmem_turn_reg,
-                                        None,
-                                        false,
-                                        Some(slice),
-                                        false,
-                                        None,
-                                        None,
-                                        store_scalar,
-                                        v4_ok.then_some(&store_quad_closure as product::StoreQuadFn<'_>),
-                                        oct_ok.then_some(&store_oct_closure as product::StoreOctFn<'_>),
-                                    )?;
-                                }
-                            }
-                        } else {
-                            drain_wait = product::emit_tmem_drain_vec(
-                                &mut body,
-                                &format!("CP_{op_idx}"), tmem.group, role_ctx, 0, drain_n, 0,
-                                active_tmem_turn_reg, layout_b_delta, layout_f, Some(slice),
-                                is_rbs, is_rbs.then_some(rbs_shared_stage_off).flatten(), None,
-                                store_scalar,
-                                v4_ok.then_some(&store_quad_closure as product::StoreQuadFn<'_>),
-                                oct_ok.then_some(&store_oct_closure as product::StoreOctFn<'_>),
-                            )?;
-                        }
+                        let (layout_b_delta, layout_f, segments) = product::tmem_drain_layout_segments(
+                            tmem.group,
+                            src_v.shape[0] as u32,
+                            n_cols,
+                            !slice.gaps.is_empty(),
+                        );
+                        let drain_tag = format!("CP_{op_idx}");
+                        let drain_spec = product::TmemDrainSegmentsSpec::new(
+                            &drain_tag, (tmem.group, n_cols), role_ctx, active_tmem_turn_reg,
+                            (layout_b_delta, layout_f), slice, &segments,
+                        )
+                        .with_rbs(is_rbs, rbs_shared_stage_off);
+                        let drain_wait = product::emit_tmem_drain_segments(
+                            &mut body,
+                            drain_spec,
+                            store_scalar,
+                            v4_ok.then_some(&store_quad_closure as product::StoreQuadFn<'_>),
+                            oct_ok.then_some(&store_oct_closure as product::StoreOctFn<'_>),
+                        )?;
                         emit_tmem_drain_completion(
                             &mut body,
                             &td_env,
@@ -7173,10 +7218,58 @@ fn lower_tiled_schedule_impl(
                     product_exec_kinds.insert(op_idx, ProductExecKind::Tcgen05OrWgmma);
                     let in_fused_loop = fused_by_product.contains_key(&op_idx);
                     consumer_ring_view_off.remove(acc);
-                    let a_base = if matches!(lhs_st, ViewStorage::Smem { .. }) {
+                    let emit_shadow_repack = |body: &mut Vec<String>,
+                                              tag: &str,
+                                              src_v: &TensorView,
+                                              src_st: ViewStorage,
+                                              src_ring: Option<tma_ring::RingBinding>,
+                                              vid: BufferId|
+                     -> Result<(), ScheduleLowerError> {
+                        let shadow_off = atom32b_shadow_off[&vid];
+                        let shadow_mat = products.atom32b_shadow_mats[&vid];
+                        let elems = u32::try_from(src_v.elements()).map_err(|_| {
+                            ScheduleLowerError::UnsupportedFeature(
+                                "atom32b shadow view exceeds u32 elements".into(),
+                            )
+                        })?;
+                        let l_loop = format!("L_A32S_{op_idx}_{tag}");
+                        let l_end = format!("L_A32SE_{op_idx}_{tag}");
+                        emit_role_local_tid(body, span, "%r_i");
+                        body.push(format!("{l_loop}:"));
+                        body.push(format!("setp.ge.u32 %p_done, %r_i, {elems};"));
+                        body.push(format!("@%p_done bra {l_end};"));
+                        let _ = emit_phys_elem_addr(
+                            body, src_v, src_st, src_ring, "%r_i", "%rd_a", "%r_saddr",
+                        )?;
+                        body.push("ld.shared.b32 %r_tmp, [%r_saddr];".into());
+                        body.push("mul.lo.u32 %r_saddr, %r_i, 4;".into());
+                        shadow_mat.pack_addr_with_reg(body, "%r_saddr", shadow_off, None);
+                        body.push("st.shared.b32 [%r_saddr], %r_tmp;".into());
+                        body.push(format!("add.u32 %r_i, %r_i, {};", span.threads));
+                        body.push(format!("bra {l_loop};"));
+                        body.push(format!("{l_end}:"));
+                        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                            .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                        emit_role_sync(body, role_ctx)?;
+                        Ok(())
+                    };
+                    if product.a_atom32b_shadow {
+                        emit_shadow_repack(&mut body, "A", lhs_v, lhs_st, lhs_ring, *lhs)?;
+                    }
+                    if product.b_atom32b_shadow {
+                        emit_shadow_repack(&mut body, "B", rhs_v, rhs_st, rhs_ring, *rhs)?;
+                    }
+                    let a_base = if product.a_atom32b_shadow {
+                        atom32b_shadow_off[lhs]
+                    } else if matches!(lhs_st, ViewStorage::Smem { .. }) {
                         lhs_st.smem_base(lhs_ring.map(|b| b.static_off))
                     } else {
                         0
+                    };
+                    let b_base = if product.b_atom32b_shadow {
+                        atom32b_shadow_off[rhs]
+                    } else {
+                        rhs_st.smem_base(rhs_ring.map(|b| b.static_off))
                     };
                     let v4_ok = !in_fused_loop
                         && product.tmem_dst.is_none()
@@ -7215,8 +7308,12 @@ fn lower_tiled_schedule_impl(
                         )
                     };
                     // Resolve dynamic rolling ring stage base registers for `A` and `B` (if cycled).
-                    let lhs_dyn = lhs_ring.filter(|b| b.dyn_cycle.is_some());
-                    let rhs_dyn = rhs_ring.filter(|b| b.dyn_cycle.is_some());
+                    let lhs_dyn = (!product.a_atom32b_shadow)
+                        .then(|| lhs_ring.filter(|b| b.dyn_cycle.is_some()))
+                        .flatten();
+                    let rhs_dyn = (!product.b_atom32b_shadow)
+                        .then(|| rhs_ring.filter(|b| b.dyn_cycle.is_some()))
+                        .flatten();
                     let (smem_base_reg, a_extra_reg): (&str, Option<&str>) = match (lhs_dyn, rhs_dyn) {
                         (None, None) => ("%r_smem", None),
                         (Some(la), Some(rb)) if la.ring == rb.ring && la.slot == rb.slot && la.dyn_cycle == rb.dyn_cycle => {
@@ -7262,7 +7359,7 @@ fn lower_tiled_schedule_impl(
                         &mut body,
                         op_idx,
                         role_ctx,
-                        (a_base, rhs_st.smem_base(rhs_ring.map(|b| b.static_off))),
+                        (a_base, b_base),
                         (smem_base_reg, a_extra_reg),
                         (lhs_col ^ transpose_lhs, !(rhs_col ^ transpose_rhs)),
                         in_fused_loop,
@@ -8907,16 +9004,27 @@ fn lower_tiled_schedule_impl(
                             }
                             Ok(())
                         };
+                        let (layout_b_delta, layout_f, segments) = product::tmem_drain_layout_segments(
+                            tmem.group,
+                            pv.shape[0] as u32,
+                            n_cols,
+                            !slice.gaps.is_empty(),
+                        );
                         let vec_len: Option<u32> = if matches!(out_st, ViewStorage::Gmem { .. })
                             && drain_mode == DrainMode::Store
                             && out_v.major_to_minor.iter().copied().eq(0..rank as u32)
                             && tile_map_by_id.contains_key(output)
                         {
-                            match out_v.dtype {
+                            let cand = match out_v.dtype {
                                 ScalarDType::F32 if n_cols.is_multiple_of(4) && global_cols.is_multiple_of(4) => Some(4),
                                 ScalarDType::Bf16 | ScalarDType::F16 if n_cols.is_multiple_of(8) && global_cols.is_multiple_of(8) => Some(8),
                                 _ => None,
-                            }
+                            };
+                            cand.filter(|&vl| {
+                                segments
+                                    .iter()
+                                    .all(|&(_, out_col, seg_w)| out_col.is_multiple_of(vl) && seg_w.is_multiple_of(vl))
+                            })
                         } else {
                             None
                         };
@@ -9046,14 +9154,14 @@ fn lower_tiled_schedule_impl(
                         let store_quad_hook = |b: &mut Vec<String>, regs: [&str; 4], _: u32| emit_tmem_hook_vec(b, &regs);
                         let store_oct_hook = |b: &mut Vec<String>, regs: [&str; 8], _: u32| emit_tmem_hook_vec(b, &regs);
                         consumer_ring_view_off.remove(output);
-                        let (drain_n, layout_b_delta, layout_f) =
-                            product::paired_tmem_drain_geometry(tmem.group, pv.shape[0] as u32, n_cols);
-                        let wait_pos = product::emit_tmem_drain_vec(
+                        let hook_tag = format!("TMHK_{op_idx}");
+                        let hook_spec = product::TmemDrainSegmentsSpec::new(
+                            &hook_tag, (tmem.group, n_cols), role_ctx, active_tmem_turn_reg,
+                            (layout_b_delta, layout_f), slice, &segments,
+                        );
+                        let wait_pos = product::emit_tmem_drain_segments(
                             &mut body,
-                            &format!("TMHK_{op_idx}"),
-                            tmem.group,
-                            role_ctx, 0, drain_n, 0, active_tmem_turn_reg,
-                            layout_b_delta, layout_f, Some(slice), false, None, None,
+                            hook_spec,
                             store_tmem_hook,
                             (vec_len == Some(4)).then_some(&store_quad_hook as product::StoreQuadFn<'_>),
                             (vec_len == Some(8)).then_some(&store_oct_hook as product::StoreOctFn<'_>),
@@ -9629,8 +9737,7 @@ fn lower_tiled_schedule_impl(
                             body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
                             body.push(format!("@!%p_r0 bra {ord_skip};"));
                             emit_mbar_slot_addr(&mut body, barrier_offsets[&obar], oslot, None);
-                            emit_mbar_arrive(&mut body, "%r_bar", oscp, None, None)
-                                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                            emit_local_mbar_arrive(&mut body, oscp, cluster_ctas)?;
                             body.push(format!("{ord_skip}:"));
                             spliced_tmem_empty_arrives.insert(next_idx);
                         }
@@ -9758,8 +9865,9 @@ fn lower_tiled_schedule_impl(
             // immediately after the final `tcgen05.wait::ld` and before the final global stores
             // (`OverlapRule::ReleaseBeforeStore`).
             if tmem.columns != 0 && !has_in_role_tmem_dealloc {
-                let dealloc_bar =
-                    (schedule.roles.len() + if reg_tma_stage.is_empty() { 1 } else { 3 }).min(15);
+                let dealloc_bar = tmem_dealloc_bar.ok_or_else(|| {
+                    ScheduleLowerError::UnsupportedFeature("missing TMEM exit cleanup barrier id".into())
+                })?;
                 let mut rel = Vec::new();
                 rel.push("tcgen05.fence::before_thread_sync;".into());
                 rel.push(format!("barrier.sync {dealloc_bar}, {total_threads};"));
@@ -17338,10 +17446,52 @@ mod tests {
                     assert!((got[r * 384 + c] - want).abs() < 1e-3, "paired wide RBS N=384 ({r},{c})");
                 }
             }
+
+            // 5d. Same paired 2-CTA wide N=384 TMEM accumulator drained through `with_output_hook`
+            //     adding a column bias side input `bias[col]` (`Store` + Hook): verifies both
+            //     split-B physical-to-logical column remapping (TMEM col 128 -> logical col 192)
+            //     and side-input column indexing across all 4 segments.
+            {
+                use crate::codegen::hooks::{Binary, Builder, Dtype, Index};
+                let mut hook = Builder::new(1);
+                let x = hook.lane(0).unwrap();
+                let bias_val = hook.side(Dtype::F32, Index::COL).unwrap();
+                let y = hook.binary(Binary::Add, x, bias_val).unwrap();
+                hook.output(y, Dtype::F32).unwrap();
+                let formula = hook.finish().unwrap().canonical();
+
+                let mut hprog = prog.clone();
+                hprog.op_attachments.insert(4, TileOpAttachment::Drain(DrainMode::Store));
+                let bias_vid = hprog.schedule.views.len() as BufferId;
+                hprog.schedule.views.push(TensorView::row_major(
+                    bias_vid, ScalarDType::F32, vec![384], &["n"], MemorySpace::Gmem, false,
+                ));
+                let hprog = hprog.with_output_hook(2, &[bias_vid], formula).expect("attach N=384 col-bias hook");
+                let hlow = lower_tiled_schedule(&hprog, TargetSm::Sm103a).expect("lower paired wide N=384 Hook");
+                let bias: Vec<f32> = (0..384).map(|c| (c as f32 + 1.0) * 0.125).collect();
+                let hrun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                    hlow.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 128,
+                    hlow.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0"]),
+                    vec![bf16_bytes(&a), bf16_bytes(&b), to_f32_bytes(&bias), vec![0u8; 256 * 384 * 4]],
+                ).expect("execute paired wide N=384 Hook across CTA 0 and CTA 1");
+                let hgot = read_f32s(&hrun.buffers[3]);
+                for r in [0usize, 127, 128, 255] {
+                    for c in [0usize, 63, 128, 191, 192, 319, 320, 383] {
+                        let dot: f32 = (0..32).map(|k| a[r * 32 + k] * b[k * 384 + c]).sum();
+                        let want = dot + bias[c];
+                        assert!(
+                            (hgot[r * 384 + c] - want).abs() < 1e-3,
+                            "paired wide Hook N=384 ({r},{c}): got {} want {want}",
+                            hgot[r * 384 + c]
+                        );
+                    }
+                }
+            }
         }
 
         // 6. Sm103a TF32 X @ X where X is ONE single row-major 128x128 SMEM view (K-major LHS +
-        //    MN-major RHS): must NOT corrupt LHS with conflicting B128_ATOM32B swizzle.
+        //    MN-major RHS): must materialize a second B128_ATOM32B SMEM layout and execute on
+        //    Blackwell `tcgen05.mma` (NOT silent fallback to ScalarFma) within 232,448 B SMEM.
         {
             let views = vec![
                 TensorView::row_major(0, ScalarDType::F32, vec![128, 128], &["m", "k"], MemorySpace::Gmem, false),
@@ -17365,6 +17515,21 @@ mod tests {
                 physical_layout: None,
             };
             let low = lower_tiled_schedule(&prog, TargetSm::Sm103a).expect("lower TF32 X @ X");
+            assert!(
+                low.kernel.body.stmts().unwrap().iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::Tcgen05Mma { .. },
+                        ..
+                    }
+                )),
+                "TF32 X @ X must stay on Blackwell tcgen05.mma via second B128_ATOM32B SMEM layout"
+            );
+            assert!(
+                low.smem_bytes <= 232_448,
+                "TF32 X @ X two-layout SMEM ({} B) must fit Blackwell SMEM",
+                low.smem_bytes
+            );
             let x: Vec<f32> = (0..128 * 128).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 low.kernel.body.stmts().unwrap(), Some("smem_sched"), [1, 1, 1], [1, 1, 1], 128,
@@ -17540,6 +17705,240 @@ mod tests {
                 .expect("3 consecutive TcgenCommit barriers must coalesce cleanly without panic");
             let aud = audit_protocol(&low.kernel, &low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
             assert!(aud.defects.is_empty(), "3-chain TcgenCommit defects: {:?}", aud.defects);
+        }
+
+        // 9. Disjoint named barrier IDs: two concurrent 256t roles using `SubWg(0)` `BarrierArrive`
+        //    alongside CTA-wide TMEM exit cleanup in a `setmaxnreg` kernel must assign 3 distinct
+        //    named barrier IDs (never colliding on `roles.len()+1`) and execute cleanly.
+        {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![64], &["i"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![64], &["i"], MemorySpace::Smem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![64], &["i"], MemorySpace::Gmem, true),
+                TensorView::row_major(3, ScalarDType::F32, vec![64], &["i"], MemorySpace::Gmem, true),
+            ];
+            let ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 2, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 3, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: None, slot: 0, bytes: 256, role: 0, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierArrive { barrier: 3, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: None, slot: 0, bytes: 256, role: 1, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 3, ring: None, slot: 0, bytes: 256, role: 2, multicast_mask: 0 },
+                ScheduleOp::BarrierArrive { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::BarrierWait { barrier: 2, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 0 },
+            ];
+            let mut sched = KernelSchedule::uniform_single_role(
+                "sm103_disjoint_subwg_and_tmem_dealloc_bars",
+                KernelFamily::Gemm,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                640,
+                views,
+                ops,
+            );
+            sched.roles = vec![
+                RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
+                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 256, reg_target: Some(104) },
+                RoleSpec { id: 2, kind: RoleKind::Consumer, threads: 256, reg_target: Some(104) },
+            ];
+            sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            let prog = TiledProgram {
+                schedule: sched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: Vec::new(),
+                op_attachments: BTreeMap::from([
+                    (10, TileOpAttachment::SubWg { wg: 0, inner: None }),
+                    (13, TileOpAttachment::SubWg { wg: 0, inner: None }),
+                ]),
+                physical_layout: None,
+            };
+            let low = lower_tiled_schedule(&prog, TargetSm::Sm103a)
+                .expect("concurrent 256t SubWg arrives + TMEM exit cleanup must allocate disjoint barriers");
+            let x: Vec<f32> = (0..64).map(|i| (i as f32) * 1.5 - 10.0).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                low.kernel.body.stmts().unwrap(), Some("smem_sched"), [1, 1, 1], [1, 1, 1], 640,
+                low.smem_bytes, &buffer_params(["p_arg_0", "p_ret_0", "p_ret_1"]),
+                vec![to_f32_bytes(&x), vec![0u8; 256], vec![0u8; 256]],
+            ).expect("execute concurrent SubWg + TMEM dealloc without barrier collision deadlock");
+            assert_eq!(read_f32s(&run.buffers[1]), x);
+            assert_eq!(read_f32s(&run.buffers[2]), x);
+        }
+
+        // 10. Non-TMA `Scope::Cluster` ring (`deferred_tx_ring_barriers`) on `cluster_ctas == 2`:
+        //     `BarrierInit` must NOT scale expected arrivals by `cluster_ctas` since
+        //     `flush_deferred_ring_arrivals` emits a single CTA-local arrival.
+        {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::F32, vec![64], &["i"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::F32, vec![64], &["i"], MemorySpace::Smem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![64], &["i"], MemorySpace::Gmem, true),
+            ];
+            let ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, for_producer: true, phase: 0, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, tx_bytes: 256, masked_drain: false },
+                ScheduleOp::AsyncCopy { src: 0, dst: 1, ring: Some(0), slot: 0, bytes: 256, role: 0, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cluster, slot: 0, phase: 0 },
+                ScheduleOp::RingAcquire { ring: 0, slot: 0, for_producer: false, phase: 0, role: 1 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 2, ring: None, slot: 0, bytes: 256, role: 1, multicast_mask: 0 },
+                ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
+            ];
+            let mut sched = KernelSchedule::uniform_single_role(
+                "sm103_non_tma_cluster_ring_deferred_tx",
+                KernelFamily::Gemm,
+                LaunchVariant::Main,
+                [2, 1, 1],
+                256,
+                views,
+                ops,
+            );
+            sched.cluster = [2, 1, 1];
+            sched.roles = vec![
+                RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: None },
+                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: None },
+            ];
+            sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cluster, expected_arrivals: 1, track_tx_bytes: true },
+                BarrierSpec { id: 1, scope: Scope::Cluster, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            sched.rings = vec![RingSpec {
+                id: 0,
+                stages: 1,
+                bytes_per_stage: 256,
+                space: MemorySpace::Smem,
+                full_barrier: 0,
+                empty_barrier: 1,
+                producer_role: 0,
+                consumer_role: 1,
+            }];
+            let prog = TiledProgram {
+                schedule: sched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap { view_id: 0, global_shape: vec![128], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 64 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![128], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 64 }] },
+                ],
+                op_attachments: BTreeMap::new(),
+                physical_layout: None,
+            };
+            let low = lower_tiled_schedule(&prog, TargetSm::Sm103a)
+                .expect("lower non-TMA Scope::Cluster deferred-tx ring on cluster_ctas=2");
+            let x: Vec<f32> = (0..128).map(|i| (i as f32) * 0.5 + 1.0).collect();
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                low.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 256,
+                low.smem_bytes, &buffer_params(["p_arg_0", "p_ret_0"]),
+                vec![to_f32_bytes(&x), vec![0u8; 128 * 4]],
+            ).expect("execute non-TMA cluster deferred-tx ring without deadlock on CTA 0/1");
+            assert_eq!(read_f32s(&run.buffers[1]), x);
+        }
+
+        // 11. CTA-global `allow_tmem_tma_overlap`: when two disjoint `setmaxnreg` roles each emit
+        //     a multi-atom (`N=128` BF16 -> `buf_cnt >= 2`) `Tmem -> Gmem` TMA drain inside a
+        //     `depth == 0` loop sharing `tmem_tma_stage`, neither segment may enable wave overlap
+        //     (each segment must emit in-loop `BulkWait { pending: 0, read: true }` before its
+        //     loop backedge, never deferring `wait_group.read 0` to `LoopEnd`).
+        {
+            let views = vec![
+                TensorView::row_major(0, ScalarDType::Bf16, vec![128, 16], &["m", "k"], MemorySpace::Gmem, false),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![16, 128], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::Bf16, vec![128, 16], &["m", "k"], MemorySpace::Smem, false),
+                TensorView::row_major(3, ScalarDType::Bf16, vec![16, 128], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Tmem, false),
+                TensorView::row_major(5, ScalarDType::Bf16, vec![128, 128], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(6, ScalarDType::Bf16, vec![128, 128], &["m", "n"], MemorySpace::Gmem, true),
+            ];
+            let ops = vec![
+                ScheduleOp::BarrierInit { barrier: 0, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 1, role: 0 },
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: 128, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 0, dst: 2, ring: None, slot: 0, bytes: 128 * 16 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 3, ring: None, slot: 0, bytes: 16 * 128 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 2, rhs: 3, acc: 4, m: 128, n: 128, k: 16, cta_group: 1, role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
+                ScheduleOp::AsyncCopy { src: 4, dst: 5, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 4, dst: 6, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 1, multicast_mask: 0 },
+                ScheduleOp::LoopEnd { role: 0 },
+                ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: 128, cta_group: 1, role: 0 },
+            ];
+            let mut sched = KernelSchedule::uniform_single_role(
+                "sm103_dual_role_tmem_tma_no_overlap",
+                KernelFamily::Gemm,
+                LaunchVariant::Main,
+                [1, 1, 1],
+                256,
+                views,
+                ops,
+            );
+            sched.roles = vec![
+                RoleSpec { id: 0, kind: RoleKind::Consumer, threads: 128, reg_target: Some(128) },
+                RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(128) },
+            ];
+            sched.barriers = vec![
+                BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+                BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
+            ];
+            let prog = TiledProgram {
+                schedule: sched,
+                grid_remap: GridRemap::Identity,
+                tile_maps: vec![
+                    ViewTileMap { view_id: 5, global_shape: vec![256, 128], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 128 }] },
+                    ViewTileMap { view_id: 6, global_shape: vec![256, 128], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: 128 }] },
+                ],
+                op_attachments: BTreeMap::from([
+                    (9, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false }),
+                    (10, TileOpAttachment::TmaTransfer { ring_cycle_depth: None, drain: DrainMode::Store, defer_wait: false }),
+                ]),
+                physical_layout: None,
+            };
+            let low = lower_tiled_schedule(&prog, TargetSm::Sm103a)
+                .expect("lower dual-role TMEM TMA drain in depth-0 loop");
+            let stmts = low.kernel.body.stmts().unwrap();
+            // Count in-loop `BulkWait { pending: 0, read: true }` (preceding `bra L_LP*` backedges).
+            let mut in_loop = false;
+            let mut in_loop_wait0 = 0usize;
+            for s in stmts {
+                match s {
+                    crate::codegen::inst::PtxStmt::Label(l) if l.starts_with("L_LP_") && !l.contains("_E") => {
+                        in_loop = true;
+                    }
+                    crate::codegen::inst::PtxStmt::Label(l) if l.starts_with("L_LPE_") => {
+                        in_loop = false;
+                    }
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::BulkWait { pending: 0, read: true },
+                        ..
+                    } if in_loop => {
+                        in_loop_wait0 += 1;
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(
+                in_loop_wait0, 2,
+                "both disjoint roles sharing tmem_tma_stage must disable wave overlap and emit in-loop wait_group.read 0 (got {in_loop_wait0})"
+            );
         }
     }
 }

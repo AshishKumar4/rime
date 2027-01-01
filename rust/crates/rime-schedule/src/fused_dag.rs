@@ -1428,19 +1428,60 @@ fn build_row_reduce_gemm_program(
         }
         smem <= caps.max_smem_bytes
     };
-    let mut tile_candidates = Vec::with_capacity(4);
+    let mut tile_candidates: Vec<(u64, u64)> = Vec::new();
     if caps.max_tmem_columns > 0 && m >= 128 && m.is_multiple_of(128) {
         if n >= 128 && n.is_multiple_of(128) {
             tile_candidates.push((128, 128));
         }
-        tile_candidates.push((128, n.min(64)));
+        for &cn_cap in &[64u64, 32, 16, 8] {
+            let cn = n.min(cn_cap);
+            if cn > 0 && !tile_candidates.contains(&(128, cn)) {
+                tile_candidates.push((128, cn));
+            }
+        }
     }
-    tile_candidates.push((m.min(64), n.min(64)));
+    let mut m_choices: Vec<u64> = Vec::new();
+    for &cm_cap in &[64u64, 32, 16, 8, 4, 2, 1] {
+        let cm = m.min(cm_cap);
+        if cm > 0 && !m_choices.contains(&cm) {
+            m_choices.push(cm);
+        }
+    }
+    let mut n_choices: Vec<u64> = Vec::new();
+    for &cn_cap in &[64u64, 32, 16, 8, 4, 2, 1] {
+        let cn = n.min(cn_cap);
+        if cn > 0 && !n_choices.contains(&cn) {
+            n_choices.push(cn);
+        }
+    }
+    let mut smem_candidates: Vec<(u64, u64)> = Vec::with_capacity(m_choices.len() * n_choices.len());
+    for &cm in &m_choices {
+        for &cn in &n_choices {
+            smem_candidates.push((cm, cn));
+        }
+    }
+    smem_candidates.sort_by(|&(am, an), &(bm, bn)| {
+        let a_tc = am.is_multiple_of(16) && an.is_multiple_of(8);
+        let b_tc = bm.is_multiple_of(16) && bn.is_multiple_of(8);
+        b_tc.cmp(&a_tc)
+            .then_with(|| (bm * bn).cmp(&(am * an)))
+            .then_with(|| bm.cmp(&am))
+            .then_with(|| bn.cmp(&an))
+    });
+    for cand in smem_candidates {
+        if !tile_candidates.contains(&cand) {
+            tile_candidates.push(cand);
+        }
+    }
     let (tm, tn) = tile_candidates
-        .iter()
-        .copied()
+        .into_iter()
         .find(|&(cm, cn)| row_reduce_gemm_fits(cm, cn))
-        .unwrap_or((m.min(64), n.min(64)));
+        .ok_or_else(|| {
+            bad_dag(format!(
+                "RowReduce -> Gemm ({m}x{k}x{n}) exceeds SMEM budget ({} B) for all legal tiles",
+                caps.max_smem_bytes
+            ))
+        })?;
     let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, k, tn, k, n);
     if x_slot.shape != [m, k] || w_slot.dtype != norm_dt || w_slot.shape != w_gshape {
         return Err(bad_dag("RowReduce -> Gemm input shape/dtype mismatch"));
@@ -2829,13 +2870,14 @@ mod tests {
         assert_eq!(TiledFusedDag::decode(&v2_l2.encode()).unwrap(), v2_l2);
         assert_ne!(v2_nat.encode(), v2_l2.encode(), "lse_log2 must distinguish canonical RTFD v2 keys");
 
-        // BF16 M=N=128 K=304 (no gamma) RMSNorm -> GEMM must narrow N-tile to fit Blackwell SMEM
-        // (232,448 B) rather than blindly picking 128x128 (which exceeds SMEM at 233,472+ B).
-        let rms_k304_dag = TiledFusedDag {
+        // BF16 M=N=128 RMSNorm -> GEMM (no gamma) must derive fitting tiles from target SMEM:
+        // K=304 narrows to 128x64 (TMEM), K=640 narrows to 64x32 (SMEM, 212,992 B <= 232,448 B),
+        // and impossible K exceeding SMEM for all tiles returns Err instead of overflowing.
+        let mk_rms_dag = |k: u64| TiledFusedDag {
             version: TILED_FUSED_DAG_VERSION,
             inputs: vec![
-                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, 304] },
-                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![304, 128] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![128, k] },
+                FusedTensorSlot { dtype: ScalarDType::Bf16, shape: vec![k, 128] },
             ],
             outputs: vec![FusedOutputSlot {
                 source: FusedValueRef::StageOutput { stage: 1, output: 0 },
@@ -2851,12 +2893,12 @@ mod tests {
                     },
                     operands: vec![FusedValueRef::ExternalInput(0)],
                     result_dtypes: vec![ScalarDType::Bf16],
-                    result_shapes: vec![vec![128, 304]],
+                    result_shapes: vec![vec![128, k]],
                 },
                 mk_g(
                     128,
                     128,
-                    304,
+                    k,
                     vec![
                         FusedValueRef::StageOutput { stage: 0, output: 0 },
                         FusedValueRef::ExternalInput(1),
@@ -2876,12 +2918,24 @@ mod tests {
             accurate: false,
         };
         let rms_k304_prog =
-            build_tiled_fused_program("rms_gemm_bf16_k304", &rms_k304_dag, &b300)
+            build_tiled_fused_program("rms_gemm_bf16_k304", &mk_rms_dag(304), &b300)
                 .expect("BF16 M=N=128 K=304 RMS->GEMM must select a fitting tile within Blackwell SMEM");
         assert_eq!(rms_k304_prog.schedule.grid[1], 2, "must pick tn=64 (grid_y=2) when 128x128 overflows SMEM");
         assert!(
             rms_k304_prog.schedule.checked_total_smem_bytes().unwrap() <= b300.max_smem_bytes,
             "selected tile SMEM must fit target max_smem_bytes"
+        );
+        let rms_k640_prog =
+            build_tiled_fused_program("rms_gemm_bf16_k640", &mk_rms_dag(640), &b300)
+                .expect("BF16 M=N=128 K=640 RMS->GEMM must derive fitting 64x32 tile");
+        assert_eq!(rms_k640_prog.schedule.grid, [2, 4, 1], "K=640 must select 64x32 (grid [2,4,1])");
+        assert!(
+            rms_k640_prog.schedule.checked_total_smem_bytes().unwrap() <= b300.max_smem_bytes,
+            "64x32 SMEM must fit Blackwell 232,448 B ceiling"
+        );
+        assert!(
+            build_tiled_fused_program("rms_gemm_bf16_k100k", &mk_rms_dag(100_000), &b300).is_err(),
+            "impossible K exceeding SMEM for all tiles must return Err instead of an overflowing tile"
         );
     }
 }

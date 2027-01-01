@@ -350,6 +350,9 @@ pub(super) struct Products {
     /// Per-`BufferId` register-resident RS WGMMA packed `B32` operand banks (`MemorySpace::Reg` `lhs`).
     pub(super) reg_b32_banks: BTreeMap<BufferId, u32>,
     pub(super) matrix_aligns: BTreeMap<BufferId, u32>,
+    /// Second SMEM layout (`B128_ATOM32B`) materialized for views that are used as BOTH standard
+    /// swizzle (K-major / non-TF32) and MN-major TF32 `tcgen05` operands (e.g. row-major `X @ X`).
+    pub(super) atom32b_shadow_mats: BTreeMap<BufferId, Matrix>,
     pub(super) fused_loops: Vec<FusedKLoop>,
     pub(super) reg_drain_copies: BTreeMap<usize, (usize, BufferId)>,
     pub(super) elided_smem_views: BTreeSet<BufferId>,
@@ -395,6 +398,9 @@ pub(super) struct Product {
     pub(super) sub_wg: Option<u8>,
     /// True when a multi-WG role (`groups > 1`) partitions `N` across WGs (`m == 64`).
     n_split_across_groups: bool,
+    /// True when LHS/RHS reads from the per-view materialized `B128_ATOM32B` shadow SMEM buffer.
+    pub(super) a_atom32b_shadow: bool,
+    pub(super) b_atom32b_shadow: bool,
 }
 
 /// Chooses a balanced 2D `(warps_m, warps_n)` warp grid for register-tiled `ldmatrix` + `mma.sync`
@@ -528,7 +534,7 @@ pub(super) fn tcgen_n_atoms(n: u32, paired: bool) -> Option<Vec<(u32, u32)>> {
 /// multi-atom paired `cta_group::2` wide-N (`N ∈ {384, 512}`) explicit TMEM accumulators:
 /// each atom `(col_off, atom_w)` stores CTA-0 half `col_off/2..` in TMEM `col_off..col_off+atom_w/2`
 /// and CTA-1 half `n/2 + col_off/2..` in TMEM `col_off+atom_w/2..col_off+atom_w`.
-pub(super) fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
+fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
     let Some(atoms) = tcgen_n_atoms(n, true) else {
         return vec![(0, 0, n)];
     };
@@ -539,6 +545,24 @@ pub(super) fn tcgen_split_b_drain_segments(n: u32) -> Vec<(u32, u32, u32)> {
         segs.push((col_off + half_w, n / 2 + col_off / 2, half_w));
     }
     segs
+}
+
+/// Shared TMEM drain geometry and contiguous `(tmem_col_offset, out_col_base, seg_width)` segment
+/// mapping used across Copy, TMA, and Hook TMEM drains (including Layout B, Layout F, and paired
+/// 2-CTA wide-N `N ∈ {384, 512}` split-B column permutation).
+pub(super) fn tmem_drain_layout_segments(
+    cta_group: u8,
+    rows: u32,
+    n_cols: u32,
+    has_gaps: bool,
+) -> (Option<u32>, bool, Vec<(u32, u32, u32)>) {
+    let (drain_n, layout_b_delta, layout_f) = paired_tmem_drain_geometry(cta_group, rows, n_cols);
+    let segments = if cta_group == 2 && layout_b_delta.is_none() && n_cols > 256 && !has_gaps {
+        tcgen_split_b_drain_segments(n_cols)
+    } else {
+        vec![(0, 0, drain_n)]
+    };
+    (layout_b_delta, layout_f, segments)
 }
 
 /// Greedy power-of-two decomposition of `n_cols` into `tcgen05.ld.x{64,32,16,8,4,2,1}` chunks
@@ -815,17 +839,15 @@ impl Products {
                     continue;
                 }
                 // PTX ISA §9.7.18.10.1 requires `B128_ATOM32B` (32-elem / 128B atoms) for MN-major TF32,
-                // which is illegal for K-major operands: reject single-view self-products with conflicting
-                // orientations (e.g. row-major TF32 `X @ X` where LHS is K-major and RHS is MN-major).
+                // which is illegal for K-major operands. Views used in both orientations (including
+                // self-products like row-major TF32 `X @ X`) materialize a second `B128_ATOM32B` SMEM
+                // layout below so they stay on `tcgen05` without corrupting standard-swizzle uses.
                 if matches!(dtype, MmaDType::Tf32) {
                     if a_mn && (a_is_tmem || tma_ring_views.contains(&lhs) || !m.is_multiple_of(32)) {
                         continue;
                     }
                     let bn_local = if paired { n / 2 } else { n };
                     if b_mn && (tma_ring_views.contains(&rhs) || !bn_local.is_multiple_of(32)) {
-                        continue;
-                    }
-                    if !a_is_tmem && lhs == rhs && a_mn != b_mn {
                         continue;
                     }
                     a_needs_atom32b = a_mn;
@@ -957,9 +979,9 @@ impl Products {
             });
         }
 
-        // Resolve cross-product `B128_ATOM32B` layout conflicts: if a single SMEM view is required
-        // as `B128_ATOM32B` by one product and as standard swizzle (K-major / non-TF32) by another,
-        // drop the conflicting `atom32b` product(s) so the view keeps one consistent layout.
+        // Resolve `B128_ATOM32B` vs standard-swizzle layout conflicts (including single-view TF32
+        // self-products `X @ X` and cross-product reuse): keep the primary view in standard swizzle
+        // and materialize a second `B128_ATOM32B` shadow SMEM layout for conflicting MN-major uses.
         let mut req_atom32b: BTreeSet<BufferId> = BTreeSet::new();
         let mut req_std_swiz: BTreeSet<BufferId> = BTreeSet::new();
         for c in &cands {
@@ -978,55 +1000,20 @@ impl Products {
         }
         let conflicted_atom32b: BTreeSet<BufferId> =
             req_atom32b.intersection(&req_std_swiz).copied().collect();
-        if !conflicted_atom32b.is_empty() {
-            cands.retain(|c| {
-                !(c.a_needs_atom32b && conflicted_atom32b.contains(&c.lhs))
-                    && !(c.b_needs_atom32b && conflicted_atom32b.contains(&c.rhs))
-            });
-        }
-        // Recompute tcgen flags and SMEM view layouts strictly from surviving candidates.
         let mut view_align_cap: BTreeMap<BufferId, u32> = BTreeMap::new();
         let mut view_atom32b: BTreeSet<BufferId> = BTreeSet::new();
-        result.uses_tcgen = false;
-        result.tcgen_issuer_tid = 0;
-        result.uses_cta_group_2 = false;
-        result.uses_partial_pair_sync = false;
-        result.uses_ts_tmem = false;
-        result.scratch_columns = 0;
         for c in &cands {
             if c.a_tmem_cols.is_none() && !c.a_is_reg {
                 let cap = view_align_cap.entry(c.lhs).or_insert(128);
                 *cap = gcd_u32(*cap, c.a_align_cap);
-                if c.a_needs_atom32b {
+                if c.a_needs_atom32b && !conflicted_atom32b.contains(&c.lhs) {
                     view_atom32b.insert(c.lhs);
                 }
             }
             let cap = view_align_cap.entry(c.rhs).or_insert(128);
             *cap = gcd_u32(*cap, c.b_align_cap);
-            if c.b_needs_atom32b {
+            if c.b_needs_atom32b && !conflicted_atom32b.contains(&c.rhs) {
                 view_atom32b.insert(c.rhs);
-            }
-            if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) {
-                let ctx = role_of(schedule.ops[c.idx].role());
-                let paired = c.cta_group == 2;
-                let layout_b = paired && c.m == 64;
-                result.uses_tcgen = true;
-                result.tcgen_issuer_tid = ctx.span.start;
-                if paired {
-                    result.uses_cta_group_2 = true;
-                    if ctx.is_partial()
-                        && !(ctx.span.threads == 32 && c.defer_wait && c.tmem_dst.is_some())
-                    {
-                        result.uses_partial_pair_sync = true;
-                    }
-                }
-                if c.a_tmem_cols.is_some() {
-                    result.uses_ts_tmem = true;
-                }
-                if c.tmem_dst.is_none() {
-                    let scratch_w = if layout_b { c.atom.n / 2 } else { c.atom.n };
-                    result.scratch_columns = result.scratch_columns.max(scratch_w);
-                }
             }
         }
 
@@ -1035,14 +1022,30 @@ impl Products {
             let m = Matrix::of(views[&vid], cap, view_atom32b.contains(&vid));
             result.matrix_aligns.insert(vid, m.required_align());
             matrices.insert(vid, m);
+            if conflicted_atom32b.contains(&vid) {
+                result.atom32b_shadow_mats.insert(vid, Matrix::of(views[&vid], cap, true));
+            }
         }
 
         for c in cands {
             let _ = (c.a_align_cap, c.b_align_cap);
-            let a_smem = (c.a_tmem_cols.is_none() && !c.a_is_reg).then(|| matrices[&c.lhs]);
+            let a_atom32b_shadow =
+                c.a_tmem_cols.is_none() && !c.a_is_reg && c.a_needs_atom32b && conflicted_atom32b.contains(&c.lhs);
+            let b_atom32b_shadow = c.b_needs_atom32b && conflicted_atom32b.contains(&c.rhs);
+            let a_smem = (c.a_tmem_cols.is_none() && !c.a_is_reg).then(|| {
+                if a_atom32b_shadow {
+                    result.atom32b_shadow_mats[&c.lhs]
+                } else {
+                    matrices[&c.lhs]
+                }
+            });
             let a_reg_bank = c.a_is_reg.then(|| format!("%r_rv{}_", c.lhs));
             let acc_reg_bank = c.acc_reg_id.map(|id| format!("%f_rv{id}_"));
-            let b_mat = matrices[&c.rhs];
+            let b_mat = if b_atom32b_shadow {
+                result.atom32b_shadow_mats[&c.rhs]
+            } else {
+                matrices[&c.rhs]
+            };
             if matches!(c.atom.kind, MmaAtomKind::Tcgen05 { .. }) && c.tmem_dst.is_none() {
                 let drain_w = if c.cta_group == 2 && (c.m == 64 || c.atom.n < c.n) {
                     c.atom.n / 2
@@ -1167,6 +1170,8 @@ impl Products {
                     hoist_tmem_sync: false,
                     sub_wg: c.sub_wg,
                     n_split_across_groups: c.n_split_across_groups,
+                    a_atom32b_shadow,
+                    b_atom32b_shadow,
                 },
             );
         }
@@ -1280,10 +1285,11 @@ impl Products {
     ) -> Option<SwizzleMode> {
         for (&op_idx, prod) in &self.by_op {
             if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
-                if rhs == vid {
+                if rhs == vid && !prod.b_atom32b_shadow {
                     return Some(prod.b.swizzle);
                 }
                 if lhs == vid
+                    && !prod.a_atom32b_shadow
                     && let Some(am) = prod.a_smem
                 {
                     return Some(am.swizzle);
@@ -1301,12 +1307,15 @@ impl Products {
     ) {
         for (&op_idx, prod) in &self.by_op {
             if let ScheduleOp::Product { lhs, rhs, .. } = schedule.ops[op_idx] {
-                if let Some(am) = prod.a_smem
+                if !prod.a_atom32b_shadow
+                    && let Some(am) = prod.a_smem
                     && let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&lhs)
                 {
                     *matrix = Some(am);
                 }
-                if let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&rhs) {
+                if !prod.b_atom32b_shadow
+                    && let Some(ViewStorage::Smem { matrix, .. }) = storage.get_mut(&rhs)
+                {
                     *matrix = Some(prod.b);
                 }
             }
@@ -1746,7 +1755,7 @@ pub(super) type StoreOctFn<'a> =
 
 /// Single owner for paired Layout B (`cta_group == 2, rows == 64`) and Layout F
 /// (`cta_group == 1, rows == 64`) TMEM drain geometry: returns `(drain_cols, layout_b_half1_delta, layout_f)`.
-pub(super) const fn paired_tmem_drain_geometry(
+const fn paired_tmem_drain_geometry(
     cta_group: u8,
     rows: u32,
     n_cols: u32,
@@ -2176,6 +2185,113 @@ pub(super) fn emit_tmem_drain_vec(
         emit_tmem_role_sync(body, cta_group, ctx)?;
     }
     Ok(last_wait_pos)
+}
+
+pub(super) struct TmemDrainSegmentsSpec<'a> {
+    pub(super) tag: &'a str,
+    pub(super) cta_group: u8,
+    pub(super) ctx: RoleCtx,
+    pub(super) n_cols: u32,
+    pub(super) tmem_turn_reg: Option<&'a str>,
+    pub(super) layout_b_delta: Option<u32>,
+    pub(super) layout_f: bool,
+    pub(super) slice: &'a TmemSlice,
+    pub(super) segments: &'a [(u32, u32, u32)],
+    pub(super) release_before_store: bool,
+    pub(super) rbs_smem_off: Option<u32>,
+}
+
+impl<'a> TmemDrainSegmentsSpec<'a> {
+    pub(super) fn new(
+        tag: &'a str,
+        (cta_group, n_cols): (u8, u32),
+        ctx: RoleCtx,
+        tmem_turn_reg: Option<&'a str>,
+        (layout_b_delta, layout_f): (Option<u32>, bool),
+        slice: &'a TmemSlice,
+        segments: &'a [(u32, u32, u32)],
+    ) -> Self {
+        Self {
+            tag,
+            cta_group,
+            ctx,
+            n_cols,
+            tmem_turn_reg,
+            layout_b_delta,
+            layout_f,
+            slice,
+            segments,
+            release_before_store: false,
+            rbs_smem_off: None,
+        }
+    }
+
+    pub(super) fn with_rbs(mut self, release_before_store: bool, rbs_smem_off: Option<u32>) -> Self {
+        self.release_before_store = release_before_store;
+        self.rbs_smem_off = rbs_smem_off;
+        self
+    }
+}
+
+/// Emits a full TMEM drain across precomputed `(tmem_col_offset, out_col_base, seg_width)`
+/// segments (shared by Copy and Hook drains, handling paired wide RBS and split-B reordering).
+pub(super) fn emit_tmem_drain_segments(
+    body: &mut Vec<String>,
+    spec: TmemDrainSegmentsSpec<'_>,
+    store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
+    store_quad: Option<StoreQuadFn<'_>>,
+    store_oct: Option<StoreOctFn<'_>>,
+) -> Result<Option<usize>, ScheduleLowerError> {
+    if spec.segments.len() > 1 && spec.release_before_store {
+        return emit_tmem_drain_vec(
+            body,
+            spec.tag,
+            spec.cta_group,
+            spec.ctx,
+            0,
+            spec.n_cols,
+            0,
+            spec.tmem_turn_reg,
+            None,
+            false,
+            Some(spec.slice),
+            true,
+            spec.rbs_smem_off,
+            Some(spec.segments),
+            store_scalar,
+            store_quad,
+            store_oct,
+        );
+    }
+    let mut drain_wait = None;
+    let multi_seg = spec.segments.len() > 1;
+    for (si, &(tmem_off, out_col, seg_w)) in spec.segments.iter().enumerate() {
+        let seg_tag = if multi_seg {
+            format!("{}_S{si}", spec.tag)
+        } else {
+            spec.tag.to_owned()
+        };
+        drain_wait = emit_tmem_drain_vec(
+            body,
+            &seg_tag,
+            spec.cta_group,
+            spec.ctx,
+            out_col,
+            seg_w,
+            tmem_off,
+            spec.tmem_turn_reg,
+            spec.layout_b_delta,
+            spec.layout_f,
+            Some(spec.slice),
+            spec.release_before_store,
+            spec.release_before_store.then_some(spec.rbs_smem_off).flatten(),
+            None,
+            &store_scalar,
+            store_quad,
+            store_oct,
+        )?;
+    }
+    Ok(drain_wait)
 }
 
 /// Emits an explicit Blackwell `tcgen05.commit` onto `%r_bar` on the same elected MMA issuer lane

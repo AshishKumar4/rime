@@ -1472,19 +1472,39 @@ pub fn next_ping_pong_action(state: &PingPongState) -> Option<PingPongAction> {
     let (r0_req, r1_req) = state.cfg.empty_arrival_counts();
     let req_arr = [r0_req, r1_req];
     let mut cands = Vec::with_capacity(20);
-    cands.push(PingPongAction::ProducerCredit { bytes: state.cfg.tx_bytes_per_step });
+    if state.prod_in_flight {
+        let sl = state.slots[state.prod_active_slot as usize];
+        let rem_bytes = sl.tx_expected.saturating_sub(sl.tx_completed);
+        if rem_bytes > 0 {
+            cands.push(PingPongAction::ProducerCredit { bytes: rem_bytes });
+        }
+    }
     cands.push(PingPongAction::ProducerBeginStep);
+    let stages = state.cfg.stages as u64;
     for c in 0..2u32 {
+        let ci = c as usize;
         cands.push(PingPongAction::ConsumerWaitMmaOrder { consumer: c });
         cands.push(PingPongAction::ConsumerAcquireStep { consumer: c });
         cands.push(PingPongAction::ConsumerSignalMmaOrder { consumer: c });
         cands.push(PingPongAction::ConsumerRetireStep { consumer: c });
         for (r, &req) in req_arr.iter().enumerate().take(active_ranks) {
-            cands.push(PingPongAction::ConsumerReleaseStep {
-                consumer: c,
-                rank: r as u32,
-                arrivals: req,
-            });
+            let arrivals = if state.consumers[ci].released_in_turn[r]
+                < state.consumers[ci].retired_in_turn
+            {
+                let gstep = state.consumers[ci].turn_start_step
+                    + state.consumers[ci].released_in_turn[r] as u64;
+                let slot_idx = (gstep % stages) as usize;
+                req.saturating_sub(state.slots[slot_idx].empty_arrivals[r])
+            } else {
+                req
+            };
+            if arrivals > 0 {
+                cands.push(PingPongAction::ConsumerReleaseStep {
+                    consumer: c,
+                    rank: r as u32,
+                    arrivals,
+                });
+            }
         }
         cands.push(PingPongAction::ConsumerWaitEpiOrder { consumer: c });
         cands.push(PingPongAction::ConsumerSignalEpiOrder { consumer: c });
@@ -1891,5 +1911,35 @@ mod tests {
             step_ping_pong(st, PingPongAction::ConsumerWaitEpiOrder { consumer: 1 }),
             Err(ProtocolError::ConsumerReleaseBeforeRetire(1))
         );
+
+        // 3. Partial-credit and partial-release progress witness: `next_ping_pong_action` must
+        //    offer remaining bytes/arrivals rather than stalling on full-step amounts.
+        let mut p_st = PingPongState::initial(cfg, vec![1]).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ProducerBeginStep).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ProducerCredit { bytes: 2_048 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerWaitMmaOrder { consumer: 0 }).unwrap();
+        assert_eq!(
+            next_ping_pong_action(&p_st),
+            Some(PingPongAction::ProducerCredit { bytes: 2_048 }),
+            "next_ping_pong_action must complete remaining 2048B after partial credit"
+        );
+        p_st = step_ping_pong(p_st, PingPongAction::ProducerCredit { bytes: 2_048 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerAcquireStep { consumer: 0 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerSignalMmaOrder { consumer: 0 }).unwrap();
+        p_st = step_ping_pong(p_st, PingPongAction::ConsumerRetireStep { consumer: 0 }).unwrap();
+        p_st = step_ping_pong(
+            p_st,
+            PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 0, arrivals: 1 },
+        )
+        .unwrap();
+        assert_eq!(
+            next_ping_pong_action(&p_st),
+            Some(PingPongAction::ConsumerReleaseStep { consumer: 0, rank: 0, arrivals: 1 }),
+            "next_ping_pong_action must complete remaining 1 arrival after partial release"
+        );
+        while !is_ping_pong_terminal(&p_st) {
+            let act = next_ping_pong_action(&p_st).expect("partial-progress state must stay live");
+            p_st = step_ping_pong(p_st, act).unwrap();
+        }
     }
 }

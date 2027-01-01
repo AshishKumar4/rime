@@ -12,7 +12,7 @@ use rime_schedule::tile_graph::{
     DrainMode, GridAxis, TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
 };
 
-use super::product::{Products, tcgen_split_b_drain_segments};
+use super::product::{Products, tmem_drain_layout_segments};
 use super::{
     RoleCtx, ScheduleLowerError, TmemSlice, emit_role_guard_enter, emit_role_local_tid,
     emit_role_sync, scalar_elem_bytes,
@@ -1513,14 +1513,9 @@ pub(super) fn emit_tmem_tma_store(
             "TMEM -> GMEM TmaTransfer requires a 128-thread warpgroup-aligned role".into(),
         ));
     }
-    let is_layout_b = cta_group == 2 && tmem_rows == 64;
-    let segments = if is_layout_b {
-        vec![(0u32, 0u32, n_cols / 2)]
-    } else if cta_group == 2 && n_cols > 256 {
-        tcgen_split_b_drain_segments(n_cols)
-    } else {
-        vec![(0u32, 0u32, n_cols)]
-    };
+    let (layout_b_delta, _, segments) =
+        tmem_drain_layout_segments(cta_group, tmem_rows, n_cols, !slice.gaps.is_empty());
+    let is_layout_b = layout_b_delta.is_some();
     let mut atoms: Vec<(u32, u32)> = Vec::new();
     for (tmem_off, out_col, seg_w) in segments {
         if !seg_w.is_multiple_of(vp.atom_elems) {
