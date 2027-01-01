@@ -1569,6 +1569,7 @@ pub fn build_tiled_ragged_grouped_gemm_program(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::TensorView;
 
     /// Executes an actual emitted chunked-recurrence [`TiledProgram`] (`build_tiled_batched_chunk_recurrence_{fwd,bwd}`)
     /// op-by-op in f64 (matching `mlir.rs` / `recurrence_emit.rs` exact ragged-tail zero-padding,
@@ -1816,9 +1817,9 @@ mod tests {
                                         a.iter()
                                             .zip(b)
                                             .map(|(&x, &y)| match op {
-                                                ElementwiseOp::Add => x + y,
-                                                ElementwiseOp::Sub => x - y,
-                                                ElementwiseOp::Mul => x * y,
+                                                ElementwiseBinOp::Add => x + y,
+                                                ElementwiseBinOp::Sub => x - y,
+                                                ElementwiseBinOp::Mul => x * y,
                                             })
                                             .collect()
                                     }
@@ -2132,7 +2133,7 @@ mod tests {
                                         locals.insert(*dst, out);
                                     }
                                     ReduceKind::PerKeyIntraGrad {
-                                        dk_dst,
+                                        dk_view,
                                         q_view,
                                         k_view,
                                         g_view,
@@ -2183,7 +2184,7 @@ mod tests {
                                             }
                                         }
                                         locals.insert(*dst, dq);
-                                        locals.insert(*dk_dst, dko);
+                                        locals.insert(*dk_view, dko);
                                     }
                                     other => panic!("unexpected ReduceKind {other:?} in recurrence IR executor"),
                                 }
@@ -2438,7 +2439,7 @@ mod tests {
 
         let mut hb_sum = crate::hook_ir::Builder::new(1);
         let l0 = hb_sum.lane(0).unwrap();
-        hb_sum.output_summed(l0, crate::hook_ir::Dtype::F32, crate::hook_ir::Sum::Row).unwrap();
+        hb_sum.output_summed(l0, 1).unwrap();
         let sum_canon = hb_sum.finish().unwrap().canonical();
         let bad_moe_sum = RaggedGroupedGemmConfig {
             num_experts: 2, total_tokens: 128, k: 128, n: 128, tile_m: 128, tile_n: 128, tile_k: 128,
