@@ -1080,6 +1080,7 @@ fn try_fuse_attention_gemm(
                     has_sinks: false,
                     has_seg_ids: false,
                     bshd,
+                    lse_log2: false,
                 },
                 operands: vec![
                     FusedValueRef::ExternalInput(0),

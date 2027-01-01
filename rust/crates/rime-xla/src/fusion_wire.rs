@@ -5813,7 +5813,14 @@ mod tests {
                     "escaping log2 LSE must not fuse into natural-log FlashSoftmaxFinalize: {plan:?}"
                 );
             } else {
-                verify(if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" }, &att, &opt_in, true, 1, &[0]);
+                verify(
+                    if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" },
+                    &att,
+                    &opt_in,
+                    bshd,
+                    1,
+                    &[0],
+                );
             }
         }
 
