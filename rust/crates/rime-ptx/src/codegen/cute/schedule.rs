@@ -15539,6 +15539,7 @@ mod tests {
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 1, role: 0 },
                 ScheduleOp::BarrierInit { barrier: 2, role: 0 },
+                ScheduleOp::BarrierInit { barrier: 3, role: 0 },
                 ScheduleOp::TmemAlloc { alloc_id: 0, columns: 64, cta_group: 1, role: 2 },
                 ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
@@ -15548,11 +15549,12 @@ mod tests {
                 ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 64, k: 64, cta_group: 1, role: 1 },
                 ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::BarrierWait { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::LoopEnd { role: 0 },
-                ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },
+                ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
+                ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 2, multicast_mask: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 64, cta_group: 1, role: 2 },
             ];
@@ -15571,11 +15573,9 @@ mod tests {
                     RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(232) },
                 ],
                 views,
-                barriers: vec![
-                    BarrierSpec { id: 0, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-                    BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-                    BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
-                ],
+                barriers: (0..4)
+                    .map(|id| BarrierSpec { id, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false })
+                    .collect(),
                 rings: Vec::new(),
                 ops,
                 requires_gradient_barrier: false,
@@ -15589,11 +15589,12 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![128, 64], mappings: vec![] },
                 ],
                 op_attachments: BTreeMap::from([
-                    (10, TileOpAttachment::ProductAccum {
+                    (11, TileOpAttachment::ProductAccum {
                         transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
                     }),
-                    (11, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
-                    (13, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
+                    (12, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                    (13, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                    (15, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
                 ]),
                 physical_layout: None,
             };
