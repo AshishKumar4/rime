@@ -12987,24 +12987,30 @@ mod tests {
         }
 
         // 3. Clustered 2-CTA `DynamicWorkBound` (`grid=[4,1,1]`, `cluster=[2,1,1]`, `cta_group=2`):
-        //    even `limit=2` exits cluster 1 cleanly before `tcgen05.alloc`/cluster barriers,
+        //    even `limit=2` exits cluster 1 cleanly before explicit `TmemAlloc`/cluster barriers,
         //    odd `limit=3` keeps both CTAs of cluster 1 alive (zero deadlock!), and
         //    `early_exit_bit=2` exits all clusters cleanly leaving sentinel outputs untouched.
         {
             let (pm, pn, pk) = (128u64, 64u64, 64u64);
             let a_b = ScalarDType::Bf16.byte_size_of(pm * pk);
             let b_b = ScalarDType::Bf16.byte_size_of(pk * (pn / 2));
+            let c_b = ScalarDType::F32.byte_size_of(pm * pn);
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![pm, pk], &["m", "k"], MemorySpace::Gmem, false),
                 TensorView::row_major(1, ScalarDType::Bf16, vec![pk, pn / 2], &["k", "n"], MemorySpace::Gmem, false),
                 TensorView::row_major(2, ScalarDType::F32, vec![pm, pn], &["m", "n"], MemorySpace::Gmem, true),
                 TensorView::row_major(3, ScalarDType::Bf16, vec![pm, pk], &["m", "k"], MemorySpace::Smem, false),
                 TensorView::row_major(4, ScalarDType::Bf16, vec![pk, pn / 2], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(5, ScalarDType::F32, vec![pm, pn], &["m", "n"], MemorySpace::Tmem, false),
             ];
             let ops = vec![
+                ScheduleOp::TmemAlloc { alloc_id: 0, columns: pn as u32, cta_group: 2, role: 0 },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: a_b, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: b_b, role: 0, multicast_mask: 0 },
-                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 2, m: pm as u32, n: pn as u32, k: pk as u32, cta_group: 2, role: 0 },
+                ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: pm as u32, n: pn as u32, k: pk as u32, cta_group: 2, role: 0 },
+                ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_b, role: 0, multicast_mask: 0 },
+                ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 0 },
+                ScheduleOp::TmemDealloc { alloc_id: 0, columns: pn as u32, cta_group: 2, role: 0 },
             ];
             let mut sched = KernelSchedule::uniform_single_role(
                 "b300_dyn_work_2cta_cluster", KernelFamily::Gemm, LaunchVariant::Main, [4, 1, 1], 128, views, ops,
@@ -13019,7 +13025,7 @@ mod tests {
                     ViewTileMap { view_id: 1, global_shape: vec![pk, pn * 2], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: pn / 2 }] },
                     ViewTileMap { view_id: 2, global_shape: vec![pm * 4, pn], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: pm }] },
                 ],
-                op_attachments: BTreeMap::from([(2, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))]),
+                op_attachments: BTreeMap::from([(4, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore))]),
                 physical_layout: None,
                 dynamic_work: Some(DynamicWorkBound {
                     count_offset: 20,
