@@ -253,7 +253,7 @@ pub(crate) fn build_blackwell_ws_dq_program(
     let (total_smem, tmem_columns) = blackwell_ws_dq_for(spec, max_smem_bytes).expect("legalized WS BackwardDq fits");
     let hdr_bytes = DQWS_HDR_BYTES;
     let two_cta_ws = total_smem.saturating_mul(2) <= max_smem_bytes && tmem_columns.saturating_mul(2) <= 512;
-    let (prod_regs, cons_regs) = if two_cta_ws { (40u32, 208u32) } else { (48u32, 232u32) };
+    let (prod_regs, cons_regs) = if two_cta_ws { (40u32, 208u32) } else { (48u32, 248u32) };
     let d = u64::from(head_cols);
     let q_bytes = 128 * d * 2;
     let k_bytes = 64 * d * 2;

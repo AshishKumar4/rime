@@ -338,8 +338,8 @@ fn emit_hfa3_whole_tile_pred(body: &mut Vec<String>, spec: &AttentionCodegenSpec
     }
 }
 
-/// Shared Phase 1 (`S^T -> P^T`, pack BF16 `%r_p`, scale `%f_s *= %f_scale_ln`).
-fn emit_hfa3_phase1(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ex2: &str, kv_wg_reg: &str) {
+/// Shared Phase 1 (`S^T -> P^T`, pack BF16 `%r_p`, optionally scale `%f_s *= %f_scale_ln` for `p_f32_buf`).
+fn emit_hfa3_phase1(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ex2: &str, kv_wg_reg: &str, keep_f32_p: bool) {
     let block_q = spec.block_q;
     let vec_bytes = block_q * 4;
     let s_groups = block_q / 8;
@@ -411,17 +411,22 @@ fn emit_hfa3_phase1(body: &mut Vec<String>, spec: &AttentionCodegenSpec, ex2: &s
             format!("cvt.rn.bf16x2.f32 %r_p{}, %f_s{}, %f_s{};", p0 + 3, r1 + 3, r1 + 2),
         ]);
     }
-    for i in 0..s_regs {
-        body.push(format!("mul.f32 %f_s{i}, %f_s{i}, %f_scale_ln;"));
+    if keep_f32_p {
+        for i in 0..s_regs {
+            body.push(format!("mul.f32 %f_s{i}, %f_s{i}, %f_scale_ln;"));
+        }
     }
 }
 
-/// Shared Phase 2 (`dP^T -> dS^T` from `%f_s` = `P^T * scale_ln` and `%f_dp` -> packs `%r_ds`
-/// and optionally transposes into `ds_dst_reg` via `stmatrix.m8n8.x4.trans`).
+/// Shared Phase 2 (`dP^T -> dS^T` -> packs BF16 `%r_p` and optionally transposes into `ds_dst_reg`
+/// via `stmatrix.m8n8.x4.trans`). When `unpack_p` is true, reconstructs `P` from `%r_p` (dropping
+/// `%f_s` liveness across `RS dV` -> `-64` regs on `D=64` / `-52` on `D=128`, 0 B spill) and waits
+/// `wgmma.wait_group 0` right before overwriting `%r_p` with `dS`.
 fn emit_hfa3_phase2(
     body: &mut Vec<String>,
     spec: &AttentionCodegenSpec,
     ds_dst_reg: Option<&str>,
+    unpack_p: bool,
 ) {
     let block_q = spec.block_q;
     let vec_bytes = block_q * 4;
@@ -430,55 +435,79 @@ fn emit_hfa3_phase2(
         let r0 = g * 4;
         let off = vec_bytes + g * 32;
         body.push(format!("ld.shared.v2.f32 {{%f_l0, %f_l1}}, [%r_st_addr + {off}];"));
-        for (i, d_r, col_d) in [
-            (r0, "%f_l0", 0u32), (r0 + 1, "%f_l1", 1),
-            (r0 + 2, "%f_l0", 0), (r0 + 3, "%f_l1", 1),
-        ] {
-            body.push(format!("add.f32 %f_dp{i}, %f_dp{i}, {d_r};"));
-            if spec.surface.output_only {
-                let skip = format!("L_HFA3_SG_{g}_{i}");
-                body.push(format!("@%p_whole bra {skip};"));
-                match spec.walk_mask() {
-                    AttentionMask::Full => body.push(format!("@%p_kv_le1 mov.f32 %f_dp{i}, 0f00000000;")),
-                    AttentionMask::Causal => {
-                        body.extend([
-                            "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
-                            format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
-                            "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
-                            "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
-                            "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
-                            format!("@%p_m2 mov.f32 %f_dp{i}, 0f00000000;"),
-                        ]);
-                    }
-                    AttentionMask::SlidingWindow { window_size: 1 } => body.push(format!("mov.f32 %f_dp{i}, 0f00000000;")),
-                    AttentionMask::SlidingWindow { .. } => {
-                        body.extend([
-                            "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
-                            format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
-                            "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
-                            "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
-                            "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
-                            "setp.ge.u32 %p_mask, %r_q_tok, %r_sg_cut;".into(),
-                            "or.pred %p_m2, %p_m2, %p_mask;".into(),
-                            format!("@%p_m2 mov.f32 %f_dp{i}, 0f00000000;"),
-                        ]);
-                    }
-                }
-                body.push(format!("{skip}:"));
+        for (pair_idx, (i0, i1)) in [(r0, r0 + 1), (r0 + 2, r0 + 3)].into_iter().enumerate() {
+            if unpack_p {
+                let pr = 2 * g + pair_idx as u32;
+                body.extend([
+                    format!("shl.b32 %r_step_a, %r_p{pr}, 16;"),
+                    "mov.b32 %f_lt0, %r_step_a;".into(),
+                    format!("and.b32 %r_step_b, %r_p{pr}, 0xffff0000;"),
+                    "mov.b32 %f_lt1, %r_step_b;".into(),
+                ]);
             }
-            body.extend([
-                format!("setp.eq.f32 %p_m2, %f_s{i}, 0f00000000;"),
-                format!("mul.f32 %f_dp{i}, %f_s{i}, %f_dp{i};"),
-                format!("selp.f32 %f_dp{i}, 0f00000000, %f_dp{i}, %p_m2;"),
-            ]);
+            for (i, d_r, p_reg, col_d) in [
+                (i0, "%f_l0", "%f_lt0", 0u32),
+                (i1, "%f_l1", "%f_lt1", 1u32),
+            ] {
+                body.push(format!("add.f32 %f_dp{i}, %f_dp{i}, {d_r};"));
+                if spec.surface.output_only {
+                    let skip = format!("L_HFA3_SG_{g}_{i}");
+                    body.push(format!("@%p_whole bra {skip};"));
+                    match spec.walk_mask() {
+                        AttentionMask::Full => body.push(format!("@%p_kv_le1 mov.f32 %f_dp{i}, 0f00000000;")),
+                        AttentionMask::Causal => {
+                            body.extend([
+                                "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
+                                "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
+                                "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
+                                "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
+                                format!("@%p_m2 mov.f32 %f_dp{i}, 0f00000000;"),
+                            ]);
+                        }
+                        AttentionMask::SlidingWindow { window_size: 1 } => body.push(format!("mov.f32 %f_dp{i}, 0f00000000;")),
+                        AttentionMask::SlidingWindow { .. } => {
+                            body.extend([
+                                "shl.b32 %r_step_a, %r_col_lane, 1;".into(),
+                                format!("add.u32 %r_q_tok, %r_q, {};", g * 8 + col_d),
+                                "add.u32 %r_q_tok, %r_q_tok, %r_step_a;".into(),
+                                "setp.eq.u32 %p_m2, %r_q_tok, 0;".into(),
+                                "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
+                                "setp.ge.u32 %p_mask, %r_q_tok, %r_sg_cut;".into(),
+                                "or.pred %p_m2, %p_m2, %p_mask;".into(),
+                                format!("@%p_m2 mov.f32 %f_dp{i}, 0f00000000;"),
+                            ]);
+                        }
+                    }
+                    body.push(format!("{skip}:"));
+                }
+                if unpack_p {
+                    body.extend([
+                        format!("setp.eq.f32 %p_m2, {p_reg}, 0f00000000;"),
+                        format!("mul.f32 {p_reg}, {p_reg}, %f_scale_ln;"),
+                        format!("mul.f32 %f_dp{i}, {p_reg}, %f_dp{i};"),
+                        format!("selp.f32 %f_dp{i}, 0f00000000, %f_dp{i}, %p_m2;"),
+                    ]);
+                } else {
+                    body.extend([
+                        format!("setp.eq.f32 %p_m2, %f_s{i}, 0f00000000;"),
+                        format!("mul.f32 %f_dp{i}, %f_s{i}, %f_dp{i};"),
+                        format!("selp.f32 %f_dp{i}, 0f00000000, %f_dp{i}, %p_m2;"),
+                    ]);
+                }
+            }
         }
+    }
+    if unpack_p {
+        // Retire `RS dV` (which ran concurrently behind Phase 2 ALU) before overwriting `%r_p` with `dS`.
+        cute::emit_wgmma_wait(body, 0);
     }
     for qb in 0..(block_q / 16) {
         let (r0, r1) = (qb * 8, qb * 8 + 4);
         let d0 = qb * 4;
         let (s0, s1, s2, s3) = (
-            format!("%r_ds{d0}"), format!("%r_ds{}", d0 + 1),
-            format!("%r_ds{}", d0 + 2), format!("%r_ds{}", d0 + 3),
+            format!("%r_p{d0}"), format!("%r_p{}", d0 + 1),
+            format!("%r_p{}", d0 + 2), format!("%r_p{}", d0 + 3),
         );
         body.extend([
             format!("cvt.rn.bf16x2.f32 {s0}, %f_dp{}, %f_dp{r0};", r0 + 1),
@@ -775,7 +804,7 @@ pub(super) fn lower_fa3_d64_d128(
         emit_hfa3_ss_st(body, head_cols, block_q, &km_desc_hi, "%r_k_addr", "%r_q_addr", "%f_s");
         emit_hfa3_ss_st(body, head_cols, block_q, &km_desc_hi, "%r_v_addr", "%r_do_addr", "%f_dp");
     });
-    emit_hfa3_phase1(&mut body, spec, ex2, "%r_kv_wg_base");
+    emit_hfa3_phase1(&mut body, spec, ex2, "%r_kv_wg_base", false);
     emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (head_cols, block_q), SwizzleMode::B128, "%r_do_addr", "%r_p", "%f_dv", true);
     cute::emit_wgmma_wait(&mut body, 1);
     body.extend([
@@ -783,8 +812,8 @@ pub(super) fn lower_fa3_d64_d128(
         format!("add.u32 %r_ds_slot, %r_ds_slot, {};", lay.ds_off),
         format!("mad.lo.u32 %r_ds_wg, %r_wg_idx, {ds_half_bytes}, %r_ds_slot;"),
     ]);
-    emit_hfa3_phase2(&mut body, spec, Some("%r_ds_wg"));
-    emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (head_cols, block_q), SwizzleMode::B128, "%r_q_addr", "%r_ds", "%f_dk", true);
+    emit_hfa3_phase2(&mut body, spec, Some("%r_ds_wg"), true);
+    emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (head_cols, block_q), SwizzleMode::B128, "%r_q_addr", "%r_p", "%f_dk", true);
     body.extend([
         "fence.proxy.async.shared::cta;".into(),
         "barrier.sync 1, 256;".into(),
@@ -1041,7 +1070,7 @@ pub(super) fn lower_fa3_d256(
         body.push("add.u32 %r_do_hi, %r_do_addr, 16384;".into());
         emit_hfa3_ss_st(body, 256, 64, &km_desc_hi, "%r_k_addr", "%r_q_addr", "%f_s");
     });
-    emit_hfa3_phase1(&mut body, spec, ex2, "%r_kv_base");
+    emit_hfa3_phase1(&mut body, spec, ex2, "%r_kv_base", true);
     if adds_dq && spec.most_tiles() > 1 {
         body.extend([
             "setp.eq.u32 %p_done, %r_kidx, 0;".into(),
@@ -1090,12 +1119,12 @@ pub(super) fn lower_fa3_d256(
         emit_hfa3_whole_tile_pred(&mut body, spec, "%r_kv_base");
     }
     emit_p_f32_io(&mut body, false);
-    emit_hfa3_phase2(&mut body, spec, adds_dq.then_some("%r_ds_wg"));
+    emit_hfa3_phase2(&mut body, spec, adds_dq.then_some("%r_ds_wg"), false);
     if adds_dq {
         body.extend(["fence.proxy.async.shared::cta;".into(), "barrier.sync 1, 256;".into()]);
     }
-    emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (128, 64), SwizzleMode::B128, "%r_q_addr", "%r_ds", "%f_dv", true);
-    emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (128, 64), SwizzleMode::B128, "%r_q_hi", "%r_ds", "%f_dvh", true);
+    emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (128, 64), SwizzleMode::B128, "%r_q_addr", "%r_p", "%f_dv", true);
+    emit_hopper_wgmma_rs(&mut body, MmaDType::Bf16, (128, 64), SwizzleMode::B128, "%r_q_hi", "%r_p", "%f_dvh", true);
     if adds_dq {
         body.push("add.u32 %r_k_hi, %r_k_addr, 16384;".into());
         emit_ss_dq_128(&mut body, "%r_k_hi");
@@ -1197,7 +1226,6 @@ fn hopper_fa3_ptx_kernel(
         PtxRegDecl::named(PtxType::Pred, &preds),
         PtxRegDecl::named(PtxType::U32, &u32s),
         PtxRegDecl::bank(PtxType::B32, "%r_p", p_words),
-        PtxRegDecl::bank(PtxType::B32, "%r_ds", p_words),
         bwd_tma_u64_regs(&["%rd_tmap_dq", "%rd_desc_a", "%rd_desc_b", "%rd_out"]),
         PtxRegDecl::bank(PtxType::F32, "%f_s", s_regs),
         PtxRegDecl::bank(PtxType::F32, "%f_dp", s_regs),
