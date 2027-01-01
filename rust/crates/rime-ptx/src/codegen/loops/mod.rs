@@ -1513,7 +1513,7 @@ fn certified(
         uses_mma: false,
         uses_cta_group_2: false,
         uses_clc: false,
-        uses_pdl: emitter == Emitter::Loops && write::loops_supports_pdl(&facts),
+        uses_pdl: false,
     };
     let plan = legalize_nvidia_request_with_facts(request, facts).map_err(LoopsError::Target)?;
     // Programs have many of these, and in a profile each is told by its name.

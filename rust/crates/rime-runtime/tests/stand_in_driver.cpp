@@ -81,6 +81,8 @@ struct Node {
     Graph* child = nullptr;
     // A collective's: comes to the other ranks, and returns what says whether they are done.
     std::function<Op()> meet;
+    // Its number in the journal, where graphs' edges are journalled (`stand_in_journal_edges`).
+    uint64_t number = 0;
 };
 struct Comm;
 struct Graph {
@@ -119,6 +121,9 @@ std::string journal;
 std::map<CUdeviceptr, Block> memory;  // Freed blocks stay, so a late access is seen.
 int capability[2] = {10, 3};
 bool refusing_launches = false, refusing_events = false;
+// Whether each node added to a graph is journalled, numbered, with the nodes it waits for.
+bool journalling_edges = false;
+uint64_t nodes_journalled = 0;
 std::atomic<int> refusing_allocs{0};  // bitmask: 1=pool/vmm cuMemCreate, 2=pinned host, 4=cuMemSetAccess, 8=cuMemMap
 thread_local bool refusing_graphs = false;
 thread_local bool refusing_node_updates = false;
@@ -597,6 +602,12 @@ void stand_in_refuse_launches(int refuse) {
 void stand_in_refuse_events(int refuse) {
     Guard guard(lock);
     refusing_events = refuse;
+}
+// Journals each node added to a graph from now on as `node N NAME` (a kernel's function, or its type), then
+// `edge M N` for each node M it waits for.
+void stand_in_journal_edges(int journal_them) {
+    Guard guard(lock);
+    journalling_edges = journal_them;
 }
 void stand_in_refuse_allocs(int mask) {
     refusing_allocs.store(mask, std::memory_order_release);
@@ -1174,6 +1185,15 @@ CUresult CUDAAPI cuGraphAddNode(CUgraphNode* out, CUgraph graph, const CUgraphNo
             break;
         }
         default: return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if (journalling_edges) {
+        node->number = ++nodes_journalled;
+        if (node->type == CU_GRAPH_NODE_TYPE_KERNEL) {
+            note("node ", node->number, " ", reinterpret_cast<Function*>(node->function)->name);
+        } else {
+            note("node ", node->number, " type-", int(node->type));
+        }
+        for (Node* first : node->waits) note("edge ", first->number, " ", node->number);
     }
     of(graph)->nodes.push_back(node);
     *out = reinterpret_cast<CUgraphNode>(node);

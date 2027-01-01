@@ -1287,7 +1287,7 @@ impl Graph {
     /// and inspects worst-case control without allocating workspace.
     fn plan_step(gpu: &Gpu, mut step: Step) -> Result<PlannedStep, RuntimeError> {
         let mut placements = step.placement.take().map(Vec::into_iter);
-        let compute_slot = step.compute_slot();
+        let placement_token = step.placement_token();
         let flatten_counted = step.should_flatten_counted();
         let (slots, network, frame) = step.finish()?;
         if !of_device(&frame, gpu) {
@@ -1317,7 +1317,7 @@ impl Graph {
             schedule,
             communicators,
             may_host,
-            compute_slot,
+            placement_token,
             flatten_counted,
         })
     }
@@ -1338,7 +1338,7 @@ impl Graph {
             mut plan,
             schedule,
             communicators,
-            compute_slot,
+            placement_token,
             flatten_counted,
             ..
         } = planned;
@@ -1473,7 +1473,7 @@ impl Graph {
             control: vec![Control::Device; layout.slots.len()],
             may_host,
             spmd,
-            compute_slot,
+            placement_token,
             flatten_counted,
             groups: Vec::new(),
             first: Some(Executable::new(context)?),
@@ -2012,7 +2012,7 @@ struct PlannedStep {
     schedule: Schedule,
     communicators: Vec<Communicator>,
     may_host: bool,
-    compute_slot: Option<usize>,
+    placement_token: Option<usize>,
     flatten_counted: bool,
 }
 
@@ -2061,9 +2061,9 @@ struct Prepared {
     may_host: bool,
     /// Whether this graph was compiled with multi-rank SPMD cut agreement (`compile_among`).
     spmd: bool,
-    /// Synthetic zero-byte compute serialization token from `Step::serial_compute()`, relaxed at
-    /// graph-build time into exact physical-interval RAW/WAR/WAW dependencies.
-    compute_slot: Option<usize>,
+    /// The zero-byte token of [`Step::serial_placement`], which orders placement, not the graph: its waits are
+    /// those of the bytes each operation touches (`compute_physical_waits`).
+    placement_token: Option<usize>,
     /// Whether counted loops the device would turn are written out instead ([`Step::flatten_counted_loops`]).
     flatten_counted: bool,
     groups: Boundaries,
@@ -2333,7 +2333,7 @@ impl Prepared {
             clone_children: keep_for_rebuild,
             pdl_capable,
             pdl_producers: HashSet::new(),
-            compute_slot: self.compute_slot,
+            placement_token: self.placement_token,
             suppress_cond_test: None,
             staging_bytes: 0,
             stop: cancel.as_ref().map_or(0, Cancellation::address),
@@ -2571,8 +2571,8 @@ struct Builder<'a> {
     /// Kernel nodes added so far that signal `griddepcontrol.launch_dependents` (persisted across
     /// flattened counted-loop turns so PDL spans turn boundaries).
     pdl_producers: HashSet<usize>,
-    /// Synthetic zero-byte `Step::serial_compute()` token slot relaxed into physical waits.
-    compute_slot: Option<usize>,
+    /// The token of [`Step::serial_placement`], in place of whose waits the graph has physical ones.
+    placement_token: Option<usize>,
     /// Condition slot of the enclosing `CU_GRAPH_COND_TYPE_IF` (`Until::OnceIf`) body whose
     /// trailing re-test `Action::Test` is redundant and pruned during graph construction.
     suppress_cond_test: Option<usize>,
@@ -2735,13 +2735,13 @@ impl Builder<'_> {
             self.control,
             self.suppress_cond_test,
         );
-        let physical_waits = self.compute_slot.map(|cs| {
+        let physical_waits = self.placement_token.map(|token| {
             compute_physical_waits(
                 frame,
                 plan,
                 self.layout,
                 range.clone(),
-                cs,
+                token,
                 self.control,
                 self.suppress_cond_test,
             )
@@ -3435,27 +3435,71 @@ impl Hazards {
     }
 }
 
-/// Exact dependencies among `frame.nodes[range]` from the bytes each touches where the plan placed them, in place of
-/// the synthetic compute token of [`Step::serial_compute`], which orders every launch after the last: physically
-/// disjoint launches then run at once, while every RAW/WAR/WAW hazard on placed workspace, child-frame envelopes,
-/// argument views, fixed tensors and the header stays an edge, as do real tokens (network, conditions, barriers,
-/// assembly). Host transfers and external calls keep the plan's waits and their own order. Each access costs the
-/// spans it touches (`Hazards`), so a step written out turn by turn builds in `O(n log n)`.
+/// The [`Hazards`] of the memory a frame's operations touch: placed device addresses, each argument's bytes from its
+/// start, and the zero-byte tokens that order by name.
+#[derive(Default)]
+struct Touched {
+    placed: Hazards,
+    arguments: HashMap<usize, Hazards>,
+    tokens: HashMap<usize, (Option<usize>, Vec<usize>)>,
+}
+
+impl Touched {
+    /// `op` reads and/or writes the `len` bytes of `slot` from its byte `first`, `slot` where `addresses` has it: it
+    /// waits for what it must and is waited for.
+    fn touch(
+        &mut self,
+        (slots, addresses): (&[Slot], &[u64]),
+        slot: usize,
+        (first, len): (u64, u64),
+        (reads, writes): (bool, bool),
+        op: usize,
+        waits: &mut Vec<usize>,
+    ) {
+        if slots[slot].bytes == 0 {
+            let (writer, readers) = self.tokens.entry(slot).or_default();
+            waits.extend(*writer);
+            if writes {
+                waits.append(readers);
+                *writer = Some(op);
+            } else {
+                readers.push(op);
+            }
+            return;
+        }
+        let (hazards, start) = match Slot::argument_root(slots, slot) {
+            Some(root) => (self.arguments.entry(root).or_default(), slots[slot].within.map_or(0, |(_, at)| at) + first),
+            None => (&mut self.placed, addresses[slot] + first),
+        };
+        let span = (start, start + len);
+        if reads {
+            hazards.read(span, op, waits);
+        }
+        if writes {
+            hazards.write(span, op, waits);
+        }
+    }
+}
+
+/// The dependencies among `frame.nodes[range]` that the bytes each touches where the plan placed them need, in place
+/// of the placement token of [`Step::serial_placement`], which orders every launch after the last: launches that
+/// touch none of each other's bytes run at once, while every RAW/WAR/WAW hazard stays an edge. Each operation touches
+/// what it names itself, a view's bytes, a partial fill's and each scratch view's rather than their tensor's whole,
+/// and a loop or conditional its child frame's envelope; real tokens (network, conditions, barriers, assembly) order
+/// as the plan does. Host transfers and external calls keep the plan's waits and their own order. Each access costs
+/// the spans it touches (`Hazards`), so a step written out turn by turn builds in `O(n log n)`.
 fn compute_physical_waits(
     frame: &Frame,
     plan: &StepPlan,
     layout: &Layout,
     range: Range<usize>,
-    compute_slot: usize,
+    placement_token: usize,
     control: &[Control],
     suppress_cond_test: Option<usize>,
 ) -> Vec<Vec<usize>> {
-    let slots = &layout.slots;
+    let at = (&layout.slots[..], &layout.addresses[..]);
     let mut out: Vec<Vec<usize>> = vec![Vec::new(); frame.nodes.len()];
-    // Placed device addresses, each argument's bytes from its start, and zero-byte tokens.
-    let mut placed = Hazards::default();
-    let mut arguments: HashMap<usize, Hazards> = HashMap::new();
-    let mut tokens: HashMap<usize, (Option<usize>, Vec<usize>)> = HashMap::new();
+    let mut touched = Touched::default();
     let mut last_external: Option<usize> = None;
     for nth in range.clone() {
         let node = &frame.nodes[nth];
@@ -3469,45 +3513,46 @@ fn compute_physical_waits(
             waits.extend(last_external);
             last_external = Some(nth);
         }
-        for access in &plan.program.ops[nth] {
-            let (t, writes) = (access.tensor, access.writes());
-            let touch = |hazards: &mut Hazards, first: u64, bytes: u64, waits: &mut Vec<usize>| {
-                let span = (first, first + bytes);
-                if writes { hazards.write(span, nth, waits) } else { hazards.read(span, nth, waits) }
+        let (part, scratch): (Option<(usize, (u64, u64))>, &[ScratchView]) = match &node.action {
+            Action::Fill { slot, span: Some(span), .. } => (Some((*slot, *span)), &[]),
+            Action::Launch { scratch, .. } => (None, scratch),
+            _ => (None, &[]),
+        };
+        for access in &node.accesses {
+            let slot = access.tensor;
+            if slot == placement_token {
+                continue;
+            }
+            if scratch.iter().any(|view| view.slot == slot) {
+                // A scratch view is read where it is not written: what it reads, no plan says.
+                for view in scratch.iter().filter(|view| view.slot == slot) {
+                    touched.touch(at, slot, (view.first, view.span), (true, view.writes), nth, &mut waits);
+                }
+                continue;
+            }
+            let within = match part {
+                Some((filled, span)) if filled == slot => span,
+                _ => (0, layout.slots[slot].bytes),
             };
-            if t >= plan.slots.len() {
-                // A child frame's envelope, in either arena.
-                for (memory, base, offsets) in [
-                    (&plan.program.tensors[t], plan.local_base, &plan.plan.offsets),
-                    (&plan.collective.tensors[t], plan.collective_base, &plan.collective_plan.offsets),
-                ] {
-                    if let Memory::Workspace { bytes, .. } = *memory
-                        && bytes > 0
-                    {
-                        touch(&mut placed, base + offsets[t], bytes, &mut waits);
+            touched.touch(at, slot, within, (access.reads(), access.writes()), nth, &mut waits);
+        }
+        // A loop's or conditional's child frame's envelope, in either arena: only the plan has it.
+        for access in plan.program.ops[nth].iter().filter(|access| access.tensor >= plan.slots.len()) {
+            let t = access.tensor;
+            for (memory, base, offsets) in [
+                (&plan.program.tensors[t], plan.local_base, &plan.plan.offsets),
+                (&plan.collective.tensors[t], plan.collective_base, &plan.collective_plan.offsets),
+            ] {
+                if let Memory::Workspace { bytes, .. } = *memory
+                    && bytes > 0
+                {
+                    let span = (base + offsets[t], base + offsets[t] + bytes);
+                    if access.writes() {
+                        touched.placed.write(span, nth, &mut waits);
+                    } else {
+                        touched.placed.read(span, nth, &mut waits);
                     }
                 }
-                continue;
-            }
-            let slot = plan.slots[t];
-            if slot == compute_slot {
-                continue;
-            }
-            let bytes = slots[slot].bytes;
-            if bytes == 0 {
-                let (writer, readers) = tokens.entry(slot).or_default();
-                waits.extend(*writer);
-                if writes {
-                    waits.append(readers);
-                    *writer = Some(nth);
-                } else {
-                    readers.push(nth);
-                }
-            } else if let Some(root) = Slot::argument_root(slots, slot) {
-                let first = slots[slot].within.map_or(0, |(_, at)| at);
-                touch(arguments.entry(root).or_default(), first, bytes, &mut waits);
-            } else {
-                touch(&mut placed, layout.addresses[slot], bytes, &mut waits);
             }
         }
         waits.sort_unstable();

@@ -8,7 +8,6 @@ use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
 use rime_ptx::codegen::inst::PtxStmt;
-use rime_ptx::codegen::legalize::NvidiaTargetFacts;
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
@@ -703,15 +702,6 @@ fn in_one_part(name: &str, attrs: &mut Vec<(String, AttrValue)>) -> Result<(), E
     Ok(())
 }
 
-/// Whether kernels for `target` launch dependents programmatically (`griddepcontrol`): its architecture's
-/// legality, as `loops` kernels read it (`NvidiaTargetFacts::supports_pdl`).
-fn launches_dependents(target: &DeviceTarget) -> bool {
-    target
-        .to_target_sm()
-        .and_then(|sm| NvidiaTargetFacts::for_sm(sm).ok())
-        .is_some_and(|facts| facts.supports_pdl)
-}
-
 /// Builds the `RegionPlanRequest` for `wanted` on `target`, enforcing single-part accumulation when
 /// `deterministic` is requested. Returns `Ok(Err(why))` if any operand or result element type has
 /// no kernel wire dtype, and `Err` for invalid deterministic split requests.
@@ -737,15 +727,6 @@ fn plan_request(
         } else if SUMMED_IN_PARTS.contains(&name.as_str()) {
             in_one_part(&name, &mut attrs)?;
         }
-    }
-    // Every kernel of a target that launches dependents programmatically does (`uses_pdl`, where its
-    // composite takes it and asks nothing else): the runtime's CUDA graph then joins consecutive
-    // kernels by programmatic edges, each launching as the one before it ends, as `loops` kernels do.
-    if launches_dependents(target)
-        && !attrs.iter().any(|(k, _)| k == "uses_pdl")
-        && schema_for(&name).is_some_and(|s| s.attrs.iter().any(|a| a.name == "uses_pdl"))
-    {
-        attrs.push(("uses_pdl".to_owned(), AttrValue::Bool(true)));
     }
     let (Some(operands), Some(results)) = (tensors(operands.iter()), tensors(results.iter())) else {
         return Ok(Err(format!("{name}, of types no kernel takes")));
@@ -886,8 +867,6 @@ fn folded(work: &GemmWork, request: &RegionPlanRequest) -> bool {
         "accurate" | "explicit" => matches!(value, AttrValue::Bool(false)),
         "persistent" => matches!(value, AttrValue::Bool(true)),
         "requested_splits" => matches!(value, AttrValue::I64(0 | 1)),
-        // How it launches, not what it computes: the loops folding it launch the same way (`plan_request`).
-        "uses_pdl" => true,
         _ => false,
     });
     let vector = matches!((&request.operands[..], &request.results[..]), ([_, _], [out])
@@ -1140,14 +1119,13 @@ impl Kernel {
                 .attrs
                 .iter()
                 .any(|(k, v)| k == "threads_per_block" && !matches!(v, AttrValue::I64(0)));
-            // `uses_pdl` is how it launches, not what it computes: the loops kernel it folds into launches the same
-            // way (`plan_request`, `loops_supports_pdl`).
             return Ok(spec.kind == RowNormKind::RmsNorm
                 && spec.residual == ResidualMode::None
                 && spec.gate_form == GateForm::None
                 && spec.epilogue == RowNormEpilogue::Plain
                 && !spec.has_bias
                 && !spec.accurate
+                && !spec.uses_pdl
                 && !explicit_threads
                 && spec.weight_period <= 1
                 && !opts.has_total

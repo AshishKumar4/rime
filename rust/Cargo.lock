@@ -674,6 +674,7 @@ dependencies = [
  "rime-ffi",
  "rime-graph",
  "rime-ptx",
+ "rime-schedule",
  "thiserror",
 ]
 
