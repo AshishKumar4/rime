@@ -5746,6 +5746,11 @@ fn rank_dense_gemm_tiles_pass(
         && !drain.elem_ops
         && crate::codegen::gemm::plan::blackwell_dense_swapped_ab_eligible(req, *facts, b_layout.1)
         && req.m <= 64;
+    let wide_n_supported = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && reads.a.is_none()
+        && reads.b.is_none()
+        && crate::codegen::gemm::plan::blackwell_dense_wide_n_eligible(req, *facts, b_layout.1);
+    let wide_n_auto = wide_n_supported && !drain.elem_ops && req.m >= 256 && req.n >= 384;
     let wasa_eligible = matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
         && reads.a.is_none()
         && reads.b.is_none()
@@ -5953,8 +5958,10 @@ fn rank_dense_gemm_tiles_pass(
         } else {
             &[0]
         };
+        let wide_n_tile = wide_n_supported && tile_m == 256;
         let max_n = u64::from(n_cap).min(area_cap / u64::from(eff_m.max(1)));
-        if req.requested_tile_n > 0 && u64::from(req.requested_tile_n) > max_n {
+        let req_wide_n = wide_n_tile && matches!(req.requested_tile_n, 384 | 512);
+        if req.requested_tile_n > 0 && !req_wide_n && u64::from(req.requested_tile_n) > max_n {
             continue;
         }
         let n_iter: Vec<u32> = if wasa_fp4 {
@@ -5971,8 +5978,17 @@ fn rank_dense_gemm_tiles_pass(
             } else {
                 vec![128, 256]
             }
+        } else if req_wide_n {
+            vec![req.requested_tile_n]
         } else {
-            sides(req.requested_tile_n, n_step, max_n).collect()
+            let mut ns: Vec<u32> = sides(req.requested_tile_n, n_step, max_n).collect();
+            if wide_n_auto && tile_m == 256 && req.requested_tile_n == 0 {
+                ns.push(384);
+                if req.n >= 512 {
+                    ns.push(512);
+                }
+            }
+            ns
         };
         for tile_n in n_iter {
             for &cl in clusters {

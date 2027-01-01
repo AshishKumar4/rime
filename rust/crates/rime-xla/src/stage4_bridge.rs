@@ -1131,6 +1131,7 @@ impl ScratchIntervals {
 /// Evaluates `abi`'s launch rules on XLA's tensors ([`FormalKernelAbi::eval_launch`], their one
 /// owner) and translates the certified launch to XLA's kernel arguments, remapping local
 /// operand/result/scratch indices onto composite-wide indices.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn certify_xla_launch_mapped(
     abi: &FormalKernelAbi,

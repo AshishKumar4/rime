@@ -7,6 +7,11 @@
 //! `rows::primitives` with zero duplicated PTX conversion helpers.
 
 use rime_facts::TargetSm;
+use rime_schedule::gemm_programs::{
+    BlackwellWideGemmConfig, build_tiled_blackwell_dense_gemm_program,
+};
+use rime_schedule::ir::ScalarDType;
+use rime_schedule::tile_graph::{GridRemap, TiledScheduleLowerer};
 
 use crate::codegen::abi::{
     AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole, FormalScratchSpec, GridDimRule,
@@ -14,6 +19,7 @@ use crate::codegen::abi::{
     mma_dtype_mask,
 };
 use crate::codegen::certify::{EmitError, certify_kernel};
+use crate::codegen::cute::schedule::{LoweredSchedule, NvidiaPtxLowerer};
 use crate::codegen::cute::{self, CopyAtom, MmaAtom, TmaCopyMode, WgmmaA};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::hooked::{
@@ -4786,6 +4792,88 @@ fn admit_dense(spec: Stage4GemmSpec, facts: NvidiaTargetFacts, hooks: Hooks<'_>)
     Ok(())
 }
 
+/// Whether a planned Stage 4 dense Blackwell `tcgen05` `cta_group::2` wide-N (`256×384`, `256×512`)
+/// kernel routes cleanly through the shared [`TiledProgram`] + [`NvidiaPtxLowerer`] pipeline
+/// (chunked `B128` TMA Store + persistent multi-wave `PersistentTileLoop`, zero raw PTX in `ring.rs`).
+fn dense_uses_tiled_blackwell_wide_n(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    hooks: Hooks<'_>,
+    launch: Launch,
+) -> bool {
+    matches!(launch, Launch::Whole)
+        && super::plan::is_blackwell_wide_n_2subtile(spec.req, plan)
+        && hooks.is_empty()
+        && spec.b_parts == 1
+        && !spec.req.accumulate
+        && !spec.req.accurate
+        && !spec.req.uses_pdl
+        && !spec.req.uses_clc
+        && plan.splits == 1
+        && plan.cluster_ctas == 2
+        && !spec.epilogue_scales.any()
+}
+
+fn lower_dense_tiled_blackwell_wide_n(
+    spec: Stage4GemmSpec,
+    plan: GemmLaunchPlan,
+    kernel_name: String,
+) -> Result<LoweredSchedule, EmitError<GemmPlanError>> {
+    let dtype = match spec.req.dtype {
+        MmaDType::Bf16 => ScalarDType::Bf16,
+        MmaDType::F16 => ScalarDType::F16,
+        MmaDType::F8E4M3 => ScalarDType::F8E4M3,
+        MmaDType::F8E5M2 => ScalarDType::F8E5M2,
+        _ => return Err(GemmPlanError::TileUnsupportedOnFamily.into()),
+    };
+    let out_dtype = match spec.req.output_dtype {
+        GemmOutputDType::Bf16 => ScalarDType::Bf16,
+        GemmOutputDType::F16 => ScalarDType::F16,
+        GemmOutputDType::F32 => ScalarDType::F32,
+        _ => return Err(GemmPlanError::TileUnsupportedOnFamily.into()),
+    };
+    let out_eb = super::epilogue::epilogue_side_elem_bytes(spec.req.output_dtype);
+    let use_tma_store = u64::from(spec.req.n)
+        .saturating_mul(u64::from(out_eb))
+        .is_multiple_of(16);
+    let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
+        name: kernel_name,
+        m: u64::from(spec.req.m),
+        n: u64::from(spec.req.n),
+        k: u64::from(spec.req.k),
+        local_m: 128,
+        tile_n: plan.tile_n,
+        tile_k: plan.tile_k,
+        stages: plan.stages.max(2),
+        cta_group: 2,
+        cluster_x: 2,
+        dtype,
+        out_dtype,
+        use_tma_store,
+        b_kn: spec.b_kn,
+        grid_remap: GridRemap::SwizzleGroup {
+            group_x: plan.grid_block_n.max(1),
+        },
+        persistent_workers: plan.persistent.then(|| (plan.active_ctas / 2).max(1)),
+    })
+    .map_err(|e| EmitError::Internal(format!("build_tiled_blackwell_dense_gemm_program: {e:?}")))?;
+    let mut lowered = NvidiaPtxLowerer
+        .lower_tiled(&prog, &spec.target_sm)
+        .map_err(|e| EmitError::Internal(format!("lower Blackwell wide-N TiledProgram: {e:?}")))?;
+    let b_n_dim = u8::from(spec.b_kn);
+    if let Some(ret0) = lowered.abi.ret_specs.first_mut() {
+        ret0.dims = [
+            DimConstraint::EqArgDim { arg: 0, dim: 0 },
+            DimConstraint::EqArgDim { arg: 1, dim: b_n_dim },
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+            DimConstraint::AnyPos,
+        ];
+    }
+    lowered.abi.validate_self().map_err(EmitError::Internal)?;
+    Ok(lowered)
+}
+
 /// The whole product, or the sums feeding `finish`, of the admitted dense product `spec` (`admit_dense`) planned on a
 /// target of `facts`: the kernel its request costs least on (`cheapest_gemm_request_for_layout`).
 fn plan_dense(
@@ -4805,6 +4893,11 @@ fn plan_dense(
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         if super::plan::is_blackwell_dense_swapped_ab(spec.req, *plan) && hooks.epilogue.is_some() {
+            return Err(GemmPlanError::TileUnsupportedOnFamily);
+        }
+        if super::plan::is_blackwell_wide_n_2subtile(spec.req, *plan)
+            && !dense_uses_tiled_blackwell_wide_n(spec, *plan, hooks, launch)
+        {
             return Err(GemmPlanError::TileUnsupportedOnFamily);
         }
         let ef = plan.exec_family();
@@ -4900,8 +4993,13 @@ fn plan_dense(
         ep_tag,
     );
     let narrow_ep = super::ring::blackwell_epilogue_narrow(spec.req, plan);
+    let tiled_wn_tag = if dense_uses_tiled_blackwell_wide_n(spec, plan, hooks, launch) {
+        format!("_twn_{}x{}x{}", spec.req.m, spec.req.n, spec.req.k)
+    } else {
+        String::new()
+    };
     let spec_key = format!(
-        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
+        "rime_gemm_s4_{}_{}_{}_{}_{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}_{}",
         spec.req.dtype.ptx_elem(),
         spec.req.output_dtype.tag(),
         spec.req.epilogue.tag(),
@@ -4920,6 +5018,7 @@ fn plan_dense(
         },
         cl_tag,
         geom_tag,
+        tiled_wn_tag,
         if spec.b_kn { "_kn" } else { "" },
         if spec.b_parts == 2 { "_p2" } else { "" },
         if spec.input_tiled_scales { "_its" } else { "" },
@@ -4938,6 +5037,28 @@ fn plan_dense(
     );
 
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, spec.req, plan, exec_family, facts)?;
+    if dense_uses_tiled_blackwell_wide_n(spec, plan, hooks, launch) {
+        let lowered = lower_dense_tiled_blackwell_wide_n(spec, plan, kernel_name)?;
+        let mut plan_mut = plan;
+        plan_mut.smem_bytes = lowered.smem_bytes;
+        plan_mut.tmem_columns = lowered.peak_tmem_columns;
+        plan_mut.threads_per_block = lowered.abi.required_block[0];
+        let mut plan_abi = lowered.abi;
+        plan_abi.ptx_blake3 = [0u8; 32];
+        plan_abi.starts = Default::default();
+        return Ok(PlannedGemmKernel {
+            target_sm: spec.target_sm,
+            isa_plan,
+            launch_plan: Some(plan_mut),
+            exec_family,
+            b_kn_swz,
+            tmem_columns: lowered.peak_tmem_columns,
+            threads_per_block: plan_mut.threads_per_block,
+            formal_abi: plan_abi,
+            kernel_name: lowered.kernel.name,
+            params: lowered.kernel.params,
+        });
+    }
     let abi = build_stage4_gemm_abi_and_params(spec, plan, exec_family, b_kn_swz, hooks, (launch, false))?;
     Ok(PlannedGemmKernel::for_plan(
         spec.target_sm, isa_plan, plan, exec_family, b_kn_swz, kernel_name, abi,
@@ -5000,6 +5121,17 @@ fn emit_dense(
         .launch_plan
         .ok_or(GemmPlanError::TileUnsupportedOnFamily)?;
     let (b_kn_swz, kernel_name, params) = (planned.b_kn_swz, planned.kernel_name, planned.params);
+    if !ordered_planes && dense_uses_tiled_blackwell_wide_n(spec, plan, hooks, Launch::Whole) {
+        let lowered = lower_dense_tiled_blackwell_wide_n(spec, plan, kernel_name)?;
+        return certify_kernel(
+            Emitter::PersistentGemm,
+            facts,
+            planned.isa_plan,
+            lowered.peak_tmem_columns,
+            lowered.kernel,
+            lowered.abi,
+        );
+    }
     let mut kernel = match planned.exec_family {
         NvidiaIsaFamily::BlackwellTcgen05Tmem => {
             build_stage4_blackwell_tcgen05(spec, plan, b_kn_swz, ordered_planes, kernel_name, params, hooks)

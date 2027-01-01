@@ -2736,6 +2736,7 @@ pub fn validate_tiled_program_with_access_plan(
         let mut mark = |vid: BufferId, is_write: bool| {
             let allow_pred = is_pred
                 && (!is_write
+                    || sched.cluster[0] > 1
                     || !matches!(
                         prog.op_attachments.get(&op_idx),
                         Some(TileOpAttachment::TmaTransfer { .. })

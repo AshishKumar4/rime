@@ -1222,7 +1222,19 @@ pub(super) fn emit_tmem_tma_store(
         let global_cols = tile_map
             .and_then(|tm| tm.global_shape.last().copied())
             .filter(|&gn| !gn.is_multiple_of(u64::from(vp.inner_elems)));
+        let global_rows = tile_map
+            .and_then(|tm| {
+                tm.global_shape
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|ax| tm.global_shape.get(ax).copied())
+            })
+            .filter(|&gm| cta_group > 1 || !gm.is_multiple_of(u64::from(vp.outer_rows)));
         emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
+            if let Some(gm) = global_rows {
+                b.push(format!("setp.ge.u32 %p_done, %r_tmac1, {gm};"));
+                b.push(format!("@%p_done bra {sdone};"));
+            }
             let c0 = if out_col == 0 {
                 "%r_tmac0"
             } else {
