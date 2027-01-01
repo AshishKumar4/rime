@@ -1236,7 +1236,7 @@ fn decode_row_reduce_program(
                 .ok_or(RowSpecError::InvalidChainConfig)?;
             let view = input_views[arg_idx];
             let index_ok = match view.shape.len() {
-                1 => match view.axes.first().map(String::as_str) {
+                1 => match view.dim_names.first().map(String::as_str) {
                     Some("c") => {
                         side.index.row == Axis::Broadcast && side.index.col != Axis::Broadcast
                     }
