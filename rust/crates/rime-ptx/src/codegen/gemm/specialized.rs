@@ -1667,7 +1667,7 @@ mod tests {
         ret_specs: &[(usize, [usize; 3], u32)],
         scratch_bufs: &[usize],
         buffers: Vec<Vec<u8>>,
-    ) -> crate::codegen::machine::launch::RunResult {
+    ) -> crate::codegen::machine::launch::EvalResult {
         let abi = &gk.formal_abi;
         let kparams = &gk.module.kernels[0].params;
         let grid = [

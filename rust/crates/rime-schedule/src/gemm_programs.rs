@@ -1464,7 +1464,7 @@ pub fn build_tiled_batched_gemm_pipelined_program(
         a_smem,
         b_smem,
     ];
-    let mut tile_maps = vec![
+    let tile_maps = vec![
         ViewTileMap { view_id: 0, global_shape: a_gs, mappings: a_maps },
         ViewTileMap { view_id: 1, global_shape: b_gs, mappings: b_maps },
         ViewTileMap {
