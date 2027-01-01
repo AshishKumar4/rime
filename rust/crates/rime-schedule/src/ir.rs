@@ -468,6 +468,36 @@ impl KernelSchedule {
         }
     }
 
+    /// True iff SMEM view `view_id` is written exclusively via ring `AsyncCopy` ops (`ring: Some(_)`)
+    /// so its storage lives inside `rings[i].bytes_per_stage * stages` instead of a static slot.
+    fn is_ring_only_smem_view(&self, view_id: u32) -> bool {
+        let mut ring_written = false;
+        let mut oi = 0usize;
+        while oi < self.ops.len() {
+            match &self.ops[oi] {
+                ScheduleOp::AsyncCopy { dst, ring, .. } if *dst == view_id => {
+                    if ring.is_some() {
+                        ring_written = true;
+                    } else {
+                        return false;
+                    }
+                }
+                ScheduleOp::Product { acc, .. } if *acc == view_id => return false,
+                ScheduleOp::Reduce { dst, .. } if *dst == view_id => return false,
+                ScheduleOp::ScanStep { state, output, .. }
+                    if *state == view_id || *output == view_id =>
+                {
+                    return false;
+                }
+                ScheduleOp::Elementwise { output, .. } if *output == view_id => return false,
+                ScheduleOp::GenericStore { dst, .. } if *dst == view_id => return false,
+                _ => {}
+            }
+            oi += 1;
+        }
+        ring_written
+    }
+
     /// Checked total static + ring SMEM bytes requested by this schedule (`None` on overflow).
     pub fn checked_total_smem_bytes(&self) -> Option<u64> {
         let mut total: Option<u64> = Some(0u64);
@@ -486,7 +516,9 @@ impl KernelSchedule {
         }
         let mut vi = 0usize;
         while total.is_some() && vi < self.views.len() {
-            if self.views[vi].space == MemorySpace::Smem {
+            if self.views[vi].space == MemorySpace::Smem
+                && !self.is_ring_only_smem_view(self.views[vi].id)
+            {
                 let v_bytes = self.views[vi].checked_bytes();
                 total = match (total, v_bytes) {
                     (Some(t), Some(vb)) => t.checked_add(vb),

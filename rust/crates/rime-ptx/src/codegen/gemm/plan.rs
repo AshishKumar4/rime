@@ -344,7 +344,7 @@ pub fn next_tmem_pow2(cols: u32) -> Result<u32, GemmPlanError> {
 /// Single-turn Blackwell TMEM column count for `tile_n` accumulator columns plus `scale_cols`
 /// shared scale-factor columns (`next_tmem_pow2(tile_n + scale_cols)`, always `>= 32`).
 pub fn single_turn_tmem_cols(tile_n: u32, scale_cols: u32) -> Result<u32, GemmPlanError> {
-    if tile_n == 0 || tile_n > 256 || !tile_n.is_multiple_of(8) {
+    if tile_n == 0 || tile_n > 512 || !tile_n.is_multiple_of(8) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let raw = match tile_n.checked_add(scale_cols) {
@@ -982,9 +982,11 @@ pub fn blackwell_dense_tma_block_scales(
 }
 
 /// Whether a kernel gradient's rows lie MN-major in its stages on Blackwell (`tgmm_mn_rows`, of a type `tcgen05` reads so,
-/// `mn_major_reads_dtype`), by TMA or copied, whatever table gathers them.
+/// `mn_major_reads_dtype` or `SwizzleMode::None` 16B-atom TF32), by TMA or copied, whatever table gathers them.
 pub fn blackwell_tgmm_rows_mn(req: GemmPlanRequest) -> bool {
-    tgmm_mn_rows(req) && mn_major_reads_dtype(NvidiaIsaFamily::BlackwellTcgen05Tmem, req.dtype)
+    tgmm_mn_rows(req)
+        && (mn_major_reads_dtype(NvidiaIsaFamily::BlackwellTcgen05Tmem, req.dtype)
+            || matches!(req.dtype, MmaDType::Tf32))
 }
 
 /// Minimum `tile_n` needed so each output block-quantization segment is a whole multiple of its
@@ -1501,7 +1503,7 @@ fn blackwell_select_raw_tile(
     // idle, a 64-column B128 tile avoids doubling computed columns to 512 and increases pipeline depth and SM wave
     // coverage without multiplying A-replay once 256-wide tiles already saturate the device.
     let rows_lie = matches!(req.scale_mode, GemmScaleMode::None) && blackwell_tgmm_rows_mn(req);
-    let rows_lie_tn = if eff_n >= 256 {
+    let rows_lie_tn = if eff_n >= 256 && !matches!(req.dtype, MmaDType::Tf32) {
         let pad256 = eff_n.div_ceil(256).saturating_mul(256);
         let pad64 = eff_n.div_ceil(64).saturating_mul(64);
         let tiles256 = eff_m.div_ceil(128).saturating_mul(eff_n.div_ceil(256));
@@ -1611,6 +1613,32 @@ pub const fn blackwell_is_layout_b(
         && tile_m == 128
 }
 
+fn blackwell_dc_max_tile_n(req: GemmPlanRequest, facts: NvidiaTargetFacts) -> u32 {
+    if matches!(req.scale_mode, GemmScaleMode::StepScales1x128) {
+        128
+    } else if blackwell_dense_wide_n_eligible(req, facts, 1)
+        && (req.requested_tile_n == 384 || req.requested_tile_n == 512)
+        && (req.requested_tile_m == 0 || req.requested_tile_m == 256)
+    {
+        512
+    } else {
+        256
+    }
+}
+
+fn blackwell_dc_tile_n_valid(
+    tm: u32,
+    tn: u32,
+    raw_cg: u32,
+    max_tn: u32,
+    dtype: MmaDType,
+) -> bool {
+    if tn == 0 || tn > max_tn {
+        return false;
+    }
+    tn <= 256 || crate::codegen::legalize::blackwell_wide_n_tile_valid(raw_cg == 2, tm, tn, dtype)
+}
+
 fn derive_blackwell_dc_tile_cluster(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -1620,16 +1648,9 @@ fn derive_blackwell_dc_tile_cluster(
         || matches!(req.scale_mode, GemmScaleMode::BlockScaledMxFp8);
     // Only `StepScales1x128` holds `tile_n` live FP32 accumulators in registers; block-scaled
     // MXFP8/NVFP4 accumulate in TMEM and stage up to 8 B-scale columns (`tile_n <= 256`).
-    let max_tn = if matches!(
-        req.scale_mode,
-        GemmScaleMode::StepScales1x128
-    ) {
-        128
-    } else {
-        256
-    };
+    let max_tn = blackwell_dc_max_tile_n(req, facts);
     let (tm, tn, raw_cg) = blackwell_select_raw_tile(req, facts);
-    if tn == 0 || tn > max_tn {
+    if !blackwell_dc_tile_n_valid(tm, tn, raw_cg, max_tn, req.dtype) {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let min_2cta_tn = bq_min_tile_n(req.epilogue, req.output_dtype, false, true);
@@ -2113,6 +2134,32 @@ pub const fn gemm_local_m(
     if div == 0 { tile_m } else { tile_m / div }
 }
 
+/// Single source of truth for B's 2D TMA box rows (`N` extent per TMA copy), shared between
+/// Stage 4 (`derive_gemm_box_mn`) and legacy `emit_gemm_ptx`.
+pub const fn gemm_b_box_n(
+    family: NvidiaIsaFamily,
+    cta_group: u32,
+    tile_m: u32,
+    tile_n: u32,
+    epilogue: GemmEpilogue,
+) -> u32 {
+    let local_n = tile_n / cta_group;
+    if epilogue.is_gated_packed() {
+        match family {
+            NvidiaIsaFamily::BlackwellConsumerMmaTma => tile_n / 4,
+            _ => local_n / 2,
+        }
+    } else if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && cta_group == 2
+        && tile_m == 256
+        && tile_n > 256
+    {
+        if tile_n == 384 { 64 } else { 128 }
+    } else {
+        local_n
+    }
+}
+
 pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) -> (u32, u32) {
     let cta_group = if plan.uses_cta_group_2 { 2u32 } else { 1u32 };
     let box_m = if hopper_mcast_2x1(&plan) {
@@ -2120,15 +2167,7 @@ pub const fn derive_gemm_box_mn(plan: GemmLaunchPlan, epilogue: GemmEpilogue) ->
     } else {
         plan.tile_m / cta_group
     };
-    let local_n = plan.tile_n / cta_group;
-    let box_n = if epilogue.is_gated_packed() {
-        match plan.family {
-            NvidiaIsaFamily::BlackwellConsumerMmaTma => plan.tile_n / 4,
-            _ => local_n / 2,
-        }
-    } else {
-        local_n
-    };
+    let box_n = gemm_b_box_n(plan.family, cta_group, plan.tile_m, plan.tile_n, epilogue);
     (box_m, box_n)
 }
 
@@ -2502,6 +2541,18 @@ pub const fn block_scale_sf_slots(req: GemmPlanRequest, tile_k: u32) -> u32 {
 
 /// Extra SMEM bytes per stage needed by warps 6..7 to stage 512 B `[32, 16]` scale blocks for
 /// `tcgen05.cp.32x128b.warpx4` on Blackwell warp-specialized block-scaled kernels.
+/// Number of 128-column B-scale chunks for `tile_n` (`ceil(tile_n / 128)` clamped to `1..=4`).
+pub const fn block_scale_sfb_chunks(tile_n: u32) -> u32 {
+    let raw = tile_n.div_ceil(128);
+    if raw < 1 {
+        1
+    } else if raw > 4 {
+        4
+    } else {
+        raw
+    }
+}
+
 pub const fn block_scale_smem_bytes_per_stage(
     req: GemmPlanRequest,
     exec_family: NvidiaIsaFamily,
@@ -2516,7 +2567,7 @@ pub const fn block_scale_smem_bytes_per_stage(
     if slots == 0 {
         return 0;
     }
-    let sfb_chunks = if tile_n > 128 { 2 } else { 1 };
+    let sfb_chunks = block_scale_sfb_chunks(tile_n);
     slots * (1 + sfb_chunks) * 512
 }
 
@@ -2528,7 +2579,7 @@ pub const fn block_scale_tmem_cols(req: GemmPlanRequest, tile_n: u32, tile_k: u3
     if !needs {
         return 0;
     }
-    let sfb_chunks = if tile_n > 128 { 2 } else { 1 };
+    let sfb_chunks = block_scale_sfb_chunks(tile_n);
     let slots = block_scale_sf_slots(req, tile_k);
     let eff_slots = if slots == 0 { 1 } else { slots };
     eff_slots * (4 + 4 * sfb_chunks)
@@ -2701,6 +2752,15 @@ fn tgmm_mn_atom_swizzle(
     dtype: MmaDType,
     columns: u32,
 ) -> Option<SwizzleMode> {
+    // Blackwell `tcgen05.mma.kind::tf32` supports MN-major `SwizzleMode::None` (16B core matrices,
+    // LBO = 128, SBO = tile_k * 16), letting TF32 TGMM stage via 64-thread 16B `cp.async.cg`
+    // instead of falling back to 64-thread scalar transpose (`TgmmLoads::Transposed`).
+    if matches!(family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(dtype, MmaDType::Tf32)
+        && gemm_row_stride_tma_aligned(dtype, columns)
+    {
+        return Some(SwizzleMode::None);
+    }
     match gemm_n_minor_swizzle(family, dtype, columns, SwizzleMode::B128) {
         Some(swizzle) if gemm_tma_swizzle_legal(family, dtype, columns, swizzle) => Some(swizzle),
         _ => None,
@@ -2900,6 +2960,18 @@ const fn tgmm_gather4_ok(exec_family: NvidiaIsaFamily, swz: SwizzleMode, tile_k:
         && tile_k.is_multiple_of(4)
 }
 
+fn gemm_n_minor_box_n(exec_family: NvidiaIsaFamily, epilogue: GemmEpilogue, local_n: u32) -> u32 {
+    if epilogue.is_gated_packed() {
+        local_n / 2
+    } else if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && local_n == 192 {
+        64
+    } else if matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem) && local_n == 256 {
+        128
+    } else {
+        local_n
+    }
+}
+
 /// The operands of `rows` that TMA loads into a tile with `swizzle`. A TMA box is a row wide: where no swizzle fits
 /// one, the row lies in pieces of 16 bytes, which only threads write.
 fn gemm_loaded_rows(
@@ -2939,7 +3011,7 @@ fn gemm_loaded_rows(
     let b_tma = if !rows.b_tma {
         false
     } else if rows.b_n_minor {
-        let box_n = if req.epilogue.is_gated_packed() { local_n / 2 } else { local_n };
+        let box_n = gemm_n_minor_box_n(exec_family, req.epilogue, local_n);
         match gemm_n_minor_swizzle(exec_family, req.dtype, box_n, swizzle) {
             Some(b) => gemm_tma_swizzle_legal(exec_family, req.dtype, box_n, b),
             None => false,
@@ -4065,6 +4137,15 @@ fn plan_gemm_rows_cluster(
     }
 }
 
+fn tile_requires_both_tma(
+    exec_family: NvidiaIsaFamily,
+    cta_group: u32,
+    cluster_ctas: u32,
+    tile_n: u32,
+) -> bool {
+    blackwell_a_mcast_peers_of(exec_family, cta_group, cluster_ctas) > 1 || tile_n > 256
+}
+
 fn plan_gemm_rows_cluster_once(
     req: GemmPlanRequest,
     facts: NvidiaTargetFacts,
@@ -4088,7 +4169,7 @@ fn plan_gemm_rows_cluster_once(
     if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) && cluster_ctas > 1 && !loaded.b_tma {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
-    if blackwell_a_mcast_peers_of(exec_family, cta_group, cluster_ctas) > 1
+    if tile_requires_both_tma(exec_family, cta_group, cluster_ctas, tile_n)
         && (!loaded.a_tma || !loaded.b_tma)
     {
         return Err(GemmPlanError::TileUnsupportedOnFamily);
@@ -4426,8 +4507,51 @@ pub const fn blackwell_swapped_ab_epilogue_box(
     }
 }
 
+/// Whether a dense Blackwell `tcgen05` `cta_group::2` request may run 2-subtile wide-N tiling
+/// (`tile_m == 256`, `tile_n ∈ {384, 512}`, `tmem_turns == 1`), sharing one `A[128, tile_k]` SMEM
+/// tile across two `tcgen05.mma.cta_group::2` N-subtiles (`256 + 128` or `256 + 256`).
+pub const fn blackwell_dense_wide_n_eligible(
+    req: GemmPlanRequest,
+    facts: NvidiaTargetFacts,
+    b_parts: u8,
+) -> bool {
+    matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && facts.supports_tma
+        && facts.supports_cta_group_2
+        && matches!(
+            req.dtype,
+            MmaDType::Bf16 | MmaDType::F16 | MmaDType::F8E4M3 | MmaDType::F8E5M2
+        )
+        && matches!(
+            req.output_dtype,
+            GemmOutputDType::Bf16 | GemmOutputDType::F16 | GemmOutputDType::F32
+        )
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && b_parts == 1
+}
+
+/// Single owner predicate for whether a planned dense Blackwell `tcgen05` `cta_group::2` kernel
+/// executes 2-subtile wide-N (`tile_m == 256`, `tile_n ∈ {384, 512}`).
+pub const fn is_blackwell_wide_n_2subtile(req: GemmPlanRequest, plan: GemmLaunchPlan) -> bool {
+    matches!(plan.exec_family(), NvidiaIsaFamily::BlackwellTcgen05Tmem)
+        && matches!(req.kind, GemmKernelKind::Dense)
+        && matches!(req.scale_mode, GemmScaleMode::None)
+        && matches!(req.epilogue, GemmEpilogue::Plain)
+        && crate::codegen::legalize::blackwell_wide_n_tile_valid(
+            plan.uses_cta_group_2,
+            plan.tile_m,
+            plan.tile_n,
+            req.dtype,
+        )
+        && plan.uses_tma
+        && plan.b_uses_tma
+}
+
 const fn swapped_ab_cta_group(req: GemmPlanRequest, requested_cluster: u32) -> u32 {
     if requested_cluster == 2
+        || requested_cluster == 4
         || (requested_cluster == 0
             && req.requested_tile_n == 256
             && matches!(req.requested_tile_m, 16 | 32))
@@ -4452,7 +4576,15 @@ const fn is_swapped_ab_request(
     {
         return false;
     }
-    if swapped_ab_cta_group(req, requested_cluster) == 2 {
+    if requested_cluster == 4 {
+        facts.supports_cta_group_2
+            && facts.portable_cluster_ctas >= 4
+            && req.persistent
+            && req.n > 256
+            && blackwell_max_active_clusters(facts.multiprocessors, 4) > 0
+            && matches!(req.requested_tile_m, 32 | 64)
+            && matches!(req.requested_tile_n, 0 | 256)
+    } else if swapped_ab_cta_group(req, requested_cluster) == 2 {
         facts.supports_cta_group_2
             && blackwell_max_active_clusters(facts.multiprocessors, 2) > 0
             && matches!(req.requested_tile_m, 16 | 32 | 64)
@@ -4533,6 +4665,7 @@ fn plan_blackwell_dense_swapped_ab(
     requested_cluster: u32,
 ) -> Result<GemmLaunchPlan, GemmPlanError> {
     let cg = swapped_ab_cta_group(req, requested_cluster);
+    let cluster_ctas = if requested_cluster == 4 && cg == 2 { 4 } else { cg };
     let tile_m = req.requested_tile_m;
     let tile_n = 128 * cg;
     let local_m = tile_m / cg;
@@ -4552,7 +4685,7 @@ fn plan_blackwell_dense_swapped_ab(
         return Err(GemmPlanError::TileUnsupportedOnFamily);
     }
     let persistent = req.persistent;
-    let tile = (tile_m, tile_n, tile_k, cg, cg);
+    let tile = (tile_m, tile_n, tile_k, cg, cluster_ctas);
     let (splits, active_ctas, grid_block_n, takes_turns) =
         gemm_grid(req, facts.family, facts, tile, persistent, false)?;
     let (tmem_turns, tmem_columns) = swapped_ab_tmem(takes_turns, tile_m, facts.max_tmem_columns)?;
@@ -4582,7 +4715,7 @@ fn plan_blackwell_dense_swapped_ab(
         tile_n,
         tile_k,
         stages,
-        cluster_ctas: cg,
+        cluster_ctas,
         uses_cta_group_2: cg == 2,
         warpgroups: 1,
         threads_per_block: 256,

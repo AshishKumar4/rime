@@ -5620,7 +5620,7 @@ fn rank_dense_gemm_tiles_pass(
                 req.requested_tile_k == 0 && plan.tile_k < red_k.next_multiple_of(step_k)
             };
             let bad_swz = match TgmmLoads::planned(req, *plan, reads) {
-                TgmmLoads::MnMajor { a, b } => {
+                TgmmLoads::MnMajor { a, b } if !matches!(req.dtype, MmaDType::Tf32) => {
                     (req.n >= row_k && a.swizzle.bytes() < SwizzleMode::B64.bytes())
                         || (req.k >= row_k && b.swizzle.bytes() < min_b_swz_for(plan))
                 }

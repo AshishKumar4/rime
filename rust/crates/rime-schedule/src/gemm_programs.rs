@@ -1268,8 +1268,8 @@ mod tests {
         .expect("build_tiled_batched_gemm_program");
         verify_all(&batched, TargetSm::Sm103a);
 
-        // 4. Blackwell 2-CTA wide-N (`256×384`, `256×512`, `256×192` explicit TMEM)
-        for (tile_n, stages) in [(384u32, 4u32), (512, 3), (192, 7)] {
+        // 4. Blackwell 2-CTA wide-N (`256×384` st=5 = 200 KiB, `256×512` st=4 = 192 KiB, `256×192` st=7 = 196 KiB)
+        for (tile_n, stages) in [(384u32, 5u32), (512, 4), (192, 7)] {
             let bw = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
                 name: format!("test_bw_2cta_256x{tile_n}_s{stages}"),
                 m: 4096,

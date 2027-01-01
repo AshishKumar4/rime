@@ -1868,6 +1868,70 @@ mod tests {
                 }
             }
         }
+
+        // Blackwell TF32 TGMM uses MN-major `SwizzleMode::None` 16B-atom `cp.async.cg` staging
+        // instead of 64-thread scalar transpose (`TgmmLoads::Transposed`), executing bit-exact.
+        {
+            let (n, k) = (128usize, 128usize);
+            let mut facts = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
+            facts.multiprocessors = 2;
+            let req = GemmPlanRequest {
+                dtype: MmaDType::Tf32,
+                ..test_tgmm_f32_req(m_tok, n, k, groups, GemmGatherMode::None, 1)
+            };
+            let spec = test_grouped_spec(TargetSm::Sm103a, req);
+            let kern = emit_grouped_tgmm_ptx_with_facts(spec, facts).expect("Sm103a TF32 MN-major TGMM");
+            let name = &kern.module.kernels[0].name;
+            assert!(name.starts_with("rime_tgmm_tf32_"), "expected tf32 tgmm symbol, got {name}");
+            assert!(
+                kern.module.kernels[0].body.stmts().unwrap().iter().any(|s| matches!(
+                    s,
+                    crate::codegen::inst::PtxStmt::Op {
+                        inst: crate::codegen::inst::PtxInst::CpAsync { bytes: 16, cache_global: true },
+                        ..
+                    }
+                )),
+                "Blackwell TF32 MN-major TGMM must stage via 16B cp.async.cg, not scalar transpose"
+            );
+            let (dy, x) = (draw(m_tok * n, 3), draw(m_tok * k, 4));
+            let GridDimRule::Fixed(grid_x) = kern.formal_abi.grid_rules[0] else {
+                panic!("tf32 tgmm fixed grid");
+            };
+            let mut params = tgmm_operands(&kern, [m_tok, m_tok], [n, k], 4);
+            params.extend([
+                ("p_offsets", ParamVal::Buf(2)),
+                ("p_dw", ParamVal::Buf(3)),
+                ("p_groups", ParamVal::U32(groups as u32)),
+                ("p_n", ParamVal::U32(n as u32)),
+                ("p_k", ParamVal::U32(k as u32)),
+                ("p_m_tok", ParamVal::U32(m_tok as u32)),
+                ("p_m_src", ParamVal::U32(m_tok as u32)),
+            ]);
+            let res = run_ptx_grid(
+                &kern.ptx_text,
+                [grid_x, 1],
+                kern.threads_per_block,
+                kern.smem_bytes,
+                &params,
+                vec![
+                    f32_bytes(&dy),
+                    f32_bytes(&x),
+                    s32_bytes(&offsets),
+                    f32_bytes(&vec![0.0f32; groups * n * k]),
+                ],
+            );
+            let out = read_f32s(&res.buffers[3]);
+            for g in 0..groups {
+                let (t0, t1) = (offsets[g] as usize, offsets[g + 1] as usize);
+                for r in [0usize, 17, 63, 127] {
+                    for c in [0usize, 29, 64, 127] {
+                        let want: f32 = (t0..t1).map(|t| dy[t * n + r] * x[t * k + c]).sum();
+                        let got = out[(g * n + r) * k + c];
+                        assert!(!got.is_nan() && got == want, "Sm103a TF32 TGMM g={g} ({r},{c}): {got} != {want}");
+                    }
+                }
+            }
+        }
     }
 
     fn test_tgmm_f32_req(

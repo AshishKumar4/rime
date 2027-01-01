@@ -1474,7 +1474,7 @@ pub(super) fn emit_tmem_drain_vec(
             Ok(())
         };
         let loop_end = n_cols - chunk;
-        if loop_end > 0 {
+        if loop_end > chunk {
             body.push("mov.u32 %r_tcidx, 0;".into());
             body.push(format!("L_TD_{tag}:"));
             body.push("add.u32 %r_idx, %r_off, %r_tcidx;".into());
@@ -1484,6 +1484,11 @@ pub(super) fn emit_tmem_drain_vec(
             body.push(format!("add.u32 %r_tcidx, %r_tcidx, {chunk};"));
             body.push(format!("setp.lt.u32 %p_done, %r_tcidx, {loop_end};"));
             body.push(format!("@%p_done bra L_TD_{tag};"));
+        } else if loop_end == chunk {
+            body.push("mov.u32 %r_idx, %r_off;".into());
+            emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &refs, "%r_idx");
+            emit_tcgen05_wait_ld(body);
+            emit_stores_for(body, Some(0))?;
         }
         // Peel the final chunk straight-line outside the loop so callers can splice TMEM release /
         // dealloc immediately after the final `tcgen05.wait::ld` and before the final stores
