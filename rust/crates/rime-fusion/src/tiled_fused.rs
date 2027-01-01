@@ -347,6 +347,9 @@ fn finalize_tiled_fused_candidate(
     if dag.accurate {
         attrs.push(("accurate".into(), AttrVal::Bool(true)));
     }
+    if ctx.options.deterministic {
+        attrs.push(("deterministic".into(), AttrVal::Bool(true)));
+    }
     let mut rep = Replacement::new(
         anchor,
         replaced_nodes,
@@ -519,24 +522,23 @@ fn try_fuse_rmsnorm_gemm(
     let Op::Composite { name, attrs, .. } = &norm.op else {
         return None;
     };
-    if name != "rime.row_norm_fwd"
-        || !matches!(attr_str(attrs, "kind"), None | Some("rmsnorm"))
-        || !matches!(attr_str(attrs, "residual"), None | Some("none"))
-        || !matches!(attr_str(attrs, "epilogue"), None | Some("plain"))
-        || attr_bool(attrs, "emit_msq", false)
-        || attr_bool(attrs, "after_cast", false)
-    {
+    if name != "rime.row_norm_fwd" {
         return None;
     }
-    let eps = match find_attr(attrs, "eps") {
-        Some(AttrVal::F64(f)) => *f as f32,
-        _ => 1e-6f32,
-    };
-    let (x_val, gamma_opt) = match norm.operands.as_slice() {
-        [x] => (*x, None),
-        [x, g] => (*x, Some(*g)),
+    // Strict allow-list parser shared with `boundary_fusion`: rejects `weight_offset=true`
+    // (Gemma/Qwen4 `1+w`), `has_bias=true` (bias-only), gated/residual/non-plain norms,
+    // `inverse_rounded`, `weight_first`, `weight_period!=1`, `after_cast`, `emit_msq`, and hooks.
+    let parsed = crate::boundary_fusion::parse_rmsnorm_fwd_attrs(attrs, false, true)?;
+    let eps = parsed.eps as f32;
+    let (x_val, gamma_opt) = match (parsed.has_weight, norm.operands.as_slice()) {
+        (false, [x]) => (*x, None),
+        (true, [x, g]) => (*x, Some(*g)),
         _ => return None,
     };
+    let rep_set: HashSet<NodeId> = [norm_id, gemm.node_id].into_iter().collect();
+    if norm.results.iter().skip(1).any(|&res| value_escapes(index, res, &rep_set)) {
+        return None;
+    }
     let x_sh = graph.value_shape(x_val);
     if x_sh.dims.as_slice() != [gemm.m, gemm.k]
         || graph.value_shape(gemm.rhs).dtype != graph.value_shape(gemm.lhs).dtype
@@ -589,7 +591,7 @@ fn try_fuse_rmsnorm_gemm(
             ),
         ],
         (norm_dt, BridgePlacement::OnChipOnly, BridgeSpace::Smem),
-        ctx.options.accurate,
+        ctx.options.accurate || parsed.accurate,
     );
     finalize_tiled_fused_candidate(ctx, gemm.node_id, vec![norm_id, gemm.node_id], &operand_vals, &[gemm.out], dag)
 }
@@ -805,6 +807,11 @@ fn try_fuse_attention_gemm(
         vec![batch, heads_q, seq_q, value_dim]
     };
     let placement = if heads_q > 1 {
+        // Multi-head `ReduceAcrossGrid` accumulates heads via unordered `red.global.add.f32`;
+        // refuse under `deterministic` so runs stay bit-identical.
+        if ctx.options.deterministic {
+            return None;
+        }
         BridgePlacement::ReduceAcrossGrid
     } else {
         BridgePlacement::OnChipOnly
@@ -1035,6 +1042,11 @@ fn try_fuse_recurrence_gemm(
         .map(|&v| slot_from_value(graph, v))
         .collect::<Option<_>>()?;
     let placement = if heads_v > 1 {
+        // Multi-head `ReduceAcrossGrid` accumulates heads via unordered `red.global.add.f32`;
+        // refuse under `deterministic` so runs stay bit-identical.
+        if ctx.options.deterministic {
+            return None;
+        }
         BridgePlacement::ReduceAcrossGrid
     } else {
         BridgePlacement::OnChipOnly
@@ -1304,6 +1316,120 @@ mod tests {
             let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
             assert!(matches!(dag.stages[0].kind, FusedStageKind::Gemm { m: 128, n: 64, k: 64, transpose_b: true, .. }));
             assert!(matches!(dag.stages[1].kind, FusedStageKind::Gemm { m: 128, n: 32, k: 64, transpose_b: true, .. }));
+        }
+
+        // 5. RMSNorm -> Gemm strict attribute contract: `weight_offset=true` (Gemma/Qwen4 `1+w`)
+        //    and bias-only (`has_weight=false, has_bias=true`) MUST be declined; plain
+        //    `weight_offset=false, has_weight=true` fuses cleanly.
+        for (label, extra_attrs, want_fused) in [
+            ("plain_weighted", vec![("has_weight", AttrVal::Bool(true)), ("weight_offset", AttrVal::Bool(false))], true),
+            ("weight_offset_true", vec![("has_weight", AttrVal::Bool(true)), ("weight_offset", AttrVal::Bool(true))], false),
+            ("bias_only", vec![("has_weight", AttrVal::Bool(false)), ("has_bias", AttrVal::Bool(true))], false),
+        ] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
+            let (_, aux) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64])]);
+            let (_, w) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
+            let mut nattrs = vec![
+                ("kind".into(), AttrVal::Str("rmsnorm".into())),
+                ("residual".into(), AttrVal::Str("none".into())),
+                ("epilogue".into(), AttrVal::Str("plain".into())),
+                ("eps".into(), AttrVal::F64(1e-6)),
+            ];
+            for (k, v) in extra_attrs {
+                nattrs.push((k.into(), v));
+            }
+            let (_, n_out) = g.push_node(
+                Op::Composite { name: "rime.row_norm_fwd".into(), version: 1, attrs: nattrs },
+                vec![x[0], aux[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 64]), Shape::new(Dtype::F32, [128])],
+            );
+            let (_, y) = g.push_node(
+                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                vec![n_out[0], w[0]],
+                vec![Shape::new(Dtype::F32, [128, 64])],
+            );
+            g.outputs = vec![y[0]];
+            let idx = GraphIndex::build(&g);
+            let mut claimed = HashSet::new();
+            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &mut claimed);
+            assert_eq!(
+                reps.len() == 1,
+                want_fused,
+                "{label}: RMSNorm->Gemm fusion expectation mismatch, got {reps:?}"
+            );
+        }
+
+        // 6. Deterministic mode refuses multi-head `ReduceAcrossGrid` Attention/Recurrence -> Gemm
+        //    while allowing single-head `OnChipOnly` chains and propagating `deterministic=true`.
+        {
+            let det_opts = RewriteOptions { deterministic: true, ..opts.clone() };
+            for (heads_q, want_fused) in [(4u64, false), (1u64, true)] {
+                let mut g = Graph::default();
+                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, heads_q, 64, 64])]);
+                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 1, 64, 64])]);
+                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 1, 64, 64])]);
+                let (_, wo) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [heads_q * 64, 64])]);
+                let (_, ao) = g.push_node(
+                    Op::Composite {
+                        name: "rime.attention".into(),
+                        version: 1,
+                        attrs: vec![
+                            ("direction".into(), AttrVal::Str("forward".into())),
+                            ("layout".into(), AttrVal::Str("bhsd".into())),
+                            ("mask".into(), AttrVal::Str("causal".into())),
+                        ],
+                    },
+                    vec![q[0], k[0], v[0]],
+                    vec![Shape::new(Dtype::Bf16, [1, heads_q, 64, 64]), Shape::new(Dtype::F32, [1, heads_q, 64])],
+                );
+                let (_, tr) = g.push_node(Op::Transpose { dims: vec![0, 2, 1, 3] }, vec![ao[0]], vec![Shape::new(Dtype::Bf16, [1, 64, heads_q, 64])]);
+                let (_, rs) = g.push_node(Op::Reshape, vec![tr[0]], vec![Shape::new(Dtype::Bf16, [64, heads_q * 64])]);
+                let (_, y) = g.push_node(
+                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                    vec![rs[0], wo[0]],
+                    vec![Shape::new(Dtype::F32, [64, 64])],
+                );
+                g.outputs = vec![y[0]];
+                let idx = GraphIndex::build(&g);
+                let mut claimed = HashSet::new();
+                let reps = fuse_tiled_regions(&g, &idx, facts, &det_opts, &|_| true, &mut claimed);
+                assert_eq!(reps.len() == 1, want_fused, "det attention heads_q={heads_q}: {reps:?}");
+                if want_fused {
+                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                }
+            }
+            for (heads_v, want_fused) in [(2u64, false), (1u64, true)] {
+                let mut g = Graph::default();
+                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
+                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
+                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, heads_v, 64])]);
+                let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, heads_v, 1, 64, 64])]);
+                let (_, wo) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [heads_v * 64, 64])]);
+                let (_, ro) = g.push_node(
+                    Op::Composite {
+                        name: "rime.recurrence_chunk_o".into(),
+                        version: 1,
+                        attrs: vec![("decay".into(), AttrVal::Str("none".into()))],
+                    },
+                    vec![q[0], k[0], v[0], h[0]],
+                    vec![Shape::new(Dtype::Bf16, [1, 64, heads_v, 64])],
+                );
+                let (_, rs) = g.push_node(Op::Reshape, vec![ro[0]], vec![Shape::new(Dtype::Bf16, [64, heads_v * 64])]);
+                let (_, y) = g.push_node(
+                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
+                    vec![rs[0], wo[0]],
+                    vec![Shape::new(Dtype::F32, [64, 64])],
+                );
+                g.outputs = vec![y[0]];
+                let idx = GraphIndex::build(&g);
+                let mut claimed = HashSet::new();
+                let reps = fuse_tiled_regions(&g, &idx, facts, &det_opts, &|_| true, &mut claimed);
+                assert_eq!(reps.len() == 1, want_fused, "det recurrence heads_v={heads_v}: {reps:?}");
+                if want_fused {
+                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                }
+            }
         }
     }
 }

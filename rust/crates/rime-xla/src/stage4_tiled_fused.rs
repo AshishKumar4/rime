@@ -14,11 +14,12 @@ use rime_facts::TargetSm;
 use rime_fusion::tiled_fused::{decode_dag_hex, target_capabilities_for};
 use rime_ptx::codegen::certify::{EmitError, certify_kernel};
 use rime_ptx::codegen::cute::lower_tiled_schedule;
+use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::ir::PtxRegDecl;
 use rime_ptx::codegen::legalize::{LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts};
 use rime_ptx::codegen::ratchet::Emitter;
 use rime_schedule::fused_dag::{
-    FusedStageKind, TiledFusedDag, build_tiled_fused_program,
+    BridgePlacement, FusedStageKind, TiledFusedDag, build_tiled_fused_program,
 };
 use rime_schedule::ir::{ScalarDType, ScheduleOp};
 use rime_schedule::tile_graph::TiledProgram;
@@ -317,6 +318,7 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
     let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let dag_hex = attrs.take_req_str("dag_hex")?;
     let accurate = attrs.take_bool("accurate", false)?;
+    let deterministic = attrs.take_bool("deterministic", false)?;
     let uses_pdl = attrs.take_bool("uses_pdl", false)?;
     if let Err(why) = attrs.ensure_empty() {
         return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: {why}")));
@@ -328,6 +330,13 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         Ok(d) => d,
         Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: invalid dag_hex: {why}"))),
     };
+    if deterministic
+        && dag.bridges.iter().any(|b| b.placement == BridgePlacement::ReduceAcrossGrid)
+    {
+        return Ok(PlanResult::declined(format!(
+            "{COMPOSITE_TILED_FUSED}: deterministic mode declines unordered ReduceAcrossGrid atomics"
+        )));
+    }
     if dag.accurate != accurate {
         return Ok(PlanResult::declined(format!(
             "{COMPOSITE_TILED_FUSED}: accurate attr {accurate} != dag.accurate {}",
@@ -384,6 +393,17 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
         Ok(l) => l,
         Err(why) => return Ok(PlanResult::declined(format!("{COMPOSITE_TILED_FUSED}: lower failed: {why:?}"))),
     };
+    if deterministic
+        && lowered.kernel.body.stmts().is_ok_and(|stmts| {
+            stmts
+                .iter()
+                .any(|s| matches!(s, PtxStmt::Op { inst, .. } if inst.is_unordered_float_atomic()))
+        })
+    {
+        return Ok(PlanResult::declined(format!(
+            "{COMPOSITE_TILED_FUSED}: deterministic mode declines unordered floating-point atomics"
+        )));
+    }
     if lowered.smem_bytes > req.target.smem_per_block_optin {
         return Ok(PlanResult::declined(format!(
             "{COMPOSITE_TILED_FUSED}: smem {} B > limit {} B",
@@ -494,7 +514,7 @@ mod tests {
     use super::*;
     use rime_fusion::tiled_fused::encode_dag_hex;
     use rime_schedule::fused_dag::{
-        BridgePlacement, BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot, FusedReadout,
+        BridgeSpace, FusedBridge, FusedDecayKind, FusedOutputSlot, FusedReadout,
         FusedRecurrenceKind, FusedStage, FusedTensorSlot, FusedValueRef, TILED_FUSED_DAG_VERSION,
     };
     use rime_schedule::tile_graph::RowReduceMode;
@@ -785,6 +805,13 @@ mod tests {
             let comp = compile_planned(&req, &plan);
             assert_eq!(comp.launches.len(), 1);
             assert_eq!(comp.launches[0].zeroed_output_indices, vec![0], "multi-head ChunkO->Gemm must zero Y");
+
+            let mut det_req = req.clone();
+            det_req.attrs.push(("deterministic".into(), AttrValue::Bool(true)));
+            assert!(
+                matches!(plan_region(&det_req).unwrap(), PlanOutcome::Declined(_)),
+                "deterministic=true must decline ReduceAcrossGrid ChunkO->Gemm"
+            );
 
             let mut gated_dag = rec_dag;
             if let FusedStageKind::Recurrence { has_write_gate, .. } = &mut gated_dag.stages[0].kind {

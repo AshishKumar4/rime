@@ -1268,6 +1268,24 @@ fn vector_modifier(lanes: usize) -> &'static str {
 }
 
 impl<R> PtxInst<R> {
+    /// Whether this instruction performs an unordered floating-point or CAS global reduction
+    /// whose rounding can vary across runs under non-deterministic thread scheduling.
+    pub const fn is_unordered_float_atomic(&self) -> bool {
+        matches!(
+            self,
+            Self::RedGlobal {
+                op: RedOp::AddBf16
+                    | RedOp::AddBf16x2
+                    | RedOp::AddF16
+                    | RedOp::AddF16x2
+                    | RedOp::AddF32
+                    | RedOp::AddF64,
+                ..
+            } | Self::TmaReduceAdd { .. }
+                | Self::AtomGlobalCas { .. }
+        )
+    }
+
     /// The exact PTX opcode with all its modifiers.
     pub fn opcode(&self) -> String {
         match self {

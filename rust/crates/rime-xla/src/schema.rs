@@ -1012,6 +1012,7 @@ const INDEXER_SCORES_ATTRS: &[AttrSpec] = &[
 const TILED_FUSED_ATTRS: &[AttrSpec] = &[
     req_str("dag_hex", &[]),
     opt_bool("accurate", false),
+    opt_bool("deterministic", false),
     opt_bool("uses_pdl", false),
 ];
 

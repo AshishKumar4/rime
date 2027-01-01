@@ -7,7 +7,7 @@ use rime_fusion::deterministic_splits;
 use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
-use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
+use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
@@ -18,8 +18,8 @@ use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
     COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
-    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS,
-    schema_for,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_TILED_FUSED, COMPOSITE_VERSION, CompositeFamily,
+    SUMMED_IN_PARTS, schema_for,
 };
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
@@ -273,14 +273,9 @@ impl TryFrom<EmittedKernel> for Launch {
         let mut repeatable = true;
         for entry in &kernel.module.kernels {
             let body = entry.body.stmts().map_err(Error::internal)?;
-            repeatable &= !body.iter().any(|stmt| matches!(stmt, PtxStmt::Op {
-                inst: PtxInst::RedGlobal {
-                    op: RedOp::AddBf16 | RedOp::AddBf16x2 | RedOp::AddF16 | RedOp::AddF16x2 | RedOp::AddF32 | RedOp::AddF64,
-                    ..
-                }
-                    | PtxInst::TmaReduceAdd { .. } | PtxInst::AtomGlobalCas { .. },
-                ..
-            }));
+            repeatable &= !body
+                .iter()
+                .any(|stmt| matches!(stmt, PtxStmt::Op { inst, .. } if inst.is_unordered_float_atomic()));
         }
         let code = Arc::new(Code {
             target: kernel.module.target_sm,
@@ -715,7 +710,10 @@ fn plan_request(
     (target, deterministic): (&DeviceTarget, bool),
 ) -> Result<Result<RegionPlanRequest, String>, Error> {
     if deterministic {
-        if name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM {
+        if matches!(
+            name.as_str(),
+            COMPOSITE_STAGE4_GEMM | COMPOSITE_BATCHED_GEMM | COMPOSITE_TILED_FUSED
+        ) {
             if let Some(at) = attrs.iter().position(|(attr, _)| attr == "deterministic") {
                 match &attrs[at].1 {
                     AttrValue::Bool(_) => attrs[at].1 = AttrValue::Bool(true),
