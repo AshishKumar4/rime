@@ -1,0 +1,3 @@
+b300 sm_103a dense_bf16_4096x4096x512_kn
+b200 sm_100a dense_bf16_4096x4096x512_kn
+h100 sm_90a h100_dense_1024x2048x512_kn_f32
