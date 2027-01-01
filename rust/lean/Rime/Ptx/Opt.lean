@@ -482,6 +482,76 @@ theorem idle_barrier_quiet_shift_sound (t : Nat) (upd : RegFile → RegFile)
     exact ih (fun a ha => hOtherTid a (List.mem_cons_of_mem hd ha))
       (fun a ha => hOtherWf a (List.mem_cons_of_mem hd ha)) (execAction hd st)
 
+/-- Sequential barrier-segment program model: a list of segments (each a list of operations
+labeled quiet vs communicating/shared-mem), separated by `bar.sync 0` cuts between consecutive
+elements of the list. -/
+abbrev Seg := List Bool -- `true` = quiet, `false` = communicating (shared/global mem op)
+
+def segQuiet (s : Seg) : Bool := s.all id
+
+/-- Every communicating (`false`) operation in segment `i` is separated by a barrier from every
+communicating operation in any later segment `j > i`. -/
+def segHasComm (s : Seg) : Prop := false ∈ s
+
+/-- Removing the barrier between segment `k` and segment `k + 1` merges those two segments. -/
+def mergeAt : List Seg → Nat → List Seg
+  | [], _ => []
+  | [s], _ => [s]
+  | s1 :: s2 :: rest, 0 => (s1 ++ s2) :: rest
+  | s1 :: rest, k + 1 => s1 :: mergeAt rest k
+
+/-- Count of non-quiet (communicating) segments in a barrier-segmented program.
+Each communicating segment is separated from every other communicating segment by at least one
+barrier. -/
+def commSegments (segs : List Seg) : Nat :=
+  segs.countP (fun s => !segQuiet s)
+
+theorem segQuiet_append (s1 s2 : Seg) : segQuiet (s1 ++ s2) = (segQuiet s1 && segQuiet s2) := by
+  simp [segQuiet, List.all_append]
+
+/-- **Sequential Idle-Barrier Cut-Preservation Theorem (`drop_idle_barriers`)**:
+Merging adjacent segments `(s1, s2)` (deleting the `bar.sync 0` between them) ONLY when
+`segQuiet s1 = true ∨ segQuiet s2 = true` strictly preserves `commSegments` — i.e., NO two
+communicating segments are ever merged together without a surviving `bar.sync 0` between them!
+(This directly rules out the batch-deletion bug on `[comm, quiet, comm]`: deleting the first
+barrier produces `[comm ++ quiet, comm]` which still has `commSegments = 2`, and the remaining
+barrier now sits between two non-quiet segments and CANNOT be removed.) -/
+theorem sequential_idle_barrier_preserves_cuts :
+    ∀ (segs : List Seg) (k : Nat),
+      (∀ s1 s2, segs[k]? = some s1 → segs[k + 1]? = some s2 → segQuiet s1 = true ∨ segQuiet s2 = true) →
+      commSegments (mergeAt segs k) = commSegments segs := by
+  intro segs
+  induction segs with
+  | nil => intro k _; rfl
+  | cons s1 tl ih =>
+    intro k hQ
+    cases tl with
+    | nil => cases k <;> rfl
+    | cons s2 rest =>
+      cases k with
+      | zero =>
+        have h := hQ s1 s2 rfl rfl
+        simp only [mergeAt, commSegments, List.countP_cons, segQuiet_append]
+        rcases h with h1 | h2
+        · simp [h1]
+        · simp [h2]
+      | succ k' =>
+        simp only [mergeAt, commSegments, List.countP_cons]
+        have hsub : ∀ a b, (s2 :: rest)[k']? = some a → (s2 :: rest)[k' + 1]? = some b →
+            segQuiet a = true ∨ segQuiet b = true := fun a b ha hb => hQ a b ha hb
+        have := ih k' hsub
+        simp only [commSegments] at this
+        omega
+
+/-- Witness corollary: in `[comm, quiet, comm]` (`st.shared -> bar -> arith -> bar -> ld.shared`),
+deleting barrier 0 produces `[comm ++ quiet, comm]` where neither adjacent segment is quiet, so
+barrier 1 is strictly non-deletable and `commSegments = 2` is preserved. -/
+theorem double_barrier_around_quiet_keeps_one_cut :
+    let prog : List Seg := [[false], [true], [false]]
+    let after := mergeAt prog 0
+    commSegments after = 2 ∧ segQuiet (after.getD 0 []) = false ∧ segQuiet (after.getD 1 []) = false := by
+  decide
+
 /-! ## 5. Mechanical Build-Time Axiom Audit (Zero `sorry`, Zero Custom Axioms) -/
 
 section AxiomAudit
@@ -512,7 +582,9 @@ private def ptxOptAuditTheorems : List Name :=
     ``Rime.Ptx.Opt.set_sums_early_sound,
     ``Rime.Ptx.Opt.quiet_commutes_other_thread,
     ``Rime.Ptx.Opt.quiet_commutes_quiet,
-    ``Rime.Ptx.Opt.idle_barrier_quiet_shift_sound ]
+    ``Rime.Ptx.Opt.idle_barrier_quiet_shift_sound,
+    ``Rime.Ptx.Opt.sequential_idle_barrier_preserves_cuts,
+    ``Rime.Ptx.Opt.double_barrier_around_quiet_keeps_one_cut ]
 
 private def allowedOptAxioms : List Name :=
   [ ``propext, ``Classical.choice, ``Quot.sound ]

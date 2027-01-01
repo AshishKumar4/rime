@@ -413,26 +413,35 @@ pub fn drop_idle_barriers(func: &mut OptFunc, cfg: &CfgInfo) -> bool {
         }
     }
 
-    // 3. Test each non-loop `bar.sync 0` for complete quietness on its forward OR backward side.
-    let mut to_remove: Vec<(BlockId, usize)> = Vec::new();
-    for &(bid, idx) in &barriers {
-        if cfg.loop_depth[bid as usize] > 0 {
-            continue;
+    // 3. Sequentially delete ONE idle non-loop `bar.sync 0` at a time against the live mutated CFG
+    //    so two consecutive barriers separating communicating regions (`st.shared -> bar -> arith ->
+    //    bar -> ld.shared`) can NEVER both be removed; at least one synchronization cut ALWAYS survives!
+    let mut changed = false;
+    loop {
+        let mut removed_one = false;
+        'scan: for &bid in &cfg.rpo {
+            if cfg.loop_depth[bid as usize] > 0 {
+                continue;
+            }
+            let len = func.blocks[bid as usize].insts.len();
+            for idx in 0..len {
+                let s = &func.blocks[bid as usize].insts[idx];
+                if !s.pinned_stmt
+                    && is_plain_bar_sync_0(s)
+                    && (side_is_quiet(func, bid, idx, true) || side_is_quiet(func, bid, idx, false))
+                {
+                    func.blocks[bid as usize].insts.remove(idx);
+                    removed_one = true;
+                    changed = true;
+                    break 'scan;
+                }
+            }
         }
-        if side_is_quiet(func, bid, idx, true) || side_is_quiet(func, bid, idx, false) {
-            to_remove.push((bid, idx));
+        if !removed_one {
+            break;
         }
     }
-    if to_remove.is_empty() {
-        return false;
-    }
-
-    // Remove in descending index order per block.
-    to_remove.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
-    for (bid, idx) in to_remove {
-        func.blocks[bid as usize].insts.remove(idx);
-    }
-    true
+    changed
 }
 
 fn is_plain_bar_sync_0(s: &OptInst) -> bool {

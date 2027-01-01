@@ -154,29 +154,42 @@ impl DefUse {
         self.single_def[r as usize].is_some()
     }
 
-    /// True if register `r` defined at `(def_b, def_i)` still holds that exact value at `(use_b, use_i)`.
+    /// True if register `r` still holds at `(use_b, use_i)` the exact value it held when read (or
+    /// defined) at `(at_b, at_i)`.
     pub fn value_reaches(
         &self,
         func: &OptFunc,
         cfg: &CfgInfo,
         r: RegId,
-        def_b: BlockId,
-        def_i: usize,
+        at_b: BlockId,
+        at_i: usize,
         use_b: BlockId,
         use_i: usize,
     ) -> bool {
-        if let Some((sb, si)) = self.single_def[r as usize]
-            && sb == def_b
-            && si == def_i
-        {
-            return (def_b == use_b && def_i < use_i)
-                || (def_b != use_b && cfg.dominates(def_b, use_b));
+        if let Some((sb, si)) = self.single_def[r as usize] {
+            // Single-def register is never overwritten anywhere; verify its sole def strictly
+            // precedes `(use_b, use_i)`.
+            return (sb == use_b && si < use_i) || (sb != use_b && cfg.dominates(sb, use_b));
         }
-        if def_b != use_b || def_i >= use_i {
+        if at_b != use_b || at_i >= use_i {
             return false;
         }
-        // Same block: verify no intervening instruction writes or updates `r`.
-        for s in &func.blocks[def_b as usize].insts[(def_i + 1)..use_i] {
+        // Multi-def register in the same block: verify no instruction in `at_i..use_i` (including
+        // `at_i` itself if `at_i` read `r` and also overwrote `r`, except when `at_i` defines `r`
+        // as the sole value being checked — conservative `at_i..use_i` is always sound for
+        // operands of `at_i`, and callers checking `r` defined at `at_i` pass `at_i + 1` or only
+        // hold single-def registers).
+        let start = if defs_of(&func.blocks[at_b as usize].insts[at_i].inst).contains(&r) {
+            // If `at_i` both reads and writes `r`, `r` changed at `at_i`; if `at_i` only writes `r`
+            // (a fresh def), the value begins right after `at_i`.
+            if uses_of(&func.blocks[at_b as usize].insts[at_i]).contains(&r) {
+                return false;
+            }
+            at_i + 1
+        } else {
+            at_i
+        };
+        for s in &func.blocks[at_b as usize].insts[start..use_i] {
             let mut clobbered = false;
             visit_defs(&s.inst, &mut |d, _| {
                 if d == r {

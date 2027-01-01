@@ -357,6 +357,54 @@ mod tests {
     }
 
     #[test]
+    fn idle_barriers_preserves_synchronization_cut_between_communicating_shared_ops() {
+        // Witness for `st.shared -> bar.sync 0 -> reg-only arith -> bar.sync 0 -> ld.shared`:
+        // sequential deletion may remove ONE redundant barrier, but MUST preserve EXACTLY ONE
+        // `bar.sync 0` cut ordering the cross-warp shared write before the shared read!
+        let decls = vec![
+            PtxRegDecl::named(PtxType::U64, &["%rd_out"]),
+            PtxRegDecl::named(PtxType::U32, &["%r_tid", "%r_sbase", "%r_w", "%r_peer", "%r_r", "%r_val", "%r_tmp"]),
+            PtxRegDecl::named(PtxType::F32, &["%f0"]),
+        ];
+        let body = [
+            "ld.param.u64 %rd_out, [p_out];",
+            "mov.u32 %r_tid, %tid.x;",
+            "mov.u32 %r_sbase, smem;",
+            "shl.b32 %r_w, %r_tid, 2;",
+            "add.u32 %r_w, %r_sbase, %r_w;",
+            "st.shared.u32 [%r_w], %r_tid;",
+            "bar.sync 0;",
+            "xor.b32 %r_peer, %r_tid, 32;",
+            "shl.b32 %r_r, %r_peer, 2;",
+            "add.u32 %r_r, %r_sbase, %r_r;",
+            "bar.sync 0;",
+            "ld.shared.u32 %r_val, [%r_r];",
+            "add.u32 %r_tmp, %r_val, 1;",
+            "cvt.rn.f32.u32 %f0, %r_tmp;",
+            "st.global.f32 [%rd_out], %f0;",
+            "ret;",
+        ];
+        let dirs = KernelDirectives { reqntid: Some([64, 1, 1]), ..KernelDirectives::default() };
+        for sm in ALL_SMS {
+            let facts = NvidiaTargetFacts::for_sm(sm).expect("facts");
+            let k = make_kernel("barrier_cut_witness", dirs.clone(), decls.clone(), &body);
+            let opt_k = optimize_kernel(k, facts);
+            audit_kernel_ir(&opt_k).unwrap_or_else(|e| panic!("{sm:?}: {e}"));
+            let bar_count = opt_k
+                .body
+                .stmts()
+                .unwrap()
+                .iter()
+                .filter(|s| matches!(s, crate::codegen::inst::PtxStmt::Op { inst: PtxInst::BarSync { id: 0, threads: None, aligned: true }, .. }))
+                .count();
+            assert_eq!(
+                bar_count, 1,
+                "{sm:?}: st.shared -> bar -> arith -> bar -> ld.shared must keep exactly 1 bar.sync 0 cut"
+            );
+        }
+    }
+
+    #[test]
     fn real_gemm_and_reduction_emitters_certify_through_opt_across_targets() {
         use crate::codegen::gemm::{GemmCodegenSpec, emit_gemm_ptx};
         use crate::codegen::reduction::{

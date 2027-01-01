@@ -544,6 +544,17 @@ impl OptFunc {
                 }
             }
         }
+
+        // Every register referenced by a `pinned_stmt` must also be pinned so coalescing /
+        // renaming can never rename one side of a pinned instruction while leaving it untouched.
+        for b in &self.blocks {
+            for s in &b.insts {
+                if s.pinned_stmt {
+                    visit_uses(s, &mut |r| self.regs[r as usize].pinned = true);
+                    visit_defs(&s.inst, &mut |r, _| self.regs[r as usize].pinned = true);
+                }
+            }
+        }
     }
 
     /// Allocates a fresh synthetic virtual register of type `ty`.
