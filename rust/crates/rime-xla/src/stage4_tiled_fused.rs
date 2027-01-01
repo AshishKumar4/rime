@@ -128,28 +128,29 @@ fn build_and_lower_tiled_fused(
     dag: &TiledFusedDag,
     facts: NvidiaTargetFacts,
 ) -> Result<Arc<(TiledProgram, LoweredSchedule)>, String> {
-    let dag_bytes = dag.encode();
-    #[cfg(not(miri))]
-    let cache_key = LoweredCacheKey {
-        dag_digest: blake3_domain(b"rime.xla.tiled_fused.lower.v1", &dag_bytes),
-        target_sm: facts.sm,
-        max_smem_bytes: facts.max_smem_bytes,
-        sm_count: facts.multiprocessors,
+    let build = || -> Result<Arc<(TiledProgram, LoweredSchedule)>, String> {
+        let caps = target_capabilities_for(facts)
+            .ok_or_else(|| format!("target capabilities unavailable for {}", facts.target_sm))?;
+        let sym = kernel_symbol_for_dag(dag);
+        let prog = build_tiled_fused_program(&sym, dag, &caps).map_err(|e| format!("{e:?}"))?;
+        let lowered = lower_tiled_schedule(&prog, facts.target_sm)
+            .map_err(|e| format!("lower failed: {e:?}"))?;
+        Ok(Arc::new((prog, lowered)))
     };
     #[cfg(not(miri))]
-    if let Some(hit) = LOWERED_CACHE.get(&cache_key) {
-        return Ok(hit);
+    {
+        let cache_key = LoweredCacheKey {
+            dag_digest: blake3_domain(b"rime.xla.tiled_fused.lower.v1", &dag.encode()),
+            target_sm: facts.target_sm,
+            max_smem_bytes: facts.max_smem_bytes,
+            sm_count: facts.multiprocessors,
+        };
+        LOWERED_CACHE.get_or_try_build(cache_key, build)
     }
-    let caps = target_capabilities_for(facts)
-        .ok_or_else(|| format!("target capabilities unavailable for {}", facts.sm))?;
-    let sym = kernel_symbol_for_dag(dag);
-    let prog = build_tiled_fused_program(&sym, dag, &caps).map_err(|e| format!("{e:?}"))?;
-    let lowered = lower_tiled_schedule(&prog, facts.sm)
-        .map_err(|e| format!("lower failed: {e:?}"))?;
-    let built = Arc::new((prog, lowered));
-    #[cfg(not(miri))]
-    LOWERED_CACHE.insert(cache_key, Arc::clone(&built), ());
-    Ok(built)
+    #[cfg(miri)]
+    {
+        build()
+    }
 }
 
 fn attention_logical_pairs(

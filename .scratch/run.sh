@@ -2,8 +2,8 @@
 set -euo pipefail
 mkdir -p .scratch/out/ab_ptx
 
-echo "=== 1. duplicates.py vs 120bb276c ==="
-python3 tools/duplicates.py --base 120bb276c > .scratch/out/duplicates.log 2>&1 || { cat .scratch/out/duplicates.log; exit 1; }
+echo "=== 1. duplicates.py vs d8b25bc18 ==="
+python3 tools/duplicates.py --base d8b25bc18 > .scratch/out/duplicates.log 2>&1 || { cat .scratch/out/duplicates.log; exit 1; }
 tail -n 10 .scratch/out/duplicates.log
 
 echo "=== 2. setup CUDA 13.4 + ptxas + nccl + libclang + cmake ==="
@@ -103,7 +103,7 @@ PY
   cp "$exe" "$out_bin"
 }
 
-echo "=== 6. build head + parent (120bb276c) A/B probe binaries ==="
+echo "=== 6. build head + parent (d8b25bc18) A/B probe binaries ==="
 HEAD_WT="$RUNNER_TEMP/head_wt"
 git worktree add --detach "$HEAD_WT" HEAD > .scratch/out/wt.log 2>&1
 inject_probe "$HEAD_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
@@ -111,7 +111,7 @@ build_probe "$HEAD_WT" "$RUNNER_TEMP/ab_head" .scratch/out/build_head_ab.log
 git worktree remove --force "$HEAD_WT" || true
 
 PARENT_WT="$RUNNER_TEMP/parent_wt"
-git worktree add --detach "$PARENT_WT" 120bb276c >> .scratch/out/wt.log 2>&1
+git worktree add --detach "$PARENT_WT" d8b25bc18 >> .scratch/out/wt.log 2>&1
 inject_probe "$PARENT_WT/rust/crates/rime-pjrt-cuda/src/device.rs"
 build_probe "$PARENT_WT" "$RUNNER_TEMP/ab_parent" .scratch/out/build_parent_ab.log
 git worktree remove --force "$PARENT_WT" || true
