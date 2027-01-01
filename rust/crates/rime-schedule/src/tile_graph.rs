@@ -255,14 +255,17 @@ pub enum ReduceKind {
     },
     /// Joint backward softmax (`S, dP -> P, dS` or keys-first `S^T, dP^T -> P^T, dS^T`) used when
     /// `P` and `dS` are produced in a single fused pass (e.g., softcap or 2-CTA paired SMEM
-    /// staging where both `P` and `dS` publish together).
+    /// staging where both `P` and `dS` publish together, plus optional peer-clustered `ds_dq_view`).
     SoftmaxBwdJoint {
         dp_view: BufferId,
         p_view: BufferId,
         lse_view: BufferId,
         d_view: BufferId,
         lse_tail_view: Option<BufferId>,
+        ds_dq_view: Option<BufferId>,
         keys_first: bool,
+        /// `0` = static Turn 0 (`q+0`), `1` = static Turn 1 (`q+64`), `2` = dynamic ping-pong WG turn.
+        turn_mode: u8,
         p_tmem_slice: Option<TmemSlicePlacement>,
         ds_tmem_slice: Option<TmemSlicePlacement>,
         lse_log2: bool,
@@ -505,11 +508,14 @@ impl ReduceKind {
                     visit(id, false)?;
                 }
             }
-            Self::SoftmaxBwdJoint { dp_view, p_view, lse_view, d_view, lse_tail_view, .. } => {
+            Self::SoftmaxBwdJoint { dp_view, p_view, lse_view, d_view, lse_tail_view, ds_dq_view, .. } => {
                 for id in [dp_view, lse_view, d_view].into_iter().chain(lse_tail_view) {
                     read(id)?;
                 }
                 visit(p_view, false)?;
+                if let Some(id) = ds_dq_view {
+                    visit(id, false)?;
+                }
             }
             Self::FlashSoftmaxFinalize { max_view, sum_view, lse_view, sinks_view, .. } => {
                 for id in [max_view, sum_view].into_iter().chain(sinks_view) {
@@ -697,6 +703,9 @@ pub enum AttentionStatsKind {
     Lse,
     LseTail,
     Delta,
+    /// Combined 64-row Layout B paired staging (`LSE` + `D` + optional `lse_tail`) with coalesced
+    /// `packed_heads` lane mapping at static query row offset `q_row_offset` (`0` or `64`).
+    Paired64 { q_row_offset: u32 },
 }
 
 /// Specialized attention fragment copy semantics attached to `ScheduleOp::AsyncCopy`.
@@ -714,8 +723,10 @@ pub enum AttentionCopyKind {
     TmemGappedToSmemB128,
     /// Blackwell FP32 TMEM `dQ` (`LDTM.x64`) -> two 64-row B128 SMEM panels (`dst` and `panel1_dst`).
     TmemToSmemB128Dq { panel1_dst: BufferId },
-    /// Blackwell WG0 FP32 TMEM `dK` or `dV` drain -> GMEM (`st.global.v4` or `red.global.add.v4`).
+    /// Blackwell FP32 TMEM `dK` or `dV` drain -> GMEM (`st.global.v4` or `red.global.add.v4`).
     TmemToGmemDkv { is_v: bool },
+    /// Blackwell 2-CTA Layout B FP32 TMEM `dQ` drain -> GMEM (`red.global.add.v4.f32`).
+    TmemPairToGmemDq,
     /// Hopper `stmatrix.m8n8.x4.trans` register fragment -> B128 SMEM transposed staging (`dS`).
     RegToSmemStMatrixTrans,
     /// Hopper bank-conflict-free B128 FP32 `dQ` fragment staging into SMEM for TMA ReduceAdd.
@@ -2986,7 +2997,7 @@ pub fn validate_tiled_program_with_access_plan(
                         });
                         sv.space == MemorySpace::Tmem && dv.space == MemorySpace::Smem && tmem_slice.is_some() && p1_ok
                     }
-                    AttentionCopyKind::TmemToGmemDkv { .. } => {
+                    AttentionCopyKind::TmemToGmemDkv { .. } | AttentionCopyKind::TmemPairToGmemDq => {
                         sv.space == MemorySpace::Tmem && dv.space == MemorySpace::Gmem && dv.is_output && tmem_slice.is_some()
                     }
                     AttentionCopyKind::GmemStatsToSmem { .. } => {
