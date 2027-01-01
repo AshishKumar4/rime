@@ -3447,7 +3447,7 @@ pub fn emit_scaled_query_adjoint(
         && spec.requested_chunks == 0
         && !forked
         && !striped_dk
-        && coalesce_tape
+        && carry.coalesces_tape()
         && (staged_w || !req.delta_rule);
     let load = |body: &mut Vec<String>, step: &str, suffix: &str| {
         reversed(body, step, "%r_load");
