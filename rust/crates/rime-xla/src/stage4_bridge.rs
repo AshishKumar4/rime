@@ -1156,6 +1156,8 @@ pub(crate) fn certify_xla_launch_mapped(
         composite_aliases,
         &arg_slots,
         &ret_slots,
+        &[],
+        &[],
         scratch_bindings,
         scratch_buffers,
         &[],
@@ -1178,6 +1180,8 @@ pub(crate) fn certify_xla_launch_slots(
     composite_aliases: &[OutputAlias],
     arg_slots: &[LaunchSlot],
     ret_slots: &[LaunchSlot],
+    arg_views: &[Option<TensorDesc>],
+    ret_views: &[Option<TensorDesc>],
     scratch_bindings: &[(u32, u64)],
     scratch_buffers: &[ScratchBufferSpec],
     scratch_tensors: &[Option<TensorDesc>],
@@ -1232,9 +1236,34 @@ pub(crate) fn certify_xla_launch_slots(
         Ok((contract, byte_len))
     };
 
+    let apply_view = |base: BufferContract,
+                      view: Option<&TensorDesc>,
+                      role: &str|
+     -> Result<BufferContract, XlaError> {
+        let Some(vdesc) = view else {
+            return Ok(base);
+        };
+        let vcontract = tensor_to_buffer_contract(vdesc, false, family_label)?;
+        if vcontract.dtype != base.dtype {
+            return Err(XlaError::Verification(format!(
+                "{family_label} {role} view dtype {:?} != underlying {:?}",
+                vcontract.dtype, base.dtype
+            )));
+        }
+        if vcontract.checked_byte_len() != base.checked_byte_len() {
+            return Err(XlaError::Verification(format!(
+                "{family_label} {role} view bytes {:?} != underlying {:?}",
+                vcontract.checked_byte_len(),
+                base.checked_byte_len()
+            )));
+        }
+        Ok(vcontract)
+    };
+
     let mut scratch_spans: Vec<ScratchAccessSpan> = Vec::with_capacity(abi.scratch_specs.len());
     let mut arg_contracts = Vec::with_capacity(arg_slots.len());
     for (local_a, &slot) in arg_slots.iter().enumerate() {
+        let view = arg_views.get(local_a).and_then(Option::as_ref);
         match slot {
             LaunchSlot::Operand(op_idx) => {
                 let Some(t) = composite_operands.get(op_idx as usize) else {
@@ -1243,11 +1272,8 @@ pub(crate) fn certify_xla_launch_slots(
                         composite_operands.len()
                     )));
                 };
-                arg_contracts.push(tensor_to_buffer_contract(
-                    t,
-                    require_finalized_layout,
-                    family_label,
-                )?);
+                let base = tensor_to_buffer_contract(t, require_finalized_layout, family_label)?;
+                arg_contracts.push(apply_view(base, view, "input arg")?);
             }
             LaunchSlot::Result(res_idx) => {
                 let Some(t) = composite_results.get(res_idx as usize) else {
@@ -1256,17 +1282,14 @@ pub(crate) fn certify_xla_launch_slots(
                         composite_results.len()
                     )));
                 };
-                arg_contracts.push(tensor_to_buffer_contract(
-                    t,
-                    require_finalized_layout,
-                    family_label,
-                )?);
+                let base = tensor_to_buffer_contract(t, require_finalized_layout, family_label)?;
+                arg_contracts.push(apply_view(base, view, "input result")?);
             }
             LaunchSlot::Scratch(comp_s) => {
                 let need_align = u32::from(abi.starts.args.get(local_a).copied().unwrap_or(1));
-                let (contract, byte_len) =
+                let (base, byte_len) =
                     resolve_scratch_contract(comp_s, need_align, "input arg")?;
-                arg_contracts.push(contract);
+                arg_contracts.push(apply_view(base, view, "input scratch")?);
                 scratch_spans.push(ScratchAccessSpan {
                     scratch_index: comp_s,
                     offset_bytes: 0,
@@ -1279,7 +1302,9 @@ pub(crate) fn certify_xla_launch_slots(
     }
     let mut ret_contracts = Vec::with_capacity(ret_slots.len());
     let mut seen_result_storage = BTreeSet::new();
+    let mut local_aliases = Vec::new();
     for (local_r, &slot) in ret_slots.iter().enumerate() {
+        let view = ret_views.get(local_r).and_then(Option::as_ref);
         match slot {
             LaunchSlot::Operand(op_idx) => {
                 return Err(XlaError::Verification(format!(
@@ -1299,16 +1324,26 @@ pub(crate) fn certify_xla_launch_slots(
                         "{family_label} maps two distinct local results onto the same storage ({storage:?})"
                     )));
                 }
-                if arg_slots.contains(&LaunchSlot::Result(res_idx)) {
-                    return Err(XlaError::Verification(format!(
-                        "{family_label} reads and writes composite result {res_idx} in the same launch"
-                    )));
+                // Same-launch read-modify-write on `Result(res_idx)` (e.g. `accumulate=true`
+                // adding a second bank into `dX`) is forwarded into `local_aliases` so
+                // `FormalKernelAbi::eval_launch` enforces explicit `allowed_aliases` admission.
+                for (local_a, &arg_slot) in arg_slots.iter().enumerate() {
+                    if arg_slot == LaunchSlot::Result(res_idx) {
+                        let arg = u8::try_from(local_a).map_err(|_| {
+                            XlaError::Verification(format!(
+                                "{family_label} local operand index {local_a} exceeds u8::MAX"
+                            ))
+                        })?;
+                        let ret = u8::try_from(local_r).map_err(|_| {
+                            XlaError::Verification(format!(
+                                "{family_label} local result index {local_r} exceeds u8::MAX"
+                            ))
+                        })?;
+                        local_aliases.push((arg, ret));
+                    }
                 }
-                ret_contracts.push(tensor_to_buffer_contract(
-                    t,
-                    require_finalized_layout,
-                    family_label,
-                )?);
+                let base = tensor_to_buffer_contract(t, require_finalized_layout, family_label)?;
+                ret_contracts.push(apply_view(base, view, "output result")?);
             }
             LaunchSlot::Scratch(comp_s) => {
                 let storage = StorageKey::Scratch(comp_s, 0);
@@ -1323,9 +1358,9 @@ pub(crate) fn certify_xla_launch_slots(
                     )));
                 }
                 let need_align = u32::from(abi.starts.rets.get(local_r).copied().unwrap_or(1));
-                let (contract, byte_len) =
+                let (base, byte_len) =
                     resolve_scratch_contract(comp_s, need_align, "output ret")?;
-                ret_contracts.push(contract);
+                ret_contracts.push(apply_view(base, view, "output scratch")?);
                 let is_cleared = abi.zeroed_ret_indices.contains(&(local_r as u8));
                 scratch_spans.push(ScratchAccessSpan {
                     scratch_index: comp_s,
@@ -1339,7 +1374,6 @@ pub(crate) fn certify_xla_launch_slots(
     }
 
     // Project every composite alias to ALL matching `(local_a, local_r)` pairs (including repeated operands).
-    let mut local_aliases = Vec::new();
     for (local_r, &ret_slot) in ret_slots.iter().enumerate() {
         let LaunchSlot::Result(comp_res) = ret_slot else {
             continue;
@@ -1849,6 +1883,8 @@ pub(crate) struct Stage4SlotPlan<'a> {
     pub(crate) ptx_version: (u32, u32),
     pub(crate) args: &'a [LaunchSlot],
     pub(crate) rets: &'a [LaunchSlot],
+    pub(crate) arg_views: &'a [Option<TensorDesc>],
+    pub(crate) ret_views: &'a [Option<TensorDesc>],
     pub(crate) scratch_bindings: &'a [(u32, u64)],
     pub(crate) free_scalars: &'a [KernelParamBinding],
     pub(crate) zeroed_scratch_regions: &'a [ScratchZeroRegion],
@@ -1937,6 +1973,8 @@ fn validate_stage4_slot_sequence(
             composite_aliases,
             stage.args,
             stage.rets,
+            stage.arg_views,
+            stage.ret_views,
             stage.scratch_bindings,
             scratch_buffers,
             scratch_tensors,
@@ -2160,27 +2198,31 @@ fn validate_stage4_operands_only_slots(
         }
         abi.validate_wire_counts().map_err(XlaError::Verification)?;
         let mut arg_contracts = Vec::with_capacity(stage.args.len());
-        for &slot in stage.args {
-            let t = match slot {
-                LaunchSlot::Operand(op_idx) => composite_operands.get(op_idx as usize).ok_or_else(|| {
-                    XlaError::Verification(format!(
-                        "Stage 4 {composite_name} operand index {op_idx} out of range ({} operands)",
-                        composite_operands.len()
-                    ))
-                })?,
-                LaunchSlot::Result(res_idx) => inferred_results.get(res_idx as usize).ok_or_else(|| {
-                    XlaError::Verification(format!(
-                        "Stage 4 {composite_name} input result {res_idx} unavailable without concrete results"
-                    ))
-                })?,
-                LaunchSlot::Scratch(comp_s) => scratch_tensors
-                    .get(comp_s as usize)
-                    .and_then(Option::as_ref)
-                    .ok_or_else(|| {
+        for (local_a, &slot) in stage.args.iter().enumerate() {
+            let t = if let Some(Some(v)) = stage.arg_views.get(local_a) {
+                v
+            } else {
+                match slot {
+                    LaunchSlot::Operand(op_idx) => composite_operands.get(op_idx as usize).ok_or_else(|| {
                         XlaError::Verification(format!(
-                            "Stage 4 {composite_name} input scratch {comp_s} missing tensor description"
+                            "Stage 4 {composite_name} operand index {op_idx} out of range ({} operands)",
+                            composite_operands.len()
                         ))
                     })?,
+                    LaunchSlot::Result(res_idx) => inferred_results.get(res_idx as usize).ok_or_else(|| {
+                        XlaError::Verification(format!(
+                            "Stage 4 {composite_name} input result {res_idx} unavailable without concrete results"
+                        ))
+                    })?,
+                    LaunchSlot::Scratch(comp_s) => scratch_tensors
+                        .get(comp_s as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or_else(|| {
+                            XlaError::Verification(format!(
+                                "Stage 4 {composite_name} input scratch {comp_s} missing tensor description"
+                            ))
+                        })?,
+                }
             };
             arg_contracts.push(tensor_to_buffer_contract(t, false, composite_name)?);
         }
@@ -2366,6 +2408,8 @@ pub(crate) fn finalize_stage4_plan_launches_with_prices(
             ptx_version: stage.ptx_version,
             args,
             rets,
+            arg_views: &[],
+            ret_views: &[],
             scratch_bindings: stage.scratch_bindings,
             free_scalars: stage.free_scalars,
             zeroed_scratch_regions: stage.zeroed_scratch_regions,
@@ -2626,6 +2670,8 @@ pub(crate) struct Stage4SlotInput {
     pub(crate) emitted: GeneratedKernel,
     pub(crate) args: Vec<LaunchSlot>,
     pub(crate) rets: Vec<LaunchSlot>,
+    pub(crate) arg_views: Vec<Option<TensorDesc>>,
+    pub(crate) ret_views: Vec<Option<TensorDesc>>,
     pub(crate) scratch_bindings: Vec<(u32, u64)>,
     pub(crate) free_scalars: Vec<KernelParamBinding>,
     pub(crate) zeroed_scratch_regions: Vec<ScratchZeroRegion>,
@@ -2646,6 +2692,8 @@ pub(crate) fn finalize_stage4_compile_launches(
             emitted: input.emitted,
             args: input.operand_indices.into_iter().map(LaunchSlot::Operand).collect(),
             rets: input.result_indices.into_iter().map(LaunchSlot::Result).collect(),
+            arg_views: Vec::new(),
+            ret_views: Vec::new(),
             scratch_bindings: input.scratch_bindings,
             free_scalars: input.free_scalars,
             zeroed_scratch_regions: input.zeroed_scratch_regions,
@@ -2732,6 +2780,8 @@ pub(crate) fn finalize_stage4_compile_slots(
             ptx_version: input.emitted.module.ptx_version,
             args: &input.args,
             rets: &input.rets,
+            arg_views: &input.arg_views,
+            ret_views: &input.ret_views,
             scratch_bindings: &input.scratch_bindings,
             free_scalars: &input.free_scalars,
             zeroed_scratch_regions: &input.zeroed_scratch_regions,
@@ -3753,6 +3803,8 @@ mod tests {
             ptx_version: (8, 0),
             args: &[LaunchSlot::Operand(2), LaunchSlot::Operand(0)],
             rets: &[LaunchSlot::Result(1), LaunchSlot::Result(2)],
+            arg_views: &[],
+            ret_views: &[],
             scratch_bindings: &[],
             free_scalars: &[],
             zeroed_scratch_regions: &[],
@@ -4055,6 +4107,8 @@ mod tests {
                 ptx_version: (8, 8),
                 args: &[LaunchSlot::Operand(0)],
                 rets: &[LaunchSlot::Result(1)],
+                arg_views: &[],
+                ret_views: &[],
                 scratch_bindings: &[],
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
@@ -4064,6 +4118,8 @@ mod tests {
                 ptx_version: (8, 8),
                 args: &[LaunchSlot::Result(1)],
                 rets: &[LaunchSlot::Result(0)],
+                arg_views: &[],
+                ret_views: &[],
                 scratch_bindings: &[],
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
@@ -4104,6 +4160,8 @@ mod tests {
                 ptx_version: (8, 8),
                 args: &[LaunchSlot::Result(1)],
                 rets: &[LaunchSlot::Result(0)],
+                arg_views: &[],
+                ret_views: &[],
                 scratch_bindings: &[],
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
@@ -4113,6 +4171,8 @@ mod tests {
                 ptx_version: (8, 8),
                 args: &[LaunchSlot::Operand(0)],
                 rets: &[LaunchSlot::Result(1)],
+                arg_views: &[],
+                ret_views: &[],
                 scratch_bindings: &[],
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
@@ -4144,6 +4204,8 @@ mod tests {
                 ptx_version: (8, 8),
                 args: &[LaunchSlot::Operand(0)],
                 rets: &[LaunchSlot::Scratch(0)],
+                arg_views: &[],
+                ret_views: &[],
                 scratch_bindings: &[],
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],
@@ -4153,6 +4215,8 @@ mod tests {
                 ptx_version: (8, 8),
                 args: &[LaunchSlot::Scratch(0)],
                 rets: &[LaunchSlot::Result(0)],
+                arg_views: &[],
+                ret_views: &[],
                 scratch_bindings: &[],
                 free_scalars: &[],
                 zeroed_scratch_regions: &[],

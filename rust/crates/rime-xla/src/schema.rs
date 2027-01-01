@@ -56,6 +56,10 @@ pub const COMPOSITE_SYRK: &str = "rime.syrk";
 pub const COMPOSITE_CHAINED_GEMM: &str = "rime.chained_gemm";
 pub const COMPOSITE_BATCHED_GEMM: &str = "rime.batched_gemm";
 
+// Stage 4 quantized projection & gated chain family.
+pub const COMPOSITE_PROJ_FWD: &str = "rime.proj_fwd";
+pub const COMPOSITE_PROJ_BWD: &str = "rime.proj_bwd";
+
 // Stage 4 recurrence step / backward / depthwise conv1d family.
 pub const COMPOSITE_RECURRENCE_STEP: &str = "rime.recurrence_step";
 pub const COMPOSITE_RECURRENCE_STEP_POOL: &str = "rime.recurrence_step_pool";
@@ -90,6 +94,7 @@ pub enum CompositeFamily {
     AttentionDecodeQsa,
     Gemm,
     GemmExt,
+    Proj,
     RecurrenceStep,
     ChannelWalk,
     BitPacking,
@@ -105,6 +110,7 @@ impl CompositeFamily {
             Self::AttentionDecodeQsa => "attention_decode_qsa",
             Self::Gemm => "gemm",
             Self::GemmExt => "gemm_ext",
+            Self::Proj => "proj",
             Self::RecurrenceStep => "recurrence_step",
             Self::ChannelWalk => "channel_walk",
             Self::BitPacking => "bit_packing",
@@ -251,6 +257,46 @@ const GEMM_EPILOGUES: &[&str] = &[
 ];
 const GEMM_GATHER_MODES: &[&str] =
     &["none", "gathered_rows", "rows", "gathered_steps", "steps", "gathered_both", "both"];
+const PROJ_RECIPES: &[&str] = &["blockwise_fp8", "mxfp8", "nvfp4"];
+const PROJ_FORMS: &[&str] = &["single", "gated_chain"];
+const PROJ_ACTIVATIONS: &[&str] = &["swiglu", "geglu", "relu_sq_glu"];
+
+const PROJ_FWD_ATTRS: &[AttrSpec] = &[
+    req_str("recipe", PROJ_RECIPES),
+    opt_str("form", "single", PROJ_FORMS),
+    opt_str("activation", "swiglu", PROJ_ACTIVATIONS),
+    req_str("out_dtype", IO_DTYPE_NAMES),
+    opt_bool("grouped", false),
+    opt_u32_inferred("banks"),
+    opt_str_none("rounded_to", IO_DTYPE_NAMES),
+    opt_bool("save_codes", true),
+    opt_bool("keep_activation", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
+
+const PROJ_BWD_ATTRS: &[AttrSpec] = &[
+    req_str("recipe", PROJ_RECIPES),
+    opt_str("form", "single", PROJ_FORMS),
+    opt_str("activation", "swiglu", PROJ_ACTIVATIONS),
+    req_str("out_dtype", IO_DTYPE_NAMES),
+    req_str("grad_dtype", IO_DTYPE_NAMES),
+    opt_str_none("grad_dtype_up", IO_DTYPE_NAMES),
+    opt_str_none("grad_dtype_down", IO_DTYPE_NAMES),
+    opt_str_none("x_dtype", IO_DTYPE_NAMES),
+    opt_bool("grouped", false),
+    opt_u32_inferred("banks"),
+    opt_str_none("rounded_to", IO_DTYPE_NAMES),
+    opt_bool("save_codes", true),
+    opt_bool("keep_activation", false),
+    opt_bool("want_dx", true),
+    opt_bool("want_dw", true),
+    opt_bool_inferred("want_dw_up"),
+    opt_bool_inferred("want_dw_down"),
+    opt_bool("quantized_cotangent", false),
+    opt_bool("accurate", false),
+    opt_bool("uses_pdl", false),
+];
 
 const ROW_NORM_ATTRS: &[AttrSpec] = &[
     req_str("kind", &["rmsnorm", "layernorm"]),
@@ -1553,6 +1599,62 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
             opt_slot("epilogue_and_acc", "epilogue / accumulate"),
         ],
         results: &[req_slot("c")],
+    },
+    // --- Stage 4 quantized projection & gated chain ---
+    CompositeSchema {
+        name: COMPOSITE_PROJ_FWD,
+        family: CompositeFamily::Proj,
+        version: COMPOSITE_VERSION,
+        attrs: PROJ_FWD_ATTRS,
+        operands: &[
+            req_slot("x"),
+            req_slot("w"),
+            opt_slot("w_up", "form == gated_chain || banks == 2"),
+            opt_slot("w_down", "form == gated_chain"),
+            opt_slot("group_offsets", "grouped"),
+            opt_slot("x_tensor_scale", "recipe == nvfp4"),
+            opt_slot("w_tensor_scale", "recipe == nvfp4"),
+        ],
+        results: &[
+            req_slot("y"),
+            opt_slot("joined", "form == gated_chain"),
+            opt_slot("kept", "form == gated_chain && keep_activation"),
+            req_slot("x_codes"),
+            req_slot("x_scales"),
+            opt_slot("x_t_codes", "save_codes"),
+            opt_slot("x_t_scales", "save_codes"),
+            req_slot("w_codes"),
+            req_slot("w_scales"),
+            opt_slot("w_w_codes", "save_codes"),
+            opt_slot("w_w_scales", "save_codes"),
+            opt_slot("w_up_codes", "form == gated_chain || banks == 2"),
+            opt_slot("w_up_scales", "form == gated_chain || banks == 2"),
+            opt_slot("w_up_w_codes", "(form == gated_chain || banks == 2) && save_codes"),
+            opt_slot("w_up_w_scales", "(form == gated_chain || banks == 2) && save_codes"),
+            opt_slot("hidden_codes", "form == gated_chain"),
+            opt_slot("hidden_scales", "form == gated_chain"),
+            opt_slot("w_down_codes", "form == gated_chain"),
+            opt_slot("w_down_scales", "form == gated_chain"),
+            opt_slot("w_down_w_codes", "form == gated_chain && save_codes"),
+            opt_slot("w_down_w_scales", "form == gated_chain && save_codes"),
+        ],
+    },
+    CompositeSchema {
+        name: COMPOSITE_PROJ_BWD,
+        family: CompositeFamily::Proj,
+        version: COMPOSITE_VERSION,
+        attrs: PROJ_BWD_ATTRS,
+        operands: &[
+            req_slot("saved_and_cotangent"),
+            opt_slot("group_offsets", "grouped"),
+            opt_slot("tensor_scales", "recipe == nvfp4"),
+        ],
+        results: &[
+            opt_slot("dx", "want_dx"),
+            opt_slot("dw", "want_dw"),
+            opt_slot("dw_up", "want_dw_up"),
+            opt_slot("dw_down", "want_dw_down"),
+        ],
     },
     // --- Stage 4 recurrence step / backward / depthwise conv1d ---
     CompositeSchema {

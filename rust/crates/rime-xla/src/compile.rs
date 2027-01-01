@@ -32,6 +32,9 @@ use crate::stage4_gemm_ext::{
     MAGIC_STAGE4_GEMM_EXT_PLAN, Stage4GemmExtKind, Stage4GemmExtPlan,
     compile_stage4_gemm_ext_kernel,
 };
+use crate::stage4_proj::{
+    MAGIC_STAGE4_PROJ_PLAN, Stage4ProjPlan, compile_stage4_proj_kernel,
+};
 use crate::stage4_recurrence::{Stage4RecurrenceKind, Stage4RecurrencePlan};
 use crate::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan, compile_rows_kernel};
 use crate::stage4_walk::WalkPlan;
@@ -280,6 +283,14 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             arithmetic: Some(mma_dtype_arithmetic(dtype)),
             fused: Some(!parts.is_empty()),
             parts,
+        })
+    } else if inner.starts_with(MAGIC_STAGE4_PROJ_PLAN) {
+        let plan = Stage4ProjPlan::decode(inner).ok()?;
+        Some(PlanDescription {
+            family: "gemm",
+            arithmetic: Some(plan.recipe.arithmetic()),
+            fused: Some(true),
+            parts: vec!["proj_recipe"],
         })
     } else if inner.starts_with(MAGIC_STAGE4_ROWS_PLAN) {
         Stage4RowsPlan::decode(inner).ok()?;
@@ -619,6 +630,8 @@ fn compile_kernel_with_abi_uncached(req: &CompileKernelRequest) -> Result<Compil
         compile_stage4_gemm_kernel(req)?
     } else if inner.starts_with(MAGIC_STAGE4_GEMM_EXT_PLAN) {
         compile_stage4_gemm_ext_kernel(req)?
+    } else if inner.starts_with(MAGIC_STAGE4_PROJ_PLAN) {
+        compile_stage4_proj_kernel(req)?
     } else if inner.starts_with(crate::stage4_attention::MAGIC_STAGE4_ATTENTION_PLAN) {
         crate::stage4_attention::compile_stage4_attention_kernel(req)?
     } else if inner.starts_with(crate::stage4_recurrence::MAGIC_STAGE4_RECURRENCE_PLAN) {

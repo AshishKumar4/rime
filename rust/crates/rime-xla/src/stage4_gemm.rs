@@ -222,7 +222,7 @@ pub struct Stage4GemmPlan {
 }
 
 impl Stage4GemmPlan {
-    fn plain_defaults(
+    pub(crate) fn plain_defaults(
         target_sm: TargetSm,
         req: GemmPlanRequest,
         max_smem_bytes: u32,
@@ -914,7 +914,7 @@ impl Stage4GemmPlan {
     }
 
     /// The split pair `plan_pair` plans, emitted.
-    fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
+    pub(crate) fn emit_pair(&self) -> Result<Option<SplitPair<GeneratedKernel>>, EmitError<String>> {
         match self.to_spec_and_facts()? {
             (Stage4GemmKernelSpec::Dense(s, hooks), facts) => {
                 emit_stage4_gemm_pair_for(s, facts, hooks, self.deterministic).map_err(emit_reason)
@@ -926,7 +926,7 @@ impl Stage4GemmPlan {
         }
     }
 
-    fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
+    pub(crate) fn emit_kernel(&self) -> Result<GeneratedKernel, EmitError<String>> {
         let (spec, facts) = self.to_spec_and_facts()?;
         let res = match spec {
             Stage4GemmKernelSpec::Dense(mut s, hooks) => {

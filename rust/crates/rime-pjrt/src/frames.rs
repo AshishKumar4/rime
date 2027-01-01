@@ -506,7 +506,7 @@ fn prewarm_weight(op: &Op) -> usize {
                     | CompositeFamily::ChannelWalk
                     | CompositeFamily::IndexerScores,
                 ) => 16,
-                Some(CompositeFamily::Gemm | CompositeFamily::GemmExt) => 8,
+                Some(CompositeFamily::Gemm | CompositeFamily::GemmExt | CompositeFamily::Proj) => 8,
                 Some(CompositeFamily::Rows | CompositeFamily::Reduction | CompositeFamily::BitPacking) => 2,
                 None => 1,
             }

@@ -17,6 +17,7 @@ use crate::schema::{CompositeFamily, schema_for};
 use crate::stage4_families::{plan_stage4_decode_qsa_detailed, plan_stage4_family_composite_detailed};
 use crate::stage4_gemm::plan_stage4_gemm_composite_detailed;
 use crate::stage4_gemm_ext::plan_stage4_gemm_ext_composite_detailed;
+use crate::stage4_proj::plan_stage4_proj_composite_detailed;
 use crate::stage4_recurrence::plan_stage4_recurrence_composite_detailed;
 use crate::stage4_rows::plan_rows_composite_detailed;
 use crate::wire::{RegionPlanRequest, RegionPlanResponse};
@@ -208,6 +209,9 @@ fn dispatch_plan_uncached(
             plan_stage4_gemm_composite_detailed(req, results_optional, defer_to_xla_reference)
         }
         CompositeFamily::GemmExt => plan_stage4_gemm_ext_composite_detailed(req, results_optional),
+        CompositeFamily::Proj => {
+            plan_stage4_proj_composite_detailed(req, results_optional, !defer_to_xla_reference)
+        }
         CompositeFamily::ChannelWalk => {
             crate::stage4_walk::plan_stage4_walk_composite_detailed(req, results_optional)
         }

@@ -23,6 +23,7 @@ pub use stage4_bridge::{device_facts, try_map_lpt};
 pub mod stage4_families;
 pub mod stage4_gemm;
 pub mod stage4_gemm_ext;
+pub mod stage4_proj;
 pub mod stage4_rows;
 pub mod wire;
 

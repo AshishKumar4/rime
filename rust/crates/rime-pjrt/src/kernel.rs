@@ -532,6 +532,7 @@ pub(crate) fn is_work_op(op: &Op) -> bool {
             schema_for(&c.name).is_some_and(|s| match s.family {
                 CompositeFamily::Gemm
                 | CompositeFamily::GemmExt
+                | CompositeFamily::Proj
                 | CompositeFamily::AttentionPrefill
                 | CompositeFamily::AttentionDecodeQsa
                 | CompositeFamily::RecurrenceStep
@@ -1307,6 +1308,22 @@ fn work_of(
                 }
             };
             (products, KernelCost::exact(2.0 * products))
+        }
+        CompositeFamily::Proj => {
+            let plan = rime_xla::stage4_proj::Stage4ProjPlan::decode(config)?;
+            let products = plan.products();
+            let flops = 2.0 * products;
+            (
+                products,
+                KernelCost {
+                    hardware_flops: flops,
+                    model_flops: flops,
+                    bounded: plan.grouped,
+                    exact_group: None,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
         }
         CompositeFamily::AttentionDecodeQsa => {
             let p = Stage4AttentionPlan::decode(config)?;
