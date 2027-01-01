@@ -41,12 +41,16 @@ export PYTHONPATH="$PKG_DIR"
   2>&1 | tee "$OUT_DIR/mosaic_py.txt"
 "$VIRTUAL_ENV/bin/python" - <<'PY' 2>&1 | tee "$OUT_DIR/libtpu_compile.txt"
 import jax
+from jax._src import tpu_custom_call
 from jax._src.interpreters import mlir as jax_mlir
 from jax._src.lib.mlir import ir
 from jax.experimental import mosaic, topologies
 from jax.experimental.mosaic.dialects import tpu as tpu_dialect
 import numpy as np
 import rime
+
+# Match the installed LTS libtpu serde ceiling (v22) when compiling offline on CPU.
+tpu_custom_call.ir_version_override = lambda: 22
 
 def compile_kernel(res, topo_name):
     assert "vector.step" not in res["mlir_text"], f"vector.step leaked in {res['kernel_name']}"
