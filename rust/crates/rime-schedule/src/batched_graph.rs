@@ -1728,7 +1728,7 @@ mod tests {
                                     let n = numel(&tsh);
                                     let mut out = vec![0.0; n];
                                     let src_buf = &gmem[src];
-                                    for flat in 0..n {
+                                    for (flat, slot) in out.iter_mut().enumerate().take(n) {
                                         let mut rem = flat;
                                         let mut gflat = 0usize;
                                         let mut in_b = true;
@@ -1743,7 +1743,7 @@ mod tests {
                                             gflat += gc * gst[ax];
                                         }
                                         if in_b {
-                                            out[flat] = src_buf[gflat];
+                                            *slot = src_buf[gflat];
                                         }
                                     }
                                     locals.insert(*dst, out);
@@ -1757,7 +1757,7 @@ mod tests {
                                     let radd = matches!(att, Some(TileOpAttachment::Drain(DrainMode::ReduceAdd)));
                                     let src_buf = &locals[src];
                                     let dst_buf = gmem.get_mut(dst).unwrap();
-                                    for flat in 0..n {
+                                    for (flat, &val) in src_buf.iter().enumerate().take(n) {
                                         let mut rem = flat;
                                         let mut gflat = 0usize;
                                         let mut in_b = true;
@@ -1773,9 +1773,9 @@ mod tests {
                                         }
                                         if in_b {
                                             if radd {
-                                                dst_buf[gflat] += src_buf[flat];
+                                                dst_buf[gflat] += val;
                                             } else {
-                                                dst_buf[gflat] = src_buf[flat];
+                                                dst_buf[gflat] = val;
                                             }
                                         }
                                     }
