@@ -1059,10 +1059,11 @@ pub(crate) fn build_blackwell_fwd_overlay_program(
         let t_p = b.tmem(ScalarDType::Bf16, vec![128, bkv], &["q", "k"]);
         let t_o = b.tmem(ScalarDType::F32, vec![128, dv], &["q", "dv"]);
         let r_sm = b.role(RoleKind::Consumer, 128, None);
-        let [b_sf, b_pf, b_of] = b.bars([
-            (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+        let [b_sf, b_pf, b_of, b_ep] = b.bars([
+            (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+            (Scope::Cta, 1, false), (Scope::Cta, 1, false),
         ]);
-        panels.push((q_g, o_g, q_s, o_s, t_s, t_p, t_o, r_sm, b_sf, b_pf, b_of));
+        panels.push((q_g, o_g, q_s, o_s, t_s, t_p, t_o, r_sm, b_sf, b_pf, b_of, b_ep));
     }
     let [r_ld, r_mma] = b.roles([
         (RoleKind::Producer, 32, None),
@@ -1102,32 +1103,28 @@ pub(crate) fn build_blackwell_fwd_overlay_program(
         b.ring_release(r_v, true, r_ld);
         b.bar_wait(b_kf, r_mma, Scope::Cta);
         b.ring_acquire(r_k, false, r_mma);
-        for (ci, &(_, _, q_s, _, t_s, ..)) in panels.iter().enumerate() {
+        for (ci, &(_, _, q_s, _, t_s, _, _, r_sm, b_sf, b_pf, _, _)) in panels.iter().enumerate() {
             let base = (ci as u32) * span;
             b.tmem_product(q_s, k_s, t_s, (128, block_kv, head_cols), r_mma, None, contig(base, block_kv), (false, true, false, true));
-        }
-        b.ring_release(r_k, false, r_mma);
-        for &(_, _, _, _, _, _, _, _, b_sf, _, _) in &panels {
             b.tcgen_commit(b_sf, r_mma, Scope::Cta, 0);
-        }
-        b.tcgen_commit(b_ke, r_mma, Scope::Cta, 0);
-        for &(_, _, _, _, _, _, _, r_sm, b_sf, b_pf, _) in &panels {
+            if ci + 1 == panels.len() {
+                b.ring_release(r_k, false, r_mma);
+                b.tcgen_commit(b_ke, r_mma, Scope::Cta, 0);
+            }
             b.bar_wait(b_sf, r_sm, Scope::Cta);
             b.bar_arrive(b_pf, r_sm, Scope::Cta, 0);
             b.bar_wait(b_pf, r_mma, Scope::Cta);
         }
         b.bar_wait(b_vf, r_mma, Scope::Cta);
         b.ring_acquire(r_v, false, r_mma);
-        for (ci, &(_, _, _, _, _, t_p, t_o, ..)) in panels.iter().enumerate() {
+        for (ci, &(_, _, _, _, _, t_p, t_o, r_sm, _, _, b_of, _)) in panels.iter().enumerate() {
             let base = (ci as u32) * span;
             b.tmem_product(t_p, v_s, t_o, (128, value_dim, block_kv), r_mma, Some(contig(base, block_kv / 2)), contig(base + block_kv, value_dim), (false, false, false, true));
-        }
-        b.ring_release(r_v, false, r_mma);
-        for &(_, _, _, _, _, _, _, _, _, _, b_of) in &panels {
             b.tcgen_commit(b_of, r_mma, Scope::Cta, 0);
-        }
-        b.tcgen_commit(b_ve, r_mma, Scope::Cta, 0);
-        for &(_, _, _, _, _, _, _, r_sm, _, _, b_of) in &panels {
+            if ci + 1 == panels.len() {
+                b.ring_release(r_v, false, r_mma);
+                b.tcgen_commit(b_ve, r_mma, Scope::Cta, 0);
+            }
             b.bar_wait(b_of, r_sm, Scope::Cta);
         }
         b.bar_wait(b_ke, r_ld, Scope::Cta);
@@ -1140,34 +1137,30 @@ pub(crate) fn build_blackwell_fwd_overlay_program(
         );
         b.bar_wait(b_kf, r_mma, Scope::Cta);
         b.ring_acquire(r_k, false, r_mma);
-        for (ci, &(_, _, q_s, _, t_s, ..)) in panels.iter().enumerate() {
+        for (ci, &(_, _, q_s, _, t_s, _, _, r_sm, b_sf, b_pf, _, _)) in panels.iter().enumerate() {
             let base = (ci as u32) * span;
             b.tmem_product(q_s, k_s, t_s, (128, block_kv, head_cols), r_mma, None, contig(base, block_kv), (false, true, false, true));
-        }
-        for &(_, _, _, _, _, _, _, _, b_sf, _, _) in &panels {
             b.tcgen_commit(b_sf, r_mma, Scope::Cta, 0);
-        }
-        for &(_, _, _, _, _, _, _, r_sm, b_sf, b_pf, _) in &panels {
             b.bar_wait(b_sf, r_sm, Scope::Cta);
             b.bar_arrive(b_pf, r_sm, Scope::Cta, 0);
             b.bar_wait(b_pf, r_mma, Scope::Cta);
         }
-        for (ci, &(_, _, _, _, _, t_p, t_o, ..)) in panels.iter().enumerate() {
+        for (ci, &(_, _, _, _, _, t_p, t_o, r_sm, _, _, b_of, _)) in panels.iter().enumerate() {
             let base = (ci as u32) * span;
             b.tmem_product(t_p, v_s, t_o, (128, value_dim, block_kv), r_mma, Some(contig(base, block_kv / 2)), contig(base + block_kv, value_dim), (false, false, false, true));
-        }
-        b.ring_release(r_k, false, r_mma);
-        for &(_, _, _, _, _, _, _, _, _, _, b_of) in &panels {
             b.tcgen_commit(b_of, r_mma, Scope::Cta, 0);
-        }
-        b.tcgen_commit(b_ke, r_mma, Scope::Cta, 0);
-        for &(_, _, _, _, _, _, _, r_sm, _, _, b_of) in &panels {
+            if ci + 1 == panels.len() {
+                b.ring_release(r_k, false, r_mma);
+                b.tcgen_commit(b_ke, r_mma, Scope::Cta, 0);
+            }
             b.bar_wait(b_of, r_sm, Scope::Cta);
         }
         b.bar_wait(b_ke, r_ld, Scope::Cta);
     }
     b.loop_end(r_sm0);
-    for &(_, o_g, _, o_s, _, _, _, r_sm, _, _, _) in &panels {
+    for &(_, o_g, _, o_s, _, _, _, r_sm, _, _, _, b_ep) in &panels {
+        b.bar_arrive(b_ep, r_ld, Scope::Cta, 0);
+        b.bar_wait(b_ep, r_sm, Scope::Cta);
         b.generic_store(o_s, r_sm);
         b.proxy_fence(r_sm);
         b.tma_load(o_s, o_g, None, o_panel_bytes, r_sm);
