@@ -2,7 +2,7 @@
 set -euo pipefail
 out=$PWD/.scratch/out
 mkdir -p "$out"
-export OUT=$out
+export OUT=$out NVGPU_LEAN_WORKERS=$(nproc)
 uv venv -p 3.12 "$RUNNER_TEMP/cuda"
 uv pip install --python "$RUNNER_TEMP/cuda/bin/python" --no-deps nvidia-cuda-nvcc==13.4.92 nvidia-cuda-runtime==13.4.92
 site=$("$RUNNER_TEMP/cuda/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')
@@ -44,11 +44,15 @@ Path('rust/crates/rime-ptx/tests/profile.rs').write_text(case[:case.index('fn re
  let facts=NvidiaTargetFacts::for_sm(sm).unwrap(); let label="sort";
  let of=vec![Ty::U8]; let lines=1u64; let left=3u64<<30;
  let pass=loops::passes(left,left,1,&facts).unwrap()[0];
-'''+sort+'}\n')
+'''+sort+'''
+ let row=emit_mhc_stream_mix_ptx_with_options(MhcStreamMixSpec{target_sm:sm, io_dtype:ReductionIoDType::Bf16,branch_dtype:ReductionIoDType::Bf16,kind:StreamMixKind::MemoryBlend,streams:4,backward:true,uses_pdl:true,threads_per_block:256,row_width_hint:2560}, MhcStreamMixOptions::default(), facts).unwrap();
+}
+''')
 PY
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --test profile > "$out/build.log" 2>&1 || { tail -60 "$out/build.log"; exit 1; }
 python3 - <<'PY'
-import os,concurrent.futures,subprocess,hashlib
+import os,concurrent.futures,subprocess,hashlib,sys
+sys.stdout=open(os.path.join(os.environ["OUT"],"profile.txt"),"w")
 from pathlib import Path
 out=Path(os.environ['OUT']); unique={}
 for p in sorted(out.glob('*.ptx')):
