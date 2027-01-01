@@ -603,8 +603,9 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
                 .map_err(|e| e.to_string())?;
                 let view_by_id: BTreeMap<BufferId, &TensorView> =
                     prog.schedule.views.iter().map(|v| (v.id, v)).collect();
-                let (_, vmem) = crate::moe_emit::plan_ragged_gemm_scratches(&prog, &view_by_id, caps)
-                    .map_err(|e| e.to_string())?;
+                let Ok((_, vmem)) = crate::moe_emit::plan_ragged_gemm_scratches(&prog, &view_by_id, caps) else {
+                    continue;
+                };
                 if vmem <= preferred_budget {
                     return Ok((tm, tn, tk));
                 }
