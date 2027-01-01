@@ -1113,7 +1113,6 @@ pub struct PlannedAttentionKernel {
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
     tiled_exec: Option<crate::codegen::cute::schedule::attention::PlannedTiledSchedule>,
-    tiled: Option<crate::codegen::cute::schedule::attention::VerifiedAttentionProgram>,
 }
 
 impl PlannedAttentionKernel {
@@ -1516,7 +1515,6 @@ pub fn plan_attention_with_facts(
             normalized_spec,
             samples,
             tiled_exec: None,
-            tiled: None,
         });
     }
     let (req, smem_bytes, tmem_columns, threads_per_block, uses_tma) =
@@ -1557,20 +1555,11 @@ pub fn plan_attention_with_facts(
         }
     }
     let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts, smem_bytes);
-    let tiled = if tiled_exec.is_some() {
-        None
-    } else {
-        programs::plan_tiled_attention_program(&normalized_spec, plan.family, facts, smem_bytes)
-    };
     let smem_bytes = tiled_exec
         .as_ref()
         .map(|t| t.smem_bytes)
-        .or_else(|| tiled.as_ref().map(|t| t.smem_bytes))
         .unwrap_or(smem_bytes);
-    let tma_boxes = tiled_exec
-        .as_ref()
-        .map(|t| t.tma_boxes)
-        .or_else(|| tiled.as_ref().map(|t| t.tma_boxes));
+    let tma_boxes = tiled_exec.as_ref().map(|t| t.tma_boxes);
     let (formal_abi, samples) = build_attention_formal_abi(
         &normalized_spec,
         &plan,
@@ -1590,7 +1579,6 @@ pub fn plan_attention_with_facts(
         normalized_spec,
         samples,
         tiled_exec,
-        tiled,
     })
 }
 
@@ -1629,8 +1617,6 @@ pub fn emit_attention_ptx_with_facts(
         )
         .map_err(|e| EmitError::Internal(format!("lower_tiled_schedule failed: {e}")))?
         .kernel
-    } else if let Some(verified) = planned.tiled.as_ref() {
-        crate::codegen::cute::schedule::attention::lower_tiled_attention_kernel(verified, spec)
     } else {
         match (spec.direction, plan.family) {
             (AttentionDirection::Forward, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
@@ -1654,7 +1640,7 @@ pub fn emit_attention_ptx_with_facts(
                 )
             }
             (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-                crate::codegen::cute::schedule::attention::lower_blackwell_general_dq_kernel(
+                bwd::build_blackwell_general_dq_kernel(
                     spec,
                     tmem_columns,
                     threads_per_block,
@@ -19907,6 +19893,156 @@ pub(crate) mod tests {
                 .unwrap();
                 assert_eq!(read_u32s(&out_bits.buffers[3]), vec![0, 1, 0, 1], "bits-only runs={runs} across 32-word boundary");
             }
+        }
+    }
+
+    #[test]
+    fn tiled_program_structural_mutations_affect_emitted_ptx_across_all_five_bwd_families() {
+        use rime_schedule::ir::ScheduleOp;
+        use rime_schedule::tile_graph::{LoopWalkOrder, TileOpAttachment};
+
+        let make_spec = |symbol: &str,
+                         sm: TargetSm,
+                         dir: AttentionDirection,
+                         bq: u32,
+                         bkv: u32,
+                         d: u32,
+                         st: u32,
+                         ctas: u32,
+                         cg2: bool,
+                         surface: AttentionSurface| AttentionCodegenSpec {
+            symbol: symbol.into(),
+            target_sm: sm,
+            direction: dir,
+            dtype: MmaDType::Bf16,
+            block_q: bq,
+            block_kv: bkv,
+            head_dim: d,
+            value_dim: d,
+            stages: st,
+            cluster_ctas: ctas,
+            allow_nonportable_cluster: cg2,
+            uses_cta_group_2: cg2,
+            uses_pdl: false,
+            mask: AttentionMask::Causal,
+            softcap: false,
+            gqa_ratio: 1,
+            swizzle: SwizzleMode::B128,
+            surface,
+            kv_splits: 1,
+            packed_heads: 1,
+        };
+        let dense = AttentionSurface { heads: 4, ..AttentionSurface::default() };
+        let two_pass_dkv = AttentionSurface { heads: 4, separate_dq: true, ..AttentionSurface::default() };
+        let sparse_dkv = AttentionSurface {
+            heads: 4,
+            separate_dq: true,
+            spans: Some(KeySpans { runs: 1, ids: false, bits: true }),
+            ..AttentionSurface::default()
+        };
+
+        let cases = [
+            ("bw_ws_dq_d256", make_spec("mut_ws_dq", TargetSm::Sm103a, AttentionDirection::BackwardDq, 128, 64, 256, 2, 1, false, dense)),
+            ("bw_128x128_d128", make_spec("mut_128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 128, 128, 128, 2, 1, false, dense)),
+            ("bw_pair64q_d128", make_spec("mut_pair64q", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 64, 128, 128, 2, 2, true, dense)),
+            ("bw_pk64_dense_d256", make_spec("mut_pk64_d", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 64, 128, 256, 2, 2, true, two_pass_dkv)),
+            ("bw_pk64_sparse_d256", make_spec("mut_pk64_s", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, 64, 128, 256, 2, 2, true, sparse_dkv)),
+            ("hopper_fa3_d128", make_spec("mut_h_d128", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 128, 128, 2, 1, false, dense)),
+            ("hopper_fa3_d256", make_spec("mut_h_d256", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, 64, 64, 256, 2, 1, false, dense)),
+        ];
+
+        for (tag, spec) in cases {
+            let facts = NvidiaTargetFacts::for_sm(spec.target_sm).unwrap();
+            let planned = plan_attention_with_facts(&spec, facts).unwrap_or_else(|e| panic!("{tag}: plan failed: {e}"));
+            let pt = planned
+                .tiled_exec
+                .as_ref()
+                .unwrap_or_else(|| panic!("{tag}: must lower through executable PlannedTiledSchedule"));
+            let tma_dq = pt.view_bindings.values().any(|b| b.is_tma && b.param_name == "tmap_dq");
+            let lower_prog = |prog: &rime_schedule::tile_graph::TiledProgram| {
+                let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
+                    params: attention_params(&planned.normalized_spec, planned.uses_tma, tma_dq),
+                    formal_abi: planned.formal_abi.clone(),
+                    samples: planned.samples.clone(),
+                    view_bindings: pt.view_bindings.clone(),
+                    attention: Some(&planned.normalized_spec),
+                    smem_symbol: Some("smem_buf"),
+                    minnctapersm: pt.minnctapersm,
+                    aux_smem_view: pt.aux_smem_view,
+                };
+                crate::codegen::cute::schedule::lower_tiled_schedule(
+                    prog,
+                    crate::codegen::cute::schedule::NvidiaLowerTarget {
+                        sm: planned.normalized_spec.target_sm,
+                        interface: Some(iface),
+                    },
+                )
+                .map(|out| format!("{:?}", out.kernel.body.stmts().unwrap()))
+            };
+            let base_ptx = lower_prog(&pt.program).unwrap_or_else(|e| panic!("{tag}: baseline lower failed: {e}"));
+
+            // Mutation 1: drop the last `Product` op (and its attachment) -> must change PTX or fail verification.
+            let mut drop_prod = pt.program.clone();
+            let prod_idx = drop_prod
+                .schedule
+                .ops
+                .iter()
+                .rposition(|op| matches!(op, ScheduleOp::Product { .. }))
+                .unwrap_or_else(|| panic!("{tag}: expected at least one Product op"));
+            drop_prod.schedule.ops.remove(prod_idx);
+            drop_prod.op_attachments = drop_prod
+                .op_attachments
+                .into_iter()
+                .filter_map(|(k, v)| match k.cmp(&prod_idx) {
+                    std::cmp::Ordering::Less => Some((k, v)),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some((k - 1, v)),
+                })
+                .collect();
+            if let Ok(mut_ptx) = lower_prog(&drop_prod) {
+                assert_ne!(mut_ptx, base_ptx, "{tag}: removing Product must change emitted PTX");
+            }
+
+            // Mutation 2: flip `LoopDomain.walk_order` -> must change emitted PTX (except sparse scan on batch>1).
+            let mut flip_walk = pt.program.clone();
+            let mut flipped = false;
+            for att in flip_walk.op_attachments.values_mut() {
+                if let TileOpAttachment::LoopDomain(dom) = att {
+                    dom.walk_order = match dom.walk_order {
+                        LoopWalkOrder::Forward => LoopWalkOrder::ReverseCausal,
+                        LoopWalkOrder::ReverseCausal | LoopWalkOrder::CyclicFull => LoopWalkOrder::Forward,
+                    };
+                    flipped = true;
+                }
+            }
+            assert!(flipped, "{tag}: expected LoopDomain attachment");
+            let walk_ptx = lower_prog(&flip_walk).unwrap_or_else(|e| panic!("{tag}: walk_order mutation failed: {e}"));
+            if tag != "bw_ws_dq_d256" {
+                assert_ne!(walk_ptx, base_ptx, "{tag}: flipping LoopDomain.walk_order must change emitted PTX");
+            }
+
+            // Mutation 3: drop a `BarrierArrive` -> verification must reject broken barrier balance.
+            let mut drop_bar = pt.program.clone();
+            let bar_idx = drop_bar
+                .schedule
+                .ops
+                .iter()
+                .rposition(|op| matches!(op, ScheduleOp::BarrierArrive { .. }))
+                .unwrap_or_else(|| panic!("{tag}: expected BarrierArrive"));
+            drop_bar.schedule.ops.remove(bar_idx);
+            drop_bar.op_attachments = drop_bar
+                .op_attachments
+                .into_iter()
+                .filter_map(|(k, v)| match k.cmp(&bar_idx) {
+                    std::cmp::Ordering::Less => Some((k, v)),
+                    std::cmp::Ordering::Equal => None,
+                    std::cmp::Ordering::Greater => Some((k - 1, v)),
+                })
+                .collect();
+            assert!(
+                lower_prog(&drop_bar).is_err(),
+                "{tag}: dropping BarrierArrive must fail TiledProgram verification"
+            );
         }
     }
 }
