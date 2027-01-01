@@ -12690,7 +12690,7 @@ mod tests {
         }
         // An offset outside the header, or not a word's, lowers nothing; nor does a launch of dependents on a
         // target that has none.
-        let invalid = DynamicWorkBinding { tile_limit_offset: 4095, reads_active_rows: false };
+        let invalid = DynamicWorkBinding { tile_limit_offset: 4095 };
         for (target, launch) in [
             (TargetSm::Sm100a, TiledLaunch { dynamic_work: Some(invalid), uses_pdl: false }),
             (TargetSm::Sm80, TiledLaunch { dynamic_work: None, uses_pdl: true }),
