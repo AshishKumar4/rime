@@ -2251,10 +2251,15 @@ impl TpuEmitState {
                         is_tgmm, transpose_b, tile_m, tile_n, tile_k, epilogue_hook, ..
                     }) = ctx.prog.op_attachments.get(&op_idx)
                     {
+                        let o_gsh = ctx
+                            .tiled_report
+                            .global_shapes
+                            .get(output)
+                            .map_or(ctx.view_by_id[output].shape.as_slice(), Vec::as_slice);
                         emit_tpu_ragged_grouped_gemm(
-                            &mut self.out, indent, &mut next_ssa, inputs, *output, ctx.view_by_id,
-                            ctx.view_ssa, &ctx.rg_scratches[&op_idx], ctx.grid_coords,
-                            *is_tgmm, *transpose_b, *tile_m, *tile_n, *tile_k,
+                            &mut self.out, indent, &mut next_ssa, inputs, *output, o_gsh,
+                            ctx.view_by_id, ctx.view_ssa, &ctx.rg_scratches[&op_idx],
+                            ctx.grid_coords, *is_tgmm, *transpose_b, *tile_m, *tile_n, *tile_k,
                             epilogue_hook.as_deref(),
                         )?;
                         self.consumer_ring_slice.remove(output);
