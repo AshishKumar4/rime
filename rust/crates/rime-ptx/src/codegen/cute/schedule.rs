@@ -13306,7 +13306,7 @@ mod tests {
             assert!(aud256.defects.is_empty(), "D=256 Attention->Gemm defects: {:?}", aud256.defects);
 
             // (c) Impossible SMEM budget must error, never silently accept an over-budget tile.
-            let mut tiny_caps = caps_bw.clone();
+            let mut tiny_caps = caps_bw;
             tiny_caps.max_smem_bytes = 8192;
             assert!(build_tiled_fused_program("too_small_attn_gemm", &dag256, &tiny_caps).is_err());
         }
