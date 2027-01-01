@@ -1141,7 +1141,14 @@ fn emit_radd_zero_hbm(
             let _ = writeln!(out, "{zi}scf.for {iv} = %c0 to {ub} step {st} {{");
             let bi = "    ".to_string() + &"  ".repeat(depth + 1);
             let _ = writeln!(out, "{bi}{iv32} = arith.index_cast {iv} : index to i32");
-            slice_offs[axis] = iv32;
+            let pow2_align = td.isolate_lowest_one();
+            slice_offs[axis] = if pow2_align >= 8 {
+                let al = next_ssa("zal");
+                let _ = writeln!(out, "{bi}{al} = tpu.assume_multiple {iv32}, {pow2_align} : i32");
+                al
+            } else {
+                iv32
+            };
             emit_radd_zero_hbm(
                 out, depth + 1, next_ssa, axis + 1, dv, gshape, base_ssa, base_ty, radd_ssa, radd_ty, radd_shape,
                 slice_offs, slice_dims,
