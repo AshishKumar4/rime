@@ -830,14 +830,14 @@ fn emit_symmetric_mirror_store_f32(
     body.push("cvt.u64.u32 %rd_lcoord, %r_lcoord;".into());
     emit_tile_axis_terms(body, tm, row_ax, "%rd_lcoord", tiled.active_loop_trips)?;
     body.push(format!("rem.u32 %r_lcoord, %r_lrem, {tile_cols};"));
-    body.push("cvt.u64.u32 %rd_tmp, %r_lcoord;".into());
-    emit_tile_axis_terms(body, tm, col_ax, "%rd_tmp", tiled.active_loop_trips)?;
+    body.push("cvt.u64.u32 %rd_lcol, %r_lcoord;".into());
+    emit_tile_axis_terms(body, tm, col_ax, "%rd_lcol", tiled.active_loop_trips)?;
 
     body.push(format!("setp.lt.u64 %p_tchk, %rd_lcoord, {side_m};"));
     body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
-    body.push(format!("setp.lt.u64 %p_tchk, %rd_tmp, {side_m};"));
+    body.push(format!("setp.lt.u64 %p_tchk, %rd_lcol, {side_m};"));
     body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
-    body.push("setp.le.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+    body.push("setp.le.u64 %p_tchk, %rd_lcoord, %rd_lcol;".into());
     body.push("and.pred %p_inb, %p_inb, %p_tchk;".into());
     body.push(format!("@!%p_inb bra {l_skip};"));
 
@@ -862,10 +862,10 @@ fn emit_symmetric_mirror_store_f32(
         emit_store_from_f32(body, true, "%rd_a", dst_v.dtype, store_val)
     };
 
-    emit_write(body, "%rd_lcoord", "%rd_tmp")?;
-    body.push("setp.lt.u64 %p_tchk, %rd_lcoord, %rd_tmp;".into());
+    emit_write(body, "%rd_lcoord", "%rd_lcol")?;
+    body.push("setp.lt.u64 %p_tchk, %rd_lcoord, %rd_lcol;".into());
     body.push(format!("@!%p_tchk bra {l_skip};"));
-    emit_write(body, "%rd_tmp", "%rd_lcoord")?;
+    emit_write(body, "%rd_lcol", "%rd_lcoord")?;
     body.push(format!("{l_skip}:"));
     Ok(())
 }
@@ -5864,6 +5864,8 @@ pub fn lower_tiled_schedule(
             PtxType::U64,
             if used_softmax {
                 &["%rd_smem", "%rd_off", "%rd_a", "%rd_gidx", "%rd_lcoord", "%rd_tmp", "%rd_qpos"]
+            } else if sym_mirror_mode.is_some() {
+                &["%rd_smem", "%rd_off", "%rd_a", "%rd_gidx", "%rd_lcoord", "%rd_lcol", "%rd_tmp"]
             } else {
                 &["%rd_smem", "%rd_off", "%rd_a", "%rd_gidx", "%rd_lcoord", "%rd_tmp"]
             },
@@ -10147,14 +10149,15 @@ mod tests {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::WgmmaMma { .. }, .. })));
             } else {
                 assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::MmaSync { .. }, .. })));
-                assert!(lowered.abi.tma_expectations.iter().all(|e| e.swizzle == TmaSwizzle::None));
+                assert!(stmts.iter().any(|s| matches!(s, PtxStmt::Op { inst: PtxInst::LdMatrix { .. }, .. })));
+                assert!(lowered.abi.tma_expectations.iter().all(|e| e.swizzle == TmaSwizzle::B128));
             }
             let a: Vec<f32> = (0..m * k).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
             let b: Vec<f32> = (0..k * n).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let (b_rows, b_cols, b_box_r, b_box_c) = if tr_b { (n as u32, k as u32, n as u32, 64) } else { (k as u32, n as u32, 64, n as u32) };
             let raw_a = ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: m as u32, box_cols: 64, elem_bytes: 2 };
             let raw_b = ParamVal::Tma2d { buf: 1, rows: b_rows, cols: b_cols, box_rows: b_box_r, box_cols: b_box_c, elem_bytes: 2 };
-            let swz = if expect_swz { TmaSwizzle::B128 } else { TmaSwizzle::None };
+            let swz = TmaSwizzle::B128;
             let (tma_a, tma_b) = (
                 ParamVal::Swizzled(Box::new(raw_a), swz),
                 ParamVal::Swizzled(Box::new(raw_b), swz),

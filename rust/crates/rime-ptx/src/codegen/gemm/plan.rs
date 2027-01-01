@@ -2999,8 +2999,12 @@ fn gemm_loaded_rows(
                 let g_a = gathers[0];
                 let g_b = gathers[1];
                 GemmRows {
-                    a_tma: rows.a_tma && (!g_a || tgmm_gather4_ok(exec_family, a_swz, tile_k)),
-                    b_tma: rows.b_tma && (!g_b || tgmm_gather4_ok(exec_family, b_swz, tile_k)),
+                    a_tma: rows.a_tma
+                        && !matches!(a_swz, SwizzleMode::None)
+                        && (!g_a || tgmm_gather4_ok(exec_family, a_swz, tile_k)),
+                    b_tma: rows.b_tma
+                        && !matches!(b_swz, SwizzleMode::None)
+                        && (!g_b || tgmm_gather4_ok(exec_family, b_swz, tile_k)),
                     ..rows
                 }
             }
