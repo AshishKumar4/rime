@@ -37,7 +37,7 @@ use rime_schedule::tile_graph::{
 };
 
 use super::{BoundGmemView, plan_tiled_schedule_smem};
-use crate::codegen::attention::{self as attn, AttentionCodegenSpec};
+use crate::codegen::attention::AttentionCodegenSpec;
 use crate::codegen::cute;
 use crate::codegen::ir::{MmaDType, PtxKernel, SwizzleMode};
 use crate::codegen::tma::{emit_tma_swizzle, tma_atom_bytes};

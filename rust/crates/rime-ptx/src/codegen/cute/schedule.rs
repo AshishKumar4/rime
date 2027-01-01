@@ -2853,6 +2853,9 @@ fn lower_tiled_schedule_impl(
         input_views: BTreeSet<BufferId>,
         ring_slots: BTreeSet<(u32, u32)>,
         acc_view: BufferId,
+        /// RS-form register `lhs` view (`MemorySpace::Reg`); PTX §9.7.14.5.12 forbids ANY read or
+        /// write of RS-A registers while the `wgmma` group is still in flight.
+        rs_a_view: Option<BufferId>,
     }
     let mut hazards = RoleSmemHazards::default();
     for (&vid, st) in &view_storage {
@@ -3179,22 +3182,32 @@ fn lower_tiled_schedule_impl(
                 }
             }
             if !pending_wgmma_fifo.is_empty() {
-                let conflict_idx = pending_wgmma_fifo.iter().rposition(|p| match op {
-                    ScheduleOp::Product { lhs, rhs, acc, .. }
-                        if products.by_op.get(&op_idx).is_some_and(|np| {
-                            matches!(np.atom.kind, rime_cute::MmaAtomKind::Wgmma)
-                                && np.acc_reg_bank.is_some()
-                        }) =>
-                    {
-                        *lhs == p.acc_view
-                            || *rhs == p.acc_view
-                            || *acc == p.acc_view
-                            || p.input_views.contains(acc)
+                let att = prog.op_attachments.get(&op_idx);
+                let conflict_idx = pending_wgmma_fifo.iter().rposition(|p| {
+                    let touches_rs_a = p.rs_a_view.is_some_and(|rv| {
+                        product::op_touches_view(op, rv) != (false, false)
+                            || att.is_some_and(|a| product::attachment_touches(a, rv) != (false, false))
+                    });
+                    if touches_rs_a {
+                        return true;
                     }
-                    _ => conflicts_pending(
-                        &p.input_views, &p.ring_slots, p.acc_view, None, None,
-                        op_idx, op, prog.op_attachments.get(&op_idx), &hazards,
-                    ),
+                    match op {
+                        ScheduleOp::Product { lhs, rhs, acc, .. }
+                            if products.by_op.get(&op_idx).is_some_and(|np| {
+                                matches!(np.atom.kind, rime_cute::MmaAtomKind::Wgmma)
+                                    && np.acc_reg_bank.is_some()
+                            }) =>
+                        {
+                            *lhs == p.acc_view
+                                || *rhs == p.acc_view
+                                || *acc == p.acc_view
+                                || p.input_views.contains(acc)
+                        }
+                        _ => conflicts_pending(
+                            &p.input_views, &p.ring_slots, p.acc_view, None, None,
+                            op_idx, op, att, &hazards,
+                        ),
+                    }
                 });
                 if let Some(k) = conflict_idx {
                     let remaining = (pending_wgmma_fifo.len() - 1 - k) as u32;
@@ -4844,6 +4857,7 @@ fn lower_tiled_schedule_impl(
                                 input_views,
                                 ring_slots,
                                 acc_view: *acc,
+                                rs_a_view: product.a_reg_bank.is_some().then_some(*lhs),
                             });
                         }
                     }
