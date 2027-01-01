@@ -824,7 +824,7 @@ impl Open {
     /// Whether `self` is a single-store pure linear copy reading `expected` (through any chain of
     /// `Made::Same` redirects) with no guards, atomics, or fold.
     fn is_pure_linear_copy_of(&self, expected: &At, of: &Shape) -> bool {
-        if self.stores.len() != 1 || !Pass::is_linear_grid(self, &expected.1, of) {
+        if self.stores.len() != 1 || self.fold.is_some() || !Pass::is_bijective_grid(self, &expected.1, of) {
             return false;
         }
         let put = &self.stores[0];
@@ -3591,14 +3591,15 @@ impl BesideIndex {
 struct JoinedSlot {
     work: Work,
     epoch: usize,
-    collective_epoch: usize,
+    real_fence_epoch: usize,
     depth: usize,
     int_write_bytes: u64,
 }
 
 /// `work` with loops that wait for nothing of each other in one kernel, one launch: each joins an
 /// earlier open loop slot that neither it nor anything between them conflicts with, preferring
-/// shared-read slots (including across soft fences when no intervening collective consumes the slot).
+/// shared-read slots (including across soft fences when no intervening non-barrier fence consumes
+/// the slot).
 fn beside(
     work: Vec<Work>,
     results: &[Value],
@@ -3611,8 +3612,8 @@ fn beside(
         .map(|w| WorkSpans::of(w, alias_of, views, program))
         .collect();
     let epochs = consumer_fence_epoch_for(&work, &initial_spans, results, views, program, Work::is_fence);
-    let collective_epochs =
-        consumer_fence_epoch_for(&work, &initial_spans, results, views, program, Work::is_collective_fence);
+    let real_fence_epochs =
+        consumer_fence_epoch_for(&work, &initial_spans, results, views, program, Work::is_non_barrier_fence);
     let result_roots: HashSet<Value> = results.iter().map(|&r| views.viewed(r).0).collect();
     let mut joined: Vec<JoinedSlot> = Vec::with_capacity(work.len());
     let mut joined_spans: Vec<WorkSpans> = Vec::with_capacity(work.len());
@@ -3620,23 +3621,23 @@ fn beside(
     let mut hard_seg_start = 0usize;
     let mut seg_start = 0usize;
     let mut loops_run_start = 0usize;
-    let mut curr_collective_idx = 0usize;
+    let mut curr_real_fence_idx = 0usize;
 
-    'next: for (((next, next_span), next_epoch), next_collective_epoch) in
-        work.into_iter().zip(initial_spans).zip(epochs).zip(collective_epochs)
+    'next: for (((next, next_span), next_epoch), next_real_fence_epoch) in
+        work.into_iter().zip(initial_spans).zip(epochs).zip(real_fence_epochs)
     {
         if next.is_fence() {
             let hard = next.is_hard_fence(program);
             let idx = joined.len();
-            if next.is_collective_fence() {
-                curr_collective_idx += 1;
+            if next.is_non_barrier_fence() {
+                curr_real_fence_idx += 1;
             }
             if hard {
                 index.clear();
                 joined.push(JoinedSlot {
                     work: next,
                     epoch: next_epoch,
-                    collective_epoch: next_collective_epoch,
+                    real_fence_epoch: next_real_fence_epoch,
                     depth: 0,
                     int_write_bytes: 0,
                 });
@@ -3648,7 +3649,7 @@ fn beside(
                 joined.push(JoinedSlot {
                     work: next,
                     epoch: next_epoch,
-                    collective_epoch: next_collective_epoch,
+                    real_fence_epoch: next_real_fence_epoch,
                     depth: 0,
                     int_write_bytes: 0,
                 });
@@ -3805,10 +3806,10 @@ fn beside(
             // Cross-fence shared-read horizontal fusion (prioritized ahead of disjoint same-segment
             // packing so heavy loops sharing inputs across unrelated soft fences eliminate duplicate
             // HBM reads instead of packing into unrelated 0-shared-byte loops): requires zero
-            // RAW/WAR/WAW hazards across `(at..next)`, no intervening collective consuming
-            // `joined[at]` (`joined[at].collective_epoch >= curr_collective_idx`), and workspace
-            // growth bounded by saved read bytes (`next_int_write_bytes <= shared_bytes`, so
-            // zero-workspace donated/frame-result updates merge freely across soft barriers).
+            // RAW/WAR/WAW hazards across `(at..next)`, no intervening non-barrier fence (collective,
+            // loop, branch) consuming `joined[at]` (`joined[at].real_fence_epoch >= curr_real_fence_idx`),
+            // and workspace growth bounded by saved read bytes (`next_int_write_bytes <= shared_bytes`,
+            // so zero-workspace donated/frame-result updates merge freely across soft `Op::Barrier`s).
             if chosen.is_none()
                 && hoist_zeros.is_empty()
                 && min_cross_at < seg_start
@@ -3822,7 +3823,7 @@ fn beside(
                     }
                     if let Some(set) = index.shared_across_fences.get(&r) {
                         for &at in set.range(min_cross_at..seg_start) {
-                            if joined[at].collective_epoch >= curr_collective_idx {
+                            if joined[at].real_fence_epoch >= curr_real_fence_idx {
                                 *cross_scores.entry(at).or_default() += r_bytes;
                             }
                         }
@@ -3947,7 +3948,7 @@ fn beside(
                 joined_spans[at] = WorkSpans::of(&merged, alias_of, views, program);
                 joined[at].work = merged;
                 joined[at].epoch = joined[at].epoch.min(next_epoch);
-                joined[at].collective_epoch = joined[at].collective_epoch.min(next_collective_epoch);
+                joined[at].real_fence_epoch = joined[at].real_fence_epoch.min(next_real_fence_epoch);
                 joined[at].depth = joined[at].depth.max(next_depth);
                 joined[at].int_write_bytes = joined[at].int_write_bytes.saturating_add(next_int_write_bytes);
                 if !hoist_zeros.is_empty() {
@@ -3986,7 +3987,7 @@ fn beside(
         joined.push(JoinedSlot {
             work: next,
             epoch: next_epoch,
-            collective_epoch: next_collective_epoch,
+            real_fence_epoch: next_real_fence_epoch,
             depth: next_depth,
             int_write_bytes: next_int_write_bytes,
         });
@@ -4279,6 +4280,13 @@ fn scalar_splats(program: &Program) -> HashMap<Value, Vec<u8>> {
     splats
 }
 
+struct MultiOutputTarget {
+    group: usize,
+    part: usize,
+    inline_ats: Vec<Vec<Index>>,
+    store_at: Vec<Index>,
+}
+
 /// One frame's operations, from the last to the first.
 struct Pass<'f, 'p> {
     fuser: &'f mut Fuser<'p>,
@@ -4549,7 +4557,7 @@ impl Pass<'_, '_> {
             && crate::apart::renamed(node, &self.fuser.program.values).is_none()
             && !matches!(node.op, Op::Slice { .. })
             && (!matches!(node.op, Op::Concatenate { .. }) || self.side_by_side(node))
-            && let Some((group, part, inline_ats, store_at)) =
+            && let Some(MultiOutputTarget { group, part, inline_ats, store_at }) =
                 self.stores_where_asked(node, &asked, &results[0], needed)
         {
             let result = node.results[0];
@@ -5107,7 +5115,7 @@ impl Pass<'_, '_> {
         asked: &[(usize, usize, Vec<Index>)],
         of: &Shape,
         needed: bool,
-    ) -> Option<(usize, usize, Vec<Vec<Index>>, Vec<Index>)> {
+    ) -> Option<MultiOutputTarget> {
         let [result] = &node.results[..] else {
             return None;
         };
@@ -5311,7 +5319,7 @@ impl Pass<'_, '_> {
                 return None;
             }
         }
-        Some((group, part, target_ats, store_at))
+        Some(MultiOutputTarget { group, part, inline_ats: target_ats, store_at })
     }
 
     /// Whether `(group, part, at)` is a single-part pure linear copy of `result` that `copied_from`

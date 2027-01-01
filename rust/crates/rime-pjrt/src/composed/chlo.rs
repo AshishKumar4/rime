@@ -18,10 +18,6 @@ impl Maker<'_> {
         self.op(Op::Constant(lit), &[], element, dims)
     }
 
-    fn unary(&mut self, op: Unary, a: Value) -> Value {
-        self.like(Op::Unary(op), &[a])
-    }
-
     fn fma(&mut self, a: Value, b: Value, c: Value) -> Value {
         self.like(Op::Fma, &[a, b, c])
     }
@@ -183,7 +179,8 @@ impl Maker<'_> {
                 let log_x = self.unary(Unary::Log, xw);
                 let large = self.binary(Binary::Add, log_x, ln2);
 
-                let safe_x = self.select(is_lt_one, one, self.select(is_big, one, xw));
+                let safe_big = self.select(is_big, one, xw);
+                let safe_x = self.select(is_lt_one, one, safe_big);
                 let xm1 = self.binary(Binary::Subtract, safe_x, one);
                 let xp1 = self.binary(Binary::Add, safe_x, one);
                 let prod = self.binary(Binary::Multiply, xm1, xp1);
@@ -268,7 +265,8 @@ impl Maker<'_> {
 
                 let nan = self.float_splat(w, &dims, f64::NAN);
                 let inf = self.float_splat(w, &dims, f64::INFINITY);
-                let mag = self.select(invalid, nan, self.select(is_one, inf, cur));
+                let one_or_cur = self.select(is_one, inf, cur);
+                let mag = self.select(invalid, nan, one_or_cur);
                 let neg_mag = self.unary(Unary::Negate, mag);
                 let is_neg = self.compare(Compare::Lt, xw, zero);
                 let is_zero = self.compare(Compare::Eq, xw, zero);
@@ -294,8 +292,8 @@ impl Maker<'_> {
             64 => Element::U64,
             _ => return false,
         };
-        let sign_bit = 1i64 << (el.width() - 1);
-        let abs_mask = sign_bit - 1;
+        let sign_bit = (1u64 << (el.width() - 1)) as i64;
+        let abs_mask = ((1u64 << (el.width() - 1)) - 1) as i64;
 
         let xb = self.bits(x, u_ty);
         let sign_c = self.all(u_ty, &dims, sign_bit);
@@ -325,7 +323,8 @@ impl Maker<'_> {
         let y_nan = self.compare(Compare::Ne, y, y);
         let any_nan = self.binary(Binary::Or, x_nan, y_nan);
         let nan_prop = self.binary(Binary::Add, x, y);
-        let res = self.select(any_nan, nan_prop, self.select(x_eq_y, y, next_f));
+        let non_nan = self.select(x_eq_y, y, next_f);
+        let res = self.select(any_nan, nan_prop, non_nan);
         self.becomes(res, result);
         true
     }

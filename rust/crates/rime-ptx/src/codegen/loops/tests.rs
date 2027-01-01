@@ -7700,22 +7700,6 @@ fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
 fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
     use crate::codegen::inst::{PtxInst, PtxStmt, Space};
 
-    let count_vec_stores = |k: &GeneratedKernel| -> usize {
-        k.module.kernels[0]
-            .body
-            .stmts()
-            .expect("parse PTX")
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s,
-                    PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. }
-                        if src.len() >= 2
-                )
-            })
-            .count()
-    };
-
     // 1. Warp-shared BF16 fold `[rows, cols]` computing `sum(x + y)` AND storing `x + y` via
     //    native stage-0 in-fold store (`Zone::Fold`), verified across Sm80/Sm90a/Sm100a/Sm103a
     //    and emulated on both 16B-aligned (`shift = 0`) and unaligned (`shift = 2`) offsets.
@@ -7737,7 +7721,14 @@ fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
                     Node::Binary(Binary::Add, 1, 6),               // 7: acc + f32(x + y)
                     Node::Binary(Binary::Add, 1, 2),               // 8: join acc + peer
                 ],
-                fold: Some(Fold::new(vec![cols], vec![0], vec![7], vec![8], Vec::new())),
+                fold: Some(Fold {
+                    dims: vec![cols],
+                    inits: vec![0],
+                    next: vec![7],
+                    joined: vec![8],
+                    then: Vec::new(),
+                    stages: Vec::new(),
+                }),
                 stores: vec![
                     Store::new(0, Index::dim(0), 1),               // post-fold row sum
                     Store::new(1, elem_at, 5),                     // in-fold residual store
@@ -7750,24 +7741,24 @@ fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
     let warp_loops = make_warp_fold_store(8, 256);
     for sm in [TargetSm::Sm80, TargetSm::Sm90a, TargetSm::Sm100a, TargetSm::Sm103a] {
         let k = emit(&warp_loops, sm).unwrap_or_else(|e| panic!("emit warp in-fold store on {sm:?}: {e:?}"));
-        assert!(
-            count_vec_stores(&k) >= 1,
-            "warp in-fold BF16 store on {sm:?} must emit vectorized global stores"
-        );
+        let vec_stores = k.module.kernels[0].body.stmts().expect("parse PTX").iter().filter(|s| {
+            matches!(s, PtxStmt::Op { inst: PtxInst::Store { space: Space::Global, src, .. }, .. } if src.len() >= 2)
+        }).count();
+        assert!(vec_stores >= 1, "warp in-fold BF16 store on {sm:?} must emit vectorized global stores");
     }
     let x_h: Vec<u16> = (0..(8 * 256)).map(|i| f32_to_bf16(((i % 11) as f32 - 5.0) * 0.25)).collect();
     let y_h: Vec<u16> = (0..(8 * 256)).map(|i| f32_to_bf16(((i % 7) as f32 - 3.0) * 0.5)).collect();
     let to_bytes = |xs: &[u16]| -> Vec<u8> { xs.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let mut want_res = Vec::with_capacity(8 * 256);
-    let mut want_sum = vec![0.0f32; 8];
-    for r in 0..8 {
+    let mut want_sum = [0.0f32; 8];
+    for (r, sum_slot) in want_sum.iter_mut().enumerate() {
         for c in 0..256 {
             let idx = r * 256 + c;
             let xf = f32::from_bits(u32::from(x_h[idx]) << 16);
             let yf = f32::from_bits(u32::from(y_h[idx]) << 16);
             let rb = f32_to_bf16(xf + yf);
             want_res.push(rb);
-            want_sum[r] += f32::from_bits(u32::from(rb) << 16);
+            *sum_slot += f32::from_bits(u32::from(rb) << 16);
         }
     }
     for shift in [0u64, 2] {
@@ -7844,7 +7835,14 @@ fn in_fold_stores_vectorize_and_preserve_parity_across_targets() {
                 Node::Binary(Binary::Subtract, 3, 1),
                 Node::Binary(Binary::Add, 2, 5),
             ],
-            fold: Some(Fold::staged(vec![10], vec![0, 0], vec![4, 6], Vec::new(), Vec::new(), vec![1, 2])),
+            fold: Some(Fold {
+                dims: vec![10],
+                inits: vec![0, 0],
+                next: vec![4, 6],
+                joined: Vec::new(),
+                then: Vec::new(),
+                stages: vec![1, 2],
+            }),
             stores: vec![Store::new(0, Index::dim(0), 2), Store::new(1, elem_at_ms, 3)],
         }],
         in_place: Vec::new(),

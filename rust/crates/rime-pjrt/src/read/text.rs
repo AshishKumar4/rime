@@ -348,11 +348,6 @@ impl<'t, 'm> Parser<'t, 'm> {
             let results = self.types()?;
             return Ok(self.type_id(Type::Function { inputs, results }));
         }
-        if self.take_word("tuple")? {
-            self.expect("<")?;
-            let items = self.list(">", Self::plain_type)?;
-            return Ok(self.type_id(Type::Tuple(items)));
-        }
         self.plain_type()
     }
 
@@ -383,6 +378,11 @@ impl<'t, 'm> Parser<'t, 'm> {
             return self.tensor();
         }
         self.advance()?;
+        if name == "tuple" {
+            self.expect("<")?;
+            let items = self.list(">", Self::plain_type)?;
+            return Ok(self.type_id(Type::Tuple(items)));
+        }
         if name == "complex" {
             self.expect("<")?;
             let part = self.word("an element type")?;

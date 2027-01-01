@@ -3222,19 +3222,7 @@ impl Builder {
                         .iter()
                         .all(|s| s.dims == [from.dims.len() as u64] && s.element.is_integer()) =>
             {
-                let any_dyn = !self.value_dyn_dims(raw_operands[0]).is_empty()
-                    || self
-                        .module
-                        .ops[op]
-                        .results
-                        .first()
-                        .and_then(|&vid| self.slots[vid].as_ref())
-                        .is_some_and(|slot| {
-                            let mut flat = Vec::new();
-                            slot.flatten(&mut flat);
-                            flat.iter()
-                                .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
-                        });
+                let any_dyn = !self.value_dyn_dims(raw_operands[0]).is_empty() || self.op_has_dynamic_result(op);
                 if !any_dyn
                     && let (Some(start), Some(limit), Some(stride)) = (
                         self.const_ints_of(raw_operands[1]),
@@ -3272,19 +3260,7 @@ impl Builder {
                         .iter()
                         .all(|s| s.dims == [from.dims.len() as u64] && s.element.is_integer()) =>
             {
-                let any_dyn = !self.value_dyn_dims(raw_operands[0]).is_empty()
-                    || self
-                        .module
-                        .ops[op]
-                        .results
-                        .first()
-                        .and_then(|&vid| self.slots[vid].as_ref())
-                        .is_some_and(|slot| {
-                            let mut flat = Vec::new();
-                            slot.flatten(&mut flat);
-                            flat.iter()
-                                .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
-                        });
+                let any_dyn = !self.value_dyn_dims(raw_operands[0]).is_empty() || self.op_has_dynamic_result(op);
                 if !any_dyn
                     && let (Some(low), Some(high), Some(interior)) = (
                         self.const_ints_of(raw_operands[2]),
@@ -3310,19 +3286,7 @@ impl Builder {
             ("dynamic_gather", [from, starts, sizes_v], [to])
                 if sizes_v.dims == [from.dims.len() as u64] && sizes_v.element.is_integer() =>
             {
-                let out_has_dyn = self
-                    .module
-                    .ops[op]
-                    .results
-                    .first()
-                    .and_then(|&vid| self.slots[vid].as_ref())
-                    .is_some_and(|slot| {
-                        let mut flat = Vec::new();
-                        slot.flatten(&mut flat);
-                        flat.iter()
-                            .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
-                    });
-                if !out_has_dyn
+                if !self.op_has_dynamic_result(op)
                     && let Some(raw_sizes) = self.const_ints_of(raw_operands[2])
                     && let Some(gather_op) = self.gather_with_sizes(op, from, starts, to, raw_sizes)?
                 {
@@ -4923,9 +4887,6 @@ impl Builder {
         };
         let parsed_op_layouts = parse_layouts("operand_layouts", op_layouts, ins, &operand_tokens)?;
         let parsed_res_layouts = parse_layouts("result_layouts", res_layouts, outs, &result_tokens)?;
-        if parsed_op_layouts.iter().any(Option::is_some) || parsed_res_layouts.iter().any(Option::is_some) {
-            self.pending_custom_layouts = Some((parsed_op_layouts, parsed_res_layouts));
-        }
         if let Some(tilings) = layout_array("result_tilings")?
             && !tilings.is_empty()
         {
@@ -4943,6 +4904,9 @@ impl Builder {
                     _ => return self.unfit(op, "result_tilings"),
                 }
             }
+        }
+        if parsed_op_layouts.iter().any(Option::is_some) || parsed_res_layouts.iter().any(Option::is_some) {
+            self.pending_custom_layouts = Some((parsed_op_layouts, parsed_res_layouts));
         }
         let mut aliases = Vec::new();
         if let Some(id) = self.attr(op, "output_operand_aliases") {
@@ -7508,6 +7472,56 @@ impl Builder {
         res
     }
 
+    fn op_has_dynamic_result(&self, op: OpId) -> bool {
+        self.module.ops[op]
+            .results
+            .first()
+            .and_then(|&vid| self.slots[vid].as_ref())
+            .is_some_and(|slot| {
+                let mut flat = Vec::new();
+                slot.flatten(&mut flat);
+                flat.iter().any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)))
+            })
+    }
+
+    fn validate_1d_int_vectors(&self, op_name: &str, rank: usize, vectors: &[(&str, Value)]) -> Result<(), Error> {
+        for &(label, v) in vectors {
+            let sh = &self.values[v];
+            if !sh.element.is_integer() || sh.dims != [rank as u64] {
+                return invalid(format!("{op_name} {label} must be 1D integer of length {rank}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn finish_empty_dynamic(&mut self, res: Value, mut out: Vec<Node>) -> Result<Vec<Node>, Error> {
+        out.push(Node {
+            op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
+            operands: Vec::new(),
+            results: vec![res],
+            captures: Vec::new(),
+        });
+        self.handled_dynamic = true;
+        Ok(out)
+    }
+
+    fn init_dynamic_vec_op(
+        &mut self,
+        op_name: &str,
+        operand: Value,
+        res: Value,
+        vectors: &[(&str, Value)],
+        out: &mut Vec<Node>,
+    ) -> Result<(Shape, Shape, Vec<bool>, Value, Value), Error> {
+        let in_sh = self.values[operand].clone();
+        let out_sh = self.values[res].clone();
+        self.validate_1d_int_vectors(op_name, in_sh.dims.len(), vectors)?;
+        let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+        let zero_s = self.emit_s64_const(0, out);
+        let one_s = self.emit_s64_const(1, out);
+        Ok((in_sh, out_sh, out_flags, zero_s, one_s))
+    }
+
     /// Lowers `stablehlo.real_dynamic_slice(operand, start_indices, limit_indices, strides)` via
     /// per-axis 1D `Op::Gather` with dynamic clamping and exact bounded-dynamic output extent tracking.
     fn lower_real_dynamic_slice(&mut self, node: &Node) -> Result<Vec<Node>, Error> {
@@ -7517,13 +7531,15 @@ impl Builder {
         let [res] = node.results[..] else {
             return invalid("stablehlo.real_dynamic_slice requires 1 result");
         };
-        let in_sh = self.values[operand].clone();
-        let out_sh = self.values[res].clone();
-        let rank = in_sh.dims.len();
-        let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
         let mut out = Vec::new();
-        let zero_s = self.emit_s64_const(0, &mut out);
-        let one_s = self.emit_s64_const(1, &mut out);
+        let (in_sh, out_sh, out_flags, zero_s, one_s) = self.init_dynamic_vec_op(
+            "stablehlo.real_dynamic_slice",
+            operand,
+            res,
+            &[("start_indices", start_v), ("limit_indices", limit_v), ("strides", stride_v)],
+            &mut out,
+        )?;
+        let rank = in_sh.dims.len();
         let mut starts = Vec::with_capacity(rank);
         let mut strides = Vec::with_capacity(rank);
         for d in 0..rank {
@@ -7544,14 +7560,7 @@ impl Builder {
             strides.push(strd);
         }
         if out_sh.count() == 0 {
-            out.push(Node {
-                op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
-                operands: Vec::new(),
-                results: vec![res],
-                captures: Vec::new(),
-            });
-            self.handled_dynamic = true;
-            return Ok(out);
+            return self.finish_empty_dynamic(res, out);
         }
         if in_sh.count() == 0 {
             return invalid("stablehlo.real_dynamic_slice cannot produce non-empty output from empty operand");
@@ -7595,23 +7604,25 @@ impl Builder {
         let [res] = node.results[..] else {
             return invalid("stablehlo.dynamic_pad requires 1 result");
         };
-        let in_sh = self.values[operand].clone();
-        let out_sh = self.values[res].clone();
-        let rank = in_sh.dims.len();
-        let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
         let mut out = Vec::new();
-        let zero_s = self.emit_s64_const(0, &mut out);
-        let one_s = self.emit_s64_const(1, &mut out);
+        let (in_sh, out_sh, out_flags, zero_s, one_s) = self.init_dynamic_vec_op(
+            "stablehlo.dynamic_pad",
+            operand,
+            res,
+            &[("edge_padding_low", low_v), ("edge_padding_high", high_v), ("interior_padding", int_v)],
+            &mut out,
+        )?;
+        let rank = in_sh.dims.len();
         let mut lows = Vec::with_capacity(rank);
         let mut ints = Vec::with_capacity(rank);
         let mut in_szs = Vec::with_capacity(rank);
-        for d in 0..rank {
+        for (d, &in_dim) in in_sh.dims.iter().enumerate() {
             let low_d = self.extract_vec_elem_s64(low_v, d, &mut out);
             let high_d = self.extract_vec_elem_s64(high_v, d, &mut out);
             let int_d = self.extract_vec_elem_s64(int_v, d, &mut out);
             let in_sz_d = match self.dim_sizes.get(&(operand, d)).copied() {
                 Some(sz) => self.ensure_s64(sz, &mut out),
-                None => self.emit_s64_const(in_sh.dims[d] as i64, &mut out),
+                None => self.emit_s64_const(in_dim as i64, &mut out),
             };
             if out_flags.get(d).copied().unwrap_or(false) {
                 let in_m1_raw = self.emit_s64_binary(Binary::Subtract, in_sz_d, one_s, &mut out);
@@ -7629,14 +7640,7 @@ impl Builder {
             in_szs.push(in_sz_d);
         }
         if out_sh.count() == 0 {
-            out.push(Node {
-                op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
-                operands: Vec::new(),
-                results: vec![res],
-                captures: Vec::new(),
-            });
-            self.handled_dynamic = true;
-            return Ok(out);
+            return self.finish_empty_dynamic(res, out);
         }
         if in_sh.count() == 0 {
             out.push(Node {
@@ -7743,6 +7747,7 @@ impl Builder {
         let starts_sh = self.values[starts].clone();
         let out_sh = self.values[res].clone();
         let (rank, places) = (from_sh.dims.len(), starts_sh.dims.len());
+        self.validate_1d_int_vectors("stablehlo.dynamic_gather", rank, &[("slice_sizes", sizes_v)])?;
         let offsets = self.dims(op, "offset_dims", out_sh.dims.len())?;
         let dropped = self.dims(op, "collapsed_slice_dims", rank)?;
         let batch = self.dims(op, "operand_batching_dims", rank)?;
@@ -7811,14 +7816,7 @@ impl Builder {
             }
         }
         if out_sh.count() == 0 {
-            out.push(Node {
-                op: Op::Constant(Literal { bytes: Vec::new(), splat: false }),
-                operands: Vec::new(),
-                results: vec![res],
-                captures: Vec::new(),
-            });
-            self.handled_dynamic = true;
-            return Ok(out);
+            return self.finish_empty_dynamic(res, out);
         }
         if from_sh.count() == 0 {
             return invalid("stablehlo.dynamic_gather cannot gather non-empty result from empty operand");
@@ -8088,10 +8086,10 @@ impl Builder {
 
         let zero_s64 = self.emit_s64_const(0, &mut out);
         let mut into_sz_s64 = Vec::with_capacity(into_rank);
-        for d in 0..into_rank {
+        for (d, &into_dim) in into_sh.dims.iter().enumerate() {
             let sz = match self.dim_sizes.get(&(into, d)).copied() {
                 Some(v) => self.ensure_s64(v, &mut out),
-                None => self.emit_s64_const(into_sh.dims[d] as i64, &mut out),
+                None => self.emit_s64_const(into_dim as i64, &mut out),
             };
             into_sz_s64.push(sz);
         }
@@ -8422,7 +8420,8 @@ impl Builder {
     /// Lowers `stablehlo.einsum` and `stablehlo.unary_einsum` into diagonal `Op::Gather` +
     /// `Op::Reduce(Add)` + `Op::Dot` + `Op::Transpose`.
     fn lower_einsum(&mut self, op: OpId, node: &Node) -> Result<Vec<Node>, Error> {
-        let config = self.text(op, "einsum_config")?;
+        let raw_config = self.text(op, "einsum_config")?;
+        let config: String = raw_config.chars().filter(|c| !c.is_ascii_whitespace()).collect();
         let Some((lhs_all, out_str)) = config.split_once("->") else {
             return invalid("einsum_config must contain '->'");
         };
@@ -8442,8 +8441,8 @@ impl Builder {
             return invalid("einsum result shape does not match subscripts");
         }
         let mut out = Vec::new();
-        let (cur_val, cur_labels) = match &node.operands[..] {
-            &[a] => {
+        let (cur_val, cur_labels) = match node.operands[..] {
+            [a] => {
                 let in_str = lhs_all.strip_prefix(',').unwrap_or(lhs_all);
                 if !is_labels(in_str) || in_str.len() != self.values[a].dims.len() {
                     return invalid(format!("invalid unary_einsum subscripts `{config}`"));
@@ -8460,7 +8459,7 @@ impl Builder {
                     .collect();
                 self.einsum_reduce_sum(a_val, a_labels, red, &mut out)
             }
-            &[a, b] => {
+            [a, b] => {
                 let Some((a_str, b_str)) = lhs_all.split_once(',') else {
                     return invalid(format!("invalid binary einsum subscripts `{config}`"));
                 };

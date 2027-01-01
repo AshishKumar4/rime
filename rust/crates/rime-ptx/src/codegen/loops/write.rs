@@ -322,22 +322,34 @@ fn stage_roots(part: &Part, fold: &Fold, stage: std::ops::Range<usize>, fold_sto
     roots
 }
 
-/// Raw aligned vector width (`1..=16`) along the innermost fold axis across live fold loads
-/// and stage-0 in-fold stores, before cooperative group balancing.
-fn raw_fold_along_width(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
-    let Some(fold_spec) = part.fold.as_ref() else {
-        return 1;
-    };
-    let Some(&extent) = fold_spec.dims.last() else {
-        return 1;
-    };
+struct FoldAlongContext {
+    extent: u64,
+    along_fold: usize,
+    extents: Vec<u64>,
+    fold_stores: Vec<bool>,
+    reached: Vec<bool>,
+    raw_needs: Vec<Needs>,
+}
+
+fn fold_along_context(part: &Part) -> Option<FoldAlongContext> {
+    let fold_spec = part.fold.as_ref()?;
+    let &extent = fold_spec.dims.last()?;
     let along_fold = part.dims.len() + fold_spec.dims.len() - 1;
     let extents = part.extents();
     let fold_stores = part.fold_store_flags();
     let roots = stage_roots(part, fold_spec, 0..fold_spec.next.len(), &fold_stores);
     let reached = part.reached(&roots);
     let raw_needs = needs_of(part, Some(along_fold), Some(0), 1);
-    let live_fold_loads = part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+    Some(FoldAlongContext { extent, along_fold, extents, fold_stores, reached, raw_needs })
+}
+
+/// Raw aligned vector width (`1..=16`) along the innermost fold axis across live fold loads
+/// and stage-0 in-fold stores, before cooperative group balancing.
+fn raw_fold_along_width(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u64 {
+    let Some(ctx) = fold_along_context(part) else {
+        return 1;
+    };
+    let live_fold_loads = part.nodes.iter().enumerate().filter(|(nth, _)| ctx.reached[*nth]).filter_map(|(_, node)| match node {
         Node::Load { input, at } => Some((at, inputs[*input].ty.bytes())),
         _ => None,
     });
@@ -345,9 +357,14 @@ fn raw_fold_along_width(part: &Part, inputs: &[Buffer], outputs: &[Buffer]) -> u
         .stores
         .iter()
         .enumerate()
-        .filter(|&(nth, _)| fold_stores[nth])
+        .filter(|&(nth, _)| ctx.fold_stores[nth])
         .map(|(_, store)| (&store.at, outputs[store.output].ty.bytes()));
-    aligned_vector_width(live_fold_loads, live_fold_stores, (along_fold, extent), (&extents, &raw_needs))
+    aligned_vector_width(
+        live_fold_loads,
+        live_fold_stores,
+        (ctx.along_fold, ctx.extent),
+        (&ctx.extents, &ctx.raw_needs),
+    )
 }
 
 /// Shared-memory scratch `(total_bytes, bcast_base)` needed by a CTA-wide (`BLOCK` = 8-warp)
@@ -411,20 +428,11 @@ fn plan_block_fold(part: &Part, loops: &Loops, device: Parallelism, allow_cta: b
 /// innermost fold axis of `part` (after cooperative group balancing and live-access recheck),
 /// returning `(1, 0)` when scalar.
 fn fold_along_width(part: &Part, inputs: &[Buffer], outputs: &[Buffer], group: Option<u64>) -> (u64, u64) {
-    let Some(fold_spec) = part.fold.as_ref() else {
+    let (Some(fold_spec), Some(ctx)) = (part.fold.as_ref(), fold_along_context(part)) else {
         return (1, 0);
     };
-    let Some(&extent) = fold_spec.dims.last() else {
-        return (1, 0);
-    };
-    let along_fold = part.dims.len() + fold_spec.dims.len() - 1;
-    let extents = part.extents();
-    let fold_stores = part.fold_store_flags();
-    let roots = stage_roots(part, fold_spec, 0..fold_spec.next.len(), &fold_stores);
-    let reached = part.reached(&roots);
-    let raw_needs = needs_of(part, Some(along_fold), Some(0), 1);
     let live_fold_loads = || {
-        part.nodes.iter().enumerate().filter(|(nth, _)| reached[*nth]).filter_map(|(_, node)| match node {
+        part.nodes.iter().enumerate().filter(|(nth, _)| ctx.reached[*nth]).filter_map(|(_, node)| match node {
             Node::Load { input, at } => Some((at, &inputs[*input])),
             _ => None,
         })
@@ -433,15 +441,15 @@ fn fold_along_width(part: &Part, inputs: &[Buffer], outputs: &[Buffer], group: O
         part.stores
             .iter()
             .enumerate()
-            .filter(|&(nth, _)| fold_stores[nth])
+            .filter(|&(nth, _)| ctx.fold_stores[nth])
             .map(|(_, store)| (&store.at, &outputs[store.output]))
     };
     let width = raw_fold_along_width(part, inputs, outputs);
     let width = if let Some(group) = group
         && shared_fold_axis(&fold_spec.dims) == Some(fold_spec.dims.len() - 1)
     {
-        let balanced = group_balanced_lanes(width, extent, group);
-        if extent.is_multiple_of(balanced) { balanced } else { width }
+        let balanced = group_balanced_lanes(width, ctx.extent, group);
+        if ctx.extent.is_multiple_of(balanced) { balanced } else { width }
     } else {
         width
     };
@@ -450,7 +458,9 @@ fn fold_along_width(part: &Part, inputs: &[Buffer], outputs: &[Buffer], group: O
     let cap = max_pow2_at_most(width);
     let whole = live_fold_loads()
         .chain(live_fold_stores())
-        .filter(|(at, buffer)| best_vector_lanes(at, along_fold, buffer.ty.bytes(), cap, &extents, &raw_needs).is_some())
+        .filter(|(at, buffer)| {
+            best_vector_lanes(at, ctx.along_fold, buffer.ty.bytes(), cap, &ctx.extents, &ctx.raw_needs).is_some()
+        })
         .map(|(_, buffer)| buffer.count.saturating_mul(buffer.ty.bytes()))
         .max()
         .unwrap_or(0);

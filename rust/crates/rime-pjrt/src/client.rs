@@ -1774,10 +1774,6 @@ impl Buffer {
         Self::with_backing(backend, shape, (device, space), Backing::Error(error), ready, false)
     }
 
-    fn alias(backend: &Arc<dyn Backend>, shape: Shape, place: (i64, Space)) -> (Self, AliasFulfill) {
-        Self::alias_with_ready_and_layout(backend, shape, place, Event::default(), None)
-    }
-
     fn alias_with_layout(
         backend: &Arc<dyn Backend>,
         shape: Shape,
@@ -2349,7 +2345,7 @@ impl Executable {
             .ok_or_else(|| Error::precondition("an offline executable must be loaded before execution"))?;
         let loaded = lock(&self.loaded).clone();
         let loaded = loaded.ok_or_else(|| Error::precondition("the program was deleted"))?;
-        let Compiled { tensors, inputs, aliases, results: shapes, .. } = &*self.compiled;
+        let Compiled { inputs, aliases, results: shapes, .. } = &*self.compiled;
         if !transfers.is_empty() && transfers.len() != self.local.len() {
             let (given, devices) = (transfers.len(), self.local.len());
             return Err(Error::invalid(format!("transfers of {given} devices are given to a program on {devices}")));
@@ -2501,9 +2497,8 @@ impl Executable {
                         return Err(Error::internal("duplicate or out-of-range distributed rank extent"));
                     }
                     seen[gr] = true;
-                    for (slot, word) in rec[4..].chunks_exact(8).enumerate() {
-                        all_local_extents[gr][slot] =
-                            u64::from_le_bytes(word.try_into().expect("8 bytes"));
+                    for (slot, word) in rec[4..].as_chunks::<8>().0.iter().enumerate() {
+                        all_local_extents[gr][slot] = u64::from_le_bytes(*word);
                     }
                 }
             }

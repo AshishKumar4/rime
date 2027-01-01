@@ -114,7 +114,8 @@ fn distributed_owners_match_turns_and_release_failed_ranks() {
 fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
     use crate::client::Client;
     use crate::host::Host;
-    use crate::program::{Element, Shape, Space};
+    use crate::number::Element;
+    use crate::program::{Shape, Space};
 
     let mlir = r#""builtin.module"() ({
       "sdy.mesh"() <{mesh = #sdy.mesh<["x"=2]>, sym_name = "mesh"}> : () -> ()
@@ -141,9 +142,14 @@ fn distributed_sharded_bounded_dynamic_input_runs_across_hosts() {
         let store_ref = &store;
         let workers = [0i32, 1i32].map(|process| {
             scope.spawn(move || {
-                let client = Client::join(Host::new(1), process, 2, None, store_ref)
+                let client = Client::join(Box::new(Host::new(1)), process, 2, None, store_ref)
                     .expect("connect distributed Host client");
-                let exec = client.compile(mlir.as_bytes(), &[]).expect("compile sharded bounded-dynamic");
+                // CompileOptionsProto with ExecutableBuildOptions.num_partitions = 2 (build field 5).
+                let build_opts = [0x28u8, 2];
+                let compile_opts = [0x1au8, build_opts.len() as u8, build_opts[0], build_opts[1]];
+                let exec = client
+                    .compile(mlir.as_bytes(), &compile_opts)
+                    .expect("compile sharded bounded-dynamic");
                 let local_dev = exec.local_devices()[0];
                 // Global actual = 6 across 2 hosts (shard bound = 4 per host):
                 // host 0 has 4 active elements [1, 2, 3, 4], host 1 has 2 active [5, 6] + poison [999, 999].

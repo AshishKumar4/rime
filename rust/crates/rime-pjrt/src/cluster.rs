@@ -388,7 +388,7 @@ impl Invocation {
         let group = (0..across.participants.len() as u32).collect();
         let message = Message::Gather { group, result: None, mine };
         match entry.submit(across.process, message, false) {
-            Ok((all, _)) => Ok(all),
+            Ok((all, _)) => Ok(all.into_iter().map(Arc::unwrap_or_clone).collect()),
             Err(err) => {
                 if let Some((across, entry)) = self.entry.take() {
                     entry.notify(across.process, Message::Leave { failed: true });

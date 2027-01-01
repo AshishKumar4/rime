@@ -837,11 +837,15 @@ fn main_aliases_of(program: &Program, args: &[Value], results: &[Value]) -> Vec<
 /// Wraps `main` inputs and user outputs with fusible boundary `Op::Transpose` nodes whenever the
 /// caller requested non-canonical dense `minor_to_major` layouts, keeping internal computation in
 /// canonical row-major order and exposing normalized layout tables.
+type BoundaryLayouts = Vec<Option<Vec<usize>>>;
+type LayoutPair = (BoundaryLayouts, BoundaryLayouts);
+type LayoutSlices<'a> = (&'a [Option<Vec<usize>>], &'a [Option<Vec<usize>>]);
+
 fn apply_boundary_layouts(
     program: &mut Program,
     arg_layouts: &[Option<Vec<usize>>],
     res_layouts: &[Option<Vec<usize>>],
-) -> (Vec<Option<Vec<usize>>>, Vec<Option<Vec<usize>>>) {
+) -> LayoutPair {
     let main_body = program.main().body;
     let user_outputs = program.bodies[main_body].results.len().saturating_sub(program.hidden_dim_outputs);
     let mut norm_inputs: Vec<Option<Vec<usize>>> = Vec::new();
@@ -928,20 +932,10 @@ fn apply_boundary_layouts(
     (norm_inputs, norm_outputs)
 }
 
-/// [`compile`] once the program is what each device does, its kernels each summing in one order where runs are to agree
-/// to the bit (`deterministic`).
-pub(crate) fn finish(
-    local: Local,
-    (target, deterministic): (&Target, bool),
-    fingerprint: String,
-) -> Result<Compiled, Error> {
-    finish_with_layouts(local, (target, deterministic), (&[], &[]), fingerprint)
-}
-
 fn finish_with_layouts(
     mut local: Local,
     (target, deterministic): (&Target, bool),
-    (arg_layouts, res_layouts): (&[Option<Vec<usize>>], &[Option<Vec<usize>>]),
+    (arg_layouts, res_layouts): LayoutSlices<'_>,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let (input_layouts, output_layouts) = apply_boundary_layouts(&mut local.program, arg_layouts, res_layouts);
@@ -3038,7 +3032,7 @@ fn place(
     views: Views,
     (hosted, stacks): (HashSet<Value>, stacks::Stacks),
     (target, device): (&Target, Option<&LoopTarget>),
-    (input_layouts, output_layouts): (Vec<Option<Vec<usize>>>, Vec<Option<Vec<usize>>>),
+    (input_layouts, output_layouts): LayoutPair,
     fingerprint: String,
 ) -> Result<Compiled, Error> {
     let Local { program, inputs: input_splits, outputs: output_splits, speeds, .. } = local;

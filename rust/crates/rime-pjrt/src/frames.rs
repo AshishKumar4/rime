@@ -122,9 +122,10 @@ impl Work {
         ) || (matches!(self.doing, Doing::Zero) && !self.reads.is_empty())
     }
 
-    /// Whether this fence synchronizes with peer devices (NCCL / cross-rank collective).
-    pub(crate) fn is_collective_fence(&self) -> bool {
-        matches!(self.doing, Doing::Exchange(_) | Doing::Agreed { .. })
+    /// Whether this fence is a real scheduling/memory boundary (collectives, loops, branches,
+    /// transfers, externals) rather than a zero-cost `Op::Barrier` optimization barrier.
+    pub(crate) fn is_non_barrier_fence(&self) -> bool {
+        self.is_fence() && !matches!(self.doing, Doing::Node(Node { op: Op::Barrier, .. }))
     }
 
     /// Whether this fence can observe external host/token state (preventing cross-fence hoisting

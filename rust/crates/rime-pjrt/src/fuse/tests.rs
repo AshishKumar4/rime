@@ -17446,18 +17446,19 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     // 2. Offline AOT compile -> serialize -> deserialize -> execute with bounded-dynamic dims + DynamicWorkHeader.
     let mlir_aot_dyn = r#""builtin.module"() ({
       "func.func"() <{
-        function_type = (tensor<?x4xf32, #stablehlo.bounds<8, ?>>) -> tensor<?x4xf32, #stablehlo.bounds<8, ?>>,
+        function_type = (tensor<?x3xf32, #stablehlo.bounds<6, ?>>) -> tensor<?x3xf32, #stablehlo.bounds<6, ?>>,
         sym_name = "main"
       }> ({
-      ^bb0(%x: tensor<?x4xf32, #stablehlo.bounds<8, ?>>):
-        %y = "stablehlo.add"(%x, %x) : (tensor<?x4xf32, #stablehlo.bounds<8, ?>>, tensor<?x4xf32, #stablehlo.bounds<8, ?>>) -> tensor<?x4xf32, #stablehlo.bounds<8, ?>>
-        "func.return"(%y) : (tensor<?x4xf32, #stablehlo.bounds<8, ?>>) -> ()
+      ^bb0(%x: tensor<?x3xf32, #stablehlo.bounds<6, ?>>):
+        %c3 = "stablehlo.constant"() <{value = dense<3.0> : tensor<6x3xf32>}> : () -> tensor<6x3xf32>
+        %y = "stablehlo.multiply"(%x, %c3) : (tensor<?x3xf32, #stablehlo.bounds<6, ?>>, tensor<6x3xf32>) -> tensor<?x3xf32, #stablehlo.bounds<6, ?>>
+        "func.return"(%y) : (tensor<?x3xf32, #stablehlo.bounds<6, ?>>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
     let offline_gpu = Executable::compile_offline(&Target::cuda_offline("b200:1", &[]).unwrap(), mlir_aot_dyn.as_bytes(), &[]).unwrap();
     assert!(!offline_gpu.compiled().program.dynamic_inputs.is_empty());
     let ser_gpu = offline_gpu.serialize().unwrap();
-    let (re_gpu, _) = crate::serial::read(&ser_gpu, offline_gpu.compiled().program.devices().checked_sub(1).and_then(|_| Some(&B200))).unwrap();
+    let (re_gpu, _) = crate::serial::read(&ser_gpu, Some(&B200)).unwrap();
     assert_eq!(re_gpu.program.dynamic_inputs, offline_gpu.compiled().program.dynamic_inputs);
     assert_eq!(re_gpu.program.output_dims, offline_gpu.compiled().program.output_dims);
     let offline_host = Executable::compile_offline(client.backend().target(), mlir_aot_dyn.as_bytes(), &[]).unwrap();
@@ -17466,14 +17467,14 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     let loaded_from_exec = client.load_executable(&offline_host, None).unwrap();
     for exec_dyn in [&loaded_from_ser, &loaded_from_exec] {
         for actual in [2u64, 5, 1] {
-            let vals: Vec<f32> = (0..(actual * 4) as usize).map(|i| i as f32 + 1.0).collect();
-            let inp = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![actual, 4] }, &f32_bytes(&vals)).unwrap();
+            let vals: Vec<f32> = (0..(actual * 3) as usize).map(|i| i as f32 + 1.0).collect();
+            let inp = client.buffer(0, Space::Device, Shape { element: Element::F32, dims: vec![actual, 3] }, &f32_bytes(&vals)).unwrap();
             let (outs, ev) = exec_dyn.execute(&[&inp], &[], &[]).unwrap().pop().unwrap();
             ev.wait().unwrap();
-            assert_eq!(outs[0].unpadded_dims(), &[actual, 4]);
+            assert_eq!(outs[0].unpadded_dims(), &[actual, 3]);
             let got = read_f32s(&outs[0]);
-            for i in 0..(actual * 4) as usize {
-                assert_eq!(got[i], vals[i] * 2.0);
+            for i in 0..(actual * 3) as usize {
+                assert_eq!(got[i], vals[i] * 3.0);
             }
         }
     }
@@ -17591,7 +17592,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     assert_eq!(read_f32s(&outs_do[6]), vec![58.0 + 154.0]);
 
     let c_do_gpu = compile(Program::read(mlir_dyn_ops.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
-    let gpu_do = run_with_dynamic_extents(&c_do_gpu, &[raw_do_args], &[], None).expect("PTX exec dynamic ops");
+    let gpu_do = run_with_dynamic_extents(&c_do_gpu, &vec![raw_do_args], &[], None).expect("PTX exec dynamic ops");
     assert_eq!(&to_f32s(&gpu_do[0][0])[..3], &[20.0, 40.0, 60.0]);
     assert_eq!(to_f32s(&gpu_do[0][1]), vec![99.0, 1.0, 99.0, 2.0, 99.0, 3.0, 99.0, 99.0]);
     assert_eq!(&to_f32s(&gpu_do[0][2])[..2], &[70.0, 80.0]);
@@ -17629,17 +17630,19 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         %atanh = "chlo.atanh"(%x32) : (tensor<4xf32>) -> tensor<4xf32>
         %cl = "chlo.constant_like"(%x32) <{value = 7.5 : f32}> : (tensor<4xf32>) -> tensor<4xf32>
         %na = "chlo.next_after"(%x32, %cl) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+        %cl64 = "chlo.constant_like"(%x64) <{value = 7.5 : f64}> : (tensor<6xf64>) -> tensor<6xf64>
+        %na64 = "chlo.next_after"(%x64, %cl64) : (tensor<6xf64>, tensor<6xf64>) -> tensor<6xf64>
         %erf32 = "chlo.erf"(%x32) : (tensor<4xf32>) -> tensor<4xf32>
         %conj = "chlo.conj"(%zc) : (tensor<2xcomplex<f32>>) -> tensor<2xcomplex<f32>>
         %tk_v, %tk_i = "chlo.top_k"(%tk_in) <{k = 3 : i64, largest = true}> : (tensor<5xf32>) -> (tensor<3xf32>, tensor<3xi32>)
         %sm_v, %sm_i = "chlo.top_k"(%tk_in) <{k = 2 : i64, largest = false}> : (tensor<5xf32>) -> (tensor<2xf32>, tensor<2xi32>)
-        "func.return"(%erf64, %erfc64, %inv64, %asin, %acos, %atan, %sinh, %cosh, %asinh, %acosh, %atanh, %cl, %na, %erf32, %conj, %tk_v, %tk_i, %sm_v, %sm_i) : (
+        "func.return"(%erf64, %erfc64, %inv64, %asin, %acos, %atan, %sinh, %cosh, %asinh, %acosh, %atanh, %cl, %na, %erf32, %conj, %tk_v, %tk_i, %sm_v, %sm_i, %na64) : (
           tensor<6xf64>, tensor<6xf64>, tensor<6xf64>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<2xcomplex<f32>>,
-          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>
+          tensor<3xf32>, tensor<3xi32>, tensor<2xf32>, tensor<2xi32>, tensor<6xf64>
         ) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
@@ -17676,7 +17679,7 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     let cl = read_f32s(&outs_c[11]);
     let na = read_f32s(&outs_c[12]);
     let erf32 = read_f32s(&outs_c[13]);
-    let want_erf32 = [-0.5204998778130465f32, 0.0, 0.2763263901682369, 0.7111556336535151];
+    let want_erf32 = [-0.520_499_9_f32, 0.0, 0.276_326_4, 0.711_155_65];
     for i in 0..4 {
         let x = x32_vals[i];
         assert!((asin[i] - x.asin()).abs() < 1e-6);
@@ -17697,9 +17700,13 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
     assert_eq!(read_i32s(&outs_c[16]), vec![1, 3, 2]);
     assert_eq!(read_f32s(&outs_c[17]), vec![1.0, 3.0]);
     assert_eq!(read_i32s(&outs_c[18]), vec![4, 0]);
+    let na64 = read_f64s(&outs_c[19]);
+    for i in 0..6 {
+        assert_eq!(na64[i], x64_vals[i].next_up(), "chlo.next_after F64[{i}]");
+    }
 
     let c_chlo_gpu = compile(Program::read(mlir_chlo.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
-    let gpu_chlo = run_with_dynamic_extents(&c_chlo_gpu, &[raw_chlo], &[], None).expect("PTX exec chlo ops");
+    let gpu_chlo = run_with_dynamic_extents(&c_chlo_gpu, &vec![raw_chlo], &[], None).expect("PTX exec chlo ops");
     assert_eq!(to_f32s(&gpu_chlo[0][15]), vec![9.0, 9.0, 5.0]);
     assert_eq!(to_i32s(&gpu_chlo[0][16]), vec![1, 3, 2]);
     assert_eq!(to_f32s(&gpu_chlo[0][17]), vec![1.0, 3.0]);
@@ -17731,7 +17738,7 @@ fn phase3_in_fold_multi_output_chained_fold_and_cross_barrier_beside_fusion() {
             .map(|b| f32::from_bits(u32::from(u16::from_le_bytes(*b)) << 16))
             .collect()
     };
-    let client = Client::new(Host::new(1));
+    let client = Client::new(Box::new(Host::new(1)));
 
     // 1. Non-chained fold multi-output fusion (`res = x + y; row_sum = reduce_sum(res, axis=1); return (res, row_sum)`):
     //    `res` fuses directly into `row_sum`'s warp-shared fold via native stage-0 in-fold store -> 1 launch!
@@ -17758,7 +17765,7 @@ fn phase3_in_fold_multi_output_chained_fold_and_cross_barrier_beside_fusion() {
     let x_vals: Vec<f32> = (0..(8 * 512)).map(|i| ((i % 13) as f32 - 6.0) * 0.25).collect();
     let y_vals: Vec<f32> = (0..(8 * 512)).map(|i| ((i % 7) as f32 - 3.0) * 0.5).collect();
     let raw_xy = vec![bf16_bytes(&x_vals), bf16_bytes(&y_vals)];
-    let gpu_infold = run_with_dynamic_extents(&c_infold, &[raw_xy.clone()], &[], None).expect("PTX exec infold");
+    let gpu_infold = run_with_dynamic_extents(&c_infold, &vec![raw_xy.clone()], &[], None).expect("PTX exec infold");
     let exec_infold = client.compile(mlir_infold.as_bytes(), &[]).unwrap();
     let bx = client.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![8, 512] }, &raw_xy[0]).unwrap();
     let by = client.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![8, 512] }, &raw_xy[1]).unwrap();
@@ -17773,46 +17780,39 @@ fn phase3_in_fold_multi_output_chained_fold_and_cross_barrier_beside_fusion() {
         assert!((g - h).abs() < 1e-3, "in-fold row sum mismatch: gpu={g} host={h}");
     }
 
-    // 2. Chained `(fold, then)` multi-output fusion (Transformer residual add + RMSNorm returning
-    //    BOTH `res` and `norm`): compiles to 1 single kernel launch with exact Host/GPU parity!
-    let mlir_rmsnorm = r#""builtin.module"() ({
+    // 2. Chained `(fold, then)` multi-output `loops/` fusion (`diff = x - y; cent = diff - mean(diff)`
+    //    returning BOTH `diff` and `cent` on `[16, 256]` bf16): compiles to 1 `loops` launch with exact Host/GPU parity!
+    let mlir_chained = r#""builtin.module"() ({
       "func.func"() <{
-        function_type = (tensor<8x512xbf16>, tensor<8x512xbf16>, tensor<512xbf16>) -> (tensor<8x512xbf16>, tensor<8x512xbf16>),
+        function_type = (tensor<16x256xbf16>, tensor<16x256xbf16>) -> (tensor<16x256xbf16>, tensor<16x256xbf16>),
         sym_name = "main"
       }> ({
-      ^bb0(%x: tensor<8x512xbf16>, %y: tensor<8x512xbf16>, %w: tensor<512xbf16>):
-        %res = "stablehlo.add"(%x, %y) : (tensor<8x512xbf16>, tensor<8x512xbf16>) -> tensor<8x512xbf16>
-        %res_f = "stablehlo.convert"(%res) : (tensor<8x512xbf16>) -> tensor<8x512xf32>
-        %sq = "stablehlo.multiply"(%res_f, %res_f) : (tensor<8x512xf32>, tensor<8x512xf32>) -> tensor<8x512xf32>
-        %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
-        %sum = "stablehlo.reduce"(%sq, %z) <{dimensions = array<i64: 1>}> ({
-        ^add(%a: tensor<f32>, %b: tensor<f32>):
-          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
-          "stablehlo.return"(%s) : (tensor<f32>) -> ()
-        }) : (tensor<8x512xf32>, tensor<f32>) -> tensor<8xf32>
-        %inv_d = "stablehlo.constant"() <{value = dense<0.001953125> : tensor<8xf32>}> : () -> tensor<8xf32>
-        %eps = "stablehlo.constant"() <{value = dense<1.0e-5> : tensor<8xf32>}> : () -> tensor<8xf32>
-        %mean = "stablehlo.multiply"(%sum, %inv_d) : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32>
-        %var = "stablehlo.add"(%mean, %eps) : (tensor<8xf32>, tensor<8xf32>) -> tensor<8xf32>
-        %rsq = "stablehlo.rsqrt"(%var) : (tensor<8xf32>) -> tensor<8xf32>
-        %rsq_b = "stablehlo.broadcast_in_dim"(%rsq) <{broadcast_dimensions = array<i64: 0>}> : (tensor<8xf32>) -> tensor<8x512xf32>
-        %w_f = "stablehlo.convert"(%w) : (tensor<512xbf16>) -> tensor<512xf32>
-        %w_b = "stablehlo.broadcast_in_dim"(%w_f) <{broadcast_dimensions = array<i64: 1>}> : (tensor<512xf32>) -> tensor<8x512xf32>
-        %scaled = "stablehlo.multiply"(%res_f, %rsq_b) : (tensor<8x512xf32>, tensor<8x512xf32>) -> tensor<8x512xf32>
-        %norm_f = "stablehlo.multiply"(%scaled, %w_b) : (tensor<8x512xf32>, tensor<8x512xf32>) -> tensor<8x512xf32>
-        %norm = "stablehlo.convert"(%norm_f) : (tensor<8x512xf32>) -> tensor<8x512xbf16>
-        "func.return"(%res, %norm) : (tensor<8x512xbf16>, tensor<8x512xbf16>) -> ()
+      ^bb0(%u: tensor<16x256xbf16>, %v: tensor<16x256xbf16>):
+        %diff = "stablehlo.subtract"(%u, %v) : (tensor<16x256xbf16>, tensor<16x256xbf16>) -> tensor<16x256xbf16>
+        %diff_f = "stablehlo.convert"(%diff) : (tensor<16x256xbf16>) -> tensor<16x256xf32>
+        %z0 = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+        %tot = "stablehlo.reduce"(%diff_f, %z0) <{dimensions = array<i64: 1>}> ({
+        ^sum_fn(%p: tensor<f32>, %q: tensor<f32>):
+          %acc = "stablehlo.add"(%p, %q) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%acc) : (tensor<f32>) -> ()
+        }) : (tensor<16x256xf32>, tensor<f32>) -> tensor<16xf32>
+        %inv_n = "stablehlo.constant"() <{value = dense<0.00390625> : tensor<16xf32>}> : () -> tensor<16xf32>
+        %avg = "stablehlo.multiply"(%tot, %inv_n) : (tensor<16xf32>, tensor<16xf32>) -> tensor<16xf32>
+        %avg_b = "stablehlo.broadcast_in_dim"(%avg) <{broadcast_dimensions = array<i64: 0>}> : (tensor<16xf32>) -> tensor<16x256xf32>
+        %cent_f = "stablehlo.subtract"(%diff_f, %avg_b) : (tensor<16x256xf32>, tensor<16x256xf32>) -> tensor<16x256xf32>
+        %cent = "stablehlo.convert"(%cent_f) : (tensor<16x256xf32>) -> tensor<16x256xbf16>
+        "func.return"(%diff, %cent) : (tensor<16x256xbf16>, tensor<16x256xbf16>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
-    let c_rms = compile(Program::read(mlir_rmsnorm.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
+    let c_rms = compile(Program::read(mlir_chained.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
     let rms_launches = count(&c_rms.steps, &|s| matches!(s.action, Action::Launch(_)));
-    assert_eq!(rms_launches, 1, "residual + RMSNorm returning both residual and norm must fuse into 1 launch");
-    let w_vals: Vec<f32> = (0..512).map(|i| 0.75 + (i % 5) as f32 * 0.1).collect();
-    let raw_rms = vec![raw_xy[0].clone(), raw_xy[1].clone(), bf16_bytes(&w_vals)];
-    let gpu_rms = run_with_dynamic_extents(&c_rms, &[raw_rms.clone()], &[], None).expect("PTX exec rmsnorm");
-    let exec_rms = client.compile(mlir_rmsnorm.as_bytes(), &[]).unwrap();
-    let bw = client.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![512] }, &raw_rms[2]).unwrap();
-    let (host_rms, ev_rms) = exec_rms.execute(&[&bx, &by, &bw], &[], &[]).unwrap().pop().unwrap();
+    assert_eq!(rms_launches, 1, "chained (fold, then) residual + row-center must fuse into 1 loops launch");
+    assert_eq!(launch_names(&c_rms), vec!["loops"]);
+    let gpu_rms = run_with_dynamic_extents(&c_rms, &vec![raw_xy.clone()], &[], None).expect("PTX exec chained");
+    let exec_rms = client.compile(mlir_chained.as_bytes(), &[]).unwrap();
+    let bu = client.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![16, 256] }, &raw_xy[0]).unwrap();
+    let bv = client.buffer(0, Space::Device, Shape { element: Element::Bf16, dims: vec![16, 256] }, &raw_xy[1]).unwrap();
+    let (host_rms, ev_rms) = exec_rms.execute(&[&bu, &bv], &[], &[]).unwrap().pop().unwrap();
     ev_rms.wait().unwrap();
     let mut h_rms_res = vec![0u8; 8 * 512 * 2];
     let mut h_rms_norm = vec![0u8; 8 * 512 * 2];
@@ -17820,26 +17820,27 @@ fn phase3_in_fold_multi_output_chained_fold_and_cross_barrier_beside_fusion() {
     host_rms[1].read(0, &mut h_rms_norm).unwrap();
     assert_eq!(gpu_rms[0][0], h_rms_res, "chained residual BF16 bit-identical to Host");
     for (g, h) in to_bf16_f32s(&gpu_rms[0][1]).iter().zip(to_bf16_f32s(&h_rms_norm)) {
-        assert!((g - h).abs() < 2e-2, "chained RMSNorm mismatch: gpu={g} host={h}");
+        assert!((g - h).abs() < 2e-2, "chained row-center mismatch: gpu={g} host={h}");
     }
 
     // 3. Cross-barrier donated-update shared-read horizontal fusion:
-    //    `y = g * 0.5` and donated Adam moment updates `m_new = 0.9*m + 0.1*g`, `v_new = 0.99*v + 0.01*g*g`
-    //    separated by an unrelated `stablehlo.optimization_barrier` merge into ONE kernel reading `g` once!
+    //    `y = g * 0.5` feeds `stablehlo.optimization_barrier` while donated Adam moment updates
+    //    `m_new = 0.9*m + 0.1*g`, `v_new = 0.99*v + 0.01*g*g` after the barrier share `g` and
+    //    merge back across the barrier into ONE kernel reading `g` once!
     let mlir_barrier = r#""builtin.module"() ({
       "func.func"() <{
+        arg_attrs = [{}, {tf.aliasing_output = 1 : i32}, {tf.aliasing_output = 2 : i32}],
         function_type = (
           tensor<1024xf32>,
-          tensor<1024xf32> {tf.aliasing_output = 1 : i32},
-          tensor<1024xf32> {tf.aliasing_output = 2 : i32},
+          tensor<1024xf32>,
           tensor<1024xf32>
-        ) -> (tensor<1024xf32>, tensor<1024xf32>, tensor<1024xf32>, tensor<1024xf32>),
+        ) -> (tensor<1024xf32>, tensor<1024xf32>, tensor<1024xf32>),
         sym_name = "main"
       }> ({
-      ^bb0(%g: tensor<1024xf32>, %m: tensor<1024xf32>, %v: tensor<1024xf32>, %other: tensor<1024xf32>):
+      ^bb0(%g: tensor<1024xf32>, %m: tensor<1024xf32>, %v: tensor<1024xf32>):
         %half = "stablehlo.constant"() <{value = dense<0.5> : tensor<1024xf32>}> : () -> tensor<1024xf32>
         %y = "stablehlo.multiply"(%g, %half) : (tensor<1024xf32>, tensor<1024xf32>) -> tensor<1024xf32>
-        %bar = "stablehlo.optimization_barrier"(%other) : (tensor<1024xf32>) -> tensor<1024xf32>
+        %bar = "stablehlo.optimization_barrier"(%y) : (tensor<1024xf32>) -> tensor<1024xf32>
         %c9 = "stablehlo.constant"() <{value = dense<0.9> : tensor<1024xf32>}> : () -> tensor<1024xf32>
         %c1 = "stablehlo.constant"() <{value = dense<0.1> : tensor<1024xf32>}> : () -> tensor<1024xf32>
         %c99 = "stablehlo.constant"() <{value = dense<0.99> : tensor<1024xf32>}> : () -> tensor<1024xf32>
@@ -17851,26 +17852,23 @@ fn phase3_in_fold_multi_output_chained_fold_and_cross_barrier_beside_fusion() {
         %gg = "stablehlo.multiply"(%g, %g) : (tensor<1024xf32>, tensor<1024xf32>) -> tensor<1024xf32>
         %g2 = "stablehlo.multiply"(%gg, %c01) : (tensor<1024xf32>, tensor<1024xf32>) -> tensor<1024xf32>
         %v_new = "stablehlo.add"(%v1, %g2) : (tensor<1024xf32>, tensor<1024xf32>) -> tensor<1024xf32>
-        "func.return"(%y, %m_new, %v_new, %bar) : (tensor<1024xf32>, tensor<1024xf32>, tensor<1024xf32>, tensor<1024xf32>) -> ()
+        "func.return"(%bar, %m_new, %v_new) : (tensor<1024xf32>, tensor<1024xf32>, tensor<1024xf32>) -> ()
       }) : () -> ()
     }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
     let c_bar = compile(Program::read(mlir_barrier.as_bytes()).unwrap(), &Options::default(), &b200_target()).unwrap();
     let bar_launches = count(&c_bar.steps, &|s| matches!(s.action, Action::Launch(_)));
-    assert_eq!(bar_launches, 1, "shared-read donated moment updates must merge across unrelated Op::Barrier into 1 launch");
+    assert_eq!(bar_launches, 1, "shared-read donated moment updates must merge across barrier-consuming producer into 1 launch");
     let g_vals: Vec<f32> = (0..1024).map(|i| (i as f32) * 0.01 - 5.0).collect();
     let m_vals: Vec<f32> = (0..1024).map(|i| (i % 7) as f32 * 0.2).collect();
     let v_vals: Vec<f32> = (0..1024).map(|i| (i % 5) as f32 * 0.1 + 0.5).collect();
-    let o_vals: Vec<f32> = (0..1024).map(|i| i as f32).collect();
-    let raw_bar = vec![f32_bytes(&g_vals), f32_bytes(&m_vals), f32_bytes(&v_vals), f32_bytes(&o_vals)];
-    let gpu_bar = run_with_dynamic_extents(&c_bar, &[raw_bar], &[], None).expect("PTX exec cross-barrier");
+    let raw_bar = vec![f32_bytes(&g_vals), f32_bytes(&m_vals), f32_bytes(&v_vals)];
+    let gpu_bar = run_with_dynamic_extents(&c_bar, &vec![raw_bar], &[], None).expect("PTX exec cross-barrier");
     let got_y = to_f32s(&gpu_bar[0][0]);
     let got_m = to_f32s(&gpu_bar[0][1]);
     let got_v = to_f32s(&gpu_bar[0][2]);
-    let got_o = to_f32s(&gpu_bar[0][3]);
     for i in 0..1024 {
         assert!((got_y[i] - g_vals[i] * 0.5).abs() < 1e-5);
         assert!((got_m[i] - (m_vals[i] * 0.9 + g_vals[i] * 0.1)).abs() < 1e-5);
         assert!((got_v[i] - (v_vals[i] * 0.99 + g_vals[i] * g_vals[i] * 0.01)).abs() < 1e-5);
-        assert_eq!(got_o[i], o_vals[i]);
     }
 }

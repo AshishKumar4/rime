@@ -4316,7 +4316,11 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
     let client = open();
     let devs = get!(Client_Devices(PJRT_Client_Devices_Args { client }));
     let device = list(devs.devices, devs.num_devices)[0];
-    let layouts_ext = extension::<PJRT_Layouts_Extension>(PJRT_Extension_Type_Layouts);
+    let layouts_ext = unsafe {
+        let p = find_ext(API.0.extension_start, PJRT_Extension_Type_Layouts);
+        assert!(!p.is_null());
+        &*(p as *const PJRT_Layouts_Extension)
+    };
 
     let serialize_layout = |layout: *mut PJRT_Layouts_MemoryLayout| -> String {
         let mut s: PJRT_Layouts_MemoryLayout_Serialize_Args = unsafe { std::mem::zeroed() };
@@ -4439,13 +4443,13 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
         ..unsafe { std::mem::zeroed() }
     };
     let mut bad_arg_list = [bad_row_buf];
-    let mut bad_arg_lists = [bad_arg_list.as_mut_ptr()];
+    let bad_arg_lists = [bad_arg_list.as_mut_ptr()];
     let mut bad_out = [null_mut()];
     let mut bad_out_lists = [bad_out.as_mut_ptr()];
     let (_, mismatch_res) = ask!(LoadedExecutable_Execute(PJRT_LoadedExecutable_Execute_Args {
         executable: reloaded,
         options: &raw mut exec_opts,
-        argument_lists: bad_arg_lists.as_mut_ptr(),
+        argument_lists: bad_arg_lists.as_ptr().cast(),
         num_devices: 1,
         num_args: 1,
         output_lists: bad_out_lists.as_mut_ptr(),
@@ -4511,7 +4515,11 @@ fn pjrt_c_api_caller_chosen_dense_layouts_and_custom_call_layouts() {
             null_mut()
         }
     }
-    let ffi_ext = extension::<PJRT_FFI_Extension>(PJRT_Extension_Type_FFI);
+    let ffi_ext = unsafe {
+        let p = find_ext(API.0.extension_start, PJRT_Extension_Type_FFI);
+        assert!(!p.is_null());
+        &*(p as *const PJRT_FFI_Extension)
+    };
     let target_name = "rime_test_col_major_ffi";
     let platform = "Host";
     let mut reg: PJRT_FFI_Register_Handler_Args = unsafe { std::mem::zeroed() };
