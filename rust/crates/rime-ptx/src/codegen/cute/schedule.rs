@@ -3585,6 +3585,10 @@ fn lower_tiled_schedule_impl(
                     Some(TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint { turn_mode: 2, .. }))
                 );
                 for (wi, &(wbar, wscope, wdepth, r_sub_wg)) in rwaits.iter().enumerate() {
+                    let min_reuse = if ping_pong_turn_bars.contains_key(&wbar) { 2 } else { 1 };
+                    if attn_spec.is_some_and(|s| s.most_tiles() <= min_reuse) {
+                        continue;
+                    }
                     if is_pp_joint_reduce && ping_pong_turn_bars.contains_key(&wbar) {
                         deferred_p_empty_wait = Some((barrier_offsets[&wbar], wscope, wdepth));
                         continue;
@@ -4278,30 +4282,33 @@ fn lower_tiled_schedule_impl(
                 {
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     let stages = ring_specs[ring].stages;
-                    let bar_base = barrier_offsets[&ebar];
-                    let wait_scope = if tma_plan.ring_multicast_issuer(*ring).is_some() {
-                        Scope::Cluster
-                    } else {
-                        escope
-                    };
-                    let l_rskip = format!("L_RACQ_SKIP_{op_idx}");
-                    body.push(format!("setp.lt.u64 %p_rskip, %rd_lp{edepth}, {stages};"));
-                    body.push(format!("@%p_rskip bra {l_rskip};"));
-                    tma_ring::emit_ring_cursor(&mut body, edepth, 0, stages, u32::from(ephase), 1);
-                    body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
-                    body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
-                    emit_mbar_try_wait_spin(
-                        &mut body,
-                        &format!("L_RACQ_W_{op_idx}"),
-                        "%p_wait",
-                        "%r_bar",
-                        "%r_rpar",
-                        wait_scope,
-                    )
-                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
-                    body.push(format!("{l_rskip}:"));
-                    if span.threads > 32 {
-                        emit_role_sync(&mut body, role_ctx)?;
+                    let can_wrap = attn_spec.is_none_or(|s| s.most_tiles() > stages);
+                    if can_wrap {
+                        let bar_base = barrier_offsets[&ebar];
+                        let wait_scope = if tma_plan.ring_multicast_issuer(*ring).is_some() {
+                            Scope::Cluster
+                        } else {
+                            escope
+                        };
+                        let l_rskip = format!("L_RACQ_SKIP_{lbl_id}");
+                        body.push(format!("setp.lt.u64 %p_rskip, %rd_lp{edepth}, {stages};"));
+                        body.push(format!("@%p_rskip bra {l_rskip};"));
+                        tma_ring::emit_ring_cursor(&mut body, edepth, 0, stages, u32::from(ephase), 1);
+                        body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
+                        body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
+                        emit_mbar_try_wait_spin(
+                            &mut body,
+                            &format!("L_RACQ_W_{lbl_id}"),
+                            "%p_wait",
+                            "%r_bar",
+                            "%r_rpar",
+                            wait_scope,
+                        )
+                        .map_err(ScheduleLowerError::UnsupportedFeature)?;
+                        body.push(format!("{l_rskip}:"));
+                        if span.threads > 32 {
+                            emit_role_sync(&mut body, role_ctx)?;
+                        }
                     }
                     if sparse_k_ring == Some(*ring)
                         && let Some(aux_off) = aux_smem_off

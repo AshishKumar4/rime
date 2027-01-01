@@ -713,18 +713,20 @@ fn emit_pk64_sparse_scan_start(
         ]);
     }
     // Wait `act_empty[slot]` before overwriting `stage_kidx[slot]` / `q_bits[slot]` (first round free).
-    let l_ae_go = format!("L_PK64_AE_GO_{loop_id}");
-    body.extend([
-        format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {};", aux.stages),
-        format!("@%p_rskip bra {l_ae_go};"),
-    ]);
-    emit_ring_cursor(body, depth as u8, 0, aux.stages, 0, 1);
-    body.extend([
-        format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", aux.act_empty_off),
-        "add.u32 %r_bar, %r_bar, %r_smem;".into(),
-    ]);
-    tc::emit_mbar_wait(body, &format!("L_PK64_AE_W_{loop_id}"), "%p_wait", "%r_bar", "%r_rpar", Scope::Cta);
-    body.push(format!("{l_ae_go}:"));
+    if spec.most_tiles() > aux.stages {
+        let l_ae_go = format!("L_PK64_AE_GO_{loop_id}");
+        body.extend([
+            format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {};", aux.stages),
+            format!("@%p_rskip bra {l_ae_go};"),
+        ]);
+        emit_ring_cursor(body, depth as u8, 0, aux.stages, 0, 1);
+        body.extend([
+            format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", aux.act_empty_off),
+            "add.u32 %r_bar, %r_bar, %r_smem;".into(),
+        ]);
+        tc::emit_mbar_wait(body, &format!("L_PK64_AE_W_{loop_id}"), "%p_wait", "%r_bar", "%r_rpar", Scope::Cta);
+        body.push(format!("{l_ae_go}:"));
+    }
 }
 
 /// Publishes `stage_kidx[slot]` + `q_bits[slot]` and signals `act_full[slot]` inside Warp 8's
@@ -826,24 +828,26 @@ fn emit_pk64_sparse_scan_end(
     for s_idx in 0..2u32 {
         let l_sgo = format!("L_PK64_SENT_{loop_id}_{s_idx}");
         let l_sd = format!("L_PK64_SENTD_{loop_id}_{s_idx}");
-        body.extend([
-            format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {};", aux.stages),
-            format!("@%p_rskip bra {l_sgo};"),
-        ]);
-        emit_ring_cursor(body, depth as u8, 0, aux.stages, 0, 1);
-        body.extend([
-            format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", aux.act_empty_off),
-            "add.u32 %r_bar, %r_bar, %r_smem;".into(),
-        ]);
-        tc::emit_mbar_wait(
-            body,
-            &format!("L_PK64_SAE_{loop_id}_{s_idx}"),
-            "%p_wait",
-            "%r_bar",
-            "%r_rpar",
-            Scope::Cta,
-        );
-        body.push(format!("{l_sgo}:"));
+        if spec.most_tiles().saturating_add(s_idx) >= aux.stages {
+            body.extend([
+                format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {};", aux.stages),
+                format!("@%p_rskip bra {l_sgo};"),
+            ]);
+            emit_ring_cursor(body, depth as u8, 0, aux.stages, 0, 1);
+            body.extend([
+                format!("mad.lo.u32 %r_bar, %r_rslot, 8, {};", aux.act_empty_off),
+                "add.u32 %r_bar, %r_bar, %r_smem;".into(),
+            ]);
+            tc::emit_mbar_wait(
+                body,
+                &format!("L_PK64_SAE_{loop_id}_{s_idx}"),
+                "%p_wait",
+                "%r_bar",
+                "%r_rpar",
+                Scope::Cta,
+            );
+            body.push(format!("{l_sgo}:"));
+        }
         emit_ring_cursor(body, depth as u8, 0, aux.stages, 0, 0);
         body.extend([
             "shl.b32 %r_step_a, %r_rslot, 2;".into(),
@@ -1107,17 +1111,19 @@ pub(crate) fn emit_attention_loop_end(
             let aux = AttentionAuxSmem::at(aux_off);
             let l_sent_go = format!("L_SENT_GO_{loop_id}");
             let l_sent_done = format!("L_SENT_DONE_{loop_id}");
-            body.extend([
-                format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {stages};"),
-                format!("@%p_rskip bra {l_sent_go};"),
-            ]);
-            emit_ring_cursor(body, depth as u8, 0, stages, 0, 1);
-            body.extend([
-                format!("mad.lo.u32 %r_bar, %r_rslot, 8, {k_empty_off};"),
-                "add.u32 %r_bar, %r_bar, %r_smem;".into(),
-            ]);
-            tc::emit_mbar_wait(body, &format!("L_SENT_W_{loop_id}"), "%p_wait", "%r_bar", "%r_rpar", Scope::Cta);
-            body.push(format!("{l_sent_go}:"));
+            if spec.most_tiles() >= stages {
+                body.extend([
+                    format!("setp.lt.u64 %p_rskip, %rd_lp{depth}, {stages};"),
+                    format!("@%p_rskip bra {l_sent_go};"),
+                ]);
+                emit_ring_cursor(body, depth as u8, 0, stages, 0, 1);
+                body.extend([
+                    format!("mad.lo.u32 %r_bar, %r_rslot, 8, {k_empty_off};"),
+                    "add.u32 %r_bar, %r_bar, %r_smem;".into(),
+                ]);
+                tc::emit_mbar_wait(body, &format!("L_SENT_W_{loop_id}"), "%p_wait", "%r_bar", "%r_rpar", Scope::Cta);
+                body.push(format!("{l_sent_go}:"));
+            }
             emit_ring_cursor(body, depth as u8, 0, stages, 0, 0);
             body.extend([
                 format!("@!%p_l0 bra {l_sent_done};"),
@@ -2842,7 +2848,7 @@ pub(crate) fn append_attention_registers(
     if uses_pair_bwd {
         let mut preds = vec![
             "%p_l0", "%p_leader", "%p_mma", "%p_same_cta", "%p_peer_cta", "%p_acc_kv", "%p_in_q",
-            "%p_in_kv", "%p_mask", "%p_m2", "%p_vm", "%p_cyc",
+            "%p_in_kv", "%p_mask", "%p_m2", "%p_vm", "%p_cyc", "%p_zero_more",
         ];
         if spec.surface.output_only {
             preds.extend(["%p_kv_le1", "%p_any_sg"]);
@@ -2860,7 +2866,7 @@ pub(crate) fn append_attention_registers(
             "%r_kv_tok", "%r_seq_q", "%r_seq_kv", "%r_q0", "%r_q_end", "%r_q_lim", "%r_q_tiles",
             "%r_cyc_off", "%r_cyc_tmp", "%r_tiles", "%r_kidx", "%r_q", "%r_q_half", "%r_q_tok",
             "%r_row_swz", "%r_step_a", "%r_step_b", "%r_p_off", "%r_swz", "%r_vm_lo", "%r_vm_hi",
-            "%r_vm_t", "%r_vm0", "%r_vm1",
+            "%r_vm_t", "%r_vm0", "%r_vm1", "%r_zero_left",
         ];
         if spec.packed_heads > 1 {
             u32s.push("%r_q_hi");
@@ -2879,6 +2885,7 @@ pub(crate) fn append_attention_registers(
         }
         let mut extra_u64s: Vec<&str> = vec![
             "%rd_tma_tmp", "%rd_dk_ptr", "%rd_dv_ptr", "%rd_ds_dq_peer", "%rd_p_peer", "%rd_vm",
+            "%rd_zero_dst",
         ];
         if uses_pk_sparse {
             extra_u64s.push("%rd_bt_ptr");
@@ -2933,7 +2940,7 @@ pub(crate) fn append_attention_registers(
     if uses_128_bwd && !uses_hopper_bwd && !uses_pair_bwd {
         let mut preds = vec![
             "%p_l0", "%p_acc_kv", "%p_in_q", "%p_in_kv", "%p_is_wg1", "%p_vm", "%p_mask",
-            "%p_m2", "%p_cyc",
+            "%p_m2", "%p_cyc", "%p_zero_more",
         ];
         if spec.surface.output_only {
             preds.extend(["%p_kv_le1", "%p_any_sg"]);
@@ -2946,7 +2953,7 @@ pub(crate) fn append_attention_registers(
             "%r_lt_addr", "%r_d_addr", "%r_tmem_row", "%r_tmem_dk_row", "%r_tmem_dv_row",
             "%r_tmem_s_row", "%r_tmem_dp_row", "%r_tmem_col", "%r_step_a", "%r_step_b",
             "%r_row_swz", "%r_swz", "%r_p_off", "%r_vm_lo", "%r_vm_hi", "%r_vm_t", "%r_vm0",
-            "%r_vm1", "%r_wg_q_off",
+            "%r_vm1", "%r_wg_q_off", "%r_zero_left",
         ];
         if spec.surface.output_only
             && matches!(spec.walk_mask(), AttentionMask::SlidingWindow { window_size } if window_size >= 2)
@@ -2960,7 +2967,7 @@ pub(crate) fn append_attention_registers(
             PtxRegDecl::named(PtxType::B64, &["%rd_scale2", "%rd_scale_ln2"]),
             PtxRegDecl::bank(PtxType::B64, "%rd_l", 4),
             PtxRegDecl::bank(PtxType::B64, "%rd_v", 4),
-            bwd_tma_u64_regs(&["%rd_tma_tmp", "%rd_dk_ptr", "%rd_dv_ptr", "%rd_vm"]),
+            bwd_tma_u64_regs(&["%rd_tma_tmp", "%rd_dk_ptr", "%rd_dv_ptr", "%rd_vm", "%rd_zero_dst"]),
             PtxRegDecl::bank(PtxType::F32, "%f_s", 64),
             PtxRegDecl::bank(PtxType::F32, "%f_p", if spec.softcap { 8 } else { 64 }),
             PtxRegDecl::bank(PtxType::F32, "%f_st_v", 4),
