@@ -15,6 +15,8 @@
         let out_dir = PathBuf::from(env::var("AB_OUT_DIR").expect("AB_OUT_DIR"));
         let run_gpu = env::var("AB_RUN_GPU").as_deref() == Ok("1");
         let dump_offline = env::var("AB_DUMP_PTX").as_deref() == Ok("1");
+        let only_case = env::var("AB_CASE").ok();
+        let want_case = |name: &str| only_case.as_deref().is_none_or(|c| c == name);
 
         let scatter_mlir = |ty: &str, rows: usize, tokens: usize, cols: usize| -> String {
             format!(
@@ -179,6 +181,9 @@
         let cuda = Client::new(Box::new(Cuda::open().unwrap()));
         let (rows, tokens, cols) = (8usize, 512usize, 256usize);
         for (case, ty, elem) in [("bf16_scatter", "bf16", Element::Bf16), ("f16_scatter", "f16", Element::F16)] {
+            if !want_case(case) {
+                continue;
+            }
             let mlir = scatter_mlir(ty, rows, tokens, cols);
             let upd_bytes: Vec<u8> = (0..tokens * cols)
                 .flat_map(|i| {
@@ -238,6 +243,9 @@
             (0..n).flat_map(|_| b).collect()
         };
         for (case, mlir) in [("gemm_chain", gemm_chain_mlir), ("gemm_silu_gemm", gemm_silu_gemm_mlir)] {
+            if !want_case(case) {
+                continue;
+            }
             let a_b = mk_bf16(128 * 64, 0.5);
             let w1_b = mk_bf16(64 * 64, 0.25);
             let w2_b = mk_bf16(64 * 64, 0.125);
@@ -272,7 +280,7 @@
         }
 
         // `attn_gemm` & `chunk_o_gemm` emulated execution + deterministic output checksums.
-        {
+        if want_case("attn_gemm") {
             let q_b = mk_bf16(2 * 64 * 64, 0.25);
             let k_b = mk_bf16(2 * 64 * 64, 0.25);
             let v_b = mk_bf16(2 * 64 * 64, 0.5);
@@ -293,7 +301,7 @@
             println!("PARITY {tag} attn_gemm y0={y0:.6} y_last={y_last:.6}");
             assert!((y0 - 8.0).abs() < 1e-3 && (y_last - 8.0).abs() < 1e-3, "{tag} attn_gemm: y0={y0} y_last={y_last}");
         }
-        {
+        if want_case("chunk_o_gemm") {
             let q_b = mk_bf16(128 * 64, 1.0);
             let z_b = vec![0u8; 128 * 64 * 2];
             let mut h_vals = vec![0.0f32; 2 * 64 * 64];
