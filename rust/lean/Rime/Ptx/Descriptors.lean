@@ -678,8 +678,7 @@ theorem decode_tcgen05_idesc_spec (d : Std.U32) (scaled : Bool) :
   · simp [hone, hb, hi8, hi7']
     rcases Nat.mod_two_eq_zero_or_one (d.val / 65536) with h | h <;> simp [h]
 
-/-- Every result `x` succeeds with satisfies `p`. Irreducible, so that `intro` takes apart only the binds' continuations
-of a do block, not this. -/
+/-- Every result `x` succeeds with satisfies `p`; irreducible, so that only the lemmas below take it apart. -/
 @[irreducible] private def OkThen {ε α : Type} (p : α → Prop) (x : Except ε α) : Prop := ∀ a, x = .ok a → p a
 
 private theorem okThen_pure {ε α : Type} {p : α → Prop} {a : α} (h : p a) : OkThen p (pure a : Except ε α) := by
@@ -688,24 +687,11 @@ private theorem okThen_pure {ε α : Type} {p : α → Prop} {a : α} (h : p a) 
   cases Except.ok.inj hb
   exact h
 
-private theorem okThen_throw {ε α : Type} {p : α → Prop} {e : ε} : OkThen p (throw e : Except ε α) := by
-  unfold OkThen
-  intro b hb
-  cases hb
-
 private theorem okThen_throw_bind {ε α β : Type} {p : β → Prop} {e : ε} {f : α → Except ε β} :
     OkThen p (throw e >>= f) := by
   unfold OkThen
   intro b hb
   cases hb
-
-private theorem okThen_bind {ε α β : Type} {p : β → Prop} {x : Except ε α} {f : α → Except ε β}
-    (h : ∀ a, OkThen p (f a)) : OkThen p (x >>= f) := by
-  unfold OkThen at h ⊢
-  intro b hb
-  cases x with
-  | error e => cases hb
-  | ok a => exact h a b hb
 
 private theorem okThen_ite {ε α : Type} {p : α → Prop} {c : Prop} [Decidable c] {x y : Except ε α}
     (hx : OkThen p x) (hy : OkThen p y) : OkThen p (if c then x else y) := by
@@ -724,7 +710,7 @@ private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} 
       idesc.transB = (NV.Async.Tcgen05.IDesc.decode d).transB := by
   have hm : ((d >>> 27) % 2 ^ 2) <<< 7 = d / 2 ^ 27 % 4 * 128 := by omega
   -- Every path through the do block either throws or returns the descriptor its fields build, whatever the
-  -- conditions, the scale-factor type and the K-of-96 count (`k96`) it takes on the way: peel it bind by bind.
+  -- conditions, the scale-factor type and the K-of-96 count (`k96`) it takes on the way: peel it branch by branch.
   have hok : OkThen (fun r : NV.Async.Tcgen05.IDesc × NV.Async.Tcgen05.ScaleForm =>
       r.1.m = d / 2 ^ 27 % 4 * 128 ∧ r.1.n = (NV.Async.Tcgen05.IDesc.decode d).n ∧
         r.1.transA = (NV.Async.Tcgen05.IDesc.decode d).transA ∧
@@ -736,10 +722,7 @@ private theorem decodeScaled_shape {kind : NV.Async.Tcgen05.Kind} {vec d : Nat} 
       | exact ⟨hm, rfl, rfl, rfl⟩
       | apply okThen_ite
       | apply okThen_throw_bind
-      | apply okThen_bind
-      | apply okThen_throw
       | apply okThen_pure
-      | intro _
       | split)
   unfold OkThen at hok
   exact hok _ h
