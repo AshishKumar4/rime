@@ -876,6 +876,10 @@ impl AttentionCodegenSpec {
                 res.smem_bytes = kf_smem;
                 res.tmem_columns = 512;
                 res.threads_per_block = 512;
+            } else if let Some((ws_dq_smem, ws_dq_tmem)) = bwd::blackwell_ws_dq_for(self, facts.max_smem_bytes) {
+                res.smem_bytes = ws_dq_smem;
+                res.tmem_columns = ws_dq_tmem;
+                res.threads_per_block = 256;
             } else {
                 let adds_dq = bwd::walk_adds_dq(self);
                 let single = self.single_visit().is_some();
@@ -1599,12 +1603,7 @@ pub fn emit_attention_ptx_with_facts(
             } else if spec.uses_cta_group_2 {
                 bwd::build_blackwell_pair_attn_bwd_kernel(spec, tmem_columns, threads_per_block)
             } else if bwd::blackwell_bwd_keys_first_for(spec, planned.isa_plan.max_smem_bytes).is_some() {
-                bwd::build_blackwell_keys_first_attn_bwd_kernel(
-                    spec,
-                    tmem_columns,
-                    threads_per_block,
-                    planned.isa_plan.max_smem_bytes,
-                )
+                bwd::build_blackwell_128x128_bwd_kernel(spec, tmem_columns, threads_per_block)
             } else {
                 bwd::build_blackwell_tcgen05_attn_bwd_kernel(
                     spec,
@@ -1615,7 +1614,12 @@ pub fn emit_attention_ptx_with_facts(
             }
         }
         (AttentionDirection::BackwardDq, NvidiaIsaFamily::BlackwellTcgen05Tmem) => {
-            bwd::build_blackwell_tcgen05_attn_dq_kernel(spec, tmem_columns, threads_per_block)
+            bwd::build_blackwell_tiled_dq_kernel(
+                spec,
+                tmem_columns,
+                threads_per_block,
+                planned.isa_plan.max_smem_bytes,
+            )
         }
         (AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq, NvidiaIsaFamily::HopperWgmmaTma) => {
             bwd::build_hopper_wgmma_attn_bwd_kernel(spec, threads_per_block, planned.smem_bytes)
@@ -2184,9 +2188,15 @@ fn build_attention_formal_abi(
             });
         }
         // `dQ`'s box of fp32 words, a line of its swizzle wide, which the walk adds into (`bwd::dq_tile`).
+        // The 1-CTA `128Q × 128K` schedule reduces two independent 64-row panels (`box_rows = 64`).
         if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
             let (swizzle, _) = bwd::dq_tile(spec);
-            tma_expectations.push(map_of(MmaDType::Tf32, param as u8, spec.block_q, spec.head_cols(), swizzle)?);
+            let dq_box_rows = if bwd::blackwell_bwd_keys_first_for(spec, plan.max_smem_bytes).is_some() {
+                64
+            } else {
+                spec.block_q
+            };
+            tma_expectations.push(map_of(MmaDType::Tf32, param as u8, dq_box_rows, spec.head_cols(), swizzle)?);
         }
         // Attention reads full 32-bit IEEE FP32 words from SMEM (`emit_tf32_split` for `precision="highest"`,
         // `emit_halves_tiles_bar` for FP32 `dO` `split_grads`, and RNA `emit_tf32_round_tile` for default
@@ -14525,21 +14535,17 @@ pub(crate) mod tests {
             };
             if hd6 == 64 {
                 run_fwd6("Sm103a d64 fwd remap", &mk6("rime_c6_bw_d64_fwd", TargetSm::Sm103a, AttentionDirection::Forward, (128, 64, 3), false, bshd_surf), 128, 64, 64, 64, 2);
-                let k_bw64 = run_bwd6("Sm103a d64 wide_tmem bwd", &mk6("rime_c6_bw_d64_bwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), false, bshd_out_only), 128, 128, 2, false);
-                assert_eq!(k_bw64.tmem_columns, 512, "D=64 128x128 1-CTA/SM must upgrade to 512 TMEM for separate_dp");
-                // 4-WG `Tcgen05KeysFirst` (`64x128 st=4`, `512` threads, `512` TMEM, `tmap_dq` TMA `ReduceAdd`).
-                let k_kf64 = run_bwd6("Sm103a d64 keys_first bwd", &mk6("rime_c6_bw_d64_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 4), false, bshd_out_only), 64, 128, 2, true);
-                assert_eq!((k_kf64.threads_per_block, k_kf64.tmem_columns), (512, 512), "D=64 64x128 st>=3 must select 512t Tcgen05KeysFirst");
+                // 4-WG 1-CTA `128Q × 128K` (`TiledProgram` + `SmemOverlaySlab`, `512` threads, `512` TMEM, `tmap_dq` 2×64 panels).
+                let k_kf64 = run_bwd6("Sm103a d64 128x128 tiled bwd", &mk6("rime_c6_bw_d64_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), false, bshd_out_only), 128, 128, 2, true);
+                assert_eq!((k_kf64.threads_per_block, k_kf64.tmem_columns), (512, 512), "D=64 128x128 must select 512t tiled 128x128 backward");
                 // Small-SMEM `D=64 64x128 st=2`: `2*smem <= max_smem` keeps 256 TMEM (`!separate_dp`), preserving 2-CTA residency.
                 let k_bw64_64x128 = run_bwd6("Sm103a d64 64x128 st2 non-wide bwd", &mk6("rime_c6_bw_d64_64x128", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 2), false, bshd_out_only), 64, 128, 2, false);
                 assert_eq!(k_bw64_64x128.tmem_columns, 256, "D=64 64x128 st=2 must keep 256 TMEM");
                 run_fwd6("Sm90a d64 pp fwd", &mk6("rime_c6_h_d64_fwd", TargetSm::Sm90a, AttentionDirection::Forward, (128, 64, 3), false, bshd_surf), 128, 64, 64, 64, 2);
                 run_bwd6("Sm90a d64 bwd remap+fwd", &mk6("rime_c6_h_d64_bwd", TargetSm::Sm90a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 64, 2, true);
             } else {
-                let k_asym = run_bwd6("Sm103a d128 asym_q_ring bwd", &mk6("rime_c6_bw_d128_asym", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, false);
-                assert_eq!(k_asym.smem_bytes, 230_400, "D=128 128x128 st=1 must use 230,400 B 2xQ+1xdO asymmetric ring");
-                let k_kf128 = run_bwd6("Sm103a d128 keys_first bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (64, 128, 3), false, bshd_out_only), 64, 128, 2, true);
-                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 232_448), "D=128 64x128 st=3 must use 512t 232,448 B Tcgen05KeysFirst");
+                let k_kf128 = run_bwd6("Sm103a d128 128x128 tiled bwd", &mk6("rime_c6_bw_d128_kf", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 1), false, bshd_out_only), 128, 128, 2, true);
+                assert_eq!((k_kf128.threads_per_block, k_kf128.smem_bytes), (512, 231_424), "D=128 128x128 must select 512t 231,424 B tiled 128x128 backward");
                 run_fwd6("Sm103a d128 256x128 3k2v corr fwd", &mk6("rime_c6_bw_d128_2wg", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 2), false, bshd_surf), 256, 128, 128, 64, 1);
                 run_fwd6("Sm103a d128 pair fwd remap", &mk6("rime_c6_bw_d128_pfwd", TargetSm::Sm103a, AttentionDirection::Forward, (256, 128, 3), true, bshd_surf), 128, 64, 128, 64, 2);
                 let k_pb2 = run_bwd6("Sm103a d128 pair3wg st2 bwd", &mk6("rime_c6_bw_d128_pbwd", TargetSm::Sm103a, AttentionDirection::BackwardDkvDq, (128, 128, 2), true, bshd_out_only), 64, 64, 4, false);
@@ -15326,7 +15332,7 @@ pub(crate) mod tests {
                 (hi, tail)
             };
 
-            // `Tcgen05KeysFirst` `D=64` `softcap=true` + empty causal KV tile + nonzero `lse_tail`.
+            // 1-CTA `128Q × 128K` `D=64` `softcap=true` + empty causal KV tile + nonzero `lse_tail`.
             let (sq_e, skv_e, hd_e, cap_e) = (64usize, 256usize, 64usize, 20.0f64);
             let q_e = hash_bf16(401, sq_e * hd_e, 1.4);
             let k_e = hash_bf16(409, skv_e * hd_e, 1.4);
@@ -15338,7 +15344,7 @@ pub(crate) mod tests {
             let kf_sc_spec = mk_c7(
                 "rime_c7_kf_d64_softcap_empty".into(),
                 AttentionDirection::BackwardDkvDq,
-                (64, 128, hd_e as u32, 4),
+                (128, 128, hd_e as u32, 2),
                 false,
                 AttentionMask::Causal,
                 true,
@@ -15352,10 +15358,10 @@ pub(crate) mod tests {
                 k_e_gen.threads_per_block,
                 k_e_gen.smem_bytes,
                 &[
-                    ("tmap_q", ParamVal::Tma4d { buf: 0, batches: 1, rows: sq_e as u32, heads: 1, cols: hd_e as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                    ("tmap_q", ParamVal::Tma4d { buf: 0, batches: 1, rows: sq_e as u32, heads: 1, cols: hd_e as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
                     ("tmap_k", ParamVal::Tma4d { buf: 1, batches: 1, rows: skv_e as u32, heads: 1, cols: hd_e as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
                     ("tmap_v", ParamVal::Tma4d { buf: 2, batches: 1, rows: skv_e as u32, heads: 1, cols: hd_e as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
-                    ("tmap_do", ParamVal::Tma4d { buf: 3, batches: 1, rows: sq_e as u32, heads: 1, cols: hd_e as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                    ("tmap_do", ParamVal::Tma4d { buf: 3, batches: 1, rows: sq_e as u32, heads: 1, cols: hd_e as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
                     ("ptr_lse", ParamVal::Buf(4)), ("ptr_lse_tail", ParamVal::Buf(5)), ("ptr_d_row", ParamVal::Buf(6)),
                     ("tmap_dq", ParamVal::Writable(Box::new(ParamVal::Tma4d { buf: 7, batches: 1, rows: sq_e as u32, heads: 1, cols: hd_e as u32, box_rows: 64, box_cols: 32, elem_bytes: 4 }))),
                     ("ptr_dk", ParamVal::Buf(8)), ("ptr_dv", ParamVal::Buf(9)),

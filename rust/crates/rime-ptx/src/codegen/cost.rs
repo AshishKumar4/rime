@@ -7587,7 +7587,7 @@ fn backward_attention_work_with_grid_waves(
     // `S^T`/`dP^T`/`dV`/`dK` at full `M = block_kv = 128` with 2×128 active compute threads.
     let q_mma_mult = if is_bw && plan.block_q < 128 && !bw_keys_first && !bw_pair_keys64 { 2.0 } else { 1.0 };
     let kv_mma_mult = if is_bw && plan.block_kv < 128 { 2.0 } else { 1.0 };
-    let dq_mma_mult = if bw_keys_first && plan.head_dim < 128 { 2.0 } else { q_mma_mult };
+    let dq_mma_mult = if bw_keys_first { 1.0 } else { q_mma_mult };
     let q_sfu_mult = if is_bw && plan.block_q < 128 && !bw_keys_first && !bw_pair_keys64 { 2.0 } else { 1.0 };
     let split_bf16_128 = bwd_split_bf16_128(req, plan, walks_keys);
     let dq_tmem_ds = walks_keys
@@ -8019,15 +8019,13 @@ fn backward_attention_work_with_grid_waves(
     } else {
         1.0
     };
-    // `Tcgen05KeysFirst` & `Tcgen05PairedKeys64` run 2 ping-pong compute WGs (`TURNS=2`) plus
-    // dedicated Load/MMA roles: each compute WG walks `ceil(tiles_in_wave * gqa / 2)` turns per
-    // integral wave maximum while `dV`/`dK` accumulate in TMEM.
+    // 1-CTA `128Q × 128K` runs 2 half-Q compute WGs + 1-tile-ahead `S^T` (`TURNS = 1`), while 2-CTA
+    // `Tcgen05PairedKeys64` runs 2 ping-pong compute WGs (`TURNS = 2`).
     let (chain_products, chain_columns, chain_barriers) = if bw_keys_first {
-        let kf_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, 0, gqa, 2).0;
         (
-            (2.0 * kf_turns + 3.0) * split_mult,
-            kf_turns * (3.0 * block_q) + chain_key_widths,
-            kf_turns * chain_walks,
+            (2.0 * longest + 3.0) * split_mult,
+            longest * (1.5 * block_q) + chain_key_widths,
+            longest * chain_walks,
         )
     } else if bw_pair_keys64 {
         let pk_turns = causal_wave_schedule(&tiles, copies_per_tile, bwd_bands, wave_slots, 0, gqa, 2).0;
@@ -8059,8 +8057,8 @@ fn backward_attention_work_with_grid_waves(
     // overlap TMA copies with compute despite `plan.stages == 1`; single-stage `pair_bwd st=1` reloads `Q`/`dO`
     // synchronously in place (`eff_stages = 1`), whereas `stages >= 2` pair backward & `Tcgen05PairedKeys64` run
     // real multi-stage rings. `Tcgen05KeysFirst` holds 2 active turns concurrently (`eff_stages = kf_st - 1`).
-    let eff_stages = if let Some(kf_st) = keys_first_stages {
-        kf_st.saturating_sub(1).max(1)
+    let eff_stages = if keys_first_stages.is_some() {
+        2
     } else if split_bf16_128 || dq_asym || asym_q_ring {
         plan.stages.max(2)
     } else {
@@ -8824,25 +8822,6 @@ fn rank_prefill_attention_tiles(
                 && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&tile, &plan, grid_z, surface, facts)?
             {
                 scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
-            }
-            // Also compete deep-ring `Tcgen05KeysFirst` (`st=3` for `D=128`, `st=4` for `D=64`) when stages are
-            // automatic so `TURNS=2` gets prefetch headroom (`eff_stages >= 2`) without clipping explicit pins.
-            if is_bwd
-                && req.requested_stages == 0
-                && matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-                && block_q == 64
-                && block_kv == 128
-                && req.head_dim == req.value_dim
-                && matches!(req.head_dim, 64 | 128)
-                && req.dtype == MmaDType::Bf16
-            {
-                let kf_st = if req.head_dim == 128 { 3 } else { 4 };
-                let kf_tile = AttentionPlanRequest { requested_stages: kf_st, ..tile };
-                if let Ok(plan) = effective_attention_plan(kf_tile, grid_z, surface, *facts)
-                    && let Some((key, on_chip)) = attention_plan_rank_pair_with_grid(&kf_tile, &plan, grid_z, surface, facts)?
-                {
-                    scored.push((key, on_chip, Some((plan.block_q, plan.block_kv, plan.stages))));
-                }
             }
             // Also compete the Ampere/Ada single-stage split K-then-V forward candidates
             // (`128x128 D64` 49 KiB, `128x64 D128` 65 KiB, `128x96`/`128x64 D256` 161/129 KiB, `64x64 D256` 97 KiB).
@@ -15847,23 +15826,22 @@ mod tests {
                 pk_long_entries[0].0.chains[0].barriers,
             );
         }
-        // `Tcgen05KeysFirst` `TURNS=2` applies `div_ceil(2)` to each integral wave maximum before averaging:
-        // an odd 3-tile walk (GQA=1) gives 2.0 turns for WG0 (tiles 0 and 2), and mixed waves [5, 3] give (3+2)/2 = 2.5.
+        // 2-turn wave scheduling (`Tcgen05PairedKeys64`) applies `div_ceil(2)` to each integral wave maximum:
         assert_eq!(causal_wave_chain_tiles(&[3], 1, 1, 1, 2), 2.0);
         assert_eq!(causal_wave_chain_tiles(&[5, 3], 1, 1, 1, 2), 2.5);
         let odd_kf_req = AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillBackward,
             batch: 1,
-            seq_q: 192,
+            seq_q: 384,
             seq_kv: 128,
             num_q_heads: 1,
             num_kv_heads: 1,
             head_dim: 128,
             value_dim: 128,
             mask: AttentionMask::Full,
-            requested_block_q: 64,
+            requested_block_q: 128,
             requested_block_kv: 128,
-            requested_stages: 3,
+            requested_stages: 1,
             ..pk_fwd_req
         };
         let odd_kf_plan = derive_attention_plan(odd_kf_req, sm103).unwrap();
@@ -15875,13 +15853,13 @@ mod tests {
             1,
             (148, 148, TargetSm::Sm103a),
             false,
-            Some(3),
+            Some(2),
             false,
             false,
             None,
         )
         .unwrap();
-        assert_eq!(odd_kf_w.chains[0].barriers, 2.0, "3-tile GQA=1 KeysFirst walk must charge ceil(3/2)=2 WG0 turns");
+        assert_eq!(odd_kf_w.chains[0].barriers, 3.0, "3-tile GQA=1 128x128 walk must charge 3 single-turn steps");
         assert_eq!(odd_kf_imb, None, "single-wave uniform walk must carry no partial-wave imbalance override");
 
         // 7. Ampere A100 (`sm_80`) and A10 (`sm_86`) pure-physics prefill forward & `output_only` backward ranking

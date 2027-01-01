@@ -1844,8 +1844,8 @@ ptxas: &Path, version: Version) -> Report {
                     packed_heads: 1,
                 };
                 for (tag, hd, dv, st, want_smem, want_tmem) in [
-                    ("d64_wide512", 64u32, 64u32, 2u32, 164_864u32, 512u32),
-                    ("d128_asym230k", 128, 128, 1, 230_400, 512),
+                    ("d64_tiled128", 64u32, 64u32, 2u32, 149_504u32, 512u32),
+                    ("d128_tiled128", 128, 128, 1, 231_424, 512),
                     ("d192v32_asym230k", 192, 32, 1, 230_400, 512),
                 ] {
                     let lbl = format!("attn_bwd_{tag}_sm100a");
@@ -1872,9 +1872,10 @@ ptxas: &Path, version: Version) -> Report {
                     ("fwd_pair_256x128_d256", AttentionDirection::Forward, (256, 128, 256, 2), true, false, false, 0, 192),
                     ("fwd_pair_512x128_d64", AttentionDirection::Forward, (512, 128, 64, 3), true, false, false, 0, 384),
                     ("fwd_pair_512x128_d128", AttentionDirection::Forward, (512, 128, 128, 3), true, false, false, 0, 384),
-                    ("bwd_kf_64x128_d64", AttentionDirection::BackwardDkvDq, (64, 128, 64, 4), false, false, false, 0, 512),
-                    ("bwd_kf_64x128_d128", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, false, 0, 512),
-                    ("bwd_kf_64x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (64, 128, 128, 3), false, false, true, 4, 512),
+                    ("bwd_tiled_128x128_d64", AttentionDirection::BackwardDkvDq, (128, 128, 64, 2), false, false, false, 0, 512),
+                    ("bwd_tiled_128x128_d128", AttentionDirection::BackwardDkvDq, (128, 128, 128, 1), false, false, false, 0, 512),
+                    ("bwd_tiled_128x128_d128_sc_gs4", AttentionDirection::BackwardDkvDq, (128, 128, 128, 1), false, false, true, 4, 512),
+                    ("bwd_ws_dq_d256", AttentionDirection::BackwardDq, (128, 64, 256, 1), false, true, false, 0, 256),
                     ("bwd_pair3wg_d256_st1", AttentionDirection::BackwardDkvDq, (128, 128, 256, 1), true, false, false, 0, 384),
                     ("bwd_pair3wg_d128_st2", AttentionDirection::BackwardDkvDq, (128, 128, 128, 2), true, false, false, 0, 384),
                     ("bwd_pk64_d256_st2", AttentionDirection::BackwardDkvDq, (64, 128, 256, 2), true, true, false, 0, 384),
