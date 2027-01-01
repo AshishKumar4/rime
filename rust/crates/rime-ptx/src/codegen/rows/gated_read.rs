@@ -5,38 +5,47 @@
 //! Forward:
 //!   `out[r, c] = (1 / ways) * sum_{s=0}^{ways-1} (logistic(up[r, up_idx(s, c)]) * streams[r, s*D + c])`
 //!
-//! Backward (avoids materializing the intermediate FP32 logistic slope tensor, row 17769):
+//! Backward (avoids materializing the intermediate FP32 logistic slope tensor):
 //!   `d_up[r, up_idx(s, c)] = (d_read[r, c] / ways) * streams[r, s*D + c] * g'(up_s)`
 //!   `d_streams[r, s*D + c] = (d_read[r, c] / ways) * g(up_s) (+ other[r, s*D + c])`
 //! with optional post-`d_streams` element-program hook (`CollapsedHookOut::Row`/`Parted`).
 
 use rime_facts::TargetSm;
+use rime_schedule::ir::LaunchVariant;
+use rime_schedule::tile_graph::{TiledProgram, build_tiled_row_program};
 
 use crate::codegen::abi::{
     DimConstraint, FormalBufferSpec, FormalParamRole, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
-use crate::codegen::hooks::emit::col_vector_sides;
-use crate::codegen::hooks::{Extent, Program};
+use crate::codegen::cute::schedule::rows::{
+    check_row_facts, emit_tiled_row_program_kernel, hook_dtype_to_scalar, io_to_hook_dtype,
+    plan_tiled_row_program, row_map_out_to_kind,
+};
+use crate::codegen::hooks::{
+    Axis, Binary, Builder, Coordinate, Dtype, Extent, HookError, Index, Node, Program, Unary, Value,
+};
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
-    CollapsedHookOut, CollapsedHooks, OUTPUT_REG, RowAbiTables, RowHookRole, RowHookSite,
-    check_param_budget, declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs,
-    emit_load_side_ptrs, emit_pack_hook_out_elem, emit_program_at, emit_program_preloaded_at,
-    emit_store_parted_output, emit_store_row_output, emit_vec_store_b32, hook_out_io_dtype,
+    CollapsedHookOut, CollapsedHooks, RowAbiTables, RowHookRole, check_param_budget,
+    declare_collapsed_cotangent_outputs, declare_sides, emit_load_output_ptrs, emit_load_side_ptrs,
+    emit_program_at, emit_store_parted_output, emit_store_row_output, hook_out_io_dtype,
     hooks_symbol_tag, target_thread_reg_budget, validate_collapsed_hooks, validate_row_program,
 };
 use crate::codegen::rows::plan::{
     GateActivation, MAX_ABI_STREAM_DIVISOR, RowLaunchPlan, RowSpecError, derive_row_launch_plan,
 };
 use crate::codegen::rows::primitives::{
-    PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_or_aligned_ptr, emit_pack_b32_pair,
-    emit_round_to_io_f32, emit_scalar_load_to_f32, emit_scalar_store_from_f32,
-    emit_unpack_b32_pair, finalize_planned_row_kernel, io_to_buffer_dtype, plain_row_abi,
-    plan_row_kernel, row_legalize_dtype, row_target_min_cta_per_sm,
+    PlainRowAbi, PlannedRowKernel, emit_gate_act_f32, emit_round_to_io_f32,
+    emit_scalar_load_to_f32, emit_scalar_store_from_f32, finalize_planned_row_kernel,
+    io_to_buffer_dtype, plain_row_abi, plan_row_kernel, row_legalize_dtype,
+    row_target_min_cta_per_sm,
+};
+use crate::codegen::rows::row_map::{
+    RowMapOut, row_map_price_opts, row_map_vec_width_and_regs,
 };
 
 /// Hardware-derived register target for unhooked vectorized `rime.gated_read`:
@@ -489,32 +498,37 @@ fn plan_gated_read_inner(
     Ok((plan, planned))
 }
 
-/// Plans a Stage 4 `gated_read` kernel without emitting PTX or auditing.
-pub fn plan_gated_read_with_facts(
-    spec: GatedReadSpec,
-    hooks: GatedReadHooks<'_>,
-    facts: NvidiaTargetFacts,
-) -> Result<PlannedRowKernel, RowSpecError> {
-    plan_gated_read_inner(spec, hooks, facts).map(|(_, planned)| planned)
+/// Whether `streams_prologue` can be lifted cleanly onto `[R, ways * D]` inside a unified
+/// `TiledProgram` (`RowProgram`): requires no flat column coordinate nodes and only broadcast /
+/// elementwise row & column axes.
+fn streams_prologue_liftable(prog: &Program) -> bool {
+    let no_col_coord = prog.nodes().iter().all(|n| {
+        !matches!(n, Node::Coordinate(Coordinate::Col) | Node::Index(Coordinate::Col))
+    });
+    let sides_ok = prog.sides().iter().all(|s| {
+        !s.index.group
+            && matches!(s.index.row, Axis::Broadcast | Axis::Block(1))
+            && matches!(s.index.col, Axis::Broadcast | Axis::Block(1))
+    });
+    no_col_coord && sides_ok
 }
 
-/// Emits a certified Stage 4 `gated_read` kernel (forward or backward, contiguous or interleaved
-/// runs, optional `other` add, optional forward `streams_prologue`, optional post-`d_streams`
-/// cotangent hook).
-pub fn emit_gated_read_ptx_with_facts(
+/// Whether `GatedReadSpec` + `GatedReadHooks` lowers through the unified `TiledProgram`
+/// (`TileOpAttachment::RowProgram`) compiler (all contiguous `run_cols == 0 && ways <= 8` forward,
+/// backward, `has_other`, `cotangent`, and liftable `streams_prologue` cases).
+fn gated_read_uses_tiled(spec: GatedReadSpec, hooks: GatedReadHooks<'_>) -> bool {
+    spec.run_cols == 0
+        && spec.ways >= 1
+        && spec.ways <= 8
+        && hooks.streams_prologue.is_none_or(streams_prologue_liftable)
+}
+
+fn gated_read_kernel_name(
     spec: GatedReadSpec,
     hooks: GatedReadHooks<'_>,
-    facts: NvidiaTargetFacts,
-) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
-    let (plan, planned) = plan_gated_read_inner(spec, hooks, facts)?;
+    stride: u32,
+) -> String {
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
-    let ways = spec.ways;
-    let run_cols = spec.run_cols;
-    let stride = plan.threads_per_block;
-    let io_bytes = spec.io_dtype.element_bytes();
-    let up_bytes = spec.up_dtype.element_bytes();
-    let out_bytes = spec.out_dtype.element_bytes();
-    let inv_ways_hex = format!("0f{:08x}", (1.0f32 / (ways as f32)).to_bits());
     let hook_tag = hooks_symbol_tag(
         hooks.streams_prologue,
         hooks.cotangent.map(|(p, _)| p),
@@ -526,24 +540,257 @@ pub fn emit_gated_read_ptx_with_facts(
         spec.io_dtype.tag(),
         spec.up_dtype.tag(),
         spec.out_dtype.tag(),
-        ways,
-        run_cols,
+        spec.ways,
+        spec.run_cols,
         u8::from(spec.has_other),
         if spec.accurate { "acc" } else { "fast" },
         if spec.uses_pdl { "_pdl" } else { "" },
         hook_tag,
         arch,
     );
-    let kernel_name = crate::codegen::ir::kernel_symbol(
+    crate::codegen::ir::kernel_symbol(
         &format!(
             "rime_rows_gated_read_{}_{}",
             if spec.backward { "bwd" } else { "fwd" },
             spec.io_dtype.tag()
         ),
         &spec_key,
-    );
+    )
+}
 
-    let mut body = Vec::with_capacity(256);
+/// Builds the canonical `hooks::Program` and output descriptors for contiguous `GatedRead`
+/// (`run_cols == 0`, `ways <= 8`, forward/backward, `has_other`, `streams_prologue`, `cotangent`),
+/// matching exact contiguous rounding semantics bit-for-bit.
+fn gated_read_hooks_program(
+    spec: GatedReadSpec,
+    hooks: GatedReadHooks<'_>,
+) -> Result<(Program, Vec<RowMapOut>), HookError> {
+    let ways = u16::try_from(spec.ways).map_err(|_| HookError::TooLarge)?;
+    let io_dt = io_to_hook_dtype(spec.io_dtype);
+    let up_dt = io_to_hook_dtype(spec.up_dtype);
+    let out_dt = io_to_hook_dtype(spec.out_dtype);
+    let parted_idx = if ways > 1 {
+        Index { group: false, row: Axis::EACH, col: Axis::Parts(ways) }
+    } else {
+        Index::ELEMENT
+    };
+    let read_part = |b: &mut Builder, side: u8, s: u16| -> Result<Value, HookError> {
+        if ways > 1 { b.entry(side, s) } else { b.read(side) }
+    };
+    let round_if = |b: &mut Builder, dt: Dtype, v: Value| -> Result<Value, HookError> {
+        if dt == Dtype::F32 { Ok(v) } else { b.round(dt, v) }
+    };
+
+    let mut b = Builder::new(0);
+    let s_up = b.declare(up_dt, parted_idx)?;
+    let s_st = b.declare(io_dt, parted_idx)?;
+    let d_read_val = if spec.backward { Some(b.side(out_dt, Index::ELEMENT)?) } else { None };
+    let s_other = if spec.backward && spec.has_other {
+        Some(b.declare(io_dt, parted_idx)?)
+    } else {
+        None
+    };
+    // Declare cotangent sides BEFORE streams_prologue sides to preserve exact ABI operand order!
+    let cot_side_map: Vec<(u8, Option<u16>)> = if let Some((prog, _)) = hooks.cotangent {
+        prog.sides()
+            .iter()
+            .map(|side| Ok((b.declare(side.dtype, side.index)?, None)))
+            .collect::<Result<_, HookError>>()?
+    } else {
+        Vec::new()
+    };
+    let pro_side_specs: Vec<(u8, bool)> = if let Some(prog) = hooks.streams_prologue {
+        prog.sides()
+            .iter()
+            .map(|side| {
+                let lifted_col = ways > 1 && side.index.col == Axis::Block(1);
+                let idx = if lifted_col {
+                    Index { group: false, row: side.index.row, col: Axis::Parts(ways) }
+                } else {
+                    side.index
+                };
+                Ok((b.declare(side.dtype, idx)?, lifted_col))
+            })
+            .collect::<Result<_, HookError>>()?
+    } else {
+        Vec::new()
+    };
+
+    let inv_ways = b.constant(1.0f32 / (spec.ways as f32))?;
+    let apply_pro = |b: &mut Builder, st_val: Value, s: u16| -> Result<Value, HookError> {
+        let Some(prog) = hooks.streams_prologue else {
+            return Ok(st_val);
+        };
+        let smap: Vec<(u8, Option<u16>)> = pro_side_specs
+            .iter()
+            .map(|&(dst, lifted)| (dst, lifted.then_some(s)))
+            .collect();
+        let outs = b.inline_program(prog, &[st_val], &smap)?;
+        Ok(outs[0])
+    };
+
+    let mut outs = Vec::with_capacity(4);
+    if !spec.backward {
+        let mut acc: Option<Value> = None;
+        for s in 0..ways {
+            let up_v = read_part(&mut b, s_up, s)?;
+            let st_raw = read_part(&mut b, s_st, s)?;
+            let st_v = apply_pro(&mut b, st_raw, s)?;
+            let sig = b.unary(Unary::Sigmoid, up_v)?;
+            let g_r = round_if(&mut b, up_dt, sig)?;
+            let prod = b.binary(Binary::Mul, g_r, st_v)?;
+            let prod_r = round_if(&mut b, out_dt, prod)?;
+            acc = Some(match acc {
+                None => prod_r,
+                Some(prev) => b.binary(Binary::Add, prev, prod_r)?,
+            });
+        }
+        let y = b.binary(Binary::Mul, acc.ok_or(HookError::NoOutput)?, inv_ways)?;
+        b.output(y, out_dt)?;
+        outs.push(RowMapOut::Row(out_dt));
+        return Ok((b.finish()?, outs));
+    }
+
+    let dr_raw = b.binary(Binary::Mul, d_read_val.expect("backward d_read"), inv_ways)?;
+    let dr_s = round_if(&mut b, out_dt, dr_raw)?;
+    let one = if !spec.accurate { Some(b.constant(1.0)?) } else { None };
+    let mut dst_vals = Vec::with_capacity(usize::from(ways));
+    for s in 0..ways {
+        let up_v = read_part(&mut b, s_up, s)?;
+        let st_raw = read_part(&mut b, s_st, s)?;
+        let st_v = apply_pro(&mut b, st_raw, s)?;
+        let sig = b.unary(Unary::Sigmoid, up_v)?;
+        let gp = if spec.accurate {
+            let neg_u = b.unary(Unary::Neg, up_v)?;
+            let sig_neg = b.unary(Unary::Sigmoid, neg_u)?;
+            b.binary(Binary::Mul, sig, sig_neg)?
+        } else {
+            let oms = b.binary(Binary::Sub, one.expect("fast one"), sig)?;
+            b.binary(Binary::Mul, sig, oms)?
+        };
+        let g_r = round_if(&mut b, up_dt, sig)?;
+        let dup_m = b.binary(Binary::Mul, dr_s, st_v)?;
+        let dup_r1 = round_if(&mut b, out_dt, dup_m)?;
+        let dup_r2 = if up_dt != out_dt { round_if(&mut b, up_dt, dup_r1)? } else { dup_r1 };
+        let dup_s = b.binary(Binary::Mul, dup_r2, gp)?;
+        b.output(dup_s, up_dt)?;
+
+        let dst_m = b.binary(Binary::Mul, dr_s, g_r)?;
+        let dst_r1 = round_if(&mut b, out_dt, dst_m)?;
+        let mut dst_v = if io_dt != out_dt { round_if(&mut b, io_dt, dst_r1)? } else { dst_r1 };
+        if let Some(oth) = s_other {
+            let oth_v = read_part(&mut b, oth, s)?;
+            dst_v = b.binary(Binary::Add, dst_v, oth_v)?;
+            if hooks.cotangent.is_some() {
+                dst_v = round_if(&mut b, io_dt, dst_v)?;
+            }
+        }
+        dst_vals.push(dst_v);
+    }
+    outs.push(if ways > 1 { RowMapOut::Parted { parts: ways, dtype: up_dt } } else { RowMapOut::Row(up_dt) });
+    if let Some((prog, cot_outs)) = hooks.cotangent {
+        let hooked = b.inline_program(prog, &dst_vals, &cot_side_map)?;
+        for (v, out_spec) in hooked.into_iter().zip(prog.outputs()) {
+            b.output(v, out_spec.dtype)?;
+        }
+        for &co in cot_outs {
+            match co {
+                CollapsedHookOut::Row(dt) => outs.push(RowMapOut::Row(dt)),
+                CollapsedHookOut::Parted(dt) => outs.push(if ways > 1 {
+                    RowMapOut::Parted { parts: ways, dtype: dt }
+                } else {
+                    RowMapOut::Row(dt)
+                }),
+                CollapsedHookOut::RowSums(_) => return Err(HookError::KindMismatch),
+            }
+        }
+    } else {
+        for dst_v in dst_vals {
+            b.output(dst_v, io_dt)?;
+        }
+        outs.push(if ways > 1 { RowMapOut::Parted { parts: ways, dtype: io_dt } } else { RowMapOut::Row(io_dt) });
+    }
+    Ok((b.finish()?, outs))
+}
+
+fn build_gated_read_tiled_program(
+    spec: GatedReadSpec,
+    hooks: GatedReadHooks<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<TiledProgram, RowSpecError> {
+    check_row_facts(spec.target_sm, facts)?;
+    let plan = validate_gated_read_spec(spec, hooks, facts)?;
+    let (program, outs) =
+        gated_read_hooks_program(spec, hooks).map_err(|_| RowSpecError::InvalidChainConfig)?;
+    let price = row_map_price_opts(&program, &outs);
+    let (_, est_regs) = row_map_vec_width_and_regs(price, plan.threads_per_block, facts);
+    let target_regs = if hooks.has_any() {
+        est_regs
+    } else {
+        est_regs.max(gated_read_target_regs(spec, facts))
+    };
+    let min_cta_per_sm =
+        row_target_min_cta_per_sm(plan.threads_per_block, 0, target_regs, 1, facts);
+    let kernel_name = gated_read_kernel_name(spec, hooks, plan.threads_per_block);
+    let input_dtypes: Vec<_> = program.sides().iter().map(|s| hook_dtype_to_scalar(s.dtype)).collect();
+    let out_specs: Vec<_> = outs
+        .iter()
+        .map(|&o| (hook_dtype_to_scalar(o.dtype()), row_map_out_to_kind(o)))
+        .collect();
+    let variant = if spec.backward { LaunchVariant::Backward } else { LaunchVariant::Main };
+    build_tiled_row_program(
+        kernel_name,
+        variant,
+        plan.threads_per_block,
+        min_cta_per_sm,
+        spec.row_width_hint,
+        spec.accurate,
+        spec.uses_pdl,
+        program.canonical(),
+        &input_dtypes,
+        &out_specs,
+        0,
+    )
+    .map_err(|_| RowSpecError::InvalidChainConfig)
+}
+
+/// Plans a Stage 4 `gated_read` kernel without emitting PTX or auditing.
+pub fn plan_gated_read_with_facts(
+    spec: GatedReadSpec,
+    hooks: GatedReadHooks<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<PlannedRowKernel, RowSpecError> {
+    if gated_read_uses_tiled(spec, hooks) {
+        let tiled = build_gated_read_tiled_program(spec, hooks, facts)?;
+        return plan_tiled_row_program(&tiled, facts);
+    }
+    plan_gated_read_inner(spec, hooks, facts).map(|(_, planned)| planned)
+}
+
+/// Emits a certified Stage 4 `gated_read` kernel (forward or backward, contiguous or interleaved
+/// runs, optional `other` add, optional forward `streams_prologue`, optional post-`d_streams`
+/// cotangent hook). Contiguous `ways <= 8` lowers through `TiledProgram` (`cute/schedule/rows.rs`);
+/// interleaved `run_cols > 0` and wide `ways > 8` share the compact scalar fallback below.
+pub fn emit_gated_read_ptx_with_facts(
+    spec: GatedReadSpec,
+    hooks: GatedReadHooks<'_>,
+    facts: NvidiaTargetFacts,
+) -> Result<GeneratedKernel, EmitError<RowSpecError>> {
+    if gated_read_uses_tiled(spec, hooks) {
+        let tiled = build_gated_read_tiled_program(spec, hooks, facts)?;
+        return emit_tiled_row_program_kernel(&tiled, Emitter::GatedRead, facts);
+    }
+    let (plan, planned) = plan_gated_read_inner(spec, hooks, facts)?;
+    let ways = spec.ways;
+    let run_cols = spec.run_cols;
+    let stride = plan.threads_per_block;
+    let io_bytes = spec.io_dtype.element_bytes();
+    let up_bytes = spec.up_dtype.element_bytes();
+    let out_bytes = spec.out_dtype.element_bytes();
+    let inv_ways_hex = format!("0f{:08x}", (1.0f32 / (ways as f32)).to_bits());
+    let kernel_name = gated_read_kernel_name(spec, hooks, stride);
+
+    let mut body = Vec::with_capacity(200);
     let emit_streams_prologue_reg = |body: &mut Vec<String>, prog: &Program, reg: &str| {
         let outs = emit_program_at(
             body, prog, RowHookRole::Formed, &[reg], "%r_row", "%r_cflat", "%r_rows", "%r_wcols",
@@ -553,7 +800,7 @@ pub fn emit_gated_read_ptx_with_facts(
             crate::codegen::hooks::emit::emit_round(body, prog.outputs()[0].dtype, res_reg, reg);
         }
     };
-    body.push("// Stage 4 fused hyper-connection gated read".into());
+    body.push("// Stage 4 fused hyper-connection gated read (interleaved / wide-way fallback)".into());
     if spec.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
@@ -585,10 +832,8 @@ pub fn emit_gated_read_ptx_with_facts(
     body.push("setp.eq.u32 %p_oob, %r_cols, 0; @%p_oob bra L_exit;".into());
     body.push("mov.u32 %r_tid, %tid.x;".into());
 
-    // Row base pointers (all in 64-bit byte offsets).
     body.push("cvt.u64.u32 %rd_cols64, %r_cols;".into());
     body.push(format!("mul.lo.u64 %rd_d_io, %rd_cols64, {io_bytes};"));
-    body.push(format!("mul.lo.u64 %rd_d_up, %rd_cols64, {up_bytes};"));
     body.push("mul.wide.u32 %rd_row_el, %r_row, %r_cols;".into());
     body.push(format!("mul.lo.u64 %rd_row_io, %rd_row_el, {io_bytes};"));
     body.push(format!("mul.lo.u64 %rd_row_up, %rd_row_el, {up_bytes};"));
@@ -610,7 +855,6 @@ pub fn emit_gated_read_ptx_with_facts(
         }
     }
 
-    // Helper: compute byte offset within row for stream `s_reg` at `%r_col` in `up` / `d_up`.
     let emit_up_off = |body: &mut Vec<String>, s_reg: &str| {
         if run_cols == 0 {
             body.push(format!("cvt.u64.u32 %rd_tmp, {s_reg}; mul.lo.u64 %rd_tmp, %rd_tmp, %rd_cols64;"));
@@ -626,431 +870,6 @@ pub fn emit_gated_read_ptx_with_facts(
     };
 
     let contiguous = run_cols == 0;
-    // Coalesced 128-bit (`v4.b32`) / 64-bit (`v2.b32`) fast path for contiguous BF16/F16/F32
-    // forward & backward (uniform or mixed-dtype), including `streams_prologue` and `cotangent`.
-    let vec_elems: u32 = plan.vec_elems;
-    let can_vec16 = vec_elems > 1;
-    let mut cot_slot_dts: Vec<ReductionIoDType> = Vec::new();
-    let mut cot_out_count = 0usize;
-    if can_vec16 {
-        // Runtime alignment check: `cols % vec_elems == 0` (also guarantees stream-stride alignment)
-        // AND every row/output base aligned to its own vector transaction width (`8 B` or `16 B`).
-        let up_align = vec_elems * up_bytes;
-        let io_align = vec_elems * io_bytes;
-        let out_align = vec_elems * out_bytes;
-        body.push("mov.u64 %rd_al, 0;".into());
-        emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_up_row", up_align);
-        emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_st_row", io_align);
-        if !spec.backward {
-            emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_out_row", out_align);
-        } else {
-            emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dr_row", out_align);
-            emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dup_row", up_align);
-            if let Some((_, outs)) = hooks.cotangent {
-                cot_out_count = outs.len();
-                for (out_idx, out_kind) in outs.iter().enumerate() {
-                    let dt = hook_out_io_dtype(out_kind.dtype()).expect("vectorized cotangent output");
-                    let eb = dt.element_bytes();
-                    let row_mult = match out_kind {
-                        CollapsedHookOut::Row(_) => {
-                            cot_slot_dts.push(dt);
-                            eb
-                        }
-                        CollapsedHookOut::Parted(_) => {
-                            for _ in 0..ways {
-                                cot_slot_dts.push(dt);
-                            }
-                            ways * eb
-                        }
-                        CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
-                    };
-                    body.push(format!(
-                        "mul.lo.u64 %rd_tmp, %rd_row_el, {row_mult}; add.u64 %rd_hkor{out_idx}, {OUTPUT_REG}{out_idx}, %rd_tmp;"
-                    ));
-                    emit_or_aligned_ptr(&mut body, "%rd_al", &format!("%rd_hkor{out_idx}"), vec_elems * eb);
-                }
-            } else {
-                emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_dst_row", io_align);
-            }
-            if spec.has_other {
-                emit_or_aligned_ptr(&mut body, "%rd_al", "%rd_oth_row", io_align);
-            }
-        }
-        body.push("cvt.u32.u64 %r_vtmp, %rd_al; and.b32 %r_vtmp, %r_vtmp, 15;".into());
-        body.push(format!("and.b32 %r_vchk, %r_cols, {}; or.b32 %r_vtmp, %r_vtmp, %r_vchk;", vec_elems - 1));
-        body.push("setp.ne.u32 %p_done, %r_vtmp, 0; @%p_done bra L_scalar_entry;".into());
-
-        let emit_vec_ld_b32 = |body: &mut Vec<String>, pfx: &str, ptr: &str, dt: ReductionIoDType| {
-            match (vec_elems * dt.element_bytes()) / 4 {
-                4 => body.push(format!("ld.global.v4.b32 {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}}, [{ptr}];")),
-                2 => body.push(format!("ld.global.v2.b32 {{{pfx}0, {pfx}1}}, [{ptr}];")),
-                other => unreachable!("unsupported gated_read vector word count: {other}"),
-            }
-        };
-        let emit_vec_st_b32 = |body: &mut Vec<String>, ptr: &str, pfx: &str, dt: ReductionIoDType| {
-            emit_vec_store_b32(body, ptr, pfx, vec_elems, dt);
-        };
-        let emit_unpack_vec = |body: &mut Vec<String>, r_pfx: &str, f_pfx: &str, dt: ReductionIoDType| {
-            match dt {
-                ReductionIoDType::F32 => {
-                    for i in 0..vec_elems {
-                        body.push(format!("mov.b32 {f_pfx}{i}, {r_pfx}{i};"));
-                    }
-                }
-                ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                    let cvt = if matches!(dt, ReductionIoDType::Bf16) { "cvt.f32.bf16" } else { "cvt.f32.f16" };
-                    for p in 0..(vec_elems / 2) {
-                        body.push(format!("mov.b32 {{%h0, %h1}}, {r_pfx}{p};"));
-                        body.push(format!("{cvt} {f_pfx}{}, %h0; {cvt} {f_pfx}{}, %h1;", 2 * p, 2 * p + 1));
-                    }
-                }
-            }
-        };
-        let emit_pack_vec = |body: &mut Vec<String>, f_pfx: &str, r_pfx: &str, dt: ReductionIoDType| {
-            match dt {
-                ReductionIoDType::F32 => {
-                    for i in 0..vec_elems {
-                        body.push(format!("mov.b32 {r_pfx}{i}, {f_pfx}{i};"));
-                    }
-                }
-                ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                    let pack = if matches!(dt, ReductionIoDType::Bf16) {
-                        "cvt.rn.bf16x2.f32"
-                    } else {
-                        "cvt.rn.f16x2.f32"
-                    };
-                    for p in 0..(vec_elems / 2) {
-                        body.push(format!("{pack} {r_pfx}{p}, {f_pfx}{}, {f_pfx}{};", 2 * p + 1, 2 * p));
-                    }
-                }
-            }
-        };
-        let sp_vec_sides = hooks
-            .streams_prologue
-            .map_or_else(Vec::new, |p| col_vector_sides(p, vec_elems));
-        let emit_vec_streams_prologue_elem =
-            |body: &mut Vec<String>, s_imm: Option<u32>, e: u32, reg: &str| {
-                if let Some(prog) = hooks.streams_prologue {
-                    let tag = match s_imm {
-                        Some(s) => format!("GRSP{s}"),
-                        None => "GRSPL".into(),
-                    };
-                    if e == 0 {
-                        match s_imm {
-                            Some(0) => body.push("mov.u32 %r_cflat, %r_col;".into()),
-                            Some(s) => body.push(format!("mad.lo.u32 %r_cflat, %r_cols, {s}, %r_col;")),
-                            None => body.push("mad.lo.u32 %r_cflat, %r_s, %r_cols, %r_col;".into()),
-                        }
-                    } else {
-                        body.push("add.u32 %r_cflat, %r_cflat, 1;".into());
-                    }
-                    let sp_site = RowHookSite {
-                        role: RowHookRole::Formed,
-                        row: "%r_row",
-                        col: "%r_cflat",
-                        rows: "%r_rows",
-                        cols: "%r_wcols",
-                        accurate: spec.accurate,
-                    };
-                    let outs = emit_program_preloaded_at(
-                        body, prog, sp_site, &[reg], &sp_vec_sides, e, &tag,
-                    );
-                    if let Some(res_reg) = outs.first() {
-                        crate::codegen::hooks::emit::emit_round(
-                            body,
-                            prog.outputs()[0].dtype,
-                            res_reg,
-                            reg,
-                        );
-                    }
-                }
-            };
-        let emit_prefetch_pair = |body: &mut Vec<String>, nxt_u: &str, nxt_s: &str| {
-            body.push("add.u64 %rd_up_p, %rd_up_p, %rd_d_up;".into());
-            body.push("add.u64 %rd_st_p, %rd_st_p, %rd_d_io;".into());
-            emit_vec_ld_b32(body, nxt_u, "%rd_up_p", spec.up_dtype);
-            emit_vec_ld_b32(body, nxt_s, "%rd_st_p", spec.io_dtype);
-        };
-        let emit_vec_fwd_elem = |body: &mut Vec<String>, up_reg: &str, st_reg: &str, acc_reg: &str| {
-            emit_gate_act_f32(body, up_reg, "%f_g", None, GateActivation::Sigmoid, spec.accurate);
-            emit_round_to_io_f32(body, "%f_g", spec.up_dtype);
-            body.push(format!("mul.f32 %f_prod, %f_g, {st_reg};"));
-            emit_round_to_io_f32(body, "%f_prod", spec.out_dtype);
-            body.push(format!("add.f32 {acc_reg}, {acc_reg}, %f_prod;"));
-        };
-        let emit_vec_bwd_elem = |body: &mut Vec<String>, up_reg: &str, st_reg: &str, oth_reg: Option<&str>, va_reg: &str| {
-            emit_gate_act_f32(body, up_reg, "%f_g", Some("%f_gp"), GateActivation::Sigmoid, spec.accurate);
-            emit_round_to_io_f32(body, "%f_g", spec.up_dtype);
-            body.push(format!("mul.f32 %f_dup, {va_reg}, {st_reg};"));
-            emit_round_to_io_f32(body, "%f_dup", spec.out_dtype);
-            if spec.up_dtype != spec.out_dtype {
-                emit_round_to_io_f32(body, "%f_dup", spec.up_dtype);
-            }
-            body.push(format!("mul.f32 {up_reg}, %f_dup, %f_gp;"));
-            body.push(format!("mul.f32 {st_reg}, {va_reg}, %f_g;"));
-            emit_round_to_io_f32(body, st_reg, spec.out_dtype);
-            if spec.io_dtype != spec.out_dtype {
-                emit_round_to_io_f32(body, st_reg, spec.io_dtype);
-            }
-            if let Some(oth) = oth_reg {
-                body.push(format!("add.f32 {st_reg}, {st_reg}, {oth};"));
-            }
-        };
-        // Pair-by-pair (word-by-word) unpack/compute/pack keeps live unpacked FP32 state at 4..6
-        // registers instead of 16..24, cutting register pressure by 12..18 regs on BF16/F16.
-        let emit_stream_body = |body: &mut Vec<String>,
-                                cur_u: &str,
-                                cur_s: &str,
-                                advance: bool,
-                                s_imm: Option<u32>,
-                                cot_dst_pfx: Option<&str>| {
-            if spec.backward && spec.has_other {
-                emit_vec_ld_b32(body, "%r_vo", "%rd_oth_p", spec.io_dtype);
-            }
-            for p in 0..(vec_elems / 2) {
-                let (lane0, lane1) = (2 * p, 2 * p + 1);
-                emit_unpack_b32_pair(body, cur_u, "%f_u0", "%f_u1", p, spec.up_dtype);
-                emit_unpack_b32_pair(body, cur_s, "%f_s0", "%f_s1", p, spec.io_dtype);
-                emit_vec_streams_prologue_elem(body, s_imm, lane0, "%f_s0");
-                emit_vec_streams_prologue_elem(body, s_imm, lane1, "%f_s1");
-                if !spec.backward {
-                    emit_vec_fwd_elem(body, "%f_u0", "%f_s0", &format!("%f_va{lane0}"));
-                    emit_vec_fwd_elem(body, "%f_u1", "%f_s1", &format!("%f_va{lane1}"));
-                } else {
-                    if spec.has_other {
-                        emit_unpack_b32_pair(body, "%r_vo", "%f_o0", "%f_o1", p, spec.io_dtype);
-                    }
-                    emit_vec_bwd_elem(
-                        body,
-                        "%f_u0",
-                        "%f_s0",
-                        spec.has_other.then_some("%f_o0"),
-                        &format!("%f_va{lane0}"),
-                    );
-                    emit_vec_bwd_elem(
-                        body,
-                        "%f_u1",
-                        "%f_s1",
-                        spec.has_other.then_some("%f_o1"),
-                        &format!("%f_va{lane1}"),
-                    );
-                    emit_pack_b32_pair(body, "%f_u0", "%f_u1", cur_u, p, spec.up_dtype);
-                    let ds_dst = cot_dst_pfx.unwrap_or(cur_s);
-                    emit_pack_b32_pair(body, "%f_s0", "%f_s1", ds_dst, p, spec.io_dtype);
-                }
-            }
-            if spec.backward {
-                emit_vec_st_b32(body, "%rd_dup_p", cur_u, spec.up_dtype);
-                if cot_dst_pfx.is_none() {
-                    emit_vec_st_b32(body, "%rd_dst_p", cur_s, spec.io_dtype);
-                }
-                if advance {
-                    body.push("add.u64 %rd_dup_p, %rd_dup_p, %rd_d_up;".into());
-                    if cot_dst_pfx.is_none() {
-                        body.push("add.u64 %rd_dst_p, %rd_dst_p, %rd_d_io;".into());
-                    }
-                    if spec.has_other {
-                        body.push("add.u64 %rd_oth_p, %rd_oth_p, %rd_d_io;".into());
-                    }
-                }
-            }
-        };
-        // 64-bit column cursor + direct per-row pointer advancement avoids `%rd_cio`/`%rd_cup`/
-        // `%rd_cout` live across the inner stream walk (path is disjoint from `L_scalar_entry`).
-        let col_step = u64::from(stride) * u64::from(vec_elems);
-        body.push(format!("mul.wide.u32 %rd_col64, %r_tid, {vec_elems};"));
-        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {up_bytes}; add.u64 %rd_up_row, %rd_up_row, %rd_tmp;"));
-        if spec.backward {
-            body.push("add.u64 %rd_dup_row, %rd_dup_row, %rd_tmp;".into());
-        }
-        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {io_bytes}; add.u64 %rd_st_row, %rd_st_row, %rd_tmp;"));
-        if spec.backward {
-            if hooks.cotangent.is_none() {
-                body.push("add.u64 %rd_dst_row, %rd_dst_row, %rd_tmp;".into());
-            }
-            if spec.has_other {
-                body.push("add.u64 %rd_oth_row, %rd_oth_row, %rd_tmp;".into());
-            }
-        }
-        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {out_bytes};"));
-        if !spec.backward {
-            body.push("add.u64 %rd_out_row, %rd_out_row, %rd_tmp;".into());
-        } else {
-            body.push("add.u64 %rd_dr_row, %rd_dr_row, %rd_tmp;".into());
-        }
-        body.push("L_vcol: setp.ge.u64 %p_done, %rd_col64, %rd_cols64; @%p_done bra L_exit;".into());
-        if hooks.has_any() {
-            body.push("cvt.u32.u64 %r_col, %rd_col64;".into());
-        }
-        if !spec.backward {
-            for e in 0..vec_elems {
-                body.push(format!("mov.f32 %f_va{e}, 0f00000000;"));
-            }
-        } else {
-            emit_vec_ld_b32(&mut body, "%r_vo", "%rd_dr_row", spec.out_dtype);
-            body.push("mov.u64 %rd_dup_p, %rd_dup_row;".into());
-            if hooks.cotangent.is_none() {
-                body.push("mov.u64 %rd_dst_p, %rd_dst_row;".into());
-            }
-            if spec.has_other {
-                body.push("mov.u64 %rd_oth_p, %rd_oth_row;".into());
-            }
-        }
-        // Issue stream 0 (`up`, `streams`) load (overlapped with `d_read` on backward), then run
-        // a 2-stage software-pipelined walk.
-        body.push("mov.u64 %rd_up_p, %rd_up_row;".into());
-        body.push("mov.u64 %rd_st_p, %rd_st_row;".into());
-        emit_vec_ld_b32(&mut body, "%r_vu", "%rd_up_p", spec.up_dtype);
-        emit_vec_ld_b32(&mut body, "%r_vs", "%rd_st_p", spec.io_dtype);
-        if spec.backward {
-            emit_unpack_vec(&mut body, "%r_vo", "%f_va", spec.out_dtype);
-            for e in 0..vec_elems {
-                body.push(format!("mul.f32 %f_va{e}, %f_va{e}, {inv_ways_hex};"));
-                emit_round_to_io_f32(&mut body, &format!("%f_va{e}"), spec.out_dtype);
-            }
-        }
-        if let Some((prog, outs)) = hooks.cotangent {
-            for s in 0..ways {
-                let (cur_u, cur_s) = if (s & 1) == 0 { ("%r_vu", "%r_vs") } else { ("%r_pu", "%r_ps") };
-                let (nxt_u, nxt_s) = if (s & 1) == 0 { ("%r_pu", "%r_ps") } else { ("%r_vu", "%r_vs") };
-                if s + 1 < ways {
-                    emit_prefetch_pair(&mut body, nxt_u, nxt_s);
-                }
-                let hds_pfx = format!("%r_hds{s}_");
-                emit_stream_body(&mut body, cur_u, cur_s, s + 1 < ways, Some(s), Some(&hds_pfx));
-            }
-            let lane_names: Vec<String> = (0..ways).map(|s| format!("%f_ds{s}")).collect();
-            let lane_refs: Vec<&str> = lane_names.iter().map(String::as_str).collect();
-            let cot_vec_sides = col_vector_sides(prog, vec_elems);
-            for e in 0..vec_elems {
-                for s in 0..ways {
-                    match spec.io_dtype {
-                        ReductionIoDType::F32 => {
-                            body.push(format!("mov.b32 %f_ds{s}, %r_hds{s}_{e};"));
-                        }
-                        ReductionIoDType::Bf16 | ReductionIoDType::F16 => {
-                            let cvt = if matches!(spec.io_dtype, ReductionIoDType::Bf16) {
-                                "cvt.f32.bf16"
-                            } else {
-                                "cvt.f32.f16"
-                            };
-                            let p = e / 2;
-                            let h = if (e & 1) == 0 { "%h0" } else { "%h1" };
-                            body.push(format!("mov.b32 {{%h0, %h1}}, %r_hds{s}_{p}; {cvt} %f_ds{s}, {h};"));
-                        }
-                    }
-                }
-                if e == 0 {
-                    body.push("mov.u32 %r_ce, %r_col;".into());
-                } else {
-                    body.push(format!("add.u32 %r_ce, %r_col, {e};"));
-                }
-                let cot_site = RowHookSite::standard(RowHookRole::Cotangent, "%r_ce", spec.accurate);
-                let hook_regs = emit_program_preloaded_at(
-                    &mut body, prog, cot_site, &lane_refs, &cot_vec_sides, e, "GRC",
-                );
-                for (slot_idx, (&dt, hreg)) in cot_slot_dts.iter().zip(&hook_regs).enumerate() {
-                    emit_pack_hook_out_elem(&mut body, slot_idx, dt, e, hreg);
-                }
-            }
-            let mut cursor = 0usize;
-            for (out_idx, out_kind) in outs.iter().enumerate() {
-                match *out_kind {
-                    CollapsedHookOut::Row(d) => {
-                        let dt = hook_out_io_dtype(d).expect("vectorized cotangent output");
-                        let eb = dt.element_bytes();
-                        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {eb}; add.u64 %rd_ptr, %rd_hkor{out_idx}, %rd_tmp;"));
-                        emit_vec_st_b32(&mut body, "%rd_ptr", &format!("%r_ho{cursor}_"), dt);
-                        cursor += 1;
-                    }
-                    CollapsedHookOut::Parted(d) => {
-                        let dt = hook_out_io_dtype(d).expect("vectorized cotangent output");
-                        let eb = dt.element_bytes();
-                        body.push(format!("mul.lo.u64 %rd_tmp, %rd_col64, {eb}; add.u64 %rd_ptr, %rd_hkor{out_idx}, %rd_tmp;"));
-                        if ways > 1 {
-                            body.push(format!("mul.lo.u64 %rd_s64, %rd_cols64, {eb};"));
-                        }
-                        for s in 0..ways {
-                            if s > 0 {
-                                body.push("add.u64 %rd_ptr, %rd_ptr, %rd_s64;".into());
-                            }
-                            emit_vec_st_b32(&mut body, "%rd_ptr", &format!("%r_ho{}_", cursor + s as usize), dt);
-                        }
-                        cursor += ways as usize;
-                    }
-                    CollapsedHookOut::RowSums(_) => unreachable!("validated above"),
-                }
-            }
-        } else if hooks.streams_prologue.is_some() {
-            // Compact runtime loop keeps `streams_prologue` PTX size O(vec_elems) for any `ways`.
-            let up_words = (vec_elems * up_bytes) / 4;
-            let io_words = (vec_elems * io_bytes) / 4;
-            body.push("mov.u32 %r_s, 0;".into());
-            body.push(format!("L_vs: setp.ge.u32 %p_sd, %r_s, {ways}; @%p_sd bra L_vse;"));
-            body.push(format!("add.u32 %r_snext, %r_s, 1; setp.lt.u32 %p_vnxt, %r_snext, {ways}; @!%p_vnxt bra L_vnopf;"));
-            emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
-            body.push("L_vnopf:".into());
-            emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
-            body.push("@!%p_vnxt bra L_vse;".into());
-            for w in 0..up_words {
-                body.push(format!("mov.b32 %r_vu{w}, %r_pu{w};"));
-            }
-            for w in 0..io_words {
-                body.push(format!("mov.b32 %r_vs{w}, %r_ps{w};"));
-            }
-            body.push("mov.u32 %r_s, %r_snext; bra L_vs; L_vse:".into());
-        } else if ways <= 8 {
-            for s in 0..ways {
-                let (cur_u, cur_s) = if (s & 1) == 0 { ("%r_vu", "%r_vs") } else { ("%r_pu", "%r_ps") };
-                let (nxt_u, nxt_s) = if (s & 1) == 0 { ("%r_pu", "%r_ps") } else { ("%r_vu", "%r_vs") };
-                if s + 1 < ways {
-                    emit_prefetch_pair(&mut body, nxt_u, nxt_s);
-                }
-                emit_stream_body(&mut body, cur_u, cur_s, s + 1 < ways, Some(s), None);
-            }
-        } else {
-            let pairs = ways / 2;
-            let odd = (ways & 1) == 1;
-            body.push("mov.u32 %r_s, 0;".into());
-            body.push(format!("L_vp: setp.ge.u32 %p_sd, %r_s, {}; @%p_sd bra L_vpe;", pairs - 1));
-            emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
-            emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
-            emit_prefetch_pair(&mut body, "%r_vu", "%r_vs");
-            emit_stream_body(&mut body, "%r_pu", "%r_ps", true, None, None);
-            body.push("add.u32 %r_s, %r_s, 1; bra L_vp; L_vpe:".into());
-            emit_prefetch_pair(&mut body, "%r_pu", "%r_ps");
-            emit_stream_body(&mut body, "%r_vu", "%r_vs", true, None, None);
-            if odd {
-                emit_prefetch_pair(&mut body, "%r_vu", "%r_vs");
-                emit_stream_body(&mut body, "%r_pu", "%r_ps", true, None, None);
-                emit_stream_body(&mut body, "%r_vu", "%r_vs", false, None, None);
-            } else {
-                emit_stream_body(&mut body, "%r_pu", "%r_ps", false, None, None);
-            }
-        }
-        if !spec.backward {
-            for e in 0..vec_elems {
-                body.push(format!("mul.f32 %f_va{e}, %f_va{e}, {inv_ways_hex};"));
-            }
-            emit_pack_vec(&mut body, "%f_va", "%r_vo", spec.out_dtype);
-            emit_vec_st_b32(&mut body, "%rd_out_row", "%r_vo", spec.out_dtype);
-            body.push(format!("add.u64 %rd_out_row, %rd_out_row, {};", col_step * u64::from(out_bytes)));
-        } else {
-            body.push(format!("add.u64 %rd_dr_row, %rd_dr_row, {};", col_step * u64::from(out_bytes)));
-            body.push(format!("add.u64 %rd_dup_row, %rd_dup_row, {};", col_step * u64::from(up_bytes)));
-            if hooks.cotangent.is_none() {
-                body.push(format!("add.u64 %rd_dst_row, %rd_dst_row, {};", col_step * u64::from(io_bytes)));
-            }
-            if spec.has_other {
-                body.push(format!("add.u64 %rd_oth_row, %rd_oth_row, {};", col_step * u64::from(io_bytes)));
-            }
-        }
-        body.push(format!("add.u64 %rd_up_row, %rd_up_row, {};", col_step * u64::from(up_bytes)));
-        body.push(format!("add.u64 %rd_st_row, %rd_st_row, {};", col_step * u64::from(io_bytes)));
-        body.push(format!("add.u64 %rd_col64, %rd_col64, {col_step}; bra L_vcol;"));
-        body.push("L_scalar_entry:".into());
-    }
-
     body.push("cvt.u64.u32 %rd_col64, %r_tid;".into());
     body.push("L_col: setp.ge.u64 %p_done, %rd_col64, %rd_cols64; @%p_done bra L_exit;".into());
     body.push("cvt.u32.u64 %r_col, %rd_col64;".into());
@@ -1081,8 +900,7 @@ pub fn emit_gated_read_ptx_with_facts(
         emit_scalar_load_to_f32(&mut body, "%f_st", "%rd_ptr", spec.io_dtype);
         emit_streams_prologue(&mut body);
         if contiguous {
-            // Dew `gated_read.py:156-162` + `activations.py:89-91`: round `logistic(up)` to
-            // `up_dtype`, multiply in `out_dtype = result_type(up, streams)`, then sum in f32.
+            // Round `logistic(up)` to `up_dtype`, multiply in `out_dtype`, then sum in f32.
             emit_round_to_io_f32(&mut body, "%f_g", spec.up_dtype);
             body.push("mul.f32 %f_prod, %f_g, %f_st;".into());
             emit_round_to_io_f32(&mut body, "%f_prod", spec.out_dtype);
@@ -1099,8 +917,7 @@ pub fn emit_gated_read_ptx_with_facts(
         emit_scalar_load_to_f32(&mut body, "%f_dr", "%rd_ptr", spec.out_dtype);
         body.push(format!("mul.f32 %f_sc, %f_dr, {inv_ways_hex};"));
         if contiguous {
-            // Transpose of `prod.astype(f32)` in Dew `gated_read.py:162,183` rounds `d_read / ways`
-            // to `out_dtype` before pulling back through `logistic(up) * stream`.
+            // Round `d_read / ways` to `out_dtype` before pulling back through `logistic(up) * stream`.
             emit_round_to_io_f32(&mut body, "%f_sc", spec.out_dtype);
         }
         let emit_bwd_stream = |body: &mut Vec<String>, dst_reg: &str, round_for_hook: bool| {
@@ -1111,8 +928,7 @@ pub fn emit_gated_read_ptx_with_facts(
             emit_scalar_load_to_f32(body, "%f_st", "%rd_ptr", spec.io_dtype);
             emit_streams_prologue(body);
             if contiguous {
-                // Contiguous VJP (`gated_read.py:183` + `tangents.py:295-300`):
-                // `g_r = round_up(sig(up))`, `d_g = round_up(round_out(d_prod * stream))`,
+                // Contiguous VJP: `g_r = round_up(sig(up))`, `d_g = round_up(round_out(d_prod * stream))`,
                 // `d_up = round_up(d_g * slope_f32)`, `d_stream = round_io(round_out(d_prod * g_r))`.
                 emit_round_to_io_f32(body, "%f_g", spec.up_dtype);
                 body.push("mul.f32 %f_dup, %f_sc, %f_st;".into());
@@ -1226,83 +1042,34 @@ pub fn emit_gated_read_ptx_with_facts(
     .into_iter()
     .map(String::from)
     .collect();
-    if can_vec16 {
-        for e in 0..vec_elems {
-            f32_regs.push(format!("%f_va{e}"));
-        }
-        f32_regs.extend(["%f_u0", "%f_u1", "%f_s0", "%f_s1"].into_iter().map(String::from));
-        if spec.backward && spec.has_other {
-            f32_regs.extend(["%f_o0", "%f_o1"].into_iter().map(String::from));
-        }
-    }
     if hooks.cotangent.is_some() {
         for s in 0..ways {
             f32_regs.push(format!("%f_ds{s}"));
         }
-        if can_vec16 {
-            for (slot_idx, &dt) in cot_slot_dts.iter().enumerate() {
-                if !matches!(dt, ReductionIoDType::F32) {
-                    f32_regs.push(format!("%f_ho_ev{slot_idx}"));
-                }
-            }
-        }
-    }
-    let mut u64_regs: Vec<String> = vec![
-        "%rd_up", "%rd_st", "%rd_out", "%rd_dr", "%rd_oth", "%rd_dup", "%rd_dst",
-        "%rd_cols64", "%rd_d_io", "%rd_d_up", "%rd_row_el", "%rd_row_io", "%rd_row_up", "%rd_row_out",
-        "%rd_st_off", "%rd_up_off", "%rd_up_row", "%rd_st_row", "%rd_out_row", "%rd_dr_row",
-        "%rd_oth_row", "%rd_dup_row", "%rd_dst_row", "%rd_col64", "%rd_cio", "%rd_cup", "%rd_cout",
-        "%rd_al", "%rd_s64", "%rd_in_run", "%rd_uoff", "%rd_tmp", "%rd_ptr",
-        "%rd_up_p", "%rd_st_p", "%rd_dup_p", "%rd_dst_p", "%rd_oth_p",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    let mut b32_regs: Vec<String> = vec![
-        "%b_cvt",
-        "%r_vu0", "%r_vu1", "%r_vu2", "%r_vu3",
-        "%r_vs0", "%r_vs1", "%r_vs2", "%r_vs3",
-        "%r_pu0", "%r_pu1", "%r_pu2", "%r_pu3",
-        "%r_ps0", "%r_ps1", "%r_ps2", "%r_ps3",
-        "%r_vo0", "%r_vo1", "%r_vo2", "%r_vo3",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect();
-    if can_vec16 && hooks.cotangent.is_some() {
-        for out_idx in 0..cot_out_count {
-            u64_regs.push(format!("%rd_hkor{out_idx}"));
-        }
-        let io_words = (vec_elems * io_bytes) / 4;
-        for s in 0..ways {
-            for w in 0..io_words {
-                b32_regs.push(format!("%r_hds{s}_{w}"));
-            }
-        }
-        for (slot_idx, &dt) in cot_slot_dts.iter().enumerate() {
-            let words = (vec_elems * dt.element_bytes()) / 4;
-            for w in 0..words {
-                b32_regs.push(format!("%r_ho{slot_idx}_{w}"));
-            }
-        }
     }
     let f32_refs: Vec<&str> = f32_regs.iter().map(String::as_str).collect();
-    let u64_refs: Vec<&str> = u64_regs.iter().map(String::as_str).collect();
-    let b32_refs: Vec<&str> = b32_regs.iter().map(String::as_str).collect();
     let reg_decls = vec![
         PtxRegDecl::named(PtxType::F32, &f32_refs),
         PtxRegDecl::named(
             PtxType::U32,
             &[
-                "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_s", "%r_snext", "%r_ce",
-                "%r_run", "%r_in_run", "%r_cvt", "%r_wcols", "%r_cflat", "%r_vtmp", "%r_vchk",
+                "%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_s",
+                "%r_run", "%r_in_run", "%r_cvt", "%r_wcols", "%r_cflat",
             ],
         ),
-        PtxRegDecl::named(PtxType::U64, &u64_refs),
-        PtxRegDecl::named(PtxType::B32, &b32_refs),
+        PtxRegDecl::named(
+            PtxType::U64,
+            &[
+                "%rd_up", "%rd_st", "%rd_out", "%rd_dr", "%rd_oth", "%rd_dup", "%rd_dst",
+                "%rd_cols64", "%rd_d_io", "%rd_row_el", "%rd_row_io", "%rd_row_up", "%rd_row_out",
+                "%rd_st_off", "%rd_up_off", "%rd_up_row", "%rd_st_row", "%rd_out_row", "%rd_dr_row",
+                "%rd_oth_row", "%rd_dup_row", "%rd_dst_row", "%rd_col64", "%rd_cio", "%rd_cout",
+                "%rd_s64", "%rd_in_run", "%rd_uoff", "%rd_tmp", "%rd_ptr",
+            ],
+        ),
         PtxRegDecl::named(PtxType::B16, &["%h0", "%h1"]),
         PtxRegDecl::named(PtxType::U16, &["%uh0"]),
-        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_sd", "%p_vnxt", "%p_sig_zero"]),
+        PtxRegDecl::named(PtxType::Pred, &["%p_oob", "%p_done", "%p_sd", "%p_sig_zero"]),
     ];
 
     finalize_planned_row_kernel(

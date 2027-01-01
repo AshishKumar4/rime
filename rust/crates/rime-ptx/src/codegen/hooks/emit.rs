@@ -257,7 +257,8 @@ pub fn col_vector_entries(program: &Program, length: u32) -> Vec<((u8, u16), u32
         }
         let chunk_bytes = length.saturating_mul(laid.dtype.bytes());
         let ok_width = chunk_bytes.is_multiple_of(16)
-            || (matches!(laid.dtype, Dtype::Bf16 | Dtype::F16) && length == 4);
+            || (matches!(laid.dtype, Dtype::Bf16 | Dtype::F16) && matches!(length, 2 | 4))
+            || (laid.dtype == Dtype::F32 && length == 2);
         if !ok_width {
             continue;
         }
@@ -278,12 +279,16 @@ pub fn col_vector_entries(program: &Program, length: u32) -> Vec<((u8, u16), u32
             let base = match laid.dtype {
                 Dtype::Bf16 | Dtype::F16 => {
                     let b = pair_slot;
-                    pair_slot += if length == 4 { 2 } else { 4 };
+                    pair_slot += match length {
+                        2 => 1,
+                        4 => 2,
+                        _ => 4,
+                    };
                     b
                 }
                 Dtype::F32 => {
                     let b = f32_slot;
-                    f32_slot += 4;
+                    f32_slot += if length == 2 { 2 } else { 4 };
                     b
                 }
                 _ => unreachable!(),
@@ -311,6 +316,12 @@ pub(crate) fn emit_load_col_entry_vec_aligned(
         format!("[{ptr} + {byte_off}]")
     };
     match dtype {
+        Dtype::F32 if length == 2 => {
+            body.push(format!(
+                "ld.global.v2.f32 {{{VECTOR_SIDE}{base_slot}, {VECTOR_SIDE}{}}}, {addr};",
+                base_slot + 1
+            ));
+        }
         Dtype::F32 => {
             for v in 0..length / 4 {
                 let s = base_slot + v * 4;
@@ -325,6 +336,9 @@ pub(crate) fn emit_load_col_entry_vec_aligned(
                     s + 1, s + 2, s + 3
                 ));
             }
+        }
+        Dtype::Bf16 | Dtype::F16 if length == 2 => {
+            body.push(format!("ld.global.b32 {VECTOR_PAIR}{base_slot}, {addr};"));
         }
         Dtype::Bf16 | Dtype::F16 if length == 4 => {
             body.push(format!(
@@ -366,8 +380,7 @@ pub fn emit_load_col_entry_vec(
 ) {
     let (side, part) = entry;
     let laid = program.sides()[usize::from(side)];
-    let narrow_v2 = matches!(laid.dtype, Dtype::Bf16 | Dtype::F16) && length == 4;
-    let align_mask = if narrow_v2 { 7 } else { 15 };
+    let align_mask = (length * laid.dtype.bytes()).min(16).saturating_sub(1);
     let ltag = format!("{tag}_{side}_{part}");
     // Fast-path eligibility: `col < cols && (cols - col) >= length && (addr & align_mask) == 0`.
     body.push(format!("setp.lt.u32 {SCRATCH_PREDICATE}1, {}, {};", site.col, site.cols));

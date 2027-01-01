@@ -11,8 +11,8 @@ use std::collections::HashMap;
 
 use rime_schedule::ir::LaunchVariant;
 use rime_schedule::tile_graph::{
-    RowOutputKind, RowReduceMode, RowReduceProgramConfig, TiledProgram, build_tiled_row_program,
-    build_tiled_row_reduce_program,
+    RowInputAxis, RowOutputKind, RowReduceMode, RowReduceProgramConfig, RowReduceStats,
+    TiledProgram, build_tiled_row_program, build_tiled_row_reduce_program,
 };
 
 use crate::codegen::certify::EmitError;
@@ -507,20 +507,20 @@ fn build_row_chain_reduce_tiled_program(
     let out_scalar = hook_dtype_to_scalar(out_dt);
 
     // Kernel GMEM inputs in exact ABI order: `[p_x, p_side0..S-1, (p_w?), (p_b?)]`.
-    let mut inputs: Vec<(rime_schedule::ir::ScalarDType, bool)> =
+    let mut inputs: Vec<(rime_schedule::ir::ScalarDType, RowInputAxis)> =
         Vec::with_capacity(1 + spec.num_sides as usize + usize::from(has_weight) + usize::from(has_bias));
-    inputs.push((io_scalar, false));
+    inputs.push((io_scalar, RowInputAxis::Elem2D));
     for _ in 0..spec.num_sides {
-        inputs.push((io_scalar, false));
+        inputs.push((io_scalar, RowInputAxis::Elem2D));
     }
     let w_arg = has_weight.then(|| {
         let idx = inputs.len();
-        inputs.push((io_scalar, true));
+        inputs.push((io_scalar, RowInputAxis::Col1D));
         idx
     });
     let b_arg = has_bias.then(|| {
         let idx = inputs.len();
-        inputs.push((io_scalar, true));
+        inputs.push((io_scalar, RowInputAxis::Col1D));
         idx
     });
 
@@ -663,7 +663,10 @@ fn build_row_chain_reduce_tiled_program(
         stage_cap_elems,
         smem_bytes: plan.total_smem_bytes,
         runtime_eps: false,
-        stat_output: false,
+        stat_outputs: RowReduceStats::None,
+        warp_per_row: false,
+        precomputed_sum_index: None,
+        fp8_scale_output: false,
     })
     .map_err(|_| RowSpecError::InvalidChainConfig)
 }

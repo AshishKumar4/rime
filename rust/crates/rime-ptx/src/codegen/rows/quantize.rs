@@ -12,7 +12,7 @@ use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
     GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, align_up, checked_align_up,
 };
-use crate::codegen::legalize::NvidiaTargetFacts;
+use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
 use crate::codegen::rows::hooked::{
     RowAbiTables, RowHookRole, RowHookSite, check_param_budget, declare_sides, emit_load_side_ptrs,
@@ -3183,7 +3183,7 @@ fn emit_router_non_softmax_score(
             }
         }
         RouterScore::SqrtSoftplus => {
-            // Matches Dew's `moe.sqrt_softplus`: `exp(x / 2)` below `ln(f32::EPSILON)` (avoiding
+            // `sqrt_softplus`: `exp(x / 2)` below `ln(f32::EPSILON)` (avoiding
             // `exp(x)` underflow while keeping exact 24-bit continuity), else cancellation-safe
             // `sqrt(max(x, 0) + log1p(exp(-|x|)))` via shared `emit_softplus_f32`.
             let tail_bits = (-23.0f32 * std::f32::consts::LN_2).to_bits();
@@ -4317,7 +4317,11 @@ pub(crate) fn gather_row_launch_config(
     let is_dot = matches!(spec.kind, GatherRowKind::GatherDot);
     let routes = spec.routes;
     let vlen = 16 / spec.io_dtype.element_bytes();
-    let target_threads = (facts.resident_threads / 2).min(1024);
+    let target_threads = if !is_dot && routes <= 16 {
+        facts.resident_threads
+    } else {
+        (facts.resident_threads / 2).min(1024)
+    };
     let by_threads = (target_threads / plan.threads_per_block).max(1);
 
     // Derive register-hoisted & direct-global-table eligibility from hardware register budgets:
@@ -4366,7 +4370,25 @@ pub(crate) fn gather_row_launch_config(
         plan.total_smem_bytes
     };
     let route_regs = if hoisted_routes {
-        routes.saturating_mul(hoist_per_route_regs)
+        // On Hopper/Blackwell (`sm >= 90`) wide (`>= 256t`) `GatherSum` launches, CTA-uniform
+        // route weights live in uniform registers (`UR`), saving 1 per-thread reg/route; narrow
+        // `<= 128t` launches and `GatherDot` keep extra column-loop / per-route dot accumulators,
+        // so budget full `hoist_per_route_regs` (+ `routes` for `dot_acc`) to stay zero-spill.
+        if !is_dot
+            && plan.threads_per_block >= 256
+            && matches!(
+                facts.family,
+                NvidiaIsaFamily::HopperWgmmaTma
+                    | NvidiaIsaFamily::BlackwellTcgen05Tmem
+                    | NvidiaIsaFamily::BlackwellConsumerMmaTma
+            )
+        {
+            routes.saturating_mul(2)
+        } else {
+            routes
+                .saturating_mul(hoist_per_route_regs)
+                .saturating_add(if fused_dot { routes } else { 0 })
+        }
     } else {
         0
     };
@@ -4374,7 +4396,8 @@ pub(crate) fn gather_row_launch_config(
         + vlen
         + 2 * u32::from(!is_dot && spec.has_initial)
         + route_regs
-        + (batch_routes as u32) * 4)
+        + (batch_routes as u32) * 4
+        + if hoisted_routes && plan.threads_per_block <= 128 && routes >= 8 { 8 } else { 0 })
         .min(facts.thread_registers);
     let reg_stride = row_alloc_regs_per_thread(live_regs).max(8);
     let by_regs = (facts.block_registers

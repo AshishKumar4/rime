@@ -476,6 +476,7 @@ pub(crate) fn emit_vec_store_b32(
         }
         4 => body.push(format!("st.global.v4.b32 [{ptr}], {{{pfx}0, {pfx}1, {pfx}2, {pfx}3}};")),
         2 => body.push(format!("st.global.v2.b32 [{ptr}], {{{pfx}0, {pfx}1}};")),
+        1 => body.push(format!("st.global.b32 [{ptr}], {pfx}0;")),
         other => unreachable!("unsupported row vector store word count: {other}"),
     }
 }
@@ -1353,21 +1354,22 @@ mod tests {
         let mem: Vec<f32> = (0..rows * 2 * cols)
             .map(|i| round_bf16((((i * 17 + 5) % 29) as f32 - 14.0) * 0.0625))
             .collect();
+        let kp = &fwd_k.module.kernels[0].params;
         let res = run_ptx_grid(
             &fwd_k.ptx_text,
             [rows as u32, 1],
             fwd_k.threads_per_block,
             fwd_k.smem_bytes,
             &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_hook_a0", ParamVal::Buf(1)),
-                ("p_hook_a1", ParamVal::Buf(1)),
-                ("p_y", ParamVal::Buf(2)),
-                ("p_read", ParamVal::Buf(3)),
-                ("p_msq", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-                ("p_eps", ParamVal::U32(1e-6f32.to_bits())),
+                (kp[0].name.as_str(), ParamVal::Buf(0)),
+                (kp[1].name.as_str(), ParamVal::Buf(1)),
+                (kp[2].name.as_str(), ParamVal::Buf(1)),
+                (kp[3].name.as_str(), ParamVal::Buf(2)),
+                (kp[4].name.as_str(), ParamVal::Buf(3)),
+                (kp[5].name.as_str(), ParamVal::Buf(4)),
+                (kp[6].name.as_str(), ParamVal::U32(rows as u32)),
+                (kp[7].name.as_str(), ParamVal::U32(cols as u32)),
+                (kp[8].name.as_str(), ParamVal::U32(1e-6f32.to_bits())),
             ],
             vec![
                 f32_bytes(&pre),
@@ -1465,20 +1467,21 @@ mod tests {
         let side: Vec<f32> = (0..rows * 2 * cols)
             .map(|i| round_bf16((((i * 13 + 3) % 31) as f32 - 15.0) * 0.0625))
             .collect();
+        let kp = &fwd_k.module.kernels[0].params;
         let res = run_ptx_grid(
             &fwd_k.ptx_text,
             [rows as u32, 1],
             fwd_k.threads_per_block,
             fwd_k.smem_bytes,
             &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_hook_a0", ParamVal::Buf(1)),
-                ("p_y", ParamVal::Buf(2)),
-                ("p_read", ParamVal::Buf(3)),
-                ("p_msq", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(rows as u32)),
-                ("p_cols", ParamVal::U32(cols as u32)),
-                ("p_eps", ParamVal::U32(1e-6f32.to_bits())),
+                (kp[0].name.as_str(), ParamVal::Buf(0)),
+                (kp[1].name.as_str(), ParamVal::Buf(1)),
+                (kp[2].name.as_str(), ParamVal::Buf(2)),
+                (kp[3].name.as_str(), ParamVal::Buf(3)),
+                (kp[4].name.as_str(), ParamVal::Buf(4)),
+                (kp[5].name.as_str(), ParamVal::U32(rows as u32)),
+                (kp[6].name.as_str(), ParamVal::U32(cols as u32)),
+                (kp[7].name.as_str(), ParamVal::U32(1e-6f32.to_bits())),
             ],
             vec![
                 f32_bytes(&pre),
@@ -1533,20 +1536,21 @@ mod tests {
             facts,
         )
         .unwrap();
+        let kp = &fwd_k.module.kernels[0].params;
         let fwd_res = run_ptx_grid(
             &fwd_k.ptx_text,
             [1, 1],
             fwd_k.threads_per_block,
             fwd_k.smem_bytes,
             &[
-                ("p_pre", ParamVal::Buf(0)),
-                ("p_hook_a0", ParamVal::Buf(1)),
-                ("p_y", ParamVal::Buf(2)),
-                ("p_read", ParamVal::Buf(3)),
-                ("p_msq", ParamVal::Buf(4)),
-                ("p_rows", ParamVal::U32(1)),
-                ("p_cols", ParamVal::U32(4)),
-                ("p_eps", ParamVal::U32(0.0f32.to_bits())),
+                (kp[0].name.as_str(), ParamVal::Buf(0)),
+                (kp[1].name.as_str(), ParamVal::Buf(1)),
+                (kp[2].name.as_str(), ParamVal::Buf(2)),
+                (kp[3].name.as_str(), ParamVal::Buf(3)),
+                (kp[4].name.as_str(), ParamVal::Buf(4)),
+                (kp[5].name.as_str(), ParamVal::U32(1)),
+                (kp[6].name.as_str(), ParamVal::U32(4)),
+                (kp[7].name.as_str(), ParamVal::U32(0.0f32.to_bits())),
             ],
             vec![
                 f32_bytes(&[1.0]),
