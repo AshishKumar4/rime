@@ -236,14 +236,18 @@ fn tile_loop_calibrated_saved_seconds(
 
 /// Constructs the canonical 1-node `Replacement` view of an existing `Op::Composite` or plain
 /// 2D unbatched `Op::Dot` node in `graph` so its baseline `PlanResult::plan_seconds()` can be
-/// queried best-effort via `quote_baseline`.
-fn existing_node_as_baseline_rep(graph: &Graph, nid: NodeId) -> Option<Replacement> {
+/// queried best-effort via `quote_baseline` under the active `deterministic` contract.
+fn existing_node_as_baseline_rep(
+    graph: &Graph,
+    nid: NodeId,
+    deterministic: bool,
+) -> Option<Replacement> {
     let node = graph.node(nid);
     let to_slot = |&v: &ValueId| {
         let sh = graph.value_shape(v);
         crate::ir::SlotShape::bound(v, sh.dtype, sh.dims.clone())
     };
-    let (composite_name, attrs) = match &node.op {
+    let (composite_name, mut attrs) = match &node.op {
         crate::ir::Op::Composite { name, version: 1, attrs } => (name.clone(), attrs.clone()),
         crate::ir::Op::Dot(d)
             if node.operands.len() == 2
@@ -270,6 +274,12 @@ fn existing_node_as_baseline_rep(graph: &Graph, nid: NodeId) -> Option<Replaceme
         }
         _ => return None,
     };
+    if deterministic
+        && composite_name == "rime.grouped_tgmm"
+        && !attrs.iter().any(|(k, _)| k == "requested_splits")
+    {
+        attrs.push(("requested_splits".to_owned(), crate::ir::AttrVal::I64(1)));
+    }
     Some(Replacement {
         anchor: nid,
         replaced_nodes: vec![nid],
@@ -289,10 +299,12 @@ fn existing_node_as_baseline_rep(graph: &Graph, nid: NodeId) -> Option<Replaceme
 ///   every replacement member carries a calibrated Stage 4 `PlanResult::plan_seconds()` quote.
 /// - `dram_fallback_saved`: uniform `candidate_saved_seconds` (DRAM + launch savings) used when
 ///   any competing candidate in the same conflict component lacks `plan_seconds()` quotes.
+#[allow(clippy::too_many_arguments)]
 fn region_saved_seconds(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
+    deterministic: bool,
     members: &[&Replacement],
     dead_views: &[NodeId],
     quote_rep: &dyn Fn(&Replacement) -> Option<LaunchTiming>,
@@ -314,7 +326,7 @@ fn region_saved_seconds(
             continue;
         }
         if matches!(node.op, crate::ir::Op::Composite { .. } | crate::ir::Op::Dot(_)) {
-            match existing_node_as_baseline_rep(graph, nid) {
+            match existing_node_as_baseline_rep(graph, nid, deterministic) {
                 Some(rep) => base_reps.push(rep),
                 None => unquotable_dot = true,
             }
@@ -1550,6 +1562,7 @@ fn run_single_round(
                 graph,
                 index,
                 target,
+                options.deterministic,
                 &all_refs,
                 &grp.dead_views,
                 quote_rep,
@@ -1616,8 +1629,16 @@ fn run_single_round(
         if !seen_single_keys.insert(rep_state_key(&rep)) {
             return;
         }
-        let (exact_s, fallback_s) =
-            region_saved_seconds(graph, index, target, &[&rep], &[], quote_rep, quote_baseline);
+        let (exact_s, fallback_s) = region_saved_seconds(
+            graph,
+            index,
+            target,
+            options.deterministic,
+            &[&rep],
+            &[],
+            quote_rep,
+            quote_baseline,
+        );
         // `product_fusion` skips its cost model and leaves `estimated_saved_seconds == 0.0` when
         // `use_cost_gate == false`; only treat it as a component clock when `use_cost_gate` ran.
         let product_s = (from_product
@@ -1987,6 +2008,7 @@ fn compete_composed_with_tile_loops(
             graph,
             index,
             target,
+            options.deterministic,
             &comp_reps,
             &comp_dead,
             quote_rep,

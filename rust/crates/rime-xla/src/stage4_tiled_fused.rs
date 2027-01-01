@@ -386,6 +386,7 @@ fn scheduled_work(
 
     let mut loop_stack: Vec<u64> = Vec::new();
     let mut loop_mult = 1.0f64;
+    let mut in_async_batch = false;
     let mut summary = ScheduledWorkSummary::default();
 
     let view_elems = |vid: u32| -> f64 {
@@ -410,14 +411,17 @@ fn scheduled_work(
     for (op_idx, op) in prog.schedule.ops.iter().enumerate() {
         match op {
             ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                in_async_batch = false;
                 loop_stack.push(*trip_count_hint);
                 loop_mult *= *trip_count_hint as f64;
             }
             ScheduleOp::LoopEnd { .. } => {
+                in_async_batch = false;
                 let _ = loop_stack.pop();
                 loop_mult = loop_stack.iter().fold(1.0f64, |acc, &t| acc * (t as f64));
             }
             ScheduleOp::Product { lhs, rhs, acc, m, n, k, .. } => {
+                in_async_batch = false;
                 let mf = f64::from(*m);
                 let nf = f64::from(*n);
                 let kf = f64::from(*k);
@@ -499,6 +503,7 @@ fn scheduled_work(
                 }
                 if src_space == Some(MemorySpace::Gmem) {
                     if !profile.has_async_copy {
+                        in_async_batch = false;
                         let elems = view_elems(*src).max(1.0);
                         summary.chain.whole_copies += loop_mult;
                         summary.chain.whole_copy_bytes += tile_b * loop_mult;
@@ -506,14 +511,21 @@ fn scheduled_work(
                         summary.operations += elems * loop_mult * programs;
                         summary.chain.barriers += loop_mult;
                     } else if ring.is_none() {
-                        summary.chain.whole_copies += loop_mult;
-                        summary.chain.whole_copy_bytes += tile_b * loop_mult;
+                        // `cute/schedule.rs` coalesces consecutive unringed `Gmem -> Smem`
+                        // `cp.async` copies into one shared wait group (`pending_unringed_cp`).
+                        if !in_async_batch {
+                            summary.chain.copies += loop_mult;
+                            in_async_batch = true;
+                        }
+                        summary.chain.copy_bytes += tile_b * loop_mult;
                     } else {
+                        in_async_batch = false;
                         summary.chain.copies += loop_mult;
                         summary.chain.copy_bytes += tile_b * loop_mult;
                     }
                 }
                 if dst_space == Some(MemorySpace::Gmem) {
+                    in_async_batch = false;
                     if is_reduce_add {
                         summary.chain.reduced_stores += loop_mult;
                         summary.chain.reduced_store_bytes += tile_b * loop_mult;
@@ -524,6 +536,7 @@ fn scheduled_work(
                 }
             }
             ScheduleOp::Elementwise { inputs, output, .. } => {
+                in_async_batch = false;
                 let out_elems = view_elems(*output);
                 let out_dt = views.get(output).map(|v| v.dtype);
                 let mut has_cvt = false;
@@ -545,6 +558,7 @@ fn scheduled_work(
                 summary.chain.barriers += loop_mult;
             }
             ScheduleOp::Reduce { src, dst, .. } => {
+                in_async_batch = false;
                 let src_elems = view_elems(*src);
                 charge_view(&mut summary, *src, loop_mult, 1.0);
                 charge_view(&mut summary, *dst, loop_mult, 1.0);
@@ -561,6 +575,7 @@ fn scheduled_work(
                 summary.chain.barriers += 2.0 * loop_mult;
             }
             ScheduleOp::ScanStep { state, input, output, .. } => {
+                in_async_batch = false;
                 let out_elems = view_elems(*output).max(view_elems(*input));
                 charge_view(&mut summary, *state, loop_mult, 2.0);
                 charge_view(&mut summary, *input, loop_mult, 1.0);
@@ -571,9 +586,11 @@ fn scheduled_work(
                 summary.chain.barriers += loop_mult;
             }
             ScheduleOp::BarrierWait { .. } => {
+                in_async_batch = false;
                 summary.chain.barriers += loop_mult;
             }
             ScheduleOp::GenericStore { dst, .. } => {
+                in_async_batch = false;
                 charge_view(&mut summary, *dst, loop_mult, 1.0);
                 if let Some(b) = space_view_bytes(*dst, MemorySpace::Gmem) {
                     summary.chain.stores += loop_mult;
@@ -1065,7 +1082,7 @@ mod tests {
             // 2b. F32 64x64 `RowReduce(RmsNorm) -> Gemm` lowers via scalar `fma.rn.f32`:
             //     must price as CUDA `fused_multiply_adds` (zero `tf32_flops`), include
             //     reduction shuffles/SFU, and describe arithmetic as `"f32"` (never `"tf32"`).
-            let f32_dag = fused_dag_2stage(
+            let mut f32_dag = fused_dag_2stage(
                 vec![slot(ScalarDType::F32, &[64, 64]), slot(ScalarDType::F32, &[64]), slot(ScalarDType::F32, &[64, 64])],
                 vec![64, 64],
                 vec![
@@ -1082,6 +1099,7 @@ mod tests {
                 ],
                 BridgeSpace::Smem,
             );
+            f32_dag.bridges[0].handoff_dtype = ScalarDType::F32;
             let f32_req = make_req(
                 b300,
                 &f32_dag,
