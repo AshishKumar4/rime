@@ -1680,10 +1680,10 @@ fn emit_mbar_slot_addr(
     body: &mut Vec<String>,
     bar_base_off: u32,
     slot: u32,
-    dyn_cycle: Option<(u8, u32, u64)>,
+    dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
 ) {
-    if let Some((depth, stages, outer_k)) = dyn_cycle {
-        tma_ring::emit_ring_cursor(body, depth, slot, stages, 0, 0, outer_k);
+    if let Some((depth, stages, outer_k, tracked)) = dyn_cycle {
+        tma_ring::emit_ring_cursor(body, depth, slot, stages, 0, 0, outer_k, tracked);
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -1700,7 +1700,7 @@ fn flush_deferred_ring_arrivals(
     count: u32,
     bar_base_off: u32,
     fslot: u32,
-    dyn_cycle: Option<(u8, u32, u64)>,
+    dyn_cycle: Option<(u8, u32, u64, Option<usize>)>,
     scope: Scope,
     hazards: &mut RoleSmemHazards,
 ) -> Result<(), ScheduleLowerError> {
@@ -3346,6 +3346,84 @@ pub fn lower_tiled_schedule(
         }
     }
 
+    let mut tracked_ring_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut tracked_loop_advances: BTreeMap<(usize, Option<u32>), Vec<(usize, u32)>> = BTreeMap::new();
+    if tma_plan.uses_ring_cycle {
+        let mut lstack: Vec<(usize, u8, u64)> = Vec::new();
+        let mut inner_loops: Vec<(usize, usize, u8, u64)> = Vec::new();
+        for (i, op) in schedule.ops.iter().enumerate() {
+            match *op {
+                ScheduleOp::LoopStart { trip_count_hint, .. } => {
+                    lstack.push((i, lstack.len() as u8, trip_count_hint));
+                }
+                ScheduleOp::LoopEnd { .. } => {
+                    if let Some((ls, ldepth, trips)) = lstack.pop()
+                        && !schedule.ops[ls + 1..i]
+                            .iter()
+                            .any(|o| matches!(o, ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. }))
+                    {
+                        inner_loops.push((ls, i, ldepth, trips));
+                    }
+                }
+                _ => {}
+            }
+        }
+        for ring in &schedule.rings {
+            if ring.space != MemorySpace::Smem || ring.stages <= 1 || ring.stages.is_power_of_two() {
+                continue;
+            }
+            let mut touched_loops: Vec<(usize, usize, Option<u32>)> = Vec::new();
+            let mut eligible = true;
+            for &(ls, le, ldepth, trips) in &inner_loops {
+                let mut roles_seen: BTreeSet<u32> = BTreeSet::new();
+                for j in (ls + 1)..le {
+                    let Some(op_d) = tma_ring::op_ring_cycle_depth(prog, j) else {
+                        continue;
+                    };
+                    let hits = match schedule.ops[j] {
+                        ScheduleOp::RingAcquire { ring: rid, .. }
+                        | ScheduleOp::RingRelease { ring: rid, .. }
+                        | ScheduleOp::AsyncCopy { ring: Some(rid), .. } => rid == ring.id,
+                        ScheduleOp::BarrierArrive { barrier, .. }
+                        | ScheduleOp::BarrierWait { barrier, .. } => {
+                            barrier == ring.full_barrier || barrier == ring.empty_barrier
+                        }
+                        _ => false,
+                    };
+                    if hits {
+                        if op_d != ldepth || (ldepth > 0 && persistent_k_tiles > 0 && trips != persistent_k_tiles) {
+                            eligible = false;
+                            break;
+                        }
+                        roles_seen.insert(schedule.ops[j].role());
+                    }
+                }
+                if !eligible {
+                    break;
+                }
+                if !roles_seen.is_empty() {
+                    if emits_setmaxnreg {
+                        for rid in roles_seen {
+                            touched_loops.push((ls, le, Some(rid)));
+                        }
+                    } else {
+                        touched_loops.push((ls, le, None));
+                    }
+                }
+            }
+            // Each role segment may advance a tracked cursor in at most one innermost loop.
+            let mut seen_seg: BTreeSet<Option<u32>> = BTreeSet::new();
+            if eligible && touched_loops.iter().all(|&(_, _, sr)| seen_seg.insert(sr)) && !touched_loops.is_empty() {
+                let ci = tracked_ring_idx.len();
+                tracked_ring_idx.insert(ring.id, ci);
+                for &(_, le, seg_r) in &touched_loops {
+                    tracked_loop_advances.entry((le, seg_r)).or_default().push((ci, ring.stages));
+                }
+            }
+        }
+        tma_plan.tracked_ring_cursors = tracked_ring_idx.len();
+    }
+
     let mut max_loop_depth = 0usize;
     let mut active_loops: Vec<(usize, u32, u64, Option<AsyncLoopKind>)> = Vec::new();
     let mut active_loop_trips: Vec<u64> = Vec::new();
@@ -3428,6 +3506,15 @@ pub fn lower_tiled_schedule(
             pending_wgmma_wait = None;
             active_tmem_turn_reg = None;
             spliced_tmem_empty_arrives.clear();
+            for &ci in tracked_ring_idx.values() {
+                body.push(format!("mov.u32 %r_rs{ci}, 0;"));
+                body.push(format!("mov.u32 %r_rp{ci}, 0;"));
+            }
+        } else if seg_idx == 0 && !emits_setmaxnreg {
+            for &ci in tracked_ring_idx.values() {
+                body.push(format!("mov.u32 %r_rs{ci}, 0;"));
+                body.push(format!("mov.u32 %r_rp{ci}, 0;"));
+            }
         }
         for (seg_pos, op_idx) in op_indices.iter().copied().enumerate() {
             if products.skipped_ops.contains(&op_idx) || auto_cp_skipped_ops.contains(&op_idx) {
@@ -3660,7 +3747,7 @@ pub fn lower_tiled_schedule(
                 let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
                 let dyn_cycle = dyn_depth.and_then(|d| {
                     tma_ring::ring_for_barrier(schedule, *barrier)
-                        .map(|(_, stages, _)| (d, stages, ring_outer_k(d)))
+                        .map(|(rid, stages, _)| (d, stages, ring_outer_k(d), tracked_ring_idx.get(&rid).copied()))
                 });
                 let mcast_empty_issuer = tma_ring::ring_for_barrier(schedule, *barrier).and_then(|(rid, _, is_full)| {
                     (!is_full).then(|| tma_plan.ring_multicast_issuer(rid)).flatten()
@@ -3705,6 +3792,7 @@ pub fn lower_tiled_schedule(
                         stages,
                         dyn_depth,
                         dyn_depth.map_or(0, ring_outer_k),
+                        tracked_ring_idx.get(&rid).copied(),
                         *tx_bytes,
                         *scope,
                         schedule.cta_group == 2,
@@ -3794,7 +3882,7 @@ pub fn lower_tiled_schedule(
                     let bar_spec = barrier_specs[&bar];
                     let flush_dyn = tma_ring::op_ring_cycle_depth(prog, op_idx).and_then(|d| {
                         tma_ring::ring_for_barrier(schedule, bar)
-                            .map(|(_, stages, _)| (d, stages, ring_outer_k(d)))
+                            .map(|(rid, stages, _)| (d, stages, ring_outer_k(d), tracked_ring_idx.get(&rid).copied()))
                     });
                     flush_deferred_ring_arrivals(
                         &mut body,
@@ -3853,11 +3941,12 @@ pub fn lower_tiled_schedule(
                     *scope
                 };
                 if let Some(depth) = dyn_depth
-                    && let Some((_, stages, is_full)) = tma_ring::ring_for_barrier(schedule, *barrier)
+                    && let Some((rid, stages, is_full)) = tma_ring::ring_for_barrier(schedule, *barrier)
                 {
                     let bar_base = barrier_offsets[barrier];
                     let l_rskip = format!("L_RWAIT_SKIP_{op_idx}");
                     let outer_k = ring_outer_k(depth);
+                    let tracked = tracked_ring_idx.get(&rid).copied();
                     if !is_full {
                         // In a pure-async TMA producer loop, only lane 0 issues TMA loads, so
                         // skipping `mbarrier.try_wait` on lanes 1..31 avoids 31 redundant SMEM
@@ -3899,11 +3988,11 @@ pub fn lower_tiled_schedule(
                             body.push(format!("@%p_rskip bra {l_rskip};"));
                         }
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, 1, stages, u32::from(*phase), 1, outer_k,
+                            &mut body, depth, 1, stages, u32::from(*phase), 1, outer_k, tracked,
                         );
                     } else {
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, *slot, stages, u32::from(*phase), 0, outer_k,
+                            &mut body, depth, *slot, stages, u32::from(*phase), 0, outer_k, tracked,
                         );
                     }
                     body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base};"));
@@ -3970,7 +4059,7 @@ pub fn lower_tiled_schedule(
                 if let Some(&tr) = tmem_rings.get(ring) {
                     if let Some(depth) = tma_ring::op_ring_cycle_depth(prog, op_idx) {
                         tma_ring::emit_ring_cursor(
-                            &mut body, depth, *slot, tr.stages, 0, 0, ring_outer_k(depth),
+                            &mut body, depth, *slot, tr.stages, 0, 0, ring_outer_k(depth), None,
                         );
                         body.push(format!("mul.lo.u32 %r_tmem_turn, %r_rslot, {};", tr.turn_cols));
                     } else {
@@ -4009,13 +4098,14 @@ pub fn lower_tiled_schedule(
                         let (base, bps, _, _) = ring_smem[ring];
                         let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
                         let stages = ring_specs[ring].stages;
+                        let tracked = tracked_ring_idx.get(ring).copied();
                         for (&vid, &phys_off) in bound {
                             let binding = if let Some(depth) = dyn_depth {
                                 tma_ring::RingBinding {
                                     ring: *ring,
                                     slot: *slot,
                                     static_off: base + phys_off,
-                                    dyn_cycle: Some((depth, stages, bps, persistent_k_tiles)),
+                                    dyn_cycle: Some((depth, stages, bps, ring_outer_k(depth), tracked)),
                                 }
                             } else {
                                 tma_ring::RingBinding {
@@ -4063,7 +4153,7 @@ pub fn lower_tiled_schedule(
                         let bar_spec = barrier_specs[&bar];
                         let prod_ctx = role_of(prod_role);
                         let rel_dyn = tma_ring::op_ring_cycle_depth(prog, op_idx)
-                            .map(|d| (d, ring_specs[ring].stages, persistent_k_tiles));
+                            .map(|d| (d, ring_specs[ring].stages, ring_outer_k(d), tracked_ring_idx.get(ring).copied()));
                         flush_deferred_ring_arrivals(
                             &mut body,
                             prod_ctx,
@@ -4225,7 +4315,8 @@ pub fn lower_tiled_schedule(
                                 *slot,
                                 ring_specs[&rid].stages,
                                 *ring_cycle_depth,
-                                persistent_k_tiles,
+                                ring_cycle_depth.map_or(0, ring_outer_k),
+                                tracked_ring_idx.get(&rid).copied(),
                                 tile_map_by_id.get(src).copied(),
                                 &active_loop_trips,
                                 *multicast_mask,
@@ -4291,7 +4382,7 @@ pub fn lower_tiled_schedule(
                                 && arr_bar == tr.empty_barrier
                             {
                                 let arr_dyn = tma_ring::op_ring_cycle_depth(prog, arr_idx)
-                                    .map(|d| (d, tr.stages, ring_outer_k(d)));
+                                    .map(|d| (d, tr.stages, ring_outer_k(d), None));
                                 let mut rel_tmem = Vec::new();
                                 rel_tmem.push("tcgen05.fence::before_thread_sync;".into());
                                 emit_role_sync(&mut rel_tmem, role_ctx)?;
@@ -4407,7 +4498,13 @@ pub fn lower_tiled_schedule(
                             ring: rid,
                             slot: rslot,
                             static_off: base + d_base,
-                            dyn_cycle: Some((depth, ring_specs[&rid].stages, bps, persistent_k_tiles)),
+                            dyn_cycle: Some((
+                                depth,
+                                ring_specs[&rid].stages,
+                                bps,
+                                ring_outer_k(depth),
+                                tracked_ring_idx.get(&rid).copied(),
+                            )),
                         }
                     } else {
                         tma_ring::RingBinding::static_only(base + rslot * bps + d_base)
@@ -7394,7 +7491,7 @@ pub fn lower_tiled_schedule(
                             ring: acp.synth_ring_id,
                             slot: 0,
                             static_off: acp.base_off + c.stage_off,
-                            dyn_cycle: Some((depth as u8, 2, acp.stage_stride, 0)),
+                            dyn_cycle: Some((depth as u8, 2, acp.stage_stride, 0, None)),
                         };
                         emit_cp_async_mapped_matrix_copy(
                             &mut body,
@@ -7431,7 +7528,7 @@ pub fn lower_tiled_schedule(
                                 ring: acp.synth_ring_id,
                                 slot: 0,
                                 static_off: acp.base_off + c.stage_off,
-                                dyn_cycle: Some((depth as u8, 2, acp.stage_stride, 0)),
+                                dyn_cycle: Some((depth as u8, 2, acp.stage_stride, 0, None)),
                             },
                         );
                     }
@@ -7491,6 +7588,14 @@ pub fn lower_tiled_schedule(
                         } else {
                             emit_bar_sync(&mut body, 0);
                             hazards.clear_all();
+                        }
+                    }
+                    if let Some(advs) = tracked_loop_advances.get(&(op_idx, seg_role)) {
+                        for &(ci, st) in advs {
+                            body.push(format!("add.u32 %r_rs{ci}, %r_rs{ci}, 1;"));
+                            body.push(format!("setp.eq.u32 %p_rskip, %r_rs{ci}, {st};"));
+                            body.push(format!("@%p_rskip mov.u32 %r_rs{ci}, 0;"));
+                            body.push(format!("@%p_rskip xor.b32 %r_rp{ci}, %r_rp{ci}, 1;"));
                         }
                     }
                     body.push(format!("add.u64 %rd_lp{depth}, %rd_lp{depth}, 1;"));

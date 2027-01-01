@@ -84,9 +84,9 @@ pub(super) struct RingBinding {
     /// - when `dyn_cycle` is `None`: `ring_base + slot * bps + phys_off`.
     /// - when `dyn_cycle` is `Some(_)`: `ring_base + phys_off` (dynamic stage offset added at runtime).
     pub(super) static_off: u32,
-    /// `(loop_depth, stages, bytes_per_stage, outer_k_tiles)` when driven by
+    /// `(loop_depth, stages, bytes_per_stage, outer_k_tiles, tracked_cursor_idx)` when driven by
     /// `TileOpAttachment::RingCycle` (`outer_k_tiles > 0` inside a `PersistentTileLoop`).
-    pub(super) dyn_cycle: Option<(u8, u32, u32, u64)>,
+    pub(super) dyn_cycle: Option<(u8, u32, u32, u64, Option<usize>)>,
 }
 
 impl RingBinding {
@@ -114,6 +114,8 @@ pub(super) struct TmaSchedulePlan {
     pub(super) tmem_tma_views: BTreeSet<BufferId>,
     /// Non-zero `k_tiles` when a `TileOpAttachment::PersistentTileLoop` encloses a `RingCycle`.
     pub(super) persistent_k_tiles: u64,
+    /// Number of non-power-of-two SMEM rings using zero-div running `(%r_rs{i}, %r_rp{i})` cursors.
+    pub(super) tracked_ring_cursors: usize,
 }
 
 impl TmaSchedulePlan {
@@ -730,6 +732,10 @@ impl TmaSchedulePlan {
                 &["%r_pwid", "%r_ppeer", "%r_psteps", "%r_pwaves", "%r_bpar_tm"],
             ));
         }
+        if self.tracked_ring_cursors > 0 {
+            regs.push(PtxRegDecl::bank(PtxType::U32, "%r_rs", self.tracked_ring_cursors as u32));
+            regs.push(PtxRegDecl::bank(PtxType::U32, "%r_rp", self.tracked_ring_cursors as u32));
+        }
     }
 }
 
@@ -738,6 +744,7 @@ impl TmaSchedulePlan {
 /// - `idx = outer_k_tiles * %rd_lp0 + %rd_lp{depth} + offset`
 /// - `%r_rslot = idx % stages` (bitmask when power of two)
 /// - `%r_rpar  = ((idx / stages) ^ phase_xor) & 1` (shift when power of two)
+#[allow(clippy::too_many_arguments)]
 pub(super) fn emit_ring_cursor(
     body: &mut Vec<String>,
     loop_depth: u8,
@@ -746,7 +753,35 @@ pub(super) fn emit_ring_cursor(
     phase_xor: u32,
     sub_lap: u32,
     outer_k_tiles: u64,
+    tracked_cursor: Option<usize>,
 ) {
+    // Fast zero-div running induction path for non-power-of-two SMEM rings (`stages = 3, 5, 6, 7`):
+    // eliminates 3..7 integer `div.u32`/`rem.u32` pairs per K-step on both Producer and Consumer.
+    if let Some(ci) = tracked_cursor
+        && stages > 1
+        && !stages.is_power_of_two()
+    {
+        if offset == 0 && sub_lap == 0 {
+            body.push(format!("mov.u32 %r_rslot, %r_rs{ci};"));
+            if phase_xor != 0 {
+                body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, {phase_xor};"));
+            } else {
+                body.push(format!("mov.u32 %r_rpar, %r_rp{ci};"));
+            }
+            return;
+        }
+        if offset == 1 && sub_lap == 1 {
+            body.push(format!("add.u32 %r_rslot, %r_rs{ci}, 1;"));
+            body.push(format!("setp.eq.u32 %p_rskip, %r_rslot, {stages};"));
+            body.push("selp.u32 %r_rslot, 0, %r_rslot, %p_rskip;".into());
+            body.push(format!("xor.b32 %r_rpar, %r_rp{ci}, 1;"));
+            body.push(format!("selp.u32 %r_rpar, %r_rp{ci}, %r_rpar, %p_rskip;"));
+            if phase_xor != 0 {
+                body.push(format!("xor.b32 %r_rpar, %r_rpar, {phase_xor};"));
+            }
+            return;
+        }
+    }
     // Use dedicated `%r_rcur` / `%r_rpar` scratch so callers passing `%r_tmp` (e.g. `c_last` in
     // `ChunkDecay`) into `emit_view_elem_addr` are never clobbered by dynamic ring-stage calculation.
     body.push(format!("cvt.u32.u64 %r_rcur, %rd_lp{loop_depth};"));
@@ -783,8 +818,8 @@ pub(super) fn emit_ring_stage_offset(
     binding: RingBinding,
     dst_reg: &str,
 ) {
-    if let Some((depth, stages, bps, outer_k)) = binding.dyn_cycle {
-        emit_ring_cursor(body, depth, binding.slot, stages, 0, 0, outer_k);
+    if let Some((depth, stages, bps, outer_k, tracked)) = binding.dyn_cycle {
+        emit_ring_cursor(body, depth, binding.slot, stages, 0, 0, outer_k, tracked);
         body.push(format!("mul.lo.u32 {dst_reg}, %r_rslot, {bps};"));
     } else {
         body.push(format!("mov.u32 {dst_reg}, 0;"));
@@ -964,6 +999,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     stages: u32,
     dyn_depth: Option<u8>,
     outer_k_tiles: u64,
+    tracked_cursor: Option<usize>,
     tx_bytes: u64,
     scope: Scope,
     paired: bool,
@@ -972,7 +1008,7 @@ pub(super) fn emit_tma_expect_tx_arrive(
     let done = format!("L_TMA_TX_DONE_{op_idx}");
     emit_role_guard_enter(body, role_ctx, guarded, &skip);
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles);
+        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles, tracked_cursor);
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));
         body.push("add.u32 %r_bar, %r_bar, %r_smem;".into());
     } else {
@@ -1015,13 +1051,14 @@ pub(super) fn emit_tma_ring_load(
     stages: u32,
     dyn_depth: Option<u8>,
     outer_k_tiles: u64,
+    tracked_cursor: Option<usize>,
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     multicast_mask: u16,
     cta_group: u8,
 ) -> Result<(), ScheduleLowerError> {
     if let Some(depth) = dyn_depth {
-        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles);
+        emit_ring_cursor(body, depth, static_slot, stages, 0, 0, outer_k_tiles, tracked_cursor);
         body.push(format!("mad.lo.u32 %r_tma_dst, %r_rslot, {bps}, {};", ring_base + view_base_in_stage));
         body.push("add.u32 %r_tma_dst, %r_tma_dst, %r_smem;".into());
         body.push(format!("mad.lo.u32 %r_bar, %r_rslot, 8, {bar_base_off};"));

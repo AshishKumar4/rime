@@ -1858,7 +1858,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         vec![
             RoleSpec { id: 0, kind: RoleKind::Producer, threads: 64, reg_target: Some(40) },
             RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 64, reg_target: Some(40) },
-            RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(232) },
+            RoleSpec { id: 2, kind: RoleKind::Epilogue, threads: 128, reg_target: Some(256) },
         ]
     } else {
         vec![
