@@ -1718,7 +1718,7 @@ mod tests {
                             ScheduleOp::AsyncCopy { src, dst, .. } => {
                                 let sv = views[src];
                                 let dv = views[dst];
-                                let visit_gflat = |gmem_id: BufferId, mut f: impl FnMut(usize, usize)| {
+                                let visit_gflat = |gmem_id: BufferId, f: &mut dyn FnMut(usize, usize)| {
                                     let gsh = gshape_of(gmem_id);
                                     let gst = strides(&gsh);
                                     let tsh: Vec<usize> = views[&gmem_id].shape.iter().map(|&d| d as usize).collect();
@@ -1747,13 +1747,13 @@ mod tests {
                                     let n = numel(&sv.shape.iter().map(|&d| d as usize).collect::<Vec<_>>());
                                     let mut out = vec![0.0; n];
                                     let src_buf = &gmem[src];
-                                    visit_gflat(*src, |flat, gflat| out[flat] = src_buf[gflat]);
+                                    visit_gflat(*src, &mut |flat, gflat| out[flat] = src_buf[gflat]);
                                     locals.insert(*dst, out);
                                 } else if sv.space != MemorySpace::Gmem && dv.space == MemorySpace::Gmem {
                                     let radd = matches!(att, Some(TileOpAttachment::Drain(DrainMode::ReduceAdd)));
                                     let src_buf = &locals[src];
                                     let dst_buf = gmem.get_mut(dst).unwrap();
-                                    visit_gflat(*dst, |flat, gflat| {
+                                    visit_gflat(*dst, &mut |flat, gflat| {
                                         if radd { dst_buf[gflat] += src_buf[flat]; } else { dst_buf[gflat] = src_buf[flat]; }
                                     });
                                 } else {
