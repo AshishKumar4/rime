@@ -461,17 +461,16 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
         let mut ring_active_slots: BTreeMap<(RingId, u32), bool> = BTreeMap::new();
         let mut ring_view_holder: BTreeMap<BufferId, RingId> = BTreeMap::new();
         let mut ring_slot_views: BTreeMap<(RingId, u32), BTreeSet<BufferId>> = BTreeMap::new();
-        let mut ring_by_full_bar: BTreeMap<BarrierId, RingId> = BTreeMap::new();
-        let mut ring_by_empty_bar: BTreeMap<BarrierId, RingId> = BTreeMap::new();
-        let bar_expected_one: BTreeSet<BarrierId> = schedule
+        let bar_expected: BTreeMap<BarrierId, u32> = schedule
             .barriers
             .iter()
-            .filter(|b| b.expected_arrivals == 1)
-            .map(|b| b.id)
+            .map(|b| (b.id, b.expected_arrivals))
             .collect();
+        let mut ring_by_full_bar: BTreeMap<BarrierId, RingId> = BTreeMap::new();
+        let mut ring_by_empty_bar: BTreeMap<BarrierId, RingId> = BTreeMap::new();
         for r in &schedule.rings {
             ring_by_full_bar.insert(r.full_barrier, r.id);
-            if bar_expected_one.contains(&r.empty_barrier) {
+            if bar_expected.get(&r.empty_barrier).copied() == Some(1) {
                 ring_by_empty_bar.insert(r.empty_barrier, r.id);
             }
         }
@@ -728,19 +727,14 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                             )));
                         }
                         if eff_cg == 2 {
-                            if cluster_ctas < 2 {
+                            if cluster_ctas < 2 || !cluster_ctas.is_multiple_of(2) {
                                 return Err(conflict(format!(
-                                    "TcgenCommit op {op_idx} cta_group=2 requires cluster >= 2 CTAs"
+                                    "TcgenCommit op {op_idx} cta_group=2 requires even cluster_ctas >= 2, got {cluster_ctas}"
                                 )));
                             }
                             if *scope != Scope::Cluster {
                                 return Err(conflict(format!(
                                     "TcgenCommit op {op_idx} cta_group=2 requires Scope::Cluster barrier"
-                                )));
-                            }
-                            if multicast_mask != 0 && (multicast_mask & 0b11) != 0b11 {
-                                return Err(conflict(format!(
-                                    "TcgenCommit op {op_idx} cta_group=2 multicast_mask 0x{multicast_mask:x} must cover both paired ranks (0b11)"
                                 )));
                             }
                         }
@@ -754,6 +748,38 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                                 return Err(conflict(format!(
                                     "TcgenCommit op {op_idx} multicast_mask 0x{multicast_mask:x} exceeds cluster size {cluster_ctas}"
                                 )));
+                            }
+                        }
+                        // Exact per-rank completion credit accounting across every issuing CTA:
+                        // - `cta_group == 2, mask == 0`: each even leader `r` targets `{r, r+1}` (`%rh_mcast`).
+                        // - `mask != 0`: each issuer (`r` even for `cg=2`, all `r` for `cg=1`)
+                        //   sends 1 credit to every rank set in `multicast_mask`.
+                        // Every cluster rank must receive exactly `expected_arrivals` credits (no
+                        // stranded peer rank and no double-credited leader pair).
+                        if eff_cg == 2 || multicast_mask != 0 {
+                            let want_arr = bar_expected.get(barrier).copied().unwrap_or(1);
+                            let mut recv = vec![0u32; cluster_ctas as usize];
+                            let step = if eff_cg == 2 { 2usize } else { 1usize };
+                            for iss in (0..cluster_ctas as usize).step_by(step) {
+                                if multicast_mask == 0 {
+                                    recv[iss] += 1;
+                                    if iss + 1 < recv.len() {
+                                        recv[iss + 1] += 1;
+                                    }
+                                } else {
+                                    for (dst_r, slot_cnt) in recv.iter_mut().enumerate() {
+                                        if (u32::from(multicast_mask) & (1u32 << dst_r)) != 0 {
+                                            *slot_cnt += 1;
+                                        }
+                                    }
+                                }
+                            }
+                            for (dst_r, &got) in recv.iter().enumerate() {
+                                if got != want_arr {
+                                    return Err(conflict(format!(
+                                        "TcgenCommit op {op_idx} (cta_group={eff_cg}, cluster={cluster_ctas}, mask=0x{multicast_mask:x}) delivers {got} credits to rank {dst_r}, expected {want_arr}"
+                                    )));
+                                }
                             }
                         }
                         if let Some(iss) = tcgen_issuer_role

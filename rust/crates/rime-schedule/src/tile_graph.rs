@@ -291,6 +291,7 @@ pub enum ReduceKind {
         g_view: BufferId,
         beta_view: Option<BufferId>,
         starts_view: Option<BufferId>,
+        seq_bounds_from: Option<(BufferId, usize)>,
         scale_bits: u32,
         strict: bool,
         base2: bool,
@@ -303,6 +304,7 @@ pub enum ReduceKind {
         g_view: BufferId,
         beta_view: Option<BufferId>,
         starts_view: Option<BufferId>,
+        seq_bounds_from: Option<(BufferId, usize)>,
         dk_view: BufferId,
         scale_bits: u32,
         strict: bool,
@@ -1185,6 +1187,29 @@ pub(crate) fn validate_zero_masked_rows_views(
     Ok(())
 }
 
+fn validate_seq_bounds_from(
+    sched: &KernelSchedule,
+    op_idx: usize,
+    seq_bounds_from: Option<(BufferId, usize)>,
+    label: &str,
+) -> Result<(), TiledProgramError> {
+    if let Some((bv, ba)) = seq_bounds_from {
+        let Some(bview) = sched.views.iter().find(|v| v.id == bv) else {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: format!("{label} unknown seq_bounds_from view {bv}"),
+            });
+        };
+        if ba >= bview.rank() {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: format!("{label} seq_bounds_from axis {ba} out of range for rank {}", bview.rank()),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// Validates `prog` reusing `access_plan`'s verified `consumer_ring_bindings` directly when
 /// available so ring-slot provenance shares one single source of truth with `ir.rs`.
 pub fn validate_tiled_program_with_access_plan(
@@ -1707,20 +1732,7 @@ pub fn validate_tiled_program_with_access_plan(
                     base2: _,
                 } = *kind
                 {
-                    if let Some((bv, ba)) = seq_bounds_from {
-                        let Some(bview) = sched.views.iter().find(|v| v.id == bv) else {
-                            return Err(TiledProgramError::InvalidAttachment {
-                                op_idx: *op_idx,
-                                detail: format!("ChunkDecay unknown seq_bounds_from view {bv}"),
-                            });
-                        };
-                        if ba >= bview.rank() {
-                            return Err(TiledProgramError::InvalidAttachment {
-                                op_idx: *op_idx,
-                                detail: format!("ChunkDecay seq_bounds_from axis {ba} out of range for rank {}", bview.rank()),
-                            });
-                        }
-                    }
+                    validate_seq_bounds_from(sched, *op_idx, seq_bounds_from, "ChunkDecay")?;
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -1935,17 +1947,22 @@ pub fn validate_tiled_program_with_access_plan(
                             });
                         }
                     }
+                    if let ReduceKind::PerKeyIntraScores { seq_bounds_from, .. } = *kind {
+                        validate_seq_bounds_from(sched, *op_idx, seq_bounds_from, "PerKeyIntraScores")?;
+                    }
                 } else if let ReduceKind::PerKeyIntraGrad {
                     q_view,
                     k_view,
                     g_view,
                     beta_view,
                     starts_view,
+                    seq_bounds_from,
                     dk_view,
                     scale_bits,
                     ..
                 } = *kind
                 {
+                    validate_seq_bounds_from(sched, *op_idx, seq_bounds_from, "PerKeyIntraGrad")?;
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
@@ -2041,20 +2058,7 @@ pub fn validate_tiled_program_with_access_plan(
                     seq_bounds_from,
                 } = *kind
                 {
-                    if let Some((bv, ba)) = seq_bounds_from {
-                        let Some(bview) = sched.views.iter().find(|v| v.id == bv) else {
-                            return Err(TiledProgramError::InvalidAttachment {
-                                op_idx: *op_idx,
-                                detail: format!("TerminalGradAccum unknown seq_bounds_from view {bv}"),
-                            });
-                        };
-                        if ba >= bview.rank() {
-                            return Err(TiledProgramError::InvalidAttachment {
-                                op_idx: *op_idx,
-                                detail: format!("TerminalGradAccum seq_bounds_from axis {ba} out of range for rank {}", bview.rank()),
-                            });
-                        }
-                    }
+                    validate_seq_bounds_from(sched, *op_idx, seq_bounds_from, "TerminalGradAccum")?;
                     let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
