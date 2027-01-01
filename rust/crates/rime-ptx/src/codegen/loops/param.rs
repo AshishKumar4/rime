@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::index::{Atom, common};
 use super::write::VECTOR;
-use super::{Buffer, Fold, Loops, MOST_BUFFERS, Node, Part, Phases, Store, Ty, check};
+use super::{Buffer, Fold, Loops, Node, Part, Phases, Store, Ty, check, fits_buffer_abi};
 
 /// Structural key matching two `Loops` whose only differences are `Node::Const` payloads
 /// and top-level affine offsets (`Index::constant`) on loads, counts, and in-place stores.
@@ -341,7 +341,7 @@ fn hoist_loops_group(instances: &[&Loops]) -> Option<(Loops, Vec<Vec<u64>>)> {
         return None;
     }
     template.scalars.extend(pool.types.iter().copied());
-    if template.inputs.len() + template.outputs.len() + template.scalars.len() > MOST_BUFFERS {
+    if !fits_buffer_abi(template.inputs.len(), template.outputs.len(), template.scalars.len()) {
         return None;
     }
     check(&template).ok()?;
@@ -407,7 +407,7 @@ pub fn parameterize_phases(items: &[&Phases]) -> Vec<Option<(Phases, Vec<u64>)>>
         }
         let template = Phases { phases: new_phases, bound: first.bound.clone() };
         let [inputs, outputs] = template.buffers();
-        if inputs.len() + outputs.len() + template.scalars().len() > MOST_BUFFERS {
+        if !fits_buffer_abi(inputs.len(), outputs.len(), template.scalars().len()) {
             continue;
         }
         for (idx, vals) in indices.into_iter().zip(call_scalars) {

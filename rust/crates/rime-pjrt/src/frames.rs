@@ -122,6 +122,20 @@ impl Work {
         ) || (matches!(self.doing, Doing::Zero) && !self.reads.is_empty())
     }
 
+    /// Whether this fence can observe external host/token state (preventing cross-fence hoisting
+    /// of even data-disjoint loops). Pure GPU collectives, loops, branches, and barriers whose
+    /// full tensor spans are tracked are soft fences across which strictly data-independent loops
+    /// sharing read inputs may merge when no intervening fence consumes the target slot.
+    pub(crate) fn is_hard_fence(&self, program: &Program) -> bool {
+        matches!(
+            self.doing,
+            Doing::Transfer { .. }
+                | Doing::CustomCall(_)
+                | Doing::Node(Node { op: Op::After | Op::Send { .. } | Op::Recv { .. } | Op::CustomCall(_), .. })
+        ) || (matches!(self.doing, Doing::Zero) && !self.reads.is_empty())
+            || (matches!(self.doing, Doing::Loop { .. } | Doing::Choose { .. }) && self.transfers(program))
+    }
+
     /// An operation that has no bodies.
     fn of(node: Node) -> Self {
         Self::new(node.operands.clone(), node.results.clone(), Doing::Node(node))

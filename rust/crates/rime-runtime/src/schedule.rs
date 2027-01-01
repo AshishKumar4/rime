@@ -36,6 +36,7 @@ impl Writer<'_> {
     ) -> Result<Vec<Option<usize>>, RuntimeError> {
         let mut firsts = vec![None; frame.nodes.len()];
         let mut loops = plan.loops.iter();
+        let mut branches = plan.branches.iter();
         for (op, node) in frame.nodes.iter().enumerate() {
             match &node.action {
                 Action::Collective {
@@ -103,18 +104,47 @@ impl Writer<'_> {
                             first: self.all_reduce(plan, frame, &firsts, op, flag)?,
                             again: self.all_reduce(turn, body, &within, body.nodes.len(), flag)?,
                         },
-                        Until::DynamicCount { .. } => return Err(RuntimeError::OwnWord),
+                        Until::DynamicCount { limit, early_exit } => {
+                            let first = self.all_reduce(plan, frame, &firsts, op, limit)?;
+                            match early_exit {
+                                None => Turns::If(first),
+                                Some(early) => {
+                                    let again = self.all_reduce(turn, body, &within, body.nodes.len(), early)?;
+                                    Turns::While { first, again }
+                                }
+                            }
+                        }
                     };
                     self.schedule.events[begin] = Event::Begin(turns);
                     self.schedule.events.push(Event::End);
                 }
-                Action::Conditional { .. }
-                    if node
+                Action::Conditional { selector, bodies, .. } => {
+                    let (_, arm_plans) = branches.next().expect("every conditional has arm plans");
+                    if !node
                         .accesses
                         .iter()
-                        .any(|access| Some(access.tensor) == self.network) =>
-                {
-                    return Err(RuntimeError::OwnWord);
+                        .any(|access| Some(access.tensor) == self.network)
+                    {
+                        continue;
+                    }
+                    let first = self.all_reduce(plan, frame, &firsts, op, *selector)?;
+                    for (arm_idx, (arm_body, arm_plan)) in bodies.iter().zip(arm_plans).enumerate() {
+                        let arm_has_net = arm_body
+                            .nodes
+                            .iter()
+                            .any(|n| n.accesses.iter().any(|a| Some(a.tensor) == self.network));
+                        if !arm_has_net {
+                            continue;
+                        }
+                        // Tag each collective-bearing arm with both the shared `AllReduce`
+                        // selector (`Turns::If(first)`) and its exact arm index (`Turns::Count`)
+                        // so `rime_graph::agree` rejects any cross-rank arm mismatch.
+                        self.schedule.events.push(Event::Begin(Turns::If(first)));
+                        self.schedule.events.push(Event::Begin(Turns::Count(arm_idx as u32)));
+                        let _ = self.write(arm_plan, arm_body)?;
+                        self.schedule.events.push(Event::End);
+                        self.schedule.events.push(Event::End);
+                    }
                 }
                 _ => {}
             }

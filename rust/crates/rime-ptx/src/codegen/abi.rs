@@ -24,7 +24,10 @@ pub const CUDA_MAX_GRID_Y: u32 = 65_535;
 pub const CUDA_MAX_GRID_Z: u32 = 65_535;
 
 const ABI_MAGIC: &[u8; 4] = b"RABI";
-const ABI_VERSION: u8 = 5;
+const ABI_VERSION: u8 = 6;
+/// Maximum kernel parameters in `FormalKernelAbi` (matches CUDA's universal 4,096B `.param` space:
+/// up to 255 `DeviceArg(u8)` + 255 `DeviceRet(u8)` + scalars <= 512 slots).
+pub const MAX_KERNEL_PARAMS: usize = 512;
 
 /// Verified Programmatic Dependent Launch (PDL) roles for one CUDA kernel entry point.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -682,7 +685,7 @@ impl FormalKernelAbi {
             return Err("FormalKernelAbi param_roles/scalar_rules length mismatch".into());
         }
         if self.param_roles.is_empty()
-            || self.param_roles.len() > u8::MAX as usize
+            || self.param_roles.len() > MAX_KERNEL_PARAMS
             || self.tma_expectations.len() > u8::MAX as usize
             || self.arg_specs.len() > u8::MAX as usize
             || self.ret_specs.len() > u8::MAX as usize
@@ -1209,7 +1212,7 @@ pub fn encode_formal_abi(abi: &FormalKernelAbi) -> Result<Vec<u8>, String> {
             }
         }
     }
-    out.push(abi.param_roles.len() as u8);
+    out.extend_from_slice(&(abi.param_roles.len() as u16).to_le_bytes());
     for (&role, &rule) in abi.param_roles.iter().zip(abi.scalar_rules.iter()) {
         match role {
             FormalParamRole::DeviceArg(i) => {
@@ -1589,7 +1592,7 @@ pub fn decode_formal_abi(bytes: &[u8]) -> Result<FormalKernelAbi, String> {
             tag => return Err(format!("unknown GridDimRule tag {tag}")),
         };
     }
-    let n_params = cur.read_u8()? as usize;
+    let n_params = cur.read_u16()? as usize;
     let mut param_roles = Vec::with_capacity(n_params);
     let mut scalar_rules = Vec::with_capacity(n_params);
     for _ in 0..n_params {

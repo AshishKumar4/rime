@@ -7570,3 +7570,56 @@ fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics(
         }
     }
 }
+
+#[test]
+fn lifted_param_abi_emits_and_executes_320_buffer_loops_kernel() {
+    use crate::codegen::abi::{decode_formal_abi, encode_formal_abi};
+    let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).expect("sm100a facts");
+    let parallel = Parallelism::of(&facts).expect("sm100a parallelism");
+    let n_pairs = 160usize; // 160 inputs + 160 outputs = 320 buffers (> old 255 u8 cap)
+    let len = 8u64;
+    let inputs = vec![buffer(Ty::F32, len); n_pairs];
+    let outputs = vec![buffer(Ty::F32, len); n_pairs];
+    let mut parts = Vec::with_capacity(n_pairs);
+    for i in 0..n_pairs {
+        parts.push(Part {
+            dims: vec![len],
+            nodes: vec![
+                Node::Load { input: i, at: Index::dim(0) },
+                Node::Const(Ty::F32, ((i + 1) as f32).to_bits() as u64),
+                Node::Binary(Binary::Add, 0, 1),
+            ],
+            fold: None,
+            stores: vec![Store::new(i, Index::dim(0), 2)],
+        });
+    }
+    let loops = Loops { inputs, outputs, parts, in_place: Vec::new(), scalars: Vec::new() };
+    let kernel = emit_planned(&loops, facts, parallel).expect("emit 320-buffer loops kernel");
+    assert_eq!(kernel.formal_abi.param_roles.len(), 320);
+    let wire = encode_formal_abi(&kernel.formal_abi).expect("encode ABI v6");
+    let decoded = decode_formal_abi(&wire).expect("decode ABI v6");
+    assert_eq!(decoded, kernel.formal_abi);
+
+    let mut arg_names = Vec::with_capacity(320);
+    let mut buffers = Vec::with_capacity(320);
+    for i in 0..n_pairs {
+        arg_names.push(format!("in{i}"));
+        let vals: Vec<f32> = (0..len).map(|j| (i as f32) * 0.25 + j as f32).collect();
+        buffers.push(floats(&vals));
+    }
+    for i in 0..n_pairs {
+        arg_names.push(format!("out{i}"));
+        buffers.push(vec![0u8; (len as usize) * 4]);
+    }
+    let args: Vec<(&str, Argument)> = arg_names
+        .iter()
+        .enumerate()
+        .map(|(idx, name)| (name.as_str(), Argument::Buffer { buffer: idx, first: 0 }))
+        .collect();
+    let out = numbers::launch(&kernel, &args, buffers).expect("emulate 320-buffer kernel");
+    for i in [0, 79, 159] {
+        let got = read(&out.buffers[n_pairs + i]);
+        let want: Vec<f32> = (0..len).map(|j| (i as f32) * 0.25 + j as f32 + (i + 1) as f32).collect();
+        assert_eq!(got, want, "320-buffer output pair {i} mismatch");
+    }
+}

@@ -151,6 +151,7 @@
         "runtime_abi::dynamic_work_table_layout",
         "runtime_abi::find_sorted_range_overlap",
         "runtime_abi::find_sorted_spans_write_overlap",
+        "runtime_abi::fits_kernel_param_space",
         "runtime_abi::merge_sorted_nonempty_ranges",
         "runtime_abi::peer_ragged_stripes",
         "runtime_abi::peer_table_skip_offset",
@@ -165,6 +166,7 @@
         "runtime_abi::workspace_unmap_offset",
         "verify_dynamic_work_table_bounds",
         "verify_graph_bindings_disjointness",
+        "verify_kernel_param_space_bounds",
         "verify_peer_graph_pdl_and_control_lattice",
         "verify_slab_bump_and_transfer_params",
         "verify_vmm_workspace_bounds"
