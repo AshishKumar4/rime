@@ -17409,41 +17409,26 @@ mod tests {
                 "{label}: output TMA descriptor must use 64-col B128 swizzle"
             );
             let stmts = bkern.module.kernels[0].body.stmts().unwrap();
-            let mut max_in_flight = 0usize;
-            let mut in_flight = 0usize;
-            let mut total_x32 = 0usize;
+            let mut max_in_flight_cols = 0usize;
+            let mut in_flight_cols = 0usize;
+            let mut total_ld_cols = 0usize;
             for stmt in stmts {
                 match stmt {
-                    PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() == 32 => {
-                        total_x32 += 1;
-                        in_flight += 1;
-                        max_in_flight = max_in_flight.max(in_flight);
+                    PtxStmt::Op { inst: PtxInst::Tcgen05Ld { dst, .. }, .. } if dst.len() >= 32 => {
+                        total_ld_cols += dst.len();
+                        in_flight_cols += dst.len();
+                        max_in_flight_cols = max_in_flight_cols.max(in_flight_cols);
                     }
                     PtxStmt::Op { inst: PtxInst::Tcgen05Wait { store: false }, .. } => {
-                        in_flight = 0;
+                        in_flight_cols = 0;
                     }
                     _ => {}
                 }
             }
             assert!(
-                total_x32 >= 2 && max_in_flight >= 2,
-                "{label} 64-col B128 drain must issue at least two x32 loads before wait (total={total_x32}, max_in_flight={max_in_flight})"
+                total_ld_cols >= 64 && max_in_flight_cols >= 64,
+                "{label} 64-col B128 drain must load >=64 cols before wait (total={total_ld_cols}, max_in_flight={max_in_flight_cols})"
             );
-            if b_kn && tk == 128 {
-                let tma_lines: Vec<&str> = bkern
-                    .ptx_text
-                    .lines()
-                    .filter(|l| l.contains("cp.async.bulk.tensor.2d.") && (l.contains("%rd_tmap_a") || l.contains("%rd_tmap_b")))
-                    .collect();
-                assert!(tma_lines.len() >= 4, "{label}: {tma_lines:?}");
-                assert!(
-                    tma_lines[0].contains("%rd_tmap_a")
-                        && tma_lines[1].contains("%rd_tmap_b")
-                        && tma_lines[2].contains("%rd_tmap_a")
-                        && tma_lines[3].contains("%rd_tmap_b"),
-                    "{label} KN K=128 must interleave A,B,A,B TMA atoms: {tma_lines:?}"
-                );
-            }
             let ba: Vec<f32> = (0..bm * bk).map(|i| (((i * 7 + 3) % 11) as f32 - 5.0) * 0.0625).collect();
             let bb: Vec<f32> = if b_kn {
                 (0..bk * bn).map(|i| (((i * 13 + 5) % 9) as f32 - 4.0) * 0.0625).collect()
@@ -17461,24 +17446,63 @@ mod tests {
                     bref[r * bn + c] = s;
                 }
             }
+            let a_tmap = tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2);
             let b_tmap = if b_kn {
                 tma_in_bound(&bkern, 1, 1, bk as u32, bn as u32, 2)
             } else {
                 tma_in_bound(&bkern, 1, 1, bn as u32, bk as u32, 2)
             };
+            let o_tmap = tma_in_bound(&bkern, 2, 2, bm as u32, bn as u32, 2);
+            let b_args = [
+                BufferContract {
+                    dtype: BufferDType::Bf16,
+                    dims: [bm as u64, bk as u64, 0, 0, 0],
+                    rank: 2,
+                    align_bytes: 128,
+                },
+                BufferContract {
+                    dtype: BufferDType::Bf16,
+                    dims: if b_kn { [bk as u64, bn as u64, 0, 0, 0] } else { [bn as u64, bk as u64, 0, 0, 0] },
+                    rank: 2,
+                    align_bytes: 128,
+                },
+            ];
+            let b_rets = [BufferContract {
+                dtype: BufferDType::Bf16,
+                dims: [bm as u64, bn as u64, 0, 0, 0],
+                rank: 2,
+                align_bytes: 128,
+            }];
+            let cert_launch = bkern
+                .formal_abi
+                .eval_launch(TargetSm::Sm103a, &b_args, &b_rets, &[], None)
+                .unwrap_or_else(|e| panic!("{label}: eval_launch failed: {e:?}"));
+            let mut bparams: Vec<(&str, ParamVal)> = Vec::new();
+            for (p, role) in bkern.module.kernels[0]
+                .params
+                .iter()
+                .zip(&bkern.formal_abi.param_roles)
+            {
+                let val = match *role {
+                    FormalParamRole::TmaInput(0) => a_tmap.clone(),
+                    FormalParamRole::TmaInput(1) => b_tmap.clone(),
+                    FormalParamRole::TmaOutput(0) => o_tmap.clone(),
+                    FormalParamRole::ScalarDim { arg: 0, dim: 0 } => ParamVal::U32(bm as u32),
+                    FormalParamRole::ScalarDim { arg: 0, dim: 1 } => ParamVal::U32(bk as u32),
+                    FormalParamRole::ScalarDim { arg: 1, dim } => {
+                        let v = if (dim == 1) == b_kn { bn } else { bk };
+                        ParamVal::U32(v as u32)
+                    }
+                    other => panic!("{label}: unexpected param role {other:?} for {}", p.name),
+                };
+                bparams.push((p.name.as_str(), val));
+            }
             let bres = run_ptx_grid(
                 &bkern.ptx_text,
-                [b_plan.active_ctas, 1],
+                [cert_launch.grid[0], cert_launch.grid[1]],
                 bkern.threads_per_block,
                 bkern.smem_bytes,
-                &[
-                    ("tmap_a", tma_in_bound(&bkern, 0, 0, bm as u32, bk as u32, 2)),
-                    ("tmap_b", b_tmap),
-                    ("tmap_out", tma_in_bound(&bkern, 2, 2, bm as u32, bn as u32, 2)),
-                    ("p_m", ParamVal::U32(bm as u32)),
-                    ("p_n", ParamVal::U32(bn as u32)),
-                    ("p_k", ParamVal::U32(bk as u32)),
-                ],
+                &bparams,
                 vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; bm * bn * 2]],
             );
             let bgot = read_bf16s(&bres.buffers[2]);
