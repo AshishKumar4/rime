@@ -204,7 +204,7 @@ pub fn certify_kernel_turning<P>(
 ) -> Result<GeneratedKernel, EmitError<P>> {
     // The registers its element programs write (`hooks::emit`), declared beside its own.
     let kernel = crate::codegen::hooks::emit::declared(kernel).map_err(EmitError::<P>::Internal)?;
-    let kernel = crate::codegen::opt::optimize_kernel(kernel, facts);
+    let kernel = crate::codegen::opt::optimize_kernel(kernel, facts).map_err(EmitError::<P>::Internal)?;
     audit_kernel_ir(&kernel).map_err(EmitError::<P>::Internal)?;
     formal_abi.starts = static_buffer_starts(&kernel, &formal_abi).map_err(EmitError::<P>::Internal)?;
     let symbol = kernel.name.clone();
