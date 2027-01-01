@@ -431,6 +431,12 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     block_threads: u32,
 ) -> Result<TiledProgram, TiledProgramError> {
     let (c64, dk32, dv32, gqa_group, num_chunks, c32) = cfg.validate()?;
+    if cfg.epilogue_norm.is_some() || cfg.prologue_qknorm_rope.is_some() {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "build_tiled_batched_chunk_recurrence_bwd does not yet support fused epilogue_norm or prologue_qknorm_rope backward adjoints (pass None)".into(),
+        });
+    }
     let (b, hk, hv, t, dk, dv) = (
         cfg.batch, cfg.num_k_heads, cfg.num_v_heads, cfg.seq_len, cfg.key_dim, cfg.value_dim,
     );
@@ -852,6 +858,12 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     block_threads: u32,
 ) -> Result<TiledProgram, TiledProgramError> {
     let (c64, dk32, dv32, gqa_group, num_chunks, c32) = cfg.validate()?;
+    if cfg.epilogue_norm.is_some() || cfg.prologue_qknorm_rope.is_some() {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "build_tiled_batched_chunk_recurrence_bwd does not yet support fused epilogue_norm or prologue_qknorm_rope backward adjoints (pass None)".into(),
+        });
+    }
     let (b, hk, hv, t, dk, dv) = (
         cfg.batch, cfg.num_k_heads, cfg.num_v_heads, cfg.seq_len, cfg.key_dim, cfg.value_dim,
     );
@@ -1000,7 +1012,7 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     let dg_cum_s = dg_shape.as_ref().map(|(sh, nm, _)| views.add(ScalarDType::F32, sh.clone(), nm, stage_space, false));
     let dg_term_s = dg_shape.as_ref().map(|(sh, nm, _)| views.add(ScalarDType::F32, sh.clone(), nm, stage_space, false));
     let dg_out_s = if let Some((sh, nm, _)) = &dg_shape {
-        if !cfg.input_is_cumsum {
+        if !cfg.input_is_cumsum || cfg.base2 {
             Some(views.add(ScalarDType::F32, sh.clone(), nm, stage_space, false))
         } else {
             dg_term_s
@@ -1339,10 +1351,27 @@ pub fn build_tiled_batched_chunk_recurrence_bwd(
     push_copy(&mut ops, &views, dk_final_s, dk_g);
     push_copy(&mut ops, &views, dv_out_s, dv_g);
     if let (Some(dgt), Some(dgo), Some(dgg)) = (dg_term_s, dg_out_s, dg_g) {
-        if dgt != dgo {
+        if !cfg.input_is_cumsum {
+            // `dgt` is already dL/d(g_cum_nat). For raw natural-log decay `g_raw`, forward
+            // `exp2(cumsum(g_raw) * log2(e)) == exp(cumsum(g_raw))`, so the backward adjoint is an
+            // UNSCALED reverse suffix sum (`base2: false`; `ln(2) * log2(e) == 1`).
             push_reduce(
                 &mut ops, &mut atts, dgt, dgo, 0,
-                ReduceKind::ChunkCumsum { starts_view: starts_s, base2: cfg.base2, reverse: true },
+                ReduceKind::ChunkCumsum { starts_view: starts_s, base2: false, reverse: true },
+            );
+        } else if cfg.base2 {
+            // Caller passed already-cumulative base-2 `g_cum_b2`, where forward uses `2^(g_cum_b2)`:
+            // `d(2^u)/du = ln(2) * 2^u`, so scale `dL/d(g_cum_nat)` by `LN_2` once.
+            let axis = usize::from(per_col);
+            push_reduce(
+                &mut ops, &mut atts, dgt, dgo, axis,
+                ReduceKind::ChunkDecay {
+                    g_view: None,
+                    starts_view: None,
+                    scale_bits: std::f32::consts::LN_2.to_bits(),
+                    mode: ChunkDecayMode::RowScale,
+                    base2: false,
+                },
             );
         }
         push_copy(&mut ops, &views, dgo, dgg);
@@ -1524,4 +1553,148 @@ pub fn build_tiled_ragged_grouped_gemm_program(
         tile_maps,
         atts,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batched_chunk_bwd_decay_grad_scaling_and_fused_bwd_guard() {
+        let base_cfg = BatchedChunkRecurrenceConfig {
+            batch: 1,
+            num_k_heads: 1,
+            num_v_heads: 1,
+            seq_len: 16,
+            chunk_size: 16,
+            key_dim: 8,
+            value_dim: 8,
+            io_dtype: ScalarDType::F32,
+            out_dtype: ScalarDType::F32,
+            decay: DecayAxis::PerHead,
+            delta_rule: false,
+            bthd: false,
+            scale_bits: 1.0f32.to_bits(),
+            base2: true,
+            input_is_cumsum: false,
+            has_beta: false,
+            has_initial_state: false,
+            emit_chunk_states: false,
+            has_starts: false,
+            epilogue_norm: None,
+            prologue_qknorm_rope: None,
+            ring_stages: 1,
+        };
+
+        // 1. Raw decay + base2=true: backward reverse cumsum must be UNSCALED (`base2: false`)
+        //    so `dL/dg_raw` equals finite-difference truth (never inflated by `LOG2_E = 1.4427x`).
+        let raw_b2 = build_tiled_batched_chunk_recurrence_bwd("bwd_raw_b2", base_cfg, MemorySpace::Vmem, 1).unwrap();
+        let rev_cs: Vec<_> = raw_b2.op_attachments.values().filter_map(|a| match a {
+            TileOpAttachment::Reduce(ReduceKind::ChunkCumsum { base2, reverse: true, .. }) => Some(*base2),
+            _ => None,
+        }).collect();
+        assert_eq!(rev_cs, vec![false], "raw decay backward reverse cumsum must have base2=false (unscaled)");
+
+        // 2. Pre-cumulated base-2 decay (`input_is_cumsum=true, base2=true`): must scale `dg` by `LN_2` once.
+        for decay in [DecayAxis::PerHead, DecayAxis::PerKeyDim] {
+            let cum_b2 = build_tiled_batched_chunk_recurrence_bwd(
+                "bwd_cum_b2",
+                BatchedChunkRecurrenceConfig { decay, input_is_cumsum: true, base2: true, ..base_cfg },
+                MemorySpace::Vmem,
+                1,
+            ).unwrap();
+            assert!(
+                cum_b2.op_attachments.values().any(|a| matches!(
+                    a,
+                    TileOpAttachment::Reduce(ReduceKind::ChunkDecay {
+                        g_view: None,
+                        starts_view: None,
+                        scale_bits,
+                        mode: ChunkDecayMode::RowScale,
+                        base2: false,
+                    }) if *scale_bits == std::f32::consts::LN_2.to_bits()
+                )),
+                "pre-cumulated base2=true backward ({decay:?}) must scale dg by LN_2"
+            );
+        }
+
+        // 3. Finite-difference f64 reference check proving exact chain-rule factors:
+        //    - raw `g_raw` with forward `exp2(cumsum(g_raw) * LOG2_E)` -> unscaled reverse cumsum (`1.0`);
+        //    - pre-cumulated `g_b2` with forward `exp2(g_b2)` -> `LN_2 * dL/d(g_cum_nat)`.
+        let q = [0.4f64, -0.3, 0.7, 0.2];
+        let k = [0.5f64, 0.6, -0.2, 0.8];
+        let v = [1.0f64, -0.5, 0.3, 0.9];
+        let d_out = [0.2f64, -0.4, 0.6, 0.5];
+        let g_raw = [-0.2f64, -0.3, -0.1, -0.25];
+        let loss_raw = |gr: &[f64; 4]| -> f64 {
+            let mut gc = [0.0f64; 4];
+            let mut s = 0.0;
+            for i in 0..4 {
+                s += gr[i];
+                gc[i] = s * std::f64::consts::LOG2_E;
+            }
+            let mut tot = 0.0;
+            for i in 0..4 {
+                for j in 0..=i {
+                    tot += d_out[i] * q[i] * k[j] * v[j] * (gc[i] - gc[j]).exp2();
+                }
+            }
+            tot
+        };
+        let mut dgc_nat = [0.0f64; 4];
+        let mut g_nat = [0.0f64; 4];
+        let mut s = 0.0;
+        for i in 0..4 {
+            s += g_raw[i];
+            g_nat[i] = s;
+        }
+        for i in 0..4 {
+            for j in 0..=i {
+                let term = d_out[i] * q[i] * k[j] * v[j] * (g_nat[i] - g_nat[j]).exp();
+                dgc_nat[i] += term;
+                dgc_nat[j] -= term;
+            }
+        }
+        let eps = 1e-6;
+        for i in 0..4 {
+            let mut gp = g_raw;
+            let mut gm = g_raw;
+            gp[i] += eps;
+            gm[i] -= eps;
+            let fd = (loss_raw(&gp) - loss_raw(&gm)) / (2.0 * eps);
+            let rev_unscaled: f64 = dgc_nat[i..].iter().sum();
+            assert!((rev_unscaled - fd).abs() < 1e-9, "raw decay grad[{i}]: got {rev_unscaled} vs fd {fd}");
+        }
+        let g_b2 = [g_nat[0] * std::f64::consts::LOG2_E, g_nat[1] * std::f64::consts::LOG2_E, g_nat[2] * std::f64::consts::LOG2_E, g_nat[3] * std::f64::consts::LOG2_E];
+        let loss_b2 = |gb: &[f64; 4]| -> f64 {
+            let mut tot = 0.0;
+            for i in 0..4 {
+                for j in 0..=i {
+                    tot += d_out[i] * q[i] * k[j] * v[j] * (gb[i] - gb[j]).exp2();
+                }
+            }
+            tot
+        };
+        for i in 0..4 {
+            let mut gp = g_b2;
+            let mut gm = g_b2;
+            gp[i] += eps;
+            gm[i] -= eps;
+            let fd = (loss_b2(&gp) - loss_b2(&gm)) / (2.0 * eps);
+            let analytic = dgc_nat[i] * std::f64::consts::LN_2;
+            assert!((analytic - fd).abs() < 1e-9, "pre-cumulated base2 grad[{i}]: got {analytic} vs fd {fd}");
+        }
+
+        // 4. Fused prologue/epilogue backward options must be explicitly rejected (never silently dropped).
+        let bad_ep = BatchedChunkRecurrenceConfig {
+            epilogue_norm: Some(GatedRmsNormConfig { eps_bits: 1e-6f32.to_bits(), activation: GateActivation::Silu, has_weight: true }),
+            ..base_cfg
+        };
+        assert!(build_tiled_batched_chunk_recurrence_bwd("bad_ep", bad_ep, MemorySpace::Vmem, 1).is_err());
+        let bad_pr = BatchedChunkRecurrenceConfig {
+            prologue_qknorm_rope: Some(QkNormRopeConfig { eps_bits: 1e-6f32.to_bits(), l2_norm: true, has_rope: true }),
+            ..base_cfg
+        };
+        assert!(build_tiled_batched_chunk_recurrence_bwd("bad_pr", bad_pr, MemorySpace::Vmem, 1).is_err());
+    }
 }

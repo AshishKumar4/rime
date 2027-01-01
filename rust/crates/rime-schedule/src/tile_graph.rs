@@ -1707,10 +1707,16 @@ pub fn validate_tiled_program_with_access_plan(
                             detail: format!("ChunkDecay unknown src {src}"),
                         });
                     };
-                    if !f32::from_bits(scale_bits).is_finite() || sv.shape.len() != 2 {
+                    let scalar_only_row_scale = mode == ChunkDecayMode::RowScale
+                        && g_view.is_none()
+                        && starts_view.is_none()
+                        && sv.shape.len() == 1;
+                    if !f32::from_bits(scale_bits).is_finite()
+                        || (sv.shape.len() != 2 && !scalar_only_row_scale)
+                    {
                         return Err(TiledProgramError::InvalidAttachment {
                             op_idx: *op_idx,
-                            detail: "ChunkDecay requires finite scale and 2D src view".into(),
+                            detail: "ChunkDecay requires finite scale and 2D src view (or 1D for scalar-only RowScale)".into(),
                         });
                     }
                     if matches!(mode, ChunkDecayMode::CausalIntra | ChunkDecayMode::StrictCausalIntra)

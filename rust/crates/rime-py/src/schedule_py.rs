@@ -1474,50 +1474,79 @@ fn build_tpu_batched_chunk_cfg(
     })
 }
 
-macro_rules! tpu_batched_gdn_binding {
-    ($binding:ident, $builder:ident, $is_bwd:expr) => {
-        #[pyfunction]
-        #[allow(clippy::too_many_arguments)]
-        #[pyo3(signature = (
-            name, batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim,
-            dtype, target, chunk_size=0, out_dtype=None, decay="per_head", delta_rule=true,
-            bthd=false, scale=1.0, base2=true, input_is_cumsum=false, has_beta=true,
-            has_initial_state=false, emit_chunk_states=false, has_starts=false,
-            epilogue_norm=None, epilogue_eps=1e-6, epilogue_has_weight=true,
-            prologue_norm=None, prologue_eps=1e-6, prologue_has_rope=false, ring_stages=0
-        ))]
-        fn $binding<'py>(
-            py: Python<'py>, name: &str, batch: u64, num_k_heads: u64, num_v_heads: u64,
-            seq_len: u64, key_dim: u64, value_dim: u64, dtype: &str, target: &str,
-            chunk_size: u32, out_dtype: Option<&str>, decay: &str, delta_rule: bool, bthd: bool,
-            scale: f32, base2: bool, input_is_cumsum: bool, has_beta: bool,
-            has_initial_state: bool, emit_chunk_states: bool, has_starts: bool,
-            epilogue_norm: Option<&str>, epilogue_eps: f32, epilogue_has_weight: bool,
-            prologue_norm: Option<&str>, prologue_eps: f32, prologue_has_rope: bool,
-            ring_stages: u32,
-        ) -> PyResult<Bound<'py, PyDict>> {
-            let mut cfg = build_tpu_batched_chunk_cfg(
-                batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim, chunk_size, dtype,
-                out_dtype, decay, delta_rule, bthd, scale, base2, input_is_cumsum, has_beta,
-                has_initial_state, emit_chunk_states, has_starts, epilogue_norm, epilogue_eps,
-                epilogue_has_weight, prologue_norm, prologue_eps, prologue_has_rope, ring_stages,
-            )?;
-            if cfg.chunk_size == 0 || cfg.ring_stages == 0 {
-                let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
-                let (c, st) = rime_mosaic_tpu::plan_tpu_chunk_recurrence_tiles(cfg, $is_bwd, sm)
-                    .map_err(val_err)?;
-                cfg.chunk_size = c;
-                cfg.ring_stages = st;
-            }
-            let prog = rime_schedule::batched_graph::$builder(name, cfg, MemorySpace::Vmem, 1)
-                .map_err(|e| val_err(e.to_string()))?;
-            lower_tpu_program_dict(py, &prog, target)
-        }
-    };
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    name, batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim,
+    dtype, target, chunk_size=0, out_dtype=None, decay="per_head", delta_rule=true,
+    bthd=false, scale=1.0, base2=true, input_is_cumsum=false, has_beta=true,
+    has_initial_state=false, emit_chunk_states=false, has_starts=false,
+    epilogue_norm=None, epilogue_eps=1e-6, epilogue_has_weight=true,
+    prologue_norm=None, prologue_eps=1e-6, prologue_has_rope=false, ring_stages=0
+))]
+fn schedule_lower_tpu_chunk_gdn_fwd<'py>(
+    py: Python<'py>, name: &str, batch: u64, num_k_heads: u64, num_v_heads: u64,
+    seq_len: u64, key_dim: u64, value_dim: u64, dtype: &str, target: &str,
+    chunk_size: u32, out_dtype: Option<&str>, decay: &str, delta_rule: bool, bthd: bool,
+    scale: f32, base2: bool, input_is_cumsum: bool, has_beta: bool,
+    has_initial_state: bool, emit_chunk_states: bool, has_starts: bool,
+    epilogue_norm: Option<&str>, epilogue_eps: f32, epilogue_has_weight: bool,
+    prologue_norm: Option<&str>, prologue_eps: f32, prologue_has_rope: bool,
+    ring_stages: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut cfg = build_tpu_batched_chunk_cfg(
+        batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim, chunk_size, dtype,
+        out_dtype, decay, delta_rule, bthd, scale, base2, input_is_cumsum, has_beta,
+        has_initial_state, emit_chunk_states, has_starts, epilogue_norm, epilogue_eps,
+        epilogue_has_weight, prologue_norm, prologue_eps, prologue_has_rope, ring_stages,
+    )?;
+    if cfg.chunk_size == 0 || cfg.ring_stages == 0 {
+        let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+        let (c, st) = rime_mosaic_tpu::plan_tpu_chunk_recurrence_tiles(cfg, false, sm)
+            .map_err(val_err)?;
+        cfg.chunk_size = c;
+        cfg.ring_stages = st;
+    }
+    let prog = rime_schedule::batched_graph::build_tiled_batched_chunk_recurrence_fwd(
+        name, cfg, MemorySpace::Vmem, 1,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
 }
 
-tpu_batched_gdn_binding!(schedule_lower_tpu_chunk_gdn_fwd, build_tiled_batched_chunk_recurrence_fwd, false);
-tpu_batched_gdn_binding!(schedule_lower_tpu_chunk_gdn_bwd, build_tiled_batched_chunk_recurrence_bwd, true);
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (
+    name, batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim,
+    dtype, target, chunk_size=0, out_dtype=None, decay="per_head", delta_rule=true,
+    bthd=false, scale=1.0, base2=true, input_is_cumsum=false, has_beta=true,
+    has_starts=false, ring_stages=0
+))]
+fn schedule_lower_tpu_chunk_gdn_bwd<'py>(
+    py: Python<'py>, name: &str, batch: u64, num_k_heads: u64, num_v_heads: u64,
+    seq_len: u64, key_dim: u64, value_dim: u64, dtype: &str, target: &str,
+    chunk_size: u32, out_dtype: Option<&str>, decay: &str, delta_rule: bool, bthd: bool,
+    scale: f32, base2: bool, input_is_cumsum: bool, has_beta: bool,
+    has_starts: bool, ring_stages: u32,
+) -> PyResult<Bound<'py, PyDict>> {
+    let mut cfg = build_tpu_batched_chunk_cfg(
+        batch, num_k_heads, num_v_heads, seq_len, key_dim, value_dim, chunk_size, dtype,
+        out_dtype, decay, delta_rule, bthd, scale, base2, input_is_cumsum, has_beta,
+        false, false, has_starts, None, 1e-6, false, None, 1e-6, false, ring_stages,
+    )?;
+    if cfg.chunk_size == 0 || cfg.ring_stages == 0 {
+        let sm = TargetSm::parse_exact(target).map_err(|e| val_err(e.to_string()))?;
+        let (c, st) = rime_mosaic_tpu::plan_tpu_chunk_recurrence_tiles(cfg, true, sm)
+            .map_err(val_err)?;
+        cfg.chunk_size = c;
+        cfg.ring_stages = st;
+    }
+    let prog = rime_schedule::batched_graph::build_tiled_batched_chunk_recurrence_bwd(
+        name, cfg, MemorySpace::Vmem, 1,
+    )
+    .map_err(|e| val_err(e.to_string()))?;
+    lower_tpu_program_dict(py, &prog, target)
+}
 
 macro_rules! tpu_ragged_moe_binding {
     ($binding:ident, $is_tgmm:expr) => {

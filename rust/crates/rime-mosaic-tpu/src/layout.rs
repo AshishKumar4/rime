@@ -427,14 +427,17 @@ pub fn plan_tpu_chunk_recurrence_tiles(
     }
     let spec = rime_facts::catalog::target_for_sm(target).map_err(|e| e.to_string())?;
     let caps = TpuCapabilities::from_target_spec(target, &spec).map_err(str::to_owned)?;
-    let pref_max = if caps.mxu_rows >= 256 { 128u32 } else { 64u32 };
+    // Derive preferred chunk ceiling directly from `rime-facts` MXU row height (half the systolic
+    // array so `[C, C]` intra-chunk matrices + `[C, D]` stages double-buffer cleanly inside VMEM).
+    let pref_max = (caps.mxu_rows / 2).max(caps.vreg_sublanes);
+    let min_chunk = (caps.vreg_sublanes * 2).min(pref_max);
     let cands: Vec<u32> = if cfg.chunk_size > 0 {
         vec![cfg.chunk_size]
     } else {
         // Prefer exact divisors of seq_len first (enabling 2-stage DMA rings), then power-of-two fallback.
         let mut all = Vec::new();
-        let mut c = pref_max.min((cfg.seq_len as u32).next_power_of_two()).max(16);
-        while c >= 16 {
+        let mut c = pref_max.min((cfg.seq_len as u32).next_power_of_two()).max(min_chunk);
+        while c >= min_chunk {
             all.push(c);
             c /= 2;
         }
@@ -487,8 +490,9 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
     }
     let spec = rime_facts::catalog::target_for_sm(target).map_err(|e| e.to_string())?;
     let caps = TpuCapabilities::from_target_spec(target, &spec).map_err(str::to_owned)?;
-    let mxu = caps.mxu_rows.max(128);
-    let sub = caps.vreg_sublanes.max(8);
+    let mxu_r = caps.mxu_rows;
+    let mxu_c = caps.mxu_cols;
+    let sub = caps.vreg_sublanes;
 
     let pick_div = |dim: u64, req: u32, max_tile: u32| -> Vec<u32> {
         if req > 0 {
@@ -513,10 +517,10 @@ pub fn plan_tpu_ragged_grouped_gemm_tiles(
     let m_cands = if cfg.tile_m > 0 {
         vec![cfg.tile_m]
     } else {
-        pow2_tile_candidates(cfg.total_tokens, mxu, sub, sub)
+        pow2_tile_candidates(cfg.total_tokens, mxu_r, sub, sub)
     };
-    let n_cands = pick_div(cfg.n, cfg.tile_n, mxu);
-    let k_cands = pick_div(cfg.k, cfg.tile_k, mxu);
+    let n_cands = pick_div(cfg.n, cfg.tile_n, mxu_c);
+    let k_cands = pick_div(cfg.k, cfg.tile_k, mxu_r);
     let preferred_budget = caps.scoped_vmem_bytes / 2;
     let mut fallback = None;
     for &tm in &m_cands {
