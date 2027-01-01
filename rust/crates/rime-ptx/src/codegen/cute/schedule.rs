@@ -618,8 +618,13 @@ fn emit_view_elem_addr(
                 body.push("mov.u32 %r_lcoord, %r_lrem;".into());
             } else {
                 let ls = tile_log_s[a];
-                body.push(format!("div.u32 %r_lcoord, %r_lrem, {ls};"));
-                body.push(format!("rem.u32 %r_lrem, %r_lrem, {ls};"));
+                if ls.is_power_of_two() {
+                    body.push(format!("shr.u32 %r_lcoord, %r_lrem, {};", ls.trailing_zeros()));
+                    body.push(format!("and.b32 %r_lrem, %r_lrem, {};", ls - 1));
+                } else {
+                    body.push(format!("div.u32 %r_lcoord, %r_lrem, {ls};"));
+                    body.push(format!("rem.u32 %r_lrem, %r_lrem, {ls};"));
+                }
             }
             body.push("cvt.u64.u32 %rd_lcoord, %r_lcoord;".into());
             emit_tile_axis_terms(body, tm, a, "%rd_lcoord", tiled.active_loop_trips)?;
@@ -7477,7 +7482,9 @@ pub fn lower_tiled_schedule(
                             }
                         }
                     }
-                    if !hazards.is_empty() || (trips > 1 && async_kind.is_none()) {
+                    if async_kind.is_some() {
+                        hazards.clear_role(role);
+                    } else if !hazards.is_empty() || trips > 1 {
                         if in_disjoint_role {
                             emit_role_sync(&mut body, role_ctx)?;
                             hazards.clear_role(role);

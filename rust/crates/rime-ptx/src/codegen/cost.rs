@@ -5934,13 +5934,20 @@ fn rank_dense_gemm_tiles_pass(
         let swapped_ab_m64 = swapped_ab_eligible && tile_m == 64;
         let clusters: &[u32] = if wasa_fp4 {
             if req.requested_tile_n == 256 { &[2] } else { &[1] }
-        } else if wasa_tile || swapped_ab_tile {
+        } else if wasa_tile {
             if tile_m == 8 { &[1] } else { &[1, 2] }
-        } else if swapped_ab_m64 {
-            &[0, 2]
-        } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
-            && tile_m == 128
-            && matches!(req.kind, GemmKernelKind::Dense)
+        } else if swapped_ab_tile {
+            if tile_m == 8 {
+                &[1]
+            } else if tile_m == 16 {
+                &[1, 2]
+            } else {
+                &[1, 2, 4]
+            }
+        } else if swapped_ab_m64
+            || (matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
+                && tile_m == 128
+                && matches!(req.kind, GemmKernelKind::Dense))
         {
             &[0, 2, 4]
         } else if matches!(facts.family, NvidiaIsaFamily::BlackwellTcgen05Tmem)
