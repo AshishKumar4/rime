@@ -11696,21 +11696,22 @@ mod tests {
         //    + explicit TMEM slice reuse + paired 2-CTA TS-A K64 `[384..416)` with rank-1 completion!
         {
             // (4a) Two-WG gapped half-K TS-A: WG0 writes `[0..32)`, WG1 writes `[64..96)` (`STTM`),
-            //      TS-form `tcgen05.mma` reads gapped `[0..32) U [64..96)` into `[128..192)` and
-            //      WG0 drains BOTH the F32 result AND packed BF16 `P^T` (`LDTM`) to verify exact mapping.
+            //      TS-form `tcgen05.mma` reads gapped `[0..32) U [64..96)` into `[128..256)` (`N=128`,
+            //      192 live cols in 256-col TMEM), drains `[128..256)` to `C_g`, reuses `[128..256)`
+            //      for a second turn, and drains packed BF16 `P^T` (`LDTM`) to verify exact mapping.
             let views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![128, 64], &["m", "k0"], MemorySpace::Gmem, false),  // P_lo
                 TensorView::row_major(1, ScalarDType::Bf16, vec![128, 64], &["m", "k1"], MemorySpace::Gmem, false),  // P_hi
-                TensorView::row_major(2, ScalarDType::Bf16, vec![128, 64], &["k", "n"], MemorySpace::Gmem, false),   // B
-                TensorView::row_major(3, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Gmem, true),     // C out
+                TensorView::row_major(2, ScalarDType::Bf16, vec![128, 128], &["k", "n"], MemorySpace::Gmem, false),  // B
+                TensorView::row_major(3, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Gmem, true),    // C out
                 TensorView::row_major(4, ScalarDType::Bf16, vec![128, 128], &["m", "k"], MemorySpace::Gmem, true),   // P_roundtrip out
                 TensorView::row_major(5, ScalarDType::Bf16, vec![128, 64], &["m", "k0"], MemorySpace::Smem, false),  // P_lo_s
                 TensorView::row_major(6, ScalarDType::Bf16, vec![128, 64], &["m", "k1"], MemorySpace::Smem, false),  // P_hi_s
-                TensorView::row_major(7, ScalarDType::Bf16, vec![128, 64], &["k", "n"], MemorySpace::Smem, false),   // B_s
+                TensorView::row_major(7, ScalarDType::Bf16, vec![128, 128], &["k", "n"], MemorySpace::Smem, false),  // B_s
                 TensorView::row_major(8, ScalarDType::Bf16, vec![128, 64], &["m", "k0"], MemorySpace::Tmem, false),  // P_lo_t [0..32)
                 TensorView::row_major(9, ScalarDType::Bf16, vec![128, 64], &["m", "k1"], MemorySpace::Tmem, false),  // P_hi_t [64..96)
                 TensorView::row_major(10, ScalarDType::Bf16, vec![128, 128], &["m", "k"], MemorySpace::Tmem, false), // P_full_t gapped
-                TensorView::row_major(11, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Tmem, false),   // C_t [128..192)
+                TensorView::row_major(11, ScalarDType::F32, vec![128, 128], &["m", "n"], MemorySpace::Tmem, false),  // C_t [128..256)
                 TensorView::row_major(12, ScalarDType::Bf16, vec![128, 128], &["m", "k"], MemorySpace::Smem, false), // P_rt_s
             ];
             let ops = vec![
@@ -11718,19 +11719,19 @@ mod tests {
                 ScheduleOp::TmemAlloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
                 // WG0 stages P_lo -> TMEM [0..32) and loads B
                 ScheduleOp::AsyncCopy { src: 0, dst: 5, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
-                ScheduleOp::AsyncCopy { src: 2, dst: 7, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 2, dst: 7, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 5, dst: 8, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
                 // WG1 stages P_hi -> TMEM [64..96) (leaving [32..64) gap!) and arrives bar 0
                 ScheduleOp::AsyncCopy { src: 1, dst: 6, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 1, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 6, dst: 9, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 1, multicast_mask: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
-                // WG0 waits bar 0, runs gapped TS-A Product (`0,8,16,24,64,72,80,88`) -> TMEM [128..192)
+                // WG0 waits bar 0, runs gapped TS-A Product (`0,8,16,24,64,72,80,88`) -> TMEM [128..256),
+                // drains to C_g, then reuses `[128..256)` for a second turn and drains again!
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, phase: 0 },
-                ScheduleOp::Product { lhs: 10, rhs: 7, acc: 11, m: 128, n: 64, k: 128, cta_group: 1, role: 0 },
-                // Also reuse `[128..192)` directly for a second explicit turn (proving slice reuse!)
-                ScheduleOp::Product { lhs: 10, rhs: 7, acc: 11, m: 128, n: 64, k: 128, cta_group: 1, role: 0 },
-                // Drain F32 C_t -> GMEM 3 and packed BF16 gapped P_full_t -> SMEM 12 -> GMEM 4
-                ScheduleOp::AsyncCopy { src: 11, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 10, rhs: 7, acc: 11, m: 128, n: 128, k: 128, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 11, dst: 3, ring: None, slot: 0, bytes: 128 * 128 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::Product { lhs: 10, rhs: 7, acc: 11, m: 128, n: 128, k: 128, cta_group: 1, role: 0 },
+                ScheduleOp::AsyncCopy { src: 11, dst: 3, ring: None, slot: 0, bytes: 128 * 128 * 4, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 10, dst: 12, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 12, dst: 4, ring: None, slot: 0, bytes: 128 * 128 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 256, cta_group: 1, role: 0 },
@@ -11744,7 +11745,7 @@ mod tests {
             let acc_128 = TmemSlicePlacement {
                 alloc_id: 0,
                 physical_base: 128,
-                logical_columns: 64,
+                logical_columns: 128,
                 layout: TmemColumnLayout::Contiguous,
             };
             let atts = BTreeMap::from([
@@ -11759,8 +11760,8 @@ mod tests {
                     product_flags: None,
                 }),
                 (9, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: Some(acc_128), product_flags: None }),
-                (10, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: Some(acc_128), product_flags: None }),
-                (12, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: None, product_flags: None }),
+                (11, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: Some(acc_128), product_flags: None }),
+                (13, TileOpAttachment::TmemSliceSpec { src: Some(gapped_pt), dst: None, product_flags: None }),
             ]);
             let sched_gap = KernelSchedule {
                 name: "w2_two_wg_gapped_ts_a".into(),
@@ -11800,14 +11801,14 @@ mod tests {
             }
             let p_lo: Vec<f32> = (0..128 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
             let p_hi: Vec<f32> = (0..128 * 64).map(|i| (((i * 3 + 1) % 9) as f32 - 4.0) * 0.25).collect();
-            let b_mat: Vec<f32> = (0..128 * 64).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
+            let b_mat: Vec<f32> = (0..128 * 128).map(|i| ((i % 5) as f32 - 2.0) * 0.25).collect();
             let run_gap = crate::codegen::machine::launch::try_run_ptx_stmts(
                 low_gap.kernel.body.stmts().unwrap(), Some("smem_sched"), [1; 3], [1; 3], 256,
                 low_gap.smem_bytes,
                 &buffer_params(["p_arg_0", "p_arg_1", "p_arg_2", "p_ret_0", "p_ret_1"]),
                 vec![
                     bf16_bytes(&p_lo), bf16_bytes(&p_hi), bf16_bytes(&b_mat),
-                    vec![0u8; 128 * 64 * 4], vec![0u8; 128 * 128 * 2],
+                    vec![0u8; 128 * 128 * 4], vec![0u8; 128 * 128 * 2],
                 ],
             ).expect("execute two-WG gapped TS-A");
             let got_c = read_f32s(&run_gap.buffers[3]);
@@ -11816,10 +11817,10 @@ mod tests {
                 .map(|c| bf16_to_f32(u16::from_le_bytes([c[0], c[1]])))
                 .collect();
             for r in [0usize, 31, 64, 127] {
-                for c in [0usize, 15, 31, 63] {
-                    let lo_sum: f32 = (0..64).map(|k| p_lo[r * 64 + k] * b_mat[k * 64 + c]).sum();
-                    let hi_sum: f32 = (0..64).map(|k| p_hi[r * 64 + k] * b_mat[(64 + k) * 64 + c]).sum();
-                    assert_eq!(got_c[r * 64 + c], lo_sum + hi_sum, "two-WG gapped TS-A ({r},{c})");
+                for c in [0usize, 15, 63, 127] {
+                    let lo_sum: f32 = (0..64).map(|k| p_lo[r * 64 + k] * b_mat[k * 128 + c]).sum();
+                    let hi_sum: f32 = (0..64).map(|k| p_hi[r * 64 + k] * b_mat[(64 + k) * 128 + c]).sum();
+                    assert_eq!(got_c[r * 128 + c], lo_sum + hi_sum, "two-WG gapped TS-A ({r},{c})");
                 }
                 for k in [0usize, 1, 31, 63] {
                     assert_eq!(got_p_rt[r * 128 + k], p_lo[r * 64 + k], "gapped BF16 LDTM lo ({r},{k})");
@@ -11827,27 +11828,27 @@ mod tests {
                 }
             }
 
-            // (4b) Paired 2-CTA TS-A (`cta_group::2`, `M=256`, `K=64` 32-col `[384..416)` on 512-col
-            //      TMEM with explicit `TcgenCommit { cta_group: 2 }` waking rank-1 CTA).
+            // (4b) Paired 2-CTA TS-A (`cta_group::2`, `M=256`, `N=256` `[0..256)` + `K=64` 32-col
+            //      `[384..416)` = 288 live cols in 512-col TMEM with explicit `TcgenCommit` waking rank-1).
             let p_views = vec![
                 TensorView::row_major(0, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Gmem, false),
-                TensorView::row_major(1, ScalarDType::Bf16, vec![64, 32], &["k", "n"], MemorySpace::Gmem, false),
-                TensorView::row_major(2, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Gmem, true),
+                TensorView::row_major(1, ScalarDType::Bf16, vec![64, 128], &["k", "n"], MemorySpace::Gmem, false),
+                TensorView::row_major(2, ScalarDType::F32, vec![128, 256], &["m", "n"], MemorySpace::Gmem, true),
                 TensorView::row_major(3, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Smem, false),
-                TensorView::row_major(4, ScalarDType::Bf16, vec![64, 32], &["k", "n"], MemorySpace::Smem, false),
+                TensorView::row_major(4, ScalarDType::Bf16, vec![64, 128], &["k", "n"], MemorySpace::Smem, false),
                 TensorView::row_major(5, ScalarDType::Bf16, vec![128, 64], &["m", "k"], MemorySpace::Tmem, false),
-                TensorView::row_major(6, ScalarDType::F32, vec![128, 64], &["m", "n"], MemorySpace::Tmem, false),
+                TensorView::row_major(6, ScalarDType::F32, vec![128, 256], &["m", "n"], MemorySpace::Tmem, false),
             ];
             let p_ops = vec![
                 ScheduleOp::BarrierInit { barrier: 0, role: 0 },
                 ScheduleOp::TmemAlloc { alloc_id: 0, columns: 512, cta_group: 2, role: 0 },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
-                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64 * 32 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64 * 128 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 3, dst: 5, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
-                ScheduleOp::Product { lhs: 5, rhs: 4, acc: 6, m: 128, n: 64, k: 64, cta_group: 2, role: 0 },
+                ScheduleOp::Product { lhs: 5, rhs: 4, acc: 6, m: 128, n: 256, k: 64, cta_group: 2, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 0, role: 0, scope: Scope::Cluster, slot: 0, phase: 0 },
-                ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: 128 * 64 * 4, role: 0, multicast_mask: 0 },
+                ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: 128 * 256 * 4, role: 0, multicast_mask: 0 },
                 ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 0 },
                 ScheduleOp::TmemDealloc { alloc_id: 0, columns: 512, cta_group: 2, role: 0 },
             ];
@@ -11862,7 +11863,7 @@ mod tests {
                 alloc_id: 0, physical_base: 384, logical_columns: 32, layout: TmemColumnLayout::Contiguous,
             };
             let dq_0 = TmemSlicePlacement {
-                alloc_id: 0, physical_base: 0, logical_columns: 64, layout: TmemColumnLayout::Contiguous,
+                alloc_id: 0, physical_base: 0, logical_columns: 256, layout: TmemColumnLayout::Contiguous,
             };
             let p_atts = BTreeMap::from([
                 (4, TileOpAttachment::TmemSliceSpec { src: None, dst: Some(ds_384), product_flags: None }),
@@ -11874,8 +11875,8 @@ mod tests {
                 grid_remap: GridRemap::Identity,
                 tile_maps: vec![
                     ViewTileMap { view_id: 0, global_shape: vec![256, 64], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
-                    ViewTileMap { view_id: 1, global_shape: vec![64, 64], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 32 }] },
-                    ViewTileMap { view_id: 2, global_shape: vec![256, 64], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
+                    ViewTileMap { view_id: 1, global_shape: vec![64, 256], mappings: vec![TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
+                    ViewTileMap { view_id: 2, global_shape: vec![256, 256], mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 128 }] },
                 ],
                 op_attachments: p_atts,
                 physical_layout: None,
@@ -11884,17 +11885,17 @@ mod tests {
             let p_aud = audit_protocol(&p_low.kernel, &p_low.abi, NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(), 0).unwrap();
             assert!(p_aud.defects.is_empty(), "paired 2-CTA TS-A K64 defects: {:?}", p_aud.defects);
             let p_a: Vec<f32> = (0..256 * 64).map(|i| ((i % 7) as f32 - 3.0) * 0.25).collect();
-            let p_b: Vec<f32> = (0..64 * 64).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
+            let p_b: Vec<f32> = (0..64 * 256).map(|i| ((i % 9) as f32 - 4.0) * 0.25).collect();
             let p_run = crate::codegen::machine::launch::try_run_ptx_stmts(
                 p_low.kernel.body.stmts().unwrap(), Some("smem_sched"), [2, 1, 1], [2, 1, 1], 128,
                 p_low.smem_bytes, &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
-                vec![bf16_bytes(&p_a), bf16_bytes(&p_b), vec![0u8; 256 * 64 * 4]],
+                vec![bf16_bytes(&p_a), bf16_bytes(&p_b), vec![0u8; 256 * 256 * 4]],
             ).expect("execute paired 2-CTA TS-A K64 on rank 0 + rank 1");
             let p_got = read_f32s(&p_run.buffers[2]);
             for r in [0usize, 127, 128, 255] {
-                for c in [0usize, 31, 32, 63] {
-                    let want: f32 = (0..64).map(|k| p_a[r * 64 + k] * p_b[k * 64 + c]).sum();
-                    assert_eq!(p_got[r * 64 + c], want, "paired 2-CTA TS-A K64 [384..416) ({r},{c})");
+                for c in [0usize, 63, 128, 255] {
+                    let want: f32 = (0..64).map(|k| p_a[r * 64 + k] * p_b[k * 256 + c]).sum();
+                    assert_eq!(p_got[r * 256 + c], want, "paired 2-CTA TS-A K64 [384..416) ({r},{c})");
                 }
             }
         }
