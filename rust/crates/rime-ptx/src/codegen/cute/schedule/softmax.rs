@@ -874,4 +874,3 @@ pub(super) fn emit_softmax_gradient(
     }
     Ok(())
 }
-
