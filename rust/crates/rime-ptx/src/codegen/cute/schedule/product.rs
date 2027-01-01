@@ -491,6 +491,19 @@ impl Products {
             }
         }
 
+        let tma_ring_views: std::collections::BTreeSet<BufferId> = schedule
+            .ops
+            .iter()
+            .enumerate()
+            .filter_map(|(i, op)| match *op {
+                ScheduleOp::AsyncCopy { dst, ring: Some(_), .. }
+                    if matches!(attachments.get(&i), Some(TileOpAttachment::TmaTransfer { .. })) =>
+                {
+                    Some(dst)
+                }
+                _ => None,
+            })
+            .collect();
         let mut cands = Vec::new();
         let mut view_align_cap: BTreeMap<BufferId, u32> = BTreeMap::new();
         let mut result = Self::default();
@@ -528,6 +541,11 @@ impl Products {
             let mut tmem_dst = None;
             let mut a_tmem_src = None;
 
+            let paired_tma_ws = cta_group == 2
+                && ctx.is_partial()
+                && ctx.span.start.is_multiple_of(128)
+                && (a_is_tmem || tma_ring_views.contains(&lhs))
+                && tma_ring_views.contains(&rhs);
             let atom = if target == TargetSm::Sm90a
                 && cta_group == 1
                 && !a_is_tmem
@@ -542,7 +560,8 @@ impl Products {
                     .unwrap();
                 MmaAtom::wgmma(operand, width, dtype.wgmma_k())
             } else if supports_tmem_ops(target)
-                && (!ctx.is_partial() || (cta_group == 1 && ctx.span.start.is_multiple_of(128)))
+                && (!ctx.is_partial()
+                    || (ctx.span.start.is_multiple_of(128) && (cta_group == 1 || paired_tma_ws)))
                 && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
                 && ctx.span.threads == 128
                 && (m == 128 || (cta_group == 2 && m == 64))
@@ -1120,13 +1139,14 @@ impl Products {
 }
 
 /// Role-scoped TMEM synchronization barrier: uses named `emit_role_sync` inside a warp-specialized
-/// partial 1-CTA role (avoiding CTA-wide `bar.sync 0` deadlock with producer warps), else whole CTA/cluster.
+/// partial role (avoiding CTA-wide `bar.sync 0` / cluster-barrier deadlock with producer warps),
+/// else whole CTA/cluster.
 pub(super) fn emit_tmem_role_sync(
     body: &mut Vec<String>,
     cta_group: u8,
     ctx: RoleCtx,
 ) -> Result<(), ScheduleLowerError> {
-    if ctx.is_partial() && cta_group == 1 {
+    if ctx.is_partial() {
         body.push("tcgen05.fence::before_thread_sync;".into());
         emit_role_sync(body, ctx)?;
         body.push("tcgen05.fence::after_thread_sync;".into());
@@ -1163,6 +1183,11 @@ pub(super) fn emit_tmem_drain_vec(
     store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
     store_quad: Option<StoreQuadFn<'_>>,
 ) -> Result<(), ScheduleLowerError> {
+    if release_before_store && cta_group == 2 && ctx.is_partial() {
+        return Err(ScheduleLowerError::UnsupportedFeature(
+            "DrainMode::ReleaseBeforeStore with warp-specialized cta_group=2 requires cluster consumer sync".into(),
+        ));
+    }
     let is_fragmented = slice.is_some_and(|s| !s.gaps.is_empty());
     emit_role_local_tid(body, ctx.span, "%r_i");
 
@@ -1729,7 +1754,7 @@ impl Product {
                 // `empty_barrier` release or the single final `%r_tcbar` flush, eliminating
                 // intra-loop MMA-on-MMA stalls while covering ALL N atoms (including unequal
                 // `256 + 128` wide-N) with one commit.
-                if self.cta_group == 2 {
+                if self.cta_group == 2 && !ctx.is_partial() {
                     emit_cluster_barrier(body);
                 }
                 if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
@@ -1746,7 +1771,7 @@ impl Product {
             } else {
                 for &(column, atom_n) in &n_atoms {
                     let tag = format!("{op_idx}_{column}");
-                    if self.cta_group == 2 {
+                    if self.cta_group == 2 && !ctx.is_partial() {
                         emit_cluster_barrier(body);
                     }
                     if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
