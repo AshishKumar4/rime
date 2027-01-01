@@ -1422,37 +1422,45 @@ mod tests {
         }).expect("compiled chunk_o+gemm must emit rime.tiled_fused launch");
         assert_eq!(rec_launch.code.abi.zeroed_ret_indices, vec![0], "multi-head ChunkO+Gemm must zero Y");
 
-        // 4. Numerical rounding witness: `BF16 Dot [(1, 1)] · [(1, 1/512)] -> BF16 -> Convert(F32) -> F32 identity GEMM`
-        //    must preserve exact BF16 rounding (`1.0f32`, NOT unrounded `1.001953125f32`).
+        // 4. Numerical rounding witness: `F16 Dot [(1, 1)] · [(1, 1/512)] -> BF16 -> Convert(F16) -> F16 identity GEMM`
+        //    fuses into ONE `rime.tiled_fused` launch with an explicit `round bf16` Elementwise stage
+        //    and produces exact `1.0f32` (NOT unrounded `1.001953125f32`, which is exact in F16!).
         let round_mlir = r#""builtin.module"() ({
-          "func.func"() <{sym_name = "main", function_type = (tensor<128x64xbf16>, tensor<64x64xbf16>, tensor<64x64xf32>) -> tensor<128x64xf32>}> ({
-          ^bb0(%a: tensor<128x64xbf16>, %w1: tensor<64x64xbf16>, %w2: tensor<64x64xf32>):
+          "func.func"() <{sym_name = "main", function_type = (tensor<128x64xf16>, tensor<64x64xf16>, tensor<64x64xf16>) -> tensor<128x64xf32>}> ({
+          ^bb0(%a: tensor<128x64xf16>, %w1: tensor<64x64xf16>, %w2: tensor<64x64xf16>):
             %h_bf16 = "stablehlo.dot_general"(%a, %w1) <{
               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
-            }> : (tensor<128x64xbf16>, tensor<64x64xbf16>) -> tensor<128x64xbf16>
-            %h_f32 = "stablehlo.convert"(%h_bf16) : (tensor<128x64xbf16>) -> tensor<128x64xf32>
-            %y = "stablehlo.dot_general"(%h_f32, %w2) <{
+            }> : (tensor<128x64xf16>, tensor<64x64xf16>) -> tensor<128x64xbf16>
+            %h_f16 = "stablehlo.convert"(%h_bf16) : (tensor<128x64xbf16>) -> tensor<128x64xf16>
+            %y = "stablehlo.dot_general"(%h_f16, %w2) <{
               dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
               precision_config = [#stablehlo<precision DEFAULT>, #stablehlo<precision DEFAULT>]
-            }> : (tensor<128x64xf32>, tensor<64x64xf32>) -> tensor<128x64xf32>
+            }> : (tensor<128x64xf16>, tensor<64x64xf16>) -> tensor<128x64xf32>
             "func.return"(%y) : (tensor<128x64xf32>) -> ()
           }) : () -> ()
         }) : () -> ()"#;
         let round_orig = Program::read(round_mlir.as_bytes()).expect("read round witness mlir");
         let round_compiled = compile(round_orig.clone(), &Options::default(), &target).expect("compile round witness");
+        assert!(
+            round_compiled.steps.iter().any(|s| matches!(
+                &s.action,
+                crate::compile::Action::Launch(k) if k.name == rime_xla::schema::COMPOSITE_TILED_FUSED
+            )),
+            "F16->BF16->Convert(F16)->F16 chain must fuse into rime.tiled_fused with explicit round bf16 hook"
+        );
         let round_ref = compile(round_orig, &Options::default(), &Target::default()).expect("compile round ref");
         let mut a_r = vec![0u16; 128 * 64];
         let mut w1_r = vec![0u16; 64 * 64];
-        let mut w2_r = vec![0.0f32; 64 * 64];
+        let mut w2_r = vec![0u16; 64 * 64];
         for row in 0..128 {
-            a_r[row * 64] = 0x3f80;     // 1.0 bf16
-            a_r[row * 64 + 1] = 0x3f80; // 1.0 bf16
+            a_r[row * 64] = 0x3c00;     // 1.0 f16
+            a_r[row * 64 + 1] = 0x3c00; // 1.0 f16
         }
         for col in 0..64 {
-            w1_r[col] = 0x3f80;         // 1.0 bf16
-            w1_r[64 + col] = 0x3b00;    // 1/512 bf16
-            w2_r[col * 64 + col] = 1.0; // identity f32
+            w1_r[col] = 0x3c00;         // 1.0 f16
+            w1_r[64 + col] = 0x1800;    // 1/512 = 2^-9 f16 (exp=15-9=6 -> 6<<10 = 0x1800)
+            w2_r[col * 64 + col] = 0x3c00; // identity f16
         }
         let r_in = vec![vec![
             a_r.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -1461,7 +1469,7 @@ mod tests {
         ]];
         let got_r = run(&round_compiled, &r_in);
         let want_r = run(&round_ref, &r_in);
-        assert_eq!(got_r, want_r, "fused BF16->F32 Convert chain must preserve exact BF16 rounding (1.0, not 1.001953125)");
+        assert_eq!(got_r, want_r, "fused F16->BF16->F16 Convert chain must preserve exact BF16 rounding (1.0, not 1.001953125)");
         let first_f32 = f32::from_le_bytes(got_r[0][0][0..4].try_into().unwrap());
         assert_eq!(first_f32, 1.0f32);
 

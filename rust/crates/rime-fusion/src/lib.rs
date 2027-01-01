@@ -6883,7 +6883,7 @@ mod tests {
         let (n_g2, g2) = g.push_node(
             Op::Composite { name: "rime.gemm".into(), version: 1, attrs: gemm_attrs },
             vec![mid[0], w2[0]],
-            vec![sh],
+            vec![sh.clone()],
         );
         g.outputs = vec![g2[0]];
 
