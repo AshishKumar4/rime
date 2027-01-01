@@ -568,7 +568,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
     // ---- Role 3: Warp 12 (TMA Load K/V once, then 2-stage Q ring + 1-stage dO) ----
     let emit_load_q_stage = |body: &mut Vec<String>, tile_reg: &str, stage_reg: &str, tag: &str| {
         emit_tile_origin_order(body, spec, tile_reg, ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
-        emit_elected_tma_issue(body, "%p_loads", &format!("L_128_LQ_{tag}"), false, |body| {
+        emit_elected_tma_issue(body, "%p_loads", &format!("L_128_LQ_{tag}"), true, |body| {
             body.extend([
                 format!("mad.lo.u32 %r_q_addr, {stage_reg}, {}, %r_smem32;", lay.k_bytes),
                 format!("add.u32 %r_q_addr, %r_q_addr, {};", lay.q_slots_off),
@@ -586,7 +586,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
     };
     let emit_load_do = |body: &mut Vec<String>, tile_reg: &str, tag: &str| {
         emit_tile_origin_order(body, spec, tile_reg, ("%r_q", "%r_bid_bh", "%r_q_head"), None, walk_order);
-        emit_elected_tma_issue(body, "%p_loads", &format!("L_128_LDO_{tag}"), false, |body| {
+        emit_elected_tma_issue(body, "%p_loads", &format!("L_128_LDO_{tag}"), true, |body| {
             body.extend([
                 format!("add.u32 %r_do_addr, %r_smem32, {};", lay.do_off),
                 format!("add.u32 %r_bar, %r_smem32, {BWD128_DO_FULL_BAR};"),
@@ -605,7 +605,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
         "@%p_done bra L_128_ROLE_EXIT;".into(),
     ]);
-    emit_elected_tma_issue(&mut body, "%p_loads", "L_128_KV_DONE", false, |body| {
+    emit_elected_tma_issue(&mut body, "%p_loads", "L_128_KV_DONE", true, |body| {
         body.extend([
             format!("add.u32 %r_k_addr, %r_smem32, {};", lay.k_off),
             format!("add.u32 %r_v_addr, %r_smem32, {};", lay.v_off),
@@ -1811,7 +1811,19 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
         "@%p_done bra L_DQWS_ROLE_EXIT;".into(),
     ]);
-    emit_held_query_tiles(&mut body, spec, Some((lay.q_off, lay.overlay_off)), &format!("%r_smem32 + {DQWS_HELD_BAR}"));
+    let held_tx = 2 * 128 * head_cols * 2;
+    emit_elected_tma_issue(&mut body, "%p_loads", "L_DQWS_HELD_DONE", true, |body| {
+        body.extend([
+            format!("add.u32 %r_bar, %r_smem32, {DQWS_HELD_BAR};"),
+            format!("add.u32 %r_q_addr, %r_smem32, {};", lay.q_off),
+            format!("add.u32 %r_do_addr, %r_smem32, {};", lay.overlay_off),
+        ]);
+        emit_tma_expect_tx(body, "%r_bar", held_tx, false);
+        emit_tma_desc(body, "%rd_tmap_q", "tmap_q");
+        emit_bwd_tma_load(body, spec, true, MmaDType::Bf16, head_cols, 128, "%r_q_addr", "%rd_tmap_q", ("%r_q", "%r_bid_bh", "%r_q_head"), "%r_bar");
+        emit_tma_desc(body, "%rd_tmap_do", "tmap_do");
+        emit_bwd_tma_load(body, spec, true, MmaDType::Bf16, head_cols, 128, "%r_do_addr", "%rd_tmap_do", ("%r_q", "%r_bid_bh", "%r_q_head"), "%r_bar");
+    });
     wait_off(&mut body, DQWS_DO_READY_BAR, "0", "LD_DOR");
     body.extend([
         "mov.u32 %r_kidx, 0;".into(),
@@ -1846,7 +1858,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
             "bar.warp.sync 0xffffffff;".into(),
         ]);
     }
-    emit_elected_tma_issue(&mut body, "%p_loads", "L_DQWS_LK_DONE", false, |body| {
+    emit_elected_tma_issue(&mut body, "%p_loads", "L_DQWS_LK_DONE", true, |body| {
         body.extend([
             format!("mad.lo.u32 %r_k_addr, %r_k_st, {}, %r_smem32;", lay.k_bytes),
             format!("add.u32 %r_k_addr, %r_k_addr, {};", lay.overlay_off),
@@ -1866,7 +1878,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
     ]);
     wait_cta(&mut body, "%r_bar", "%r_parity", "LD_VE");
     body.push("L_DQWS_LD_V_GO:".into());
-    emit_elected_tma_issue(&mut body, "%p_loads", "L_DQWS_LV_DONE", false, |body| {
+    emit_elected_tma_issue(&mut body, "%p_loads", "L_DQWS_LV_DONE", true, |body| {
         body.extend([
             format!("mad.lo.u32 %r_v_addr, %r_v_st, {}, %r_smem32;", lay.k_bytes),
             format!("add.u32 %r_v_addr, %r_v_addr, {};", lay.v_ring_off),
@@ -2318,7 +2330,7 @@ fn build_blackwell_ws_dq_kernel(spec: &AttentionCodegenSpec, tmem_columns: u32, 
             "%r_q_addr", "%r_do_addr", "%r_k_addr", "%r_v_addr", "%r_tmem_row", "%r_tmem_dq_row",
             "%r_tmem_s_row", "%r_tmem_dp_row", "%r_tmem_do_row", "%r_tmem_col", "%r_step_a",
             "%r_step_b", "%r_p_off", "%r_swz", "%r_bt_any", "%r_bt_w0", "%r_bt_q", "%r_bt_t",
-            "%r_bt_v", "%r_bt_bal", "%r_kv", "%r_kv_end", "%r_q_row_base",
+            "%r_bt_v", "%r_bt_bal", "%r_kv", "%r_kv_end", "%r_q_last", "%r_q_row_base",
             "%r_vm0", "%r_vm1", "%r_vm_lo", "%r_vm_hi", "%r_vm_t", "%r_win_hi", "%r_kv_uni_doc",
         ]),
         PtxRegDecl::named(PtxType::B64, &["%rd_desc_a", "%rd_desc_b", "%rd_dq_sc2", "%rd_dq_nlse2", "%rd_dq_nlt2", "%rd_dq_nd2", "%rd_dq_scln2", "%rd_dq_t"]),
