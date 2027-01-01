@@ -17617,9 +17617,9 @@ fn phase3_tuples_caller_layouts_offline_aot_and_new_stablehlo_chlo_ops() {
         %na64 = "chlo.next_after"(%x64, %cl64) : (tensor<6xf64>, tensor<6xf64>) -> tensor<6xf64>
         %erf32 = "chlo.erf"(%x32) : (tensor<4xf32>) -> tensor<4xf32>
         %conj = "chlo.conj"(%zc) : (tensor<2xcomplex<f32>>) -> tensor<2xcomplex<f32>>
-        %tk_v, %tk_i = "chlo.top_k"(%tk_in) <{k = 3 : i64, largest = true}> : (tensor<5xf32>) -> (tensor<3xf32>, tensor<3xi32>)
-        %sm_v, %sm_i = "chlo.top_k"(%tk_in) <{k = 2 : i64, largest = false}> : (tensor<5xf32>) -> (tensor<2xf32>, tensor<2xi32>)
-        "func.return"(%erf64, %erfc64, %inv64, %asin, %acos, %atan, %sinh, %cosh, %asinh, %acosh, %atanh, %cl, %na, %erf32, %conj, %tk_v, %tk_i, %sm_v, %sm_i, %na64) : (
+        %tk:2 = "chlo.top_k"(%tk_in) <{k = 3 : i64, largest = true}> : (tensor<5xf32>) -> (tensor<3xf32>, tensor<3xi32>)
+        %sm:2 = "chlo.top_k"(%tk_in) <{k = 2 : i64, largest = false}> : (tensor<5xf32>) -> (tensor<2xf32>, tensor<2xi32>)
+        "func.return"(%erf64, %erfc64, %inv64, %asin, %acos, %atan, %sinh, %cosh, %asinh, %acosh, %atanh, %cl, %na, %erf32, %conj, %tk#0, %tk#1, %sm#0, %sm#1, %na64) : (
           tensor<6xf64>, tensor<6xf64>, tensor<6xf64>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
           tensor<4xf32>, tensor<4xf32>, tensor<4xf32>,
