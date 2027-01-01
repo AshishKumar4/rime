@@ -384,29 +384,41 @@ pub fn calibrated_launch_seconds(
     score_launches(facts, family, &entries, quote)
 }
 
-/// CM02 GBDT-calibrated standalone runtime quote (seconds) for one unfused pointwise/elementwise
-/// op moving `io_bytes` over `elements` on `facts`' device, priced on the exact same `"rows"`
-/// `quote` clock as [`row_plan_seconds`].
+/// Hardware work summary for one generic vectorized pointwise/elementwise launch priced via
+/// [`raw_pointwise_seconds`] on the `"rows"` calibrated clock.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PointwiseWork {
+    pub io_bytes: u64,
+    pub out_bytes: u64,
+    pub operations: f64,
+    pub exponentials: f64,
+    pub conversions: f64,
+    pub live_regs: u32,
+}
+
+/// CM02 GBDT-calibrated standalone runtime quote (seconds) for one vectorized pointwise/elementwise
+/// launch (`loops` 16B-vectorized grid), priced on the exact same `"rows"` `quote` clock and
+/// `rows_resident` occupancy model as [`row_plan_seconds`].
 pub fn raw_pointwise_seconds(
-    io_bytes: u64,
-    elements: u64,
+    pw: PointwiseWork,
     facts: &NvidiaTargetFacts,
 ) -> Result<f64, IsaLegalityError> {
     let threads = 256u32.min(facts.max_threads_per_block).max(32);
-    let resident = i64::from(
-        attention_cta_resident(threads, 0, 0, facts)
-            .min(facts.resident_blocks)
-            .max(1),
-    );
-    let programs = i64::try_from(elements.max(1).div_ceil(u64::from(threads)).max(1)).unwrap_or(i64::MAX);
-    let bytes_f = io_bytes as f64;
+    let live_regs = pw.live_regs.max(32);
+    let resident = rows_resident(facts, threads, 0, live_regs)?;
+    let programs = i64::try_from(pw.out_bytes.max(1).div_ceil(u64::from(threads) * 16).max(1))
+        .unwrap_or(i64::MAX);
+    let bytes_f = pw.io_bytes as f64;
     let work = Work {
         device_bytes: bytes_f,
         l2_bytes: bytes_f,
+        operations: pw.operations,
+        exponentials: pw.exponentials,
+        conversions: pw.conversions,
         kernels: 1.0,
         ..Work::default()
     };
-    calibrated_launch_seconds(facts, "rows", work, (programs, resident, threads, 0), &[])
+    score_launches(facts, "rows", &[(work, (programs, resident, threads, 0), live_regs)], quote)
 }
 
 fn score_launch<F, E>(
@@ -10605,7 +10617,16 @@ fn row_schedule_key(
     (rows, cols, geometry, live_regs).hash(&mut h);
     match resolved {
         RowPriceSpec::RowNorm { spec, backward, opts, .. } => {
-            (0u8, backward, spec.kind, row_norm_fwd_warp_per_row(spec, opts), spec.epilogue, spec.accurate)
+            (
+                0u8,
+                backward,
+                spec.kind,
+                spec.residual,
+                spec.gate_form,
+                row_norm_fwd_warp_per_row(spec, opts),
+                spec.epilogue,
+                spec.accurate,
+            )
                 .hash(&mut h);
         }
         RowPriceSpec::Swiglu(s) => (1u8, s.backward, s.accurate).hash(&mut h),

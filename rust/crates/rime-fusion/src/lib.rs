@@ -143,10 +143,45 @@ fn effective_operand_bytes(graph: &Graph, index: &GraphIndex, mut val: ValueId) 
     best
 }
 
-/// Estimated standalone runtime (launch + DRAM reads/writes) of one raw non-view op in `graph`
-/// on the exact same CM02 GBDT-calibrated `"rows"` clock (`raw_pointwise_seconds`) used by Stage 4
-/// planners (`row_plan_seconds`). Returns `None` if calibration is unavailable so components never
-/// silently mix analytic DRAM estimates with GBDT-calibrated quotes.
+fn pointwise_op_work(op: &crate::ir::Op, elems: f64) -> (f64, f64, f64) {
+    use crate::ir::{BinaryOp, Op, UnaryOp};
+    match op {
+        Op::Unary(UnaryOp::Sigmoid | UnaryOp::Silu) => (3.0 * elems, elems, 0.0),
+        Op::Unary(UnaryOp::GeluTanh) => (6.0 * elems, elems, 0.0),
+        Op::Unary(
+            UnaryOp::Exp
+            | UnaryOp::Exp2
+            | UnaryOp::Log
+            | UnaryOp::Log2
+            | UnaryOp::Sqrt
+            | UnaryOp::Rsqrt
+            | UnaryOp::Recip
+            | UnaryOp::Tanh
+            | UnaryOp::Erf,
+        )
+        | Op::Binary(BinaryOp::Div) => (elems, elems, 0.0),
+        Op::Unary(_) | Op::Binary(_) | Op::Compare(_) | Op::Select | Op::Clamp => {
+            (elems, 0.0, 0.0)
+        }
+        Op::Convert => (0.0, 0.0, elems),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+fn narrow_io_conversions(graph: &Graph, values: impl Iterator<Item = ValueId>, elems: f64) -> f64 {
+    let narrow = values
+        .filter(|&v| {
+            let bw = graph.value_shape(v).dtype.byte_width();
+            bw > 0 && bw < 4
+        })
+        .count();
+    (narrow as f64) * elems
+}
+
+/// Estimated standalone runtime (launch + DRAM reads/writes + compute) of one raw non-view op in
+/// `graph` on the exact same CM02 GBDT-calibrated `"rows"` clock (`raw_pointwise_seconds`) used by
+/// Stage 4 planners (`row_plan_seconds`). Returns `None` if calibration is unavailable so
+/// components never silently mix analytic DRAM estimates with GBDT-calibrated quotes.
 fn raw_node_unfused_seconds(
     graph: &Graph,
     index: &GraphIndex,
@@ -164,15 +199,32 @@ fn raw_node_unfused_seconds(
         .iter()
         .map(|&v| graph.value_shape(v).byte_size().unwrap_or(0))
         .fold(0u64, u64::saturating_add);
-    let io_bytes = read_bytes.saturating_add(write_bytes);
-    let elems: u64 = node
+    let elems = node
         .results
         .iter()
         .filter_map(|&v| graph.value_shape(v).num_elements())
         .max()
         .unwrap_or(1)
-        .max(1);
-    rime_ptx::codegen::cost::raw_pointwise_seconds(io_bytes, elems, &target)
+        .max(1) as f64;
+    let (operations, exponentials, op_convs) = pointwise_op_work(&node.op, elems);
+    let io_convs = if matches!(node.op, crate::ir::Op::Convert) {
+        0.0
+    } else {
+        narrow_io_conversions(
+            graph,
+            node.operands.iter().chain(&node.results).copied(),
+            elems,
+        )
+    };
+    let pw = rime_ptx::codegen::cost::PointwiseWork {
+        io_bytes: read_bytes.saturating_add(write_bytes),
+        out_bytes: write_bytes.max(1),
+        operations,
+        exponentials,
+        conversions: op_convs + io_convs,
+        live_regs: 32,
+    };
+    rime_ptx::codegen::cost::raw_pointwise_seconds(pw, &target)
         .ok()
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
 }
@@ -189,15 +241,36 @@ fn tile_loop_calibrated_saved_seconds(
 ) -> Option<f64> {
     let mut unfused_s = 0.0f64;
     let mut compute_nodes = 0usize;
+    let mut operations = 0.0f64;
+    let mut exponentials = 0.0f64;
+    let mut conversions = 0.0f64;
     for &nid in &rep.replaced_nodes {
         let node = graph.node(nid);
         if is_zero_cost_view_op(&node.op) {
             continue;
         }
-        if matches!(node.op, crate::ir::Op::Composite { .. } | crate::ir::Op::Dot(_)) {
+        if matches!(
+            node.op,
+            crate::ir::Op::Composite { .. }
+                | crate::ir::Op::Dot(_)
+                | crate::ir::Op::Reduce { .. }
+                | crate::ir::Op::Gather(_)
+                | crate::ir::Op::Opaque { .. }
+        ) {
             return None;
         }
         compute_nodes += 1;
+        let elems = node
+            .results
+            .iter()
+            .filter_map(|&v| graph.value_shape(v).num_elements())
+            .max()
+            .unwrap_or(1)
+            .max(1) as f64;
+        let (ops, exps, convs) = pointwise_op_work(&node.op, elems);
+        operations += ops;
+        exponentials += exps;
+        conversions += convs;
         unfused_s += raw_node_unfused_seconds(graph, index, target, nid)?;
     }
     if compute_nodes == 0 {
@@ -215,21 +288,30 @@ fn tile_loop_calibrated_saved_seconds(
         .filter_map(|s| s.value)
         .map(|v| graph.value_shape(v).byte_size().unwrap_or(0))
         .fold(0u64, u64::saturating_add);
-    let elems: u64 = rep
+    let elems = rep
         .results
         .iter()
         .filter_map(|s| s.value)
         .filter_map(|v| graph.value_shape(v).num_elements())
         .max()
         .unwrap_or(1)
-        .max(1);
-    let fused_s = rime_ptx::codegen::cost::raw_pointwise_seconds(
-        read_bytes.saturating_add(write_bytes),
+        .max(1) as f64;
+    conversions += narrow_io_conversions(
+        graph,
+        rep.operands.iter().chain(&rep.results).filter_map(|s| s.value),
         elems,
-        &target,
-    )
-    .ok()
-    .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
+    );
+    let pw = rime_ptx::codegen::cost::PointwiseWork {
+        io_bytes: read_bytes.saturating_add(write_bytes),
+        out_bytes: write_bytes.max(1),
+        operations,
+        exponentials,
+        conversions,
+        live_regs: 36,
+    };
+    let fused_s = rime_ptx::codegen::cost::raw_pointwise_seconds(pw, &target)
+        .ok()
+        .filter(|secs| secs.is_finite() && *secs >= 0.0)?;
     let delta = unfused_s - fused_s;
     delta.is_finite().then_some(delta)
 }
@@ -486,7 +568,9 @@ fn reconcile_component_scores<P>(
         }
         let r = find(&mut parent, ci);
         let (all_exact, all_product) = comp_clocks[&r];
-        let raw = if all_exact {
+        let raw = if !use_cost_gate {
+            sc.fallback
+        } else if all_exact {
             sc.exact.unwrap_or(sc.fallback)
         } else if all_product {
             sc.product.unwrap_or(sc.fallback)
@@ -2019,6 +2103,7 @@ fn compete_composed_with_tile_loops(
             quote_rep,
             quote_baseline,
         );
+        eprintln!("DIAG phase2_tmpl: name={} nodes={:?} exact={:?} fb={:.6e}", current_committed[comp[0]].rep.composite_name, current_committed[comp[0]].rep.replaced_nodes, exact_s, fallback_s);
         let group_size = comp.len();
         let group_id = (group_size > 1).then(|| {
             let g = next_group;
@@ -2063,6 +2148,7 @@ fn compete_composed_with_tile_loops(
         let canonical_ops: Vec<ValueId> =
             synthetic_rep.operands.iter().filter_map(|s| s.value).collect();
         let exact_s = tile_loop_calibrated_saved_seconds(graph, index, target, &synthetic_rep);
+        eprintln!("DIAG tile_loop: nodes={:?} exact={:?} fb={:.6e}", covered_nodes, exact_s, extra.saved_seconds);
         let id = candidates.len();
         candidates.push(partition_milp::FusedRegionCandidate {
             id,
