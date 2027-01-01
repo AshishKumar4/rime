@@ -2589,25 +2589,27 @@ impl TpuEmitState {
                     emit_store_vec_or_smem(
                         &mut self.out, indent, &mut next_ssa, st_v, &st_ssa, &st_ty, &vn, &st_vty, "st_s",
                     );
-                    let mut out_val = vn;
-                    let mut cur_vty = st_vty;
-                    if st_v.shape != out_v.shape {
-                        let shaped = format_mlir_vector(&out_v.shape, st_v.dtype);
-                        let sc = next_ssa("st_sc");
-                        let _ = writeln!(self.out, "{indent}{sc} = vector.shape_cast {out_val} : {cur_vty} to {shaped}");
-                        out_val = sc;
-                        cur_vty = shaped;
+                    if output != state {
+                        let mut out_val = vn;
+                        let mut cur_vty = st_vty;
+                        if st_v.shape != out_v.shape {
+                            let shaped = format_mlir_vector(&out_v.shape, st_v.dtype);
+                            let sc = next_ssa("st_sc");
+                            let _ = writeln!(self.out, "{indent}{sc} = vector.shape_cast {out_val} : {cur_vty} to {shaped}");
+                            out_val = sc;
+                            cur_vty = shaped;
+                        }
+                        let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
+                        if needs_cast(st_v.dtype, out_v.dtype) {
+                            let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
+                            let c = next_ssa("st_cvt");
+                            let _ = writeln!(self.out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
+                            out_val = c;
+                        }
+                        emit_store_vec_or_smem(
+                            &mut self.out, indent, &mut next_ssa, out_v, out_ssa, out_ty, &out_val, &out_vty, "sto_s",
+                        );
                     }
-                    let out_vty = format_mlir_vector(&out_v.shape, out_v.dtype);
-                    if needs_cast(st_v.dtype, out_v.dtype) {
-                        let cvt = scalar_cast_op(st_v.dtype, out_v.dtype)?;
-                        let c = next_ssa("st_cvt");
-                        let _ = writeln!(self.out, "{indent}{c} = {cvt} {out_val} : {cur_vty} to {out_vty}");
-                        out_val = c;
-                    }
-                    emit_store_vec_or_smem(
-                        &mut self.out, indent, &mut next_ssa, out_v, out_ssa, out_ty, &out_val, &out_vty, "sto_s",
-                    );
                 }
                 ScheduleOp::Elementwise { inputs, output, .. } => {
                     if let Some(TileOpAttachment::Hook { program_canonical }) =

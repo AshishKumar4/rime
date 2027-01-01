@@ -12,10 +12,11 @@
 //!   CTA `RowSums` reduction with convergent warp-0 lane-parallel stores.
 
 use rime_facts::TargetSm;
+use rime_schedule::dynamic_work::{DYNAMIC_WORK_HEADER_BYTES, OFF_EARLY_EXIT_MASK};
 use rime_schedule::ir::{ScalarDType, TargetCapabilities};
 use rime_schedule::tile_graph::{
-    DynamicWorkBound, GridRemap, RowOutputKind, RowReduceMode, TileOpAttachment, TiledProgram,
-    validate_tiled_program_with_access_plan,
+    DynamicWorkAxis, DynamicWorkBound, GridRemap, RowOutputKind, RowReduceMode, TileOpAttachment,
+    TiledProgram, validate_tiled_program_with_access_plan,
 };
 use rime_schedule::verify::VerifiedReport;
 
@@ -122,7 +123,9 @@ struct DecodedRowProgram {
 
 fn validate_row_dynamic_work(dw: Option<DynamicWorkBound>) -> Result<(), RowSpecError> {
     if let Some(dw) = dw {
-        if !dw.count_offset.is_multiple_of(4) || dw.count_offset >= 4096 {
+        if !dw.count_offset.is_multiple_of(4)
+            || (dw.count_offset as usize) + 4 > DYNAMIC_WORK_HEADER_BYTES
+        {
             return Err(RowSpecError::InvalidChainConfig);
         }
         if dw.early_exit_bit.is_some_and(|b| b >= 32) {
@@ -142,20 +145,42 @@ fn push_dynamic_work_abi_param(
         .ok_or(RowSpecError::InvalidChainConfig)
 }
 
+fn set_dynamic_work_arg_start(formal_abi: &mut crate::codegen::abi::FormalKernelAbi, enabled: bool) {
+    if enabled {
+        let mut starts = vec![1u8; formal_abi.arg_specs.len()];
+        if let Some(last) = starts.last_mut() {
+            *last = 64;
+        }
+        formal_abi.starts.args = starts;
+    }
+}
+
 fn emit_row_dynamic_work_check(body: &mut Vec<String>, dw: Option<DynamicWorkBound>) {
     let Some(dw) = dw else { return };
-    body.push("ld.param.u64 %rd_dyn, [p_dyn_work]; cvta.to.global.u64 %rd_dyn, %rd_dyn;".into());
+    body.push("ld.param.u64 %rd_dyn, [p_dyn_hdr]; cvta.to.global.u64 %rd_dyn, %rd_dyn;".into());
     if let Some(bit) = dw.early_exit_bit {
-        body.push("ld.global.u32 %r_dw, [%rd_dyn + 40];".into());
+        body.push(format!("ld.global.u32 %r_dw, [%rd_dyn + {OFF_EARLY_EXIT_MASK}];"));
         body.push(format!("and.b32 %r_dw, %r_dw, {};", 1u32 << bit));
         body.push("setp.ne.u32 %p_oob, %r_dw, 0; @%p_oob bra L_exit;".into());
+    }
+    match dw.axis {
+        DynamicWorkAxis::X => body.push("mov.u32 %r_dw_ax, %ctaid.x;".into()),
+        DynamicWorkAxis::Y => body.push("mov.u32 %r_dw_ax, %ctaid.y;".into()),
+        DynamicWorkAxis::Z => body.push("mov.u32 %r_dw_ax, %ctaid.z;".into()),
+        DynamicWorkAxis::Linear => {
+            body.push("mov.u32 %r_dw_ax, %ctaid.z;".into());
+            body.push("mov.u32 %r_dw, %nctaid.y;".into());
+            body.push("mad.lo.u32 %r_dw_ax, %r_dw_ax, %r_dw, %ctaid.y;".into());
+            body.push("mov.u32 %r_dw, %nctaid.x;".into());
+            body.push("mad.lo.u32 %r_dw_ax, %r_dw_ax, %r_dw, %ctaid.x;".into());
+        }
     }
     if dw.count_offset == 0 {
         body.push("ld.global.u32 %r_dw, [%rd_dyn];".into());
     } else {
         body.push(format!("ld.global.u32 %r_dw, [%rd_dyn + {}];", dw.count_offset));
     }
-    body.push("setp.ge.u32 %p_oob, %r_row, %r_dw; @%p_oob bra L_exit;".into());
+    body.push("setp.ge.u32 %p_oob, %r_dw_ax, %r_dw; @%p_oob bra L_exit;".into());
 }
 
 fn decode_single_elem_op(
@@ -539,6 +564,7 @@ fn plan_decoded_row_program(
         smem_bytes,
     });
     formal_abi.allowed_aliases = allowed_aliases;
+    set_dynamic_work_arg_start(&mut formal_abi, dec.dynamic_work.is_some());
     plan_row_kernel(
         facts.target_sm,
         row_program_legalize_dtype(program),
@@ -1100,7 +1126,7 @@ fn emit_verified_row_program_kernel(
         PtxRegDecl::named(
             PtxType::U32,
             if dec.dynamic_work.is_some() {
-                &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_dw"]
+                &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col", "%r_dw", "%r_dw_ax"]
             } else {
                 &["%r_rows", "%r_cols", "%r_row", "%r_tid", "%r_col"]
             },
@@ -1402,7 +1428,7 @@ fn plan_decoded_row_reduce_program(
     }
     check_param_budget(params.len())?;
 
-    let formal_abi = plain_row_abi(PlainRowAbi {
+    let mut formal_abi = plain_row_abi(PlainRowAbi {
         param_roles,
         scalar_rules,
         arg_specs,
@@ -1415,6 +1441,7 @@ fn plan_decoded_row_reduce_program(
         ],
         smem_bytes: dec.total_smem_bytes,
     });
+    set_dynamic_work_arg_start(&mut formal_abi, dec.dynamic_work.is_some());
     plan_row_kernel(
         facts.target_sm,
         dec.input_specs[0].0,
@@ -1963,7 +1990,7 @@ fn emit_verified_row_reduce_program_kernel(
         "%r_smem_base", "%r_soff", "%r_saddr",
     ];
     if dec.dynamic_work.is_some() {
-        u32s.push("%r_dw");
+        u32s.extend(["%r_dw", "%r_dw_ax"]);
     }
     if need_stage {
         preds.push("%p_staged");
@@ -2198,6 +2225,12 @@ mod tests {
         let p4_low = NvidiaPtxLowerer
             .lower_tiled(&p4_tiled, &TargetSm::Sm103a)
             .expect("lower Parts(4) RowProgram with DynamicWorkBound");
+        assert_eq!(p4_low.kernel.params.last().map(|p| p.name.as_str()), Some("p_dyn_hdr"));
+        assert_eq!(
+            p4_low.abi.arg_specs.last().map(|s| s.dtype_mask),
+            Some(dtype_bit(crate::codegen::abi::BufferDType::U8))
+        );
+        assert_eq!(p4_low.abi.starts.args.last().copied(), Some(64));
         let p4p = &p4_low.kernel.params;
         for (cols, active_rows, early_mask) in [(16usize, 2u32, 0u32), (19usize, 3u32, 0u32), (16usize, 4u32, 1u32 << 3)] {
             let rows = 4usize;
@@ -2209,10 +2242,10 @@ mod tests {
                     }
                 }
             }
-            let mut hdr = vec![0u32; 1024];
-            hdr[16 / 4] = active_rows;
-            hdr[40 / 4] = early_mask;
-            let hdr_bytes: Vec<u8> = hdr.into_iter().flat_map(u32::to_le_bytes).collect();
+            let mut hdr = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+            hdr.active_rows = active_rows;
+            hdr.early_exit_mask = early_mask;
+            let hdr_bytes = hdr.to_le_bytes().to_vec();
             let sentinel = vec![7.5f32; rows * cols];
             let res = run_ptx_grid(
                 &p4_low.ptx_text,
@@ -2240,6 +2273,42 @@ mod tests {
                     assert!((got[r * cols + c] - want).abs() <= 0.125, "Parts(4) dyn_work ({cols},{active_rows},{early_mask}) [{r},{c}]: got={} want={want}", got[r * cols + c]);
                 }
             }
+        }
+        // Verify non-X `DynamicWorkAxis::Y` is honored (grid.y = 0 runs when num_tiles_y = 1,
+        // exits when num_tiles_y = 0, regardless of active_rows = 4).
+        let p4_y = p4_tiled.with_dynamic_work(rime_schedule::tile_graph::DynamicWorkBound {
+            count_offset: rime_schedule::dynamic_work::OFF_NUM_TILES_Y,
+            axis: rime_schedule::tile_graph::DynamicWorkAxis::Y,
+            early_exit_bit: None,
+        });
+        let p4_y_low = NvidiaPtxLowerer
+            .lower_tiled(&p4_y, &TargetSm::Sm103a)
+            .expect("lower Parts(4) RowProgram with DynamicWorkAxis::Y");
+        for (tiles_y, runs) in [(0u32, false), (1u32, true)] {
+            let (rows, cols) = (2usize, 16usize);
+            let inp = vec![1.0f32; rows * 4 * cols];
+            let sentinel = vec![5.0f32; rows * cols];
+            let mut hdr = rime_schedule::dynamic_work::DynamicWorkHeader::new();
+            hdr.active_rows = 4;
+            hdr.num_tiles_y = tiles_y;
+            let py = &p4_y_low.kernel.params;
+            let res = run_ptx_grid(
+                &p4_y_low.ptx_text,
+                [rows as u32, 1],
+                64,
+                0,
+                &[
+                    (py[0].name.as_str(), ParamVal::Buf(0)),
+                    (py[1].name.as_str(), ParamVal::Buf(1)),
+                    (py[2].name.as_str(), ParamVal::U32(rows as u32)),
+                    (py[3].name.as_str(), ParamVal::U32(cols as u32)),
+                    (py[4].name.as_str(), ParamVal::Buf(2)),
+                ],
+                vec![bf16_bytes(&inp), bf16_bytes(&sentinel), hdr.to_le_bytes().to_vec()],
+            );
+            let got = read_bf16s(&res.buffers[1]);
+            let want = if runs { 2.0 } else { 5.0 };
+            assert!(got.iter().all(|&v| (v - want).abs() <= 0.125), "axis=Y tiles_y={tiles_y}: got={got:?}");
         }
     }
 

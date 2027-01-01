@@ -719,21 +719,35 @@ pub enum DynamicWorkAxis {
 }
 
 /// Optional runtime work-scaling & early-exit contract reading a fixed 4 KiB
-/// `DynamicWorkHeader` device buffer passed as an extra trailing `U64` kernel parameter
-/// (`p_dyn_work`). Enables `<1 µs` O(1) shape-polymorphic monolithic CUDA graph replay
-/// without per-shape graph duplication or per-node `cuGraphExecKernelNodeSetParams`.
+/// [`crate::dynamic_work::DynamicWorkHeader`] device buffer passed as an extra trailing `U64`
+/// kernel parameter (`p_dyn_hdr`, `U8[4096]`, 64-byte aligned). Enables `<1 µs` O(1)
+/// shape-polymorphic monolithic CUDA graph replay without per-shape graph duplication or
+/// per-node `cuGraphExecKernelNodeSetParams`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct DynamicWorkBound {
-    /// Byte offset inside the 4 KiB `DynamicWorkHeader` storing the dynamic `u32` work
-    /// bound (e.g. `16` = `active_rows`, `20`/`24`/`28` = `num_tiles_{x,y,z}`,
-    /// `3200 + 4 * stage_id` = `stage_num_tiles[stage_id]`). Must be 4-byte aligned and `< 4096`.
+    /// Byte offset inside the 4 KiB [`crate::dynamic_work::DynamicWorkHeader`] storing the
+    /// dynamic `u32` work bound (e.g. [`crate::dynamic_work::OFF_ACTIVE_ROWS`],
+    /// [`crate::dynamic_work::OFF_NUM_TILES_X`], or
+    /// [`crate::dynamic_work::DynamicWorkHeader::stage_tiles_offset`]). Must be 4-byte aligned
+    /// and `< 4096`.
     pub count_offset: u32,
     /// Grid axis (or linear CTA index) clamped against the dynamic `u32` count.
     pub axis: DynamicWorkAxis,
-    /// Optional bit index (`0..32`) tested in `early_exit_mask` (header byte offset `40`):
-    /// when `(early_exit_mask & (1 << bit)) != 0`, the CTA/cluster exits immediately before
-    /// any TMEM allocation, cluster barrier, or global memory access.
+    /// Optional bit index (`0..32`) tested in `early_exit_mask`
+    /// ([`crate::dynamic_work::OFF_EARLY_EXIT_MASK`]): when `(early_exit_mask & (1 << bit)) != 0`,
+    /// the CTA/cluster exits immediately before any TMEM allocation, cluster barrier, or global
+    /// memory access.
     pub early_exit_bit: Option<u8>,
+}
+
+impl From<crate::dynamic_work::DynamicWorkBinding> for DynamicWorkBound {
+    fn from(binding: crate::dynamic_work::DynamicWorkBinding) -> Self {
+        Self {
+            count_offset: binding.tile_limit_offset,
+            axis: DynamicWorkAxis::X,
+            early_exit_bit: None,
+        }
+    }
 }
 
 /// Complete device-agnostic tiled kernel program consumed by BOTH [`NvidiaPtxLowerer`] and
@@ -747,8 +761,9 @@ pub struct TiledProgram {
     /// Optional explicit physical shared-memory overlay layout, resolved and lifetime-checked into
     /// [`crate::ir::ScheduleAccessPlan`] without modifying Aeneas-verified `KernelSchedule`.
     pub physical_layout: Option<PhysicalSmemLayout>,
-    /// Optional runtime work-scaling / early-exit bound reading a 4 KiB `DynamicWorkHeader`
-    /// device buffer (appended as trailing `p_dyn_work` U64 kernel argument).
+    /// Optional runtime work-scaling / early-exit bound reading a 4 KiB
+    /// [`crate::dynamic_work::DynamicWorkHeader`] device buffer (appended as trailing
+    /// `p_dyn_hdr` `U8[4096]` U64 kernel argument, 64-byte aligned).
     pub dynamic_work: Option<DynamicWorkBound>,
 }
 
@@ -1284,10 +1299,13 @@ pub fn validate_tiled_program_with_access_plan(
     }
 
     if let Some(dw) = prog.dynamic_work {
-        if !dw.count_offset.is_multiple_of(4) || dw.count_offset >= 4096 {
+        if !dw.count_offset.is_multiple_of(4)
+            || (dw.count_offset as usize) + 4 > crate::dynamic_work::DYNAMIC_WORK_HEADER_BYTES
+        {
             return Err(TiledProgramError::InvalidDynamicWork(format!(
-                "count_offset={} must be 4-byte aligned and < 4096",
-                dw.count_offset
+                "count_offset={} must be 4-byte aligned and < {}",
+                dw.count_offset,
+                crate::dynamic_work::DYNAMIC_WORK_HEADER_BYTES,
             )));
         }
         if let Some(bit) = dw.early_exit_bit
@@ -4971,7 +4989,6 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
     let p_s = views.add(cfg.io_dtype, vec![c.tq64, c.tk64], &["q", "k"], stage_space, false);
     let acc_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let pv_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
-    let acc_out_s = views.add(ScalarDType::F32, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let o_s = views.add(cfg.out_dtype, vec![c.tq64, c.d64], &["q", "d"], stage_space, false);
     let lse_s = views.add(ScalarDType::F32, vec![c.tq64], &["q"], stage_space, false);
 
@@ -5014,7 +5031,7 @@ pub fn build_tiled_bhsd_flash_attention_fwd(
         }),
     );
     ops.push(ScheduleOp::Product { lhs: p_s, rhs: v_s, acc: pv_s, m: cfg.tile_q, n: c.d32, k: cfg.tile_kv, cta_group: 1, role: 0 });
-    ops.push(ScheduleOp::ScanStep { state: acc_s, input: pv_s, output: acc_out_s, role: 0 });
+    ops.push(ScheduleOp::ScanStep { state: acc_s, input: pv_s, output: acc_s, role: 0 });
     ops.push(ScheduleOp::LoopEnd { role: 0 });
 
     let fin_idx = ops.len();
