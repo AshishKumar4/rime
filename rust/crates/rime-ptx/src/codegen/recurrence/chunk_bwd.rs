@@ -5751,16 +5751,30 @@ pub(super) fn build_chunk_bwd_wy_key_body(
             if single && matches!(sign, SmemAccumMode::Sub) {
                 use super::chunk_fwd::{ProductOutput, emit_store_product};
                 let tag = format!("DW_V4_{offset}");
-                let scratch = (io_eb == 2 && n == dk).then_some((a, tag.as_str(), true));
+                // `%r_dq_addr` (`c * dk * 4` B) is untouched before `dQ` (`single == true`), so
+                // every `n`-column `dW` slice drains coalesced 16B `v4.b32` via disjoint
+                // `%r_dq_addr + offset * 128` (`c * dk * 2` B total) with zero pre-barriers.
+                let scratch = if io_eb == 2 && n.is_multiple_of(8) {
+                    let sc_reg = if offset == 0 {
+                        "%r_dq_addr"
+                    } else {
+                        body.push(format!("add.u32 %r_da, %r_dq_addr, {};", offset * 128));
+                        "%r_da"
+                    };
+                    Some((sc_reg, tag.as_str(), false))
+                } else {
+                    None
+                };
                 emit_store_product(body, family, (req.dtype, spec.io_dtype), n, offset, dk, token_stride(hv, width), ProductOutput::Negated, scratch);
-                if !is_last || sync_after {
+                if is_last && sync_after {
                     body.push("bar.sync 0;".into());
                 }
             } else {
                 emit_drain_tc_to_smem_f32(
                     body, family, req.dtype, n, dst, 0, offset, columns, (!single).then_some(sign), swizzled_f32,
                 );
-                if !is_last || sync_after {
+                let reuses_spill = adjoint && pairs.tile(offset).is_none();
+                if (reuses_spill && !is_last) || (is_last && sync_after) {
                     body.push("bar.sync 0;".into());
                 }
             }
