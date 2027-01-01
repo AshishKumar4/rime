@@ -118,8 +118,10 @@ struct LoweredCacheKey {
     sm_count: u32,
 }
 
+type LoweredTiledFused = Arc<(TiledProgram, LoweredSchedule)>;
+
 #[cfg(not(miri))]
-static LOWERED_CACHE: LazyLock<Cache<LoweredCacheKey, Arc<(TiledProgram, LoweredSchedule)>, ()>> =
+static LOWERED_CACHE: LazyLock<Cache<LoweredCacheKey, LoweredTiledFused, ()>> =
     LazyLock::new(|| Cache::with_capacity(256));
 
 /// Shared schedule-build + PTX-lowering step cached across plan and compile so one `TiledFusedDag`
@@ -127,8 +129,8 @@ static LOWERED_CACHE: LazyLock<Cache<LoweredCacheKey, Arc<(TiledProgram, Lowered
 fn build_and_lower_tiled_fused(
     dag: &TiledFusedDag,
     facts: NvidiaTargetFacts,
-) -> Result<Arc<(TiledProgram, LoweredSchedule)>, String> {
-    let build = || -> Result<Arc<(TiledProgram, LoweredSchedule)>, String> {
+) -> Result<LoweredTiledFused, String> {
+    let build = || -> Result<LoweredTiledFused, String> {
         let caps = target_capabilities_for(facts)
             .ok_or_else(|| format!("target capabilities unavailable for {}", facts.target_sm))?;
         let sym = kernel_symbol_for_dag(dag);
@@ -612,7 +614,7 @@ pub(crate) fn plan_stage4_tiled_fused_detailed(
     };
     let secs = estimate_tiled_fused_seconds(
         &plan.dag,
-        &prog,
+        prog,
         lowered.smem_bytes,
         lowered.peak_tmem_columns,
         &lowered.abi.zeroed_ret_indices,
