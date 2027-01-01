@@ -123,6 +123,26 @@ private theorem supports_tma_for_spec
   cases facts.supports_tma <;> cases fam <;> simp [WP.spec_ok]
 
 @[step]
+theorem blackwell_wide_n_tile_valid_spec
+    (uses_cta_group_2 : Bool) (tile_m tile_n : U32) (dtype : codegen.ir.MmaDType) :
+    codegen.legalize.blackwell_wide_n_tile_valid uses_cta_group_2 tile_m tile_n dtype ⦃ b =>
+      b = true → uses_cta_group_2 = true ∧ tile_m = 256#u32 ∧ tile_n.val ≤ 512 ⦄ := by
+  unfold codegen.legalize.blackwell_wide_n_tile_valid
+  cases uses_cta_group_2
+  · simp [WP.spec_ok]
+  · simp only [↓reduceIte]
+    split
+    · rename_i hm
+      split
+      · rename_i hn
+        cases dtype <;> simp [WP.spec_ok, hm, hn]
+      · split
+        · rename_i hn
+          cases dtype <;> simp [WP.spec_ok, hm, hn]
+        · simp [WP.spec_ok]
+    · simp [WP.spec_ok]
+
+@[step]
 private theorem mma_tiles_invalid_spec
     (req : codegen.legalize.IsaRequest)
     (fam : codegen.legalize.NvidiaIsaFamily)
@@ -131,7 +151,8 @@ private theorem mma_tiles_invalid_spec
       b = false →
         req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0 ∧
         (fam = .BlackwellTcgen05Tmem →
-          req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧ req.tile_n.val ≤ 256) ∧
+          req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧
+          req.tile_n.val ≤ (if req.uses_cta_group_2 && req.tile_m == 256#u32 then 512 else 256)) ∧
         (fam = .HopperWgmmaTma → req.tile_n.val ≤ 256) ⦄ := by
   unfold codegen.legalize.mma_tiles_invalid
   split
@@ -164,15 +185,49 @@ private theorem mma_tiles_invalid_spec
                 have hle : ¬ (req.tile_n > 256#u32) := by simpa using hbf
                 scalar_tac
               · cases hcta : req.uses_cta_group_2 <;>
-                  simp only [Bool.false_eq_true, ↓reduceIte, bind_ok] <;>
-                  (split
-                   · simp [WP.spec_ok]
-                   · rename_i hgt
-                     simp only [WP.spec_ok]
-                     intro hbf
-                     refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
-                     have hle : ¬ (req.tile_n > 256#u32) := by simpa using hbf
-                     scalar_tac)
+                  simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]
+                · by_cases hn256 : req.tile_n <= 256#u32
+                  · simp only [hn256, ↓reduceIte, bind_ok]
+                    split
+                    · simp [WP.spec_ok]
+                    · rename_i hgt
+                      simp only [WP.spec_ok]
+                      intro _
+                      refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
+                      simp only [Bool.false_and]
+                      scalar_tac
+                  · simp only [hn256, ↓reduceIte]
+                    step as ⟨valid_n, hvalid⟩
+                    split
+                    · simp [WP.spec_ok]
+                    · simp only [WP.spec_ok]
+                      intro hbf
+                      have hvt : valid_n = true := by simpa using hbf
+                      have hcontra := (hvalid hvt).1
+                      cases hcontra
+                · by_cases hn256 : req.tile_n <= 256#u32
+                  · simp only [hn256, ↓reduceIte, bind_ok]
+                    split
+                    · simp [WP.spec_ok]
+                    · rename_i hgt
+                      simp only [WP.spec_ok]
+                      intro _
+                      refine ⟨hm_pos, hn_pos, hk_pos, fun _ => ⟨by scalar_tac, ?_⟩, (by intro h; cases h)⟩
+                      split_ifs <;> scalar_tac
+                  · simp only [hn256, ↓reduceIte]
+                    step as ⟨valid_n, hvalid⟩
+                    split
+                    · simp [WP.spec_ok]
+                    · rename_i hgt
+                      simp only [WP.spec_ok]
+                      intro hbf
+                      have hvt : valid_n = true := by simpa using hbf
+                      have h := hvalid hvt
+                      have hm256 : req.tile_m = 256#u32 := by tauto
+                      have hn512 : req.tile_n.val ≤ 512 := by tauto
+                      refine ⟨hm_pos, hn_pos, hk_pos, by scalar_tac, ?_, (by intro h; cases h)⟩
+                      simp only [hm256, Bool.true_and, beq_self_eq_true, ↓reduceIte]
+                      exact hn512
               · simp [WP.spec_ok, hm_pos, hn_pos, hk_pos]
 
 private theorem dtype_supported_on_eq_ok (sm : rime_ptx.rime_facts.TargetSm) (dt : codegen.ir.MmaDType) :
@@ -556,7 +611,8 @@ theorem legalize_mma_tiles_spec
         req.uses_mma = true →
           req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0 ∧
           (fam = .BlackwellTcgen05Tmem →
-            req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧ req.tile_n.val ≤ 256) ∧
+            req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧
+            req.tile_n.val ≤ (if req.uses_cta_group_2 && req.tile_m == 256#u32 then 512 else 256)) ∧
           (fam = .HopperWgmmaTma → req.tile_n.val ≤ 256) ⦄ := by
   unfold codegen.legalize.legalize_mma_tiles
   cases hmma : req.uses_mma
@@ -573,7 +629,8 @@ theorem legalize_mma_tiles_spec
           | core.result.Result.Ok () =>
             req.tile_m.val > 0 ∧ req.tile_n.val > 0 ∧ req.tile_k.val > 0 ∧
             (fam = .BlackwellTcgen05Tmem →
-              req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧ req.tile_n.val ≤ 256) ∧
+              req.tile_m.val ≤ (if req.uses_cta_group_2 then 256 else 128) ∧
+              req.tile_n.val ≤ (if req.uses_cta_group_2 && req.tile_m == 256#u32 then 512 else 256)) ∧
             (fam = .HopperWgmmaTma → req.tile_n.val ≤ 256) ⦄ := by
       intro am an ak
       step as ⟨b, hb⟩

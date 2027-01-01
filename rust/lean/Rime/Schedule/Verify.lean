@@ -638,6 +638,31 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
     cases tv.dtype <;> simp only [ir.ScalarDType.bits, lift, bind_ok] <;>
       (cases U64.checked_mul elems _ <;> dsimp only <;> first | simp only [WP.spec_ok] | step as ⟨_, _⟩)
 
+@[step] private theorem is_ring_only_smem_view_spec (schedule : ir.KernelSchedule) (view_id : Std.U32) :
+    ir.KernelSchedule.is_ring_only_smem_view schedule view_id ⦃ _ => True ⦄ := by
+  unfold ir.KernelSchedule.is_ring_only_smem_view ir.KernelSchedule.is_ring_only_smem_view_loop
+  apply loop.spec_decr_nat
+    (fun (st : Bool × Std.Usize) => schedule.ops.length - st.2.val)
+    (fun st => st.2.val ≤ schedule.ops.length)
+  · rintro ⟨rw, oi⟩ hole
+    dsimp only at hole ⊢
+    unfold ir.KernelSchedule.is_ring_only_smem_view_loop.body
+    split
+    · rename_i hlt
+      have holt : oi.val < schedule.ops.length := by
+        simp only [alloc.vec.Vec.len, alloc.vec.Vec.length] at hlt ⊢; scalar_tac
+      step as ⟨so, _⟩
+      cases so <;> dsimp only
+      all_goals
+        first
+        | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩)
+        | (split <;> first
+            | simp only [WP.spec_ok]
+            | (split <;> first | simp only [WP.spec_ok] | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩))
+            | (step as ⟨oi1, hoi1⟩; exact ⟨by omega, by omega⟩))
+    · simp [WP.spec_ok]
+  · exact Nat.zero_le _
+
 @[step] private theorem checked_total_smem_bytes_spec (schedule : ir.KernelSchedule) :
     ir.KernelSchedule.checked_total_smem_bytes schedule ⦃ _ => True ⦄ := by
   unfold ir.KernelSchedule.checked_total_smem_bytes ir.KernelSchedule.checked_total_smem_bytes_loop0
@@ -687,8 +712,13 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
         | false => simp only [Bool.false_eq_true, ↓reduceIte, bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩
         | true =>
           simp only [↓reduceIte]
-          step as ⟨ob⟩
-          cases ob <;> (dsimp only; simp only [bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩)
+          step as ⟨is_ring_only⟩
+          cases is_ring_only with
+          | true => simp only [↓reduceIte, bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            step as ⟨ob⟩
+            cases ob <;> (dsimp only; simp only [bind_ok]; step as ⟨vi1, hvi1⟩; exact ⟨by omega, by omega⟩)
       · simp [WP.spec_ok]
   · exact Nat.zero_le _
 

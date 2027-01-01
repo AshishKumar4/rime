@@ -1096,7 +1096,7 @@ def guarantees : List Guarantee := [
   { entry := `rime_ptx.codegen.semantics.column_scale, proof := `Rime.Ptx.Semantics.column_scale_refines
     domain := "every TMEM scale base (lane < 128, col < 512), row < 128 and column < 512: exact (lane, col) coordinates and NV.Async.Tcgen05.sfbByte" },
   { entry := `rime_ptx.codegen.semantics.operand_address, proof := `Rime.Ptx.Semantics.operand_address_refines
-    domain := "every standard descriptor (abs_lbo=false, start/leading/stride < 2^20), 1/2/4-byte InType, swizzle, orientation and coordinates row, k < 1024: NV.Async.Wgmma.Desc.addrOf" },
+    domain := "every standard descriptor (abs_lbo=false, atom32b=false, start/leading/stride < 2^20), 1/2/4-byte InType, swizzle, orientation and coordinates row, k < 1024: NV.Async.Wgmma.Desc.addrOf" },
   { entry := `rime_ptx.codegen.semantics.has_ended, proof := `Rime.Ptx.Semantics.has_ended_refines
     domain := "every phase count and 1-bit parity: NV.PTX.MBarrier.parityDone" },
   { entry := `rime_ptx.codegen.semantics.arrive, proof := `Rime.Ptx.Semantics.arrive_refines

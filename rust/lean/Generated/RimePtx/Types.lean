@@ -1689,6 +1689,7 @@ structure codegen.semantics.Matrix where
   first_line : Std.U32
   swizzle : rime_cute.swizzle.SwizzleMode
   abs_lbo : Bool
+  atom32b : Bool
 
 /-- [rime_ptx::codegen::semantics::Barrier]
     Source: 'crates/rime-ptx/src/codegen/semantics.rs'
