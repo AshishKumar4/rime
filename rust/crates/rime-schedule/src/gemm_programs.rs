@@ -1222,6 +1222,20 @@ pub fn build_tiled_batched_gemm_program(
         TensorView::row_major(6, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false),
         TensorView::row_major(7, ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false),
     ];
+    let c_mappings = vec![
+        TileDimMap { axis: 0, source: c_z_src, step: 1 },
+        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+        TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+    ];
+    let mut tile_maps = vec![
+        ViewTileMap { view_id: 0, global_shape: a_gs, mappings: a_maps },
+        ViewTileMap { view_id: 1, global_shape: b_gs, mappings: b_maps },
+        ViewTileMap {
+            view_id: 2,
+            global_shape: vec![c_batch, cfg.m, cfg.n],
+            mappings: c_mappings.clone(),
+        },
+    ];
     let mut next_id = 8u32;
     let mut side_ids = Vec::with_capacity(cfg.hook_sides.len());
     for (sdt, sshape, aliased) in &cfg.hook_sides {
@@ -1232,26 +1246,20 @@ pub fn build_tiled_batched_gemm_program(
             2 => &["b", "n"],
             _ => &["b", "m", "n"],
         };
-        views.push(TensorView::row_major(id, *sdt, sshape.clone(), names, MemorySpace::Gmem, false));
         if *aliased {
+            views.push(TensorView::row_major(id, *sdt, vec![1, tm64, tn64], names, MemorySpace::Gmem, false));
+            tile_maps.push(ViewTileMap {
+                view_id: id,
+                global_shape: sshape.clone(),
+                mappings: c_mappings.clone(),
+            });
             c_view.aliased_input = Some(id);
             views[2] = c_view.clone();
+        } else {
+            views.push(TensorView::row_major(id, *sdt, sshape.clone(), names, MemorySpace::Gmem, false));
         }
         side_ids.push(id);
     }
-    let tile_maps = vec![
-        ViewTileMap { view_id: 0, global_shape: a_gs, mappings: a_maps },
-        ViewTileMap { view_id: 1, global_shape: b_gs, mappings: b_maps },
-        ViewTileMap {
-            view_id: 2,
-            global_shape: vec![c_batch, cfg.m, cfg.n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: c_z_src, step: 1 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
-                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
-        },
-    ];
 
     let a_bytes = cfg.dtype.byte_size_of(tm64 * tk64);
     let b_bytes = cfg.dtype.byte_size_of(tn64 * tk64);
@@ -1482,17 +1490,18 @@ pub fn build_tiled_batched_gemm_pipelined_program(
         a_smem,
         b_smem,
     ];
-    let tile_maps = vec![
+    let c_mappings = vec![
+        TileDimMap { axis: 0, source: c_z_src, step: 1 },
+        TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
+        TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
+    ];
+    let mut tile_maps = vec![
         ViewTileMap { view_id: 0, global_shape: a_gs, mappings: a_maps },
         ViewTileMap { view_id: 1, global_shape: b_gs, mappings: b_maps },
         ViewTileMap {
             view_id: 2,
             global_shape: vec![c_batch, cfg.m, cfg.n],
-            mappings: vec![
-                TileDimMap { axis: 0, source: c_z_src, step: 1 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::X), step: tm64 },
-                TileDimMap { axis: 2, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
+            mappings: c_mappings.clone(),
         },
     ];
 
@@ -1512,10 +1521,17 @@ pub fn build_tiled_batched_gemm_pipelined_program(
             2 => &["b", "n"],
             _ => &["b", "m", "n"],
         };
-        views.push(TensorView::row_major(id, *sdt, sshape.clone(), names, MemorySpace::Gmem, false));
         if *aliased {
+            views.push(TensorView::row_major(id, *sdt, vec![1, tm64, tn64], names, MemorySpace::Gmem, false));
+            tile_maps.push(ViewTileMap {
+                view_id: id,
+                global_shape: sshape.clone(),
+                mappings: c_mappings.clone(),
+            });
             c_view.aliased_input = Some(id);
             views[2] = c_view.clone();
+        } else {
+            views.push(TensorView::row_major(id, *sdt, sshape.clone(), names, MemorySpace::Gmem, false));
         }
         side_ids.push(id);
     }
