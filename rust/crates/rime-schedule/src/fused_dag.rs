@@ -1884,32 +1884,8 @@ fn build_attention_gemm_program(
     }
     let io_dt = q_slot.dtype;
     let h_dt = bridge.handoff_dtype;
-    let tkv = seq_kv.min(64) as u32;
     let tn = n.min(64) as u32;
-    // Promote `tile_q = 128` on Blackwell when SMEM fits so `Q @ K^T`, `P @ V`, and `O @ W_o`
-    // all engage native 1-CTA `tcgen05.mma` (`M = 128`) tensor cores.
-    let tq_128_smem = 128u64 * d64 * 2
-        + u64::from(tkv) * d64 * 4
-        + 128u64 * u64::from(tkv) * 6
-        + 128u64 * d64 * 6
-        + d64 * u64::from(tn) * 2
-        + 128u64 * u64::from(tn) * 4
-        + 16_384;
-    let tq = if caps.max_tmem_columns > 0
-        && seq_q >= 128
-        && seq_q.is_multiple_of(128)
-        && matches!(io_dt, ScalarDType::Bf16 | ScalarDType::F16)
-        && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16)
-        && d64.is_multiple_of(16)
-        && !has_bias
-        && !has_mask
-        && tq_128_smem <= caps.max_smem_bytes
-    {
-        128u32
-    } else {
-        seq_q.min(64) as u32
-    };
-    let (tq64, tn64) = (u64::from(tq), u64::from(tn));
+    let tn64 = u64::from(tn);
     let n_tiles = n.div_ceil(tn64);
     let (w_shape, w_gshape) = rhs_tile_and_global_shape(tb, d64, tn64, k, n);
     if w_slot.dtype != h_dt || w_slot.shape != w_gshape {
@@ -1969,32 +1945,72 @@ fn build_attention_gemm_program(
         .ok_or_else(|| bad_dag("Attention -> Gemm must declare stage 1 output"))?;
     let export_lse = dag.outputs.iter().any(|o| o.source == lse_src);
 
-    let cfg = FlashAttentionConfig {
-        batch,
-        num_q_heads: u64::from(heads_q),
-        num_kv_heads: u64::from(heads_kv),
-        seq_q,
-        seq_kv,
-        head_dim: d64,
-        tile_q: tq,
-        tile_kv: tkv,
-        io_dtype: io_dt,
-        out_dtype: h_dt,
-        scale_bits,
-        softcap_bits,
-        causal,
-        window_left: window_left.map(|w| w as i32),
-        window_right: window_right.map(|w| w as i32),
-        bias,
-        mask,
-        sinks,
-        has_segment_ids: has_seg_ids,
-        has_q_start: false,
-        lse_log2,
-    };
-    let mut prog = build_tiled_bhsd_flash_attention_fwd(
-        name, cfg, MemorySpace::Smem, 128, GridRemap::Identity,
-    )?;
+    // Promote `tile_q = 128` on Blackwell when exact aligned SMEM (including trailing `w_s`/`y_s`)
+    // fits `caps.max_smem_bytes`, so `Q @ K^T`, `P @ V`, and `O @ W_o` all run on `tcgen05.mma`.
+    let default_pair = (seq_q.min(64) as u32, seq_kv.min(64) as u32);
+    let mut tile_candidates = Vec::with_capacity(3);
+    if caps.max_tmem_columns > 0
+        && seq_q >= 128
+        && seq_q.is_multiple_of(128)
+        && matches!(io_dt, ScalarDType::Bf16 | ScalarDType::F16)
+        && matches!(h_dt, ScalarDType::Bf16 | ScalarDType::F16)
+        && d64.is_multiple_of(16)
+    {
+        tile_candidates.push((128u32, seq_kv.min(64) as u32));
+        if seq_kv > 32 {
+            tile_candidates.push((128u32, 32u32));
+        }
+    }
+    tile_candidates.push(default_pair);
+
+    let w_bytes = h_dt.byte_size_of(d64 * tn64);
+    let mut chosen: Option<(u32, TiledProgram)> = None;
+    let last_cand = tile_candidates.len() - 1;
+    for (ci, (cand_tq, cand_tkv)) in tile_candidates.into_iter().enumerate() {
+        let cfg = FlashAttentionConfig {
+            batch,
+            num_q_heads: u64::from(heads_q),
+            num_kv_heads: u64::from(heads_kv),
+            seq_q,
+            seq_kv,
+            head_dim: d64,
+            tile_q: cand_tq,
+            tile_kv: cand_tkv,
+            io_dtype: io_dt,
+            out_dtype: h_dt,
+            scale_bits,
+            softcap_bits,
+            causal,
+            window_left: window_left.map(|w| w as i32),
+            window_right: window_right.map(|w| w as i32),
+            bias,
+            mask,
+            sinks,
+            has_segment_ids: has_seg_ids,
+            has_q_start: false,
+            lse_log2,
+        };
+        let cand_prog = build_tiled_bhsd_flash_attention_fwd(
+            name, cfg, MemorySpace::Smem, 128, GridRemap::Identity,
+        )?;
+        let y_bytes = ScalarDType::F32.byte_size_of(u64::from(cand_tq) * tn64);
+        let aligned_smem = cand_prog
+            .schedule
+            .views
+            .iter()
+            .filter(|v| v.space == MemorySpace::Smem)
+            .map(|v| v.bytes().max(1).next_multiple_of(128))
+            .sum::<u64>()
+            .saturating_add(w_bytes.max(1).next_multiple_of(128))
+            .saturating_add(y_bytes.max(1).next_multiple_of(128))
+            .saturating_add(256);
+        if aligned_smem <= caps.max_smem_bytes || ci == last_cand {
+            chosen = Some((cand_tq, cand_prog));
+            break;
+        }
+    }
+    let (tq, mut prog) = chosen.expect("at least one Attention -> Gemm tile candidate");
+    let tq64 = u64::from(tq);
 
     // For BSHD inputs, permute Q/K/V views & tile_maps axes `1 <-> 2` and update q/kv bound axes.
     if bshd {
@@ -2085,7 +2101,6 @@ fn build_attention_gemm_program(
 
     let old_ops = std::mem::take(&mut prog.schedule.ops);
     let old_atts = std::mem::take(&mut prog.op_attachments);
-    let w_bytes = h_dt.byte_size_of(d64 * tn64);
     let mut w_preloaded = false;
     let mut o_s_id = None;
     for (idx, op) in old_ops.into_iter().enumerate() {
