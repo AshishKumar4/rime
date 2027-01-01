@@ -2393,7 +2393,10 @@ pub fn lower_tiled_schedule(
     let mut async_tcgen_empty_bar: Option<(usize, u8)> = None;
     let mut pending_wgmma_wait: Option<PendingWgmma> = None;
 
+    let mut final_tmem_wait_pos: Option<usize> = None;
+
     for (seg_idx, (seg_role, op_indices)) in emit_segments.into_iter().enumerate() {
+        let mut seg_last_tmem_wait: Option<usize> = None;
         let in_disjoint_role = seg_role.is_some();
         if let Some(rid) = seg_role {
             if seg_idx == 1 {
@@ -2432,6 +2435,23 @@ pub fn lower_tiled_schedule(
                 active_loop_trips: &active_loop_trips,
             };
             let op = &schedule.ops[op_idx];
+            if seg_last_tmem_wait.is_some()
+                && matches!(
+                    op,
+                    ScheduleOp::Product { .. }
+                        | ScheduleOp::BarrierInit { .. }
+                        | ScheduleOp::BarrierArrive { .. }
+                        | ScheduleOp::BarrierWait { .. }
+                        | ScheduleOp::RematBarrier { .. }
+                        | ScheduleOp::TmemAlloc { .. }
+                        | ScheduleOp::TmemDealloc { .. }
+                        | ScheduleOp::ClusterPeerRelease { .. }
+                        | ScheduleOp::LoopStart { .. }
+                        | ScheduleOp::LoopEnd { .. }
+                )
+            {
+                seg_last_tmem_wait = None;
+            }
             let skip = format!("L_OP_SKIP_{op_idx}");
             // Inside a disjoint `setmaxnreg` role segment, replicated `LoopStart`/`LoopEnd`
             // envelopes sync on the enclosing segment's own role rather than `op.role()`.
@@ -3375,11 +3395,12 @@ pub fn lower_tiled_schedule(
                                 regs,
                             )
                         };
+                        let mut drain_wait: Option<usize> = None;
                         if tmem.group == 2 && n_cols > 256 && !is_rbs && slice.gaps.is_empty() {
                             for (si, (tmem_off, out_col, seg_w)) in
                                 product::tcgen_split_b_drain_segments(n_cols).into_iter().enumerate()
                             {
-                                product::emit_tmem_drain_vec(
+                                drain_wait = product::emit_tmem_drain_vec(
                                     &mut body,
                                     &format!("CP_{op_idx}_S{si}"),
                                     tmem.group,
@@ -3396,7 +3417,7 @@ pub fn lower_tiled_schedule(
                                 )?;
                             }
                         } else {
-                            product::emit_tmem_drain_vec(
+                            drain_wait = product::emit_tmem_drain_vec(
                                 &mut body,
                                 &format!("CP_{op_idx}"),
                                 tmem.group,
@@ -3411,6 +3432,14 @@ pub fn lower_tiled_schedule(
                                 store_scalar,
                                 v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
                             )?;
+                        }
+                        if active_loops.is_empty()
+                            && matches!(dst_st, ViewStorage::Gmem { .. })
+                            && drain_wait.is_some()
+                        {
+                            seg_last_tmem_wait = drain_wait;
+                        } else {
+                            seg_last_tmem_wait = None;
                         }
                     }
                     (ViewStorage::Smem { offset: src_off, .. }, ViewStorage::Tmem) => {
@@ -5673,7 +5702,7 @@ pub fn lower_tiled_schedule(
                             )
                         };
                         let is_rbs = drain_mode == DrainMode::ReleaseBeforeStore;
-                        prod.emit_fused_drain(
+                        let _ = prod.emit_fused_drain(
                             &mut body,
                             fl.product_op,
                             prod_ctx,
@@ -5738,30 +5767,47 @@ pub fn lower_tiled_schedule(
             // Keep disjoint `setmaxnreg.{dec,inc}` terminal paths (never rejoin at a shared
             // cleanup label, which triggers ptxas C7507): synchronize via non-aligned CTA
             // barrier 15 before warp 0 deallocates TMEM on its own role path.
+            // When the segment ends with a peeled TMEM -> GMEM drain, splice the release
+            // immediately after the final `tcgen05.wait::ld` and before the final global stores
+            // (`OverlapRule::ReleaseBeforeStore`).
             if tmem.columns != 0 {
-                body.push("tcgen05.fence::before_thread_sync;".into());
-                body.push(format!("barrier.sync 15, {total_threads};"));
-                body.push("tcgen05.fence::after_thread_sync;".into());
+                let mut rel = Vec::new();
+                rel.push("tcgen05.fence::before_thread_sync;".into());
+                rel.push(format!("barrier.sync 15, {total_threads};"));
+                rel.push("tcgen05.fence::after_thread_sync;".into());
                 if tmem.group == 2 {
-                    emit_cluster_barrier(&mut body);
+                    emit_cluster_barrier(&mut rel);
                 }
                 if role_of(rid).span.start == 0 {
-                    body.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
-                    body.push(format!("@!%p_r0 bra L_TMEM_FREED_{rid};"));
-                    emit_tmem_dealloc(&mut body, tmem.group, "%r_tmem", tmem.columns, None);
-                    body.push(format!("L_TMEM_FREED_{rid}:"));
+                    rel.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
+                    rel.push(format!("@!%p_r0 bra L_TMEM_FREED_{rid};"));
+                    emit_tmem_dealloc(&mut rel, tmem.group, "%r_tmem", tmem.columns, None);
+                    rel.push(format!("L_TMEM_FREED_{rid}:"));
+                }
+                if let Some(pos) = seg_last_tmem_wait {
+                    body.splice(pos..pos, rel);
+                } else {
+                    body.extend(rel);
                 }
             }
             body.push("ret;".into());
+        } else {
+            final_tmem_wait_pos = seg_last_tmem_wait;
         }
     }
     if !emits_setmaxnreg {
         if tmem.columns != 0 {
-            emit_tmem_sync_barrier(&mut body, tmem.group);
-            body.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
-            body.push("@!%p_r0 bra L_TMEM_FREED;".into());
-            emit_tmem_dealloc(&mut body, tmem.group, "%r_tmem", tmem.columns, None);
-            body.push("L_TMEM_FREED:".into());
+            let mut rel = Vec::new();
+            emit_tmem_sync_barrier(&mut rel, tmem.group);
+            rel.push("setp.lt.u32 %p_r0, %r_tid, 32;".into());
+            rel.push("@!%p_r0 bra L_TMEM_FREED;".into());
+            emit_tmem_dealloc(&mut rel, tmem.group, "%r_tmem", tmem.columns, None);
+            rel.push("L_TMEM_FREED:".into());
+            if let Some(pos) = final_tmem_wait_pos {
+                body.splice(pos..pos, rel);
+            } else {
+                body.extend(rel);
+            }
         }
         if has_syrk_early_exit {
             body.push("L_SYRK_EARLY_EXIT:".into());

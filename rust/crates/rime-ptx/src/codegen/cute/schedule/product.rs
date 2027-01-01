@@ -1183,7 +1183,7 @@ pub(super) fn emit_tmem_drain_vec(
     rbs_smem_off: Option<u32>,
     store_scalar: impl Fn(&mut Vec<String>, &str, u32) -> Result<(), ScheduleLowerError>,
     store_quad: Option<StoreQuadFn<'_>>,
-) -> Result<(), ScheduleLowerError> {
+) -> Result<Option<usize>, ScheduleLowerError> {
     if release_before_store && cta_group == 2 && ctx.is_partial() {
         return Err(ScheduleLowerError::UnsupportedFeature(
             "DrainMode::ReleaseBeforeStore with warp-specialized cta_group=2 requires cluster consumer sync".into(),
@@ -1304,7 +1304,7 @@ pub(super) fn emit_tmem_drain_vec(
         }
         body.push(format!("setp.lt.u32 %p_done, %r_tcidx, {n_cols};"));
         body.push(format!("@%p_done bra L_TDR2_{tag};"));
-        return Ok(());
+        return Ok(None);
     }
 
     let emit_col_reg = |body: &mut Vec<String>, c: u32| {
@@ -1351,7 +1351,8 @@ pub(super) fn emit_tmem_drain_vec(
             emit_tcgen05_wait_ld(body);
             emit_tmem_role_sync(body, cta_group, ctx)?;
             body.push("mov.u32 %r_row, %r_i;".into());
-            return emit_drain_tld_regs(body);
+            emit_drain_tld_regs(body)?;
+            return Ok(None);
         }
         body.push("mov.u32 %r_col, 0;".into());
         body.push(format!("L_TD_{tag}:"));
@@ -1364,7 +1365,7 @@ pub(super) fn emit_tmem_drain_vec(
         body.push("add.u32 %r_col, %r_col, 1;".into());
         body.push(format!("bra L_TD_{tag};"));
         body.push(format!("L_TDE_{tag}:"));
-        return Ok(());
+        return Ok(None);
     }
 
     let tmem_start = slice.map_or(tmem_col_offset, |s| s.start + tmem_col_offset);
@@ -1396,9 +1397,11 @@ pub(super) fn emit_tmem_drain_vec(
         }
         emit_tcgen05_wait_ld(body);
         emit_tmem_role_sync(body, cta_group, ctx)?;
-        return emit_drain_tld_regs(body);
+        emit_drain_tld_regs(body)?;
+        return Ok(None);
     }
 
+    let mut last_wait_pos: Option<usize> = None;
     let chunk = tmem_drain_chunk(n_cols, if release_before_store { 64 } else { 32 });
     if chunk == 1 {
         body.push("mov.u32 %r_tcidx, 0;".into());
@@ -1408,6 +1411,9 @@ pub(super) fn emit_tmem_drain_vec(
         body.push("add.u32 %r_idx, %r_off, %r_tcidx;".into());
         emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &["%f_acc"], "%r_idx");
         emit_tcgen05_wait_ld(body);
+        if n_cols == 1 && !release_before_store {
+            last_wait_pos = Some(body.len());
+        }
         if let Some(delta) = layout_b_half1_delta {
             body.push("shr.u32 %r_tmp, %r_i, 6;".into());
             body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
@@ -1428,62 +1434,76 @@ pub(super) fn emit_tmem_drain_vec(
     } else {
         let reg_names: Vec<String> = (0..chunk).map(|j| format!("%f_tld{j}")).collect();
         let refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
-        let single_iter = chunk == n_cols;
-        if !single_iter {
+        let emit_stores_for = |body: &mut Vec<String>, static_base: Option<u32>| -> Result<(), ScheduleLowerError> {
+            let emit_col = |body: &mut Vec<String>, off: u32| {
+                if let Some(delta) = layout_b_half1_delta {
+                    body.push("shr.u32 %r_tmp, %r_i, 6;".into());
+                    if let Some(sb) = static_base {
+                        body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, {};", sb + off));
+                    } else {
+                        body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
+                        if off != 0 {
+                            body.push(format!("add.u32 %r_col, %r_col, {off};"));
+                        }
+                    }
+                } else if let Some(sb) = static_base {
+                    body.push(format!("mov.u32 %r_col, {};", sb + off));
+                } else if off == 0 {
+                    body.push("mov.u32 %r_col, %r_tcidx;".into());
+                } else {
+                    body.push(format!("add.u32 %r_col, %r_tcidx, {off};"));
+                }
+            };
+            let mut j = 0u32;
+            if let Some(quad_fn) = store_quad {
+                while j + 4 <= chunk {
+                    emit_col(body, col_base + j);
+                    quad_fn(
+                        body,
+                        [refs[j as usize], refs[j as usize + 1], refs[j as usize + 2], refs[j as usize + 3]],
+                        0,
+                    )?;
+                    j += 4;
+                }
+            }
+            while j < chunk {
+                emit_col(body, col_base + j);
+                store_scalar(body, refs[j as usize], 0)?;
+                j += 1;
+            }
+            Ok(())
+        };
+        let loop_end = n_cols - chunk;
+        if loop_end > 0 {
             body.push("mov.u32 %r_tcidx, 0;".into());
             body.push(format!("L_TD_{tag}:"));
             body.push("add.u32 %r_idx, %r_off, %r_tcidx;".into());
-        } else {
+            emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &refs, "%r_idx");
+            emit_tcgen05_wait_ld(body);
+            emit_stores_for(body, None)?;
+            body.push(format!("add.u32 %r_tcidx, %r_tcidx, {chunk};"));
+            body.push(format!("setp.lt.u32 %p_done, %r_tcidx, {loop_end};"));
+            body.push(format!("@%p_done bra L_TD_{tag};"));
+        }
+        // Peel the final chunk straight-line outside the loop so callers can splice TMEM release /
+        // dealloc immediately after the final `tcgen05.wait::ld` and before the final stores
+        // (`OverlapRule::ReleaseBeforeStore`), with zero extra SMEM staging.
+        if loop_end == 0 {
             body.push("mov.u32 %r_idx, %r_off;".into());
+        } else {
+            body.push(format!("add.u32 %r_idx, %r_off, {loop_end};"));
         }
         emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &refs, "%r_idx");
         emit_tcgen05_wait_ld(body);
-        let mut j = 0u32;
-        let emit_col = |body: &mut Vec<String>, off: u32| {
-            if let Some(delta) = layout_b_half1_delta {
-                body.push("shr.u32 %r_tmp, %r_i, 6;".into());
-                if single_iter {
-                    body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, {off};"));
-                } else {
-                    body.push(format!("mad.lo.u32 %r_col, %r_tmp, {delta}, %r_tcidx;"));
-                    if off != 0 {
-                        body.push(format!("add.u32 %r_col, %r_col, {off};"));
-                    }
-                }
-            } else if single_iter {
-                body.push(format!("mov.u32 %r_col, {off};"));
-            } else if off == 0 {
-                body.push("mov.u32 %r_col, %r_tcidx;".into());
-            } else {
-                body.push(format!("add.u32 %r_col, %r_tcidx, {off};"));
-            }
-        };
-        if let Some(quad_fn) = store_quad {
-            while j + 4 <= chunk {
-                emit_col(body, col_base + j);
-                quad_fn(
-                    body,
-                    [refs[j as usize], refs[j as usize + 1], refs[j as usize + 2], refs[j as usize + 3]],
-                    0,
-                )?;
-                j += 4;
-            }
+        if !release_before_store {
+            last_wait_pos = Some(body.len());
         }
-        while j < chunk {
-            emit_col(body, col_base + j);
-            store_scalar(body, refs[j as usize], 0)?;
-            j += 1;
-        }
-        if !single_iter {
-            body.push(format!("add.u32 %r_tcidx, %r_tcidx, {chunk};"));
-            body.push(format!("setp.lt.u32 %p_done, %r_tcidx, {n_cols};"));
-            body.push(format!("@%p_done bra L_TD_{tag};"));
-        }
+        emit_stores_for(body, Some(loop_end))?;
     }
     if release_before_store {
         emit_tmem_role_sync(body, cta_group, ctx)?;
     }
-    Ok(())
+    Ok(last_wait_pos)
 }
 
 /// Emits an asynchronous Blackwell `tcgen05.commit` directly onto `%r_bar` (for example a ring's
@@ -1591,11 +1611,11 @@ impl Product {
         rbs_smem_off: Option<u32>,
         store: impl Fn(&mut Vec<String>, &str, Option<&str>) -> Result<(), ScheduleLowerError>,
         store_quad: Option<StoreQuadFn<'_>>,
-    ) -> Result<(), ScheduleLowerError> {
+    ) -> Result<Option<usize>, ScheduleLowerError> {
         if matches!(self.atom.kind, MmaAtomKind::Tcgen05 { .. }) {
             let layout_b_delta = (self.cta_group == 2 && self.m == 64).then_some(self.n / 2);
             let drain_w = if layout_b_delta.is_some() { self.n / 2 } else { self.n };
-            emit_tmem_drain_vec(
+            let wait_pos = emit_tmem_drain_vec(
                 body,
                 &format!("FUSED_{op_idx}"),
                 self.cta_group,
@@ -1613,7 +1633,7 @@ impl Product {
             if !release_before_store {
                 emit_tmem_role_sync(body, self.cta_group, ctx)?;
             }
-            Ok(())
+            Ok(wait_pos)
         } else {
             let n = self.atom.n;
             let bank = format!("%f_wg{n}_");
@@ -1638,7 +1658,7 @@ impl Product {
                     body.push(format!("L_WGF_DONE_{op_idx}_{tile}:"));
                 }
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -1887,6 +1907,7 @@ impl Product {
                                     |b, reg, _| store(b, reg, None),
                                     store_quad,
                                 )
+                                .map(|_| ())
                             };
                         if self.cta_group == 2 && self.m == 64 {
                             emit_sub_drain(body, &tag, column / 2, half_w, 0, Some(self.n / 2))?;
