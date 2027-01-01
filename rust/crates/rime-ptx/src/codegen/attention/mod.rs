@@ -869,6 +869,10 @@ impl AttentionCodegenSpec {
                 res.smem_bytes = pk64_smem;
                 res.threads_per_block = 384;
                 is_pk64 = true;
+            } else if let Some(pair_smem) = bwd::blackwell_pair_64q_smem_for(self, facts.max_smem_bytes) {
+                res.smem_bytes = pair_smem;
+                res.tmem_columns = 512;
+                res.threads_per_block = 384;
             } else if bwd::blackwell_pair_bwd_ws_3wg(self) {
                 res.threads_per_block = 384;
             }

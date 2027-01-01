@@ -7962,9 +7962,9 @@ fn backward_attention_work_with_grid_waves(
                 stage_bytes + p_stage_bytes + s_dp_reads + dkv_reads
             }
         } else {
-            // Keys-first kernels (`Tcgen05KeysFirst` 1-CTA and `Tcgen05PairedKeys64` 2-CTA, per CTA)
+            // Keys-first kernels (`Tcgen05KeysFirst`, `Tcgen05PairedKeys64`, and 5-MMA `pair_ws_3wg`)
             // stage `LSE + D + lse_tail` (`768 B`/CTA) into SMEM and read it back in Compute WGs.
-            let kf_stats_shared = if bw_keys_first || bw_pair_keys64 {
+            let kf_stats_shared = if bw_keys_first || bw_pair_keys64 || pair_ws_3wg {
                 2.0 * stats_tile_l2
             } else {
                 0.0
@@ -8065,12 +8065,12 @@ fn backward_attention_work_with_grid_waves(
         reduced_store_bytes,
         ..Chain::default()
     };
-    // Ping-pong `split_bf16_128`, asymmetric `dq_asym` (`2*K + 1*V`), and asymmetric `asym_q_ring` (`2*Q + 1*dO`)
-    // overlap TMA copies with compute despite `plan.stages == 1`; WS `3K+2V` `BackwardDq` runs 3 K stages;
-    // single-stage `pair_bwd st=1` reloads `Q`/`dO` synchronously in place (`eff_stages = 1`).
+    // Ping-pong `split_bf16_128`, asymmetric `dq_asym` (`2*K + 1*V`), asymmetric `asym_q_ring` (`2*Q + 1*dO`),
+    // and 5-MMA `pair_ws_3wg` (`2`-stage `Q_row/dO_row` + `stats`, independent `dO_col`/`Q_col` early release)
+    // overlap TMA copies with compute despite `plan.stages == 1`; WS `3K+2V` `BackwardDq` runs 3 K stages.
     let eff_stages = if bw_ws_dq {
         3
-    } else if keys_first_stages.is_some() {
+    } else if keys_first_stages.is_some() || pair_ws_3wg {
         2
     } else if split_bf16_128 || dq_asym || asym_q_ring {
         plan.stages.max(2)
@@ -8427,7 +8427,12 @@ fn attention_launch_entries_with_grid_and_balance(
                 } else if let Some((ws_smem, ws_tmem)) = bw_ws_dq {
                     (ws_tmem, ws_smem, 256, false)
                 } else if bw_pair_3wg {
-                    (base_tmem, plan.smem_bytes, 384, false)
+                    let pair_smem = crate::codegen::attention::bwd::blackwell_pair_64q_smem(
+                        plan.head_dim,
+                        plan.value_dim,
+                        facts.max_smem_bytes,
+                    );
+                    (pair_smem.map_or(base_tmem, |_| 512), pair_smem.unwrap_or(plan.smem_bytes), 384, false)
                 } else {
                     let ft = crate::codegen::attention::blackwell_bwd_wide_tmem(
                         plan.family,
