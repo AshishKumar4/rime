@@ -1715,99 +1715,95 @@ mod tests {
         //    while allowing single-head `OnChipOnly` chains and propagating `deterministic=true`.
         {
             let det_opts = RewriteOptions { deterministic: true, ..opts.clone() };
-            let check_det = |g: &mut Graph, src: ValueId, wo: ValueId, k_dim: u64, want_fused: bool, label: &str| {
-                let (_, rs) = g.push_node(Op::Reshape, vec![src], vec![Shape::new(Dtype::Bf16, [64, k_dim])]);
+            let check_proj = |g: &mut Graph, src: ValueId, wo: ValueId, rows: u64, k_dim: u64, o: &RewriteOptions| -> Vec<Replacement> {
+                let (_, rs) = g.push_node(Op::Reshape, vec![src], vec![Shape::new(Dtype::Bf16, [rows, k_dim])]);
                 let (_, y) = g.push_node(
                     Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
                     vec![rs[0], wo],
-                    vec![Shape::new(Dtype::F32, [64, 64])],
+                    vec![Shape::new(Dtype::F32, [rows, 64])],
                 );
                 g.outputs = vec![y[0]];
                 let idx = GraphIndex::build(g);
-                let claimed = HashSet::new();
-                let reps = fuse_tiled_regions(g, &idx, facts, &det_opts, &|_| true, &claimed);
-                assert_eq!(reps.len() == 1, want_fused, "{label}: {reps:?}");
-                if want_fused {
-                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
-                }
+                fuse_tiled_regions(g, &idx, facts, o, &|_| true, &HashSet::new())
             };
-            for (heads_q, want_fused) in [(4u64, false), (1u64, true)] {
+            let run_attn_case = |heads_q: u64, heads_kv: u64, extra: Option<(&str, AttrVal)>, o: &RewriteOptions| -> Vec<Replacement> {
                 let mut g = Graph::default();
                 let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, heads_q, 64, 64])]);
-                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 1, 64, 64])]);
-                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 1, 64, 64])]);
+                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, heads_kv, 64, 64])]);
+                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, heads_kv, 64, 64])]);
                 let (_, wo) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [heads_q * 64, 64])]);
+                let mut attrs = vec![
+                    ("direction".into(), AttrVal::Str("forward".into())),
+                    ("layout".into(), AttrVal::Str("bhsd".into())),
+                    ("mask".into(), AttrVal::Str("causal".into())),
+                ];
+                if let Some((ek, ev)) = extra {
+                    attrs.push((ek.into(), ev));
+                }
                 let (_, ao) = g.push_node(
-                    Op::Composite {
-                        name: "rime.attention".into(),
-                        version: 1,
-                        attrs: vec![
-                            ("direction".into(), AttrVal::Str("forward".into())),
-                            ("layout".into(), AttrVal::Str("bhsd".into())),
-                            ("mask".into(), AttrVal::Str("causal".into())),
-                        ],
-                    },
+                    Op::Composite { name: "rime.attention".into(), version: 1, attrs },
                     vec![q[0], k[0], v[0]],
                     vec![Shape::new(Dtype::Bf16, [1, heads_q, 64, 64]), Shape::new(Dtype::F32, [1, heads_q, 64])],
                 );
                 let (_, tr) = g.push_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![ao[0]], vec![Shape::new(Dtype::Bf16, [1, 64, heads_q, 64])]);
-                check_det(&mut g, tr[0], wo[0], heads_q * 64, want_fused, &format!("det attention heads_q={heads_q}"));
+                check_proj(&mut g, tr[0], wo[0], 64, heads_q * 64, o)
+            };
+            let run_chunk_o_case = |seq_len: u64, nc: u64, heads_k: u64, heads_v: u64, extra: Option<(&str, AttrVal)>, o: &RewriteOptions| -> Vec<Replacement> {
+                let mut g = Graph::default();
+                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, seq_len, heads_k, 64])]);
+                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, seq_len, heads_k, 64])]);
+                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, seq_len, heads_v, 64])]);
+                let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, heads_v, nc, 64, 64])]);
+                let (_, wo) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [heads_v * 64, 64])]);
+                let mut attrs = vec![("decay".into(), AttrVal::Str("none".into()))];
+                if let Some((ek, ev)) = extra {
+                    attrs.push((ek.into(), ev));
+                }
+                let (_, ro) = g.push_node(
+                    Op::Composite { name: "rime.recurrence_chunk_o".into(), version: 1, attrs },
+                    vec![q[0], k[0], v[0], h[0]],
+                    vec![Shape::new(Dtype::Bf16, [1, seq_len, heads_v, 64])],
+                );
+                check_proj(&mut g, ro[0], wo[0], seq_len, heads_v * 64, o)
+            };
+
+            for (heads_q, want_fused) in [(4u64, false), (1u64, true)] {
+                let reps = run_attn_case(heads_q, 1, None, &det_opts);
+                assert_eq!(reps.len() == 1, want_fused, "det attention heads_q={heads_q}: {reps:?}");
+                if want_fused {
+                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                }
             }
             for (heads_v, want_fused) in [(2u64, false), (1u64, true)] {
-                let mut g = Graph::default();
-                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
-                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
-                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, heads_v, 64])]);
-                let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, heads_v, 1, 64, 64])]);
-                let (_, wo) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [heads_v * 64, 64])]);
-                let (_, ro) = g.push_node(
-                    Op::Composite {
-                        name: "rime.recurrence_chunk_o".into(),
-                        version: 1,
-                        attrs: vec![("decay".into(), AttrVal::Str("none".into()))],
-                    },
-                    vec![q[0], k[0], v[0], h[0]],
-                    vec![Shape::new(Dtype::Bf16, [1, 64, heads_v, 64])],
-                );
-                check_det(&mut g, ro[0], wo[0], heads_v * 64, want_fused, &format!("det recurrence heads_v={heads_v}"));
+                let reps = run_chunk_o_case(64, 1, 1, heads_v, None, &det_opts);
+                assert_eq!(reps.len() == 1, want_fused, "det recurrence heads_v={heads_v}: {reps:?}");
+                if want_fused {
+                    assert!(attr_bool(&reps[0].attrs, "deterministic", false));
+                }
+            }
+
+            // 7. Strict ChunkO chunk-size (`RECURRENCE_CHUNK = 64`): `T = 96, NC = 2` declines.
+            let partial_chunk = run_chunk_o_case(96, 2, 2, 4, None, &opts);
+            assert!(partial_chunk.is_empty(), "T=96, NC=2 partial-chunk ChunkO must decline: {partial_chunk:?}");
+
+            // 8. Per-op `rime.attention` and `rime.recurrence_chunk_o` controls must not be dropped.
+            for (label, extra_attr) in [
+                ("per_op_det", ("deterministic", AttrVal::Bool(true))),
+                ("dropout_f64", ("dropout", AttrVal::F64(0.1))),
+                ("pinned_block_q", ("block_q", AttrVal::I64(64))),
+                ("attn_pdl", ("uses_pdl", AttrVal::Bool(true))),
+            ] {
+                let reps = run_attn_case(4, 2, Some(extra_attr), &opts);
+                assert!(reps.is_empty(), "attention {label} must decline cleanly: {reps:?}");
+            }
+            for (k, v) in [("requested_value_block", AttrVal::I64(32)), ("uses_pdl", AttrVal::Bool(true))] {
+                let reps = run_chunk_o_case(64, 1, 1, 1, Some((k, v)), &opts);
+                assert!(reps.is_empty(), "ChunkO control {k} must decline cleanly: {reps:?}");
             }
         }
 
-        // 7. Strict ChunkO chunk-size (`RECURRENCE_CHUNK = 64`): `T = 96, NC = 2` (unpinned)
-        //    must decline cleanly rather than mis-inferring `C = T / NC = 48` and reading `H[1]`
-        //    at token 48 instead of token 64.
-        {
-            let mut g = Graph::default();
-            let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 96, 2, 64])]);
-            let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 96, 2, 64])]);
-            let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 96, 4, 64])]);
-            let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 4, 2, 64, 64])]);
-            let (_, wo) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [256, 64])]);
-            let (_, ro) = g.push_node(
-                Op::Composite {
-                    name: "rime.recurrence_chunk_o".into(),
-                    version: 1,
-                    attrs: vec![("decay".into(), AttrVal::Str("none".into()))],
-                },
-                vec![q[0], k[0], v[0], h[0]],
-                vec![Shape::new(Dtype::Bf16, [1, 96, 4, 64])],
-            );
-            let (_, o2) = g.push_node(Op::Reshape, vec![ro[0]], vec![Shape::new(Dtype::Bf16, [96, 256])]);
-            let (_, y) = g.push_node(
-                Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-                vec![o2[0], wo[0]],
-                vec![Shape::new(Dtype::F32, [96, 64])],
-            );
-            g.outputs = vec![y[0]];
-            let idx = GraphIndex::build(&g);
-            let claimed = HashSet::new();
-            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed);
-            assert!(reps.is_empty(), "T=96, NC=2 partial-chunk ChunkO must decline: {reps:?}");
-        }
-
-        // 8. Rounding preservation: `BF16 Dot -> Bf16 -> Convert(F32) -> F32 Gemm` must preserve
-        //    the intermediate BF16 rounding via an explicit `round bf16` Elementwise hook stage
-        //    rather than dropping the Convert and handing off unrounded F32.
+        // 9. Rounding preservation: `BF16 Dot -> Bf16 -> Convert(F32) -> F32 Gemm` preserves
+        //    the intermediate BF16 rounding via an explicit `round bf16` Elementwise hook stage.
         {
             let mut g = Graph::default();
             let dot_kn = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
@@ -1819,129 +1815,50 @@ mod tests {
             let (_, y) = g.push_node(Op::Dot(dot_kn), vec![h_f32[0], w2[0]], vec![Shape::new(Dtype::F32, [128, 64])]);
             g.outputs = vec![y[0]];
             let idx = GraphIndex::build(&g);
-            let claimed = HashSet::new();
-            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed);
+            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &HashSet::new());
             assert_eq!(reps.len(), 1, "Bf16->F32 Convert chain should fuse via rounding EW hook: {reps:?}");
             let dag = decode_dag_hex(attr_str(&reps[0].attrs, "dag_hex").unwrap()).unwrap();
             assert_eq!(dag.stages.len(), 3, "must preserve BF16 rounding in an explicit Elementwise stage");
-            assert!(matches!(
-                &dag.stages[1].kind,
-                FusedStageKind::Elementwise { hook_program } if hook_program.contains("round bf16")
-            ), "Elementwise hook must round to bf16, got {:?}", dag.stages[1].kind);
+            assert!(
+                matches!(
+                    &dag.stages[1].kind,
+                    FusedStageKind::Elementwise { hook_program } if hook_program.contains("round bf16")
+                ),
+                "Elementwise hook must round to bf16, got {:?}",
+                dag.stages[1].kind
+            );
         }
 
-        // 9. Per-op controls & version enforcement: pinned tiles/stages/CLC/PDL, per-op
-        //    `attention(deterministic=true)` multi-head, F64 `dropout > 0`, `requested_value_block`,
-        //    and RMSNorm `version != 1` / `uses_pdl=true` must all decline cleanly.
-        {
-            // (a) `rime.gemm` with pinned tile / stages / CLC / PDL.
-            for (k, v) in [
-                ("requested_tile_m", AttrVal::I64(64)),
-                ("requested_stages", AttrVal::I64(3)),
-                ("uses_clc", AttrVal::Bool(true)),
-                ("uses_pdl", AttrVal::Bool(true)),
-            ] {
-                let mut g = Graph::default();
-                let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
-                let (_, w1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-                let (_, w2) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-                let (_, h) = g.push_node(
-                    Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![(k.into(), v)] },
-                    vec![x[0], w1[0]],
-                    vec![Shape::new(Dtype::Bf16, [128, 64])],
-                );
-                let (_, y) = g.push_node(
-                    Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![] },
-                    vec![h[0], w2[0]],
-                    vec![Shape::new(Dtype::F32, [128, 64])],
-                );
-                g.outputs = vec![y[0]];
-                let idx = GraphIndex::build(&g);
-                let claimed = HashSet::new();
-                assert!(
-                    fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed).is_empty(),
-                    "rime.gemm control {k} must not be silently dropped"
-                );
-            }
-
-            // (b) `rime.attention` per-op `deterministic=true` (multi-head), F64 `dropout=0.1`,
-            //     `block_q=64`, `uses_pdl=true`, and lossy `F32 -> Bf16` Convert around projection.
-            for (label, extra_attr) in [
-                ("per_op_det", ("deterministic", AttrVal::Bool(true))),
-                ("dropout_f64", ("dropout", AttrVal::F64(0.1))),
-                ("pinned_block_q", ("block_q", AttrVal::I64(64))),
-                ("attn_pdl", ("uses_pdl", AttrVal::Bool(true))),
-            ] {
-                let mut g = Graph::default();
-                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 4, 64, 64])]);
-                let (_, k) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 64, 64])]);
-                let (_, v) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 2, 64, 64])]);
-                let (_, wo) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::Bf16, [256, 64])]);
-                let (_, ao) = g.push_node(
-                    Op::Composite {
-                        name: "rime.attention".into(),
-                        version: 1,
-                        attrs: vec![
-                            ("direction".into(), AttrVal::Str("forward".into())),
-                            ("layout".into(), AttrVal::Str("bhsd".into())),
-                            ("mask".into(), AttrVal::Str("causal".into())),
-                            (extra_attr.0.into(), extra_attr.1),
-                        ],
-                    },
-                    vec![q[0], k[0], v[0]],
-                    vec![Shape::new(Dtype::Bf16, [1, 4, 64, 64]), Shape::new(Dtype::F32, [1, 4, 64])],
-                );
-                let (_, tr) = g.push_node(Op::Transpose { perm: vec![0, 2, 1, 3] }, vec![ao[0]], vec![Shape::new(Dtype::Bf16, [1, 64, 4, 64])]);
-                let (_, rs) = g.push_node(Op::Reshape, vec![tr[0]], vec![Shape::new(Dtype::Bf16, [64, 256])]);
-                let (_, y) = g.push_node(
-                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-                    vec![rs[0], wo[0]],
-                    vec![Shape::new(Dtype::F32, [64, 64])],
-                );
-                g.outputs = vec![y[0]];
-                let idx = GraphIndex::build(&g);
-                let claimed = HashSet::new();
-                assert!(
-                    fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed).is_empty(),
-                    "attention {label} must decline cleanly"
-                );
-            }
-
-            // (c) `rime.recurrence_chunk_o` `requested_value_block=32` and `uses_pdl=true`.
-            for (k, v) in [("requested_value_block", AttrVal::I64(32)), ("uses_pdl", AttrVal::Bool(true))] {
-                let mut g = Graph::default();
-                let (_, q) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
-                let (_, k_in) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
-                let (_, v_in) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])]);
-                let (_, h) = g.push_node(Op::Parameter(3), vec![], vec![Shape::new(Dtype::F32, [1, 1, 1, 64, 64])]);
-                let (_, wo) = g.push_node(Op::Parameter(4), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-                let (_, ro) = g.push_node(
-                    Op::Composite {
-                        name: "rime.recurrence_chunk_o".into(),
-                        version: 1,
-                        attrs: vec![("decay".into(), AttrVal::Str("none".into())), (k.into(), v)],
-                    },
-                    vec![q[0], k_in[0], v_in[0], h[0]],
-                    vec![Shape::new(Dtype::Bf16, [1, 64, 1, 64])],
-                );
-                let (_, rs) = g.push_node(Op::Reshape, vec![ro[0]], vec![Shape::new(Dtype::Bf16, [64, 64])]);
-                let (_, y) = g.push_node(
-                    Op::Dot(DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] }),
-                    vec![rs[0], wo[0]],
-                    vec![Shape::new(Dtype::F32, [64, 64])],
-                );
-                g.outputs = vec![y[0]];
-                let idx = GraphIndex::build(&g);
-                let claimed = HashSet::new();
-                assert!(
-                    fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed).is_empty(),
-                    "ChunkO control {k} must decline cleanly"
-                );
-            }
+        // 10. `rime.gemm` pinned controls (`requested_tile_m`, `requested_stages`, `uses_clc`, `uses_pdl`).
+        for (k, v) in [
+            ("requested_tile_m", AttrVal::I64(64)),
+            ("requested_stages", AttrVal::I64(3)),
+            ("uses_clc", AttrVal::Bool(true)),
+            ("uses_pdl", AttrVal::Bool(true)),
+        ] {
+            let mut g = Graph::default();
+            let (_, x) = g.push_node(Op::Parameter(0), vec![], vec![Shape::new(Dtype::Bf16, [128, 64])]);
+            let (_, w1) = g.push_node(Op::Parameter(1), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
+            let (_, w2) = g.push_node(Op::Parameter(2), vec![], vec![Shape::new(Dtype::Bf16, [64, 64])]);
+            let (_, h) = g.push_node(
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![(k.into(), v)] },
+                vec![x[0], w1[0]],
+                vec![Shape::new(Dtype::Bf16, [128, 64])],
+            );
+            let (_, y) = g.push_node(
+                Op::Composite { name: "rime.gemm".into(), version: 1, attrs: vec![] },
+                vec![h[0], w2[0]],
+                vec![Shape::new(Dtype::F32, [128, 64])],
+            );
+            g.outputs = vec![y[0]];
+            let idx = GraphIndex::build(&g);
+            assert!(
+                fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &HashSet::new()).is_empty(),
+                "rime.gemm control {k} must not be silently dropped"
+            );
         }
 
-        // 10. Non-greedy overlapping anchor proposal: `G1 -> G2 -> G3` must propose BOTH
-        //     `(G1, G2)` AND `(G2, G3)` into the MILP rather than letting `(G1, G2)` claim `G2`.
+        // 11. Non-greedy overlapping anchor proposal: `G1 -> G2 -> G3` proposes BOTH `(G1, G2)` & `(G2, G3)`.
         {
             let mut g = Graph::default();
             let dot_kn = DotDims { lhs_batch: vec![], rhs_batch: vec![], lhs_contract: vec![1], rhs_contract: vec![0] };
@@ -1954,8 +1871,7 @@ mod tests {
             let (g3_id, y) = g.push_node(Op::Dot(dot_kn), vec![h2[0], w3[0]], vec![Shape::new(Dtype::F32, [128, 64])]);
             g.outputs = vec![y[0]];
             let idx = GraphIndex::build(&g);
-            let claimed = HashSet::new();
-            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &claimed);
+            let reps = fuse_tiled_regions(&g, &idx, facts, &opts, &|_| true, &HashSet::new());
             let anchors: Vec<NodeId> = reps.iter().map(|r| r.anchor).collect();
             assert_eq!(anchors, vec![g2_id, g3_id], "G1->G2->G3 must propose both overlapping chains: {reps:?}");
         }
