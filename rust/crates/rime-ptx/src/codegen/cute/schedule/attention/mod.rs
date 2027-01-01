@@ -30,8 +30,8 @@ use rime_schedule::physical_layout::{
     PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemSlicePlacement,
 };
 use rime_schedule::tile_graph::{
-    DrainMode, GridRemap, TileOpAttachment, TiledProgram, ViewTileMap,
-    validate_tiled_program_with_access_plan,
+    DrainMode, GridAxis, GridRemap, TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram,
+    ViewTileMap, validate_tiled_program_with_access_plan,
 };
 
 use crate::codegen::attention::{self as attn, AttentionCodegenSpec};
@@ -175,7 +175,14 @@ impl TiledScheduleBuilder {
 
     pub(crate) fn gmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str], out: bool) -> BufferId {
         let id = self.views.len() as BufferId;
-        self.tile_maps.push(ViewTileMap { view_id: id, global_shape: shape.clone(), mappings: vec![] });
+        let mut global_shape = shape.clone();
+        let mut mappings = Vec::new();
+        if out && self.grid[0] > 1 {
+            let step = shape[0];
+            global_shape[0] = step * u64::from(self.grid[0]);
+            mappings.push(TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step });
+        }
+        self.tile_maps.push(ViewTileMap { view_id: id, global_shape, mappings });
         self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Gmem, out));
         id
     }
