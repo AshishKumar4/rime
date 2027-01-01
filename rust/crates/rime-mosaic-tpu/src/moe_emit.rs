@@ -116,6 +116,29 @@ pub(crate) fn plan_ragged_gemm_scratches(
     Ok((scratches, extra_vmem))
 }
 
+/// Overlaps 2-stage VMEM DMA loads for `(lhs, rhs)` slots 0 and 1, invoking `on_slot(out, ind, nssa, slot)`
+/// for slot 0 while slot 1's DMA finishes in flight.
+#[allow(clippy::too_many_arguments)]
+fn emit_double_buf_dma_pair(
+    out: &mut String,
+    ind: &str,
+    next_ssa: &mut dyn FnMut(&str) -> String,
+    scratch: &RaggedGemmScratch,
+    lhs: [(&str, &str); 2],
+    rhs: [(&str, &str); 2],
+    mut on_slot: impl FnMut(&mut String, &str, &mut dyn FnMut(&str) -> String, usize),
+) {
+    for s in 0..2 {
+        let _ = writeln!(out, "{ind}tpu.enqueue_dma source({} : {}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", lhs[s].0, lhs[s].1, scratch.lhs_slots[s].0, scratch.lhs_slots[s].1, scratch.dmas_lhs[s]);
+        let _ = writeln!(out, "{ind}tpu.enqueue_dma source({} : {}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", rhs[s].0, rhs[s].1, scratch.rhs_slots[s].0, scratch.rhs_slots[s].1, scratch.dmas_rhs[s]);
+    }
+    for s in 0..2 {
+        let _ = writeln!(out, "{ind}tpu.wait_dma source({} : {}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", lhs[s].0, lhs[s].1, scratch.lhs_slots[s].0, scratch.lhs_slots[s].1, scratch.dmas_lhs[s]);
+        let _ = writeln!(out, "{ind}tpu.wait_dma source({} : {}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", rhs[s].0, rhs[s].1, scratch.rhs_slots[s].0, scratch.rhs_slots[s].1, scratch.dmas_rhs[s]);
+        on_slot(out, ind, next_ssa, s);
+    }
+}
+
 fn emit_sync_dma_sem(
     out: &mut String,
     ind: &str,
@@ -417,16 +440,12 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
         let _ = writeln!(out, "{li}{bsl0} = tpu.memref_slice {b_hbm}[{m0_row}, {n_off}] : {b_ty} -> {b_sl_ty}");
         let _ = writeln!(out, "{li}{asl1} = tpu.memref_slice {a_hbm}[{m1_row}, {k_off}] : {a_ty} -> {a_sl_ty}");
         let _ = writeln!(out, "{li}{bsl1} = tpu.memref_slice {b_hbm}[{m1_row}, {n_off}] : {b_ty} -> {b_sl_ty}");
-        let _ = writeln!(out, "{li}tpu.enqueue_dma source({asl0} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.lhs_slots[0].0, scratch.lhs_slots[0].1, scratch.dmas_lhs[0]);
-        let _ = writeln!(out, "{li}tpu.enqueue_dma source({bsl0} : {b_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.rhs_slots[0].0, scratch.rhs_slots[0].1, scratch.dmas_rhs[0]);
-        let _ = writeln!(out, "{li}tpu.enqueue_dma source({asl1} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.lhs_slots[1].0, scratch.lhs_slots[1].1, scratch.dmas_lhs[1]);
-        let _ = writeln!(out, "{li}tpu.enqueue_dma source({bsl1} : {b_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.rhs_slots[1].0, scratch.rhs_slots[1].1, scratch.dmas_rhs[1]);
-        let _ = writeln!(out, "{li}tpu.wait_dma source({asl0} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.lhs_slots[0].0, scratch.lhs_slots[0].1, scratch.dmas_lhs[0]);
-        let _ = writeln!(out, "{li}tpu.wait_dma source({bsl0} : {b_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.rhs_slots[0].0, scratch.rhs_slots[0].1, scratch.dmas_rhs[0]);
-        emit_tgmm_slot(out, &li, next_ssa, 0, &m0_row);
-        let _ = writeln!(out, "{li}tpu.wait_dma source({asl1} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.lhs_slots[1].0, scratch.lhs_slots[1].1, scratch.dmas_lhs[1]);
-        let _ = writeln!(out, "{li}tpu.wait_dma source({bsl1} : {b_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.rhs_slots[1].0, scratch.rhs_slots[1].1, scratch.dmas_rhs[1]);
-        emit_tgmm_slot(out, &li, next_ssa, 1, &m1_row);
+        emit_double_buf_dma_pair(
+            out, &li, next_ssa, scratch,
+            [(&asl0, &a_sl_ty), (&asl1, &a_sl_ty)],
+            [(&bsl0, &b_sl_ty), (&bsl1, &b_sl_ty)],
+            |out, ind, nssa, s| emit_tgmm_slot(out, ind, nssa, s, if s == 0 { &m0_row } else { &m1_row }),
+        );
         let _ = writeln!(out, "{bi}}}");
 
         let has_odd = next_ssa("rg_ho");
@@ -576,16 +595,12 @@ pub(crate) fn emit_tpu_ragged_grouped_gemm(
         let _ = writeln!(out, "{ki}{asl1} = tpu.memref_slice {a_hbm}[{m_start}, {k1_off}] : {a_ty} -> {a_sl_ty}");
         let _ = writeln!(out, "{ki}{bsl1_3} = tpu.memref_slice {b_hbm}[{e_i32}, {b1a}, {b1b}] : {b_ty} -> {b_3d_ty}");
         let _ = writeln!(out, "{ki}{bsl1} = tpu.memref_squeeze {bsl1_3} : {b_3d_ty} -> {b_2d_ty}");
-        let _ = writeln!(out, "{ki}tpu.enqueue_dma source({asl0} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.lhs_slots[0].0, scratch.lhs_slots[0].1, scratch.dmas_lhs[0]);
-        let _ = writeln!(out, "{ki}tpu.enqueue_dma source({bsl0} : {b_2d_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.rhs_slots[0].0, scratch.rhs_slots[0].1, scratch.dmas_rhs[0]);
-        let _ = writeln!(out, "{ki}tpu.enqueue_dma source({asl1} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.lhs_slots[1].0, scratch.lhs_slots[1].1, scratch.dmas_lhs[1]);
-        let _ = writeln!(out, "{ki}tpu.enqueue_dma source({bsl1} : {b_2d_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false}}>", scratch.rhs_slots[1].0, scratch.rhs_slots[1].1, scratch.dmas_rhs[1]);
-        let _ = writeln!(out, "{ki}tpu.wait_dma source({asl0} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.lhs_slots[0].0, scratch.lhs_slots[0].1, scratch.dmas_lhs[0]);
-        let _ = writeln!(out, "{ki}tpu.wait_dma source({bsl0} : {b_2d_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.rhs_slots[0].0, scratch.rhs_slots[0].1, scratch.dmas_rhs[0]);
-        emit_gmm_mma(out, &ki, next_ssa, 0, &is_partial, &rel_lo, &rel_hi);
-        let _ = writeln!(out, "{ki}tpu.wait_dma source({asl1} : {a_sl_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.lhs_slots[1].0, scratch.lhs_slots[1].1, scratch.dmas_lhs[1]);
-        let _ = writeln!(out, "{ki}tpu.wait_dma source({bsl1} : {b_2d_ty}) target({} : {}) target_semaphore({} : {DMA_SEM_TY}) <{{priority = 0 : i32, strict_ordering = false, wait_target = true}}>", scratch.rhs_slots[1].0, scratch.rhs_slots[1].1, scratch.dmas_rhs[1]);
-        emit_gmm_mma(out, &ki, next_ssa, 1, &is_partial, &rel_lo, &rel_hi);
+        emit_double_buf_dma_pair(
+            out, &ki, next_ssa, scratch,
+            [(&asl0, &a_sl_ty), (&asl1, &a_sl_ty)],
+            [(&bsl0, &b_2d_ty), (&bsl1, &b_2d_ty)],
+            |out, ind, nssa, s| emit_gmm_mma(out, ind, nssa, s, &is_partial, &rel_lo, &rel_hi),
+        );
         let _ = writeln!(out, "{bi}}}");
     }
     if !k_tiles.is_multiple_of(2) {
