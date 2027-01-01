@@ -159,7 +159,7 @@ impl TiledScheduleBuilder {
     }
 
     pub(super) fn loop_start(&mut self, role: RoleId, trip_count_hint: u32) {
-        self.ops.push(ScheduleOp::LoopStart { trip_count_hint, role });
+        self.ops.push(ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role });
     }
 
     pub(super) fn loop_end(&mut self, role: RoleId) {
