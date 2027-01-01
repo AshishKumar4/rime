@@ -15536,6 +15536,7 @@ mod tests {
                 ScheduleOp::LoopStart { trip_count_hint: 2, role: 0 },
                 ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: None, slot: 0, bytes: 128 * 64 * 2, role: 0, multicast_mask: 0 },
                 ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: None, slot: 0, bytes: 64 * 64 * 2, role: 0, multicast_mask: 0 },
+                ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role: 0 },
                 ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false },
                 ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: Scope::Cta, slot: 0, phase: 0 },
                 ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 128, n: 64, k: 64, cta_group: 1, role: 1 },
@@ -15579,12 +15580,12 @@ mod tests {
                     ViewTileMap { view_id: 2, global_shape: vec![128, 64], mappings: vec![] },
                 ],
                 op_attachments: BTreeMap::from([
-                    (9, TileOpAttachment::ProductAccum {
+                    (10, TileOpAttachment::ProductAccum {
                         transpose_lhs: false, transpose_rhs: false, accumulate_after_first: true, defer_wait: true,
                     }),
-                    (10, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
                     (11, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
-                    (13, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
+                    (12, TileOpAttachment::TcgenCommit { cta_group: 1, multicast_mask: 0 }),
+                    (14, TileOpAttachment::LoopReuseWait { loop_depth: 0, before_view: 3 }),
                 ]),
                 physical_layout: None,
             };
