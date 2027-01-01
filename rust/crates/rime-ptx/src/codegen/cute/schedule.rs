@@ -10075,7 +10075,7 @@ mod tests {
                 cta_group: 1,
                 roles: vec![
                     rime_schedule::ir::RoleSpec { id: 0, kind: rime_schedule::ir::RoleKind::Producer, threads: 128, reg_target: Some(40) },
-                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: Some(232) },
+                    rime_schedule::ir::RoleSpec { id: 1, kind: rime_schedule::ir::RoleKind::Consumer, threads: 128, reg_target: Some(256) },
                 ],
                 views: fviews,
                 barriers: vec![
