@@ -966,10 +966,10 @@ pub fn validate_schedule_op_contracts_with_attachments(
             .ok_or(ScheduleContractError::UnknownRing(id))
     };
     for ring in &schedule.rings {
-        if !matches!(ring.space, MemorySpace::Smem | MemorySpace::Vmem) {
+        if !matches!(ring.space, MemorySpace::Smem | MemorySpace::Vmem | MemorySpace::Tmem) {
             return Err(ScheduleContractError::InvalidRingSpec {
                 ring: ring.id,
-                detail: format!("ring space {:?} must be Smem or Vmem", ring.space),
+                detail: format!("ring space {:?} must be Smem, Vmem, or Tmem", ring.space),
             });
         }
         if ring.stages == 0 || ring.bytes_per_stage == 0 {
