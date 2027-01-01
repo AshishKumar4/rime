@@ -755,34 +755,41 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let k_tiles = cfg.k.div_ceil(tk64);
     let a_bytes = cfg.dtype.byte_size_of(local_m * tk64);
     let b_bytes = cfg.dtype.byte_size_of(local_n * tk64);
-    let stage_bytes = a_bytes + b_bytes;
+    let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let tmem_cols = cfg.tile_n.next_power_of_two().clamp(32, 512);
     let c_bytes = ScalarDType::F32.byte_size_of(local_m * tn64);
-    let scope = if cfg.cta_group == 2 { Scope::Cluster } else { Scope::Cta };
+    let full_scope = if cfg.cta_group == 2 { Scope::Cluster } else { Scope::Cta };
 
     let mut a_smem = TensorView::row_major(3, cfg.dtype, vec![local_m, tk64], &["m", "k"], MemorySpace::Smem, false);
     a_smem.swizzle = SwizzleMode::B128;
-    let (b_gshape, b_tshape, b_names, b_maps) = if cfg.b_kn {
+    let mut b_n_maps = vec![TileDimMap {
+        axis: usize::from(cfg.b_kn),
+        source: TileIndexSource::Grid(GridAxis::Y),
+        step: tn64,
+    }];
+    if cfg.cta_group == 2 {
+        b_n_maps.push(TileDimMap {
+            axis: usize::from(cfg.b_kn),
+            source: TileIndexSource::GridMod { axis: GridAxis::X, modulus: 2 },
+            step: local_n,
+        });
+    }
+    let (b_gshape, b_tshape, b_names, mut b_maps) = if cfg.b_kn {
         (
             vec![cfg.k, cfg.n],
             vec![tk64, local_n],
             ["k", "n"],
-            vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-            ],
+            vec![TileDimMap { axis: 0, source: TileIndexSource::Loop(0), step: tk64 }],
         )
     } else {
         (
             vec![cfg.n, cfg.k],
             vec![local_n, tk64],
             ["n", "k"],
-            vec![
-                TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::Y), step: tn64 },
-                TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 },
-            ],
+            vec![TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: tk64 }],
         )
     };
+    b_maps.extend(b_n_maps);
     let mut b_smem = TensorView::row_major(4, cfg.dtype, b_tshape.clone(), &b_names, MemorySpace::Smem, false);
     b_smem.swizzle = SwizzleMode::B128;
 
@@ -815,8 +822,8 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     ];
 
     let barriers = vec![
-        BarrierSpec { id: 0, scope, expected_arrivals: cg, track_tx_bytes: true },
-        BarrierSpec { id: 1, scope, expected_arrivals: 1, track_tx_bytes: false },
+        BarrierSpec { id: 0, scope: full_scope, expected_arrivals: 1, track_tx_bytes: true },
+        BarrierSpec { id: 1, scope: Scope::Cta, expected_arrivals: 1, track_tx_bytes: false },
     ];
     let rings = vec![RingSpec {
         id: 0,
@@ -830,25 +837,39 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     }];
     let roles = vec![
         RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
-        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(232) },
+        RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(256) },
     ];
 
     let mut ops = vec![
         ScheduleOp::BarrierInit { barrier: 0, role: 0 },
         ScheduleOp::BarrierInit { barrier: 1, role: 0 },
         ScheduleOp::TmemAlloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: 1 },
-        // Role 0 (Producer) K-loop filling ring 0
-        ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 },
-        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
-        ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
-        ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 },
-        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-        ScheduleOp::LoopEnd { role: 0 },
-        // Role 1 (Consumer) K-loop issuing deferred tcgen05 products into explicit TMEM
-        ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 1 },
-        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
     ];
-    let prod_idx = ops.len();
+    let mut op_attachments = BTreeMap::new();
+    let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
+        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
+        ops.push(op);
+    };
+    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope: full_scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
+
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 0, role: 1, scope: full_scope, slot: 0, phase: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 });
+    op_attachments.insert(
+        ops.len(),
+        TileOpAttachment::ProductAccum {
+            transpose_lhs: false,
+            transpose_rhs: !cfg.b_kn,
+            accumulate_after_first: true,
+            defer_wait: true,
+        },
+    );
     ops.push(ScheduleOp::Product {
         lhs: 3,
         rhs: 4,
@@ -859,26 +880,19 @@ pub fn build_tiled_blackwell_dense_gemm_program(
         cta_group: cfg.cta_group,
         role: 1,
     });
-    ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
-    ops.push(ScheduleOp::LoopEnd { role: 1 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope: Scope::Cta, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
     let drain_idx = ops.len();
     ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
+    if cfg.tile_n <= 128 {
+        op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
+    }
     if cfg.cta_group == 2 {
         ops.push(ScheduleOp::ClusterPeerRelease { alloc_id: 0, scope: Scope::Cluster, role: 1 });
     }
     ops.push(ScheduleOp::TmemDealloc { alloc_id: 0, columns: tmem_cols, cta_group: cfg.cta_group, role: 1 });
-
-    let mut op_attachments = BTreeMap::new();
-    op_attachments.insert(
-        prod_idx,
-        TileOpAttachment::ProductAccum {
-            transpose_lhs: false,
-            transpose_rhs: !cfg.b_kn,
-            accumulate_after_first: true,
-            defer_wait: true,
-        },
-    );
-    op_attachments.insert(drain_idx, TileOpAttachment::Drain(DrainMode::ReleaseBeforeStore));
 
     let schedule = KernelSchedule {
         name: cfg.name,
@@ -1034,13 +1048,14 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
     // Barriers: 0/1 = ring0 full/empty (WG0), 2 = mma_order_wg0_to_wg1, 3 = epi_order_wg0_to_wg1,
     // 4/5 = ring1 full/empty (WG1).
     let stages_per_ring = (cfg.stages / 2).max(1);
+    let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
     let barriers = vec![
         BarrierSpec { id: 0, scope, expected_arrivals: 1, track_tx_bytes: true },
-        BarrierSpec { id: 1, scope, expected_arrivals: cfg.cluster_x, track_tx_bytes: false },
+        BarrierSpec { id: 1, scope, expected_arrivals: 1, track_tx_bytes: false },
         BarrierSpec { id: 2, scope: Scope::Cta, expected_arrivals: 128, track_tx_bytes: false },
         BarrierSpec { id: 3, scope: Scope::Cta, expected_arrivals: 128, track_tx_bytes: false },
         BarrierSpec { id: 4, scope, expected_arrivals: 1, track_tx_bytes: true },
-        BarrierSpec { id: 5, scope, expected_arrivals: cfg.cluster_x, track_tx_bytes: false },
+        BarrierSpec { id: 5, scope, expected_arrivals: 1, track_tx_bytes: false },
     ];
     let rings = vec![
         RingSpec {
@@ -1078,69 +1093,69 @@ pub fn build_tiled_hopper_pingpong_gemm_program(
         ScheduleOp::BarrierInit { barrier: 3, role: 0 },
         ScheduleOp::BarrierInit { barrier: 4, role: 0 },
         ScheduleOp::BarrierInit { barrier: 5, role: 0 },
-        // Role 0 (Producer) K-loop filling Ring 0 (WG0) and Ring 1 (WG1)
-        ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 },
-        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 },
-        ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
-        ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: b_mcast },
-        ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 },
-        ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 },
-        ScheduleOp::AsyncCopy { src: 0, dst: 7, ring: Some(1), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 },
-        ScheduleOp::AsyncCopy { src: 1, dst: 8, ring: Some(1), slot: 0, bytes: b_bytes, role: 0, multicast_mask: b_mcast },
-        ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 0 },
-        ScheduleOp::LoopEnd { role: 0 },
-        // Role 1 (WG0) executes K-loop on Ring 0, signals MMA order barrier 2, drains, signals EPI barrier 3
-        ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 1 },
-        ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 },
     ];
-    let prod0_idx = ops.len();
-    ops.push(ScheduleOp::Product {
-        lhs: 3,
-        rhs: 4,
-        acc: 5,
-        m: 64,
-        n: cfg.tile_n,
-        k: cfg.tile_k,
-        cta_group: 1,
-        role: 1,
-    });
-    ops.push(ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
-    ops.push(ScheduleOp::LoopEnd { role: 1 });
+    let mut op_attachments = BTreeMap::new();
+    let push_cycled = |ops: &mut Vec<ScheduleOp>, atts: &mut BTreeMap<usize, TileOpAttachment>, op: ScheduleOp| {
+        atts.insert(ops.len(), TileOpAttachment::RingCycle { loop_depth: 0 });
+        ops.push(op);
+    };
+    // Turn 0 (WG0) K-loop on Ring 0
+    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 0, role: 0, scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 3, ring: Some(0), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 4, ring: Some(0), slot: 0, bytes: b_bytes, role: 0, multicast_mask: b_mcast });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 0, role: 1, scope, slot: 0, phase: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 0, slot: 0, phase: 0, for_producer: false, role: 1 });
+    op_attachments.insert(
+        ops.len(),
+        TileOpAttachment::ProductAccum {
+            transpose_lhs: false,
+            transpose_rhs: !cfg.b_kn,
+            accumulate_after_first: true,
+            defer_wait: true,
+        },
+    );
+    ops.push(ScheduleOp::Product { lhs: 3, rhs: 4, acc: 5, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 1 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 0, slot: 0, for_producer: false, role: 1 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 1, role: 1, scope, slot: 0, tx_bytes: 0, masked_drain: false });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 1, role: 0, scope, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
+    // Signal MMA order barrier 2 immediately after final WG0 issue, drain WG0, signal EPI barrier 3
     ops.push(ScheduleOp::BarrierArrive { barrier: 2, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
     ops.push(ScheduleOp::AsyncCopy { src: 5, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 1, multicast_mask: 0 });
     ops.push(ScheduleOp::BarrierArrive { barrier: 3, role: 1, scope: Scope::Cta, slot: 0, tx_bytes: 0, masked_drain: false });
-    // Role 2 (WG1) waits MMA order barrier 2, runs K-loop on Ring 1, waits EPI barrier 3, drains
+    // Turn 1 (WG1) waits MMA order barrier 2, executes K-loop on Ring 1, waits EPI barrier 3, drains
     ops.push(ScheduleOp::BarrierWait { barrier: 2, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
-    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 2 });
-    ops.push(ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: false, role: 2 });
-    let prod1_idx = ops.len();
-    ops.push(ScheduleOp::Product {
-        lhs: 7,
-        rhs: 8,
-        acc: 6,
-        m: 64,
-        n: cfg.tile_n,
-        k: cfg.tile_k,
-        cta_group: 1,
-        role: 2,
-    });
-    ops.push(ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 });
-    ops.push(ScheduleOp::LoopEnd { role: 2 });
+    ops.push(ScheduleOp::LoopStart { trip_count_hint: k_tiles, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 4, role: 0, scope, slot: 0, tx_bytes: a_bytes + b_bytes, masked_drain: false });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 0, dst: 7, ring: Some(1), slot: 0, bytes: a_bytes, role: 0, multicast_mask: 0 });
+    op_attachments.insert(ops.len(), TileOpAttachment::TmaTransfer { ring_cycle_depth: Some(0), drain: DrainMode::Store });
+    ops.push(ScheduleOp::AsyncCopy { src: 1, dst: 8, ring: Some(1), slot: 0, bytes: b_bytes, role: 0, multicast_mask: b_mcast });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: true, role: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 4, role: 2, scope, slot: 0, phase: 0 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingAcquire { ring: 1, slot: 0, phase: 0, for_producer: false, role: 2 });
+    op_attachments.insert(
+        ops.len(),
+        TileOpAttachment::ProductAccum {
+            transpose_lhs: false,
+            transpose_rhs: !cfg.b_kn,
+            accumulate_after_first: true,
+            defer_wait: true,
+        },
+    );
+    ops.push(ScheduleOp::Product { lhs: 7, rhs: 8, acc: 6, m: 64, n: cfg.tile_n, k: cfg.tile_k, cta_group: 1, role: 2 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::RingRelease { ring: 1, slot: 0, for_producer: false, role: 2 });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierArrive { barrier: 5, role: 2, scope, slot: 0, tx_bytes: 0, masked_drain: false });
+    push_cycled(&mut ops, &mut op_attachments, ScheduleOp::BarrierWait { barrier: 5, role: 0, scope, slot: 0, phase: 0 });
+    ops.push(ScheduleOp::LoopEnd { role: 0 });
     ops.push(ScheduleOp::BarrierWait { barrier: 3, role: 2, scope: Scope::Cta, slot: 0, phase: 0 });
     ops.push(ScheduleOp::AsyncCopy { src: 6, dst: 2, ring: None, slot: 0, bytes: c_bytes, role: 2, multicast_mask: 0 });
-
-    let mut op_attachments = BTreeMap::new();
-    for idx in [prod0_idx, prod1_idx] {
-        op_attachments.insert(
-            idx,
-            TileOpAttachment::ProductAccum {
-                transpose_lhs: false,
-                transpose_rhs: !cfg.b_kn,
-                accumulate_after_first: true,
-                defer_wait: true,
-            },
-        );
-    }
 
     let schedule = KernelSchedule {
         name: cfg.name,

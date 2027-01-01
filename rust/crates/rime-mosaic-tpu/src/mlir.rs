@@ -597,6 +597,16 @@ pub(crate) fn emit_tpu_axis_offset(
                 let _ = writeln!(out, "{indent}{q} = arith.divui {}, {c_div} : i32", grid_coords[ga.index()]);
                 q
             }
+            TileIndexSource::GridMod { axis: ga, modulus } => {
+                let m_i32 = i32::try_from(modulus).map_err(|_| {
+                    TpuLowerError::Lower(format!("view {view_id} GridMod modulus {modulus} exceeds i32"))
+                })?;
+                let c_mod = next_ssa("gmod_c");
+                let r = next_ssa("gmod");
+                let _ = writeln!(out, "{indent}{c_mod} = arith.constant {m_i32} : i32");
+                let _ = writeln!(out, "{indent}{r} = arith.remui {}, {c_mod} : i32", grid_coords[ga.index()]);
+                r
+            }
             TileIndexSource::Loop(depth) => {
                 let (iv, _) = loop_ivs.get(depth as usize).ok_or_else(|| {
                     TpuLowerError::Lower(format!(

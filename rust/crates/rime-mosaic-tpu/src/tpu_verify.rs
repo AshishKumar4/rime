@@ -76,6 +76,7 @@ fn derive_view_tail_axes(
         if let Some(tm) = tm {
             let mut grid_steps: BTreeMap<usize, u64> = BTreeMap::new();
             let mut grid_div_steps: BTreeMap<(usize, u32), u64> = BTreeMap::new();
+            let mut grid_mod_steps: BTreeMap<(usize, u32), u64> = BTreeMap::new();
             let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
             for m in tm.mappings.iter().filter(|m| m.axis == axis) {
                 match m.source {
@@ -84,6 +85,9 @@ fn derive_view_tail_axes(
                     }
                     TileIndexSource::GridDiv { axis: ga, div } => {
                         *grid_div_steps.entry((ga.index(), div)).or_insert(0) += m.step;
+                    }
+                    TileIndexSource::GridMod { axis: ga, modulus } => {
+                        *grid_mod_steps.entry((ga.index(), modulus)).or_insert(0) += m.step;
                     }
                     TileIndexSource::Loop(d) => {
                         loop_steps.entry(d).or_insert((0, 0)).0 += m.step;
@@ -105,6 +109,13 @@ fn derive_view_tail_axes(
                 let div_ext = ext.saturating_sub(1) / u64::from(div) + 1;
                 if div_ext > 1 && step > 0 {
                     max_origin = max_origin.saturating_add((div_ext - 1).saturating_mul(step));
+                    min_step = min_step.min(step);
+                }
+            }
+            for ((ga, modulus), step) in grid_mod_steps {
+                let ext = u64::from(sched.grid[ga]).min(u64::from(modulus));
+                if ext > 1 && step > 0 {
+                    max_origin = max_origin.saturating_add((ext - 1).saturating_mul(step));
                     min_step = min_step.min(step);
                 }
             }

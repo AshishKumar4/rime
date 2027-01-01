@@ -103,6 +103,9 @@ pub enum TileIndexSource {
     /// Integer-divided logical grid coordinate `grid[axis] / div` (`div >= 1`), e.g. GQA
     /// `kv_head = q_head / gqa_group`.
     GridDiv { axis: GridAxis, div: u32 },
+    /// Modulo logical grid coordinate `grid[axis] % modulus` (`modulus >= 2`), e.g. 2-CTA
+    /// cluster peer rank `bx % 2` selecting CTA 0 vs CTA 1 split-B halves across multi-pair grids.
+    GridMod { axis: GridAxis, modulus: u32 },
     /// Loop induction variable at nesting depth `depth` (`0` = outermost loop).
     Loop(u32),
     /// Reversed loop induction variable `trips - 1 - iv` at nesting depth `depth` (reverse scans / BPTT).
@@ -113,7 +116,7 @@ impl TileIndexSource {
     /// Returns the loop depth for [`Self::Loop`] or [`Self::LoopReverse`], or `None` for grid axes.
     pub const fn loop_depth(self) -> Option<u32> {
         match self {
-            Self::Grid(_) | Self::GridDiv { .. } => None,
+            Self::Grid(_) | Self::GridDiv { .. } | Self::GridMod { .. } => None,
             Self::Loop(d) | Self::LoopReverse(d) => Some(d),
         }
     }
@@ -2323,6 +2326,12 @@ pub fn validate_tiled_program_with_access_plan(
                     detail: "GridDiv divisor must be >= 1".into(),
                 });
             }
+            if matches!(m.source, TileIndexSource::GridMod { modulus, .. } if modulus < 2) {
+                return Err(TiledProgramError::InvalidTileDimMap {
+                    view: tm.view_id,
+                    detail: "GridMod modulus must be >= 2".into(),
+                });
+            }
             if let Some(d) = m.source.loop_depth()
                 && (d as usize) >= max_loop_depth
             {
@@ -2484,19 +2493,21 @@ pub fn validate_tiled_program_with_access_plan(
     enum NormIndexSource {
         Grid(GridAxis),
         GridDiv(GridAxis, u32),
+        GridMod(GridAxis, u32),
         LoopFwd(u32),
         LoopRev(u32),
     }
 
     type NormAxisTerms = (u64, Vec<(NormIndexSource, u64, u64)>);
 
-    // Normalize per-axis `(Grid, GridDiv, Loop, LoopReverse)` mappings for one concrete enclosing
+    // Normalize per-axis `(Grid, GridDiv, GridMod, Loop, LoopReverse)` mappings for one concrete enclosing
     // loop trip tuple into `(const_off, active_terms)` using exact signed net steps:
     // `iv*fwd + (T-1-iv)*rev = min(fwd,rev)*(T-1) + net_iv*|fwd-rev|`.
     let normalize_axis =
         |tm: &ViewTileMap, axis: usize, trips: &[u64]| -> Result<NormAxisTerms, TiledProgramError> {
             let mut grid_steps: BTreeMap<GridAxis, u64> = BTreeMap::new();
             let mut grid_div_steps: BTreeMap<(GridAxis, u32), u64> = BTreeMap::new();
+            let mut grid_mod_steps: BTreeMap<(GridAxis, u32), u64> = BTreeMap::new();
             let mut loop_steps: BTreeMap<u32, (u64, u64)> = BTreeMap::new();
             for m in tm.mappings.iter().filter(|m| m.axis == axis) {
                 match m.source {
@@ -2512,6 +2523,13 @@ pub fn validate_tiled_program_with_access_plan(
                         *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
                             view: tm.view_id,
                             detail: "combined GridDiv tile step overflows u64".into(),
+                        })?;
+                    }
+                    TileIndexSource::GridMod { axis: ga, modulus } => {
+                        let e = grid_mod_steps.entry((ga, modulus)).or_insert(0);
+                        *e = e.checked_add(m.step).ok_or_else(|| TiledProgramError::InvalidTileDimMap {
+                            view: tm.view_id,
+                            detail: "combined GridMod tile step overflows u64".into(),
                         })?;
                     }
                     TileIndexSource::Loop(d) => {
@@ -2543,6 +2561,12 @@ pub fn validate_tiled_program_with_access_plan(
                 let div_extent = extent.saturating_sub(1) / u64::from(div) + 1;
                 if div_extent > 1 && step > 0 {
                     terms.push((NormIndexSource::GridDiv(ga, div), div_extent, step));
+                }
+            }
+            for ((ga, modulus), step) in grid_mod_steps {
+                let extent = u64::from(sched.grid[ga.index()]).min(u64::from(modulus));
+                if extent > 1 && step > 0 {
+                    terms.push((NormIndexSource::GridMod(ga, modulus), extent, step));
                 }
             }
             for (d, (fwd, rev)) in loop_steps {
@@ -2740,6 +2764,9 @@ pub fn validate_tiled_program_with_access_plan(
                 NormIndexSource::GridDiv(ga, div) => {
                     by_grid.entry(ga).or_default().push((u64::from(div), step));
                 }
+                NormIndexSource::GridMod(_, _) => {
+                    factors.push((step, ext.saturating_sub(1).saturating_mul(step)));
+                }
                 NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => {
                     if include_loops {
                         factors.push((step, ext.saturating_sub(1).saturating_mul(step)));
@@ -2883,6 +2910,7 @@ pub fn validate_tiled_program_with_access_plan(
                     .filter_map(|&(src, ext, step)| match src {
                         NormIndexSource::Grid(ga) => Some((ga, ext, step)),
                         NormIndexSource::GridDiv(_, _)
+                        | NormIndexSource::GridMod(_, _)
                         | NormIndexSource::LoopFwd(_)
                         | NormIndexSource::LoopRev(_) => None,
                     })
@@ -2907,7 +2935,7 @@ pub fn validate_tiled_program_with_access_plan(
                     for &(src, ext, step) in &t[tensor_axis].1 {
                         match src {
                             NormIndexSource::Grid(_) => {}
-                            NormIndexSource::GridDiv(_, _) => {
+                            NormIndexSource::GridDiv(_, _) | NormIndexSource::GridMod(_, _) => {
                                 let e = max_loop_ext.entry((src, step)).or_insert(0);
                                 *e = (*e).max(ext);
                             }
@@ -2962,6 +2990,7 @@ pub fn validate_tiled_program_with_access_plan(
                                 seen_grid = Some(ga);
                             }
                             NormIndexSource::GridDiv(_, _)
+                            | NormIndexSource::GridMod(_, _)
                             | NormIndexSource::LoopFwd(_)
                             | NormIndexSource::LoopRev(_) => {
                                 if step < span && seen_grid.is_some() {
@@ -3039,7 +3068,9 @@ pub fn validate_tiled_program_with_access_plan(
                 for t in &uncond_write_tuples {
                     for &(src, _, _) in &t[tensor_axis].1 {
                         let key = match src {
-                            NormIndexSource::Grid(ga) | NormIndexSource::GridDiv(ga, _) => {
+                            NormIndexSource::Grid(ga)
+                            | NormIndexSource::GridDiv(ga, _)
+                            | NormIndexSource::GridMod(ga, _) => {
                                 AxisSourceKey::Grid(ga)
                             }
                             NormIndexSource::LoopFwd(d) | NormIndexSource::LoopRev(d) => {
@@ -3120,7 +3151,9 @@ pub fn validate_tiled_program_with_access_plan(
                         .1
                         .iter()
                         .filter_map(|&(src, ext, step)| match src {
-                            NormIndexSource::Grid(_) | NormIndexSource::GridDiv(_, _) => None,
+                            NormIndexSource::Grid(_)
+                            | NormIndexSource::GridDiv(_, _)
+                            | NormIndexSource::GridMod(_, _) => None,
                             NormIndexSource::LoopFwd(_) | NormIndexSource::LoopRev(_) => Some((ext, step)),
                         })
                         .collect();

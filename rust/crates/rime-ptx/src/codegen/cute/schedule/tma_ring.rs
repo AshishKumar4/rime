@@ -130,6 +130,9 @@ fn multicast_origin_varies(
         let (ax, div) = match m.source {
             TileIndexSource::Grid(ga) => (ga.index(), 1u32),
             TileIndexSource::GridDiv { axis: ga, div } => (ga.index(), div),
+            TileIndexSource::GridMod { axis: ga, .. } => {
+                return sched.cluster[ga.index()] > 1 || swizzled_2d;
+            }
             _ => return false,
         };
         if div == 0 {
@@ -702,6 +705,19 @@ fn emit_tma_axis_coord(
                     GridAxis::Z => "%r_bz",
                 };
                 body.push(format!("div.u32 %r_tmp, {breg}, {div};"));
+                body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
+            }
+            TileIndexSource::GridMod { axis: ga, modulus } => {
+                let breg = match ga {
+                    GridAxis::X => "%r_bx",
+                    GridAxis::Y => "%r_by",
+                    GridAxis::Z => "%r_bz",
+                };
+                if modulus.is_power_of_two() {
+                    body.push(format!("and.b32 %r_tmp, {breg}, {};", modulus - 1));
+                } else {
+                    body.push(format!("rem.u32 %r_tmp, {breg}, {modulus};"));
+                }
                 body.push(format!("mad.lo.u32 {dst_u32}, %r_tmp, {step}, {dst_u32};"));
             }
             TileIndexSource::Loop(depth) => {

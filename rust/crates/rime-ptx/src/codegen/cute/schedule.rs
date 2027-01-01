@@ -529,6 +529,20 @@ fn emit_tile_axis_terms(
                 body.push("cvt.u64.u32 %rd_tmp, %r_tmp;".into());
                 body.push(format!("mad.lo.u64 {dst_coord}, %rd_tmp, {}, {dst_coord};", m.step));
             }
+            TileIndexSource::GridMod { axis, modulus } => {
+                let breg = match axis {
+                    GridAxis::X => "%r_bx",
+                    GridAxis::Y => "%r_by",
+                    GridAxis::Z => "%r_bz",
+                };
+                if modulus.is_power_of_two() {
+                    body.push(format!("and.b32 %r_tmp, {breg}, {};", modulus - 1));
+                } else {
+                    body.push(format!("rem.u32 %r_tmp, {breg}, {modulus};"));
+                }
+                body.push("cvt.u64.u32 %rd_tmp, %r_tmp;".into());
+                body.push(format!("mad.lo.u64 {dst_coord}, %rd_tmp, {}, {dst_coord};", m.step));
+            }
             TileIndexSource::Loop(depth) => {
                 body.push(format!("mad.lo.u64 {dst_coord}, %rd_lp{depth}, {}, {dst_coord};", m.step));
             }
@@ -3158,21 +3172,43 @@ pub fn lower_tiled_schedule(
                                 regs,
                             )
                         };
-                        product::emit_tmem_drain_vec(
-                            &mut body,
-                            &format!("CP_{op_idx}"),
-                            tmem.group,
-                            role_ctx,
-                            0,
-                            n_cols,
-                            0,
-                            None,
-                            Some(slice),
-                            is_rbs,
-                            is_rbs.then_some(rbs_shared_stage_off).flatten(),
-                            store_scalar,
-                            v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
-                        )?;
+                        if tmem.group == 2 && n_cols > 256 && !is_rbs && slice.gaps.is_empty() {
+                            for (si, (tmem_off, out_col, seg_w)) in
+                                product::tcgen_split_b_drain_segments(n_cols).into_iter().enumerate()
+                            {
+                                product::emit_tmem_drain_vec(
+                                    &mut body,
+                                    &format!("CP_{op_idx}_S{si}"),
+                                    tmem.group,
+                                    role_ctx,
+                                    out_col,
+                                    seg_w,
+                                    tmem_off,
+                                    None,
+                                    Some(slice),
+                                    false,
+                                    None,
+                                    &store_scalar,
+                                    v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                                )?;
+                            }
+                        } else {
+                            product::emit_tmem_drain_vec(
+                                &mut body,
+                                &format!("CP_{op_idx}"),
+                                tmem.group,
+                                role_ctx,
+                                0,
+                                n_cols,
+                                0,
+                                None,
+                                Some(slice),
+                                is_rbs,
+                                is_rbs.then_some(rbs_shared_stage_off).flatten(),
+                                store_scalar,
+                                v4_ok.then_some(&store_quad_closure as &dyn Fn(&mut Vec<String>, [&str; 4], u32) -> Result<(), ScheduleLowerError>),
+                            )?;
+                        }
                     }
                     (ViewStorage::Smem { offset: src_off, .. }, ViewStorage::Tmem) => {
                         if guarded || span.threads != 128 || !span.start.is_multiple_of(128) || dst_v.shape.len() != 2 || dst_v.shape[0] != 128 {
@@ -10842,6 +10878,170 @@ mod tests {
                     } else {
                         assert!(y0.abs() < 1e-6, "whole=true ChunkO keeps FP32 Q*2^g@H == 0, got {y0}");
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tiled_blackwell_wide_n_2cta_and_batched_broadcast_e2e() {
+        use crate::codegen::tma::TmaSwizzle;
+        use rime_schedule::gemm_programs::{
+            BatchedGemmTiledConfig, BlackwellWideGemmConfig, build_tiled_batched_gemm_program,
+            build_tiled_blackwell_dense_gemm_program,
+        };
+
+        // 1. Blackwell 2-CTA explicit-TMEM wide-N (`256×384` unequal 2-atom `256+128` and
+        //    `256×512` 2-atom `256+256`) with rolling TMA `RingCycle`, `GridMod(X, 2)` split-B,
+        //    zero-SMEM chunked split-B drain, and exact bit-for-bit machine execution across
+        //    both CTAs and all 4 split-B contiguous halves!
+        for (tile_n, expect_mma_ops) in [(384u32, 8usize), (512u32, 8usize)] {
+            let (m, n, k) = (256usize, tile_n as usize, 128usize);
+            let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
+                name: format!("e2e_bw_2cta_256x{tile_n}"),
+                m: m as u64,
+                n: n as u64,
+                k: k as u64,
+                local_m: 128,
+                tile_n,
+                tile_k: 64,
+                stages: 2,
+                cta_group: 2,
+                cluster_x: 2,
+                dtype: ScalarDType::Bf16,
+                b_kn: true,
+                grid_remap: GridRemap::Identity,
+            })
+            .expect("build_tiled_blackwell_dense_gemm_program");
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(&prog, &TargetSm::Sm103a)
+                .expect("lower Blackwell wide-N 2-CTA");
+            let audited = audit_protocol(
+                &lowered.kernel,
+                &lowered.abi,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+                0,
+            )
+            .expect("audit_protocol wide-N 2-CTA");
+            assert!(
+                audited.defects.is_empty(),
+                "wide-N 256x{tile_n} overlap defects: {:?}",
+                audited.defects
+            );
+            let stmts = lowered.kernel.body.stmts().unwrap();
+            let mma_count = stmts
+                .iter()
+                .filter(|s| matches!(s, PtxStmt::Op { inst: PtxInst::Tcgen05Mma { .. }, .. }))
+                .count();
+            // 2 N-atoms (256+128 for 384, 256+256 for 512) × 4 K-subtiles (64/16) = 8 MMA ops!
+            assert_eq!(
+                mma_count, expect_mma_ops,
+                "256x{tile_n} must issue exactly 2 N-atoms × 4 K-subtiles = {expect_mma_ops} tcgen05.mma ops, got {mma_count}"
+            );
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| (((i * 3 + 2) % 9) as f32 - 4.0) * 0.25).collect();
+            let tma_a = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf: 0,
+                    rows: m as u32,
+                    cols: k as u32,
+                    box_rows: 128,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                TmaSwizzle::B128,
+            );
+            let tma_b = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d {
+                    buf: 1,
+                    rows: k as u32,
+                    cols: n as u32,
+                    box_rows: 64,
+                    box_cols: 64,
+                    elem_bytes: 2,
+                }),
+                TmaSwizzle::B128,
+            );
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                stmts,
+                Some("smem_sched"),
+                [2, 1, 1],
+                [2, 1, 1],
+                256,
+                lowered.smem_bytes,
+                &[
+                    ("tma_arg_0", tma_a),
+                    ("tma_arg_1", tma_b),
+                    ("p_ret_0", ParamVal::Buf(2)),
+                ],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 4]],
+            )
+            .expect("run Blackwell wide-N 2-CTA GEMM");
+            let got = read_f32s(&run.buffers[2]);
+            // Verify all 4 split-B contiguous halves across BOTH CTAs (`r ∈ {0, 127, 128, 255}`).
+            for r in [0usize, 63, 127, 128, 191, 255] {
+                for c in [0usize, 1, 127, 128, n / 2 - 1, n / 2, n / 2 + 127, n / 2 + 128, n - 1] {
+                    let want: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                    assert_eq!(
+                        got[r * n + c],
+                        want,
+                        "Blackwell 2-CTA 256x{tile_n} mismatch at ({r}, {c})"
+                    );
+                }
+            }
+        }
+
+        // 2. 3D Batched GEMM with GQA B-batch broadcast (`batch=4, b_batch=2 -> GridDiv(Z, 2)`)
+        //    lowers through unified `TiledProgram` and executes bit-exact on Blackwell `tcgen05`.
+        let (batch, b_batch, bm, bn, bk) = (4usize, 2usize, 64usize, 64usize, 64usize);
+        let bprog = build_tiled_batched_gemm_program(BatchedGemmTiledConfig {
+            name: "e2e_batched_gqa_bcast".into(),
+            batch: batch as u32,
+            b_batch: b_batch as u32,
+            m: bm as u64,
+            n: bn as u64,
+            k: bk as u64,
+            tile_m: 64,
+            tile_n: 64,
+            tile_k: 64,
+            dtype: ScalarDType::Bf16,
+            out_dtype: ScalarDType::F32,
+            a_km: false,
+            b_kn: true,
+            stage_space: MemorySpace::Smem,
+            block_threads: 128,
+            grid_remap: GridRemap::Identity,
+        })
+        .expect("build_tiled_batched_gemm_program");
+        let blow = NvidiaPtxLowerer
+            .lower_tiled(&bprog, &TargetSm::Sm103a)
+            .expect("lower BatchedGemmTiled");
+        let ba: Vec<f32> = (0..batch * bm * bk).map(|i| (((i * 7 + 3) % 9) as f32 - 4.0) * 0.25).collect();
+        let bb: Vec<f32> = (0..b_batch * bk * bn).map(|i| (((i * 5 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+        let brun = crate::codegen::machine::launch::try_run_ptx_stmts(
+            blow.kernel.body.stmts().unwrap(),
+            Some("smem_sched"),
+            bprog.schedule.grid,
+            [1; 3],
+            128,
+            blow.smem_bytes,
+            &buffer_params(["p_arg_0", "p_arg_1", "p_ret_0"]),
+            vec![bf16_bytes(&ba), bf16_bytes(&bb), vec![0u8; batch * bm * bn * 4]],
+        )
+        .expect("run BatchedGemmTiled GQA broadcast");
+        let bgot = read_f32s(&brun.buffers[2]);
+        for b_idx in 0..batch {
+            let bb_idx = b_idx / (batch / b_batch);
+            for r in [0usize, 31, 63] {
+                for c in [0usize, 31, 63] {
+                    let want: f32 = (0..bk)
+                        .map(|kk| ba[(b_idx * bm + r) * bk + kk] * bb[(bb_idx * bk + kk) * bn + c])
+                        .sum();
+                    assert_eq!(
+                        bgot[(b_idx * bm + r) * bn + c],
+                        want,
+                        "BatchedGemm GQA broadcast mismatch at (b={b_idx}, r={r}, c={c})"
+                    );
                 }
             }
         }
