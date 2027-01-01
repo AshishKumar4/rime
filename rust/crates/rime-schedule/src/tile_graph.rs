@@ -488,6 +488,22 @@ pub enum TileOpAttachment {
         min_cta_per_sm: u32,
         row_width_hint: u32,
     },
+    /// Single-read 2D `128×128` block FP8 quantization (`blocks_quantized(W)`): caches each
+    /// `128×128` tile in padded SMEM (`128×129` f32 + 8-warp reduction), computes one
+    /// `ceil_pow2(max(amax, 1e-4) / 448)` E8M0 scale per 2D block, and emits row-major and/or
+    /// transposed K-major E4M3 codes plus replicated linear or Blackwell 512B tiled scales.
+    BlockQuant2d128 {
+        io_dtype: ScalarDType,
+        rounded_to: Option<ScalarDType>,
+        transpose: bool,
+        dual_orientation: bool,
+        batched: bool,
+        tiled_scales: bool,
+        tiled_scales_col: bool,
+        uses_pdl: bool,
+        min_cta_per_sm: u32,
+        outputs: Vec<BufferId>,
+    },
 }
 
 /// Scheduling partition strategy mapping logical `(group, tile)` K-reductions onto persistent
@@ -911,6 +927,11 @@ impl TiledProgram {
                     }
                 }
                 Some(TileOpAttachment::RowReduceProgram { outputs, .. }) => {
+                    for &oid in outputs {
+                        write(oid, mode);
+                    }
+                }
+                Some(TileOpAttachment::BlockQuant2d128 { outputs, .. }) => {
                     for &oid in outputs {
                         write(oid, mode);
                     }
@@ -2021,6 +2042,58 @@ pub fn validate_tiled_program_with_access_plan(
                     }
                 }
             }
+            TileOpAttachment::BlockQuant2d128 {
+                dual_orientation,
+                outputs,
+                min_cta_per_sm,
+                ..
+            } => {
+                let ScheduleOp::Elementwise { inputs, output, .. } = op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "BlockQuant2d128 attachment requires ScheduleOp::Elementwise".into(),
+                    });
+                };
+                let want_outs = if *dual_orientation { 4usize } else { 2usize };
+                if inputs.len() != 1 || outputs.len() != want_outs || *min_cta_per_sm == 0 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "BlockQuant2d128 requires 1 input, {want_outs} outputs, and min_cta_per_sm >= 1"
+                        ),
+                    });
+                }
+                if outputs[0] != *output {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!(
+                            "BlockQuant2d128 outputs[0] ({}) must match Elementwise output ({output})",
+                            outputs[0]
+                        ),
+                    });
+                }
+                let mut seen_outs = BTreeSet::new();
+                for &oid in outputs {
+                    if !seen_outs.insert(oid) {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("BlockQuant2d128 duplicates output view {oid}"),
+                        });
+                    }
+                    let Some(ov) = sched.views.iter().find(|v| v.id == oid) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("BlockQuant2d128 unknown output view {oid}"),
+                        });
+                    };
+                    if ov.space != MemorySpace::Gmem || !ov.is_output {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("BlockQuant2d128 output view {oid} must be a GMEM output"),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -2176,6 +2249,13 @@ pub fn validate_tiled_program_with_access_plan(
                         }
                     }
                     Some(TileOpAttachment::RowReduceProgram { outputs, .. }) => {
+                        for &oid in outputs {
+                            if oid != *output {
+                                refs.push(oid);
+                            }
+                        }
+                    }
+                    Some(TileOpAttachment::BlockQuant2d128 { outputs, .. }) => {
                         for &oid in outputs {
                             if oid != *output {
                                 refs.push(oid);
@@ -4978,6 +5058,85 @@ pub fn build_tiled_row_program(
         Vec::new(),
         op_attachments,
     )
+}
+
+/// Configuration for [`build_tiled_block_quant_2d_128`].
+#[derive(Debug, Clone)]
+pub struct BlockQuant2d128Config {
+    pub name: String,
+    pub io_dtype: ScalarDType,
+    pub rounded_to: Option<ScalarDType>,
+    pub transpose: bool,
+    pub dual_orientation: bool,
+    pub batched: bool,
+    pub tiled_scales: bool,
+    pub tiled_scales_col: bool,
+    pub uses_pdl: bool,
+    pub min_cta_per_sm: u32,
+}
+
+/// Builds a verified [`TiledProgram`] carrying [`TileOpAttachment::BlockQuant2d128`] with its
+/// typed `128×129` padded SMEM tile + 8-warp reduction workspace view (`66,080` B).
+pub fn build_tiled_block_quant_2d_128(
+    cfg: BlockQuant2d128Config,
+) -> Result<TiledProgram, TiledProgramError> {
+    if cfg.min_cta_per_sm == 0 {
+        return Err(TiledProgramError::InvalidGlobalShape {
+            view: 0,
+            detail: "BlockQuant2d128 requires min_cta_per_sm >= 1".into(),
+        });
+    }
+    let mut views = TileViews::default();
+    let x_id = views.add(cfg.io_dtype, vec![128, 128], &["r", "c"], MemorySpace::Gmem, false);
+    let mut outputs = Vec::with_capacity(if cfg.dual_orientation { 4 } else { 2 });
+    outputs.push(views.add(ScalarDType::F8E4M3, vec![128, 128], &["r", "c"], MemorySpace::Gmem, true));
+    outputs.push(views.add(ScalarDType::Bool, vec![128, 4], &["r", "b"], MemorySpace::Gmem, true));
+    if cfg.dual_orientation {
+        outputs.push(views.add(ScalarDType::F8E4M3, vec![128, 128], &["c", "r"], MemorySpace::Gmem, true));
+        outputs.push(views.add(ScalarDType::Bool, vec![128, 4], &["c", "b"], MemorySpace::Gmem, true));
+    }
+    // Padded `128×129` f32 tile (`66,048` B) + 8-warp max slots (`32` B) = `66,080` B = `16,520` u32 words.
+    views.add(ScalarDType::U32, vec![(128 * 129 * 4 + 32) / 4], &["s"], MemorySpace::Smem, false);
+    let ops = vec![ScheduleOp::elementwise(vec![x_id], outputs[0], 0)];
+    let mut op_attachments = BTreeMap::new();
+    op_attachments.insert(
+        0,
+        TileOpAttachment::BlockQuant2d128 {
+            io_dtype: cfg.io_dtype,
+            rounded_to: cfg.rounded_to,
+            transpose: cfg.transpose,
+            dual_orientation: cfg.dual_orientation,
+            batched: cfg.batched,
+            tiled_scales: cfg.tiled_scales,
+            tiled_scales_col: cfg.tiled_scales_col,
+            uses_pdl: cfg.uses_pdl,
+            min_cta_per_sm: cfg.min_cta_per_sm,
+            outputs,
+        },
+    );
+    let schedule = KernelSchedule {
+        name: cfg.name,
+        family: KernelFamily::Rows,
+        variant: LaunchVariant::Main,
+        grid: [1, 1, 1],
+        block: [256, 1, 1],
+        cluster: [1, 1, 1],
+        roles: vec![crate::ir::RoleSpec { id: 0, kind: crate::ir::RoleKind::General, threads: 256 }],
+        views: views.views,
+        rings: Vec::new(),
+        tmem_allocs: Vec::new(),
+        ops,
+        precision: crate::ir::PrecisionMode::Default,
+        requires_warp_specialization: false,
+        requires_persistent: false,
+        requires_pdl: cfg.uses_pdl,
+    };
+    Ok(TiledProgram {
+        schedule,
+        grid_remap: GridRemap::Identity,
+        tile_maps: Vec::new(),
+        op_attachments,
+    })
 }
 
 /// Configuration for [`build_tiled_row_reduce_program`].

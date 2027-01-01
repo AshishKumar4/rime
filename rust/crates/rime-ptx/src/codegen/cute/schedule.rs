@@ -14,6 +14,7 @@
 //!    `audit_kernel_ir`, `abi.validate_self()`, and `verify_ptx_header_matches_abi()`.
 
 mod product;
+pub(crate) mod quantize;
 pub(crate) mod rows;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -1249,6 +1250,13 @@ pub fn lower_tiled_schedule(
         .any(|att| matches!(att, TileOpAttachment::RowProgram { .. } | TileOpAttachment::RowReduceProgram { .. }))
     {
         return rows::lower_tiled_row_program(prog, target, report);
+    }
+    if prog
+        .op_attachments
+        .values()
+        .any(|att| matches!(att, TileOpAttachment::BlockQuant2d128 { .. }))
+    {
+        return quantize::lower_tiled_block_quant_2d_128(prog, target, report);
     }
     let tile_map_by_id: BTreeMap<BufferId, &ViewTileMap> =
         prog.tile_maps.iter().map(|tm| (tm.view_id, tm)).collect();

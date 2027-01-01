@@ -2077,6 +2077,9 @@ pub fn validate_schedule_op_contracts_with_attachments(
                     Some(crate::tile_graph::TileOpAttachment::RowReduceProgram { outputs, .. }) => {
                         outputs.clone()
                     }
+                    Some(crate::tile_graph::TileOpAttachment::BlockQuant2d128 { outputs, .. }) => {
+                        outputs.clone()
+                    }
                     _ => Vec::new(),
                 };
                 let is_row_prog = !extra_row_outs.is_empty();
