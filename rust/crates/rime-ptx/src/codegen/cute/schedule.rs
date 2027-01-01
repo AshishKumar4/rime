@@ -1170,6 +1170,17 @@ fn emit_product_elem_store(
     linear: Option<&str>,
     accum_depth: Option<usize>,
 ) -> Result<(), ScheduleLowerError> {
+    if matches!(drain_mode, DrainMode::SymmetricMirror { accumulate: false, .. }) {
+        let index = if let Some(reg) = linear {
+            reg
+        } else {
+            body.push(format!("mad.lo.u32 %r_idx, %r_row, {n}, %r_col;"));
+            "%r_idx"
+        };
+        return emit_symmetric_mirror_store_f32(
+            body, dst_v, dst_st, None, tiled_ctx, index, value, &format!("PR_{}_{}", dst_v.id, body.len()),
+        );
+    }
     if dst_mapped || drain_mode == DrainMode::ReduceAdd {
         let index = if let Some(reg) = linear {
             reg
