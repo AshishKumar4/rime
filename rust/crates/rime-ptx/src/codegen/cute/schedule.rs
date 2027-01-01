@@ -4569,7 +4569,13 @@ fn lower_tiled_schedule_impl(
                     if tmem.columns != 0 && supports_tmem_ops(target) {
                         body.push("tcgen05.fence::after_thread_sync;".into());
                     }
-                    if tma_plan.uses_tma || products.uses_tcgen || products.uses_wgmma {
+                    if tma_plan.uses_tma
+                        || products.uses_tcgen
+                        || products
+                            .by_op
+                            .values()
+                            .any(|p| matches!(p.atom.kind, rime_cute::MmaAtomKind::Wgmma))
+                    {
                         emit_proxy_fence(&mut body, MemorySpace::Smem, Scope::Cta)
                             .map_err(ScheduleLowerError::UnsupportedFeature)?;
                     }
