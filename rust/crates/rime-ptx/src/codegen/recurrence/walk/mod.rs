@@ -931,24 +931,24 @@ fn plan_stage(
         &kernel_name,
     );
 
-    let mut abi = crate::codegen::recurrence::RecurrenceAbiBuilder::new();
+    let mut abi = crate::codegen::recurrence::KernelAbiBuilder::default();
     let mut operands = Vec::new();
     let mut results = Vec::new();
     for part in &buffers.args {
-        abi.arg_spec(part.param(), part.buffer(spec, layout));
+        abi.push_device_arg(part.param(), part.buffer(spec, layout));
         operands.push(part.binding(spec, backward));
     }
     for part in &buffers.rets {
-        abi.ret_spec(part.param(), part.buffer(spec, layout));
+        abi.push_ret(part.param(), part.buffer(spec, layout));
         results.push(part.binding(spec, backward));
     }
     let mut scratch_bindings = Vec::new();
     for (buffer, writes) in &buffers.scratch {
-        abi.scratch(buffer.param(), FormalScratchSpec::fixed(16, buffer.bytes(scratch), !writes, *writes));
+        abi.push_scratch(buffer.param(), FormalScratchSpec::fixed(16, buffer.bytes(scratch), !writes, *writes));
         scratch_bindings.push(buffer.binding(scratch));
     }
     for (name, value) in [("p_batch", spec.batch), ("p_seq", spec.seq_len), ("p_channels", spec.channels)] {
-        abi.u32_param(name, ScalarParamRule::Fixed(value));
+        abi.push_scalar_u32(name, ScalarParamRule::Fixed(value));
     }
     let smem = match spec.kind {
         WalkKind::Selective { .. } => selective::smem(spec, facts, layout, backward, stage)?,

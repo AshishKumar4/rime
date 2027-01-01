@@ -15,7 +15,7 @@ pub mod subbyte;
 pub mod swizzle;
 
 pub use copy::{
-    CopyAtom, CopyScope, CopySpace, TiledCopy, TmaDataType, TmaInterleave,
+    BoxLayout, CopyAtom, CopyScope, CopySpace, Partition, TiledCopy, TmaDataType, TmaInterleave,
     TmaL2Promotion, TmaOobFill, TmaSpecError, TmaTiledSpec, TmaWireError, TMA_MAX_RANK,
     TMA_SPEC_WIRE_BYTES,
 };

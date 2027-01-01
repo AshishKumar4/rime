@@ -1,18 +1,16 @@
-//! Stage 4 Single-Step Recurrent Decode (`emit_recurrence_step_ptx`) & Reverse State-Carry
-//! Backward (`emit_recurrence_bwd_ptx`) Direct PTX Emitters for GDN / KDA / SSD / GLA
-//! across ALL NVIDIA GPU families (`sm_80`..`sm_120a`).
+//! Single-step and staged recurrent state updates and their pullbacks.
 
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    DimConstraint, FormalBufferSpec, GridDimRule, ScalarParamRule, dtype_bit,
+    DimConstraint, GridDimRule, ScalarParamRule, dtype_bit,
 };
 use crate::codegen::certify::EmitError;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{GeneratedKernel, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::recurrence::{
-    DecayKind, PlannedRecurrenceKernel, RecurrenceAbiBuilder, emit_load_global_ptrs, emit_pdl_exit,
+    DecayKind, PlannedRecurrenceKernel, KernelAbiBuilder, emit_load_global_ptrs, emit_pdl_exit,
     emit_strided_u32_loop, finalize_planned_recurrence_kernel,
 };
 use crate::codegen::recurrence::gates::{
@@ -291,7 +289,7 @@ fn plan_recurrence_step_core(
     let eq_dk = DimConstraint::EqArgDim { arg: 0, dim: 2 };
     let eq_dv = DimConstraint::EqArgDim { arg: 2, dim: 2 };
 
-    let mut abi = RecurrenceAbiBuilder::new();
+    let mut abi = KernelAbiBuilder::default();
     abi.arg("p_q", io_mask, &[d_any, DimConstraint::Fixed(heads.into()), DimConstraint::Fixed(dk.into())], None);
     abi.arg("p_k", io_mask, &[eq_b, eq_h, eq_dk], Some(0));
     abi.arg("p_v", io_mask, &[eq_b, eq_h, DimConstraint::Fixed(dv.into())], Some(0));
@@ -335,9 +333,9 @@ fn plan_recurrence_step_core(
         }
     }
 
-    abi.u32_param("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.push_scalar_u32("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
     if is_pool {
-        abi.u32_param("p_num_slots", ScalarParamRule::EqArgDim { arg: state_in_arg_idx.unwrap_or(3), dim: 0 });
+        abi.push_scalar_u32("p_num_slots", ScalarParamRule::EqArgDim { arg: state_in_arg_idx.unwrap_or(3), dim: 0 });
     }
 
     let grid_rules = [
@@ -1172,7 +1170,7 @@ pub fn plan_recurrence_bwd_with_facts(
     let state_elems = dk * dv;
     let fix_state = DimConstraint::Fixed(state_elems.into());
 
-    let mut abi = RecurrenceAbiBuilder::new();
+    let mut abi = KernelAbiBuilder::default();
     abi.arg("p_q", io_mask, &[DimConstraint::MultipleOf(heads), d_any, DimConstraint::Fixed(dk.into())], None);
     abi.arg("p_k", io_mask, &[eq_bh, eq_t, eq_dk], Some(0));
     abi.arg("p_v", io_mask, &[eq_bh, eq_t, DimConstraint::Fixed(dv.into())], Some(0));
@@ -1210,8 +1208,8 @@ pub fn plan_recurrence_bwd_with_facts(
         abi.ret("p_dskip", f32_mask, &[eq_bh], None);
     }
 
-    abi.u32_param("p_bh", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    abi.u32_param("p_seq", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+    abi.push_scalar_u32("p_bh", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.push_scalar_u32("p_seq", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
     if let Some(arg_index) = dh_final_arg_idx {
         abi.alias(arg_index, 3, false);
     }
@@ -2358,7 +2356,7 @@ fn plan_recurrence_step_staged_internal(
     let eq_s = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let fix = |v: u32| DimConstraint::Fixed(v.into());
 
-    let mut abi = RecurrenceAbiBuilder::new();
+    let mut abi = KernelAbiBuilder::default();
     if has_conv {
         abi.arg("p_tok", io_mask, &[d_any, d_any, fix(total_conv_c)], None);
         abi.arg("p_held_in", hist_mask, &[eq_b, fix(hist_len), fix(total_conv_c)], None);
@@ -2376,16 +2374,16 @@ fn plan_recurrence_step_staged_internal(
 
     let tokened = |mask: u16, vector: bool| {
         if vector {
-            RecurrenceAbiBuilder::buf_spec(mask, &[eq_b, eq_s, fix(hv), fix(dk)], None)
+            KernelAbiBuilder::buf_spec(mask, &[eq_b, eq_s, fix(hv), fix(dk)], None)
         } else {
-            RecurrenceAbiBuilder::buf_spec(mask, &[eq_b, eq_s, fix(hv)], None)
+            KernelAbiBuilder::buf_spec(mask, &[eq_b, eq_s, fix(hv)], None)
         }
     };
     let headed = |vector: bool| {
         if vector {
-            RecurrenceAbiBuilder::buf_spec(f32_mask, &[fix(hv), fix(dk)], None)
+            KernelAbiBuilder::buf_spec(f32_mask, &[fix(hv), fix(dk)], None)
         } else {
-            RecurrenceAbiBuilder::buf_spec(f32_mask, &[fix(hv)], None)
+            KernelAbiBuilder::buf_spec(f32_mask, &[fix(hv)], None)
         }
     };
     let vector = matches!(req.decay, DecayKind::PerKeyDim);
@@ -2401,20 +2399,20 @@ fn plan_recurrence_step_staged_internal(
     }
     match (spec.gates, req.decay) {
         (_, DecayKind::None) => {}
-        (StepGates::Given, _) => { abi.arg_spec("p_g", tokened(f32_mask, vector)); }
+        (StepGates::Given, _) => { abi.push_device_arg("p_g", tokened(f32_mask, vector)); }
         (StepGates::Law(law), _) => {
-            abi.arg_spec("p_gate", tokened(dtype_bit(io_to_buffer_dtype(law.dtype)), vector));
-            abi.arg_spec("p_log_a", headed(false));
-            abi.arg_spec("p_gbias", headed(vector));
+            abi.push_device_arg("p_gate", tokened(dtype_bit(io_to_buffer_dtype(law.dtype)), vector));
+            abi.push_device_arg("p_log_a", headed(false));
+            abi.push_device_arg("p_gbias", headed(vector));
         }
-        (StepGates::Rated, _) => { abi.arg_spec("p_rate", headed(false)); }
+        (StepGates::Rated, _) => { abi.push_device_arg("p_rate", headed(false)); }
     }
     if reads_beta && spec.gates.reads_beta() {
         let mask = match spec.gates {
             StepGates::Law(law) => dtype_bit(io_to_buffer_dtype(law.dtype)),
             StepGates::Given | StepGates::Rated => f32_mask,
         };
-        abi.arg_spec("p_beta", tokened(mask, false));
+        abi.push_device_arg("p_beta", tokened(mask, false));
     }
     if req.has_skip {
         abi.arg("p_skip", f32_mask, &[fix(hv)], None);
@@ -2446,8 +2444,8 @@ fn plan_recurrence_step_staged_internal(
         }
     }
 
-    abi.u32_param("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    abi.u32_param("p_steps", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+    abi.push_scalar_u32("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.push_scalar_u32("p_steps", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
     if spec.last_only {
         abi.alias(state_arg, u8::from(spec.has_output), false);
     }

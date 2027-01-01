@@ -822,7 +822,7 @@ impl TmaSchedulePlan {
                         let inherits_attn_copy = matches!(op, ScheduleOp::AsyncCopy { .. })
                             && matches!(
                                 prog.op_attachment(op_idx),
-                                Some(TileOpAttachment::AttentionCopy { .. })
+                                Some(TileOpAttachment::FragmentCopy { .. })
                             );
                         endpoints.entry(*ring).or_default().push(RingEndpoint {
                             op_idx,

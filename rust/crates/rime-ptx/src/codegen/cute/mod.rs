@@ -1,9 +1,4 @@
-//! Shared CuTe (`rime-cute`) -> PTX lowering seam for `gemm/`, `attention/`, and `recurrence/`.
-//!
-//! Bridges `rime-cute`'s 100%-Lean-4-verified algebraic types (`ComposedLayout`, `Swizzle`,
-//! `SwizzleMode`, `SmemStorage`, `MmaAtom`, `TiledMma`, `DerivedTile`, `CopyAtom`, `TiledCopy`)
-//! directly to certified PTX instructions without duplicating descriptor math, swizzle formulas,
-//! or instruction formatting across kernel families.
+//! PTX lowering of CuTe layouts, copy and product atoms, and synchronization.
 
 pub mod copy;
 pub mod layout;

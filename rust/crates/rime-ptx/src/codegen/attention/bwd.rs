@@ -1,5 +1,4 @@
-//! FlashAttention backward (`dQ`, `dK`, `dV`) planning helpers, fragment primitives, and
-//! general PTX emitters across `sm_80`..`sm_120a`.
+//! Backward attention plans, mask projection, and gradient transforms.
 
 use rime_schedule::physical_layout::TmemColumnLayout;
 
@@ -246,10 +245,7 @@ pub(crate) const LN2_F32_HEX: &str = "0f3F317218";
 
 /// Materializes one 64-bit TMA descriptor pointer inside an elected loader branch so it does not occupy
 /// 2 uniform registers across softmax/MMA mainloops on SM100.
-pub(crate) fn emit_tma_desc(body: &mut Vec<String>, reg: &str, sym: &str) {
-    body.push(format!("mov.u64 {reg}, {sym};"));
-    body.push(format!("cvta.param.u64 {reg}, {reg};"));
-}
+pub(crate) use crate::codegen::cute::schedule::builder::emit_load_tma_map as emit_tma_desc;
 
 /// Loads common sequence lengths, scale, and LSE base pointer for Blackwell TMA backward kernels.
 /// (Each TMA tensor-map pointer is materialized inside its elected loader branch via [`emit_tma_desc`]
@@ -636,7 +632,7 @@ pub(crate) fn supports_gqa_splits_geometry(
 /// Whether a backward call takes two passes (`BackwardDq` + `BackwardDkvDq`): deterministic calls (whose unordered
 /// adds into `dQ` are disallowed) and cost-selected stationary-`dQ` schedules (`separate_dq`). Non-deterministic
 /// calls with `query_rope` rotate each `dQ_j` tile before reduction (`R^T (sum dQ_j) = sum R^T dQ_j`) and zero `dQ`
-/// via `zeroed_ret_indices`, avoiding repeating `S` and `dP` across two launches (P1-8).
+/// via `zeroed_ret_indices`, avoiding repeating `S` and `dP` across two launches.
 pub fn two_passes(surface: &AttentionSurface) -> bool {
     !surface.delta && (surface.deterministic || surface.separate_dq)
 }
@@ -644,7 +640,7 @@ pub fn two_passes(surface: &AttentionSurface) -> bool {
 /// Whether Hopper wide-head (`col_split`, `D > 128`) backward splits into two walks (`dV` then `dK+dQ`)
 /// sharing one accumulator bank to stay spill-free within the derived `hopper_setmaxnreg_budgets` consumer budget.
 /// `halves_regs` (`split_grads` FP32->BF16 conversion) and `2 * s_regs` (`S` + `dP`) have disjoint live ranges,
-/// so peak live registers use `(2 * s_regs).max(halves_regs)` rather than summing both (P1-8).
+/// so peak live registers use `(2 * s_regs).max(halves_regs)` rather than summing both.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn hopper_bwd_two_walk_wide(
     dtype: MmaDType,
@@ -1037,51 +1033,6 @@ pub(crate) fn emit_pair_64q_comp_setup(body: &mut Vec<String>, spec: &AttentionC
     }
 }
 
-/// Shared Layout B 64Q-turn 4×8-col `LDTM.x32` + `emit_kf_8col_alu` + BF16 pack loop with caller hooks
-/// for deferred SMEM-free wait (`on_before_first_store`) and per-chunk SMEM/cluster stores (`on_store`).
-pub(crate) fn emit_pair_64q_comp_chunks(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    ex2: &str,
-    tag: &str,
-    mut on_before_first_store: impl FnMut(&mut Vec<String>),
-    mut on_store: impl FnMut(&mut Vec<String>, &str),
-) {
-    emit_tmem_ld_issue_at(body, "%r_tmem_s_row", 0, 32, ("%f_s", 0));
-    emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 32, ("%f_dp", 0));
-    emit_kf_stats_preload(body, spec, 0);
-    cute::emit_tcgen05_wait_ld(body);
-    for ch in 0..2u32 {
-        let col_base = ch * 16;
-        if ch > 0 {
-            emit_kf_stats_preload(body, spec, col_base);
-        }
-        for half in 0..2u32 {
-            let reg_off = col_base + half * 8;
-            let col8 = col_base + half * 8;
-            let skip_mask = format!("L_{tag}_NOMASK_{ch}_{half}");
-            emit_kf_8col_alu(body, spec, ex2, "%r_q_half", reg_off, col8, Some(&skip_mask));
-            if half == 0 {
-                emit_kf_stats_preload(body, spec, col_base + 8);
-            }
-            for p in 0..4u32 {
-                body.push(format!("cvt.rn.bf16x2.f32 %r_p{p}, %f_p{}, %f_p{};", p * 2 + 1, p * 2));
-                body.push(format!("cvt.rn.bf16x2.f32 %r_ds{p}, %f_s{}, %f_s{};", reg_off + p * 2 + 1, reg_off + p * 2));
-            }
-            if ch == 0 && half == 0 {
-                on_before_first_store(body);
-            }
-            let swz_reg = if col8 == 0 {
-                "%r_row_swz"
-            } else {
-                body.push(format!("xor.b32 %r_swz, %r_row_swz, {};", col8 * 2));
-                "%r_swz"
-            };
-            on_store(body, swz_reg);
-        }
-    }
-}
-
 pub(crate) fn blackwell_bwd_keys_first_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<u32> {
     let Ok((family, _)) = spec.tile_family() else {
         return None;
@@ -1124,7 +1075,7 @@ pub(crate) fn blackwell_bwd_paired_keys64_smem(
     let half_stage_bytes = q_row_bytes.checked_add(do_row_bytes)?;
     let stats_bytes = stages.checked_mul(KF_STATS_STAGE_BYTES)?;
     let aux_bytes = if sparse_bits {
-        crate::codegen::cute::schedule::attention::ops::Pk64SparseAux::required_bytes(
+        crate::codegen::cute::schedule::softmax::Pk64SparseAux::required_bytes(
             384, stages, tile_tokens,
         )
     } else {
@@ -1750,7 +1701,7 @@ pub(crate) fn emit_tile_count(body: &mut Vec<String>, spec: &AttentionCodegenSpe
         format!("div.u32 %r_q_tiles, %r_q_tiles, {tokens};"),
         format!("mul.lo.u32 %r_tiles, %r_q_tiles, {};", spec.bwd_gqa_group()),
     ]);
-    if TileWalkOrder::of(spec) == TileWalkOrder::CyclicFull {
+    if tile_walk_order(spec) == TileWalkOrder::CyclicFull {
         // Precompute `%r_bid_kv_blk % max(%r_q_tiles, 1)` once in the prologue so hot Q-tile
         // cyclic wrapping uses 3-instruction `emit_mod_once` instead of a runtime `rem.u32`.
         body.extend([
@@ -2063,27 +2014,17 @@ pub(crate) fn emit_scan_active_q_chunk(body: &mut Vec<String>, spec: &AttentionC
 /// Finds the first query token `q`, the head `bh` (flattened) and, where operands give each batch row its own, the head
 /// `head` of its batch row `%r_batch`, of query tile number `tile`. When `active_q_off` is `Some(off)`, `tile % q_tiles`
 /// indexes the compacted active query-tile table at `[%r_smem32 + off]`.
-/// Emits the query-tile/head origin of step `tile`, with optional `cyclic_full` shift (`(qt + kv_blk) % q_tiles`)
-/// to avoid L2 `dQ` atomic contention across `kv_blk` CTAs on `AttentionMask::Full`.
-/// Order in which a KV-stationary backward walks a head's query tiles.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum TileWalkOrder {
-    Forward,
-    CyclicFull,
-    ReverseCausal,
-}
+use rime_schedule::tile_graph::LoopWalkOrder as TileWalkOrder;
 
-impl TileWalkOrder {
-    pub(crate) fn of(spec: &AttentionCodegenSpec) -> Self {
-        if spec.walks_keys() || spec.surface.deterministic || spec.surface.spans.is_some() {
-            Self::Forward
-        } else if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
-            Self::CyclicFull
-        } else if spec.walk_mask() == AttentionMask::Causal && !walk_adds_dq(spec) {
-            Self::ReverseCausal
-        } else {
-            Self::Forward
-        }
+fn tile_walk_order(spec: &AttentionCodegenSpec) -> TileWalkOrder {
+    if spec.walks_keys() || spec.surface.deterministic || spec.surface.spans.is_some() {
+        TileWalkOrder::Forward
+    } else if spec.mask == AttentionMask::Full && spec.bwd_gqa_splits() == 1 {
+        TileWalkOrder::CyclicFull
+    } else if spec.walk_mask() == AttentionMask::Causal && !walk_adds_dq(spec) {
+        TileWalkOrder::ReverseCausal
+    } else {
+        TileWalkOrder::Forward
     }
 }
 
@@ -2614,7 +2555,7 @@ pub(crate) fn emit_query_ring(
         Copies::CpAsync { tensor_cores: false }
     };
     let walk_order = if !uses_tma {
-        TileWalkOrder::of(spec)
+        tile_walk_order(spec)
     } else {
         TileWalkOrder::Forward
     };
@@ -3139,143 +3080,12 @@ pub(crate) fn emit_blackwell_tmem_grad_out(
     drained
 }
 
-/// Issues back-to-back `tcgen05.ld.sync.aligned.32x32b.x{32,16,8,4}.b32` loads of `count` FP32
-/// columns (multiple of 4) into `{bank}{bank_off}..{bank}{bank_off + count - 1}` without waiting.
-pub(crate) fn emit_tmem_ld_issue_at(
-    body: &mut Vec<String>,
-    tmem_row: &str,
-    col_base: u32,
-    count: u32,
-    (bank, bank_off): (&str, u32),
-) {
-    let mut off = 0u32;
-    while off < count {
-        let step = if count - off >= 32 {
-            32
-        } else if count - off >= 16 {
-            16
-        } else if count - off >= 8 {
-            8
-        } else {
-            4
-        };
-        let regs: Vec<String> = (0..step).map(|i| format!("{bank}{}", bank_off + off + i)).collect();
-        let reg_refs: Vec<&str> = regs.iter().map(String::as_str).collect();
-        body.push(format!("add.u32 %r_tmem_col, {tmem_row}, {};", col_base + off));
-        cute::emit_tcgen05_ld(body, cute::Tcgen05LdShape::S32x32b, &reg_refs, "%r_tmem_col");
-        off += step;
-    }
-}
-
-/// Issues one `tcgen05.st.sync.aligned.32x32b.x{count}.b32` store of `{bank}0..{count-1}` to `tmem_row + col_base`.
-pub(crate) fn emit_tmem_st_at(body: &mut Vec<String>, tmem_row: &str, col_base: u32, count: u32, bank: &str) {
-    let regs: Vec<String> = (0..count).map(|i| format!("{bank}{i}")).collect();
-    let reg_refs: Vec<&str> = regs.iter().map(String::as_str).collect();
-    body.push(format!("add.u32 %r_tmem_col, {tmem_row}, {col_base};"));
-    cute::emit_tcgen05_st(body, cute::Tcgen05LdShape::S32x32b, "%r_tmem_col", &reg_refs);
-}
-
-/// Generic 2-bank double-buffered TMEM drain over arbitrary chunk descriptors `chunks`:
-/// overlaps `issue_chunk(i + 1)` into `banks[(i + 1) % 2]` with `emit_chunk(i)` on `banks[i % 2]`,
-/// issues both final chunks before one `tcgen05.wait::ld`, and returns the index right after that
-/// final wait (before the final 1–2 chunks' stores) so TMEM release satisfies `ReleaseBeforeStore`.
-/// When `acc_pred` is `Some(acc)` and `!acc`, skips all TMEM loads, converges before `drained` so
-/// barriers/dealloc stay uniform, then runs `emit_zero` after `drained`.
-#[allow(clippy::too_many_arguments)]
-fn emit_tmem_double_buf_drain_chunks<C>(
-    body: &mut Vec<String>,
-    chunks: &[C],
-    banks: [(&str, u32); 2],
-    acc_pred: Option<&str>,
-    tag: &str,
-    mut issue_chunk: impl FnMut(&mut Vec<String>, &C, (&str, u32)),
-    mut emit_chunk: impl FnMut(&mut Vec<String>, &C, (&str, u32), u32),
-    mut emit_zero: impl FnMut(&mut Vec<String>, &str),
-) -> Option<usize> {
-    if chunks.is_empty() {
-        return None;
-    }
-    if let Some(acc) = acc_pred {
-        body.push(format!("@!{acc} bra L_TMEM_SKIP_LD_{tag};"));
-    }
-    let double = chunks.len() >= 2;
-    if double {
-        issue_chunk(body, &chunks[0], banks[0]);
-        for i in 0..chunks.len() - 2 {
-            cute::emit_tcgen05_wait_ld(body);
-            issue_chunk(body, &chunks[i + 1], banks[(i + 1) % 2]);
-            emit_chunk(body, &chunks[i], banks[i % 2], i as u32);
-        }
-        let last = chunks.len() - 1;
-        issue_chunk(body, &chunks[last], banks[last % 2]);
-        cute::emit_tcgen05_wait_ld(body);
-    } else {
-        issue_chunk(body, &chunks[0], banks[0]);
-        cute::emit_tcgen05_wait_ld(body);
-    }
-    if acc_pred.is_some() {
-        body.push(format!("L_TMEM_SKIP_LD_{tag}:"));
-    }
-    let drained = body.len();
-    let done_lbl = format!("L_TMEM_DONE_{tag}");
-    if let Some(acc) = acc_pred {
-        body.push(format!("@!{acc} bra L_TMEM_ZERO_{tag};"));
-    }
-    if double {
-        let penult = chunks.len() - 2;
-        let last = chunks.len() - 1;
-        emit_chunk(body, &chunks[penult], banks[penult % 2], penult as u32);
-        emit_chunk(body, &chunks[last], banks[last % 2], last as u32);
-    } else {
-        emit_chunk(body, &chunks[0], banks[0], 0);
-    }
-    if acc_pred.is_some() {
-        body.push(format!("bra {done_lbl};"));
-        body.push(format!("L_TMEM_ZERO_{tag}:"));
-        emit_zero(body, &done_lbl);
-        body.push(format!("{done_lbl}:"));
-    }
-    Some(drained)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_tmem_double_buf_drain(
-    body: &mut Vec<String>,
-    tmem_row: &str,
-    (from, to, max_step): (u32, u32, u32),
-    banks: [(&str, u32); 2],
-    acc_pred: Option<&str>,
-    tag: &str,
-    mut emit_chunk: impl FnMut(&mut Vec<String>, u32, u32, (&str, u32), u32),
-    emit_zero: impl FnMut(&mut Vec<String>, &str),
-) -> Option<usize> {
-    let mut chunks = Vec::new();
-    let mut col = from;
-    while col < to {
-        let rem = to - col;
-        let step = if rem >= 32 && max_step >= 32 {
-            32
-        } else if rem >= 16 && max_step >= 16 {
-            16
-        } else if rem >= 8 && max_step >= 8 {
-            8
-        } else {
-            4
-        };
-        chunks.push((col, step));
-        col += step;
-    }
-    emit_tmem_double_buf_drain_chunks(
-        body,
-        &chunks,
-        banks,
-        acc_pred,
-        tag,
-        |b, &(col, step), bank| emit_tmem_ld_issue_at(b, tmem_row, col, step, bank),
-        |b, &(col, step), bank, i| emit_chunk(b, col, step, bank, i),
-        emit_zero,
-    )
-}
+pub(crate) use crate::codegen::cute::schedule::fragment::{
+    emit_tmem_double_buf_drain, emit_tmem_ld_issue_at, emit_tmem_st_at, emit_normalize_lse,
+};
+use crate::codegen::cute::schedule::fragment::{
+    emit_tmem_double_buf_drain_chunks, emit_warp_all_visible as emit_bwd_warp_all_vis,
+};
 
 /// Computes `(desc_base, atom_bytes)` for both `A` and `B` SMEM matrix operands via `cute::smem_desc_template`,
 /// shared across Blackwell `tcgen05` (`tcgen05 = true`) and Hopper `wgmma` (`tcgen05 = false`).
@@ -3881,17 +3691,6 @@ pub(crate) fn emit_blackwell_bwd_score_to_prob(
     if masked {
         body.push(format!("selp.f32 {p_reg}, {p_reg}, 0f00000000, {stands};"));
     }
-}
-
-/// Computes warp-uniform predicate `%p_vm`: true iff every lane's 64-bit tile visibility mask
-/// `(%r_vm0, %r_vm1)` is all-ones (`0xFFFFFFFF_FFFFFFFF`), letting interior tiles skip all per-column mask tests.
-pub(crate) fn emit_bwd_warp_all_vis(body: &mut Vec<String>) {
-    body.extend([
-        "and.b32 %r_vm_t, %r_vm0, %r_vm1;".into(),
-        "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
-        "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
-        "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
-    ]);
 }
 
 /// Emits per-column visibility predicate `%p_mask` (and returns the `stands` predicate for `P`):
@@ -5887,7 +5686,7 @@ pub(crate) fn build_blackwell_general_dq_kernel(spec: &AttentionCodegenSpec, tme
     emit_softcap_constants(&mut body, spec);
     emit_f16_ds_init(&mut body, spec);
     emit_tcgen05_local_row_map(&mut body, spec.block_q, "%r_tid", "%r_warp", "%r_local_q", "%p_active_q", "%r_lane");
-    crate::codegen::cute::schedule::attention::ops::emit_dq_query_row_stats_load(&mut body, spec, "L_DQ_ROW_LOADED");
+    crate::codegen::cute::schedule::softmax::emit_dq_query_row_stats_load(&mut body, spec, "L_DQ_ROW_LOADED");
     emit_gradient_row(&mut body, spec, "0", "%r_q_tok", "DQ");
     surface::emit_row_terms(&mut body, spec, "0");
     if rows {
@@ -6376,24 +6175,6 @@ pub(crate) fn blackwell_bwd_ptx_kernel(
     }
 }
 
-/// Converts `[%r_vm_lo, %r_vm_hi)` relative to `base_reg` (guarded by `in_pred`) into a 64-bit visibility
-/// bitmask `(%r_vm0, %r_vm1)` across 64 columns (`Tcgen05KeysFirst` & `cta_group::2` pair backward).
-pub(crate) fn emit_64bit_range_mask(body: &mut Vec<String>, in_pred: &str, base_reg: &str) {
-    body.extend([
-        "setp.lt.u32 %p_vm, %r_vm_lo, %r_vm_hi;".into(),
-        format!("and.pred %p_vm, %p_vm, {in_pred};"),
-        "sub.u32 %r_vm_t, %r_vm_hi, %r_vm_lo;".into(),
-        format!("sub.u32 %r_vm_lo, %r_vm_lo, {base_reg};"),
-        "sub.u32 %r_vm_hi, 64, %r_vm_t;".into(),
-        "shr.u64 %rd_vm, 0xFFFFFFFFFFFFFFFF, %r_vm_hi;".into(),
-        "shl.b64 %rd_vm, %rd_vm, %r_vm_lo;".into(),
-        "selp.b64 %rd_vm, %rd_vm, 0, %p_vm;".into(),
-        "cvt.u32.u64 %r_vm0, %rd_vm;".into(),
-        "shr.u64 %rd_vm, %rd_vm, 32;".into(),
-        "cvt.u32.u64 %r_vm1, %rd_vm;".into(),
-    ]);
-}
-
 /// Stages 64 query rows of negated normalized `LSE`, negated `D`, and (when `spec.keeps_tail()`)
 /// negated `lse_tail` into SMEM starting at `%r_st_addr` (`KF_STATS_STAGE_BYTES` = 768 B:
 /// `LSE@+0`, `D@+256`, `lse_tail@+512`) cooperatively across a 32-lane loader warp.
@@ -6500,261 +6281,10 @@ pub(crate) fn emit_kf_stats_stage_store(
     }
 }
 
-/// Computes the 64-bit query visibility mask `(%r_vm0, %r_vm1)` over `q ∈ [q_reg, q_reg + 64)` for
-/// key `%r_kv_tok` (guarded by `%p_in_kv`), optionally folding `output_only` single-key-row guard
-/// into `%p_vm` (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
-pub(crate) fn emit_kf_64col_vis_mask(body: &mut Vec<String>, spec: &AttentionCodegenSpec, q_reg: &str, sg_q_reg: &str, single_word: bool) {
-    match spec.walk_mask() {
-        AttentionMask::Full => body.extend([
-            format!("mov.u32 %r_vm_lo, {q_reg};"),
-            format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
-        ]),
-        AttentionMask::Causal => body.extend([
-            format!("max.u32 %r_vm_lo, {q_reg}, %r_kv_tok;"),
-            format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
-        ]),
-        AttentionMask::SlidingWindow { window_size } => body.extend([
-            format!("max.u32 %r_vm_lo, {q_reg}, %r_kv_tok;"),
-            format!("add.u32 %r_vm_t, %r_kv_tok, {window_size};"),
-            format!("add.u32 %r_vm_hi, {q_reg}, 64;"),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_vm_t;".into(),
-            "min.u32 %r_vm_hi, %r_vm_hi, %r_seq_q;".into(),
-        ]),
-    }
-    emit_64bit_range_mask(body, "%p_in_kv", q_reg);
-    if single_word {
-        body.extend([
-            "setp.ne.u32 %p_m2, %r_half, 0;".into(),
-            "selp.b32 %r_vm0, %r_vm1, %r_vm0, %p_m2;".into(),
-            "setp.eq.u32 %p_vm, %r_vm0, 0xFFFFFFFF;".into(),
-            "vote.sync.ballot.b32 %r_vm_t, %p_vm, 0xffffffff;".into(),
-            "setp.eq.u32 %p_vm, %r_vm_t, 0xFFFFFFFF;".into(),
-        ]);
-    } else {
-        emit_bwd_warp_all_vis(body);
-    }
-    if spec.surface.output_only {
-        body.push("setp.le.u32 %p_kv_le1, %r_seq_kv, 1;".into());
-        match spec.walk_mask() {
-            AttentionMask::Full => body.extend([
-                "mov.pred %p_any_sg, %p_kv_le1;".into(),
-                "not.pred %p_m2, %p_any_sg;".into(),
-                "and.pred %p_vm, %p_vm, %p_m2;".into(),
-            ]),
-            AttentionMask::Causal => body.extend([
-                format!("setp.eq.u32 %p_any_sg, {sg_q_reg}, 0;"),
-                "or.pred %p_any_sg, %p_any_sg, %p_kv_le1;".into(),
-                "not.pred %p_m2, %p_any_sg;".into(),
-                "and.pred %p_vm, %p_vm, %p_m2;".into(),
-            ]),
-            AttentionMask::SlidingWindow { window_size: 1 } => {
-                body.push("setp.lt.u32 %p_vm, %r_tid, 0;".into());
-            }
-            AttentionMask::SlidingWindow { .. } => body.extend([
-                format!("setp.eq.u32 %p_any_sg, {sg_q_reg}, 0;"),
-                "or.pred %p_any_sg, %p_any_sg, %p_kv_le1;".into(),
-                format!("add.u32 %r_vm_t, {sg_q_reg}, {};", if single_word { 31 } else { 63 }),
-                "setp.ge.u32 %p_m2, %r_vm_t, %r_sg_cut;".into(),
-                "or.pred %p_any_sg, %p_any_sg, %p_m2;".into(),
-                "not.pred %p_m2, %p_any_sg;".into(),
-                "and.pred %p_vm, %p_vm, %p_m2;".into(),
-            ]),
-        }
-    }
-}
-
-/// Preloads 8 columns of negated `LSE` (and negated `lse_tail` when `spec.keeps_tail()`) as packed
-/// `.b64` `f32x2` pairs outside `@!%p_vm` branching so SMEM loads overlap TMEM waits and BF16 packing.
-pub(crate) fn emit_kf_stats_preload(body: &mut Vec<String>, spec: &AttentionCodegenSpec, col8: u32) {
-    if spec.softcap {
-        return;
-    }
-    body.extend([
-        format!("ld.shared.v2.b64 {{%rd_l0, %rd_l1}}, [%r_st_addr + {}];", col8 * 4),
-        format!("ld.shared.v2.b64 {{%rd_l2, %rd_l3}}, [%r_st_addr + {}];", (col8 + 4) * 4),
-    ]);
-    if spec.keeps_tail() {
-        body.extend([
-            format!("ld.shared.v2.b64 {{%rd_lt0, %rd_lt1}}, [%r_st_addr + {}];", 512 + col8 * 4),
-            format!("ld.shared.v2.b64 {{%rd_lt2, %rd_lt3}}, [%r_st_addr + {}];", 512 + (col8 + 4) * 4),
-        ]);
-    }
-}
-
-/// Applies per-column visibility masking to `%f_p0..7` and (when `spec.surface.output_only`)
-/// single-key zeroing to `%f_dp{reg_off..reg_off+8}`.
-pub(crate) fn emit_kf_mask_8col(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    q_base_reg: &str,
-    reg_off: u32,
-    col8: u32,
-) {
-    for i in 0..8u32 {
-        let col = col8 + i;
-        let word = if col < 32 { "%r_vm0" } else { "%r_vm1" };
-        body.extend([
-            format!("and.b32 %r_vm_t, {word}, {};", 1u32 << (col & 31)),
-            "setp.ne.u32 %p_mask, %r_vm_t, 0;".into(),
-            format!("selp.f32 %f_p{i}, %f_p{i}, 0f00000000, %p_mask;"),
-        ]);
-        if spec.surface.output_only {
-            let c = reg_off + i;
-            match spec.walk_mask() {
-                AttentionMask::Full => body.push(format!("@%p_any_sg mov.f32 %f_dp{c}, 0f00000000;")),
-                AttentionMask::Causal => {
-                    let pred = if col == 0 { "%p_any_sg" } else { "%p_kv_le1" };
-                    body.push(format!("@{pred} mov.f32 %f_dp{c}, 0f00000000;"));
-                }
-                AttentionMask::SlidingWindow { window_size: 1 } => {
-                    body.push(format!("mov.f32 %f_dp{c}, 0f00000000;"));
-                }
-                AttentionMask::SlidingWindow { .. } => body.extend([
-                    format!("add.u32 %r_vm_t, {q_base_reg}, {col};"),
-                    "setp.eq.u32 %p_m2, %r_vm_t, 0;".into(),
-                    "or.pred %p_m2, %p_m2, %p_kv_le1;".into(),
-                    "setp.ge.u32 %p_mask, %r_vm_t, %r_sg_cut;".into(),
-                    "or.pred %p_m2, %p_m2, %p_mask;".into(),
-                    format!("selp.f32 %f_dp{c}, 0f00000000, %f_dp{c}, %p_m2;"),
-                ]),
-            }
-        }
-    }
-}
-
-/// Evaluates 8 contiguous query columns (`col8..col8+8`) of keys-first `P` and `dS` from SMEM-staged
-/// negated `LSE`/`D`/`lse_tail` at `[%r_st_addr]` (`Tcgen05KeysFirst` & `Tcgen05PairedKeys64`).
-/// Non-softcap paths execute native Blackwell dual-FP32 (`fma.rn.f32x2`/`add.rn.f32x2`/`mul.rn.f32x2`)
-/// using preloaded `%rd_l0..3` / `%rd_lt0..3` from [`emit_kf_stats_preload`].
-pub(crate) fn emit_kf_8col_alu(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    ex2: &str,
-    q_base_reg: &str,
-    reg_off: u32,
-    col8: u32,
-    skip_mask_lbl: Option<&str>,
-) {
-    if !spec.softcap {
-        for p in 0..4u32 {
-            let c = reg_off + p * 2;
-            body.push(format!("mov.b64 %rd_v{p}, {{%f_s{c}, %f_s{}}};", c + 1));
-        }
-        for p in 0..4u32 {
-            body.push(format!("fma.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_scale2, %rd_l{p};"));
-        }
-        // `%rd_l0..3` are dead; issue negated `D` loads early to hide SMEM latency behind `lse_tail` + `ex2`.
-        body.extend([
-            format!("ld.shared.v2.b64 {{%rd_l0, %rd_l1}}, [%r_st_addr + {}];", 256 + col8 * 4),
-            format!("ld.shared.v2.b64 {{%rd_l2, %rd_l3}}, [%r_st_addr + {}];", 256 + (col8 + 4) * 4),
-        ]);
-        if spec.keeps_tail() {
-            for p in 0..4u32 {
-                body.push(format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_lt{p};"));
-            }
-        }
-        for p in 0..4u32 {
-            body.push(format!("mov.b64 {{%f_p{}, %f_p{}}}, %rd_v{p};", p * 2, p * 2 + 1));
-        }
-        for i in 0..8u32 {
-            body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
-        }
-        for p in 0..4u32 {
-            let c = reg_off + p * 2;
-            body.push(format!("mov.b64 %rd_v{p}, {{%f_dp{c}, %f_dp{}}};", c + 1));
-        }
-        for p in 0..4u32 {
-            body.push(format!("add.rn.f32x2 %rd_v{p}, %rd_v{p}, %rd_l{p};"));
-        }
-        if let Some(skip_lbl) = skip_mask_lbl {
-            body.push(format!("@%p_vm bra {skip_lbl};"));
-            if spec.surface.output_only {
-                for p in 0..4u32 {
-                    let c = reg_off + p * 2;
-                    body.push(format!("mov.b64 {{%f_dp{c}, %f_dp{}}}, %rd_v{p};", c + 1));
-                }
-            }
-            emit_kf_mask_8col(body, spec, q_base_reg, reg_off, col8);
-            if spec.surface.output_only {
-                for p in 0..4u32 {
-                    let c = reg_off + p * 2;
-                    body.push(format!("mov.b64 %rd_v{p}, {{%f_dp{c}, %f_dp{}}};", c + 1));
-                }
-            }
-            body.push(format!("{skip_lbl}:"));
-        }
-        for p in 0..4u32 {
-            body.push(format!("mov.b64 %rd_l{p}, {{%f_p{}, %f_p{}}};", p * 2, p * 2 + 1));
-        }
-        for p in 0..4u32 {
-            body.push(format!("mul.rn.f32x2 %rd_l{p}, %rd_l{p}, %rd_scale_ln2;"));
-        }
-        for p in 0..4u32 {
-            body.push(format!("mul.rn.f32x2 %rd_v{p}, %rd_l{p}, %rd_v{p};"));
-        }
-        for p in 0..4u32 {
-            let c0 = reg_off + p * 2;
-            let c1 = c0 + 1;
-            body.extend([
-                format!("mov.b64 {{%f_tmp, %f_t}}, %rd_l{p};"),
-                format!("mov.b64 {{%f_s{c0}, %f_s{c1}}}, %rd_v{p};"),
-                "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
-                format!("selp.f32 %f_s{c0}, 0f00000000, %f_s{c0}, %p_m2;"),
-                "setp.eq.f32 %p_m2, %f_t, 0f00000000;".into(),
-                format!("selp.f32 %f_s{c1}, 0f00000000, %f_s{c1}, %p_m2;"),
-            ]);
-        }
-        return;
-    }
-    body.extend([
-        format!("ld.shared.v4.f32 {{%f_l0, %f_l1, %f_l2, %f_l3}}, [%r_st_addr + {}];", col8 * 4),
-        format!("ld.shared.v4.f32 {{%f_l4, %f_l5, %f_l6, %f_l7}}, [%r_st_addr + {}];", (col8 + 4) * 4),
-        format!("ld.shared.v4.f32 {{%f_d0, %f_d1, %f_d2, %f_d3}}, [%r_st_addr + {}];", 256 + col8 * 4),
-        format!("ld.shared.v4.f32 {{%f_d4, %f_d5, %f_d6, %f_d7}}, [%r_st_addr + {}];", 256 + (col8 + 4) * 4),
-    ]);
-    if spec.keeps_tail() {
-        body.extend([
-            format!("ld.shared.v4.f32 {{%f_lt0, %f_lt1, %f_lt2, %f_lt3}}, [%r_st_addr + {}];", 512 + col8 * 4),
-            format!("ld.shared.v4.f32 {{%f_lt4, %f_lt5, %f_lt6, %f_lt7}}, [%r_st_addr + {}];", 512 + (col8 + 4) * 4),
-        ]);
-    }
-    for i in 0..8u32 {
-        let c = reg_off + i;
-        body.push(format!("mul.rn.f32 %f_s{c}, %f_s{c}, %f_scale;"));
-        super::emit_softcap_z(body, spec, &format!("%f_s{c}"), "%f_sc_z");
-        super::emit_softcap_from_z_f32(
-            body, "%f_sc_z", &format!("%f_s{c}"), "%f_cap", Some(&format!("%f_dcap{i}")), super::exact_softcap(spec),
-        );
-        body.push(format!("add.f32 %f_p{i}, %f_s{c}, %f_l{i};"));
-        if spec.keeps_tail() {
-            body.push(format!("add.f32 %f_p{i}, %f_p{i}, %f_lt{i};"));
-        }
-        body.push(format!("{ex2} %f_p{i}, %f_p{i};"));
-        body.push(format!("add.f32 %f_dp{c}, %f_dp{c}, %f_d{i};"));
-    }
-    if let Some(skip_lbl) = skip_mask_lbl {
-        body.push(format!("@%p_vm bra {skip_lbl};"));
-        emit_kf_mask_8col(body, spec, q_base_reg, reg_off, col8);
-        body.push(format!("{skip_lbl}:"));
-    }
-    for i in 0..8u32 {
-        let c = reg_off + i;
-        body.extend([
-            format!("mul.f32 %f_tmp, %f_p{i}, %f_dcap{i};"),
-            "mul.f32 %f_tmp, %f_tmp, %f_scale_ln;".into(),
-            "setp.eq.f32 %p_m2, %f_tmp, 0f00000000;".into(),
-            format!("mul.f32 %f_s{c}, %f_tmp, %f_dp{c};"),
-            format!("selp.f32 %f_s{c}, 0f00000000, %f_s{c}, %p_m2;"),
-        ]);
-    }
-}
-
-/// Shared loop mode `(walk_order, causal_remap, ex2)` for Blackwell keys-first backward kernels.
+/// Tile ordering, grid remap and exponentiation mode agree across all roles.
 pub(crate) fn kf_loop_mode(spec: &AttentionCodegenSpec) -> (TileWalkOrder, bool, &'static str) {
     (
-        TileWalkOrder::of(spec),
+        tile_walk_order(spec),
         can_causal_bwd_grid_remap(spec),
         if spec.surface.accurate { "ex2.approx.f32" } else { "ex2.approx.ftz.f32" },
     )
@@ -7923,16 +7453,7 @@ pub(crate) fn emit_two_row_matrix_write_regs(
     }
 }
 
-/// Normalizes absent LSE (`-inf`, from a fully masked row or all-`-inf` additive bias) once at load to `+inf` so
-/// `s - lse` yields `-inf` (`ex2 = 0`) rather than `(-inf) - (-inf) = NaN` (P0-1).
-pub(crate) fn emit_normalize_lse(body: &mut Vec<String>, lse_reg: &str, pred: &str) {
-    body.extend([
-        format!("setp.eq.f32 {pred}, {lse_reg}, 0fFF800000;"),
-        format!("@{pred} neg.f32 {lse_reg}, {lse_reg};"),
-    ]);
-}
-
-/// Whether `spec` needs dynamic power-of-2 FP16 `dS` scaling (P0-2): guards against FP16 narrowing overflow
+/// Whether `spec` needs dynamic power-of-2 FP16 `dS` scaling: guards against FP16 narrowing overflow
 /// (`|dS| > 65504`) while `dQ`/`dK` remain finite, with zero instructions emitted on BF16/TF32 or deltas.
 pub(crate) const fn uses_f16_ds_scale(spec: &AttentionCodegenSpec) -> bool {
     matches!(spec.dtype, MmaDType::F16) && !spec.surface.delta
@@ -9522,8 +9043,8 @@ fn emit_hopper_bwd_phase1_p(
         emit_probs(body, true);
     }
     if spec.makes_key_grads() {
-        if crate::codegen::cute::schedule::attention::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
-            crate::codegen::cute::schedule::attention::emit_hopper_stmatrix_two_row_tile(
+        if crate::codegen::cute::schedule::builder::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
+            crate::codegen::cute::schedule::builder::emit_hopper_stmatrix_two_row_tile(
                 body, (spec.dtype, p_swizzle), (spec.block_q, tile_kv), (grid.cols, part), ("%r_p_addr", "%f_s"),
             );
         } else {
@@ -9566,8 +9087,8 @@ fn emit_hopper_bwd_phase2_ds(
         }
     }
     f16_ds_hook(body, s_groups * 4);
-    if crate::codegen::cute::schedule::attention::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
-        crate::codegen::cute::schedule::attention::emit_hopper_stmatrix_two_row_tile(
+    if crate::codegen::cute::schedule::builder::can_hopper_stmatrix_two_row(spec.dtype, p_swizzle, tile_kv, part) {
+        crate::codegen::cute::schedule::builder::emit_hopper_stmatrix_two_row_tile(
             body, (spec.dtype, p_swizzle), (spec.block_q, tile_kv), (grid.cols, part), ("%r_ds_addr", "%f_dp"),
         );
     } else {
@@ -10061,7 +9582,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
         },
         format!("@%p_done bra {prod_done};"),
     ]);
-    let hopper_walk_order = TileWalkOrder::of(spec);
+    let hopper_walk_order = tile_walk_order(spec);
     emit_tile_origin_stepped(&mut body, spec, ("%r_qt", "%r_g"), ("%r_load_q", "%r_load_bh", "%r_load_head"), hopper_walk_order);
     let tile_refills = spec
         .most_tiles()
@@ -10512,7 +10033,7 @@ pub(crate) fn build_hopper_wgmma_attn_bwd_kernel(
     let emit_stage_dq_slice = |body: &mut Vec<String>, col0: u32, len: u32, reg_g0: u32, accumulate: bool, bank_width: u32| {
         let bank = dq_bank(bank_width);
         if dq_swizzle == SwizzleMode::B128 && col0.is_multiple_of(32) && len.is_multiple_of(32) {
-            crate::codegen::cute::schedule::attention::emit_hopper_b128_dq_stage_slice(
+            crate::codegen::cute::schedule::builder::emit_b128_panel_slice(
                 body, (&bank, dq_stage_base), (spec.block_q, col0, len, reg_g0), (accumulate, f16_ds),
             );
             return;
@@ -13578,7 +13099,7 @@ pub(crate) fn build_mma_sync_attn_bwd_kernel(
         let p_row8_stride = 8 * p_row_bytes;
         let p_frag_stride = 16 * p_row_bytes;
         let stage_stride = ring_a + ring_b;
-        let walk_order = TileWalkOrder::of(spec);
+        let walk_order = tile_walk_order(spec);
         let n_cols_s = spec.block_kv / grid.cols;
         let s_g_count = n_cols_s / 8;
         let s_half = n_cols_s / 2;

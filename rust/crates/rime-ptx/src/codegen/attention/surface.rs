@@ -3701,14 +3701,7 @@ pub(crate) fn emit_reciprocal(body: &mut Vec<String>, spec: &AttentionCodegenSpe
 
 /// Emits `%rd_off`, the byte offset of the statistic (`f32`) of query `tok` of head `bh` (flattened) in `[BH, Sq]`
 /// (`[B, Hq, Sq]`), through `tmp`.
-pub(crate) fn emit_stats_row_offset(body: &mut Vec<String>, (bh, tok): (&str, &str), tmp: &str) {
-    body.extend([
-        format!("mul.wide.u32 %rd_off, {bh}, %r_seq_q;"),
-        format!("cvt.u64.u32 {tmp}, {tok};"),
-        format!("add.u64 %rd_off, %rd_off, {tmp};"),
-        "shl.b64 %rd_off, %rd_off, 2;".into(),
-    ]);
-}
+pub(crate) use crate::codegen::cute::schedule::fragment::emit_stats_row_offset;
 
 /// Emits `dst`, the address of row `row`'s carried sum of values (the output's layout).
 pub(crate) fn emit_initial_values_row(body: &mut Vec<String>, spec: &AttentionCodegenSpec, dst: &str, row: &QueryRow) {

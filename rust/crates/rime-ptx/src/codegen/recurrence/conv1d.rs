@@ -35,7 +35,7 @@ use crate::codegen::recurrence::lanes::{
     lane_names, lane_registers, plan_lane_kernel,
 };
 use crate::codegen::recurrence::{
-    PlannedRecurrenceKernel, RecurrenceAbiBuilder, emit_load_global_ptrs,
+    PlannedRecurrenceKernel, KernelAbiBuilder, emit_load_global_ptrs,
     finalize_planned_recurrence_kernel,
 };
 use crate::codegen::recurrence::plan::{
@@ -900,7 +900,7 @@ fn conv1d_fwd_planned(
     let eq_t = DimConstraint::EqArgDim { arg: 0, dim: 1 };
     let fixed_c = DimConstraint::Fixed(channels.into());
     let held = DimConstraint::Fixed(hist.into());
-    let mut abi = RecurrenceAbiBuilder::new();
+    let mut abi = KernelAbiBuilder::default();
     abi.arg("p_x", io_mask, &[d_any, d_any, fixed_c], None);
     abi.arg("p_w", dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), &[fixed_c, DimConstraint::Fixed(count.into())], None);
     if req.has_bias {
@@ -920,9 +920,9 @@ fn conv1d_fwd_planned(
     if req.has_state_out {
         abi.ret("p_state_out", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
-    abi.u32_param("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
-    abi.u32_param("p_seq", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
-    abi.u32_param("p_channels", ScalarParamRule::EqArgDim { arg: 0, dim: 2 });
+    abi.push_scalar_u32("p_batch", ScalarParamRule::EqArgDim { arg: 0, dim: 0 });
+    abi.push_scalar_u32("p_seq", ScalarParamRule::EqArgDim { arg: 0, dim: 1 });
+    abi.push_scalar_u32("p_channels", ScalarParamRule::EqArgDim { arg: 0, dim: 2 });
     let (params, formal_abi) = abi.build_abi(
         threads,
         [
@@ -1893,7 +1893,7 @@ fn conv1d_bwd_planned(
     let fixed_c = DimConstraint::Fixed(channels.into());
     let held = DimConstraint::Fixed(hist.into());
     let (rows, tokens) = (DimConstraint::Fixed(req.batch.into()), DimConstraint::Fixed(req.seq_len.into()));
-    let mut abi = RecurrenceAbiBuilder::new();
+    let mut abi = KernelAbiBuilder::default();
     abi.arg("p_x", io_mask, &[rows, tokens, fixed_c], None);
     abi.arg("p_w", dtype_bit(io_to_buffer_dtype(spec.taps_dtype)), &[fixed_c, DimConstraint::Fixed(count.into())], None);
     for (index, piece) in spec.pieces.iter().enumerate() {
@@ -1918,12 +1918,12 @@ fn conv1d_bwd_planned(
         abi.ret("p_dstate_in", io_mask, &[eq_b, held, fixed_c], Some(0));
     }
     let scratch = conv1d_scratch(req, &layout)?;
-    abi.scratch("p_scratch", FormalScratchSpec::fixed(16, scratch.sums_bytes, false, true));
+    abi.push_scratch("p_scratch", FormalScratchSpec::fixed(16, scratch.sums_bytes, false, true));
     if layout.streamed {
-        abi.scratch("p_slab", FormalScratchSpec::fixed(16, scratch.slab_bytes, false, true));
+        abi.push_scratch("p_slab", FormalScratchSpec::fixed(16, scratch.slab_bytes, false, true));
     }
     for (name, value) in [("p_batch", req.batch), ("p_seq", req.seq_len), ("p_channels", channels)] {
-        abi.u32_param(name, ScalarParamRule::Fixed(value));
+        abi.push_scalar_u32(name, ScalarParamRule::Fixed(value));
     }
     let (params, formal_abi) = abi.build_abi(
         threads,
@@ -2343,8 +2343,8 @@ fn conv1d_bwd_sums_planned(
     let taps_mask = dtype_bit(io_to_buffer_dtype(spec.taps_dtype));
     let bias_mask = dtype_bit(io_to_buffer_dtype(spec.bias_dtype));
     let fixed_c = DimConstraint::Fixed(channels.into());
-    let mut abi = RecurrenceAbiBuilder::new();
-    abi.scratch("p_scratch", FormalScratchSpec::fixed(16, conv1d_scratch(req, &layout)?.sums_bytes, true, false));
+    let mut abi = KernelAbiBuilder::default();
+    abi.push_scratch("p_scratch", FormalScratchSpec::fixed(16, conv1d_scratch(req, &layout)?.sums_bytes, true, false));
     abi.ret("p_dw", taps_mask, &[fixed_c, DimConstraint::Fixed(count.into())], None);
     if req.has_bias {
         abi.ret("p_db", bias_mask, &[fixed_c], None);

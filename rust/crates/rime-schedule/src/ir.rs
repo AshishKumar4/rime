@@ -1,15 +1,4 @@
-//! Strictly backend-agnostic typed kernel schedule IR.
-//!
-//! Design invariants:
-//! - One shared role-, address-space-, phase-, and scope-typed event vocabulary across GEMM,
-//!   Attention, Recurrence, and Reduction — NOT one generic mainloop.
-//! - Mechanically derives `operand_dims` and `output_dims` directly from typed `TensorView`s on
-//!   every schedule so no kernel variant can omit buffer dimension provenance.
-//! - Every `LaunchVariant` (`Main`, `Rewalk`, `ScaledRescue`, `Backward`, `Hooked`) is represented
-//!   in this IR, and `verify::verify_schedule` decides whether a schedule is sound. Both the
-//!   NVIDIA PTX backend (`rime_ptx::codegen::cute::schedule::NvidiaPtxLowerer`) and the Google
-//!   Cloud TPU Mosaic MLIR backend (`rime_mosaic_tpu::MosaicTpuLowerer`) lower directly from this
-//!   IR via [`ScheduleLowerer`].
+//! Role, address-space, and phase contracts for kernel schedules.
 
 pub type BufferId = u32;
 pub type RoleId = u32;
@@ -1545,20 +1534,15 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 let dv = find_view(*dst)?;
                 let explicit_tmem = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
                     Some(crate::tile_graph::TileOpAttachment::TmemSliceSpec { src: es, dst: ed, .. }) => (*es, *ed),
-                    Some(crate::tile_graph::TileOpAttachment::AttentionCopy { kind, tmem_slice }) => match kind {
-                        crate::tile_graph::AttentionCopyKind::SmemB128ToTmem => (None, *tmem_slice),
-                        crate::tile_graph::AttentionCopyKind::TmemToSmemXor
-                        | crate::tile_graph::AttentionCopyKind::TmemGappedToSmemB128
-                        | crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { .. }
-                        | crate::tile_graph::AttentionCopyKind::TmemToGmemDkv { .. }
-                        | crate::tile_graph::AttentionCopyKind::TmemPairToGmemDq => (*tmem_slice, None),
-                        _ => (None, None),
-                    },
+                    Some(crate::tile_graph::TileOpAttachment::FragmentCopy { tmem_slice, .. }) => (
+                        tmem_slice.filter(|_| sv.space == MemorySpace::Tmem),
+                        tmem_slice.filter(|_| dv.space == MemorySpace::Tmem),
+                    ),
                     _ => (None, None),
                 };
-                let dq_panel1_dst = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
-                    Some(crate::tile_graph::TileOpAttachment::AttentionCopy {
-                        kind: crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { panel1_dst },
+                let second_panel = match attachments.get(&op_idx).and_then(|a| a.unwrap_wrappers()) {
+                    Some(crate::tile_graph::TileOpAttachment::FragmentCopy {
+                        map: crate::tile_graph::FragmentMap::SplitRows { second: panel1_dst },
                         ..
                     }) => Some(*panel1_dst),
                     _ => None,
@@ -1609,7 +1593,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 }
                 check_writable(dv, "AsyncCopy dst")?;
                 if sv.space == MemorySpace::Tmem {
-                    let split_panel_ok = if let Some(p1_id) = dq_panel1_dst {
+                    let split_panel_ok = if let Some(p1_id) = second_panel {
                         let p1v = find_view(p1_id)?;
                         check_writable(p1v, "AsyncCopy panel1_dst")?;
                         sv.shape.len() == 2
@@ -1635,7 +1619,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                             src: sv.id, dst: dv.id, bytes: *bytes, src_bytes: sv.bytes(), dst_bytes: dv.bytes(),
                         });
                     }
-                    if let Some(p1_id) = dq_panel1_dst {
+                    if let Some(p1_id) = second_panel {
                         let p1v = find_view(p1_id)?;
                         hb.check_write(p1v, role, epoch, None)?;
                         consumer_active.remove(&p1_id);
@@ -2505,13 +2489,7 @@ pub fn validate_schedule_op_contracts_with_attachments_and_layout(
                 hb.check_write(dv, role, epoch, None)?;
                 consumer_active.remove(dst);
                 mark_written(*dst, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdFromProbs { smem_trans_view: Some(stv), .. }) = red_att {
-                    let wv = find_view(stv)?;
-                    hb.check_write(wv, role, epoch, None)?;
-                    consumer_active.remove(&stv);
-                    mark_written(stv, masked_depth, zero_trip_depth, &mut initialized, &mut uncond_initialized);
-                }
-                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint { ds_dq_view: Some(ddv), .. }) = red_att {
+                if let Some(crate::tile_graph::ReduceKind::SoftmaxBwdJoint { peer_view: Some(ddv), .. }) = red_att {
                     let wv = find_view(ddv)?;
                     hb.check_write(wv, role, epoch, None)?;
                     consumer_active.remove(&ddv);

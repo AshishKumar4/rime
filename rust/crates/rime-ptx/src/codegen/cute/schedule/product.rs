@@ -12,7 +12,7 @@ use super::{
 };
 use crate::codegen::cute::{
     CopyAtom, MmaAtom, MmaAtomKind, MmaSyncScale, SwizzleMode, Tcgen05A, Tcgen05Kind,
-    Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix, emit_mma_sync_atom,
+    Tcgen05LdShape, Tcgen05Operands, TiledMma, WgmmaA, emit_ldmatrix,
     emit_smem_desc_u32_step, emit_tcgen05_commit, emit_tcgen05_ld, emit_tcgen05_mma,
     emit_tcgen05_wait_ld, emit_wgmma_atom, emit_wgmma_commit, emit_wgmma_fence, emit_wgmma_wait,
     encode_smem_matrix_desc, encode_tcgen05_smem_desc, mma_operand_type, smem_desc_template,
@@ -2824,40 +2824,22 @@ impl Product {
                 }
             };
 
-            // Software-pipelined double-buffered K-subtile fragment prefetch: preload `ks = 0`,
-            // then overlap `ks + 1` swizzled `ldmatrix` loads ahead of `ks` `mma.sync` waves.
-            emit_load_ks(body, 0, 0);
-            for ks in 0..k_subtiles {
-                let cur = ks & 1;
-                if ks + 1 < k_subtiles {
-                    emit_load_ks(body, ks + 1, cur ^ 1);
-                }
-                for mi in 0..m_atoms {
-                    let a0 = format!("%r_msa{cur}_{}", mi * 4);
-                    let a1 = format!("%r_msa{cur}_{}", mi * 4 + 1);
-                    let a2 = format!("%r_msa{cur}_{}", mi * 4 + 2);
-                    let a3 = format!("%r_msa{cur}_{}", mi * 4 + 3);
-                    for ni in 0..n_atoms {
-                        let b0 = format!("%r_msb{cur}_{}", ni * 2);
-                        let b1 = format!("%r_msb{cur}_{}", ni * 2 + 1);
-                        let base = (mi * n_atoms + ni) * 4;
-                        let c0 = format!("%f_ms_{base}");
-                        let c1 = format!("%f_ms_{}", base + 1);
-                        let c2 = format!("%f_ms_{}", base + 2);
-                        let c3 = format!("%f_ms_{}", base + 3);
-                        let acc = [c0.as_str(), c1.as_str(), c2.as_str(), c3.as_str()];
-                        emit_mma_sync_atom(
-                            body,
-                            self.dtype,
-                            &acc,
-                            &[a0.as_str(), a1.as_str(), a2.as_str(), a3.as_str()],
-                            &[b0.as_str(), b1.as_str()],
-                            &acc,
-                            MmaSyncScale::None,
-                        );
-                    }
-                }
-            }
+            let tile = TiledMma::new(self.atom, [wm, wn, 1], [m_atoms, n_atoms, k_subtiles])
+                .expect("validated warp grid");
+            crate::codegen::cute::mma::emit_fragment_pipeline(
+                body, tile, n_atoms,
+                |body, step| emit_load_ks(body, step.k, step.a_bank as u32),
+                |body, step| {
+                    let a: Vec<String> = (0..m_atoms * 4).map(|i| format!("%r_msa{}_{i}", step.a_bank)).collect();
+                    let b: Vec<String> = (0..n_atoms * 2).map(|i| format!("%r_msb{}_{i}", step.b_bank)).collect();
+                    crate::codegen::cute::emit_mma_sync_warp_tile(
+                        body, tile, self.dtype, "%f_ms_", 0,
+                        |mi| std::array::from_fn(|i| a[mi as usize * 4 + i].as_str()),
+                        |ni| std::array::from_fn(|i| b[ni as usize * 2 + i].as_str()),
+                        |_, _| MmaSyncScale::None,
+                    );
+                },
+            );
             if !in_fused_loop && !self.reg_dst {
                 if let Some((d, trips)) = final_iter_drain {
                     body.push(format!("setp.ne.u64 %p_done, %rd_lp{d}, {};", trips - 1));

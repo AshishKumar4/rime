@@ -11,6 +11,36 @@ use crate::swizzle::TmaSwizzle;
 /// Maximum tensor rank supported by CUDA TMA `cuTensorMapEncodeTiled`.
 pub const TMA_MAX_RANK: usize = 5;
 
+/// How a cluster rank advances through a matrix window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Partition {
+    Rows,
+    Columns,
+}
+
+/// Projection of a logical tile into one or more tensor-map boxes. A packed
+/// row holds multiple values along the next axis. The SMEM pitch stays in
+/// logical rows, while the descriptor advances in physical rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoxLayout {
+    pub pitch: u32,
+    pub rows: u32,
+    pub box_rows: u32,
+    pub panels: u32,
+}
+
+impl BoxLayout {
+    pub fn project(height: u32, box_height: u32, packed: u32, split: bool) -> Option<Self> {
+        if box_height == 0 || packed == 0 || !height.is_multiple_of(box_height)
+            || !box_height.is_multiple_of(packed)
+        {
+            return None;
+        }
+        let pitch = if split { box_height } else { height };
+        Some(Self { pitch, rows: pitch / packed, box_rows: box_height / packed, panels: height / pitch })
+    }
+}
+
 /// Memory address space participating in a copy atom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CopySpace {

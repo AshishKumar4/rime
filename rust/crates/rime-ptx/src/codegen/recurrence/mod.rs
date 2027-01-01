@@ -53,14 +53,11 @@ pub use step::{
 use rime_cute::LayoutError;
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
-    FormalScratchSpec, FormalTmaExpectation, GridDimRule, ScalarParamRule,
-};
+use crate::codegen::abi::{FormalKernelAbi, GridDimRule};
 use crate::codegen::certify::{EmitError, certify_kernel};
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl,
     PtxType,
 };
 use crate::codegen::reduction::ReductionIoDType;
@@ -327,125 +324,9 @@ pub(crate) fn finalize_planned_recurrence_kernel(
     )
 }
 
-/// Ergonomic builder for recurrence `FormalKernelAbi` + `Vec<PtxParam>` shared across `step`,
-/// `chunk_fwd`, `chunk_bwd`, `conv1d`, and `walk` planners.
-#[derive(Default)]
-pub(crate) struct RecurrenceAbiBuilder {
-    pub(crate) params: Vec<PtxParam>,
-    pub(crate) arg_specs: Vec<FormalBufferSpec>,
-    pub(crate) ret_specs: Vec<FormalBufferSpec>,
-    pub(crate) scratch_specs: Vec<FormalScratchSpec>,
-    pub(crate) param_roles: Vec<FormalParamRole>,
-    pub(crate) scalar_rules: Vec<ScalarParamRule>,
-    pub(crate) allowed_aliases: Vec<AliasRule>,
-    pub(crate) tma_expectations: Vec<FormalTmaExpectation>,
-}
+use crate::codegen::cute::schedule::builder::{KernelAbiBuilder, emit_load_global_ptrs, emit_pdl_barrier_exit};
 
-impl RecurrenceAbiBuilder {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    pub(crate) fn buf_spec(
-        dtype_mask: u16,
-        dims: &[DimConstraint],
-        same_dtype_as_arg: Option<u8>,
-    ) -> FormalBufferSpec {
-        let mut arr = [DimConstraint::AnyPos; 5];
-        for (slot, &d) in arr.iter_mut().zip(dims.iter()) {
-            *slot = d;
-        }
-        FormalBufferSpec {
-            dtype_mask,
-            rank: Some(dims.len() as u8),
-            dims: arr,
-            same_dtype_as_arg,
-        }
-    }
-
-    pub(crate) fn arg_spec(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u8 {
-        let idx = self.arg_specs.len() as u8;
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        self.param_roles.push(FormalParamRole::DeviceArg(idx));
-        self.scalar_rules.push(ScalarParamRule::Any);
-        self.arg_specs.push(spec);
-        idx
-    }
-
-    pub(crate) fn arg(
-        &mut self,
-        name: impl Into<String>,
-        dtype_mask: u16,
-        dims: &[DimConstraint],
-        same_dtype_as_arg: Option<u8>,
-    ) -> u8 {
-        self.arg_spec(name, Self::buf_spec(dtype_mask, dims, same_dtype_as_arg))
-    }
-
-    pub(crate) fn ret_spec(&mut self, name: impl Into<String>, spec: FormalBufferSpec) -> u8 {
-        let idx = self.ret_specs.len() as u8;
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        self.param_roles.push(FormalParamRole::DeviceRet(idx));
-        self.scalar_rules.push(ScalarParamRule::Any);
-        self.ret_specs.push(spec);
-        idx
-    }
-
-    pub(crate) fn ret(
-        &mut self,
-        name: impl Into<String>,
-        dtype_mask: u16,
-        dims: &[DimConstraint],
-        same_dtype_as_arg: Option<u8>,
-    ) -> u8 {
-        self.ret_spec(name, Self::buf_spec(dtype_mask, dims, same_dtype_as_arg))
-    }
-
-    pub(crate) fn scratch(&mut self, name: impl Into<String>, spec: FormalScratchSpec) -> u8 {
-        let idx = self.scratch_specs.len() as u8;
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        self.param_roles.push(FormalParamRole::Scratch(idx));
-        self.scalar_rules.push(ScalarParamRule::Any);
-        self.scratch_specs.push(spec);
-        idx
-    }
-
-    pub(crate) fn u32_param(&mut self, name: impl Into<String>, rule: ScalarParamRule) {
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        self.param_roles.push(FormalParamRole::ScalarU32);
-        self.scalar_rules.push(rule);
-    }
-
-    pub(crate) fn alias(&mut self, arg_index: u8, ret_index: u8, required: bool) {
-        self.allowed_aliases.push(AliasRule { arg_index, ret_index, required });
-    }
-
-    pub(crate) fn build_abi(
-        self,
-        threads: u32,
-        grid_rules: [GridDimRule; 3],
-        smem_bytes: u32,
-    ) -> (Vec<PtxParam>, FormalKernelAbi) {
-        let abi = FormalKernelAbi {
-            param_roles: self.param_roles,
-            scalar_rules: self.scalar_rules,
-            arg_specs: self.arg_specs,
-            ret_specs: self.ret_specs,
-            scratch_specs: self.scratch_specs,
-            allowed_aliases: self.allowed_aliases,
-            zeroed_ret_indices: Vec::new(),
-            required_block: [threads, 1, 1],
-            required_cluster: [1, 1, 1],
-            grid_rules,
-            smem_bytes,
-            subbyte_fp4: false,
-            tma_expectations: self.tma_expectations,
-            starts: Default::default(),
-            ptx_blake3: [0u8; 32],
-        };
-        (self.params, abi)
-    }
-
+impl KernelAbiBuilder {
     pub(crate) fn finish_scalar(
         self,
         (target_sm, mma_dtype, threads, smem_bytes, uses_pdl): (TargetSm, MmaDType, u32, u32, bool),
@@ -489,22 +370,9 @@ impl RecurrenceAbiBuilder {
     }
 }
 
-/// Loads each `(reg, param)` device pointer via `ld.param.u64` + `cvta.to.global.u64`.
-pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
-    for &(reg, param) in pairs {
-        body.push(format!("ld.param.u64 {reg}, [{param}];"));
-        body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
-    }
-}
-
-/// Emits a standard recurrence exit label with optional PDL dependent launch and `ret;`.
 pub(crate) fn emit_pdl_exit(body: &mut Vec<String>, uses_pdl: bool) {
     body.push("L_EXIT:".into());
-    if uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(body, uses_pdl, "bar.sync 0;");
 }
 
 /// Emits a strided `for (idx = init; idx < limit; idx += step)` loop.

@@ -1,19 +1,4 @@
-//! Unified All-NVIDIA direct PTX FlashAttention code generator (`rime-ptx::codegen::attention`).
-//!
-//! Pure safe Rust (`#![forbid(unsafe_code)]`) lowering ONE legalized `AttentionCodegenSpec`
-//! through `legalize_nvidia_request` into target-native tensor-core PTX across ALL NVIDIA GPU
-//! families (`sm_100a`/`sm_103a`, `sm_90a`, `sm_120a`, `sm_80`/`sm_86`/`sm_89`).
-//!
-//! Architectural invariants:
-//! - Preserves Attention's own dependent `QK^T -> online softmax -> PV` forward schedule and
-//!   `D_i + rematerialized P -> dV, dK, dQ` backward schedule (same vocabulary as GEMM, NOT one
-//!   shared mainloop).
-//! - Exact element-space coordinates (`q_row = ctaid.x * block_q`), GQA KV-head mapping
-//!   (`kv_bh = bh / gqa_ratio`), exact Causal & SlidingWindow masking, per-stage `mbarrier` rings
-//!   with ring-wrap parity toggling, full-tile `QK^T` + online softmax + `PV` pipelines, and
-//!   full-tile `(bh, q_row, col)` `O` + `LSE` global epilogue stores.
-//! - Passes EVERY variant through `legalize_nvidia_request` with derived SMEM, TMEM, register,
-//!   and barrier budgets.
+//! Flash attention plans, tensor bindings, and score transformations.
 
 pub mod bits;
 pub(crate) mod bwd;
@@ -22,6 +7,7 @@ pub mod decode;
 pub mod indexer;
 pub mod plan;
 pub(crate) mod programs;
+mod projection;
 pub(crate) mod surface;
 
 pub use bwd::{caller_two_passes, two_passes};
@@ -96,13 +82,7 @@ pub enum AttentionDirection {
     BackwardDq,
 }
 
-/// Masking mode for attention score tiles.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum AttentionMask {
-    Full,
-    Causal,
-    SlidingWindow { window_size: u32 },
-}
+pub use rime_schedule::tile_graph::TileMask as AttentionMask;
 
 /// O(1) loop-free exact check for whether [`max_walked_tiles_for_mask`] exceeds `1` (used by
 /// Kani-verified `to_isa_request_with_facts` and backward TMEM/ring helpers without loop unwinding).
@@ -168,18 +148,6 @@ pub fn normalize_prefill_swizzle(
         effective_local_swizzle(dtype, value_part(is_bwd, value_cols) / cta_div.max(1), swizzle)
     } else {
         swizzle
-    }
-}
-
-impl AttentionMask {
-    /// Canonical string parser shared by `rime-py` and `rime-xla`.
-    pub fn from_str_name(mask: &str, window_size: u32) -> Result<Self, String> {
-        match mask {
-            "full" => Ok(Self::Full),
-            "causal" => Ok(Self::Causal),
-            "sliding_window" => Ok(Self::SlidingWindow { window_size }),
-            other => Err(format!("unknown AttentionMask {other:?}")),
-        }
     }
 }
 
@@ -316,64 +284,7 @@ pub(crate) fn exact_softcap(spec: &AttentionCodegenSpec) -> bool {
 /// eliminating `1 - e` cancellation where typical logits live) and `(1 - e) / (1 + e)` with
 /// `div.rn.f32` for `|z| >= 0.375`. Reuses existing scratch registers (`%f_tmp`, `%f_sc_e`,
 /// `%f_sc_den`, `%f_t`, `%p_tmp`).
-pub(crate) fn emit_softcap_from_z_f32(
-    body: &mut Vec<String>,
-    z_reg: &str,
-    score_out_reg: &str,
-    cap_log2e_reg: &str,
-    dcap_out_reg: Option<&str>,
-    exact: bool,
-) {
-    if !exact {
-        body.push(format!("tanh.approx.f32 %f_t, {z_reg};"));
-        // Rounded on its own (`.rn`), so that no subtraction of the LSE fuses into it.
-        body.push(format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"));
-        if let Some(dcap) = dcap_out_reg {
-            body.push(format!("abs.f32 %f_tmp, {z_reg};"));
-            body.push("mul.f32 %f_tmp, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e)
-            body.push("ex2.approx.ftz.f32 %f_sc_e, %f_tmp;".into());
-            body.push("add.f32 %f_sc_den, %f_sc_e, 0f3f800000;".into()); // 1 + e ∈ [1, 2]
-            body.push("rcp.approx.ftz.f32 %f_tmp, %f_sc_den;".into());
-            body.push("mul.f32 %f_tmp, %f_tmp, %f_tmp;".into());
-            body.push(format!("mul.f32 {dcap}, %f_sc_e, 0f40800000;"));
-            body.push(format!("mul.f32 {dcap}, {dcap}, %f_tmp;"));
-        }
-    } else {
-        let c1 = ((-1.0_f64 / 3.0_f64) as f32).to_bits();
-        let c2 = ((2.0_f64 / 15.0_f64) as f32).to_bits();
-        let c3 = ((-17.0_f64 / 315.0_f64) as f32).to_bits();
-        let c4 = ((62.0_f64 / 2835.0_f64) as f32).to_bits();
-        let c5 = ((-1382.0_f64 / 155925.0_f64) as f32).to_bits();
-        body.push(format!("abs.f32 %f_tmp, {z_reg};"));
-        body.push("mul.f32 %f_sc_e, %f_tmp, 0fc038aa3b;".into()); // -2 * log2(e) * |z|
-        body.push("ex2.approx.f32 %f_sc_e, %f_sc_e;".into());
-        body.push("add.f32 %f_sc_den, %f_sc_e, 0f3f800000;".into()); // 1 + e ∈ [1, 2]
-        body.push("div.rn.f32 %f_sc_den, 0f3f800000, %f_sc_den;".into()); // 1 / (1 + e)
-        if let Some(dcap) = dcap_out_reg {
-            body.push("mul.f32 %f_t, %f_sc_den, %f_sc_den;".into());
-            body.push(format!("mul.f32 {dcap}, %f_sc_e, 0f40800000;"));
-            body.push(format!("mul.f32 {dcap}, {dcap}, %f_t;"));
-        }
-        body.push("sub.f32 %f_sc_e, 0f3f800000, %f_sc_e;".into()); // 1 - e
-        body.push("mul.f32 %f_t, %f_sc_e, %f_sc_den;".into()); // exp-branch tanh(|z|)
-        // Small-|z| (< 0.375) odd Taylor polynomial: a + a^3 * P(a^2), avoiding 1 - e cancellation.
-        body.extend([
-            "mul.rn.f32 %f_sc_e, %f_tmp, %f_tmp;".into(),
-            format!("fma.rn.f32 %f_sc_den, %f_sc_e, 0f{c5:08X}, 0f{c4:08X};"),
-            format!("fma.rn.f32 %f_sc_den, %f_sc_den, %f_sc_e, 0f{c3:08X};"),
-            format!("fma.rn.f32 %f_sc_den, %f_sc_den, %f_sc_e, 0f{c2:08X};"),
-            format!("fma.rn.f32 %f_sc_den, %f_sc_den, %f_sc_e, 0f{c1:08X};"),
-            "mul.rn.f32 %f_sc_e, %f_tmp, %f_sc_e;".into(),
-            "fma.rn.f32 %f_sc_den, %f_sc_e, %f_sc_den, %f_tmp;".into(),
-            "setp.lt.f32 %p_tmp, %f_tmp, 0f3ec00000;".into(),
-            "selp.f32 %f_t, %f_sc_den, %f_t, %p_tmp;".into(),
-            format!("setp.lt.f32 %p_tmp, {z_reg}, 0f00000000;"),
-            "neg.f32 %f_tmp, %f_t;".into(),
-            "selp.f32 %f_t, %f_tmp, %f_t, %p_tmp;".into(),
-            format!("mul.rn.f32 {score_out_reg}, %f_t, {cap_log2e_reg};"),
-        ]);
-    }
-}
+pub(crate) use crate::codegen::cute::schedule::fragment::emit_softcap_from_z_f32;
 
 /// Emits `z = sr / cap` of score `sr` (weighed by powers of 2) and `%f_cap` (the cap times `log2(e)`) into `z`, as every
 /// prefill forward and backward evaluates it, so that a backward's capped score is its forward's bit for bit: IEEE where
@@ -1112,7 +1023,7 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
-    tiled_exec: Option<crate::codegen::cute::schedule::attention::PlannedTiledSchedule>,
+    tiled_exec: Option<programs::PlannedTiledSchedule>,
 }
 
 impl PlannedAttentionKernel {
@@ -1597,17 +1508,9 @@ pub fn emit_attention_ptx_with_facts(
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
     let mut kernel = if let Some(pt) = planned.tiled_exec.as_ref() {
-        let tma_dq = pt.view_bindings.values().any(|b| b.is_tma && b.param_name == "tmap_dq");
-        let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
-            params: attention_params(spec, planned.uses_tma, tma_dq),
-            formal_abi: planned.formal_abi.clone(),
-            samples: planned.samples.clone(),
-            view_bindings: pt.view_bindings.clone(),
-            attention: Some(spec),
-            smem_symbol: Some("smem_buf"),
-            minnctapersm: pt.minnctapersm,
-            aux_smem_view: pt.aux_smem_view,
-        };
+
+        let surface = projection::Surface::new(&planned.normalized_spec, pt);
+        let iface = surface.launch(&planned);
         crate::codegen::cute::schedule::lower_tiled_schedule(
             &pt.program,
             crate::codegen::cute::schedule::NvidiaLowerTarget {
@@ -1696,10 +1599,10 @@ fn build_attention_formal_abi(
     smem_bytes: u32,
     threads_per_block: u32,
     uses_tma: bool,
-    tma_boxes: Option<crate::codegen::cute::schedule::attention::TmaAttentionBoxes>,
+    tma_boxes: Option<[Option<u32>; 5]>,
 ) -> Result<(crate::codegen::abi::FormalKernelAbi, crate::codegen::inst::AuditSamples), String> {
     use crate::codegen::abi::{
-        AliasRule, DimConstraint as Dim, FormalBufferSpec, FormalKernelAbi, FormalParamRole as Role, GridDimRule,
+        AliasRule, DimConstraint as Dim, FormalKernelAbi, FormalParamRole as Role, GridDimRule,
         ScalarParamRule, derive_expected_head_tma_spec, derive_expected_tma_spec, dtype_bit, mma_dtype_mask,
     };
     use crate::codegen::tma::BufferDType;
@@ -1726,11 +1629,7 @@ fn build_attention_formal_abi(
         return Err(format!("{heads} query heads in groups of {gqa} pass the ABI's 16-bit factors"));
     };
     let any = Dim::AnyPos;
-    let buffer = |dtype_mask: u16, dims: &[Dim], same_dtype_as_arg: Option<u8>| {
-        let mut all = [any; 5];
-        all[..dims.len()].copy_from_slice(dims);
-        FormalBufferSpec { dtype_mask, rank: Some(dims.len() as u8), dims: all, same_dtype_as_arg }
-    };
+    let buffer = crate::codegen::cute::schedule::builder::KernelAbiBuilder::buf_spec;
     // Rows of heads `width` wide like those of argument `like` (`[BH, S, W]` or `[B, S, H, W]`), or, for the queries
     // and keys themselves, their own.
     let rows_like = |dtype_mask: u16, like: u8, width: Dim, same: Option<u8>| {
@@ -2188,19 +2087,19 @@ fn build_attention_formal_abi(
             spec.tile_tokens()
         };
         let boxes = tma_boxes.unwrap_or_default();
-        let q_rows = boxes.q_rows.unwrap_or(local_q);
+        let q_rows = boxes[0].unwrap_or(local_q);
         tma_expectations.push(if spec.packed_heads > 1 {
             packed_map(0, packed_q_toks, spec.head_cols(), qk_swz)?
         } else {
             map(0, q_rows, spec.head_cols(), qk_swz)?
         });
         if keys_by_tma {
-            let k_rows = boxes.k_rows.unwrap_or_else(|| {
+            let k_rows = boxes[1].unwrap_or_else(|| {
                 if hopper_kv_split { 64 } else { surface::keys_a_load(spec, local_kv) }
             });
             tma_expectations.push(key_map(1, k_rows, spec.head_cols(), qk_swz)?);
             // Values in the keys come through the keys' map.
-            let v_rows = boxes.v_rows.unwrap_or_else(|| {
+            let v_rows = boxes[2].unwrap_or_else(|| {
                 if hopper_kv_split {
                     64
                 } else if !forward && blackwell && cta_div == 2 {
@@ -2214,7 +2113,7 @@ fn build_attention_formal_abi(
         // The output gradient's box, of its own words (`grad_tile`).
         if !forward {
             let (grad, grad_swz) = grad_tile(spec);
-            let do_rows = boxes.do_rows.unwrap_or(local_q);
+            let do_rows = boxes[3].unwrap_or(local_q);
             tma_expectations.push(if spec.packed_heads > 1 {
                 packed_map_of(grad, 3, packed_q_toks, spec.value_cols(), grad_swz)?
             } else {
@@ -2224,7 +2123,7 @@ fn build_attention_formal_abi(
         // `dQ`'s box of fp32 words derived directly from the verified `TiledProgram` when present.
         if let Some(param) = roles.iter().position(|role| matches!(role, Role::TmaOutput(0))) {
             let (swizzle, _) = bwd::dq_tile(spec);
-            let dq_box_rows = boxes.dq_rows.unwrap_or(spec.block_q);
+            let dq_box_rows = boxes[4].unwrap_or(spec.block_q);
             tma_expectations.push(map_of(MmaDType::Tf32, param as u8, dq_box_rows, spec.head_cols(), swizzle)?);
         }
         // Attention reads full 32-bit IEEE FP32 words from SMEM (`emit_tf32_split` for `precision="highest"`,
@@ -3138,95 +3037,57 @@ pub fn emit_gathered_bias_sum(
 }
 
 pub(crate) fn attention_params(spec: &AttentionCodegenSpec, uses_tma: bool, tma_dq: bool) -> Vec<PtxParam> {
-    let mut params = if uses_tma && spec.gathers_keys() {
-        // A gathered cache's rows come by their addresses.
-        vec![
-            PtxParam { name: "tmap_q".into(), kind: PtxParamKind::TensorMap },
-            PtxParam { name: "ptr_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-            PtxParam { name: "ptr_v".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        ]
-    } else if uses_tma {
-        vec![
-            PtxParam { name: "tmap_q".into(), kind: PtxParamKind::TensorMap },
-            PtxParam { name: "tmap_k".into(), kind: PtxParamKind::TensorMap },
-            PtxParam { name: "tmap_v".into(), kind: PtxParamKind::TensorMap },
-        ]
-    } else {
-        vec![
-            PtxParam { name: "ptr_q".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-            PtxParam { name: "ptr_k".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-            PtxParam { name: "ptr_v".into(), kind: PtxParamKind::Scalar(PtxType::U64) },
-        ]
+    let pointer = |name: &str, mapped: bool| PtxParam {
+        name: format!("{}_{name}", if mapped { "tmap" } else { "ptr" }),
+        kind: if mapped { PtxParamKind::TensorMap } else { PtxParamKind::Scalar(PtxType::U64) },
     };
-    match spec.direction {
-        AttentionDirection::Forward => {
-            params.push(PtxParam { name: "ptr_o".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.keeps_tail() {
-                params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if spec.surface.gate.is_some_and(|gate| gate.keeps_ungated) {
-                params.push(PtxParam { name: "ptr_o_ungated".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if spec.surface.query_prologue.is_some_and(|prologue| prologue.keeps) {
-                params.push(PtxParam { name: "ptr_q_prologued".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
+    let keys = uses_tma && !spec.gathers_keys();
+    let forward = spec.direction == AttentionDirection::Forward;
+    let mut params = vec![pointer("q", uses_tma), pointer("k", keys), pointer("v", keys)];
+    params.push(if forward { pointer("o", false) } else { pointer("do", uses_tma) });
+    params.push(pointer("lse", false));
+    if spec.keeps_tail() {
+        params.push(pointer("lse_tail", false));
+    }
+    if forward {
+        if spec.surface.gate.is_some_and(|g| g.keeps_ungated) {
+            params.push(pointer("o_ungated", false));
         }
-        AttentionDirection::BackwardDkvDq | AttentionDirection::BackwardDq => {
-            if uses_tma {
-                params.push(PtxParam { name: "tmap_do".into(), kind: PtxParamKind::TensorMap });
-            } else {
-                params.push(PtxParam { name: "ptr_do".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            params.push(PtxParam { name: "ptr_lse".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            if spec.keeps_tail() {
-                params.push(PtxParam { name: "ptr_lse_tail".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if !spec.delta_walks() {
-                params.push(PtxParam { name: "ptr_d_row".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if tma_dq {
-                params.push(PtxParam { name: "tmap_dq".into(), kind: PtxParamKind::TensorMap });
-            } else if bwd::writes_dq(spec) {
-                params.push(PtxParam { name: "ptr_dq".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if spec.makes_key_grads() {
-                params.push(PtxParam { name: "ptr_dk".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-                params.push(PtxParam { name: "ptr_dv".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if spec.surface.gate.is_some() {
-                params.push(PtxParam { name: "ptr_do_eff".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-                params.push(PtxParam { name: "ptr_dgate".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-            }
-            if bwd::takes_turns(spec) {
-                params.push(PtxParam { name: "ptr_turns".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-                params.push(PtxParam { name: "ptr_ticket".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        if spec.surface.query_prologue.is_some_and(|p| p.keeps) {
+            params.push(pointer("q_prologued", false));
+        }
+    } else {
+        if !spec.delta_walks() {
+            params.push(pointer("d_row", false));
+        }
+        if tma_dq || bwd::writes_dq(spec) {
+            params.push(pointer("dq", tma_dq));
+        }
+        for (needed, pair) in [
+            (spec.makes_key_grads(), ["dk", "dv"]),
+            (spec.surface.gate.is_some(), ["do_eff", "dgate"]),
+            (bwd::takes_turns(spec), ["turns", "ticket"]),
+        ] {
+            if needed {
+                params.extend(pair.map(|name| pointer(name, false)));
             }
         }
     }
     params.extend(surface::surface_params(spec));
-    params.extend([
-        PtxParam { name: "seq_q".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "seq_kv".into(), kind: PtxParamKind::Scalar(PtxType::U32) },
-        PtxParam { name: "scale_log2e".into(), kind: PtxParamKind::Scalar(PtxType::F32) },
-    ]);
-    if spec.softcap {
-        params.push(PtxParam { name: "softcap_val".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
-    }
-    if spec.surface.fill {
-        params.push(PtxParam { name: "fill".into(), kind: PtxParamKind::Scalar(PtxType::F32) });
-    }
-    if spec.surface.cache.is_some_and(|cache| cache.pages.is_some()) {
-        params.push(PtxParam { name: "pool_pages".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    }
-    if spec.surface.cache.is_some_and(|cache| cache.sources) {
-        params.push(PtxParam { name: "pool_rows".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    }
-    if spec.surface.spans.is_some_and(|spans| spans.bits) {
-        params.push(PtxParam { name: "key_words".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    }
-    if spec.persistent_decode() {
-        params.push(PtxParam { name: "batch_total".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+    for (name, ty, needed) in [
+        ("seq_q", PtxType::U32, true),
+        ("seq_kv", PtxType::U32, true),
+        ("scale_log2e", PtxType::F32, true),
+        ("softcap_val", PtxType::F32, spec.softcap),
+        ("fill", PtxType::F32, spec.surface.fill),
+        ("pool_pages", PtxType::U32, spec.surface.cache.is_some_and(|c| c.pages.is_some())),
+        ("pool_rows", PtxType::U32, spec.surface.cache.is_some_and(|c| c.sources)),
+        ("key_words", PtxType::U32, spec.surface.spans.is_some_and(|s| s.bits)),
+        ("batch_total", PtxType::U32, spec.persistent_decode()),
+    ] {
+        if needed {
+            params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(ty) });
+        }
     }
     params
 }
@@ -3241,10 +3102,7 @@ fn emit_forward_softcap(body: &mut Vec<String>, spec: &AttentionCodegenSpec, sr:
 }
 
 /// Registers `first..first + 4` of a bank, as one vector operand.
-pub(super) fn lanes_of_four(bank: &str, first: u32) -> String {
-    let lanes: Vec<String> = (first..first + 4).map(|i| format!("{bank}{i}")).collect();
-    format!("{{{}}}", lanes.join(", "))
-}
+pub(crate) use crate::codegen::cute::schedule::fragment::lanes_of_four;
 
 /// Emits exact `(q_tok, kv_tok)` validity predicate `%p_mask` covering `seq_q`, `seq_kv`, Causal, and SlidingWindow.
 pub(super) fn emit_score_mask_pred(body: &mut Vec<String>, spec: &AttentionCodegenSpec, (q_tok, q_pos): (&str, &str), kv_tok: &str) {
@@ -6114,7 +5972,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         } else {
             rime_schedule::ir::Scope::Cta
         };
-        crate::codegen::cute::schedule::attention::emit_mbar_wait(body, &format!("L_WAIT_{tag}"), "%p_done", bar, parity, scope);
+        crate::codegen::cute::schedule::builder::emit_mbar_wait(body, &format!("L_WAIT_{tag}"), "%p_done", bar, parity, scope);
     };
     // Arrives on the leader's barrier at register `bar` (a CTA of its own is its own leader).
     // On 2-CTA pairs, use the directional restricted proxy release + `.relaxed.cluster` arrive so
@@ -7602,7 +7460,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 body.push(format!("add.u32 %r_tmem_col, %r_tmem_o, {};", (c + 1) * step));
                 tmem_ld(body, bn, step, pn, "%r_tmem_col");
             }
-            crate::codegen::cute::schedule::attention::emit_f32x2_scale_regs(body, pc, bc, step, "%rd_tmp2");
+            crate::codegen::cute::schedule::builder::emit_f32x2_scale_regs(body, pc, bc, step, "%rd_tmp2");
             body.push(format!("add.u32 %r_tmem_col, %r_tmem_o, {};", c * step));
             tmem_st(body, "%r_tmem_col", bc, step, pc);
         }
@@ -8179,7 +8037,7 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.b64 %rd_rsum0, {%f_row_sum, %f_row_sum};".into(),
             "mov.b64 %rd_rsum1, {%f_row_sum, %f_row_sum};".into(),
         ]);
-        crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
+        crate::codegen::cute::schedule::builder::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
         if skip_dead_warps {
             body.push("L_SM_WAIT_O:".into());
         }
@@ -8218,7 +8076,7 @@ fn build_blackwell_tcgen05_attn_kernel(
                 "mov.b64 %rd_tmp2, {%f_tmp, %f_tmp};".into(),
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
-            crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
+            crate::codegen::cute::schedule::builder::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
         } else if skip_dead_warps {
             body.push("@!%p_warp_active bra L_SM_FULL_SYNC;".into());
         }
@@ -12665,23 +12523,18 @@ pub(crate) mod tests {
                 symbol: format!("rime_attn_{}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
                 direction,
-                dtype: MmaDType::Bf16,
                 block_q: if g2 { 256 } else { 64 },
                 block_kv: 64,
                 head_dim: 64,
                 value_dim: 64,
                 stages,
                 cluster_ctas,
-                allow_nonportable_cluster: false,
                 uses_cta_group_2: g2,
                 uses_pdl: pdl,
                 mask,
                 softcap,
                 gqa_ratio: 4,
-                swizzle: SwizzleMode::B128,
-                surface: Default::default(),
-                kv_splits: 1,
-                packed_heads: 1,
+                ..prefill_fixture()
             };
             let generated = emit_attention_ptx(&spec).unwrap();
             for k in &generated.module.kernels {
@@ -12714,23 +12567,15 @@ pub(crate) mod tests {
                 symbol: format!("rime_attn_bwd_{}", sm.ptx_arch_name().unwrap()),
                 target_sm: sm,
                 direction: AttentionDirection::BackwardDkvDq,
-                dtype: MmaDType::Bf16,
                 block_q: 64,
                 block_kv: 64,
                 head_dim: 64,
                 value_dim: 64,
                 stages: 2,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
                 mask: AttentionMask::Causal,
                 softcap: true,
                 gqa_ratio: 4,
-                swizzle: SwizzleMode::B128,
-                surface: Default::default(),
-                kv_splits: 1,
-                packed_heads: 1,
+                ..prefill_fixture()
             };
             let gen_bwd = emit_attention_ptx(&bwd).unwrap();
             for k in &gen_bwd.module.kernels {
@@ -12743,23 +12588,14 @@ pub(crate) mod tests {
             symbol: "rime_attn_d128_sm90a".into(),
             target_sm: TargetSm::Sm90a,
             direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
             block_q: 64,
             block_kv: 64,
             head_dim: 128,
             value_dim: 128,
             stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Causal,
-            softcap: false,
             gqa_ratio: 4,
-            swizzle: SwizzleMode::B128,
-            surface: Default::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         };
         let gen128 = emit_attention_ptx(&d128).unwrap();
         assert!(gen128.ptx_text.contains("{0, %r_q_row_base, %r_bid_bh}"));
@@ -12778,17 +12614,9 @@ pub(crate) mod tests {
             head_dim: 128,
             value_dim: 128,
             stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Causal,
-            softcap: false,
             gqa_ratio: 1,
-            swizzle: SwizzleMode::B128,
-            surface: Default::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         };
         let gen_fp8_16 = emit_attention_ptx(&fp8_bkv16).unwrap();
         for k in &gen_fp8_16.module.kernels {
@@ -12823,23 +12651,15 @@ pub(crate) mod tests {
             symbol: "rime_attn_deep_ring".into(),
             target_sm: TargetSm::Sm103a,
             direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
             block_q: 128,
             block_kv: 16,
             head_dim: 16,
             value_dim: 16,
             stages: 80,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Causal,
-            softcap: false,
             gqa_ratio: 1,
             swizzle: SwizzleMode::B32,
-            surface: Default::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         };
         emit_attention_ptx(&spec).unwrap();
     }
@@ -12863,23 +12683,18 @@ pub(crate) mod tests {
             symbol,
             target_sm,
             direction,
-            dtype: MmaDType::Bf16,
             block_q,
             block_kv,
             head_dim,
             value_dim,
             stages,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Full,
-            softcap: false,
             gqa_ratio,
             swizzle,
             surface,
             kv_splits,
             packed_heads,
+            ..prefill_fixture()
         };
         for sm in [TargetSm::Sm103a, TargetSm::Sm90a] {
             for dir in [AttentionDirection::Forward, AttentionDirection::BackwardDkvDq] {
@@ -13410,23 +13225,15 @@ pub(crate) mod tests {
             symbol,
             target_sm,
             direction,
-            dtype: MmaDType::Bf16,
             block_q,
             block_kv: 64,
             head_dim: d as u32,
             value_dim: d as u32,
             stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Full,
-            softcap: false,
             gqa_ratio,
-            swizzle: SwizzleMode::B128,
             surface,
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         };
         let tmap_dq = |batches: usize, rows: usize| {
             ParamVal::Writable(Box::new(ParamVal::Tma3d {
@@ -13970,23 +13777,15 @@ pub(crate) mod tests {
                 symbol: format!("rime_attn_bits_only_sm90_bkv{block_kv}_st{stages}"),
                 target_sm: TargetSm::Sm90a,
                 direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
                 block_q: 128,
                 block_kv,
                 head_dim: 64,
                 value_dim: 64,
                 stages,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
                 mask,
-                softcap: false,
                 gqa_ratio: 1,
-                swizzle: SwizzleMode::B128,
                 surface: bits_only_surface,
-                kv_splits: 1,
-                packed_heads: 1,
+                ..prefill_fixture()
             };
             emit_attention_ptx(&spec).unwrap_or_else(|e| {
                 panic!("Hopper bits-only bkv={block_kv} st={stages} mask={mask:?} failed: {e}")
@@ -16464,6 +16263,16 @@ pub(crate) mod tests {
     /// `P` or `dS`, as many stages as those leave room for (two on an SM103 square of 128 keys at heads 128, and on SM120's
     /// 99 KiB at 64, where a full backward's tiles leave one), and the output's own kernel, smaller than any walk, of one
     /// stage on a forward's grid. Neither form takes 8-bit types, which its passes do not.
+    fn prefill_fixture() -> AttentionCodegenSpec {
+        AttentionCodegenSpec {
+            symbol: String::new(), target_sm: TargetSm::Sm103a, direction: AttentionDirection::Forward,
+            dtype: MmaDType::Bf16, block_q: 64, block_kv: 64, head_dim: 64, value_dim: 64, stages: 2,
+            cluster_ctas: 1, allow_nonportable_cluster: false, uses_cta_group_2: false, uses_pdl: false,
+            mask: AttentionMask::Causal, softcap: false, gqa_ratio: 1, swizzle: SwizzleMode::B128,
+            surface: AttentionSurface::default(), kv_splits: 1, packed_heads: 1,
+        }
+    }
+
     fn base_plan_req() -> AttentionPlanRequest {
         AttentionPlanRequest {
             kind: AttentionScheduleKind::PrefillForward, dtype: MmaDType::Bf16, batch: 1, seq_q: 256, seq_kv: 256,
@@ -16596,23 +16405,17 @@ pub(crate) mod tests {
                         symbol: format!("rime_attn_window_{window_size}"),
                         target_sm: sm,
                         direction,
-                        dtype: MmaDType::Bf16,
                         block_q: plan.block_q,
                         block_kv: plan.block_kv,
                         head_dim: plan.head_dim,
                         value_dim: plan.head_dim,
                         stages: plan.stages,
                         cluster_ctas: plan.cluster_ctas,
-                        allow_nonportable_cluster: false,
                         uses_cta_group_2: plan.uses_cta_group_2,
-                        uses_pdl: false,
                         mask: AttentionMask::SlidingWindow { window_size },
-                        softcap: false,
                         gqa_ratio: plan.gqa_ratio,
                         swizzle: plan.swizzle,
-                        surface: Default::default(),
-                        kv_splits: 1,
-                        packed_heads: 1,
+                        ..prefill_fixture()
                     };
                     emitted(kind.tag(), emit_attention_ptx(&spec));
                     if window_size <= 40 && sm == TargetSm::Sm100a && direction == AttentionDirection::BackwardDkvDq {
@@ -16643,23 +16446,14 @@ pub(crate) mod tests {
                         symbol: format!("rime_attn_window_{window_size}_{block_q}_{block_kv}_{stages}"),
                         target_sm: sm,
                         direction: AttentionDirection::Forward,
-                        dtype: MmaDType::Bf16,
                         block_q,
                         block_kv,
                         head_dim: 64,
                         value_dim: 64,
                         stages,
-                        cluster_ctas: 1,
-                        allow_nonportable_cluster: false,
-                        uses_cta_group_2: false,
-                        uses_pdl: false,
                         mask: AttentionMask::SlidingWindow { window_size },
-                        softcap: false,
                         gqa_ratio: 1,
-                        swizzle: SwizzleMode::B128,
-                        surface: Default::default(),
-                        kv_splits: 1,
-                        packed_heads: 1,
+                        ..prefill_fixture()
                     };
                     emitted("prefill_fwd", emit_attention_ptx(&spec));
                 }
@@ -16732,23 +16526,15 @@ pub(crate) mod tests {
             symbol: "hopper_attn_bwd_cluster".into(),
             target_sm: TargetSm::Sm90a,
             direction: AttentionDirection::BackwardDkvDq,
-            dtype: MmaDType::Bf16,
             block_q: 64,
             block_kv: 64,
             head_dim: 64,
             value_dim: 64,
             stages: 2,
             cluster_ctas: 2,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Full,
-            softcap: false,
             gqa_ratio: 1,
-            swizzle: SwizzleMode::B128,
-            surface: Default::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         };
         assert!(emit_attention_ptx(&clustered).is_err());
     }
@@ -16867,16 +16653,13 @@ pub(crate) mod tests {
                     value_dim: pre_plan.head_dim,
                     stages: pre_plan.stages,
                     cluster_ctas: pre_plan.cluster_ctas,
-                    allow_nonportable_cluster: false,
                     uses_cta_group_2: pre_plan.uses_cta_group_2,
                     uses_pdl: pre_req.uses_pdl,
                     mask: pre_req.mask,
                     softcap: pre_req.softcap,
                     gqa_ratio: pre_plan.gqa_ratio,
                     swizzle: pre_plan.swizzle,
-                    surface: Default::default(),
-                    kv_splits: 1,
-                    packed_heads: 1,
+                    ..prefill_fixture()
                 };
                 let pre_gen = emit_attention_ptx(&pre_spec).unwrap();
                 let (expected_smem, expected_tmem, expected_threads) = if dir == AttentionDirection::BackwardDkvDq {
@@ -17112,23 +16895,17 @@ pub(crate) mod tests {
             symbol: "rime_l4_d192_auto".into(),
             target_sm: TargetSm::Sm89,
             direction: AttentionDirection::Forward,
-            dtype: MmaDType::Bf16,
             block_q: l4_auto.block_q,
             block_kv: l4_auto.block_kv,
             head_dim: l4_auto.head_dim,
             value_dim: l4_auto.head_dim,
             stages: l4_auto.stages,
             cluster_ctas: l4_auto.cluster_ctas,
-            allow_nonportable_cluster: false,
             uses_cta_group_2: l4_auto.uses_cta_group_2,
-            uses_pdl: false,
             mask: AttentionMask::Causal,
-            softcap: false,
             gqa_ratio: l4_auto.gqa_ratio,
             swizzle: l4_auto.swizzle,
-            surface: Default::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         })
         .unwrap();
         assert_eq!(l4_emitted.smem_bytes, l4_auto.smem_bytes);
@@ -17205,23 +16982,15 @@ pub(crate) mod tests {
             symbol: "rime_bwd_softcap_sech2".into(),
             target_sm: TargetSm::Sm100a,
             direction: AttentionDirection::BackwardDkvDq,
-            dtype: MmaDType::Bf16,
             block_q: 64,
             block_kv: 64,
             head_dim: 64,
             value_dim: 64,
             stages: 2,
-            cluster_ctas: 1,
-            allow_nonportable_cluster: false,
-            uses_cta_group_2: false,
-            uses_pdl: false,
             mask: AttentionMask::Causal,
             softcap: true,
             gqa_ratio: 1,
-            swizzle: SwizzleMode::B128,
-            surface: Default::default(),
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         })
         .unwrap();
         assert!(bwd_cap.ptx_text.contains("0fc038aa3b") && !bwd_cap.ptx_text.contains("sub.f32 %f_dcap, 0f3f800000"));
@@ -19518,16 +19287,8 @@ pub(crate) mod tests {
                 let facts = NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap();
                 let planned = plan_attention_with_facts(&pair_bwd, facts).unwrap();
                 let pt = planned.tiled_exec.as_ref().expect("pair bwd lowers through lower_tiled_schedule");
-                let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
-                    params: attention_params(&planned.normalized_spec, planned.uses_tma, false),
-                    formal_abi: planned.formal_abi.clone(),
-                    samples: planned.samples.clone(),
-                    view_bindings: pt.view_bindings.clone(),
-                    attention: Some(&planned.normalized_spec),
-                    smem_symbol: Some("smem_buf"),
-                    minnctapersm: pt.minnctapersm,
-                    aux_smem_view: pt.aux_smem_view,
-                };
+                let surface = projection::Surface::new(&planned.normalized_spec, pt);
+                let iface = surface.launch(&planned);
                 let mut mutated = crate::codegen::cute::schedule::lower_tiled_schedule(
                     &pt.program,
                     crate::codegen::cute::schedule::NvidiaLowerTarget {
@@ -19685,23 +19446,15 @@ pub(crate) mod tests {
                 symbol: format!("rime_test_bw_qsa_fwd_{tag}"),
                 target_sm: TargetSm::Sm103a,
                 direction: AttentionDirection::Forward,
-                dtype: MmaDType::Bf16,
                 block_q: 128,
                 block_kv: 64,
                 head_dim: hd,
                 value_dim: hd,
                 stages,
-                cluster_ctas: 1,
-                allow_nonportable_cluster: false,
-                uses_cta_group_2: false,
-                uses_pdl: false,
                 mask,
-                softcap: false,
                 gqa_ratio: 4,
-                swizzle: SwizzleMode::B128,
                 surface,
-                kv_splits: 1,
-                packed_heads: 1,
+                ..prefill_fixture()
             };
             let emitted = emit_attention_ptx(&fwd_spec).unwrap_or_else(|e| panic!("qsa fwd {tag}: {e}"));
             let sm103 = NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap();
@@ -19914,7 +19667,6 @@ pub(crate) mod tests {
             symbol: symbol.into(),
             target_sm: sm,
             direction: dir,
-            dtype: MmaDType::Bf16,
             block_q: bq,
             block_kv: bkv,
             head_dim: d,
@@ -19923,14 +19675,10 @@ pub(crate) mod tests {
             cluster_ctas: ctas,
             allow_nonportable_cluster: cg2,
             uses_cta_group_2: cg2,
-            uses_pdl: false,
             mask: AttentionMask::Causal,
-            softcap: false,
             gqa_ratio: 1,
-            swizzle: SwizzleMode::B128,
             surface,
-            kv_splits: 1,
-            packed_heads: 1,
+            ..prefill_fixture()
         };
         let dense = AttentionSurface { heads: 4, ..AttentionSurface::default() };
         let two_pass_dkv = AttentionSurface { heads: 4, separate_dq: true, ..AttentionSurface::default() };
@@ -19958,18 +19706,10 @@ pub(crate) mod tests {
                 .tiled_exec
                 .as_ref()
                 .unwrap_or_else(|| panic!("{tag}: must lower through executable PlannedTiledSchedule"));
-            let tma_dq = pt.view_bindings.values().any(|b| b.is_tma && b.param_name == "tmap_dq");
+
             let lower_prog = |prog: &rime_schedule::tile_graph::TiledProgram| {
-                let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
-                    params: attention_params(&planned.normalized_spec, planned.uses_tma, tma_dq),
-                    formal_abi: planned.formal_abi.clone(),
-                    samples: planned.samples.clone(),
-                    view_bindings: pt.view_bindings.clone(),
-                    attention: Some(&planned.normalized_spec),
-                    smem_symbol: Some("smem_buf"),
-                    minnctapersm: pt.minnctapersm,
-                    aux_smem_view: pt.aux_smem_view,
-                };
+                let surface = projection::Surface::new(&planned.normalized_spec, pt);
+                let iface = surface.launch(&planned);
                 crate::codegen::cute::schedule::lower_tiled_schedule(
                     prog,
                     crate::codegen::cute::schedule::NvidiaLowerTarget {
@@ -19977,7 +19717,7 @@ pub(crate) mod tests {
                         interface: Some(iface),
                     },
                 )
-                .map(|out| format!("{:?}", out.kernel.body.stmts().unwrap()))
+                .map(|out| out.kernel.body.stmts().expect("typed kernel").to_vec())
             };
             let base_ptx = lower_prog(&pt.program).unwrap_or_else(|e| panic!("{tag}: baseline lower failed: {e}"));
 

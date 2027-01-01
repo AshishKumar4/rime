@@ -1,22 +1,7 @@
-//! Stage 5.4 Specialized GEMM Emitters (`#![forbid(unsafe_code)]`), collapsed onto the shared
-//! [`TiledProgram`] + [`NvidiaPtxLowerer`] pipeline:
-//! - **SYRK (`emit_syrk_ptx`)**: symmetric `C[M, M] = A[M, K] @ A[M, K]^T` (+ optional `accumulate`)
-//!   with single-TMA operand reuse (`shared_backing`) and upper-triangle tile skipping (`DrainMode::SymmetricMirror`).
-//! - **Chained / Beside QKV GEMM (`emit_chained_gemm_ptx`)**: single-TMA shared-`X` contraction
-//!   against `P >= 2` separate weights `W_0[N_0, K]..W_{P-1}[N_{P-1}, K]` into separate outputs
-//!   `Y_0..Y_{P-1}` (+ optional per-output bias via `rime-hooks`).
-//! - **3D Batched GEMM (`emit_batched_gemm_ptx`)**: `Y[B, M, N] = A[B, M, K] @ B_w[B_b, N, K]^T`
-//!   with 3D TMA, GQA broadcast (`GridDiv`), atomic or ordered Split-K, chunked `B128` 3D TMA Store,
-//!   and arbitrary fused `rime-hooks` epilogues.
+//! Structured matrix layouts and ABI bindings for symmetric, shared-input and batched products.
 
 use rime_facts::TargetSm;
-use rime_schedule::gemm_programs::{
-    BatchedGemmPipelinedConfig, BatchedGemmTiledConfig, ChainedGemmPipelinedConfig,
-    ChainedGemmTiledConfig, SyrkPipelinedConfig, SyrkTiledConfig,
-    build_tiled_batched_gemm_pipelined_program, build_tiled_batched_gemm_program,
-    build_tiled_chained_gemm_pipelined_program, build_tiled_chained_gemm_program,
-    build_tiled_syrk_pipelined_program, build_tiled_syrk_program,
-};
+use rime_schedule::gemm_programs::{MatrixLayout, MatrixProduct, ProductPipeline};
 use crate::codegen::hooks::{
     Axis as HookAxis, Binary as HookBinary, Builder as HookBuilder, Dtype as HookDtype,
     Index as HookIndex, Unary as HookUnary,
@@ -41,7 +26,7 @@ use crate::codegen::gemm::plan::{
     derive_batched_gemm_plan, derive_gemm_plan, next_tmem_pow2, raw_operand_bytes,
 };
 use crate::codegen::ir::{
-    GeneratedKernel, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType,
+    GeneratedKernel, MmaDType, PtxParam, PtxParamKind, PtxType,
     SwizzleMode, checked_align_up, hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{NvidiaIsaFamily, NvidiaTargetFacts};
@@ -69,7 +54,11 @@ fn tma_k_align_for(dtype: MmaDType) -> u32 {
     }
 }
 
-fn mma_to_scalar(dt: MmaDType) -> Result<ScalarDType, GemmPlanError> {
+pub(super) fn input_swizzles(dtype: ScalarDType, columns: [u32; 2]) -> [SwizzleMode; 2] {
+    columns.map(|n| crate::codegen::cute::schedule::builder::tile_swizzle(dtype.byte_size_of(n.into()) as u32))
+}
+
+pub(super) fn mma_to_scalar(dt: MmaDType) -> Result<ScalarDType, GemmPlanError> {
     match dt {
         MmaDType::Bf16 => Ok(ScalarDType::Bf16),
         MmaDType::F16 => Ok(ScalarDType::F16),
@@ -90,7 +79,7 @@ fn out_dtypes(dt: GemmOutputDType) -> Result<(ScalarDType, HookDtype), GemmPlanE
     }
 }
 
-fn out_to_scalar(dt: GemmOutputDType) -> Result<ScalarDType, GemmPlanError> {
+pub(super) fn out_to_scalar(dt: GemmOutputDType) -> Result<ScalarDType, GemmPlanError> {
     Ok(out_dtypes(dt)?.0)
 }
 
@@ -381,7 +370,7 @@ fn prepare_syrk_tiled(
         &format!("rime_syrk_{}", spec.dtype.tag()),
         &spec_key,
     );
-    let prog = if use_pipelined {
+    let pipeline = if use_pipelined {
         let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let k_tiles = spec.k.div_ceil(tile_k).max(1);
         let consumer_threads = if use_tmem {
@@ -413,40 +402,19 @@ fn prepare_syrk_tiled(
         } else {
             256
         };
-        build_tiled_syrk_pipelined_program(SyrkPipelinedConfig {
-            name: kernel_name,
-            batch: spec.batch,
-            m: u64::from(spec.m),
-            k: u64::from(spec.k),
-            tile,
-            tile_k,
-            stages: eff_stages,
-            dtype,
-            out_dtype,
-            a_km: spec.a_km,
-            accumulate: spec.accumulate,
-            use_tmem,
-            consumer_threads,
-            consumer_regs,
-        })
-        .map_err(|e| EmitError::Internal(format!("build_tiled_syrk_pipelined_program: {e:?}")))?
+        let width = if spec.a_km { tile } else { tile_k };
+        ProductPipeline::Ring {
+            stages: eff_stages, use_tmem, consumer_threads, consumer_regs,
+            use_tma_store: false, swizzles: input_swizzles(dtype, [width; 2]),
+        }
     } else {
-        build_tiled_syrk_program(SyrkTiledConfig {
-            name: kernel_name,
-            batch: spec.batch,
-            m: u64::from(spec.m),
-            k: u64::from(spec.k),
-            tile,
-            tile_k,
-            dtype,
-            out_dtype,
-            a_km: spec.a_km,
-            accumulate: spec.accumulate,
-            stage_space: MemorySpace::Smem,
-            block_threads: 128,
-        })
-        .map_err(|e| EmitError::Internal(format!("build_tiled_syrk_program: {e:?}")))?
+        ProductPipeline::Scan { space: MemorySpace::Smem, threads: 128 }
     };
+    let prog = MatrixProduct {
+        name: kernel_name, dims: [spec.m, spec.m, spec.k].map(u64::from), tile: [tile, tile, tile_k],
+        dtype, out_dtype, grid_remap: GridRemap::Identity, pipeline,
+    }.build(MatrixLayout::Symmetric { batch: spec.batch, a_km: spec.a_km, accumulate: spec.accumulate })
+        .map_err(|e| EmitError::Internal(format!("symmetric product: {e:?}")))?;
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, req, plan, exec_family, facts)?;
     let m_dim = u8::from(spec.batch.is_some()) + u8::from(spec.a_km);
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: m_dim };
@@ -752,7 +720,7 @@ fn prepare_chained_gemm_tiled(
         &spec_key,
     );
     let n_dims64: Vec<u64> = spec.n_dims.iter().map(|&n| u64::from(n)).collect();
-    let prog = if use_pipelined {
+    let pipeline = if use_pipelined {
         let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let consumer_threads = if use_tmem {
             128
@@ -774,45 +742,19 @@ fn prepare_chained_gemm_tiled(
         } else {
             256
         };
-        build_tiled_chained_gemm_pipelined_program(ChainedGemmPipelinedConfig {
-            name: kernel_name,
-            m: u64::from(spec.m),
-            k: u64::from(spec.k),
-            n_dims: n_dims64,
-            tile_m: plan.tile_m,
-            tile_n: plan.tile_n,
-            tile_k: plan.tile_k,
-            stages: pipe_stages,
-            dtype,
-            out_dtype,
-            has_bias: spec.has_bias,
-            use_tmem,
-            consumer_threads,
-            consumer_regs,
-        })
-        .map_err(|e| EmitError::Internal(format!("build_tiled_chained_gemm_pipelined_program: {e:?}")))?
+        ProductPipeline::Ring {
+            stages: pipe_stages, use_tmem, consumer_threads, consumer_regs,
+            use_tma_store: false, swizzles: input_swizzles(dtype, [plan.tile_k; 2]),
+        }
     } else {
-        let block_threads = if is_hopper {
-            ((plan.tile_m / 64).max(1) * 128).min(256)
-        } else {
-            128
-        };
-        build_tiled_chained_gemm_program(ChainedGemmTiledConfig {
-            name: kernel_name,
-            m: u64::from(spec.m),
-            k: u64::from(spec.k),
-            n_dims: n_dims64,
-            tile_m: plan.tile_m,
-            tile_n: plan.tile_n,
-            tile_k: plan.tile_k,
-            dtype,
-            out_dtype,
-            has_bias: spec.has_bias,
-            stage_space: MemorySpace::Smem,
-            block_threads,
-        })
-        .map_err(|e| EmitError::Internal(format!("build_tiled_chained_gemm_program: {e:?}")))?
+        let threads = if is_hopper { ((plan.tile_m / 64).max(1) * 128).min(256) } else { 128 };
+        ProductPipeline::Scan { space: MemorySpace::Smem, threads }
     };
+    let prog = MatrixProduct {
+        name: kernel_name, dims: [spec.m, base_req.n, spec.k].map(u64::from),
+        tile: [plan.tile_m, plan.tile_n, plan.tile_k], dtype, out_dtype, grid_remap: GridRemap::Identity, pipeline,
+    }.shared_left(&n_dims64, spec.has_bias)
+        .map_err(|e| EmitError::Internal(format!("shared product: {e:?}")))?;
     let isa_plan = legalize_gemm_isa_request(spec.target_sm, base_req, plan, exec_family, facts)?;
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let chained_ret_dims: Vec<[DimConstraint; 5]> = (0..p_cnt)
@@ -1077,7 +1019,7 @@ fn prepare_batched_gemm_tiled(
         &format!("rime_bgemm_{}", spec.dtype.tag()),
         &spec_key,
     );
-    let mut prog = if use_pipelined {
+    let pipeline = if use_pipelined {
         let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
         let splits_eff = plan.splits.max(1);
         let k_tiles_per_split = spec.k.div_ceil(plan.tile_k).div_ceil(splits_eff).max(1);
@@ -1139,63 +1081,29 @@ fn prepare_batched_gemm_tiled(
         } else {
             256
         };
-        build_tiled_batched_gemm_pipelined_program(BatchedGemmPipelinedConfig {
-            name: kernel_name,
-            batch: spec.batch,
-            b_batch,
-            m: u64::from(spec.m),
-            n: u64::from(spec.n),
-            k: u64::from(spec.k),
-            tile_m: plan.tile_m,
-            tile_n: plan.tile_n,
-            tile_k: plan.tile_k,
-            stages: eff_stages,
-            splits: splits_eff,
-            ordered_partials,
-            dtype,
-            out_dtype,
-            a_km: spec.a_km,
-            b_kn: spec.b_kn,
-            use_tmem,
-            use_tma_store,
-            consumer_threads,
-            consumer_regs,
-            epilogue_hook,
-            hook_sides,
-            grid_remap: GridRemap::Identity,
-        })
-        .map_err(|e| EmitError::Internal(format!("build_tiled_batched_gemm_pipelined_program: {e:?}")))?
+        let widths = [
+            if spec.a_km { plan.tile_m } else { plan.tile_k },
+            if spec.b_kn { plan.tile_n } else { plan.tile_k },
+        ];
+        ProductPipeline::Ring {
+            stages: eff_stages, use_tmem, consumer_threads, consumer_regs, use_tma_store,
+            swizzles: input_swizzles(dtype, widths),
+        }
     } else {
-        let block_threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
+        let threads = if matches!(exec_family, NvidiaIsaFamily::HopperWgmmaTma) {
             ((plan.tile_m / 64).max(1) * 128).min(256)
         } else {
             128
         };
-        let (m, n, k, splits) = (u64::from(spec.m), u64::from(spec.n), u64::from(spec.k), plan.splits.max(1));
-        build_tiled_batched_gemm_program(BatchedGemmTiledConfig {
-            name: kernel_name,
-            batch: spec.batch,
-            b_batch,
-            m,
-            n,
-            k,
-            tile_m: plan.tile_m,
-            tile_n: plan.tile_n,
-            tile_k: plan.tile_k,
-            splits,
-            ordered_partials,
-            dtype,
-            out_dtype,
-            a_km: spec.a_km,
-            b_kn: spec.b_kn,
-            epilogue_hook,
-            hook_sides,
-            stage_space: MemorySpace::Smem,
-            block_threads,
-            grid_remap: GridRemap::Identity,
-        })
-        .map_err(|e| EmitError::Internal(format!("build_tiled_batched_gemm_program: {e:?}")))?
+        ProductPipeline::Scan { space: MemorySpace::Smem, threads }
     };
+    let mut prog = MatrixProduct {
+        name: kernel_name, dims: [spec.m, spec.n, spec.k].map(u64::from),
+        tile: [plan.tile_m, plan.tile_n, plan.tile_k], dtype, out_dtype, grid_remap: GridRemap::Identity, pipeline,
+    }.build(MatrixLayout::Rectangular {
+        batch: Some((spec.batch, b_batch)), a_km: spec.a_km, b_kn: spec.b_kn,
+        splits: plan.splits.max(1), ordered_partials, epilogue_hook, hook_sides,
+    }).map_err(|e| EmitError::Internal(format!("batched product: {e:?}")))?;
     if spec.accurate {
         prog.schedule.precision = PrecisionMode::Accurate;
     }

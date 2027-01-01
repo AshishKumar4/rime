@@ -8,8 +8,7 @@
 use rime_facts::TargetSm;
 
 use crate::codegen::abi::{
-    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
-    FormalScratchSpec, GridDimRule, ScalarParamRule, TmaDescriptorExpectation, dtype_bit,
+    DimConstraint, FormalBufferSpec, FormalKernelAbi, dtype_bit,
 };
 use crate::codegen::cute::{
     self, CopyAtom, MmaAtom, MmaSyncScale, Tcgen05Kind, TiledMma, TmaClusterMode, TmaCopyMode,
@@ -26,7 +25,7 @@ use crate::codegen::gemm::persistent::{
 };
 use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
+    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
 };
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
@@ -43,121 +42,14 @@ use crate::codegen::rows::primitives::{
 };
 use crate::codegen::tma::{BufferDType, check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
 
-/// Shared FormalKernelAbi + PtxParam builder for Stage 4 Dense, GroupedGmm, and GroupedTgmm kernels.
-pub(crate) struct GemmAbiBuilder {
-    pub params: Vec<PtxParam>,
-    pub param_roles: Vec<FormalParamRole>,
-    pub scalar_rules: Vec<ScalarParamRule>,
-    pub arg_specs: Vec<FormalBufferSpec>,
-    pub ret_specs: Vec<FormalBufferSpec>,
-    pub scratch_specs: Vec<FormalScratchSpec>,
-    pub tma_expectations: Vec<TmaDescriptorExpectation>,
-    pub allowed_aliases: Vec<AliasRule>,
-}
-
-pub(crate) fn gemm_buf(dtype_mask: u16, rank: u8, dims: [DimConstraint; 5]) -> FormalBufferSpec {
-    FormalBufferSpec { dtype_mask, rank: Some(rank), dims, same_dtype_as_arg: None }
-}
-
-pub(crate) fn gemm_buf_1d(dtype_mask: u16, d0: DimConstraint) -> FormalBufferSpec {
-    let a = DimConstraint::AnyPos;
-    gemm_buf(dtype_mask, 1, [d0, a, a, a, a])
-}
-
-pub(crate) fn gemm_buf_2d(
-    dtype_mask: u16,
-    d0: DimConstraint,
-    d1: DimConstraint,
-) -> FormalBufferSpec {
-    let a = DimConstraint::AnyPos;
-    gemm_buf(dtype_mask, 2, [d0, d1, a, a, a])
-}
-
-pub(crate) fn gemm_buf_3d(
-    dtype_mask: u16,
-    d0: DimConstraint,
-    d1: DimConstraint,
-    d2: DimConstraint,
-) -> FormalBufferSpec {
-    let a = DimConstraint::AnyPos;
-    gemm_buf(dtype_mask, 3, [d0, d1, d2, a, a])
-}
+pub(crate) use crate::codegen::cute::schedule::builder::{
+    KernelAbiBuilder as GemmAbiBuilder, buf_spec as gemm_buf, buf_spec_1d as gemm_buf_1d,
+    buf_spec_2d as gemm_buf_2d, buf_spec_3d as gemm_buf_3d, emit_kbytes_from_k,
+    emit_load_global_ptr, emit_load_global_ptrs, emit_load_tma_map, emit_load_tma_or_ptr,
+    emit_load_u32_params, emit_mbar_spin_wait, emit_pdl_barrier_exit, emit_stage_advance_parity,
+};
 
 impl GemmAbiBuilder {
-    pub(crate) fn new(cap: usize) -> Self {
-        Self {
-            params: Vec::with_capacity(cap),
-            param_roles: Vec::with_capacity(cap),
-            scalar_rules: Vec::with_capacity(cap),
-            arg_specs: Vec::new(),
-            ret_specs: Vec::new(),
-            scratch_specs: Vec::new(),
-            tma_expectations: Vec::new(),
-            allowed_aliases: Vec::new(),
-        }
-    }
-
-    pub(crate) fn push_ptr_param(&mut self, name: &str, role: FormalParamRole) {
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        self.param_roles.push(role);
-        self.scalar_rules.push(ScalarParamRule::Any);
-    }
-
-    pub(crate) fn push_tma_param(
-        &mut self,
-        name: &str,
-        role: FormalParamRole,
-        mut tma: TmaDescriptorExpectation,
-    ) {
-        tma.param_index = self.params.len() as u8;
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::TensorMap });
-        self.param_roles.push(role);
-        self.scalar_rules.push(ScalarParamRule::Any);
-        self.tma_expectations.push(tma);
-    }
-
-    pub(crate) fn push_tma_clone_param(&mut self, name: &str, arg_idx: u8, template_idx: usize) {
-        let tma = self.tma_expectations[template_idx];
-        self.push_tma_param(name, FormalParamRole::TmaInput(arg_idx), tma);
-    }
-
-    pub(crate) fn push_device_arg(&mut self, name: &str, spec: FormalBufferSpec) -> u8 {
-        let idx = self.arg_specs.len() as u8;
-        self.push_ptr_param(name, FormalParamRole::DeviceArg(idx));
-        self.arg_specs.push(spec);
-        idx
-    }
-
-    pub(crate) fn push_scratch(&mut self, name: &str, spec: FormalScratchSpec) {
-        let idx = self.scratch_specs.len() as u8;
-        self.push_ptr_param(name, FormalParamRole::Scratch(idx));
-        self.scratch_specs.push(spec);
-    }
-
-    pub(crate) fn push_ret(&mut self, name: &str, spec: FormalBufferSpec) {
-        let idx = self.ret_specs.len() as u8;
-        self.push_ptr_param(name, FormalParamRole::DeviceRet(idx));
-        self.ret_specs.push(spec);
-    }
-
-    pub(crate) fn push_scalar_u32(&mut self, name: &str, rule: ScalarParamRule) {
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-        self.param_roles.push(FormalParamRole::ScalarU32);
-        self.scalar_rules.push(rule);
-    }
-
-    pub(crate) fn push_scalar_u32s(&mut self, entries: &[(&str, ScalarParamRule)]) {
-        for &(name, rule) in entries {
-            self.push_scalar_u32(name, rule);
-        }
-    }
-
-    pub(crate) fn push_scalar_f32(&mut self, name: &str, rule: ScalarParamRule) {
-        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::F32) });
-        self.param_roles.push(FormalParamRole::ScalarF32);
-        self.scalar_rules.push(rule);
-    }
-
     pub(crate) fn push_epilogue_scales(
         &mut self,
         scales: GemmEpilogueScales,
@@ -179,12 +71,6 @@ impl GemmAbiBuilder {
         }
     }
 
-    pub(crate) fn push_acc_in(&mut self, spec: FormalBufferSpec, required: bool) -> u8 {
-        let idx = self.push_device_arg("p_acc_in", spec);
-        self.allowed_aliases.push(AliasRule { arg_index: idx, ret_index: 0, required });
-        idx
-    }
-
     pub(crate) fn declared(&mut self) -> Declared<'_> {
         Declared {
             params: &mut self.params,
@@ -194,123 +80,6 @@ impl GemmAbiBuilder {
             ret_specs: &mut self.ret_specs,
         }
     }
-
-    pub(crate) fn finish(
-        self,
-        (block, cluster, grid_rules, smem_bytes): (u32, u32, [GridDimRule; 3], u32),
-        subbyte_fp4: bool,
-        zeroed_ret_indices: Vec<u8>,
-    ) -> (Vec<PtxParam>, FormalKernelAbi) {
-        let abi = FormalKernelAbi {
-            param_roles: self.param_roles,
-            scalar_rules: self.scalar_rules,
-            arg_specs: self.arg_specs,
-            ret_specs: self.ret_specs,
-            scratch_specs: self.scratch_specs,
-            allowed_aliases: self.allowed_aliases,
-            zeroed_ret_indices,
-            required_block: [block, 1, 1],
-            required_cluster: [cluster, 1, 1],
-            grid_rules,
-            smem_bytes,
-            subbyte_fp4,
-            tma_expectations: self.tma_expectations,
-            starts: Default::default(),
-            ptx_blake3: [0u8; 32],
-        };
-        (self.params, abi)
-    }
-}
-
-pub(crate) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
-    body.push(format!("ld.param.u64 {reg}, [{param}];"));
-    body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
-}
-
-pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
-    for &(reg, param) in pairs {
-        emit_load_global_ptr(body, reg, param);
-    }
-}
-
-pub(crate) fn emit_load_tma_map(body: &mut Vec<String>, reg: &str, param: &str) {
-    body.push(format!("mov.u64 {reg}, {param};"));
-    body.push(format!("cvta.param.u64 {reg}, {reg};"));
-}
-
-pub(crate) fn emit_load_tma_or_ptr(
-    body: &mut Vec<String>,
-    use_tma: bool,
-    (tma_reg, tma_param): (&str, &str),
-    (ptr_reg, ptr_param): (&str, &str),
-) {
-    if use_tma {
-        emit_load_tma_map(body, tma_reg, tma_param);
-    } else {
-        emit_load_global_ptr(body, ptr_reg, ptr_param);
-    }
-}
-
-pub(crate) fn emit_load_u32_params(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
-    for &(reg, param) in pairs {
-        body.push(format!("ld.param.u32 {reg}, [{param}];"));
-    }
-}
-
-pub(crate) fn emit_kbytes_from_k(
-    body: &mut Vec<String>,
-    dtype: MmaDType,
-    k_reg: &str,
-    dst: &str,
-) {
-    if dtype.is_block_scaled_fp4() {
-        body.push(format!("shr.u32 {dst}, {k_reg}, 1;"));
-    } else {
-        let shift = match dtype {
-            MmaDType::Tf32 => 2u32,
-            MmaDType::Bf16 | MmaDType::F16 => 1u32,
-            _ => 0u32,
-        };
-        if shift > 0 {
-            body.push(format!("shl.b32 {dst}, {k_reg}, {shift};"));
-        } else {
-            body.push(format!("mov.u32 {dst}, {k_reg};"));
-        }
-    }
-}
-
-pub(crate) fn emit_stage_advance_parity(
-    body: &mut Vec<String>,
-    stages: u32,
-    stage_reg: &str,
-    par_reg: &str,
-) {
-    body.push(format!("add.u32 {stage_reg}, {stage_reg}, 1;"));
-    body.push(format!("setp.eq.u32 %p_wrap, {stage_reg}, {stages};"));
-    body.push(format!("@%p_wrap mov.u32 {stage_reg}, 0;"));
-    body.push(format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"));
-}
-
-pub(crate) fn emit_mbar_spin_wait(
-    body: &mut Vec<String>,
-    bar_reg: &str,
-    parity_reg: &str,
-    scope: &str,
-    label: &str,
-) {
-    body.push(format!("{label}:"));
-    body.push(format!(
-        "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_wait, [{bar_reg}], {parity_reg};"
-    ));
-    body.push(format!("@!%p_wait bra {label};"));
-}
-
-pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, barrier: &str) {
-    if uses_pdl {
-        body.push(barrier.into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
 }
 
 pub(crate) fn emit_gmm_group_f32_row_ptr(
