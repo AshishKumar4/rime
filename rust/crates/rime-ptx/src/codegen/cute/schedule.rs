@@ -2070,7 +2070,7 @@ enum LowerModeResult {
 /// Computes the exact aligned physical SMEM byte count that [`lower_tiled_schedule`] allocates
 /// for `program` on `target` (sharing the exact same `SmemStorage` + overlay + compact-tail
 /// planner so external ABI derivation and PTX lowering can never disagree).
-pub(crate) fn plan_tiled_schedule_smem(
+pub fn plan_tiled_schedule_smem(
     program: &TiledProgram,
     target: TargetSm,
 ) -> Result<u32, ScheduleLowerError> {
@@ -15126,7 +15126,7 @@ mod tests {
                         TileDimMap { axis: 0, source: TileIndexSource::Loop(1), step: tile_k },
                         TileDimMap {
                             axis: 1,
-                            source: TileIndexSource::GridMod { axis: GridAxis::X, divisor: 2 },
+                            source: TileIndexSource::GridMod { axis: GridAxis::X, modulus: 2 },
                             step: tile_n / 2,
                         },
                     ],
@@ -15274,13 +15274,9 @@ mod tests {
             ];
             let sched = KernelSchedule {
                 name: "e2e_p1_hopper_shared_backing_reg_tma".into(),
-                family: KernelFamily::Gemm,
-                variant: LaunchVariant::Main,
+                family: KernelFamily::Gemm, variant: LaunchVariant::Main,
                 precision: PrecisionMode::FastDefault,
-                grid: [1, 1, 1],
-                block: [384, 1, 1],
-                cluster: [1, 1, 1],
-                cta_group: 1,
+                grid: [1, 1, 1], block: [384, 1, 1], cluster: [1, 1, 1], cta_group: 1,
                 roles: vec![
                     RoleSpec { id: 0, kind: RoleKind::Producer, threads: 128, reg_target: Some(40) },
                     RoleSpec { id: 1, kind: RoleKind::Consumer, threads: 128, reg_target: Some(232) },
@@ -15309,14 +15305,13 @@ mod tests {
                 ViewTileMap {
                     view_id: 0, global_shape: vec![128, 192],
                     mappings: vec![
-                        TileDimMap { axis: 0, source: TileIndexSource::Const { value: 0 }, step: 1 },
                         TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 64 },
                     ],
                 },
                 ViewTileMap {
                     view_id: 1, global_shape: vec![128, 192],
                     mappings: vec![
-                        TileDimMap { axis: 0, source: TileIndexSource::Const { value: 64 }, step: 1 },
+                        TileDimMap { axis: 0, source: TileIndexSource::Const, step: 64 },
                         TileDimMap { axis: 1, source: TileIndexSource::Loop(0), step: 64 },
                     ],
                 },
@@ -15330,11 +15325,11 @@ mod tests {
                 },
                 ViewTileMap {
                     view_id: 4, global_shape: vec![128, 64],
-                    mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Const { value: 0 }, step: 1 }],
+                    mappings: vec![],
                 },
                 ViewTileMap {
                     view_id: 5, global_shape: vec![128, 64],
-                    mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Const { value: 64 }, step: 1 }],
+                    mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Const, step: 64 }],
                 },
             ];
             let op_attachments = BTreeMap::from([

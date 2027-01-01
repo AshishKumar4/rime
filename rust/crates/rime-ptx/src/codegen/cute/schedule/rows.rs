@@ -249,12 +249,7 @@ fn decode_row_program(
 ) -> Result<DecodedRowProgram, RowSpecError> {
     let (op_inputs, op_output) = decode_single_elem_op(prog)?;
     let Some(TileOpAttachment::RowProgram {
-        program_canonical,
-        outputs: kind_bindings,
-        accurate,
-        uses_pdl,
-        min_cta_per_sm,
-        ..
+        program_canonical, outputs: kind_bindings, accurate, uses_pdl, min_cta_per_sm, ..
     }) = prog.op_attachment(0)
     else {
         return Err(RowSpecError::InvalidChainConfig);
