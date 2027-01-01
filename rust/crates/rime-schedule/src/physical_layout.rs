@@ -1015,14 +1015,18 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
                 // Strictly ONE queue record per PTX `cp.async.bulk.commit_group`.
                 bulk_q.entry(role).or_default().push_back(reads.clone());
             } else if is_deferred_mma {
-                if let Some(prev) = tcgen_issuer_role
-                    && prev != role
-                {
-                    return Err(conflict(format!(
-                        "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
-                    )));
+                let is_tmem_mma = access_plan.tmem_bindings.contains_key(&op_idx)
+                    || access_plan.tmem_lhs_bindings.contains_key(&op_idx);
+                if is_tmem_mma {
+                    if let Some(prev) = tcgen_issuer_role
+                        && prev != role
+                    {
+                        return Err(conflict(format!(
+                            "deferred TMEM MMA op {op_idx} role {role} conflicts with prior issuer role {prev}"
+                        )));
+                    }
+                    tcgen_issuer_role = Some(role);
                 }
-                tcgen_issuer_role = Some(role);
                 fanout_mma.remove(&role);
                 let mid = next_mma_id;
                 next_mma_id += 1;
