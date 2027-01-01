@@ -155,9 +155,13 @@ struct RoleSmemHazards {
     reads: BTreeMap<u32, BTreeSet<BufferId>>,
     writes: BTreeMap<u32, BTreeSet<BufferId>>,
     slot_reads: BTreeSet<(u32, u32, u32)>,
+    async_proxy: bool,
 }
 
 impl RoleSmemHazards {
+    fn new(async_proxy: bool) -> Self {
+        Self { async_proxy, ..Self::default() }
+    }
     fn sync_if_needed(
         &mut self,
         body: &mut Vec<String>,
@@ -196,7 +200,7 @@ impl RoleSmemHazards {
     ) {
         // A consumer may be in a different role. Publish the writing threads'
         // generic accesses to the async proxy before their barrier arrival.
-        if writes.iter().any(|id| storage[id].matrix().is_some()) {
+        if self.async_proxy && writes.iter().any(|id| storage[id].matrix().is_some()) {
             emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta).expect("shared async proxy");
         }
         if !reads.is_empty() {
@@ -1398,8 +1402,10 @@ fn commit_role_cp_async(
         if q.len() >= 8 {
             // Retire oldest group strictly BEFORE issuing the 9th commit, publishing to role peers.
             emit_cp_async_wait(body, 7);
-            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+            if supports_mbarrier_parity(target) {
+                emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                    .map_err(ScheduleLowerError::UnsupportedFeature)?;
+            }
             emit_role_sync(body, role_ctx)?;
             hazards.clear_role(role_ctx.id);
             q.remove(0);
@@ -2812,7 +2818,7 @@ pub fn lower_tiled_schedule(
     let mut active_loop_trips: Vec<u64> = Vec::new();
     let mut loop_counter = 0usize;
     let mut consumer_ring_view_off: BTreeMap<BufferId, tma_ring::RingBinding> = BTreeMap::new();
-    let mut hazards = RoleSmemHazards::default();
+    let mut hazards = RoleSmemHazards::new(supports_mbarrier_parity(target));
     let mut dirty_cp_async_slots: BTreeSet<(u32, u32, u32)> = BTreeSet::new();
     let mut unawaited_cp_commits: BTreeMap<u32, Vec<(u32, u32)>> = BTreeMap::new();
     let mut pending_unringed_cp: BTreeMap<u32, Vec<(BufferId, usize)>> = BTreeMap::new();
@@ -2841,7 +2847,7 @@ pub fn lower_tiled_schedule(
                 let dir = if raise { "inc" } else { "dec" };
                 body.push(format!("setmaxnreg.{dir}.sync.aligned.u32 {regs};"));
             }
-            hazards = RoleSmemHazards::default();
+            hazards = RoleSmemHazards::new(supports_mbarrier_parity(target));
             consumer_ring_view_off.clear();
             active_loops.clear();
             active_loop_trips.clear();
