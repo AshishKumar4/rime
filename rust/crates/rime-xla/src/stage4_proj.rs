@@ -372,6 +372,20 @@ fn activation_bwd_program(
     Ok((prog, outs))
 }
 
+/// Packs two `[M, H]` bank outputs into one contiguous `[M, 2*H]` parted buffer via vectorized
+/// `RowMap` (`RowMapOut::Parted { parts: 2 }`), keeping dense 2-bank projections on XLA ABI v6
+/// with zero `Scratch` TMA.
+fn pack_two_banks_program(out_dtype: ReductionIoDType) -> Result<(Program, Vec<RowMapOut>), String> {
+    let dt = io_to_hook_dtype(out_dtype);
+    let mut b = Builder::new(0);
+    let s0 = b.side(dt, Index::ELEMENT).map_err(|e| e.to_string())?;
+    let s1 = b.side(dt, Index::ELEMENT).map_err(|e| e.to_string())?;
+    b.output(s0, dt).map_err(|e| e.to_string())?;
+    b.output(s1, dt).map_err(|e| e.to_string())?;
+    let prog = b.finish().map_err(|e| e.to_string())?;
+    Ok((prog, vec![RowMapOut::Parted { parts: 2, dtype: dt }]))
+}
+
 fn tensor_desc(dtype: Dtype, dims: Vec<u64>) -> TensorDesc {
     let minor_to_major = row_major_layout(dims.len());
     TensorDesc { dtype, dims, minor_to_major }
@@ -830,6 +844,99 @@ impl Stage4ProjPlan {
         }
     }
 
+    /// Emits a 2-bank forward product `(x @ w0, x @ w1) -> out [M, 2*bank_n]`:
+    /// - grouped (`GroupedGmm`): ONE fused `b_parts = 2` launch;
+    /// - dense (`Dense`): two `b_parts = 1` launches (getting direct 1D bulk TMA block scales)
+    ///   plus one vectorized `RowMap(Parted { parts: 2 })` pack into `out` (zero scratch TMA).
+    #[allow(clippy::too_many_arguments)]
+    fn push_two_bank_fwd_gemm(
+        &self,
+        pipe: &mut ProjPipeline,
+        fwd_kind: GemmKernelKind,
+        bank_n: u32,
+        x_codes: LaunchSlot,
+        x_scales: LaunchSlot,
+        w0: (LaunchSlot, LaunchSlot),
+        w1: (LaunchSlot, LaunchSlot),
+        offsets_slot: Option<LaunchSlot>,
+        out_slot: LaunchSlot,
+    ) -> Result<(), String> {
+        if self.grouped {
+            let mut args = vec![x_codes, w0.0, w1.0];
+            if let Some(off) = offsets_slot {
+                args.push(off);
+            }
+            args.extend([x_scales, w0.1, w1.1]);
+            let gemm = self.gemm_plan(
+                fwd_kind,
+                self.m,
+                2 * bank_n,
+                self.k,
+                self.groups,
+                io_to_gemm_out(self.out_dtype),
+                2,
+                false,
+                false,
+            );
+            pipe.launches.push(ProjLaunch {
+                kernel: ProjKernelSpec::Gemm(gemm),
+                args,
+                rets: vec![out_slot],
+                arg_views: Vec::new(),
+                ret_views: Vec::new(),
+                use_pdl: self.uses_pdl,
+            });
+            return Ok(());
+        }
+        let bank_desc = tensor_desc(
+            io_to_wire_dtype(self.out_dtype),
+            vec![u64::from(self.m), u64::from(bank_n)],
+        );
+        let s0 = pipe.alloc_scratch(bank_desc.clone())?;
+        let s1 = pipe.alloc_scratch(bank_desc)?;
+        for ((wc, ws), dst) in [(w0, s0), (w1, s1)] {
+            let gemm = self.gemm_plan(
+                fwd_kind,
+                self.m,
+                bank_n,
+                self.k,
+                1,
+                io_to_gemm_out(self.out_dtype),
+                1,
+                false,
+                false,
+            );
+            pipe.launches.push(ProjLaunch {
+                kernel: ProjKernelSpec::Gemm(gemm),
+                args: vec![x_codes, wc, x_scales, ws],
+                rets: vec![dst],
+                arg_views: Vec::new(),
+                ret_views: Vec::new(),
+                use_pdl: self.uses_pdl,
+            });
+        }
+        let (rm_prog, rm_outs) = pack_two_banks_program(self.out_dtype)?;
+        pipe.launches.push(ProjLaunch {
+            kernel: ProjKernelSpec::RowMap(
+                RowMapSpec {
+                    target_sm: self.target_sm,
+                    accurate: self.accurate,
+                    uses_pdl: self.uses_pdl,
+                    threads_per_block: 0,
+                    row_width_hint: bank_n,
+                },
+                rm_prog,
+                rm_outs,
+            ),
+            args: vec![s0, s1],
+            rets: vec![out_slot],
+            arg_views: Vec::new(),
+            ret_views: Vec::new(),
+            use_pdl: self.uses_pdl,
+        });
+        Ok(())
+    }
+
     /// Builds the ordered multi-launch pipeline for this plan (shared identically between planning
     /// and compilation so launch ordering, scratch allocations, and slot wiring never drift).
     fn build_pipeline(&self) -> Result<ProjPipeline, String> {
@@ -955,41 +1062,49 @@ impl Stage4ProjPlan {
                     );
                 }
 
-                let mut gemm_args = vec![x_codes, w0_codes];
-                if let Some((w1_kc, _, _)) = w1_saved {
-                    gemm_args.push(w1_kc);
+                if let Some((w1_kc, w1_ks, _)) = w1_saved {
+                    self.push_two_bank_fwd_gemm(
+                        &mut pipe,
+                        fwd_kind,
+                        bank_n,
+                        x_codes,
+                        x_scales,
+                        (w0_codes, w0_scales),
+                        (w1_kc, w1_ks),
+                        offsets_slot,
+                        y_slot,
+                    )?;
+                } else {
+                    let mut gemm_args = vec![x_codes, w0_codes];
+                    if let Some(off) = offsets_slot {
+                        gemm_args.push(off);
+                    }
+                    gemm_args.push(x_scales);
+                    gemm_args.push(w0_scales);
+                    if let (Some(a_ts), Some(b_ts)) = (x_ts, w0_ts) {
+                        gemm_args.push(a_ts);
+                        gemm_args.push(b_ts);
+                    }
+                    let gemm = self.gemm_plan(
+                        fwd_kind,
+                        self.m,
+                        self.n,
+                        self.k,
+                        self.groups,
+                        io_to_gemm_out(self.out_dtype),
+                        1,
+                        false,
+                        is_nv,
+                    );
+                    pipe.launches.push(ProjLaunch {
+                        kernel: ProjKernelSpec::Gemm(gemm),
+                        args: gemm_args,
+                        rets: vec![y_slot],
+                        arg_views: Vec::new(),
+                        ret_views: Vec::new(),
+                        use_pdl: self.uses_pdl,
+                    });
                 }
-                if let Some(off) = offsets_slot {
-                    gemm_args.push(off);
-                }
-                gemm_args.push(x_scales);
-                gemm_args.push(w0_scales);
-                if let Some((_, w1_ks, _)) = w1_saved {
-                    gemm_args.push(w1_ks);
-                }
-                if let (Some(a_ts), Some(b_ts)) = (x_ts, w0_ts) {
-                    gemm_args.push(a_ts);
-                    gemm_args.push(b_ts);
-                }
-                let gemm = self.gemm_plan(
-                    fwd_kind,
-                    self.m,
-                    self.n,
-                    self.k,
-                    self.groups,
-                    io_to_gemm_out(self.out_dtype),
-                    self.banks,
-                    false,
-                    is_nv,
-                );
-                pipe.launches.push(ProjLaunch {
-                    kernel: ProjKernelSpec::Gemm(gemm),
-                    args: gemm_args,
-                    rets: vec![y_slot],
-                    arg_views: Vec::new(),
-                    ret_views: Vec::new(),
-                    use_pdl: self.uses_pdl,
-                });
             }
 
             (ProjDirection::Fwd, ProjForm::GatedChain) => {
@@ -1105,31 +1220,18 @@ impl Stage4ProjPlan {
                     wu_w_pair,
                 );
 
-                // Gate + Up joined product (`b_parts = 2`) -> `joined [M, 2*H]`.
-                let mut gu_args = vec![x_codes, wg_codes, wu_codes];
-                if let Some(off) = offsets_slot {
-                    gu_args.push(off);
-                }
-                gu_args.extend([x_scales, wg_scales, wu_scales]);
-                let gu_gemm = self.gemm_plan(
+                // Gate + Up joined product -> `joined [M, 2*H]`.
+                self.push_two_bank_fwd_gemm(
+                    &mut pipe,
                     fwd_kind,
-                    self.m,
-                    2 * h,
-                    self.k,
-                    self.groups,
-                    io_to_gemm_out(self.out_dtype),
-                    2,
-                    false,
-                    false,
-                );
-                pipe.launches.push(ProjLaunch {
-                    kernel: ProjKernelSpec::Gemm(gu_gemm),
-                    args: gu_args,
-                    rets: vec![joined_slot],
-                    arg_views: Vec::new(),
-                    ret_views: Vec::new(),
-                    use_pdl: self.uses_pdl,
-                });
+                    h,
+                    x_codes,
+                    x_scales,
+                    (wg_codes, wg_scales),
+                    (wu_codes, wu_scales),
+                    offsets_slot,
+                    joined_slot,
+                )?;
 
                 // Fused gated activation + quantize (`joined -> (h_codes, h_scales[, kept])`).
                 let act_prog = activation_fwd_program(self.activation, self.out_dtype)?;
@@ -3013,8 +3115,8 @@ mod tests {
             ],
             false,
         );
-        // Q(X) + Q(W_gate) + Q(W_up) + GU_GEMM + GatedQ(joined) + Q(W_down) + Down_GEMM = 7 launches!
-        assert_eq!(ch_fwd.response.launches.len(), 7);
+        // Q(X) + Q(W_gate) + Q(W_up) + Gate_GEMM + Up_GEMM + RowMap(join) + GatedQ(joined) + Q(W_down) + Down_GEMM = 9 launches!
+        assert_eq!(ch_fwd.response.launches.len(), 9);
 
         let ch_bwd = plan_and_compile(
             COMPOSITE_PROJ_BWD,
