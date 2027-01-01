@@ -822,24 +822,29 @@ fn squeezed_vmem_dims(hbm_tile_shape: &[u64], vmem_shape: &[u64], hbm_slice_dims
 }
 
 /// Recursive `scf.if` tail-tree dispatcher for bounded HBM DMA transfers (P0 `21550`).
+/// Substitutes compile-time constant `ta.max_origin` inside the tail branch so `libtpu` statically
+/// verifies both 4096-bit word alignment and end-of-buffer boundary tiles across `v5e` and `v6e`.
 #[allow(clippy::too_many_arguments)]
 fn emit_tpu_tail_tree(
     out: &mut String,
     indent: &str,
     next_ssa: &mut dyn FnMut(&str) -> String,
-    offs: &[String],
+    offs: &mut [String],
     tails: &[TpuAxisTail],
     cur_dims: &mut [u64],
-    leaf: &mut impl FnMut(&mut String, &str, &mut dyn FnMut(&str) -> String, &[u64]) -> Result<(), TpuLowerError>,
+    leaf: &mut impl FnMut(&mut String, &str, &mut dyn FnMut(&str) -> String, &[String], &[u64]) -> Result<(), TpuLowerError>,
 ) -> Result<(), TpuLowerError> {
     let Some((&ta, rest)) = tails.split_first() else {
-        return leaf(out, indent, next_ssa, cur_dims);
+        return leaf(out, indent, next_ssa, offs, cur_dims);
     };
     if ta.always_tail {
-        let prev = cur_dims[ta.axis];
+        let prev_d = cur_dims[ta.axis];
+        let prev_o = std::mem::replace(&mut offs[ta.axis], "%c0_i32".into());
         cur_dims[ta.axis] = ta.tail_len;
-        emit_tpu_tail_tree(out, indent, next_ssa, offs, rest, cur_dims, leaf)?;
-        cur_dims[ta.axis] = prev;
+        let res = emit_tpu_tail_tree(out, indent, next_ssa, offs, rest, cur_dims, leaf);
+        cur_dims[ta.axis] = prev_d;
+        offs[ta.axis] = prev_o;
+        res
     } else {
         let full_lim = i32::try_from(ta.global_dim - ta.tile_dim)
             .map_err(|_| TpuLowerError::Lower("tail limit exceeds i32".into()))?;
@@ -851,13 +856,18 @@ fn emit_tpu_tail_tree(
         let sub = format!("{indent}  ");
         emit_tpu_tail_tree(out, &sub, next_ssa, offs, rest, cur_dims, leaf)?;
         let _ = writeln!(out, "{indent}}} else {{");
-        let prev = cur_dims[ta.axis];
+        let prev_d = cur_dims[ta.axis];
+        let c_tail = next_ssa("toff");
+        let _ = writeln!(out, "{sub}{c_tail} = arith.constant {} : i32", ta.max_origin);
+        let prev_o = std::mem::replace(&mut offs[ta.axis], c_tail);
         cur_dims[ta.axis] = ta.tail_len;
-        emit_tpu_tail_tree(out, &sub, next_ssa, offs, rest, cur_dims, leaf)?;
-        cur_dims[ta.axis] = prev;
+        let res = emit_tpu_tail_tree(out, &sub, next_ssa, offs, rest, cur_dims, leaf);
+        cur_dims[ta.axis] = prev_d;
+        offs[ta.axis] = prev_o;
+        res?;
         let _ = writeln!(out, "{indent}}}");
+        Ok(())
     }
-    Ok(())
 }
 
 /// Resolved HBM-side and VMEM/SMEM-side memref slice operands `(h_ssa, h_ty, v_ssa, v_ty,
@@ -955,12 +965,12 @@ pub(crate) fn emit_tpu_bounded_hbm_load(
     grid_coords: &[String; 3],
     loop_ivs: &[(String, u64)],
 ) -> Result<(), TpuLowerError> {
-    let offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
+    let mut offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
     let mut cur_dims = hbm_v.shape.clone();
     let is_smem = dst_shape == [1] && dst_ty.contains("<smem>");
-    emit_tpu_tail_tree(out, indent, next_ssa, &offs, tails, &mut cur_dims, &mut |out, ind, nssa, slice_dims| {
+    emit_tpu_tail_tree(out, indent, next_ssa, &mut offs, tails, &mut cur_dims, &mut |out, ind, nssa, cur_offs, slice_dims| {
         let (h_ssa, h_ty, v_ssa, v_ty, live_vmem, is_tail) = emit_tpu_slice_hbm_and_vmem(
-            out, ind, nssa, hbm_v, hbm_base, dst_ssa, dst_ty, dst_shape, is_smem, tm.is_some(), &offs, slice_dims,
+            out, ind, nssa, hbm_v, hbm_base, dst_ssa, dst_ty, dst_shape, is_smem, tm.is_some(), cur_offs, slice_dims,
         )?;
         emit_tpu_sync_dma(out, ind, nssa, &h_ssa, &h_ty, &v_ssa, &v_ty);
         if is_tail {
@@ -987,12 +997,12 @@ pub(crate) fn emit_tpu_bounded_hbm_store(
     grid_coords: &[String; 3],
     loop_ivs: &[(String, u64)],
 ) -> Result<(), TpuLowerError> {
-    let offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
+    let mut offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
     let mut cur_dims = hbm_v.shape.clone();
     let is_smem = src_shape == [1] && src_ty.contains("<smem>");
-    emit_tpu_tail_tree(out, indent, next_ssa, &offs, tails, &mut cur_dims, &mut |out, ind, nssa, slice_dims| {
+    emit_tpu_tail_tree(out, indent, next_ssa, &mut offs, tails, &mut cur_dims, &mut |out, ind, nssa, cur_offs, slice_dims| {
         let (h_ssa, h_ty, v_ssa, v_ty, _, _) = emit_tpu_slice_hbm_and_vmem(
-            out, ind, nssa, hbm_v, hbm_base, src_ssa, src_ty, src_shape, is_smem, tm.is_some(), &offs, slice_dims,
+            out, ind, nssa, hbm_v, hbm_base, src_ssa, src_ty, src_shape, is_smem, tm.is_some(), cur_offs, slice_dims,
         )?;
         emit_tpu_sync_dma(out, ind, nssa, &v_ssa, &v_ty, &h_ssa, &h_ty);
         Ok(())
@@ -1017,12 +1027,12 @@ fn emit_tpu_bounded_radd_rmw(
     grid_coords: &[String; 3],
     loop_ivs: &[(String, u64)],
 ) -> Result<(), TpuLowerError> {
-    let offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
+    let mut offs = emit_tpu_hbm_offsets(out, indent, next_ssa, hbm_v, tm, grid_coords, loop_ivs)?;
     let mut cur_dims = hbm_v.shape.clone();
     let is_smem = radd_shape == [1] && radd_ty.contains("<smem>");
-    emit_tpu_tail_tree(out, indent, next_ssa, &offs, tails, &mut cur_dims, &mut |out, ind, nssa, slice_dims| {
+    emit_tpu_tail_tree(out, indent, next_ssa, &mut offs, tails, &mut cur_dims, &mut |out, ind, nssa, cur_offs, slice_dims| {
         let (h_ssa, h_ty, r_ssa, r_ty, live_vmem, is_tail) = emit_tpu_slice_hbm_and_vmem(
-            out, ind, nssa, hbm_v, hbm_base, radd_ssa, radd_ty, radd_shape, is_smem, tm.is_some(), &offs, slice_dims,
+            out, ind, nssa, hbm_v, hbm_base, radd_ssa, radd_ty, radd_shape, is_smem, tm.is_some(), cur_offs, slice_dims,
         )?;
         emit_tpu_sync_dma(out, ind, nssa, &h_ssa, &h_ty, &r_ssa, &r_ty);
         if is_smem {
@@ -1787,17 +1797,18 @@ impl TpuEmitState {
                                 let tails = ctx.view_tails.get(src).map(Vec::as_slice).unwrap_or(&[]);
                                 let s_tails: Vec<TpuAxisTail> = tails.iter().copied().filter(|t| t.axis == 1).collect();
                                 let mut cur_dims = vec![*sub_b, tile_s];
-                                let b_offs = vec![b_base.clone(), offs[1].clone()];
+                                let mut b_offs = vec![b_base.clone(), offs[1].clone()];
                                 let emit_b2_dma = |out: &mut String,
                                                    ind: &str,
                                                    nssa: &mut dyn FnMut(&str) -> String,
+                                                   s_off: &str,
                                                    slice_b: u64,
                                                    live_s: u64|
                                  -> Result<(), TpuLowerError> {
                                     let hsl_ty = format_tpu_memref_shape(&[slice_b, live_s], sv.dtype, MemorySpace::Gmem, None)
                                         .map_err(TpuLowerError::Lower)?;
                                     let hsl = nssa("b2_hsl");
-                                    let _ = writeln!(out, "{ind}{hsl} = tpu.memref_slice {h_ssa}[{b_base}, {}] : {h_ty} -> {hsl_ty}", offs[1]);
+                                    let _ = writeln!(out, "{ind}{hsl} = tpu.memref_slice {h_ssa}[{b_base}, {s_off}] : {h_ty} -> {hsl_ty}");
                                     let (v_ssa, v_ty) = if slice_b != *sub_b || live_s != tile_s {
                                         let vsl_ty = format_tpu_memref_shape(&[slice_b, live_s], sv.dtype, MemorySpace::Vmem, None)
                                             .map_err(TpuLowerError::Lower)?;
@@ -1814,9 +1825,10 @@ impl TpuEmitState {
                                     Ok(())
                                 };
                                 emit_tpu_tail_tree(
-                                    &mut self.out, indent, &mut next_ssa, &b_offs, &s_tails, &mut cur_dims,
-                                    &mut |out, ind, nssa, sdims| {
+                                    &mut self.out, indent, &mut next_ssa, &mut b_offs, &s_tails, &mut cur_dims,
+                                    &mut |out, ind, nssa, cur_offs, sdims| {
                                         let live_s = sdims[1];
+                                        let s_off = &cur_offs[1];
                                         if *g_b > 8 && !g_b.is_multiple_of(8) {
                                             let full_b = (*g_b / 8) * 8;
                                             let rem_b = *g_b - full_b;
@@ -1826,12 +1838,12 @@ impl TpuEmitState {
                                             let _ = writeln!(out, "{ind}{in_full} = arith.cmpi ult, {}, {c_fb} : i32", offs[0]);
                                             let _ = writeln!(out, "{ind}scf.if {in_full} {{");
                                             let subi = format!("{ind}  ");
-                                            emit_b2_dma(out, &subi, nssa, 8, live_s)?;
+                                            emit_b2_dma(out, &subi, nssa, s_off, 8, live_s)?;
                                             let _ = writeln!(out, "{ind}}} else {{");
-                                            emit_b2_dma(out, &subi, nssa, rem_b, live_s)?;
+                                            emit_b2_dma(out, &subi, nssa, s_off, rem_b, live_s)?;
                                             let _ = writeln!(out, "{ind}}}");
                                         } else {
-                                            emit_b2_dma(out, ind, nssa, *sub_b, live_s)?;
+                                            emit_b2_dma(out, ind, nssa, s_off, *sub_b, live_s)?;
                                         }
                                         Ok(())
                                     },
