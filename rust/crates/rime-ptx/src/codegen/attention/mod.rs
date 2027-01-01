@@ -8256,6 +8256,7 @@ fn build_blackwell_tcgen05_attn_kernel(
         && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
         && spec.value_dim == spec.value_cols()
         && spec.value_dim >= 64
+        && spec.value_dim <= 512
         && spec.value_dim.is_multiple_of(64)
         && spec.value_dim <= spec.head_cols()
         && local_q.is_multiple_of(32)
