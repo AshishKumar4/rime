@@ -11,7 +11,7 @@ sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release 
   -p rime-ptx --lib codegen::cute::schedule::tests::tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e \
   2>&1 | tee "$OUT_DIR/ptx_fused.txt" | tail -n 20
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
-  -p rime-ptx --lib codegen::cute::schedule::tests::lowers_and_emulates_tiled_flash_attention_fwd_and_bwd \
+  -p rime-ptx --lib codegen::cute::schedule::tests::lowers_and_executes_tiled_gemm_splitk_online_softmax_hooks_and_setmaxnreg \
   2>&1 | tee "$OUT_DIR/ptx_fa.txt" | tail -n 20
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
   -p rime-ptx --lib codegen::cute::schedule::tests::tiled_w2_smem_overlay_bulk_wait_subrole_and_gapped_ts_e2e \
