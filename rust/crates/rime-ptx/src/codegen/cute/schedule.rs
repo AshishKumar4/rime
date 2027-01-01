@@ -2641,10 +2641,6 @@ pub fn lower_tiled_schedule(
             .saturating_add(u64::from(single))
             .saturating_add(tail_reserve)
             <= half_smem_room;
-        let fits_half_2 = u64::from(smem.bytes())
-            .saturating_add(u64::from(single) * 2)
-            .saturating_add(tail_reserve)
-            <= half_smem_room;
         // Never trade away 2 CTAs/SM half-SMEM occupancy for extra TMA epilogue buffers.
         let is_64row_tma = tma_plan
             .tmem_tma_views
@@ -4264,6 +4260,7 @@ pub fn lower_tiled_schedule(
                                 role_ctx,
                                 op_idx,
                                 tmem.group,
+                                view_by_id[src].shape[0] as u32,
                                 &tma_reg,
                                 vp,
                                 view_by_id[dst].dtype,
@@ -13291,7 +13288,7 @@ mod tests {
                 Box::new(ParamVal::Tma2d { buf: 1, rows: k as u32, cols: n as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
                 TmaSwizzle::B128,
             );
-            let c_box_rows = lowered.abi.tma_expectations[2].box_dims[1];
+            let c_box_rows = lowered.abi.tma_expectations[2].box_dim[1];
             let tma_c = ParamVal::Swizzled(
                 Box::new(ParamVal::Tma2d { buf: 2, rows: m as u32, cols: n as u32, box_rows: c_box_rows, box_cols: 64, elem_bytes: 2 }),
                 TmaSwizzle::B128,
@@ -13363,9 +13360,9 @@ mod tests {
             );
             let a: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 1) % 7) as f32 - 3.0) * 0.25).collect();
             let b: Vec<f32> = (0..k * n).map(|i| (((i * 5 + 3) % 9) as f32 - 4.0) * 0.25).collect();
-            let b_box_cols = lowered.abi.tma_expectations[1].box_dims[0];
+            let b_box_cols = lowered.abi.tma_expectations[1].box_dim[0];
             let b_swz = lowered.abi.tma_expectations[1].swizzle;
-            let c_box_rows = lowered.abi.tma_expectations[2].box_dims[1];
+            let c_box_rows = lowered.abi.tma_expectations[2].box_dim[1];
             let tma_a = ParamVal::Swizzled(
                 Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
                 TmaSwizzle::B128,

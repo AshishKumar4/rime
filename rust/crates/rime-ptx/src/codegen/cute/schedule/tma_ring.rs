@@ -408,9 +408,14 @@ impl TmaSchedulePlan {
                 }
                 _ => unreachable!(),
             };
-            if is_tmem_store && (outer_u64 != 128 || smem_v.shape != [128, inner_u64]) {
+            let layout_b_tmem = is_tmem_store
+                && sched.cta_group == 2
+                && outer_u64 == 64
+                && smem_v.shape == [64, inner_u64]
+                && inner_u64.is_multiple_of(2);
+            if is_tmem_store && !layout_b_tmem && (outer_u64 != 128 || smem_v.shape != [128, inner_u64]) {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "op {op_idx}: TMEM -> GMEM TmaTransfer requires [128, N] TMEM view matching GMEM tile, got {:?}",
+                    "op {op_idx}: TMEM -> GMEM TmaTransfer requires [128, N] (or cta_group=2 Layout B [64, N]) TMEM view matching GMEM tile, got {:?}",
                     smem_v.shape
                 )));
             }
@@ -1115,6 +1120,7 @@ pub(super) fn emit_tmem_tma_store(
     role_ctx: RoleCtx,
     op_idx: usize,
     cta_group: u8,
+    tmem_rows: u32,
     tma_reg: &str,
     vp: &TmaViewPlan,
     dst_dtype: ScalarDType,
@@ -1137,7 +1143,10 @@ pub(super) fn emit_tmem_tma_store(
             "TMEM -> GMEM TmaTransfer requires a 128-thread warpgroup-aligned role".into(),
         ));
     }
-    let segments = if cta_group == 2 && n_cols > 256 {
+    let is_layout_b = cta_group == 2 && tmem_rows == 64;
+    let segments = if is_layout_b {
+        vec![(0u32, 0u32, n_cols / 2)]
+    } else if cta_group == 2 && n_cols > 256 {
         tcgen_split_b_drain_segments(n_cols)
     } else {
         vec![(0u32, 0u32, n_cols)]
@@ -1172,10 +1181,12 @@ pub(super) fn emit_tmem_tma_store(
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
 
     let chunk_bytes = vp.outer_rows * vp.atom_bytes;
-    let row_passes = 128 / vp.outer_rows;
-    if !matches!(row_passes, 1 | 2) || !128u32.is_multiple_of(vp.outer_rows) {
+    let row_passes = if is_layout_b { 2u32 } else { 128 / vp.outer_rows };
+    if (!is_layout_b && (!matches!(row_passes, 1 | 2) || !128u32.is_multiple_of(vp.outer_rows)))
+        || (is_layout_b && vp.outer_rows != 64)
+    {
         return Err(ScheduleLowerError::UnsupportedFeature(format!(
-            "TMEM -> GMEM TmaTransfer outer_rows {} must be 64 or 128",
+            "TMEM -> GMEM TmaTransfer outer_rows {} incompatible with tmem_rows {tmem_rows}",
             vp.outer_rows
         )));
     }
@@ -1197,7 +1208,7 @@ pub(super) fn emit_tmem_tma_store(
                 .checked_sub(2)
                 .and_then(|ax| tm.global_shape.get(ax).copied())
         })
-        .filter(|&gm| cta_group > 1 || !gm.is_multiple_of(128));
+        .filter(|&gm| cta_group > 1 || !gm.is_multiple_of(u64::from(tmem_rows)));
     let mut last_tmem_wait: Option<usize> = None;
 
     for (ai, &(tmem_col, out_col)) in atoms.iter().enumerate() {
@@ -1287,21 +1298,27 @@ pub(super) fn emit_tmem_tma_store(
                 .map_err(ScheduleLowerError::UnsupportedFeature)?;
             emit_role_sync(body, role_ctx)?;
             let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}_{rp}");
+            let pass_out_col = if is_layout_b && rp == 1 {
+                out_col + n_cols / 2
+            } else {
+                out_col
+            };
+            let pass_row_off = if is_layout_b { 0 } else { rp * vp.outer_rows };
             emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
-                let c1 = if rp == 0 {
+                let c1 = if pass_row_off == 0 {
                     "%r_tmac1"
                 } else {
-                    b.push(format!("add.u32 %r_tmarow, %r_tmac1, {};", rp * vp.outer_rows));
+                    b.push(format!("add.u32 %r_tmarow, %r_tmac1, {pass_row_off};"));
                     "%r_tmarow"
                 };
                 if let Some(gm) = global_rows {
                     b.push(format!("setp.ge.u32 %p_done, {c1}, {gm};"));
                     b.push(format!("@%p_done bra {sdone};"));
                 }
-                let c0 = if out_col == 0 {
+                let c0 = if pass_out_col == 0 {
                     "%r_tmac0"
                 } else {
-                    b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
+                    b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {pass_out_col};"));
                     "%r_tmac0_cur"
                 };
                 if let Some(gn) = global_cols {

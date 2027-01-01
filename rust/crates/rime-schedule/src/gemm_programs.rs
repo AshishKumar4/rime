@@ -1737,12 +1737,14 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let pers_waves = pers_workers.map_or(1u64, |w| total_units.div_ceil(u64::from(w)));
     // Enable 3-role 2-turn TMEM accumulator pipelining (`Producer 64t` + `MMA 64t` in WG 0,
     // `Epilogue 128t` in WG 1) whenever two accumulator turns fit inside 512 TMEM columns across
-    // multi-wave persistent TMA-store schedules (`256×192 st=7`, `256×256 st=6`, `128×256 st=8`).
+    // multi-wave persistent TMA-store schedules (`256×192 st=7`, `256×256 st=6`, `128×256 st=8` Layout B).
+    let is_layout_b = cfg.cta_group == 2 && cfg.local_m == 64;
+    let phys_turn_cols = if is_layout_b { cfg.tile_n / 2 } else { cfg.tile_n };
     let use_2turn_tmem = pers_workers.is_some()
         && pers_waves >= 2
         && cfg.use_tma_store
-        && cfg.tile_n <= 256
-        && cfg.local_m == 128;
+        && phys_turn_cols * 2 <= 512
+        && (cfg.local_m == 128 || is_layout_b);
     let tmem_turns = if use_2turn_tmem { 2u32 } else { 1u32 };
     let k_depth = u32::from(pers_workers.is_some());
     let k_depth_u8 = k_depth as u8;
@@ -1750,7 +1752,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
     let a_bytes = cfg.dtype.byte_size_of(local_m * tk64);
     let b_bytes = cfg.dtype.byte_size_of(local_n * tk64);
     let stage_bytes = a_bytes.next_multiple_of(128) + b_bytes.next_multiple_of(128);
-    let tmem_cols = (cfg.tile_n * tmem_turns).next_power_of_two().clamp(32, 512);
+    let tmem_cols = (phys_turn_cols * tmem_turns).max(cfg.tile_n).next_power_of_two().clamp(32, 512);
     let c_bytes = cfg.out_dtype.byte_size_of(local_m * tn64);
     let full_scope = if cfg.cta_group == 2 { Scope::Cluster } else { Scope::Cta };
 
@@ -1847,7 +1849,7 @@ pub fn build_tiled_blackwell_dense_gemm_program(
             id: 1,
             space: MemorySpace::Tmem,
             stages: 2,
-            bytes_per_stage: tn64 * 128 * 4,
+            bytes_per_stage: u64::from(phys_turn_cols) * 128 * 4,
             full_barrier: 2,
             empty_barrier: 3,
             producer_role: 1,

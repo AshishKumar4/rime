@@ -625,9 +625,11 @@ impl Products {
             let mut a_tmem_src = None;
             let mut ms_grid = None;
 
+            let tmem_mma_only = out.space == MemorySpace::Tmem && defer_wait;
             let paired_tma_ws = cta_group == 2
                 && ctx.is_partial()
-                && ctx.span.start.is_multiple_of(128)
+                && (ctx.span.start.is_multiple_of(128)
+                    || (tmem_mma_only && ctx.span.start.is_multiple_of(32)))
                 && (a_is_tmem || tma_ring_views.contains(&lhs))
                 && tma_ring_views.contains(&rhs);
             let atom = if target == TargetSm::Sm90a
@@ -648,14 +650,11 @@ impl Products {
             } else if supports_tmem_ops(target)
                 && (!ctx.is_partial()
                     || ((ctx.span.start.is_multiple_of(128)
-                        || (acc_v.space == MemorySpace::Tmem
-                            && defer_wait
-                            && ctx.span.start.is_multiple_of(32)))
+                        || (tmem_mma_only && ctx.span.start.is_multiple_of(32)))
                         && (cta_group == 1 || paired_tma_ws)))
                 && (!result.uses_tcgen || result.tcgen_issuer_tid == ctx.span.start)
                 && (ctx.span.threads == 128
-                    || (acc_v.space == MemorySpace::Tmem
-                        && defer_wait
+                    || (tmem_mma_only
                         && ctx.span.threads >= 32
                         && ctx.span.threads.is_multiple_of(32)))
                 && (m == 128 || m == 64)
@@ -701,9 +700,9 @@ impl Products {
                 }
                 if let Some(slice) = tmem.slices.get(&idx) {
                     // Explicit TMEM accumulators support 1-CTA (Layout D M=128 & Layout F M=64),
-                    // single-atom M=128 2-CTA, and wide-N 2-atom M=128 2-CTA (`N ∈ {384, 512}`).
+                    // single-atom M=128 & Layout B M=64 2-CTA, and wide-N 2-atom M=128 2-CTA (`N ∈ {384, 512}`).
                     if !slice.gaps.is_empty()
-                        || layout_b
+                        || (layout_b && width != n)
                         || (paired && width != n && !matches!(n, 384 | 512))
                     {
                         continue;
