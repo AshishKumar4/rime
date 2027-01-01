@@ -5034,7 +5034,11 @@ mod tests {
         b300_h.requested_key_heads = 16;
         let b300_h_k = emit_recurrence_chunk_fwd_h_ptx_with_facts(b300_h, sm103).unwrap();
         let (h_stripes, _) = state_blocks_and_grid(&b300_h_k, 64);
-        assert_eq!((h_stripes, b300_h_k.smem_bytes), (4, 84_992));
+        assert_eq!((h_stripes, b300_h_k.smem_bytes), (4, 89_088));
+        assert!(
+            sm103.smem_per_sm / (b300_h_k.smem_bytes + sm103.reserved_smem_per_cta) >= 2,
+            "B=2 cfwd_h with dedicated vn_off scratch must still fit 2 CTAs/SM on B300"
+        );
 
         let mut b300_bwd = b300_h;
         b300_bwd.req.kind = RecurrenceKernelKind::ChunkBwdDqDh;
@@ -5049,7 +5053,7 @@ mod tests {
         let mut b300_b1 = b300_bwd;
         b300_b1.req.batch = 1;
         let b300_b1_k = emit_recurrence_chunk_bwd_dq_dh_ptx_with_facts(b300_b1, sm103).unwrap();
-        assert_eq!(b300_b1_k.smem_bytes, 125_952);
+        assert_eq!(b300_b1_k.smem_bytes, 180_224);
 
         // TF32 (`Sm89` native F32 and mixed-IO `whole` F16 accurate) drops the unused 1024 B
         // mbarrier header and lays `Q` right after 256 B `PerHead` `g`, preserving 2 CTAs/SM on
