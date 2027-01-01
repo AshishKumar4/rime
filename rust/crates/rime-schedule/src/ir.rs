@@ -1300,7 +1300,13 @@ pub fn validate_schedule_op_contracts_with_attachments(
                 check_writable(dv, "AsyncCopy dst")?;
                 hb.check_read(&consumer_active, sv, role, epoch)?;
                 if sv.space == MemorySpace::Tmem {
-                    if sv.shape != dv.shape {
+                    let shape_ok = sv.shape == dv.shape
+                        || (sv.shape.len() == 2
+                            && dv.shape.len() == 3
+                            && dv.shape[0] == 1
+                            && dv.shape[1] == sv.shape[0]
+                            && dv.shape[2] == sv.shape[1]);
+                    if !shape_ok {
                         return Err(ScheduleContractError::TmemDrainShapeMismatch { src: sv.id, dst: dv.id });
                     }
                     if *bytes != dv.bytes() {
