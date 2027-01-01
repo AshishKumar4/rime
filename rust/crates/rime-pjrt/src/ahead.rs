@@ -511,11 +511,13 @@ impl<'a> Uses<'a> {
         self.readers.get(&Tensor::root(self.tensors, id)).map_or(&[], Vec::as_slice)
     }
 
-    /// Adds O(N) epoch fence edges around `Loop`/`Transfer`/`CustomCall` (and optionally `Barrier`)
-    /// so subsequent passes never hoist steps across fence boundaries.
+    /// Adds O(N) epoch fence edges around `Loop`/`Transfer`/non-capturable `CustomCall`
+    /// (and optionally `Barrier`) so subsequent passes never hoist steps across host cuts,
+    /// while allowing registered `COMMAND_BUFFER_COMPATIBLE` GPU FFI calls to overlap collectives.
     fn add_fence_edges(&mut self, steps: &[Step], include_barriers: bool) {
-        let fence = |step: &Step| match step.action {
-            Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) => true,
+        let fence = |step: &Step| match &step.action {
+            Action::Loop { .. } | Action::Transfer { .. } => true,
+            Action::CustomCall(call) => !crate::ffi::is_capturable_gpu_custom_call(call),
             Action::Barrier => include_barriers,
             _ => false,
         };
@@ -699,10 +701,11 @@ impl WorkspaceTracks {
 }
 
 fn is_schedule_fence(step: &Step) -> bool {
-    matches!(
-        step.action,
-        Action::Loop { .. } | Action::Transfer { .. } | Action::CustomCall(_) | Action::Barrier
-    )
+    match &step.action {
+        Action::Loop { .. } | Action::Transfer { .. } | Action::Barrier => true,
+        Action::CustomCall(call) => !crate::ffi::is_capturable_gpu_custom_call(call),
+        _ => false,
+    }
 }
 
 /// Orders independent steps in one frame to minimize peak live workspace memory:
@@ -2096,4 +2099,79 @@ fn overlap_compute_with_exchanges_hides_stall_shadow_pulls_producers_and_honors_
         vec!["Grad", "AR", "dW", "Out"],
         "sibling dW must still overlap trailing AllReduce alongside FSDP prefetches"
     );
+
+    // 8. Only registered `COMMAND_BUFFER_COMPATIBLE` `!has_side_effect` GPU FFI v4 custom calls
+    //    drop the host overlap fence; BOTH `has_side_effect: true` AND pure `!has_side_effect`
+    //    non-compatible handlers remain hard scheduling fences matching `device.rs` capture rules.
+    crate::ffi::register_noop_gpu_handler_for_test(
+        "pure_gpu_ffi_cb_ahead_test",
+        crate::ffi::COMMAND_BUFFER_COMPATIBLE,
+    );
+    crate::ffi::register_noop_gpu_handler_for_test("pure_gpu_ffi_uncap_ahead_test", 0);
+    let run_custom_overlap = |target: &str, has_side_effect: bool| -> Vec<&'static str> {
+        let mut ct = vec![
+            mk_sized(4096, false), // 0: x_in
+            mk_sized(4096, true),  // 1: A -> AR
+            mk_sized(4096, true),  // 2: AR -> B
+            mk_sized(4096, false), // 3: B out
+            mk_sized(4096, false), // 4: FFI out
+            mk_sized(4096, false), // 5: D out
+        ];
+        let mut cm = mk_memory(&ct);
+        let mut csteps = vec![
+            mk_launch("A", small_s, vec![0], vec![1]),
+            mk_allreduce(1, 2),
+            mk_launch("B", small_s, vec![2], vec![3]),
+            Step {
+                action: Action::CustomCall(Box::new(crate::program::CustomCall {
+                    target: target.to_string(),
+                    api_version: 4,
+                    has_side_effect,
+                    config: crate::program::CustomConfig::Attrs(Vec::new()),
+                    operand_tokens: vec![false],
+                    result_tokens: vec![false],
+                    aliases: Vec::new(),
+                })),
+                reads: vec![0],
+                writes: vec![4],
+                definitions: Vec::new(),
+                assembling: Vec::new(),
+                recomputed: false,
+            },
+            mk_launch("D", shadow_s, vec![0], vec![5]),
+        ];
+        share(&mut csteps, None, &mut ct, &mut cm, &speeds, OverlapBudget::Unbounded);
+        csteps
+            .iter()
+            .map(|s| match &s.action {
+                Action::Launch(k) if k.name == "A" => "A",
+                Action::Launch(k) if k.name == "B" => "B",
+                Action::Launch(k) if k.name == "D" => "D",
+                Action::Exchange(..) => "AR",
+                Action::CustomCall(_) => "FFI",
+                _ => "?",
+            })
+            .collect()
+    };
+    let pure_order = run_custom_overlap("pure_gpu_ffi_cb_ahead_test", false);
+    let ar_pos = pure_order.iter().position(|&n| n == "AR").unwrap();
+    let b_pos = pure_order.iter().position(|&n| n == "B").unwrap();
+    let d_pos = pure_order.iter().position(|&n| n == "D").unwrap();
+    assert!(
+        ar_pos < d_pos && d_pos < b_pos,
+        "COMMAND_BUFFER_COMPATIBLE GPU FFI must allow D to hoist past FFI/B and overlap AR, got {pure_order:?}"
+    );
+    for (label, target, side_effect) in [
+        ("pure_non_compatible", "pure_gpu_ffi_uncap_ahead_test", false),
+        ("side_effectful", "pure_gpu_ffi_cb_ahead_test", true),
+    ] {
+        let fenced_order = run_custom_overlap(target, side_effect);
+        let f_b_pos = fenced_order.iter().position(|&n| n == "B").unwrap();
+        let f_ffi_pos = fenced_order.iter().position(|&n| n == "FFI").unwrap();
+        let f_d_pos = fenced_order.iter().position(|&n| n == "D").unwrap();
+        assert!(
+            f_b_pos < f_ffi_pos && f_ffi_pos < f_d_pos,
+            "{label} CustomCall must remain a hard fence keeping D after B and FFI, got {fenced_order:?}"
+        );
+    }
 }

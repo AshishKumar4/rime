@@ -1854,16 +1854,7 @@ pub(super) fn lower_tiled_row_program(
         emit_verified_row_program_kernel(prog, Emitter::RowMap, facts)
     }
     .map_err(|e| ScheduleLowerError::Emit(e.to_string()))?;
-    let kernel = generated.module.kernels[0].clone();
-    Ok(LoweredSchedule {
-        kernel,
-        module: generated.module,
-        ptx_text: generated.ptx_text,
-        abi: generated.formal_abi,
-        smem_bytes: generated.smem_bytes,
-        peak_tmem_columns: generated.tmem_columns,
-        report,
-    })
+    Ok(LoweredSchedule::from_generated(generated, report))
 }
 
 #[cfg(test)]

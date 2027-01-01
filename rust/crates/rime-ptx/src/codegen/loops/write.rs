@@ -11,7 +11,7 @@ use super::index::{Atom, common as gcd_u64};
 use super::math::{Bank, Writer};
 use super::transpose::{self, TransposePlan};
 use super::{Parallelism, StreamGrid};
-use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, Unary, reduction};
+use super::{Binary, Buffer, Fold, Index, Loops, LoopsError, Node, Part, Phases, Store, Ty, Unary, reduction_for};
 use crate::codegen::ir::PtxRegDecl;
 use crate::codegen::legalize::NvidiaTargetFacts;
 
@@ -236,7 +236,11 @@ fn store_vectorizes(
     let alike = store.when.is_none_or(|when| !needs[when].axis);
     let has = if allow_by {
         store.unique
-            || store.by.is_none_or(|by| sums && (by, ty) == (Binary::Add, Ty::F32) && matches!(per, 2 | 4))
+            || store.by.is_none_or(|by| {
+                sums && by == Binary::Add
+                    && ((ty == Ty::F32 && matches!(per, 2 | 4))
+                        || (is_half(ty) && matches!(per, 2 | 4 | 8)))
+            })
     } else {
         store.by.is_none()
     };
@@ -3462,11 +3466,18 @@ impl<'a> Body<'a> {
         let exclusive = by.filter(|_| *unique);
         let atomic = by.filter(|_| !unique);
         // Emit 4-, 8-, or 16-byte vectorized stores (`b32`/`v2.b32`/`v4.b32`/`v2.b64`) whenever
-        // `per` aligns cleanly; atomic reductions emit 2- or 4-wide F32 (`red.global.add.v{2,4}.f32`).
+        // `per` aligns cleanly; on `sm_90+`, atomic sums vectorize F32 (`v{2,4}.f32`) and
+        // BF16/F16 (`{,v2.,v4.}{bf16,f16}x2`).
         let vec_per = if self.vectors && !self.folds {
             self.axis
                 .and_then(|axis| best_vector_lanes(at, axis, ty.bytes(), count, &self.extents, &self.needs))
-                .filter(|&per| atomic.is_none() || (matches!(per, 2 | 4) && ty == Ty::F32))
+                .filter(|&per| {
+                    atomic.is_none()
+                        || (self.sums
+                            && atomic == Some(Binary::Add)
+                            && ((ty == Ty::F32 && matches!(per, 2 | 4))
+                                || (is_half(ty) && matches!(per, 2 | 4 | 8))))
+                })
         } else {
             None
         };
@@ -3477,9 +3488,11 @@ impl<'a> Body<'a> {
             }
             None => (false, 1),
         };
-        let tried = atomic.filter(|by| reduction(*by, ty).is_none());
-        let pack_half_pairs =
-            vectors && is_half(ty) && atomic.is_none() && (exclusive.is_some() || !self.is_raw_half(*of));
+        let tried = atomic.filter(|by| reduction_for(*by, ty, self.sums).is_none());
+        let pack_half_pairs = vectors
+            && is_half(ty)
+            && (atomic.is_none() || (self.sums && atomic == Some(Binary::Add)))
+            && (exclusive.is_some() || !self.is_raw_half(*of));
         let mut step = 0;
         while step < count {
             let elements = if vectors { per } else { 1 };
@@ -3530,29 +3543,38 @@ impl<'a> Body<'a> {
                     };
                 }
             }
-            let statement = if let Some(op) = atomic.and_then(|by| reduction(by, ty)) {
-                if vectors {
-                    // Sums of floats of 32 bits, the only ones that have vectors (v2 or v4).
+            let pack_words = |this: &mut Self, vals: &[String]| -> Vec<String> {
+                if pack_half_pairs {
+                    if exclusive.is_none() && !this.needs[*of].axis {
+                        let word = this.out.narrow_pair(ty, &vals[0], &vals[0]);
+                        vec![word; (elements / 2) as usize]
+                    } else {
+                        vals.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|[lo, hi]| this.out.narrow_pair(ty, lo, hi))
+                            .collect()
+                    }
+                } else {
+                    this.words(ty, vals)
+                }
+            };
+            let statement = if let Some(op) = atomic.and_then(|by| reduction_for(by, ty, self.sums)) {
+                if vectors && is_half(ty) {
+                    let words = pack_words(self, &values);
+                    let x2 = if ty == Ty::Bf16 { "bf16x2" } else { "f16x2" };
+                    if words.len() == 1 {
+                        format!("red.global.add.noftz.{x2} {to}, {};", words[0])
+                    } else {
+                        format!("red.global.add.noftz.v{}.{x2} {to}, {{{}}};", words.len(), words.join(", "))
+                    }
+                } else if vectors {
                     format!("red.global.add.v{per}.f32 {to}, {{{}}};", values.join(", "))
                 } else {
                     format!("red.global.{} {to}, {};", op.text(), values[0])
                 }
             } else if vectors {
-                let words = if pack_half_pairs {
-                    if exclusive.is_none() && !self.needs[*of].axis {
-                        let word = self.out.narrow_pair(ty, &values[0], &values[0]);
-                        vec![word; (elements / 2) as usize]
-                    } else {
-                        values
-                            .as_chunks::<2>()
-                            .0
-                            .iter()
-                            .map(|[lo, hi]| self.out.narrow_pair(ty, lo, hi))
-                            .collect()
-                    }
-                } else {
-                    self.words(ty, &values)
-                };
+                let words = pack_words(self, &values);
                 let bits = if ty.bytes() == 8 { 64 } else { 32 };
                 if words.len() == 1 {
                     format!("st.global.b{bits} {to}, {};", words[0])

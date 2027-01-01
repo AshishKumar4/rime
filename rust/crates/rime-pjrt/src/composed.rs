@@ -2510,7 +2510,7 @@ pub(crate) fn for_kernels(
         |maker, read, _, node| {
             let is_made = match &node.op {
                 Op::Sort { dim, body } => maker.sort(*dim, *body, &node, read, device)?,
-                Op::Scatter(scatter) => maker.scatter(scatter, &node).is_some(),
+                Op::Scatter(scatter) => maker.scatter(scatter, &node, device).is_some(),
                 _ => false,
             };
             if !is_made {
@@ -3465,7 +3465,7 @@ impl Maker<'_> {
 
     /// A scatter by operations that a device does on memory that others change at the same time. Nothing where it is one
     /// already, or cannot be made of those.
-    fn scatter(&mut self, scatter: &Scatter, node: &Node) -> Option<()> {
+    fn scatter(&mut self, scatter: &Scatter, node: &Node, device: &DeviceTarget) -> Option<()> {
         // A unique update does its arithmetic in registers and needs no atomic widening.
         if scatter.unique {
             return None;
@@ -3475,6 +3475,14 @@ impl Maker<'_> {
         };
         let by = scatter.by?;
         let element = self.shape(into).element;
+        // Hopper/Blackwell (`sm_90+`) execute native vectorized `red.global.add.noftz.{bf16,f16}x2`
+        // directly in half precision without widening destination buffers to F32.
+        if device.sm_major >= 9
+            && by == Binary::Add
+            && matches!(element, Element::Bf16 | Element::F16)
+        {
+            return None;
+        }
         let as_wide = match element {
             Element::F4E2M1FN | Element::F16 | Element::Bf16 => Element::F32,
             Element::S8 | Element::S16 => Element::S32,

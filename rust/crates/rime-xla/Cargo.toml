@@ -23,6 +23,7 @@ rime-fs = { path = "../rime-fs" }
 rime-fusion = { path = "../rime-fusion" }
 rime-highs = { path = "../rime-highs", optional = true }
 rime-ptx = { path = "../rime-ptx" }
+rime-schedule = { path = "../rime-schedule" }
 thiserror.workspace = true
 
 [build-dependencies]

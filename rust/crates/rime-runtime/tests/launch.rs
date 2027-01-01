@@ -3606,15 +3606,71 @@ fn captured_external_call_embeds_into_monolithic_graph_and_conditional() {
         "conditional replays must dispatch captured child graphs on device without re-invoking callbacks"
     );
 
-    // 3. Rejecting an argument-rooted buffer passed to `captured_external_call` inside dynamic
-    //    control (`if_else`), while top-level argument-rooted `captured_external_call` is allowed.
-    let mut bad = Step::new();
-    let flag_arg = bad.argument(BufferDType::U32, &[1]).unwrap();
-    let arg = bad.argument(BufferDType::U8, &[16]).unwrap();
-    let err = bad.if_nonzero(flag_arg, |s| {
-        s.captured_external_call(&[Some(arg)], &[], &[], Arc::new(|_| Ok(())))
-    });
-    assert!(matches!(err, Err(RuntimeError::Buffers(_))));
+    // 3. Argument-bound `captured_external_call` inside dynamic control (`if_nonzero`): defers
+    //    capture until first replay, resolves pure-GPU captures to `Control::Device`
+    //    (`!waits_for_host()`), updates in place on argument relocation, and rebuilds cleanly to
+    //    `Control::Host` (`waits_for_host() == true`) if a relocated capture begins recording an
+    //    external CUDA event (`calls_host: false -> true`).
+    {
+        let ev_flip = gpu.context().new_event_with_flags(None).unwrap();
+        let dyn_calls = Arc::new(AtomicUsize::new(0));
+        let emit_host_event = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dyn_calls_cb = Arc::clone(&dyn_calls);
+        let emit_host_cb = Arc::clone(&emit_host_event);
+        let mut dyn_step = Step::new();
+        let flag_arg = dyn_step.argument(BufferDType::U32, &[1]).unwrap();
+        let in_arg = dyn_step.argument(BufferDType::U8, &[16]).unwrap();
+        let out_arg = dyn_step.argument(BufferDType::U8, &[16]).unwrap();
+        let cb: rime_runtime::ExternalCall = Arc::new(move |ctx| {
+            dyn_calls_cb.fetch_add(1, Ordering::SeqCst);
+            let src = ctx.inputs[0].expect("in arg ptr");
+            let dst = ctx.outputs[0].expect("out arg ptr");
+            if emit_host_cb.load(Ordering::SeqCst) {
+                // SAFETY: `ev_flip` outlives the graph and `ctx.stream` is capturing.
+                let err = unsafe {
+                    sys::cuEventRecordWithFlags(
+                        ev_flip.cu_event(),
+                        ctx.stream,
+                        sys::CUevent_record_flags_enum_CU_EVENT_RECORD_EXTERNAL,
+                    )
+                };
+                assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+            }
+            // SAFETY: valid 16-byte device buffers on `ctx.stream`.
+            let err = unsafe { sys::cuMemcpyDtoDAsync_v2(dst, src, 16, ctx.stream) };
+            assert_eq!(err, sys::cudaError_enum_CUDA_SUCCESS);
+            Ok(())
+        });
+        dyn_step
+            .if_nonzero(flag_arg, |s| s.captured_external_call(&[Some(in_arg)], &[Some(out_arg)], &[], cb))
+            .unwrap();
+        let mut dyn_graph = gpu.compile(&mut stream, dyn_step).unwrap();
+        assert_eq!(dyn_calls.load(Ordering::SeqCst), 0, "argument-bound dynamic capture must defer until replay");
+        let f1 = gpu.from_host(&mut stream, BufferDType::U32, &[1], &[1u32]).unwrap();
+        let b1 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x31u8; 16]).unwrap();
+        let b2 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x42u8; 16]).unwrap();
+        let b3 = gpu.from_host(&mut stream, BufferDType::U8, &[16], &[0x53u8; 16]).unwrap();
+        let out_t = gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+        stream.replay_with(&mut dyn_graph, &[&f1, &b1, &out_t], None).unwrap();
+        stream.synchronize().unwrap();
+        assert!(!dyn_graph.waits_for_host(), "pure-GPU argument-bound capture inside if_nonzero resolves to Control::Device");
+        assert_eq!(out_t.to_host::<u8>(&mut stream).unwrap(), [0x31u8; 16]);
+        assert_eq!(dyn_calls.load(Ordering::SeqCst), 1);
+        stream.replay_with(&mut dyn_graph, &[&f1, &b1, &out_t], None).unwrap();
+        stream.synchronize().unwrap();
+        assert_eq!(dyn_calls.load(Ordering::SeqCst), 1, "unchanged argument pointers must not re-capture");
+        stream.replay_with(&mut dyn_graph, &[&f1, &b2, &out_t], None).unwrap();
+        stream.synchronize().unwrap();
+        assert!(!dyn_graph.waits_for_host(), "in-place child graph update keeps Control::Device");
+        assert_eq!(out_t.to_host::<u8>(&mut stream).unwrap(), [0x42u8; 16]);
+        assert_eq!(dyn_calls.load(Ordering::SeqCst), 2);
+        emit_host_event.store(true, Ordering::SeqCst);
+        stream.replay_with(&mut dyn_graph, &[&f1, &b3, &out_t], None).unwrap();
+        stream.synchronize().unwrap();
+        assert!(dyn_graph.waits_for_host(), "calls_host flip on relocation must rebuild conditional to Control::Host");
+        assert_eq!(out_t.to_host::<u8>(&mut stream).unwrap(), [0x53u8; 16]);
+        assert_eq!(dyn_calls.load(Ordering::SeqCst), 3);
+    }
 
     // 4. Captured external call recording an external CUDA event inside `if_else` promotes to
     //    `Control::Host` (`waits_for_host() == true`) and must own exclusive private workspace

@@ -7477,3 +7477,95 @@ fn small_bin_integer_scatter_add_aggregates_per_cta_with_arbitrary_values() {
         .expect("emit uncontended direct scatter");
     assert_eq!(k_tiny.formal_abi.smem_bytes, 0, "uncontended scatter must stay direct without SMEM");
 }
+
+/// On Hopper/Blackwell (`sm_90+`), BF16 and F16 atomic `Binary::Add` scatters emit native
+/// vectorized `red.global.add.noftz.{v4.,v2.,}{bf16x2,f16x2}` and scalar `.{bf16,f16}`
+/// instructions with exact `noftz` semantics, while Ampere (`sm_86`) cleanly rejects un-widened
+/// half atomic adds.
+#[test]
+fn sm90_plus_half_atomic_add_emits_vectorized_noftz_and_matches_exact_semantics() {
+    use crate::codegen::inst::{PtxInst, PtxStmt, RedOp};
+    for (ty, want_x2, want_s) in [
+        (Ty::Bf16, RedOp::AddBf16x2, RedOp::AddBf16),
+        (Ty::F16, RedOp::AddF16x2, RedOp::AddF16),
+    ] {
+        // Test 16B (`v4.{bf16,f16}x2`), 8B (`v2`), 4B (`x2`), and odd scalar tail (`.bf16`/`.f16`),
+        // with `count * width > BLOCK (256)` so non-folding vectorization engages cleanly.
+        for (width, count, expect_vec_len) in [
+            (16u64, 32u64, Some(4usize)),
+            (4, 128, Some(2)),
+            (2, 256, Some(1)),
+            (3, 128, None),
+        ] {
+            let loops = scattered(ty, (5, width), count, Some(Binary::Add));
+            // Ampere lacks native BF16/F16 `red.global.add.noftz` and must reject before emission.
+            assert!(emit(&loops, TargetSm::Sm86).is_err(), "{ty:?} w={width} must decline on sm_86");
+            for sm in [TargetSm::Sm90a, TargetSm::Sm103a] {
+                let kernel = emit(&loops, sm).unwrap_or_else(|e| panic!("{ty:?} w={width} {sm:?}: {e:?}"));
+                let stmts = kernel.module.kernels[0].body.stmts().expect("parse PTX");
+                let has_expected = match expect_vec_len {
+                    Some(vlen) => stmts.iter().any(|s| {
+                        matches!(s, PtxStmt::Op { inst: PtxInst::RedGlobal { op, src, .. }, .. } if *op == want_x2 && src.len() == vlen)
+                    }),
+                    None => stmts.iter().any(|s| {
+                        matches!(s, PtxStmt::Op { inst: PtxInst::RedGlobal { op, src, .. }, .. } if *op == want_s && src.len() == 1)
+                    }),
+                };
+                assert!(has_expected, "{ty:?} w={width} {sm:?}: missing expected half RedGlobal in PTX");
+                if sm == TargetSm::Sm103a {
+                    let places: Vec<i32> = (0..count as usize)
+                        .map(|i| match i % 8 {
+                            0 | 2 | 6 => 2,
+                            1 => 0,
+                            3 => -1,
+                            4 => 4,
+                            5 => 5,
+                            _ => i32::MIN,
+                        })
+                        .collect();
+                    let starts: Vec<u8> = places.iter().flat_map(|p| p.to_le_bytes()).collect();
+                    let encode = |v: f32| -> u16 {
+                        if ty == Ty::Bf16 {
+                            (v.to_bits() >> 16) as u16
+                        } else {
+                            // Exact dyadic values (`0.25 * k`).
+                            let bits = v.to_bits();
+                            let sign = ((bits >> 16) & 0x8000) as u16;
+                            let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+                            let mant = ((bits >> 13) & 0x03ff) as u16;
+                            if bits & 0x7fff_ffff == 0 { sign } else { sign | ((exp as u16) << 10) | mant }
+                        }
+                    };
+                    let mk = |n: u64, off: i32| -> Vec<u8> {
+                        (0..n).flat_map(|i| encode((((i as i32 + off) % 7) - 3) as f32 * 0.25).to_le_bytes()).collect()
+                    };
+                    let into = mk(5 * width, 0);
+                    let updates = mk(count * width, 3);
+                    let mut want = into.clone();
+                    for (nth, &place) in places.iter().enumerate() {
+                        if !(0..5).contains(&place) {
+                            continue;
+                        }
+                        for c in 0..width as usize {
+                            let dst_off = (place as usize * width as usize + c) * 2;
+                            let src_off = (nth * width as usize + c) * 2;
+                            let old = u64::from(u16::from_le_bytes([want[dst_off], want[dst_off + 1]]));
+                            let upd = u64::from(u16::from_le_bytes([updates[src_off], updates[src_off + 1]]));
+                            let res = reduced(want_s, old, upd) as u16;
+                            want[dst_off..dst_off + 2].copy_from_slice(&res.to_le_bytes());
+                        }
+                    }
+                    let args = [
+                        ("in0", Argument::Buffer { buffer: 0, first: 0 }),
+                        ("in1", Argument::Buffer { buffer: 1, first: 0 }),
+                        ("in2", Argument::Buffer { buffer: 2, first: 0 }),
+                        ("out0", Argument::Buffer { buffer: 0, first: 0 }),
+                    ];
+                    let out = numbers::launch(&kernel, &args, vec![into, starts, updates])
+                        .expect("emulate half RedGlobal");
+                    assert_eq!(out.buffers[0], want, "{ty:?} w={width} numerical mismatch");
+                }
+            }
+        }
+    }
+}

@@ -95,12 +95,8 @@ pub struct PlanResult {
     /// The admitted GEMM plan and whether it launches as a split-K sums+finish pair,
     /// retained directly at planning time so `gemm_seconds` never re-decodes `backend_config`.
     pub(crate) gemm_price: Option<Box<(crate::stage4_gemm::Stage4GemmPlan, rime_ptx::codegen::cost::PairMode)>>,
-    /// Hardware cost-model runtime quote in canonical `f64::to_bits` form for admitted non-GEMM plans.
-    pub(crate) seconds_bits: Option<u64>,
-}
-
-pub(crate) fn canonical_seconds_bits(secs: f64) -> Option<u64> {
-    (secs.is_finite() && secs >= 0.0).then(|| if secs == 0.0 { 0.0f64 } else { secs }.to_bits())
+    /// Hardware cost-model runtime timing for admitted non-GEMM plans.
+    pub(crate) timing: Option<rime_ptx::codegen::cost::LaunchTiming>,
 }
 
 impl PlanResult {
@@ -123,22 +119,33 @@ impl PlanResult {
         self
     }
 
-    pub(crate) fn with_seconds(mut self, seconds: Option<f64>) -> Self {
-        if matches!(self.outcome, PlanOutcome::Accepted(_))
-            && let Some(bits) = seconds.and_then(canonical_seconds_bits)
-        {
-            self.seconds_bits = Some(bits);
+    pub(crate) fn with_seconds(self, seconds: Option<f64>) -> Self {
+        self.with_timing(seconds.and_then(rime_ptx::codegen::cost::LaunchTiming::calibrated_only))
+    }
+
+    pub(crate) fn with_timing(
+        mut self,
+        timing: Option<rime_ptx::codegen::cost::LaunchTiming>,
+    ) -> Self {
+        if matches!(self.outcome, PlanOutcome::Accepted(_)) {
+            self.timing = timing;
         }
         self
+    }
+
+    /// Predicted [`rime_ptx::codegen::cost::LaunchTiming`] for an admitted composite from Rime's
+    /// hardware cost model, or `None` when declined/reference (or when the target has no catalog pricing).
+    pub fn plan_timing(&self) -> Result<Option<rime_ptx::codegen::cost::LaunchTiming>, XlaError> {
+        if self.gemm_price.is_some() {
+            return self.gemm_timing();
+        }
+        Ok(self.timing)
     }
 
     /// Predicted runtime in seconds for an admitted composite from Rime's hardware cost model,
     /// or `None` when declined/reference (or when the target has no catalog pricing).
     pub fn plan_seconds(&self) -> Result<Option<f64>, XlaError> {
-        if self.gemm_price.is_some() {
-            return self.gemm_seconds();
-        }
-        Ok(self.seconds_bits.map(f64::from_bits))
+        Ok(self.plan_timing()?.map(rime_ptx::codegen::cost::LaunchTiming::calibrated_seconds))
     }
 
     fn unlaunched(outcome: PlanOutcome) -> Self {
@@ -148,7 +155,7 @@ impl PlanResult {
             splits: None,
             gemm_launch: None,
             gemm_price: None,
-            seconds_bits: None,
+            timing: None,
         }
     }
 }
@@ -214,6 +221,9 @@ fn dispatch_plan_uncached(
         CompositeFamily::BitPacking => crate::stage4_bits::plan_stage4_bits_composite_detailed(req, results_optional),
         CompositeFamily::IndexerScores => {
             crate::stage4_indexer::plan_stage4_indexer_composite_detailed(req, results_optional)
+        }
+        CompositeFamily::TiledFused => {
+            crate::stage4_tiled_fused::plan_stage4_tiled_fused_detailed(req, results_optional)
         }
     }
 }
