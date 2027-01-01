@@ -3443,6 +3443,7 @@ struct ExistingHookCandidate<'a> {
 fn prepare_existing_hook_candidate<'a>(
     graph: &Graph,
     index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
     node_id: NodeId,
     out_val: ValueId,
     out_dims: &[u64],
@@ -3511,7 +3512,7 @@ fn prepare_existing_hook_candidate<'a>(
         base_operands.clone()
     };
     let (keep, replaced_set, replaced_nodes) = resolve_hooked_region_nodes(
-        graph, index, node_id, ce, &region_set, &probe_operands, [ca, cb],
+        graph, index, claimed, node_id, ce, &region_set, &probe_operands, [ca, cb],
     )?;
 
     let blocked_vals: Vec<Option<ValueId>> = base_operands.iter().map(|s| s.value).collect();
@@ -4101,6 +4102,7 @@ fn try_fuse_existing_product(
         let Some(cand) = prepare_existing_hook_candidate(
             graph,
             index,
+            claimed,
             node_id,
             out_val,
             &[m_raw, n_raw],
@@ -4448,6 +4450,7 @@ fn try_fuse_grouped_tgmm(
         let Some(cand) = prepare_existing_hook_candidate(
             graph,
             index,
+            claimed,
             node_id,
             out_val,
             &[groups_u64, n_raw, k_raw],
