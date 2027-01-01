@@ -4902,6 +4902,7 @@ pub fn lower_tiled_schedule(
                             prod.n,
                             stage_off,
                             buf_cnt,
+                            cluster_ctas > 1,
                             tile_map_by_id.get(&dst_id).copied(),
                             &active_loop_trips,
                             *drain,
@@ -15108,6 +15109,77 @@ mod tests {
                     let idx = (r * 256 + c) * 2;
                     let got_bits = u16::from_le_bytes([mrun.buffers[2][idx], mrun.buffers[2][idx + 1]]);
                     assert_eq!(got_bits, want_bits, "2x2 A-multicast mismatch at ({r},{c})");
+                }
+            }
+        }
+
+        // 10. Hopper 2-CTA clustered 2-WG Cooperative (`256×128 st=4`, shared B multicast,
+        //     `WgmmaRingPipe` `wait_group 1` + relaxed cluster arrive, 256t `stmatrix.x4` 2D TMA store,
+        //     2-wave persistent `512×128×192`): verifies 0 audit defects and bit-exact BF16 output!
+        {
+            use rime_schedule::gemm_programs::{
+                HopperCoopGemmConfig, build_tiled_hopper_coop_gemm_program,
+            };
+            let hc_prog = build_tiled_hopper_coop_gemm_program(HopperCoopGemmConfig {
+                name: "e2e_hopper_coop_256x128_cl2_p2".into(),
+                m: 512,
+                n: 128,
+                k: 192,
+                tile_n: 128,
+                tile_k: 64,
+                stages: 4,
+                cluster_x: 2,
+                use_tma_store: true,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                b_kn: true,
+                grid_remap: GridRemap::SwizzleGroup { group_x: 2 },
+                persistent_workers: Some(1),
+            })
+            .expect("build Hopper 2-WG cooperative");
+            let hc_low = NvidiaPtxLowerer
+                .lower_tiled(&hc_prog, &TargetSm::Sm90a)
+                .expect("lower Hopper 2-WG cooperative");
+            let hc_aud = audit_protocol(
+                &hc_low.kernel,
+                &hc_low.abi,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm90a).unwrap(),
+                0,
+            )
+            .expect("audit Hopper 2-WG cooperative");
+            assert!(hc_aud.defects.is_empty(), "Hopper 2-WG coop defects: {:?}", hc_aud.defects);
+            let ha: Vec<f32> = (0..512 * 192).map(|i| (((i * 3 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let hb: Vec<f32> = (0..192 * 128).map(|i| (((i * 5 + 2) % 5) as f32 - 2.0) * 0.25).collect();
+            let tma_ha = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 0, rows: 512, cols: 192, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_hb = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 1, rows: 192, cols: 128, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_hc = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 2, rows: 512, cols: 128, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let hrun = crate::codegen::machine::launch::try_run_ptx_stmts(
+                hc_low.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                hc_prog.schedule.grid,
+                hc_prog.schedule.cluster,
+                384,
+                hc_low.smem_bytes,
+                &[("tma_arg_0", tma_ha), ("tma_arg_1", tma_hb), ("tma_ret_0", tma_hc)],
+                vec![bf16_bytes(&ha), bf16_bytes(&hb), vec![0u8; 512 * 128 * 2]],
+            )
+            .expect("run Hopper 2-WG cooperative");
+            for r in [0usize, 63, 64, 127, 128, 255, 256, 383, 384, 511] {
+                for c in [0usize, 31, 63, 64, 95, 127] {
+                    let dot: f32 = (0..192).map(|kk| ha[r * 192 + kk] * hb[kk * 128 + c]).sum();
+                    let want_bits = (dot.to_bits().wrapping_add(0x7fff + ((dot.to_bits() >> 16) & 1)) >> 16) as u16;
+                    let idx = (r * 128 + c) * 2;
+                    let got_bits = u16::from_le_bytes([hrun.buffers[2][idx], hrun.buffers[2][idx + 1]]);
+                    assert_eq!(got_bits, want_bits, "Hopper 2-WG coop mismatch at ({r},{c})");
                 }
             }
         }

@@ -5857,23 +5857,6 @@ fn build_ws_tcgen05_kernel(
             TmaLoadCluster::Local
         };
         if has_tma_producer && is_gmm {
-            if a_gather4 {
-                body.push(format!("add.u32 %r_g4_buf, %r_smem, {gathered_rows_off};"));
-                emit_tma_gather4_atoms(
-                    &mut body,
-                    req.dtype,
-                    plan.swizzle,
-                    plan.tile_k,
-                    (local_m, local_m, 0),
-                    "%rd_tmap_a",
-                    "%r_sbase",
-                    "%r_kcoord",
-                    "%r_bar",
-                    "%r_g4_buf",
-                    tma_cluster,
-                    "gmma",
-                );
-            }
             let emit_gmm_b_tma = |body: &mut Vec<String>, a_map: &str, b_map: &str, bcol_reg: &str, tag: &str| {
                 emit_gmm_tma_atoms(
                     body,
@@ -5900,6 +5883,8 @@ fn build_ws_tcgen05_kernel(
                     Some(tag),
                 );
             };
+            // Issue B's bulk 3D TMA load BEFORE the serial `gather4` A quartets so B's DRAM
+            // transfer overlaps completely with the 16..32 `UTMALDG.GATHER4` issue slots.
             if cfg.k_parted {
                 body.push("@%p_kp1 bra L_TMA_KP1;".into());
                 emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol", "kp0");
@@ -5916,6 +5901,23 @@ fn build_ws_tcgen05_kernel(
                 body.push("L_TMA_BP_DONE:".into());
             } else {
                 emit_gmm_b_tma(&mut body, "%rd_tmap_a", "%rd_tmap_w", "%r_bcol", "g");
+            }
+            if a_gather4 {
+                body.push(format!("add.u32 %r_g4_buf, %r_smem, {gathered_rows_off};"));
+                emit_tma_gather4_atoms(
+                    &mut body,
+                    req.dtype,
+                    plan.swizzle,
+                    plan.tile_k,
+                    (local_m, local_m, 0),
+                    "%rd_tmap_a",
+                    "%r_sbase",
+                    "%r_kcoord",
+                    "%r_bar",
+                    "%r_g4_buf",
+                    tma_cluster,
+                    "gmma",
+                );
             }
         } else if has_tma_producer {
             let emit_tma_plane = |body: &mut Vec<String>, sbase: &str, arow: &str, bcol: &str, b_map: &str| {

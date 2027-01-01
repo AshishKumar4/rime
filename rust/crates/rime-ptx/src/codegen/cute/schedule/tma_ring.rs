@@ -1581,14 +1581,22 @@ pub(super) fn emit_wgmma_reg_tma_store(
     n_cols: u32,
     stage_off: u32,
     buf_cnt: u32,
+    cluster_gt1: bool,
     tile_map: Option<&ViewTileMap>,
     active_loop_trips: &[u64],
     drain_mode: DrainMode,
 ) -> Result<(), ScheduleLowerError> {
-    if role_ctx.span.threads != 128 || !role_ctx.span.start.is_multiple_of(128) {
+    if !matches!(role_ctx.span.threads, 128 | 256) || !role_ctx.span.start.is_multiple_of(128) {
         return Err(ScheduleLowerError::UnsupportedFeature(
-            "Reg -> GMEM TmaTransfer requires a 128-thread warpgroup-aligned role".into(),
+            "Reg -> GMEM TmaTransfer requires a 128- or 256-thread warpgroup-aligned role".into(),
         ));
+    }
+    let expected_rows = 64 * (role_ctx.span.threads / 128);
+    if vp.outer_rows != expected_rows {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "Reg -> GMEM TmaTransfer outer_rows {} does not match role rows {expected_rows}",
+            vp.outer_rows
+        )));
     }
     if n_cols != atom_n || !n_cols.is_multiple_of(vp.atom_elems) || !vp.atom_elems.is_multiple_of(8) {
         return Err(ScheduleLowerError::UnsupportedFeature(format!(
@@ -1616,7 +1624,7 @@ pub(super) fn emit_wgmma_reg_tma_store(
                 .checked_sub(2)
                 .and_then(|ax| tm.global_shape.get(ax).copied())
         })
-        .filter(|&gm| !gm.is_multiple_of(64));
+        .filter(|&gm| cluster_gt1 || !gm.is_multiple_of(u64::from(expected_rows)));
 
     match dst_dtype {
         ScalarDType::Bf16 | ScalarDType::F16 => {
