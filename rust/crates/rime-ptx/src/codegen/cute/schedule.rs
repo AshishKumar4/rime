@@ -9669,6 +9669,9 @@ fn lower_tiled_schedule_impl(
     if uses_sub_wg {
         reg_decls.push(PtxRegDecl::named(PtxType::U32, &["%r_wg_idx"]));
     }
+    if !reuse_waits_before.is_empty() {
+        reg_decls.push(PtxRegDecl::named(PtxType::Pred, &["%p_rskip"]));
+    }
     if used_cluster_warp_arrive {
         reg_decls.push(PtxRegDecl::named(PtxType::U64, &["%rd_p_peer"]));
     }
