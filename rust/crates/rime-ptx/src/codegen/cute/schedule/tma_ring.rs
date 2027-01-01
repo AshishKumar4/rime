@@ -483,9 +483,13 @@ impl TmaSchedulePlan {
                     smem_v.shape
                 )));
             }
-            if is_reg_store && (outer_u64 != 64 || smem_v.shape != [64, inner_u64] || !inner_u64.is_multiple_of(8)) {
+            if is_reg_store
+                && (!matches!(outer_u64, 64 | 128)
+                    || smem_v.shape != [outer_u64, inner_u64]
+                    || !inner_u64.is_multiple_of(8))
+            {
                 return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                    "op {op_idx}: Reg -> GMEM TmaTransfer requires [64, N] (N % 8 == 0) WGMMA Reg view, got {:?}",
+                    "op {op_idx}: Reg -> GMEM TmaTransfer requires [64|128, N] (N % 8 == 0) WGMMA Reg view, got {:?}",
                     smem_v.shape
                 )));
             }
