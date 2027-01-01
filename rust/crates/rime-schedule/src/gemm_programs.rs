@@ -1449,7 +1449,7 @@ mod tests {
             accumulate: true,
             use_tmem: true,
             consumer_threads: 128,
-            consumer_regs: 200,
+            consumer_regs: 256,
         })
         .expect("build_tiled_syrk_pipelined_program bw");
         verify_all(&syrk_bw, TargetSm::Sm103a);

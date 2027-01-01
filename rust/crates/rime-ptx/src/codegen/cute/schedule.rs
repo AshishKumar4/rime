@@ -11519,7 +11519,7 @@ mod tests {
                 accumulate: true,
                 use_tmem: true,
                 consumer_threads: 128,
-                consumer_regs: 200,
+                consumer_regs: 256,
             })
             .expect("build_tiled_syrk_pipelined_program");
             let plow = NvidiaPtxLowerer
