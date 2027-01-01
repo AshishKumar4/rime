@@ -1264,7 +1264,22 @@ fn decode_row_reduce_program(
     let post_side_args = map_sides(post_side_views, &post_prog)?;
     let input_sides: Vec<Side> = bound_sides
         .into_iter()
-        .map(|s| s.ok_or(RowSpecError::InvalidChainConfig))
+        .enumerate()
+        .map(|(idx, s)| {
+            if let Some(side) = s {
+                Ok(side)
+            } else {
+                let view = input_views[idx];
+                let dtype = io_to_hook_dtype(scalar_to_io_dtype(view.dtype)?);
+                let index = match view.shape.len() {
+                    1 if view.dim_names.first().map(String::as_str) == Some("r") => Index::ROW,
+                    1 => Index::COL,
+                    2 => Index::ELEMENT,
+                    _ => return Err(RowSpecError::InvalidChainConfig),
+                };
+                Ok(Side { dtype, index })
+            }
+        })
         .collect::<Result<_, _>>()?;
 
     let mut row_output_dtypes = Vec::with_capacity(row_out_count);

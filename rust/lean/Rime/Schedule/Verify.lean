@@ -660,9 +660,9 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
           | none => simp [Option.isSome_none, WP.spec_ok]
           | some _ =>
             simp only [Option.isSome_some, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+            step as ⟨oi1, hoi1⟩; scalar_tac
         · simp only [hd, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+          step as ⟨oi1, hoi1⟩; scalar_tac
       | ScanStep state _ output _ =>
         by_cases h1 : state = view_id
         · simp only [h1, ↓reduceIte, WP.spec_ok]
@@ -670,29 +670,29 @@ private theorem u32_checked_mul_some_v {a b r : U32} (h : U32.checked_mul a b = 
           by_cases h2 : output = view_id
           · simp only [h2, ↓reduceIte, WP.spec_ok]
           · simp only [h2, ↓reduceIte]
-            step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+            step as ⟨oi1, hoi1⟩; scalar_tac
       | GenericStore dst _ _ =>
         by_cases h : dst = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+          step as ⟨oi1, hoi1⟩; scalar_tac
       | Product _ _ acc _ _ _ _ _ =>
         by_cases h : acc = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+          step as ⟨oi1, hoi1⟩; scalar_tac
       | Reduce _ dst _ _ =>
         by_cases h : dst = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+          step as ⟨oi1, hoi1⟩; scalar_tac
       | Elementwise _ output _ _ _ =>
         by_cases h : output = view_id
         · simp only [h, ↓reduceIte, WP.spec_ok]
         · simp only [h, ↓reduceIte]
-          step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+          step as ⟨oi1, hoi1⟩; scalar_tac
       | _ =>
-        step as ⟨oi1, hoi1⟩ <;> first | scalar_tac | exact ⟨by omega, by omega⟩
+        step as ⟨oi1, hoi1⟩; scalar_tac
     · simp [WP.spec_ok]
   · exact Nat.zero_le _
 
