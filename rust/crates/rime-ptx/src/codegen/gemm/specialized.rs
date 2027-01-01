@@ -373,6 +373,8 @@ fn prepare_syrk_tiled(
     );
     let prog = if use_pipelined {
         let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let k_tiles = spec.k.div_ceil(tile_k).max(1);
+        let eff_stages = plan.stages.min(k_tiles).max(1);
         let consumer_threads = if use_tmem {
             128
         } else {
@@ -382,7 +384,7 @@ fn prepare_syrk_tiled(
         let stage_bytes = 2 * dtype.byte_size_of(u64::from(tile) * u64::from(tile_k)).next_multiple_of(128);
         let fits_half = use_tmem
             && tile <= 128
-            && stage_bytes * u64::from(plan.stages) + 128 <= half_room;
+            && stage_bytes * u64::from(eff_stages) + 128 <= half_room;
         let consumer_regs = if use_tmem {
             if fits_half { 216 } else { 256 }
         } else if consumer_threads == 256 {
@@ -397,7 +399,7 @@ fn prepare_syrk_tiled(
             k: u64::from(spec.k),
             tile,
             tile_k,
-            stages: plan.stages.max(2),
+            stages: eff_stages,
             dtype,
             out_dtype,
             a_km: spec.a_km,
@@ -606,24 +608,41 @@ fn prepare_chained_gemm_tiled(
                 continue;
             }
         };
-        let mut stride = stage_stride_of(plan);
-        let fits_2 = |s: Option<u32>| {
-            s.is_some_and(|st| 2 * u64::from(st) + u64::from(trailer) <= u64::from(facts.max_smem_bytes))
+        let acc_overhead: u64 = if is_blackwell_dc {
+            0
+        } else {
+            // Non-TMEM ChainedGemm holds `P` running FP32 accumulators + 2 shared partial/scan
+            // FP32 tiles in SMEM (`(P + 2) * tile_m * tile_n * 4`).
+            u64::from((p_cnt + 2) as u32)
+                .saturating_mul(u64::from(plan.tile_m))
+                .saturating_mul(u64::from(plan.tile_n))
+                .saturating_mul(4)
         };
-        if !fits_2(stride) && plan.tile_k >= 32 {
+        let mut stride = stage_stride_of(plan);
+        let min_stages: u64 = if is_blackwell_dc || is_hopper { 2 } else { 1 };
+        let fits_min = |s: Option<u32>| {
+            s.is_some_and(|st| {
+                min_stages
+                    .saturating_mul(u64::from(st))
+                    .saturating_add(acc_overhead)
+                    .saturating_add(u64::from(trailer))
+                    <= u64::from(facts.max_smem_bytes)
+            })
+        };
+        if !fits_min(stride) && plan.tile_k >= 32 {
             if let Ok(half) = derive_gemm_plan(
                 GemmPlanRequest { requested_tile_k: plan.tile_k / 2, ..cand_req },
                 facts,
             ) {
                 let half_stride = stage_stride_of(half);
-                if fits_2(half_stride) {
+                if fits_min(half_stride) {
                     plan = half;
                     stride = half_stride;
                 }
             }
         }
         if let Some(st) = stride
-            && fits_2(Some(st))
+            && fits_min(Some(st))
         {
             chosen = Some((cand_req, plan, st));
             break;
@@ -652,26 +671,28 @@ fn prepare_chained_gemm_tiled(
     let dtype = mma_to_scalar(spec.dtype)?;
     let out_dtype = out_to_scalar(spec.output_dtype)?;
     let tma_aligned = spec.k.is_multiple_of(tma_k_align_for(spec.dtype));
-    // Hopper pipelined ChainedGemm holds 3 FP32 SMEM accumulator tiles (`state + partial + scan`)
-    // per output `P`; fall back to single-stage SMEM when `P` is wide enough to overflow SMEM.
     let hopper_acc_smem = if is_hopper {
-        u64::from(p_cnt as u32) * 3 * u64::from(plan.tile_m) * u64::from(plan.tile_n) * 4
+        u64::from((p_cnt + 2) as u32) * u64::from(plan.tile_m) * u64::from(plan.tile_n) * 4
     } else {
         0
     };
+    let k_tiles = spec.k.div_ceil(plan.tile_k).max(1);
     let pipe_stages = if is_hopper && hopper_acc_smem > 0 {
         let rem = u64::from(facts.max_smem_bytes).saturating_sub(hopper_acc_smem + u64::from(trailer));
         (rem / u64::from(stage_stride)).min(u64::from(plan.stages)) as u32
     } else {
         plan.stages
-    };
+    }
+    .min(k_tiles)
+    .max(1);
     let use_pipelined = plan.uses_tma
         && tma_aligned
-        && pipe_stages >= 2
         && matches!(
             exec_family,
             NvidiaIsaFamily::BlackwellTcgen05Tmem | NvidiaIsaFamily::HopperWgmmaTma
-        );
+        )
+        && (u64::from(pipe_stages) * u64::from(stage_stride) + hopper_acc_smem + u64::from(trailer)
+            <= u64::from(facts.max_smem_bytes));
     plan.uses_tma = use_pipelined;
     let arch = spec.target_sm.ptx_arch_name().unwrap_or("sm_80");
     let widths_tag: String = spec.n_dims.iter().map(|n| format!("_{n}")).collect();
@@ -997,6 +1018,9 @@ fn prepare_batched_gemm_tiled(
     );
     let mut prog = if use_pipelined {
         let use_tmem = matches!(exec_family, NvidiaIsaFamily::BlackwellTcgen05Tmem);
+        let splits_eff = plan.splits.max(1);
+        let k_tiles_per_split = spec.k.div_ceil(plan.tile_k).div_ceil(splits_eff).max(1);
+        let eff_stages = plan.stages.min(k_tiles_per_split).max(1);
         let consumer_threads = if use_tmem {
             128
         } else {
@@ -1022,7 +1046,7 @@ fn prepare_batched_gemm_tiled(
         let tma_store_smem = if use_tma_store { 16_384u64 } else { 0 };
         let fits_half = use_tmem
             && plan.tile_n <= 256
-            && stage_bytes * u64::from(plan.stages) + tma_store_smem + 128 <= half_room;
+            && stage_bytes * u64::from(eff_stages) + tma_store_smem + 128 <= half_room;
         let consumer_regs = if use_tmem {
             if fits_half { 216 } else { 256 }
         } else if consumer_threads == 256 {
@@ -1040,8 +1064,8 @@ fn prepare_batched_gemm_tiled(
             tile_m: plan.tile_m,
             tile_n: plan.tile_n,
             tile_k: plan.tile_k,
-            stages: plan.stages.max(2),
-            splits: plan.splits.max(1),
+            stages: eff_stages,
+            splits: splits_eff,
             ordered_partials,
             dtype,
             out_dtype,

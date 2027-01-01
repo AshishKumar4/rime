@@ -2867,6 +2867,16 @@ pub fn lower_tiled_schedule(
                         &mut hazards,
                     )?;
                 }
+                let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
+                // When a rolling ring never wraps (`trips <= stages`), the lookahead producer
+                // `empty_barrier` wait (`stages <= lp + 1 < trips`) is statically unreachable;
+                // elide it so single-/short-K launches never emit dead waits in `audit_protocol`.
+                if let Some(depth) = dyn_depth
+                    && let Some((_, stages, false)) = tma_ring::ring_for_barrier(schedule, *barrier)
+                    && active_loop_trips.get(depth as usize).copied().unwrap_or(0) <= u64::from(stages)
+                {
+                    continue;
+                }
                 emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                 // In paired 2-CTA TMA, both CTAs credit the pair leader's `full_barrier`, so
                 // only the pair leader polls it (paired `tcgen05` consumes both CTAs' SMEM and
@@ -2876,7 +2886,6 @@ pub fn lower_tiled_schedule(
                 if paired_tma_full {
                     body.push(format!("@!%p_leader bra {paired_skip};"));
                 }
-                let dyn_depth = tma_ring::op_ring_cycle_depth(prog, op_idx);
                 let is_mcast_ring_bar = tma_ring::ring_for_barrier(schedule, *barrier)
                     .is_some_and(|(rid, _, _)| tma_plan.ring_multicast_issuer(rid).is_some());
                 let is_paired_ring_bar = schedule.cta_group == 2

@@ -2175,7 +2175,7 @@ impl Product {
                 if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));
                 } else {
-                    body.push("setp.ne.u32 %p_acc, 0, 0;".into());
+                    body.push("setp.ne.u32 %p_acc, %r_smem, %r_smem;".into());
                 }
                 if let Some(a_tmem_start) = self.a_tmem_src {
                     let b_offs: Vec<(u32, u32)> = (0..self.k)
@@ -2185,7 +2185,7 @@ impl Product {
                     let k_cols_step = (self.atom.k * self.b.elem_bytes) / 4;
                     emit_smem_desc_u32_step(body, smem_base_reg, None, (0, b_desc), &b_offs, |body, i, _, b| {
                         if i == 1 {
-                            body.push("setp.eq.u32 %p_acc, 0, 0;".into());
+                            body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
                         }
                         let a_col = a_tmem_start + i * k_cols_step;
                         body.push(format!("add.u32 %r_tca, %r_tmem, {a_col};"));
@@ -2213,7 +2213,7 @@ impl Product {
                         .collect();
                     emit_smem_desc_u32_step(body, smem_base_reg, a_extra_reg, (a_desc, b_desc), &offs, |body, i, a, b| {
                         if i == 1 {
-                            body.push("setp.eq.u32 %p_acc, 0, 0;".into());
+                            body.push("setp.eq.u32 %p_acc, %r_smem, %r_smem;".into());
                         }
                         emit_tcgen05_mma(
                             body,

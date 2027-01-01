@@ -2415,32 +2415,6 @@ impl<'a> Staging<'a> {
         self.add(from, rows, self.tile_k, at, settle, tag, (read, Along::K));
     }
 
-    /// Adds an A that lies M-minor (`[B, K, M]`), `rows_m` of it at byte `at` of a stage with
-    /// swizzle `m_minor`, or transposed K-minor with `k_minor` where tensor cores require K-major.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn add_m_minor(
-        &mut self,
-        base: &'a str,
-        rows_m: u32,
-        at: u32,
-        m_minor: Option<SwizzleMode>,
-        k_minor: SwizzleMode,
-        tag: &'a str,
-    ) {
-        self.add_mn_minor_part(
-            base,
-            "%r_sg_mstride",
-            "%r_sg_mfirst",
-            rows_m,
-            rows_m,
-            at,
-            m_minor,
-            k_minor,
-            tag,
-            (None, Along::K),
-        );
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn add_mn_minor_part(
         &mut self,

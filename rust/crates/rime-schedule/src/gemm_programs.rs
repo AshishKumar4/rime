@@ -286,10 +286,10 @@ pub struct SyrkPipelinedConfig {
 pub fn build_tiled_syrk_pipelined_program(
     cfg: SyrkPipelinedConfig,
 ) -> Result<TiledProgram, TiledProgramError> {
-    if cfg.batch == Some(0) || cfg.stages < 2 || cfg.tile == 0 || cfg.tile_k == 0 || cfg.k == 0 {
+    if cfg.batch == Some(0) || cfg.stages == 0 || cfg.tile == 0 || cfg.tile_k == 0 || cfg.k == 0 {
         return Err(TiledProgramError::InvalidGlobalShape {
             view: 0,
-            detail: "SyrkPipelined requires positive batch/tile/tile_k/k and stages >= 2".into(),
+            detail: "SyrkPipelined requires positive batch/tile/tile_k/k/stages".into(),
         });
     }
     let (t64, tk64) = (u64::from(cfg.tile), u64::from(cfg.tile_k));
@@ -607,15 +607,13 @@ pub fn build_tiled_chained_gemm_program(
     }
 
     let x_smem = add_view(cfg.dtype, vec![tm64, tk64], &["m", "k"], cfg.stage_space, false);
+    let part_smem = add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false);
+    let scan_smem = add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false);
     let mut w_smems = Vec::with_capacity(p_cnt);
     let mut st_smems = Vec::with_capacity(p_cnt);
-    let mut part_smems = Vec::with_capacity(p_cnt);
-    let mut scan_smems = Vec::with_capacity(p_cnt);
     for _ in 0..p_cnt {
         w_smems.push(add_view(cfg.dtype, vec![tn64, tk64], &["n", "k"], cfg.stage_space, false));
         st_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
-        part_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
-        scan_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], cfg.stage_space, false));
     }
 
     let hook_out_dt = match cfg.out_dtype {
@@ -673,7 +671,7 @@ pub fn build_tiled_chained_gemm_program(
         ops.push(ScheduleOp::Product {
             lhs: x_smem,
             rhs: w_smems[p],
-            acc: part_smems[p],
+            acc: part_smem,
             m: cfg.tile_m,
             n: cfg.tile_n,
             k: cfg.tile_k,
@@ -686,8 +684,8 @@ pub fn build_tiled_chained_gemm_program(
         );
         ops.push(ScheduleOp::ScanStep {
             state: st_smems[p],
-            input: part_smems[p],
-            output: scan_smems[p],
+            input: part_smem,
+            output: scan_smem,
             role: 0,
         });
     }
@@ -767,7 +765,7 @@ pub fn build_tiled_chained_gemm_pipelined_program(
     let p_cnt = cfg.n_dims.len();
     if p_cnt < 2
         || cfg.n_dims.contains(&0)
-        || cfg.stages < 2
+        || cfg.stages == 0
         || cfg.tile_m == 0
         || cfg.tile_n == 0
         || cfg.tile_k == 0
@@ -775,7 +773,7 @@ pub fn build_tiled_chained_gemm_pipelined_program(
     {
         return Err(TiledProgramError::InvalidGlobalShape {
             view: 0,
-            detail: "ChainedGemmPipelined requires >= 2 outputs, stages >= 2, and positive dims".into(),
+            detail: "ChainedGemmPipelined requires >= 2 outputs and positive stages/dims".into(),
         });
     }
     let max_n = cfg.n_dims.iter().copied().max().unwrap_or(0);
@@ -845,18 +843,22 @@ pub fn build_tiled_chained_gemm_pipelined_program(
     }
 
     let x_smem = add_view(cfg.dtype, vec![tm64, tk64], &["m", "k"], MemorySpace::Smem, false, SwizzleMode::B128);
+    let (part_smem_opt, scan_smem_opt) = if cfg.use_tmem {
+        (None, None)
+    } else {
+        (
+            Some(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false, SwizzleMode::None)),
+            Some(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false, SwizzleMode::None)),
+        )
+    };
     let mut w_smems = Vec::with_capacity(p_cnt);
     let mut acc_views = Vec::with_capacity(p_cnt);
-    let mut part_smems = Vec::new();
-    let mut scan_smems = Vec::new();
     for _ in 0..p_cnt {
         w_smems.push(add_view(cfg.dtype, vec![tn64, tk64], &["n", "k"], MemorySpace::Smem, false, SwizzleMode::B128));
         if cfg.use_tmem {
             acc_views.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Tmem, false, SwizzleMode::None));
         } else {
             acc_views.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false, SwizzleMode::None));
-            part_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false, SwizzleMode::None));
-            scan_smems.push(add_view(ScalarDType::F32, vec![tm64, tn64], &["m", "n"], MemorySpace::Smem, false, SwizzleMode::None));
         }
     }
 
@@ -963,6 +965,8 @@ pub fn build_tiled_chained_gemm_pipelined_program(
                 role: 1,
             });
         } else {
+            let part_smem = part_smem_opt.expect("Hopper shared partial SMEM");
+            let scan_smem = scan_smem_opt.expect("Hopper shared scan SMEM");
             op_attachments.insert(
                 ops.len(),
                 TileOpAttachment::Product { transpose_lhs: false, transpose_rhs: true },
@@ -970,7 +974,7 @@ pub fn build_tiled_chained_gemm_pipelined_program(
             ops.push(ScheduleOp::Product {
                 lhs: x_smem,
                 rhs: w_smems[p],
-                acc: part_smems[p],
+                acc: part_smem,
                 m: cfg.tile_m,
                 n: cfg.tile_n,
                 k: cfg.tile_k,
@@ -979,8 +983,8 @@ pub fn build_tiled_chained_gemm_pipelined_program(
             });
             ops.push(ScheduleOp::ScanStep {
                 state: acc_views[p],
-                input: part_smems[p],
-                output: scan_smems[p],
+                input: part_smem,
+                output: scan_smem,
                 role: 1,
             });
         }
@@ -1338,7 +1342,7 @@ pub fn build_tiled_batched_gemm_pipelined_program(
         || bb == 0
         || bb > cfg.batch
         || !cfg.batch.is_multiple_of(bb)
-        || cfg.stages < 2
+        || cfg.stages == 0
         || cfg.tile_m == 0
         || cfg.tile_n == 0
         || cfg.tile_k == 0
