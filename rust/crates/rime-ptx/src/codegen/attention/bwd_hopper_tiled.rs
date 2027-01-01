@@ -137,24 +137,24 @@ fn verify_hopper_fa3_tiled_layout(
     let ds_s = b.smem(ScalarDType::Bf16, vec![2 * bq, 128], &["q", "k"]);
     let dq_s = b.smem(ScalarDType::F32, vec![bq, d], &["q", "d"]);
 
-    let r_ld = b.role(RoleKind::Producer, 32, Some(32));
-    let r_tdq = b.role(RoleKind::Producer, 32, Some(32));
-    let r_st = b.role(RoleKind::Producer, 32, Some(32));
-    let _r_idle = b.role(RoleKind::Producer, 32, Some(32));
-    let r_wg1 = b.role(RoleKind::Consumer, 128, Some(232));
-    let _r_wg2 = b.role(RoleKind::Consumer, 128, Some(232));
-
-    let b_q_full = b.bar(Scope::Cta, 1, true);
-    let b_q_empty = b.bar(Scope::Cta, 1, false);
-    let b_dq_full = b.bar(Scope::Cta, 1, false);
-    let b_dq_empty = b.bar(Scope::Cta, 1, false);
+    let [r_ld, r_tdq, r_st, _r_idle, r_wg1, _r_wg2] = b.roles([
+        (RoleKind::Producer, 32, Some(32)),
+        (RoleKind::Producer, 32, Some(32)),
+        (RoleKind::Producer, 32, Some(32)),
+        (RoleKind::Producer, 32, Some(32)),
+        (RoleKind::Consumer, 128, Some(232)),
+        (RoleKind::Consumer, 128, Some(232)),
+    ]);
+    let [b_q_full, b_q_empty, b_dq_full, b_dq_empty] = b.bars([
+        (Scope::Cta, 1, true),
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false),
+    ]);
     let r_q = b.ring(eff_stages, stage_stride, b_q_full, b_q_empty, r_ld, r_wg1);
 
     b.init_all_bars(r_ld);
-    b.generic_store(hdr_s, r_st);
-    b.proxy_fence(r_st);
-    b.tma_load(k_g, k_s, None, kv_bytes, r_ld);
-    b.tma_load(v_g, v_s, None, kv_bytes, r_ld);
+    b.init_hdr_and_kv(hdr_s, r_st, (k_g, k_s, kv_bytes), (v_g, v_s, kv_bytes), r_ld);
     b.loop_start(r_wg1, 2);
     b.ring_acquire(r_q, true, r_ld);
     b.bar_arrive(b_q_full, r_ld, Scope::Cta, stage_stride);
@@ -361,17 +361,7 @@ pub(super) fn build_hopper_fa3_bwd_kernel(
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
-    if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
-    } else {
-        body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
-    }
-    body.push("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, 128;".into());
-    if causal_remap {
-        surface::emit_backward_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
-    } else {
-        surface::emit_backward_heads(&mut body, spec);
-    }
+    emit_bwd_kv_grid_and_heads(&mut body, spec, causal_remap, 128);
     let mut mbar_inits = vec![
         (HFA3_KV_BAR, 1u32),
         (HFA3_DQ_SMEM_FULL_BAR, 8),
@@ -538,17 +528,8 @@ pub(super) fn build_hopper_fa3_bwd_kernel(
         "L_HFA3_STATS:".into(),
         "setp.eq.u32 %p_done, %r_tiles, 0;".into(),
         "@%p_done bra L_HFA3_PEXIT;".into(),
-        "ld.param.u64 %rd_lse_base, [ptr_lse];".into(),
-        "cvta.to.global.u64 %rd_lse_base, %rd_lse_base;".into(),
-        "ld.param.u64 %rd_drow_base, [ptr_d_row];".into(),
-        "cvta.to.global.u64 %rd_drow_base, %rd_drow_base;".into(),
     ]);
-    if spec.keeps_tail() {
-        body.extend([
-            "ld.param.u64 %rd_lse_tail, [ptr_lse_tail];".into(),
-            "cvta.to.global.u64 %rd_lse_tail, %rd_lse_tail;".into(),
-        ]);
-    }
+    emit_kf_stats_bases(&mut body, spec);
     body.extend([
         "mov.u32 %r_kidx, 0;".into(),
         "L_HFA3_ST_LOOP:".into(),
@@ -999,7 +980,7 @@ pub(super) fn build_hopper_fa3_bwd_kernel(
     }
     PtxKernel {
         name: spec.symbol.clone(),
-        params: attention_params(spec, true, false),
+        params: attention_params(spec, true, true),
         directives: KernelDirectives {
             reqntid: Some([384, 1, 1]),
             maxntid: None,

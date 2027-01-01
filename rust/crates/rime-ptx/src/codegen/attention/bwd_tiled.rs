@@ -130,28 +130,24 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
         b.tmem(ScalarDType::F32, vec![128, 128], &["k", "q"]),
     );
 
-    let r_wg0 = b.role(RoleKind::Consumer, 128, Some(144));
-    let _r_wg1 = b.role(RoleKind::Consumer, 128, Some(144));
-    let r_wg2 = b.role(RoleKind::Consumer, 128, Some(144));
-    let r_ld = b.role(RoleKind::Producer, 32, Some(80));
-    let r_mma = b.role(RoleKind::Consumer, 32, Some(80));
-    let r_tdq = b.role(RoleKind::Producer, 32, Some(80));
-    let r_st = b.role(RoleKind::Producer, 32, Some(80));
-
-    let b_q_full = b.bar(Scope::Cta, 1, true);
-    let b_q_empty = b.bar(Scope::Cta, 1, false);
-    let b_do_full = b.bar(Scope::Cta, 1, false);
-    let b_do_empty = b.bar(Scope::Cta, 1, false);
-    let b_s_full = b.bar(Scope::Cta, 1, false);
-    let b_p_full = b.bar(Scope::Cta, 1, false);
-    let b_dp_full = b.bar(Scope::Cta, 1, false);
-    let b_ds_tmem = b.bar(Scope::Cta, 1, false);
-    let b_ds_smem = b.bar(Scope::Cta, 1, false);
-    let b_dq_full = b.bar(Scope::Cta, 1, false);
-    let b_dq_tmem_empty = b.bar(Scope::Cta, 1, false);
-    let b_dq_smem = b.bar(Scope::Cta, 1, false);
-    let b_ds_smem_empty = b.bar(Scope::Cta, 1, false);
-    let b_dq_smem_empty = b.bar(Scope::Cta, 1, false);
+    let [r_wg0, _r_wg1, r_wg2, r_ld, r_mma, r_tdq, r_st] = b.roles([
+        (RoleKind::Consumer, 128, Some(144)),
+        (RoleKind::Consumer, 128, Some(144)),
+        (RoleKind::Consumer, 128, Some(144)),
+        (RoleKind::Producer, 32, Some(80)),
+        (RoleKind::Consumer, 32, Some(80)),
+        (RoleKind::Producer, 32, Some(80)),
+        (RoleKind::Producer, 32, Some(80)),
+    ]);
+    let [
+        b_q_full, b_q_empty, b_do_full, b_do_empty, b_s_full, b_p_full, b_dp_full,
+        b_ds_tmem, b_ds_smem, b_dq_full, b_dq_tmem_empty, b_dq_smem, b_ds_smem_empty, b_dq_smem_empty,
+    ] = b.bars([
+        (Scope::Cta, 1, true), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+    ]);
     let r_q = b.ring(2, tile_bytes, b_q_full, b_q_empty, r_ld, r_mma);
 
     let contig = |base, cols| TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: TmemColumnLayout::Contiguous };
@@ -159,10 +155,7 @@ fn verify_bwd128_tiled_layout(head_cols: u32, target_sm: TargetSm) -> Bwd128Smem
 
     b.init_all_bars(r_wg0);
     b.tmem_alloc(r_wg0, 512);
-    b.generic_store(hdr_s, r_st);
-    b.proxy_fence(r_st);
-    b.tma_load(k_g, k_s, None, tile_bytes, r_ld);
-    b.tma_load(v_g, v_s, None, tile_bytes, r_ld);
+    b.init_hdr_and_kv(hdr_s, r_st, (k_g, k_s, tile_bytes), (v_g, v_s, tile_bytes), r_ld);
     b.loop_start(r_wg0, 2);
     b.ring_acquire(r_q, true, r_ld);
     b.bar_arrive(b_q_full, r_ld, Scope::Cta, tile_bytes);
@@ -340,17 +333,10 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
     };
 
     // MMA descriptors & `rime-cute` TiledMmas (`S^T`/`dP^T`: 128×128, `dV`/`dK`: 128×D TS GappedHalfK, `dQ`: 128×D SS MN-major).
-    let (km_lbo, km_sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
-    let km_desc_hi = format!("{:#018x}", encode_tcgen05_smem_desc(0, km_lbo, km_sbo, 0, SwizzleMode::B128));
-    let (mn128_lbo, mn128_sbo) = swizzle_mn_major_lbo_sbo(SwizzleMode::B128, 128);
-    let mn128_desc_hi = format!("{:#018x}", encode_tcgen05_smem_desc(0, mn128_lbo, mn128_sbo, 0, SwizzleMode::B128));
-    let sq_atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, 128, 16, false);
-    let dkv_atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, head_cols, 16, false);
-    let sq_tiled = cute::TiledMma::new(sq_atom, [1, 1, 1], [1, 1, 1]).expect("valid 128x128 SQ TiledMma");
-    let dkv_tiled = cute::TiledMma::new(dkv_atom, [1, 1, 1], [1, 1, 1]).expect("valid 128xD dKV/dQ TiledMma");
-    let idesc_sq = cute::tcgen05_idesc(sq_atom, MmaDType::Bf16, false, false, None);
-    let idesc_dkv = cute::tcgen05_idesc(dkv_atom, MmaDType::Bf16, false, true, None);
-    let idesc_dq = cute::tcgen05_idesc(dkv_atom, MmaDType::Bf16, true, true, None);
+    let (km_desc_hi, mn128_desc_hi) = tc::tcgen05_b128_desc_pair(128);
+    let (sq_tiled, idesc_sq) = tc::tcgen05_bf16_1cta_spec(128, false, false);
+    let (dkv_tiled, idesc_dkv) = tc::tcgen05_bf16_1cta_spec(head_cols, false, true);
+    let (_, idesc_dq) = tc::tcgen05_bf16_1cta_spec(head_cols, true, true);
     let qk_offs: Vec<u32> = (0..head_cols / 16).map(|s| tma_atom_subtile_offset(128, 128, 32, s)).collect();
     let gapped_cols: Vec<u32> = (0..8u32).map(|s| GAPPED_HALF_K_128.physical_col(s * 8)).collect();
     let mn128_offs: Vec<u32> = (0..8u32).map(|s| s * 2048).collect();
@@ -421,17 +407,7 @@ pub(crate) fn build_blackwell_128x128_bwd_kernel(
         "ld.param.u32 %r_seq_q, [seq_q];".into(),
         "ld.param.u32 %r_seq_kv, [seq_kv];".into(),
     ]);
-    if causal_remap {
-        surface::emit_causal_tile_outer_remap_banded(&mut body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
-    } else {
-        body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
-    }
-    body.push("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, 128;".into());
-    if causal_remap {
-        surface::emit_backward_heads_on(&mut body, spec, "%r_cg_y", "%r_cg_z");
-    } else {
-        surface::emit_backward_heads(&mut body, spec);
-    }
+    emit_bwd_kv_grid_and_heads(&mut body, spec, causal_remap, 128);
     emit_tile_count(&mut body, spec, threads_per_block, BWD128_SLOTS_OFF);
 
     // 4-WG dispatch (`512t`, `144/144/144/80`): WG0+WG1 compute (`0..255`), WG2 dS/dQ (`256..383`), WG3 control (`384..511`).
@@ -1354,34 +1330,7 @@ pub(crate) fn blackwell_ws_dq_for(spec: &AttentionCodegenSpec, max_smem_bytes: u
     let Ok((family, _)) = spec.tile_family() else {
         return None;
     };
-    let cfg = BlackwellBwdCfg {
-        family,
-        walks_keys: spec.direction == attn::AttentionDirection::BackwardDq,
-        uses_cta_group_2: spec.uses_cta_group_2,
-        dtype: spec.dtype,
-        swizzle: spec.swizzle,
-        block_q: spec.block_q,
-        block_kv: spec.block_kv,
-        head_dim: spec.head_dim,
-        head_cols: spec.head_cols(),
-        value_dim: spec.value_dim,
-        value_cols: spec.value_cols(),
-        stages: spec.stages,
-        packed_heads: spec.packed_heads,
-        key_grads: false,
-        query_grads: true,
-        adds_query_grads: false,
-        delta: spec.surface.delta,
-        split_grads: spec.surface.split_grads,
-        bias_grads: spec.surface.bias_grads,
-        has_spans: spec.surface.spans.is_some(),
-        pk64_sparse_bits: false,
-        has_dropout: spec.surface.dropout.is_some(),
-        has_fill: spec.surface.fill,
-        disallowed_surface: false,
-        pk64_disallowed_surface: false,
-        multi_tile: true,
-    };
+    let cfg = BlackwellBwdCfg::from_spec(spec, family);
     blackwell_ws_dq_cfg(cfg, spec.softcap, blackwell_ws_dq_surface_disallowed(&spec.surface), max_smem_bytes)
 }
 
@@ -1471,21 +1420,18 @@ fn verify_dq_ws_tiled_layout(
         b.tmem(ScalarDType::Bf16, vec![128, 64], &["q", "k"]),
     );
 
-    let r_wg0 = b.role(RoleKind::Consumer, 128, Some(cons_regs));
-    let r_ld = b.role(RoleKind::Producer, 32, Some(prod_regs));
-    let r_mma = b.role(RoleKind::Consumer, 32, Some(prod_regs));
-    let _r_idle = b.role(RoleKind::Producer, 64, Some(prod_regs));
-
-    let b_k_full = b.bar(Scope::Cta, 1, true);
-    let b_k_empty = b.bar(Scope::Cta, 1, false);
-    let b_v_full = b.bar(Scope::Cta, 1, true);
-    let b_v_empty = b.bar(Scope::Cta, 1, false);
-    let b_held = b.bar(Scope::Cta, 1, false);
-    let b_do_ready = b.bar(Scope::Cta, 1, false);
-    let b_s_full = b.bar(Scope::Cta, 1, false);
-    let b_dp_full = b.bar(Scope::Cta, 1, false);
-    let b_ds_full = b.bar(Scope::Cta, 1, false);
-    let b_dq_done = b.bar(Scope::Cta, 1, false);
+    let [r_wg0, r_ld, r_mma, _r_idle] = b.roles([
+        (RoleKind::Consumer, 128, Some(cons_regs)),
+        (RoleKind::Producer, 32, Some(prod_regs)),
+        (RoleKind::Consumer, 32, Some(prod_regs)),
+        (RoleKind::Producer, 64, Some(prod_regs)),
+    ]);
+    let [b_k_full, b_k_empty, b_v_full, b_v_empty, b_held, b_do_ready, b_s_full, b_dp_full, b_ds_full, b_dq_done] =
+        b.bars([
+            (Scope::Cta, 1, true), (Scope::Cta, 1, false), (Scope::Cta, 1, true), (Scope::Cta, 1, false),
+            (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+            (Scope::Cta, 1, false), (Scope::Cta, 1, false),
+        ]);
     let r_k = b.ring(3, k_bytes, b_k_full, b_k_empty, r_ld, r_mma);
     let r_v = b.ring(2, k_bytes, b_v_full, b_v_empty, r_ld, r_mma);
 
@@ -1644,16 +1590,9 @@ fn build_blackwell_ws_dq_kernel(
     };
 
     // MMA descriptors & `rime-cute` TiledMmas (`S`: SS 128×64, `dP`: TS 128×64 from `dO` TMEM, `dQ`: TS 128×D from `dS` TMEM).
-    let (km_lbo, km_sbo) = swizzle_lbo_sbo(SwizzleMode::B128);
-    let km_desc_hi = format!("{:#018x}", encode_tcgen05_smem_desc(0, km_lbo, km_sbo, 0, SwizzleMode::B128));
-    let (mn64_lbo, mn64_sbo) = swizzle_mn_major_lbo_sbo(SwizzleMode::B128, 64);
-    let mn64_desc_hi = format!("{:#018x}", encode_tcgen05_smem_desc(0, mn64_lbo, mn64_sbo, 0, SwizzleMode::B128));
-    let sk_atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, 64, 16, false);
-    let dq_atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, head_cols, 16, false);
-    let sk_tiled = cute::TiledMma::new(sk_atom, [1, 1, 1], [1, 1, 1]).expect("valid WS BackwardDq SK TiledMma");
-    let dq_tiled = cute::TiledMma::new(dq_atom, [1, 1, 1], [1, 1, 1]).expect("valid WS BackwardDq dQ TiledMma");
-    let idesc_s = cute::tcgen05_idesc(sk_atom, MmaDType::Bf16, false, false, None);
-    let idesc_dq = cute::tcgen05_idesc(dq_atom, MmaDType::Bf16, false, true, None);
+    let (km_desc_hi, mn64_desc_hi) = tc::tcgen05_b128_desc_pair(64);
+    let (sk_tiled, idesc_s) = tc::tcgen05_bf16_1cta_spec(64, false, false);
+    let (dq_tiled, idesc_dq) = tc::tcgen05_bf16_1cta_spec(head_cols, false, true);
     let q_offs: Vec<u32> = (0..head_cols / 16).map(|s| tma_atom_subtile_offset(128, 128, 32, s)).collect();
     let kv_offs: Vec<u32> = (0..head_cols / 16).map(|s| tma_atom_subtile_offset(64, 128, 32, s)).collect();
     let do_cols: Vec<u32> = (0..head_cols / 16).map(|s| s * 8).collect();

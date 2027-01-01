@@ -769,49 +769,145 @@ pub(crate) fn blackwell_bwd_paired_keys64_sparse_bits_surface(surface: &super::A
         && !surface.key_id_heads.is_some_and(|n| n > 1)
 }
 
+impl BlackwellBwdCfg {
+    pub(super) fn from_spec(spec: &AttentionCodegenSpec, family: NvidiaIsaFamily) -> Self {
+        let multi_tile = super::mask_may_walk_multiple_tiles(
+            spec.walks_keys(),
+            spec.walk_mask(),
+            spec.tile_tokens(),
+            spec.block_kv,
+            spec.bwd_gqa_group(),
+        );
+        Self {
+            family,
+            walks_keys: spec.walks_keys(),
+            uses_cta_group_2: spec.uses_cta_group_2,
+            dtype: spec.dtype,
+            swizzle: spec.swizzle,
+            block_q: spec.block_q,
+            block_kv: spec.block_kv,
+            head_dim: spec.head_dim,
+            head_cols: spec.head_cols(),
+            value_dim: spec.value_dim,
+            value_cols: spec.value_cols(),
+            stages: spec.stages,
+            packed_heads: spec.packed_heads,
+            key_grads: spec.makes_key_grads(),
+            query_grads: !spec.surface.delta,
+            adds_query_grads: walk_adds_dq(spec),
+            delta: spec.surface.delta,
+            split_grads: spec.surface.split_grads,
+            bias_grads: spec.surface.bias_grads,
+            has_spans: spec.surface.spans.is_some(),
+            pk64_sparse_bits: spec.pk64_sparse_bits(),
+            has_dropout: spec.surface.dropout.is_some(),
+            has_fill: spec.surface.fill,
+            disallowed_surface: blackwell_bwd_keys_first_surface_disallowed(&spec.surface),
+            pk64_disallowed_surface: blackwell_bwd_paired_keys64_surface_disallowed(
+                &spec.surface,
+                spec.bwd_gqa_splits(),
+            ),
+            multi_tile,
+        }
+    }
+}
+
+/// Shared KV-block grid remap + backward head coordinate setup (`%r_bid_kv_blk`, `%r_kv_base`, heads).
+pub(super) fn emit_bwd_kv_grid_and_heads(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    causal_remap: bool,
+    block_kv: u32,
+) {
+    if causal_remap {
+        surface::emit_causal_tile_outer_remap_banded(body, 1, 1, false, "%r_bid_kv_blk", bwd_causal_l2_band(spec, 1));
+    } else {
+        body.push(format!("mov.u32 %r_bid_kv_blk, {};", grid_axis(spec, 'x')));
+    }
+    body.push(format!("mul.lo.u32 %r_kv_base, %r_bid_kv_blk, {block_kv};"));
+    if causal_remap {
+        surface::emit_backward_heads_on(body, spec, "%r_cg_y", "%r_cg_z");
+    } else {
+        surface::emit_backward_heads(body, spec);
+    }
+}
+
+/// Shared Layout B (`cta_group::2`) 64Q-turn compute scale/swizzle setup (`%f_scale`, `%rd_scale2`, `%r_row_swz`).
+pub(super) fn emit_pair_64q_comp_setup(body: &mut Vec<String>, spec: &AttentionCodegenSpec) {
+    body.extend([
+        "ld.param.f32 %f_scale, [scale_log2e];".into(),
+        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
+    ]);
+    if !spec.softcap {
+        body.extend([
+            "mov.b64 %rd_scale2, {%f_scale, %f_scale};".into(),
+            "mov.b64 %rd_scale_ln2, {%f_scale_ln, %f_scale_ln};".into(),
+        ]);
+    }
+    emit_softcap_constants(body, spec);
+    emit_smem_ld_addr(body, "%r_row_swz", "0", "%r_local_row", "0", 64, 128, 128, 0, true, SwizzleMode::B128, "%r_swz");
+    body.extend([
+        "shl.b32 %r_swz, %r_half, 6;".into(),
+        "xor.b32 %r_row_swz, %r_row_swz, %r_swz;".into(),
+    ]);
+    if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask()
+        && spec.surface.output_only
+        && window_size >= 2
+    {
+        body.push(format!("add.u32 %r_sg_cut, %r_seq_kv, {};", window_size - 2));
+    }
+}
+
+/// Shared Layout B 64Q-turn 4×8-col `LDTM.x32` + `emit_kf_8col_alu` + BF16 pack loop with caller hooks
+/// for deferred SMEM-free wait (`on_before_first_store`) and per-chunk SMEM/cluster stores (`on_store`).
+pub(super) fn emit_pair_64q_comp_chunks(
+    body: &mut Vec<String>,
+    spec: &AttentionCodegenSpec,
+    ex2: &str,
+    tag: &str,
+    mut on_before_first_store: impl FnMut(&mut Vec<String>),
+    mut on_store: impl FnMut(&mut Vec<String>, &str),
+) {
+    emit_tmem_ld_issue_at(body, "%r_tmem_s_row", 0, 32, ("%f_s", 0));
+    emit_tmem_ld_issue_at(body, "%r_tmem_dp_row", 0, 32, ("%f_dp", 0));
+    emit_kf_stats_preload(body, spec, 0);
+    cute::emit_tcgen05_wait_ld(body);
+    for ch in 0..2u32 {
+        let col_base = ch * 16;
+        if ch > 0 {
+            emit_kf_stats_preload(body, spec, col_base);
+        }
+        for half in 0..2u32 {
+            let reg_off = col_base + half * 8;
+            let col8 = col_base + half * 8;
+            let skip_mask = format!("L_{tag}_NOMASK_{ch}_{half}");
+            emit_kf_8col_alu(body, spec, ex2, "%r_q_half", reg_off, col8, Some(&skip_mask));
+            if half == 0 {
+                emit_kf_stats_preload(body, spec, col_base + 8);
+            }
+            for p in 0..4u32 {
+                body.push(format!("cvt.rn.bf16x2.f32 %r_p{p}, %f_p{}, %f_p{};", p * 2 + 1, p * 2));
+                body.push(format!("cvt.rn.bf16x2.f32 %r_ds{p}, %f_s{}, %f_s{};", reg_off + p * 2 + 1, reg_off + p * 2));
+            }
+            if ch == 0 && half == 0 {
+                on_before_first_store(body);
+            }
+            let swz_reg = if col8 == 0 {
+                "%r_row_swz"
+            } else {
+                body.push(format!("xor.b32 %r_swz, %r_row_swz, {};", col8 * 2));
+                "%r_swz"
+            };
+            on_store(body, swz_reg);
+        }
+    }
+}
+
 pub(super) fn blackwell_bwd_keys_first_for(spec: &AttentionCodegenSpec, max_smem_bytes: u32) -> Option<u32> {
     let Ok((family, _)) = spec.tile_family() else {
         return None;
     };
-    let multi_tile = super::mask_may_walk_multiple_tiles(
-        spec.walks_keys(),
-        spec.walk_mask(),
-        spec.tile_tokens(),
-        spec.block_kv,
-        spec.bwd_gqa_group(),
-    );
-    let cfg = BlackwellBwdCfg {
-        family,
-        walks_keys: spec.walks_keys(),
-        uses_cta_group_2: spec.uses_cta_group_2,
-        dtype: spec.dtype,
-        swizzle: spec.swizzle,
-        block_q: spec.block_q,
-        block_kv: spec.block_kv,
-        head_dim: spec.head_dim,
-        head_cols: spec.head_cols(),
-        value_dim: spec.value_dim,
-        value_cols: spec.value_cols(),
-        stages: spec.stages,
-        packed_heads: spec.packed_heads,
-        key_grads: spec.makes_key_grads(),
-        query_grads: !spec.surface.delta,
-        adds_query_grads: walk_adds_dq(spec),
-        delta: spec.surface.delta,
-        split_grads: spec.surface.split_grads,
-        bias_grads: spec.surface.bias_grads,
-        has_spans: spec.surface.spans.is_some(),
-        pk64_sparse_bits: spec.pk64_sparse_bits(),
-        has_dropout: spec.surface.dropout.is_some(),
-        has_fill: spec.surface.fill,
-        disallowed_surface: blackwell_bwd_keys_first_surface_disallowed(&spec.surface),
-        pk64_disallowed_surface: blackwell_bwd_paired_keys64_surface_disallowed(
-            &spec.surface,
-            spec.bwd_gqa_splits(),
-        ),
-        multi_tile,
-    };
-    if !blackwell_bwd_keys_first_cfg(cfg) {
+    if !blackwell_bwd_keys_first_cfg(BlackwellBwdCfg::from_spec(spec, family)) {
         return None;
     }
     blackwell_bwd_keys_first_smem(spec.head_cols(), spec.stages, max_smem_bytes)
@@ -7261,16 +7357,8 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     body.extend([
         "L_PK64_COMP:".into(),
         "setmaxnreg.inc.sync.aligned.u32 232;".into(),
-        "ld.param.f32 %f_scale, [scale_log2e];".into(),
-        format!("mul.f32 %f_scale_ln, %f_scale, {LN2_F32_HEX};"),
     ]);
-    if !spec.softcap {
-        body.extend([
-            "mov.b64 %rd_scale2, {%f_scale, %f_scale};".into(),
-            "mov.b64 %rd_scale_ln2, {%f_scale_ln, %f_scale_ln};".into(),
-        ]);
-    }
-    emit_softcap_constants(&mut body, spec);
+    emit_pair_64q_comp_setup(&mut body, spec);
     body.extend([
         "mad.lo.u32 %r_kv_local_base, %r_rank, 64, %r_kv_base;".into(),
         "add.u32 %r_kv_tok, %r_kv_local_base, %r_local_row;".into(),
@@ -7287,17 +7375,6 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
         "mov.u32 %r_stage, %r_turn;".into(),
         "mov.u32 %r_par, 0;".into(),
     ]);
-    emit_smem_ld_addr(&mut body, "%r_row_swz", "0", "%r_local_row", "0", 64, 64, 128, 0, true, SwizzleMode::B128, "%r_swz");
-    body.extend([
-        "shl.b32 %r_swz, %r_half, 6;".into(),
-        "xor.b32 %r_row_swz, %r_row_swz, %r_swz;".into(),
-    ]);
-    if let AttentionMask::SlidingWindow { window_size } = spec.walk_mask()
-        && spec.surface.output_only
-        && window_size >= 2
-    {
-        body.push(format!("add.u32 %r_sg_cut, %r_seq_kv, {};", window_size - 2));
-    }
     if pk_sparse_bits {
         body.extend([
             "shr.u32 %r_kv_woff, %r_local_row, 5;".into(),
@@ -7403,58 +7480,35 @@ pub(super) fn build_blackwell_paired_keys64_attn_bwd_kernel(
     if !pk_sparse_bits {
         emit_kf_64col_vis_mask(&mut body, spec, "%r_q", "%r_q_half", true);
     }
-    emit_tmem_ld_issue_at(&mut body, "%r_tmem_s_row", 0, 32, ("%f_s", 0));
-    emit_tmem_ld_issue_at(&mut body, "%r_tmem_dp_row", 0, 32, ("%f_dp", 0));
-    emit_kf_stats_preload(&mut body, spec, 0);
-    cute::emit_tcgen05_wait_ld(&mut body);
-    for ch in 0..2u32 {
-        let col_base = ch * 16;
-        let cur_off = ch * 16;
-        if ch > 0 {
-            emit_kf_stats_preload(&mut body, spec, col_base);
-        }
-        for half in 0..2u32 {
-            let reg_off = cur_off + half * 8;
-            let col8 = col_base + half * 8;
-            let skip_mask = format!("L_PK64_NOMASK_{ch}_{half}");
-            emit_kf_8col_alu(&mut body, spec, ex2, "%r_q_half", reg_off, col8, Some(&skip_mask));
-            if half == 0 {
-                emit_kf_stats_preload(&mut body, spec, col_base + 8);
-            }
-            for p in 0..4u32 {
-                body.push(format!("cvt.rn.bf16x2.f32 %r_p{p}, %f_p{}, %f_p{};", p * 2 + 1, p * 2));
-                body.push(format!("cvt.rn.bf16x2.f32 %r_ds{p}, %f_s{}, %f_s{};", reg_off + p * 2 + 1, reg_off + p * 2));
-            }
-            if ch == 0 && half == 0 {
-                // Defer `p_empty[turn]` wait until right before the first `P`/`dS` SMEM store so
-                // `tcgen05.ld` + stats preload + first-chunk softmax ALU overlap behind `dV`/`dK` MMA.
-                body.extend([
-                    format!("setp.lt.u32 %p_first_round, {first_round_cnt}, 2;"),
-                    "@%p_first_round bra L_PK64_COMP_P_FREE;".into(),
-                    "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
-                    format!("add.u32 %r_bar, %r_bar, {p_empty_off};"),
-                    "xor.b32 %r_parity, %r_tpar, 1;".into(),
-                ]);
-                wait_bar(&mut body, "%r_bar", "%r_parity", true, "COMP_PE");
-                body.extend([
-                    "fence.proxy.async.shared::cta;".into(),
-                    "L_PK64_COMP_P_FREE:".into(),
-                ]);
-            }
-            if col8 == 0 {
-                body.push("add.u32 %r_p_off, %r_p_st_base, %r_row_swz;".into());
-            } else {
-                body.extend([
-                    format!("xor.b32 %r_swz, %r_row_swz, {};", col8 * 2),
-                    "add.u32 %r_p_off, %r_p_st_base, %r_swz;".into(),
-                ]);
-            }
+    emit_pair_64q_comp_chunks(
+        &mut body,
+        spec,
+        ex2,
+        "PK64",
+        |body| {
+            // Defer `p_empty[turn]` wait until right before the first `P`/`dS` SMEM store so
+            // `tcgen05.ld` + stats preload + first-chunk softmax ALU overlap behind `dV`/`dK` MMA.
             body.extend([
+                format!("setp.lt.u32 %p_first_round, {first_round_cnt}, 2;"),
+                "@%p_first_round bra L_PK64_COMP_P_FREE;".into(),
+                "mad.lo.u32 %r_bar, %r_turn, 8, %r_smem32;".into(),
+                format!("add.u32 %r_bar, %r_bar, {p_empty_off};"),
+                "xor.b32 %r_parity, %r_tpar, 1;".into(),
+            ]);
+            wait_bar(body, "%r_bar", "%r_parity", true, "COMP_PE");
+            body.extend([
+                "fence.proxy.async.shared::cta;".into(),
+                "L_PK64_COMP_P_FREE:".into(),
+            ]);
+        },
+        |body, swz_reg| {
+            body.extend([
+                format!("add.u32 %r_p_off, %r_p_st_base, {swz_reg};"),
                 "st.shared.v4.b32 [%r_p_off], {%r_p0, %r_p1, %r_p2, %r_p3};".into(),
                 "st.shared.v4.b32 [%r_p_off + 8192], {%r_ds0, %r_ds1, %r_ds2, %r_ds3};".into(),
             ]);
-        }
-    }
+        },
+    );
     // Publish local `P_t`/`dS_t` + fenced TMEM reads via PTX 8.6+ directional restricted proxy
     // release + `.relaxed.cluster` arrival (`MEMBAR.ALL.CTA; FENCE.VIEW.ASYNC.S; SYNCS.ARRIVE.RED`,
     // zero `MEMBAR.ALL.GPU` draining in-flight TMA copies), then release `stats_empty`.

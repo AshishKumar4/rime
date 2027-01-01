@@ -115,10 +115,18 @@ impl TiledScheduleBuilder {
         id
     }
 
+    pub(super) fn roles<const N: usize>(&mut self, specs: [(RoleKind, u32, Option<u32>); N]) -> [RoleId; N] {
+        specs.map(|(k, t, r)| self.role(k, t, r))
+    }
+
     pub(super) fn bar(&mut self, scope: Scope, expected_arrivals: u32, track_tx_bytes: bool) -> BarrierId {
         let id = self.barriers.len() as BarrierId;
         self.barriers.push(BarrierSpec { id, scope, expected_arrivals, track_tx_bytes });
         id
+    }
+
+    pub(super) fn bars<const N: usize>(&mut self, specs: [(Scope, u32, bool); N]) -> [BarrierId; N] {
+        specs.map(|(s, a, tx)| self.bar(s, a, tx))
     }
 
     pub(super) fn ring(
@@ -241,6 +249,20 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::ProxyFence { space: MemorySpace::Smem, scope: Scope::Cta, role });
     }
 
+    pub(super) fn init_hdr_and_kv(
+        &mut self,
+        hdr_s: BufferId,
+        stats_role: RoleId,
+        k: (BufferId, BufferId, u64),
+        v: (BufferId, BufferId, u64),
+        load_role: RoleId,
+    ) {
+        self.generic_store(hdr_s, stats_role);
+        self.proxy_fence(stats_role);
+        self.tma_load(k.0, k.1, None, k.2, load_role);
+        self.tma_load(v.0, v.1, None, v.2, load_role);
+    }
+
     /// Formally verifies this schedule and its physical SMEM overlay slab through
     /// `TiledProgram::prepare_access`, returning exact verified byte offsets.
     pub(super) fn verify_slab(
@@ -347,6 +369,25 @@ pub(super) fn emit_mbar_arrive_cluster_restricted(body: &mut Vec<String>, bar_re
 // 3. Unified `rime-cute` Blackwell `tcgen05` Product & B128 SMEM I/O Emitters
 // ================================================================================================
 
+/// Returns `(k_major_desc_hi, mn_major_desc_hi)` formatted hex descriptor templates for BF16 `B128`
+/// `tcgen05.mma` operands with MN-major `K`-extent `mn_k`.
+pub(super) fn tcgen05_b128_desc_pair(mn_k: u32) -> (String, String) {
+    let (km_lbo, km_sbo) = crate::codegen::ir::swizzle_lbo_sbo(SwizzleMode::B128);
+    let (mn_lbo, mn_sbo) = crate::codegen::ir::swizzle_mn_major_lbo_sbo(SwizzleMode::B128, mn_k);
+    (
+        format!("{:#018x}", crate::codegen::ir::encode_tcgen05_smem_desc(0, km_lbo, km_sbo, 0, SwizzleMode::B128)),
+        format!("{:#018x}", crate::codegen::ir::encode_tcgen05_smem_desc(0, mn_lbo, mn_sbo, 0, SwizzleMode::B128)),
+    )
+}
+
+/// Builds a 1-CTA BF16 `128 × n_cols × 16` `tcgen05` `(TiledMma, idesc)` pair.
+pub(super) fn tcgen05_bf16_1cta_spec(n_cols: u32, a_mn: bool, b_mn: bool) -> (cute::TiledMma, u32) {
+    let atom = cute::MmaAtom::tcgen05(cute::MmaOperandType::Bf16, 1, 128, n_cols, 16, false);
+    let tiled = cute::TiledMma::new(atom, [1, 1, 1], [1, 1, 1]).expect("valid 1-CTA tcgen05 TiledMma");
+    let idesc = cute::tcgen05_idesc(atom, MmaDType::Bf16, a_mn, b_mn, None);
+    (tiled, idesc)
+}
+
 /// Emits 8× B128-swizzled `v4.{f32,b32}` loads or stores for one 128-byte SMEM row (`32` 32-bit regs).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_b128_smem_v4_row_io(
@@ -423,17 +464,21 @@ pub(super) fn verify_blackwell_fwd_q_o_overlay(
         b.tmem(ScalarDType::Bf16, vec![128, bkv], &["q", "k"]),
         b.tmem(ScalarDType::F32, vec![128, dv], &["q", "dv"]),
     );
-    let r_sm = b.role(RoleKind::Consumer, 128, None);
-    let r_ld = b.role(RoleKind::Producer, 32, None);
-    let r_mma = b.role(RoleKind::Consumer, 32, None);
-    let b_q = b.bar(Scope::Cta, 1, false);
-    let b_kf = b.bar(Scope::Cta, 1, true);
-    let b_ke = b.bar(Scope::Cta, 1, false);
-    let b_vf = b.bar(Scope::Cta, 1, true);
-    let b_ve = b.bar(Scope::Cta, 1, false);
-    let b_sf = b.bar(Scope::Cta, 1, false);
-    let b_pf = b.bar(Scope::Cta, 1, false);
-    let b_of = b.bar(Scope::Cta, 1, false);
+    let [r_sm, r_ld, r_mma] = b.roles([
+        (RoleKind::Consumer, 128, None),
+        (RoleKind::Producer, 32, None),
+        (RoleKind::Consumer, 32, None),
+    ]);
+    let [b_q, b_kf, b_ke, b_vf, b_ve, b_sf, b_pf, b_of] = b.bars([
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, true),
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, true),
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false),
+        (Scope::Cta, 1, false),
+    ]);
     let r_k = b.ring(k_stages, u64::from(k_bytes), b_kf, b_ke, r_ld, r_mma);
     let r_v = b.ring(v_stages, u64::from(v_bytes), b_vf, b_ve, r_ld, r_mma);
     let contig = |base, cols| TmemSlicePlacement { alloc_id: 0, physical_base: base, logical_columns: cols, layout: rime_schedule::physical_layout::TmemColumnLayout::Contiguous };
