@@ -47,8 +47,8 @@ def trace (cfg : Nat → Point) (color : Nat → Nat) : Nat → Nat → File →
 needed across an edge must either be generated or already live. No write can
 alias a different live value. For guarded writes both edges must qualify. -/
 structure Allocation (cfg : Nat → Point) (live : Nat → Nat → Prop) (color : Nat → Nat) : Prop where
-  use : ∀ pc r, r ∈ (cfg pc).reads → live pc r
-  pass : ∀ pc args r, live ((cfg pc).choose args).next r →
+  readsLive : ∀ pc r, r ∈ (cfg pc).reads → live pc r
+  liveThrough : ∀ pc args r, live ((cfg pc).choose args).next r →
     written id r ((cfg pc).choose args).writes = none → live pc r
   separate : ∀ pc args r, live ((cfg pc).choose args).next r →
     ∀ d v, (d, v) ∈ ((cfg pc).choose args).writes → color d = color r → d = r
@@ -78,7 +78,7 @@ theorem allocation_trace (cfg : Nat → Point) (live : Nat → Nat → Prop) (co
       unfold evaluate
       apply congrArg (cfg pc).choose
       apply List.map_congr_left
-      exact fun r hr => agree r (ok.use pc r hr)
+      exact fun r hr => agree r (ok.readsLive pc r hr)
     rw [trace, trace, same]
     apply congrArg (List.cons _)
     apply ih
@@ -87,7 +87,7 @@ theorem allocation_trace (cfg : Nat → Point) (live : Nat → Nat → Prop) (co
     rw [read_after_write color _ r (ok.separate pc _ r hr)]
     cases h : written id r (evaluate (cfg pc) id src).writes with
     | some => rfl
-    | none => exact agree r (ok.pass pc _ r hr h)
+    | none => exact agree r (ok.liveThrough pc _ r hr h)
 
 /-- Dead-code elimination's local step. Skipping a pure instruction whose
 outputs are all dead leaves every live-in of every successor unchanged. -/
@@ -119,6 +119,8 @@ theorem available (rf : File) (ws : Writes) (inputs : List Nat) (f : List UInt64
   intro d v hd e
   subst d
   have hz := current r hr
+  have hp : 0 < stamps r ws := List.countP_pos_iff.mpr ⟨(r, v), hd, by simp⟩
+  omega
 
 /-! `idle_barriers` carries a single bit through a block. `busy` means a
 communication has occurred since the last full cut. Compare the cut before
@@ -160,6 +162,7 @@ theorem thread_part_last (w : Std.U32) (base lane offset : Std.U64) (hw : w.val 
   intro t ht
   apply WP.spec_mono (Semantics.int_add_spec w t lane hw)
   intro r hr
+  rw [hr, ← Nat.add_mod, ht, ← Nat.add_mod, Nat.mod_add_mod, Nat.add_right_comm]
 
 /-- A loop-carried address product, advanced once per back edge. -/
 def stride (w iv step scale : Nat) : Nat → Nat

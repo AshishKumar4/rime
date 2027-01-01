@@ -10,10 +10,10 @@ pub(super) fn live_out(blocks: &[Block]) -> Vec<HashSet<Id>> {
     let mut kill = vec![HashSet::<Id>::new(); blocks.len()];
     let mut pending = Vec::new();
     for (b, block) in blocks.iter().enumerate() {
-        let mut gen = HashSet::new();
+        let mut exposed = HashSet::new();
         for op in &block.ops {
             for &r in &op.reads {
-                if !kill[b].contains(&r) && gen.insert(r) {
+                if !kill[b].contains(&r) && exposed.insert(r) {
                     pending.push((b, r));
                 }
             }
@@ -23,7 +23,7 @@ pub(super) fn live_out(blocks: &[Block]) -> Vec<HashSet<Id>> {
         }
         // A generated live-in has already been enqueued, even if live-out
         // eventually grows to include that same register.
-        kill[b].extend(gen);
+        kill[b].extend(exposed);
     }
     let mut out = vec![HashSet::new(); blocks.len()];
     while let Some((b, r)) = pending.pop() {
