@@ -575,12 +575,17 @@ impl TmaSchedulePlan {
                     ScheduleOp::RingAcquire { ring, slot, .. }
                     | ScheduleOp::RingRelease { ring, slot, .. }
                     | ScheduleOp::AsyncCopy { ring: Some(ring), slot, .. } => {
+                        let inherits_attn_copy = matches!(op, ScheduleOp::AsyncCopy { .. })
+                            && matches!(
+                                prog.op_attachments.get(&op_idx),
+                                Some(TileOpAttachment::AttentionCopy { .. })
+                            );
                         endpoints.entry(*ring).or_default().push(RingEndpoint {
                             op_idx,
                             slot: *slot,
                             depth: op_ring_cycle_depth(prog, op_idx),
                             encl_depth: depth,
-                            inherits_tcgen_commit: false,
+                            inherits_tcgen_commit: inherits_attn_copy,
                         });
                     }
                     ScheduleOp::BarrierArrive { barrier, slot, .. }

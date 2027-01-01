@@ -201,6 +201,13 @@ fn op_smem_regions(
                 push_unique(&mut writes, SmemRegion::Ring(*rid));
             } else {
                 add_w(*dst);
+                if let Some(TileOpAttachment::AttentionCopy {
+                    kind: crate::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { panel1_dst },
+                    ..
+                }) = att
+                {
+                    add_w(*panel1_dst);
+                }
             }
         }
         ScheduleOp::Product { lhs, rhs, acc, .. } => {
@@ -681,6 +688,12 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
             if let Some(&lb) = access_plan.tmem_lhs_bindings.get(&op_idx) {
                 check_tmem_completion(
                     lb, false, role, &all_mmas, &uncommitted_mma,
+                    &active_committed_mmas, &role_awaited_mmas,
+                )?;
+            }
+            if let Some(&ab) = access_plan.tmem_aux_bindings.get(&op_idx) {
+                check_tmem_completion(
+                    ab, false, role, &all_mmas, &uncommitted_mma,
                     &active_committed_mmas, &role_awaited_mmas,
                 )?;
             }

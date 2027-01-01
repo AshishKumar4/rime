@@ -285,13 +285,15 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::TcgenCommit { .. } => Some("TileOpAttachment::TcgenCommit"),
             TileOpAttachment::TmemSliceSpec { .. } => Some("TileOpAttachment::TmemSliceSpec"),
             TileOpAttachment::AttentionCopy { .. } => Some("TileOpAttachment::AttentionCopy"),
+            TileOpAttachment::LoopReuseWait { .. } => Some("TileOpAttachment::LoopReuseWait"),
             TileOpAttachment::LoopDomain(d) if d.runtime_bounded => {
                 Some("TileOpAttachment::LoopDomain(runtime_bounded)")
             }
             TileOpAttachment::Reduce(
                 rime_schedule::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }
                 | rime_schedule::tile_graph::ReduceKind::SoftmaxBwdProbs { .. }
-                | rime_schedule::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. },
+                | rime_schedule::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. }
+                | rime_schedule::tile_graph::ReduceKind::SoftmaxBwdJoint { .. },
             ) => Some("ReduceKind::SoftmaxBwd(fragment)"),
             _ => None,
         } {

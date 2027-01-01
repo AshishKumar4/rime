@@ -98,7 +98,6 @@ pub(crate) struct PlannedTiledSchedule {
 /// [`PlannedTiledSchedule`] + `cute::schedule::lower_tiled_schedule`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TiledAttentionKind {
-    Blackwell128x128Bwd,
     BlackwellPair64qBwd {
         col_stages: u32,
     },
@@ -341,6 +340,19 @@ impl TiledScheduleBuilder {
         self.atts.insert(idx, TileOpAttachment::RingCycle { loop_depth: depth });
     }
 
+    pub(crate) fn bar_wait_reuse(
+        &mut self,
+        barrier: BarrierId,
+        role: RoleId,
+        scope: Scope,
+        loop_depth: u8,
+        before_view: BufferId,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 });
+        self.atts.insert(idx, TileOpAttachment::LoopReuseWait { loop_depth, before_view });
+    }
+
     pub(crate) fn tcgen_commit(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, multicast_mask: u16) {
         let idx = self.ops.len();
         self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes: 0, masked_drain: false });
@@ -382,6 +394,20 @@ impl TiledScheduleBuilder {
         self.atts.insert(idx, TileOpAttachment::AttentionCopy { kind, tmem_slice });
     }
 
+    pub(crate) fn attention_copy_ring(
+        &mut self,
+        src: BufferId,
+        dst: BufferId,
+        ring: RingId,
+        bytes: u64,
+        role: RoleId,
+        kind: AttentionCopyKind,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring: Some(ring), slot: 0, bytes, role, multicast_mask: 0 });
+        self.atts.insert(idx, TileOpAttachment::AttentionCopy { kind, tmem_slice: None });
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn reduce_bwd_ds_only(
         &mut self,
@@ -404,6 +430,89 @@ impl TiledScheduleBuilder {
                 d_view,
                 lse_tail_view,
                 dst_tmem_slice,
+                lse_log2: true,
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce_bwd_probs(
+        &mut self,
+        s_view: BufferId,
+        lse_view: BufferId,
+        lse_tail_view: Option<BufferId>,
+        p_view: BufferId,
+        keys_first: bool,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
+        role: RoleId,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::Reduce { src: s_view, dst: p_view, axis: 1, role });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdProbs {
+                lse_view,
+                lse_tail_view,
+                keys_first,
+                dst_tmem_slice,
+                lse_log2: true,
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce_bwd_from_probs(
+        &mut self,
+        dp_view: BufferId,
+        p_view: BufferId,
+        d_view: BufferId,
+        ds_view: BufferId,
+        keys_first: bool,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
+        role: RoleId,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::Reduce { src: dp_view, dst: ds_view, axis: 1, role });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdFromProbs {
+                p_view,
+                d_view,
+                keys_first,
+                dst_tmem_slice,
+                smem_trans_view: None,
+            }),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce_bwd_joint(
+        &mut self,
+        s_view: BufferId,
+        dp_view: BufferId,
+        p_view: BufferId,
+        ds_view: BufferId,
+        lse_view: BufferId,
+        d_view: BufferId,
+        lse_tail_view: Option<BufferId>,
+        keys_first: bool,
+        p_tmem_slice: Option<TmemSlicePlacement>,
+        ds_tmem_slice: Option<TmemSlicePlacement>,
+        role: RoleId,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::Reduce { src: s_view, dst: ds_view, axis: 1, role });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdJoint {
+                dp_view,
+                p_view,
+                lse_view,
+                d_view,
+                lse_tail_view,
+                keys_first,
+                p_tmem_slice,
+                ds_tmem_slice,
                 lse_log2: true,
             }),
         );
@@ -638,7 +747,6 @@ pub(crate) fn lower_tiled_attention_kernel(
     spec: &AttentionCodegenSpec,
 ) -> PtxKernel {
     match verified.kind {
-        TiledAttentionKind::Blackwell128x128Bwd => blackwell_bwd::lower_128x128(verified, spec),
         TiledAttentionKind::BlackwellPair64qBwd { col_stages } => {
             blackwell_bwd::lower_pair_64q(verified, spec, col_stages)
         }

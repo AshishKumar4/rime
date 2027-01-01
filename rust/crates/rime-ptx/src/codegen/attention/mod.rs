@@ -1515,6 +1515,7 @@ pub fn plan_attention_with_facts(
             uses_tma: false,
             normalized_spec,
             samples,
+            tiled_exec: None,
             tiled: None,
         });
     }

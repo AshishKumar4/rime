@@ -357,6 +357,10 @@ pub(super) fn attachment_touches(att: &TileOpAttachment, vid: BufferId) -> (bool
             pre_side_views.contains(&vid) || post_side_views.contains(&vid),
             outputs.contains(&vid),
         ),
+        TileOpAttachment::AttentionCopy {
+            kind: rime_schedule::tile_graph::AttentionCopyKind::TmemToSmemB128Dq { panel1_dst },
+            ..
+        } => (false, *panel1_dst == vid),
         _ => (false, false),
     }
 }
