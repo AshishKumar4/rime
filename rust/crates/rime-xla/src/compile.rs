@@ -374,7 +374,7 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
             Some(rime_schedule::ir::ScalarDType::F16) => "fp16",
             Some(rime_schedule::ir::ScalarDType::F8E4M3 | rime_schedule::ir::ScalarDType::F8E5M2) => "fp8",
             Some(rime_schedule::ir::ScalarDType::F4E2M1) => "nvfp4",
-            Some(rime_schedule::ir::ScalarDType::F32) | _ => "f32",
+            _ => "f32",
         };
         Some(PlanDescription {
             family,
