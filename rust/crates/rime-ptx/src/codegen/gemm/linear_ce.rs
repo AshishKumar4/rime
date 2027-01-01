@@ -35,10 +35,10 @@ use crate::codegen::gemm::ring::{
 use crate::codegen::sync_check::Ring;
 use crate::codegen::ratchet::Emitter;
 use crate::codegen::gemm::epilogue::{
-    PlannedGemmKernel, StageLayout, TileRowSource, blackwell_half_smem_stages,
-    blackwell_min_cta_per_sm, emit_mma_sync_quad, emit_pdl_consumer_exit,
-    emit_stage_rowmajor_tile_to_smem,
-    legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
+    GemmAbiBuilder, PlannedGemmKernel, StageLayout, TileRowSource, blackwell_half_smem_stages,
+    blackwell_min_cta_per_sm, emit_kbytes_from_k, emit_load_tma_or_ptr, emit_mma_sync_quad,
+    emit_pdl_barrier_exit, emit_pdl_consumer_exit, emit_stage_rowmajor_tile_to_smem, gemm_buf_1d,
+    gemm_buf_2d, legalize_gemm_aux_request, legalize_gemm_isa_request, smem_offset_expr,
     tcgen05_tile_spec,
 };
 use crate::codegen::rows::primitives::emit_round_to_io_f32;
@@ -48,9 +48,9 @@ use crate::codegen::gemm::plan::{
 };
 use crate::codegen::gemm::staging::{Staging, stage_atom_bytes, stage_lbo_sbo};
 use crate::codegen::ir::{
-    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind,
-    PtxRegDecl, PtxType, SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc,
-    encode_tcgen05_smem_desc, hopper_setmaxnreg_budgets,
+    GeneratedKernel, KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType,
+    SwizzleMode, emit_tcgen05_local_row_map, encode_smem_matrix_desc, encode_tcgen05_smem_desc,
+    hopper_setmaxnreg_budgets,
 };
 use crate::codegen::legalize::{IsaRequest, NvidiaIsaFamily, NvidiaTargetFacts};
 use crate::codegen::reduction::ReductionIoDType;
@@ -309,102 +309,47 @@ fn build_linear_ce_fwd_abi(
         d_any
     };
 
-    let mut params = Vec::with_capacity(14);
-    let mut param_roles = Vec::with_capacity(14);
-    let mut scalar_rules = Vec::with_capacity(14);
-    let mut tma_expectations = Vec::new();
-
+    let mut ab = GemmAbiBuilder::new(14);
     if plan.uses_tma {
-        params.push(PtxParam { name: "tmap_a".into(), kind: PtxParamKind::TensorMap });
-        params.push(PtxParam { name: "tmap_b".into(), kind: PtxParamKind::TensorMap });
-        param_roles.push(FormalParamRole::TmaInput(0));
-        param_roles.push(FormalParamRole::TmaInput(1));
-        tma_expectations.push(
-            derive_expected_tma_spec(0, 2, plan.tile_m, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
-        tma_expectations.push(
-            derive_expected_tma_spec(1, 2, plan.tile_n, plan.tile_k, req.dtype, plan.swizzle)
-                .map_err(EmitError::<GemmPlanError>::Internal)?,
-        );
+        let ta = derive_expected_tma_spec(0, 2, plan.tile_m, plan.tile_k, req.dtype, plan.swizzle)
+            .map_err(EmitError::<GemmPlanError>::Internal)?;
+        let tb = derive_expected_tma_spec(1, 2, plan.tile_n, plan.tile_k, req.dtype, plan.swizzle)
+            .map_err(EmitError::<GemmPlanError>::Internal)?;
+        ab.push_tma_param("tmap_a", FormalParamRole::TmaInput(0), ta);
+        ab.push_tma_param("tmap_b", FormalParamRole::TmaInput(1), tb);
     } else {
-        params.push(PtxParam { name: "p_a".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        params.push(PtxParam { name: "p_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(0));
-        param_roles.push(FormalParamRole::DeviceArg(1));
+        ab.push_ptr_param("p_a", FormalParamRole::DeviceArg(0));
+        ab.push_ptr_param("p_b", FormalParamRole::DeviceArg(1));
     }
-    scalar_rules.extend([ScalarParamRule::Any, ScalarParamRule::Any]);
-
-    let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, k_rule, d_any, d_any, d_any], same_dtype_as_arg: None },
-        FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [d_any, eq_k, d_any, d_any, d_any], same_dtype_as_arg: Some(0) },
+    ab.arg_specs = vec![
+        gemm_buf_2d(in_mask, d_any, k_rule),
+        FormalBufferSpec { same_dtype_as_arg: Some(0), ..gemm_buf_2d(in_mask, d_any, eq_k) },
     ];
-
-    // arg 2: `p_targets [M]` (`S32`).
-    params.push(PtxParam { name: "p_targets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(2));
-    arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    // Optional arg 3: `p_bias [V]` (`F32`).
+    ab.push_device_arg("p_targets", gemm_buf_1d(s32_mask, eq_m));
     if req.epilogue.has_bias() {
-        params.push(PtxParam { name: "p_bias".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(3));
-        arg_specs.push(FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_v, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_bias", gemm_buf_1d(f32_mask, eq_v));
     }
-
-    // Results: `out_m`, `out_l`, `out_t`, `out_r` `[col_tiles, M]` (`F32`), + optional `out_b` (`S32`).
-    let sum_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
-    let mut ret_specs = vec![sum_spec, sum_spec, sum_spec, sum_spec];
-    for (idx, name) in ["p_out_m", "p_out_l", "p_out_t", "p_out_r"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+    let sum_spec = gemm_buf_2d(f32_mask, ct_dim, eq_m);
+    for name in ["p_out_m", "p_out_l", "p_out_t", "p_out_r"] {
+        ab.push_ret(name, sum_spec);
     }
     if spec.emit_best {
-        ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [ct_dim, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        params.push(PtxParam { name: "p_out_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(4));
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_out_b", gemm_buf_2d(s32_mask, ct_dim, eq_m));
     }
-    // Optional `out_z [M, V]` in the input dtype, after the summaries (`store_logits`).
     if spec.store_logits {
-        ret_specs.push(FormalBufferSpec { dtype_mask: in_mask, rank: Some(2), dims: [eq_m, eq_v, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: Some(0) });
-        params.push(PtxParam { name: "p_out_z".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(4 + u8::from(spec.emit_best)));
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_out_z", FormalBufferSpec { same_dtype_as_arg: Some(0), ..gemm_buf_2d(in_mask, eq_m, eq_v) });
     }
-
-    params.push(PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_k".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
+    ab.push_scalar_u32s(&[
+        ("p_m", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_v", ScalarParamRule::EqArgDim { arg: 1, dim: 0 }),
+        ("p_k", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
     ]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 1, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-    ]);
-
-    let abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [plan.threads_per_block, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
+    let grid = [
         GridDimRule::CeilDivArgDim { arg: 1, dim: 0, div: plan.tile_n, mul: 1 },
         GridDimRule::CeilDivArgDim { arg: 0, dim: 0, div: plan.tile_m, mul: 1 },
         GridDimRule::Fixed(1),
-    ],
-    smem_bytes: plan.smem_bytes,
-    subbyte_fp4: false,
-    tma_expectations,
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
-    Ok((params, abi))
+    ];
+    Ok(ab.finish((plan.threads_per_block, 1, grid, plan.smem_bytes), false, Vec::new()))
 }
 
 /// Swizzles 2D launch coordinates `(ctaid.x = vocab tile, ctaid.y = row tile)` into 16-row
@@ -914,11 +859,7 @@ fn build_linear_ce_blackwell(
 
     insert_tmem_free(&mut body, drained, ("%r_tmem", plan.tmem_columns), 1, "%p_w0");
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
 
     let mut preds = vec![
         "%p_w0", "%p_t0", "%p_row_ok", "%p_m_ok", "%p_kdone", "%p_wait", "%p_acc",
@@ -1271,28 +1212,10 @@ fn build_linear_ce_mma_sync(
     if req.uses_pdl {
         body.push("griddepcontrol.wait;".into());
     }
-    if uses_tma {
-        body.push("mov.u64 %rd_tmap_a, tmap_a;".into());
-        body.push("cvta.param.u64 %rd_tmap_a, %rd_tmap_a;".into());
-        body.push("mov.u64 %rd_tmap_b, tmap_b;".into());
-        body.push("cvta.param.u64 %rd_tmap_b, %rd_tmap_b;".into());
-    } else {
-        body.push("ld.param.u64 %rd_a, [p_a];".into());
-        body.push("cvta.to.global.u64 %rd_a, %rd_a;".into());
-        body.push("ld.param.u64 %rd_b, [p_b];".into());
-        body.push("cvta.to.global.u64 %rd_b, %rd_b;".into());
-    }
+    emit_load_tma_or_ptr(&mut body, uses_tma, ("%rd_tmap_a", "tmap_a"), ("%rd_a", "p_a"));
+    emit_load_tma_or_ptr(&mut body, uses_tma, ("%rd_tmap_b", "tmap_b"), ("%rd_b", "p_b"));
     emit_lce_common_params(&mut body, spec, plan.tile_k);
-    let k_shift = match req.dtype {
-        MmaDType::Tf32 => 2u32,
-        MmaDType::Bf16 | MmaDType::F16 => 1u32,
-        _ => 0u32,
-    };
-    if k_shift > 0 {
-        body.push(format!("shl.b32 %r_kbytes, %r_K, {k_shift};"));
-    } else {
-        body.push("mov.u32 %r_kbytes, %r_K;".into());
-    }
+    emit_kbytes_from_k(&mut body, req.dtype, "%r_K", "%r_kbytes");
 
     body.push("mov.u32 %r_tid, %tid.x;".into());
     emit_lce_swizzled_tile_coords(&mut body);
@@ -1528,11 +1451,7 @@ fn build_linear_ce_mma_sync(
     body.push("bra L_MERGE_ROWS;".into());
 
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
 
     let reg_decls = with_ring_registers(vec![
         PtxRegDecl::named(
@@ -1759,74 +1678,30 @@ pub fn plan_linear_ce_merge_with_facts(
     let d_any = DimConstraint::AnyPos;
     let eq_ct = DimConstraint::EqArgDim { arg: 0, dim: 0 };
     let eq_m = DimConstraint::EqArgDim { arg: 0, dim: 1 };
-    let in_f32_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [eq_ct, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
-    let mut arg_specs = vec![
-        FormalBufferSpec { dtype_mask: f32_mask, rank: Some(2), dims: [d_any, d_any, d_any, d_any, d_any], same_dtype_as_arg: None },
-        in_f32_spec,
-        in_f32_spec,
-        in_f32_spec,
-    ];
-    let mut params = Vec::with_capacity(14);
-    let mut param_roles = Vec::with_capacity(14);
-    let mut scalar_rules = Vec::with_capacity(14);
-    for (idx, name) in ["p_in_m", "p_in_l", "p_in_t", "p_in_r"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+    let mut ab = GemmAbiBuilder::new(14);
+    ab.push_device_arg("p_in_m", gemm_buf_2d(f32_mask, d_any, d_any));
+    let in_f32_spec = gemm_buf_2d(f32_mask, eq_ct, eq_m);
+    for name in ["p_in_l", "p_in_t", "p_in_r"] {
+        ab.push_device_arg(name, in_f32_spec);
     }
     if spec.emit_best {
-        params.push(PtxParam { name: "p_in_b".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-        arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(2), dims: [eq_ct, eq_m, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_device_arg("p_in_b", gemm_buf_2d(s32_mask, eq_ct, eq_m));
     }
-    params.push(PtxParam { name: "p_targets".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-    param_roles.push(FormalParamRole::DeviceArg(arg_specs.len() as u8));
-    arg_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-    scalar_rules.push(ScalarParamRule::Any);
-
-    let out_f32_spec = FormalBufferSpec { dtype_mask: f32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None };
-    let mut ret_specs = vec![out_f32_spec, out_f32_spec, out_f32_spec, out_f32_spec];
-    for (idx, name) in ["p_loss", "p_peak", "p_l", "p_rest"].iter().enumerate() {
-        params.push(PtxParam { name: (*name).into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(idx as u8));
-        scalar_rules.push(ScalarParamRule::Any);
+    ab.push_device_arg("p_targets", gemm_buf_1d(s32_mask, eq_m));
+    let out_f32_spec = gemm_buf_1d(f32_mask, eq_m);
+    for name in ["p_loss", "p_peak", "p_l", "p_rest"] {
+        ab.push_ret(name, out_f32_spec);
     }
     if spec.emit_best {
-        ret_specs.push(FormalBufferSpec { dtype_mask: s32_mask, rank: Some(1), dims: [eq_m, d_any, d_any, d_any, DimConstraint::AnyPos], same_dtype_as_arg: None });
-        params.push(PtxParam { name: "p_best".into(), kind: PtxParamKind::Scalar(PtxType::U64) });
-        param_roles.push(FormalParamRole::DeviceRet(4));
-        scalar_rules.push(ScalarParamRule::Any);
+        ab.push_ret("p_best", gemm_buf_1d(s32_mask, eq_m));
     }
-
-    params.push(PtxParam { name: "p_col_tiles".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_m".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    params.push(PtxParam { name: "p_v".into(), kind: PtxParamKind::Scalar(PtxType::U32) });
-    param_roles.extend([
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
-        FormalParamRole::ScalarU32,
+    ab.push_scalar_u32s(&[
+        ("p_col_tiles", ScalarParamRule::EqArgDim { arg: 0, dim: 0 }),
+        ("p_m", ScalarParamRule::EqArgDim { arg: 0, dim: 1 }),
+        ("p_v", ScalarParamRule::Fixed(req.n)),
     ]);
-    scalar_rules.extend([
-        ScalarParamRule::EqArgDim { arg: 0, dim: 0 },
-        ScalarParamRule::EqArgDim { arg: 0, dim: 1 },
-        ScalarParamRule::Fixed(req.n),
-    ]);
-
-    let formal_abi = FormalKernelAbi { param_roles,
-    scalar_rules,
-    arg_specs,
-    ret_specs, scratch_specs: Vec::new(), allowed_aliases: Vec::new(), zeroed_ret_indices: Vec::new(), required_block: [threads, 1, 1],
-    required_cluster: [1, 1, 1],
-    grid_rules: [
-        GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 },
-        GridDimRule::Fixed(1),
-        GridDimRule::Fixed(1),
-    ],
-    smem_bytes: 0,
-    subbyte_fp4: false,
-    tma_expectations: Vec::new(),
-    starts: Default::default(), ptx_blake3: [0u8; 32], };
+    let grid = [GridDimRule::CeilDivArgDim { arg: 0, dim: 1, div: threads, mul: 1 }, GridDimRule::Fixed(1), GridDimRule::Fixed(1)];
+    let (params, formal_abi) = ab.finish((threads, 1, grid, 0), false, Vec::new());
 
     Ok(PlannedGemmKernel {
         target_sm: spec.target_sm,
@@ -1978,11 +1853,7 @@ pub fn emit_linear_ce_merge_ptx_with_facts(
     }
 
     body.push("L_EXIT:".into());
-    if req.uses_pdl {
-        body.push("bar.sync 0;".into());
-        body.push("griddepcontrol.launch_dependents;".into());
-    }
-    body.push("ret;".into());
+    emit_pdl_barrier_exit(&mut body, req.uses_pdl, "bar.sync 0;");
 
     let reg_decls = vec![
         PtxRegDecl::named(

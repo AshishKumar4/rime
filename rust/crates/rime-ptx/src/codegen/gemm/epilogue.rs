@@ -7,7 +7,10 @@
 
 use rime_facts::TargetSm;
 
-use crate::codegen::abi::{DimConstraint, FormalKernelAbi};
+use crate::codegen::abi::{
+    AliasRule, DimConstraint, FormalBufferSpec, FormalKernelAbi, FormalParamRole,
+    FormalScratchSpec, GridDimRule, ScalarParamRule, TmaDescriptorExpectation, dtype_bit,
+};
 use crate::codegen::cute::{
     self, CopyAtom, MmaAtom, MmaSyncScale, Tcgen05Kind, TiledMma, TmaClusterMode, TmaCopyMode,
 };
@@ -17,13 +20,13 @@ use crate::codegen::gemm::plan::{
     GemmEpilogue, GemmLaunchPlan, GemmOutputDType, GemmPlanError, GemmPlanRequest, GemmReads,
 };
 use crate::codegen::gemm::grouped::emit_scattered_row;
-use crate::codegen::gemm::hooked::{Element, Hooked, Hooks, epilogue_element};
+use crate::codegen::gemm::hooked::{Declared, Element, Hooked, Hooks, epilogue_element};
 use crate::codegen::gemm::persistent::{
     HopperTmaEpilogue, emit_gated_rows, emit_hopper_smem_store_subtile, emit_wg_bar_sync,
 };
 use crate::codegen::gemm::staging::at;
 use crate::codegen::ir::{
-    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxRegDecl, PtxType, SwizzleMode,
+    KernelDirectives, MmaDType, PtxKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType, SwizzleMode,
 };
 use crate::codegen::legalize::{
     IsaRequest, LegalizedIsaPlan, NvidiaIsaFamily, NvidiaTargetFacts,
@@ -38,7 +41,301 @@ use crate::codegen::rows::primitives::{
     emit_nvfp4_scale_from_peak, emit_round_to_io_f32, emit_scalar_load_to_f32,
     emit_scalar_store_from_f32,
 };
-use crate::codegen::tma::{check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
+use crate::codegen::tma::{BufferDType, check_tma_swizzle_row, emit_tma_swizzle, tma_atom_bytes};
+
+/// Shared FormalKernelAbi + PtxParam builder for Stage 4 Dense, GroupedGmm, and GroupedTgmm kernels.
+pub(crate) struct GemmAbiBuilder {
+    pub params: Vec<PtxParam>,
+    pub param_roles: Vec<FormalParamRole>,
+    pub scalar_rules: Vec<ScalarParamRule>,
+    pub arg_specs: Vec<FormalBufferSpec>,
+    pub ret_specs: Vec<FormalBufferSpec>,
+    pub scratch_specs: Vec<FormalScratchSpec>,
+    pub tma_expectations: Vec<TmaDescriptorExpectation>,
+    pub allowed_aliases: Vec<AliasRule>,
+}
+
+pub(crate) fn gemm_buf(dtype_mask: u16, rank: u8, dims: [DimConstraint; 5]) -> FormalBufferSpec {
+    FormalBufferSpec { dtype_mask, rank: Some(rank), dims, same_dtype_as_arg: None }
+}
+
+pub(crate) fn gemm_buf_1d(dtype_mask: u16, d0: DimConstraint) -> FormalBufferSpec {
+    let a = DimConstraint::AnyPos;
+    gemm_buf(dtype_mask, 1, [d0, a, a, a, a])
+}
+
+pub(crate) fn gemm_buf_2d(
+    dtype_mask: u16,
+    d0: DimConstraint,
+    d1: DimConstraint,
+) -> FormalBufferSpec {
+    let a = DimConstraint::AnyPos;
+    gemm_buf(dtype_mask, 2, [d0, d1, a, a, a])
+}
+
+pub(crate) fn gemm_buf_3d(
+    dtype_mask: u16,
+    d0: DimConstraint,
+    d1: DimConstraint,
+    d2: DimConstraint,
+) -> FormalBufferSpec {
+    let a = DimConstraint::AnyPos;
+    gemm_buf(dtype_mask, 3, [d0, d1, d2, a, a])
+}
+
+impl GemmAbiBuilder {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            params: Vec::with_capacity(cap),
+            param_roles: Vec::with_capacity(cap),
+            scalar_rules: Vec::with_capacity(cap),
+            arg_specs: Vec::new(),
+            ret_specs: Vec::new(),
+            scratch_specs: Vec::new(),
+            tma_expectations: Vec::new(),
+            allowed_aliases: Vec::new(),
+        }
+    }
+
+    pub(crate) fn push_ptr_param(&mut self, name: &str, role: FormalParamRole) {
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U64) });
+        self.param_roles.push(role);
+        self.scalar_rules.push(ScalarParamRule::Any);
+    }
+
+    pub(crate) fn push_tma_param(
+        &mut self,
+        name: &str,
+        role: FormalParamRole,
+        mut tma: TmaDescriptorExpectation,
+    ) {
+        tma.param_index = self.params.len() as u8;
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::TensorMap });
+        self.param_roles.push(role);
+        self.scalar_rules.push(ScalarParamRule::Any);
+        self.tma_expectations.push(tma);
+    }
+
+    pub(crate) fn push_tma_clone_param(&mut self, name: &str, arg_idx: u8, template_idx: usize) {
+        let tma = self.tma_expectations[template_idx];
+        self.push_tma_param(name, FormalParamRole::TmaInput(arg_idx), tma);
+    }
+
+    pub(crate) fn push_device_arg(&mut self, name: &str, spec: FormalBufferSpec) -> u8 {
+        let idx = self.arg_specs.len() as u8;
+        self.push_ptr_param(name, FormalParamRole::DeviceArg(idx));
+        self.arg_specs.push(spec);
+        idx
+    }
+
+    pub(crate) fn push_scratch(&mut self, name: &str, spec: FormalScratchSpec) {
+        let idx = self.scratch_specs.len() as u8;
+        self.push_ptr_param(name, FormalParamRole::Scratch(idx));
+        self.scratch_specs.push(spec);
+    }
+
+    pub(crate) fn push_ret(&mut self, name: &str, spec: FormalBufferSpec) {
+        let idx = self.ret_specs.len() as u8;
+        self.push_ptr_param(name, FormalParamRole::DeviceRet(idx));
+        self.ret_specs.push(spec);
+    }
+
+    pub(crate) fn push_scalar_u32(&mut self, name: &str, rule: ScalarParamRule) {
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::U32) });
+        self.param_roles.push(FormalParamRole::ScalarU32);
+        self.scalar_rules.push(rule);
+    }
+
+    pub(crate) fn push_scalar_u32s(&mut self, entries: &[(&str, ScalarParamRule)]) {
+        for &(name, rule) in entries {
+            self.push_scalar_u32(name, rule);
+        }
+    }
+
+    pub(crate) fn push_scalar_f32(&mut self, name: &str, rule: ScalarParamRule) {
+        self.params.push(PtxParam { name: name.into(), kind: PtxParamKind::Scalar(PtxType::F32) });
+        self.param_roles.push(FormalParamRole::ScalarF32);
+        self.scalar_rules.push(rule);
+    }
+
+    pub(crate) fn push_epilogue_scales(
+        &mut self,
+        scales: GemmEpilogueScales,
+        b_col_spec: FormalBufferSpec,
+        include_out_tscale_buf: bool,
+    ) {
+        let f32_scalar = gemm_buf_1d(dtype_bit(BufferDType::F32), DimConstraint::Fixed(1));
+        if scales.has_a_tensor_scale {
+            self.push_device_arg("p_a_tscale", f32_scalar);
+        }
+        if scales.has_b_tensor_scale {
+            self.push_device_arg("p_b_tscale", f32_scalar);
+        }
+        if scales.has_b_column_scales {
+            self.push_device_arg("p_b_col_scales", b_col_spec);
+        }
+        if include_out_tscale_buf && scales.has_out_tensor_scale_buf {
+            self.push_device_arg("p_out_tscale_buf", f32_scalar);
+        }
+    }
+
+    pub(crate) fn push_acc_in(&mut self, spec: FormalBufferSpec, required: bool) -> u8 {
+        let idx = self.push_device_arg("p_acc_in", spec);
+        self.allowed_aliases.push(AliasRule { arg_index: idx, ret_index: 0, required });
+        idx
+    }
+
+    pub(crate) fn declared(&mut self) -> Declared<'_> {
+        Declared {
+            params: &mut self.params,
+            param_roles: &mut self.param_roles,
+            scalar_rules: &mut self.scalar_rules,
+            arg_specs: &mut self.arg_specs,
+            ret_specs: &mut self.ret_specs,
+        }
+    }
+
+    pub(crate) fn finish(
+        self,
+        (block, cluster, grid_rules, smem_bytes): (u32, u32, [GridDimRule; 3], u32),
+        subbyte_fp4: bool,
+        zeroed_ret_indices: Vec<u8>,
+    ) -> (Vec<PtxParam>, FormalKernelAbi) {
+        let abi = FormalKernelAbi {
+            param_roles: self.param_roles,
+            scalar_rules: self.scalar_rules,
+            arg_specs: self.arg_specs,
+            ret_specs: self.ret_specs,
+            scratch_specs: self.scratch_specs,
+            allowed_aliases: self.allowed_aliases,
+            zeroed_ret_indices,
+            required_block: [block, 1, 1],
+            required_cluster: [cluster, 1, 1],
+            grid_rules,
+            smem_bytes,
+            subbyte_fp4,
+            tma_expectations: self.tma_expectations,
+            starts: Default::default(),
+            ptx_blake3: [0u8; 32],
+        };
+        (self.params, abi)
+    }
+}
+
+pub(crate) fn emit_load_global_ptr(body: &mut Vec<String>, reg: &str, param: &str) {
+    body.push(format!("ld.param.u64 {reg}, [{param}];"));
+    body.push(format!("cvta.to.global.u64 {reg}, {reg};"));
+}
+
+pub(crate) fn emit_load_global_ptrs(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
+    for &(reg, param) in pairs {
+        emit_load_global_ptr(body, reg, param);
+    }
+}
+
+pub(crate) fn emit_load_tma_map(body: &mut Vec<String>, reg: &str, param: &str) {
+    body.push(format!("mov.u64 {reg}, {param};"));
+    body.push(format!("cvta.param.u64 {reg}, {reg};"));
+}
+
+pub(crate) fn emit_load_tma_or_ptr(
+    body: &mut Vec<String>,
+    use_tma: bool,
+    (tma_reg, tma_param): (&str, &str),
+    (ptr_reg, ptr_param): (&str, &str),
+) {
+    if use_tma {
+        emit_load_tma_map(body, tma_reg, tma_param);
+    } else {
+        emit_load_global_ptr(body, ptr_reg, ptr_param);
+    }
+}
+
+pub(crate) fn emit_load_u32_params(body: &mut Vec<String>, pairs: &[(&str, &str)]) {
+    for &(reg, param) in pairs {
+        body.push(format!("ld.param.u32 {reg}, [{param}];"));
+    }
+}
+
+pub(crate) fn emit_kbytes_from_k(
+    body: &mut Vec<String>,
+    dtype: MmaDType,
+    k_reg: &str,
+    dst: &str,
+) {
+    if dtype.is_block_scaled_fp4() {
+        body.push(format!("shr.u32 {dst}, {k_reg}, 1;"));
+    } else {
+        let shift = match dtype {
+            MmaDType::Tf32 => 2u32,
+            MmaDType::Bf16 | MmaDType::F16 => 1u32,
+            _ => 0u32,
+        };
+        if shift > 0 {
+            body.push(format!("shl.b32 {dst}, {k_reg}, {shift};"));
+        } else {
+            body.push(format!("mov.u32 {dst}, {k_reg};"));
+        }
+    }
+}
+
+pub(crate) fn emit_stage_advance_parity(
+    body: &mut Vec<String>,
+    stages: u32,
+    stage_reg: &str,
+    par_reg: &str,
+) {
+    body.push(format!("add.u32 {stage_reg}, {stage_reg}, 1;"));
+    body.push(format!("setp.eq.u32 %p_wrap, {stage_reg}, {stages};"));
+    body.push(format!("@%p_wrap mov.u32 {stage_reg}, 0;"));
+    body.push(format!("@%p_wrap xor.b32 {par_reg}, {par_reg}, 1;"));
+}
+
+pub(crate) fn emit_mbar_spin_wait(
+    body: &mut Vec<String>,
+    bar_reg: &str,
+    parity_reg: &str,
+    scope: &str,
+    label: &str,
+) {
+    body.push(format!("{label}:"));
+    body.push(format!(
+        "mbarrier.try_wait.parity.acquire.{scope}.shared::cta.b64 %p_wait, [{bar_reg}], {parity_reg};"
+    ));
+    body.push(format!("@!%p_wait bra {label};"));
+}
+
+pub(crate) fn emit_pdl_barrier_exit(body: &mut Vec<String>, uses_pdl: bool, barrier: &str) {
+    if uses_pdl {
+        body.push(barrier.into());
+        body.push("griddepcontrol.launch_dependents;".into());
+    }
+    body.push("ret;".into());
+}
+
+pub(crate) fn emit_gmm_group_f32_row_ptr(
+    body: &mut Vec<String>,
+    group_reg: &str,
+    width_reg: &str,
+    base_all: &str,
+    dst: &str,
+) {
+    body.push(format!("mul.wide.u32 %rd_ep_off, {group_reg}, {width_reg};"));
+    body.push("shl.b64 %rd_ep_off, %rd_ep_off, 2;".into());
+    body.push(format!("add.u64 {dst}, {base_all}, %rd_ep_off;"));
+}
+
+pub(crate) fn emit_gmm_group_strided_ptr(
+    body: &mut Vec<String>,
+    group_reg: &str,
+    stride_reg: &str,
+    base_reg: &str,
+    dst: &str,
+) {
+    body.push(format!("cvt.u64.u32 %rd_ep_off, {group_reg};"));
+    body.push(format!("mul.lo.u64 %rd_ep_off, %rd_ep_off, {stride_reg};"));
+    body.push(format!("add.u64 {dst}, {base_reg}, %rd_ep_off;"));
+}
 
 /// Builds the auxiliary non-MMA `IsaRequest` shared by dense, TGMM, and batched split-K finish
 /// kernels.
@@ -4111,6 +4408,43 @@ fn emit_nvfp4_pair_pack_u8(
     body.push("mov.b32 %r_cvt, %b_qpair;".into());
 }
 
+fn emit_nvfp4_scale_select(body: &mut Vec<String>, accurate: bool, tscale: &str) {
+    if accurate {
+        emit_nvfp4_accurate_scale_from_peak(
+            body, "%r_qpeak", tscale, "%r_qst", "%f_qdec", "%f_qden", "%f_qsc", "%f_qheld6",
+            "%r_qbi", "%r_qtmp", "%b_qf16x2", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
+        );
+    } else {
+        emit_nvfp4_scale_from_peak(
+            body, "%r_qpeak", tscale, "%r_qst", "%f_qinv", "%p_qpos", "%f_qenc", "%f_qheld",
+            "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%r_qtmp", "%b_qf16x2", "%p_qfin",
+            "%p_qgt8", "%p_qinv", false,
+        );
+    }
+}
+
+fn emit_block_scale_store(
+    body: &mut Vec<String>,
+    tiled_scales: bool,
+    row_u32: &str,
+    scales_ptr: &str,
+    pred: Option<&str>,
+) {
+    if tiled_scales {
+        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
+    } else {
+        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
+        body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
+        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
+    }
+    body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
+    if let Some(p) = pred {
+        body.push(format!("@{p} st.global.u8 [%rd_ep_ptr], %r_qst;"));
+    } else {
+        body.push("st.global.u8 [%rd_ep_ptr], %r_qst;".into());
+    }
+}
+
 fn emit_nvfp4_pair_pack_store(
     body: &mut Vec<String>,
     even: &str,
@@ -4172,18 +4506,7 @@ pub fn emit_thread_block_quantize_store(
         body.push(format!("shr.u32 %r_qblk, {col_base_u32}, 5;"));
         body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, 5;"));
     } else {
-        if accurate {
-            emit_nvfp4_accurate_scale_from_peak(
-                body, "%r_qpeak", tscale, "%r_qst", "%f_qdec", "%f_qden", "%f_qsc", "%f_qheld6",
-                "%r_qbi", "%r_qtmp", "%b_qf16x2", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
-            );
-        } else {
-            emit_nvfp4_scale_from_peak(
-                body, "%r_qpeak", tscale, "%r_qst", "%f_qinv", "%p_qpos", "%f_qenc", "%f_qheld",
-                "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%r_qtmp", "%b_qf16x2", "%p_qfin",
-                "%p_qgt8", "%p_qinv", false,
-            );
-        }
+        emit_nvfp4_scale_select(body, accurate, tscale);
         body.push(format!("shr.u32 %r_qtmp, {ld_out_u32}, 1;"));
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qtmp;"));
         body.push(format!("shr.u32 %r_qtmp, {col_base_u32}, 1;"));
@@ -4210,16 +4533,7 @@ pub fn emit_thread_block_quantize_store(
         body.push(format!("shr.u32 %r_qblk, {col_base_u32}, 4;"));
         body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, 4;"));
     }
-
-    if tiled_scales {
-        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
-    } else {
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-    }
-    body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
-    body.push("st.global.u8 [%rd_ep_ptr], %r_qst;".into());
+    emit_block_scale_store(body, tiled_scales, row_u32, scales_ptr, None);
 }
 
 /// Quantizes the block each lane's FP32 `value` lies in, a lane a column of row `row_u32` (column `col_u32`, the
@@ -4256,20 +4570,12 @@ pub(crate) fn emit_warp_block_quantize_store(
         body.push("max.u32 %r_qpeak, %r_qpeak, %r_qtmp;".into());
     }
     if is_fp4 {
+        emit_nvfp4_scale_select(body, accurate, tscale);
         if accurate {
-            emit_nvfp4_accurate_scale_from_peak(
-                body, "%r_qpeak", tscale, "%r_qst", "%f_qdec", "%f_qden", "%f_qsc", "%f_qheld6",
-                "%r_qbi", "%r_qtmp", "%b_qf16x2", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
-            );
             emit_nvfp4_accurate_scale_lane(
                 body, "%f_qenc", "%f_qden", "%p_qpos", "%f_qsc", "%r_qabs", "%p_qgt8",
             );
         } else {
-            emit_nvfp4_scale_from_peak(
-                body, "%r_qpeak", tscale, "%r_qst", "%f_qinv", "%p_qpos", "%f_qenc", "%f_qheld",
-                "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%r_qtmp", "%b_qf16x2", "%p_qfin",
-                "%p_qgt8", "%p_qinv", false,
-            );
             body.push(format!("mul.f32 %f_qsc, {value}, %f_qinv;"));
             body.push("selp.f32 %f_qsc, %f_qsc, 0f00000000, %p_qpos;".into());
         }
@@ -4309,15 +4615,7 @@ pub(crate) fn emit_warp_block_quantize_store(
     body.push(format!("and.pred %p_qinv, %p_qinv, {in_pred};"));
     body.push(format!("shr.u32 %r_qblk, {col_u32}, {shift};"));
     body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, {shift};"));
-    if tiled_scales {
-        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
-    } else {
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-    }
-    body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
-    body.push("@%p_qinv st.global.u8 [%rd_ep_ptr], %r_qst;".into());
+    emit_block_scale_store(body, tiled_scales, row_u32, scales_ptr, Some("%p_qinv"));
 }
 
 /// 4-lane warp-cooperative block quantization for Hopper `wgmma` (Table 139) and `mma.sync.m16n8`
@@ -4381,18 +4679,7 @@ pub fn emit_quadlane_block_quantize_store(
         body.push(format!("shr.u32 %r_qblk, {block_col_base_u32}, 5;"));
         body.push(format!("shr.u32 %r_qnblks, {ld_out_u32}, 5;"));
     } else {
-        if accurate {
-            emit_nvfp4_accurate_scale_from_peak(
-                body, "%r_qpeak", tscale, "%r_qst", "%f_qdec", "%f_qden", "%f_qsc", "%f_qheld6",
-                "%r_qbi", "%r_qtmp", "%b_qf16x2", "%p_qfin", "%p_qgt8", "%p_qinv", "%p_qpos",
-            );
-        } else {
-            emit_nvfp4_scale_from_peak(
-                body, "%r_qpeak", tscale, "%r_qst", "%f_qinv", "%p_qpos", "%f_qenc", "%f_qheld",
-                "%f_qheld6", "%f_qsc", "%f_qdec", "%f_qden", "%r_qtmp", "%b_qf16x2", "%p_qfin",
-                "%p_qgt8", "%p_qinv", false,
-            );
-        }
+        emit_nvfp4_scale_select(body, accurate, tscale);
         body.push(format!("shr.u32 %r_qtmp, {ld_out_u32}, 1;"));
         body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qtmp;"));
         body.push(format!("add.u32 %r_qtmp, {block_col_base_u32}, {pair_in_group_u32};"));
@@ -4411,15 +4698,7 @@ pub fn emit_quadlane_block_quantize_store(
 
     body.push(format!("setp.eq.u32 %p_qpos, {pair_in_group_u32}, 0;"));
     body.push(format!("@!%p_qpos bra L_QQ_{tag};"));
-    if tiled_scales {
-        emit_place(body, "%rd_ep_off", (row_u32, "%r_qblk", "%r_qnblks"), ["%r_st0", "%r_st1"], "%rd_st_tmp");
-    } else {
-        body.push(format!("mul.wide.u32 %rd_ep_off, {row_u32}, %r_qnblks;"));
-        body.push("cvt.u64.u32 %rd_ep_ptr, %r_qblk;".into());
-        body.push("add.u64 %rd_ep_off, %rd_ep_off, %rd_ep_ptr;".into());
-    }
-    body.push(format!("add.u64 %rd_ep_ptr, {scales_ptr}, %rd_ep_off;"));
-    body.push("st.global.u8 [%rd_ep_ptr], %r_qst;".into());
+    emit_block_scale_store(body, tiled_scales, row_u32, scales_ptr, None);
     body.push(format!("L_QQ_{tag}:"));
 }
 
