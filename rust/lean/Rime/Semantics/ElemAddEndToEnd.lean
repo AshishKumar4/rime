@@ -7,9 +7,11 @@ import Rime.Semantics.TiledToPtx
 # End-to-End `StableHLO/RimeGraph -> TiledProgram -> NV.PTX -> NV.SASS` Proof (`ElemAdd`)
 
 Discharges ALL THREE layers of Rime's compiler correctness chain — with ZERO undischarged
-hypotheses, ZERO `sorry`, ZERO `native_decide`, and standard Lean axioms only — for Rime's
-actual `ptxas`-compiled 256-element `f32` vector addition kernel (`rime_loops_c528c870f7518994`,
-`Examples.ElemAdd` in `nvgpu-lean @ 51a15314`):
+hypotheses, ZERO `sorry`, ZERO `native_decide`, and standard Lean axioms only — for the
+`ptxas`-compiled 256-element `f32` vector addition kernel `nvgpu-lean @ 51a15314` pins
+(`rime_loops_c528c870f7518994`, `Examples.ElemAdd`, `tests/formal/elemadd/loops_add_f32.ptx`: Rime's `loops`
+emission of it for `sm_90a`, which launches no dependents). PTX Rime emits otherwise (another target, or with
+`griddepcontrol`) is another program, which this does not cover:
 
 1. **Layer 1 (`elemAdd_refines_graph_to_tiled`):** `RimeGraph` f32 vector addition refines to
    1D `TiledProg` (`lowerElementwise1dToTiled`) via `lowerElementwise_refines_graph`.

@@ -47,6 +47,8 @@ pub struct Step {
     /// reuse across data-independent compute launches while keeping collectives and transfers concurrent.
     compute: Option<usize>,
     serial_compute: bool,
+    /// Whether the graph orders compute operations only by the bytes they touch ([`Self::serial_placement`]).
+    physical_order: bool,
     /// Whether counted loops (`Until::Turns`) the device would turn are written out turn by turn in the
     /// enclosing graph instead (no `CU_GRAPH_COND_TYPE_WHILE`, no `rime_count`).
     flatten_counted: bool,
@@ -571,6 +573,7 @@ impl Step {
             network: None,
             compute: None,
             serial_compute: false,
+            physical_order: false,
             flatten_counted: false,
             dynamic_header_slot: None,
             frames: vec![Frame::new()],
@@ -593,11 +596,19 @@ impl Step {
         self
     }
 
-    /// The synthetic zero-byte compute-serialization slot created by [`Self::serial_compute`],
-    /// if any. Used during CUDA graph emission to relax artificial cross-kernel serialization
-    /// between physically disjoint buffers while preserving exact physical RAW/WAR/WAW hazards.
-    pub(crate) fn compute_slot(&self) -> Option<usize> {
-        self.compute
+    /// Plans as [`Self::serial_compute`] does, each launch, fill, copy and local row land placed as though it ran after
+    /// the one before, so that workspace is reused as a serial run would; but the graph orders them only as the bytes
+    /// each touches where the plan placed it need (and by the step's real tokens): operations that touch none of each
+    /// other's bytes run at once.
+    pub fn serial_placement(mut self) -> Self {
+        self.serial_compute = true;
+        self.physical_order = true;
+        self
+    }
+
+    /// The zero-byte token that orders the compute operations of [`Self::serial_placement`]'s plan but not its graph.
+    pub(crate) fn placement_token(&self) -> Option<usize> {
+        self.compute.filter(|_| self.physical_order)
     }
 
     pub(crate) fn should_flatten_counted(&self) -> bool {
@@ -662,18 +673,19 @@ impl Step {
         Ok(self.last_value(hdr_contract))
     }
 
-    /// Views a 4-byte aligned `U32[1]` field inside [`Self::dynamic_work_header`] at `byte_offset`
-    /// (e.g. `OFF_DECODE_STEPS`, `OFF_LOOP_PASSES`, `OFF_BRANCH_SELECTOR`, `OFF_EARLY_EXIT_FLAG`).
+    /// Views the `U32[1]` word of [`Self::dynamic_work_header`] at `byte_offset` (e.g. `OFF_DECODE_STEPS`,
+    /// `OFF_LOOP_PASSES`, `OFF_BRANCH_SELECTOR`, `OFF_EARLY_EXIT_FLAG`): the flag or limit of a loop or conditional.
+    /// The header's words lie where a word may, not where a tensor does.
     pub fn dynamic_work_field(
         &mut self,
         header: Value,
         byte_offset: u64,
     ) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[header])?;
-        if !self.slots[slots[0]].dynamic_header || byte_offset % 4 != 0 {
+        if !self.slots[slots[0]].dynamic_header {
             return Err(RuntimeError::OutOfScope);
         }
-        self.within(header, byte_offset, BufferDType::U32, &[1])
+        self.view_from(header, byte_offset, BufferDType::U32, &[1], size_of::<u32>() as u64)
     }
 
     /// A tensor that is named each time the step runs, in [`Stream::replay_with`](crate::Stream::replay_with), which
@@ -728,11 +740,16 @@ impl Step {
     /// `value`, so that whatever else reads or writes `value` waits for it as it would for `value`, and the memory
     /// lives as long. It starts where any tensor may ([`rime_graph::ALIGN`]), and lies within `value`.
     pub fn within(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64]) -> Result<Value, RuntimeError> {
+        self.view_from(value, from, dtype, dims, rime_graph::ALIGN)
+    }
+
+    /// The view [`Self::within`] makes, from a multiple of `align`.
+    fn view_from(&mut self, value: Value, from: u64, dtype: BufferDType, dims: &[u64], align: u64) -> Result<Value, RuntimeError> {
         let (_, slots) = self.operands(&[value])?;
         let (contract, bytes) = contract(dtype, dims)?;
         let whole = &self.slots[slots[0]];
         let inside = from.checked_add(bytes as u64).is_some_and(|end| end <= whole.bytes);
-        if !inside || !from.is_multiple_of(rime_graph::ALIGN) {
+        if !inside || !from.is_multiple_of(align) {
             let of = whole.bytes;
             return Err(RuntimeError::Buffers(format!("a view of {bytes} bytes from byte {from} of {of}")));
         }

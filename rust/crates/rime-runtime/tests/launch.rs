@@ -169,6 +169,11 @@ impl Driver {
         self.refuse(b"stand_in_refuse_events", refuse);
     }
 
+    /// Has each node added to a graph journalled, numbered, with the nodes it waits for.
+    fn journal_edges(&self, journal_them: bool) {
+        self.set(b"stand_in_journal_edges", journal_them.into());
+    }
+
     fn refuse(&self, function: &[u8], refuse: bool) {
         self.set(function, refuse.into());
     }
@@ -4148,289 +4153,256 @@ fn argument_bound_captured_external_rebinds_rebuilds_and_deduplicates_counted_lo
     driver.assert_no_misuse();
 }
 
-/// Behavioral witness for monolithic shape-polymorphic CUDA graphs:
-/// 1. `Step::serial_compute()` relaxes its synthetic compute token into physical byte-interval
-///    RAW/WAR/WAW dependencies so disjoint buffers execute concurrently with zero inter-kernel
-///    edge while data-dependent or shared-workspace kernels retain exact edges.
-/// 2. `Step::flatten_counted_loops()` flattens compact `repeat(N)` loops directly into the parent
-///    graph with zero `CU_GRAPH_COND_TYPE_WHILE` turns, zero `rime_count` launches, zero dead
-///    counter memsets, and cross-turn PDL programmatic edges.
-/// 3. `DynamicWorkHeader` + `Step::repeat_dynamic_count` + `Stream::replay_with_dynamic_work`
-///    patches dynamic trip counts (`OFF_DECODE_STEPS`), early exit (`OFF_EARLY_EXIT_FLAG`), and
-///    branch selection (`OFF_BRANCH_SELECTOR`) in place across replays with zero
-///    `cuGraphExecNodeSetParams` calls, zero HtoD uploads when idle, and automatic race-free
-///    stream-ordered upload when a prior replay is still in-flight.
-/// 4. `rime-ptx` `loops` kernels on `sm_100a` emit real `griddepcontrol` PDL producer/consumer
-///    roles producing `CU_GRAPH_DEPENDENCY_TYPE_PROGRAMMATIC` edges in `Graph`.
+/// The graph `journal` holds nodes of (`Driver::journal_edges`): each node's number and name, in order, and whether
+/// one waits, by any path, for another.
+struct Journalled {
+    nodes: Vec<(u64, String)>,
+    edges: Vec<(u64, u64)>,
+}
+
+impl Journalled {
+    fn of(journal: &[String]) -> Self {
+        let (mut nodes, mut edges) = (Vec::new(), Vec::new());
+        for line in journal {
+            let words: Vec<&str> = line.split(' ').collect();
+            match words[..] {
+                ["node", number, name] => nodes.push((number.parse().unwrap(), name.to_owned())),
+                ["edge", first, then] => edges.push((first.parse().unwrap(), then.parse().unwrap())),
+                _ => {}
+            }
+        }
+        Self { nodes, edges }
+    }
+
+    /// The numbers of the nodes named `name`, in order.
+    fn named(&self, name: &str) -> Vec<u64> {
+        self.nodes.iter().filter(|(_, named)| named == name).map(|(number, _)| *number).collect()
+    }
+
+    /// Whether `then` waits, by any path, for `first`.
+    fn after(&self, first: u64, then: u64) -> bool {
+        let mut open = vec![then];
+        let mut seen = Vec::new();
+        while let Some(node) = open.pop() {
+            for &(before, after) in &self.edges {
+                if after == node && !seen.contains(&before) {
+                    if before == first {
+                        return true;
+                    }
+                    seen.push(before);
+                    open.push(before);
+                }
+            }
+        }
+        false
+    }
+
+    /// Whether the nodes numbered `a` and `b` are ordered either way.
+    fn ordered(&self, a: u64, b: u64) -> bool {
+        self.after(a, b) || self.after(b, a)
+    }
+}
+
+/// One graph for a whole step, whatever shape each replay has:
+/// 1. Under [`Step::serial_placement`] operations wait only for those whose bytes they touch, views', partial fills'
+///    and all: disjoint views of one tensor are unordered, overlapping ones ordered, and [`Step::serial_compute`]
+///    still orders every one after the last.
+/// 2. [`Step::flatten_counted_loops`] writes a counted loop's turns out into the graph: no conditional turns, no
+///    `rime_count` launches, and the counter's fill, which nothing reads then, pruned.
+/// 3. A [`DynamicWorkHeader`](rime_runtime::DynamicWorkHeader)'s trip count, early exit and branch are patched in place
+///    before each replay through [`Stream::replay_with_dynamic_work`]: no node is set again and, while no replay reads
+///    the header, nothing is uploaded; one still in flight has the next patch ordered after it on the stream.
+/// 4. A kernel whose CTAs the header gates writes only the tiles it is given, so its result is zeroed before every
+///    launch, even where it is workspace that a copy reads whole and nothing else writes.
 #[test]
-fn monolithic_physical_concurrency_flattened_loops_pdl_loops_and_dynamic_work_header() {
-    let mut driver = Driver::exclusive();
-    driver.set_capability(10, 0);
+fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch() {
+    use rime_ptx::codegen::cute::{TiledLaunch, lower_tiled_schedule_with};
+    use rime_ptx::codegen::loops::{Binary, Buffer as LoopBuffer, Index as LoopIndex, Loops, Node as LoopNode};
+    use rime_ptx::codegen::loops::{Part as LoopPart, Store as LoopStore, Ty as LoopTy};
+    use rime_runtime::dynamic_work::{DynamicWorkBinding, OFF_BRANCH_SELECTOR, OFF_DECODE_STEPS, OFF_EARLY_EXIT_FLAG};
+    use rime_schedule::ir::{KernelFamily, KernelSchedule, LaunchVariant, MemorySpace, ScalarDType, ScheduleOp};
+    use rime_schedule::ir::TensorView;
+    use rime_schedule::tile_graph::{GridAxis, GridRemap, TileDimMap, TileIndexSource, TiledProgram, ViewTileMap};
+
+    let mut driver = Driver::take();
     let gpu = Gpu::open(0).unwrap();
     let (mut stream, stream_handle) = driver.stream(&gpu);
+    let norm = rmsnorm(TARGET, ReductionIoDType::F32, 64);
+    let norm_k = load(&gpu, &norm);
 
-    // Build real `sm_100a` PDL-capable RMSNorm AND `loops` kernels (zero mocks).
-    let pdl_norm_gen = rime_ptx::codegen::rows::emit_row_norm_fwd_kernel(
-        &rime_ptx::codegen::rows::RowNormFwdSpec {
-            kind: rime_ptx::codegen::rows::RowNormKind::RmsNorm,
-            io_dtype: ReductionIoDType::F32,
-            has_weight: false,
-            has_bias: false,
-            weight_offset: false,
-            width: 64,
-            save_stats: true,
-            accurate: false,
-            uses_pdl: true,
-            tile_rows: 1,
-            warps_per_row: 1,
-            rows_per_cta: 1,
-            vec_width: 4,
-            output_dtype: None,
-            has_scale_out: false,
-            block_size: None,
-            scale_dtype: None,
-        },
-        NvidiaTargetFacts::for_sm(TargetSm::Sm100a).unwrap(),
-    )
-    .unwrap();
-    let pdl_k = load(&gpu, &pdl_norm_gen);
-    let pdl_edge_want = format!("pdl-edge {} -> {}", pdl_norm_gen.symbol, pdl_norm_gen.symbol);
-
-    // 1. Physical-interval concurrency under `Step::serial_compute()`:
-    //    Two disjoint chains `(x1 -> y1)` and `(x2 -> y2)` emit 0 edges between them, while
-    //    `(x1 -> mid -> y1)` retains its exact RAW `pdl-edge`.
-    let x1 = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
-    let x2 = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
-    let y1 = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
-    let y2 = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    // 1. Two launches writing halves of one tensor, or overlapping quarters, and two fills of its halves.
+    let x = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let whole = gpu.zeros(&mut stream, BufferDType::F32, &[2, 128]).unwrap();
     let s1 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
     let s2 = gpu.zeros(&mut stream, BufferDType::F32, &[2]).unwrap();
-
-    let mark_disjoint = driver.journal().len();
-    let mut step_disjoint = Step::new().serial_compute();
-    let (vx1, vx2, vy1, vy2, vs1, vs2) = (
-        step_disjoint.tensor(&x1),
-        step_disjoint.tensor(&x2),
-        step_disjoint.tensor(&y1),
-        step_disjoint.tensor(&y2),
-        step_disjoint.tensor(&s1),
-        step_disjoint.tensor(&s2),
-    );
-    step_disjoint.launch(&pdl_k, &[vx1], &[vy1, vs1], &[EPS]).unwrap();
-    step_disjoint.launch(&pdl_k, &[vx2], &[vy2, vs2], &[EPS]).unwrap();
-    let mut g_disjoint = gpu.compile(&mut stream, step_disjoint).unwrap();
-    stream.replay(&mut g_disjoint).unwrap();
-    stream.synchronize().unwrap();
-    assert!(
-        !driver.journal()[mark_disjoint..].iter().any(|l| l.starts_with("pdl-edge ")),
-        "physically disjoint serial_compute launches must run concurrently with 0 inter-kernel edge"
-    );
-
-    let mark_dep = driver.journal().len();
-    let mut step_dep = Step::new().serial_compute();
-    let (vx1, vy1, vs1, vs2) = (
-        step_dep.tensor(&x1),
-        step_dep.tensor(&y1),
-        step_dep.tensor(&s1),
-        step_dep.tensor(&s2),
-    );
-    let mid = step_dep.workspace(BufferDType::F32, &[2, 64]).unwrap();
-    step_dep.launch(&pdl_k, &[vx1], &[mid, vs1], &[EPS]).unwrap();
-    step_dep.launch(&pdl_k, &[mid], &[vy1, vs2], &[EPS]).unwrap();
-    let mut g_dep = gpu.compile(&mut stream, step_dep).unwrap();
-    stream.replay(&mut g_dep).unwrap();
-    stream.synchronize().unwrap();
-    let dep_edges: Vec<&str> = driver.journal()[mark_dep..]
-        .iter()
-        .filter(|l| l.starts_with("pdl-edge "))
-        .map(String::as_str)
-        .collect();
-    assert_eq!(dep_edges, vec![pdl_edge_want.as_str()]);
-
-    // 2. `Step::flatten_counted_loops()`: 4-turn loop compiles flat with 0 `turn`, 0 `rime_count`,
-    //    0 counter `memset`, and 3 cross-turn PDL edges connecting all 4 turns.
-    let mark_flat = driver.journal().len();
-    let mut step_flat = Step::new().serial_compute().flatten_counted_loops();
-    let (vx1, vy1, vs1) = (step_flat.tensor(&x1), step_flat.tensor(&y1), step_flat.tensor(&s1));
-    step_flat.copy(vx1, vy1).unwrap();
-    step_flat
-        .repeat(4, |body| {
-            let tmp = body.workspace(BufferDType::F32, &[2, 64]).unwrap();
-            body.launch(&pdl_k, &[vy1], &[tmp, vs1], &[EPS])?;
-            body.copy(tmp, vy1)
-        })
-        .unwrap();
-    let mut g_flat = gpu.compile(&mut stream, step_flat).unwrap();
-    stream.replay(&mut g_flat).unwrap();
-    stream.synchronize().unwrap();
-    let flat_journal = &driver.journal()[mark_flat..];
-    assert!(!flat_journal.iter().any(|l| l == "turn"), "flattened counted loop must emit 0 WHILE turns");
-    assert!(
-        !flat_journal.iter().any(|l| l.contains("rime_count")),
-        "flattened counted loop must emit 0 rime_count launches"
-    );
-    assert!(
-        !flat_journal.iter().any(|l| l.starts_with("memset ")),
-        "flattened counted loop must prune its dead counter memset"
-    );
-    let flat_launches = flat_journal
-        .iter()
-        .filter(|l| l.starts_with(&format!("launch {} ", pdl_norm_gen.symbol)))
-        .count();
-    assert_eq!(flat_launches, 4, "flattened 4-turn loop must execute 4 launches");
-
-    // 3. `loops` PDL on `sm_100a`: real `rime-ptx::codegen::loops` emitter produces producer +
-    //    consumer PDL roles and emits a `pdl-edge` between chained `loops` kernels.
-    use rime_ptx::codegen::loops::{
-        Binary, Buffer as LoopBuffer, Index as LoopIndex, Loops, Node as LoopNode, Part as LoopPart,
-        Store as LoopStore, Ty as LoopTy,
+    driver.journal_edges(true);
+    let ordering = |step: Step, starts: [u64; 2], stream: &mut Stream, driver: &mut Driver| {
+        let mut step = step;
+        let [vx, vwhole, vs1, vs2] = [&x, &whole, &s1, &s2].map(|t| step.tensor(t));
+        let [first, second] = starts.map(|at| step.within(vwhole, at, BufferDType::F32, &[2, 64]).unwrap());
+        step.launch(&norm_k, &[vx], &[first, vs1], &[EPS]).unwrap();
+        step.launch(&norm_k, &[vx], &[second, vs2], &[EPS]).unwrap();
+        step.zero_part(vwhole, 0, 512).unwrap();
+        step.zero_part(vwhole, 512, 512).unwrap();
+        let mark = driver.journal().len();
+        let mut graph = gpu.compile(stream, step).unwrap();
+        stream.replay(&mut graph).unwrap();
+        stream.synchronize().unwrap();
+        let journalled = Journalled::of(&driver.journal()[mark..]);
+        let launches = journalled.named(&norm.symbol);
+        // `CU_GRAPH_NODE_TYPE_MEMSET`.
+        let fills = journalled.named("type-2");
+        assert_eq!((launches.len(), fills.len()), (2, 2), "{:?}", journalled.nodes);
+        (journalled.ordered(launches[0], launches[1]), journalled.ordered(fills[0], fills[1]), graph)
     };
-    let make_loop_add_const = |c: f32| {
+    // Halves: unordered launches, unordered fills; overlapping quarters: ordered launches.
+    let (launches, fills, halves) = ordering(Step::new().serial_placement(), [0, 512], &mut stream, &mut driver);
+    assert_eq!((launches, fills), (false, false));
+    let (launches, _, overlapping) = ordering(Step::new().serial_placement(), [0, 256], &mut stream, &mut driver);
+    assert!(launches);
+    let (launches, fills, serial) = ordering(Step::new().serial_compute(), [0, 512], &mut stream, &mut driver);
+    assert_eq!((launches, fills), (true, true));
+    driver.journal_edges(false);
+
+    // 2. Four turns written out.
+    let y = gpu.zeros(&mut stream, BufferDType::F32, &[2, 64]).unwrap();
+    let mark = driver.journal().len();
+    let mut step = Step::new().serial_placement().flatten_counted_loops();
+    let [vx, vy, vs1] = [&x, &y, &s1].map(|t| step.tensor(t));
+    step.copy(vx, vy).unwrap();
+    step.repeat(4, |body| {
+        let tmp = body.workspace(BufferDType::F32, &[2, 64])?;
+        body.launch(&norm_k, &[vy], &[tmp, vs1], &[EPS])?;
+        body.copy(tmp, vy)
+    })
+    .unwrap();
+    let mut flat = gpu.compile(&mut stream, step).unwrap();
+    assert!(!flat.waits_for_host());
+    stream.replay(&mut flat).unwrap();
+    stream.synchronize().unwrap();
+    let journal = &driver.journal()[mark..];
+    assert!(!journal.iter().any(|line| line == "turn"), "{journal:?}");
+    assert!(!journal.iter().any(|line| line.contains("rime_count")), "{journal:?}");
+    assert!(!journal.iter().any(|line| line.starts_with("memset ")), "{journal:?}");
+    let launched = journal.iter().filter(|line| line.starts_with(&format!("launch {} ", norm.symbol))).count();
+    assert_eq!(launched, 4);
+
+    // 3. A loop of as many turns as the header says, unless it says to stop, then one of two `loops` kernels.
+    let adding = |constant: f32| {
         let part = LoopPart {
             dims: vec![64],
             nodes: vec![
                 LoopNode::Load { input: 0, at: LoopIndex::dim(0) },
-                LoopNode::Constant(LoopTy::F32, u64::from(c.to_bits())),
-                LoopNode::Binary { op: Binary::Add, left: 0, right: 1 },
+                LoopNode::Const(LoopTy::F32, u64::from(constant.to_bits())),
+                LoopNode::Binary(Binary::Add, 0, 1),
             ],
             fold: None,
             stores: vec![LoopStore::new(0, LoopIndex::dim(0), 2)],
         };
-        let loops_ir = Loops {
+        let loops = Loops {
             inputs: vec![LoopBuffer { ty: LoopTy::F32, count: 64 }],
             outputs: vec![LoopBuffer { ty: LoopTy::F32, count: 64 }],
             parts: vec![part],
             in_place: Vec::new(),
             scalars: Vec::new(),
         };
-        let gen = rime_ptx::codegen::loops::emit(&loops_ir, TargetSm::Sm100a).unwrap();
-        assert!(gen.ptx_text.contains("griddepcontrol.wait;"));
-        assert!(gen.ptx_text.contains("griddepcontrol.launch_dependents;"));
-        gen
+        rime_ptx::codegen::loops::emit(&loops, TARGET).unwrap()
     };
-    let loop_gen_a = make_loop_add_const(1.0);
-    let loop_gen_b = make_loop_add_const(2.0);
-    assert_ne!(loop_gen_a.symbol, loop_gen_b.symbol);
-    let loop_ka = load(&gpu, &loop_gen_a);
-    let loop_kb = load(&gpu, &loop_gen_b);
-    let mark_lpdl = driver.journal().len();
-    let mut step_lpdl = Step::new();
+    let (one, two) = (adding(1.0), adding(2.0));
+    assert_ne!(one.symbol, two.symbol);
+    let (one_k, two_k) = (load(&gpu, &one), load(&gpu, &two));
     let lx = gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap();
     let ly = gpu.zeros(&mut stream, BufferDType::F32, &[64]).unwrap();
-    let (vlx, vly) = (step_lpdl.tensor(&lx), step_lpdl.tensor(&ly));
-    let lmid = step_lpdl.workspace(BufferDType::F32, &[64]).unwrap();
-    step_lpdl.launch(&loop_ka, &[vlx], &[lmid], &[]).unwrap();
-    step_lpdl.launch(&loop_kb, &[lmid], &[vly], &[]).unwrap();
-    let mut g_lpdl = gpu.compile(&mut stream, step_lpdl).unwrap();
-    stream.replay(&mut g_lpdl).unwrap();
-    stream.synchronize().unwrap();
-    let lpdl_edges: Vec<&str> = driver.journal()[mark_lpdl..]
-        .iter()
-        .filter(|l| l.starts_with("pdl-edge "))
-        .map(String::as_str)
-        .collect();
-    assert_eq!(
-        lpdl_edges,
-        vec![format!("pdl-edge {} -> {}", loop_gen_a.symbol, loop_gen_b.symbol).as_str()]
-    );
-
-    // 4. Shape-polymorphic `<1 us` `DynamicWorkHeader` + `repeat_dynamic_count` + `switch`
-    //    patched in place with ZERO `set-node`, ZERO idle `upload`, and race-free in-flight upload.
-    let mut step_dyn = Step::new();
-    let hdr = step_dyn.dynamic_work_header().unwrap();
-    let limit = step_dyn
-        .dynamic_work_field(hdr, u64::from(rime_runtime::dynamic_work::OFF_DECODE_STEPS))
+    let mut step = Step::new();
+    let header = step.dynamic_work_header().unwrap();
+    let [limit, early, selector] = [OFF_DECODE_STEPS, OFF_EARLY_EXIT_FLAG, OFF_BRANCH_SELECTOR]
+        .map(|offset| step.dynamic_work_field(header, u64::from(offset)).unwrap());
+    let [vx, vy, vs1, vlx, vly] = [&x, &y, &s1, &lx, &ly].map(|t| step.tensor(t));
+    step.repeat_dynamic_count(limit, Some(early), |body| body.launch(&norm_k, &[vx], &[vy, vs1], &[EPS]))
         .unwrap();
-    let early = step_dyn
-        .dynamic_work_field(hdr, u64::from(rime_runtime::dynamic_work::OFF_EARLY_EXIT_FLAG))
-        .unwrap();
-    let selector = step_dyn
-        .dynamic_work_field(hdr, u64::from(rime_runtime::dynamic_work::OFF_BRANCH_SELECTOR))
-        .unwrap();
-    let (dvx, dvy, dvs) = (step_dyn.tensor(&x1), step_dyn.tensor(&y1), step_dyn.tensor(&s1));
-    let (dvlx, dvly) = (step_dyn.tensor(&lx), step_dyn.tensor(&ly));
-    step_dyn
-        .repeat_dynamic_count(limit, Some(early), |body| {
-            body.launch(&pdl_k, &[dvx], &[dvy, dvs], &[EPS])
-        })
-        .unwrap();
-    let mut arm0 = |b: &mut Step| b.launch(&loop_ka, &[dvlx], &[dvly], &[]);
-    let mut arm1 = |b: &mut Step| b.launch(&loop_kb, &[dvlx], &[dvly], &[]);
-    step_dyn.switch(selector, &mut [&mut arm0, &mut arm1]).unwrap();
-    let mut g_dyn = gpu.compile(&mut stream, step_dyn).unwrap();
-    assert!(!g_dyn.waits_for_host(), "dynamic-work graph must stay 100% monolithic on device");
-
-    let arm1_sym = loop_gen_b.symbol.clone();
-    let run_dyn_case = |stream: &mut Stream,
-                        g_dyn: &mut Graph,
-                        driver: &mut Driver,
-                        steps: u32,
-                        early_flag: u32,
-                        branch: u32| {
-        let mark = driver.journal().len();
-        stream
-            .replay_with_dynamic_work(g_dyn, &[], None, |h| {
-                h.decode_steps = steps;
-                h.early_exit_flag = early_flag;
-                h.branch_selector = branch;
-            })
-            .unwrap();
-        stream.synchronize().unwrap();
-        let slice = &driver.journal()[mark..];
-        assert!(
-            !slice.iter().any(|l| l.starts_with("set-node ")),
-            "dynamic work patching must never call cuGraphExecNodeSetParams"
-        );
-        assert!(
-            !slice.iter().any(|l| l.starts_with("upload ")),
-            "idle dynamic work patching must write host-mapped header directly with 0 HtoD upload"
-        );
-        let turns = slice.iter().filter(|l| l.as_str() == "turn").count();
-        let launched_arm = if slice.iter().any(|l| l.contains(&arm1_sym)) {
-            1u32
-        } else {
-            0u32
-        };
-        (turns, launched_arm)
+    let mut first = |arm: &mut Step| arm.launch(&one_k, &[vlx], &[vly], &[]);
+    let mut second = |arm: &mut Step| arm.launch(&two_k, &[vlx], &[vly], &[]);
+    step.switch(selector, &mut [&mut first, &mut second]).unwrap();
+    let mut dynamic = gpu.compile(&mut stream, step).unwrap();
+    assert!(!dynamic.waits_for_host());
+    let patched = |header: &mut rime_runtime::DynamicWorkHeader, (turns, stop, branch): (u32, u32, u32)| {
+        header.decode_steps = turns;
+        header.early_exit_flag = stop;
+        header.branch_selector = branch;
     };
-    assert_eq!(run_dyn_case(&mut stream, &mut g_dyn, &mut driver, 1, 0, 0), (1, 0));
-    assert_eq!(run_dyn_case(&mut stream, &mut g_dyn, &mut driver, 4, 0, 1), (4, 1));
-    assert_eq!(run_dyn_case(&mut stream, &mut g_dyn, &mut driver, 5, 1, 0), (0, 0));
-    assert_eq!(run_dyn_case(&mut stream, &mut g_dyn, &mut driver, 2, 0, 1), (2, 1));
-
-    // In-flight back-to-back replay while Replay 1 is held: Replay 2 automatically takes the
-    // stream-ordered bump-slab upload path instead of overwriting the live header, so Replay 1
-    // runs 3 turns and Replay 2 runs 1 turn (4 total) with 0 `set-node` calls.
-    let mark_flight = driver.journal().len();
+    // Turns taken and whether the second branch ran, for each header.
+    for (shape, want) in [((1, 0, 0), (1, false)), ((4, 0, 1), (4, true)), ((5, 1, 0), (0, false)), ((2, 0, 1), (2, true))] {
+        let mark = driver.journal().len();
+        stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, shape)).unwrap();
+        stream.synchronize().unwrap();
+        let journal = &driver.journal()[mark..];
+        assert!(!journal.iter().any(|line| line.starts_with("set-node ") || line.starts_with("upload ")), "{journal:?}");
+        let turns = journal.iter().filter(|line| *line == "turn").count();
+        let second_ran = journal.iter().any(|line| line.starts_with(&format!("launch {} ", two.symbol)));
+        assert_eq!((turns, second_ran), want, "{shape:?}");
+    }
+    // A replay held in flight reads its own header: the next one's patch is an upload ordered after it.
+    let mark = driver.journal().len();
     driver.hold(stream_handle);
-    stream
-        .replay_with_dynamic_work(&mut g_dyn, &[], None, |h| {
-            h.decode_steps = 3;
-            h.early_exit_flag = 0;
-            h.branch_selector = 0;
-        })
-        .unwrap();
-    stream
-        .replay_with_dynamic_work(&mut g_dyn, &[], None, |h| {
-            h.decode_steps = 1;
-            h.early_exit_flag = 0;
-            h.branch_selector = 1;
-        })
-        .unwrap();
+    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, (3, 0, 0))).unwrap();
+    stream.replay_with_dynamic_work(&mut dynamic, &[], None, |header| patched(header, (1, 0, 1))).unwrap();
     driver.finish(stream_handle);
     stream.synchronize().unwrap();
-    let flight_slice = &driver.journal()[mark_flight..];
-    assert!(
-        !flight_slice.iter().any(|l| l.starts_with("set-node ")),
-        "in-flight dynamic work replay must never call cuGraphExecNodeSetParams"
-    );
-    assert!(
-        flight_slice.iter().any(|l| l.starts_with("upload ")),
-        "in-flight back-to-back replay must fall back to stream-ordered upload"
-    );
-    let total_flight_turns = flight_slice.iter().filter(|l| l.as_str() == "turn").count();
-    assert_eq!(total_flight_turns, 4, "held Replay 1 (3 turns) + pipelined Replay 2 (1 turn) must total 4 turns");
+    let journal = &driver.journal()[mark..];
+    assert!(!journal.iter().any(|line| line.starts_with("set-node ")), "{journal:?}");
+    assert_eq!(journal.iter().filter(|line| line.starts_with("upload ")).count(), 1, "{journal:?}");
+    assert_eq!(journal.iter().filter(|line| *line == "turn").count(), 4, "{journal:?}");
 
-    drop((g_dyn, g_lpdl, loop_kb, loop_ka, ly, lx, g_flat, g_dep, g_disjoint, s2, s1, y2, y1, x2, x1, pdl_k, stream, gpu));
+    // 4. A copy of 128 elements in four tiles the header gates, into workspace a copy then reads whole.
+    let mut schedule = KernelSchedule::uniform_single_role(
+        "rime_gated_copy".into(),
+        KernelFamily::Reduction,
+        LaunchVariant::Main,
+        [4, 1, 1],
+        32,
+        vec![
+            TensorView::row_major(0, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, false),
+            TensorView::row_major(1, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, true),
+        ],
+        vec![ScheduleOp::elementwise(vec![0], 1, 0)],
+    );
+    schedule.cluster = [1, 1, 1];
+    let tiles = |view_id| ViewTileMap {
+        view_id,
+        global_shape: vec![128],
+        mappings: vec![TileDimMap { axis: 0, source: TileIndexSource::Grid(GridAxis::X), step: 32 }],
+    };
+    let program = TiledProgram {
+        schedule,
+        grid_remap: GridRemap::Identity,
+        tile_maps: vec![tiles(0), tiles(1)],
+        op_attachments: Default::default(),
+        physical_layout: None,
+    };
+    let launch = TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: false };
+    let gated = lower_tiled_schedule_with(&program, TARGET, launch).unwrap();
+    // SAFETY: rime-ptx lowered the PTX and its ABI together.
+    let gated_k = unsafe { Kernel::load_ptx(&gpu, &gated.ptx_text, &gated.kernel.name, &gated.abi, TARGET) }.unwrap();
+    let source = gpu.zeros(&mut stream, BufferDType::F32, &[128]).unwrap();
+    let copied = gpu.zeros(&mut stream, BufferDType::F32, &[128]).unwrap();
+    let mut step = Step::new().serial_placement();
+    let header = step.dynamic_work_header().unwrap();
+    let [vsource, vcopied] = [&source, &copied].map(|t| step.tensor(t));
+    let staged = step.workspace(BufferDType::F32, &[128]).unwrap();
+    step.launch(&gated_k, &[vsource, header], &[staged], &[]).unwrap();
+    step.copy(staged, vcopied).unwrap();
+    let mut gated_graph = gpu.compile(&mut stream, step).unwrap();
+    for tiles in [4, 1, 0] {
+        let mark = driver.journal().len();
+        stream.replay_with_dynamic_work(&mut gated_graph, &[], None, |header| header.num_tiles_x = tiles).unwrap();
+        stream.synchronize().unwrap();
+        let journal = &driver.journal()[mark..];
+        let zeroed = journal.iter().position(|line| line.starts_with("memset ") && line.contains(" 0 512 "));
+        let launched = journal.iter().position(|line| line.starts_with(&format!("launch {} ", gated.kernel.name)));
+        assert!(matches!((zeroed, launched), (Some(z), Some(l)) if z < l), "{tiles} tiles: {journal:?}");
+    }
+
+    drop((gated_graph, gated_k, copied, source, dynamic, two_k, one_k, ly, lx, flat, y, serial, overlapping, halves));
+    drop((s2, s1, whole, x, norm_k, stream, gpu));
     driver.assert_no_misuse();
 }
