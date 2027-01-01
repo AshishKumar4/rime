@@ -1645,15 +1645,66 @@ pub const COMPOSITE_SCHEMAS: &[CompositeSchema] = &[
         version: COMPOSITE_VERSION,
         attrs: PROJ_BWD_ATTRS,
         operands: &[
-            req_slot("saved_and_cotangent"),
+            opt_slot(
+                "w_down_w_codes",
+                "form == gated_chain && (want_dx || want_dw || want_dw_up == true) || form == gated_chain && want_dw_up == none && want_dw",
+            ),
+            opt_slot(
+                "w_down_w_scales",
+                "form == gated_chain && (want_dx || want_dw || want_dw_up == true) || form == gated_chain && want_dw_up == none && want_dw",
+            ),
+            opt_slot("w_w_codes", "want_dx"),
+            opt_slot("w_w_scales", "want_dx"),
+            opt_slot("w_up_w_codes", "want_dx && (form == gated_chain || banks == 2)"),
+            opt_slot("w_up_w_scales", "want_dx && (form == gated_chain || banks == 2)"),
+            opt_slot(
+                "x_t_codes",
+                "want_dw || want_dw_up == true || want_dw_up == none && (banks == 2 || form == gated_chain) && want_dw",
+            ),
+            opt_slot(
+                "x_t_scales",
+                "want_dw || want_dw_up == true || want_dw_up == none && (banks == 2 || form == gated_chain) && want_dw",
+            ),
+            opt_slot(
+                "joined",
+                "form == gated_chain && (want_dx || want_dw || want_dw_up == true) || form == gated_chain && want_dw_down == true && !keep_activation || form == gated_chain && want_dw_down == none && want_dw && !keep_activation",
+            ),
+            opt_slot(
+                "kept",
+                "form == gated_chain && want_dw_down == true && keep_activation || form == gated_chain && want_dw_down == none && want_dw && keep_activation",
+            ),
+            opt_slot("dy", "!quantized_cotangent"),
+            opt_slot("dy_up", "form == single && !quantized_cotangent && banks == 2"),
+            opt_slot("dy_codes", "form == single && quantized_cotangent && want_dx"),
+            opt_slot("dy_scales", "form == single && quantized_cotangent && want_dx"),
+            opt_slot("dy_up_codes", "form == single && quantized_cotangent && want_dx && banks == 2"),
+            opt_slot("dy_up_scales", "form == single && quantized_cotangent && want_dx && banks == 2"),
+            opt_slot("dy_t_codes", "form == single && quantized_cotangent && want_dw"),
+            opt_slot("dy_t_scales", "form == single && quantized_cotangent && want_dw"),
+            opt_slot(
+                "dy_up_t_codes",
+                "form == single && quantized_cotangent && banks == 2 && want_dw_up == true || form == single && quantized_cotangent && banks == 2 && want_dw_up == none && want_dw",
+            ),
+            opt_slot(
+                "dy_up_t_scales",
+                "form == single && quantized_cotangent && banks == 2 && want_dw_up == true || form == single && quantized_cotangent && banks == 2 && want_dw_up == none && want_dw",
+            ),
             opt_slot("group_offsets", "grouped"),
-            opt_slot("tensor_scales", "recipe == nvfp4"),
+            opt_slot("dy_tensor_scale", "recipe == nvfp4"),
+            opt_slot("w_tensor_scale", "recipe == nvfp4 && want_dx"),
+            opt_slot("x_tensor_scale", "recipe == nvfp4 && want_dw"),
         ],
         results: &[
             opt_slot("dx", "want_dx"),
             opt_slot("dw", "want_dw"),
-            opt_slot("dw_up", "want_dw_up"),
-            opt_slot("dw_down", "want_dw_down"),
+            opt_slot(
+                "dw_up",
+                "want_dw_up == true || want_dw_up == none && (banks == 2 || form == gated_chain) && want_dw",
+            ),
+            opt_slot(
+                "dw_down",
+                "want_dw_down == true || want_dw_down == none && form == gated_chain && want_dw",
+            ),
         ],
     },
     // --- Stage 4 recurrence step / backward / depthwise conv1d ---
@@ -2493,6 +2544,47 @@ mod tests {
                 td(Dtype::S32, &[4]),
             ],
             vec![td(Dtype::F32, &[4, 128])],
+        );
+
+        // 5. rime.proj_fwd & rime.proj_bwd arities match stage4_proj planner contracts.
+        check_admitted(
+            COMPOSITE_PROJ_FWD,
+            vec![
+                ("recipe".into(), AttrValue::Str("mxfp8".into())),
+                ("out_dtype".into(), AttrValue::Str("bf16".into())),
+            ],
+            vec![td(Dtype::Bf16, &[256, 256]), td(Dtype::F32, &[256, 256])],
+            vec![
+                td(Dtype::Bf16, &[256, 256]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+            ],
+        );
+        check_admitted(
+            COMPOSITE_PROJ_BWD,
+            vec![
+                ("recipe".into(), AttrValue::Str("mxfp8".into())),
+                ("out_dtype".into(), AttrValue::Str("bf16".into())),
+                ("grad_dtype".into(), AttrValue::Str("f32".into())),
+                ("quantized_cotangent".into(), AttrValue::Bool(true)),
+            ],
+            vec![
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+                td(Dtype::F8E4M3Fn, &[256, 256]),
+                td(Dtype::F8E8M0Fnu, &[2, 2, 32, 16]),
+            ],
+            vec![td(Dtype::Bf16, &[256, 256]), td(Dtype::F32, &[256, 256])],
         );
     }
 }

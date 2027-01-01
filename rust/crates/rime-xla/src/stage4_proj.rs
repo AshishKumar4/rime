@@ -37,10 +37,10 @@ use rime_ptx::codegen::rows::{
 };
 
 use crate::compile::{CompiledKernel, LaunchSlot};
-use crate::plan::{PlanOutcome, PlanResult};
+use crate::plan::PlanResult;
 use crate::stage4_bridge::{
-    AttrMap, PlanCursor, Stage4SlotInput, Stage4SlotPlan, WireCodec, check_compile_target,
-    check_plan_target, device_facts, emission_failure, emit_reason, finalize_stage4_compile_slots,
+    AttrMap, Stage4SlotInput, Stage4SlotPlan, check_compile_target, check_plan_target,
+    device_facts, emission_failure, emit_reason, finalize_stage4_compile_slots,
     finalize_stage4_plan_slots, pack_flags_u16, positive_u32_dim, read_plan_header,
     row_major_layout, wire_dtype_to_io_dtype, wire_enum, write_plan_header, write_wire,
 };
@@ -1889,8 +1889,8 @@ impl Stage4ProjPlan {
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self, XlaError> {
-        let mut cur = PlanCursor::new(bytes, MAGIC_STAGE4_PROJ_PLAN, "stage4_proj")?;
-        let (target_sm, max_smem_bytes, sm_count) = read_plan_header(&mut cur)?;
+        let (mut cur, target_sm, max_smem_bytes, sm_count) =
+            read_plan_header(bytes, MAGIC_STAGE4_PROJ_PLAN, "stage4_proj")?;
         let direction: ProjDirection = cur.read_wire()?;
         let recipe: ProjRecipe = cur.read_wire()?;
         let form: ProjForm = cur.read_wire()?;
@@ -1973,7 +1973,7 @@ fn build_proj_plan(
         COMPOSITE_PROJ_BWD => ProjDirection::Bwd,
         other => return Ok(Err(format!("unknown proj composite {other:?}"))),
     };
-    let mut attrs = AttrMap::new(&req.composite_name, &req.attrs)?;
+    let mut attrs = AttrMap::build(&req.composite_name, &req.attrs)?;
     let recipe = match ProjRecipe::from_str_name(attrs.take_req_str("recipe")?) {
         Ok(r) => r,
         Err(why) => return Ok(Err(why)),
