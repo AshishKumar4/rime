@@ -138,26 +138,8 @@ fn push_dynamic_work_abi_param(
     scalar_rules: &mut Vec<ScalarParamRule>,
     arg_specs: &mut Vec<FormalBufferSpec>,
 ) -> Result<(), RowSpecError> {
-    let arg_u8 = u8::try_from(arg_specs.len()).map_err(|_| RowSpecError::InvalidChainConfig)?;
-    params.push(PtxParam {
-        name: "p_dyn_work".into(),
-        kind: PtxParamKind::Scalar(PtxType::U64),
-    });
-    param_roles.push(FormalParamRole::DeviceArg(arg_u8));
-    scalar_rules.push(ScalarParamRule::Any);
-    arg_specs.push(FormalBufferSpec {
-        dtype_mask: dtype_bit(crate::codegen::tma::BufferDType::U32),
-        rank: Some(1),
-        dims: [
-            DimConstraint::Fixed(1024),
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-            DimConstraint::AnyPos,
-        ],
-        same_dtype_as_arg: None,
-    });
-    Ok(())
+    super::push_dynamic_work_abi_param(params, param_roles, scalar_rules, arg_specs)
+        .ok_or(RowSpecError::InvalidChainConfig)
 }
 
 fn emit_row_dynamic_work_check(body: &mut Vec<String>, dw: Option<DynamicWorkBound>) {
