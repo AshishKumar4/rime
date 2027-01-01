@@ -431,12 +431,6 @@ pub fn build_tiled_batched_chunk_recurrence_fwd(
     block_threads: u32,
 ) -> Result<TiledProgram, TiledProgramError> {
     let (c64, dk32, dv32, gqa_group, num_chunks, c32) = cfg.validate()?;
-    if cfg.epilogue_norm.is_some() || cfg.prologue_qknorm_rope.is_some() {
-        return Err(TiledProgramError::InvalidGlobalShape {
-            view: 0,
-            detail: "build_tiled_batched_chunk_recurrence_bwd does not yet support fused epilogue_norm or prologue_qknorm_rope backward adjoints (pass None)".into(),
-        });
-    }
     let (b, hk, hv, t, dk, dv) = (
         cfg.batch, cfg.num_k_heads, cfg.num_v_heads, cfg.seq_len, cfg.key_dim, cfg.value_dim,
     );
