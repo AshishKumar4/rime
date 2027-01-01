@@ -4100,19 +4100,10 @@ fn try_fuse_existing_product(
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
         let Some(cand) = prepare_existing_hook_candidate(
-            graph,
-            index,
-            claimed,
-            node_id,
-            out_val,
-            &[m_raw, n_raw],
-            bare_out_dtype,
-            HookIndex::ELEMENT,
-            mma_dtype,
+            graph, index, claimed, node_id, out_val, &[m_raw, n_raw],
+            bare_out_dtype, HookIndex::ELEMENT, mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
-            orig_reads,
-            (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()),
-            use_flags,
+            orig_reads, (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()), use_flags,
         ) else {
             continue;
         };
@@ -4448,19 +4439,10 @@ fn try_fuse_grouped_tgmm(
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
         let Some(cand) = prepare_existing_hook_candidate(
-            graph,
-            index,
-            claimed,
-            node_id,
-            out_val,
-            &[groups_u64, n_raw, k_raw],
-            bare_out_dtype,
-            elem_idx,
-            mma_dtype,
+            graph, index, claimed, node_id, out_val, &[groups_u64, n_raw, k_raw],
+            bare_out_dtype, elem_idx, mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
-            orig_reads,
-            (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()),
-            use_flags,
+            orig_reads, (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()), use_flags,
         ) else {
             continue;
         };
