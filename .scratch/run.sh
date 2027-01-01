@@ -5,13 +5,13 @@ mkdir -p .scratch/out
 echo "=== 1. tools/duplicates.py --base d8b25bc1802a25f7cebf0ea70490b71c6413f39c ==="
 timeout -k 10 120 python3 tools/duplicates.py --base d8b25bc1802a25f7cebf0ea70490b71c6413f39c | tee .scratch/out/duplicates.log
 
-echo "=== 2. cargo clippy --tests -D warnings ==="
+echo "=== 2. cargo clippy --tests -D warnings (CPU crates) ==="
 timeout -k 10 600 cargo clippy --manifest-path rust/Cargo.toml \
-  -p rime-ptx -p rime-fusion -p rime-xla -p rime-pjrt -p rime-runtime -p rime-pjrt-cuda \
+  -p rime-ptx -p rime-fusion -p rime-xla -p rime-pjrt \
   --tests -- -D warnings 2>&1 | tee .scratch/out/clippy.log
 
 echo "=== 3. rime-fusion full lib tests ==="
-timeout -k 10 300 cargo test --manifest-path rust/Cargo.toml -p rime-fusion --lib -- --nocapture 2>&1 | tee .scratch/out/rime_fusion.log
+timeout -k 10 300 cargo test --manifest-path rust/Cargo.toml -p rime-fusion --lib 2>&1 | tee .scratch/out/rime_fusion.log
 
 echo "=== 4. rime-xla targeted tests ==="
 timeout -k 10 300 cargo test --manifest-path rust/Cargo.toml -p rime-xla --lib \
