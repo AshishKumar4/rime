@@ -397,6 +397,11 @@ pub(super) fn product_attachment_flags(
     }
 }
 
+/// Max columns loaded per `tcgen05.ld` iteration for non-`ReleaseBeforeStore` TMEM drains:
+/// 16 columns (4 `v4.f32` quads) saturates 128-bit store width while keeping register usage
+/// within 64 regs/thread (zero spills on `ptxas 13.4` even inside complex FlashAttention loops).
+const NON_RBS_TMEM_DRAIN_CHUNK: u32 = 16;
+
 /// Optimal power-of-two `tcgen05.ld.sync.aligned.32x32b.x{rep}` chunk width for `n_cols` columns.
 pub(super) const fn tmem_drain_chunk(n_cols: u32, max_chunk: u32) -> u32 {
     let mut c = max_chunk;
@@ -446,7 +451,7 @@ fn record_tmem_drain_budget(
     } else if is_rbs {
         *max_tmem_drain_regs = (*max_tmem_drain_regs).max(n_cols);
     } else if !fragmented {
-        let need = tmem_drain_chunk(n_cols, 32);
+        let need = tmem_drain_chunk(n_cols, NON_RBS_TMEM_DRAIN_CHUNK);
         *max_tmem_drain_regs = (*max_tmem_drain_regs).max(need);
     }
 }
@@ -680,7 +685,7 @@ impl Products {
                 } else {
                     c.atom.n
                 };
-                let chunk = tmem_drain_chunk(drain_w, 32);
+                let chunk = tmem_drain_chunk(drain_w, NON_RBS_TMEM_DRAIN_CHUNK);
                 result.max_tmem_drain_regs = result.max_tmem_drain_regs.max(chunk);
             }
             let (native_accum_depth, store_accum_depth, wgmma_in_place_accum) =
@@ -1444,7 +1449,7 @@ pub(super) fn emit_tmem_drain_vec(
         return emit_drain_tld_regs(body);
     }
 
-    let chunk = tmem_drain_chunk(n_cols, if release_before_store { 64 } else { 32 });
+    let chunk = tmem_drain_chunk(n_cols, if release_before_store { 64 } else { NON_RBS_TMEM_DRAIN_CHUNK });
     if chunk == 1 {
         body.push("mov.u32 %r_tcidx, 0;".into());
         if n_cols > 1 {

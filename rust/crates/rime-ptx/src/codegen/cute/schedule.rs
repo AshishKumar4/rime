@@ -6469,7 +6469,7 @@ pub fn lower_tiled_schedule(
         directives: KernelDirectives {
             reqntid: Some(schedule.block),
             maxntid: None,
-            minnctapersm: emits_setmaxnreg.then_some(1),
+            minnctapersm: (emits_setmaxnreg || u64::from(smem_bytes) * 2 > caps.max_smem_bytes).then_some(1),
             reqnctapercluster: (cluster_ctas > 1).then_some(schedule.cluster),
         },
         extern_shared_sym: (smem_bytes > 0).then(|| "smem_sched".into()),
