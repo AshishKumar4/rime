@@ -1199,6 +1199,9 @@ pub(super) fn emit_tmem_tma_store(
             .map_err(ScheduleLowerError::UnsupportedFeature)?;
         emit_role_sync(body, role_ctx)?;
         let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}");
+        let global_cols = tile_map
+            .and_then(|tm| tm.global_shape.last().copied())
+            .filter(|&gn| !gn.is_multiple_of(u64::from(vp.inner_elems)));
         emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
             let c0 = if out_col == 0 {
                 "%r_tmac0"
@@ -1206,6 +1209,10 @@ pub(super) fn emit_tmem_tma_store(
                 b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
                 "%r_tmac0_cur"
             };
+            if let Some(gn) = global_cols {
+                b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
+                b.push(format!("@%p_done bra {sdone};"));
+            }
             let coords = [c0, "%r_tmac1", "%r_tmac2"];
             emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
             b.push("cp.async.bulk.commit_group;".into());
