@@ -17,10 +17,11 @@ sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release 
   -p rime-ptx --lib codegen::cute::schedule::tests::tiled_w2_smem_overlay_bulk_wait_subrole_and_gapped_ts_e2e \
   2>&1 | tee "$OUT_DIR/ptx_w2.txt" | tail -n 20
 
-echo "=== 2. cargo clippy touched crates ==="
+echo "=== 2. cargo clippy touched crates + duplicates check ==="
 sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --locked \
   -p rime-schedule -p rime-mosaic-tpu -p rime-ptx -p rime-py --all-targets -- -D warnings \
   2>&1 | tee "$OUT_DIR/clippy.txt" | tail -n 20
+python3 tools/duplicates.py --base d8b25bc18 2>&1 | tee "$OUT_DIR/duplicates.txt" || true
 
 echo "=== 3. verify OpenXLA Mosaic dialect + real libtpu compile-only (v5e & v6e) ==="
 export UV_LINK_MODE=copy
