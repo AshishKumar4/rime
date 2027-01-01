@@ -110,8 +110,31 @@ pub(super) struct TmaSchedulePlan {
     pub(super) tmem_tma_multi_atom: bool,
     /// Maximum `atom_elems` loaded per `tcgen05.ld` chunk across `Tmem -> Gmem` TMA stores.
     pub(super) tmem_tma_max_chunk_cols: u32,
+    /// GMEM output views written via chunked `Tmem -> Gmem` TMA stores (eligible for 64-row split).
+    pub(super) tmem_tma_views: BTreeSet<BufferId>,
     /// Non-zero `k_tiles` when a `TileOpAttachment::PersistentTileLoop` encloses a `RingCycle`.
     pub(super) persistent_k_tiles: u64,
+}
+
+impl TmaSchedulePlan {
+    /// Halves `[128, atom_cols]` `Tmem -> Gmem` TMA store boxes to `[64, atom_cols]` (`8 KiB`
+    /// per `B128` chunk) so tight SMEM slack (e.g. `256×384 st=5`, `256×192 st=7`, or half-SMEM
+    /// 2-CTA occupancy) still fits `2..=3` overlapped TMA store buffers.
+    pub(super) fn downgrade_tmem_tma_to_64_rows(&mut self) {
+        if self.tmem_tma_views.is_empty() {
+            return;
+        }
+        let mut max_chunk = 0u32;
+        for &vid in &self.tmem_tma_views {
+            if let Some(vp) = self.views.get_mut(&vid) {
+                if vp.outer_rows == 128 {
+                    vp.outer_rows = 64;
+                }
+                max_chunk = max_chunk.max(vp.outer_rows.saturating_mul(vp.atom_bytes));
+            }
+        }
+        self.tmem_tma_stage_bytes = max_chunk;
+    }
 }
 
 /// Checks with zero allocations and no grid-size cap whether any cluster in `sched.grid` contains
@@ -453,6 +476,7 @@ impl TmaSchedulePlan {
                 plan.tmem_tma_stage_bytes = plan.tmem_tma_stage_bytes.max(chunk_bytes);
                 plan.tmem_tma_multi_atom |= num_atoms > 1;
                 plan.tmem_tma_max_chunk_cols = plan.tmem_tma_max_chunk_cols.max(atom_elems);
+                plan.tmem_tma_views.insert(gmem_v.id);
             }
             let row_wise = !is_tmem_store && swizzle == SwizzleMode::None && num_atoms > 1;
             let vp = TmaViewPlan {
@@ -1144,6 +1168,13 @@ pub(super) fn emit_tmem_tma_store(
     emit_tma_coords(body, vp.rank, tile_map, active_loop_trips)?;
 
     let chunk_bytes = vp.outer_rows * vp.atom_bytes;
+    let row_passes = 128 / vp.outer_rows;
+    if !matches!(row_passes, 1 | 2) || !128u32.is_multiple_of(vp.outer_rows) {
+        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+            "TMEM -> GMEM TmaTransfer outer_rows {} must be 64 or 128",
+            vp.outer_rows
+        )));
+    }
     let vecs = vp.atom_bytes / 16;
     let reg_names: Vec<String> = (0..vp.atom_elems).map(|j| format!("%f_tld{j}")).collect();
     let reg_refs: Vec<&str> = reg_names.iter().map(String::as_str).collect();
@@ -1152,17 +1183,22 @@ pub(super) fn emit_tmem_tma_store(
     } else {
         TmaCopyMode::Store
     };
+    let global_cols = tile_map
+        .and_then(|tm| tm.global_shape.last().copied())
+        .filter(|&gn| !gn.is_multiple_of(u64::from(vp.inner_elems)));
+    let global_rows = tile_map
+        .and_then(|tm| {
+            tm.global_shape
+                .len()
+                .checked_sub(2)
+                .and_then(|ax| tm.global_shape.get(ax).copied())
+        })
+        .filter(|&gm| cta_group > 1 || !gm.is_multiple_of(128));
     let mut last_tmem_wait: Option<usize> = None;
 
     for (ai, &(tmem_col, out_col)) in atoms.iter().enumerate() {
-        let ai_u32 = ai as u32;
-        if ai_u32 >= buf_cnt {
-            let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}");
-            emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
-                b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
-            });
-            emit_role_sync(body, role_ctx)?;
-        }
+        // Issue `tcgen05.ld` BEFORE waiting for prior TMA store buffer reuse so TMEM read latency
+        // overlaps in-flight TMA GMEM stores.
         if tmem_col == 0 {
             emit_tcgen05_ld(body, Tcgen05LdShape::S32x32b, &reg_refs, "%r_off");
         } else {
@@ -1172,83 +1208,107 @@ pub(super) fn emit_tmem_tma_store(
         emit_tcgen05_wait_ld(body);
         last_tmem_wait = Some(body.len());
 
-        let buf_slot = ai_u32 % buf_cnt;
-        body.push(format!("add.u32 %r_tma_dst, %r_smem, {};", stage_off + buf_slot * chunk_bytes));
-        for g in 0..vecs {
-            body.push(format!("mad.lo.u32 %r_saddr, %r_i, {}, {};", vp.atom_bytes, g * 16));
-            emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
-            body.push("add.u32 %r_saddr, %r_saddr, %r_tma_dst;".into());
-            match dst_dtype {
-                ScalarDType::Bf16 | ScalarDType::F16 => {
-                    let cvt = if dst_dtype == ScalarDType::Bf16 {
-                        "cvt.rn.bf16x2.f32"
-                    } else {
-                        "cvt.rn.f16x2.f32"
-                    };
-                    let base = (g * 8) as usize;
-                    for p in 0..4usize {
+        for rp in 0..row_passes {
+            let issue_idx = (ai as u32) * row_passes + rp;
+            if issue_idx >= buf_cnt {
+                let wdone = format!("L_TMEM_TMA_W_{op_idx}_{ai}_{rp}");
+                emit_tma_elected(body, role_ctx, "%p_tma", &wdone, |b| {
+                    b.push(format!("cp.async.bulk.wait_group.read {};", buf_cnt - 1));
+                });
+                emit_role_sync(body, role_ctx)?;
+            }
+
+            let buf_slot = issue_idx % buf_cnt;
+            body.push(format!("add.u32 %r_tma_dst, %r_smem, {};", stage_off + buf_slot * chunk_bytes));
+            let st_skip = (row_passes == 2).then(|| format!("L_TMEM_TMA_HS_{op_idx}_{ai}_{rp}"));
+            let row_reg = if let Some(ref lbl) = st_skip {
+                if rp == 0 {
+                    body.push("setp.ge.u32 %p_done, %r_i, 64;".into());
+                    body.push(format!("@%p_done bra {lbl};"));
+                    "%r_i"
+                } else {
+                    body.push("setp.lt.u32 %p_done, %r_i, 64;".into());
+                    body.push(format!("@%p_done bra {lbl};"));
+                    body.push("sub.u32 %r_row, %r_i, 64;".into());
+                    "%r_row"
+                }
+            } else {
+                "%r_i"
+            };
+            for g in 0..vecs {
+                body.push(format!("mad.lo.u32 %r_saddr, {row_reg}, {}, {};", vp.atom_bytes, g * 16));
+                emit_tma_swizzle(body, "%r_saddr", "%r_tmp", vp.swizzle);
+                body.push("add.u32 %r_saddr, %r_saddr, %r_tma_dst;".into());
+                match dst_dtype {
+                    ScalarDType::Bf16 | ScalarDType::F16 => {
+                        let cvt = if dst_dtype == ScalarDType::Bf16 {
+                            "cvt.rn.bf16x2.f32"
+                        } else {
+                            "cvt.rn.f16x2.f32"
+                        };
+                        let base = (g * 8) as usize;
+                        for p in 0..4usize {
+                            body.push(format!(
+                                "{cvt} %b_tmast{p}, {}, {};",
+                                reg_refs[base + 2 * p + 1],
+                                reg_refs[base + 2 * p]
+                            ));
+                        }
+                        body.push(
+                            "st.shared.v4.b32 [%r_saddr], {%b_tmast0, %b_tmast1, %b_tmast2, %b_tmast3};"
+                                .into(),
+                        );
+                    }
+                    ScalarDType::F32 => {
+                        let base = (g * 4) as usize;
                         body.push(format!(
-                            "{cvt} %b_tmast{p}, {}, {};",
-                            reg_refs[base + 2 * p + 1],
-                            reg_refs[base + 2 * p]
+                            "st.shared.v4.f32 [%r_saddr], {{{}, {}, {}, {}}};",
+                            reg_refs[base],
+                            reg_refs[base + 1],
+                            reg_refs[base + 2],
+                            reg_refs[base + 3]
                         ));
                     }
-                    body.push(
-                        "st.shared.v4.b32 [%r_saddr], {%b_tmast0, %b_tmast1, %b_tmast2, %b_tmast3};"
-                            .into(),
-                    );
-                }
-                ScalarDType::F32 => {
-                    let base = (g * 4) as usize;
-                    body.push(format!(
-                        "st.shared.v4.f32 [%r_saddr], {{{}, {}, {}, {}}};",
-                        reg_refs[base],
-                        reg_refs[base + 1],
-                        reg_refs[base + 2],
-                        reg_refs[base + 3]
-                    ));
-                }
-                other => {
-                    return Err(ScheduleLowerError::UnsupportedFeature(format!(
-                        "TMEM -> GMEM TmaTransfer unsupported output dtype {other:?}"
-                    )));
+                    other => {
+                        return Err(ScheduleLowerError::UnsupportedFeature(format!(
+                            "TMEM -> GMEM TmaTransfer unsupported output dtype {other:?}"
+                        )));
+                    }
                 }
             }
+            if let Some(ref lbl) = st_skip {
+                body.push(format!("{lbl}:"));
+            }
+            emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
+                .map_err(ScheduleLowerError::UnsupportedFeature)?;
+            emit_role_sync(body, role_ctx)?;
+            let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}_{rp}");
+            emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
+                let c1 = if rp == 0 {
+                    "%r_tmac1"
+                } else {
+                    b.push(format!("add.u32 %r_tmarow, %r_tmac1, {};", rp * vp.outer_rows));
+                    "%r_tmarow"
+                };
+                if let Some(gm) = global_rows {
+                    b.push(format!("setp.ge.u32 %p_done, {c1}, {gm};"));
+                    b.push(format!("@%p_done bra {sdone};"));
+                }
+                let c0 = if out_col == 0 {
+                    "%r_tmac0"
+                } else {
+                    b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
+                    "%r_tmac0_cur"
+                };
+                if let Some(gn) = global_cols {
+                    b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
+                    b.push(format!("@%p_done bra {sdone};"));
+                }
+                let coords = [c0, c1, "%r_tmac2"];
+                emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
+                b.push("cp.async.bulk.commit_group;".into());
+            });
         }
-        emit_proxy_fence(body, MemorySpace::Smem, Scope::Cta)
-            .map_err(ScheduleLowerError::UnsupportedFeature)?;
-        emit_role_sync(body, role_ctx)?;
-        let sdone = format!("L_TMEM_TMA_S_{op_idx}_{ai}");
-        let global_cols = tile_map
-            .and_then(|tm| tm.global_shape.last().copied())
-            .filter(|&gn| !gn.is_multiple_of(u64::from(vp.inner_elems)));
-        let global_rows = tile_map
-            .and_then(|tm| {
-                tm.global_shape
-                    .len()
-                    .checked_sub(2)
-                    .and_then(|ax| tm.global_shape.get(ax).copied())
-            })
-            .filter(|&gm| cta_group > 1 || !gm.is_multiple_of(u64::from(vp.outer_rows)));
-        emit_tma_elected(body, role_ctx, "%p_tma", &sdone, |b| {
-            if let Some(gm) = global_rows {
-                b.push(format!("setp.ge.u32 %p_done, %r_tmac1, {gm};"));
-                b.push(format!("@%p_done bra {sdone};"));
-            }
-            let c0 = if out_col == 0 {
-                "%r_tmac0"
-            } else {
-                b.push(format!("add.u32 %r_tmac0_cur, %r_tmac0, {out_col};"));
-                "%r_tmac0_cur"
-            };
-            if let Some(gn) = global_cols {
-                b.push(format!("setp.ge.u32 %p_done, {c0}, {gn};"));
-                b.push(format!("@%p_done bra {sdone};"));
-            }
-            let coords = [c0, "%r_tmac1", "%r_tmac2"];
-            emit_tma_copy(b, vp.rank, mode, "%r_tma_dst", tma_reg, &coords[..usize::from(vp.rank)]);
-            b.push("cp.async.bulk.commit_group;".into());
-        });
     }
     let fdone = format!("L_TMEM_TMA_F_{op_idx}");
     emit_tma_elected(body, role_ctx, "%p_tma", &fdone, |b| {

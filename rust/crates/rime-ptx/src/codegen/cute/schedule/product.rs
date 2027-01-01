@@ -291,6 +291,10 @@ pub(super) struct Products {
     /// `LoopStart` op index -> product op indices whose WGMMA `%f_wg*` banks must be zeroed once
     /// before entering the loop (both `FusedKLoop` and explicit in-place `ProductAccum`).
     pub(super) pre_zero_loops: BTreeMap<usize, Vec<usize>>,
+    /// `LoopStart` op index -> deferred SS `tcgen05` product op indices whose `emit_tmem_role_sync`
+    /// is hoisted once before loop entry (PTX ISA §9.7.16.4: consecutive elected-lane `tcgen05.mma`
+    /// ops with no intervening `tcgen05.{ld,st}` need zero intra-loop barriers).
+    pub(super) pre_loop_tmem_sync: BTreeMap<usize, Vec<usize>>,
     pub(super) matrix_aligns: BTreeMap<BufferId, u32>,
     pub(super) fused_loops: Vec<FusedKLoop>,
     pub(super) reg_drain_copies: BTreeMap<usize, (usize, BufferId)>,
@@ -322,6 +326,8 @@ pub(super) struct Product {
     /// 2D warp grid `(warps_m, warps_n)` for hardware `ldmatrix.x4`/`x2` + register-tiled `mma.sync`.
     pub(super) ms_grid: Option<(u32, u32)>,
     pub(super) defer_wait: bool,
+    /// True when `emit_tmem_role_sync` is hoisted once before the enclosing K-loop (`pre_loop_tmem_sync`).
+    pub(super) hoist_tmem_sync: bool,
 }
 
 /// Chooses a balanced 2D `(warps_m, warps_n)` warp grid for register-tiled `ldmatrix` + `mma.sync`
@@ -891,6 +897,7 @@ impl Products {
                     wgmma_in_place_accum,
                     ms_grid: c.ms_grid,
                     defer_wait: c.defer_wait && !matches!(c.atom.kind, MmaAtomKind::MmaSync),
+                    hoist_tmem_sync: false,
                 },
             );
         }
@@ -928,6 +935,50 @@ impl Products {
         }
 
         result.detect_fused_k_loops(schedule, attachments, &role_of, views);
+
+        // Hoist `emit_tmem_role_sync` out of inner SS `tcgen05` K-loops when no other op in that
+        // loop accesses TMEM (avoiding 128-thread `barrier.sync` stalls on every K-step).
+        let mut loop_stack: Vec<usize> = Vec::new();
+        let mut inner_loops: Vec<(usize, usize)> = Vec::new();
+        for (i, op) in schedule.ops.iter().enumerate() {
+            match op {
+                ScheduleOp::LoopStart { .. } => loop_stack.push(i),
+                ScheduleOp::LoopEnd { .. } => {
+                    if let Some(start) = loop_stack.pop()
+                        && !schedule.ops[start + 1..i]
+                            .iter()
+                            .any(|o| matches!(o, ScheduleOp::LoopStart { .. } | ScheduleOp::LoopEnd { .. }))
+                    {
+                        inner_loops.push((start, i));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let op_touches_tmem = |j: usize| -> bool {
+            let op = &schedule.ops[j];
+            let att = attachments.get(&j);
+            views.iter().any(|(&vid, v)| {
+                v.space == MemorySpace::Tmem
+                    && (op_touches_view(op, vid) != (false, false)
+                        || att.is_some_and(|a| attachment_touches(a, vid) != (false, false)))
+            })
+        };
+        for (l_start, l_end) in inner_loops {
+            let tmem_ops: Vec<usize> = (l_start + 1..l_end).filter(|&j| op_touches_tmem(j)).collect();
+            if tmem_ops.len() == 1 {
+                let p_idx = tmem_ops[0];
+                if let Some(prod) = result.by_op.get_mut(&p_idx)
+                    && prod.defer_wait
+                    && prod.native_accum_depth.is_some()
+                    && prod.a_tmem_src.is_none()
+                    && matches!(prod.atom.kind, MmaAtomKind::Tcgen05 { .. })
+                {
+                    prod.hoist_tmem_sync = true;
+                    result.pre_loop_tmem_sync.entry(l_start).or_default().push(p_idx);
+                }
+            }
+        }
         result
     }
 
@@ -2289,10 +2340,12 @@ impl Product {
                 if self.cta_group == 2 && !ctx.is_partial() {
                     emit_cluster_barrier(body);
                 }
-                if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
-                    emit_tmem_role_sync(body, self.cta_group, ctx)?;
-                } else {
-                    body.push("tcgen05.fence::after_thread_sync;".into());
+                if !self.hoist_tmem_sync {
+                    if self.tmem_dst.is_some() || self.native_accum_depth.is_some() {
+                        emit_tmem_role_sync(body, self.cta_group, ctx)?;
+                    } else {
+                        body.push("tcgen05.fence::after_thread_sync;".into());
+                    }
                 }
                 let issue_done_lbl = format!("L_MMA_ISSUE_DONE_{op_idx}");
                 body.push(format!("@!%p_mma bra {issue_done_lbl};"));
