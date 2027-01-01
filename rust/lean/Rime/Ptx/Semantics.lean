@@ -2293,10 +2293,6 @@ private theorem operand_address_tail (sw : rime_ptx.rime_cute.swizzle.SwizzleMod
   intro r hr
   simp only [hr.1, hi5, hi4, hi3, hbef]
 
-private theorem result_bind_assoc {α β γ : Type} (m : Result α) (f : α → Result β) (g : β → Result γ) :
-    ((m >>= f) >>= g) = (m >>= fun x => f x >>= g) := by
-  cases m <;> rfl
-
 private theorem operand_address_b128_atom32b_tail
     (start first_line before at_ : Std.U32)
     (hbef : before.val = 128 * ((8 - first_line.val % 8) % 8))
@@ -2362,8 +2358,28 @@ private theorem u32_two_dim_then {α : Type} (a d1 m1 s1 b d2 m2 s2 : Std.U32)
     (do let i ← a % d1; let i1 ← i * m1; let i2 ← a / d1; let i3 ← i2 * s1; let i4 ← i1 + i3
         let i5 ← b % d2; let i6 ← i5 * m2; let i7 ← i4 + i6; let i8 ← b / d2; let i9 ← i8 * s2
         let r ← i7 + i9; k r) ⦃ Q ⦄ := by
-  have hspec := WP.spec_bind (u32_two_dim_spec a d1 m1 s1 b d2 m2 s2 ha hb hd1 hd2 hm1 hm2 hs1 hs2) hk
-  simpa only [result_bind_assoc] using hspec
+  have hmax : UScalar.max .U32 = 2 ^ 32 - 1 := by simp [U32.max, U32.numBits]
+  apply WP.spec_bind (U32.rem_spec a (by omega)); intro i hi
+  have hi_le : i.val ≤ 1023 := by rw [hi]; have := Nat.mod_le a.val d1.val; omega
+  have hi1_bd : i.val * m1.val ≤ 1023 * 128 := Nat.mul_le_mul hi_le hm1
+  apply WP.spec_bind (UScalar.mul_spec (x := i) (y := m1) (by omega)); intro i1 hi1
+  apply WP.spec_bind (U32.div_spec a (by omega)); intro i2 hi2
+  have hi2_le : i2.val ≤ 1023 := by rw [hi2]; have := Nat.div_le_self a.val d1.val; omega
+  have hi3_bd : i2.val * s1.val ≤ 1023 * 2 ^ 20 := Nat.mul_le_mul hi2_le (by omega)
+  apply WP.spec_bind (UScalar.mul_spec (x := i2) (y := s1) (by omega)); intro i3 hi3
+  apply WP.spec_bind (UScalar.add_spec (x := i1) (y := i3) (by rw [hi1, hi3]; omega)); intro i4 hi4
+  apply WP.spec_bind (U32.rem_spec b (by omega)); intro i5 hi5
+  have hi5_le : i5.val ≤ 1023 := by rw [hi5]; have := Nat.mod_le b.val d2.val; omega
+  have hi6_bd : i5.val * m2.val ≤ 1023 * 128 := Nat.mul_le_mul hi5_le hm2
+  apply WP.spec_bind (UScalar.mul_spec (x := i5) (y := m2) (by omega)); intro i6 hi6
+  apply WP.spec_bind (UScalar.add_spec (x := i4) (y := i6) (by rw [hi4, hi1, hi3, hi6]; omega)); intro i7 hi7
+  apply WP.spec_bind (U32.div_spec b (by omega)); intro i8 hi8
+  have hi8_le : i8.val ≤ 1023 := by rw [hi8]; have := Nat.div_le_self b.val d2.val; omega
+  have hi9_bd : i8.val * s2.val ≤ 1023 * 2 ^ 20 := Nat.mul_le_mul hi8_le (by omega)
+  apply WP.spec_bind (UScalar.mul_spec (x := i8) (y := s2) (by omega)); intro i9 hi9
+  apply WP.spec_bind (UScalar.add_spec (x := i7) (y := i9) (by rw [hi7, hi4, hi1, hi3, hi6, hi9]; omega))
+  intro r hr
+  exact hk r (by rw [hr, hi7, hi4, hi1, hi3, hi6, hi9, hi, hi2, hi5, hi8])
 
 private theorem u32_k_swizzled_spec (a m1 s1 b m2 : Std.U32)
     (ha : a.val < 1024) (hb : b.val < 1024) (hm1 : m1.val ≤ 128) (hm2 : m2.val ≤ 128) (hs1 : s1.val < 2 ^ 20) :

@@ -741,7 +741,7 @@ and never written directly by any op in `schedule.ops`. -/
           cases ring with
           | none =>
             simp only [core.option.Option.is_some, Option.isSome_none, Bool.false_eq_true, ↓reduceIte, WP.spec_ok]
-            exact ⟨False.elim, (ring_only_direct_false holt (by rw [hbang]; exact hd)).mpr⟩
+            exact ⟨False.elim, fun h => Bool.noConfusion ((ring_only_direct_false holt (by rw [hbang]; exact hd)).mpr h)⟩
           | some _ =>
             simp only [core.option.Option.is_some, Option.isSome_some, ↓reduceIte]
             step as ⟨oi1, hoi1⟩
