@@ -3513,10 +3513,13 @@ fn compute_physical_waits(
             waits.extend(last_external);
             last_external = Some(nth);
         }
-        let (part, scratch): (Option<(usize, (u64, u64))>, &[ScratchView]) = match &node.action {
-            Action::Fill { slot, span: Some(span), .. } => (Some((*slot, *span)), &[]),
-            Action::Launch { scratch, .. } => (None, scratch),
-            _ => (None, &[]),
+        let part = match &node.action {
+            Action::Fill { slot, span: Some(span), .. } => Some((*slot, *span)),
+            _ => None,
+        };
+        let scratch: &[ScratchView] = match &node.action {
+            Action::Launch { scratch, .. } => scratch,
+            _ => &[],
         };
         for access in &node.accesses {
             let slot = access.tensor;

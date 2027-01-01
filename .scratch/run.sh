@@ -43,32 +43,9 @@ for crate in rime-runtime rime-pjrt-cuda; do
 done
 step duplicates python3 tools/duplicates.py --base=a30d57c0d
 step test-schedule-fusion cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-schedule -p rime-fusion --lib
-step test-ptx cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --lib -- cute:: loops:: abi::
-step test-xla cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-xla --lib -- stage4_tiled_fused
+step test-ptx cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-ptx --lib
+step test-xla cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-xla --lib
 step test-pjrt cargo test --manifest-path rust/Cargo.toml --release --locked -p rime-pjrt --lib
 step test-runtime sh tools/rust_toolchain.sh sh rust/crates/rime-runtime/test.sh
 
-# PDL alone on the timed devices.
-bundle=https://github.com/AshishKumar4/nvgpu-lean/releases/download/bundle-c492b899f63f
-curl -fsSL --retry 3 -o "$RUNNER_TEMP/nvgpu.tar.gz" "$bundle/nvgpu-lean-bundle.tar.gz"
-curl -fsSL --retry 3 -o "$RUNNER_TEMP/nvgpu.sha256" "$bundle/nvgpu-lean-bundle.tar.gz.sha256"
-if echo "$(cut -d' ' -f1 "$RUNNER_TEMP/nvgpu.sha256")  $RUNNER_TEMP/nvgpu.tar.gz" | sha256sum -c -; then
-  tar xzf "$RUNNER_TEMP/nvgpu.tar.gz" -C "$RUNNER_TEMP"
-  cp .scratch/pdl_probe.rs rust/crates/rime-runtime/tests/pdl_probe.rs
-  step probe-build cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --release --locked --test pdl_probe --no-run
-  for gpu in b300 b200 h100; do
-    step "probe-$gpu" env NVGPU_LEAN_GPU=$gpu NVGPU_LEAN_TIMED=rime NVGPU_LEAN_VERBOSE=1 PDL_PROBE_PTX=$PWD/.scratch/out/ptx \
-      bash -c ". '$RUNNER_TEMP/nvgpu-lean/env.sh' && sh tools/rust_toolchain.sh cargo test --manifest-path rust/crates/rime-runtime/Cargo.toml --release --locked --test pdl_probe -- --nocapture --test-threads=1"
-  done
-  rm -f rust/crates/rime-runtime/tests/pdl_probe.rs
-  for ptx in .scratch/out/ptx/*.ptx; do
-    [ -f "$ptx" ] || continue
-    sm=${ptx%.ptx}
-    sm=${sm##*.}
-    echo "--- $(basename "$ptx"): $("$DEW_PTXAS" -arch="${sm/sm/sm_}" -v -o /dev/null "$ptx" 2>&1 | grep -o 'Used [0-9]* registers\|[0-9]* bytes spill stores\|[0-9]* bytes spill loads' | tr '\n' ' ')"
-  done
-else
-  echo "nvgpu-lean bundle digest mismatch"
-  status=1
-fi
 exit $status

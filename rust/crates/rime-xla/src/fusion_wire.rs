@@ -5768,8 +5768,9 @@ mod tests {
         verify("gemm_silu_gemm", &mlp, &opt_in, true, 2, &[]);
 
         // 2. Real production multi-head GQA causal + sliding_window + softcap `rime.attention -> Gemm(W_o)`
-        //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), plus negative escaping-LSE guard.
-        for (bshd, export_lse) in [(false, false), (true, false), (false, true)] {
+        //    (BOTH BHSD with `Transpose(0,2,1,3)` and BSHD direct `Reshape`), its base-2 LSE escaping or not: an
+        //    escaping one is the fused kernel's second result (`lse_log2`), as `rime.attention` writes it.
+        for (bshd, export_lse) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut att = Graph::default();
             let q_sh = if bshd { [2u64, 64, 4, 64] } else { [2, 4, 64, 64] };
             let kv_sh = if bshd { [2u64, 64, 2, 64] } else { [2, 2, 64, 64] };
@@ -5806,22 +5807,9 @@ mod tests {
             let o_2d = att.push_node(Op::Reshape, vec![o_bshd], sh(FusionDtype::Bf16, 128, 256)).1[0];
             let ya = att.push_node(Op::Dot(dot()), vec![o_2d, wo], sh(FusionDtype::F32, 128, 64)).1[0];
             att.outputs = if export_lse { vec![ya, att_res[1]] } else { vec![ya] };
-            if export_lse {
-                let plan = rewrite_graph_admitted(&att, target, &opt_in).unwrap();
-                assert!(
-                    !plan.replacements.iter().any(|r| r.composite_name == crate::schema::COMPOSITE_TILED_FUSED),
-                    "escaping log2 LSE must not fuse into natural-log FlashSoftmaxFinalize: {plan:?}"
-                );
-            } else {
-                verify(
-                    if bshd { "bshd_gqa_attention_gemm" } else { "bhsd_gqa_attention_gemm" },
-                    &att,
-                    &opt_in,
-                    true,
-                    1,
-                    &[0],
-                );
-            }
+            let label = format!("{}_gqa_attention_gemm{}", if bshd { "bshd" } else { "bhsd" }, if export_lse { "_lse" } else { "" });
+            // `Y` sums the heads' products into zeros; the LSE each writes whole.
+            verify(&label, &att, &opt_in, true, 1 + usize::from(export_lse), &[0]);
         }
 
         // 3. Real production `schema.rs` `rime.recurrence_chunk_o` (`[q, k, v_new, h_chunks, decay] -> [out, scores, qg]`,
