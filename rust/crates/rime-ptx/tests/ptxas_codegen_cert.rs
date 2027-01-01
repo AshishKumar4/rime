@@ -5,6 +5,7 @@
 //! Resolves `ptxas` strictly from `DEW_PTXAS` or `PATH` (zero hardcoded fleet paths). When
 //! `DEW_REQUIRE_PTXAS=1` is set (standard on remote CPU fleet runs), missing `ptxas` fails loudly.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
