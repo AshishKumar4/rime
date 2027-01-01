@@ -284,6 +284,15 @@ pub fn verify_tiled_tpu_program(
             TileOpAttachment::TmaBulkWait { .. } => Some("TileOpAttachment::TmaBulkWait"),
             TileOpAttachment::TcgenCommit { .. } => Some("TileOpAttachment::TcgenCommit"),
             TileOpAttachment::TmemSliceSpec { .. } => Some("TileOpAttachment::TmemSliceSpec"),
+            TileOpAttachment::AttentionCopy { .. } => Some("TileOpAttachment::AttentionCopy"),
+            TileOpAttachment::LoopDomain(d) if d.runtime_bounded => {
+                Some("TileOpAttachment::LoopDomain(runtime_bounded)")
+            }
+            TileOpAttachment::Reduce(
+                rime_schedule::tile_graph::ReduceKind::SoftmaxBwdDsOnly { .. }
+                | rime_schedule::tile_graph::ReduceKind::SoftmaxBwdProbs { .. }
+                | rime_schedule::tile_graph::ReduceKind::SoftmaxBwdFromProbs { .. },
+            ) => Some("ReduceKind::SoftmaxBwd(fragment)"),
             _ => None,
         } {
             return Err(TpuVerifyError::UnsupportedOp { op });

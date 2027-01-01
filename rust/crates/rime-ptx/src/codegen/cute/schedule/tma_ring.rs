@@ -97,6 +97,9 @@ impl RingBinding {
 pub(super) struct TmaSchedulePlan {
     pub(super) views: BTreeMap<BufferId, TmaViewPlan>,
     pub(super) tma_rings: BTreeSet<u32>,
+    /// Per-ring resolved `RingCycle` loop depth (shared by `RingAcquire`/`RingRelease`,
+    /// `TmaTransfer`, and `TcgenCommit` arriving on that ring's `empty_barrier`).
+    pub(super) ring_cycle_depths: BTreeMap<u32, u8>,
     /// Multicast full-cluster masks keyed by ring ID (`cta_group == 1`, `cluster_ctas > 1`).
     pub(super) multicast_rings: BTreeMap<u32, u16>,
     pub(super) uses_tma: bool,
@@ -366,11 +369,18 @@ impl TmaSchedulePlan {
                     "TmaTransfer inner row bytes {row_bytes} must be positive multiple of 16"
                 )));
             }
-            // Match consumer `Matrix::swizzle` strictly: only swizzle when a native `Product`
-            // consumes `smem_v` with that exact `Matrix`, else emit unswizzled `SwizzleMode::None`
-            // so fallback `mma.sync`/scalar/store readers see the exact physical layout.
+            // Match consumer `Matrix::swizzle` strictly, or honor an explicit SMEM view swizzle
+            // (e.g., B128-swizzled `dO` staged into TMEM via `AttentionCopy::SmemB128ToTmem` or
+            // B128-swizzled `dQ` panels reduced via TMA `ReduceAdd`).
+            let view_swizzle = match smem_v.swizzle {
+                rime_schedule::ir::SwizzleMode::None => None,
+                rime_schedule::ir::SwizzleMode::B32 => Some(SwizzleMode::B32),
+                rime_schedule::ir::SwizzleMode::B64 => Some(SwizzleMode::B64),
+                rime_schedule::ir::SwizzleMode::B128 => Some(SwizzleMode::B128),
+            };
             let swizzle = products
                 .matrix_swizzle_for_view(sched, smem_v.id)
+                .or(view_swizzle)
                 .unwrap_or(SwizzleMode::None);
             // Derive atom width and subtile count from the exact same descriptor selector used by
             // `FormalTmaExpectation` (`abi.rs::derive_expected_tma_spec_with_dtype`), preventing
@@ -546,12 +556,15 @@ impl TmaSchedulePlan {
         // Validate `RingCycle` protocol endpoint consistency: every op referencing a cycled ring
         // or its full/empty barriers must carry the exact same `loop_depth`, `slot == 0`, and
         // reside inside an enclosing loop at that depth (preventing partial-tag barrier hangs).
+        // `BarrierArrive` ops carrying `TileOpAttachment::TcgenCommit` on a cycled ring's
+        // `empty_barrier` automatically inherit that ring's resolved cycle depth.
         if plan.uses_ring_cycle {
             struct RingEndpoint {
                 op_idx: usize,
                 slot: u32,
                 depth: Option<u8>,
                 encl_depth: usize,
+                inherits_tcgen_commit: bool,
             }
             let mut endpoints: BTreeMap<u32, Vec<RingEndpoint>> = BTreeMap::new();
             let mut depth = 0usize;
@@ -567,16 +580,24 @@ impl TmaSchedulePlan {
                             slot: *slot,
                             depth: op_ring_cycle_depth(prog, op_idx),
                             encl_depth: depth,
+                            inherits_tcgen_commit: false,
                         });
                     }
                     ScheduleOp::BarrierArrive { barrier, slot, .. }
                     | ScheduleOp::BarrierWait { barrier, slot, .. } => {
-                        if let Some((rid, _, _)) = ring_for_barrier(sched, *barrier) {
+                        if let Some((rid, _, is_full)) = ring_for_barrier(sched, *barrier) {
+                            let is_tc_empty = !is_full
+                                && matches!(op, ScheduleOp::BarrierArrive { .. })
+                                && matches!(
+                                    prog.op_attachments.get(&op_idx),
+                                    Some(TileOpAttachment::TcgenCommit { .. })
+                                );
                             endpoints.entry(rid).or_default().push(RingEndpoint {
                                 op_idx,
                                 slot: *slot,
                                 depth: op_ring_cycle_depth(prog, op_idx),
                                 encl_depth: depth,
+                                inherits_tcgen_commit: is_tc_empty,
                             });
                         }
                     }
@@ -586,8 +607,14 @@ impl TmaSchedulePlan {
             for (rid, ops_for_ring) in endpoints {
                 let first_cycled = ops_for_ring.iter().find_map(|e| e.depth);
                 if let Some(target_depth) = first_cycled {
+                    plan.ring_cycle_depths.insert(rid, target_depth);
                     for e in ops_for_ring {
-                        if e.depth != Some(target_depth) || e.slot != 0 || usize::from(target_depth) >= e.encl_depth {
+                        let eff_depth = if e.inherits_tcgen_commit {
+                            Some(target_depth)
+                        } else {
+                            e.depth
+                        };
+                        if eff_depth != Some(target_depth) || e.slot != 0 || usize::from(target_depth) >= e.encl_depth {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                                 "ring {rid} op {}: inconsistent RingCycle endpoint (depth={:?}, expected={target_depth}, slot={}, enclosing_loops={})",
                                 e.op_idx, e.depth, e.slot, e.encl_depth
@@ -598,6 +625,10 @@ impl TmaSchedulePlan {
             }
         }
         Ok(plan)
+    }
+
+    pub(super) fn ring_cycle_depth(&self, ring: u32) -> Option<u8> {
+        self.ring_cycle_depths.get(&ring).copied()
     }
 
     pub(super) fn ring_multicast_issuer(&self, ring: u32) -> Option<u32> {

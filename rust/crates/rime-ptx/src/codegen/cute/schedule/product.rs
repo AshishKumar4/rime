@@ -590,8 +590,9 @@ impl Products {
                     a_tmem_cols = Some(cols);
                 }
                 if let Some(slice) = tmem.slices.get(&idx) {
-                    // Explicit TMEM accumulators use contiguous column layout (1-CTA or single-atom M=128 2-CTA).
-                    if !slice.gaps.is_empty() || layout_b || (paired && width != n) {
+                    // Explicit TMEM accumulators use contiguous column layout: 1-CTA (`cols = n`),
+                    // single-atom 2-CTA M=128 (`cols = n`), or 2-CTA Layout B M=64 (`cols = n / 2` per CTA).
+                    if !slice.gaps.is_empty() || (paired && width != n && !layout_b) {
                         continue;
                     }
                     tmem_dst = Some(slice.start);
@@ -1720,9 +1721,10 @@ impl Product {
             let mcast = (self.cta_group == 2).then_some("%rh_mcast");
             let emit_tcgen_col_issue = |body: &mut Vec<String>, column: u32| {
                 let b_col = column / b_col_div;
+                let d_col = if self.cta_group == 2 && self.m == 64 { column / 2 } else { column };
                 body.push(format!(
                     "add.u32 %r_tcd, %r_tmem, {};",
-                    self.tmem_dst.map_or(0, |start| start + column)
+                    self.tmem_dst.map_or(0, |start| start + d_col)
                 ));
                 if let Some(depth) = self.native_accum_depth {
                     body.push(format!("setp.ne.u64 %p_acc, %rd_lp{depth}, 0;"));

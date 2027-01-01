@@ -13,6 +13,7 @@
 
 mod blackwell_bwd;
 mod hopper_bwd;
+pub(crate) mod ops;
 
 pub(crate) use blackwell_bwd::lower_blackwell_general_dq_kernel;
 
@@ -30,10 +31,12 @@ use rime_schedule::physical_layout::{
     PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemSlicePlacement,
 };
 use rime_schedule::tile_graph::{
-    DrainMode, GridAxis, GridRemap, TileDimMap, TileIndexSource, TileOpAttachment, TiledProgram,
-    ViewTileMap, validate_tiled_program_with_access_plan,
+    AttentionCopyKind, DrainMode, GridAxis, GridRemap, LoopDomain, ReduceKind, TileDimMap,
+    TileIndexSource, TileOpAttachment, TiledProgram, ViewTileMap,
+    validate_tiled_program_with_access_plan,
 };
 
+use super::{BoundGmemView, plan_tiled_schedule_smem};
 use crate::codegen::attention::{self as attn, AttentionCodegenSpec};
 use crate::codegen::cute;
 use crate::codegen::ir::{MmaDType, PtxKernel, SwizzleMode};
@@ -77,15 +80,25 @@ pub(crate) struct TiledAttentionHandles {
     pub(crate) o_overlay_region: Option<SmemRegion>,
 }
 
-/// Schedule family lowered by [`lower_tiled_attention_kernel`].
+/// Real executable `TiledProgram` lowered directly by `cute::schedule::lower_tiled_schedule`
+/// (zero shadow verifier, zero parallel family emitter).
+#[derive(Debug, Clone)]
+pub(crate) struct PlannedTiledSchedule {
+    pub(crate) program: TiledProgram,
+    pub(crate) view_bindings: BTreeMap<BufferId, BoundGmemView>,
+    pub(crate) aux_smem_view: Option<BufferId>,
+    pub(crate) minnctapersm: Option<u32>,
+    pub(crate) tma_boxes: TmaAttentionBoxes,
+    pub(crate) smem_bytes: u32,
+    pub(crate) tmem_columns: u32,
+    pub(crate) threads_per_block: u32,
+}
+
+/// Schedule family lowered by [`lower_tiled_attention_kernel`] (being retired step-by-step onto
+/// [`PlannedTiledSchedule`] + `cute::schedule::lower_tiled_schedule`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TiledAttentionKind {
     Blackwell128x128Bwd,
-    BlackwellWsDq {
-        prod_regs: u32,
-        cons_regs: u32,
-        hdr_bytes: u32,
-    },
     BlackwellPair64qBwd {
         col_stages: u32,
     },
@@ -193,6 +206,20 @@ impl TiledScheduleBuilder {
         id
     }
 
+    pub(crate) fn smem_swizzled(
+        &mut self,
+        dtype: ScalarDType,
+        shape: Vec<u64>,
+        axes: &[&str],
+        swizzle: rime_schedule::ir::SwizzleMode,
+    ) -> BufferId {
+        let id = self.views.len() as BufferId;
+        let mut v = TensorView::row_major(id, dtype, shape, axes, MemorySpace::Smem, false);
+        v.swizzle = swizzle;
+        self.views.push(v);
+        id
+    }
+
     pub(crate) fn tmem(&mut self, dtype: ScalarDType, shape: Vec<u64>, axes: &[&str]) -> BufferId {
         let id = self.views.len() as BufferId;
         self.views.push(TensorView::row_major(id, dtype, shape, axes, MemorySpace::Tmem, false));
@@ -264,6 +291,12 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role });
     }
 
+    pub(crate) fn loop_start_domain(&mut self, role: RoleId, trip_count_hint: u32, domain: LoopDomain) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::LoopStart { trip_count_hint: u64::from(trip_count_hint), role });
+        self.atts.insert(idx, TileOpAttachment::LoopDomain(domain));
+    }
+
     pub(crate) fn loop_end(&mut self, role: RoleId) {
         self.ops.push(ScheduleOp::LoopEnd { role });
     }
@@ -272,16 +305,40 @@ impl TiledScheduleBuilder {
         self.ops.push(ScheduleOp::RingAcquire { ring, slot: 0, phase: 0, for_producer, role });
     }
 
+    pub(crate) fn ring_acquire_cycled(&mut self, ring: RingId, for_producer: bool, role: RoleId, depth: u8) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::RingAcquire { ring, slot: 0, phase: 0, for_producer, role });
+        self.atts.insert(idx, TileOpAttachment::RingCycle { loop_depth: depth });
+    }
+
     pub(crate) fn ring_release(&mut self, ring: RingId, for_producer: bool, role: RoleId) {
         self.ops.push(ScheduleOp::RingRelease { ring, slot: 0, for_producer, role });
+    }
+
+    pub(crate) fn ring_release_cycled(&mut self, ring: RingId, for_producer: bool, role: RoleId, depth: u8) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::RingRelease { ring, slot: 0, for_producer, role });
+        self.atts.insert(idx, TileOpAttachment::RingCycle { loop_depth: depth });
     }
 
     pub(crate) fn bar_arrive(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, tx_bytes: u64) {
         self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes, masked_drain: false });
     }
 
+    pub(crate) fn bar_arrive_cycled(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, tx_bytes: u64, depth: u8) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::BarrierArrive { barrier, role, scope, slot: 0, tx_bytes, masked_drain: false });
+        self.atts.insert(idx, TileOpAttachment::RingCycle { loop_depth: depth });
+    }
+
     pub(crate) fn bar_wait(&mut self, barrier: BarrierId, role: RoleId, scope: Scope) {
         self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 });
+    }
+
+    pub(crate) fn bar_wait_cycled(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, depth: u8) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::BarrierWait { barrier, role, scope, slot: 0, phase: 0 });
+        self.atts.insert(idx, TileOpAttachment::RingCycle { loop_depth: depth });
     }
 
     pub(crate) fn tcgen_commit(&mut self, barrier: BarrierId, role: RoleId, scope: Scope, multicast_mask: u16) {
@@ -292,6 +349,64 @@ impl TiledScheduleBuilder {
 
     pub(crate) fn tma_load(&mut self, src: BufferId, dst: BufferId, ring: Option<RingId>, bytes: u64, role: RoleId) {
         self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring, slot: 0, bytes, role, multicast_mask: 0 });
+    }
+
+    pub(crate) fn tma_transfer_load(
+        &mut self,
+        src: BufferId,
+        dst: BufferId,
+        ring: RingId,
+        bytes: u64,
+        role: RoleId,
+        ring_cycle_depth: Option<u8>,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring: Some(ring), slot: 0, bytes, role, multicast_mask: 0 });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::TmaTransfer { ring_cycle_depth, drain: DrainMode::Store, defer_wait: false },
+        );
+    }
+
+    pub(crate) fn attention_copy(
+        &mut self,
+        src: BufferId,
+        dst: BufferId,
+        bytes: u64,
+        role: RoleId,
+        kind: AttentionCopyKind,
+        tmem_slice: Option<TmemSlicePlacement>,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::AsyncCopy { src, dst, ring: None, slot: 0, bytes, role, multicast_mask: 0 });
+        self.atts.insert(idx, TileOpAttachment::AttentionCopy { kind, tmem_slice });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reduce_bwd_ds_only(
+        &mut self,
+        s_view: BufferId,
+        dp_view: BufferId,
+        lse_view: BufferId,
+        d_view: BufferId,
+        lse_tail_view: Option<BufferId>,
+        ds_view: BufferId,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
+        role: RoleId,
+    ) {
+        let idx = self.ops.len();
+        self.ops.push(ScheduleOp::Reduce { src: s_view, dst: ds_view, axis: 1, role });
+        self.atts.insert(
+            idx,
+            TileOpAttachment::Reduce(ReduceKind::SoftmaxBwdDsOnly {
+                dp_view,
+                lse_view,
+                d_view,
+                lse_tail_view,
+                dst_tmem_slice,
+                lse_log2: true,
+            }),
+        );
     }
 
     pub(crate) fn tma_reduce_deferred(&mut self, src: BufferId, dst: BufferId, bytes: u64, role: RoleId) {
@@ -377,6 +492,73 @@ impl TiledScheduleBuilder {
         self.ring_release(ring, true, role);
     }
 
+    /// Builds a real executable [`PlannedTiledSchedule`] whose exact `smem_bytes` and
+    /// `TmaAttentionBoxes` derive directly from `plan_tiled_schedule_smem` (the exact same
+    /// layout planner executed by `cute::schedule::lower_tiled_schedule`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_tiled_schedule(
+        self,
+        slab_name: &str,
+        target_sm: TargetSm,
+        tmem_columns: u32,
+        minnctapersm: Option<u32>,
+        aux_smem_view: Option<BufferId>,
+        view_bindings: BTreeMap<BufferId, BoundGmemView>,
+        tma_views: (Option<BufferId>, Option<BufferId>, Option<BufferId>, Option<BufferId>, Option<BufferId>),
+        members: Vec<SmemSlabMember>,
+    ) -> PlannedTiledSchedule {
+        let threads_per_block = self.block[0];
+        let program = TiledProgram {
+            schedule: KernelSchedule {
+                name: self.name,
+                family: KernelFamily::Attention,
+                variant: self.variant,
+                precision: PrecisionMode::FastDefault,
+                grid: self.grid,
+                block: self.block,
+                cluster: self.cluster,
+                cta_group: self.cta_group,
+                roles: self.roles,
+                views: self.views,
+                barriers: self.barriers,
+                rings: self.rings,
+                ops: self.ops,
+                requires_gradient_barrier: false,
+            },
+            grid_remap: GridRemap::Identity,
+            tile_maps: self.tile_maps,
+            op_attachments: self.atts,
+            physical_layout: Some(PhysicalSmemLayout {
+                slabs: vec![SmemOverlaySlab { name: slab_name.into(), align_bytes: 1024, members }],
+                compact_tail_packing: true,
+            }),
+        };
+        let smem_bytes = plan_tiled_schedule_smem(&program, target_sm)
+            .expect("executable attention TiledProgram must verify and fit SMEM");
+        let view_rows = |vid: Option<BufferId>| -> Option<u32> {
+            let id = vid?;
+            let v = program.schedule.views.iter().find(|v| v.id == id)?;
+            u32::try_from(*v.shape.first()?).ok()
+        };
+        let tma_boxes = TmaAttentionBoxes {
+            q_rows: view_rows(tma_views.0),
+            k_rows: view_rows(tma_views.1),
+            v_rows: view_rows(tma_views.2),
+            do_rows: view_rows(tma_views.3),
+            dq_rows: view_rows(tma_views.4),
+        };
+        PlannedTiledSchedule {
+            program,
+            view_bindings,
+            aux_smem_view,
+            minnctapersm,
+            tma_boxes,
+            smem_bytes,
+            tmem_columns,
+            threads_per_block,
+        }
+    }
+
     /// Verifies this schedule + physical SMEM overlay slab through `TiledProgram::prepare_access`
     /// and `validate_tiled_program_with_access_plan`, returning ONE [`VerifiedAttentionProgram`]
     /// whose resolved offsets and `TmaAttentionBoxes` drive both ABI derivation and PTX emission.
@@ -457,9 +639,6 @@ pub(crate) fn lower_tiled_attention_kernel(
 ) -> PtxKernel {
     match verified.kind {
         TiledAttentionKind::Blackwell128x128Bwd => blackwell_bwd::lower_128x128(verified, spec),
-        TiledAttentionKind::BlackwellWsDq { prod_regs, cons_regs, hdr_bytes } => {
-            blackwell_bwd::lower_ws_dq(verified, spec, prod_regs, cons_regs, hdr_bytes)
-        }
         TiledAttentionKind::BlackwellPair64qBwd { col_stages } => {
             blackwell_bwd::lower_pair_64q(verified, spec, col_stages)
         }
@@ -901,182 +1080,6 @@ pub(crate) fn emit_hopper_b128_dq_stage_slice(
                     );
                 }
             }
-        }
-    }
-}
-
-/// Bank-conflict-free 2-half dead-`Q`-SMEM coalesced `O` epilogue for Hopper WGMMA forward.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn emit_hopper_fwd_coalesced_o_epilogue(
-    body: &mut Vec<String>,
-    spec: &AttentionCodegenSpec,
-    q_off: u32,
-    consumer_wgs: u32,
-    o_groups: u32,
-    lbl_prefix: &str,
-) {
-    let half_cols = spec.value_dim / 2;
-    let half_groups = o_groups / 2;
-    let boxes = half_cols / 32;
-    let warp_bytes = 16 * half_cols * 4;
-    let narrow = spec.narrow_output();
-    let out_elem: u32 = if narrow { 2 } else { 4 };
-    let cvt_op = if spec.dtype == MmaDType::F16 { "cvt.rn.f16x2.f32" } else { "cvt.rn.bf16x2.f32" };
-
-    let row0 = attn::surface::query_row(spec, "0");
-    let row1 = attn::surface::query_row(spec, "1");
-    for (l, inv_l) in [("%f_l0", "%f_inv_l0"), ("%f_l1", "%f_inv_l1")] {
-        body.extend([
-            format!("setp.eq.f32 %p_zero_l, {l}, 0f00000000;"),
-            format!("selp.f32 %f_l_safe, 0f3f800000, {l}, %p_zero_l;"),
-        ]);
-        attn::surface::emit_reciprocal(body, spec, inv_l, "%f_l_safe");
-    }
-    if attn::fused_softmax_scale(spec) {
-        for m in ["%f_m0", "%f_m1"] {
-            body.extend([
-                format!("setp.ne.f32 %p_zero_l, {m}, 0fFF800000;"),
-                format!("@%p_zero_l mul.f32 {m}, {m}, %f_s_eff;"),
-            ]);
-        }
-    }
-    body.push("setp.eq.u32 %p_lse_w, %r_col_lane, 0;".into());
-    attn::emit_lse_store_regs(body, spec, &row0, "%f_m0", "%f_l0", &format!("{lbl_prefix}_SKIP_LSE0"));
-    attn::emit_lse_store_regs(body, spec, &row1, "%f_m1", "%f_l1", &format!("{lbl_prefix}_SKIP_LSE1"));
-
-    for g in 0..o_groups {
-        let b = g * 4;
-        body.extend([
-            format!("mul.f32 %f_o{b}, %f_o{b}, %f_inv_l0;"),
-            format!("mul.f32 %f_o{}, %f_o{}, %f_inv_l0;", b + 1, b + 1),
-            format!("mul.f32 %f_o{}, %f_o{}, %f_inv_l1;", b + 2, b + 2),
-            format!("mul.f32 %f_o{}, %f_o{}, %f_inv_l1;", b + 3, b + 3),
-        ]);
-    }
-    body.extend([
-        format!("barrier.sync 1, {};", 128 * consumer_wgs),
-        "ld.param.u64 %rd_out, [ptr_o];".into(),
-        "cvta.to.global.u64 %rd_out, %rd_out;".into(),
-        "sub.u32 %r_step_a, %r_tid, 128;".into(),
-        "shr.u32 %r_step_a, %r_step_a, 5;".into(),
-        format!("mad.lo.u32 %r_k_addr, %r_step_a, {warp_bytes}, %r_smem32;"),
-        format!("add.u32 %r_k_addr, %r_k_addr, {q_off};"),
-        "mad.lo.u32 %r_v_addr, %r_step_a, 16, %r_q_row_base;".into(),
-        "shl.b32 %r_step_b, %r_group, 7;".into(),
-        "add.u32 %r_col_base, %r_k_addr, %r_step_b;".into(),
-        "shl.b32 %r_dq_y, %r_group, 4;".into(),
-        "shl.b32 %r_step_a, %r_col_lane, 3;".into(),
-        "xor.b32 %r_dq_y, %r_dq_y, %r_step_a;".into(),
-        "and.b32 %r_step_a, %r_group, 1;".into(),
-        "setp.ne.u32 %p_dq_odd, %r_step_a, 0;".into(),
-        "shl.b32 %r_step_a, %r_step_a, 6;".into(),
-        "xor.b32 %r_dq_y, %r_dq_y, %r_step_a;".into(),
-        "xor.b32 %r_dq_y1, %r_dq_y, 64;".into(),
-    ]);
-
-    let lanes_per_row = if narrow { half_cols / 8 } else { half_cols / 4 };
-    let rows_per_iter = 32 / lanes_per_row;
-    let lpr_shift = lanes_per_row.trailing_zeros();
-    let lpr_mask = lanes_per_row - 1;
-    let elems_per_lane = if narrow { 8u32 } else { 4u32 };
-    let row_tmpl = attn::surface::QueryRow {
-        tok: "%r_q_tok".into(),
-        pos: "%r_q_tok".into(),
-        bh: "%r_bid_bh".into(),
-        head: "%r_q_head".into(),
-    };
-
-    for half in 0..2u32 {
-        if half == 1 {
-            cute::emit_warp_sync(body, u32::MAX);
-        }
-        let col_start = half * half_cols;
-        let g_start = half * half_groups;
-        for box_i in 0..boxes {
-            let boxed = box_i * 2048;
-            let g_box = g_start + box_i * 4;
-            for (pair_i, (ga, gb)) in [(0u32, 2u32), (1u32, 3u32)].into_iter().enumerate() {
-                let in_xor = pair_i as u32 * 32;
-                for (y_reg, swap) in [("%r_dq_y", false), ("%r_dq_y1", true)] {
-                    if in_xor == 0 {
-                        body.push(format!("add.u32 %r_step_a, {y_reg}, %r_col_base;"));
-                    } else {
-                        body.extend([
-                            format!("xor.b32 %r_step_a, {y_reg}, {in_xor};"),
-                            "add.u32 %r_step_a, %r_step_a, %r_col_base;".into(),
-                        ]);
-                    }
-                    let (g_ev, g_od) = if !swap { (g_box + ga, g_box + gb) } else { (g_box + gb, g_box + ga) };
-                    for (row_off, row) in [(0u32, 0u32), (1024u32, 2u32)] {
-                        let off = boxed + row_off;
-                        let (ea, oa) = (4 * g_ev + row, 4 * g_ev + row + 1);
-                        let (eb, ob) = (4 * g_od + row, 4 * g_od + row + 1);
-                        body.extend([
-                            format!("selp.f32 %f_s0, %f_o{eb}, %f_o{ea}, %p_dq_odd;"),
-                            format!("selp.f32 %f_s1, %f_o{ob}, %f_o{oa}, %p_dq_odd;"),
-                            format!("st.shared.v2.f32 [%r_step_a + {off}], {{%f_s0, %f_s1}};"),
-                        ]);
-                    }
-                }
-            }
-        }
-        cute::emit_warp_sync(body, u32::MAX);
-
-        body.extend([
-            format!("and.b32 %r_col_cur, %r_lane, {lpr_mask};"),
-            format!("shr.u32 %r_row_cur, %r_lane, {lpr_shift};"),
-        ]);
-        let col_shift = if narrow { 5 } else { 4 };
-        body.extend([
-            format!("shl.b32 %r_step_b, %r_col_cur, {col_shift};"),
-            "shr.u32 %r_step_a, %r_step_b, 7;".into(),
-            "and.b32 %r_step_b, %r_step_b, 127;".into(),
-            "shl.b32 %r_step_a, %r_step_a, 11;".into(),
-            "add.u32 %r_step_a, %r_k_addr, %r_step_a;".into(),
-            format!("mul.lo.u32 %r_col_cur, %r_col_cur, {elems_per_lane};"),
-            format!("add.u32 %r_col_cur, %r_col_cur, {col_start};"),
-            format!("mul.wide.u32 %rd_off, %r_col_cur, {out_elem};"),
-        ]);
-        for iter in 0..(16 / rows_per_iter) {
-            let r_add = iter * rows_per_iter;
-            if r_add == 0 {
-                body.push("mov.u32 %r_q_r0, %r_row_cur;".into());
-            } else {
-                body.push(format!("add.u32 %r_q_r0, %r_row_cur, {r_add};"));
-            }
-            body.extend([
-                "add.u32 %r_q_tok, %r_v_addr, %r_q_r0;".into(),
-                "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
-                "and.b32 %r_q_r1, %r_q_r0, 7;".into(),
-                "shl.b32 %r_q_r1, %r_q_r1, 4;".into(),
-                "shl.b32 %r_q_r0, %r_q_r0, 7;".into(),
-                "add.u32 %r_q_r0, %r_step_a, %r_q_r0;".into(),
-                "xor.b32 %r_q_r1, %r_step_b, %r_q_r1;".into(),
-                "add.u32 %r_q_r0, %r_q_r0, %r_q_r1;".into(),
-            ]);
-            if narrow {
-                body.extend([
-                    "ld.shared.v4.f32 {%f_s0, %f_s1, %f_s2, %f_s3}, [%r_q_r0];".into(),
-                    "xor.b32 %r_q_r0, %r_q_r0, 16;".into(),
-                    "ld.shared.v4.f32 {%f_s4, %f_s5, %f_s6, %f_s7}, [%r_q_r0];".into(),
-                    format!("{cvt_op} %r_p0, %f_s1, %f_s0;"),
-                    format!("{cvt_op} %r_p1, %f_s3, %f_s2;"),
-                    format!("{cvt_op} %r_p2, %f_s5, %f_s4;"),
-                    format!("{cvt_op} %r_p3, %f_s7, %f_s6;"),
-                ]);
-            } else {
-                body.push("ld.shared.v4.f32 {%f_s0, %f_s1, %f_s2, %f_s3}, [%r_q_r0];".into());
-            }
-            let skip_lbl = format!("{lbl_prefix}_HO_SK_{half}_{iter}");
-            body.push(format!("@!%p_in_q bra {skip_lbl};"));
-            attn::emit_output_row_address(body, spec, &row_tmpl, "%rd_bh_off", "%rd_out");
-            body.push("add.u64 %rd_bh_off, %rd_bh_off, %rd_off;".into());
-            if narrow {
-                body.push("st.global.v4.b32 [%rd_bh_off], {%r_p0, %r_p1, %r_p2, %r_p3};".into());
-            } else {
-                body.push("st.global.v4.f32 [%rd_bh_off], {%f_s0, %f_s1, %f_s2, %f_s3};".into());
-            }
-            body.push(format!("{skip_lbl}:"));
         }
     }
 }

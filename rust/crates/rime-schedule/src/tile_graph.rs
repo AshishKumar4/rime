@@ -160,6 +160,8 @@ pub struct AttentionScoreConfig {
     pub kv_seg_view: Option<BufferId>,
     /// Optional staged `[1]` i32 per-batch `q_start[b]` offset.
     pub q_start_view: Option<BufferId>,
+    /// Optional `[tile_q]` F32 LSE compensation tail (`lse_tail`) for exact backward softmax.
+    pub lse_tail_view: Option<BufferId>,
 }
 
 impl AttentionScoreConfig {
@@ -172,6 +174,7 @@ impl AttentionScoreConfig {
             && self.q_seg_view.is_none()
             && self.kv_seg_view.is_none()
             && self.q_start_view.is_none()
+            && self.lse_tail_view.is_none()
     }
 }
 
@@ -218,6 +221,38 @@ pub enum ReduceKind {
         lse_log2: bool,
     },
     /// Post-KV-loop FlashAttention forward finalization anchored on
+    /// Backward softmax producing only `dS` (`BackwardDq` — no `P` output needed):
+    /// reads `src` (`S`), `dp_view` (`dP`), `lse_view`, `d_view`, and optional `lse_tail_view`,
+    /// writing `dst` (`dS`, optionally at explicit TMEM placement `dst_tmem_slice`).
+    SoftmaxBwdDsOnly {
+        dp_view: BufferId,
+        lse_view: BufferId,
+        d_view: BufferId,
+        lse_tail_view: Option<BufferId>,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
+        lse_log2: bool,
+    },
+    /// Split backward softmax Phase 1 (`S -> P` or `S^T -> P^T` when `keys_first == true`):
+    /// reads `src`, `lse_view`, and optional `lse_tail_view`, writing `dst` (`P`, optionally at
+    /// explicit TMEM placement `dst_tmem_slice` such as `GappedHalfK`) so `dV = P^T @ dO` can
+    /// start before Phase 2 computes `dS`.
+    SoftmaxBwdProbs {
+        lse_view: BufferId,
+        lse_tail_view: Option<BufferId>,
+        keys_first: bool,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
+        lse_log2: bool,
+    },
+    /// Split backward softmax Phase 2 (`dP, P -> dS` or `dP^T, P^T -> dS^T` when `keys_first == true`):
+    /// reads `src` (`dP`), `p_view`, and `d_view`, writing `dst` (`dS`, optionally at
+    /// `dst_tmem_slice`) and optional transposed SMEM copy `smem_trans_view`.
+    SoftmaxBwdFromProbs {
+        p_view: BufferId,
+        d_view: BufferId,
+        keys_first: bool,
+        dst_tmem_slice: Option<TmemSlicePlacement>,
+        smem_trans_view: Option<BufferId>,
+    },
     /// `ScheduleOp::Reduce { src: acc_unnorm [M, Dv], dst: o_norm [M, Dv], axis: 1 }`:
     /// folds optional finite `sinks_view` (`[1]` per-head or `[M]` per-query) strictly on rows that
     /// saw at least one visible key (`l_keys > 0`), normalizes `O = acc * alpha / l_final`, and
@@ -408,6 +443,7 @@ impl ReduceKind {
                     .chain(score_cfg.q_seg_view)
                     .chain(score_cfg.kv_seg_view)
                     .chain(score_cfg.q_start_view)
+                    .chain(score_cfg.lse_tail_view)
                 {
                     read(id)?;
                 }
@@ -426,6 +462,7 @@ impl ReduceKind {
                     .chain(score_cfg.q_seg_view)
                     .chain(score_cfg.kv_seg_view)
                     .chain(score_cfg.q_start_view)
+                    .chain(score_cfg.lse_tail_view)
                 {
                     read(id)?;
                 }
@@ -434,6 +471,23 @@ impl ReduceKind {
                     visit(id, false)?;
                 }
                 if let Some(id) = dbias_view {
+                    visit(id, false)?;
+                }
+            }
+            Self::SoftmaxBwdDsOnly { dp_view, lse_view, d_view, lse_tail_view, .. } => {
+                for id in [dp_view, lse_view, d_view].into_iter().chain(lse_tail_view) {
+                    read(id)?;
+                }
+            }
+            Self::SoftmaxBwdProbs { lse_view, lse_tail_view, .. } => {
+                for id in std::iter::once(lse_view).chain(lse_tail_view) {
+                    read(id)?;
+                }
+            }
+            Self::SoftmaxBwdFromProbs { p_view, d_view, smem_trans_view, .. } => {
+                read(p_view)?;
+                read(d_view)?;
+                if let Some(id) = smem_trans_view {
                     visit(id, false)?;
                 }
             }
@@ -596,6 +650,42 @@ pub use crate::physical_layout::{
     TmemSlicePlacement,
 };
 
+/// Iteration walk order for [`LoopDomain`] attached to `ScheduleOp::LoopStart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum LoopWalkOrder {
+    Forward,
+    CyclicFull,
+    ReverseCausal,
+}
+
+/// Runtime-parametric loop iteration domain attached to `ScheduleOp::LoopStart`.
+/// Separates accepted iteration `ordinal` (ring slot, parity, first-accum predicate) from
+/// physical token `origin` (masking, RoPE, stats, TMA coordinates).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LoopDomain {
+    pub walk_order: LoopWalkOrder,
+    pub tile_step: u32,
+    /// True when trip count and origins derive from runtime sequence/mask bounds.
+    pub runtime_bounded: bool,
+    /// True when sparse key-bitmask filtering skips empty tiles between accepted ordinals.
+    pub sparse_bits: bool,
+}
+
+/// Specialized attention fragment copy semantics attached to `ScheduleOp::AsyncCopy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AttentionCopyKind {
+    /// Vectorized B128-swizzled SMEM `[128, D]` BF16 -> TMEM `STTM.x32` staging (`dO` in WS dQ).
+    SmemB128ToTmem,
+    /// Double-buffered TMEM `LDTM.x32` -> bank-conflict-free XOR-swizzled FP32 SMEM overlay.
+    TmemToSmemXor,
+    /// Warp-per-token coalesced read from XOR-swizzled FP32 SMEM -> GMEM (with optional RoPE pullback).
+    SmemXorToGmem,
+    /// Hopper `stmatrix.m8n8.x4.trans` register fragment -> B128 SMEM transposed staging (`dS`).
+    RegToSmemStMatrixTrans,
+    /// Hopper bank-conflict-free B128 FP32 `dQ` fragment staging into SMEM for TMA ReduceAdd.
+    RegToSmemB128Dq,
+}
+
 /// Typed per-op semantic enrichment layered onto `KernelSchedule.ops[op_idx]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TileOpAttachment {
@@ -681,6 +771,14 @@ pub enum TileOpAttachment {
         uses_pdl: bool,
         min_cta_per_sm: u32,
         row_width_hint: u32,
+    },
+    /// Runtime-parametric loop iteration domain attached to `ScheduleOp::LoopStart`.
+    LoopDomain(LoopDomain),
+    /// Specialized attention fragment transfer attached to `ScheduleOp::AsyncCopy` (with optional
+    /// explicit TMEM slice placement when either endpoint lives in `MemorySpace::Tmem`).
+    AttentionCopy {
+        kind: AttentionCopyKind,
+        tmem_slice: Option<TmemSlicePlacement>,
     },
     /// Unified multi-pass row-wise `[R, C]` pre-program -> row reduction/normalization ->
     /// post-program attached to `ScheduleOp::Elementwise` (`rime.row_chain` reduction modes).
@@ -783,8 +881,11 @@ impl TiledProgram {
                         | ReduceKind::GatedRmsNorm { inv_view, .. } => inv_view.into_iter().for_each(aux),
                         ReduceKind::RmsNormBwd { dw_view, .. } => dw_view.into_iter().for_each(aux),
                         ReduceKind::PerKeyIntraGrad { dk_view, .. } => aux(dk_view),
+                        ReduceKind::SoftmaxBwdFromProbs { smem_trans_view, .. } => smem_trans_view.into_iter().for_each(aux),
                         ReduceKind::Sum
                         | ReduceKind::Max
+                        | ReduceKind::SoftmaxBwdDsOnly { .. }
+                        | ReduceKind::SoftmaxBwdProbs { .. }
                         | ReduceKind::ChunkDecay { .. }
                         | ReduceKind::ChunkCumsum { .. }
                         | ReduceKind::UnitLowerTriSolve
@@ -1154,6 +1255,20 @@ fn validate_attention_score_cfg(
             }
         }
     }
+    if let Some(vid) = cfg.lse_tail_view {
+        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: format!("{tag} unknown lse_tail_view {vid}"),
+            });
+        };
+        if v.shape != [m] || v.dtype != ScalarDType::F32 {
+            return Err(TiledProgramError::InvalidAttachment {
+                op_idx,
+                detail: format!("{tag} lse_tail_view {vid} must be F32 [{m}]"),
+            });
+        }
+    }
     Ok(())
 }
 
@@ -1480,6 +1595,109 @@ pub fn validate_tiled_program_with_access_plan(
                             return Err(TiledProgramError::InvalidAttachment {
                                 op_idx: *op_idx,
                                 detail: format!("{tag} kv_bounds_from mismatch"),
+                            });
+                        }
+                    }
+                } else if let ReduceKind::SoftmaxBwdDsOnly { dp_view, lse_view, d_view, lse_tail_view, .. } = *kind {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("SoftmaxBwdDsOnly unknown src {src}"),
+                        });
+                    };
+                    if axis != 1 || sv.shape.len() != 2 {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "SoftmaxBwdDsOnly requires axis == 1 and 2D scores view [M, N]".into(),
+                        });
+                    }
+                    let (m, n) = (sv.shape[0], sv.shape[1]);
+                    for (vid, want, lbl) in [
+                        (dp_view, vec![m, n], "dp_view"),
+                        (dst, vec![m, n], "dst"),
+                        (lse_view, vec![m], "lse_view"),
+                        (d_view, vec![m], "d_view"),
+                    ]
+                    .into_iter()
+                    .chain(lse_tail_view.map(|v| (v, vec![m], "lse_tail_view")))
+                    {
+                        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SoftmaxBwdDsOnly unknown {lbl} {vid}"),
+                            });
+                        };
+                        if v.shape != want {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SoftmaxBwdDsOnly {lbl} {vid} shape {:?} != {want:?}", v.shape),
+                            });
+                        }
+                    }
+                } else if let ReduceKind::SoftmaxBwdProbs { lse_view, lse_tail_view, keys_first, .. } = *kind {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("SoftmaxBwdProbs unknown src {src}"),
+                        });
+                    };
+                    if axis != 1 || sv.shape.len() != 2 {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "SoftmaxBwdProbs requires axis == 1 and 2D scores view".into(),
+                        });
+                    }
+                    let q_dim = if keys_first { sv.shape[1] } else { sv.shape[0] };
+                    for (vid, want, lbl) in [(dst, sv.shape.clone(), "dst"), (lse_view, vec![q_dim], "lse_view")]
+                        .into_iter()
+                        .chain(lse_tail_view.map(|v| (v, vec![q_dim], "lse_tail_view")))
+                    {
+                        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SoftmaxBwdProbs unknown {lbl} {vid}"),
+                            });
+                        };
+                        if v.shape != want {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SoftmaxBwdProbs {lbl} {vid} shape {:?} != {want:?}", v.shape),
+                            });
+                        }
+                    }
+                } else if let ReduceKind::SoftmaxBwdFromProbs { p_view, d_view, keys_first, smem_trans_view, .. } = *kind {
+                    let Some(sv) = sched.views.iter().find(|v| v.id == src) else {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: format!("SoftmaxBwdFromProbs unknown src {src}"),
+                        });
+                    };
+                    if axis != 1 || sv.shape.len() != 2 {
+                        return Err(TiledProgramError::InvalidAttachment {
+                            op_idx: *op_idx,
+                            detail: "SoftmaxBwdFromProbs requires axis == 1 and 2D dP view".into(),
+                        });
+                    }
+                    let q_dim = if keys_first { sv.shape[1] } else { sv.shape[0] };
+                    let trans_shape = vec![sv.shape[1], sv.shape[0]];
+                    for (vid, want, lbl) in [
+                        (p_view, sv.shape.clone(), "p_view"),
+                        (dst, sv.shape.clone(), "dst"),
+                        (d_view, vec![q_dim], "d_view"),
+                    ]
+                    .into_iter()
+                    .chain(smem_trans_view.map(|v| (v, trans_shape.clone(), "smem_trans_view")))
+                    {
+                        let Some(v) = sched.views.iter().find(|v| v.id == vid) else {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SoftmaxBwdFromProbs unknown {lbl} {vid}"),
+                            });
+                        };
+                        if v.shape != want {
+                            return Err(TiledProgramError::InvalidAttachment {
+                                op_idx: *op_idx,
+                                detail: format!("SoftmaxBwdFromProbs {lbl} {vid} shape {:?} != {want:?}", v.shape),
                             });
                         }
                     }
@@ -2571,6 +2789,51 @@ pub fn validate_tiled_program_with_access_plan(
                     return Err(TiledProgramError::InvalidAttachment {
                         op_idx: *op_idx,
                         detail: "RaggedGroupedGemm epilogue_hook cannot be empty".into(),
+                    });
+                }
+            }
+            TileOpAttachment::LoopDomain(dom) => {
+                if !matches!(op, ScheduleOp::LoopStart { .. }) || dom.tile_step == 0 {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "LoopDomain attachment requires ScheduleOp::LoopStart with tile_step > 0".into(),
+                    });
+                }
+            }
+            TileOpAttachment::AttentionCopy { kind, tmem_slice } => {
+                let ScheduleOp::AsyncCopy { src, dst, .. } = *op else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: "AttentionCopy attachment requires ScheduleOp::AsyncCopy".into(),
+                    });
+                };
+                let (Some(sv), Some(dv)) = (
+                    sched.views.iter().find(|v| v.id == src),
+                    sched.views.iter().find(|v| v.id == dst),
+                ) else {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!("AttentionCopy unknown endpoint ({src}, {dst})"),
+                    });
+                };
+                let spaces_ok = match kind {
+                    AttentionCopyKind::SmemB128ToTmem => {
+                        sv.space == MemorySpace::Smem && dv.space == MemorySpace::Tmem && tmem_slice.is_some()
+                    }
+                    AttentionCopyKind::TmemToSmemXor => {
+                        sv.space == MemorySpace::Tmem && dv.space == MemorySpace::Smem && tmem_slice.is_some()
+                    }
+                    AttentionCopyKind::SmemXorToGmem => {
+                        sv.space == MemorySpace::Smem && dv.space == MemorySpace::Gmem && dv.is_output
+                    }
+                    AttentionCopyKind::RegToSmemStMatrixTrans | AttentionCopyKind::RegToSmemB128Dq => {
+                        sv.space == MemorySpace::Reg && dv.space == MemorySpace::Smem
+                    }
+                };
+                if !spaces_ok {
+                    return Err(TiledProgramError::InvalidAttachment {
+                        op_idx: *op_idx,
+                        detail: format!("AttentionCopy::{kind:?} incompatible with ({:?} -> {:?})", sv.space, dv.space),
                     });
                 }
             }
@@ -4669,6 +4932,7 @@ fn push_bhsd_prolog_aux_and_score_cfg(
         q_seg_view: aux.q_seg_s,
         kv_seg_view: aux.kv_seg_s,
         q_start_view: aux.q_start_s,
+        lse_tail_view: None,
     }
 }
 

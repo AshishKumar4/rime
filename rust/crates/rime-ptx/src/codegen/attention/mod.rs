@@ -1112,6 +1112,7 @@ pub struct PlannedAttentionKernel {
     pub uses_tma: bool,
     pub normalized_spec: AttentionCodegenSpec,
     samples: crate::codegen::inst::AuditSamples,
+    tiled_exec: Option<crate::codegen::cute::schedule::attention::PlannedTiledSchedule>,
     tiled: Option<crate::codegen::cute::schedule::attention::VerifiedAttentionProgram>,
 }
 
@@ -1554,15 +1555,28 @@ pub fn plan_attention_with_facts(
                 .map_err(AttentionPlanError::Legalize)?;
         }
     }
-    let tiled = programs::plan_tiled_attention_program(&normalized_spec, plan.family, facts, smem_bytes);
-    let smem_bytes = tiled.as_ref().map_or(smem_bytes, |t| t.smem_bytes);
+    let tiled_exec = programs::plan_tiled_exec_program(&normalized_spec, plan.family, facts);
+    let tiled = if tiled_exec.is_some() {
+        None
+    } else {
+        programs::plan_tiled_attention_program(&normalized_spec, plan.family, facts, smem_bytes)
+    };
+    let smem_bytes = tiled_exec
+        .as_ref()
+        .map(|t| t.smem_bytes)
+        .or_else(|| tiled.as_ref().map(|t| t.smem_bytes))
+        .unwrap_or(smem_bytes);
+    let tma_boxes = tiled_exec
+        .as_ref()
+        .map(|t| t.tma_boxes)
+        .or_else(|| tiled.as_ref().map(|t| t.tma_boxes));
     let (formal_abi, samples) = build_attention_formal_abi(
         &normalized_spec,
         &plan,
         smem_bytes,
         threads_per_block,
         uses_tma,
-        tiled.as_ref().map(|t| t.tma_boxes),
+        tma_boxes,
     )
     .map_err(EmitError::<AttentionPlanError>::Internal)?;
     Ok(PlannedAttentionKernel {
@@ -1574,6 +1588,7 @@ pub fn plan_attention_with_facts(
         uses_tma,
         normalized_spec,
         samples,
+        tiled_exec,
         tiled,
     })
 }
@@ -1592,7 +1607,27 @@ pub fn emit_attention_ptx_with_facts(
     let plan = planned.isa_plan;
     let tmem_columns = planned.tmem_columns;
     let threads_per_block = planned.threads_per_block;
-    let mut kernel = if let Some(verified) = planned.tiled.as_ref() {
+    let mut kernel = if let Some(pt) = planned.tiled_exec.as_ref() {
+        let iface = crate::codegen::cute::schedule::PtxLaunchInterface {
+            params: attention_params(spec, planned.uses_tma, false),
+            formal_abi: planned.formal_abi.clone(),
+            samples: planned.samples.clone(),
+            view_bindings: pt.view_bindings.clone(),
+            attention: Some(spec),
+            smem_symbol: Some("smem_buf"),
+            minnctapersm: pt.minnctapersm,
+            aux_smem_view: pt.aux_smem_view,
+        };
+        crate::codegen::cute::schedule::lower_tiled_schedule(
+            &pt.program,
+            crate::codegen::cute::schedule::NvidiaLowerTarget {
+                sm: spec.target_sm,
+                interface: Some(iface),
+            },
+        )
+        .map_err(|e| EmitError::Internal(format!("lower_tiled_schedule failed: {e}")))?
+        .kernel
+    } else if let Some(verified) = planned.tiled.as_ref() {
         crate::codegen::cute::schedule::attention::lower_tiled_attention_kernel(verified, spec)
     } else {
         match (spec.direction, plan.family) {
@@ -10123,37 +10158,12 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
     if value_wgs.is_some() {
         hand_over(&mut body, &[("st.shared.v2.f32", "[%r_p_rows], {%f_l0, %f_l1}")], "END");
     }
-    let hopper_coalesced_o = !spec.writes_partials()
-        && value_wgs.is_none()
-        && spec.value_parts() == 1
-        && !spec.value_parts_overlap()
-        && spec.surface.gate.is_none()
-        && spec.packed_heads == 1
-        && matches!(spec.dtype, MmaDType::Bf16 | MmaDType::F16)
-        && spec.value_dim == spec.value_cols()
-        && spec.value_dim <= spec.head_cols()
-        && spec.value_dim.is_multiple_of(64)
-        && spec.value_dim <= 256;
-    if hopper_coalesced_o {
-        crate::codegen::cute::schedule::attention::emit_hopper_fwd_coalesced_o_epilogue(
-            &mut body, spec, q_off, consumer_wgs, o_groups, "L_H",
-        );
-    } else {
-        emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
-    }
+    emit_two_row_o_epilogue(&mut body, spec, o_groups, "L_H");
     body.push("L_H_DONE:".into());
     emit_pdl_exit(&mut body, spec.uses_pdl, Some(&format!("barrier.sync 1, {};", 128 * consumer_wgs)));
     if fast_empty {
         emit_empty_fwd_fast_exit(&mut body, spec, threads_per_block, "H");
     }
-    let coalesced_o_registers = if hopper_coalesced_o {
-        vec![
-            PtxRegDecl::named(PtxType::Pred, &["%p_dq_odd"]),
-            PtxRegDecl::named(PtxType::U32, &["%r_dq_y", "%r_dq_y1"]),
-        ]
-    } else {
-        Vec::new()
-    };
     let ring_registers = if values_ring {
         vec![PtxRegDecl::named(PtxType::U32, &["%r_vfull_bar", "%r_vempty_bar", "%r_vfull_prev", "%r_vphase_prev"])]
     } else {
@@ -10278,7 +10288,7 @@ fn build_hopper_wgmma_attn_kernel(spec: &AttentionCodegenSpec, threads_per_block
             reqnctapercluster: (spec.cluster_ctas > 1).then_some([spec.cluster_ctas, 1, 1]),
         },
         extern_shared_sym: Some("smem_buf".into()),
-        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, coalesced_o_registers, vec![
+        reg_decls: [surface::surface_registers(spec, &["0", "1"]), key_load_registers(spec, hopper_page_prefetch, &["%rd_tmp", "%rd_ptr", "%p_done"]), value_part_registers(spec), packed_q_tail_registers(spec), empty_fwd_registers(fast_empty), handoff_registers, ring_registers, pp_registers, kids_registers, vec![
             PtxRegDecl::named(
                 PtxType::Pred,
                 &[

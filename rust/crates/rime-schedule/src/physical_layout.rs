@@ -672,7 +672,7 @@ pub(crate) fn verify_and_resolve_physical_smem_layout(
 
             if let Some(&tb) = access_plan.tmem_bindings.get(&op_idx) {
                 let is_tmem_write = matches!(op, ScheduleOp::Product { .. })
-                    || matches!(op, ScheduleOp::AsyncCopy { dst, .. } if view_by_id.get(dst).is_some_and(|v| v.space == MemorySpace::Tmem));
+                    || matches!(op, ScheduleOp::AsyncCopy { dst, .. } | ScheduleOp::Reduce { dst, .. } if view_by_id.get(dst).is_some_and(|v| v.space == MemorySpace::Tmem));
                 check_tmem_completion(
                     tb, is_tmem_write, role, &all_mmas, &uncommitted_mma,
                     &active_committed_mmas, &role_awaited_mmas,
