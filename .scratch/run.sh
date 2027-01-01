@@ -3,10 +3,16 @@ set -euo pipefail
 OUT_DIR="$(pwd)/.scratch/out"
 mkdir -p "$OUT_DIR"
 
-echo "=== 1. cargo test rime-schedule + rime-mosaic-tpu ==="
+echo "=== 1. cargo test rime-schedule + rime-mosaic-tpu + rime-ptx cute::schedule ==="
 sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
   -p rime-schedule -p rime-mosaic-tpu -- --nocapture \
   2>&1 | tee "$OUT_DIR/rust_tests.txt" | tail -n 30
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
+  -p rime-ptx --lib codegen::cute::schedule::tests::tiled_p2_tma_ring_cycle_ws_gemm_and_fused_dag_e2e \
+  2>&1 | tee "$OUT_DIR/ptx_fused.txt" | tail -n 20
+sh tools/rust_toolchain.sh cargo test --manifest-path rust/Cargo.toml --release --locked \
+  -p rime-ptx --lib codegen::cute::schedule::tests::lowers_and_emulates_tiled_flash_attention_fwd_and_bwd \
+  2>&1 | tee "$OUT_DIR/ptx_fa.txt" | tail -n 20
 
 echo "=== 2. cargo clippy touched crates ==="
 sh tools/rust_toolchain.sh cargo clippy --manifest-path rust/Cargo.toml --locked \
