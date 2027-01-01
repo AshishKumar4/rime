@@ -346,13 +346,35 @@ pub fn describe_plan_bytes(backend_config: &[u8]) -> Option<PlanDescription> {
         } else {
             "gemm"
         };
-        let arithmetic = match plan.dag.inputs.first().map(|s| s.dtype) {
+        // Derive arithmetic from the primary matmul/product stage operand dtype rather than
+        // blindly reading `dag.inputs[0]` (which can be a norm or attention input), and label
+        // F32 as `"f32"` because `cute/schedule.rs` lowers F32 products via scalar `fma.rn.f32`.
+        let primary_dtype = plan
+            .dag
+            .stages
+            .iter()
+            .find_map(|s| match s.kind {
+                rime_schedule::fused_dag::FusedStageKind::Gemm { .. } => {
+                    s.operands.first().and_then(|r| match *r {
+                        rime_schedule::fused_dag::FusedValueRef::ExternalInput(i) => {
+                            plan.dag.inputs.get(i as usize).map(|sl| sl.dtype)
+                        }
+                        rime_schedule::fused_dag::FusedValueRef::StageOutput { stage, output } => plan
+                            .dag
+                            .stages
+                            .get(stage as usize)
+                            .and_then(|ps| ps.result_dtypes.get(output as usize).copied()),
+                    })
+                }
+                _ => None,
+            })
+            .or_else(|| plan.dag.inputs.first().map(|s| s.dtype));
+        let arithmetic = match primary_dtype {
             Some(rime_schedule::ir::ScalarDType::Bf16) => "bf16",
             Some(rime_schedule::ir::ScalarDType::F16) => "fp16",
             Some(rime_schedule::ir::ScalarDType::F8E4M3 | rime_schedule::ir::ScalarDType::F8E5M2) => "fp8",
             Some(rime_schedule::ir::ScalarDType::F4E2M1) => "nvfp4",
-            Some(rime_schedule::ir::ScalarDType::F32) => "tf32",
-            _ => "f32",
+            Some(rime_schedule::ir::ScalarDType::F32) | _ => "f32",
         };
         Some(PlanDescription {
             family,

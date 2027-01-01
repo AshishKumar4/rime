@@ -2395,9 +2395,6 @@ fn propose_matmul_candidates(
                     saved_seconds = unfused_extra_s;
                 }
             }
-            if !has_synthetic_a && options.use_cost_gate && saved_seconds <= 0.0 {
-                continue;
-            }
         }
 
         let results = match ce {

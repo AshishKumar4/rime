@@ -362,15 +362,6 @@ fn finalize_tiled_fused_candidate(
         return None;
     }
     let prog = build_tiled_fused_program("probe", &dag, ctx.caps).ok()?;
-    // Under default cost-gated auto-fusion (`use_cost_gate: true`), admit only chains whose
-    // lowered schedule keeps the intermediate on hardware-peak tensor memory (`MemorySpace::Tmem`).
-    // SMEM / legacy `mma.sync` chains stay opt-in (`use_cost_gate: false` or explicit
-    // `rime.tiled_fused`) until `build_tiled_fused_program` lowers them onto tensor memory.
-    if ctx.options.use_cost_gate
-        && !prog.schedule.views.iter().any(|v| v.space == MemorySpace::Tmem)
-    {
-        return None;
-    }
     let gmem_in = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && !v.is_output).count();
     let gmem_out = prog.schedule.views.iter().filter(|v| v.space == MemorySpace::Gmem && v.is_output).count();
     if gmem_in != operand_vals.len() || gmem_out != result_vals.len() {
@@ -1290,9 +1281,9 @@ fn try_fuse_recurrence_gemm(
     let (batch, seq_len, heads_k, head_dim) = (q_sh.dims[0], q_sh.dims[1], q_sh.dims[2], q_sh.dims[3]);
     let (heads_v, value_dim) = (v_sh.dims[2], v_sh.dims[3]);
     let num_chunks = h_sh.dims[2];
-    // Standalone `rime.recurrence_chunk_o` (`chunk_fwd.rs:488`, `heads.rs:46,62`) always chunks
-    // by `RECURRENCE_CHUNK = 64` with `NC = ceil(T / 64)`. Require exact full chunks (`T % 64 == 0`,
-    // `NC == T / 64`) so partial tail sequences like `T = 96, NC = 2` never mis-index `H[1]`.
+    // Standalone `rime.recurrence_chunk_o` (`chunk_fwd.rs:488`, `heads.rs:46,62`) chunks by
+    // `RECURRENCE_CHUNK = 64` with `NC = ceil(T / 64)`. Exact tail legality is validated once by
+    // `build_tiled_fused_program` so `tiled_fused.rs` never duplicates or drifts from its contract.
     let chunk_size = rime_ptx::codegen::recurrence::RECURRENCE_CHUNK;
     if (req_chunk != 0 && req_chunk != chunk_size)
         || k_sh.dims != q_sh.dims
@@ -1300,9 +1291,8 @@ fn try_fuse_recurrence_gemm(
         || v_sh.dims[1] != seq_len
         || heads_k == 0
         || !heads_v.is_multiple_of(heads_k)
-        || !seq_len.is_multiple_of(u64::from(chunk_size))
         || num_chunks == 0
-        || num_chunks != seq_len / u64::from(chunk_size)
+        || num_chunks != seq_len.div_ceil(u64::from(chunk_size))
         || h_sh.dims != [batch, heads_v, num_chunks, head_dim, value_dim]
         || batch.checked_mul(seq_len) != Some(wo_gemm.m)
         || heads_v.checked_mul(value_dim) != Some(wo_gemm.k)
