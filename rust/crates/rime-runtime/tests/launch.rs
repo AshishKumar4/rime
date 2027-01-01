@@ -4354,19 +4354,12 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
     assert_eq!(journal.iter().filter(|line| *line == "turn").count(), 4, "{journal:?}");
 
     // 4. A copy of 128 elements in four tiles the header gates, into workspace a copy then reads whole.
-    let mut schedule = KernelSchedule::uniform_single_role(
-        "rime_gated_copy",
-        KernelFamily::Reduction,
-        LaunchVariant::Main,
-        [4, 1, 1],
-        32,
-        vec![
-            TensorView::row_major(0, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, false),
-            TensorView::row_major(1, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, true),
-        ],
-        vec![ScheduleOp::elementwise(vec![0], 1, 0)],
-    );
-    schedule.cluster = [1, 1, 1];
+    let views = [(0, false), (1, true)]
+        .map(|(id, written)| TensorView::row_major(id, ScalarDType::F32, vec![32], &["i"], MemorySpace::Gmem, written));
+    let copy = ScheduleOp::elementwise(vec![0], 1, 0);
+    let (family, variant) = (KernelFamily::Reduction, LaunchVariant::Main);
+    let schedule =
+        KernelSchedule::uniform_single_role("rime_gated_copy", family, variant, [4, 1, 1], 32, views.to_vec(), vec![copy]);
     let tiles = |view_id| ViewTileMap {
         view_id,
         global_shape: vec![128],
