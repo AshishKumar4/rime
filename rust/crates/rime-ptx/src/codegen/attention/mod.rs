@@ -8142,9 +8142,10 @@ fn build_blackwell_tcgen05_attn_kernel(
     };
     let use_x32 = o_chunks >= 2 && o_chunks.is_multiple_of(2) && s_regs >= 64;
     if fast_f32x2_p {
-        // Packed `f32x2` softmax + wide `STTM.x32` + deferred `o_full` wait on `!%p_rescale` (~85% of tiles).
-        // When `split_p_pub` (`block_kv == 128`), publish Half 0 (`cols 0..64`) on `p_half0_bar` right away so
-        // the MMA issuer runs `PV` steps `0..4` concurrently with Half 1 softmax (`cols 64..128`)!
+        // Packed `f32x2` softmax + wide `STTM.x32`: compute Half 0 (`cols 0..64`) ahead of `wait_prev_o`
+        // to hide previous `PV` latency, run warp-uniform rescale without branching across any sync op,
+        // then (when `split_p_pub` / `block_kv == 128`) publish Half 0 on `p_half0_bar` so `PV` steps
+        // `0..pv_steps/2` overlap directly with Half 1 (`cols 64..128`) softmax!
         if !fused_scale {
             body.push("neg.f32 %f_tmp, %f_tmp;".into());
         } else {
@@ -8154,24 +8155,33 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.b64 %rd_tmp2, {%f_tmp, %f_tmp};".into(),
             "mov.b64 %rd_rsum0, {%f_row_sum, %f_row_sum};".into(),
             "mov.b64 %rd_rsum1, {%f_row_sum, %f_row_sum};".into(),
-            "not.pred %p_early_p, %p_rescale;".into(),
         ]);
-        if !carried {
-            body.push("or.pred %p_early_p, %p_early_p, %p_first_kv;".into());
-        }
         crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 0, "%r_scol");
+        if several || carried {
+            if several {
+                body.push(format!("@%p_first_kv bra {};", if carried { "L_SM_RS_GO" } else { "L_SM_NO_RESCALE" }));
+                wait_prev_o(&mut body, "SM_O_RS");
+                body.push("tcgen05.fence::after_thread_sync;".into());
+                if carried {
+                    body.push("L_SM_RS_GO:".into());
+                }
+            }
+            body.push("@!%p_rescale bra L_SM_NO_RESCALE;".into());
+            emit_tmem_rescale(&mut body, use_x32);
+            body.push("L_SM_NO_RESCALE:".into());
+        }
         if split_p_pub {
             crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
             body.extend([
-                "@!%p_early_p bra L_SM_H0_DEFER;".into(),
                 "tcgen05.fence::before_thread_sync;".into(),
                 "bar.warp.sync 0xffffffff;".into(),
-                "@!%p_l0 bra L_SM_H0_DEFER;".into(),
+                "@!%p_l0 bra L_SM_H0_DONE;".into(),
                 "mad.lo.u32 %r_bar, %r_b, 8, %r_ph0bar;".into(),
             ]);
             arrive_on_leader(&mut body, "%r_bar");
             body.extend([
-                "L_SM_H0_DEFER:".into(),
+                "L_SM_H0_DONE:".into(),
+                "mov.b64 %rd_tmp2, {%f_tmp, %f_tmp};".into(),
                 "add.u32 %r_tmem_col, %r_scol, 32;".into(),
             ]);
             crate::codegen::cute::schedule::attention::emit_blackwell_fwd_p64_f32x2(&mut body, spec.dtype, fused_scale, ex2, 64, "%r_tmem_col");
@@ -8181,47 +8191,14 @@ fn build_blackwell_tcgen05_attn_kernel(
             "mov.b64 {%f_row_sum, %f_rsum1}, %rd_rsum0;".into(),
             "add.f32 %f_row_sum, %f_row_sum, %f_rsum1;".into(),
         ]);
-        if several || carried {
-            body.push("@%p_early_p bra L_SM_EARLY_DONE;".into());
-            if several {
-                if carried {
-                    body.push("@%p_first_kv bra L_SM_RS_GO;".into());
-                }
-                wait_prev_o(&mut body, "SM_O_RS");
-                body.push("tcgen05.fence::after_thread_sync;".into());
-                if carried {
-                    body.push("L_SM_RS_GO:".into());
-                }
-            }
-            emit_tmem_rescale(&mut body, use_x32);
-            crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
-            body.extend([
-                "tcgen05.fence::before_thread_sync;".into(),
-                "bar.warp.sync 0xffffffff;".into(),
-                "@!%p_l0 bra L_SM_ARRIVED;".into(),
-            ]);
-            if split_p_pub {
-                body.push("mad.lo.u32 %r_bar, %r_b, 8, %r_ph0bar;".into());
-                arrive_on_leader(&mut body, "%r_bar");
-            }
-            body.push("mad.lo.u32 %r_bar, %r_b, 8, %r_pbar;".into());
-            arrive_on_leader(&mut body, "%r_bar");
-            body.push("bra L_SM_ARRIVED;".into());
-        }
-        body.push("L_SM_EARLY_DONE:".into());
         crate::codegen::cute::emit_tcgen05_wait_st(&mut body);
         body.extend([
             "tcgen05.fence::before_thread_sync;".into(),
             "bar.warp.sync 0xffffffff;".into(),
-            "@!%p_l0 bra L_SM_EARLY_O;".into(),
+            "@!%p_l0 bra L_SM_ARRIVED;".into(),
             "mad.lo.u32 %r_bar, %r_b, 8, %r_pbar;".into(),
         ]);
         arrive_on_leader(&mut body, "%r_bar");
-        body.push("L_SM_EARLY_O:".into());
-        if several {
-            body.push("@%p_first_kv bra L_SM_ARRIVED;".into());
-            wait_prev_o(&mut body, "SM_O_DEF");
-        }
         body.push("bra L_SM_ARRIVED;".into());
         if skip_dead_warps {
             body.push("L_SM_WAIT_O:".into());
@@ -9025,7 +9002,6 @@ fn build_blackwell_tcgen05_attn_kernel(
         Vec::new()
     };
     u32s.extend(["%r_q_r0", "%r_ph0bar", "%r_oslot", "%r_otile"]);
-    preds.push("%p_early_p");
     let mut u64s = vec!["%rd_smem", "%rd_tmap_q", "%rd_tmap_k", "%rd_tmap_v", "%rd_tmp", "%rd_lse", "%rd_out", "%rd_off", "%rd_peer_bar"];
     if skip_bits {
         u64s.extend(["%rd_bt_wstride", "%rd_bt_cur", "%rd_bt_tmp"]);
