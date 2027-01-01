@@ -848,8 +848,6 @@ pub(crate) fn build_hopper_fa3_bwd_program(
     );
     emit_hopper_dq_tma_handoff(&mut b, (dq_s, dq_g, dq_bytes), (r_wg1, r_tdq, r_wg1), (b_dq_full, b_dq_empty));
     b.loop_end(r_wg1);
-    b.gmem_store(dv_g, r_wg1);
-    b.gmem_store(dk_g, r_wg2);
 
     let k_off = hdr_bytes;
     let v_off = k_off + 2 * kv_half_bytes;
