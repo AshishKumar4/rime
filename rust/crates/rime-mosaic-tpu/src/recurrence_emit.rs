@@ -639,7 +639,7 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             emit_tpu_matmul_op(out, indent, &blk_s, &q_dec, &k_dec, &z_bb, &bd_vty, &bd_vty, &bb_vty, false, true);
             let _ = writeln!(
                 out,
-                "{indent}{ins} = vector.insert_strided_slice {blk_s}, {acc_cc} {{offsets = [{}, {}], strides = [1, 1]}} : {bb_vty} into {cc_vty}",
+                "{indent}{ins} = vector.insert_strided_slice {blk_s}, {acc_cc} offsets = [{}, {}], strides = [1, 1] : {bb_vty} into {cc_vty}",
                 a * b,
                 j * b
             );
@@ -692,7 +692,7 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             let _ = writeln!(out, "{indent}{mprod} = arith.select {ok}, {prod}, {z_bd} : {bd_i1_vty}, {bd_vty}");
             let _ = writeln!(out, "{indent}{rsum} = vector.multi_reduction <add>, {mprod}, {z_b} [1] : {bd_vty} to {b_f32_vty}");
             let _ = writeln!(out, "{indent}{rsum1} = vector.shape_cast {rsum} : {b_f32_vty} to {row1_b_vty}");
-            let _ = writeln!(out, "{indent}{ins_r} = vector.insert_strided_slice {rsum1}, {diag_bb} {{offsets = [{r}, 0], strides = [1, 1]}} : {row1_b_vty} into {bb_vty}");
+            let _ = writeln!(out, "{indent}{ins_r} = vector.insert_strided_slice {rsum1}, {diag_bb} offsets = [{r}, 0], strides = [1, 1] : {row1_b_vty} into {bb_vty}");
             diag_bb = ins_r;
         }
         if nb == 1 {
@@ -701,7 +701,7 @@ pub(crate) fn emit_tpu_per_key_intra_scores(
             let ins_d = next_ssa("pk_id");
             let _ = writeln!(
                 out,
-                "{indent}{ins_d} = vector.insert_strided_slice {diag_bb}, {acc_cc} {{offsets = [{}, {}], strides = [1, 1]}} : {bb_vty} into {cc_vty}",
+                "{indent}{ins_d} = vector.insert_strided_slice {diag_bb}, {acc_cc} offsets = [{}, {}], strides = [1, 1] : {bb_vty} into {cc_vty}",
                 a * b,
                 a * b
             );
@@ -933,7 +933,7 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let _ = writeln!(out, "{indent}{dq_r1} = vector.shape_cast {dq_r} : {dk_f32_vty} to {row1_dk_vty}");
             let _ = writeln!(out, "{indent}{dq_old1} = vector.extract_strided_slice {} offsets = [{r}, 0], sizes = [1, {dk}], strides = [1, 1] : {bd_vty} to {row1_dk_vty}", dq_blks[a as usize]);
             let _ = writeln!(out, "{indent}{dq_new1} = arith.addf {dq_old1}, {dq_r1} : {row1_dk_vty}");
-            let _ = writeln!(out, "{indent}{dq_ins} = vector.insert_strided_slice {dq_new1}, {} {{offsets = [{r}, 0], strides = [1, 1]}} : {row1_dk_vty} into {bd_vty}", dq_blks[a as usize]);
+            let _ = writeln!(out, "{indent}{dq_ins} = vector.insert_strided_slice {dq_new1}, {} offsets = [{r}, 0], strides = [1, 1] : {row1_dk_vty} into {bd_vty}", dq_blks[a as usize]);
             dq_blks[a as usize] = dq_ins;
 
             let _ = writeln!(out, "{indent}{dk_inc} = arith.mulf {w_m}, {qr2} : {bd_vty}");
@@ -953,8 +953,8 @@ pub(crate) fn emit_tpu_per_key_intra_grad(
             let off = blk * b;
             let nq = next_ssa("pkg_iq");
             let nk = next_ssa("pkg_ik");
-            let _ = writeln!(out, "{indent}{nq} = vector.insert_strided_slice {}, {dq_acc} {{offsets = [{off}, 0], strides = [1, 1]}} : {bd_vty} into {cd_vty}", dq_blks[blk as usize]);
-            let _ = writeln!(out, "{indent}{nk} = vector.insert_strided_slice {}, {dk_acc} {{offsets = [{off}, 0], strides = [1, 1]}} : {bd_vty} into {cd_vty}", dk_blks[blk as usize]);
+            let _ = writeln!(out, "{indent}{nq} = vector.insert_strided_slice {}, {dq_acc} offsets = [{off}, 0], strides = [1, 1] : {bd_vty} into {cd_vty}", dq_blks[blk as usize]);
+            let _ = writeln!(out, "{indent}{nk} = vector.insert_strided_slice {}, {dk_acc} offsets = [{off}, 0], strides = [1, 1] : {bd_vty} into {cd_vty}", dk_blks[blk as usize]);
             dq_acc = nq;
             dk_acc = nk;
         }
@@ -1110,7 +1110,7 @@ pub(crate) fn emit_tpu_terminal_grad_accum(
         let _ = writeln!(out, "{indent}{t_1} = vector.shape_cast {term_dk} : {dk_vty} to {row1_vty}");
         let _ = writeln!(out, "{indent}{old_1} = vector.extract_strided_slice {dg_in} offsets = [{c_last}, 0], sizes = [1, {dk}], strides = [1, 1] : {cd_vty} to {row1_vty}");
         let _ = writeln!(out, "{indent}{new_1} = arith.addf {old_1}, {t_1} : {row1_vty}");
-        let _ = writeln!(out, "{indent}{ins} = vector.insert_strided_slice {new_1}, {dg_in} {{offsets = [{c_last}, 0], strides = [1, 1]}} : {row1_vty} into {cd_vty}");
+        let _ = writeln!(out, "{indent}{ins} = vector.insert_strided_slice {new_1}, {dg_in} offsets = [{c_last}, 0], strides = [1, 1] : {row1_vty} into {cd_vty}");
         ins
     };
     emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, out_val, "tg_cvt")
@@ -1271,8 +1271,8 @@ pub(crate) fn emit_tpu_qk_norm_rope(
         let _ = writeln!(out, "{indent}{a1} = arith.mulf {x1}, {cos_f} : {ch_vty}");
         let _ = writeln!(out, "{indent}{b1} = arith.mulf {x0}, {sin_f} : {ch_vty}");
         let _ = writeln!(out, "{indent}{r1} = arith.addf {a1}, {b1} : {ch_vty}");
-        let _ = writeln!(out, "{indent}{p0} = vector.insert_strided_slice {r0}, {y} {{offsets = [0, 0], strides = [1, 1]}} : {ch_vty} into {cd_vty}");
-        let _ = writeln!(out, "{indent}{p1} = vector.insert_strided_slice {r1}, {p0} {{offsets = [0, {half}], strides = [1, 1]}} : {ch_vty} into {cd_vty}");
+        let _ = writeln!(out, "{indent}{p0} = vector.insert_strided_slice {r0}, {y} offsets = [0, 0], strides = [1, 1] : {ch_vty} into {cd_vty}");
+        let _ = writeln!(out, "{indent}{p1} = vector.insert_strided_slice {r1}, {p0} offsets = [0, {half}], strides = [1, 1] : {ch_vty} into {cd_vty}");
         y = p1;
     }
     emit_tpu_store_f32_vec(out, indent, next_ssa, dst_v, dst_loc, y, "qkr_cvt")
