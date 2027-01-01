@@ -1640,7 +1640,9 @@ fn plan_chunk_fwd_h_internal(
     let base_tier = smem_cta_tier(layout.total_bytes);
     // On TMA walks the extra groups are independent. Where the whole grid
     // fits a single wave, prefetch can use SMEM that no sibling CTA needs.
-    let needed_tier = if facts.supports_tma && !super::chunk_bwd::chunk_uses_async_mma(facts.family, spec) {
+    let needed_tier = if facts.supports_tma && !spec.key_tape
+        && !super::chunk_bwd::chunk_uses_async_mma(facts.family, spec)
+    {
         base_tier.min(blocks.div_ceil(u64::from(facts.multiprocessors)).max(1) as u32)
     } else {
         base_tier

@@ -140,11 +140,12 @@ impl Coordinates for Surface<'_> {
                     "add.u32 %r_q_tok, %r_q_tok, %r_local_row;".into(),
                     "setp.lt.u32 %p_in_q, %r_q_tok, %r_seq_q;".into(),
                 ]);
-                let _ = emit_pair_tmem_grad_out(
+                let drained = emit_pair_tmem_grad_out(
                     body, spec, Side::Query, ("%r_tmem_dq_row", "%rd_ptr", "%rd_dq_base"),
                     (("%r_q_tok", "%r_seq_q"), ("%r_bid_bh", "%r_q_head")), (spec.head_dim, 16),
                     (&format!("DQ_WS_{op_idx}"), (None, "%p_in_q"), "red.global.add.v4.f32"),
                 );
+                return Some(drained);
             }
             FragmentSource::Tensor { column: src_col, group: cta_group, depth: loop_depth_for_acc } => {
                 let atomic_dkv = spec.bwd_gqa_splits() > 1;

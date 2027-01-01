@@ -445,11 +445,15 @@ pub(crate) fn row_map_vec_width_and_regs(
     let mut v = start_v;
     while v >= 4 {
         let side_count = if v == 8 { opts.vec_sides_8 } else { opts.vec_sides_4 };
-        let side_regs = side_count.saturating_mul(4);
+        // Each live column stream needs its address pair as well as
+        // four loaded words. Output bases live until the packed drain.
+        let side_regs = side_count.saturating_mul(4 + 2);
+        let out_address_regs = 2 * opts.out_bytes_per_col.div_ceil(opts.max_out_bytes.max(1));
         let out_packed_regs = opts.out_bytes_per_col.saturating_mul(v) / 4;
         let est_regs = ROW_CONTROL_REGISTERS
             .saturating_add(32)
             .saturating_add(side_regs)
+            .saturating_add(out_address_regs)
             .saturating_add(out_packed_regs)
             .saturating_add(opts.out_narrow_slots)
             .saturating_add(opts.row_sums)

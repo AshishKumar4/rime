@@ -1043,6 +1043,7 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
         b.reg(ScalarDType::Bf16, vec![64, 64], &["k", "q"]),
         b.reg(ScalarDType::F32, vec![64, 256], &["k", "d"]),
     );
+    let reg_ds = b.reg(ScalarDType::Bf16, vec![64, 64], &["k", "q"]);
     let dq_views = adds_dq.then(|| {
         (
             b.gmem(ScalarDType::F32, vec![64, 128], &["q", "d"], true),
@@ -1073,18 +1074,18 @@ pub(crate) fn build_hopper_fa3_d256_bwd_tiled(spec: &AttentionCodegenSpec) -> Pl
     b.sub_wg_last(1);
     b.product_accum((reg_p, c.do_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, true));
     b.sub_wg_last(0);
-    b.reduce(reg_dp, reg_p, 0, c.r_comp, ReduceKind::SoftmaxPullback {
+    b.reduce(reg_dp, reg_ds, 0, c.r_comp, ReduceKind::SoftmaxPullback {
         probability: ProbabilityInput::Saved(reg_s),
         d_view: c.d_s, dst_tmem_slice: None,
     });
     b.sub_wg_last(1);
     if let Some((_, _, ds_s, _, _)) = dq_views {
-        b.fragment_copy((reg_p, ds_s), c.r_comp, FragmentMap::Transpose, None);
+        b.fragment_copy((reg_ds, ds_s), c.r_comp, FragmentMap::Transpose, None);
         b.sub_wg_last(1);
         b.proxy_fence(c.r_comp);
         b.sub_wg_last(1);
     }
-    b.product_accum((reg_p, c.q_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, true));
+    b.product_accum((reg_ds, c.q_s, reg_dkv), (64, 256, 64), c.r_comp, (false, false, true, true));
     b.sub_wg_last(1);
     if let Some((_, _, ds_s, _, reg_dq)) = dq_views {
         b.product_accum((ds_s, c.k_s, reg_dq), (64, 256, 64), c.r_comp, (false, false, false, true));

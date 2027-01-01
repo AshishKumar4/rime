@@ -4987,6 +4987,7 @@ fn lower_tiled_schedule_impl(
 
     for (seg_idx, (seg_role, op_indices)) in emit_segments.into_iter().enumerate() {
         let mut seg_last_tmem_wait: Option<usize> = None;
+        let mut pending_fragment_release: Option<(usize, usize)> = None;
         let mut pending_bar_init_cluster = false;
         let mut pending_reg_tma_exit_drains: Vec<(RoleCtx, usize, usize)> = Vec::new();
         let mut pending_tmem_tma_exit_drains: Vec<(RoleCtx, usize, usize)> = Vec::new();
@@ -5947,6 +5948,7 @@ fn lower_tiled_schedule_impl(
                 if let Some(wg) = op_sub_wg {
                     emit_sub_wg_guard(&mut body, span, wg, &skip);
                 }
+                let release_start = body.len();
                 let is_cluster_warp_arrive = warp_arrive_barriers.contains_key(barrier)
                     && *scope == Scope::Cluster
                     && cluster_ctas > 1;
@@ -6041,6 +6043,11 @@ fn lower_tiled_schedule_impl(
                     }
                 }
                 body.push(format!("{skip}:"));
+                if let Some((at, drained)) = pending_fragment_release.take() {
+                    debug_assert_eq!(at, op_idx);
+                    let release = body.split_off(release_start);
+                    body.splice(drained..drained, release);
+                }
             }
             ScheduleOp::BarrierWait { barrier, scope, slot, phase, .. } => {
                 if hoisted_empty_waits.contains(&op_idx) || skipped_reuse_waits.contains(&op_idx) {
@@ -6641,6 +6648,15 @@ fn lower_tiled_schedule_impl(
                     )?;
                     if active_loops.is_empty() && !guarded && ac_sub_skip.is_none() {
                         seg_last_tmem_wait = drained;
+                    } else if let Some(pos) = drained
+                        && in_disjoint_role && ac_sub_skip.is_none()
+                        && let Some(&next) = op_indices.get(seg_pos + 1)
+                        && let ScheduleOp::BarrierArrive { tx_bytes: 0, .. } = schedule.ops[next]
+                        && prog.op_attachment(next).is_none()
+                    {
+                        // Publish completion once the last load has retired, while
+                        // the independent vector stores are still in registers.
+                        pending_fragment_release = Some((next, pos));
                     }
                     if let Some(l) = ac_sub_skip {
                         body.push(format!("{l}:"));
@@ -7006,13 +7022,13 @@ fn lower_tiled_schedule_impl(
                                 && product::contiguous_panels_bytes(dst_v, dst_map, w32)
                         })
                     };
-                    // Use `cp.async` for ringed copies, MMA matrix tiles, and top-level coalesced
-                    // prologues; unringed non-matrix copies inside loops use vectorized `v4.b32`
-                    // loads/stores so single-stage staging loops stay `LoadsInFlight`-clean.
+                    // Cycled matrix operands have already been handled by the
+                    // lookahead copy loop. A single reused slot has no overlap
+                    // opportunity, so transfer it with ordinary vector loads.
                     let cp_width: Option<u8> = if matches!(src_st, ViewStorage::Gmem { .. })
                         && matches!(dst_st, ViewStorage::Smem { .. })
                         && supports_cp_async(target)
-                        && (ring.is_some() || dst_st.matrix().is_some() || active_loops.is_empty())
+                        && (ring.is_some() || active_loops.is_empty())
                     {
                         find_panel_width(None)
                     } else {

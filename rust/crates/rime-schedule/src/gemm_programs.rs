@@ -440,7 +440,7 @@ impl Products {
             id
         };
         let accs: Vec<_> = self.outputs.iter().map(|_| matrix(acc_space)).collect();
-        let scan = (consumer == 0 || (self.outputs.len() > 1 && acc_space != MemorySpace::Tmem))
+        let scan = (self.outputs.len() > 1 && acc_space != MemorySpace::Tmem)
             .then(|| (matrix(stage), matrix(stage)));
         let columns = (acc_space == MemorySpace::Tmem).then(|| crate::plan::tmem_alloc_ncols(n * accs.len() as u32));
         let mut atts = BTreeMap::new();

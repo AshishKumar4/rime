@@ -2866,8 +2866,8 @@ fn build_family_plan(
                                         1,
                                     );
                                     match plan_attention_with_facts(&cand, facts) {
-                                        Ok(_) => {
-                                            picked = Some((bq, bkv, st));
+                                        Ok(planned) => {
+                                            picked = Some((bq, bkv, planned.to_launch_plan().stages));
                                             break 'search;
                                         }
                                         Err(EmitError::Plan(_)) => continue,
