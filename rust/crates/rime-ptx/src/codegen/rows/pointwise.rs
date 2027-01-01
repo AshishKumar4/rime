@@ -896,7 +896,7 @@ pub fn plan_mhc_collapsed_norm_hooked(
 }
 
 const fn mhc_collapsed_fwd_uses_tiled(spec: MhcCollapsedNormSpec) -> bool {
-    !spec.backward && spec.streams >= 1 && spec.streams <= 8
+    !spec.backward && spec.streams >= 2 && spec.streams <= 8
 }
 
 fn mhc_collapsed_kernel_name(
@@ -989,12 +989,12 @@ fn build_mhc_collapsed_fwd_tiled_program(
             inputs.push((hook_dtype_to_scalar(w_dt), true));
             post_side_indices.push(1);
         }
-        let mut fp_sides = Vec::with_capacity(fp.sides().len());
+        let mut fp_sides: Vec<(u8, Option<u16>)> = Vec::with_capacity(fp.sides().len());
         for side in fp.sides() {
             let sid = pre_b
                 .declare(side.dtype, side.index)
                 .map_err(|_| RowSpecError::InvalidChainConfig)?;
-            fp_sides.push(sid);
+            fp_sides.push((sid, None));
             pre_side_indices.push(inputs.len());
             inputs.push((hook_dtype_to_scalar(side.dtype), side.index.rank() <= 1));
         }
@@ -1018,11 +1018,7 @@ fn build_mhc_collapsed_fwd_tiled_program(
             .map_err(|_| RowSpecError::InvalidChainConfig)?;
         (rounded, pres)
     } else {
-        let st_idx = if s_u16 == 1 {
-            Index::ELEMENT
-        } else {
-            Index { group: false, row: Axis::EACH, col: Axis::Parts(s_u16) }
-        };
+        let st_idx = Index { group: false, row: Axis::EACH, col: Axis::Parts(s_u16) };
         let s_st = pre_b
             .declare(io_dt, st_idx)
             .map_err(|_| RowSpecError::InvalidChainConfig)?;
@@ -1137,12 +1133,12 @@ fn build_mhc_collapsed_fwd_tiled_program(
         y0
     };
     let y_out = if let Some(ep) = hooks.epilogue {
-        let mut ep_sides = Vec::with_capacity(ep.sides().len());
+        let mut ep_sides: Vec<(u8, Option<u16>)> = Vec::with_capacity(ep.sides().len());
         for side in ep.sides() {
             let sid = post_b
                 .declare(side.dtype, side.index)
                 .map_err(|_| RowSpecError::InvalidChainConfig)?;
-            ep_sides.push(sid);
+            ep_sides.push((sid, None));
             post_side_indices.push(inputs.len());
             inputs.push((hook_dtype_to_scalar(side.dtype), side.index.rank() <= 1));
         }
@@ -1158,10 +1154,23 @@ fn build_mhc_collapsed_fwd_tiled_program(
     let post_prog = post_b.finish().map_err(|_| RowSpecError::InvalidChainConfig)?;
 
     let reduce_scratch_bytes = (plan.warps_per_block * 8).next_multiple_of(128);
+    let base_vlen = 16 / spec.io_dtype.element_bytes();
+    let vlen = if crate::codegen::hooks::emit::col_vector_entries(&pre_prog, base_vlen).len() > 4
+        && base_vlen > 4
+    {
+        4
+    } else {
+        base_vlen
+    };
+    let fits_single_reg = spec.row_width_hint > 0
+        && spec.row_width_hint <= plan.threads_per_block * vlen
+        && spec.row_width_hint.is_multiple_of(vlen);
     let smem_cap = crate::codegen::rows::plan::cta_smem_cap(facts, plan.min_cta_per_sm)
         .unwrap_or(plan.total_smem_bytes);
     let max_stage_elems = smem_cap.saturating_sub(reduce_scratch_bytes) / 4;
-    let stage_cap_elems = if spec.row_width_hint > 0 && spec.row_width_hint <= max_stage_elems {
+    let stage_cap_elems = if fits_single_reg {
+        0
+    } else if spec.row_width_hint > 0 && spec.row_width_hint <= max_stage_elems {
         spec.row_width_hint
     } else {
         plan.total_smem_bytes.saturating_sub(reduce_scratch_bytes) / 4
