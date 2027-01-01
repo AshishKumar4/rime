@@ -29,7 +29,8 @@ use crate::codegen::hooks::emit::{
     emit_where_preloaded_entries, held_over,
 };
 use crate::codegen::hooks::{
-    Axis, Coordinate, Dtype, Extent, Kind, Node, Program, Side, buffer_dtype, side_spec, side_specs,
+    Axis, Coordinate, Dtype, Extent, Index, Kind, Node, Program, Side, buffer_dtype, side_spec,
+    side_specs,
 };
 use crate::codegen::ir::{GeneratedKernel, PtxParam, PtxParamKind, PtxRegDecl, PtxType};
 use crate::codegen::legalize::NvidiaTargetFacts;
