@@ -25,13 +25,13 @@ bench_id=hashlib.sha256((Path(__file__).parent/'bench.rs').read_bytes()).hexdige
 
 def run(side,gpu,case,dump):
     stem=f'{side}-{gpu}-{case}'
-    env=dict(os.environ, CASE=case, OUT=str(root/stem), NVGPU_LEAN_GPU=gpu, NVGPU_LEAN_WORKERS='2', NVGPU_LEAN_VERBOSE='1', NVGPU_LEAN_TIMED='1')
+    env=dict(os.environ, CASE=case, OUT=str(root/stem), NVGPU_LEAN_GPU=gpu, NVGPU_LEAN_WORKERS='1', NVGPU_LEAN_VERBOSE='1', NVGPU_LEAN_TIMED='1')
     if dump: env['DUMP']='1'
     log=out/(stem+('.dump' if dump else '.log'))
     ptx=root/f'{stem}.ptx'
     if not dump:
         key=hashlib.sha256(ptx.read_bytes()).hexdigest()
-        saved=cache/f'{gpu}-{case}-{bench_id}-{key}-d023d0bb7290.json'
+        saved=cache/f'{gpu}-{case}-{bench_id}-{key}-d023d0bb7290-serial.json'
         if saved.exists():
             return tuple(json.loads(saved.read_text()))
     with log.open('w') as f:
@@ -58,10 +58,18 @@ def pair(key):
     if metrics[0][:3] == metrics[1][:3]:
         return *key,*metrics[0],*metrics[1],0,0,'same PTX','same PTX'
     (base,bits),(head,new)=[run(side,gpu,case,False) for side in sides]
+    if bits!=new:
+        raw=[root/f'{side}-{gpu}-{case}.raw' for side in sides]
+        if all(f.exists() for f in raw):
+            a,b=[f.read_bytes() for f in raw]
+            assert len(a)==len(b)
+            first=next(i for i,(x,y) in enumerate(zip(a,b)) if x!=y)
+            pos=first//4*4
+            print('DIFF',key,len(a),first,sum(x!=y for x,y in zip(a,b)),a[pos:pos+16].hex(),b[pos:pos+16].hex(),flush=True)
     return *key,*metrics[0],*metrics[1],base,head,bits,new
 
 bad=[]
-with (out/'cycles.csv').open('w') as f, cf.ThreadPoolExecutor(max_workers=max(1,workers//2)) as pool:
+with (out/'cycles.csv').open('w') as f, cf.ThreadPoolExecutor(max_workers=workers) as pool:
     w=csv.writer(f)
     w.writerow(['gpu','case']+[s+'_'+v for s in sides for v in ['ptx','regs','spill','ns']]+['base_cycles','head_cycles','base_bits','head_bits'])
     jobs={pool.submit(pair,(gpu,case)):(gpu,case) for case,gpu in itertools.product(sorted(cases,key=lambda case: not case.startswith('bwd')),arch)}
