@@ -5058,7 +5058,7 @@ pub fn lower_tiled_schedule(
                 let (transpose_lhs, transpose_rhs, acc_after_first, _) =
                     product::product_attachment_flags(&prog.op_attachments, op_idx);
                 let fallback_accum_depth = if acc_after_first {
-                    active_loops.last().map(|&(_, d, _)| d as usize)
+                    active_loops.last().map(|&(_, d, _, _)| d as usize)
                 } else {
                     None
                 };
@@ -5876,7 +5876,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("{l_me}:"));
                     body.push("mov.f32 %f_a, 0fFF800000;".into());
                     body.push("mov.f32 %f_l, 0f00000000;".into());
-                    if let Some(&(_, depth, _)) = active_loops.last() {
+                    if let Some(&(_, depth, _, _)) = active_loops.last() {
                         let l_init = format!("L_SM_INIT_{op_idx}");
                         body.push(format!("setp.eq.u64 %p_first, %rd_lp{depth}, 0;"));
                         body.push(format!("@%p_first bra {l_init};"));
@@ -13291,8 +13291,9 @@ mod tests {
                 Box::new(ParamVal::Tma2d { buf: 1, rows: k as u32, cols: n as u32, box_rows: 64, box_cols: 64, elem_bytes: 2 }),
                 TmaSwizzle::B128,
             );
+            let c_box_rows = lowered.abi.tma_expectations[2].box_dims[1];
             let tma_c = ParamVal::Swizzled(
-                Box::new(ParamVal::Tma2d { buf: 2, rows: m as u32, cols: n as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                Box::new(ParamVal::Tma2d { buf: 2, rows: m as u32, cols: n as u32, box_rows: c_box_rows, box_cols: 64, elem_bytes: 2 }),
                 TmaSwizzle::B128,
             );
             let run = crate::codegen::machine::launch::try_run_ptx_stmts(
@@ -13314,6 +13315,88 @@ mod tests {
                     let idx = (r * n + c) * 2;
                     let got_bits = u16::from_le_bytes([got[idx], got[idx + 1]]);
                     assert_eq!(got_bits, want_bits, "persistent 256x384 BF16 mismatch at ({r}, {c})");
+                }
+            }
+        }
+
+        // 1c. Persistent 3-role 2-turn TMEM accumulator ring (`256×192`, 1 cluster × 4 waves):
+        //     Producer (64t) + MMA (64t) in WG 0 (`setmaxnreg.dec 40`) + Epilogue (128t) in WG 1
+        //     (`setmaxnreg.inc 232`), alternating TMEM turns `0`/`192` across 4 waves with
+        //     `ReleaseBeforeStore` spliced `tmem_empty` cluster release.
+        {
+            let (m, n, k) = (512usize, 384usize, 192usize);
+            let prog = build_tiled_blackwell_dense_gemm_program(BlackwellWideGemmConfig {
+                name: "e2e_bw_2cta_256x192_2turn_pers_bf16".into(),
+                m: m as u64,
+                n: n as u64,
+                k: k as u64,
+                local_m: 128,
+                tile_n: 192,
+                tile_k: 64,
+                stages: 3,
+                cta_group: 2,
+                cluster_x: 2,
+                dtype: ScalarDType::Bf16,
+                out_dtype: ScalarDType::Bf16,
+                use_tma_store: true,
+                b_kn: true,
+                grid_remap: GridRemap::SwizzleGroup { group_x: 2 },
+                persistent_workers: Some(1),
+            })
+            .expect("build_tiled_blackwell_dense_gemm_program 2-turn");
+            assert_eq!(prog.schedule.roles.len(), 3, "2-turn TMEM must emit 3 roles");
+            assert_eq!(prog.schedule.grid, [2, 1, 1], "1-cluster persistent 2-CTA grid must be [2,1,1]");
+            let lowered = NvidiaPtxLowerer
+                .lower_tiled(&prog, &TargetSm::Sm103a)
+                .expect("lower 2-turn TMEM Blackwell 256x192 BF16");
+            let audited = audit_protocol(
+                &lowered.kernel,
+                &lowered.abi,
+                NvidiaTargetFacts::for_sm(TargetSm::Sm103a).unwrap(),
+                0,
+            )
+            .expect("audit_protocol 2-turn TMEM Blackwell 256x192");
+            assert!(
+                audited.defects.is_empty(),
+                "2-turn TMEM 256x192 BF16 overlap defects: {:?}",
+                audited.defects
+            );
+            let a: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 1) % 7) as f32 - 3.0) * 0.25).collect();
+            let b: Vec<f32> = (0..k * n).map(|i| (((i * 5 + 3) % 9) as f32 - 4.0) * 0.25).collect();
+            let b_box_cols = lowered.abi.tma_expectations[1].box_dims[0];
+            let b_swz = lowered.abi.tma_expectations[1].swizzle;
+            let c_box_rows = lowered.abi.tma_expectations[2].box_dims[1];
+            let tma_a = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 0, rows: m as u32, cols: k as u32, box_rows: 128, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let tma_b = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 1, rows: k as u32, cols: n as u32, box_rows: 64, box_cols: b_box_cols, elem_bytes: 2 }),
+                b_swz,
+            );
+            let tma_c = ParamVal::Swizzled(
+                Box::new(ParamVal::Tma2d { buf: 2, rows: m as u32, cols: n as u32, box_rows: c_box_rows, box_cols: 64, elem_bytes: 2 }),
+                TmaSwizzle::B128,
+            );
+            let run = crate::codegen::machine::launch::try_run_ptx_stmts(
+                lowered.kernel.body.stmts().unwrap(),
+                Some("smem_sched"),
+                [2, 1, 1],
+                [2, 1, 1],
+                256,
+                lowered.smem_bytes,
+                &[("tma_arg_0", tma_a), ("tma_arg_1", tma_b), ("tma_ret_0", tma_c)],
+                vec![bf16_bytes(&a), bf16_bytes(&b), vec![0u8; m * n * 2]],
+            )
+            .expect("run 2-turn TMEM Blackwell 256x192 BF16");
+            let got = &run.buffers[2];
+            for r in [0usize, 127, 128, 255, 256, 383, 384, 511] {
+                for c in [0usize, 95, 96, 191, 192, 287, 288, 383] {
+                    let want_f32: f32 = (0..k).map(|kk| a[r * k + kk] * b[kk * n + c]).sum();
+                    let want_bits = (want_f32.to_bits().wrapping_add(0x7fff + ((want_f32.to_bits() >> 16) & 1)) >> 16) as u16;
+                    let idx = (r * n + c) * 2;
+                    let got_bits = u16::from_le_bytes([got[idx], got[idx + 1]]);
+                    assert_eq!(got_bits, want_bits, "2-turn TMEM 256x192 BF16 mismatch at ({r}, {c})");
                 }
             }
         }
@@ -13618,9 +13701,13 @@ mod tests {
             use rime_schedule::gemm_programs::{
                 HopperPingPongGemmConfig, build_tiled_hopper_pingpong_gemm_program,
             };
-            for (cluster_x, hm, hn, hk) in [(1u32, 128usize, 64usize, 192usize), (2u32, 256usize, 64usize, 192usize)] {
+            for (cluster_x, hm, hn, hk, pers) in [
+                (1u32, 128usize, 64usize, 192usize, None),
+                (2u32, 256usize, 64usize, 192usize, None),
+                (2u32, 512usize, 128usize, 128usize, Some(2u32)),
+            ] {
                 let hprog = build_tiled_hopper_pingpong_gemm_program(HopperPingPongGemmConfig {
-                    name: format!("e2e_hopper_pingpong_cl{cluster_x}"),
+                    name: format!("e2e_hopper_pingpong_cl{cluster_x}_{pers:?}"),
                     m: hm as u64,
                     n: hn as u64,
                     k: hk as u64,
@@ -13633,6 +13720,7 @@ mod tests {
                     out_dtype: ScalarDType::F32,
                     b_kn: true,
                     grid_remap: GridRemap::Identity,
+                    persistent_workers: pers,
                 })
                 .expect("build_tiled_hopper_pingpong_gemm_program");
                 let hlow = NvidiaPtxLowerer
