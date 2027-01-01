@@ -7,7 +7,7 @@ use rime_fusion::deterministic_splits;
 use rime_ptx::codegen::abi::{FormalKernelAbi, FormalParamRole, ScalarParamRule};
 use rime_ptx::codegen::attention::{AttentionDirection, AttentionLayout, AttentionMask, two_passes};
 use rime_ptx::codegen::cache::Cache;
-use rime_ptx::codegen::inst::{PtxInst, PtxStmt, RedOp};
+use rime_ptx::codegen::inst::PtxStmt;
 use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedReadout};
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
@@ -18,8 +18,8 @@ use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
 use rime_xla::plan::{PlanOutcome, plan_region_standalone_with_output_dims};
 use rime_xla::schema::{
     COMPOSITE_ATTENTION_DECODE_MERGE, COMPOSITE_GROUPED_GMM, COMPOSITE_GROUPED_TGMM, COMPOSITE_LINEAR_CE_MERGE,
-    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_VERSION, CompositeFamily, SUMMED_IN_PARTS,
-    schema_for,
+    COMPOSITE_ROW_NORM_FWD, COMPOSITE_SPLITK_GEMV_MERGE, COMPOSITE_TILED_FUSED, COMPOSITE_VERSION, CompositeFamily,
+    SUMMED_IN_PARTS, schema_for,
 };
 use rime_xla::stage4_attention::{Stage4AttentionKind as Attention, Stage4AttentionPlan};
 use rime_xla::stage4_families::{MAGIC_STAGE4_FAMILIES_PLAN, Stage4FamilyPlan};
@@ -30,6 +30,7 @@ use rime_xla::stage4_gemm_ext::{
 use rime_xla::stage4_indexer::IndexerPlan;
 use rime_xla::stage4_recurrence::{Stage4RecurrenceKind as Recurrence, Stage4RecurrencePlan};
 use rime_xla::stage4_rows::{MAGIC_STAGE4_ROWS_PLAN, Stage4RowsPlan};
+use rime_xla::stage4_tiled_fused::{Stage4TiledFusedPlan, tiled_fused_flops};
 use rime_xla::wire::{
     AttrValue, CompileKernelRequest, DeviceTarget, Dtype, KernelLaunchSpec, RegionPlanRequest, RegionPlanResponse,
     ScratchZeroRegion, TensorDesc,
@@ -272,11 +273,9 @@ impl TryFrom<EmittedKernel> for Launch {
         let mut repeatable = true;
         for entry in &kernel.module.kernels {
             let body = entry.body.stmts().map_err(Error::internal)?;
-            repeatable &= !body.iter().any(|stmt| matches!(stmt, PtxStmt::Op {
-                inst: PtxInst::RedGlobal { op: RedOp::AddF32 | RedOp::AddF64, .. }
-                    | PtxInst::TmaReduceAdd { .. } | PtxInst::AtomGlobalCas { .. },
-                ..
-            }));
+            repeatable &= !body
+                .iter()
+                .any(|stmt| matches!(stmt, PtxStmt::Op { inst, .. } if inst.is_unordered_float_atomic()));
         }
         let code = Arc::new(Code {
             target: kernel.module.target_sm,
@@ -314,7 +313,7 @@ pub enum Plain {
 type PlainKey = (DeviceTarget, Option<String>, Plain);
 type PlainCache = Cache<PlainKey, Arc<Kernel>, Error>;
 type NarrowCache = Cache<(Vec<u8>, Vec<u8>, bool), bool, Error>;
-type AdmitCache = Cache<Vec<u8>, bool, Error>;
+type AdmitCache = Cache<Vec<u8>, rime_fusion::AdmitOutcome, Error>;
 
 /// What a backend compiled and cached across programs on one `Target`: both composite kernels
 /// ([`Kernel::for_node`], keyed by wire-encoded `RegionPlanRequest`) and plain loop/phase/sort
@@ -352,18 +351,26 @@ impl Kernels {
         self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
     }
 
-    /// Returns whether `request` is admitted by Stage 4 standalone planning with row-major outputs,
-    /// deduplicating identical `(device, composite, shapes, attrs)` checks across bodies and rounds.
-    pub(crate) fn admit_standalone(&self, request: &RegionPlanRequest) -> Result<bool, Error> {
+    /// Returns Stage 4 standalone admission and calibrated `PlanResult::plan_seconds()` for
+    /// `request` (requiring row-major outputs), deduplicating identical checks across bodies/rounds.
+    pub(crate) fn admit_standalone(
+        &self,
+        request: &RegionPlanRequest,
+    ) -> Result<rime_fusion::AdmitOutcome, Error> {
         let key = request
             .encode()
             .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
         self.admitted.get_or_build(key, || {
-            match rime_xla::plan::plan_region_standalone(request)
-                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?
-            {
-                PlanOutcome::Accepted(plan) => Ok(stored_by_rows(&plan)),
-                PlanOutcome::Declined(_) | PlanOutcome::Reference(_) => Ok(false),
+            let res = rime_xla::plan::plan_region_standalone_with_output_dims(request)
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+            let timing = res
+                .plan_timing()
+                .map_err(|why| Error::internal(format!("Rime's recognition: {why}")))?;
+            match res.outcome {
+                PlanOutcome::Accepted(plan) if stored_by_rows(&plan) => {
+                    Ok(rime_fusion::AdmitOutcome::admitted_timing(timing))
+                }
+                _ => Ok(rime_fusion::AdmitOutcome::Reject),
             }
         })
     }
@@ -531,7 +538,8 @@ pub(crate) fn is_work_op(op: &Op) -> bool {
                 | CompositeFamily::AttentionPrefill
                 | CompositeFamily::AttentionDecodeQsa
                 | CompositeFamily::RecurrenceStep
-                | CompositeFamily::IndexerScores => true,
+                | CompositeFamily::IndexerScores
+                | CompositeFamily::TiledFused => true,
                 CompositeFamily::Rows
                 | CompositeFamily::Reduction
                 | CompositeFamily::ChannelWalk
@@ -702,7 +710,10 @@ fn plan_request(
     (target, deterministic): (&DeviceTarget, bool),
 ) -> Result<Result<RegionPlanRequest, String>, Error> {
     if deterministic {
-        if name == COMPOSITE_STAGE4_GEMM || name == COMPOSITE_BATCHED_GEMM {
+        if matches!(
+            name.as_str(),
+            COMPOSITE_STAGE4_GEMM | COMPOSITE_BATCHED_GEMM | COMPOSITE_TILED_FUSED
+        ) {
             if let Some(at) = attrs.iter().position(|(attr, _)| attr == "deterministic") {
                 match &attrs[at].1 {
                     AttrValue::Bool(_) => attrs[at].1 = AttrValue::Bool(true),
@@ -1442,6 +1453,21 @@ fn work_of(
                     hardware_flops: flops,
                     model_flops: flops,
                     bounded: s.live.is_some() || s.offset.is_some() || s.paged.is_some(),
+                    exact_group: None,
+                    unknown_work: false,
+                    folded_provenance: None,
+                },
+            )
+        }
+        CompositeFamily::TiledFused => {
+            let p = Stage4TiledFusedPlan::decode(config)?;
+            let (model_flops, hardware_flops) = tiled_fused_flops(&p)?;
+            (
+                hardware_flops * 0.5,
+                KernelCost {
+                    hardware_flops,
+                    model_flops,
+                    bounded: false,
                     exact_group: None,
                     unknown_work: false,
                     folded_provenance: None,

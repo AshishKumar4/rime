@@ -7032,8 +7032,16 @@ impl<'a> Machine<'a> {
             PtxInst::AtomGlobalCas { .. } | PtxInst::AtomGlobalAddU32 { .. } => Global::Atomic,
             _ => Global::Store,
         };
-        // Of reductions, only sums of floats have vectors.
-        let vectors = !adds || self.launch.vector_reductions && matches!(op.inst, PtxInst::RedGlobal { op: RedOp::AddF32, .. });
+        // Of reductions, only floating-point sums (F32 and sm_90+ BF16/F16) have vectors.
+        let vectors = !adds
+            || self.launch.vector_reductions
+                && matches!(
+                    op.inst,
+                    PtxInst::RedGlobal {
+                        op: RedOp::AddF32 | RedOp::AddBf16 | RedOp::AddBf16x2 | RedOp::AddF16 | RedOp::AddF16x2,
+                        ..
+                    }
+                );
         let scalar = src.len() == 1 && vectors;
         let warp = self.warp_comp(c, w) as usize;
         let regs = &self.ctas[c].warps[w].regs;

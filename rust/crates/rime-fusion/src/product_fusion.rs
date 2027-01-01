@@ -518,8 +518,12 @@ pub(crate) fn is_coordinate_free_elementwise(program: &HookProgram) -> bool {
             .any(|n| matches!(n, HookNode::Coordinate(_) | HookNode::Index(_)))
 }
 
-/// Fuses eligible `Op::Dot` (dense or batched), plain `rime.gemm`, and plain `rime.grouped_gmm`
-/// regions in `graph` into hooked `rime.gemm` / `rime.grouped_gmm` / `rime.batched_gemm` replacements.
+/// Proposes eligible `Op::Dot` (dense or batched), plain `rime.gemm`, and plain `rime.grouped_gmm`
+/// regions in `graph` into hooked `rime.gemm` / `rime.grouped_gmm` / `rime.batched_gemm`
+/// replacements. Evaluates every product anchor against the read-only incoming `claimed` set and
+/// emits all Pareto-nondominated hook subsets per anchor so overlapping adjacent producers and
+/// consumers (e.g. `GEMM_1 -> Silu -> GEMM_2`) compete globally in the MILP rather than letting
+/// earlier anchors greedily starve later ones.
 pub fn fuse_products(
     graph: &Graph,
     index: &GraphIndex,
@@ -528,18 +532,16 @@ pub fn fuse_products(
     admit: &dyn Fn(&Replacement) -> bool,
     claimed: &mut HashSet<NodeId>,
 ) -> Vec<Replacement> {
+    let base_claimed: &HashSet<NodeId> = claimed;
     let mut out = Vec::new();
     for node in &graph.nodes {
-        if claimed.contains(&node.id) {
+        if base_claimed.contains(&node.id) {
             continue;
         }
         if let Op::Dot(dims) = &node.op
             && let Some(bm) = match_batched_matmul(graph, node.id, dims)
         {
-            if let Some(rep) = try_fuse_batched_matmul(graph, index, target, options, admit, claimed, node.id, &bm) {
-                for &nid in &rep.replaced_nodes {
-                    claimed.insert(nid);
-                }
+            if let Some(rep) = try_fuse_batched_matmul(graph, index, target, options, admit, base_claimed, node.id, &bm) {
                 out.push(rep);
             }
             continue;
@@ -547,7 +549,6 @@ pub fn fuse_products(
         if let Some(rep) = reuse_add_operand(graph, index, node, options)
             && admit(&rep)
         {
-            claimed.insert(node.id);
             out.push(rep);
             continue;
         }
@@ -561,12 +562,9 @@ pub fn fuse_products(
                     Some(mm) => (mm, true),
                     None => {
                         if let Some(rep) = try_fuse_existing_product(
-                            graph, index, target, options, admit, claimed, node.id,
+                            graph, index, target, options, admit, base_claimed, node.id,
                             GemmKernelKind::Dense, attrs,
                         ) {
-                            for &nid in &rep.replaced_nodes {
-                                claimed.insert(nid);
-                            }
                             out.push(rep);
                         }
                         continue;
@@ -578,12 +576,9 @@ pub fn fuse_products(
                     Some(mm) => (mm, true),
                     None => {
                         if let Some(rep) = try_fuse_existing_product(
-                            graph, index, target, options, admit, claimed, node.id,
+                            graph, index, target, options, admit, base_claimed, node.id,
                             GemmKernelKind::GroupedGmm, attrs,
                         ) {
-                            for &nid in &rep.replaced_nodes {
-                                claimed.insert(nid);
-                            }
                             out.push(rep);
                         }
                         continue;
@@ -591,31 +586,25 @@ pub fn fuse_products(
                 }
             }
             Op::Composite { name, version: 1, attrs } if name == "rime.grouped_tgmm" => {
-                if let Some(rep) = try_fuse_grouped_tgmm(graph, index, target, options, admit, claimed, node.id, attrs) {
-                    for &nid in &rep.replaced_nodes {
-                        claimed.insert(nid);
-                    }
+                if let Some(rep) = try_fuse_grouped_tgmm(graph, index, target, options, admit, base_claimed, node.id, attrs) {
                     out.push(rep);
                 }
                 continue;
             }
             _ => continue,
         };
-        if let Some(found) = try_fuse_matmul_inner(
+        for found in propose_matmul_candidates(
             graph,
             index,
             target,
             options,
             admit,
-            claimed,
+            base_claimed,
             node.id,
             &mm,
             require_hook,
             None,
         ) {
-            for &nid in &found.replacement.replaced_nodes {
-                claimed.insert(nid);
-            }
             out.push(found.replacement);
         }
     }
@@ -2045,7 +2034,7 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
     synthetic_a: PrologueCapture,
 ) -> Option<SyntheticGemmCandidate> {
     let mm_adj = mm.clone();
-    try_fuse_matmul_inner(
+    propose_matmul_candidates(
         graph,
         index,
         target,
@@ -2057,6 +2046,8 @@ pub(crate) fn try_fuse_matmul_with_synthetic_a(
         true,
         Some(synthetic_a),
     )
+    .into_iter()
+    .next()
 }
 
 const HOOK_SUBSETS: [(bool, bool, bool); 8] = [
@@ -2096,7 +2087,7 @@ fn capture_b_prologue(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn try_fuse_matmul_inner(
+fn propose_matmul_candidates(
     graph: &Graph,
     index: &GraphIndex,
     target: NvidiaTargetFacts,
@@ -2107,7 +2098,7 @@ fn try_fuse_matmul_inner(
     mm: &DenseMatmul,
     require_hook: bool,
     synthetic_a: Option<PrologueCapture>,
-) -> Option<SyntheticGemmCandidate> {
+) -> Vec<SyntheticGemmCandidate> {
     let a_rows = mm.a_rows(graph);
     let out_grid = TileGrid { groups: None, rows: mm.m, cols: mm.n, row_dims: mm.row_dims.clone() };
 
@@ -2338,7 +2329,7 @@ fn try_fuse_matmul_inner(
             region_set.insert(tid);
         }
         let Some((keep, replaced_set, replaced_nodes)) = resolve_hooked_region_nodes(
-            graph, index, dot_id, ce, &region_set, &operands, [ca, cb],
+            graph, index, claimed, dot_id, ce, &region_set, &operands, [ca, cb],
         ) else {
             continue;
         };
@@ -2404,9 +2395,6 @@ fn try_fuse_matmul_inner(
                     saved_seconds = unfused_extra_s;
                 }
             }
-            if !has_synthetic_a && options.use_cost_gate && saved_seconds <= 0.0 {
-                continue;
-            }
         }
 
         let results = match ce {
@@ -2455,13 +2443,26 @@ fn try_fuse_matmul_inner(
             .then_with(|| a.2.cmp(&b.2))
             .then_with(|| a.3.cmp(&b.3))
     });
-    candidates
-        .into_iter()
-        .find(|(_, _, _, _, _, rep)| admit(rep))
-        .map(|(_, _, _, _, cost_delta_seconds, replacement)| SyntheticGemmCandidate {
-            replacement,
-            cost_delta_seconds,
-        })
+    // Emit every distinct admitted hook subset into the global MILP so reconciled Stage 4 quotes
+    // decide winners without premature local-estimate pruning hiding a faster admitted superset.
+    // When `has_synthetic_a`, return the single best split consumer.
+    let mut emitted_sets: Vec<HashSet<NodeId>> = Vec::new();
+    let mut kept: Vec<SyntheticGemmCandidate> = Vec::new();
+    for (_, _, _, _, cost_delta_seconds, replacement) in candidates {
+        let cur_set: HashSet<NodeId> = replacement.replaced_nodes.iter().copied().collect();
+        if emitted_sets.iter().any(|prev| prev == &cur_set) {
+            continue;
+        }
+        if !admit(&replacement) {
+            continue;
+        }
+        emitted_sets.push(cur_set);
+        kept.push(SyntheticGemmCandidate { replacement, cost_delta_seconds });
+        if has_synthetic_a {
+            break;
+        }
+    }
+    kept
 }
 
 /// Walks backward from a GEMM operand (`target_val`) along a linear chain of entrywise/cast/
@@ -2864,9 +2865,11 @@ const fn is_fusible_hook_op(op: &Op) -> bool {
 
 /// Computes the transitive keep closure of `region_set` and returns `(keep, replaced_set,
 /// topo_sorted_replaced_nodes)` when neither `anchor` nor any epilogue node is forced live.
+#[allow(clippy::too_many_arguments)]
 fn resolve_hooked_region_nodes(
     graph: &Graph,
     index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
     anchor: NodeId,
     ce: Option<&EpilogueCapture>,
     region_set: &HashSet<NodeId>,
@@ -2906,13 +2909,30 @@ fn resolve_hooked_region_nodes(
     if keep.contains(&anchor) || ce.is_some_and(|e| e.nodes.iter().any(|n| keep.contains(n))) {
         return None;
     }
-    let replaced_set: HashSet<NodeId> = region_set
+    let mut replaced_set: HashSet<NodeId> = region_set
         .iter()
         .copied()
         .filter(|nid| !keep.contains(nid))
         .collect();
+    let final_operands: HashSet<ValueId> = operands.iter().filter_map(|s| s.value).collect();
+    crate::hook_build::absorb_private_peeled_helpers(
+        graph,
+        index,
+        claimed,
+        &keep,
+        &final_operands,
+        &mut replaced_set,
+    );
     let mut replaced_nodes: Vec<NodeId> = replaced_set.iter().copied().collect();
     replaced_nodes.sort_by_key(|nid| index.topo_pos.get(nid).copied().unwrap_or(usize::MAX));
+    if !crate::hook_build::is_region_cycle_free(
+        graph,
+        index,
+        &replaced_nodes,
+        final_operands.iter().copied(),
+    ) {
+        return None;
+    }
     Some((keep, replaced_set, replaced_nodes))
 }
 
@@ -3420,6 +3440,7 @@ struct ExistingHookCandidate<'a> {
 fn prepare_existing_hook_candidate<'a>(
     graph: &Graph,
     index: &GraphIndex,
+    claimed: &HashSet<NodeId>,
     node_id: NodeId,
     out_val: ValueId,
     out_dims: &[u64],
@@ -3488,7 +3509,7 @@ fn prepare_existing_hook_candidate<'a>(
         base_operands.clone()
     };
     let (keep, replaced_set, replaced_nodes) = resolve_hooked_region_nodes(
-        graph, index, node_id, ce, &region_set, &probe_operands, [ca, cb],
+        graph, index, claimed, node_id, ce, &region_set, &probe_operands, [ca, cb],
     )?;
 
     let blocked_vals: Vec<Option<ValueId>> = base_operands.iter().map(|s| s.value).collect();
@@ -4076,18 +4097,10 @@ fn try_fuse_existing_product(
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
         let Some(cand) = prepare_existing_hook_candidate(
-            graph,
-            index,
-            node_id,
-            out_val,
-            &[m_raw, n_raw],
-            bare_out_dtype,
-            HookIndex::ELEMENT,
-            mma_dtype,
+            graph, index, claimed, node_id, out_val, &[m_raw, n_raw],
+            bare_out_dtype, HookIndex::ELEMENT, mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
-            orig_reads,
-            (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()),
-            use_flags,
+            orig_reads, (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()), use_flags,
         ) else {
             continue;
         };
@@ -4423,18 +4436,10 @@ fn try_fuse_grouped_tgmm(
     let mut candidates: Vec<(f64, usize, u8, usize, Replacement)> = Vec::new();
     for (variant_ord, use_flags) in HOOK_SUBSETS[..7].iter().copied().enumerate() {
         let Some(cand) = prepare_existing_hook_candidate(
-            graph,
-            index,
-            node_id,
-            out_val,
-            &[groups_u64, n_raw, k_raw],
-            bare_out_dtype,
-            elem_idx,
-            mma_dtype,
+            graph, index, claimed, node_id, out_val, &[groups_u64, n_raw, k_raw],
+            bare_out_dtype, elem_idx, mma_dtype,
             [epilogue_insert_at, pro_a_insert_at, pro_b_insert_at],
-            orig_reads,
-            (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()),
-            use_flags,
+            orig_reads, (pro_a.as_ref(), pro_b.as_ref(), epi.as_ref()), use_flags,
         ) else {
             continue;
         };

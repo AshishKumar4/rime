@@ -749,8 +749,14 @@ impl Recording<'_> {
                 Action::CustomCall(call) => {
                     // Serialize on the zero-byte compute token so offline placement matches both
                     // host-dispatched (`Piece::External`) and stream-captured (`captured_external_call`)
-                    // load-time FFI lowering.
-                    self.push_compute(frame, OpRole::HostCut, |tensors, _, _| {
+                    // load-time FFI lowering; only registered stream-only `COMMAND_BUFFER_COMPATIBLE`
+                    // pure GPU calls act as graph launches without a host overlap cut.
+                    let role = if crate::ffi::is_capturable_gpu_custom_call(call) {
+                        OpRole::Launch
+                    } else {
+                        OpRole::HostCut
+                    };
+                    self.push_compute(frame, role, |tensors, _, _| {
                         let reads: Vec<Option<usize>> =
                             step.reads.iter().map(|&id| (tensors[id].shape.bytes() > 0).then_some(id)).collect();
                         let writes: Vec<Option<usize>> =

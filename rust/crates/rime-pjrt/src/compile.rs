@@ -2601,7 +2601,8 @@ impl Placer<'_> {
         let made = ahead::made(&first, &self.tensors, &self.memory, speeds);
         let cuts = ahead::cuts(&made);
         let known = self.tensors.len();
-        let remade = |placer: &mut Self, least: f64| -> Result<Option<Remade>, Error> {
+        let base_footprint = footprint(&self.tensors, &self.memory, 0);
+        let remade = |placer: &mut Self, least: f64, budget: ahead::OverlapBudget| -> Result<Option<Remade>, Error> {
             placer.tensors.truncate(known);
             placer.memory.truncate(known);
             let mut again = first.clone();
@@ -2614,21 +2615,33 @@ impl Placer<'_> {
                 &mut placer.tensors,
                 &mut placer.memory,
                 speeds,
-                ahead::OverlapBudget::PrefetchOnly,
+                budget,
             );
             placer.repacked(known, again).map(Some)
         };
-        let mut found = remade(self, cuts[0])?;
+        let mut found = remade(self, cuts[0], ahead::OverlapBudget::PrefetchOnly)?;
+        let mut found_cut = cuts[0];
         // Where all that can be made again does not fit, the program takes the least memory so, if less.
         if found.as_ref().is_some_and(|all| all.bytes <= most) {
             // The plan at `cuts[low]` fits, and at `cuts[high]`, where nothing is made again, it does not.
             let (mut low, mut high) = (0, cuts.len() - 1);
             while high - low > 1 {
                 let middle = (low + high) / 2;
-                match remade(self, cuts[middle])? {
-                    Some(fits) if fits.bytes <= most => (low, found) = (middle, Some(fits)),
+                match remade(self, cuts[middle], ahead::OverlapBudget::PrefetchOnly)? {
+                    Some(fits) if fits.bytes <= most => {
+                        low = middle;
+                        found = Some(fits);
+                        found_cut = cuts[middle];
+                    }
                     _ => high = middle,
                 }
+            }
+            // Recover whole-graph compute/NCCL overlap on the winning remat cut strictly within `most`.
+            let overlap_budget = ahead::OverlapBudget::Limit(most.saturating_sub(base_footprint));
+            if let Some(overlapped) = remade(self, found_cut, overlap_budget)?
+                && overlapped.bytes <= most
+            {
+                found = Some(overlapped);
             }
         }
         let best = found.filter(|remade| remade.bytes < footprint(&self.tensors[..known], &self.memory[..known], workspace));

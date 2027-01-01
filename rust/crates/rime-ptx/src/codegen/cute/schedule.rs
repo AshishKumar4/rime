@@ -72,6 +72,27 @@ pub enum ScheduleLowerError {
     Emit(String),
 }
 
+/// Concrete hardware execution path emitted by [`lower_tiled_schedule`] for a [`ScheduleOp::Product`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ProductExecKind {
+    Tcgen05OrWgmma,
+    MmaSync,
+    ScalarFma,
+}
+
+/// Concrete hardware execution path emitted by [`lower_tiled_schedule`] for a [`ScheduleOp::AsyncCopy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CopyExecKind {
+    /// Hardware asynchronous TMA (`cp.async.bulk.tensor` / `tma.store`) or `cp.async` copy.
+    HardwareAsync,
+    /// Vectorized Blackwell TMEM drain/stage (`tcgen05.ld` + `v4`/`f32` store, or `tcgen05.st`).
+    VectorizedTmem,
+    /// Element-wise F32 `DrainMode::ReduceAdd` (`red.global.add.f32`).
+    ElementReduceAdd,
+    /// Scalar byte-by-byte `ld.{global,shared}.u8` / `st.{global,shared}.u8` fallback loop.
+    ByteLoop { with_div_rem: bool },
+}
+
 /// Complete certified PTX kernel artifact lowered from one verified [`KernelSchedule`].
 #[derive(Debug, Clone)]
 pub struct LoweredSchedule {
@@ -82,6 +103,34 @@ pub struct LoweredSchedule {
     pub smem_bytes: u32,
     pub peak_tmem_columns: u32,
     pub report: VerifiedReport,
+    /// Per-`ScheduleOp::Product` op index execution path (single source of truth for mixed
+    /// tensor-core / `mma.sync` / scalar-FMA pricing).
+    pub product_exec_kinds: BTreeMap<usize, ProductExecKind>,
+    /// Per-`ScheduleOp::AsyncCopy` op index execution path (single source of truth for hardware
+    /// async/TMEM vs scalar byte-loop copy pricing).
+    pub copy_exec_kinds: BTreeMap<usize, CopyExecKind>,
+}
+
+impl LoweredSchedule {
+    /// Wraps an already-generated single-kernel artifact (from `rows` or `loops`) into a
+    /// [`LoweredSchedule`] without per-product schedule ops.
+    pub(crate) fn from_generated(
+        generated: crate::codegen::ir::GeneratedKernel,
+        report: VerifiedReport,
+    ) -> Self {
+        let kernel = generated.module.kernels[0].clone();
+        Self {
+            kernel,
+            module: generated.module,
+            ptx_text: generated.ptx_text,
+            abi: generated.formal_abi,
+            smem_bytes: generated.smem_bytes,
+            peak_tmem_columns: generated.tmem_columns,
+            report,
+            product_exec_kinds: BTreeMap::new(),
+            copy_exec_kinds: BTreeMap::new(),
+        }
+    }
 }
 
 /// NVIDIA PTX implementation of the device-agnostic [`ScheduleLowerer`] trait.
@@ -299,7 +348,7 @@ fn ptx_version_for_target(target: TargetSm) -> Result<(u32, u32), ScheduleLowerE
         )));
     };
     let floor = if maj >= 10 {
-        (8, 8)
+        (8, 7)
     } else if maj == 9 {
         (8, 6)
     } else {
@@ -2560,6 +2609,8 @@ pub fn lower_tiled_schedule(
     let mut max_tmem_st_regs = 0u32;
     let mut used_h_pair = false;
     let mut used_vec_cp = false;
+    let mut product_exec_kinds: BTreeMap<usize, ProductExecKind> = BTreeMap::new();
+    let mut copy_exec_kinds: BTreeMap<usize, CopyExecKind> = BTreeMap::new();
 
     let ring_specs: BTreeMap<u32, &rime_schedule::ir::RingSpec> =
         schedule.rings.iter().map(|r| (r.id, r)).collect();
@@ -3286,6 +3337,7 @@ pub fn lower_tiled_schedule(
                 if let Some(TileOpAttachment::TmaTransfer { ring_cycle_depth, drain, defer_wait }) =
                     prog.op_attachments.get(&op_idx)
                 {
+                    copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                     emit_role_guard_enter(&mut body, role_ctx, guarded, &skip);
                     match (view_storage[src], view_storage[dst]) {
                         (ViewStorage::Tma { param_reg_idx, .. }, ViewStorage::Smem { .. }) => {
@@ -3492,12 +3544,14 @@ pub fn lower_tiled_schedule(
                             &mut body, CopyAtom::CpAsync { bytes: cp_w, cache_global: cp_w == 16 },
                             "%r_saddr", "%rd_a", pred.then_some("%r_tmp"),
                         );
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                         finish_cp_async_loop(
                             &mut body, span.threads, &l_cp, &l_cpe, role, *dst, active_loops.len(),
                             ring.map(|r| (role, r, *slot)), &mut dirty_cp_async_slots, &mut pending_unringed_cp,
                         );
                         deferred_cp = ring.is_none();
                     } else if drain_mode == DrainMode::ReduceAdd {
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::ElementReduceAdd);
                         if !copy_bytes.is_multiple_of(4) || !src_byte_off.is_multiple_of(src_eb) {
                             return Err(ScheduleLowerError::UnsupportedFeature(format!(
                                 "ReduceAdd AsyncCopy op {op_idx} requires F32 element-aligned byte interval"
@@ -3581,6 +3635,10 @@ pub fn lower_tiled_schedule(
                         // Exact byte-interval raw copy `[src_byte_off .. src_byte_off + copy_bytes)`
                         // preserving raw element bits across all dtypes, mapped prefixes, and split
                         // ring copies (tail-out-of-bounds reads zero-pad, tail stores skip).
+                        copy_exec_kinds.insert(
+                            op_idx,
+                            CopyExecKind::ByteLoop { with_div_rem: src_eb > 1 || dst_eb > 1 },
+                        );
                         body.push(format!("{l_cp}:"));
                         body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
                         body.push(format!("@%p_done bra {l_cpe};"));
@@ -3677,6 +3735,7 @@ pub fn lower_tiled_schedule(
                             && src_byte_off.is_multiple_of(4)
                             && smem_dst_base.is_multiple_of(4);
                         if aligned_cp {
+                            copy_exec_kinds.insert(op_idx, CopyExecKind::HardwareAsync);
                             let width: u8 = if copy_bytes.is_multiple_of(16)
                                 && src_byte_off.is_multiple_of(16)
                                 && smem_dst_base.is_multiple_of(16)
@@ -3712,6 +3771,10 @@ pub fn lower_tiled_schedule(
                             );
                             deferred_cp = ring.is_none();
                         } else {
+                            copy_exec_kinds.insert(
+                                op_idx,
+                                CopyExecKind::ByteLoop { with_div_rem: false },
+                            );
                             body.push(format!("{l_cp}:"));
                             body.push(format!("setp.ge.u32 %p_done, %r_i, {copy_bytes};"));
                             body.push(format!("@%p_done bra {l_cpe};"));
@@ -3725,6 +3788,7 @@ pub fn lower_tiled_schedule(
                         }
                     }
                     (ViewStorage::Tmem, ViewStorage::Gmem { .. } | ViewStorage::Smem { .. }) => {
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::VectorizedTmem);
                         if span.threads != 128 || !span.start.is_multiple_of(128) {
                             return Err(ScheduleLowerError::UnsupportedFeature(
                                 "TMEM drain requires a 128-thread warpgroup-aligned role".into(),
@@ -3893,6 +3957,7 @@ pub fn lower_tiled_schedule(
                         )?;
                     }
                     (ViewStorage::Smem { offset: src_off, .. }, ViewStorage::Tmem) => {
+                        copy_exec_kinds.insert(op_idx, CopyExecKind::VectorizedTmem);
                         if span.threads != 128 || !span.start.is_multiple_of(128) || dst_v.shape.len() != 2 || dst_v.shape[0] != 128 {
                             return Err(ScheduleLowerError::UnsupportedFeature(
                                 "Smem -> TMEM stage requires 128-thread warpgroup-aligned [128, K] view".into(),
@@ -3976,6 +4041,10 @@ pub fn lower_tiled_schedule(
                     (ViewStorage::Smem { .. }, ViewStorage::Gmem { .. })
                     | (ViewStorage::Smem { .. }, ViewStorage::Smem { .. })
                     | (ViewStorage::Gmem { .. }, ViewStorage::Gmem { .. }) => {
+                        copy_exec_kinds.insert(
+                            op_idx,
+                            CopyExecKind::ByteLoop { with_div_rem: false },
+                        );
                         let src_ring = consumer_ring_view_off.get(src).copied();
                         let smem_src_base = match src_st {
                             ViewStorage::Smem { offset, .. } => Some(src_ring.map_or(offset, |b| b.static_off)),
@@ -4279,6 +4348,7 @@ pub fn lower_tiled_schedule(
                     _ => None,
                 };
                 if let Some(product) = products.by_op.get(&op_idx) {
+                    product_exec_kinds.insert(op_idx, ProductExecKind::Tcgen05OrWgmma);
                     let in_fused_loop = fused_by_product.contains_key(&op_idx);
                     consumer_ring_view_off.remove(acc);
                     let a_base = if matches!(lhs_st, ViewStorage::Smem { .. }) {
@@ -4430,6 +4500,7 @@ pub fn lower_tiled_schedule(
                     // supporting BF16 & F16 across sm_80..sm_120a, all 4 transpose combinations,
                     // arbitrary row/col SMEM majors, multi-warp CTAs, and SMEM/GMEM/tail/ReduceAdd
                     // accumulators. Every warp executes full-mask warp-uniform tiles.
+                    product_exec_kinds.insert(op_idx, ProductExecKind::MmaSync);
                     used_tc_mma = true;
                     consumer_ring_view_off.remove(acc);
                     let a_base = lhs_ring.map_or(lhs_smem_off, |b| b.static_off);
@@ -4558,6 +4629,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_tc};"));
                     body.push(format!("{l_tce}:"));
                 } else if matches!(acc_st, ViewStorage::Tmem) {
+                    product_exec_kinds.insert(op_idx, ProductExecKind::ScalarFma);
                     if !supports_tmem_ops(target)
                         || guarded
                         || span.threads != 128
@@ -4593,6 +4665,7 @@ pub fn lower_tiled_schedule(
                     body.push(format!("bra {l_col};"));
                     body.push(format!("{l_cole}:"));
                 } else {
+                    product_exec_kinds.insert(op_idx, ProductExecKind::ScalarFma);
                     let mn = m.checked_mul(*n).ok_or_else(|| {
                         ScheduleLowerError::UnsupportedFeature("Product M*N overflows u32".into())
                     })?;
@@ -6528,6 +6601,8 @@ pub fn lower_tiled_schedule(
         smem_bytes,
         peak_tmem_columns: report.peak_tmem_columns,
         report,
+        product_exec_kinds,
+        copy_exec_kinds,
     })
 }
 

@@ -476,7 +476,7 @@ impl Backend for Cuda {
         let devices = team.local_devices().map(|device| self.device(device).cloned()).collect::<Result<_, _>>()?;
         let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(&compiled, true)?;
         let program = CudaProgram::load(&compiled, devices, self.order.clone(), &team, 0, &ffi)?;
-        if program.hosted {
+        if program.reentrant {
             let code_bytes = program.code_bytes();
             let devices = program.parts.iter().map(|part| part.device.clone()).collect();
             Ok(Arc::new(Interactive {
@@ -685,6 +685,10 @@ struct CudaProgram {
     order: Arc<Order>,
     workers: Option<Arc<Mutex<Vec<Launcher>>>>,
     hosted: bool,
+    /// True when host callbacks (`Transfer` or uncaptured `Piece::External`) or distributed/multi-rank
+    /// hosted cuts require `Interactive` per-invocation pooling. Single-rank deferred conditional
+    /// captures with zero host callbacks load directly as `CudaProgram`.
+    reentrant: bool,
 }
 
 /// What one device does of a program, as one CUDA graph whose arguments and results are named each time it runs.
@@ -692,6 +696,8 @@ struct Part {
     device: Arc<Device>,
     /// Keep failure notification live through the last asynchronous marker.
     watch: Option<Arc<dyn Send + Sync>>,
+    /// Immutable presence of host callbacks (`Transfer` or uncaptured `Piece::External`).
+    has_host_work: bool,
     hosted: bool,
     /// `None` where there is nothing to do.
     graph: Option<Mutex<Graph>>,
@@ -1072,7 +1078,8 @@ impl Part {
             custom_calls: &mut custom_iter,
         };
         writer.add(&mut step, &compiled.steps, &mut values).map_err(failed)?;
-        let mut hosted = step.has_host_work();
+        let has_host_work = step.has_host_work();
+        let mut hosted = has_host_work;
         let writes = compiled.steps.iter().any(|step| step.writes.iter().any(|tensor| bytes(*tensor) > 0));
         let graph = if writes || hosted || step.has_captured_externals() {
             let graph = if compiled.communicates() {
@@ -1089,7 +1096,17 @@ impl Part {
         // Its constants and workspace are then there for the other stream.
         stream.synchronize().map_err(failed)?;
         let cancel = graph.as_ref().and_then(|graph| lock(graph).cancellation());
-        Ok(Self { device, hosted, graph, cancel, joined: joined.into_values().collect(), given, code_bytes, watch: None })
+        Ok(Self {
+            device,
+            has_host_work,
+            hosted,
+            graph,
+            cancel,
+            joined: joined.into_values().collect(),
+            given,
+            code_bytes,
+            watch: None,
+        })
     }
 }
 
@@ -1697,15 +1714,16 @@ impl Part {
     /// Mark completion on the same stream before releasing its submission lock.
     fn start(&self, arguments: &[&Tensor], run: &Run, ranks: Option<(&Rendezvous, usize)>) -> Result<Event, Error> {
         if let Some(graph) = &self.graph {
-            let through = (self.hosted || run.transfers.is_some() || run.context.is_some()).then(|| Through {
+            let mut graph = lock(graph);
+            let needs_hosted = self.has_host_work || graph.waits_for_host() || ranks.is_some();
+            let through = (needs_hosted || run.transfers.is_some() || run.context.is_some()).then(|| Through {
                 transfers: run.transfers.as_deref(),
                 env: RunEnv { run_id: run.run_id, context: run.context.clone() },
                 failure: Cell::default(),
             });
             let host = through.as_ref().map(|through| through as &dyn Host);
-            let mut graph = lock(graph);
             let error = |why| through.as_ref().and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why));
-            let mut stream = if self.hosted {
+            let mut stream = if needs_hosted {
                 #[allow(unsafe_code)]
                 // SAFETY: the invocation has its own graph and workspace.
                 // PJRT leases or takes ownership of every input
@@ -1871,6 +1889,8 @@ impl CudaProgram {
 
     fn new(mut parts: Vec<Part>, order: Arc<Order>, distributed: bool) -> Result<Self, Error> {
         let hosted = parts.iter().any(|p| p.hosted);
+        let reentrant =
+            parts.iter().any(|p| p.has_host_work) || (hosted && (distributed || parts.len() > 1));
         if hosted && !distributed && parts.len() > 1 {
             let mut graphs: Vec<_> = parts.iter_mut().filter_map(|p| p.graph.as_mut())
                 .map(|g| g.get_mut().unwrap_or_else(PoisonError::into_inner)).collect();
@@ -1890,7 +1910,7 @@ impl CudaProgram {
             drop(workers);
             Some(team)
         } else { None };
-        Ok(Self { parts: parts.into(), order, workers, hosted })
+        Ok(Self { parts: parts.into(), order, workers, hosted, reentrant })
     }
 
     fn together(
@@ -2031,7 +2051,7 @@ mod tests {
                 let graph = gpu.compile_among(&mut stream, step, exchange).map_err(failed)?;
                 stream.synchronize().map_err(failed)?;
                 let part = Part {
-                    device, hosted: preview || fail, watch: None,
+                    device, has_host_work: preview || fail, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
                     given: Vec::new(), code_bytes: 0,
                 };
@@ -2141,6 +2161,7 @@ mod tests {
             stream.synchronize().map_err(failed)?;
             let part = Part {
                 device,
+                has_host_work: false,
                 hosted: false,
                 watch: None,
                 cancel: graph.cancellation(),
@@ -3456,26 +3477,30 @@ mod tests {
             "func.return"(%r) : (tensor<1xui32>) -> ()
           }) : () -> ()
         }) : () -> ()"#;
+        let copy_select_steps = |comp: &Compiled| -> Vec<Operation> {
+            let mut steps = comp.steps.clone();
+            let sel = steps
+                .iter()
+                .find_map(|s| match s.action {
+                    Action::Loop { until: Until::Select(sel), .. } => Some(sel),
+                    _ => None,
+                })
+                .expect("2-arm case must emit Until::Select");
+            let writer = steps
+                .iter_mut()
+                .find(|s| s.writes.contains(&sel))
+                .expect("selector writer step");
+            writer.action = Action::Copy;
+            writer.reads = vec![comp.inputs[0]];
+            writer.writes = vec![sel];
+            steps
+        };
         let compiled_case = client.compile(cond_mlir, &[]).unwrap();
         let compiled = compiled_case.compiled();
-        let mut steps = compiled.steps.clone();
-        let sel_tensor = steps
-            .iter()
-            .find_map(|s| match s.action {
-                Action::Loop { until: Until::Select(sel), .. } => Some(sel),
-                _ => None,
-            })
-            .expect("2-arm case must emit Until::Select");
-        let sel_writer = steps
-            .iter_mut()
-            .find(|s| s.writes.contains(&sel_tensor))
-            .expect("selector writer step");
         // Stand-in driver does not execute PTX loops; lower the real `compiled.steps` through
         // `Writer` + `Step` with the selector copied directly from input 0 so `1u32` selects
         // `arm0` (`when_nonzero`) and `0u32` selects `arm1` (`when_zero`).
-        sel_writer.action = Action::Copy;
-        sel_writer.reads = vec![compiled.inputs[0]];
-        sel_writer.writes = vec![sel_tensor];
+        let steps = copy_select_steps(compiled);
 
         let cuda = Cuda::open().expect("open cuda");
         let dev = cuda.device(0).expect("device 0");
@@ -3671,9 +3696,131 @@ mod tests {
         assert_eq!(arg_out.to_host::<u8>(&mut stream).unwrap(), bytes2, "relocated child graph must read new input");
         assert_eq!(CAP_CALLS.load(Ordering::Acquire), before_arg + 2, "moved argument re-captures child graph once");
 
-        // Negative guards: side-effectful, non-compatible, prepare-staged, and argument-bound calls
-        // inside dynamic control (`stablehlo.if`) stay host-dispatched (`calls == 0` at compile, `+1` on execute).
-        let neg_cases: [(&str, &[u8], bool); 4] = [
+        // Argument-bound `COMMAND_BUFFER_COMPATIBLE` GPU FFI custom calls inside dynamic control
+        // (`stablehlo.case` -> `Until::Select`) also defer capture until first argument binding,
+        // resolve the enclosing conditional to `Control::Device` (`!waits_for_host()`), skip
+        // re-capture on unchanged pointers, and update the nested child graph in place on pointer
+        // relocation.
+        {
+            let arg_if_mlir = br#""builtin.module"() ({
+              "func.func"() <{sym_name = "main", function_type = (tensor<i32>, tensor<4xf32>) -> tensor<4xf32>}> ({
+              ^bb0(%k: tensor<i32>, %x: tensor<4xf32>):
+                %r = "stablehlo.case"(%k) ({
+                  "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
+                }, {
+                  %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                  "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
+                }) : (tensor<i32>) -> tensor<4xf32>
+                %out = "stablehlo.add"(%r, %r) : (tensor<4xf32>, tensor<4xf32>) -> tensor<4xf32>
+                "func.return"(%out) : (tensor<4xf32>) -> ()
+              }) : () -> ()
+            }) : () -> ()"#;
+            let c0 = CAP_CALLS.load(Ordering::Acquire);
+            let prog_arg_if = client.compile(arg_if_mlir, &[]).expect("compile argument-bound captured FFI in if");
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "deferred capture must not fire at compile");
+            // Exercise REAL loaded-program dispatch (not only raw `Graph`): eligible deferred
+            // conditional capture loads directly as `CudaProgram` (non-`Interactive`), captures on
+            // first `execute()`, demotes `!waits_for_host()`, skips re-capture on unchanged buffers,
+            // and rebinds in place on relocated buffers.
+            let k_arm1 = client
+                .buffer(0, Space::Device, Shape { element: Element::S32, dims: vec![] }, &0i32.to_le_bytes())
+                .unwrap();
+            let (_, done_a1) = prog_arg_if.execute(&[&k_arm1, &x], &[], &[]).unwrap().remove(0);
+            done_a1.wait().unwrap();
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "first real execute captures once");
+            let (_, done_a2) = prog_arg_if.execute(&[&k_arm1, &x], &[], &[]).unwrap().remove(0);
+            done_a2.wait().unwrap();
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "unchanged buffers must not re-capture on real execute");
+            let x_moved = client
+                .buffer(
+                    0,
+                    Space::Device,
+                    Shape { element: Element::F32, dims: vec![4] },
+                    &bytes2,
+                )
+                .unwrap();
+            let (_, done_a3) = prog_arg_if.execute(&[&k_arm1, &x_moved], &[], &[]).unwrap().remove(0);
+            done_a3.wait().unwrap();
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "relocated buffer re-captures once on real execute");
+
+            // Confirm `CudaProgram::new` marks `reentrant == false` for `arg_if_mlir` (avoiding
+            // `Interactive` pooling) while a pure `!has_side_effect` NON-compatible handler stays
+            // `reentrant == true` (`Interactive`).
+            let load_single_part = |comp: &Compiled| -> CudaProgram {
+                let ffi = rime_pjrt::ffi::CompiledFfi::instantiate(comp, true).unwrap();
+                let parts = rime_pjrt::exchange::Room::run(vec![dev.clone()], |peer, device| {
+                    Part::load(comp, device, &peer, None, 1, &ffi)
+                })
+                .unwrap();
+                CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap()
+            };
+            let loaded_arg = load_single_part(prog_arg_if.compiled());
+            assert!(!loaded_arg.reentrant, "eligible deferred conditional capture must not stay on Interactive");
+            assert!(!loaded_arg.parts[0].has_host_work);
+
+            let uncap_if_mlir = br#""builtin.module"() ({
+              "func.func"() <{sym_name = "main", function_type = (tensor<i32>, tensor<4xf32>) -> tensor<4xf32>}> ({
+              ^bb0(%k: tensor<i32>, %x: tensor<4xf32>):
+                %out = "stablehlo.case"(%k) ({
+                  %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_uncap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
+                  "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
+                }, {
+                  "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
+                }) : (tensor<i32>) -> tensor<4xf32>
+                "func.return"(%out) : (tensor<4xf32>) -> ()
+              }) : () -> ()
+            }) : () -> ()"#;
+            let uc0 = CAP_CALLS.load(Ordering::Acquire);
+            let prog_uncap_if = client
+                .compile(uncap_if_mlir, &[])
+                .expect("compile pure non-compatible FFI in if");
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), uc0, "non-compatible handler must not capture at compile");
+            let loaded_uncap = load_single_part(prog_uncap_if.compiled());
+            assert!(loaded_uncap.reentrant, "pure non-compatible FFI must stay on Interactive/hosted");
+            assert!(loaded_uncap.parts[0].has_host_work);
+            // Execute twice on arm 0 (`k = 0`): host handler must fire on every real `execute()`.
+            let (_, done_u1) = prog_uncap_if.execute(&[&k_arm1, &x], &[], &[]).unwrap().remove(0);
+            done_u1.wait().unwrap();
+            let (_, done_u2) = prog_uncap_if.execute(&[&k_arm1, &x], &[], &[]).unwrap().remove(0);
+            done_u2.wait().unwrap();
+            assert_eq!(
+                CAP_CALLS.load(Ordering::Acquire),
+                uc0 + 2,
+                "pure non-compatible FFI must dispatch on host on every real execute"
+            );
+
+            let c_low = CAP_CALLS.load(Ordering::Acquire);
+            let comp_if = prog_arg_if.compiled();
+            let mut if_steps = copy_select_steps(comp_if);
+            for s in &mut if_steps {
+                if matches!(s.action, Action::Launch(_)) {
+                    s.action = Action::Copy;
+                    s.reads.truncate(1);
+                }
+            }
+            let arg_if_step = build_test_step(comp_if, &if_steps);
+            assert!(!arg_if_step.has_host_work(), "argument-bound FFI in if must have zero host splits");
+            assert!(arg_if_step.has_captured_externals(), "argument-bound FFI in if must capture");
+            let mut arg_if_graph = dev.gpu.compile(&mut stream, arg_if_step).unwrap();
+            let sel_arm1 = dev.gpu.from_host(&mut stream, BufferDType::U8, &[4], &0u32.to_le_bytes()).unwrap();
+            let if_out = dev.gpu.zeros(&mut stream, BufferDType::U8, &[16]).unwrap();
+            stream.replay_with(&mut arg_if_graph, &[&sel_arm1, &arg_in1, &if_out], None).unwrap();
+            stream.synchronize().unwrap();
+            assert!(!arg_if_graph.waits_for_host(), "pure-GPU argument-bound FFI inside if must resolve to Control::Device");
+            assert_eq!(if_out.to_host::<u8>(&mut stream).unwrap(), bytes1);
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c_low + 1, "first bind inside if captures once");
+            stream.replay_with(&mut arg_if_graph, &[&sel_arm1, &arg_in1, &if_out], None).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c_low + 1, "unchanged args inside if must not re-capture");
+            stream.replay_with(&mut arg_if_graph, &[&sel_arm1, &arg_in2, &if_out], None).unwrap();
+            stream.synchronize().unwrap();
+            assert_eq!(if_out.to_host::<u8>(&mut stream).unwrap(), bytes2, "relocated args inside if must update child graph");
+            assert_eq!(CAP_CALLS.load(Ordering::Acquire), c_low + 2, "relocated args inside if re-capture once");
+        }
+
+        // Negative guards: side-effectful, non-compatible, and prepare-staged calls stay
+        // host-dispatched (`calls == 0` at compile, `+1` on execute).
+        let neg_cases: [(&str, &[u8]); 3] = [
             (
                 "has_side_effect",
                 br#""builtin.module"() ({
@@ -3685,7 +3832,6 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
-                false,
             ),
             (
                 "missing_trait",
@@ -3698,7 +3844,6 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
-                false,
             ),
             (
                 "prepare_stage",
@@ -3711,39 +3856,15 @@ mod tests {
                     "func.return"(%out) : (tensor<4xf32>) -> ()
                   }) : () -> ()
                 }) : () -> ()"#,
-                false,
-            ),
-            (
-                "direct_argument_in_if",
-                br#""builtin.module"() ({
-                  "func.func"() <{sym_name = "main", function_type = (tensor<i1>, tensor<4xf32>) -> tensor<4xf32>}> ({
-                  ^bb0(%p: tensor<i1>, %x: tensor<4xf32>):
-                    %out = "stablehlo.if"(%p) ({
-                      "stablehlo.return"(%x) : (tensor<4xf32>) -> ()
-                    }, {
-                      %c = "stablehlo.custom_call"(%x) <{api_version = 4 : i32, call_target_name = "rime_cuda_test_cap_copy", has_side_effect = false}> : (tensor<4xf32>) -> tensor<4xf32>
-                      "stablehlo.return"(%c) : (tensor<4xf32>) -> ()
-                    }) : (tensor<i1>) -> tensor<4xf32>
-                    "func.return"(%out) : (tensor<4xf32>) -> ()
-                  }) : () -> ()
-                }) : () -> ()"#,
-                true,
             ),
         ];
-        let pred_false = client.buffer(0, Space::Device, Shape { element: Element::Pred, dims: vec![] }, &[0u8]).unwrap();
-        for (label, mlir_src, with_pred) in neg_cases {
+        for (label, mlir_src) in neg_cases {
             let c0 = CAP_CALLS.load(Ordering::Acquire);
             let p = client.compile(mlir_src, &[]).unwrap_or_else(|e| panic!("{label}: {e}"));
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0, "{label} must not stream-capture at compile");
-            let args_ref = if with_pred { vec![&pred_false, &x] } else { vec![&x] };
-            let (_, done_n) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
+            let (_, done_n) = p.execute(&[&x], &[], &[]).unwrap().remove(0);
             done_n.wait().unwrap();
             assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 1, "{label} must invoke handler on host per replay");
-            if with_pred {
-                let (_, done_n2) = p.execute(&args_ref, &[], &[]).unwrap().remove(0);
-                done_n2.wait().unwrap();
-                assert_eq!(CAP_CALLS.load(Ordering::Acquire), c0 + 2, "{label} must stay host-dispatched across replays");
-            }
         }
         assert_eq!(NOOP_PREP_CALLS.load(Ordering::Acquire), 1, "prepare_stage case must invoke prepare handler");
     }
