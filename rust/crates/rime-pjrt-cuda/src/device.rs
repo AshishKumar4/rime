@@ -6,21 +6,24 @@
 
 use std::any::Any;
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::Builder;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 
 use rime_pjrt::client::{Delivery, Event, ExternalStream, Held, Loaded, Memory, Producer, Release, Run, Then, Transfers, through_host};
-use rime_pjrt::compile::{Action, Compiled, Step as Operation, Target, Tensor as Shaped, Until};
+use rime_pjrt::compile::{Action, Compiled, Constant, StageTilesPlan, Step as Operation, Target, Tensor as Shaped, Until};
 use rime_pjrt::cluster::{Invocation, Team, Transfers as GlobalTransfers};
 use rime_pjrt::exchange::{Exchange, Kind, Peer, Peers};
 use rime_pjrt::kernel::{Kernel, KernelParamBinding, Launch};
 use rime_pjrt::program::{Binary, Shape, Space};
 use rime_pjrt::{Backend, Element, Error};
 use rime_runtime::cuda_core::{Context, DeviceAllocation, DriverError, IntoResult, RawDeviceBuffer, sys};
-use rime_runtime::{BufferContract, BufferDType, Gpu, Graph, Host, RuntimeError, Scalar, Step, Stream, Tensor};
+use rime_runtime::{
+    BufferContract, BufferDType, DynamicWorkPatch, Gpu, Graph, Host, RuntimeError, Scalar, Step, Stream, Tensor,
+};
+use rime_runtime::dynamic_work::DynamicWorkTables;
 use rime_runtime::{Cancellation, Collective, Communicator, CommunicatorId, Index, Kernel as LoadedKernel, Ragged, Reduction, Rendezvous, Value};
 use rime_xla::wire::{ArchSuffix, DeviceTarget};
 
@@ -708,6 +711,10 @@ struct Part {
     /// For each argument of the graph, the argument or result of the program that it is.
     given: Vec<Given>,
     code_bytes: usize,
+    /// Per-stage active-CTA evaluators patched into `DynamicWorkHeader` on each replay.
+    stage_tiles: Vec<StageTilesPlan>,
+    /// Monotonic replay sequence number written into `DynamicWorkHeader::step_seq`.
+    step_seq: AtomicU64,
 }
 
 /// Per-execution metadata forwarded to GPU FFI custom calls through `Host::user_context`.
@@ -1025,6 +1032,15 @@ impl Part {
             .serial_placement()
             .flatten_counted_loops()
             .with_placement(placements.to_vec());
+        if !compiled.program.dynamic_inputs.is_empty() || !compiled.stage_tiles.is_empty() {
+            let _ = step
+                .dynamic_work_header_with(DynamicWorkTables {
+                    rows: 0,
+                    stages: compiled.stage_tiles.len() as u32,
+                    aux: compiled.program.dynamic_inputs.len() as u32,
+                })
+                .map_err(failed)?;
+        }
         let mut values: Vec<Option<Value>> = vec![None; compiled.tensors.len()];
         let bytes = |tensor: usize| compiled.tensors[tensor].shape.bytes() as u64;
         let mut given = Vec::new();
@@ -1044,7 +1060,11 @@ impl Part {
             }
         });
         for (tensor, value) in values.iter_mut().enumerate().filter(|(tensor, _)| bytes(*tensor) > 0) {
-            if let Some(content) = compiled.tensors[tensor].content(peer.own(), compiled.program.partitions)? {
+            if let Some(Constant::DynamicDim(slot)) = &compiled.tensors[tensor].constant {
+                *value = Some(step.dynamic_work_aux_field(*slot as u32, BufferDType::S32).map_err(failed)?);
+            } else if let Some(Constant::StageTiles(stage)) = &compiled.tensors[tensor].constant {
+                *value = Some(step.dynamic_work_stage_field(*stage as u32).map_err(failed)?);
+            } else if let Some(content) = compiled.tensors[tensor].content(peer.own(), compiled.program.partitions)? {
                 let constant = device.gpu.from_host(&mut stream, BufferDType::U8, &[bytes(tensor)], &content);
                 *value = Some(step.tensor(&constant.map_err(failed)?));
             } else if value.is_none() && compiled.tensors[tensor].space == Space::PinnedHost {
@@ -1108,6 +1128,8 @@ impl Part {
             joined: joined.into_values().collect(),
             given,
             code_bytes,
+            stage_tiles: compiled.stage_tiles.clone(),
+            step_seq: AtomicU64::new(0),
             watch: None,
         })
     }
@@ -1726,15 +1748,53 @@ impl Part {
             });
             let host = through.as_ref().map(|through| through as &dyn Host);
             let error = |why| through.as_ref().and_then(|host| host.failure.take()).unwrap_or_else(|| failed(why));
+            let has_dynamic = graph.dynamic_work_header().is_some();
+            let stage_vals: Vec<u32> = if has_dynamic {
+                self.stage_tiles.iter().map(|s| s.eval(&run.dynamic_extents)).collect()
+            } else {
+                Vec::new()
+            };
+            let fill_patch = |patch: &mut DynamicWorkPatch<'_>| {
+                patch.header.step_seq = self.step_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                patch.header.active_rows = run.dynamic_extents.first().copied().unwrap_or(0);
+                patch.header.num_tiles_x = stage_vals.iter().copied().max().unwrap_or(0);
+                let n_stages = patch.stages.len().min(stage_vals.len());
+                patch.stages[..n_stages].copy_from_slice(&stage_vals[..n_stages]);
+                let n_aux = patch.aux.len().min(run.dynamic_extents.len());
+                patch.aux[..n_aux].copy_from_slice(&run.dynamic_extents[..n_aux]);
+            };
             let mut stream = if needs_hosted {
-                #[allow(unsafe_code)]
-                // SAFETY: the invocation has its own graph and workspace.
-                // PJRT leases or takes ownership of every input
-                // before launch. Only this invocation has the outputs.
-                unsafe { Stream::replay_hosted(&self.device.work, &mut graph, arguments, host, ranks) }.map_err(error)?
+                if has_dynamic {
+                    #[allow(unsafe_code)]
+                    // SAFETY: the invocation has its own graph and workspace; PJRT leases or takes
+                    // ownership of every input before launch, and only this invocation has outputs.
+                    unsafe {
+                        Stream::replay_hosted_with_dynamic_work(
+                            &self.device.work,
+                            &mut graph,
+                            arguments,
+                            host,
+                            ranks,
+                            fill_patch,
+                        )
+                    }
+                    .map_err(error)?
+                } else {
+                    #[allow(unsafe_code)]
+                    // SAFETY: the invocation has its own graph and workspace; PJRT leases or takes
+                    // ownership of every input before launch, and only this invocation has outputs.
+                    unsafe { Stream::replay_hosted(&self.device.work, &mut graph, arguments, host, ranks) }
+                        .map_err(error)?
+                }
             } else {
                 let mut stream = lock(&self.device.work);
-                stream.replay_with(&mut graph, arguments, host).map_err(error)?;
+                if has_dynamic {
+                    stream
+                        .replay_with_dynamic_work(&mut graph, arguments, host, fill_patch)
+                        .map_err(error)?;
+                } else {
+                    stream.replay_with(&mut graph, arguments, host).map_err(error)?;
+                }
                 stream
             };
             return self.device.end_of(&mut stream, &run.after, Some(self));
@@ -2056,7 +2116,7 @@ mod tests {
                 let part = Part {
                     device, has_host_work: preview || fail, hosted: preview || fail, watch: None,
                     cancel: graph.cancellation(), graph: Some(Mutex::new(graph)), joined: vec![world],
-                    given: Vec::new(), code_bytes: 0,
+                    given: Vec::new(), code_bytes: 0, stage_tiles: Vec::new(), step_seq: AtomicU64::new(0),
                 };
                 Ok((part, total))
             }).unwrap();
@@ -2064,6 +2124,7 @@ mod tests {
             let program = CudaProgram::new(parts, Arc::clone(&cuda.order), false).unwrap();
             let runs = || (0..2).map(|_| Run {
                 inputs: vec![], outputs: vec![], after: vec![], transfers: None, context: None, run_id: 0,
+                dynamic_extents: Vec::new(),
             }).collect::<Vec<_>>();
             let mut invalid = runs();
             let why = Error::invalid("input failed");
@@ -2172,6 +2233,8 @@ mod tests {
                 joined: vec![world],
                 given: Vec::new(),
                 code_bytes: 0,
+                stage_tiles: Vec::new(),
+                step_seq: AtomicU64::new(0),
             };
             Ok((part, dst))
         })
@@ -2201,6 +2264,7 @@ mod tests {
                 transfers: None,
                 context: None,
                 run_id: 0,
+                dynamic_extents: Vec::new(),
             })
             .collect();
         let events = program.run(runs, Invocation::default());
@@ -4037,6 +4101,58 @@ mod tests {
                 1,
                 "alternating recaptures must keep bounded scratch allocations"
             );
+        }
+    }
+
+    /// Compiles a bounded-dynamic StableHLO module ONCE on the stand-in CUDA driver and replays
+    /// the single monolithic graph across multiple dynamic batch sizes (`actual = 8, 32, 64`) via
+    /// `DynamicWorkHeader` O(1) header+table patching without graph duplication.
+    #[test]
+    #[ignore = "uses the stand-in driver"]
+    fn bounded_dynamic_single_graph_replays_across_shapes_without_duplication() {
+        let client = Client::new(Box::new(Cuda::open().expect("open cuda")));
+        let mlir = r#""builtin.module"() ({
+          "func.func"() <{
+            function_type = (tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<64xf32>),
+            sym_name = "main"
+          }> ({
+          ^bb0(%x: tensor<?x64xf32, #stablehlo.bounds<64, ?>>):
+            %zero = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+            %y = "stablehlo.add"(%x, %x) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<?x64xf32, #stablehlo.bounds<64, ?>>) -> tensor<?x64xf32, #stablehlo.bounds<64, ?>>
+            %s = "stablehlo.reduce"(%x, %zero) <{dimensions = array<i64: 0>}> ({
+            ^bb1(%a: tensor<f32>, %b: tensor<f32>):
+              %r = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+              "stablehlo.return"(%r) : (tensor<f32>) -> ()
+            }) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<f32>) -> tensor<64xf32>
+            "func.return"(%y, %s) : (tensor<?x64xf32, #stablehlo.bounds<64, ?>>, tensor<64xf32>) -> ()
+          }) : () -> ()
+        }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+        let exec = client.compile(mlir.as_bytes(), &[]).expect("compile bounded-dynamic on cuda");
+        assert_eq!(exec.compiled().program.dynamic_inputs.len(), 1);
+        assert!(
+            !exec.compiled().stage_tiles.is_empty(),
+            "bounded-dynamic dim-0 elementwise loop must carry StageTilesPlan CTA gate"
+        );
+        assert!(exec.compiled().stage_tiles[0].eval(&[16]) < exec.compiled().stage_tiles[0].eval(&[64]));
+        let zero_bytes = vec![0u8; 64 * 64 * 4];
+        for actual in [8u64, 32, 64] {
+            let bx = client
+                .buffer_with_dynamic_dims(
+                    0,
+                    Space::Device,
+                    Shape { element: Element::F32, dims: vec![64, 64] },
+                    vec![actual, 64],
+                    vec![0],
+                    &zero_bytes,
+                )
+                .expect("make bounded-dynamic buffer");
+            let (outs, ev) = exec.execute(&[&bx], &[], &[]).expect("replay bounded-dynamic graph").pop().unwrap();
+            ev.wait().expect("wait replay");
+            assert_eq!(outs[0].shape().dims, vec![64, 64]);
+            assert_eq!(outs[0].unpadded_dims(), &[actual, 64]);
+            assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
+            assert_eq!(outs[1].unpadded_dims(), &[64]);
+            assert!(outs[1].dynamic_dim_indices().is_empty());
         }
     }
 }

@@ -376,6 +376,7 @@ fn node_fits(values: &[Shape], bodies: &[crate::program::Body], node: &Node, hal
             | Op::Manual { .. }
             | Op::PartitionId
             | Op::ReplicaId
+            | Op::DynamicDim { .. }
             | Op::After
             | Op::Send { .. }
             | Op::Recv { .. }
@@ -1590,7 +1591,10 @@ impl Fuser<'_> {
                     if own.is_fence() {
                         fences += 1;
                     }
-                    if !matches!(own.doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId, .. })) {
+                    if !matches!(
+                        own.doing,
+                        Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }, .. })
+                    ) {
                         for &w in &own.writes {
                             frame_defined.insert(self.views.viewed(w).0);
                         }
@@ -2015,6 +2019,7 @@ fn is_static_aligned_full_slice_dus(
                 | Op::Constant(_)
                 | Op::PartitionId
                 | Op::ReplicaId
+                | Op::DynamicDim { .. }
                 | Op::Barrier
                 | Op::Place(_)
                 | Op::Constrain(_)
@@ -3601,7 +3606,19 @@ fn beside(
             .map(|&w| program.values[w].bytes() as u64)
             .fold(0u64, u64::saturating_add);
         let mut next_depth = 0usize;
-        if matches!(&next.doing, Doing::Loops(_)) && !next.writes.is_empty() && seg_start < joined.len() {
+        let is_dyn_dim0 = |work: &Work| -> bool {
+            !program.dynamic_dim0.is_empty()
+                && matches!(&work.doing, Doing::Loops(l) if l.parts.len() == 1 && l.parts[0].fold.is_none())
+                && !work.writes.is_empty()
+                && work.writes.iter().all(|&w| {
+                    program.dynamic_dim0.contains_key(&w) || program.dynamic_dim0.contains_key(&views.is(w))
+                })
+        };
+        if matches!(&next.doing, Doing::Loops(_))
+            && !next.writes.is_empty()
+            && !is_dyn_dim0(&next)
+            && seg_start < joined.len()
+        {
             let mut conflicts = RevMerge::new();
             for &r in &next_span.reads {
                 conflicts.push_range(index.spans.writes.get(&r.base), seg_start);
@@ -3675,7 +3692,7 @@ fn beside(
             let shrinking = next_int_write_bytes < next_read_bytes && next_span.targets.is_empty();
 
             let try_slot = |at: usize| -> Option<(usize, Option<Work>)> {
-                if !fit_beside(&joined[at].work, &next) {
+                if is_dyn_dim0(&joined[at].work) || !fit_beside(&joined[at].work, &next) {
                     return None;
                 }
                 let alias_hazard = reads_alias_spans(&joined_spans[at], &next_span)
@@ -3704,6 +3721,37 @@ fn beside(
                     && joined[at].int_write_bytes.saturating_add(next_int_write_bytes) <= next_read_bytes
                 {
                     chosen = try_slot(at);
+                }
+            }
+
+            if chosen.is_none() && !unique_reads.is_empty() {
+                // Prioritize legal same-epoch open slots that share the most read bytes with
+                // `next` so sibling kernels sharing large activations/moments fuse into one read
+                // pass before unrelated kernels consume the `MOST_BUFFERS` budget.
+                let mut shared_scores: HashMap<usize, u64> = HashMap::new();
+                for &r in &unique_reads {
+                    let r_bytes = program.values[r].bytes() as u64;
+                    if r_bytes == 0 {
+                        continue;
+                    }
+                    if let Some(buckets) = index.shared_by_free.get(&(next_epoch, r)) {
+                        for (_, set) in buckets.range(need_writes..) {
+                            for &at in set.range(min_at..).rev().take(8) {
+                                *shared_scores.entry(at).or_default() += r_bytes;
+                            }
+                        }
+                    }
+                }
+                if !shared_scores.is_empty() {
+                    let mut ranked: Vec<(u64, usize)> =
+                        shared_scores.into_iter().map(|(at, bytes)| (bytes, at)).collect();
+                    ranked.sort_unstable_by(|a, b| b.cmp(a));
+                    for (_, at) in ranked {
+                        if let Some(hit) = try_slot(at) {
+                            chosen = Some(hit);
+                            break;
+                        }
+                    }
                 }
             }
 
@@ -3867,10 +3915,36 @@ fn phase_after(before: Work, next: Work, fresh: &mut HashMap<Value, Value>) -> W
     }
 }
 
-/// Whether loops of `before` and `next` together have no more buffers than one kernel may.
+/// Whether loops of `before` and `next` together have no more buffers than one kernel may,
+/// matching [`join`]'s exact in-place isolation and non-updated read deduplication.
 fn fit_beside(before: &Work, next: &Work) -> bool {
-    let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
-    before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS
+    let (Doing::Loops(mine), Doing::Loops(theirs)) = (&before.doing, &next.doing) else {
+        let more = next.reads.iter().filter(|value| !before.reads.contains(value)).count();
+        return before.reads.len() + more + before.writes.len() + next.writes.len() <= MOST_BUFFERS;
+    };
+    let mut kept_apart: Vec<usize> = mine.in_place.iter().map(|(_, input)| *input).collect();
+    let theirs_updated: Vec<usize> = theirs.in_place.iter().map(|(_, input)| *input).collect();
+    let mut total_reads = before.reads.len();
+    let mut added: Vec<(usize, Value)> = Vec::new();
+    for (nth, &value) in next.reads.iter().enumerate() {
+        let apart = theirs_updated.contains(&nth);
+        let shared = !apart
+            && (before
+                .reads
+                .iter()
+                .enumerate()
+                .any(|(at, &v)| v == value && !kept_apart.contains(&at))
+                || added.iter().any(|&(at, v)| v == value && !kept_apart.contains(&at)));
+        if !shared {
+            let at = total_reads;
+            total_reads += 1;
+            added.push((at, value));
+            if apart {
+                kept_apart.push(at);
+            }
+        }
+    }
+    total_reads + before.writes.len() + next.writes.len() <= MOST_BUFFERS
 }
 
 /// The loops of `before` and of `next`, which waits for nothing of it, in one kernel.
@@ -4250,7 +4324,8 @@ impl Pass<'_, '_> {
     /// Whether `node` is a constant that is there before anything runs.
     fn is_tensor(&self, node: &Node) -> bool {
         let known = |literal: &Literal| literal.splat && stored(self.shape(node.results[0]).element).is_some();
-        matches!(node.op, Op::PartitionId | Op::ReplicaId) || matches!(&node.op, Op::Constant(literal) if !known(literal))
+        matches!(node.op, Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. })
+            || matches!(&node.op, Op::Constant(literal) if !known(literal))
     }
 
     /// Whether a node belonging to `node_win` may fuse into consumer `group` without crossing
@@ -5250,7 +5325,48 @@ impl Pass<'_, '_> {
             // or tiny prefix-sum/scan loops (`all <= FOLD`) over light operands.
             let fold_then = !once_each && safe_asks() && all_bijective();
             let again = all <= FOLD && self.light(&node.operands);
-            return few && (once_each || fold_then || again);
+            if !(few && (once_each || fold_then || again)) {
+                return false;
+            }
+            // For non-scalar multi-consumer or externally-needed trees, derive inlining vs
+            // single materialization (or multi-output fusion via `stores_where_asked`) from HBM
+            // traffic so deep multi-leaf sum trees never duplicate `k * R_tree` HBM reads.
+            if of.count() > 1 && (needed || !single_group) {
+                let (leaves, _, _) = self.trace_operand_leaves(&node.operands);
+                let out_count = of.count();
+                let leaf_bytes = |v: Value| -> u128 {
+                    let sh = self.shape(v);
+                    if sh.count() <= 1 {
+                        0
+                    } else {
+                        (sh.count().min(out_count) as u128).saturating_mul(sh.element.bytes() as u128)
+                    }
+                };
+                let distinct_groups: BTreeSet<usize> = asks_by_part.keys().map(|&(g, _)| g).collect();
+                let k = distinct_groups.len() as u128;
+                let inlined_reads: u128 = distinct_groups
+                    .iter()
+                    .map(|&g| {
+                        leaves
+                            .iter()
+                            .filter(|l| !self.groups[g].asks.contains(l))
+                            .map(|&l| leaf_bytes(l))
+                            .fold(0u128, u128::saturating_add)
+                    })
+                    .fold(0u128, u128::saturating_add);
+                let out_bytes = of.bytes() as u128;
+                if needed {
+                    return inlined_reads <= k.saturating_mul(out_bytes);
+                }
+                let total_leaf_bytes: u128 = leaves
+                    .iter()
+                    .map(|&l| leaf_bytes(l))
+                    .fold(0u128, u128::saturating_add);
+                let materialized = total_leaf_bytes
+                    .saturating_add(k.saturating_add(1).saturating_mul(out_bytes));
+                return inlined_reads <= materialized;
+            }
+            return true;
         }
         // A bijective gather over light/stored unmutated operands (e.g. MoE backward row-gather of
         // a padded `bf16 -> f32` activation feeding both a scaling cast and a row reduction) visits

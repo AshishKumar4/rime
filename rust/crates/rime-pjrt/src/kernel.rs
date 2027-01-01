@@ -12,6 +12,7 @@ use rime_ptx::codegen::recurrence::{DecayKind, RECURRENCE_CHUNK, step::StagedRea
 use rime_ptx::codegen::rows::{GateForm, ResidualMode, RowNormEpilogue, RowNormKind};
 use rime_ptx::codegen::tma::BufferContract;
 pub use rime_ptx::codegen::tma::KernelParamBinding;
+use rime_ptx::codegen::loops::{DynamicWorkGate, LoopsLaunch};
 use rime_xla::XlaError;
 use rime_xla::compile::{EmittedKernel, compile_kernel_with_abi};
 use rime_xla::loops::{LoopTarget, Loops, Phases, Sort};
@@ -306,6 +307,8 @@ impl TryFrom<EmittedKernel> for Launch {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Plain {
     Loops(Loops),
+    /// [`Loops`] compiled with a trailing `U32[1]` `p_dyn_limit` CTA gate for bounded-dynamic work.
+    GatedLoops(Loops),
     Phases(Phases),
     Sort(Sort),
 }
@@ -348,7 +351,8 @@ impl Kernels {
         target: &LoopTarget,
     ) -> Result<Arc<Kernel>, Error> {
         let key = (device, sku, plain.clone());
-        self.plains.get_or_build(key, move || Kernel::for_plain(&plain, target).map(Arc::new))
+        self.plains
+            .get_or_build(key, move || Kernel::for_plain(&plain, &device, target).map(Arc::new))
     }
 
     /// Returns Stage 4 standalone admission and calibrated `PlanResult::plan_seconds()` for
@@ -905,9 +909,45 @@ impl Kernel {
     }
 
     /// The kernel for `plain` on `target`.
-    pub(crate) fn for_plain(plain: &Plain, target: &LoopTarget) -> Result<Self, Error> {
+    pub(crate) fn for_plain(plain: &Plain, device: &DeviceTarget, target: &LoopTarget) -> Result<Self, Error> {
         let (name, code, updates) = match plain {
             Plain::Loops(loops) => ("loops", target.loops(loops), loops.in_place.clone()),
+            Plain::GatedLoops(loops) => {
+                let facts = rime_xla::loops::facts(device).map_err(|why| Error::internal(why.to_string()))?;
+                let launch = LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: false };
+                let kernel = rime_ptx::codegen::loops::emit_planned_with_launch(
+                    loops,
+                    facts,
+                    target.parallelism(),
+                    launch,
+                )
+                .map_err(|why| match why {
+                    rime_ptx::codegen::certify::EmitError::Plan(
+                        why @ (rime_xla::loops::LoopsError::TooLarge | rime_xla::loops::LoopsError::Target(_)),
+                    ) => Error::unimplemented(format!("{why:?}")),
+                    other => Error::internal(format!("{plain:?}: {other:?}")),
+                })?;
+                let mut args: Vec<BufferContract> =
+                    loops.inputs.iter().map(rime_xla::loops::Buffer::contract).collect();
+                args.push(BufferContract {
+                    dtype: rime_ptx::codegen::tma::BufferDType::U32,
+                    rank: 1,
+                    dims: [1, 0, 0, 0, 0],
+                });
+                let rets: Vec<BufferContract> =
+                    loops.outputs.iter().map(rime_xla::loops::Buffer::contract).collect();
+                let emitted = EmittedKernel {
+                    kernel,
+                    operands: (0..args.len() as u32).collect(),
+                    results: (0..rets.len() as u32).collect(),
+                    args,
+                    rets,
+                    scalars: Vec::new(),
+                    scratch: Vec::new(),
+                    zeroed_scratch: Vec::new(),
+                };
+                ("loops", Ok(emitted), loops.in_place.clone())
+            }
             Plain::Phases(phases) => ("loops", target.phases(phases), phases.in_place()),
             Plain::Sort(sort) => ("sort", target.sort(sort), Vec::new()),
         };
@@ -916,7 +956,7 @@ impl Kernel {
             _ => Error::internal(format!("{plain:?}: {why}")),
         })?;
         let turns = match plain {
-            Plain::Loops(loops) => loops.turns(),
+            Plain::Loops(loops) | Plain::GatedLoops(loops) => loops.turns(),
             Plain::Phases(phases) => phases.phases.iter().map(Loops::turns).sum(),
             Plain::Sort(_) => 0.0,
         };
@@ -1233,7 +1273,7 @@ fn fill_inputs(plain: &Plain, updates: &[(usize, usize)]) -> Vec<usize> {
     };
     updates.iter().filter_map(|&(out, input)| {
         let read = match plain {
-            Plain::Loops(loops) => loads(loops, input) || combines(loops, out),
+            Plain::Loops(loops) | Plain::GatedLoops(loops) => loads(loops, input) || combines(loops, out),
             Plain::Phases(phases) => {
                 let (start, index) = phases.given(input)?;
                 loads(&phases.phases[start], index) || phases.phases.iter().enumerate().skip(start).any(|(i, loops)| {

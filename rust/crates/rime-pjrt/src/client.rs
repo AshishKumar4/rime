@@ -154,6 +154,8 @@ pub struct Run {
     pub context: Option<Arc<crate::ffi::ExecutionContext>>,
     /// Unique positive identifier shared by all ranks and FFI calls of one logical execution.
     pub run_id: i64,
+    /// Runtime bounded-dynamic input extents (`dynamic_extents[slot]` for `DynamicInput` `slot`).
+    pub dynamic_extents: Vec<u32>,
 }
 
 /// What a program on one device sends to the host and receives from there, by channel
@@ -829,6 +831,43 @@ impl Client {
     /// A tensor in `device`'s memory `space` with these elements, in row-major order.
     pub fn buffer(&self, device: i64, space: Space, shape: Shape, bytes: &[u8]) -> Result<Buffer, Error> {
         Buffer::holding(&self.backend, (device, space), shape, bytes)
+    }
+
+    /// A padded bounded-dynamic tensor in `device`'s memory `space` with backing storage `shape`,
+    /// logical `unpadded_dims` (`unpadded_dims[d] <= shape.dims[d]`), and `dynamic_dim_indices`.
+    pub fn buffer_with_dynamic_dims(
+        &self,
+        device: i64,
+        space: Space,
+        shape: Shape,
+        unpadded_dims: Vec<u64>,
+        dynamic_dim_indices: Vec<usize>,
+        bytes: &[u8],
+    ) -> Result<Buffer, Error> {
+        if unpadded_dims.len() != shape.dims.len() {
+            return Err(Error::invalid(format!(
+                "unpadded_dims rank {} does not match shape rank {}",
+                unpadded_dims.len(),
+                shape.dims.len()
+            )));
+        }
+        for (d, (&u, &b)) in unpadded_dims.iter().zip(&shape.dims).enumerate() {
+            if u > b {
+                return Err(Error::invalid(format!(
+                    "unpadded dim {d} ({u}) exceeds padded bound ({b})"
+                )));
+            }
+        }
+        for &d in &dynamic_dim_indices {
+            if d >= shape.dims.len() {
+                return Err(Error::invalid(format!(
+                    "dynamic dim index {d} out of range for rank {}",
+                    shape.dims.len()
+                )));
+            }
+        }
+        let buf = Buffer::holding(&self.backend, (device, space), shape, bytes)?;
+        Ok(buf.with_dynamic_dims(unpadded_dims, dynamic_dim_indices))
     }
 
     /// An uninitialized tensor of `shape` in `device`'s memory `space`.
@@ -1552,6 +1591,10 @@ fn start_backing_read(
 pub struct Buffer {
     backend: Arc<dyn Backend>,
     shape: Shape,
+    /// Logical unpadded dimensions when this buffer carries bounded-dynamic axes (`len == shape.dims.len()`).
+    unpadded_dims: Option<Vec<u64>>,
+    /// Sorted indices of dynamic dimensions on this buffer.
+    dynamic_dim_indices: Vec<usize>,
     device: i64,
     /// Which of the device's memories it is in.
     space: Space,
@@ -1622,7 +1665,36 @@ impl Buffer {
         host_gated: bool,
     ) -> Self {
         let memory = RwLock::new(Some(backing));
-        Self { backend: Arc::clone(backend), shape, device, space, memory, ready, host_gated, external: Mutex::default() }
+        Self {
+            backend: Arc::clone(backend),
+            shape,
+            unpadded_dims: None,
+            dynamic_dim_indices: Vec::new(),
+            device,
+            space,
+            memory,
+            ready,
+            host_gated,
+            external: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn with_dynamic_dims(mut self, unpadded_dims: Vec<u64>, dynamic_dim_indices: Vec<usize>) -> Self {
+        if !dynamic_dim_indices.is_empty() {
+            self.unpadded_dims = Some(unpadded_dims);
+            self.dynamic_dim_indices = dynamic_dim_indices;
+        }
+        self
+    }
+
+    /// Logical unpadded dimensions for bounded-dynamic buffers, or [`Self::shape`]'s dims when static.
+    pub fn unpadded_dims(&self) -> &[u64] {
+        self.unpadded_dims.as_deref().unwrap_or(&self.shape.dims)
+    }
+
+    /// Indices of bounded-dynamic dimensions on this buffer (empty for static shapes).
+    pub fn dynamic_dim_indices(&self) -> &[usize] {
+        &self.dynamic_dim_indices
     }
 
     /// Returns a pending host-side readiness event that must complete before device execution
@@ -1783,7 +1855,9 @@ impl Buffer {
             Gate::Error(err) => Ok(Self::error(&self.backend, self.shape.clone(), (device, space), err)),
             Gate::Pending(gate) => {
                 let backend = Arc::clone(&self.backend);
-                let (out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
+                let (mut out_buf, fulfill) = Self::alias(&backend, self.shape.clone(), (device, space));
+                out_buf.unpadded_dims.clone_from(&self.unpadded_dims);
+                out_buf.dynamic_dim_indices.clone_from(&self.dynamic_dim_indices);
                 gate.on_internal(move |res| match res {
                     Err(err) => fulfill.fulfill_error(err),
                     Ok(()) => enqueue_submit(Box::new(move || {
@@ -1816,7 +1890,10 @@ impl Buffer {
                         drop(backing);
                     });
                 }
-                Ok(Self::new(&self.backend, self.shape.clone(), (device, space), copy, ev))
+                let mut out_buf = Self::new(&self.backend, self.shape.clone(), (device, space), copy, ev);
+                out_buf.unpadded_dims.clone_from(&self.unpadded_dims);
+                out_buf.dynamic_dim_indices.clone_from(&self.dynamic_dim_indices);
+                Ok(out_buf)
             }
         }
     }
@@ -1849,7 +1926,7 @@ impl Buffer {
         let handed = memory.take().expect("checked above");
         drop(memory);
         let out_ready = Event::default();
-        let out_buf = Self::with_backing(
+        let mut out_buf = Self::with_backing(
             &self.backend,
             self.shape.clone(),
             (self.device, self.space),
@@ -1857,6 +1934,8 @@ impl Buffer {
             out_ready.clone(),
             true,
         );
+        out_buf.unpadded_dims.clone_from(&self.unpadded_dims);
+        out_buf.dynamic_dim_indices.clone_from(&self.dynamic_dim_indices);
         let dep = ControlDependency { source_ready: self.ready.clone(), out_ready, done: false };
         Ok((out_buf, dep))
     }
@@ -2037,8 +2116,12 @@ impl Executable {
         let main = self.compiled.program.main();
         let params = &main.params;
         let spaces = &main.spaces;
+        let dyn_inputs = &self.compiled.program.dynamic_inputs;
+        let mut dynamic_extents = vec![vec![0u32; dyn_inputs.len()]; self.local.len()];
+        let mut needs_pad: Vec<Option<usize>> = vec![None; args.len()];
         for (nth, arg) in args.iter().enumerate() {
             let (own, device) = of(nth);
+            let rank_idx = nth / inputs.len();
             let wanted = &tensors[inputs[own]].shape;
             if !same(&arg.backend, backend) {
                 return Err(Error::invalid(format!("argument {own} is of another client than the program")));
@@ -2048,14 +2131,93 @@ impl Executable {
                 let (given, taken) = (arg.space.name(), taken_space.name());
                 return Err(Error::invalid(format!("argument {own} is in {given} memory, and the program takes it in {taken}")));
             }
-            if arg.shape != *wanted || arg.device != device {
+            if arg.device != device {
                 let Shape { element, dims } = &arg.shape;
                 return Err(Error::invalid(format!(
                     "argument {own} is {dims:?} {element} on device {}, and the program takes {:?} {} on device {device}",
                     arg.device, wanted.dims, wanted.element
                 )));
             }
+            if arg.shape == *wanted {
+                for (slot, di) in dyn_inputs.iter().enumerate() {
+                    if di.param != own {
+                        continue;
+                    }
+                    let actual = arg.unpadded_dims()[di.dim];
+                    if actual > di.bound {
+                        return Err(Error::invalid(format!(
+                            "argument {own} dim {} extent {actual} exceeds compiled bound {}",
+                            di.dim, di.bound
+                        )));
+                    }
+                    dynamic_extents[rank_idx][slot] = u32::try_from(actual).map_err(|_| {
+                        Error::invalid(format!("argument {own} dynamic dim {} extent {actual} overflows u32", di.dim))
+                    })?;
+                }
+            } else {
+                // Tightly-sized outermost-dynamic buffer: accept when only dim 0 is dynamic on
+                // this parameter, actual <= bound, trailing dims match, and argument is not aliased.
+                let mut dim0_slot = None;
+                let mut other_dyn = false;
+                for (slot, di) in dyn_inputs.iter().enumerate() {
+                    if di.param == own {
+                        if di.dim == 0 && dim0_slot.is_none() {
+                            dim0_slot = Some((slot, di.bound));
+                        } else {
+                            other_dyn = true;
+                        }
+                    }
+                }
+                let tight_ok = !other_dyn
+                    && aliases[own].is_none()
+                    && dim0_slot.is_some_and(|(_, bound)| {
+                        arg.shape.element == wanted.element
+                            && arg.shape.dims.len() == wanted.dims.len()
+                            && !arg.shape.dims.is_empty()
+                            && arg.shape.dims[0] <= bound
+                            && arg.shape.dims[1..] == wanted.dims[1..]
+                    });
+                if let (true, Some((slot, _))) = (tight_ok, dim0_slot) {
+                    let actual = arg.shape.dims[0];
+                    dynamic_extents[rank_idx][slot] = u32::try_from(actual).map_err(|_| {
+                        Error::invalid(format!("argument {own} dynamic dim 0 extent {actual} overflows u32"))
+                    })?;
+                    needs_pad[nth] = Some(wanted.bytes());
+                } else {
+                    let Shape { element, dims } = &arg.shape;
+                    return Err(Error::invalid(format!(
+                        "argument {own} is {dims:?} {element} on device {}, and the program takes {:?} {} on device {device}",
+                        arg.device, wanted.dims, wanted.element
+                    )));
+                }
+            }
         }
+        let output_dyn_meta: OutputDynMeta = if self.compiled.program.output_dims.is_empty() {
+            Vec::new()
+        } else {
+            dynamic_extents
+                .iter()
+                .map(|exts| {
+                    self.compiled
+                        .program
+                        .output_dims
+                        .iter()
+                        .zip(shapes)
+                        .map(|(per_dim, shape)| {
+                            let mut unpadded = shape.dims.clone();
+                            let mut indices = Vec::new();
+                            for (d, expr_opt) in per_dim.iter().enumerate() {
+                                if let Some(expr) = expr_opt {
+                                    unpadded[d] = expr.eval(exts).min(shape.dims[d]);
+                                    indices.push(d);
+                                }
+                            }
+                            (!indices.is_empty()).then_some((unpadded, indices))
+                        })
+                        .collect()
+                })
+                .collect()
+        };
         // A result takes over an argument's memory, or that of a copy where the caller keeps the argument.
         let is_kept = |own: usize| !keep.is_empty() && keep.contains(&(own as i64));
         let is_taken = |nth: usize| {
@@ -2100,6 +2262,9 @@ impl Executable {
                 context,
                 run_id,
                 pending_gates,
+                dynamic_extents,
+                needs_pad,
+                output_dyn_meta,
             );
         }
         let (mut reading, mut taking) = (Vec::new(), Vec::new());
@@ -2143,8 +2308,9 @@ impl Executable {
             }
             slots[same[0]] = Some(mem);
         }
-        let memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
-        let arg_meta: Vec<(Space, Event)> = args.iter().map(|a| (a.space, a.ready.clone())).collect();
+        let mut memory: Vec<Arc<dyn Memory>> = slots.into_iter().map(|m| m.expect("every argument resolved")).collect();
+        let mut arg_meta: Vec<(Space, Event)> = args.iter().map(|a| (a.space, a.ready.clone())).collect();
+        pad_tight_inputs(backend, &self.local, inputs.len(), needs_pad, &mut memory, &mut arg_meta)?;
         let (outputs, runs) = prepare_runs(
             backend,
             &self.compiled,
@@ -2155,6 +2321,7 @@ impl Executable {
             transfers,
             context,
             run_id,
+            &dynamic_extents,
         )?;
         let launch_id = invocation.launch_id();
         // Whatever comes of the run, there is no telling what they hold after it.
@@ -2163,7 +2330,7 @@ impl Executable {
         let ends = loaded.run(runs, invocation)?;
         drop((reading, leases));
         let mut results = Vec::with_capacity(self.local.len());
-        for ((outputs, end), &device) in outputs.into_iter().zip(ends).zip(&self.local) {
+        for (rank_idx, ((outputs, end), &device)) in outputs.into_iter().zip(ends).zip(&self.local).enumerate() {
             let public_end = if end.is_ok() {
                 end
             } else {
@@ -2177,8 +2344,13 @@ impl Executable {
                 .into_iter()
                 .zip(shapes)
                 .zip(spaces)
-                .map(|((memory, shape), space)| {
-                    Buffer::new(backend, shape.clone(), (device, *space), memory, public_end.clone())
+                .enumerate()
+                .map(|(out_idx, ((memory, shape), space))| {
+                    let buf = Buffer::new(backend, shape.clone(), (device, *space), memory, public_end.clone());
+                    match output_dyn_meta.get(rank_idx).and_then(|r| r.get(out_idx)).and_then(Option::as_ref) {
+                        Some((unpadded, indices)) => buf.with_dynamic_dims(unpadded.clone(), indices.clone()),
+                        None => buf,
+                    }
                 })
                 .collect();
             results.push((bufs, public_end));
@@ -2200,6 +2372,9 @@ impl Executable {
         context: Option<Arc<crate::ffi::ExecutionContext>>,
         run_id: i64,
         pending_gates: Vec<Event>,
+        dynamic_extents: Vec<Vec<u32>>,
+        needs_pad: Vec<Option<usize>>,
+        output_dyn_meta: OutputDynMeta,
     ) -> Result<Vec<(Vec<Buffer>, Event)>, Error> {
         let Compiled { inputs, results: shapes, .. } = &*self.compiled;
         let spaces = &self.compiled.program.main().spaces;
@@ -2259,12 +2434,16 @@ impl Executable {
         let mut results_out = Vec::with_capacity(self.local.len());
         let mut out_fulfills = Vec::with_capacity(self.local.len());
         let mut done_events = Vec::with_capacity(self.local.len());
-        for &device in &self.local {
+        for (rank_idx, &device) in self.local.iter().enumerate() {
             let done = Event::default();
             let mut dev_bufs = Vec::with_capacity(shapes.len());
             let mut dev_fulfills = Vec::with_capacity(shapes.len());
-            for (shape, &space) in shapes.iter().zip(spaces) {
+            for (out_idx, (shape, &space)) in shapes.iter().zip(spaces).enumerate() {
                 let (buf, fulfill) = Buffer::alias_with_ready(backend, shape.clone(), (device, space), done.clone());
+                let buf = match output_dyn_meta.get(rank_idx).and_then(|r| r.get(out_idx)).and_then(Option::as_ref) {
+                    Some((unpadded, indices)) => buf.with_dynamic_dims(unpadded.clone(), indices.clone()),
+                    None => buf,
+                };
                 dev_bufs.push(buf);
                 dev_fulfills.push(fulfill);
             }
@@ -2287,6 +2466,8 @@ impl Executable {
             context,
             invocation,
             run_id,
+            dynamic_extents,
+            needs_pad,
             out_fulfills,
             done_events,
         })));
@@ -2334,6 +2515,8 @@ struct DeferredJob {
     context: Option<Arc<crate::ffi::ExecutionContext>>,
     invocation: Invocation,
     run_id: i64,
+    dynamic_extents: Vec<Vec<u32>>,
+    needs_pad: Vec<Option<usize>>,
     out_fulfills: Vec<Vec<AliasFulfill>>,
     done_events: Vec<Event>,
 }
@@ -2360,6 +2543,8 @@ impl DeferredJob {
             context,
             invocation,
             run_id,
+            dynamic_extents,
+            needs_pad,
             out_fulfills,
             done_events,
         } = self;
@@ -2393,6 +2578,7 @@ impl DeferredJob {
             arg_meta.push((arg.space, arg.ready.clone()));
         }
         let (outputs, ends) = match with_suspended_dispatch(|| {
+            pad_tight_inputs(&backend, &local, inputs_len, needs_pad, &mut memory, &mut arg_meta)?;
             let (outputs, runs) = prepare_runs(
                 &backend,
                 &compiled,
@@ -2403,6 +2589,7 @@ impl DeferredJob {
                 &transfers,
                 context,
                 run_id,
+                &dynamic_extents,
             )?;
             let ends = loaded.run(runs, invocation)?;
             Ok((outputs, ends))
@@ -2444,6 +2631,35 @@ fn register_in_flight(launches: &DeviceLaunches, device: i64, launch_id: i32, do
     });
 }
 
+type OutputDynMeta = Vec<Vec<Option<(Vec<u64>, Vec<usize>)>>>;
+
+fn pad_tight_inputs(
+    backend: &Arc<dyn Backend>,
+    local: &[i64],
+    inputs_len: usize,
+    needs_pad: Vec<Option<usize>>,
+    memory: &mut [Arc<dyn Memory>],
+    arg_meta: &mut [(Space, Event)],
+) -> Result<(), Error> {
+    for (nth, padded_bytes) in needs_pad.into_iter().enumerate() {
+        let Some(padded_bytes) = padded_bytes else {
+            continue;
+        };
+        let device = local[nth / inputs_len];
+        let (space, ref ready) = arg_meta[nth];
+        ready.wait()?;
+        let mut padded = crate::eval::zeroed(padded_bytes)?;
+        let tight_len = memory[nth].len();
+        if tight_len > 0 {
+            memory[nth].read(0, &mut padded[..tight_len])?;
+        }
+        let (new_mem, new_ev) = backend.allocate_from_host(device, space, &padded)?;
+        memory[nth] = new_mem;
+        arg_meta[nth].1 = new_ev;
+    }
+    Ok(())
+}
+
 type PreparedRuns = (Vec<Vec<Arc<dyn Memory>>>, Vec<Run>);
 
 #[allow(clippy::too_many_arguments)]
@@ -2457,6 +2673,7 @@ fn prepare_runs(
     transfers: &[Arc<dyn Transfers>],
     context: Option<Arc<crate::ffi::ExecutionContext>>,
     run_id: i64,
+    dynamic_extents: &[Vec<u32>],
 ) -> Result<PreparedRuns, Error> {
     let Compiled { inputs, aliases, results: shapes, .. } = compiled;
     let spaces = &compiled.program.main().spaces;
@@ -2494,7 +2711,16 @@ fn prepare_runs(
             })
             .collect();
         let transfers = transfers.get(nth).cloned();
-        runs.push(Run { inputs: dev_inputs, outputs, after, transfers, context: context.clone(), run_id });
+        let exts = dynamic_extents.get(nth).cloned().unwrap_or_default();
+        runs.push(Run {
+            inputs: dev_inputs,
+            outputs,
+            after,
+            transfers,
+            context: context.clone(),
+            run_id,
+            dynamic_extents: exts,
+        });
     }
     let outputs = runs.iter().map(|run| run.outputs.clone()).collect();
     Ok((outputs, runs))

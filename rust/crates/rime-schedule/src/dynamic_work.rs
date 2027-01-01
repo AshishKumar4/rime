@@ -1,13 +1,6 @@
-//! Shape-polymorphic monolithic CUDA graph dynamic state header (`#![forbid(unsafe_code)]`).
-//!
-//! Single source of truth for the fixed-address 4 KiB (`#[repr(C, align(64))]`) mapped/pinned
-//! device state header shared by `rime-schedule`, `rime-ptx` (`TiledProgram` persistent kernels),
-//! `rime-runtime` (`Graph` `<1 us` in-place replay patching and `WHILE`/`IF`/`SWITCH` conditionals),
-//! and `rime-pjrt`.
-//!
-//! On replay with unchanged tensor addresses, the host updates ONLY this header (direct mapped
-//! write when idle or stream-ordered copy when a prior replay is in-flight) with zero
-//! `cuGraphExecNodeSetParams` calls and zero per-shape graph duplication.
+//! The 4 KiB (`#[repr(C, align(64))]`) header a step's graph reads its shape from: trip counts, early exit, branch and
+//! active tiles, which the host patches before a replay instead of setting nodes or building a graph per shape. Its
+//! layout is an ABI shared by `rime-ptx` kernels and `rime-runtime`.
 
 #![forbid(unsafe_code)]
 
@@ -16,15 +9,6 @@ pub const DYNAMIC_WORK_HEADER_VERSION: u32 = 1;
 
 /// Exact byte size of [`DynamicWorkHeader`] (one 4 KiB OS page, 64 cache lines).
 pub const DYNAMIC_WORK_HEADER_BYTES: usize = 4096;
-
-/// Maximum per-row KV descriptors carried inline in [`DynamicWorkHeader`] (covers C256 decode).
-pub const DYNAMIC_WORK_MAX_ROWS: usize = 256;
-
-/// Maximum per-stage dynamic tile-bound slots carried inline in [`DynamicWorkHeader`].
-pub const DYNAMIC_WORK_MAX_STAGES: usize = 64;
-
-/// Maximum general auxiliary `u32` metadata slots carried inline in [`DynamicWorkHeader`].
-pub const DYNAMIC_WORK_MAX_AUX: usize = 160;
 
 /// Bit flags in [`DynamicWorkHeader::flags`].
 pub const DYN_FLAG_ACTIVE: u32 = 1 << 0;
@@ -50,11 +34,44 @@ pub const OFF_KV_ACTIVE_SLOTS: u32 = 56;
 pub const OFF_DECODE_ITER: u32 = 64;
 pub const OFF_LOOP_ITER: u32 = 68;
 pub const OFF_EARLY_EXIT_FLAG: u32 = 72;
-pub const OFF_ROW_KV_READS: u32 = 128;
-pub const OFF_ROW_KV_STARTS: u32 = 1152;
-pub const OFF_ROW_KV_PAGE_OFFSETS: u32 = 2176;
-pub const OFF_STAGE_NUM_TILES: u32 = 3200;
-pub const OFF_AUX_U32: u32 = 3456;
+/// Where each table beside the header is (its device address) and how many entries it holds, as the step asked
+/// ([`DynamicWorkTables`]): a kernel reads no entry at or past the count.
+pub const OFF_ROW_KV_TABLE: u32 = 128;
+pub const OFF_ROW_KV_CAPACITY: u32 = 136;
+pub const OFF_STAGE_TILES_TABLE: u32 = 144;
+pub const OFF_STAGE_TILES_CAPACITY: u32 = 152;
+pub const OFF_AUX_TABLE: u32 = 160;
+pub const OFF_AUX_CAPACITY: u32 = 168;
+
+/// One decode row's KV descriptor in the row table ([`OFF_ROW_KV_TABLE`]): 12 bytes, its words in this order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RowKv {
+    pub reads: u32,
+    pub start: u32,
+    pub page_offset: u32,
+}
+
+/// How many entries each table beside the header holds: what the program asks, so no shape runs out of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct DynamicWorkTables {
+    pub rows: u32,
+    pub stages: u32,
+    pub aux: u32,
+}
+
+impl DynamicWorkTables {
+    /// Bytes of the tables together, rows first, then stages, then aux words.
+    pub const fn bytes(&self) -> u64 {
+        self.rows as u64 * core::mem::size_of::<RowKv>() as u64 + (self.stages as u64 + self.aux as u64) * 4
+    }
+
+    /// Byte offsets of the stage and aux tables from the rows'.
+    pub const fn offsets(&self) -> (u64, u64) {
+        let stages = self.rows as u64 * core::mem::size_of::<RowKv>() as u64;
+        (stages, stages + self.stages as u64 * 4)
+    }
+}
 
 /// Fixed-address 4 KiB mapped/pinned dynamic state header read by persistent `TiledProgram`
 /// kernels and CUDA Graph `WHILE`/`IF`/`SWITCH` conditionals.
@@ -84,16 +101,20 @@ pub struct DynamicWorkHeader {
     pub early_exit_flag: u32,
     pub reserved_cl1: [u32; 13],
 
-    // --- Cache lines 2..50 (128..3200): per-row KV descriptors (C256) ---
-    pub row_kv_reads: [u32; DYNAMIC_WORK_MAX_ROWS],
-    pub row_kv_starts: [u32; DYNAMIC_WORK_MAX_ROWS],
-    pub row_kv_page_offsets: [u32; DYNAMIC_WORK_MAX_ROWS],
+    // --- Cache line 2 (128..192): the tables beside the header ---
+    pub row_kv_table: u64,
+    pub row_kv_capacity: u32,
+    pub reserved_rows: u32,
+    pub stage_tiles_table: u64,
+    pub stage_tiles_capacity: u32,
+    pub reserved_stages: u32,
+    pub aux_table: u64,
+    pub aux_capacity: u32,
+    pub reserved_aux: u32,
+    pub reserved_cl2: [u32; 4],
 
-    // --- Cache lines 50..54 (3200..3456): per-stage dynamic CTA grid limits ---
-    pub stage_num_tiles: [u32; DYNAMIC_WORK_MAX_STAGES],
-
-    // --- Cache lines 54..64 (3456..4096): auxiliary per-step u32 metadata ---
-    pub aux_u32: [u32; DYNAMIC_WORK_MAX_AUX],
+    // --- The rest of the page (192..4096) ---
+    pub reserved: [u32; 976],
 }
 
 impl Default for DynamicWorkHeader {
@@ -125,27 +146,32 @@ impl DynamicWorkHeader {
             loop_iter: 0,
             early_exit_flag: 0,
             reserved_cl1: [0; 13],
-            row_kv_reads: [0; DYNAMIC_WORK_MAX_ROWS],
-            row_kv_starts: [0; DYNAMIC_WORK_MAX_ROWS],
-            row_kv_page_offsets: [0; DYNAMIC_WORK_MAX_ROWS],
-            stage_num_tiles: [0; DYNAMIC_WORK_MAX_STAGES],
-            aux_u32: [0; DYNAMIC_WORK_MAX_AUX],
+            row_kv_table: 0,
+            row_kv_capacity: 0,
+            reserved_rows: 0,
+            stage_tiles_table: 0,
+            stage_tiles_capacity: 0,
+            reserved_stages: 0,
+            aux_table: 0,
+            aux_capacity: 0,
+            reserved_aux: 0,
+            reserved_cl2: [0; 4],
+            reserved: [0; 976],
         }
     }
 
-    /// Byte offset of `stage_num_tiles[slot]` when `slot < DYNAMIC_WORK_MAX_STAGES`.
-    pub const fn stage_tiles_offset(slot: u8) -> Option<u32> {
-        if (slot as usize) < DYNAMIC_WORK_MAX_STAGES {
-            Some(OFF_STAGE_NUM_TILES + (slot as u32) * 4)
-        } else {
-            None
-        }
-    }
-
-    /// Validates header version and active row/slot bounds before GPU consumption.
+    /// Whether a kernel may read it: its version, and no more active rows than the row table holds.
     pub const fn validate(&self) -> bool {
-        self.version == DYNAMIC_WORK_HEADER_VERSION
-            && (self.kv_active_slots as usize) <= DYNAMIC_WORK_MAX_ROWS
+        self.version == DYNAMIC_WORK_HEADER_VERSION && self.kv_active_slots <= self.row_kv_capacity
+    }
+
+    /// The tables it describes, as the step placed them: each's address and capacity.
+    pub const fn tables(&self) -> [(u64, u32); 3] {
+        [
+            (self.row_kv_table, self.row_kv_capacity),
+            (self.stage_tiles_table, self.stage_tiles_capacity),
+            (self.aux_table, self.aux_capacity),
+        ]
     }
 
     /// Serializes the 4 KiB header in little-endian layout matching the compile-time ABI offsets.
@@ -178,19 +204,17 @@ impl DynamicWorkHeader {
         for v in self.reserved_cl1 {
             put_u32(v);
         }
-        for v in self.row_kv_reads {
-            put_u32(v);
+        for (table, capacity, reserved) in [
+            (self.row_kv_table, self.row_kv_capacity, self.reserved_rows),
+            (self.stage_tiles_table, self.stage_tiles_capacity, self.reserved_stages),
+            (self.aux_table, self.aux_capacity, self.reserved_aux),
+        ] {
+            put_u32(table as u32);
+            put_u32((table >> 32) as u32);
+            put_u32(capacity);
+            put_u32(reserved);
         }
-        for v in self.row_kv_starts {
-            put_u32(v);
-        }
-        for v in self.row_kv_page_offsets {
-            put_u32(v);
-        }
-        for v in self.stage_num_tiles {
-            put_u32(v);
-        }
-        for v in self.aux_u32 {
+        for v in self.reserved_cl2.into_iter().chain(self.reserved) {
             put_u32(v);
         }
         debug_assert_eq!(cursor, DYNAMIC_WORK_HEADER_BYTES);
@@ -198,13 +222,11 @@ impl DynamicWorkHeader {
     }
 }
 
-/// Optional binding attached to a [`crate::tile_graph::TiledProgram`] instructing `cute/schedule`
-/// to append a read-only `*const DynamicWorkHeader` kernel parameter and gate idle CTAs at entry
-/// (`ctaid.x >= hdr[tile_limit_offset] => exit in ~20 ns`).
+/// The header word a tiled kernel's CTAs are gated against: `cute/schedule` appends the header as a trailing
+/// argument, and CTAs (whole clusters) at or past the word's count return at entry.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DynamicWorkBinding {
-    /// Byte offset of the `u32` active-CTA limit inside [`DynamicWorkHeader`]
-    /// (typically [`OFF_NUM_TILES_X`] or [`DynamicWorkHeader::stage_tiles_offset`]).
+    /// Byte offset of the `u32` active-CTA limit inside [`DynamicWorkHeader`] (such as [`OFF_NUM_TILES_X`]).
     pub tile_limit_offset: u32,
 }
 
@@ -214,13 +236,6 @@ impl DynamicWorkBinding {
         Self { tile_limit_offset: OFF_NUM_TILES_X }
     }
 
-    /// Gate CTA `ctaid.x` against `DynamicWorkHeader::stage_num_tiles[slot]`.
-    pub const fn stage_tiles(slot: u8) -> Option<Self> {
-        match DynamicWorkHeader::stage_tiles_offset(slot) {
-            Some(off) => Some(Self { tile_limit_offset: off }),
-            None => None,
-        }
-    }
 
     /// Validates 4-byte alignment and in-bounds range inside the 4 KiB header.
     pub const fn is_valid(&self) -> bool {
@@ -251,9 +266,11 @@ const _: () = {
     assert!(core::mem::offset_of!(DynamicWorkHeader, decode_iter) == OFF_DECODE_ITER as usize);
     assert!(core::mem::offset_of!(DynamicWorkHeader, loop_iter) == OFF_LOOP_ITER as usize);
     assert!(core::mem::offset_of!(DynamicWorkHeader, early_exit_flag) == OFF_EARLY_EXIT_FLAG as usize);
-    assert!(core::mem::offset_of!(DynamicWorkHeader, row_kv_reads) == OFF_ROW_KV_READS as usize);
-    assert!(core::mem::offset_of!(DynamicWorkHeader, row_kv_starts) == OFF_ROW_KV_STARTS as usize);
-    assert!(core::mem::offset_of!(DynamicWorkHeader, row_kv_page_offsets) == OFF_ROW_KV_PAGE_OFFSETS as usize);
-    assert!(core::mem::offset_of!(DynamicWorkHeader, stage_num_tiles) == OFF_STAGE_NUM_TILES as usize);
-    assert!(core::mem::offset_of!(DynamicWorkHeader, aux_u32) == OFF_AUX_U32 as usize);
+    assert!(core::mem::offset_of!(DynamicWorkHeader, row_kv_table) == OFF_ROW_KV_TABLE as usize);
+    assert!(core::mem::offset_of!(DynamicWorkHeader, row_kv_capacity) == OFF_ROW_KV_CAPACITY as usize);
+    assert!(core::mem::offset_of!(DynamicWorkHeader, stage_tiles_table) == OFF_STAGE_TILES_TABLE as usize);
+    assert!(core::mem::offset_of!(DynamicWorkHeader, stage_tiles_capacity) == OFF_STAGE_TILES_CAPACITY as usize);
+    assert!(core::mem::offset_of!(DynamicWorkHeader, aux_table) == OFF_AUX_TABLE as usize);
+    assert!(core::mem::offset_of!(DynamicWorkHeader, aux_capacity) == OFF_AUX_CAPACITY as usize);
+    assert!(core::mem::size_of::<RowKv>() == 12);
 };

@@ -92,7 +92,11 @@ pub(crate) enum Type {
         /// `None` where the extent is dynamic.
         dims: Vec<Option<u64>>,
         element: TypeId,
-        /// Whether it says more about itself, such as bounds of its dynamic extents.
+        /// Optional per-axis upper bounds for bounded-dynamic dimensions (`#stablehlo.bounds<...>` /
+        /// `#vhlo.type_extensions_v1<bounds = [...]>`): `Some(bound)` for a bounded dynamic axis,
+        /// `None` for a static axis; empty when no bounds encoding is attached.
+        bounds: Vec<Option<u64>>,
+        /// Whether it carries a tensor encoding attribute.
         encoded: bool,
     },
     Function { inputs: Vec<TypeId>, results: Vec<TypeId> },
@@ -134,6 +138,8 @@ pub(crate) enum Attr {
     /// Where something came from: the name it was given, the file and line of its source, the places it is of (a
     /// call's callee, then its caller; the parts of a fused one), or, in text, the alias of one.
     Location { name: Option<AttrId>, source: Option<(AttrId, u64)>, of: Vec<AttrId>, alias: Option<String> },
+    /// `#stablehlo.bounds<...>` / `#stablehlo.type_extensions<bounds = [...]>` / `#vhlo.type_extensions_v1`.
+    Bounds(Vec<Option<u64>>),
     /// Anything else, by its name.
     Other(String),
 }

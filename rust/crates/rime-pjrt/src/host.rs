@@ -199,6 +199,7 @@ struct HostProgram {
 /// Where a tensor is during a run.
 enum Place<'a> {
     Constant(&'a [u8]),
+    DynamicDim(usize),
     /// From this byte of the workspace on.
     Workspace(usize),
     Buffer(&'a Arc<dyn Memory>),
@@ -209,7 +210,7 @@ impl HostProgram {
     fn run_one(
         &self,
         local: usize,
-        Run { inputs, outputs, after, transfers, context, run_id }: Run,
+        Run { inputs, outputs, after, transfers, context, run_id, dynamic_extents }: Run,
         peers: &dyn Peers,
     ) -> Result<(), Error> {
         after.iter().try_for_each(Event::wait)?;
@@ -219,9 +220,10 @@ impl HostProgram {
             return Err(Error::invalid("a device program cannot run on the host"));
         };
         let mut places: Vec<Place<'_>> = (0..tensors.len())
-            .map(|tensor| match &constants[tensor] {
-                Some(bytes) => Place::Constant(bytes),
-                None => Place::Workspace(plan.offsets[tensor] as usize),
+            .map(|tensor| match (&tensors[tensor].constant, &constants[tensor]) {
+                (Some(crate::frames::Constant::DynamicDim(slot)), _) => Place::DynamicDim(*slot),
+                (_, Some(bytes)) => Place::Constant(bytes),
+                _ => Place::Workspace(plan.offsets[tensor] as usize),
             })
             .collect();
         let given = self.compiled.inputs.iter().zip(&inputs).chain(self.compiled.outputs.iter().zip(&outputs));
@@ -246,6 +248,12 @@ impl HostProgram {
                 let mut bytes = eval::zeroed(size)?;
                 match &places[*tensor] {
                     Place::Constant(from) => bytes.copy_from_slice(from),
+                    Place::DynamicDim(slot) => {
+                        let extent = dynamic_extents.get(*slot).copied().ok_or_else(|| {
+                            Error::internal(format!("dynamic dimension slot {slot} missing at execution"))
+                        })?;
+                        bytes.copy_from_slice(&(extent as i32).to_le_bytes());
+                    }
                     Place::Workspace(at) => bytes.copy_from_slice(&workspace[*at..][..size]),
                     Place::Buffer(memory) => memory.read(0, &mut bytes)?,
                 }
@@ -259,7 +267,12 @@ impl HostProgram {
                     ins,
                     peers,
                     transfers.as_deref(),
-                    eval::EvalContext { context: context.as_deref(), ffi: Some(&self.ffi), run_id },
+                    eval::EvalContext {
+                        context: context.as_deref(),
+                        ffi: Some(&self.ffi),
+                        run_id,
+                        dynamic_extents: &dynamic_extents,
+                    },
                 )?,
                 Action::Copy => ins,
                 Action::Zero => step.writes.iter().map(made).collect(),
@@ -287,7 +300,9 @@ impl HostProgram {
             };
             for (tensor, bytes) in step.writes.iter().zip(results) {
                 match &places[*tensor] {
-                    Place::Constant(_) => return Err(Error::internal("a program writes to a constant")),
+                    Place::Constant(_) | Place::DynamicDim(_) => {
+                        return Err(Error::internal("a program writes to a constant"));
+                    }
                     Place::Workspace(at) => workspace[*at..][..bytes.len()].copy_from_slice(&bytes),
                     Place::Buffer(memory) => memory.write(&bytes)?.wait()?,
                 }

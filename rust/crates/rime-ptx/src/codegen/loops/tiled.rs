@@ -23,7 +23,9 @@ use rime_schedule::verify::verify_schedule;
 
 use crate::codegen::abi::CUDA_MAX_GRID_X;
 use crate::codegen::certify::EmitError;
-use crate::codegen::cute::schedule::{LoweredSchedule, ScheduleLowerError, lower_tiled_schedule};
+use crate::codegen::cute::schedule::{
+    LoweredSchedule, ScheduleLowerError, TiledLaunch, lower_tiled_schedule_with,
+};
 use crate::codegen::hooks::{
     Axis as HookAxis, Binary as HookBinary, Bits as HookBits, Builder as HookBuilder,
     Compare as HookCompare, Convert as HookConvert, Coordinate as HookCoordinate,
@@ -35,8 +37,8 @@ use crate::codegen::legalize::NvidiaTargetFacts;
 use crate::codegen::semantics::{self, BF16, F16, F32, Rounding};
 
 use super::{
-    BLOCK, Binary, Buffer, Compare, Fold, Index, Loops, LoopsError, Node, Parallelism, Part,
-    Store, Ty, Unary, emit_planned,
+    BLOCK, Binary, Buffer, Compare, DynamicWorkGate, Fold, Index, Loops, LoopsError, LoopsLaunch,
+    Node, Parallelism, Part, Store, Ty, Unary, emit_planned_with_launch,
 };
 
 const MAX_GRID_YZ: u64 = 65_535;
@@ -1394,6 +1396,16 @@ impl LoopsTiledLowerer {
         facts: NvidiaTargetFacts,
         parallel: Parallelism,
     ) -> Result<Option<GeneratedKernel>, EmitError<LoopsError>> {
+        Self::emit_planned_tiled_with_launch(program, facts, parallel, LoopsLaunch::default())
+    }
+
+    /// [`Self::emit_planned_tiled`], with optional [`LoopsLaunch`] dynamic-work gating and PDL.
+    pub fn emit_planned_tiled_with_launch(
+        program: &TiledProgram,
+        facts: NvidiaTargetFacts,
+        parallel: Parallelism,
+        launch: LoopsLaunch,
+    ) -> Result<Option<GeneratedKernel>, EmitError<LoopsError>> {
         let Some(caps) = target_caps_for(&facts) else {
             return Ok(None);
         };
@@ -1413,17 +1425,19 @@ impl LoopsTiledLowerer {
         else {
             return Ok(None);
         };
-        emit_planned(&loops, facts, parallel).map(Some)
+        emit_planned_with_launch(&loops, facts, parallel, launch).map(Some)
     }
-}
 
-impl TiledScheduleLowerer for LoopsTiledLowerer {
-    type Artifact = LoweredSchedule;
-    type Error = ScheduleLowerError;
-    type Target = TargetSm;
-
-    fn lower_tiled(&self, program: &TiledProgram, target: &TargetSm) -> Result<LoweredSchedule, ScheduleLowerError> {
-        let spec = rime_facts::catalog::target_for_sm(*target)
+    /// Lowers `program` for `target` with explicit [`TiledLaunch`] dynamic-work gating and PDL
+    /// roles, taking the vectorized `Loops` fast path where eligible and delegating staged/MMA
+    /// schedules to `lower_tiled_schedule_with`.
+    pub fn lower_tiled_with_launch(
+        &self,
+        program: &TiledProgram,
+        target: TargetSm,
+        launch: TiledLaunch,
+    ) -> Result<LoweredSchedule, ScheduleLowerError> {
+        let spec = rime_facts::catalog::target_for_sm(target)
             .map_err(|e| ScheduleLowerError::TargetLookup(e.to_string()))?;
         let caps = TargetCapabilities::from_target_spec(&spec);
         let mut active = program
@@ -1437,15 +1451,29 @@ impl TiledScheduleLowerer for LoopsTiledLowerer {
         )?;
         validate_tiled_program_with_access_plan(active.as_ref(), Some(&access_plan))?;
         if let Some(loops) = tiled_program_to_loops(active.as_ref())? {
-            let facts = NvidiaTargetFacts::for_sm(*target)
+            let facts = NvidiaTargetFacts::for_sm(target)
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
             let parallel = Parallelism::of(&facts)
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
-            let generated = emit_planned(&loops, facts, parallel)
+            let loops_launch = LoopsLaunch {
+                dynamic_work: launch.dynamic_work.map(DynamicWorkGate::Header),
+                uses_pdl: launch.uses_pdl,
+            };
+            let generated = emit_planned_with_launch(&loops, facts, parallel, loops_launch)
                 .map_err(|e| ScheduleLowerError::Emit(format!("{e:?}")))?;
             return Ok(LoweredSchedule::from_generated(generated, report));
         }
-        lower_tiled_schedule(program, *target)
+        lower_tiled_schedule_with(program, target, launch)
+    }
+}
+
+impl TiledScheduleLowerer for LoopsTiledLowerer {
+    type Artifact = LoweredSchedule;
+    type Error = ScheduleLowerError;
+    type Target = TargetSm;
+
+    fn lower_tiled(&self, program: &TiledProgram, target: &TargetSm) -> Result<LoweredSchedule, ScheduleLowerError> {
+        self.lower_tiled_with_launch(program, *target, TiledLaunch::default())
     }
 }
 
@@ -1828,5 +1856,104 @@ mod tests {
         );
         assert!(tiled_program_to_loops(&bad_side_prog).expect("bad side check").is_none());
         assert!(LoopsTiledLowerer.lower_tiled(&bad_side_prog, &sm).is_err());
+
+        // 9. DynamicWorkHeader gating + PDL on BOTH `LoopsTiledLowerer::lower_tiled_with_launch`
+        //    (`p_dyn_hdr` ABI) and `emit_planned_with_launch` (`DynamicWorkGate::Word`, unlimited
+        //    per-stage limits): active CTAs compute exact results while gated-off CTAs leave zeroed
+        //    tail tiles untouched, and `griddepcontrol` PDL producer/consumer roles verify cleanly.
+        use rime_schedule::dynamic_work::{DynamicWorkBinding, DynamicWorkHeader};
+        let n_big = 4 * 1024u64; // 4096 f32 = 1024 vec4 = 4 CTAs of 256 threads
+        let big_loops = Loops {
+            inputs: vec![Buffer { ty: Ty::F32, count: n_big }],
+            outputs: vec![Buffer { ty: Ty::F32, count: n_big }],
+            parts: vec![Part {
+                dims: vec![n_big],
+                nodes: vec![
+                    Node::Load { input: 0, at: Index::dim(0) },
+                    Node::Const(Ty::F32, 1.0f32.to_bits() as u64),
+                    Node::Binary(Binary::Add, 0, 1),
+                ],
+                fold: None,
+                stores: vec![Store::new(0, Index::dim(0), 2)],
+            }],
+            in_place: Vec::new(),
+            scalars: Vec::new(),
+        };
+        let parallel = Parallelism::of(&facts).expect("parallelism");
+        let gated_word = emit_planned_with_launch(
+            &big_loops,
+            facts,
+            parallel,
+            LoopsLaunch { dynamic_work: Some(DynamicWorkGate::Word), uses_pdl: true },
+        )
+        .expect("emit gated Word loops with PDL");
+        let roles = crate::codegen::abi::ptx_entry_pdl_roles(&gated_word.ptx_text, &gated_word.symbol);
+        assert!(roles.producer && roles.consumer, "loops PDL roles: {roles:?}");
+        assert_eq!(gated_word.formal_abi.zeroed_ret_indices, vec![0]);
+        assert_eq!(gated_word.formal_abi.arg_specs.len(), 2);
+        let gx = match gated_word.formal_abi.grid_rules[0] {
+            GridDimRule::Fixed(g) => g,
+            other => panic!("expected fixed grid_x, got {other:?}"),
+        };
+        assert_eq!(gx, 4, "4096 f32 vec4 must launch 4 CTAs");
+        let kernel = &gated_word.module.kernels[0];
+        let stmts = kernel.body.stmts().expect("parse gated loops PTX");
+        let x_big: Vec<f32> = (0..n_big as usize).map(|i| (i as f32) * 0.25 + 1.0).collect();
+        for active_ctas in [0u32, 1, 2, 4] {
+            let params: Vec<(&str, ParamVal)> = kernel
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| (p.name.as_str(), ParamVal::Buf(i)))
+                .collect();
+            let out = try_run_ptx_stmts(
+                stmts,
+                None,
+                [gx, 1, 1],
+                [1, 1, 1],
+                gated_word.formal_abi.required_block[0],
+                gated_word.smem_bytes,
+                &params,
+                vec![
+                    to_f32_bytes(&x_big),
+                    vec![0u8; n_big as usize * 4],
+                    active_ctas.to_le_bytes().to_vec(),
+                ],
+            )
+            .expect("run gated Word loops");
+            let got = from_f32_bytes(&out.buffers[1]);
+            let cutoff = (active_ctas as usize) * 1024;
+            for (i, &v) in got.iter().enumerate() {
+                let want = if i < cutoff { x_big[i] + 1.0 } else { 0.0 };
+                assert_eq!(v, want, "Word gate active_ctas={active_ctas} elem {i}");
+            }
+        }
+
+        // `LoopsTiledLowerer::lower_tiled_with_launch` with `DynamicWorkBinding::global_tiles()`
+        // (`p_dyn_hdr` ABI) matches `DynamicWorkHeader::num_tiles_x` and gates tail CTAs cleanly.
+        let tp_big = loops_to_tiled_program(&big_loops, &facts)
+            .expect("lift big loops")
+            .expect("eligible 1D TiledProgram");
+        let lowered_gated = LoopsTiledLowerer
+            .lower_tiled_with_launch(
+                &tp_big,
+                sm,
+                TiledLaunch { dynamic_work: Some(DynamicWorkBinding::global_tiles()), uses_pdl: true },
+            )
+            .expect("lower gated TiledProgram via LoopsTiledLowerer");
+        let roles_tp = crate::codegen::abi::ptx_entry_pdl_roles(&lowered_gated.ptx_text, &lowered_gated.kernel.name);
+        assert!(roles_tp.producer && roles_tp.consumer, "tiled loops PDL roles: {roles_tp:?}");
+        assert_eq!(lowered_gated.abi.zeroed_ret_indices, vec![0]);
+        let mut hdr = DynamicWorkHeader::new();
+        hdr.num_tiles_x = 2;
+        let out_tp = run_lowered(
+            &lowered_gated,
+            vec![to_f32_bytes(&x_big), vec![0u8; n_big as usize * 4], hdr.to_le_bytes().to_vec()],
+        );
+        let got_tp = from_f32_bytes(&out_tp[1]);
+        for (i, &v) in got_tp.iter().enumerate() {
+            let want = if i < 2048 { x_big[i] + 1.0 } else { 0.0 };
+            assert_eq!(v, want, "p_dyn_hdr tiled loops elem {i}");
+        }
     }
 }

@@ -469,6 +469,33 @@ impl Target {
     }
 }
 
+/// Runtime active-CTA calculation for a dynamic-work-gated [`Loops`] launch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageTilesPlan {
+    pub expr: crate::program::DimExpr,
+    pub bound_0: u64,
+    pub units_per_row: u64,
+    pub dim0_lanes: u64,
+    pub threads_per_group: u64,
+    pub block_threads: u64,
+    pub max_grid: u32,
+}
+
+impl StageTilesPlan {
+    /// Active CTAs needed to cover rows `0..expr.eval(dynamic_extents).min(bound_0)`.
+    pub fn eval(&self, dynamic_extents: &[u32]) -> u32 {
+        let gate = rime_ptx::codegen::loops::LinearDim0Gate {
+            bound_0: self.bound_0,
+            units_per_row: self.units_per_row,
+            dim0_lanes: self.dim0_lanes,
+            threads_per_group: self.threads_per_group,
+            block_threads: self.block_threads,
+            max_grid: self.max_grid,
+        };
+        gate.active_ctas(self.expr.eval(dynamic_extents))
+    }
+}
+
 /// A program ready to run.
 #[derive(Debug)]
 pub struct Compiled {
@@ -495,6 +522,8 @@ pub struct Compiled {
     /// The same for the same program, options and target, whatever its values are called.
     pub fingerprint: String,
     pub(crate) sku: Option<String>,
+    /// Per-stage active-CTA evaluators for dynamic-work-gated `Loops` launches, indexed by `Constant::StageTiles`.
+    pub stage_tiles: Vec<StageTilesPlan>,
 }
 
 /// Memory that steps work on.
@@ -523,12 +552,12 @@ impl Tensor {
 
     /// Its elements in row-major order, where they are the same in every run of the program's device number `device`.
     pub fn content(&self, device: u32, partitions: u32) -> Result<Option<Vec<u8>>, Error> {
-        let bytes = |constant: &Constant| match constant {
-            Constant::Literal(elements) => literal(elements, &self.shape),
-            Constant::Device => Ok((device % partitions).to_le_bytes().to_vec()),
-            Constant::Replica => Ok((device / partitions).to_le_bytes().to_vec()),
-        };
-        self.constant.as_ref().map(bytes).transpose()
+        match &self.constant {
+            None | Some(Constant::DynamicDim(_) | Constant::StageTiles(_)) => Ok(None),
+            Some(Constant::Literal(elements)) => literal(elements, &self.shape).map(Some),
+            Some(Constant::Device) => Ok(Some((device % partitions).to_le_bytes().to_vec())),
+            Some(Constant::Replica) => Ok(Some((device / partitions).to_le_bytes().to_vec())),
+        }
     }
 }
 
@@ -1238,6 +1267,7 @@ struct Placer<'p> {
     hosted: HashSet<Value>,
     given: BTreeSet<usize>,
     stacks: stacks::Stacks,
+    stage_tiles: Vec<StageTilesPlan>,
 }
 
 /// Where a frame's result goes.
@@ -2189,6 +2219,40 @@ impl Placer<'_> {
         Ok(Action::Land { sources: count as u32, shapes: shapes[..5].to_vec() })
     }
 
+    fn dynamic_gate_for(&self, writes: &[Value], loops: &rime_xla::loops::Loops) -> Option<StageTilesPlan> {
+        if self.program.dynamic_dim0.is_empty() || writes.is_empty() {
+            return None;
+        }
+        let parallel = self.device?.parallelism();
+        let mut common: Option<(&crate::program::DimExpr, u64)> = None;
+        for &w in writes {
+            let expr = self
+                .program
+                .dynamic_dim0
+                .get(&w)
+                .or_else(|| self.program.dynamic_dim0.get(&self.views.is(w)))?;
+            let bound_0 = *self.program.values[w].dims.first()?;
+            if let Some((prev_expr, prev_b0)) = common {
+                if prev_expr != expr || prev_b0 != bound_0 {
+                    return None;
+                }
+            } else {
+                common = Some((expr, bound_0));
+            }
+        }
+        let (expr, bound_0) = common?;
+        let gate = rime_ptx::codegen::loops::linear_dim0_gate_layout(loops, parallel, bound_0)?;
+        Some(StageTilesPlan {
+            expr: expr.clone(),
+            bound_0: gate.bound_0,
+            units_per_row: gate.units_per_row,
+            dim0_lanes: gate.dim0_lanes,
+            threads_per_group: gate.threads_per_group,
+            block_threads: gate.block_threads,
+            max_grid: gate.max_grid,
+        })
+    }
+
     fn work(
         &mut self,
         work: Work,
@@ -2198,7 +2262,10 @@ impl Placer<'_> {
     ) -> Result<(), Error> {
         let updates = work.required_updates();
         let Work { reads, writes, doing, folded } = work;
-        if matches!(&doing, Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId, .. })) {
+        if matches!(
+            &doing,
+            Doing::Node(Node { op: Op::Constant(_) | Op::PartitionId | Op::ReplicaId | Op::DynamicDim { .. }, .. })
+        ) {
             return Ok(());
         }
         let mut from = self.all(&reads);
@@ -2227,9 +2294,25 @@ impl Placer<'_> {
                 Action::Launch(kernel)
             }
             Doing::Loops(loops) => {
-                let kernel = match parameterized {
-                    Some((plain, scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
-                    None => self.kernel(Plain::Loops(*loops))?,
+                let kernel = if let Some(plan) = self.dynamic_gate_for(&writes, &loops) {
+                    let stage_idx = self.stage_tiles.len();
+                    self.stage_tiles.push(plan);
+                    let limit = self.add(
+                        &Shape { element: Element::U32, dims: vec![1] },
+                        Some(Constant::StageTiles(stage_idx)),
+                        Memory::Elsewhere,
+                        Space::Device,
+                    );
+                    from.push(limit);
+                    match parameterized {
+                        Some((plain @ Plain::GatedLoops(_), scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
+                        _ => self.kernel(Plain::GatedLoops(*loops))?,
+                    }
+                } else {
+                    match parameterized {
+                        Some((plain, scalars)) => self.kernel(plain)?.with_scalars(scalars)?,
+                        None => self.kernel(Plain::Loops(*loops))?,
+                    }
                 };
                 let kernel = if folded.hardware_flops > 0.0 { kernel.with_cost(folded) } else { kernel };
                 Action::Launch(kernel)
@@ -2400,15 +2483,19 @@ impl Placer<'_> {
             return Ok(bound);
         };
         let sku = self.target.sku();
-        let mut loop_indices = Vec::new();
-        let mut loop_refs = Vec::new();
-        let mut phase_indices = Vec::new();
-        let mut phase_refs = Vec::new();
+        let (mut loop_indices, mut loop_refs) = (Vec::new(), Vec::new());
+        let (mut gated_indices, mut gated_refs) = (Vec::new(), Vec::new());
+        let (mut phase_indices, mut phase_refs) = (Vec::new(), Vec::new());
         for (idx, item) in work.iter().enumerate() {
             match &item.doing {
                 Doing::Loops(loops) => {
-                    loop_indices.push(idx);
-                    loop_refs.push(loops.as_ref());
+                    if self.dynamic_gate_for(&item.writes, loops).is_some() {
+                        gated_indices.push(idx);
+                        gated_refs.push(loops.as_ref());
+                    } else {
+                        loop_indices.push(idx);
+                        loop_refs.push(loops.as_ref());
+                    }
                 }
                 Doing::Phases(phases) => {
                     phase_indices.push(idx);
@@ -2420,6 +2507,11 @@ impl Placer<'_> {
         for (work_idx, entry) in loop_indices.into_iter().zip(rime_xla::loops::parameterize_loops(&loop_refs)) {
             if let Some((template, scalars)) = entry {
                 bound[work_idx] = Some((Plain::Loops(template), scalars));
+            }
+        }
+        for (work_idx, entry) in gated_indices.into_iter().zip(rime_xla::loops::parameterize_loops(&gated_refs)) {
+            if let Some((template, scalars)) = entry {
+                bound[work_idx] = Some((Plain::GatedLoops(template), scalars));
             }
         }
         for (work_idx, entry) in phase_indices.into_iter().zip(rime_xla::loops::parameterize_phases(&phase_refs)) {
@@ -2435,7 +2527,13 @@ impl Placer<'_> {
                 plain.clone()
             } else {
                 match &item.doing {
-                    Doing::Loops(loops) => Plain::Loops((**loops).clone()),
+                    Doing::Loops(loops) => {
+                        if self.dynamic_gate_for(&item.writes, loops).is_some() {
+                            Plain::GatedLoops((**loops).clone())
+                        } else {
+                            Plain::Loops((**loops).clone())
+                        }
+                    }
                     Doing::Phases(phases) => Plain::Phases((**phases).clone()),
                     Doing::Sort(sort) => Plain::Sort((**sort).clone()),
                     _ => continue,
@@ -2464,7 +2562,7 @@ impl Placer<'_> {
             &unique,
             workers,
             |plain| match plain {
-                Plain::Loops(l) => loop_weight(l),
+                Plain::Loops(l) | Plain::GatedLoops(l) => loop_weight(l),
                 Plain::Phases(p) => p.phases.iter().map(loop_weight).sum::<usize>().max(1),
                 Plain::Sort(_) => 16,
             },
@@ -2740,6 +2838,7 @@ fn place(
         hosted,
         stacks,
         given: BTreeSet::new(),
+        stage_tiles: Vec::new(),
     };
     for (param, own) in main.args.iter().zip(&program.main().params) {
         let tensor = placer.add(&program.values[*param], None, Memory::Elsewhere, own.space);
@@ -2816,6 +2915,7 @@ fn place(
     let workspace = schedule.workspace()?;
     let external = footprint(&placer.tensors, &placer.memory, 0);
     let tensors = placer.tensors;
+    let stage_tiles = placer.stage_tiles;
     let splits = (input_splits, output_splits);
     Ok(Compiled {
         program,
@@ -2831,6 +2931,7 @@ fn place(
         aliases,
         fingerprint,
         sku: target.sku(),
+        stage_tiles,
     })
 }
 

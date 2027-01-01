@@ -9,7 +9,7 @@ use rime_graph::placement::{self, Placement, ScratchView, read, update, write};
 use rime_graph::{Access, AccessKind, Memory, Plan, PlanError};
 
 use crate::Error;
-use crate::compile::{Action, Compiled, Step, Tensor, Until};
+use crate::compile::{Action, Compiled, Constant, Step, Tensor, Until};
 use crate::exchange::{Exchange, Kind};
 use crate::kernel::Kernel;
 
@@ -381,7 +381,18 @@ enum Frame {
 }
 
 fn root_of(tensors: &[Tensor], i: usize) -> usize {
-    tensors.get(i).and_then(|t| t.within).map_or(i, |(root, _)| root)
+    if let Some(t) = tensors.get(i) {
+        if matches!(t.constant, Some(Constant::DynamicDim(_) | Constant::StageTiles(_))) {
+            return tensors
+                .iter()
+                .position(|other| matches!(other.constant, Some(Constant::DynamicDim(_) | Constant::StageTiles(_))))
+                .unwrap_or(i);
+        }
+        if let Some((root, _)) = t.within {
+            return root;
+        }
+    }
+    i
 }
 
 fn push_plan(tensors: &[Tensor], frame: &mut PlanFrame, mut accesses: Vec<Access>) {

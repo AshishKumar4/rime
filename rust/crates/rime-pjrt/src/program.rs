@@ -55,6 +55,44 @@ impl Shape {
     }
 }
 
+/// One bounded-dynamic input dimension of `main`, supplied at execution time in `0..=bound`
+/// while storage stays padded at `bound`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DynamicInput {
+    pub param: usize,
+    pub dim: usize,
+    pub bound: u64,
+}
+
+/// Host-evaluable expression computing a runtime dynamic dimension extent from `dynamic_inputs`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DimExpr {
+    Const(u64),
+    Input(usize),
+    Add(Box<DimExpr>, Box<DimExpr>),
+    Sub(Box<DimExpr>, Box<DimExpr>),
+    Mul(Box<DimExpr>, Box<DimExpr>),
+    Div(Box<DimExpr>, Box<DimExpr>),
+    Min(Box<DimExpr>, Box<DimExpr>),
+    Max(Box<DimExpr>, Box<DimExpr>),
+}
+
+impl DimExpr {
+    /// Evaluates this extent expression on the host against `dynamic_extents`.
+    pub fn eval(&self, dynamic_extents: &[u32]) -> u64 {
+        match self {
+            Self::Const(v) => *v,
+            Self::Input(slot) => u64::from(dynamic_extents.get(*slot).copied().unwrap_or(0)),
+            Self::Add(a, b) => a.eval(dynamic_extents).saturating_add(b.eval(dynamic_extents)),
+            Self::Sub(a, b) => a.eval(dynamic_extents).saturating_sub(b.eval(dynamic_extents)),
+            Self::Mul(a, b) => a.eval(dynamic_extents).saturating_mul(b.eval(dynamic_extents)),
+            Self::Div(a, b) => a.eval(dynamic_extents).checked_div(b.eval(dynamic_extents)).unwrap_or(0),
+            Self::Min(a, b) => a.eval(dynamic_extents).min(b.eval(dynamic_extents)),
+            Self::Max(a, b) => a.eval(dynamic_extents).max(b.eval(dynamic_extents)),
+        }
+    }
+}
+
 /// The number of a value, in [`Program::values`].
 pub type Value = usize;
 
@@ -76,6 +114,14 @@ pub struct Program {
     /// The bytes a second that each way of the links between devices along an axis carries, where the program says it
     /// (`rime.links`, by its meshes' names of axes), as its caller measured them.
     pub links: Vec<(Vec<u32>, f64)>,
+    /// Bounded-dynamic input dimensions of `main`, in `(param, dim)` order.
+    pub dynamic_inputs: Vec<DynamicInput>,
+    /// Host-evaluable dynamic dimension expressions per `main` output (`output_dims[out][dim]`);
+    /// empty when no `main` output carries a dynamic dimension.
+    pub output_dims: Vec<Vec<Option<DimExpr>>>,
+    /// Values whose outermost dimension (`dim 0`) is bounded-dynamic with a host-evaluable extent,
+    /// used to gate linear row-major `Loops` launches on `DynamicWorkHeader` stage tiles.
+    pub dynamic_dim0: BTreeMap<Value, DimExpr>,
 }
 
 /// Where a value was made, as its program says: the name of the place (JAX's name stack), the file and line of its
@@ -337,6 +383,9 @@ pub enum Op {
     PartitionId,
     /// The replica coordinate (`device / partitions`) of the device computing it.
     ReplicaId,
+    /// Runtime extent (`S32[]`, `0..=bound`) of bounded-dynamic input slot `slot`, patched into
+    /// `DynamicWorkHeader`'s `aux_table[slot]` on CUDA and supplied via `Run::dynamic_extents`.
+    DynamicDim { slot: usize, bound: u64 },
     /// A token after all its operands, which are tokens.
     After,
     /// Sends its first operand to the host on `channel`, after its second, a token; its result is a token after that.
@@ -588,6 +637,9 @@ impl Program {
             origins: BTreeMap::new(),
             no_fusion: BTreeSet::new(),
             links: self.links.clone(),
+            dynamic_inputs: self.dynamic_inputs.clone(),
+            output_dims: self.output_dims.clone(),
+            dynamic_dim0: BTreeMap::new(),
         }
     }
 
@@ -667,8 +719,35 @@ struct Builder {
     module: Module,
     /// The shape of each of the module's values; tokens and such have none.
     shapes: Vec<Option<Value>>,
-    /// Shapes by type, so that each is worked out once.
-    known: HashMap<TypeId, Shape>,
+    /// Shapes and per-axis dynamism flags by type, so that each is worked out once.
+    known: HashMap<TypeId, (Shape, Vec<bool>)>,
+    /// Per-axis bounded-dynamic flags for each value in `self.values`.
+    val_dynamic: Vec<Vec<bool>>,
+    /// Bounded-dynamic input dimensions discovered on `main`.
+    dynamic_inputs: Vec<DynamicInput>,
+    /// Live `S32[]` dynamic size value for `(tensor_value, axis)`.
+    dim_sizes: HashMap<(Value, usize), Value>,
+    /// Host-evaluable [`DimExpr`] for scalar `S32[]` values derived from constants and `DynamicDim`.
+    host_exprs: HashMap<Value, DimExpr>,
+    /// Constant 0D/1D integer vectors tracked for `dynamic_gather`, `dynamic_pad`, and shape vectors.
+    const_ints: HashMap<Value, Vec<i64>>,
+    /// Element scalar values of 1D shape tensors (`dynamic_broadcast_in_dim`, `dynamic_iota`);
+    /// `None` marks static constant elements and `Some(v)` tracks dynamic scalar extents.
+    shape_vec_elems: HashMap<Value, Vec<Option<Value>>>,
+    /// Dynamic dimension sizes propagated into nested `While` region arguments.
+    pending_region_dims: HashMap<usize, Vec<Vec<Option<Value>>>>,
+    /// Host-evaluable dynamic dimension expressions propagated into called function bodies.
+    pending_call_dims: HashMap<usize, Vec<Vec<Option<DimExpr>>>>,
+    /// Dynamic dimension expressions already bound to filled function bodies (conflict check).
+    bound_call_dims: HashMap<usize, Vec<Vec<Option<DimExpr>>>>,
+    /// Bodies currently being filled (guards against recursive eager filling).
+    filling: BTreeSet<usize>,
+    /// Body index of `main`, set before draining `self.open`.
+    main_body: Option<usize>,
+    /// Dynamic dimension metadata recorded on the current op before `fill_ops` runs `apply_dynamic_semantics`.
+    pending_set_dim: Option<(usize, Value)>,
+    pending_shape_vec: Option<Value>,
+    pending_dynamic_dim_override: Option<Value>,
     symbols: BTreeMap<String, usize>,
     /// The operation that defines each function, by its number.
     defined: Vec<OpId>,
@@ -720,6 +799,20 @@ impl Builder {
             module,
             shapes,
             known,
+            val_dynamic: Vec::new(),
+            dynamic_inputs: Vec::new(),
+            dim_sizes: HashMap::new(),
+            host_exprs: HashMap::new(),
+            const_ints: HashMap::new(),
+            shape_vec_elems: HashMap::new(),
+            pending_region_dims: HashMap::new(),
+            pending_call_dims: HashMap::new(),
+            bound_call_dims: HashMap::new(),
+            filling: BTreeSet::new(),
+            main_body: None,
+            pending_set_dim: None,
+            pending_shape_vec: None,
+            pending_dynamic_dim_override: None,
             symbols,
             defined,
             origins,
@@ -797,8 +890,46 @@ impl Builder {
             .into_iter()
             .map(|(op, name)| self.function(op, name))
             .collect::<Result<_, Error>>()?;
+        let main = self.symbols.get("main").copied();
+        let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
+        let main_body = self.functions[main].body;
+        self.main_body = Some(main_body);
+        if let Some(pos) = self.open.iter().position(|&(b, _, _)| b == main_body)
+            && let Some(entry) = self.open.remove(pos)
+        {
+            self.open.push_front(entry);
+        }
         while let Some((body, block, scalar_combiner)) = self.open.pop_front() {
             self.fill(body, block, scalar_combiner)?;
+        }
+        let main_results = self.bodies[self.functions[main].body].results.clone();
+        let mut output_dims: Vec<Vec<Option<DimExpr>>> = Vec::with_capacity(main_results.len());
+        let mut any_dyn_out = false;
+        for &res in &main_results {
+            let rank = self.values[res].dims.len();
+            let mut per_dim = vec![None; rank];
+            let flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+            for (d, slot) in per_dim.iter_mut().enumerate() {
+                let is_dyn = flags.get(d).copied().unwrap_or(false) || self.dim_sizes.contains_key(&(res, d));
+                if is_dyn {
+                    let Some(&size_val) = self.dim_sizes.get(&(res, d)) else {
+                        return Err(Error::unimplemented(
+                            "dynamic result dimension has no tracked size value",
+                        ));
+                    };
+                    let Some(expr) = self.host_exprs.get(&size_val).cloned() else {
+                        return Err(Error::unimplemented(
+                            "dynamic result dimension must be host-evaluable from input extents",
+                        ));
+                    };
+                    *slot = Some(expr);
+                    any_dyn_out = true;
+                }
+            }
+            output_dims.push(per_dim);
+        }
+        if !any_dyn_out {
+            output_dims.clear();
         }
         if !self.func_result_shardings.is_empty() {
             for function in &mut self.functions {
@@ -828,8 +959,14 @@ impl Builder {
                 }
             }
         }
-        let main = self.symbols.get("main").copied();
-        let main = main.ok_or_else(|| Error::invalid("the program has no function named main"))?;
+        let mut dynamic_dim0 = BTreeMap::new();
+        for (&(val, dim), &size_val) in &self.dim_sizes {
+            if dim == 0
+                && let Some(expr) = self.host_exprs.get(&size_val)
+            {
+                dynamic_dim0.insert(val, expr.clone());
+            }
+        }
         let links = self.links(root)?;
         let mut program = Program {
             name: self.attr(root, "sym_name").map_or(Ok("main".into()), |_| self.text(root, "sym_name"))?,
@@ -842,6 +979,9 @@ impl Builder {
             origins: self.origins,
             no_fusion: self.no_fusion,
             links,
+            dynamic_inputs: self.dynamic_inputs,
+            output_dims,
+            dynamic_dim0,
         };
         lower_device_transfers(&mut program, &self.device_transfers, &mut self.maps, &mut self.roundtrip_manuals)?;
         recover_manuals_and_lower_maps(
@@ -995,13 +1135,14 @@ impl Builder {
         dim.map_or_else(|| self.unfit(op, name), Ok)
     }
 
-    /// The shape of type `ty`; `None` where it is no tensor of numbers.
-    fn shape(&mut self, ty: TypeId) -> Result<Option<Shape>, Error> {
-        if let Some(shape) = self.known.get(&ty) {
-            return Ok(Some(shape.clone()));
+    /// The padded storage shape and per-axis bounded-dynamic flags of type `ty`; `None` where it is no tensor of numbers.
+    fn shape_info(&mut self, ty: TypeId) -> Result<Option<(Shape, Vec<bool>)>, Error> {
+        if let Some(info) = self.known.get(&ty) {
+            return Ok(Some(info.clone()));
         }
-        let Type::Tensor { dims, element, .. } = &self.module.types[ty] else {
-            return Ok(matches!(&self.module.types[ty], Type::Other(name) if name == "token").then(Shape::token));
+        let Type::Tensor { dims, element, bounds, .. } = &self.module.types[ty] else {
+            return Ok(matches!(&self.module.types[ty], Type::Other(name) if name == "token")
+                .then(|| (Shape::token(), vec![false])));
         };
         let Type::Element(name) = &self.module.types[*element] else {
             return Ok(None);
@@ -1009,24 +1150,52 @@ impl Builder {
         let Some(element) = Element::from_name(name) else {
             return Err(Error::unimplemented(format!("tensors of {name}")));
         };
-        let Some(dims) = dims.iter().copied().collect::<Option<Vec<u64>>>() else {
-            return Err(Error::unimplemented("tensors whose extents are not known when compiling"));
-        };
-        let shape = Shape { element, dims };
+        let mut resolved = Vec::with_capacity(dims.len());
+        let mut dynamic = Vec::with_capacity(dims.len());
+        for (axis, dim) in dims.iter().enumerate() {
+            match *dim {
+                Some(size) => {
+                    resolved.push(size);
+                    dynamic.push(false);
+                }
+                None => {
+                    let Some(bound) = bounds.get(axis).copied().flatten() else {
+                        return Err(Error::unimplemented("tensors whose extents are not known when compiling"));
+                    };
+                    resolved.push(bound);
+                    dynamic.push(true);
+                }
+            }
+        }
+        let shape = Shape { element, dims: resolved };
         shape.check()?;
-        self.known.insert(ty, shape.clone());
-        Ok(Some(shape))
+        let info = (shape, dynamic);
+        self.known.insert(ty, info.clone());
+        Ok(Some(info))
+    }
+
+    /// The shape of type `ty`; `None` where it is no tensor of numbers.
+    fn shape(&mut self, ty: TypeId) -> Result<Option<Shape>, Error> {
+        Ok(self.shape_info(ty)?.map(|(shape, _)| shape))
     }
 
     /// The value here of the module's value `value`, which is defined now.
     fn define(&mut self, value: ValueId) -> Result<Value, Error> {
         let ty = self.module.values[value];
-        let Some(shape) = self.shape(ty)? else {
+        let Some((shape, dynamic)) = self.shape_info(ty)? else {
             return Err(Error::unimplemented(format!("values of type {:?}", self.module.types[ty])));
         };
         self.values.push(shape);
+        self.val_dynamic.push(dynamic);
         self.shapes[value] = Some(self.values.len() - 1);
         Ok(self.values.len() - 1)
+    }
+
+    fn fresh_value(&mut self, shape: Shape) -> Value {
+        let rank = shape.dims.len();
+        self.values.push(shape);
+        self.val_dynamic.push(vec![false; rank]);
+        self.values.len() - 1
     }
 
     /// A body to be filled from the one block of region `nth` of `op`.
@@ -1112,16 +1281,127 @@ impl Builder {
     }
 
     fn fill(&mut self, body: usize, block: BlockId, scalar_combiner: bool) -> Result<(), Error> {
+        if !self.filling.insert(body) {
+            return invalid("recursive function call");
+        }
         let prev = std::mem::replace(&mut self.in_scalar_combiner, scalar_combiner);
         let args = self.module.blocks[block].args.clone();
         let res = (|| {
-            self.bodies[body].args = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
+            let defined_args: Vec<Value> = args.into_iter().map(|arg| self.define(arg)).collect::<Result<_, _>>()?;
+            if self.main_body == Some(body) {
+                for (param_idx, &arg_val) in defined_args.iter().enumerate() {
+                    let flags = self.val_dynamic[arg_val].clone();
+                    for (dim_idx, is_dyn) in flags.into_iter().enumerate() {
+                        if !is_dyn {
+                            continue;
+                        }
+                        let bound = self.values[arg_val].dims[dim_idx];
+                        let slot = self.dynamic_inputs.len();
+                        self.dynamic_inputs.push(DynamicInput { param: param_idx, dim: dim_idx, bound });
+                        let size_val = self.fresh_value(Shape::scalar(Element::S32));
+                        self.bodies[body].nodes.push(Node {
+                            op: Op::DynamicDim { slot, bound },
+                            operands: Vec::new(),
+                            results: vec![size_val],
+                            captures: Vec::new(),
+                        });
+                        self.dim_sizes.insert((arg_val, dim_idx), size_val);
+                        self.host_exprs.insert(size_val, DimExpr::Input(slot));
+                    }
+                }
+            } else if let Some(arg_dims) = self.pending_region_dims.remove(&body) {
+                for (&arg_val, per_dim) in defined_args.iter().zip(arg_dims) {
+                    for (dim_idx, size_opt) in per_dim.into_iter().enumerate() {
+                        if let Some(size_val) = size_opt {
+                            self.dim_sizes.insert((arg_val, dim_idx), size_val);
+                        }
+                    }
+                }
+            } else if let Some(arg_exprs) = self.pending_call_dims.remove(&body) {
+                let mut init_nodes = Vec::new();
+                for (&arg_val, per_dim) in defined_args.iter().zip(&arg_exprs) {
+                    for (dim_idx, expr_opt) in per_dim.iter().enumerate() {
+                        if let Some(expr) = expr_opt {
+                            let size_val = self.emit_dim_expr(expr, &mut init_nodes);
+                            self.dim_sizes.insert((arg_val, dim_idx), size_val);
+                            self.host_exprs.insert(size_val, expr.clone());
+                        }
+                    }
+                }
+                self.bodies[body].nodes.append(&mut init_nodes);
+                self.bound_call_dims.insert(body, arg_exprs);
+            }
+            self.bodies[body].args = defined_args;
             let results = self.fill_ops(body, block)?;
             self.bodies[body].results = results;
             Ok(())
         })();
         self.in_scalar_combiner = prev;
+        self.filling.remove(&body);
         res
+    }
+
+    fn fill_body_now(&mut self, target: usize) -> Result<(), Error> {
+        if let Some(pos) = self.open.iter().position(|&(b, _, _)| b == target) {
+            let (body, block, scalar_combiner) = self.open.remove(pos).expect("valid index");
+            self.fill(body, block, scalar_combiner)?;
+        }
+        Ok(())
+    }
+
+    fn emit_dim_expr(&mut self, expr: &DimExpr, out: &mut Vec<Node>) -> Value {
+        match expr {
+            DimExpr::Input(slot) => {
+                let bound = self.dynamic_inputs[*slot].bound;
+                let v = self.fresh_value(Shape::scalar(Element::S32));
+                out.push(Node {
+                    op: Op::DynamicDim { slot: *slot, bound },
+                    operands: Vec::new(),
+                    results: vec![v],
+                    captures: Vec::new(),
+                });
+                self.host_exprs.insert(v, expr.clone());
+                v
+            }
+            DimExpr::Const(c) => {
+                let v = self.fresh_value(Shape::scalar(Element::S32));
+                out.push(Node {
+                    op: Op::Constant(Literal { bytes: (*c as i32).to_le_bytes().to_vec(), splat: true }),
+                    operands: Vec::new(),
+                    results: vec![v],
+                    captures: Vec::new(),
+                });
+                self.host_exprs.insert(v, expr.clone());
+                v
+            }
+            DimExpr::Add(a, b)
+            | DimExpr::Sub(a, b)
+            | DimExpr::Mul(a, b)
+            | DimExpr::Div(a, b)
+            | DimExpr::Min(a, b)
+            | DimExpr::Max(a, b) => {
+                let va = self.emit_dim_expr(a, out);
+                let vb = self.emit_dim_expr(b, out);
+                let bin = match expr {
+                    DimExpr::Add(..) => Binary::Add,
+                    DimExpr::Sub(..) => Binary::Subtract,
+                    DimExpr::Mul(..) => Binary::Multiply,
+                    DimExpr::Div(..) => Binary::Divide,
+                    DimExpr::Min(..) => Binary::Minimum,
+                    DimExpr::Max(..) => Binary::Maximum,
+                    _ => unreachable!(),
+                };
+                let v = self.fresh_value(Shape::scalar(Element::S32));
+                out.push(Node {
+                    op: Op::Binary(bin),
+                    operands: vec![va, vb],
+                    results: vec![v],
+                    captures: Vec::new(),
+                });
+                self.host_exprs.insert(v, expr.clone());
+                v
+            }
+        }
     }
 
     fn fill_ops(&mut self, body: usize, block: BlockId) -> Result<Vec<Value>, Error> {
@@ -1133,6 +1413,9 @@ impl Builder {
             let at = self.bodies[body].nodes.len();
             self.pending_map = None;
             self.pending_transfer = None;
+            self.pending_set_dim = None;
+            self.pending_shape_vec = None;
+            self.pending_dynamic_dim_override = None;
             let node = self.node(*op)?;
             if let Some(map_body) = self.pending_map.take() {
                 self.maps.insert((body, at), map_body);
@@ -1142,15 +1425,21 @@ impl Builder {
             }
             self.record_roundtrip_manual(body, at, *op, &node)?;
             let mut nodes = self.composed(*op, node)?;
-            for node in &nodes {
-                let splat = match (&node.op, &node.operands[..]) {
-                    (Op::Constant(literal), _) if literal.splat => Some(literal.bytes.clone()),
-                    (Op::Broadcast { .. }, [of]) => self.splats.get(of).cloned(),
-                    _ => None,
-                };
-                self.splats.extend(splat.map(|bytes| (node.results[0], bytes)));
+            let mut dyn_nodes = Vec::with_capacity(nodes.len());
+            for node in nodes.drain(..) {
+                self.track_scalar_and_shape_metadata(&node);
+                let mut expanded = self.apply_dynamic_semantics(*op, node)?;
+                for n in &expanded {
+                    let splat = match (&n.op, &n.operands[..]) {
+                        (Op::Constant(literal), _) if literal.splat => Some(literal.bytes.clone()),
+                        (Op::Broadcast { .. }, [of]) => self.splats.get(of).cloned(),
+                        _ => None,
+                    };
+                    self.splats.extend(splat.map(|bytes| (n.results[0], bytes)));
+                }
+                dyn_nodes.append(&mut expanded);
             }
-            self.bodies[body].nodes.append(&mut nodes);
+            self.bodies[body].nodes.append(&mut dyn_nodes);
         }
         if !matches!(self.module.ops[*last].name.as_str(), "func.return" | "stablehlo.return" | "sdy.return") {
             return invalid(format!("a body ends in {}", self.module.ops[*last].name));
@@ -1172,11 +1461,20 @@ impl Builder {
         let ins: Vec<Shape> = operands.iter().map(|value| self.values[*value].clone()).collect();
         let outs: Vec<Shape> = results.iter().map(|value| self.values[*value].clone()).collect();
         let name = self.module.ops[op].name.clone();
-        let found = self.op(op, &name, &ins, &outs)?;
+        let found = self.op(op, &name, &operands, &ins, &outs)?;
         // A shape query folds before partitioning: it measures the logical tensor, not a
         // device's shard. Keeping a data edge here would keep that entire tensor alive.
         let operands = match &found {
             Op::Constant(_) => Vec::new(),
+            Op::Same if self.pending_dynamic_dim_override.is_some() => {
+                vec![self.pending_dynamic_dim_override.take().expect("present")]
+            }
+            Op::Same if name == "stablehlo.set_dimension_size" || name == "stablehlo.scatter" => vec![operands[0]],
+            Op::Broadcast { .. } if name == "stablehlo.dynamic_broadcast_in_dim" => vec![operands[0]],
+            Op::Iota { .. } if name == "stablehlo.dynamic_iota" => Vec::new(),
+            Op::Reshape if name == "stablehlo.dynamic_reshape" => vec![operands[0]],
+            Op::Gather(_) if name == "stablehlo.dynamic_gather" => vec![operands[0], operands[1]],
+            Op::Pad { .. } if name == "stablehlo.dynamic_pad" => vec![operands[0], operands[1]],
             Op::Binary(Binary::Multiply) if name == "chlo.square" => vec![operands[0], operands[0]],
             _ => operands,
         };
@@ -1367,6 +1665,213 @@ impl Builder {
                     done = Some(maker.nodes);
                 }
             }
+            ("stablehlo.collective_broadcast", inputs, outputs)
+                if !outputs.is_empty()
+                    && (inputs.len() == outputs.len() || inputs.len() == outputs.len() + 1) =>
+            {
+                let dynamic_root = matches!(
+                    self.attr(op, "has_dynamic_root").map(|a| &self.module.attrs[a]),
+                    Some(Attr::Bool(true))
+                );
+                let (data_ins, root_arg) = if dynamic_root {
+                    if inputs.len() != outputs.len() + 1 {
+                        return invalid("stablehlo.collective_broadcast with has_dynamic_root needs root operand");
+                    }
+                    let (root, rest) = inputs.split_last().expect("non-empty");
+                    let rshape = shape(self, *root);
+                    if !rshape.dims.is_empty() || !rshape.element.is_integer() {
+                        return invalid("stablehlo.collective_broadcast dynamic root must be an integer scalar");
+                    }
+                    (rest, Some(*root))
+                } else {
+                    if inputs.len() != outputs.len() {
+                        return invalid("stablehlo.collective_broadcast operand/result count mismatch");
+                    }
+                    (inputs, None)
+                };
+                if data_ins.iter().zip(outputs).any(|(&a, &b)| shape(self, a) != shape(self, b)) {
+                    return invalid("stablehlo.collective_broadcast operand and result shapes differ");
+                }
+                let groups = self.groups(op, "collective_broadcast")?;
+                let mut lowered = Vec::new();
+                if groups.iter().all(|g| g.len() == 1) {
+                    for (&inp, &out) in data_ins.iter().zip(outputs) {
+                        lowered.push(Node { op: Op::Same, operands: vec![inp], results: vec![out], captures: Vec::new() });
+                    }
+                } else {
+                    // Build scalar `Pred` `is_root` for each device in its group:
+                    // `my_rank = replica_id * partitions + partition_id`.
+                    let total = self.replicas * self.partitions;
+                    let make_u32_const = |b: &mut Self, v: u32, nodes: &mut Vec<Node>| -> Value {
+                        let id = b.fresh_value(Shape::scalar(Element::U32));
+                        nodes.push(Node {
+                            op: Op::Constant(Literal { bytes: v.to_le_bytes().to_vec(), splat: true }),
+                            operands: Vec::new(),
+                            results: vec![id],
+                            captures: Vec::new(),
+                        });
+                        id
+                    };
+                    let my_rank = if self.replicas == 1 {
+                        let id = self.fresh_value(Shape::scalar(Element::U32));
+                        lowered.push(Node { op: Op::PartitionId, operands: Vec::new(), results: vec![id], captures: Vec::new() });
+                        id
+                    } else if self.partitions == 1 {
+                        let id = self.fresh_value(Shape::scalar(Element::U32));
+                        lowered.push(Node { op: Op::ReplicaId, operands: Vec::new(), results: vec![id], captures: Vec::new() });
+                        id
+                    } else {
+                        let r = self.fresh_value(Shape::scalar(Element::U32));
+                        lowered.push(Node { op: Op::ReplicaId, operands: Vec::new(), results: vec![r], captures: Vec::new() });
+                        let p = self.fresh_value(Shape::scalar(Element::U32));
+                        lowered.push(Node { op: Op::PartitionId, operands: Vec::new(), results: vec![p], captures: Vec::new() });
+                        let stride = make_u32_const(self, self.partitions, &mut lowered);
+                        let mul = self.fresh_value(Shape::scalar(Element::U32));
+                        lowered.push(Node { op: Op::Binary(Binary::Multiply), operands: vec![r, stride], results: vec![mul], captures: Vec::new() });
+                        let sum = self.fresh_value(Shape::scalar(Element::U32));
+                        lowered.push(Node { op: Op::Binary(Binary::Add), operands: vec![mul, p], results: vec![sum], captures: Vec::new() });
+                        sum
+                    };
+                    let is_root = if let Some(root_val) = root_arg {
+                        let root_u32 = if shape(self, root_val).element == Element::U32 {
+                            root_val
+                        } else {
+                            let c = self.fresh_value(Shape::scalar(Element::U32));
+                            lowered.push(Node { op: Op::Convert, operands: vec![root_val], results: vec![c], captures: Vec::new() });
+                            c
+                        };
+                        let eq = self.fresh_value(Shape::scalar(Element::Pred));
+                        lowered.push(Node { op: Op::Compare(Compare::Eq), operands: vec![my_rank, root_u32], results: vec![eq], captures: Vec::new() });
+                        eq
+                    } else {
+                        // Static table `roots[device] = 1` iff `device == group[0]`, indexed by `my_rank`.
+                        let mut flags = vec![0u8; total as usize];
+                        for g in &groups {
+                            if let Some(&leader) = g.first()
+                                && (leader as usize) < flags.len()
+                            {
+                                flags[leader as usize] = 1;
+                            }
+                        }
+                        let tbl = self.fresh_value(Shape { element: Element::Pred, dims: vec![u64::from(total)] });
+                        lowered.push(Node {
+                            op: Op::Constant(Literal { bytes: flags, splat: false }),
+                            operands: Vec::new(),
+                            results: vec![tbl],
+                            captures: Vec::new(),
+                        });
+                        let sliced = self.fresh_value(Shape { element: Element::Pred, dims: vec![1] });
+                        lowered.push(Node { op: Op::DynamicSlice, operands: vec![tbl, my_rank], results: vec![sliced], captures: Vec::new() });
+                        let scalar_flag = self.fresh_value(Shape::scalar(Element::Pred));
+                        lowered.push(Node { op: Op::Reshape, operands: vec![sliced], results: vec![scalar_flag], captures: Vec::new() });
+                        scalar_flag
+                    };
+                    // Bit-exact broadcast: root contributes raw bytes (`U32` when 4B-aligned, else `U8`),
+                    // non-roots contribute 0; `AllReduce(Add)` recovers exact bits on every rank.
+                    let mut masked_inputs = Vec::with_capacity(data_ins.len());
+                    let mut reduced_outputs = Vec::with_capacity(data_ins.len());
+                    let mut post_cast: Vec<(Value, Value, Shape)> = Vec::new();
+                    for (&inp, &out) in data_ins.iter().zip(outputs) {
+                        let sh = shape(self, inp);
+                        let nbytes = sh.bytes();
+                        if nbytes == 0 {
+                            lowered.push(Node { op: Op::Same, operands: vec![inp], results: vec![out], captures: Vec::new() });
+                            continue;
+                        }
+                        let (word_el, word_count) = if nbytes.is_multiple_of(4) {
+                            (Element::U32, (nbytes / 4) as u64)
+                        } else {
+                            (Element::U8, nbytes as u64)
+                        };
+                        let flat_sh = Shape { element: word_el, dims: vec![word_count] };
+                        let as_words = if sh.element.bytes() == word_el.bytes() {
+                            let flat_in = self.fresh_value(Shape { element: sh.element, dims: vec![word_count] });
+                            lowered.push(Node { op: Op::Reshape, operands: vec![inp], results: vec![flat_in], captures: Vec::new() });
+                            let bc = self.fresh_value(flat_sh.clone());
+                            lowered.push(Node { op: Op::Bitcast, operands: vec![flat_in], results: vec![bc], captures: Vec::new() });
+                            bc
+                        } else {
+                            // Reinterpret bytes via `U8` packing (`BitcastBytes`) then `Reshape`/`Bitcast`.
+                            let in_elem_bytes = sh.element.bytes() as u64;
+                            let as_u8_nd = if in_elem_bytes == 1 {
+                                let bc = self.fresh_value(Shape { element: Element::U8, dims: sh.dims.clone() });
+                                lowered.push(Node { op: Op::Bitcast, operands: vec![inp], results: vec![bc], captures: Vec::new() });
+                                bc
+                            } else {
+                                let mut dims_u8 = sh.dims.clone();
+                                dims_u8.push(in_elem_bytes);
+                                let bc = self.fresh_value(Shape { element: Element::U8, dims: dims_u8 });
+                                lowered.push(Node { op: Op::BitcastBytes, operands: vec![inp], results: vec![bc], captures: Vec::new() });
+                                bc
+                            };
+                            if word_el == Element::U8 {
+                                let flat_u8 = self.fresh_value(flat_sh.clone());
+                                lowered.push(Node { op: Op::Reshape, operands: vec![as_u8_nd], results: vec![flat_u8], captures: Vec::new() });
+                                flat_u8
+                            } else {
+                                let packed_u8 = self.fresh_value(Shape { element: Element::U8, dims: vec![word_count, 4] });
+                                lowered.push(Node { op: Op::Reshape, operands: vec![as_u8_nd], results: vec![packed_u8], captures: Vec::new() });
+                                let flat_u32 = self.fresh_value(flat_sh.clone());
+                                lowered.push(Node { op: Op::BitcastBytes, operands: vec![packed_u8], results: vec![flat_u32], captures: Vec::new() });
+                                flat_u32
+                            }
+                        };
+                        let zero_s = self.fresh_value(Shape::scalar(word_el));
+                        lowered.push(Node {
+                            op: Op::Constant(Literal { bytes: vec![0; word_el.bytes()], splat: true }),
+                            operands: Vec::new(),
+                            results: vec![zero_s],
+                            captures: Vec::new(),
+                        });
+                        let zero_v = self.fresh_value(flat_sh.clone());
+                        lowered.push(Node { op: Op::Broadcast { dims: Vec::new() }, operands: vec![zero_s], results: vec![zero_v], captures: Vec::new() });
+                        let masked = self.fresh_value(flat_sh.clone());
+                        lowered.push(Node { op: Op::Select, operands: vec![is_root, as_words, zero_v], results: vec![masked], captures: Vec::new() });
+                        let reduced = self.fresh_value(flat_sh);
+                        masked_inputs.push(masked);
+                        reduced_outputs.push(reduced);
+                        post_cast.push((reduced, out, sh));
+                    }
+                    if !masked_inputs.is_empty() {
+                        lowered.push(Node {
+                            op: Op::Exchange(Exchange { kind: Kind::AllReduce(Binary::Add), groups }),
+                            operands: masked_inputs,
+                            results: reduced_outputs,
+                            captures: Vec::new(),
+                        });
+                    }
+                    for (reduced, out, sh) in post_cast {
+                        let word_el = shape(self, reduced).element;
+                        let word_count = shape(self, reduced).dims[0];
+                        if sh.element.bytes() == word_el.bytes() {
+                            let bc = self.fresh_value(Shape { element: sh.element, dims: vec![word_count] });
+                            lowered.push(Node { op: Op::Bitcast, operands: vec![reduced], results: vec![bc], captures: Vec::new() });
+                            lowered.push(Node { op: Op::Reshape, operands: vec![bc], results: vec![out], captures: Vec::new() });
+                        } else {
+                            let out_elem_bytes = sh.element.bytes() as u64;
+                            let flat_u8 = if word_el == Element::U8 {
+                                reduced
+                            } else {
+                                let unpacked = self.fresh_value(Shape { element: Element::U8, dims: vec![word_count, 4] });
+                                lowered.push(Node { op: Op::BitcastBytes, operands: vec![reduced], results: vec![unpacked], captures: Vec::new() });
+                                unpacked
+                            };
+                            if out_elem_bytes == 1 {
+                                let shaped_u8 = self.fresh_value(Shape { element: Element::U8, dims: sh.dims.clone() });
+                                lowered.push(Node { op: Op::Reshape, operands: vec![flat_u8], results: vec![shaped_u8], captures: Vec::new() });
+                                lowered.push(Node { op: Op::Bitcast, operands: vec![shaped_u8], results: vec![out], captures: Vec::new() });
+                            } else {
+                                let mut dims_u8 = sh.dims.clone();
+                                dims_u8.push(out_elem_bytes);
+                                let shaped_u8 = self.fresh_value(Shape { element: Element::U8, dims: dims_u8 });
+                                lowered.push(Node { op: Op::Reshape, operands: vec![flat_u8], results: vec![shaped_u8], captures: Vec::new() });
+                                lowered.push(Node { op: Op::BitcastBytes, operands: vec![shaped_u8], results: vec![out], captures: Vec::new() });
+                            }
+                        }
+                    }
+                }
+                done = Some(lowered);
+            }
             ("stablehlo.dot_general", [_, _, ..], [result]) => {
                 done = Some(self.dot_general(op, &node.operands, *result)?);
             }
@@ -1481,7 +1986,16 @@ impl Builder {
             ("chlo.scan", operands, results) => {
                 done = Some(self.chlo_scan(op, operands, results)?);
             }
-            ("stablehlo.convolution", [x, kernel], [result]) => {
+            ("stablehlo.convolution", [x, kernel], [result])
+            | ("stablehlo.dynamic_conv", [x, kernel, _], [result]) => {
+                let pad_override = if name == "stablehlo.dynamic_conv" {
+                    let Some(pads) = self.const_ints.get(&node.operands[2]).cloned() else {
+                        return Ok(vec![node]);
+                    };
+                    Some(pads)
+                } else {
+                    None
+                };
                 let place = |names: [&str; 3]| -> Result<Places, Error> {
                     let one = |name: &str| self.integer(op, name).map(|dim| dim as usize);
                     let spatial = self.integers(op, names[2])?.into_iter().map(|dim| dim as usize).collect();
@@ -1494,7 +2008,12 @@ impl Builder {
                 let of_kernel = place(of_kernel)?;
                 let extents = shape(self, *kernel).dims;
                 let sizes = of_kernel.spatial.iter().map(|dim| extents.get(*dim).map_or(0, |size| *size as i64)).collect();
-                let windows = self.moves(op, sizes, ["window_strides", "lhs_dilation", "rhs_dilation"])?;
+                let windows = self.moves_with_padding(
+                    op,
+                    sizes,
+                    ["window_strides", "lhs_dilation", "rhs_dilation"],
+                    pad_override,
+                )?;
                 let count = |name: &str| self.integer(op, name).map(|count| u64::try_from(count).unwrap_or(0));
                 let (feature_groups, batch_groups) = (count("feature_group_count")?, count("batch_group_count")?);
                 let reversed = match self.attr(op, "window_reversal").map(|attr| self.truths(attr, input.spatial.len())) {
@@ -1559,11 +2078,25 @@ impl Builder {
         }
         // What is in between may be larger than what goes in and comes out.
         self.values[known..].iter().try_for_each(Shape::check)?;
+        while self.val_dynamic.len() < self.values.len() {
+            let rank = self.values[self.val_dynamic.len()].dims.len();
+            self.val_dynamic.push(vec![false; rank]);
+        }
         Ok(done.unwrap_or_else(|| vec![node]))
     }
 
     /// Windows of `sizes`, with what is said of how they move and how far elements are apart, one after another by `names`.
     fn moves(&self, op: OpId, sizes: Vec<i64>, names: [&str; 3]) -> Result<Option<Windows>, Error> {
+        self.moves_with_padding(op, sizes, names, None)
+    }
+
+    fn moves_with_padding(
+        &self,
+        op: OpId,
+        sizes: Vec<i64>,
+        names: [&str; 3],
+        pad_override: Option<Vec<i64>>,
+    ) -> Result<Option<Windows>, Error> {
         let rank = sizes.len();
         // Where nothing is said, neighbours are next to each other.
         let steps = names.map(|name| self.integers(op, name).map(|all| if all.is_empty() { vec![1; rank] } else { all }));
@@ -1571,7 +2104,10 @@ impl Builder {
         let all = [sizes, stride?, spread?, apart?].map(|all| {
             all.into_iter().map(|one| u64::try_from(one).ok().filter(|one| *one > 0)).collect::<Option<Vec<u64>>>()
         });
-        let padding = self.integers(op, "padding")?;
+        let padding = match pad_override {
+            Some(p) => p,
+            None => self.integers(op, "padding")?,
+        };
         let padding = if padding.is_empty() { vec![0; 2 * rank] } else { padding };
         let [Some(size), Some(stride), Some(spread), Some(apart)] = all else {
             return Ok(None);
@@ -1699,7 +2235,14 @@ impl Builder {
         }
     }
 
-    fn op(&mut self, op: OpId, name: &str, ins: &[Shape], outs: &[Shape]) -> Result<Op, Error> {
+    fn op(
+        &mut self,
+        op: OpId,
+        name: &str,
+        raw_operands: &[Value],
+        ins: &[Shape],
+        outs: &[Shape],
+    ) -> Result<Op, Error> {
         let misshapen = || {
             let show = |shapes: &[Shape]| -> Vec<String> {
                 shapes.iter().map(|shape| format!("{:?} {}", shape.dims, shape.element)).collect()
@@ -1811,11 +2354,31 @@ impl Builder {
         let found = match (short, ins, outs) {
             ("get_dimension_size", [of], [out]) if *out == Shape::scalar(Element::S32) => {
                 let dim = self.dim(op, "dimension", of.dims.len())?;
-                let bytes = (of.dims[dim] as i32).to_le_bytes().to_vec();
-                Some(Op::Constant(Literal { bytes, splat: true }))
+                if let Some(&size_val) = self.dim_sizes.get(&(raw_operands[0], dim)) {
+                    self.pending_dynamic_dim_override = Some(size_val);
+                    Some(Op::Same)
+                } else {
+                    let bytes = (of.dims[dim] as i32).to_le_bytes().to_vec();
+                    Some(Op::Constant(Literal { bytes, splat: true }))
+                }
+            }
+            ("set_dimension_size", [of, size], [out])
+                if *size == Shape::scalar(Element::S32) && of == out =>
+            {
+                let dim = self.dim(op, "dimension", of.dims.len())?;
+                self.pending_set_dim = Some((dim, raw_operands[1]));
+                Some(Op::Same)
             }
             ("constant", [], [out]) => self.dense_constant(op, name, out)?,
             ("iota", [], [out]) if number => {
+                Some(Op::Iota { dim: self.dim(op, "iota_dimension", out.dims.len())? })
+            }
+            ("dynamic_iota", [shape_vec], [out])
+                if number
+                    && shape_vec.dims == [out.dims.len() as u64]
+                    && shape_vec.element.is_integer() =>
+            {
+                self.pending_shape_vec = Some(raw_operands[0]);
                 Some(Op::Iota { dim: self.dim(op, "iota_dimension", out.dims.len())? })
             }
             ("compare", [a, b], [out]) => {
@@ -1860,14 +2423,66 @@ impl Builder {
                     (parts.dims == [&one.dims[..], &[count]].concat()).then(|| Op::Unknown(name.into()))
                 }
             }
+            ("broadcast", [from], [to]) => {
+                let sizes = self.integers(op, "broadcast_sizes")?;
+                let prefix: Option<Vec<u64>> = sizes.into_iter().map(|s| u64::try_from(s).ok()).collect();
+                if let Some(prefix) = prefix {
+                    let expected: Vec<u64> = prefix.iter().chain(&from.dims).copied().collect();
+                    let dims: Vec<usize> = (prefix.len()..to.dims.len()).collect();
+                    (from.element == to.element && to.dims == expected).then_some(Op::Broadcast { dims })
+                } else {
+                    None
+                }
+            }
             ("broadcast_in_dim", [from], [to]) => {
                 let dims = self.dims(op, "broadcast_dimensions", to.dims.len())?;
                 let fits = |(size, dim): (&u64, &usize)| *size == 1 || *size == to.dims[*dim];
                 let fits = dims.len() == from.dims.len() && from.dims.iter().zip(&dims).all(fits);
                 (fits && from.element == to.element).then_some(Op::Broadcast { dims })
             }
+            ("dynamic_broadcast_in_dim", [from, shape_vec], [to])
+                if shape_vec.dims == [to.dims.len() as u64] && shape_vec.element.is_integer() =>
+            {
+                let dims = self.dims(op, "broadcast_dimensions", to.dims.len())?;
+                let fits = |(size, dim): (&u64, &usize)| *size == 1 || *size == to.dims[*dim];
+                let fits = dims.len() == from.dims.len() && from.dims.iter().zip(&dims).all(fits);
+                if fits && from.element == to.element {
+                    self.pending_shape_vec = Some(raw_operands[1]);
+                    Some(Op::Broadcast { dims })
+                } else {
+                    None
+                }
+            }
             ("reshape", [from], [to]) => {
                 (from.element == to.element && from.count() == to.count()).then_some(Op::Reshape)
+            }
+            ("dynamic_reshape", [from, shape_vec], [to])
+                if shape_vec.dims == [to.dims.len() as u64] && shape_vec.element.is_integer() =>
+            {
+                if from.element == to.element && from.count() == to.count() {
+                    self.pending_shape_vec = Some(raw_operands[1]);
+                    Some(Op::Reshape)
+                } else {
+                    None
+                }
+            }
+            ("dot", [a, b], [to]) if number => {
+                let (ar, br) = (a.dims.len(), b.dims.len());
+                let fits = match (ar, br) {
+                    (1, 1) => a.dims[0] == b.dims[0] && to.dims.is_empty(),
+                    (2, 1) => a.dims[1] == b.dims[0] && to.dims == [a.dims[0]],
+                    (1, 2) => a.dims[0] == b.dims[0] && to.dims == [b.dims[1]],
+                    (2, 2) => a.dims[1] == b.dims[0] && to.dims == [a.dims[0], b.dims[1]],
+                    _ => false,
+                };
+                let contract = match (ar, br) {
+                    (1, 1) => vec![(0, 0)],
+                    (2, 1) => vec![(1, 0)],
+                    (1, 2) => vec![(0, 0)],
+                    (2, 2) => vec![(1, 0)],
+                    _ => Vec::new(),
+                };
+                fits.then(|| Op::Dot(Dot { batch: Vec::new(), contract, accumulator: None, tf32: self.lets_tf32(op) }))
             }
             ("transpose", [from], [to]) => {
                 let dims = self.dims(op, "permutation", from.dims.len())?;
@@ -1892,6 +2507,20 @@ impl Builder {
                 fits.then_some(Op::Concatenate { dim })
             }
             ("pad", [from, with], [to]) => self.pad(op, from, with, to)?,
+            ("dynamic_pad", [from, with, low_v, high_v, interior_v], [to])
+                if [low_v, high_v, interior_v]
+                    .iter()
+                    .all(|s| s.dims == [from.dims.len() as u64] && s.element.is_integer()) =>
+            {
+                let (Some(low), Some(high), Some(interior)) = (
+                    self.const_ints.get(&raw_operands[2]).cloned(),
+                    self.const_ints.get(&raw_operands[3]).cloned(),
+                    self.const_ints.get(&raw_operands[4]).cloned(),
+                ) else {
+                    return Ok(Op::Unknown(name.into()));
+                };
+                self.pad_with(from, with, to, low, high, interior)?
+            }
             ("reverse", [from], [to]) => {
                 let dims = self.dims(op, "dimensions", from.dims.len())?;
                 (from == to).then_some(Op::Reverse { dims })
@@ -1901,14 +2530,27 @@ impl Builder {
                 (inside && from.element == to.element && are_starts(starts, from)).then_some(Op::DynamicSlice)
             }
             ("gather", [from, starts], [to]) => self.gather(op, from, starts, to)?,
-            ("scatter", [into, starts, updates], [to]) if into == to => {
-                let by = match (self.combiner(op, 0, true), self.is_second(op)) {
-                    _ if into.count() == 0 || updates.count() == 0 => None,
-                    (_, true) => None,
-                    (Some(by), _) => Some(by),
-                    _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),
+            ("dynamic_gather", [from, starts, sizes_v], [to])
+                if sizes_v.dims == [from.dims.len() as u64] && sizes_v.element.is_integer() =>
+            {
+                let Some(raw_sizes) = self.const_ints.get(&raw_operands[2]).cloned() else {
+                    return Ok(Op::Unknown(name.into()));
                 };
-                self.scatter(op, into, starts, updates, by)?
+                self.gather_with_sizes(op, from, starts, to, raw_sizes)?
+            }
+            ("torch_index_select", [from, index], [to]) => self.torch_index_select(op, from, index, to)?,
+            ("scatter", [into, starts, updates], [to]) if into == to => {
+                if self.is_first(op) {
+                    Some(Op::Same)
+                } else {
+                    let by = match (self.combiner(op, 0, true), self.is_second(op)) {
+                        _ if into.count() == 0 || updates.count() == 0 => None,
+                        (_, true) => None,
+                        (Some(by), _) => Some(by),
+                        _ => return Ok(Op::Unknown(format!("{name} by more than one operation"))),
+                    };
+                    self.scatter(op, into, starts, updates, by)?
+                }
             }
             ("sort", [first, ..], _) if ins == outs => {
                 let rank = first.dims.len() as i64;
@@ -2100,6 +2742,16 @@ impl Builder {
             ("custom_call", _, _) if self.text(op, "call_target_name")? == "ragged_all_to_all" => {
                 return self.ragged(op, ins, outs)?.map_or_else(misshapen, Ok);
             }
+            ("custom_call", [one], [out])
+                if self.partitions == 1
+                    && one == out
+                    && matches!(
+                        self.text(op, "call_target_name")?.as_str(),
+                        "SPMDFullToShardShape" | "SPMDShardToFullShape"
+                    ) =>
+            {
+                Some(Op::Same)
+            }
             ("custom_call", _, _)
                 if {
                     let target = self.text(op, "call_target_name")?;
@@ -2262,6 +2914,18 @@ impl Builder {
     fn pad(&self, op: OpId, from: &Shape, with: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
         let (low, high) = (self.integers(op, "edge_padding_low")?, self.integers(op, "edge_padding_high")?);
         let interior = self.integers(op, "interior_padding")?;
+        self.pad_with(from, with, to, low, high, interior)
+    }
+
+    fn pad_with(
+        &self,
+        from: &Shape,
+        with: &Shape,
+        to: &Shape,
+        low: Vec<i64>,
+        high: Vec<i64>,
+        interior: Vec<i64>,
+    ) -> Result<Option<Op>, Error> {
         let rank = from.dims.len();
         let same = from.element == to.element && *with == Shape::scalar(from.element);
         if [low.len(), high.len(), interior.len(), to.dims.len()] != [rank; 4] || !same {
@@ -2278,13 +2942,25 @@ impl Builder {
     }
 
     fn gather(&self, op: OpId, from: &Shape, starts: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let raw_sizes = self.integers(op, "slice_sizes")?;
+        self.gather_with_sizes(op, from, starts, to, raw_sizes)
+    }
+
+    fn gather_with_sizes(
+        &self,
+        op: OpId,
+        from: &Shape,
+        starts: &Shape,
+        to: &Shape,
+        raw_sizes: Vec<i64>,
+    ) -> Result<Option<Op>, Error> {
         let (rank, places) = (from.dims.len(), starts.dims.len());
         let offsets = self.dims(op, "offset_dims", to.dims.len())?;
         let dropped = self.dims(op, "collapsed_slice_dims", rank)?;
         let batch = self.dims(op, "operand_batching_dims", rank)?;
         let paired = self.dims(op, "start_indices_batching_dims", places)?;
         let map = self.dims(op, "start_index_map", rank)?;
-        let sizes: Option<Vec<u64>> = self.integers(op, "slice_sizes")?.into_iter().map(|size| size.try_into().ok()).collect();
+        let sizes: Option<Vec<u64>> = raw_sizes.into_iter().map(|size| size.try_into().ok()).collect();
         // Text leaves it out where it is 0.
         let along = if self.attr(op, "index_vector_dim").is_some() { self.integer(op, "index_vector_dim")? } else { 0 };
         let along = usize::try_from(along).ok().filter(|along| *along <= places);
@@ -2322,6 +2998,51 @@ impl Builder {
         }
         fits &= outer.next().is_none() && inner.next().is_none();
         Ok(fits.then_some(Op::Gather(Gather { from: parts, starts: own })))
+    }
+
+    fn torch_index_select(&self, op: OpId, from: &Shape, index: &Shape, to: &Shape) -> Result<Option<Op>, Error> {
+        let rank = from.dims.len();
+        let batch_dims = usize::try_from(self.integer(op, "batch_dims")?).ok();
+        let dim = self.dim(op, "dim", rank)?;
+        let Some(batch_dims) = batch_dims.filter(|&b| b <= dim && b <= index.dims.len()) else {
+            return Ok(None);
+        };
+        if from.element != to.element
+            || !matches!(index.element.class(), Class::Signed | Class::Unsigned)
+            || from.dims[..batch_dims] != index.dims[..batch_dims]
+        {
+            return Ok(None);
+        }
+        // Output dims: batch[0..b], from[b..dim], index[b..], from[dim+1..].
+        let mut expected = Vec::with_capacity(rank - 1 + index.dims.len() - batch_dims);
+        expected.extend_from_slice(&from.dims[..dim]);
+        expected.extend_from_slice(&index.dims[batch_dims..]);
+        expected.extend_from_slice(&from.dims[dim + 1..]);
+        if to.dims != expected {
+            return Ok(None);
+        }
+        let idx_extra = index.dims.len() - batch_dims;
+        // `starts` maps each `index` dim to its output dim (batch dims `0..batch_dims`, then `dim..dim+idx_extra`).
+        let mut starts = Vec::with_capacity(index.dims.len());
+        for d in 0..batch_dims {
+            starts.push(Some(d));
+        }
+        for k in 0..idx_extra {
+            starts.push(Some(dim + k));
+        }
+        let mut parts = Vec::with_capacity(rank);
+        for (d, &extent) in from.dims.iter().enumerate() {
+            if d < batch_dims {
+                parts.push(Along { start: None, at: Some(d), size: 1 });
+            } else if d < dim {
+                parts.push(Along { start: None, at: Some(d), size: extent });
+            } else if d == dim {
+                parts.push(Along { start: Some(0), at: None, size: 1 });
+            } else {
+                parts.push(Along { start: None, at: Some(d - 1 + idx_extra), size: extent });
+            }
+        }
+        Ok(Some(Op::Gather(Gather { from: parts, starts })))
     }
 
     fn scatter(
@@ -2554,6 +3275,7 @@ impl Builder {
         for &op_id in same {
             let op = &self.module.ops[op_id];
             let elidable = op.name == "builtin.unrealized_conversion_cast"
+                || op.name == "stablehlo.optimization_barrier"
                 || (scalar && self.is_trivial_scalar_noop(op_id));
             if !elidable
                 || op.operands != *result
@@ -2894,14 +3616,45 @@ impl Builder {
         self.binary_combiner(one, in_order, false, Some(element))
     }
 
-    /// Whether the one body of `op` returns the second of its two arguments.
-    fn is_second(&self, op: OpId) -> bool {
+    /// Whether the one body of `op` returns argument `idx` (`0` or `1`) of its two arguments,
+    /// skipping trivial elidable no-ops.
+    fn returns_arg(&self, op: OpId, idx: usize) -> bool {
         let blocks = self.module.ops[op].regions.concat();
         let [block] = blocks[..] else {
             return false;
         };
         let block = &self.module.blocks[block];
-        matches!((&block.ops[..], &block.args[..]), ([last], [_, second]) if self.module.ops[*last].operands == [*second])
+        if block.args.len() != 2 {
+            return false;
+        }
+        let Some((&last, prefix)) = block.ops.split_last() else {
+            return false;
+        };
+        let mut cur = block.args[idx];
+        for &op_id in prefix {
+            let inner = &self.module.ops[op_id];
+            let elidable = inner.name == "builtin.unrealized_conversion_cast"
+                || inner.name == "stablehlo.optimization_barrier"
+                || self.is_trivial_scalar_noop(op_id);
+            if !elidable
+                || inner.operands != [cur]
+                || inner.results.len() != 1
+                || !self.same_tensor_type(cur, inner.results[0])
+            {
+                return false;
+            }
+            cur = inner.results[0];
+        }
+        self.module.ops[last].operands == [cur]
+    }
+
+    fn is_first(&self, op: OpId) -> bool {
+        self.returns_arg(op, 0)
+    }
+
+    /// Whether the one body of `op` returns the second of its two arguments.
+    fn is_second(&self, op: OpId) -> bool {
+        self.returns_arg(op, 1)
     }
 
     /// Decodes a dense constant attribute (`value`) for `stablehlo.constant` or `sdy.constant`.
@@ -3523,6 +4276,612 @@ impl Builder {
         }
         let body = self.scalar_region(op, 0)?;
         Ok(fits.then_some(Op::Reduce { dims, body }))
+    }
+
+    /// Records constant integer vectors, host-evaluable `DimExpr`s on scalar `S32` values, and
+    /// 1D shape-vector elements (`Reshape`/`Concatenate`) for bounded-dynamic operations.
+    fn track_scalar_and_shape_metadata(&mut self, node: &Node) {
+        let &[res] = &node.results[..] else {
+            return;
+        };
+        let shape = &self.values[res];
+        if let Op::Constant(lit) = &node.op
+            && shape.element.is_integer()
+            && shape.dims.len() <= 2
+            && shape.count() <= 64
+        {
+            let count = shape.count();
+            let width = shape.element.bytes();
+            let ints: Vec<i64> = if lit.splat {
+                let val = Number::read(shape.element, &lit.bytes).int();
+                vec![val; count]
+            } else {
+                lit.bytes.chunks_exact(width).map(|c| Number::read(shape.element, c).int()).collect()
+            };
+            if shape.dims.is_empty()
+                && let Some(&v) = ints.first()
+                && let Ok(u) = u64::try_from(v)
+            {
+                self.host_exprs.insert(res, DimExpr::Const(u));
+            }
+            if shape.dims.len() == 1 {
+                self.shape_vec_elems.insert(res, vec![None; count]);
+            }
+            self.const_ints.insert(res, ints);
+        }
+        if shape.dims.is_empty() && shape.element.is_integer() {
+            let expr = match (&node.op, &node.operands[..]) {
+                (
+                    Op::Same
+                    | Op::Convert
+                    | Op::Barrier
+                    | Op::Place(_)
+                    | Op::Constrain(_)
+                    | Op::PropagationBarrier { .. },
+                    &[src],
+                ) => self.host_exprs.get(&src).cloned(),
+                (Op::Binary(bin), &[a, b]) => {
+                    self.host_exprs.get(&a).zip(self.host_exprs.get(&b)).and_then(|(ea, eb)| {
+                        let (ea, eb) = (Box::new(ea.clone()), Box::new(eb.clone()));
+                        Some(match bin {
+                            Binary::Add => DimExpr::Add(ea, eb),
+                            Binary::Subtract => DimExpr::Sub(ea, eb),
+                            Binary::Multiply => DimExpr::Mul(ea, eb),
+                            Binary::Divide => DimExpr::Div(ea, eb),
+                            Binary::Minimum => DimExpr::Min(ea, eb),
+                            Binary::Maximum => DimExpr::Max(ea, eb),
+                            _ => return None,
+                        })
+                    })
+                }
+                (Op::Clamp, &[lo, x, hi]) => {
+                    match (self.host_exprs.get(&lo), self.host_exprs.get(&x), self.host_exprs.get(&hi)) {
+                        (Some(elo), Some(ex), Some(ehi)) => Some(DimExpr::Min(
+                            Box::new(DimExpr::Max(Box::new(ex.clone()), Box::new(elo.clone()))),
+                            Box::new(ehi.clone()),
+                        )),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(expr) = expr {
+                self.host_exprs.insert(res, expr);
+            }
+        }
+        // Track 1D shape tensors (`tensor<NxI32>`) constructed from scalar extents via Reshape/Concatenate.
+        if shape.dims.len() == 1 && shape.element.is_integer() {
+            match (&node.op, &node.operands[..]) {
+                (Op::Same | Op::Convert | Op::Barrier | Op::Place(_) | Op::Constrain(_), &[src]) => {
+                    if let Some(elems) = self.shape_vec_elems.get(&src).cloned() {
+                        self.shape_vec_elems.insert(res, elems);
+                    }
+                    if let Some(ints) = self.const_ints.get(&src).cloned() {
+                        self.const_ints.insert(res, ints);
+                    }
+                }
+                (Op::Reshape | Op::Broadcast { .. }, &[src])
+                    if shape.dims == [1] && self.values[src].dims.is_empty() =>
+                {
+                    self.shape_vec_elems.insert(res, vec![Some(src)]);
+                }
+                (Op::Concatenate { dim: 0 }, ops) => {
+                    let mut elems = Vec::new();
+                    let mut all_known = true;
+                    for &v in ops {
+                        if let Some(part) = self.shape_vec_elems.get(&v) {
+                            elems.extend_from_slice(part);
+                        } else {
+                            all_known = false;
+                            break;
+                        }
+                    }
+                    if all_known && elems.len() as u64 == shape.dims[0] {
+                        self.shape_vec_elems.insert(res, elems);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Emits `Select(AND_d(Iota(d) < Broadcast(size_d)), input, Broadcast(fill_bytes))` to mask
+    /// padding elements along `dyn_axes` before a reduction or contracting dot product.
+    fn mask_dynamic_axes(
+        &mut self,
+        input: Value,
+        dyn_axes: &[(usize, Value)],
+        fill_bytes: Vec<u8>,
+        out: &mut Vec<Node>,
+    ) -> Value {
+        let sh = self.values[input].clone();
+        let mut mask: Option<Value> = None;
+        for &(axis, size_val) in dyn_axes {
+            let idx = self.fresh_value(Shape { element: Element::S32, dims: sh.dims.clone() });
+            out.push(Node { op: Op::Iota { dim: axis }, operands: Vec::new(), results: vec![idx], captures: Vec::new() });
+            let size_s32 = if self.values[size_val].element == Element::S32 {
+                size_val
+            } else {
+                let c = self.fresh_value(Shape::scalar(Element::S32));
+                out.push(Node { op: Op::Convert, operands: vec![size_val], results: vec![c], captures: Vec::new() });
+                c
+            };
+            let bcast_lim = self.fresh_value(Shape { element: Element::S32, dims: sh.dims.clone() });
+            out.push(Node {
+                op: Op::Broadcast { dims: Vec::new() },
+                operands: vec![size_s32],
+                results: vec![bcast_lim],
+                captures: Vec::new(),
+            });
+            let lt = self.fresh_value(Shape { element: Element::Pred, dims: sh.dims.clone() });
+            out.push(Node {
+                op: Op::Compare(Compare::Lt),
+                operands: vec![idx, bcast_lim],
+                results: vec![lt],
+                captures: Vec::new(),
+            });
+            mask = Some(match mask {
+                None => lt,
+                Some(prev) => {
+                    let both = self.fresh_value(Shape { element: Element::Pred, dims: sh.dims.clone() });
+                    out.push(Node {
+                        op: Op::Binary(Binary::And),
+                        operands: vec![prev, lt],
+                        results: vec![both],
+                        captures: Vec::new(),
+                    });
+                    both
+                }
+            });
+        }
+        let mask = mask.expect("non-empty dynamic axes");
+        let fill_s = self.fresh_value(Shape::scalar(sh.element));
+        out.push(Node {
+            op: Op::Constant(Literal { bytes: fill_bytes, splat: true }),
+            operands: Vec::new(),
+            results: vec![fill_s],
+            captures: Vec::new(),
+        });
+        let fill_t = self.fresh_value(sh.clone());
+        out.push(Node {
+            op: Op::Broadcast { dims: Vec::new() },
+            operands: vec![fill_s],
+            results: vec![fill_t],
+            captures: Vec::new(),
+        });
+        let masked = self.fresh_value(sh);
+        out.push(Node {
+            op: Op::Select,
+            operands: vec![mask, input, fill_t],
+            results: vec![masked],
+            captures: Vec::new(),
+        });
+        masked
+    }
+
+    fn neutral_mask_bytes(element: Element, by: Binary) -> Option<Vec<u8>> {
+        if by == Binary::And {
+            return match element {
+                Element::Pred => Some(vec![1]),
+                _ if element.is_integer() => Some(vec![0xff; element.bytes()]),
+                _ => None,
+            };
+        }
+        nothing(element, by)
+    }
+
+    fn value_dyn_dims(&self, value: Value) -> Vec<(usize, Value)> {
+        let rank = self.values[value].dims.len();
+        (0..rank)
+            .filter_map(|d| self.dim_sizes.get(&(value, d)).map(|&s| (d, s)))
+            .collect()
+    }
+
+    /// Propagates bounded-dynamic dimension sizes, inserts automatic padding masks for reductions
+    /// and contractions over dynamic axes, and refuses operations that are not sound over padded
+    /// dynamic storage.
+    fn apply_dynamic_semantics(&mut self, op: OpId, mut node: Node) -> Result<Vec<Node>, Error> {
+        let set_dim = self.pending_set_dim.take();
+        let shape_vec = self.pending_shape_vec.take();
+        if let Some((dim, size_val)) = set_dim {
+            let src = node.operands[0];
+            let dst = node.results[0];
+            let rank = self.values[dst].dims.len();
+            for d in 0..rank {
+                if d == dim {
+                    if self.val_dynamic.get(dst).and_then(|f| f.get(d)).copied().unwrap_or(false) {
+                        self.dim_sizes.insert((dst, d), size_val);
+                    }
+                } else if let Some(&s) = self.dim_sizes.get(&(src, d)) {
+                    self.dim_sizes.insert((dst, d), s);
+                }
+            }
+            return Ok(vec![node]);
+        }
+        let has_dyn_op = node.operands.iter().any(|&v| !self.value_dyn_dims(v).is_empty());
+        let has_dyn_res = node
+            .results
+            .iter()
+            .any(|&v| self.val_dynamic.get(v).is_some_and(|f| f.iter().any(|&b| b)));
+        if !has_dyn_op && !has_dyn_res {
+            return Ok(vec![node]);
+        }
+        match &node.op {
+            op if op.is_scalar_elementwise()
+                || matches!(op, Op::Place(_) | Op::Constrain(_) | Op::PropagationBarrier { .. }) =>
+            {
+                // Elementwise ops are padding-safe: propagate dynamic dims from matching-rank operands.
+                for &res in &node.results {
+                    let rank = self.values[res].dims.len();
+                    for &inp in &node.operands {
+                        if self.values[inp].dims.len() != rank {
+                            continue;
+                        }
+                        for (d, s) in self.value_dyn_dims(inp) {
+                            self.dim_sizes.entry((res, d)).or_insert(s);
+                        }
+                    }
+                }
+                Ok(vec![node])
+            }
+            Op::Iota { .. } => {
+                if let (&[res], Some(sv)) = (&node.results[..], shape_vec)
+                    && let Some(elems) = self.shape_vec_elems.get(&sv).cloned()
+                {
+                    for (d, sz) in elems.into_iter().enumerate() {
+                        if let Some(sz) = sz
+                            && self.val_dynamic.get(res).and_then(|f| f.get(d)).copied().unwrap_or(false)
+                        {
+                            self.dim_sizes.insert((res, d), sz);
+                        }
+                    }
+                }
+                Ok(vec![node])
+            }
+            Op::Broadcast { dims } => {
+                let (src, res) = (node.operands[0], node.results[0]);
+                for (in_d, &out_d) in dims.iter().enumerate() {
+                    if let Some(&s) = self.dim_sizes.get(&(src, in_d)) {
+                        self.dim_sizes.insert((res, out_d), s);
+                    }
+                }
+                if let Some(sv) = shape_vec
+                    && let Some(elems) = self.shape_vec_elems.get(&sv).cloned()
+                {
+                    for (d, sz) in elems.into_iter().enumerate() {
+                        if let Some(sz) = sz
+                            && self.val_dynamic.get(res).and_then(|f| f.get(d)).copied().unwrap_or(false)
+                        {
+                            self.dim_sizes.entry((res, d)).or_insert(sz);
+                        }
+                    }
+                }
+                Ok(vec![node])
+            }
+            Op::Transpose { dims } => {
+                let (src, res) = (node.operands[0], node.results[0]);
+                for (out_d, &in_d) in dims.iter().enumerate() {
+                    if let Some(&s) = self.dim_sizes.get(&(src, in_d)) {
+                        self.dim_sizes.insert((res, out_d), s);
+                    }
+                }
+                Ok(vec![node])
+            }
+            Op::Reshape => {
+                let (src, res) = (node.operands[0], node.results[0]);
+                let in_dyn = self.value_dyn_dims(src);
+                let out_flags = self.val_dynamic.get(res).cloned().unwrap_or_default();
+                let out_dyn: Vec<usize> = out_flags
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(d, &b)| b.then_some(d))
+                    .collect();
+                let in_dims = &self.values[src].dims;
+                let out_dims = &self.values[res].dims;
+                let layout_ok = if in_dyn.is_empty() {
+                    if let Some(sv) = shape_vec
+                        && let Some(elems) = self.shape_vec_elems.get(&sv).cloned()
+                    {
+                        for &od in &out_dyn {
+                            if let Some(Some(sz)) = elems.get(od).copied() {
+                                self.dim_sizes.insert((res, od), sz);
+                            }
+                        }
+                    }
+                    true
+                } else if in_dyn.len() == out_dyn.len() {
+                    in_dyn.iter().zip(&out_dyn).all(|(&(id, _), &od)| {
+                        let lead_in: u64 = in_dims[..id].iter().product();
+                        let lead_out: u64 = out_dims[..od].iter().product();
+                        let tail_in: u64 = in_dims[id + 1..].iter().product();
+                        let tail_out: u64 = out_dims[od + 1..].iter().product();
+                        in_dims[id] == out_dims[od] && lead_in == lead_out && tail_in == tail_out
+                    })
+                } else {
+                    false
+                };
+                if !layout_ok {
+                    return Err(Error::unimplemented(
+                        "reshape across bounded-dynamic dimension changes padded storage layout",
+                    ));
+                }
+                for (&(_, sz), &od) in in_dyn.iter().zip(&out_dyn) {
+                    self.dim_sizes.insert((res, od), sz);
+                }
+                Ok(vec![node])
+            }
+            Op::Slice { start, stride } => {
+                let (src, res) = (node.operands[0], node.results[0]);
+                for (d, sz) in self.value_dyn_dims(src) {
+                    if start[d] != 0 || stride[d] != 1 || self.values[res].dims[d] != self.values[src].dims[d] {
+                        return Err(Error::unimplemented("slice along a bounded-dynamic dimension"));
+                    }
+                    self.dim_sizes.insert((res, d), sz);
+                }
+                Ok(vec![node])
+            }
+            Op::Pad { low, interior } => {
+                let (src, res) = (node.operands[0], node.results[0]);
+                for (d, sz) in self.value_dyn_dims(src) {
+                    if low[d] != 0 || interior[d] != 0 || self.values[res].dims[d] != self.values[src].dims[d] {
+                        return Err(Error::unimplemented("pad along a bounded-dynamic dimension"));
+                    }
+                    self.dim_sizes.insert((res, d), sz);
+                }
+                Ok(vec![node])
+            }
+            Op::Concatenate { dim } => {
+                let dim = *dim;
+                let res = node.results[0];
+                for &inp in &node.operands {
+                    if self.dim_sizes.contains_key(&(inp, dim)) {
+                        return Err(Error::unimplemented("concatenate along a bounded-dynamic dimension"));
+                    }
+                }
+                for &inp in &node.operands {
+                    for (d, sz) in self.value_dyn_dims(inp) {
+                        self.dim_sizes.entry((res, d)).or_insert(sz);
+                    }
+                }
+                Ok(vec![node])
+            }
+            Op::Reverse { dims } => {
+                let (src, res) = (node.operands[0], node.results[0]);
+                for (d, sz) in self.value_dyn_dims(src) {
+                    if dims.contains(&d) {
+                        return Err(Error::unimplemented("reverse along a bounded-dynamic dimension"));
+                    }
+                    self.dim_sizes.insert((res, d), sz);
+                }
+                Ok(vec![node])
+            }
+            Op::Sort { dim, .. } => {
+                let dim = *dim;
+                for (&inp, &res) in node.operands.iter().zip(&node.results) {
+                    for (d, sz) in self.value_dyn_dims(inp) {
+                        if d == dim {
+                            return Err(Error::unimplemented("sort along a bounded-dynamic dimension"));
+                        }
+                        self.dim_sizes.insert((res, d), sz);
+                    }
+                }
+                Ok(vec![node])
+            }
+            Op::Reduce { dims, .. } => {
+                let dims = dims.clone();
+                let n_res = node.results.len();
+                let in_rank = self.values[node.operands[0]].dims.len();
+                let mut dyn_reduced = Vec::new();
+                let mut kept_dyn = Vec::new();
+                let mut out_d = 0usize;
+                for d in 0..in_rank {
+                    if dims.contains(&d) {
+                        if let Some(&sz) = self.dim_sizes.get(&(node.operands[0], d)) {
+                            dyn_reduced.push((d, sz));
+                        }
+                    } else {
+                        if let Some(&sz) = self.dim_sizes.get(&(node.operands[0], d)) {
+                            kept_dyn.push((out_d, sz));
+                        }
+                        out_d += 1;
+                    }
+                }
+                for &res in &node.results {
+                    for &(od, sz) in &kept_dyn {
+                        self.dim_sizes.insert((res, od), sz);
+                    }
+                }
+                if dyn_reduced.is_empty() {
+                    return Ok(vec![node]);
+                }
+                let Some(by) = self.combines(op, 0) else {
+                    return Err(Error::unimplemented(
+                        "reduce over bounded-dynamic dimension requires a standard binary combiner",
+                    ));
+                };
+                let mut prefix = Vec::new();
+                for slot in node.operands.iter_mut().take(n_res) {
+                    let inp = *slot;
+                    let el = self.values[inp].element;
+                    let Some(neutral) = Self::neutral_mask_bytes(el, by) else {
+                        return Err(Error::unimplemented(format!(
+                            "reduce over bounded-dynamic dimension has no neutral identity for {by:?} on {el}"
+                        )));
+                    };
+                    *slot = self.mask_dynamic_axes(inp, &dyn_reduced, neutral, &mut prefix);
+                }
+                prefix.push(node);
+                Ok(prefix)
+            }
+            Op::Dot(dot) => {
+                let dot = dot.clone();
+                let (lhs, rhs, res) = (node.operands[0], node.operands[1], node.results[0]);
+                let (lhs_free, rhs_free) = dot.free(self.values[lhs].dims.len(), self.values[rhs].dims.len());
+                let mut out_d = 0usize;
+                for &(la, rb) in &dot.batch {
+                    if let Some(&sz) = self.dim_sizes.get(&(lhs, la)).or_else(|| self.dim_sizes.get(&(rhs, rb))) {
+                        self.dim_sizes.insert((res, out_d), sz);
+                    }
+                    out_d += 1;
+                }
+                for &la in &lhs_free {
+                    if let Some(&sz) = self.dim_sizes.get(&(lhs, la)) {
+                        self.dim_sizes.insert((res, out_d), sz);
+                    }
+                    out_d += 1;
+                }
+                for &rb in &rhs_free {
+                    if let Some(&sz) = self.dim_sizes.get(&(rhs, rb)) {
+                        self.dim_sizes.insert((res, out_d), sz);
+                    }
+                    out_d += 1;
+                }
+                let lhs_dyn_k: Vec<(usize, Value)> = dot
+                    .contract
+                    .iter()
+                    .filter_map(|&(la, rb)| {
+                        self.dim_sizes
+                            .get(&(lhs, la))
+                            .or_else(|| self.dim_sizes.get(&(rhs, rb)))
+                            .map(|&sz| (la, sz))
+                    })
+                    .collect();
+                let rhs_dyn_k: Vec<(usize, Value)> = dot
+                    .contract
+                    .iter()
+                    .filter_map(|&(la, rb)| {
+                        self.dim_sizes
+                            .get(&(rhs, rb))
+                            .or_else(|| self.dim_sizes.get(&(lhs, la)))
+                            .map(|&sz| (rb, sz))
+                    })
+                    .collect();
+                let mut prefix = Vec::new();
+                if !lhs_dyn_k.is_empty() {
+                    let zero = vec![0u8; self.values[lhs].element.bytes()];
+                    node.operands[0] = self.mask_dynamic_axes(lhs, &lhs_dyn_k, zero, &mut prefix);
+                }
+                if !rhs_dyn_k.is_empty() {
+                    let zero = vec![0u8; self.values[rhs].element.bytes()];
+                    node.operands[1] = self.mask_dynamic_axes(rhs, &rhs_dyn_k, zero, &mut prefix);
+                }
+                prefix.push(node);
+                Ok(prefix)
+            }
+            Op::While { condition, body } => {
+                let (cond_b, body_b) = (*condition, *body);
+                let mut per_arg = Vec::with_capacity(node.operands.len());
+                for (&inp, &res) in node.operands.iter().zip(&node.results) {
+                    let rank = self.values[inp].dims.len();
+                    let mut sizes = vec![None; rank];
+                    for (d, slot) in sizes.iter_mut().enumerate() {
+                        if let Some(&sz) = self.dim_sizes.get(&(inp, d)) {
+                            *slot = Some(sz);
+                            self.dim_sizes.insert((res, d), sz);
+                        }
+                    }
+                    per_arg.push(sizes);
+                }
+                self.pending_region_dims.insert(cond_b, per_arg.clone());
+                self.pending_region_dims.insert(body_b, per_arg);
+                Ok(vec![node])
+            }
+            Op::Call { function } | Op::Composite(Composite { function, .. }) => {
+                // Inline composites touching bounded-dynamic tensors via their decomposition so
+                // every interior reduction/dot/elementwise op inherits exact dynamic masking.
+                let function = *function;
+                let func_body = self.functions[function].body;
+                let mut per_arg = Vec::with_capacity(node.operands.len());
+                for &inp in &node.operands {
+                    let rank = self.values[inp].dims.len();
+                    let mut per_dim = vec![None; rank];
+                    for (d, slot) in per_dim.iter_mut().enumerate() {
+                        if let Some(&sz) = self.dim_sizes.get(&(inp, d)) {
+                            let Some(expr) = self.host_exprs.get(&sz).cloned() else {
+                                return Err(Error::unimplemented(
+                                    "calling a helper function with a non-host-evaluable dynamic dimension",
+                                ));
+                            };
+                            *slot = Some(expr);
+                        }
+                    }
+                    per_arg.push(per_dim);
+                }
+                if let Some(prev) = self.bound_call_dims.get(&func_body) {
+                    if *prev != per_arg {
+                        return Err(Error::unimplemented(
+                            "calling the same helper function with differing dynamic dimension expressions",
+                        ));
+                    }
+                } else {
+                    self.pending_call_dims.insert(func_body, per_arg);
+                    self.fill_body_now(func_body)?;
+                }
+                if matches!(node.op, Op::Composite(_)) {
+                    node.op = Op::Call { function };
+                }
+                let mut out_nodes = vec![node];
+                let callee_results = self.bodies[func_body].results.clone();
+                let call_results = out_nodes[0].results.clone();
+                for (&call_res, &callee_res) in call_results.iter().zip(&callee_results) {
+                    let rank = self.values[call_res].dims.len();
+                    for d in 0..rank {
+                        if let Some(&callee_sz) = self.dim_sizes.get(&(callee_res, d))
+                            && let Some(expr) = self.host_exprs.get(&callee_sz).cloned()
+                        {
+                            let caller_sz = self.emit_dim_expr(&expr, &mut out_nodes);
+                            self.dim_sizes.insert((call_res, d), caller_sz);
+                        }
+                    }
+                }
+                Ok(out_nodes)
+            }
+            Op::Case { bodies } => {
+                let bodies = bodies.clone();
+                for &branch in &bodies {
+                    self.fill_body_now(branch)?;
+                }
+                let mut out_nodes = vec![node];
+                let case_results = out_nodes[0].results.clone();
+                if let Some(&first_branch) = bodies.first() {
+                    let first_res = self.bodies[first_branch].results.clone();
+                    for (res_idx, (&case_res, &b0_res)) in case_results.iter().zip(&first_res).enumerate() {
+                        let rank = self.values[case_res].dims.len();
+                        for d in 0..rank {
+                            let Some(&sz0) = self.dim_sizes.get(&(b0_res, d)) else { continue };
+                            let expr0 = self.host_exprs.get(&sz0).cloned();
+                            let all_same_expr = expr0.as_ref().is_some_and(|e0| {
+                                bodies[1..].iter().all(|&b| {
+                                    self.bodies[b]
+                                        .results
+                                        .get(res_idx)
+                                        .and_then(|&br| self.dim_sizes.get(&(br, d)))
+                                        .and_then(|bsz| self.host_exprs.get(bsz))
+                                        == Some(e0)
+                                })
+                            });
+                            if all_same_expr && let Some(expr) = expr0 {
+                                let caller_sz = self.emit_dim_expr(&expr, &mut out_nodes);
+                                self.dim_sizes.insert((case_res, d), caller_sz);
+                            } else if bodies[1..].iter().all(|&b| {
+                                self.bodies[b]
+                                    .results
+                                    .get(res_idx)
+                                    .and_then(|&br| self.dim_sizes.get(&(br, d)))
+                                    == Some(&sz0)
+                            }) {
+                                self.dim_sizes.insert((case_res, d), sz0);
+                            }
+                        }
+                    }
+                }
+                Ok(out_nodes)
+            }
+            _ => Err(Error::unimplemented(format!(
+                "{} over bounded-dynamic dimensions",
+                self.module.ops[op].name
+            ))),
+        }
     }
 }
 

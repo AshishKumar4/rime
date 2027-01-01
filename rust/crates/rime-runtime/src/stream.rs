@@ -10,6 +10,25 @@ use crate::graph::{Host, Hosted, Rendezvous};
 use crate::retire::{RawStream, Retired, Retirement};
 use crate::{Graph, Launch, RuntimeError, Tensor};
 
+/// What [`Stream::replay_with_dynamic_work`] lets a replay change: its header, and the entries of its tables, whose
+/// lengths are the capacities the step asked for ([`Step::dynamic_work_header_with`](crate::Step)).
+pub struct DynamicWorkPatch<'a> {
+    pub header: &'a mut crate::DynamicWorkHeader,
+    pub rows: &'a mut [crate::dynamic_work::RowKv],
+    pub stages: &'a mut [u32],
+    pub aux: &'a mut [u32],
+}
+
+struct PreparedDynamicWork {
+    header: crate::DynamicWorkHeader,
+    rows: Vec<crate::dynamic_work::RowKv>,
+    stages: Vec<u32>,
+    aux: Vec<u32>,
+    header_changed: bool,
+    tables_changed: bool,
+    memory: (Tensor, Option<Tensor>),
+}
+
 /// A queue of work on one device, run in the order it is put there.
 ///
 /// Every submission borrows the stream mutably, so one submission is never split by another, and
@@ -161,45 +180,100 @@ impl Stream {
         self.submit_given(graph, executable, ws_lease, arguments, host)
     }
 
-    /// Replays a shape-polymorphic `graph` after patching its fixed-address 4 KiB mapped/pinned
-    /// [`DynamicWorkHeader`](crate::DynamicWorkHeader) in place with zero
-    /// `cuGraphExecKernelNodeSetParams` calls when argument addresses do not change.
-    ///
-    /// When no GPU stream holds an active lease on the header, writes directly to host-mapped
-    /// pinned memory (`<1 us`, zero CUDA driver upload calls); when a prior replay is still
-    /// in-flight on this stream, enqueues a stream-ordered bump-slab upload before the launch so
-    /// back-to-back replays never race.
+    fn prepare_dynamic_work(
+        graph: &mut Graph,
+        patch: impl FnOnce(&mut DynamicWorkPatch<'_>),
+    ) -> Result<PreparedDynamicWork, RuntimeError> {
+        let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
+        let mut header = *work.header;
+        let (mut rows, mut stages, mut aux) = (work.rows.clone(), work.stages.clone(), work.aux.clone());
+        patch(&mut DynamicWorkPatch {
+            header: &mut header,
+            rows: &mut rows,
+            stages: &mut stages,
+            aux: &mut aux,
+        });
+        if header.tables() != work.header.tables() || !header.validate() {
+            return Err(RuntimeError::Buffers(format!(
+                "a dynamic work header kernels cannot read: {header:?}"
+            )));
+        }
+        let header_changed = header != *work.header || work.written;
+        let tables_changed =
+            rows != work.rows || stages != work.stages || aux != work.aux || work.tables_written;
+        let memory = (work.memory.clone(), work.tables.clone());
+        Ok(PreparedDynamicWork {
+            header,
+            rows,
+            stages,
+            aux,
+            header_changed,
+            tables_changed,
+            memory,
+        })
+    }
+
+    fn apply_dynamic_work(
+        &mut self,
+        graph: &mut Graph,
+        prepared: PreparedDynamicWork,
+    ) -> Result<(), RuntimeError> {
+        self.release_finished()?;
+        let mut write = |tensor: &Tensor, bytes: &[u8]| -> Result<(), RuntimeError> {
+            if !tensor.try_write_pinned_direct(bytes)? {
+                self.upload(tensor, bytes)?;
+            }
+            Ok(())
+        };
+        if prepared.header_changed {
+            write(&prepared.memory.0, &prepared.header.to_le_bytes())?;
+        }
+        if let Some(tables) = prepared.memory.1.as_ref().filter(|_| prepared.tables_changed) {
+            write(tables, &crate::graph::table_bytes(&prepared.rows, &prepared.stages, &prepared.aux))?;
+        }
+        let work = graph.dynamic_work_mut().ok_or(RuntimeError::OutOfScope)?;
+        (*work.header, work.rows, work.stages, work.aux) =
+            (prepared.header, prepared.rows, prepared.stages, prepared.aux);
+        Ok(())
+    }
+
+    /// Replays `graph` after `patch` changes its [`DynamicWorkHeader`](crate::DynamicWorkHeader) and tables: no node
+    /// is set again. Where no replay still reads them, the host writes their mapped memory directly; otherwise what
+    /// changed is uploaded on the stream, after the replays before it. The tables stay where the step placed them.
     pub fn replay_with_dynamic_work(
         &mut self,
         graph: &mut Graph,
         arguments: &[&Tensor],
         host: Option<&dyn Host>,
-        patch: impl FnOnce(&mut crate::DynamicWorkHeader),
+        patch: impl FnOnce(&mut DynamicWorkPatch<'_>),
     ) -> Result<(), RuntimeError> {
         if graph.context() != self.raw.context() {
             return Err(INVALID_CONTEXT.into());
         }
         graph.check_communicators()?;
-        let current = *graph.dynamic_work_header().ok_or(RuntimeError::OutOfScope)?;
-        let mut next = current;
-        patch(&mut next);
-        if !next.validate() {
-            return Err(RuntimeError::Buffers("invalid DynamicWorkHeader state".into()));
-        }
+        let prepared = Self::prepare_dynamic_work(graph, patch)?;
         let (executable, ws_lease) = graph.give(arguments)?;
-        self.release_finished()?;
-        if next != current || graph.dynamic_header_device_written() {
-            let bytes = next.to_le_bytes();
-            let hdr = graph
-                .dynamic_header_tensor()
-                .expect("dynamic_work_header verified above")
-                .clone();
-            if !hdr.try_write_pinned_direct(&bytes)? {
-                self.upload(&hdr, &bytes)?;
-            }
-            graph.commit_dynamic_work_shadow(next);
-        }
+        self.apply_dynamic_work(graph, prepared)?;
         self.submit_given(graph, executable, ws_lease, arguments, host)
+    }
+
+    /// Hosted counterpart of [`Self::replay_with_dynamic_work`]: patches the graph's
+    /// [`DynamicWorkHeader`](crate::DynamicWorkHeader) and tables on `queue`, then runs either
+    /// directly or via [`Self::replay_hosted`] for multi-rank/hosted graphs.
+    ///
+    /// # Safety
+    /// As for [`Self::replay_hosted`].
+    pub unsafe fn replay_hosted_with_dynamic_work<'q>(
+        queue: &'q Mutex<Self>,
+        graph: &mut Graph,
+        arguments: &[&Tensor],
+        host: Option<&dyn Host>,
+        ranks: Option<(&Rendezvous, usize)>,
+        patch: impl FnOnce(&mut DynamicWorkPatch<'_>),
+    ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
+        let prepared = Self::prepare_dynamic_work(graph, patch)?;
+        // SAFETY: caller holds the same exclusive graph/buffer contract as `replay_hosted`.
+        unsafe { Self::replay_hosted_inner(queue, graph, arguments, host, ranks, Some(prepared)) }
     }
 
     /// Order graph work on the primary queue but release it between
@@ -220,15 +294,39 @@ impl Stream {
         host: Option<&dyn Host>,
         ranks: Option<(&Rendezvous, usize)>,
     ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
+        // SAFETY: forwarded directly to `replay_hosted_inner` under identical caller contract.
+        unsafe { Self::replay_hosted_inner(queue, graph, arguments, host, ranks, None) }
+    }
+
+    unsafe fn replay_hosted_inner<'q>(
+        queue: &'q Mutex<Self>,
+        graph: &mut Graph,
+        arguments: &[&Tensor],
+        host: Option<&dyn Host>,
+        ranks: Option<(&Rendezvous, usize)>,
+        prepared: Option<PreparedDynamicWork>,
+    ) -> Result<MutexGuard<'q, Self>, RuntimeError> {
         graph.check_communicators()?;
         let (executable, ws_lease) = graph.give(arguments)?;
         let lock = || queue.lock().unwrap_or_else(PoisonError::into_inner);
         if !graph.waits_for_host() && ranks.is_none() {
             let mut work = lock();
+            if let Some(prepared) = prepared {
+                if graph.context() != work.raw.context() {
+                    return Err(INVALID_CONTEXT.into());
+                }
+                work.apply_dynamic_work(graph, prepared)?;
+            }
             work.submit_given(graph, executable, ws_lease, arguments, host)?;
             return Ok(work);
         }
         let mut work = lock();
+        if let Some(prepared) = prepared {
+            if graph.context() != work.raw.context() {
+                return Err(INVALID_CONTEXT.into());
+            }
+            work.apply_dynamic_work(graph, prepared)?;
+        }
         let stream = work.raw.cu_stream();
         let turn = graph.network.as_ref().map(|n| n.take(stream)).transpose()?;
         let buffers = graph.buffers(arguments, &executable);

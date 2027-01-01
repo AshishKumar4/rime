@@ -578,6 +578,8 @@ struct BufferHandle {
     memory: *mut PJRT_Memory,
     element_type: PJRT_Buffer_Type,
     dims: Vec<i64>,
+    unpadded_dims: Vec<i64>,
+    dynamic_dim_indices: Vec<usize>,
     minor_to_major: Vec<i64>,
 }
 
@@ -797,8 +799,20 @@ impl BufferHandle {
     fn give_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
         let element_type = buffer.shape().element.code();
         let dims: Vec<i64> = buffer.shape().dims.iter().map(|size| *size as i64).collect();
+        let unpadded_dims: Vec<i64> = buffer.unpadded_dims().iter().map(|size| *size as i64).collect();
+        let dynamic_dim_indices: Vec<usize> = buffer.dynamic_dim_indices().to_vec();
         let minor_to_major = (0..dims.len() as i64).rev().collect();
-        Box::into_raw(Box::new(Self { buffer, device, memory, element_type, dims, minor_to_major })).cast()
+        Box::into_raw(Box::new(Self {
+            buffer,
+            device,
+            memory,
+            element_type,
+            dims,
+            unpadded_dims,
+            dynamic_dim_indices,
+            minor_to_major,
+        }))
+        .cast()
     }
 
     fn give_token_in_memory(buffer: Buffer, device: *mut PJRT_Device, memory: *mut PJRT_Memory) -> *mut PJRT_Buffer {
@@ -808,6 +822,8 @@ impl BufferHandle {
             memory,
             element_type: PJRT_Buffer_Type_TOKEN,
             dims: Vec::new(),
+            unpadded_dims: Vec::new(),
+            dynamic_dim_indices: Vec::new(),
             minor_to_major: Vec::new(),
         }))
         .cast()
@@ -2649,11 +2665,17 @@ functions! {
 
     fn buffer_unpadded_dims(args: PJRT_Buffer_UnpaddedDimensions_Args) {
         let buffer: &BufferHandle = behind((*args).buffer)?;
-        ((*args).unpadded_dims, (*args).num_dims) = (buffer.dims.as_ptr(), buffer.dims.len());
+        ((*args).unpadded_dims, (*args).num_dims) = (buffer.unpadded_dims.as_ptr(), buffer.unpadded_dims.len());
     }
 
     fn buffer_dynamic_dims(args: PJRT_Buffer_DynamicDimensionIndices_Args) {
-        ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) = (null(), 0);
+        let buffer: &BufferHandle = behind((*args).buffer)?;
+        if buffer.dynamic_dim_indices.is_empty() {
+            ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) = (null(), 0);
+        } else {
+            ((*args).dynamic_dim_indices, (*args).num_dynamic_dims) =
+                (buffer.dynamic_dim_indices.as_ptr(), buffer.dynamic_dim_indices.len());
+        }
     }
 
     fn buffer_layout(args: PJRT_Buffer_GetMemoryLayout_Args) {

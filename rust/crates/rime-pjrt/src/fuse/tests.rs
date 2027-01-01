@@ -514,6 +514,9 @@ impl Maker {
             origins: BTreeMap::new(),
             no_fusion: BTreeSet::new(),
             links: Vec::new(),
+            dynamic_inputs: Vec::new(),
+            output_dims: Vec::new(),
+            dynamic_dim0: BTreeMap::new(),
         };
         Self { program, random: Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1), scope: Vec::new() }
     }
@@ -15640,4 +15643,295 @@ fn sm90_plus_bf16_scatter_add_stays_native_without_f32_widening_or_workspace() {
     let want = run(&c_host, &inputs);
     assert_eq!(run(&c_b200, &inputs), want, "B200 native BF16 scatter-add must match Host");
     assert_eq!(run(&c_a100, &inputs), want, "A100 widened BF16 scatter-add must match Host");
+}
+
+#[test]
+fn bounded_dynamic_end_to_end_masked_reduce_dot_gated_loops_and_serial_v27() {
+    // Bounded-dynamic input `x: tensor<?x4xf32, #stablehlo.bounds<16, ?>>` and weight `w: tensor<4x3xf32>`:
+    // returns (scaled: [?<=16, 4], col_sum: [4], dot_t: [4, 3], dyn_iota: [?<=16, 4], dyn_bcast: [?<=16, 4])
+    // where `col_sum` reduces along dynamic dim 0 and `dot_t` contracts along dynamic dim 0.
+    let mlir = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>,
+          tensor<?x3xf32, #stablehlo.type_extensions<bounds = [16, ?]>>
+        ) -> (
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>,
+          tensor<4xf32>,
+          tensor<4x3xf32>,
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>,
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>
+        ),
+        sym_name = "main"
+      }> ({
+      ^bb0(%x: tensor<?x4xf32, #stablehlo.bounds<16, ?>>, %y: tensor<?x3xf32, #stablehlo.type_extensions<bounds = [16, ?]>>):
+        %two_s = "stablehlo.constant"() <{value = dense<2.0> : tensor<f32>}> : () -> tensor<f32>
+        %zero_s = "stablehlo.constant"() <{value = dense<0.0> : tensor<f32>}> : () -> tensor<f32>
+        %c4_v = "stablehlo.constant"() <{value = dense<[4]> : tensor<1xi32>}> : () -> tensor<1xi32>
+        %n = "stablehlo.get_dimension_size"(%x) <{dimension = 0 : i64}> : (tensor<?x4xf32, #stablehlo.bounds<16, ?>>) -> tensor<i32>
+        %n1 = "stablehlo.reshape"(%n) : (tensor<i32>) -> tensor<1xi32>
+        %shape = "stablehlo.concatenate"(%n1, %c4_v) <{dimension = 0 : i64}> : (tensor<1xi32>, tensor<1xi32>) -> tensor<2xi32>
+        %two_b = "stablehlo.dynamic_broadcast_in_dim"(%two_s, %shape) <{broadcast_dimensions = array<i64>}> : (tensor<f32>, tensor<2xi32>) -> tensor<?x4xf32, #stablehlo.bounds<16, ?>>
+        %scaled = "stablehlo.multiply"(%x, %two_b) : (tensor<?x4xf32, #stablehlo.bounds<16, ?>>, tensor<?x4xf32, #stablehlo.bounds<16, ?>>) -> tensor<?x4xf32, #stablehlo.bounds<16, ?>>
+        %sum = "stablehlo.reduce"(%x, %zero_s) <{dimensions = array<i64: 0>}> ({
+        ^bb1(%a: tensor<f32>, %b: tensor<f32>):
+          %s = "stablehlo.add"(%a, %b) : (tensor<f32>, tensor<f32>) -> tensor<f32>
+          "stablehlo.return"(%s) : (tensor<f32>) -> ()
+        }) : (tensor<?x4xf32, #stablehlo.bounds<16, ?>>, tensor<f32>) -> tensor<4xf32>
+        %dot = "stablehlo.dot_general"(%x, %y) <{
+          dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [0], rhs_contracting_dimensions = [0]>
+        }> : (tensor<?x4xf32, #stablehlo.bounds<16, ?>>, tensor<?x3xf32, #stablehlo.type_extensions<bounds = [16, ?]>>) -> tensor<4x3xf32>
+        %iota = "stablehlo.dynamic_iota"(%shape) <{iota_dimension = 0 : i64}> : (tensor<2xi32>) -> tensor<?x4xf32, #stablehlo.bounds<16, ?>>
+        "func.return"(%scaled, %sum, %dot, %iota, %two_b) : (
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>,
+          tensor<4xf32>,
+          tensor<4x3xf32>,
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>,
+          tensor<?x4xf32, #stablehlo.bounds<16, ?>>
+        ) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+
+    let prog = Program::read(mlir.as_bytes()).expect("parse bounded-dynamic StableHLO");
+    assert_eq!(prog.dynamic_inputs.len(), 2);
+    assert_eq!(prog.dynamic_inputs[0].bound, 16);
+    assert_eq!(prog.dynamic_inputs[1].bound, 16);
+
+    // Verify B200 device compilation emits gated `StageTilesPlan` stages and round-trips through `serial` v27.
+    let b200_t = Target { device: Some(B200), devices: vec![0], ..Target::default() };
+    let c_b200 = compile(prog.clone(), &Options::default(), &b200_t).expect("compile bounded-dynamic on B200");
+    assert!(
+        !c_b200.stage_tiles.is_empty(),
+        "bounded-dynamic dim-0 elementwise loops must attach StageTilesPlan CTA gates on B200"
+    );
+    assert_eq!(c_b200.stage_tiles[0].eval(&[0, 0]), 0);
+    assert!(c_b200.stage_tiles[0].eval(&[3, 3]) <= c_b200.stage_tiles[0].eval(&[16, 16]));
+    let bytes = crate::serial::write(&c_b200, (mlir.as_bytes(), &[]), &[0], Some(&B200)).expect("serialize v27");
+    let (reloaded, _) = crate::serial::read(&bytes, Some(&B200)).expect("deserialize v27");
+    assert_eq!(reloaded.stage_tiles, c_b200.stage_tiles);
+    assert_eq!(reloaded.program.dynamic_inputs, c_b200.program.dynamic_inputs);
+    assert_eq!(reloaded.program.output_dims, c_b200.program.output_dims);
+
+    // Execute ONCE-compiled Host executable across multiple runtime shapes with poisoned padding.
+    let client = crate::client::Client::new(Box::new(crate::host::Host::new(1)));
+    let exec = client.compile(mlir.as_bytes(), &[]).expect("compile on host");
+    let f32_bytes = |vals: &[f32]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
+    let read_f32s = |buf: &crate::client::Buffer| -> Vec<f32> {
+        let mut raw = vec![0u8; buf.shape().bytes()];
+        buf.read(0, &mut raw).unwrap();
+        raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect()
+    };
+
+    for actual in [0u64, 1, 3, 7, 16] {
+        let mut x_data = vec![999.0f32; 16 * 4]; // poison padding rows `actual..16`
+        let mut y_data = vec![-777.0f32; 16 * 3];
+        for r in 0..actual as usize {
+            for c in 0..4 {
+                x_data[r * 4 + c] = (r as f32) * 1.5 + (c as f32) * 0.25 + 1.0;
+            }
+            for c in 0..3 {
+                y_data[r * 3 + c] = (r as f32) * 0.5 - (c as f32) + 2.0;
+            }
+        }
+        let bx = client
+            .buffer_with_dynamic_dims(
+                0,
+                Space::Device,
+                Shape { element: Element::F32, dims: vec![16, 4] },
+                vec![actual, 4],
+                vec![0],
+                &f32_bytes(&x_data),
+            )
+            .unwrap();
+        let by = client
+            .buffer_with_dynamic_dims(
+                0,
+                Space::Device,
+                Shape { element: Element::F32, dims: vec![16, 3] },
+                vec![actual, 3],
+                vec![0],
+                &f32_bytes(&y_data),
+            )
+            .unwrap();
+        let (outs, ev) = exec.execute(&[&bx, &by], &[], &[]).unwrap().pop().unwrap();
+        ev.wait().unwrap();
+        assert_eq!(outs[0].unpadded_dims(), &[actual, 4]);
+        assert_eq!(outs[0].dynamic_dim_indices(), &[0]);
+        assert_eq!(outs[1].unpadded_dims(), &[4]);
+        assert!(outs[1].dynamic_dim_indices().is_empty());
+        assert_eq!(outs[2].unpadded_dims(), &[4, 3]);
+        assert_eq!(outs[3].unpadded_dims(), &[actual, 4]);
+        assert_eq!(outs[4].unpadded_dims(), &[actual, 4]);
+
+        let scaled = read_f32s(&outs[0]);
+        let col_sum = read_f32s(&outs[1]);
+        let dot_out = read_f32s(&outs[2]);
+        let iota_out = read_f32s(&outs[3]);
+        let bcast_out = read_f32s(&outs[4]);
+        for r in 0..actual as usize {
+            for c in 0..4 {
+                assert_eq!(scaled[r * 4 + c], x_data[r * 4 + c] * 2.0);
+                assert_eq!(iota_out[r * 4 + c], r as f32);
+                assert_eq!(bcast_out[r * 4 + c], 2.0);
+            }
+        }
+        for c in 0..4 {
+            let want_sum: f32 = (0..actual as usize).map(|r| x_data[r * 4 + c]).sum();
+            assert!((col_sum[c] - want_sum).abs() < 1e-4, "actual={actual} col={c}: got={} want={want_sum}", col_sum[c]);
+        }
+        for i in 0..4 {
+            for j in 0..3 {
+                let want_dot: f32 = (0..actual as usize).map(|r| x_data[r * 4 + i] * y_data[r * 3 + j]).sum();
+                assert!(
+                    (dot_out[i * 3 + j] - want_dot).abs() < 1e-3,
+                    "actual={actual} ({i},{j}): got={} want={want_dot}",
+                    dot_out[i * 3 + j]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn stage6_xla_parity_ops_end_to_end() {
+    // Tests `broadcast`, `dot`, `torch_index_select`, `dynamic_gather`, `dynamic_pad`, `dynamic_conv`,
+    // `SPMDFullToShardShape`/`SPMDShardToFullShape` on P=1, and no-op `scatter` combiner returning arg 0.
+    let mlir = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<2x3xf32>, tensor<3x2xf32>, tensor<2xi32>, tensor<1x1x4xf32>, tensor<1x1x2xf32>)
+          -> (tensor<2x2x3xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<1x3xf32>, tensor<2x5xf32>, tensor<1x1x5xf32>, tensor<2x3xf32>),
+        sym_name = "main"
+      }> ({
+      ^bb0(%a: tensor<2x3xf32>, %b: tensor<3x2xf32>, %idx: tensor<2xi32>, %cx: tensor<1x1x4xf32>, %ck: tensor<1x1x2xf32>):
+        %spmd = "stablehlo.custom_call"(%a) <{call_target_name = "SPMDFullToShardShape"}> : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        %a0 = "stablehlo.custom_call"(%spmd) <{call_target_name = "SPMDShardToFullShape"}> : (tensor<2x3xf32>) -> tensor<2x3xf32>
+        %bc = "stablehlo.broadcast"(%a0) <{broadcast_sizes = array<i64: 2>}> : (tensor<2x3xf32>) -> tensor<2x2x3xf32>
+        %d = "stablehlo.dot"(%a0, %b) : (tensor<2x3xf32>, tensor<3x2xf32>) -> tensor<2x2xf32>
+        %tis = "stablehlo.torch_index_select"(%a0, %idx) <{batch_dims = 0 : i64, dim = 1 : i64}> : (tensor<2x3xf32>, tensor<2xi32>) -> tensor<2x2xf32>
+        %g_starts = "stablehlo.constant"() <{value = dense<[1]> : tensor<1xi32>}> : () -> tensor<1xi32>
+        %g_sizes = "stablehlo.constant"() <{value = dense<[1, 3]> : tensor<2xi32>}> : () -> tensor<2xi32>
+        %dg = "stablehlo.dynamic_gather"(%a0, %g_starts, %g_sizes) <{
+          dimension_numbers = #stablehlo.gather<offset_dims = [0, 1], start_index_map = [0], index_vector_dim = 0>
+        }> : (tensor<2x3xf32>, tensor<1xi32>, tensor<2xi32>) -> tensor<1x3xf32>
+        %pad_val = "stablehlo.constant"() <{value = dense<5.0> : tensor<f32>}> : () -> tensor<f32>
+        %pad_lo = "stablehlo.constant"() <{value = dense<[0, 1]> : tensor<2xi32>}> : () -> tensor<2xi32>
+        %pad_hi = "stablehlo.constant"() <{value = dense<[0, 1]> : tensor<2xi32>}> : () -> tensor<2xi32>
+        %pad_in = "stablehlo.constant"() <{value = dense<[0, 0]> : tensor<2xi32>}> : () -> tensor<2xi32>
+        %dp = "stablehlo.dynamic_pad"(%a0, %pad_val, %pad_lo, %pad_hi, %pad_in) : (tensor<2x3xf32>, tensor<f32>, tensor<2xi32>, tensor<2xi32>, tensor<2xi32>) -> tensor<2x5xf32>
+        %conv_pad = "stablehlo.constant"() <{value = dense<[[1, 1]]> : tensor<1x2xi64>}> : () -> tensor<1x2xi64>
+        %dc = "stablehlo.dynamic_conv"(%cx, %ck, %conv_pad) <{
+          batch_group_count = 1 : i64,
+          feature_group_count = 1 : i64,
+          input_batch_dimension = 0 : i64,
+          input_feature_dimension = 1 : i64,
+          input_spatial_dimensions = array<i64: 2>,
+          kernel_input_feature_dimension = 1 : i64,
+          kernel_output_feature_dimension = 0 : i64,
+          kernel_spatial_dimensions = array<i64: 2>,
+          output_batch_dimension = 0 : i64,
+          output_feature_dimension = 1 : i64,
+          output_spatial_dimensions = array<i64: 2>,
+          window_strides = array<i64: 1>,
+          lhs_dilation = array<i64: 1>,
+          rhs_dilation = array<i64: 1>
+        }> : (tensor<1x1x4xf32>, tensor<1x1x2xf32>, tensor<1x2xi64>) -> tensor<1x1x5xf32>
+        %sc_idx = "stablehlo.constant"() <{value = dense<[[0]]> : tensor<1x1xi32>}> : () -> tensor<1x1xi32>
+        %sc_upd = "stablehlo.constant"() <{value = dense<[[99.0, 99.0, 99.0]]> : tensor<1x3xf32>}> : () -> tensor<1x3xf32>
+        %sc_noop = "stablehlo.scatter"(%a0, %sc_idx, %sc_upd) <{
+          scatter_dimension_numbers = #stablehlo.scatter<update_window_dims = [1], inserted_window_dims = [0], scatter_dims_to_operand_dims = [0], index_vector_dim = 1>
+        }> ({
+        ^bb1(%old: tensor<f32>, %new: tensor<f32>):
+          "stablehlo.return"(%old) : (tensor<f32>) -> ()
+        }) : (tensor<2x3xf32>, tensor<1x1xi32>, tensor<1x3xf32>) -> tensor<2x3xf32>
+        "func.return"(%bc, %d, %tis, %dg, %dp, %dc, %sc_noop) : (
+          tensor<2x2x3xf32>, tensor<2x2xf32>, tensor<2x2xf32>, tensor<1x3xf32>, tensor<2x5xf32>, tensor<1x1x5xf32>, tensor<2x3xf32>
+        ) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 1 : i32} : () -> ()"#;
+
+    let prog = Program::read(mlir.as_bytes()).expect("parse stage6 parity ops");
+    assert!(prog.unknown().is_empty(), "unexpected unknown ops: {:?}", prog.unknown());
+    let (c, got, want) = both_on(&prog, &mut Random(207520), B200);
+    near(&got, &want, &c);
+
+    // Multi-device `stablehlo.collective_broadcast` (both static root 0 and dynamic root = 1) on 2 devices.
+    let cb_mlir = r#""builtin.module"() ({
+      "func.func"() <{
+        function_type = (tensor<4xf32>, tensor<i32>) -> (tensor<4xf32>, tensor<4xf32>),
+        sym_name = "main"
+      }> ({
+      ^bb0(%x: tensor<4xf32>, %root: tensor<i32>):
+        %s = "stablehlo.collective_broadcast"(%x) <{
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>
+        }> : (tensor<4xf32>) -> tensor<4xf32>
+        %d = "stablehlo.collective_broadcast"(%x, %root) <{
+          replica_groups = dense<[[0, 1]]> : tensor<1x2xi64>,
+          has_dynamic_root = true
+        }> : (tensor<4xf32>, tensor<i32>) -> tensor<4xf32>
+        "func.return"(%s, %d) : (tensor<4xf32>, tensor<4xf32>) -> ()
+      }) : () -> ()
+    }) {mhlo.num_partitions = 1 : i32, mhlo.num_replicas = 2 : i32} : () -> ()"#;
+
+    let cb_prog = Program::read(cb_mlir.as_bytes()).expect("parse collective_broadcast");
+    assert!(cb_prog.unknown().is_empty(), "collective_broadcast unknown: {:?}", cb_prog.unknown());
+    let client2 = crate::client::Client::new(Box::new(crate::host::Host::new(2)));
+    let opts = crate::options::Options { replicas: 2, partitions: 1, ..Default::default() };
+    let compiled2 = compile(cb_prog, &opts, client2.backend().target()).expect("compile collective_broadcast");
+    let x0: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let x1: Vec<u8> = [10.0f32, 20.0, 30.0, 40.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let r1: Vec<u8> = 1i32.to_le_bytes().to_vec();
+    let out2 = run(&compiled2, &vec![vec![x0.clone(), r1.clone()], vec![x1.clone(), r1]]);
+    assert_eq!(out2[0][0], x0, "rank 0 static collective_broadcast must receive rank 0 data");
+    assert_eq!(out2[1][0], x0, "rank 1 static collective_broadcast must receive rank 0 data");
+    assert_eq!(out2[0][1], x1, "rank 0 dynamic collective_broadcast (root=1) must receive rank 1 data");
+    assert_eq!(out2[1][1], x1, "rank 1 dynamic collective_broadcast (root=1) must receive rank 1 data");
+}
+
+#[test]
+fn stage6_fusion_traffic_multi_consumer_sum_tree_concat_flatten_and_shared_beside() {
+    // 1. 8-leaf residual sum tree feeding 4 distinct consumer branches (with non-fusible outputs)
+    //    must materialize the sum once instead of re-reading all 8 leaves 4 times.
+    let mut m = Maker::new(207521);
+    let shape = (Element::F32, &[64u64, 64u64][..]);
+    let leaves: Vec<Value> = (0..8).map(|_| m.param(Element::F32, &[64, 64])).collect();
+    let mut acc = leaves[0];
+    for &leaf in &leaves[1..] {
+        acc = m.op(0, Op::Binary(Binary::Add), &[acc, leaf], shape);
+    }
+    // 4 distinct reductions along different axes / operations consuming `acc` so `beside` cannot
+    // collapse them into one group and `can_join` must decide whether to duplicate the 8-leaf sum.
+    let mut outs = Vec::new();
+    for k in 0..4 {
+        let c = m.splat(0, Element::F32, &[64, 64], (k + 1) as i64);
+        let scaled = m.op(0, Op::Binary(Binary::Multiply), &[acc, c], shape);
+        let red = m.reduce(0, scaled, &[k % 2], Binary::Add, 0);
+        outs.push(red);
+    }
+    let prog = m.returns(&outs);
+    let (c, got, want) = both_on(&prog, &mut Random(207521), B200);
+    near(&got, &want, &c);
+    let leaf_tensor_ids: HashSet<usize> = c.inputs.iter().copied().collect();
+    let leaf_reads: usize = c
+        .steps
+        .iter()
+        .filter(|s| matches!(s.action, Action::Launch(_)))
+        .map(|s| s.reads.iter().filter(|t| leaf_tensor_ids.contains(t)).count())
+        .sum();
+    assert!(
+        leaf_reads <= 12,
+        "8-leaf sum tree feeding 4 reductions must read each leaf once (<=12 total leaf reads), got {leaf_reads}"
+    );
+
+    // 2. Single-use nested same-axis `Concatenate` flattens into one flat `Concatenate` launch
+    //    with 0 intermediate workspace bytes.
+    let mut mc = Maker::new(207522);
+    let parts: Vec<Value> = (0..4).map(|_| mc.param(Element::F32, &[4, 16])).collect();
+    let c1 = mc.op(0, Op::Concatenate { dim: 0 }, &parts[0..2], (Element::F32, &[8, 16]));
+    let c2 = mc.op(0, Op::Concatenate { dim: 0 }, &[c1, parts[2]], (Element::F32, &[12, 16]));
+    let c3 = mc.op(0, Op::Concatenate { dim: 0 }, &[c2, parts[3]], (Element::F32, &[16, 16]));
+    let prog_c = mc.returns(&[c3]);
+    let (cc, got_c, want_c) = both_on(&prog_c, &mut Random(207522), B200);
+    near(&got_c, &want_c, &cc);
+    assert_eq!(launch_names(&cc).len(), 1, "nested same-axis Concatenate must flatten to 1 launch");
+    assert_eq!(cc.workspace, 0, "flattened Concatenate must use 0 workspace bytes");
 }
