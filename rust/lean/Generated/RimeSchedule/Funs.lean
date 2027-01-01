@@ -213,6 +213,124 @@ def ir.ScheduleOp.role (self : ir.ScheduleOp) : Result Std.U32 := do
   | ir.ScheduleOp.LoopStart _ role => ok role
   | ir.ScheduleOp.LoopEnd role => ok role
 
+/-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::is_ring_only_smem_view]: loop body 0:
+    Source: 'crates/rime-schedule/src/ir.rs' -/
+@[rust_loop_body]
+def ir.KernelSchedule.is_ring_only_smem_view_loop.body
+  (self : ir.KernelSchedule) (view_id : Std.U32) (ring_written : Bool)
+  (oi : Std.Usize) :
+  Result (ControlFlow (Bool × Std.Usize) Bool)
+  := do
+  let i := alloc.vec.Vec.len self.ops
+  if oi < i
+  then
+    let so ←
+      alloc.vec.Vec.index (core.slice.index.SliceIndexUsizeSlice ir.ScheduleOp)
+        self.ops oi
+    match so with
+    | ir.ScheduleOp.BarrierInit _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.BarrierArrive _ _ _ _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.BarrierWait _ _ _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.AsyncCopy _ dst ring _ _ _ _ =>
+      if dst = view_id
+      then
+        let b := core.option.Option.is_some ring
+        if b
+        then let oi1 ← oi + 1#usize
+             ok (cont (true, oi1))
+        else ok (done false)
+      else let oi1 ← oi + 1#usize
+           ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.GenericStore dst _ _ =>
+      if dst = view_id
+      then ok (done false)
+      else let oi1 ← oi + 1#usize
+           ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.ProxyFence _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.RingAcquire _ _ _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.RingRelease _ _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.TmemAlloc _ _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.ClusterPeerRelease _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.TmemDealloc _ _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.Product _ _ acc _ _ _ _ _ =>
+      if acc = view_id
+      then ok (done false)
+      else let oi1 ← oi + 1#usize
+           ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.Reduce _ dst _ _ =>
+      if dst = view_id
+      then ok (done false)
+      else let oi1 ← oi + 1#usize
+           ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.ScanStep state _ output _ =>
+      if state = view_id
+      then ok (done false)
+      else
+        if output = view_id
+        then ok (done false)
+        else let oi1 ← oi + 1#usize
+             ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.Elementwise _ output _ _ _ =>
+      if output = view_id
+      then ok (done false)
+      else let oi1 ← oi + 1#usize
+           ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.RematBarrier _ _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.MaskedStart _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.MaskedEnd _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.LoopStart _ _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+    | ir.ScheduleOp.LoopEnd _ =>
+      let oi1 ← oi + 1#usize
+      ok (cont (ring_written, oi1))
+  else ok (done ring_written)
+
+/-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::is_ring_only_smem_view]: loop 0:
+    Source: 'crates/rime-schedule/src/ir.rs' -/
+@[rust_loop]
+def ir.KernelSchedule.is_ring_only_smem_view_loop
+  (self : ir.KernelSchedule) (view_id : Std.U32) (ring_written : Bool)
+  (oi : Std.Usize) :
+  Result Bool
+  := do
+  loop
+    (fun (ring_written1, oi1) =>
+      ir.KernelSchedule.is_ring_only_smem_view_loop.body self view_id
+      ring_written1 oi1)
+    (ring_written, oi)
+
+/-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::is_ring_only_smem_view]:
+    Source: 'crates/rime-schedule/src/ir.rs' -/
+@[reducible]
+def ir.KernelSchedule.is_ring_only_smem_view
+  (self : ir.KernelSchedule) (view_id : Std.U32) : Result Bool := do
+  ir.KernelSchedule.is_ring_only_smem_view_loop self view_id false 0#usize
+
 /-- [rime_schedule::ir::{rime_schedule::ir::KernelSchedule}::checked_total_smem_bytes]: loop body 0:
     Source: 'crates/rime-schedule/src/ir.rs'
     Visibility: public -/
@@ -289,13 +407,17 @@ def ir.KernelSchedule.checked_total_smem_bytes_loop1.body
         if b1
         then
           do
-          let v_bytes ← ir.TensorView.checked_bytes tv
-          match total with
-          | none => ok none
-          | some t =>
-            match v_bytes with
+          let b2 ← ir.KernelSchedule.is_ring_only_smem_view self tv.id
+          if b2
+          then ok total
+          else
+            let v_bytes ← ir.TensorView.checked_bytes tv
+            match total with
             | none => ok none
-            | some vb => ok (U64.checked_add t vb)
+            | some t =>
+              match v_bytes with
+              | none => ok none
+              | some vb => ok (U64.checked_add t vb)
         else ok total
       let vi1 ← vi + 1#usize
       ok (cont (total1, vi1))
