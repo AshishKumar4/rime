@@ -82,10 +82,10 @@
         let attn_gemm_mlir = r#""builtin.module"() ({
   "func.func"() <{sym_name = "main", function_type = (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>}> ({
   ^bb0(%q: tensor<1x64x2x64xbf16>, %k: tensor<1x64x2x64xbf16>, %v: tensor<1x64x2x64xbf16>, %wo: tensor<128x64xbf16>):
-    %o:2 = "stablehlo.composite"(%q, %k, %v) <{
-      composite_attributes = {direction = "forward", layout = "bshd", mask = "causal", scale = 0.125 : f64},
+    %o:3 = "stablehlo.composite"(%q, %k, %v) <{
+      composite_attributes = {direction = "forward", layout = "bshd", mask = "causal", scale = 0.125 : f64, heads = 2 : i64},
       decomposition = @att_fb, name = "rime.attention", version = 1 : i32
-    }> : (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>) -> (tensor<1x64x2x64xbf16>, tensor<1x2x64xf32>)
+    }> : (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>) -> (tensor<1x64x2x64xbf16>, tensor<2x64xf32>, tensor<2x64xf32>)
     %o2 = "stablehlo.reshape"(%o#0) : (tensor<1x64x2x64xbf16>) -> tensor<64x128xbf16>
     %y = "stablehlo.dot_general"(%o2, %wo) <{
       dot_dimension_numbers = #stablehlo.dot<lhs_contracting_dimensions = [1], rhs_contracting_dimensions = [0]>,
@@ -93,10 +93,10 @@
     }> : (tensor<64x128xbf16>, tensor<128x64xbf16>) -> tensor<64x64xf32>
     "func.return"(%y) : (tensor<64x64xf32>) -> ()
   }) : () -> ()
-  "func.func"() <{sym_name = "att_fb", function_type = (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>) -> (tensor<1x64x2x64xbf16>, tensor<1x2x64xf32>), sym_visibility = "private"}> ({
+  "func.func"() <{sym_name = "att_fb", function_type = (tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>, tensor<1x64x2x64xbf16>) -> (tensor<1x64x2x64xbf16>, tensor<2x64xf32>, tensor<2x64xf32>), sym_visibility = "private"}> ({
   ^bb0(%q: tensor<1x64x2x64xbf16>, %k: tensor<1x64x2x64xbf16>, %v: tensor<1x64x2x64xbf16>):
-    %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<1x2x64xf32>}> : () -> tensor<1x2x64xf32>
-    "func.return"(%q, %z) : (tensor<1x64x2x64xbf16>, tensor<1x2x64xf32>) -> ()
+    %z = "stablehlo.constant"() <{value = dense<0.0> : tensor<2x64xf32>}> : () -> tensor<2x64xf32>
+    "func.return"(%q, %z, %z) : (tensor<1x64x2x64xbf16>, tensor<2x64xf32>, tensor<2x64xf32>) -> ()
   }) : () -> ()
 }) : () -> ()"#;
         let chunk_o_gemm_mlir = r#""builtin.module"() ({
