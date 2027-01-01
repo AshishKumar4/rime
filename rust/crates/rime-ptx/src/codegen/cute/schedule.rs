@@ -15091,6 +15091,7 @@ mod tests {
 
     #[test]
     fn tiled_w2_smem_overlay_bulk_wait_subrole_and_gapped_ts_e2e() {
+        use rime_cute::TmaSwizzle;
         use rime_schedule::physical_layout::{
             PhysicalSmemLayout, SmemOverlaySlab, SmemRegion, SmemSlabMember, TmemColumnLayout,
             TmemSlicePlacement,
