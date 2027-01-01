@@ -63,7 +63,9 @@ impl Region {
         let ty = regs.ty[*dst];
         // A literal move needs no live source. Sharing one turns independent
         // initializers into a register broadcast across their consumers.
-        if regs.fixed.contains(dst) || is_move(*op) {
+        if regs.fixed.contains(dst) || is_move(*op)
+            || matches!(op, S::MulLoU32 | S::MulLoU64) && matches!(srcs.last(), Some(Arg::Imm(_)))
+        {
             return None;
         }
         let v = &mut self.values;
