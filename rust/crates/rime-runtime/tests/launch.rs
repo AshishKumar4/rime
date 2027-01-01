@@ -4355,7 +4355,7 @@ fn one_graph_serves_every_shape_and_launches_only_wait_for_the_bytes_they_touch(
 
     // 4. A copy of 128 elements in four tiles the header gates, into workspace a copy then reads whole.
     let mut schedule = KernelSchedule::uniform_single_role(
-        "rime_gated_copy".into(),
+        "rime_gated_copy",
         KernelFamily::Reduction,
         LaunchVariant::Main,
         [4, 1, 1],
