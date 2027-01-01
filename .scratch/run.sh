@@ -123,15 +123,14 @@ for sku, topo in (("v5e", "v5e:2x2"), ("v6e", "v6e:2x2")):
             chunk_size=128, decay=decay, delta_rule=delta, has_beta=beta,
             input_is_cumsum=True, base2=True,
         )))
-    # 3b. Ragged T=192 C=128 pre-cumulated SSD (F32 out_dtype bwd dO ABI; H=1 on v5e for 4096b row stride, H=2 on v6e) & packed KDA starts=True
-    rag_h = 1 if sku == "v5e" else 2
+    # 3b. Ragged T=192 C=128 pre-cumulated SSD (H=2 on BOTH v5e and v6e, F32 out_dtype bwd dO ABI) & packed KDA starts=True
     cases.append((f"ssd_rag192_fwd_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_fwd(
-        f"tpu_ssd_rag192_fwd_{sku}", 1, rag_h, rag_h, 192, 64, 64, "bf16", sku,
+        f"tpu_ssd_rag192_fwd_{sku}", 1, 2, 2, 192, 64, 64, "bf16", sku,
         chunk_size=128, out_dtype="f32", decay="per_head", delta_rule=False,
         has_beta=False, has_initial_state=True, input_is_cumsum=True, base2=True,
     )))
     cases.append((f"ssd_rag192_bwd_{sku}", topo, rime.schedule_lower_tpu_chunk_gdn_bwd(
-        f"tpu_ssd_rag192_bwd_{sku}", 1, rag_h, rag_h, 192, 64, 64, "bf16", sku,
+        f"tpu_ssd_rag192_bwd_{sku}", 1, 2, 2, 192, 64, 64, "bf16", sku,
         chunk_size=128, out_dtype="f32", decay="per_head", delta_rule=False,
         has_beta=False, input_is_cumsum=True, base2=True,
     )))
@@ -143,7 +142,7 @@ for sku, topo in (("v5e", "v5e:2x2"), ("v6e", "v6e:2x2")):
         f"tpu_kda_starts_bwd_{sku}", 2, 2, 2, 128, 64, 64, "bf16", sku,
         chunk_size=128, decay="per_key", delta_rule=True, has_beta=True, has_starts=True,
     )))
-    # 4. Native TPU dynamic ragged MoE GMM (with fused SiLU hook!) & TGMM + ragged M=264 (8-sublane tail!)
+    # 4. Native TPU dynamic ragged MoE GMM (with fused SiLU hook!) & TGMM + exact ragged M=257
     hb = rime.HookBuilder(1)
     hb.output(hb.unary("silu", hb.lane(0)), "bf16")
     silu_hook = hb.finish()
@@ -154,12 +153,12 @@ for sku, topo in (("v5e", "v5e:2x2"), ("v6e", "v6e:2x2")):
     cases.append((f"moe_tgmm_{sku}", topo, rime.schedule_lower_tpu_ragged_tgmm(
         f"tpu_moe_tgmm_{sku}", 8, 512, 512, 512, "bf16", sku, out_dtype="f32", transpose_b=False,
     )))
-    cases.append((f"moe_gmm_m264_{sku}", topo, rime.schedule_lower_tpu_ragged_gmm(
-        f"tpu_moe_gmm_m264_{sku}", 4, 264, 256, 256, "bf16", sku,
+    cases.append((f"moe_gmm_m257_{sku}", topo, rime.schedule_lower_tpu_ragged_gmm(
+        f"tpu_moe_gmm_m257_{sku}", 4, 257, 256, 256, "bf16", sku,
         out_dtype="bf16", transpose_b=False, epilogue_hook=silu_hook,
     )))
-    cases.append((f"moe_tgmm_m264_{sku}", topo, rime.schedule_lower_tpu_ragged_tgmm(
-        f"tpu_moe_tgmm_m264_{sku}", 4, 264, 256, 256, "bf16", sku,
+    cases.append((f"moe_tgmm_m257_{sku}", topo, rime.schedule_lower_tpu_ragged_tgmm(
+        f"tpu_moe_tgmm_m257_{sku}", 4, 257, 256, 256, "bf16", sku,
         out_dtype="f32", transpose_b=False, epilogue_hook=silu_hook,
     )))
 
