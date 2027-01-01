@@ -3895,8 +3895,21 @@ pub fn lower_tiled_schedule(
                                         role_ctx: RoleCtx,
                                         skip_lbl: &str|
      -> Result<(), ScheduleLowerError> {
-        emit_role_sync(body, role_ctx)?;
-        body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", role_ctx.span.start));
+        let per_wg = p.is_tma_ring
+            && role_ctx.span.threads == 256
+            && role_ctx.span.start.is_multiple_of(128);
+        if per_wg {
+            // `wgmma.wait_group.sync.aligned` already synchronizes all 128 threads within each WG;
+            // each WG's lane 0 arrives independently (with relaxed cluster peer arrive) so WG0 and
+            // WG1 never stall each other on a cross-WG barrier and both publish their `group_comp`.
+            body.push("and.b32 %r_tmp, %r_tid, 127;".into());
+            body.push("setp.eq.u32 %p_r0, %r_tmp, 0;".into());
+        } else {
+            if !p.is_tma_ring {
+                emit_role_sync(body, role_ctx)?;
+            }
+            body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", role_ctx.span.start));
+        }
         body.push(format!("@!%p_r0 bra {skip_lbl};"));
         if let Some(ci) = p.tracked {
             body.push(format!("setp.eq.u32 %p_rskip, %r_rs{ci}, 0;"));
@@ -4213,8 +4226,22 @@ pub fn lower_tiled_schedule(
                     && tmem_rings.values().any(|tr| tr.empty_barrier == *barrier);
                 let is_paired_a_mcast_empty = tma_ring::ring_for_barrier(schedule, *barrier)
                     .is_some_and(|(rid, _, is_full)| !is_full && tma_plan.paired_a_mcast_rings.contains(&rid));
+                let is_hopper_2wg_empty = target == TargetSm::Sm90a
+                    && tma_ring::ring_for_barrier(schedule, *barrier).is_some_and(|(rid, _, is_full)| {
+                        !is_full
+                            && tma_ring::ring_is_tma(&tma_plan, rid)
+                            && ring_specs.get(&rid).is_some_and(|rs| {
+                                let c = role_of(rs.consumer_role).span;
+                                c.threads == 256 && c.start.is_multiple_of(128)
+                            })
+                    });
+                let base_arr = if is_hopper_2wg_empty {
+                    bar_spec.expected_arrivals.saturating_mul(2)
+                } else {
+                    bar_spec.expected_arrivals
+                };
                 if let Some((issuer, false)) = mcast_ring {
-                    let leader_cnt = bar_spec.expected_arrivals.checked_mul(cluster_ctas).ok_or_else(|| {
+                    let leader_cnt = base_arr.checked_mul(cluster_ctas).ok_or_else(|| {
                         ScheduleLowerError::UnsupportedFeature("multicast empty_barrier arrival count overflow".into())
                     })?;
                     body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
@@ -4223,22 +4250,22 @@ pub fn lower_tiled_schedule(
                         let off = base_off + s * 8;
                         body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
                         emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), Some("%p_tma"));
-                        emit_mbar_init(&mut body, "%r_bar", &bar_spec.expected_arrivals.to_string(), Some("!%p_tma"));
+                        emit_mbar_init(&mut body, "%r_bar", &base_arr.to_string(), Some("!%p_tma"));
                     }
                 } else if is_paired_a_mcast_empty {
-                    let peer_cnt = bar_spec.expected_arrivals.saturating_mul(2);
+                    let peer_cnt = base_arr.saturating_mul(2);
                     for s in 0..slots {
                         let off = base_off + s * 8;
                         body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
                         emit_mbar_init(&mut body, "%r_bar", &peer_cnt.to_string(), None);
                     }
                 } else if is_paired_tmem_empty {
-                    let leader_cnt = bar_spec.expected_arrivals.saturating_mul(2);
+                    let leader_cnt = base_arr.saturating_mul(2);
                     for s in 0..slots {
                         let off = base_off + s * 8;
                         body.push(format!("add.u32 %r_bar, %r_smem, {off};"));
                         emit_mbar_init(&mut body, "%r_bar", &leader_cnt.to_string(), Some("%p_leader"));
-                        emit_mbar_init(&mut body, "%r_bar", &bar_spec.expected_arrivals.to_string(), Some("!%p_leader"));
+                        emit_mbar_init(&mut body, "%r_bar", &base_arr.to_string(), Some("!%p_leader"));
                     }
                 } else {
                     for s in 0..slots {
@@ -4247,7 +4274,7 @@ pub fn lower_tiled_schedule(
                         emit_mbar_init(
                             &mut body,
                             "%r_bar",
-                            &bar_spec.expected_arrivals.to_string(),
+                            &base_arr.to_string(),
                             None,
                         );
                     }
@@ -4426,9 +4453,19 @@ pub fn lower_tiled_schedule(
                 if tmem.columns != 0 && supports_tmem_ops(target) {
                     body.push("tcgen05.fence::before_thread_sync;".into());
                 }
-                emit_role_sync(&mut body, role_ctx)?;
-                hazards.clear_role(role);
-                body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
+                let is_hopper_2wg_empty = target == TargetSm::Sm90a
+                    && span.threads == 256
+                    && span.start.is_multiple_of(128)
+                    && tma_ring::ring_for_barrier(schedule, *barrier)
+                        .is_some_and(|(rid, _, is_full)| !is_full && tma_ring::ring_is_tma(&tma_plan, rid));
+                if is_hopper_2wg_empty {
+                    body.push("and.b32 %r_tmp, %r_tid, 127;".into());
+                    body.push("setp.eq.u32 %p_r0, %r_tmp, 0;".into());
+                } else {
+                    emit_role_sync(&mut body, role_ctx)?;
+                    hazards.clear_role(role);
+                    body.push(format!("setp.eq.u32 %p_r0, %r_tid, {};", span.start));
+                }
                 body.push(format!("@!%p_r0 bra {skip};"));
                 emit_mbar_slot_addr(&mut body, barrier_offsets[barrier], *slot, dyn_cycle);
                 emit_mbar_arrive(&mut body, "%r_bar", *scope, None, None)
@@ -4437,7 +4474,11 @@ pub fn lower_tiled_schedule(
                     body.push("mov.u32 %r_tmp, %cluster_ctarank;".into());
                     body.push(format!("setp.eq.u32 %p_tma, %r_tmp, {issuer};"));
                     body.push(format!("@%p_tma bra {skip};"));
-                    emit_cluster_peer_mbar_arrive(&mut body, "%r_bar", issuer, "%rd_tmp");
+                    if is_hopper_2wg_empty {
+                        emit_cluster_peer_mbar_arrive_relaxed(&mut body, "%r_bar", issuer, "%rd_tmp");
+                    } else {
+                        emit_cluster_peer_mbar_arrive(&mut body, "%r_bar", issuer, "%rd_tmp");
+                    }
                 }
                 body.push(format!("{skip}:"));
             }
